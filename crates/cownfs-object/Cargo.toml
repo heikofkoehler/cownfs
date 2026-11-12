@@ -1,0 +1,17 @@
+[package]
+name = "cownfs-object"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cownfs-core = { path = "../cownfs-core" }
+object_store = { version = "0.12", features = ["aws"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+futures = { version = "0.3", optional = true }
+
+[features]
+default = ["s3"]
+s3 = ["object_store", "tokio", "futures"]
+
+[dev-dependencies]
+cownfs-core = { path = "../cownfs-core" }
