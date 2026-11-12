@@ -316,7 +316,7 @@ impl Superblock {
 
 /// Write a single superblock slot. Public for incremental restore,
 /// which advances the generation outside the normal commit path.
-pub fn write_slot(dev: &impl BlockDevice, slot: usize, sb: &Superblock) -> io::Result<()> {
+pub fn write_slot(dev: &dyn BlockDevice, slot: usize, sb: &Superblock) -> io::Result<()> {
     let mut blk = [0u8; BLOCK_SIZE];
     blk[..HDR_LEN].copy_from_slice(&sb.encode());
     dev.write_block(SLOT_BLOCKS[slot], &blk)
@@ -324,7 +324,7 @@ pub fn write_slot(dev: &impl BlockDevice, slot: usize, sb: &Superblock) -> io::R
 
 /// Write both slots with `sb` as-is (no generation bump) and sync.
 /// Used by mkfs; the engine's transaction path uses [`commit_generation`].
-pub fn write_slots(dev: &impl BlockDevice, sb: &Superblock) -> io::Result<()> {
+pub fn write_slots(dev: &dyn BlockDevice, sb: &Superblock) -> io::Result<()> {
     write_slot(dev, 0, sb)?;
     write_slot(dev, 1, sb)?;
     dev.sync()
@@ -338,7 +338,7 @@ impl Superblock {
 }
 
 /// Reads and validates one superblock slot; `None` means corrupt/unwritten.
-pub fn read_slot(dev: &impl BlockDevice, slot: usize) -> Option<Superblock> {
+pub fn read_slot(dev: &dyn BlockDevice, slot: usize) -> Option<Superblock> {
     let mut blk: Block = [0; BLOCK_SIZE];
     dev.read_block(SLOT_BLOCKS[slot], &mut blk).ok()?;
     let mut hdr = [0u8; HDR_LEN];
@@ -348,7 +348,7 @@ pub fn read_slot(dev: &impl BlockDevice, slot: usize) -> Option<Superblock> {
 
 /// Check if a slot contains a v3 superblock (for R1 migration error).
 /// Returns true if the magic matches but the version is 3.
-pub fn is_v3_slot(dev: &impl BlockDevice, slot: usize) -> bool {
+pub fn is_v3_slot(dev: &dyn BlockDevice, slot: usize) -> bool {
     let mut blk: Block = [0; BLOCK_SIZE];
     if dev.read_block(SLOT_BLOCKS[slot], &mut blk).is_err() {
         return false;
@@ -364,7 +364,7 @@ pub fn is_v3_slot(dev: &impl BlockDevice, slot: usize) -> bool {
 /// Formats a fresh P0-style image: writes the bitmap and both superblock
 /// slots at generation 1 (no filesystem trees; roots are zero).
 /// The engine's `format_fs` builds on this for full P2 images.
-pub fn format(dev: &impl BlockDevice, block_count: u64) -> io::Result<Superblock> {
+pub fn format(dev: &dyn BlockDevice, block_count: u64) -> io::Result<Superblock> {
     let bblocks = bitmap::blocks_needed(block_count);
     let reserved = 2 + 2 * bblocks; // slots + two alternating bitmap areas
     if block_count < reserved + 16 {
@@ -394,7 +394,7 @@ pub fn format(dev: &impl BlockDevice, block_count: u64) -> io::Result<Superblock
 
 /// Opens the filesystem: returns the valid slot with the highest generation
 /// and its slot index. Fails if neither slot validates.
-pub fn open(dev: &impl BlockDevice) -> io::Result<(Superblock, usize)> {
+pub fn open(dev: &dyn BlockDevice) -> io::Result<(Superblock, usize)> {
     let mut best: Option<(Superblock, usize)> = None;
     for i in 0..SLOT_BLOCKS.len() {
         if let Some(sb) = read_slot(dev, i) {
@@ -413,7 +413,7 @@ pub fn open(dev: &impl BlockDevice) -> io::Result<(Superblock, usize)> {
 /// and syncing. The caller must have flushed dirty metadata and the bitmap
 /// first; a crash before this point exposes the previous generation.
 pub fn commit_generation(
-    dev: &impl BlockDevice,
+    dev: &dyn BlockDevice,
     sb: &mut Superblock,
     active: &mut usize,
 ) -> io::Result<()> {
@@ -442,7 +442,7 @@ const QUOTA_REBUILD: u64 = u64::MAX;
 /// Write the quota usage table into the superblock block's padding.
 /// Called on every commit (alongside the slot write).
 pub fn write_quota_table(
-    dev: &impl BlockDevice,
+    dev: &dyn BlockDevice,
     slot: usize,
     usage: &std::collections::HashMap<u32, u64>,
 ) -> io::Result<()> {
@@ -473,7 +473,7 @@ pub fn write_quota_table(
 /// falls back to rebuilding from the inode tree), or `Some(Err(()))` if
 /// the sentinel requests a rebuild.
 pub fn read_quota_table(
-    dev: &impl BlockDevice,
+    dev: &dyn BlockDevice,
     slot: usize,
 ) -> Option<Result<std::collections::HashMap<u32, u64>, ()>> {
     let mut blk = [0u8; BLOCK_SIZE];

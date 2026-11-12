@@ -22,6 +22,7 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use crate::block::BlockDevice;
 use crate::checksum::checksum;
 use crate::BLOCK_SIZE;
 
@@ -175,18 +176,29 @@ pub fn read_lease(path: &Path, block: u64) -> io::Result<Option<LeaseState>> {
         .as_slice()
         .try_into()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "short lease block read"))?;
-    // N7: CRC mismatch on a magic-bearing block means a torn write
-    // (crash during lease update), not fatal corruption. Treat as "no
-    // lease" so the image remains openable; the next acquirer will
-    // overwrite the torn block. A torn lease must not make the image
-    // unopenable (including for fsck).
+    Ok(decode_block(arr))
+}
+
+/// Read the lease state from `block` via the device instead of a
+/// filesystem path. For images opened without a path (e.g. object
+/// storage). Same semantics as [`read_lease`], including N7 torn-write
+/// tolerance.
+pub fn read_lease_dev(dev: &dyn BlockDevice, block: u64) -> io::Result<Option<LeaseState>> {
+    let mut blk = [0u8; BLOCK_SIZE];
+    dev.read_block(block, &mut blk)?;
+    Ok(decode_block(&blk))
+}
+
+/// Decode a lease block with N7 torn-write tolerance: CRC mismatch on a
+/// magic-bearing block means a torn write (crash during lease update),
+/// not fatal corruption. Treat as "no lease" so the image remains
+/// openable; the next acquirer will overwrite the torn block. A torn
+/// lease must not make the image unopenable (including for fsck).
+fn decode_block(arr: &[u8; BLOCK_SIZE]) -> Option<LeaseState> {
     if arr[0..8] == LEASE_MAGIC {
-        match LeaseState::decode(arr) {
-            Some(st) => return Ok(Some(st)),
-            None => return Ok(None),
-        }
+        return LeaseState::decode(arr);
     }
-    Ok(None)
+    None
 }
 
 /// Write the lease state to `block` and fsync.
@@ -198,6 +210,14 @@ pub fn write_lease(path: &Path, block: u64, state: &LeaseState) -> io::Result<()
     buf.as_mut_slice().copy_from_slice(&blk);
     f.write_all_at(buf.as_slice(), block * BLOCK_SIZE as u64)?;
     f.sync_all()
+}
+
+/// Write the lease state to `block` via the device, then sync. For
+/// images opened without a filesystem path (e.g. object storage).
+pub fn write_lease_dev(dev: &dyn BlockDevice, block: u64, state: &LeaseState) -> io::Result<()> {
+    let blk = state.encode();
+    dev.write_block(block, &blk)?;
+    dev.sync()
 }
 
 /// Node ID bytes for the holder field.

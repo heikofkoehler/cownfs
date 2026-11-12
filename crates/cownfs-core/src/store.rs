@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::bitmap::Bitmap;
-use crate::block::{BlockDevice, FileDevice};
+use crate::block::BlockDevice;
 use crate::btree::{Node, NodeId, NodeStore};
 use crate::checksum::checksum;
 use crate::BLOCK_SIZE;
@@ -110,7 +110,9 @@ pub struct Shared {
     /// P4: the device behind an Arc so readers can do I/O without taking
     /// the Shared mutex (positional pread/pwrite need no file-level lock).
     /// Writers still take the Shared lock for bitmap/device atomicity.
-    pub dev: Arc<FileDevice>,
+    /// A trait object: the same engine runs over a file, a fake object
+    /// store, or a real object store.
+    pub dev: Arc<dyn BlockDevice>,
     /// S4: paged bitmap (bounded memory). Pages load on demand from the
     /// active bitmap area; dirty pages flush on commit.
     pub bitmap: crate::bitmap::PagedBitmap,
@@ -143,7 +145,7 @@ pub fn bitmap_blocks_for(nbits: u64) -> u64 {
 
 /// Persist the bitmap to `[start, start + blocks)`.
 pub fn write_bitmap(
-    dev: &crate::block::FileDevice,
+    dev: &dyn BlockDevice,
     bitmap: &Bitmap,
     start: u64,
     blocks: u64,
@@ -164,7 +166,7 @@ pub fn write_bitmap(
 
 /// Load the bitmap from `[start, start + blocks)`.
 pub fn read_bitmap(
-    dev: &crate::block::FileDevice,
+    dev: &dyn BlockDevice,
     nbits: u64,
     start: u64,
     blocks: u64,
@@ -329,7 +331,7 @@ pub struct BlockArena<K, V> {
     shared: Arc<Mutex<Shared>>,
     /// P4: direct device handle for cache-miss reads, bypassing the
     /// Shared mutex. Cloned from `shared` at construction.
-    dev: Arc<FileDevice>,
+    dev: Arc<dyn BlockDevice>,
     /// Node cache with interior mutability: `get(&self)` takes a read lock
     /// (parallel readers), `with_mut` takes a write lock. Cache-miss I/O
     /// is done without holding the lock.
@@ -580,14 +582,14 @@ impl<K, V> BlockArena<K, V> {
         K: BlockCodec,
         V: BlockCodec,
     {
-        for (block, buf) in blocks {
-            self.shared
-                .lock()
-                .unwrap()
-                .dev
-                .write_block(*block, buf)
-                .map_err(|e| StoreError::Io(e))?;
-        }
+        // Batch through write_many so devices that can parallelize
+        // (object stores) do; FileDevice's default loops write_block.
+        self.shared
+            .lock()
+            .unwrap()
+            .dev
+            .write_many(blocks)
+            .map_err(StoreError::Io)?;
         Ok(())
     }
 
@@ -863,7 +865,7 @@ mod tests {
                 n
             ));
             let dev = FileDevice::create(&path, blocks).unwrap();
-            let dev = Arc::new(dev);
+            let dev: Arc<dyn BlockDevice> = Arc::new(dev);
             let bblocks = bitmap_blocks_for(blocks);
             let mut bitmap =
                 crate::bitmap::PagedBitmap::new(blocks, bblocks).with_device(Arc::clone(&dev), 1);

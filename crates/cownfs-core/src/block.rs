@@ -10,7 +10,25 @@ use std::path::Path;
 use crate::{Block, BLOCK_SIZE};
 
 /// Abstraction over the raw storage holding fixed-size blocks.
-pub trait BlockDevice {
+///
+/// `Fs` holds an `Arc<dyn BlockDevice>`, so the same engine runs over a
+/// local image file ([`FileDevice`]), an in-memory fake object store, or
+/// a real object store (S3/GCS) without code changes above this layer.
+///
+/// The four core methods are the whole contract the engine needs. The
+/// remaining methods have defaults so a minimal device only implements
+/// the core four:
+///
+/// - [`BlockDevice::read_blocks`] / [`BlockDevice::write_many`]: batch
+///   I/O. Defaults loop the single-block methods; devices with cheap
+///   batching (one syscall, parallel PUTs) override them.
+/// - [`BlockDevice::lock_exclusive`] / [`BlockDevice::unlock`]:
+///   cross-process exclusion for lease ops. Only `FileDevice`
+///   implements it (flock); the default errors loudly so a device that
+///   cannot exclude never silently pretends it can.
+/// - Fault injection and the operation recorder are test hooks.
+///   Defaults are inert; `FileDevice` implements them.
+pub trait BlockDevice: Send + Sync {
     fn block_count(&self) -> u64;
     fn read_block(&self, n: u64, buf: &mut Block) -> io::Result<()>;
     /// P4: takes `&self` — positional `write_all_at` needs no file offset,
@@ -18,6 +36,70 @@ pub trait BlockDevice {
     /// behind its own lock.
     fn write_block(&self, n: u64, buf: &Block) -> io::Result<()>;
     fn sync(&self) -> io::Result<()>;
+
+    /// Read `buf.len() / BLOCK_SIZE` contiguous blocks starting at
+    /// `start`. `buf.len()` must be a multiple of BLOCK_SIZE.
+    fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
+        assert!(buf.len() % BLOCK_SIZE == 0);
+        let count = buf.len() / BLOCK_SIZE;
+        if start + count as u64 > self.block_count() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "block range out of range",
+            ));
+        }
+        for (i, chunk) in buf.chunks_mut(BLOCK_SIZE).enumerate() {
+            let blk: &mut Block = chunk.try_into().unwrap();
+            self.read_block(start + i as u64, blk)?;
+        }
+        Ok(())
+    }
+
+    /// Write several (possibly non-contiguous) blocks. The default loops
+    /// [`BlockDevice::write_block`]; devices that can batch (parallel
+    /// PUTs, one vectored write) override this.
+    fn write_many(&self, blocks: &[(u64, Block)]) -> io::Result<()> {
+        for (n, buf) in blocks {
+            self.write_block(*n, buf)?;
+        }
+        Ok(())
+    }
+
+    /// Take an exclusive advisory lock (flock semantics). Serializes
+    /// lease acquire/renew/release across processes on one host.
+    fn lock_exclusive(&self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "device does not support advisory locking",
+        ))
+    }
+
+    /// Release the advisory lock.
+    fn unlock(&self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "device does not support advisory locking",
+        ))
+    }
+
+    /// Set the fault injector (B3/D3 testing). Default: inert.
+    fn set_faults(&self, _faults: FaultInjector) {}
+
+    /// Clear the fault injector. Default: inert.
+    fn clear_faults(&self) {}
+
+    /// T1: arm the operation recorder. Default: inert.
+    fn arm_recorder(&self) {}
+
+    /// T1: get a handle to the live recording. Default: None.
+    fn recorder_handle(&self) -> Option<std::sync::Arc<std::sync::Mutex<Vec<RecordedOp>>>> {
+        None
+    }
+
+    /// T1: take the recorded operations, disarming the recorder.
+    fn take_recording(&self) -> Vec<RecordedOp> {
+        Vec::new()
+    }
 }
 
 /// P4: `Arc<D>` forwards to `D`, so shared devices can be passed to
@@ -94,64 +176,6 @@ impl FaultInjector {
 }
 
 impl FileDevice {
-    /// Set the fault injector (B3/D3 testing).
-    pub fn set_faults(&self, faults: FaultInjector) {
-        *self.faults.lock().unwrap() = Some(faults);
-    }
-
-    /// Clear the fault injector.
-    pub fn clear_faults(&self) {
-        *self.faults.lock().unwrap() = None;
-    }
-
-    /// T1: arm the operation recorder. Every subsequent `write_block`
-    /// and `sync` is appended to the shared log (in order).
-    pub fn arm_recorder(&self) {
-        *self.recorder.lock().unwrap() =
-            Some(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
-    }
-
-    /// T1: get a handle to the live recording (for mid-workload sync
-    /// counting). Returns None if the recorder is not armed.
-    pub fn recorder_handle(&self) -> Option<std::sync::Arc<std::sync::Mutex<Vec<RecordedOp>>>> {
-        self.recorder.lock().unwrap().clone()
-    }
-
-    /// T1: take the recorded operations, disarming the recorder.
-    pub fn take_recording(&self) -> Vec<RecordedOp> {
-        match self.recorder.lock().unwrap().take() {
-            Some(arc) => std::sync::Arc::try_unwrap(arc)
-                .map(|m| m.into_inner().unwrap())
-                .unwrap_or_else(|arc| arc.lock().unwrap().clone()),
-            None => Vec::new(),
-        }
-    }
-
-    /// Take an exclusive advisory lock on the image file (flock).
-    /// Serializes lease acquire/renew/release across processes.
-    pub fn lock_exclusive(&self) -> io::Result<()> {
-        use fs2::FileExt;
-        self.file.lock_exclusive()
-    }
-
-    /// Release the advisory lock.
-    pub fn unlock(&self) -> io::Result<()> {
-        fs2::FileExt::unlock(&self.file)
-    }
-
-    /// Reads `buf.len() / BLOCK_SIZE` contiguous blocks starting at `start`
-    /// in a single syscall. `buf.len()` must be a multiple of BLOCK_SIZE.
-    pub fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
-        assert!(buf.len() % BLOCK_SIZE == 0);
-        let count = buf.len() / BLOCK_SIZE;
-        if start + count as u64 > self.blocks {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "block range out of range",
-            ));
-        }
-        self.file.read_exact_at(buf, start * BLOCK_SIZE as u64)
-    }
     /// Creates a new image file with `blocks` zeroed blocks.
     pub fn create(path: &Path, blocks: u64) -> io::Result<Self> {
         let file = OpenOptions::new()
@@ -316,6 +340,53 @@ impl BlockDevice for FileDevice {
             rec.lock().unwrap().push(RecordedOp::Sync);
         }
         Ok(())
+    }
+
+    fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
+        assert!(buf.len() % BLOCK_SIZE == 0);
+        let count = buf.len() / BLOCK_SIZE;
+        if start + count as u64 > self.blocks {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "block range out of range",
+            ));
+        }
+        self.file.read_exact_at(buf, start * BLOCK_SIZE as u64)
+    }
+
+    fn lock_exclusive(&self) -> io::Result<()> {
+        use fs2::FileExt;
+        self.file.lock_exclusive()
+    }
+
+    fn unlock(&self) -> io::Result<()> {
+        fs2::FileExt::unlock(&self.file)
+    }
+
+    fn set_faults(&self, faults: FaultInjector) {
+        *self.faults.lock().unwrap() = Some(faults);
+    }
+
+    fn clear_faults(&self) {
+        *self.faults.lock().unwrap() = None;
+    }
+
+    fn arm_recorder(&self) {
+        *self.recorder.lock().unwrap() =
+            Some(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    }
+
+    fn recorder_handle(&self) -> Option<std::sync::Arc<std::sync::Mutex<Vec<RecordedOp>>>> {
+        self.recorder.lock().unwrap().clone()
+    }
+
+    fn take_recording(&self) -> Vec<RecordedOp> {
+        match self.recorder.lock().unwrap().take() {
+            Some(arc) => std::sync::Arc::try_unwrap(arc)
+                .map(|m| m.into_inner().unwrap())
+                .unwrap_or_else(|arc| arc.lock().unwrap().clone()),
+            None => Vec::new(),
+        }
     }
 }
 

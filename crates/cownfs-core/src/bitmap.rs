@@ -6,7 +6,7 @@
 use std::io;
 use std::sync::Arc;
 
-use crate::block::{BlockDevice, FileDevice};
+use crate::block::BlockDevice;
 use crate::BLOCK_SIZE;
 
 /// Number of bitmap blocks needed to track `nbits` blocks.
@@ -236,7 +236,7 @@ pub struct PagedBitmap {
     nbits: u64,
     bitmap_blocks: u64,
     /// S4: device for paging I/O (None = standalone, no paging).
-    dev: Option<Arc<FileDevice>>,
+    dev: Option<Arc<dyn BlockDevice>>,
     /// S4: first block of the active bitmap area (for paging I/O).
     area_start: u64,
     /// page_idx -> 512 words (4KiB). Only cached pages are here.
@@ -276,7 +276,7 @@ impl PagedBitmap {
 
     /// Attach a device for transparent paging. After this, `test`/`set`/
     /// `clear`/`alloc` page data in on demand.
-    pub fn with_device(mut self, dev: Arc<FileDevice>, area_start: u64) -> Self {
+    pub fn with_device(mut self, dev: Arc<dyn BlockDevice>, area_start: u64) -> Self {
         self.dev = Some(dev);
         self.area_start = area_start;
         self
@@ -347,7 +347,7 @@ impl PagedBitmap {
         // bitmap_blocks is the number of 4KiB blocks in the bitmap area.
         // Each block holds 32768 bits.
         for page_idx in 0..self.bitmap_blocks {
-            let words = Self::read_page(&dev, area_start, page_idx)?;
+            let words = Self::read_page(dev.as_ref(), area_start, page_idx)?;
             for w in words {
                 // Count zero bits (free blocks). Each word has 64 bits.
                 total_free += w.count_zeros() as u64;
@@ -640,7 +640,7 @@ impl PagedBitmap {
             }
         }
         // Load the page.
-        let words = Self::read_page(&dev, area_start, page_idx)?;
+        let words = Self::read_page(dev.as_ref(), area_start, page_idx)?;
         self.insert_page(page_idx, words);
         Ok(())
     }
@@ -664,7 +664,7 @@ impl PagedBitmap {
     }
 
     fn read_page(
-        dev: &FileDevice,
+        dev: &dyn BlockDevice,
         area_start: u64,
         page_idx: u64,
     ) -> io::Result<[u64; WORDS_PER_PAGE]> {
@@ -678,7 +678,7 @@ impl PagedBitmap {
     }
 
     fn write_page(
-        dev: &FileDevice,
+        dev: &dyn BlockDevice,
         area_start: u64,
         page_idx: u64,
         words: &[u64; WORDS_PER_PAGE],
@@ -768,7 +768,7 @@ impl PagedBitmap {
         let dirty: Vec<u64> = self.dirty_pages.iter().copied().collect();
         for page in dirty {
             if let Some(words) = self.cache.get(&page) {
-                Self::write_page(&dev, area_start, page, words)?;
+                Self::write_page(dev.as_ref(), area_start, page, words)?;
             }
         }
         Ok(())
@@ -800,7 +800,7 @@ impl PagedBitmap {
                     }
                 }
             } else {
-                let pw = Self::read_page(&dev, source_start, page)?;
+                let pw = Self::read_page(dev.as_ref(), source_start, page)?;
                 let base = page as usize * WORDS_PER_PAGE;
                 for (i, w) in pw.iter().enumerate() {
                     if base + i < words.len() {

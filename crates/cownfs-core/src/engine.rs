@@ -388,7 +388,7 @@ fn now_secs() -> u64 {
 /// Shared read path for the live trees and snapshot views.
 fn read_from(
     extents: &ExtentTree,
-    dev: &FileDevice,
+    dev: &dyn BlockDevice,
     inode: &Inode,
     ino: u64,
     offset: u64,
@@ -595,9 +595,12 @@ pub struct Fs {
     shared: Arc<Mutex<Shared>>,
     /// P4: direct device handle for reads, bypassing the Shared mutex.
     /// Same Arc as `shared.dev`.
-    dev: Arc<FileDevice>,
-    /// R6: image path, for lease-block I/O (separate O_DIRECT fd).
-    image_path: std::path::PathBuf,
+    dev: Arc<dyn BlockDevice>,
+    /// R6: image path, for lease-block I/O (separate O_DIRECT fd) and
+    /// the exclusive-open lock file. None for device-based opens
+    /// ([`Fs::format_on`]/[`Fs::open_on`]), which do lease I/O through
+    /// the device and take no lock file.
+    image_path: Option<std::path::PathBuf>,
     /// P0: exclusive-open lock file (<image>.lock). Held for the Fs
     /// lifetime when opened for writing; prevents multiple writers on
     /// the same host. None for read-only opens.
@@ -747,7 +750,7 @@ impl Fs {
     }
 
     /// Write the CRC sidecar magic to the given area (cb blocks).
-    fn write_crc_magic(dev: &FileDevice, sidecar_start: u64, cb: u64) -> Result<(), FsError> {
+    fn write_crc_magic(dev: &dyn BlockDevice, sidecar_start: u64, cb: u64) -> Result<(), FsError> {
         if cb == 0 {
             return Ok(());
         }
@@ -766,7 +769,7 @@ impl Fs {
     /// Sidecar layout: [8-byte magic][4-byte CRC per block][padding].
     /// Public for use by cownfs-backup restore-inc.
     pub fn write_bitmap_crcs(
-        dev: &FileDevice,
+        dev: &dyn BlockDevice,
         bblocks: u64,
         sidecar_start: u64,
         crcs: &[u32],
@@ -792,7 +795,7 @@ impl Fs {
 
     /// Check if the CRC sidecar at the given location has the magic.
     /// Returns false for legacy v3 images (no magic) or if cb is 0.
-    fn has_crc_magic(dev: &FileDevice, sidecar_start: u64, cb: u64) -> bool {
+    fn has_crc_magic(dev: &dyn BlockDevice, sidecar_start: u64, cb: u64) -> bool {
         use crate::BLOCK_SIZE;
         if cb == 0 {
             return false;
@@ -809,7 +812,7 @@ impl Fs {
     /// if the image lacks CRC sidecars (legacy v3). Returns
     /// Err(FsError::BitmapCorrupt) on mismatch.
     fn verify_bitmap_crcs(
-        dev: &FileDevice,
+        dev: &dyn BlockDevice,
         bitmap_start: u64,
         bblocks: u64,
         sidecar_start: u64,
@@ -852,12 +855,29 @@ impl Fs {
     }
 
     /// Format a fresh filesystem image with an empty root directory.
+    /// Format a fresh filesystem in the image file at `path`.
+    /// Takes the exclusive-open lock; fails if another writer holds it.
     pub fn format(path: &Path, blocks: u64) -> Result<Self, FsError> {
         // P0: exclusive-open lock (fails if another writer holds it).
         let lock_file = Self::acquire_open_lock(path, false)?;
-        let dev = FileDevice::create(path, blocks)?;
-        // P4: share the device by Arc so reads bypass the Shared mutex.
-        let dev = Arc::new(dev);
+        let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::create(path, blocks)?);
+        let mut fs = Self::format_on(dev, blocks)?;
+        fs.image_path = Some(path.to_path_buf());
+        fs._lock_file = lock_file;
+        Ok(fs)
+    }
+
+    /// Format a fresh filesystem on any block device: a local image
+    /// file, a fake object store, or a real object store. The on-disk
+    /// format is identical regardless of device, so an image formatted
+    /// here opens via [`Fs::open`] and vice versa. The device must
+    /// report at least `blocks` blocks. No lock file is taken.
+    pub fn format_on(dev: Arc<dyn BlockDevice>, blocks: u64) -> Result<Self, FsError> {
+        if dev.block_count() < blocks {
+            return Err(FsError::Invalid(
+                "device smaller than requested filesystem size".into(),
+            ));
+        }
         let bblocks = store::bitmap_blocks_for(blocks);
         // slots + two alternating bitmap areas + two CRC sidecar areas
         let cb = superblock::bitmap_crc_blocks(bblocks);
@@ -885,7 +905,6 @@ impl Fs {
         {
             let mut buf = [0u8; crate::BLOCK_SIZE];
             for p in 0..bblocks {
-                use crate::block::BlockDevice;
                 dev.read_block(bitmap_start + p, &mut buf)
                     .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
                 dev.write_block(bitmap_start + bblocks + p, &buf)
@@ -895,12 +914,11 @@ impl Fs {
         bitmap.mark_all_clean();
         // Mark the CRC sidecar areas with magic so open() knows this image
         // has bitmap CRCs (v3 images lack the magic → skip verification).
-        Self::write_crc_magic(&dev, bitmap_start + 2 * bblocks, cb)?;
-        Self::write_crc_magic(&dev, bitmap_start + 2 * bblocks + cb, cb)?;
+        Self::write_crc_magic(dev.as_ref(), bitmap_start + 2 * bblocks, cb)?;
+        Self::write_crc_magic(dev.as_ref(), bitmap_start + 2 * bblocks + cb, cb)?;
         // Write initial CRCs for both bitmap areas.
         // (Format has no fault injection; reading back is fine.)
         {
-            use crate::block::BlockDevice;
             let mut blk = [0u8; crate::BLOCK_SIZE];
             let mut crcs = Vec::with_capacity(bblocks as usize);
             for p in 0..bblocks {
@@ -908,12 +926,19 @@ impl Fs {
                     .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
                 crcs.push(crate::checksum::checksum32(&blk));
             }
-            Self::write_bitmap_crcs(&dev, bblocks, bitmap_start + 2 * bblocks, &crcs)?;
-            Self::write_bitmap_crcs(&dev, bblocks, bitmap_start + 2 * bblocks + cb, &crcs)?;
+            Self::write_bitmap_crcs(dev.as_ref(), bblocks, bitmap_start + 2 * bblocks, &crcs)?;
+            Self::write_bitmap_crcs(
+                dev.as_ref(),
+                bblocks,
+                bitmap_start + 2 * bblocks + cb,
+                &crcs,
+            )?;
         }
         // R6: initialize the lease block (empty holder, epoch 0).
-        crate::lease::write_lease(
-            path,
+        // Written through the device so device-based formats carry the
+        // same lease block as path-based ones.
+        crate::lease::write_lease_dev(
+            dev.as_ref(),
             crate::lease::LEASE_BLOCK,
             &crate::lease::LeaseState::empty(),
         )
@@ -934,8 +959,8 @@ impl Fs {
         let mut fs = Fs {
             shared: Arc::clone(&shared),
             dev: Arc::clone(&dev),
-            image_path: path.to_path_buf(),
-            _lock_file: lock_file,
+            image_path: None,
+            _lock_file: None,
             lease_block: Some(crate::lease::LEASE_BLOCK),
             lease_epoch: None,
             read_only: false,
@@ -1008,23 +1033,38 @@ impl Fs {
         Ok(fs)
     }
 
-    /// Open an existing image, locating all trees from the superblock.
+    /// Open the image file at `path`, locating all trees from the
+    /// superblock.
     pub fn open(path: &Path) -> Result<Self, FsError> {
+        let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(path)?);
+        Self::open_inner(dev, Some(path))
+    }
+
+    /// Open a filesystem on any block device. The device must already
+    /// hold a formatted image (see [`Fs::format_on`]). No exclusive-open
+    /// lock file is taken: single-writer discipline for device-backed
+    /// images comes from the lease (see `lease_acquire`) or the caller.
+    pub fn open_on(dev: Arc<dyn BlockDevice>) -> Result<Self, FsError> {
+        Self::open_inner(dev, None)
+    }
+
+    /// Shared open logic. `path` is Some for file-backed opens (lock
+    /// file + O_DIRECT lease fd); None for device-backed opens. One
+    /// device handle serves every fallback attempt: devices are
+    /// stateless w.r.t. reads, so no fresh open per attempt is needed.
+    fn open_inner(dev: Arc<dyn BlockDevice>, path: Option<&Path>) -> Result<Self, FsError> {
         // Collect valid superblock slots, newest generation first.
-        // We read the slots with a temporary device; each fallback attempt
-        // reopens the device fresh.
         let slots: Vec<(superblock::Superblock, usize)> = {
-            let dev = FileDevice::open(path)?;
             let mut slots = Vec::new();
             for i in 0..superblock::SLOT_BLOCKS.len() {
-                if let Some(sb) = superblock::read_slot(&dev, i) {
+                if let Some(sb) = superblock::read_slot(dev.as_ref(), i) {
                     slots.push((sb, i));
                 }
             }
             // R1: detect v3 images and give a clear migration error.
             if slots.is_empty() {
                 for i in 0..superblock::SLOT_BLOCKS.len() {
-                    if superblock::is_v3_slot(&dev, i) {
+                    if superblock::is_v3_slot(dev.as_ref(), i) {
                         return Err(FsError::Store(crate::store::StoreError::Io(
                             std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
@@ -1064,14 +1104,13 @@ impl Fs {
         // prevent opening the older, consistent generation.
         let mut last_err: Option<FsError> = None;
         for (sb, slot) in slots {
-            let dev = FileDevice::open(path)?;
             let bblocks = sb.bitmap_blocks;
             let cb = superblock::bitmap_crc_blocks(bblocks);
             // R1 fix: each slot owns its bitmap area (slot s → area s).
             let bitmap_start = sb.bitmap_start + slot as u64 * bblocks;
             let sidecar_start = sb.bitmap_start + 2 * bblocks + slot as u64 * cb;
-            let has_crcs = Self::has_crc_magic(&dev, sidecar_start, cb);
-            match Self::verify_bitmap_crcs(&dev, bitmap_start, bblocks, sidecar_start) {
+            let has_crcs = Self::has_crc_magic(dev.as_ref(), sidecar_start, cb);
+            match Self::verify_bitmap_crcs(dev.as_ref(), bitmap_start, bblocks, sidecar_start) {
                 Ok(()) => {}
                 Err(FsError::BitmapCorrupt) => {
                     eprintln!(
@@ -1086,7 +1125,7 @@ impl Fs {
             // Bitmap CRCs pass; try to open the trees. If the tree blocks
             // are corrupt (torn write), fall back to the older generation.
             let gen = sb.generation;
-            match Self::open_with_sb(dev, path, sb, slot, has_crcs, read_only) {
+            match Self::open_with_sb(Arc::clone(&dev), path, sb, slot, has_crcs, read_only) {
                 Ok(fs) => return Ok(fs),
                 Err(FsError::Corrupt(what)) => {
                     eprintln!(
@@ -1112,20 +1151,22 @@ impl Fs {
 
     /// Open with a specific superblock slot already chosen (after CRC verification).
     fn open_with_sb(
-        dev: FileDevice,
-        path: &Path,
+        dev: Arc<dyn BlockDevice>,
+        path: Option<&Path>,
         sb: superblock::Superblock,
         active_slot: usize,
         has_bitmap_crcs: bool,
         read_only: bool,
     ) -> Result<Self, FsError> {
         // P0: exclusive-open lock (fails if another writer holds it).
-        let lock_file = Self::acquire_open_lock(path, read_only)?;
+        // Device-based opens take no lock file.
+        let lock_file = match path {
+            Some(p) => Self::acquire_open_lock(p, read_only)?,
+            None => None,
+        };
         let next_inode = sb.next_inode;
         let next_snap = sb.next_snap;
-        let (mut bitmap, deferred) = Self::load_bitmap(&dev, &sb, active_slot)?;
-        // P4: share the device by Arc so reads bypass the Shared mutex.
-        let dev = Arc::new(dev);
+        let (mut bitmap, deferred) = Self::load_bitmap(dev.as_ref(), &sb, active_slot)?;
         // S4: attach the device to the paged bitmap for transparent paging.
         // (load_bitmap set area_start; we add the device here.)
         let area_start = sb.bitmap_start + active_slot as u64 * sb.bitmap_blocks;
@@ -1239,18 +1280,26 @@ impl Fs {
             sa.set_live(n_snaps);
         }
 
+        // R6: detect the lease block by its magic. Legacy images
+        // (block 2 = bitmap) have no magic → lease ops are unsupported.
+        // Path-based opens read via the O_DIRECT fd; device-based opens
+        // read through the device.
+        let lease_present = match path {
+            Some(p) => crate::lease::read_lease(p, crate::lease::LEASE_BLOCK),
+            None => crate::lease::read_lease_dev(dev.as_ref(), crate::lease::LEASE_BLOCK),
+        };
+        let lease_block = match lease_present {
+            Ok(Some(_)) => Some(crate::lease::LEASE_BLOCK),
+            Ok(None) => None,
+            Err(e) => return Err(FsError::Store(crate::store::StoreError::Io(e))),
+        };
+
         let mut fs = Fs {
             shared,
             dev: Arc::clone(&dev),
-            image_path: path.to_path_buf(),
+            image_path: path.map(|p| p.to_path_buf()),
             _lock_file: lock_file,
-            // R6: detect the lease block by its magic. Legacy images
-            // (block 2 = bitmap) have no magic → lease ops are unsupported.
-            lease_block: match crate::lease::read_lease(path, crate::lease::LEASE_BLOCK) {
-                Ok(Some(_)) => Some(crate::lease::LEASE_BLOCK),
-                Ok(None) => None,
-                Err(e) => return Err(FsError::Store(crate::store::StoreError::Io(e))),
-            },
+            lease_block,
             lease_epoch: None,
             read_only,
             sb,
@@ -1289,7 +1338,7 @@ impl Fs {
         // slot's block on open races with a live writer (the renewal
         // thread opens every ttl/3 s). The table stays in memory and the
         // next commit persists it via the normal superblock write path.
-        match superblock::read_quota_table(&dev, active_slot) {
+        match superblock::read_quota_table(dev.as_ref(), active_slot) {
             Some(Ok(map)) => {
                 fs.quota_usage = map;
             }
@@ -1652,7 +1701,7 @@ impl Fs {
         {
             let sh = self.shared.lock().unwrap();
             let slot = 1 - self.active_slot;
-            superblock::write_slot(&sh.dev, slot, &self.sb)
+            superblock::write_slot(sh.dev.as_ref(), slot, &self.sb)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
             sh.dev
                 .sync()
@@ -1680,7 +1729,7 @@ impl Fs {
     /// no deltas (always full checkpoints); `bitmap_delta_gen` equals
     /// `bitmap_full_gen`.
     fn load_bitmap(
-        dev: &FileDevice,
+        dev: &dyn BlockDevice,
         sb: &superblock::Superblock,
         slot: usize,
     ) -> Result<(crate::bitmap::PagedBitmap, Vec<u64>), FsError> {
@@ -1688,7 +1737,7 @@ impl Fs {
         // pages in on demand; the P3 free counter comes from the
         // superblock (persisted on commit).
         let base_start = sb.bitmap_start + slot as u64 * sb.bitmap_blocks;
-        // We need an Arc<FileDevice> for the PagedBitmap. The caller
+        // We need an Arc<dyn BlockDevice> for the PagedBitmap. The caller
         // (open_with_sb) will replace the device; for now use a fresh open.
         // Actually: open_with_sb creates the Arc right after, so we return
         // the bitmap without a device and attach it there.
@@ -1705,7 +1754,7 @@ impl Fs {
 
     /// Read the deferred-free queue persisted in the bitmap area padding.
     fn load_deferred_queue(
-        dev: &FileDevice,
+        dev: &dyn BlockDevice,
         sb: &superblock::Superblock,
         slot: usize,
     ) -> Result<Vec<u64>, FsError> {
@@ -1928,7 +1977,7 @@ impl Fs {
                 // (covers intended bytes, safe under write reordering).
                 // The CRC covers the whole block as written, including the
                 // deferred-queue bytes in the last block's padding.
-                Self::write_bitmap_crcs(&sh.dev, blocks, sidecar_start, &crcs)?;
+                Self::write_bitmap_crcs(sh.dev.as_ref(), blocks, sidecar_start, &crcs)?;
             }
         }
         Ok((dropped_count, written_free))
@@ -1979,7 +2028,7 @@ impl Fs {
         self.shared.lock().unwrap().dev.sync()?;
         self.sync_roots();
         let sh = self.shared.lock().unwrap();
-        superblock::write_slots(&sh.dev, &self.sb)?;
+        superblock::write_slots(sh.dev.as_ref(), &self.sb)?;
         Ok(())
     }
 
@@ -2019,7 +2068,10 @@ impl Fs {
         if !self.read_only {
             return Ok(());
         }
-        let lock_file = Self::acquire_open_lock(&self.image_path, false)?;
+        let lock_file = match &self.image_path {
+            Some(p) => Self::acquire_open_lock(p, false)?,
+            None => None,
+        };
         self._lock_file = lock_file;
         self.read_only = false;
         Ok(())
@@ -2169,13 +2221,13 @@ impl Fs {
         // commit_mutex still serializes the whole phase.)
         {
             let sh = self.shared.lock().unwrap();
-            superblock::write_slot(&sh.dev, prepared.slot, &prepared.new_sb)?;
+            superblock::write_slot(sh.dev.as_ref(), prepared.slot, &prepared.new_sb)?;
         }
         self.check_fault(FaultPoint::AfterSlotWrite)?;
         {
             let sh = self.shared.lock().unwrap();
             // S3: persist the quota usage table in the slot's padding.
-            superblock::write_quota_table(&sh.dev, prepared.slot, &self.quota_usage)?;
+            superblock::write_quota_table(sh.dev.as_ref(), prepared.slot, &self.quota_usage)?;
         }
         self.check_fault(FaultPoint::AfterQuotaTable)?;
         {
@@ -3238,7 +3290,14 @@ impl Fs {
             max_end.saturating_sub(offset) as usize
         };
 
-        let mut data = read_from(&self.extents, &self.dev, &inode, ino, offset, fetch_len)?;
+        let mut data = read_from(
+            &self.extents,
+            self.dev.as_ref(),
+            &inode,
+            ino,
+            offset,
+            fetch_len,
+        )?;
         // Truncate to the requested length; the extra data was only for
         // warming the page cache.
         data.truncate(len);
@@ -3622,7 +3681,7 @@ impl Fs {
     ) -> Result<Vec<u8>, FsError> {
         let (inodes, _, extents) = self.snap_trees(snap_id)?;
         let inode = inodes.get(&ino)?.ok_or(FsError::NotFound)?;
-        read_from(&extents, &self.dev, &inode, ino, offset, len)
+        read_from(&extents, self.dev.as_ref(), &inode, ino, offset, len)
     }
 
     /// Look up a name as of a snapshot.
@@ -3685,6 +3744,61 @@ impl Fs {
         })
     }
 
+    /// Read the lease block: via the O_DIRECT fd for path-based opens,
+    /// through the device for device-based opens (object storage).
+    /// Associated function (not a method) so lease closures can capture
+    /// `image_path`/`dev` disjointly from `shared`/`lease_epoch`.
+    fn lease_read(
+        image_path: &Option<std::path::PathBuf>,
+        dev: &Arc<dyn BlockDevice>,
+        blk: u64,
+    ) -> std::io::Result<Option<crate::lease::LeaseState>> {
+        match image_path {
+            Some(p) => crate::lease::read_lease(p, blk),
+            None => crate::lease::read_lease_dev(dev.as_ref(), blk),
+        }
+    }
+
+    /// Write the lease block (same dispatch as [`Fs::lease_read`]).
+    fn lease_write(
+        image_path: &Option<std::path::PathBuf>,
+        dev: &Arc<dyn BlockDevice>,
+        blk: u64,
+        st: &crate::lease::LeaseState,
+    ) -> std::io::Result<()> {
+        match image_path {
+            Some(p) => crate::lease::write_lease(p, blk, st),
+            None => crate::lease::write_lease_dev(dev.as_ref(), blk, st),
+        }
+    }
+
+    /// Take the cross-process lease lock when this Fs is path-based;
+    /// no-op for device-based opens (there is no file to flock). The
+    /// lease protocol's unique epoch + confirm-re-read still fences a
+    /// stale holder on device-backed images, but two processes racing
+    /// an acquire on the same device are NOT serialized — single-writer
+    /// discipline is the caller's job there until conditional-write
+    /// fencing lands.
+    fn lease_flock(has_path: bool, sh: &Shared) -> Result<(), FsError> {
+        if has_path {
+            sh.dev
+                .lock_exclusive()
+                .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
+        }
+        Ok(())
+    }
+
+    /// Release the cross-process lease lock (no-op for device-based
+    /// opens; see [`Fs::lease_flock`]).
+    fn lease_unflock(has_path: bool, sh: &Shared) -> Result<(), FsError> {
+        if has_path {
+            sh.dev
+                .unlock()
+                .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
+        }
+        Ok(())
+    }
+
     /// Try to acquire the write lease. Returns true if acquired.
     /// Returns false if another node holds a live lease.
     pub fn lease_acquire(&mut self, node_id: &str, ttl_secs: u64) -> Result<bool, FsError> {
@@ -3699,13 +3813,12 @@ impl Fs {
         //    If a competitor overwrote us, our epoch won't match and we lose.
         // 3. The commit path re-checks the epoch on every commit (fencing),
         //    so even a lost race that slips through cannot corrupt data.
+        let has_path = self.image_path.is_some();
         let sh = self.shared.lock().unwrap();
-        sh.dev
-            .lock_exclusive()
-            .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
+        Self::lease_flock(has_path, &sh)?;
         let res = (|| -> Result<bool, FsError> {
             let now = now_secs();
-            let mut st = crate::lease::read_lease(&self.image_path, blk)
+            let mut st = Self::lease_read(&self.image_path, &self.dev, blk)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
                 .unwrap_or_else(crate::lease::LeaseState::empty);
 
@@ -3733,33 +3846,27 @@ impl Fs {
             // commits are rejected.
             st.epoch = Self::unique_epoch();
             let my_epoch = st.epoch;
-            crate::lease::write_lease(&self.image_path, blk, &st)
+            Self::lease_write(&self.image_path, &self.dev, blk, &st)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
             // Release the local flock BEFORE the confirmation delay, so we
             // don't block other local processes during the sleep. The epoch
             // check below is what provides cross-host safety.
-            sh.dev
-                .unlock()
-                .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
+            Self::lease_unflock(has_path, &sh)?;
             // Let competing writes settle, then confirm we still hold it.
             std::thread::sleep(std::time::Duration::from_millis(100));
-            let confirmed = crate::lease::read_lease(&self.image_path, blk)
+            let confirmed = Self::lease_read(&self.image_path, &self.dev, blk)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
                 .map(|s| s.holder_name() == node_id && s.epoch == my_epoch)
                 .unwrap_or(false);
             // Re-acquire flock for the unlock at function end.
-            sh.dev
-                .lock_exclusive()
-                .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
+            Self::lease_flock(has_path, &sh)?;
             if !confirmed {
                 return Ok(false);
             }
             self.lease_epoch = Some(my_epoch);
             Ok(true)
         })();
-        sh.dev
-            .unlock()
-            .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
+        Self::lease_unflock(has_path, &sh)?;
         res
     }
 
@@ -3789,33 +3896,30 @@ impl Fs {
     pub fn lease_renew(&mut self, node_id: &str, ttl_secs: u64) -> Result<bool, FsError> {
         self.check_writable()?;
         let blk = self.lease_blk()?;
+        let has_path = self.image_path.is_some();
         let sh = self.shared.lock().unwrap();
-        sh.dev
-            .lock_exclusive()
-            .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
+        Self::lease_flock(has_path, &sh)?;
         let res = (|| -> Result<bool, FsError> {
-            let mut st = crate::lease::read_lease(&self.image_path, blk)
+            let mut st = Self::lease_read(&self.image_path, &self.dev, blk)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
                 .unwrap_or_else(crate::lease::LeaseState::empty);
             if st.holder_name() != node_id {
                 return Ok(false);
             }
             st.expiry = now_secs() + ttl_secs;
-            crate::lease::write_lease(&self.image_path, blk, &st)
+            Self::lease_write(&self.image_path, &self.dev, blk, &st)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
             self.lease_epoch = Some(st.epoch);
             Ok(true)
         })();
-        sh.dev
-            .unlock()
-            .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
+        Self::lease_unflock(has_path, &sh)?;
         res
     }
 
     /// Check if we still hold the lease (without renewing).
     pub fn lease_check(&self, node_id: &str) -> Result<bool, FsError> {
         let blk = self.lease_blk()?;
-        let st = crate::lease::read_lease(&self.image_path, blk)
+        let st = Self::lease_read(&self.image_path, &self.dev, blk)
             .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
             .unwrap_or_else(crate::lease::LeaseState::empty);
         Ok(st.holder_name() == node_id && st.expiry > now_secs())
@@ -3825,12 +3929,11 @@ impl Fs {
     pub fn lease_release(&mut self, node_id: &str) -> Result<(), FsError> {
         self.check_writable()?;
         let blk = self.lease_blk()?;
+        let has_path = self.image_path.is_some();
         let sh = self.shared.lock().unwrap();
-        sh.dev
-            .lock_exclusive()
-            .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
+        Self::lease_flock(has_path, &sh)?;
         let res = (|| -> Result<(), FsError> {
-            let mut st = crate::lease::read_lease(&self.image_path, blk)
+            let mut st = Self::lease_read(&self.image_path, &self.dev, blk)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
                 .unwrap_or_else(crate::lease::LeaseState::empty);
             if st.holder_name() == node_id {
@@ -3838,15 +3941,13 @@ impl Fs {
                 st = crate::lease::LeaseState::empty();
                 // Keep the epoch: a release is not a new holder.
                 st.epoch = epoch;
-                crate::lease::write_lease(&self.image_path, blk, &st)
+                Self::lease_write(&self.image_path, &self.dev, blk, &st)
                     .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
             }
             self.lease_epoch = None;
             Ok(())
         })();
-        sh.dev
-            .unlock()
-            .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
+        Self::lease_unflock(has_path, &sh)?;
         res
     }
 
@@ -3856,7 +3957,7 @@ impl Fs {
     fn check_fenced(&self) -> Result<(), FsError> {
         if let Some(our_epoch) = self.lease_epoch {
             let blk = self.lease_blk()?;
-            let st = crate::lease::read_lease(&self.image_path, blk)
+            let st = Self::lease_read(&self.image_path, &self.dev, blk)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
                 .unwrap_or_else(crate::lease::LeaseState::empty);
             if st.epoch != our_epoch {
@@ -4746,7 +4847,6 @@ mod tests {
                 let bitmap_start = sb.bitmap_start + slot as u64 * bblocks;
                 let sidecar_start = sb.bitmap_start + 2 * bblocks + slot as u64 * cb;
                 // Compute CRCs by reading the area (test helper, no fault injection).
-                use crate::block::BlockDevice;
                 let mut blk = [0u8; BLOCK_SIZE];
                 let mut crcs = Vec::with_capacity(bblocks as usize);
                 for p in 0..bblocks {
