@@ -1,0 +1,91 @@
+# Compose-based e2e suite: cownfs server + Linux kernel NFS clients
+# (+ RustFS for the object-storage tests). Driven by e2e/run.sh.
+name: cownfs-e2e
+
+x-client: &client
+  build:
+    context: ..
+    dockerfile: e2e/client/Dockerfile
+  image: cownfs-e2e-client
+  privileged: true            # kernel mount(2)
+  depends_on:
+    cownfs:
+      condition: service_healthy
+  environment:
+    COWNFS_SERVER: cownfs
+  profiles: [client]          # only started via `compose run`
+
+services:
+  cownfs:
+    build:
+      context: ..
+      dockerfile: e2e/Dockerfile
+      target: server
+    image: cownfs-e2e-server
+    command: ["--grace-period-secs", "0"]
+    environment:
+      COWNFS_SIZE: ${COWNFS_SIZE:-1G}
+    volumes:
+      - cownfs-data:/data
+    ports:
+      - "${COWNFS_HOST_PORT:-22049}:2049"   # mount from the host for manual poking
+      - "${COWNFS_METRICS_PORT:-23049}:3049"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
+      interval: 1s
+      retries: 60
+
+  client-a:
+    <<: *client
+    hostname: client-a
+    environment: { COWNFS_SERVER: cownfs, CLIENT_NAME: client-a }
+
+  client-b:
+    <<: *client
+    hostname: client-b
+    environment: { COWNFS_SERVER: cownfs, CLIENT_NAME: client-b }
+
+  # --- object storage: RustFS, S3-compatible (profile: object) -------------
+  rustfs:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: minioadmin      # matches the creds e2e.rs uses
+      RUSTFS_SECRET_KEY: minioadmin
+    ports:
+      - "${RUSTFS_HOST_PORT:-19000}:9000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health || wget -qO- http://127.0.0.1:9000/health"]
+      interval: 1s
+      retries: 60
+    profiles: [object]
+
+  rustfs-init:               # create the test bucket (SigV4 via curl, no mc needed)
+    image: curlimages/curl:latest
+    depends_on: { rustfs: { condition: service_healthy } }
+    command: ["-fsS", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "minioadmin:minioadmin",
+              "-X", "PUT", "http://rustfs:9000/cownfs-test"]
+    profiles: [object]
+
+  object-tests:
+    build:
+      context: ..
+      dockerfile: e2e/Dockerfile
+      target: builder
+    image: cownfs-e2e-builder
+    depends_on: { rustfs-init: { condition: service_completed_successfully } }
+    environment:
+      COWNFS_MINIO_ENDPOINT: http://rustfs:9000
+      COWNFS_MINIO_REQUIRED: "1"
+    # conformance: the store behaviors the shared design depends on
+    # (conditional create, listing, range GET); e2e: the engine on the store.
+    command: ["cargo", "test", "--release", "-p", "cownfs-object",
+              "--test", "conformance", "--test", "e2e", "--", "--nocapture"]
+    volumes:                  # keep the test build between runs
+      - cargo-target:/src/target
+      - cargo-registry:/usr/local/cargo/registry
+    profiles: [object]
+
+volumes:
+  cownfs-data:
+  cargo-target:
+  cargo-registry:
