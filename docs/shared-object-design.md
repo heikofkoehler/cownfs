@@ -428,6 +428,9 @@ Blob, R2 and MinIO do.
 
 ## Phasing
 
+0. **Store conformance**: verify that the test store (RustFS) and the
+   target store implement conditional create, consistent listing and
+   range GET (see End-to-end testing).
 1. **Volume format**: segment device, bump allocator, manifest log
    with conditional create. Single node. Tests: the existing e2e
    scenario; crash enumeration over PUT boundaries; two writers racing
@@ -441,3 +444,94 @@ Blob, R2 and MinIO do.
    referrals from any node, controller and placement, per-volume grace.
    Linux client tests for referral and migration.
 5. **Optional**: etcd `CasLog`; state log in the volume; volume split.
+
+Each phase has matching suites in End-to-end testing.
+
+## End-to-end testing
+
+The Compose suite in `e2e/` is the test bed. It already runs RustFS, an
+S3-compatible store, under the `object` profile, next to the cownfs
+server and two Linux kernel NFS clients. RustFS is the reference store
+for these tests: MinIO's community server is archived (see
+[object-storage.md](object-storage.md)), and RustFS runs as a single
+container with no account or network dependency.
+
+### Prerequisite: store conformance
+
+The design depends on three store behaviors. A conformance test runs
+first and gates everything else:
+
+1. **Conditional create**: of N concurrent PUTs with `If-None-Match: *`
+   to one key, exactly one succeeds and the rest get a precondition
+   failure.
+2. **Consistent listing**: a LIST starting after key K returns an
+   object as soon as its PUT is acknowledged.
+3. **Range GET** returns exactly the requested bytes.
+
+Whether RustFS implements conditional create correctly under
+concurrency has not been verified. If it does not, the options are to
+test with the etcd `CasLog` in front of RustFS, or to pick another
+store for e2e. Decide this before phase 1.
+
+The RustFS image is pinned to a version, not `latest`, so a store
+upgrade cannot silently change test results.
+
+### Topology
+
+```
+rustfs  +  rustfs-init (creates the bucket)
+node-1, node-2, node-3     cownfs-server, all on the same bucket
+client-a, client-b         privileged containers, kernel NFSv4.0 client
+```
+
+- Each node has its own hostname on the Compose network, so the
+  addresses in `fs_locations` resolve from the clients.
+- Faults are injected from the runner with Docker itself:
+  `kill -s KILL` (crash), `pause` / `unpause` (a stalled node that
+  later resumes with stale state), and `network disconnect` (partition
+  from the store, the clients, or both).
+- `e2e/run.sh --cluster` runs these suites; `--object` keeps running
+  the existing single-process object test.
+
+### Suites
+
+| Suite | Phase | What it proves |
+|---|---|---|
+| Store conformance | 0 | The three behaviors above |
+| Single node on a bucket | 1 | The existing smoke, concurrent-writer, `fio`, restart and fsck steps pass with the server on a bucket instead of an image file |
+| Commit race | 1 | Two servers started on one volume: exactly one wins each generation, the other stops serving |
+| Space reclamation | 2 | After deleting files and snapshots, the object count returns to a bound; orphans from a killed commit disappear after the delay; a pinned reader keeps its segments |
+| Owner crash | 3 | `kill -9` the owner under write load: another node takes over, clients continue, every write acknowledged as `FILE_SYNC` is present (ledger check, as in T7) |
+| Stalled owner | 3 | `pause` the owner, let another node take over, `unpause`: the old owner's next commit is rejected, it stops serving, and no client read returns data older than the takeover |
+| Partition | 3 | Disconnect the owner from the store only: it stops serving within `T`; disconnect it from clients only: no takeover happens |
+| Referral | 4 | A client mounts node-1 and walks into a volume owned by node-2 |
+| Planned move | 4 | Move a mounted volume between nodes during I/O; records what the Linux client does on `NFS4ERR_MOVED` |
+| Whole-cluster restart | 4 | Stop all nodes, start them in a different order: all volumes come back with new epochs and intact data |
+
+### Invariants checked after every suite
+
+- **fsck** of each volume, read from the bucket, is clean.
+- **Write-once audit**: no key was written twice. With bucket
+  versioning on, every key has exactly one version; if RustFS
+  versioning is not usable, the audit reads the store's request log
+  instead.
+- **One manifest per generation**, with epochs that never decrease.
+- **No leftover garbage**: no unreferenced segment older than the GC
+  delay.
+
+### What this does not cover
+
+- A single-container RustFS has no realistic latency and never fails
+  partially. Slow-store and store-error cases are covered below the
+  NFS layer by fault injection on `MemObjectDevice`.
+- Behavior on the production store. Run the conformance test and the
+  single-node suite against the real target (for example AWS S3)
+  before relying on it.
+- The macOS NFS client; the Compose clients are Linux only.
+
+### CI
+
+The conformance and single-node suites run on pull requests once phase
+1 lands. The multi-node suites start as nightly jobs, since they need
+privileged containers and take minutes, and move to pull requests when
+they are stable.
