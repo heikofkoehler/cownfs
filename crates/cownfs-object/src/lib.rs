@@ -11,20 +11,35 @@
 //!   backend via the `object_store` crate, with a blocking bridge for
 //!   the engine's synchronous API.
 //!
-//! Object layout (shared by both): one object per 4 KiB block at
+//! The shared, write-once design (`docs/shared-object-design.md`) is
+//! being built alongside, starting with its store primitives:
+//! [`Bucket`] (conditional create, ordered listing, range GET),
+//! [`CasLog`] (write-once numbered logs), the [`keys`] layout and the
+//! volume [`Manifest`] with its [`ManifestLog`]. The engine does not
+//! use them yet.
+//!
+//! Prototype object layout (shared by both devices): one object per 4 KiB block at
 //! `<prefix>/blocks/<n:020>` — zero-padded so lexicographic order
 //! matches numeric order. Superblock slots, the lease block, and bitmap
 //! areas are ordinary blocks at their block numbers. This is the
 //! prototype layout; segment packing is follow-up work (see
 //! `docs/object-storage.md`).
 
+pub mod bucket;
+pub mod caslog;
+pub mod keys;
+pub mod manifest;
 pub mod mem;
 #[cfg(feature = "s3")]
 pub mod s3;
 
+pub use bucket::{Bucket, CreateError};
+pub use caslog::{CasError, CasLog, ObjectCasLog};
+pub use keys::{ClusterKeys, VolumeKeys};
+pub use manifest::{CommitError, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};
 #[cfg(feature = "s3")]
-pub use s3::S3ObjectDevice;
+pub use s3::{S3Bucket, S3ObjectDevice};
 
 /// Object key for block `n` under `prefix`. Zero-padded so
 /// lexicographic order matches numeric order (matters for listing/GC).

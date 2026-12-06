@@ -11,7 +11,7 @@
 //! so "reopen" in tests means a fresh device over the same store —
 //! the way a second process would see the same bucket.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -19,11 +19,19 @@ use cownfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
 use cownfs_core::{Block, BLOCK_SIZE};
 
 use crate::block_key;
+use crate::bucket::{under_dir, Bucket, CreateError};
 
 /// Shared in-memory object storage: key -> object bytes.
+///
+/// Also a [`Bucket`]: conditional create is atomic under the map's
+/// write lock, and listing is ordered and sees every completed create.
 #[derive(Default)]
 pub struct MemObjectStore {
-    objects: RwLock<HashMap<String, Vec<u8>>>,
+    objects: RwLock<BTreeMap<String, Vec<u8>>>,
+    /// Fault injection: this many upcoming `put_create` calls store
+    /// their object and then report an I/O error, as when the store
+    /// applied a request but the reply was lost.
+    lose_create_replies: Mutex<usize>,
 }
 
 impl MemObjectStore {
@@ -31,11 +39,11 @@ impl MemObjectStore {
         Self::default()
     }
 
-    fn get(&self, key: &str) -> Option<Vec<u8>> {
+    fn raw_get(&self, key: &str) -> Option<Vec<u8>> {
         self.objects.read().unwrap().get(key).cloned()
     }
 
-    fn put(&self, key: &str, data: Vec<u8>) {
+    fn raw_put(&self, key: &str, data: Vec<u8>) {
         self.objects.write().unwrap().insert(key.to_string(), data);
     }
 
@@ -46,9 +54,77 @@ impl MemObjectStore {
 
     /// All stored keys, sorted.
     pub fn object_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self.objects.read().unwrap().keys().cloned().collect();
-        keys.sort();
-        keys
+        self.objects.read().unwrap().keys().cloned().collect()
+    }
+
+    /// Make the next `n` successful `put_create` calls report an I/O
+    /// error after storing the object (lost reply).
+    pub fn lose_create_replies(&self, n: usize) {
+        *self.lose_create_replies.lock().unwrap() = n;
+    }
+}
+
+impl Bucket for MemObjectStore {
+    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+        {
+            let mut objects = self.objects.write().unwrap();
+            if objects.contains_key(key) {
+                return Err(CreateError::Exists);
+            }
+            objects.insert(key.to_string(), data);
+        }
+        let lost = {
+            let mut n = self.lose_create_replies.lock().unwrap();
+            let lost = *n > 0;
+            *n = n.saturating_sub(1);
+            lost
+        };
+        if lost {
+            return Err(CreateError::Io(io::Error::other("injected lost reply")));
+        }
+        Ok(())
+    }
+
+    fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.raw_get(key))
+    }
+
+    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+        let objects = self.objects.read().unwrap();
+        let Some(data) = objects.get(key) else {
+            return Ok(None);
+        };
+        let end = start.checked_add(len).filter(|&e| e <= data.len() as u64);
+        match end {
+            Some(end) => Ok(Some(data[start as usize..end as usize].to_vec())),
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "range {start}+{len} past end of {key} ({} bytes)",
+                    data.len()
+                ),
+            )),
+        }
+    }
+
+    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
+        use std::ops::Bound;
+        let objects = self.objects.read().unwrap();
+        let lower = match after {
+            Some(a) => Bound::Excluded(a.to_string()),
+            None => Bound::Unbounded,
+        };
+        Ok(objects
+            .range((lower, Bound::Unbounded))
+            .map(|(k, _)| k)
+            .filter(|k| under_dir(k, dir))
+            .cloned()
+            .collect())
+    }
+
+    fn delete(&self, key: &str) -> io::Result<()> {
+        self.objects.write().unwrap().remove(key);
+        Ok(())
     }
 }
 
@@ -129,7 +205,7 @@ impl BlockDevice for MemObjectDevice {
         // yields its bytes followed by zeros; the engine's CRC checks
         // detect the corruption, as with a torn file write.
         buf.fill(0);
-        if let Some(data) = self.store.get(&self.key(n)) {
+        if let Some(data) = self.store.raw_get(&self.key(n)) {
             let len = data.len().min(BLOCK_SIZE);
             buf[..len].copy_from_slice(&data[..len]);
         }
@@ -174,10 +250,10 @@ impl BlockDevice for MemObjectDevice {
             }
         };
         match action {
-            FaultAction::Plain => self.store.put(&self.key(n), buf.to_vec()),
+            FaultAction::Plain => self.store.raw_put(&self.key(n), buf.to_vec()),
             FaultAction::Torn(torn_bytes) => {
                 let nb = torn_bytes.min(BLOCK_SIZE);
-                self.store.put(&self.key(n), buf[..nb].to_vec());
+                self.store.raw_put(&self.key(n), buf[..nb].to_vec());
             }
             FaultAction::BitFlip(prob) => {
                 let mut data = *buf;
@@ -188,7 +264,7 @@ impl BlockDevice for MemObjectDevice {
                     let bit = (seed % (BLOCK_SIZE as u64 * 8)) as usize;
                     data[bit / 8] ^= 1 << (bit % 8);
                 }
-                self.store.put(&self.key(n), data.to_vec());
+                self.store.raw_put(&self.key(n), data.to_vec());
             }
         }
         Ok(())
@@ -212,7 +288,7 @@ impl BlockDevice for MemObjectDevice {
             let buffered = std::mem::take(&mut *self.reorder_buf.lock().unwrap());
             // Reverse order: superblock (written last) lands first.
             for (n, buf) in buffered.into_iter().rev() {
-                self.store.put(&self.key(n), buf.to_vec());
+                self.store.raw_put(&self.key(n), buf.to_vec());
             }
         }
         // PUTs are durable on acknowledgment; nothing else to flush.
@@ -292,7 +368,7 @@ mod tests {
         let blk = [0xAAu8; BLOCK_SIZE];
         dev.write_block(2, &blk).unwrap();
         let key = block_key("", 2);
-        let raw = dev.store().get(&key).unwrap();
+        let raw = dev.store().raw_get(&key).unwrap();
         assert_eq!(raw.len(), 100);
         // Read back: prefix + zeros.
         let mut back = [0u8; BLOCK_SIZE];
