@@ -86,10 +86,12 @@ flowchart LR
 | `cownfs-obj` | `object` | `cownfs-e2e-server` | Server on `s3://cownfs-test/e2e-<run>/vol1` |
 | `cownfs-obj2` | `object` | `cownfs-e2e-server` | Second node on the same volume, started with `--force-takeover` for the fencing step |
 | `cownfs-ro` | `object` | `cownfs-e2e-server` | `--read-only` replica of the same volume |
+| `obj-tools` | `object` | `cownfs-e2e-server` | Runs `cownfs-fsck` on the object volume; never a server |
 | `object-tests` | `object` | `cownfs-e2e-builder` | Runs the `cownfs-object` store tests against RustFS |
 | `node-1`, `node-2`, `node-3` | `cluster` | `cownfs-e2e-server` | Three servers on `s3://cownfs-test/cluster-<run>/vol1` |
+| `cluster-tools` | `cluster` | `cownfs-e2e-server` | Runs `cownfs-fsck` on the cluster volume; never a server |
 | `etcd` | `object`, `ns` | `quay.io/coreos/etcd:v3.5.17` | Log store for the etcd tests and `--etcd` |
-| `ns-init` | `ns` | `cownfs-e2e-server` | Runs `ns-init.sh` before the nodes start; keeps volumes that exist |
+| `ns-init` | `ns` | `cownfs-e2e-server` | Runs `ns-init.sh` before the nodes start; keeps volumes that exist. Also runs the one-off tools |
 | `ns-1`, `ns-2`, `ns-3` | `ns` | `cownfs-e2e-server` | `--cluster` nodes on `s3://cownfs-test/ns-<run>` |
 
 How the pieces fit:
@@ -126,6 +128,11 @@ How the pieces fit:
   volume off comes back as a fresh node.
 - **`--etcd`** sets `COWNFS_ETCD=http://etcd:2379` and
   `COWNFS_S3_CONDITIONAL=0` for `ns-init` and the namespace nodes.
+- **One-off tools never run as a server's service.** A `compose run`
+  container answers to its service's DNS name, so `run ... node-1` would
+  make `node-1` resolve to two containers, and a client or a node building
+  a referral could pick the short-lived one ("Connection refused").
+  `run.sh` uses `obj-tools`, `cluster-tools` and `ns-init` instead.
 - **RustFS is pinned** because the suite depends on its conditional-create
   behavior.
 
@@ -147,7 +154,7 @@ hard mount would hang the container.
 | `poke <tag>` | Writes and fsyncs one file, giving up after 30 s |
 | `ledger <tag> <secs>` | Writes numbered records, each fsynced, and appends a record's number and SHA-256 to `/ledger/<tag>` only after its fsync returned |
 | `ledger-verify <tag>` | Checks that every record in the ledger is present with the right content |
-| `ns-list <name>...` | The mounted root lists exactly these names, each on its own filesystem (retried for 10 s) |
+| `ns-list <name>...` | The mounted root lists exactly these names, each on its own filesystem |
 | `probe-stale <tag>` | Fails if the server answers and `/xclient/<tag>` is missing; an error or a refused mount passes |
 
 `COWNFS_SUBDIR=<dir>` makes a mode work under that directory of the mount,
@@ -312,14 +319,16 @@ docker compose --profile ns logs -f ns-1 ns-2 ns-3     # "serving volume vol1 ..
 Add `COWNFS_ETCD=http://etcd:2379 COWNFS_S3_CONDITIONAL=0` to the
 environment before `up` for the etcd variant.
 
-Move a volume, see who owns it, split a directory off:
+Move a volume, see who owns it, split a directory off. Run one-off tools as
+`ns-init`, not as a node: a `compose run` container answers to its service's
+DNS name, so other nodes could refer clients to it instead of the node.
 
 ```sh
 docker compose --profile ns exec ns-1 curl -fsS -X POST \
     'http://127.0.0.1:3049/move?volume=vol2&to=ns-3'
-docker compose --profile ns run --rm --no-deps --entrypoint cownfs-fsck ns-1 \
+docker compose --profile ns run --rm --no-deps --entrypoint cownfs-fsck ns-init \
     s3://cownfs-test/ns-$COWNFS_RUN/vol2                 # "manifest: ... owner=ns-3"
-docker compose --profile ns run --rm --no-deps --entrypoint cownfs-mkfs ns-1 \
+docker compose --profile ns run --rm --no-deps --entrypoint cownfs-mkfs ns-init \
     s3://cownfs-test/ns-$COWNFS_RUN/vol3 --split-from vol1 --path /proj --junction c
 ```
 

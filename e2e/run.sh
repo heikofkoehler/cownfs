@@ -122,7 +122,7 @@ if [[ $OBJECT -eq 1 ]]; then
   # Segment objects come back to a bound after files are deleted, and the
   # orphans of a killed commit disappear after the GC delay.
   objstat() {  # prints "<objects> <live> <pending> <unreferenced>"
-    "${DC[@]}" --profile object run --rm --no-deps --entrypoint cownfs-fsck cownfs-obj \
+    "${DC[@]}" --profile object run --rm --no-deps --entrypoint cownfs-fsck obj-tools \
       "s3://cownfs-test/e2e-$RUN/vol1" 2>/dev/null \
       | sed -n 's/^segments: objects=\([0-9]*\) live=\([0-9]*\) pending_gc=\([0-9]*\) unreferenced=\([0-9]*\)/\1 \2 \3 \4/p'
   }
@@ -179,7 +179,7 @@ if [[ $OBJECT -eq 1 ]]; then
     "${DC[@]}" --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-obj2 client-a verify ob-$RUN
   step "obj: stop new owner" "${DC[@]}" --profile object stop cownfs-obj2
   step "obj: fsck via s3 URI" "${DC[@]}" --profile object run --rm --no-deps \
-    --entrypoint cownfs-fsck cownfs-obj "s3://cownfs-test/e2e-$RUN/vol1"
+    --entrypoint cownfs-fsck obj-tools "s3://cownfs-test/e2e-$RUN/vol1"
 fi
 
 
@@ -219,7 +219,7 @@ if [[ $CLUSTER -eq 1 ]]; then
     done
   }
   cfsck() {
-    "${CDC[@]}" run --rm --no-deps --entrypoint cownfs-fsck node-1 "s3://cownfs-test/cluster-$RUN/vol1" 2>/dev/null
+    "${CDC[@]}" run --rm --no-deps --entrypoint cownfs-fsck cluster-tools "s3://cownfs-test/cluster-$RUN/vol1" 2>/dev/null
   }
   manifest_owner() { cfsck | sed -n 's/^manifest: .* owner=\([^ ]*\) .*/\1/p'; }
   manifest_epoch() { cfsck | sed -n 's/^manifest: .* epoch=\([0-9]*\) .*/\1/p'; }
@@ -296,11 +296,11 @@ if [[ $CLUSTER -eq 1 ]]; then
 
   # Invariants: fsck (trees, segments, manifest log) and no garbage.
   step "cluster: fsck clean, log contiguous, epochs never decrease" bash -c "
-    out=\$(${CDC[*]} run --rm --no-deps --entrypoint cownfs-fsck node-1 s3://cownfs-test/cluster-$RUN/vol1)
+    out=\$(${CDC[*]} run --rm --no-deps --entrypoint cownfs-fsck cluster-tools s3://cownfs-test/cluster-$RUN/vol1)
     rc=\$?; echo \"\$out\"; [[ \$rc -eq 0 ]] && grep -q '^log: .* OK' <<<\"\$out\""
   step "cluster: no garbage left after the delay" bash -c '
     for i in $(seq 1 30); do
-      st=$('"${CDC[*]}"' run --rm --no-deps --entrypoint cownfs-fsck node-1 s3://cownfs-test/cluster-'"$RUN"'/vol1 2>/dev/null | grep ^segments:)
+      st=$('"${CDC[*]}"' run --rm --no-deps --entrypoint cownfs-fsck cluster-tools s3://cownfs-test/cluster-'"$RUN"'/vol1 2>/dev/null | grep ^segments:)
       echo "$st"
       [[ "$st" == *"pending_gc=0 unreferenced=0" ]] && exit 0
       sleep 3
@@ -314,8 +314,13 @@ if [[ $NS -eq 1 ]]; then
   # fs_locations) the kernel follows.
   NDC=("${DC[@]}" --profile ns)
   NSNODES=(ns-1 ns-2 ns-3)
+  # One-off tools (fsck, mkfs) run as ns-init, never as a node's service
+  # (likewise obj-tools and cluster-tools above):
+  # a `compose run` container answers to its service's DNS name, and a
+  # node resolving ns-1 for a referral could then name the tool's
+  # short-lived container (the client got "Connection refused").
   nsclient() { local srv=$1; shift; "${DC[@]}" --profile client run --rm --no-deps -e COWNFS_SERVER="$srv" "$@"; }
-  nsfsck() { "${NDC[@]}" run --rm --no-deps --entrypoint cownfs-fsck ns-1 "s3://cownfs-test/ns-$RUN/$1" 2>/dev/null; }
+  nsfsck() { "${NDC[@]}" run --rm --no-deps --entrypoint cownfs-fsck ns-init "s3://cownfs-test/ns-$RUN/$1" 2>/dev/null; }
   # Who serves a volume: its manifest owner, once that node says so.
   ns_owner() {  # ns_owner <vol>: prints the node serving <vol>
     local o; o=$(nsfsck "$1" | sed -n 's/^manifest: .* owner=\([^ ]*\) .*/\1/p')
@@ -389,7 +394,7 @@ if [[ $NS -eq 1 ]]; then
   step "ns: write /a/proj" nsclient ns-1 -e COWNFS_SUBDIR=a/proj client-a write sp-$RUN
   sleep 3   # the owner's txg commits it; the split copies the newest commit
   step "ns: split /a/proj into vol3 at /c" "${NDC[@]}" run --rm --no-deps --entrypoint cownfs-mkfs \
-    ns-1 "s3://cownfs-test/ns-$RUN/vol3" --split-from vol1 --path /proj --junction c
+    ns-init "s3://cownfs-test/ns-$RUN/vol3" --split-from vol1 --path /proj --junction c
   step "ns: vol3 placed" wait_ns_owner vol3 60
   step "ns: /c holds the split tree (through ns-1)" \
     nsclient ns-1 -e COWNFS_SUBDIR=c client-b verify sp-$RUN
@@ -409,7 +414,7 @@ if [[ $NS -eq 1 ]]; then
 
   for v in vol1 vol2 vol3; do
     step "ns: fsck $v clean" bash -c "
-      out=\$(${NDC[*]} run --rm --no-deps --entrypoint cownfs-fsck ns-1 s3://cownfs-test/ns-$RUN/$v)
+      out=\$(${NDC[*]} run --rm --no-deps --entrypoint cownfs-fsck ns-init s3://cownfs-test/ns-$RUN/$v)
       rc=\$?; echo \"\$out\"; [[ \$rc -eq 0 ]] && grep -q '^log: .* OK' <<<\"\$out\""
   done
 fi
