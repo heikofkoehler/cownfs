@@ -76,13 +76,17 @@ cownfs-server /tmp/cow.img 127.0.0.1:2049
 
 ### Object backend
 
-A volume is a set of write-once objects under one prefix. No object is ever
-overwritten.
+A volume is a set of objects under one prefix. Everything that holds
+filesystem state is write-once.
 
 ```text
 <root>/vol/<volume>/manifest/<generation>     one per commit
 <root>/vol/<volume>/seg/<epoch>/<segment>     up to 512 blocks of 4 KiB
+<root>/vol/<volume>/pins/<node>               lowest generation a reader uses
+<root>/cluster/nodes/<node>                   heartbeat
 ```
+
+Only pins and heartbeats are overwritten; they hold no filesystem state.
 
 - **Segments**: block `n` lives in segment `n / 512`. Writes are buffered in
   memory; a commit seals the open segments and uploads them, 16 at a time.
@@ -94,10 +98,24 @@ overwritten.
   with a new epoch. If another server created the generation first, the
   writer is fenced: every later operation fails and `cownfs-server` exits
   with status 3. A restart is a takeover by the same node.
+- **Standby and takeover**: each node writes a heartbeat every 2 s. The
+  owner serves only within `T` (10 s) of its last successful liveness check
+  and answers `NFS4ERR_DELAY` otherwise. A second server on the same volume
+  waits as a standby until the owner's heartbeat has been still for
+  `T` + 5 s, then takes over. `--force-takeover` skips the wait.
+- **Planned move**: `POST /handoff?to=<node>` on the admin port names a
+  successor in the next manifest; that node takes over without waiting and
+  the old owner exits 0.
+- **Read replicas**: `--read-only` on an `s3://` volume follows the owner's
+  commits about once a second. A replica pins the generation it reads, and
+  GC keeps every segment and manifest a live pin needs.
 - **Garbage collection**: a segment with no live blocks is recorded in the
   manifest, then deleted after two more generations and a delay (60 s by
   default). The deletion list survives a change of owner. Segments left by a
   killed commit and old manifests are swept in the background.
+- **Compaction**: a sealed segment with at most 25% of its blocks live is
+  rewritten as a sparse copy. Block numbers do not change; the manifest's
+  override table points at the copy and GC deletes the original.
 - **Timestamps**: a high-water mark in the manifest keeps `mtime`, `ctime`
   and the NFS change attribute from going backwards across owners.
 
@@ -107,6 +125,8 @@ export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
 
 cownfs-mkfs --size 1T s3://my-bucket/prod/vol1
 cownfs-server --node-id node1 s3://my-bucket/prod/vol1 0.0.0.0:2049
+cownfs-server --node-id node2 s3://my-bucket/prod/vol1 0.0.0.0:2049   # standby
+cownfs-server --read-only s3://my-bucket/prod/vol1 0.0.0.0:2050       # replica
 cownfs-fsck s3://my-bucket/prod/vol1
 ```
 
@@ -116,13 +136,11 @@ passes.
 
 Not implemented yet:
 
-- **Compaction**: a segment is deleted only when every block in it is dead, so
-  long-lived blocks pin partly empty segments.
-- **Read replicas**: `--read-only` serves the generation that was newest at
-  startup and does not follow new commits.
-- **Multi-node operation**: automatic takeover, heartbeats and the global
-  namespace. Today a second server takes a volume over only when started by
-  hand.
+- **Global namespace**: one volume per server. Volume ids in filehandles,
+  `NFS4ERR_MOVED` from any node, the namespace log and placement are the next
+  phase, so clients must be pointed at the new owner after a takeover.
+- **NFS state across owners**: opens and locks are not stored in the volume,
+  so they do not move with it.
 - **Other tools**: backup, replicate and offline snapshot management are
   file-only.
 
@@ -191,6 +209,7 @@ containers using the kernel NFSv4.0 client. This works on macOS too
 ```sh
 e2e/run.sh            # server on an image file + two kernel clients
 e2e/run.sh --object   # also a server on a RustFS bucket, and the store tests
+e2e/run.sh --cluster  # also three nodes on one volume: crash, partitions, move
 e2e/run.sh --keep     # leave the stack up; server on localhost:22049
 ```
 
@@ -202,7 +221,13 @@ restart, and an offline `cownfs-fsck` at the end.
 With `--object` the same suites run against a server on a bucket, followed by
 space reclamation (segments are deleted after a 96 MiB file is removed),
 `kill -9` of the owner mid-write, and a takeover in which the old owner is
-fenced and the new one serves all committed data.
+fenced and the new one serves all committed data. A read replica is checked
+against a tree written on the owner.
+
+`e2e/run.sh --cluster` runs three nodes on one volume: `kill -9` of the owner
+under a write ledger (every acknowledged fsync survives), a paused owner, a
+partition from the store, a partition from the clients only (no takeover) and
+a planned move.
 
 Services, client modes and the step list are described in
 [e2e/README.md](e2e/README.md).
@@ -219,6 +244,11 @@ cownfs-server --node-id primary1 --lease-ttl 30 /data/cow.img 0.0.0.0:2049
 
 # Object volume; a fenced server exits with status 3
 cownfs-server --node-id node1 s3://my-bucket/prod/vol1 0.0.0.0:2049
+
+# Standby timings (defaults) and the admin port for planned moves
+cownfs-server --node-id node2 --heartbeat-ms 2000 --stale-ms 10000 \
+    --stale-margin-ms 5000 --admin-addr 127.0.0.1:3049 s3://my-bucket/prod/vol1
+curl -X POST 'http://127.0.0.1:3049/handoff?to=node2'   # on the owner
 
 # Read-only replica
 cownfs-server --read-only /data/replica.img 0.0.0.0:2050
@@ -246,8 +276,8 @@ cownfs-backup create /data/cow.img /backups/cow.bak
   [docs/security-decisions.md](docs/security-decisions.md).
 - **Features**: no ACLs or delegations. Quotas are per-UID accounting keyed by
   the client-asserted UID, not a security boundary.
-- **Object backend**: single node per volume in practice; no compaction, no
-  following read replicas, no automatic takeover (see above).
+- **Object backend**: no global namespace yet, and NFS opens and locks do not
+  survive a change of owner (see above).
 - **Scale-out**: referrals are the supported path
   ([docs/v40-scaleout.md](docs/v40-scaleout.md)); pNFS and NFSv4.1 sessions
   are experimental.
@@ -275,7 +305,8 @@ Release build on a virtual disk, file backend
 - [`crates/cownfs-core/`](crates/cownfs-core/) — block device trait and file
   backend, superblocks, bitmap, CoW B-tree, filesystem engine.
 - [`crates/cownfs-object/`](crates/cownfs-object/) — object backend: bucket
-  primitives, manifest log, segment device, volumes, GC.
+  primitives, manifest log, segment device, volumes, GC, compaction, reader
+  pins, replicas, heartbeats.
 - [`crates/cownfs-nfs/`](crates/cownfs-nfs/) — RPC/XDR, NFSv4.0 server, and the
   binaries `cownfs-server`, `cownfs-backup`, `cownfs-replicate`,
   `cownfs-snapshot`, `cownfs-shard`, `cownfs-cluster`, `cownfs-ds`
