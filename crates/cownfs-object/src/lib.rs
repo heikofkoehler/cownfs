@@ -15,8 +15,9 @@
 //! being built alongside, starting with its store primitives:
 //! [`Bucket`] (conditional create, ordered listing, range GET),
 //! [`CasLog`] (write-once numbered logs), the [`keys`] layout and the
-//! volume [`Manifest`] with its [`ManifestLog`]. The engine does not
-//! use them yet.
+//! volume [`Manifest`] with its [`ManifestLog`], and the
+//! [`SegmentDevice`] that packs blocks into write-once segments. The
+//! engine does not use them yet.
 //!
 //! Prototype object layout (shared by both devices): one object per 4 KiB block at
 //! `<prefix>/blocks/<n:020>` — zero-padded so lexicographic order
@@ -32,6 +33,7 @@ pub mod manifest;
 pub mod mem;
 #[cfg(feature = "s3")]
 pub mod s3;
+pub mod segment;
 
 pub use bucket::{Bucket, CreateError};
 pub use caslog::{CasError, CasLog, ObjectCasLog};
@@ -40,6 +42,7 @@ pub use manifest::{CommitError, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};
 #[cfg(feature = "s3")]
 pub use s3::{S3Bucket, S3ObjectDevice};
+pub use segment::{SegmentDevice, SegmentMap};
 
 /// Object key for block `n` under `prefix`. Zero-padded so
 /// lexicographic order matches numeric order (matters for listing/GC).

@@ -1,0 +1,76 @@
+//! Store helpers shared by the integration tests: run a test body
+//! against the in-memory store and, when reachable, against the
+//! S3-compatible store at `COWNFS_MINIO_ENDPOINT` (default
+//! `http://127.0.0.1:9000`), bucket `COWNFS_MINIO_BUCKET` (default
+//! `cownfs-test`). The S3 half skips when no store answers unless
+//! `COWNFS_MINIO_REQUIRED=1`.
+
+#![allow(dead_code)]
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use cownfs_object::{Bucket, MemObjectStore};
+
+/// A unique key root for this test run.
+pub fn unique_root(test: &str) -> String {
+    format!(
+        "mlog-{test}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
+}
+
+/// A fresh connection to the S3 store per call (one per simulated
+/// node), or `None` to skip.
+#[cfg(feature = "s3")]
+pub fn s3_bucket(test: &str) -> Option<Arc<dyn Bucket>> {
+    let endpoint =
+        std::env::var("COWNFS_MINIO_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".into());
+    let bucket = std::env::var("COWNFS_MINIO_BUCKET").unwrap_or_else(|_| "cownfs-test".into());
+    let b = cownfs_object::S3Bucket::connect(
+        &endpoint,
+        &bucket,
+        "us-east-1",
+        "minioadmin",
+        "minioadmin",
+    )
+    .expect("build S3 client");
+    // Probe: a missing key must read as None. Anything else means no
+    // usable store.
+    match b.get(&format!("{}/probe", unique_root(test))) {
+        Ok(None) => Some(Arc::new(b)),
+        other => {
+            let why = match other {
+                Ok(Some(_)) => "probe key unexpectedly exists".to_string(),
+                Err(e) => e.to_string(),
+                Ok(None) => unreachable!(),
+            };
+            if std::env::var("COWNFS_MINIO_REQUIRED").is_ok() {
+                panic!("object store required but unusable at {endpoint} bucket {bucket}: {why}");
+            }
+            eprintln!(
+                "SKIP {test} (s3): object store unusable at {endpoint} bucket {bucket}: {why}"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(not(feature = "s3"))]
+pub fn s3_bucket(_test: &str) -> Option<Arc<dyn Bucket>> {
+    None
+}
+
+/// Run `f` with a bucket factory: in memory (every "node" shares one
+/// store), then S3 (every node gets its own connection).
+pub fn on_each_store(test: &str, f: impl Fn(&(dyn Fn() -> Arc<dyn Bucket> + Sync), &str)) {
+    let mem: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    f(&|| mem.clone(), &unique_root(test));
+    if s3_bucket(test).is_some() {
+        f(&|| s3_bucket(test).unwrap(), &unique_root(test));
+    }
+}

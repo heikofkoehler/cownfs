@@ -32,6 +32,12 @@ pub struct MemObjectStore {
     /// their object and then report an I/O error, as when the store
     /// applied a request but the reply was lost.
     lose_create_replies: Mutex<usize>,
+    /// Fault injection: when `Some(n)`, `n` more creates succeed and
+    /// every later one fails with an I/O error without storing
+    /// anything (a node cut off from the store mid-upload).
+    fail_creates_after: Mutex<Option<usize>>,
+    /// Bucket reads served (`get` + `get_range`), for cache tests.
+    reads: std::sync::atomic::AtomicU64,
 }
 
 impl MemObjectStore {
@@ -62,10 +68,41 @@ impl MemObjectStore {
     pub fn lose_create_replies(&self, n: usize) {
         *self.lose_create_replies.lock().unwrap() = n;
     }
+
+    /// Let `n` more creates succeed, then fail every create with an
+    /// I/O error until [`MemObjectStore::heal_creates`].
+    pub fn fail_creates_after(&self, n: usize) {
+        *self.fail_creates_after.lock().unwrap() = Some(n);
+    }
+
+    /// Undo [`MemObjectStore::fail_creates_after`].
+    pub fn heal_creates(&self) {
+        *self.fail_creates_after.lock().unwrap() = None;
+    }
+
+    /// Number of bucket reads (`get`, `get_range`) served so far.
+    pub fn read_count(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Replace an object unconditionally. Test hook for corruption and
+    /// collision scenarios; the design itself never overwrites.
+    pub fn overwrite_for_test(&self, key: &str, data: Vec<u8>) {
+        self.raw_put(key, data);
+    }
 }
 
 impl Bucket for MemObjectStore {
     fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+        {
+            let mut budget = self.fail_creates_after.lock().unwrap();
+            if let Some(n) = budget.as_mut() {
+                if *n == 0 {
+                    return Err(CreateError::Io(io::Error::other("injected create failure")));
+                }
+                *n -= 1;
+            }
+        }
         {
             let mut objects = self.objects.write().unwrap();
             if objects.contains_key(key) {
@@ -86,10 +123,14 @@ impl Bucket for MemObjectStore {
     }
 
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.raw_get(key))
     }
 
     fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let objects = self.objects.read().unwrap();
         let Some(data) = objects.get(key) else {
             return Ok(None);
