@@ -187,7 +187,8 @@ GC rule.
   corrects itself.
 - **Filehandles** must carry the volume id, so any node can recognize
   a handle for a volume it does not own and answer `NFS4ERR_MOVED`.
-  Open question: what the current handle encodes has not been checked.
+  The handle already carries it: `[magic][volume uuid][inode][gen]`;
+  the namespace root has a handle of its own (see the plan, phase 4).
 - **Controller**: one node holds the controller role, elected through
   `cluster/ctl/` with the same create-if-absent rule. It watches node
   heartbeats, assigns volumes to nodes and triggers takeovers. The

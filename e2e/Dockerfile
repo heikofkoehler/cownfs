@@ -14,7 +14,7 @@ FROM debian:bookworm-slim AS server
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/ /usr/local/bin/
-COPY e2e/server-entrypoint.sh /usr/local/bin/server-entrypoint.sh
+COPY e2e/server-entrypoint.sh e2e/ns-init.sh /usr/local/bin/
 VOLUME /data
 EXPOSE 2049 3049
 ENTRYPOINT ["/usr/local/bin/server-entrypoint.sh"]

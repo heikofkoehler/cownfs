@@ -43,7 +43,7 @@ fn referral_lookup_returns_moved() {
 
     let mut c = NfsClient::connect(&addr);
 
-    // LOOKUP shard0 -> should get MOVED (87).
+    // LOOKUP shard0 -> should get NFS4ERR_MOVED.
     let mut ops = Ops::new();
     ops.putfh(&uuid, root);
     ops.lookup(b"shard0");

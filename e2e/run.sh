@@ -9,6 +9,10 @@
 #                           (ledger check), stalled owner, partitions from the
 #                           store and from clients, planned move (plan 3c)
 #   e2e/run.sh --cluster-only   the cluster tests alone
+#   e2e/run.sh --namespace  three nodes serving a namespace of two volumes:
+#                           referrals, a planned move under I/O, a
+#                           whole-cluster restart (plan phase 4)
+#   e2e/run.sh --namespace-only   the namespace tests alone
 #   e2e/run.sh --keep       leave the stack up afterwards (mount from host on :22049)
 #
 # Needs Docker with privileged containers and an NFS-capable kernel
@@ -16,12 +20,14 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 
-OBJECT=0; KEEP=0; CLUSTER=0; BASE=1
+OBJECT=0; KEEP=0; CLUSTER=0; NS=0; BASE=1
 for a in "$@"; do
   case "$a" in
     --object) OBJECT=1 ;;
     --cluster) CLUSTER=1 ;;
     --cluster-only) CLUSTER=1; BASE=0 ;;
+    --namespace) NS=1 ;;
+    --namespace-only) NS=1; BASE=0 ;;
     --keep)   KEEP=1 ;;
     *) echo "unknown arg $a"; exit 2 ;;
   esac
@@ -46,10 +52,14 @@ cleanup() {
       echo; echo "=== cluster node logs (tail) ==="
       "${DC[@]}" --profile cluster logs --tail 40 node-1 node-2 node-3 || true
     fi
+    if [[ $NS -eq 1 ]]; then
+      echo; echo "=== namespace node logs (tail) ==="
+      "${DC[@]}" --profile ns logs --tail 40 ns-1 ns-2 ns-3 || true
+    fi
   fi
   if [[ $KEEP -eq 0 ]]; then
     "${DC[@]}" --profile cluster unpause node-1 node-2 node-3 >/dev/null 2>&1 || true
-    "${DC[@]}" --profile client --profile object --profile cluster down -v --remove-orphans >/dev/null 2>&1 || true
+    "${DC[@]}" --profile client --profile object --profile cluster --profile ns down -v --remove-orphans >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -59,7 +69,7 @@ echo "=== build ==="
 [[ $OBJECT -eq 1 ]] && { "${DC[@]}" --profile object build || exit 1; }
 
 # Fresh volume every run.
-"${DC[@]}" --profile client --profile object --profile cluster down -v --remove-orphans >/dev/null 2>&1
+"${DC[@]}" --profile client --profile object --profile cluster --profile ns down -v --remove-orphans >/dev/null 2>&1
 "${DC[@]}" up -d --wait cownfs || { FAILED=1; exit 1; }
 
 RUN=$(date +%s)
@@ -291,6 +301,88 @@ if [[ $CLUSTER -eq 1 ]]; then
       [[ "$st" == *"pending_gc=0 unreferenced=0" ]] && exit 0
       sleep 3
     done; exit 1'
+fi
+
+if [[ $NS -eq 1 ]]; then
+  # --- cluster namespace (plan phase 4) ----------------------------------
+  # Two volumes at /a and /b, three nodes. Every node serves the root;
+  # a junction another node serves is a referral (NFS4ERR_MOVED +
+  # fs_locations) the kernel follows.
+  NDC=("${DC[@]}" --profile ns)
+  NSNODES=(ns-1 ns-2 ns-3)
+  nsclient() { local srv=$1; shift; "${DC[@]}" --profile client run --rm --no-deps -e COWNFS_SERVER="$srv" "$@"; }
+  nsfsck() { "${NDC[@]}" run --rm --no-deps --entrypoint cownfs-fsck ns-1 "s3://cownfs-test/ns-$RUN/$1" 2>/dev/null; }
+  # Who serves a volume: its manifest owner, once that node says so.
+  ns_owner() {  # ns_owner <vol>: prints the node serving <vol>
+    local o; o=$(nsfsck "$1" | sed -n 's/^manifest: .* owner=\([^ ]*\) .*/\1/p')
+    [[ " ${NSNODES[*]} " == *" $o "* ]] || return 1
+    "${NDC[@]}" logs --no-log-prefix ${NSSINCE:+--since "$NSSINCE"} "$o" 2>/dev/null \
+      | grep -q "serving volume $1 " || return 1
+    echo "$o"
+  }
+  wait_ns_owner() {  # wait_ns_owner <vol> <secs> [not-this-node]: sets NSOWNER
+    local i o
+    for i in $(seq 1 "$2"); do
+      o=$(ns_owner "$1") && [[ "$o" != "${3:-}" ]] && { NSOWNER=$o; echo "$1 served by $o"; return 0; }
+      sleep 1
+    done; return 1
+  }
+  ns_free() {  # a node serving neither volume
+    local n; for n in "${NSNODES[@]}"; do [[ "$n" != "$1" && "$n" != "$2" ]] && { echo "$n"; return; }; done
+  }
+
+  step "ns: make /a and /b, start three nodes" "${NDC[@]}" up -d --wait ns-1 ns-2 ns-3
+  step "ns: vol1 placed" wait_ns_owner vol1 60; A_OWNER=$NSOWNER
+  step "ns: vol2 placed" wait_ns_owner vol2 60; B_OWNER=$NSOWNER
+  FREE=$(ns_free "$A_OWNER" "$B_OWNER")
+  echo "a on $A_OWNER, b on $B_OWNER, $FREE free"
+
+  # Referrals: every node serves the root; walking into a junction
+  # another node serves follows the referral.
+  step "ns: root on $FREE lists a and b, each its own fs" nsclient "$FREE" client-a ns-list a b
+  step "ns: write /b through $A_OWNER (referral)" \
+    nsclient "$A_OWNER" -e COWNFS_SUBDIR=b client-a write rb-$RUN
+  step "ns: read /b on its owner $B_OWNER" \
+    nsclient "$B_OWNER" -e COWNFS_SUBDIR=b client-b verify rb-$RUN
+  step "ns: write /a through $FREE (referral)" \
+    nsclient "$FREE" -e COWNFS_SUBDIR=a client-a write ra-$RUN
+  step "ns: read /a through $B_OWNER (referral)" \
+    nsclient "$B_OWNER" -e COWNFS_SUBDIR=a client-b verify ra-$RUN
+
+  # Planned move during I/O: /b from its owner to the free node. What a
+  # Linux 4.0 client does with the volume it has mounted is recorded,
+  # not required; every acknowledged write must be on the new owner.
+  nsclient "$B_OWNER" -e COWNFS_SUBDIR=b client-a ledger mv-$RUN 25 & LEDGER=$!
+  sleep 5
+  MOVED=$SECONDS
+  step "ns: move vol2 $B_OWNER -> $FREE" \
+    "${NDC[@]}" exec "$FREE" curl -fsS -X POST "http://127.0.0.1:3049/move?volume=vol2&to=$FREE"
+  step "ns: $FREE serves vol2" wait_ns_owner vol2 30 "$B_OWNER"
+  echo "planned move took $((SECONDS - MOVED)) s"
+  step "ns: move faster than T + margin" test $((SECONDS - MOVED)) -lt 6
+  wait $LEDGER; echo "ledger writer exit: $? (Linux 4.0 client on a moved volume, recorded)"
+  step "ns: acknowledged writes on the new owner" \
+    nsclient "$FREE" -e COWNFS_SUBDIR=b client-b ledger-verify mv-$RUN
+  step "ns: /b tree moved along (through $A_OWNER)" \
+    nsclient "$A_OWNER" -e COWNFS_SUBDIR=b client-b verify rb-$RUN
+  B_OWNER=$FREE
+
+  # Whole-cluster restart: stop every node, start them in another order;
+  # both volumes come back with their data.
+  step "ns: stop all nodes" "${NDC[@]}" stop ns-1 ns-2 ns-3
+  NSSINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  step "ns: start in reverse order" bash -c "
+    ${NDC[*]} start ns-3 && sleep 2 && ${NDC[*]} start ns-2 && sleep 2 && ${NDC[*]} start ns-1"
+  step "ns: vol1 back" wait_ns_owner vol1 60
+  step "ns: vol2 back" wait_ns_owner vol2 60
+  step "ns: /a intact after restart" nsclient ns-1 -e COWNFS_SUBDIR=a client-a verify ra-$RUN
+  step "ns: /b intact after restart" nsclient ns-1 -e COWNFS_SUBDIR=b client-b verify rb-$RUN
+
+  for v in vol1 vol2; do
+    step "ns: fsck $v clean" bash -c "
+      out=\$(${NDC[*]} run --rm --no-deps --entrypoint cownfs-fsck ns-1 s3://cownfs-test/ns-$RUN/$v)
+      rc=\$?; echo \"\$out\"; [[ \$rc -eq 0 ]] && grep -q '^log: .* OK' <<<\"\$out\""
+  done
 fi
 
 echo; echo "=== results ==="

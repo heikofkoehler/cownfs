@@ -4,6 +4,7 @@
 //! protocol surface stays minimal and auditable.
 
 pub mod backup_parse;
+pub mod cluster;
 pub mod layouts;
 pub mod log;
 pub mod metrics;

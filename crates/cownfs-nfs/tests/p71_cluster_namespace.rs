@@ -1,0 +1,316 @@
+//! Plan phase 4: the cluster namespace, in-process on a memory bucket.
+//!
+//! Nodes are `Shared` servers on ephemeral ports, each with a
+//! `ClusterAgent` whose rounds the test drives. Every node serves the
+//! same namespace root; the junction of the volume a node owns leads
+//! into it, any other junction is referred to its owner
+//! (`NFS4ERR_MOVED` + `fs_locations`). A planned move hands a volume to
+//! another node, and a whole-cluster restart brings every volume back.
+
+#[path = "common/mod.rs"]
+mod common;
+
+use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::{establish_client, NfsClient, Ops, Reply};
+use cownfs_core::engine::ROOT_INO;
+use cownfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
+use cownfs_nfs::nfs4;
+use cownfs_nfs::server::Shared;
+use cownfs_object::namespace::NamespaceLog;
+use cownfs_object::{create_volume, Bucket, LivenessPolicy, MemObjectStore};
+
+const ROOT: &str = "c";
+
+fn policy() -> LivenessPolicy {
+    LivenessPolicy {
+        interval: Duration::from_millis(50),
+        stale_after: Duration::from_millis(400),
+        margin: Duration::from_millis(200),
+    }
+}
+
+struct Node {
+    name: String,
+    addr: SocketAddr,
+    agent: Arc<ClusterAgent>,
+    events: Arc<Mutex<Vec<AgentEvent>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Node {
+    fn start(bucket: &Arc<dyn Bucket>, name: &str) -> Node {
+        let mut shared = Shared::new(placeholder_fs());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev = Arc::clone(&events);
+        let cfg = ClusterConfig {
+            bucket: Arc::clone(bucket),
+            root: ROOT.into(),
+            node: name.into(),
+            liveness: policy(),
+            gc: Some(cownfs_object::GcPolicy::eager()),
+            grace: Duration::ZERO,
+            address_of: Arc::new(|n: &str| format!("addr-{n}")),
+        };
+        let agent = ClusterAgent::new(cfg, &mut shared, move |e| ev.lock().unwrap().push(e))
+            .expect("start node");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let _ = cownfs_nfs::server::serve_listener_until(listener, &shared, &s);
+        });
+        Node {
+            name: name.into(),
+            addr,
+            agent,
+            events,
+            stop,
+        }
+    }
+
+    fn released(&self) -> bool {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Released { .. }))
+    }
+
+    /// Stop cleanly, as a server process does on SIGTERM.
+    fn stop(self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.agent.lease().stop();
+    }
+}
+
+/// Run rounds on every node until `done` holds.
+fn rounds(nodes: &[&Node], what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        for n in nodes {
+            n.agent.round().expect("round");
+        }
+        std::thread::sleep(policy().interval);
+    }
+}
+
+fn setup() -> (Arc<dyn Bucket>, [u8; 16], [u8; 16]) {
+    let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let mut uuids = Vec::new();
+    for v in ["va", "vb"] {
+        let (fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, v, "mkfs", 4096).unwrap();
+        uuids.push(fs.uuid());
+    }
+    let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
+    ns.add(&bucket, ROOT, "a", "va").unwrap();
+    ns.add(&bucket, ROOT, "b", "vb").unwrap();
+    (bucket, uuids[0], uuids[1])
+}
+
+fn fsid(attrs: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    common::attr_raw(attrs, nfs4::FATTR4_FSID).to_vec()
+}
+
+fn locations(attrs: &[(u32, Vec<u8>)]) -> Vec<(String, String)> {
+    common::cluster::decode_fs_locations(common::attr_raw(attrs, nfs4::FATTR4_FS_LOCATIONS))
+}
+
+fn write_file(addr: &SocketAddr, uuid: &[u8; 16], name: &[u8], data: &[u8]) {
+    let mut c = NfsClient::connect(addr);
+    let clientid = establish_client(&mut c, b"writer");
+    let ino = common::create_file(&mut c, uuid, clientid, ROOT_INO, name, 0o644);
+    let mut ops = Ops::new();
+    ops.putfh(uuid, ino);
+    ops.write(0, nfs4::FILE_SYNC4, data);
+    c.check_ok(b"write", ops);
+}
+
+fn read_file(addr: &SocketAddr, uuid: &[u8; 16], name: &[u8]) -> Vec<u8> {
+    let mut c = NfsClient::connect(addr);
+    let fh = c.lookup_fh(uuid, ROOT_INO, name).expect("lookup");
+    c.read_all(uuid, fh.inode, 1 << 16)
+}
+
+#[test]
+fn namespace_root_referrals_move_and_restart() {
+    let (bucket, ua, ub) = setup();
+    let n1 = Node::start(&bucket, "n1");
+    let n2 = Node::start(&bucket, "n2");
+    rounds(&[&n1, &n2], "both volumes placed", || {
+        n1.agent.owned_volume().is_some() && n2.agent.owned_volume().is_some()
+    });
+    // One more round: each node learns where the other's volume went.
+    rounds(&[&n1, &n2], "settle", || true);
+    n1.agent.round().unwrap();
+    n2.agent.round().unwrap();
+    // Sorted placement: va on n1, vb on n2.
+    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    assert_eq!(n2.agent.owned_volume().as_deref(), Some("vb"));
+
+    // The root lists both junctions, each its own filesystem.
+    let mut c = NfsClient::connect(&n1.addr);
+    let mut ops = Ops::new();
+    ops.putrootfh();
+    ops.getattr(&[nfs4::FATTR4_TYPE, nfs4::FATTR4_FSID]);
+    ops.readdir(
+        0,
+        8192,
+        &[
+            nfs4::FATTR4_TYPE,
+            nfs4::FATTR4_FSID,
+            nfs4::FATTR4_RDATTR_ERROR,
+            nfs4::FATTR4_FILEID,
+        ],
+    );
+    let res = c.check_ok(b"root", ops);
+    let root_fsid = match &res[1] {
+        Reply::Attrs(a) => {
+            assert_eq!(common::attr_u32(a, nfs4::FATTR4_TYPE), nfs4::NF4DIR);
+            fsid(a)
+        }
+        r => panic!("{r:?}"),
+    };
+    match &res[2] {
+        Reply::Dir { entries, eof } => {
+            assert!(eof);
+            let names: Vec<&[u8]> = entries.iter().map(|e| e.name.as_slice()).collect();
+            assert_eq!(names, [b"a".as_slice(), b"b".as_slice()]);
+            assert_eq!(fsid(&entries[0].attrs), ua.to_vec());
+            assert_ne!(fsid(&entries[0].attrs), root_fsid);
+            assert!(common::has_attr(&entries[0].attrs, nfs4::FATTR4_FILEID));
+            // b is served elsewhere: an absent filesystem, no fileid or
+            // handle, so the client looks it up and is referred.
+            let b = &entries[1].attrs;
+            assert_eq!(
+                common::attr_u32(b, nfs4::FATTR4_RDATTR_ERROR),
+                nfs4::NFS4ERR_MOVED
+            );
+            assert!(!common::has_attr(b, nfs4::FATTR4_FILEID));
+            assert!(!common::has_attr(b, nfs4::FATTR4_TYPE));
+            assert_eq!(fsid(b), ub.to_vec());
+        }
+        r => panic!("{r:?}"),
+    }
+
+    // Own junction: into the volume.
+    let mut ops = Ops::new();
+    ops.putrootfh();
+    ops.lookup(b"a");
+    ops.getattr(&[nfs4::FATTR4_FSID]);
+    ops.getfh();
+    let res = c.check_ok(b"own", ops);
+    match (&res[2], &res[3]) {
+        (Reply::Attrs(a), Reply::Fh(fh)) => {
+            assert_eq!(fsid(a), ua.to_vec());
+            assert_eq!(fh.fs_uuid, ua);
+            assert_eq!(fh.inode, ROOT_INO);
+        }
+        r => panic!("{r:?}"),
+    }
+    // LOOKUPP out of the volume root is the namespace root.
+    let mut ops = Ops::new();
+    ops.putfh(&ua, ROOT_INO);
+    ops.lookupp();
+    ops.getattr(&[nfs4::FATTR4_FSID]);
+    let res = c.check_ok(b"lookupp", ops);
+    match &res[2] {
+        Reply::Attrs(a) => assert_eq!(fsid(a), root_fsid),
+        r => panic!("{r:?}"),
+    }
+
+    // Another node's junction: LOOKUP succeeds, the filehandle is MOVED,
+    // fs_locations names the owner.
+    let mut ops = Ops::new();
+    ops.putrootfh();
+    ops.lookup(b"b");
+    ops.getfh();
+    let (_, res) = c.call(b"other", ops);
+    assert_eq!(res[1].status(), nfs4::NFS4_OK);
+    assert_eq!(res[2].status(), nfs4::NFS4ERR_MOVED);
+    let mut ops = Ops::new();
+    ops.putrootfh();
+    ops.lookup(b"b");
+    ops.getattr(&[
+        nfs4::FATTR4_FSID,
+        nfs4::FATTR4_FS_LOCATIONS,
+        nfs4::FATTR4_MOUNTED_ON_FILEID,
+    ]);
+    let res = c.check_ok(b"fs_locations", ops);
+    match &res[2] {
+        Reply::Attrs(a) => {
+            assert_eq!(fsid(a), ub.to_vec());
+            assert_eq!(
+                locations(a),
+                vec![("addr-n2".to_string(), "/b".to_string())]
+            );
+        }
+        r => panic!("{r:?}"),
+    }
+    drop(c);
+
+    // A handle of a volume the node does not serve is referred too.
+    write_file(&n1.addr, &ua, b"hello", b"from n1");
+    let mut c2 = NfsClient::connect(&n2.addr);
+    let mut ops = Ops::new();
+    ops.putfh(&ua, ROOT_INO);
+    ops.getattr(&[nfs4::FATTR4_TYPE]);
+    let (_, res) = c2.call(b"foreign fh", ops);
+    assert_eq!(res[0].status(), nfs4::NFS4_OK);
+    assert_eq!(res[1].status(), nfs4::NFS4ERR_MOVED);
+    drop(c2);
+
+    // Planned move: va from n1 to a third node, which takes it at once.
+    let n3 = Node::start(&bucket, "n3");
+    n3.agent.round().unwrap();
+    let moved = Instant::now();
+    n1.agent.request_move("va", "n3").unwrap();
+    rounds(&[&n1, &n2, &n3], "va moved to n3", || {
+        n1.released() && n3.agent.owned_volume().as_deref() == Some("va")
+    });
+    assert!(
+        moved.elapsed() < policy().takeover_wait() * 3,
+        "a planned move does not wait for T + margin: {:?}",
+        moved.elapsed()
+    );
+    assert_eq!(read_file(&n3.addr, &ua, b"hello"), b"from n1");
+    // n1 (done) now refers a to n3.
+    let mut c = NfsClient::connect(&n2.addr);
+    let mut ops = Ops::new();
+    ops.putrootfh();
+    ops.lookup(b"a");
+    ops.getattr(&[nfs4::FATTR4_FS_LOCATIONS]);
+    let res = c.check_ok(b"moved", ops);
+    match &res[2] {
+        Reply::Attrs(a) => assert_eq!(locations(a)[0].0, "addr-n3"),
+        r => panic!("{r:?}"),
+    }
+    drop(c);
+
+    // Whole-cluster restart, in a different order: every volume comes
+    // back with its data.
+    n1.stop();
+    n2.stop();
+    n3.stop();
+    let m3 = Node::start(&bucket, "n3");
+    let m2 = Node::start(&bucket, "n2");
+    rounds(&[&m3, &m2], "both volumes back", || {
+        m3.agent.owned_volume().is_some() && m2.agent.owned_volume().is_some()
+    });
+    let (va_node, vb_node) = if m3.agent.owned_volume().as_deref() == Some("va") {
+        (&m3, &m2)
+    } else {
+        (&m2, &m3)
+    };
+    assert_eq!(read_file(&va_node.addr, &ua, b"hello"), b"from n1");
+    write_file(&vb_node.addr, &ub, b"after", b"restart");
+    assert_eq!(read_file(&vb_node.addr, &ub, b"after"), b"restart");
+    let _ = (va_node.name.clone(), vb_node.name.clone());
+    m2.stop();
+    m3.stop();
+}

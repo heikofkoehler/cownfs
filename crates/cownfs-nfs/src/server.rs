@@ -163,7 +163,9 @@ pub struct Shared {
     pub metrics: Arc<crate::metrics::Metrics>,
     /// Throttling (per-client and per-file rate limits).
     pub throttle: Arc<crate::throttle::Throttle>,
-    /// Transaction group coordinator (for FILE_SYNC4 wait without the Fs lock).
+    /// Transaction group coordinator of the Fs the server started with
+    /// (FILE_SYNC4 and COMMIT wait on the current Fs's own, which differs
+    /// once cluster mode swaps a volume in).
     pub txg: Arc<cownfs_core::engine::TxgCoord>,
     /// txg sync interval in milliseconds (atomic so the sync thread sees updates).
     txg_interval_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -180,7 +182,21 @@ pub struct Shared {
     /// starts a planned move (plan step 3b). Returns a message or an
     /// error. None: the endpoint answers 404.
     pub admin_handoff: Option<HandoffFn>,
+    /// Cluster mode (plan phase 4): the namespace root every node
+    /// serves, and which volume this node owns. None: a single volume
+    /// at the root, as before.
+    pub cluster: Option<Arc<ClusterView>>,
+    /// Cluster mode: `POST /move?volume=<v>&to=<node>` on the admin port
+    /// reassigns a volume. None: the endpoint answers 404.
+    pub admin_move: Option<MoveFn>,
 }
+
+/// See [`Shared::admin_move`].
+pub type MoveFn = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+
+#[path = "ns_exec.rs"]
+mod ns_exec;
+pub use ns_exec::{ns_uuid_for, ClusterView, NsJunction};
 
 /// See [`Shared::admin_handoff`].
 pub type HandoffFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
@@ -332,6 +348,8 @@ impl Shared {
             // R2: random boot verifier from OS entropy.
             serving_gate: None,
             admin_handoff: None,
+            cluster: None,
+            admin_move: None,
             boot_verifier: {
                 let mut v = [0u8; 8];
                 std::fs::File::open("/dev/urandom")
@@ -401,6 +419,8 @@ impl Shared {
             )),
             serving_gate: None,
             admin_handoff: None,
+            cluster: None,
+            admin_move: None,
             boot_verifier: {
                 let mut v = [0u8; 8];
                 std::fs::File::open("/dev/urandom")
@@ -505,6 +525,10 @@ struct Session {
     shared: Shared,
     /// Current filehandle (None = none selected).
     cfh: Option<Fh>,
+    /// Cluster mode: the current filehandle is the namespace root or a
+    /// volume this node does not serve (then `cfh` is None).
+    ns_cfh: Option<ns_exec::NsFh>,
+    ns_saved: Option<ns_exec::NsFh>,
     /// Saved filehandle (SAVEFH/RESTOREFH).
     saved_fh: Option<Fh>,
     /// v4.1 session ID from the compound's SEQUENCE (None in 4.0 mode).
@@ -541,6 +565,8 @@ impl Session {
             shared: shared.clone(),
             cfh: None,
             saved_fh: None,
+            ns_cfh: None,
+            ns_saved: None,
             session41: None,
             client_addr: addr,
             uid: 0,
@@ -616,6 +642,8 @@ impl Session {
                 }
                 Ok(Fh::Live(fh.inode))
             }
+            // Namespace handles are answered by `ns_exec` in cluster mode.
+            AnyFileHandle::Ns(_) => Err(NFS4ERR_STALE),
             AnyFileHandle::Snap(snap) => {
                 if snap.fs_uuid != self.fs().uuid() {
                     return Err(NFS4ERR_INVAL);
@@ -642,6 +670,8 @@ impl Session {
         // each COMPOUND starts with no cfh/sfh. Clients must PUTFH first.
         self.cfh = None;
         self.saved_fh = None;
+        self.ns_cfh = None;
+        self.ns_saved = None;
         // NFSv4.1: if the first op is SEQUENCE, run with exactly-once
         // semantics (replay detection via the session slot table).
         if let Some(Op::Sequence {
@@ -779,6 +809,11 @@ impl Session {
     }
 
     fn exec(&mut self, op: &Op) -> OpResult {
+        if let Some(cl) = self.shared.cluster.clone() {
+            if let Some(r) = self.ns_exec(&cl, op) {
+                return r;
+            }
+        }
         match op {
             Op::PutFh(fh) => match self.check_fh(fh) {
                 Ok(fh) => {
@@ -1633,7 +1668,8 @@ impl Session {
                     } else {
                         None
                     }
-                }),
+                })
+                .map(|locs| (String::new(), locs)),
         }
     }
 
@@ -2563,7 +2599,10 @@ impl Session {
             } else {
                 // Wait can fail if the background sync thread hit a persistent
                 // error (disk failure). Map to NFS4ERR_IO, don't hang.
-                if let Err(_) = self.shared.txg.wait(txg) {
+                // The coordinator of the Fs served now (cluster mode
+                // swaps the Fs); never wait holding the Fs lock.
+                let coord = self.fs().txg();
+                if let Err(_) = coord.wait(txg) {
                     return OpResult::err(OP_WRITE, NFS4ERR_IO);
                 }
             }
@@ -2607,7 +2646,8 @@ impl Session {
             // Wait for the background txg thread to sync (group commit).
             // The background interval should be short (e.g., 50ms) for
             // reasonable COMMIT latency.
-            if self.shared.txg.wait(txg).is_err() {
+            let coord = self.fs().txg();
+            if coord.wait(txg).is_err() {
                 return OpResult::err(OP_COMMIT, NFS4ERR_IO);
             }
         }
@@ -3071,6 +3111,18 @@ fn handle_metrics_request(mut s: TcpStream, shared: &Shared) {
     {
         let to = rest.split([' ', '&', '\r', '\n']).next().unwrap_or("");
         match handoff(to) {
+            Ok(msg) => ("200 OK", "text/plain", format!("{msg}\n")),
+            Err(e) => ("409 Conflict", "text/plain", format!("{e}\n")),
+        }
+    } else if let (Some(rest), Some(mv)) = (req.strip_prefix("POST /move?"), &shared.admin_move) {
+        let query = rest.split([' ', '\r', '\n']).next().unwrap_or("");
+        let param = |k: &str| {
+            query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')))
+                .unwrap_or("")
+        };
+        match mv(param("volume"), param("to")) {
             Ok(msg) => ("200 OK", "text/plain", format!("{msg}\n")),
             Err(e) => ("409 Conflict", "text/plain", format!("{e}\n")),
         }

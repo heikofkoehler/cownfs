@@ -4,6 +4,11 @@
 # COWNFS_IMAGE may be an object volume (s3://bucket/[root/]volume): it
 # is created if it does not exist yet.
 set -euo pipefail
+# Cluster mode (plan phase 4): COWNFS_CLUSTER=s3://bucket/root; volumes
+# and junctions are made beforehand (cownfs-mkfs --junction).
+if [[ -n "${COWNFS_CLUSTER:-}" ]]; then
+  exec cownfs-server --cluster "$@" "$COWNFS_CLUSTER" 0.0.0.0:2049
+fi
 IMG=${COWNFS_IMAGE:-/data/cownfs.img}
 SIZE=${COWNFS_SIZE:-1G}
 if [[ "$IMG" == s3://* ]]; then

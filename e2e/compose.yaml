@@ -64,14 +64,14 @@ services:
     networks:
       default: {}
       storenet: { aliases: [store] }
-    profiles: [object, cluster]
+    profiles: [object, cluster, ns]
 
   rustfs-init:               # create the test bucket (SigV4 via curl, no mc needed)
     image: curlimages/curl:latest
     depends_on: { rustfs: { condition: service_healthy } }
     command: ["-fsS", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "minioadmin:minioadmin",
               "-X", "PUT", "http://rustfs:9000/cownfs-test"]
-    profiles: [object, cluster]
+    profiles: [object, cluster, ns]
 
   # cownfs serving an object volume on RustFS (plan step 1e). The image
   # path is an s3:// URI; the entrypoint creates the volume if needed.
@@ -162,6 +162,46 @@ services:
   node-3:
     <<: *clusternode
     hostname: node-3
+
+  # --- cluster namespace (plan phase 4, profile: ns) ---------------------
+  # Two volumes at /a and /b of one namespace; three nodes serve the
+  # root, each owns at most one volume, the controller places them.
+  # A node exits after handing its volume off (or when fenced) and is
+  # restarted as a fresh node.
+  ns-init:
+    image: cownfs-e2e-server
+    depends_on: { rustfs-init: { condition: service_completed_successfully } }
+    entrypoint: ["/usr/local/bin/ns-init.sh"]
+    environment: &nsenv
+      COWNFS_CLUSTER: s3://cownfs-test/ns-${COWNFS_RUN:-0}
+      AWS_ENDPOINT_URL: http://rustfs:9000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_REGION: us-east-1
+    profiles: [ns]
+
+  ns-1: &nsnode
+    image: cownfs-e2e-server
+    hostname: ns-1
+    command: ["--grace-period-secs", "0", "--gc-delay-secs", "2",
+              "--heartbeat-ms", "500", "--stale-ms", "4000", "--stale-margin-ms", "2000",
+              "--admin-addr", "0.0.0.0:3049"]
+    depends_on: { ns-init: { condition: service_completed_successfully } }
+    environment: *nsenv
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
+      interval: 1s
+      retries: 600
+    restart: unless-stopped
+    profiles: [ns]
+
+  ns-2:
+    <<: *nsnode
+    hostname: ns-2
+
+  ns-3:
+    <<: *nsnode
+    hostname: ns-3
 
 networks:
   default: {}

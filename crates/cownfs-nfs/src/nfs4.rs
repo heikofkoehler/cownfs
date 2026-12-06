@@ -34,7 +34,7 @@ pub const NFS4ERR_LOCKED: u32 = 10012;
 pub const NFS4ERR_DENIED: u32 = 10010;
 pub const NFS4ERR_BAD_SEQID: u32 = 10026;
 pub const NFS4ERR_STALE: u32 = 70;
-pub const NFS4ERR_MOVED: u32 = 87;
+pub const NFS4ERR_MOVED: u32 = 10019;
 pub const NFS4ERR_STALE_CLIENTID: u32 = 10022;
 pub const NFS4ERR_GRACE: u32 = 10032;
 pub const NFS4ERR_NO_GRACE: u32 = 10033;
@@ -134,7 +134,9 @@ pub const FATTR4_TIME_MODIFY_SET: u32 = 54;
 pub const SET_TO_SERVER_TIME4: u32 = 0;
 pub const SET_TO_CLIENT_TIME4: u32 = 1;
 pub const FATTR4_MOUNTED_ON_FILEID: u32 = 55;
-pub const FATTR4_FS_LOCATIONS: u32 = 32;
+pub const FATTR4_FS_LOCATIONS: u32 = 24;
+/// READDIR: the error an entry's attributes would have given.
+pub const FATTR4_RDATTR_ERROR: u32 = 11;
 
 // File types.
 pub const NF4REG: u32 = 1;
@@ -221,6 +223,19 @@ pub const FH_LEN: usize = 32;
 /// snapshot's view (read-only).
 pub const SNAP_FH_MAGIC: u32 = 0x534E4150; // "SNAP"
 
+/// Cluster namespace root filehandle (plan step 4a):
+/// `[magic:4][namespace uuid:16][zero:12]`. Every node of a cluster
+/// serves the same root, so the handle is the same on all of them.
+pub const NS_FH_MAGIC: u32 = 0x43574e53; // "CWNS"
+
+/// The raw bytes of a namespace root handle.
+pub fn ns_fh_bytes(ns_uuid: &[u8; 16]) -> [u8; FH_LEN] {
+    let mut fh = [0u8; FH_LEN];
+    fh[0..4].copy_from_slice(&NS_FH_MAGIC.to_be_bytes());
+    fh[4..20].copy_from_slice(ns_uuid);
+    fh
+}
+
 /// A filehandle pointing into a snapshot (or the `.snapshots` dir).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapFileHandle {
@@ -234,6 +249,8 @@ pub struct SnapFileHandle {
 pub enum AnyFileHandle {
     Live(FileHandle),
     Snap(SnapFileHandle),
+    /// A cluster's namespace root (its uuid).
+    Ns([u8; 16]),
 }
 
 impl AnyFileHandle {
@@ -241,6 +258,11 @@ impl AnyFileHandle {
         let b = r.opaque()?;
         if let Some(snap) = SnapFileHandle::detect(&b) {
             return Ok(AnyFileHandle::Snap(snap));
+        }
+        if b.len() == FH_LEN && u32::from_be_bytes(b[0..4].try_into().unwrap()) == NS_FH_MAGIC {
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&b[4..20]);
+            return Ok(AnyFileHandle::Ns(uuid));
         }
         // Fall back to live filehandle decode.
         if b.len() != FH_LEN {
@@ -594,7 +616,7 @@ fn skip_attr_value(br: &mut Reader, attr: u32) -> Result<(), NfsError> {
             br.u64()?;
             br.u64()?;
         }
-        FATTR4_NUMLINKS | FATTR4_MODE | FATTR4_LINK_SUPPORT => {
+        FATTR4_NUMLINKS | FATTR4_MODE | FATTR4_LINK_SUPPORT | FATTR4_RDATTR_ERROR => {
             br.u32()?;
         }
         FATTR4_OWNER | FATTR4_OWNER_GROUP | FATTR4_FILEHANDLE => {
@@ -1167,8 +1189,10 @@ pub struct FileAttrs {
     pub files_total: u64,
     pub files_free: u64,
     /// fs_locations for referrals (None = not a referral).
-    /// Encoded as fs_locations4: root (empty) + list of (server, path).
-    pub fs_locations: Option<Vec<(String, String)>>,
+    /// Encoded as fs_locations4: `fl_root`, the path of the absent
+    /// filesystem on this server (Linux follows a referral only when it
+    /// names the directory it walked into), then (server, path) pairs.
+    pub fs_locations: Option<(String, Vec<(String, String)>)>,
 }
 
 impl AttrValues {
@@ -1337,6 +1361,32 @@ impl AttrValues {
         if requested.wants(FATTR4_FILES_TOTAL) {
             set(FATTR4_FILES_TOTAL, &mut |w| w.u64(a.files_total));
         }
+        // 24 — FS_LOCATIONS (referrals)
+        if requested.wants(FATTR4_FS_LOCATIONS) {
+            if let Some((root, locs)) = &a.fs_locations {
+                set(FATTR4_FS_LOCATIONS, &mut |w| {
+                    // fs_locations4: fl_root (pathname4) + locations<>
+                    let comps: Vec<&str> = root.split('/').filter(|s| !s.is_empty()).collect();
+                    w.u32(comps.len() as u32);
+                    for c in comps {
+                        w.string(c.as_bytes());
+                    }
+                    w.u32(locs.len() as u32);
+                    for (server, path) in locs {
+                        // fs_location4: server<> + rootpath<>
+                        w.u32(1);
+                        w.string(server.as_bytes());
+                        // rootpath: pathname4 (list of components)
+                        let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+                        w.u32(comps.len() as u32);
+                        for c in comps {
+                            w.string(c.as_bytes());
+                        }
+                    }
+                });
+            }
+        }
+
         // 26 — HOMOGENEOUS: true (all files on this fs have the same attrs)
         if requested.wants(FATTR4_HOMOGENEOUS) {
             set(FATTR4_HOMOGENEOUS, &mut |w| w.bool(true));
@@ -1422,28 +1472,6 @@ impl AttrValues {
         if requested.wants(FATTR4_MOUNTED_ON_FILEID) {
             set(FATTR4_MOUNTED_ON_FILEID, &mut |w| w.u64(a.fileid));
         }
-        // 32 — FS_LOCATIONS (referrals)
-        if requested.wants(FATTR4_FS_LOCATIONS) {
-            if let Some(locs) = &a.fs_locations {
-                set(FATTR4_FS_LOCATIONS, &mut |w| {
-                    // fs_locations4: fl_root (pathname4, empty) + locations<>
-                    w.u32(0); // fl_root: empty path
-                    w.u32(locs.len() as u32);
-                    for (server, path) in locs {
-                        // fs_location4: server<> + rootpath<>
-                        w.u32(1);
-                        w.string(server.as_bytes());
-                        // rootpath: pathname4 (list of components)
-                        let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-                        w.u32(comps.len() as u32);
-                        for c in comps {
-                            w.string(c.as_bytes());
-                        }
-                    }
-                });
-            }
-        }
-
         AttrValues {
             mask: out_mask,
             values: w.into_bytes(),

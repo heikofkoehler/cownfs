@@ -1,7 +1,8 @@
 //! cownfs-mkfs: format a cownfs image (root directory only), or create
 //! an object volume when given `s3://bucket/[root/]volume` (`--size` is
 //! then the volume's logical size; credentials come from the AWS_*
-//! environment variables).
+//! environment variables). `--junction NAME` also adds the volume to the
+//! cluster namespace under the URI's root, at `/NAME` (plan phase 4).
 
 use std::path::PathBuf;
 
@@ -28,6 +29,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut size = 1024u64.pow(3); // default 1 GiB
     let mut image: Option<String> = None;
+    let mut junction: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -48,12 +50,21 @@ fn main() {
                     std::process::exit(2);
                 });
             }
+            "--junction" => {
+                i += 1;
+                junction = Some(args.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("--junction needs a name");
+                    std::process::exit(2);
+                }));
+            }
             other => image = Some(other.to_string()),
         }
         i += 1;
     }
     let image = image.unwrap_or_else(|| {
-        eprintln!("usage: cownfs-mkfs [--size 1G] IMAGE|s3://BUCKET/[ROOT/]VOLUME");
+        eprintln!(
+            "usage: cownfs-mkfs [--size 1G] IMAGE|s3://BUCKET/[ROOT/]VOLUME [--junction NAME]"
+        );
         std::process::exit(2);
     });
 
@@ -63,7 +74,11 @@ fn main() {
     }
     let blocks = size / 4096;
     if VolumeUri::is_volume_uri(&image) {
-        std::process::exit(make_volume(&image, blocks));
+        std::process::exit(make_volume(&image, blocks, junction.as_deref()));
+    }
+    if junction.is_some() {
+        eprintln!("--junction needs an s3:// volume");
+        std::process::exit(2);
     }
     if PathBuf::from(&image).exists() {
         eprintln!("{image}: already exists");
@@ -86,7 +101,7 @@ fn main() {
 }
 
 /// Create the object volume `uri`; returns the exit code.
-fn make_volume(uri: &str, blocks: u64) -> i32 {
+fn make_volume(uri: &str, blocks: u64, junction: Option<&str>) -> i32 {
     let parsed = match VolumeUri::parse(uri) {
         Ok(u) => u,
         Err(e) => {
@@ -101,7 +116,38 @@ fn make_volume(uri: &str, blocks: u64) -> i32 {
             return 1;
         }
     };
-    match cownfs_object::create_volume(bucket, &parsed.root, &parsed.volume, "mkfs", blocks) {
+    let created =
+        cownfs_object::create_volume(bucket.clone(), &parsed.root, &parsed.volume, "mkfs", blocks);
+    let code = report_created(&parsed, blocks, created);
+    if code != 0 {
+        return code;
+    }
+    if let Some(name) = junction {
+        let added = cownfs_object::namespace::NamespaceLog::new(bucket.clone(), &parsed.root)
+            .and_then(|ns| ns.add(&bucket, &parsed.root, name, &parsed.volume));
+        match added {
+            Ok(ns) => println!(
+                "junction /{name} -> {} (namespace generation {})",
+                parsed.volume, ns.generation
+            ),
+            Err(e) => {
+                eprintln!("add junction /{name}: {e}");
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+fn report_created(
+    parsed: &VolumeUri,
+    blocks: u64,
+    created: Result<
+        (Fs, std::sync::Arc<cownfs_object::ObjectVolume>),
+        cownfs_core::engine::FsError,
+    >,
+) -> i32 {
+    match created {
         Ok((fs, sink)) => {
             let m = sink.last_manifest();
             println!(

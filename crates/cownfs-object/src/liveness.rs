@@ -265,8 +265,22 @@ pub fn wait_until_free(
     vol: &str,
     node: &str,
     policy: &LivenessPolicy,
-    mut note: impl FnMut(&str),
+    note: impl FnMut(&str),
 ) -> Result<(Manifest, Free), FsError> {
+    wait_free(bucket, root, vol, node, policy, note, || false).map(|r| r.expect("never cancelled"))
+}
+
+/// [`wait_until_free`], giving up (`Ok(None)`) once `cancel` says so;
+/// asked between polls.
+fn wait_free(
+    bucket: &Arc<dyn Bucket>,
+    root: &str,
+    vol: &str,
+    node: &str,
+    policy: &LivenessPolicy,
+    mut note: impl FnMut(&str),
+    mut cancel: impl FnMut() -> bool,
+) -> Result<Option<(Manifest, Free)>, FsError> {
     let io_err = |e: io::Error| FsError::Store(cownfs_core::store::StoreError::Io(e));
     let keys = VolumeKeys::new(root, vol).map_err(io_err)?;
     let log = ManifestLog::in_bucket(Arc::clone(bucket), &keys);
@@ -276,16 +290,16 @@ pub fn wait_until_free(
     loop {
         let head = log.head(0).map_err(io_err)?.ok_or(FsError::NotFound)?;
         if head.owner == node {
-            return Ok((head, Free::Ours));
+            return Ok(Some((head, Free::Ours)));
         }
         if head.successor.as_deref() == Some(node) {
-            return Ok((head, Free::Successor));
+            return Ok(Some((head, Free::Successor)));
         }
         let Some(raw) = read_heartbeat(bucket.as_ref(), root, &head.owner).map_err(io_err)? else {
-            return Ok((head, Free::NoHeartbeat));
+            return Ok(Some((head, Free::NoHeartbeat)));
         };
         if Heartbeat::decode(&raw).is_ok_and(|h| h.stopped) {
-            return Ok((head, Free::Stopped));
+            return Ok(Some((head, Free::Stopped)));
         }
         match &mut watching {
             Some((owner, last, since)) if *owner == head.owner => {
@@ -304,7 +318,10 @@ pub fn wait_until_free(
         }
         let since = watching.as_ref().map(|w| w.2).expect("set above");
         if since.elapsed() >= policy.takeover_wait() {
-            return Ok((head, Free::Stale));
+            return Ok(Some((head, Free::Stale)));
+        }
+        if cancel() {
+            return Ok(None);
         }
         std::thread::sleep(poll);
     }
@@ -318,15 +335,39 @@ pub fn acquire_volume(
     root: &str,
     vol: &str,
     lease: &NodeLease,
-    mut note: impl FnMut(&str),
+    note: impl FnMut(&str),
 ) -> Result<(Fs, Arc<ObjectVolume>, Free), FsError> {
+    acquire_volume_unless(bucket, root, vol, lease, note, || false)
+        .map(|r| r.expect("never cancelled"))
+}
+
+/// [`acquire_volume`], giving up (`Ok(None)`) while waiting once
+/// `cancel` says so (the volume was assigned elsewhere meanwhile).
+pub fn acquire_volume_unless(
+    bucket: &Arc<dyn Bucket>,
+    root: &str,
+    vol: &str,
+    lease: &NodeLease,
+    mut note: impl FnMut(&str),
+    mut cancel: impl FnMut() -> bool,
+) -> Result<Option<(Fs, Arc<ObjectVolume>, Free)>, FsError> {
     loop {
-        let (head, why) =
-            wait_until_free(bucket, root, vol, lease.node(), lease.policy(), &mut note)?;
+        let Some((head, why)) = wait_free(
+            bucket,
+            root,
+            vol,
+            lease.node(),
+            lease.policy(),
+            &mut note,
+            &mut cancel,
+        )?
+        else {
+            return Ok(None);
+        };
         match open_volume_at(Arc::clone(bucket), root, vol, lease.node(), head.generation) {
             Ok((fs, sink)) => {
                 lease.add_volume(&sink);
-                return Ok((fs, sink, why));
+                return Ok(Some((fs, sink, why)));
             }
             Err(FsError::Fenced) => note(&format!(
                 "volume {vol}: another node took generation {} first",
