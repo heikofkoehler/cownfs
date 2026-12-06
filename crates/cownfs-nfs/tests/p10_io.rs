@@ -114,6 +114,7 @@ fn rename_across_directories() {
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.create_dir(b"a", 0o755);
+    ops.putfh(&srv.uuid, ROOT_INO); // CREATE moved the cfh into "a"
     ops.create_dir(b"b", 0o755);
     c.check_ok(b"mkdirs", ops);
     let a = c.lookup_fh(&srv.uuid, ROOT_INO, b"a").unwrap();
@@ -126,11 +127,11 @@ fn rename_across_directories() {
     ops.write(0, FILE_SYNC4, &data);
     c.check_ok(b"write", ops);
 
-    // RENAME: cfh = source dir, saved_fh = destination dir.
+    // RENAME (RFC 7530 §16.26): saved_fh = source dir, cfh = target dir.
     let mut ops = Ops::new();
-    ops.putfh(&srv.uuid, b.inode);
-    ops.savefh();
     ops.putfh(&srv.uuid, a.inode);
+    ops.savefh();
+    ops.putfh(&srv.uuid, b.inode);
     ops.rename(b"f", b"g");
     c.check_ok(b"rename", ops);
 
@@ -185,9 +186,9 @@ fn hardlink_shares_data() {
     c.check_ok(b"write", ops);
 
     let mut ops = Ops::new();
-    ops.putfh(&srv.uuid, ROOT_INO);
+    ops.putfh(&srv.uuid, f); // LINK: saved_fh = object, cfh = target dir
     ops.savefh();
-    ops.putfh(&srv.uuid, f);
+    ops.putfh(&srv.uuid, ROOT_INO);
     ops.link(b"g");
     c.check_ok(b"link", ops);
     let g = c.lookup_fh(&srv.uuid, ROOT_INO, b"g").unwrap();
@@ -215,6 +216,7 @@ fn remove_empty_dir() {
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.create_dir(b"d", 0o755);
+    ops.putfh(&srv.uuid, ROOT_INO); // CREATE moved the cfh into "d"
     ops.remove(b"d");
     c.check_ok(b"rmdir", ops);
     assert_eq!(

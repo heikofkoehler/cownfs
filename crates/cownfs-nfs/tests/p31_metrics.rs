@@ -34,7 +34,7 @@ fn http_get(addr: &str, path: &str) -> (String, String) {
 fn healthz_returns_ok() {
     let server = spawn_server(256);
     // Metrics are on port+1000.
-    let metrics_addr = format!("127.0.0.1:{}", server.addr.port() + 1000);
+    let metrics_addr = format!("127.0.0.1:{}", common::metrics_port(server.addr.port()));
     // Give the metrics thread time to start.
     std::thread::sleep(Duration::from_millis(100));
 
@@ -46,7 +46,7 @@ fn healthz_returns_ok() {
 #[test]
 fn metrics_returns_prometheus() {
     let server = spawn_server(256);
-    let metrics_addr = format!("127.0.0.1:{}", server.addr.port() + 1000);
+    let metrics_addr = format!("127.0.0.1:{}", common::metrics_port(server.addr.port()));
     std::thread::sleep(Duration::from_millis(100));
 
     let (headers, body) = http_get(&metrics_addr, "/metrics");

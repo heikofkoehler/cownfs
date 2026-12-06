@@ -21,6 +21,28 @@ fn client_op_rate_limit() {
     assert!(t.check_client_op("client2"));
 }
 
+/// A COMPOUND is charged all at once: admitted whole or not at all.
+#[test]
+fn client_compound_charged_all_or_nothing() {
+    let t = Throttle::new(ThrottleConfig {
+        client_ops_per_sec: 10.0,
+        ..Default::default()
+    });
+    assert!(t.check_client_ops("c", 4)); // 6 left
+    assert!(t.check_client_ops("c", 4)); // 2 left
+    assert!(!t.check_client_ops("c", 4)); // not enough: nothing charged
+    assert!(t.check_client_ops("c", 2)); // the remaining 2 are still there
+    assert!(!t.check_client_op("c"));
+
+    // A compound larger than the bucket still runs once the bucket is full.
+    let t = Throttle::new(ThrottleConfig {
+        client_ops_per_sec: 10.0,
+        ..Default::default()
+    });
+    assert!(t.check_client_ops("big", 50));
+    assert!(!t.check_client_op("big"));
+}
+
 #[test]
 fn client_byte_rate_limit() {
     let config = ThrottleConfig {

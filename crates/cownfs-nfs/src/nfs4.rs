@@ -125,8 +125,14 @@ pub const FATTR4_SPACE_FREE: u32 = 43;
 pub const FATTR4_SPACE_TOTAL: u32 = 44;
 pub const FATTR4_SPACE_USED: u32 = 45;
 pub const FATTR4_TIME_ACCESS: u32 = 47;
+/// settime4 (write-only): SET_TO_SERVER_TIME4 or SET_TO_CLIENT_TIME4 + nfstime4.
+pub const FATTR4_TIME_ACCESS_SET: u32 = 48;
 pub const FATTR4_TIME_METADATA: u32 = 52;
 pub const FATTR4_TIME_MODIFY: u32 = 53;
+pub const FATTR4_TIME_MODIFY_SET: u32 = 54;
+/// settime4 discriminants (RFC 7530 §3.3.2).
+pub const SET_TO_SERVER_TIME4: u32 = 0;
+pub const SET_TO_CLIENT_TIME4: u32 = 1;
 pub const FATTR4_MOUNTED_ON_FILEID: u32 = 55;
 pub const FATTR4_FS_LOCATIONS: u32 = 32;
 
@@ -365,6 +371,8 @@ pub enum Op {
         opentype: u32,
         createmode: u32,
         createattrs: Vec<(u32, Vec<u8>)>,
+        /// EXCLUSIVE4 create verifier (zero for other create modes).
+        createverf: [u8; 8],
         claim_type: u32,
         filename: Vec<u8>,
     },
@@ -622,6 +630,17 @@ fn skip_attr_value(br: &mut Reader, attr: u32) -> Result<(), NfsError> {
             br.i64()?;
             br.u32()?;
         }
+        FATTR4_TIME_ACCESS_SET | FATTR4_TIME_MODIFY_SET => {
+            // settime4: discriminant, then nfstime4 only for client time.
+            match br.u32()? {
+                SET_TO_SERVER_TIME4 => {}
+                SET_TO_CLIENT_TIME4 => {
+                    br.i64()?;
+                    br.u32()?;
+                }
+                _ => return Err(NfsError::Xdr(XdrError::Invalid("settime4"))),
+            }
+        }
         FATTR4_FS_LOCATIONS => {
             // fs_locations4: fl_root (pathname4) + locations<>
             let ncomps = br.u32()?;
@@ -690,12 +709,13 @@ impl Op {
                 let clientid = r.u64()?;
                 let owner = r.opaque()?.to_vec();
                 let opentype = r.u32()?;
+                let mut createverf = [0u8; 8];
                 let (createmode, createattrs) = if opentype == OPEN4_CREATE {
                     let mode = r.u32()?;
                     let attrs = match mode {
                         UNCHECKED4 | GUARDED4 => parse_fattr(r)?,
                         EXCLUSIVE4 => {
-                            let _ = r.opaque_fixed(8)?; // verifier
+                            createverf.copy_from_slice(r.opaque_fixed(8)?);
                             Vec::new()
                         }
                         _ => return Err(NfsError::Xdr(XdrError::Invalid("createmode"))),
@@ -726,6 +746,7 @@ impl Op {
                     opentype,
                     createmode,
                     createattrs,
+                    createverf,
                     claim_type,
                     filename,
                 }
@@ -1198,8 +1219,10 @@ impl AttrValues {
             FATTR4_SPACE_TOTAL,
             FATTR4_SPACE_USED,
             FATTR4_TIME_ACCESS,
+            FATTR4_TIME_ACCESS_SET,
             FATTR4_TIME_METADATA,
             FATTR4_TIME_MODIFY,
+            FATTR4_TIME_MODIFY_SET,
             FATTR4_MOUNTED_ON_FILEID,
             FATTR4_FS_LOCATIONS,
         ];

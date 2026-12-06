@@ -222,9 +222,9 @@ fn numlinks_tracks_hardlinks() {
 
     // LINK: cfh = file, saved_fh = destination dir.
     let mut ops = Ops::new();
-    ops.putfh(&srv.uuid, ROOT_INO);
+    ops.putfh(&srv.uuid, f); // LINK: saved_fh = object, cfh = target dir
     ops.savefh();
-    ops.putfh(&srv.uuid, f);
+    ops.putfh(&srv.uuid, ROOT_INO);
     ops.link(b"g");
     ops.restorefh();
     c.check_ok(b"link", ops);

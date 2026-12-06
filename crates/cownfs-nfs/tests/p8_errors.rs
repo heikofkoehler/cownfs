@@ -320,12 +320,14 @@ fn create_errors() {
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.create_dir(b"d", 0o755);
+    ops.putfh(&srv.uuid, ROOT_INO); // CREATE moved the cfh into "d"
     ops.create_dir(b"d", 0o755);
     let (overall, res) = c.call(b"create-existing", ops);
     assert_eq!(overall, NFS4ERR_EXIST);
     assert!(matches!(res[0], Reply::Ok));
     assert!(matches!(res[1], Reply::Ok));
-    assert!(matches!(res[2], Reply::Err(NFS4ERR_EXIST)));
+    assert!(matches!(res[2], Reply::Ok));
+    assert!(matches!(res[3], Reply::Err(NFS4ERR_EXIST)));
 }
 
 #[test]

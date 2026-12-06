@@ -150,6 +150,12 @@ fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
     (img, uuid)
 }
 
+/// Metrics port for a server on `port`: port+1000, or port-1000 when that
+/// would overflow (macOS hands out ephemeral ports sequentially up to 65535).
+pub fn metrics_port(port: u16) -> u16 {
+    port.checked_add(1000).unwrap_or(port - 1000)
+}
+
 fn bind_ephemeral() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").expect("bind test listener")
 }
@@ -172,7 +178,7 @@ pub fn spawn_server_with_referrals(blocks: u64, conf: &std::path::Path) -> TestS
     let listener = bind_ephemeral();
     let addr = listener.local_addr().expect("listener local addr");
     // Metrics on port+1000.
-    let metrics_addr = format!("127.0.0.1:{}", addr.port() + 1000);
+    let metrics_addr = format!("127.0.0.1:{}", metrics_port(addr.port()));
     // Create Shared here so tests can arm faults / tweak config (T9, P9).
     let fs = Fs::open(&img).expect("open test image for shared");
     let shared = Shared::new(fs).with_referrals(table);
@@ -649,6 +655,15 @@ impl Ops {
         }
         self.w.string(name);
         self.fattr(&[]);
+        self.op();
+    }
+
+    /// CREATE (non-symlink) with caller-chosen createattrs.
+    pub fn create_raw_attrs(&mut self, ftype: u32, name: &[u8], attrs: &[(u32, Vec<u8>)]) {
+        self.w.u32(nfs4::OP_CREATE);
+        self.w.u32(ftype);
+        self.w.string(name);
+        self.fattr(attrs);
         self.op();
     }
 
@@ -1253,6 +1268,14 @@ impl NfsClient {
                     let nattr = r.u32().expect("attrset len") as usize;
                     for _ in 0..nattr {
                         let _ = r.u32().expect("attrset word");
+                    }
+                    Reply::Ok
+                }
+                // SETATTR4res: attrsset bitmap4.
+                nfs4::OP_SETATTR => {
+                    let n = r.u32().expect("attrsset len") as usize;
+                    for _ in 0..n {
+                        let _ = r.u32().expect("attrsset word");
                     }
                     Reply::Ok
                 }

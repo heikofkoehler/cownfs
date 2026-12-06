@@ -229,11 +229,11 @@ fn open_guarded4_semantics() {
     assert!(matches!(res[1], Reply::Open { .. }));
 }
 
-/// OPEN with EXCLUSIVE4 on a new file: server currently returns NOTSUPP.
-/// Documents the gap — full verifier-based exclusive create is not yet
-/// implemented. The decode must at least succeed (verifier consumed).
+/// OPEN with EXCLUSIVE4 on a new file (Linux `O_CREAT|O_EXCL`): the
+/// verifier is consumed and the file is created. Retransmit/conflict
+/// semantics are covered in p67_linux_client.
 #[test]
-fn open_exclusive4_create_is_notsupp() {
+fn open_exclusive4_create() {
     let srv = spawn_server(4096);
     let mut c = NfsClient::connect(&srv.addr);
     let clientid = establish_client(&mut c, b"p13");
@@ -241,9 +241,8 @@ fn open_exclusive4_create_is_notsupp() {
     let mut ops = Ops::new();
     ops.putrootfh();
     ops.open_exclusive(clientid, b"own", 3, b"excl", &[0xAA; 8]);
-    let (overall, res) = c.call(b"exclusive-create", ops);
-    // Decode succeeded (didn't fail with XDR/SERVERFAULT); op not supported.
-    assert_eq!(overall, NFS4ERR_NOTSUPP, "EXCLUSIVE4 create: {res:?}");
+    let res = c.check_ok(b"exclusive-create", ops);
+    assert!(matches!(res[1], Reply::Open { .. }), "{res:?}");
 }
 
 /// ILLEGAL op (10044) mid-compound: per RFC 7530 §15.2.7 the compound stops
