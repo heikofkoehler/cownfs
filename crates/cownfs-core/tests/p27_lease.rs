@@ -41,13 +41,20 @@ fn lease_expires() {
 
     let mut fs = Fs::format(&img, 256).unwrap();
 
-    // Acquire with 1-second TTL.
-    assert!(fs.lease_acquire("node1", 1).unwrap());
+    // Lease times are whole seconds: expiry = now + ttl at acquire, and
+    // lease_check needs expiry > now. Acquire sleeps ~100ms to confirm, so
+    // the clock can tick once before the check; a 1s TTL then reads as
+    // already expired. 2s leaves a full second of margin.
+    const TTL: u64 = 2;
+    assert!(fs.lease_acquire("node1", TTL).unwrap());
     assert!(fs.lease_check("node1").unwrap());
 
-    // Wait for expiry + grace period (LEASE_GRACE_SECS=10; the old holder
-    // may still have in-flight writes).
-    std::thread::sleep(std::time::Duration::from_secs(12));
+    // Wait for expiry + grace period (the old holder may still have
+    // in-flight writes). From acquire time t0, now >= t0 + TTL + grace
+    // gives now - expiry >= grace, so node2 may acquire.
+    std::thread::sleep(std::time::Duration::from_secs(
+        TTL + cownfs_core::lease::LEASE_GRACE_SECS,
+    ));
     assert!(!fs.lease_check("node1").unwrap());
 
     // Node2 can now take over.
