@@ -945,7 +945,7 @@ impl Fs {
         .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
         let shared = Arc::new(Mutex::new(Shared {
             dev: Arc::clone(&dev),
-            bitmap,
+            space: crate::space::SpaceMap::Bitmap(bitmap),
             pending_free: [Vec::new(), Vec::new()],
             last_gen: std::collections::HashMap::new(),
             fault_point: None,
@@ -1206,7 +1206,7 @@ impl Fs {
         }
         let shared = Arc::new(Mutex::new(Shared {
             dev: Arc::clone(&dev),
-            bitmap,
+            space: crate::space::SpaceMap::Bitmap(bitmap),
             pending_free: [Vec::new(), Vec::new()],
             last_gen: std::collections::HashMap::new(),
             fault_point: None,
@@ -1432,7 +1432,7 @@ impl Fs {
     /// Number of free (unallocated) 4 KiB blocks. Scans the in-memory bitmap.
     pub fn free_block_count(&self) -> u64 {
         // P3: O(1) via the bitmap's maintained free counter.
-        self.shared.lock().unwrap().bitmap.free_count()
+        self.shared.lock().unwrap().space.free_count()
     }
 
     /// Deferred-free queue depths (q0 = freed in current generation,
@@ -1450,7 +1450,7 @@ impl Fs {
         let mut out = Vec::new();
         for b in 0..self.sb.block_count {
             if sh
-                .bitmap
+                .bitmap()
                 .test(b)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
             {
@@ -1691,11 +1691,11 @@ impl Fs {
             };
             for b in reserved..self.sb.block_count {
                 if reachable.contains(&b) {
-                    sh.bitmap
+                    sh.bitmap()
                         .set(b)
                         .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
                 } else {
-                    sh.bitmap
+                    sh.bitmap()
                         .clear(b)
                         .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
                 }
@@ -1931,7 +1931,7 @@ impl Fs {
         let valid_bits_in_last = (block_count % 64) as u32;
         for page_idx in 0..blocks {
             let words = sh
-                .bitmap
+                .bitmap()
                 .get_page_or_load(page_idx)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
             // Mutable copy: dropped bits are cleared here (written area
@@ -1981,7 +1981,7 @@ impl Fs {
             sh.dev.write_block(write_start + page_idx, &blk)?;
         }
         // Update the bitmap's area to the target (slot flip).
-        sh.bitmap.set_area_start(write_start);
+        sh.bitmap().set_area_start(write_start);
         // P1: sb.bitmap_full_gen/delta_gen no longer updated here (they're
         // legacy from the delta scheme; with per-slot areas and no deltas,
         // they're not needed for correctness).
@@ -1989,7 +1989,7 @@ impl Fs {
         // (bitmap_base_area is retained in the struct for format compat
         // but is no longer used for area selection.)
         *self.last_bitmap_write_bytes.lock().unwrap() = blocks * BLOCK_SIZE as u64;
-        sh.bitmap.mark_all_clean();
+        sh.bitmap().mark_all_clean();
         // #6: stash the written area's stats for prepare_sync's
         // free_blocks (each persist fully rewrites the area, so the latest
         // persist's stats describe the area the next flip will commit).
@@ -2044,8 +2044,8 @@ impl Fs {
             let freed0 = std::mem::take(&mut sh.pending_free[0]);
             let freed1 = std::mem::take(&mut sh.pending_free[1]);
             for b in freed0.into_iter().chain(freed1) {
-                sh.bitmap
-                    .clear(b)
+                sh.space
+                    .release(b)
                     .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
             }
         }
@@ -2218,7 +2218,7 @@ impl Fs {
         // (pre-existing behavior).
         let free_blocks = match self.persisted_area_stats.lock().unwrap().take() {
             Some((_, written_free)) => written_free,
-            None => self.shared.lock().unwrap().bitmap.free_count(),
+            None => self.shared.lock().unwrap().space.free_count(),
         };
         new_sb.free_blocks = free_blocks;
         // E2: the txg being synced. Normally set by commit_async at the flush
@@ -2280,8 +2280,8 @@ impl Fs {
             let mut sh = self.shared.lock().unwrap();
             let prev_freed = std::mem::take(&mut sh.pending_free[1]);
             for b in prev_freed {
-                sh.bitmap
-                    .clear(b)
+                sh.space
+                    .release(b)
                     .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
             }
             sh.pending_free[1] = std::mem::take(&mut sh.pending_free[0]);
@@ -2598,7 +2598,7 @@ impl Fs {
         self.shared
             .lock()
             .unwrap()
-            .bitmap
+            .bitmap()
             .set(block)
             .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))
             .unwrap();
@@ -2671,7 +2671,7 @@ impl Fs {
         // Exclude them from the unreachable check.
         for b in 0..self.sb.block_count {
             if !sh
-                .bitmap
+                .bitmap()
                 .test(b)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
             {
@@ -2688,7 +2688,7 @@ impl Fs {
         }
         for &b in &reachable {
             if !sh
-                .bitmap
+                .bitmap()
                 .test(b)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
             {
@@ -2760,13 +2760,13 @@ impl Fs {
                 .collect();
             for b in reserved..self.sb.block_count {
                 if sh
-                    .bitmap
+                    .bitmap()
                     .test(b)
                     .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
                     && !reachable.contains(&b)
                     && !deferred.contains(&b)
                 {
-                    sh.bitmap
+                    sh.bitmap()
                         .clear(b)
                         .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
                     reclaimed += 1;
@@ -2783,7 +2783,7 @@ impl Fs {
             .shared
             .lock()
             .unwrap()
-            .bitmap
+            .space
             .alloc()
             .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
             .ok_or(FsError::NoSpace)?;
@@ -2797,13 +2797,13 @@ impl Fs {
         let blk = {
             let mut sh = self.shared.lock().unwrap();
             if sh
-                .bitmap
+                .space
                 .alloc_at(hint)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
             {
                 hint
             } else {
-                sh.bitmap
+                sh.space
                     .alloc()
                     .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
                     .ok_or(FsError::NoSpace)?

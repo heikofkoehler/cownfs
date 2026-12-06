@@ -15,5 +15,6 @@ pub mod checksum;
 pub mod crash_enum;
 pub mod engine;
 pub mod lease;
+pub mod space;
 pub mod store;
 pub mod superblock;
