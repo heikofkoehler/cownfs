@@ -73,7 +73,8 @@ services:
   cownfs-obj: &objserver
     image: cownfs-e2e-server
     hostname: obj-node-1
-    command: ["--grace-period-secs", "0"]
+    # Short GC delays so the space-reclamation step sees deletions.
+    command: ["--grace-period-secs", "0", "--gc-delay-secs", "2"]
     depends_on: { rustfs-init: { condition: service_completed_successfully } }
     environment: &objenv
       COWNFS_IMAGE: s3://cownfs-test/e2e-${COWNFS_RUN:-0}/vol1

@@ -12,14 +12,18 @@
 //! [`FsError::Fenced`] from its next commit, and every later mutation
 //! fails the same way.
 
+use std::collections::HashSet;
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Instant;
 
 use cownfs_core::engine::{Fs, FsError};
 use cownfs_core::space::BumpSpace;
 use cownfs_core::store::StoreError;
 use cownfs_core::volume::{RootState, SinkError, VolumeSink, VolumeState};
 
+use crate::gc::{self, GcPolicy, OrphanClock};
 use crate::keys::VolumeKeys;
 use crate::manifest::{CommitError, Manifest, ManifestLog, TreeRoot};
 use crate::segment::SegmentDevice;
@@ -116,13 +120,76 @@ pub fn manifest_from_state(base: &Manifest, st: &VolumeState) -> Manifest {
 pub struct ObjectVolume {
     log: ManifestLog,
     dev: Arc<SegmentDevice>,
+    bucket: Arc<dyn Bucket>,
+    keys: VolumeKeys,
     /// The last manifest this node committed, or (before generation 1
     /// exists) the genesis template.
     last: Mutex<Manifest>,
     created: Mutex<bool>,
+    gc: Arc<GcState>,
+}
+
+/// GC bookkeeping shared with the background delete threads.
+struct GcState {
+    policy: Mutex<GcPolicy>,
+    /// Intent keys whose delete succeeded.
+    deleted: Mutex<HashSet<String>>,
+    /// Intent keys handed to a delete thread and not yet confirmed.
+    scheduled: Mutex<HashSet<String>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    orphans: Mutex<OrphanClock>,
+    last_orphan_scan: Mutex<Option<Instant>>,
+    /// Generations known to this owner and when it first knew them
+    /// (for manifest trimming), ascending.
+    known: Mutex<Vec<(u64, Instant)>>,
+    last_commit: Mutex<Instant>,
+}
+
+impl GcState {
+    fn new(head: u64) -> Self {
+        let now = Instant::now();
+        Self {
+            policy: Mutex::new(GcPolicy::default()),
+            deleted: Mutex::new(HashSet::new()),
+            scheduled: Mutex::new(HashSet::new()),
+            workers: Mutex::new(Vec::new()),
+            orphans: Mutex::new(OrphanClock::default()),
+            last_orphan_scan: Mutex::new(None),
+            // Older generations count as first seen now: their age
+            // starts when this owner arrives.
+            known: Mutex::new(if head > 0 { vec![(head, now)] } else { vec![] }),
+            last_commit: Mutex::new(now),
+        }
+    }
+
+    fn spawn(&self, f: impl FnOnce() + Send + 'static) {
+        let mut w = self.workers.lock().unwrap();
+        w.retain(|h| !h.is_finished());
+        w.push(std::thread::spawn(f));
+    }
 }
 
 impl ObjectVolume {
+    fn new(
+        log: ManifestLog,
+        dev: Arc<SegmentDevice>,
+        bucket: Arc<dyn Bucket>,
+        keys: VolumeKeys,
+        last: Manifest,
+        created: bool,
+    ) -> Arc<Self> {
+        let head = if created { last.generation } else { 0 };
+        Arc::new(Self {
+            log,
+            dev,
+            bucket,
+            keys,
+            last: Mutex::new(last),
+            created: Mutex::new(created),
+            gc: Arc::new(GcState::new(head)),
+        })
+    }
+
     /// The manifest this node committed last.
     pub fn last_manifest(&self) -> Manifest {
         self.last.lock().unwrap().clone()
@@ -131,32 +198,220 @@ impl ObjectVolume {
     pub fn device(&self) -> &Arc<SegmentDevice> {
         &self.dev
     }
+
+    pub fn gc_policy(&self) -> GcPolicy {
+        self.gc.policy.lock().unwrap().clone()
+    }
+
+    pub fn set_gc_policy(&self, policy: GcPolicy) {
+        *self.gc.policy.lock().unwrap() = policy;
+    }
+
+    /// Wait for the background deletes started so far.
+    pub fn wait_gc(&self) {
+        let workers: Vec<JoinHandle<()>> = std::mem::take(&mut *self.gc.workers.lock().unwrap());
+        for w in workers {
+            let _ = w.join();
+        }
+    }
+
+    /// Start deleting the committed intent's keys that are neither
+    /// confirmed nor already in flight.
+    fn schedule_deletes(&self, intent: &[String]) {
+        let todo: Vec<String> = {
+            let deleted = self.gc.deleted.lock().unwrap();
+            let mut scheduled = self.gc.scheduled.lock().unwrap();
+            intent
+                .iter()
+                .filter(|k| !deleted.contains(*k) && scheduled.insert((*k).clone()))
+                .cloned()
+                .collect()
+        };
+        if todo.is_empty() {
+            return;
+        }
+        let bucket = Arc::clone(&self.bucket);
+        let gc = Arc::clone(&self.gc);
+        self.gc.spawn(move || {
+            for k in todo {
+                let ok = bucket.delete(&k).is_ok();
+                gc.scheduled.lock().unwrap().remove(&k);
+                if ok {
+                    gc.deleted.lock().unwrap().insert(k);
+                }
+            }
+        });
+    }
+
+    /// List the bucket for orphan segments and delete those seen for
+    /// the GC delay. Returns how many were deleted.
+    pub fn sweep_orphans(&self) -> io::Result<u64> {
+        let m = self.last_manifest();
+        let listing = self.bucket.list_after(&self.keys.seg_root(), None)?;
+        let found: Vec<String> = gc::orphans(&m, &self.keys, &listing).cloned().collect();
+        let delay = self.gc_policy().min_delay;
+        let ripe = self.gc.orphans.lock().unwrap().ripe(&found, delay);
+        let mut n = 0;
+        for k in ripe {
+            self.bucket.delete(&k)?;
+            self.gc.orphans.lock().unwrap().forget(&k);
+            n += 1;
+        }
+        *self.gc.last_orphan_scan.lock().unwrap() = Some(Instant::now());
+        Ok(n)
+    }
+
+    /// Trim manifests the policy no longer keeps. Returns how many.
+    pub fn trim_manifests(&self) -> io::Result<u64> {
+        let head = self.last_manifest().generation;
+        let policy = self.gc_policy();
+        let bound = gc::trim_bound(head, &self.gc.known.lock().unwrap(), &policy);
+        if bound <= 1 {
+            return Ok(0);
+        }
+        let n = self.log.trim_below(bound)?;
+        self.gc.known.lock().unwrap().retain(|&(g, _)| g >= bound);
+        Ok(n)
+    }
+
+    /// Background housekeeping after a commit: orphan scan and
+    /// manifest trimming, at most once per scan interval.
+    fn maybe_housekeep(self: &Arc<Self>) {
+        let interval = self.gc_policy().orphan_scan_interval;
+        {
+            let mut last = self.gc.last_orphan_scan.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < interval) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let me = Arc::clone(self);
+        self.gc.spawn(move || {
+            let _ = me.sweep_orphans();
+            let _ = me.trim_manifests();
+        });
+    }
+
+    /// Run orphan sweeps and manifest trimming every scan interval in a
+    /// background thread, also while the volume is idle (servers). The
+    /// thread ends when the volume is dropped.
+    pub fn start_gc_thread(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        std::thread::spawn(move || loop {
+            let interval = match weak.upgrade() {
+                Some(v) => v.gc_policy().orphan_scan_interval,
+                None => return,
+            };
+            std::thread::sleep(interval.max(std::time::Duration::from_millis(100)));
+            let Some(v) = weak.upgrade() else { return };
+            let due =
+                v.gc.last_orphan_scan
+                    .lock()
+                    .unwrap()
+                    .is_none_or(|t| t.elapsed() >= interval);
+            if due {
+                let _ = v.sweep_orphans();
+                let _ = v.trim_manifests();
+            }
+        });
+    }
+
+    /// Delete the keys of the head's GC intent (a restarted or new
+    /// owner resuming a crashed owner's deletion list).
+    fn resume_intent(&self) {
+        let keys = self.last_manifest().gc_intent.keys;
+        self.schedule_deletes(&keys);
+    }
 }
 
-impl VolumeSink for ObjectVolume {
+/// The sink handed to the engine: an [`ObjectVolume`] behind an `Arc`,
+/// so a commit can start background GC work that outlives it.
+struct Sink(Arc<ObjectVolume>);
+
+impl VolumeSink for Sink {
     fn seal_below(&self, boundary: u64) -> io::Result<()> {
-        self.dev.seal_below(boundary)
+        self.0.dev.seal_below(boundary)
     }
 
     fn commit(&self, st: &VolumeState) -> Result<(), SinkError> {
-        let mut last = self.last.lock().unwrap();
-        let mut created = self.created.lock().unwrap();
-        let next = manifest_from_state(&last, st);
-        let res = if *created {
-            self.log.commit(&last, &next)
-        } else {
-            self.log.create(&next)
-        };
-        match res {
-            Ok(()) => {
-                *last = next;
-                *created = true;
-                Ok(())
+        let me = &self.0;
+        let policy = me.gc_policy();
+        let intent = {
+            let mut last = me.last.lock().unwrap();
+            let mut created = me.created.lock().unwrap();
+            let mut next = manifest_from_state(&last, st);
+            let confirmed = me.gc.deleted.lock().unwrap().clone();
+            gc::plan_commit(
+                &last,
+                &mut next,
+                &me.keys,
+                &policy,
+                gc::now_secs(),
+                &confirmed,
+            );
+            let stalled =
+                me.gc.last_commit.lock().unwrap().elapsed() >= policy.manifest_min_age / 2;
+            let res = if *created {
+                me.log.commit(&last, &next)
+            } else {
+                me.log.create(&next)
+            };
+            match res {
+                Ok(()) => {}
+                Err(CommitError::Fenced) => return Err(SinkError::Fenced),
+                Err(CommitError::Io(e)) => return Err(SinkError::Io(e)),
             }
-            Err(CommitError::Fenced) => Err(SinkError::Fenced),
-            Err(CommitError::Io(e)) => Err(SinkError::Io(e)),
+            // A stalled owner's create can succeed on a generation that
+            // was committed by another owner and trimmed since. Trimming
+            // goes lowest first, so if our previous generation still
+            // exists, nobody took the new one.
+            if *created && stalled {
+                match me.log.get(last.generation) {
+                    Ok(Some(prev)) if prev == *last => {}
+                    Ok(_) => return Err(SinkError::Fenced),
+                    Err(e) => return Err(SinkError::Io(e)),
+                }
+            }
+            // Confirmed deletes that left the intent are done with.
+            me.gc
+                .deleted
+                .lock()
+                .unwrap()
+                .retain(|k| next.gc_intent.keys.contains(k));
+            *last = next;
+            *created = true;
+            *me.gc.last_commit.lock().unwrap() = Instant::now();
+            me.gc
+                .known
+                .lock()
+                .unwrap()
+                .push((last.generation, Instant::now()));
+            last.gc_intent.keys.clone()
+        };
+        me.schedule_deletes(&intent);
+        me.maybe_housekeep();
+        Ok(())
+    }
+
+    fn wants_commit(&self, deferred_pending: bool) -> bool {
+        let me = &self.0;
+        if !*me.created.lock().unwrap() {
+            return false;
+        }
+        let policy = me.gc_policy();
+        if me.gc.last_commit.lock().unwrap().elapsed() < policy.idle_commit_interval {
+            return false;
+        }
+        deferred_pending || {
+            let last = me.last.lock().unwrap();
+            let deleted = me.gc.deleted.lock().unwrap();
+            gc::has_ripe_work(&last, &policy, gc::now_secs(), &deleted)
         }
     }
+}
+
+fn keys_for(root: &str, vol_id: &str) -> Result<VolumeKeys, FsError> {
+    VolumeKeys::new(root, vol_id).map_err(io_err)
 }
 
 /// A new random volume uuid.
@@ -220,15 +475,17 @@ pub fn create_volume(
         SegmentDevice::for_manifest(Arc::clone(&bucket), keys, &genesis, VOLUME_BLOCK_LIMIT)
             .map_err(io_err)?,
     );
-    let sink = Arc::new(ObjectVolume {
+    let sink = ObjectVolume::new(
         log,
-        dev: Arc::clone(&dev),
-        last: Mutex::new(genesis.clone()),
-        created: Mutex::new(false),
-    });
+        Arc::clone(&dev),
+        Arc::clone(&bucket),
+        keys_for(root, vol_id)?,
+        genesis.clone(),
+        false,
+    );
     let fs = Fs::format_volume(
         dev,
-        Arc::clone(&sink) as Arc<dyn VolumeSink>,
+        Arc::new(Sink(Arc::clone(&sink))) as Arc<dyn VolumeSink>,
         genesis.uuid,
         genesis.segment_blocks as u64,
         logical_size_blocks,
@@ -256,13 +513,20 @@ pub fn open_volume(
             .map_err(io_err)?,
     );
     let state = state_from_manifest(&m).map_err(io_err)?;
-    let sink = Arc::new(ObjectVolume {
+    let sink = ObjectVolume::new(
         log,
-        dev: Arc::clone(&dev),
-        last: Mutex::new(m),
-        created: Mutex::new(true),
-    });
-    let fs = Fs::open_volume(dev, Some(Arc::clone(&sink) as Arc<dyn VolumeSink>), &state)?;
+        Arc::clone(&dev),
+        Arc::clone(&bucket),
+        keys_for(root, vol_id)?,
+        m,
+        true,
+    );
+    let fs = Fs::open_volume(
+        dev,
+        Some(Arc::new(Sink(Arc::clone(&sink))) as Arc<dyn VolumeSink>),
+        &state,
+    )?;
+    sink.resume_intent();
     Ok((fs, sink))
 }
 

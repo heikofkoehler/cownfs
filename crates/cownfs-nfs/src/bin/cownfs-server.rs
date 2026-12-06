@@ -12,7 +12,7 @@ use cownfs_nfs::server;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: cownfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... <image> [addr]");
+        eprintln!("usage: cownfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] <image|s3://bucket/[root/]volume> [addr]");
         std::process::exit(1);
     }
     let read_only = args.iter().any(|a| a == "--read-only");
@@ -158,6 +158,14 @@ fn main() {
             Some((u.parse().ok()?, b.parse().ok()?))
         })
         .collect();
+    // --gc-delay-secs <s>: object volumes only; GC delays (default 60s
+    // for segments, 600s for manifests). For tests.
+    let gc_delay_arg = args
+        .iter()
+        .position(|a| a == "--gc-delay-secs")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let gc_delay_secs: Option<u64> = gc_delay_arg.as_deref().and_then(|s| s.parse().ok());
     let positional: Vec<&String> = args[1..]
         .iter()
         .filter(|a| {
@@ -178,6 +186,7 @@ fn main() {
                 && *a != "--overflow-addr"
                 && *a != "--state-wal"
                 && *a != "--quota"
+                && *a != "--gc-delay-secs"
         })
         .collect();
     // Remove the option values from positionals.
@@ -201,6 +210,7 @@ fn main() {
                 && Some(*a) != max_clients_arg.as_ref()
                 && Some(*a) != overflow_addr.as_ref()
                 && Some(*a) != state_wal_path.as_ref()
+                && Some(*a) != gc_delay_arg.as_ref()
                 && !quota_args.iter().any(|q| *a == q)
         })
         .collect();
@@ -223,7 +233,7 @@ fn main() {
     // A read-only server takes no exclusive lock, so it can serve an image
     // that a primary or replication receiver holds open for writing.
     let mut fs = match &volume_uri {
-        Some(uri) => open_object_volume(uri, read_only, node_id.as_deref()),
+        Some(uri) => open_object_volume(uri, read_only, node_id.as_deref(), gc_delay_secs),
         None => if read_only {
             Fs::open_read_only(image)
         } else {
@@ -521,6 +531,7 @@ fn open_object_volume(
     uri: &cownfs_object::VolumeUri,
     read_only: bool,
     node_id: Option<&str>,
+    gc_delay_secs: Option<u64>,
 ) -> Fs {
     let bucket = cownfs_object::uri::connect(uri).unwrap_or_else(|e| {
         eprintln!("error: connect {uri}: {e}");
@@ -553,6 +564,18 @@ fn open_object_volume(
                 "took over {uri} as '{node}': generation {} epoch {}",
                 m.generation, m.epoch
             );
+            if let Some(secs) = gc_delay_secs {
+                // Tests: one knob for every GC delay and interval.
+                let d = std::time::Duration::from_secs(secs);
+                sink.set_gc_policy(cownfs_object::GcPolicy {
+                    min_delay: d,
+                    orphan_scan_interval: d,
+                    manifest_min_age: d,
+                    ..cownfs_object::GcPolicy::default()
+                });
+                eprintln!("gc delay {secs}s");
+            }
+            sink.start_gc_thread();
             fs
         }
         Err(e) => {

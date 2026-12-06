@@ -117,6 +117,20 @@ impl VolumeKeys {
         format!("{}/seg/{epoch:08x}/{segno:016x}", self.base)
     }
 
+    /// `(epoch, segno)` of a segment key of this volume, or `None` for
+    /// anything else (overrides written by compaction, junk).
+    pub fn parse_segment(&self, key: &str) -> Option<(u64, u64)> {
+        let rest = key.strip_prefix(&self.seg_root())?.strip_prefix('/')?;
+        let (epoch, segno) = rest.split_once('/')?;
+        if epoch.len() != 8 || segno.len() != 16 {
+            return None;
+        }
+        Some((
+            u64::from_str_radix(epoch, 16).ok()?,
+            u64::from_str_radix(segno, 16).ok()?,
+        ))
+    }
+
     pub fn pins_dir(&self) -> String {
         format!("{}/pins", self.base)
     }

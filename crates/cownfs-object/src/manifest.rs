@@ -54,6 +54,7 @@ const TAG_DEFERRED_FREE: u16 = 7 | TAG_WRITE_CRITICAL;
 const TAG_GC_INTENT: u16 = 8 | TAG_WRITE_CRITICAL;
 const TAG_QUOTA: u16 = 9 | TAG_WRITE_CRITICAL;
 const TAG_SUCCESSOR: u16 = 10 | TAG_WRITE_CRITICAL;
+const TAG_DEAD_SEGMENTS: u16 = 11 | TAG_WRITE_CRITICAL;
 
 /// Blocks per segment unless a volume is formatted otherwise (2 MiB).
 pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
@@ -101,6 +102,18 @@ pub struct GcIntent {
     pub keys: Vec<String>,
 }
 
+/// A segment with no live blocks, waiting for its deletion to become
+/// safe (see [`crate::gc`]). `died_gen` is the first generation whose
+/// manifest has no live block in it; older generations may still
+/// reference it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeadSegment {
+    pub segno: u64,
+    pub died_gen: u64,
+    /// Wall-clock seconds when it died (for the GC delay).
+    pub died_secs: u64,
+}
+
 /// One volume manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -129,6 +142,8 @@ pub struct Manifest {
     /// generation, `[1]` in the previous one.
     pub deferred_free: [Vec<u64>; 2],
     pub gc_intent: GcIntent,
+    /// Sorted by segno, unique; none of them has live blocks.
+    pub dead_segments: Vec<DeadSegment>,
     // --- POSIX rules the design adds
     /// Highest timestamp (ns since the epoch) the volume has issued.
     pub ts_high_water_ns: u64,
@@ -168,6 +183,7 @@ impl Manifest {
             overrides: Vec::new(),
             deferred_free: [Vec::new(), Vec::new()],
             gc_intent: GcIntent::default(),
+            dead_segments: Vec::new(),
             ts_high_water_ns: 0,
             change_counter: 0,
             logical_size_blocks,
@@ -261,6 +277,23 @@ impl Manifest {
         for w in self.seg_live.windows(2) {
             if w[1].0 <= w[0].0 {
                 return Err(format!("segment live counts out of order at {}", w[1].0));
+            }
+        }
+        for w in self.dead_segments.windows(2) {
+            if w[1].segno <= w[0].segno {
+                return Err(format!("dead segments out of order at {}", w[1].segno));
+            }
+        }
+        for d in &self.dead_segments {
+            if d.died_gen > self.generation {
+                return Err(format!("segment {} died in a future generation", d.segno));
+            }
+            if self
+                .seg_live
+                .binary_search_by_key(&d.segno, |l| l.0)
+                .is_ok()
+            {
+                return Err(format!("dead segment {} has live blocks", d.segno));
             }
         }
         Ok(())
@@ -382,6 +415,17 @@ impl Manifest {
                 s.str(k);
             }
             section(&mut body, TAG_GC_INTENT, s);
+        }
+
+        if !self.dead_segments.is_empty() {
+            let mut s = W::default();
+            s.u32(self.dead_segments.len() as u32);
+            for d in &self.dead_segments {
+                s.u64(d.segno);
+                s.u64(d.died_gen);
+                s.u64(d.died_secs);
+            }
+            section(&mut body, TAG_DEAD_SEGMENTS, s);
         }
 
         if !self.quota_usage.is_empty() {
@@ -526,6 +570,16 @@ impl Manifest {
                 }
                 TAG_SUCCESSOR => {
                     m.successor = Some(s.str()?);
+                }
+                TAG_DEAD_SEGMENTS => {
+                    let n = s.count(24)?;
+                    for _ in 0..n {
+                        m.dead_segments.push(DeadSegment {
+                            segno: s.u64()?,
+                            died_gen: s.u64()?,
+                            died_secs: s.u64()?,
+                        });
+                    }
                 }
                 unknown if unknown & TAG_READ_CRITICAL != 0 => {
                     return Err(bad(&format!(
@@ -729,6 +783,11 @@ impl ManifestLog {
         Ok(next)
     }
 
+    /// Delete manifests below generation `gen`, lowest first.
+    pub fn trim_below(&self, gen: u64) -> io::Result<u64> {
+        self.log.trim_below(gen)
+    }
+
     fn append(&self, m: &Manifest) -> Result<(), CommitError> {
         m.validate().map_err(|e| CommitError::Io(bad(&e)))?;
         match self.log.append(m.generation, &m.encode()) {
@@ -799,6 +858,18 @@ mod tests {
             decided_gen: 40,
             keys: vec!["a".into(), "b".into()],
         };
+        m.dead_segments = vec![
+            DeadSegment {
+                segno: 1,
+                died_gen: 41,
+                died_secs: 1_700_000_000,
+            },
+            DeadSegment {
+                segno: 2,
+                died_gen: 40,
+                died_secs: 1_700_000_001,
+            },
+        ];
         m.ts_high_water_ns = 1_700_000_000_000_000_000;
         m.change_counter = 12345;
         m.blocks_in_use = 4000;

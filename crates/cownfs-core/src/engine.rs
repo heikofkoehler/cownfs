@@ -690,6 +690,9 @@ pub struct Fs {
     /// Object volume: another node won a generation. Every later
     /// mutation and commit fails with [`FsError::Fenced`].
     volume_fenced: std::sync::atomic::AtomicBool,
+    /// Object volume: blocks were released after the last manifest was
+    /// staged, so the in-memory space map is ahead of it.
+    volume_released: std::sync::atomic::AtomicBool,
     /// Object volume: the space map and deferred-free queues captured
     /// at the `commit_async` seal point; the next `prepare_sync`
     /// persists them with the roots flushed at that point.
@@ -1087,6 +1090,7 @@ impl Fs {
             commit_mutex: std::sync::Mutex::new(()),
             volume: None,
             volume_fenced: std::sync::atomic::AtomicBool::new(false),
+            volume_released: std::sync::atomic::AtomicBool::new(false),
             staged_space: std::sync::Mutex::new(None),
             ts_hwm: std::sync::atomic::AtomicU64::new(0),
             change_counter: std::sync::atomic::AtomicU64::new(0),
@@ -1914,6 +1918,24 @@ impl Fs {
         self.volume_fenced.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// An idle object volume with GC work pending (see
+    /// [`crate::volume::VolumeSink::wants_commit`]).
+    fn volume_wants_commit(&self) -> bool {
+        let Some(sink) = &self.volume else {
+            return false;
+        };
+        // Blocks released after the last manifest was staged are only
+        // in memory; the next manifest records them.
+        let deferred_pending = self
+            .volume_released
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || {
+                let sh = self.shared.lock().unwrap();
+                sh.pending_free.iter().any(|q| !q.is_empty())
+            };
+        sink.wants_commit(deferred_pending)
+    }
+
     fn volume_kind(&self) -> bool {
         self.shared.lock().unwrap().space.bump().is_some()
     }
@@ -1988,6 +2010,8 @@ impl Fs {
         ];
         let (boundary, space, deferred) = {
             let mut sh = self.shared.lock().unwrap();
+            self.volume_released
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             let deferred = sh.pending_free.clone();
             let bump = sh
                 .space
@@ -2517,6 +2541,9 @@ impl Fs {
         // N3: fencing — check here too, in case commit_async was bypassed
         // or the lease was lost between commit_async and prepare_sync.
         self.check_fenced()?;
+        if !self.txg.state.lock().unwrap().dirty && self.volume_wants_commit() {
+            self.mark_txg_dirty();
+        }
         if !self.txg.state.lock().unwrap().dirty {
             let mut t = self.txg.state.lock().unwrap();
             // The closed txg is empty, so it is vacuously durable. Advance
@@ -2689,6 +2716,10 @@ impl Fs {
         {
             let mut sh = self.shared.lock().unwrap();
             let prev_freed = std::mem::take(&mut sh.pending_free[1]);
+            if !prev_freed.is_empty() {
+                self.volume_released
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             for b in prev_freed {
                 sh.space
                     .release(b)

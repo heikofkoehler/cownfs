@@ -91,6 +91,40 @@ if [[ $OBJECT -eq 1 ]]; then
   step "obj: healthy after restart"          "${DC[@]}" --profile object up -d --wait cownfs-obj
   step "obj: data survives restart"          oclient client-a verify ob-$RUN
 
+  # --- space reclamation (plan 2a) -------------------------------------
+  # Segment objects come back to a bound after files are deleted, and the
+  # orphans of a killed commit disappear after the GC delay.
+  objstat() {  # prints "<objects> <live> <pending> <unreferenced>"
+    "${DC[@]}" --profile object run --rm --no-deps --entrypoint cownfs-fsck cownfs-obj \
+      "s3://cownfs-test/e2e-$RUN/vol1" 2>/dev/null \
+      | sed -n 's/^segments: objects=\([0-9]*\) live=\([0-9]*\) pending_gc=\([0-9]*\) unreferenced=\([0-9]*\)/\1 \2 \3 \4/p'
+  }
+  reclaimed() {  # reclaimed <max objects>: wait up to 90s for the bound
+    local st
+    for i in $(seq 1 30); do
+      st=$(objstat); echo "segments (objects live pending unreferenced): $st"
+      read -r o _ p u <<<"$st"
+      [[ -n "$o" && $o -le $1 && $p -eq 0 && $u -eq 0 ]] && return 0
+      sleep 3
+    done; return 1
+  }
+  read -r O0 _ <<<"$(objstat)"
+  echo "segments before fill: $O0"
+  step "obj: fill 96 MiB"                    oclient client-a fill big-$RUN 96
+  read -r O1 _ <<<"$(objstat)"
+  echo "segments after fill: $O1"
+  step "obj: fill added segments" test "${O1:-0}" -ge $(( ${O0:-0} + 40 ))
+  step "obj: delete it"                      oclient client-a remove big-$RUN
+  step "obj: segments reclaimed"             reclaimed $(( ${O0:-0} + 8 ))
+  step "obj: kill -9 the owner mid-write" bash -c '
+    '"${DC[*]}"' --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-obj client-b write ok-'"$RUN"' & pw=$!
+    sleep 4
+    '"${DC[*]}"' --profile object kill -s KILL cownfs-obj
+    '"${DC[*]}"' --profile object up -d --wait cownfs-obj
+    wait $pw'
+  step "obj: tree written across the crash is intact" oclient client-a verify ok-$RUN
+  step "obj: no garbage left after the delay" reclaimed 100000
+
   # --- commit race: a second node takes the volume over -----------------
   step "obj: second node takes over" "${DC[@]}" --profile object up -d --wait --no-deps cownfs-obj2
   step "obj: old owner commits and is fenced" bash -c '
