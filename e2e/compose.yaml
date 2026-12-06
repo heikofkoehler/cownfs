@@ -90,6 +90,11 @@ services:
     restart: "no"
     profiles: [object]
 
+  cownfs-ro:                  # read replica: follows the owner's commits
+    <<: *objserver
+    hostname: obj-replica
+    command: ["--read-only", "--grace-period-secs", "0"]
+
   cownfs-obj2:                # started only by the commit-race step
     <<: *objserver
     hostname: obj-node-2

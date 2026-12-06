@@ -374,4 +374,11 @@ impl crate::Bucket for S3Bucket {
             Err(e) => Err(io::Error::other(e)),
         }
     }
+
+    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+        self.rt
+            .block_on(self.store.put(&ObjPath::from(key), PutPayload::from(data)))
+            .map(|_| ())
+            .map_err(io::Error::other)
+    }
 }

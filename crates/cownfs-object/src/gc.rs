@@ -28,7 +28,9 @@
 //!   (trimming is lowest first, so if it does, the new one was never
 //!   taken).
 //!
-//! Pins (readers holding an older generation) come in step 2b.
+//! Pins (step 2b, [`crate::pins`]): a segment that died in generation
+//! `d` is kept while a live pin names a generation below `d`, and no
+//! manifest at or above the lowest pin is trimmed.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -95,7 +97,8 @@ pub(crate) fn now_secs() -> u64 {
 /// - Segments that died since `prev` join `dead_segments`.
 /// - `gc_intent` keeps the keys of `prev`'s intent whose delete has not
 ///   been confirmed (`deleted`), plus the dead segments that became
-///   deletable, which leave `dead_segments`.
+///   deletable, which leave `dead_segments`. `min_pin` is the lowest
+///   generation a live reader holds.
 pub fn plan_commit(
     prev: &Manifest,
     next: &mut Manifest,
@@ -103,6 +106,7 @@ pub fn plan_commit(
     policy: &GcPolicy,
     now_secs: u64,
     deleted: &HashSet<String>,
+    min_pin: Option<u64>,
 ) {
     let sb = next.segment_blocks as u64;
     let live: HashSet<u64> = next.seg_live.iter().map(|&(s, _)| s).collect();
@@ -143,7 +147,8 @@ pub fn plan_commit(
     let min_delay = policy.min_delay.as_secs();
     dead.retain(|d| {
         let ripe = d.died_gen + policy.min_generations.max(2) <= next.generation
-            && now_secs.saturating_sub(d.died_secs) >= min_delay;
+            && now_secs.saturating_sub(d.died_secs) >= min_delay
+            && min_pin.is_none_or(|p| p >= d.died_gen);
         if ripe {
             if let Some(key) = next.segment_key(keys, d.segno) {
                 intent.push(key);
@@ -163,18 +168,19 @@ pub fn plan_commit(
     };
 }
 
-/// Does an idle volume need a commit to make GC progress?
+/// Does an idle volume need a commit to make GC progress? `min_pin` as
+/// last seen: a segment a reader holds waits for the pin to move.
 pub fn has_ripe_work(
     last: &Manifest,
     policy: &GcPolicy,
     now_secs: u64,
     deleted: &HashSet<String>,
+    min_pin: Option<u64>,
 ) -> bool {
     let min_delay = policy.min_delay.as_secs();
-    last.dead_segments
-        .iter()
-        .any(|d| now_secs.saturating_sub(d.died_secs) >= min_delay)
-        || last.gc_intent.keys.iter().any(|k| deleted.contains(k))
+    last.dead_segments.iter().any(|d| {
+        now_secs.saturating_sub(d.died_secs) >= min_delay && min_pin.is_none_or(|p| p >= d.died_gen)
+    }) || last.gc_intent.keys.iter().any(|k| deleted.contains(k))
 }
 
 /// Segment keys in `listing` (every key under the volume's `seg/`) that
@@ -239,9 +245,15 @@ impl OrphanClock {
 }
 
 /// Generations below which manifests may be trimmed: at most
-/// `head - keep`, and only generations this owner has known for
-/// `min_age` (`known` lists (generation, first seen) ascending).
-pub fn trim_bound(head: u64, known: &[(u64, Instant)], policy: &GcPolicy) -> u64 {
+/// `head - keep`, never at or above the lowest pin, and only
+/// generations this owner has known for `min_age` (`known` lists
+/// (generation, first seen) ascending).
+pub fn trim_bound(
+    head: u64,
+    known: &[(u64, Instant)],
+    policy: &GcPolicy,
+    min_pin: Option<u64>,
+) -> u64 {
     let by_count = head.saturating_sub(policy.keep_manifests);
     let now = Instant::now();
     let by_age = known
@@ -250,7 +262,7 @@ pub fn trim_bound(head: u64, known: &[(u64, Instant)], policy: &GcPolicy) -> u64
         .map(|&(g, _)| g + 1)
         .last()
         .unwrap_or(0);
-    by_count.min(by_age)
+    by_count.min(by_age).min(min_pin.unwrap_or(u64::MAX))
 }
 
 /// The bucket's segment objects against a manifest (fsck, tests).
@@ -336,7 +348,7 @@ mod tests {
         let mut next = prev.next();
         next.next_block = 16;
         next.seg_live = vec![(0, 4), (2, 1)]; // 1 died, 3 written and freed
-        plan_commit(&prev, &mut next, &k, &policy, 100, &HashSet::new());
+        plan_commit(&prev, &mut next, &k, &policy, 100, &HashSet::new(), None);
         let dead: Vec<u64> = next.dead_segments.iter().map(|d| d.segno).collect();
         assert_eq!(dead, vec![1, 3]);
         assert!(next.gc_intent.keys.is_empty());
@@ -344,29 +356,54 @@ mod tests {
 
         // Two generations later but too early: nothing.
         let mut a = next.next();
-        plan_commit(&next, &mut a, &k, &policy, 105, &HashSet::new());
+        plan_commit(&next, &mut a, &k, &policy, 105, &HashSet::new(), None);
         let mut b = a.next();
-        plan_commit(&a, &mut b, &k, &policy, 105, &HashSet::new());
+        plan_commit(&a, &mut b, &k, &policy, 105, &HashSet::new(), None);
         assert!(b.gc_intent.keys.is_empty());
-        assert!(has_ripe_work(&b, &policy, 110, &HashSet::new()));
-        assert!(!has_ripe_work(&b, &policy, 105, &HashSet::new()));
+        assert!(has_ripe_work(&b, &policy, 110, &HashSet::new(), None));
+        assert!(!has_ripe_work(&b, &policy, 105, &HashSet::new(), None));
         // After the delay: both go to the intent and leave the dead list.
         let mut c = b.next();
-        plan_commit(&b, &mut c, &k, &policy, 110, &HashSet::new());
+        plan_commit(&b, &mut c, &k, &policy, 110, &HashSet::new(), None);
         assert!(c.dead_segments.is_empty());
         assert_eq!(c.gc_intent.keys, vec![k.segment(1, 1), k.segment(1, 3)]);
         assert_eq!(c.gc_intent.decided_gen, c.generation);
         // Unconfirmed deletes stay in the intent; confirmed ones leave.
         let mut d = c.next();
         let done: HashSet<String> = [k.segment(1, 1)].into_iter().collect();
-        plan_commit(&c, &mut d, &k, &policy, 111, &done);
+        plan_commit(&c, &mut d, &k, &policy, 111, &done, None);
         assert_eq!(d.gc_intent.keys, vec![k.segment(1, 3)]);
         assert!(has_ripe_work(
             &d,
             &policy,
             111,
-            &[k.segment(1, 3)].into_iter().collect()
+            &[k.segment(1, 3)].into_iter().collect(),
+            None
         ));
+    }
+
+    #[test]
+    fn a_pin_holds_segments_that_died_after_it() {
+        let k = keys();
+        let policy = GcPolicy::eager();
+        let mut prev = base();
+        prev.generation = 5;
+        prev.next_block = 8;
+        prev.seg_live = vec![(0, 4), (1, 4)];
+        let mut next = prev.next();
+        next.seg_live = vec![(0, 4)]; // segment 1 dies in generation 6
+        plan_commit(&prev, &mut next, &k, &policy, 0, &HashSet::new(), Some(5));
+        let mut gen = next;
+        for _ in 0..3 {
+            let mut n = gen.next();
+            plan_commit(&gen, &mut n, &k, &policy, 0, &HashSet::new(), Some(5));
+            gen = n;
+        }
+        assert!(gen.gc_intent.keys.is_empty(), "pinned at 5 < 6");
+        assert!(!has_ripe_work(&gen, &policy, 0, &HashSet::new(), Some(5)));
+        let mut n = gen.next();
+        plan_commit(&gen, &mut n, &k, &policy, 0, &HashSet::new(), Some(6));
+        assert_eq!(n.gc_intent.keys, vec![k.segment(1, 1)]);
     }
 
     #[test]
@@ -401,15 +438,16 @@ mod tests {
         };
         let old = Instant::now() - Duration::from_secs(7200);
         let known: Vec<(u64, Instant)> = (1..=10).map(|g| (g, old)).collect();
-        assert_eq!(trim_bound(10, &known, &policy), 7);
+        assert_eq!(trim_bound(10, &known, &policy, None), 7);
         let mut fresh = known.clone();
         fresh[4].1 = Instant::now();
         assert_eq!(
-            trim_bound(10, &fresh, &policy),
+            trim_bound(10, &fresh, &policy, None),
             5,
             "stops at the first young one"
         );
-        assert_eq!(trim_bound(2, &known, &policy), 0);
+        assert_eq!(trim_bound(2, &known, &policy, None), 0);
+        assert_eq!(trim_bound(10, &known, &policy, Some(4)), 4, "pin");
     }
 
     #[test]

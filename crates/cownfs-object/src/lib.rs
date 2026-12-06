@@ -32,6 +32,8 @@ pub mod gc;
 pub mod keys;
 pub mod manifest;
 pub mod mem;
+pub mod pins;
+pub mod replica;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod segment;
@@ -44,6 +46,7 @@ pub use gc::GcPolicy;
 pub use keys::{ClusterKeys, VolumeKeys};
 pub use manifest::{CommitError, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};
+pub use replica::{open_replica, ReadReplica};
 #[cfg(feature = "s3")]
 pub use s3::{S3Bucket, S3ObjectDevice};
 pub use segment::{SegmentDevice, SegmentMap};

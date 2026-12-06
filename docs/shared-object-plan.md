@@ -1,6 +1,6 @@
 # Shared object storage — implementation phases
 
-Date: 2026-12-05. Status: agreed. 1a–1d merged; 1e and 2a in review.
+Date: 2026-12-05. Status: agreed. 1a–1d merged; 1e, 2a and 2b in review.
 
 Plan for [shared-object-design.md](shared-object-design.md). Each item below is
 one reviewable PR. Design phase 1 ("volume format") is too large for one
@@ -122,6 +122,16 @@ granularity expected now, to be refined when we get there.
     generation. An idle volume commits (rate-limited) while GC work is
     due. fsck audits segment objects against the manifest. The server
     runs the sweeps in a background thread (`--gc-delay-secs` for tests).
+  - 2b done as `cownfs_object::pins` and `cownfs_object::replica`. A
+    reader writes `pins/<node>` (`Bucket::put`, the one overwritten
+    object kind) naming the lowest generation it reads, with an expiry
+    (default 5 min, renewed at a third). The owner keeps a segment that
+    died after the lowest live pin and never trims a manifest at or
+    above it; a malformed pin protects everything. A `ReadReplica`
+    pins, opens the head read-only, and on refresh opens the newer
+    generation, swaps it in, then moves its pin. `cownfs-server
+    --read-only s3://…` is a replica that follows the log every second.
+    Expiry by node heartbeat comes with phase 3.
 - **3 Multi-node**: 3a heartbeats + stale-read bound `T`; 3b takeover +
   planned moves; 3c `--cluster` e2e (3 nodes, kill/pause/partition,
   ledger check).
