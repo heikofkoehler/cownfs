@@ -4467,13 +4467,17 @@ mod tests {
     use crate::btree::NodeStore;
 
     fn test_fs(blocks: u64) -> (Fs, std::path::PathBuf) {
+        // A counter, not only the clock: macOS clocks tick in
+        // microseconds, so parallel tests could pick the same name.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "cownfs-engine-test-{}-{}.img",
+            "cownfs-engine-test-{}-{}-{}.img",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let fs = Fs::format(&path, blocks).unwrap();
         (fs, path)
