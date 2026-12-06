@@ -109,6 +109,8 @@ single-digit milliseconds.
 - **Takeover**: a node creates `manifest/<gen+1>` that names itself as
   owner with `epoch+1` and the same tree roots. If it loses the race,
   someone else (the old owner or another taker) won, and it backs off.
+  A node restarting after a crash does the same for its own volumes
+  (see Crash handling).
 - **Fencing**: the previous owner's next commit fails at step 2. Safety
   needs no clocks and no lock service.
 - **Stale reads**: a replaced owner can serve cached reads until it
@@ -191,6 +193,103 @@ GC rule.
   clients reclaim. Later, the state log (`state_wal.rs`,
   `state_log.rs`) could be stored in the volume to make planned moves
   transparent.
+
+## Crash handling
+
+One rule covers every case: the newest manifest that was successfully
+created is the truth, and anything it does not reference is garbage.
+Nothing is repaired or replayed.
+
+### Volume owner crashes
+
+1. **Detection.** The node's heartbeat object stops changing. The
+   controller notices after `T` plus a margin, measured on its own
+   monotonic clock.
+2. **Reassignment.** The controller assigns each of the dead node's
+   volumes to a live node.
+3. **Takeover.** The new owner reads the newest manifest and creates
+   the next one, naming itself with `epoch+1`. The volume is exactly
+   as of the last commit.
+4. **Client recovery.** The new owner runs a grace period for the
+   volume so clients can reclaim opens and locks. The old address is
+   dead, so clients need another node's address (from `fs_locations`
+   or DNS) and are referred from there.
+
+What survives:
+
+- **Committed data.** Anything acknowledged as `FILE_SYNC` or by NFS
+  COMMIT is in a manifest.
+- **Uncommitted writes are lost.** Clients detect this through the
+  changed write verifier (R2) and resend.
+- **Crash during commit.** Segments were uploaded but the manifest was
+  not created: the commit never happened. The segments are orphans
+  under the old epoch and the new owner's GC deletes them.
+- **Crash during GC.** The deletion list is in a manifest, so the new
+  owner resumes it.
+
+### The owner is slow or partitioned, not dead
+
+The controller cannot tell this from a crash and does the same thing.
+If the old owner comes back and tries to commit, its create fails
+because that generation exists, and it stops serving the volume.
+Before that point it has already stopped serving reads, because it
+could not confirm ownership within `T`.
+
+### The same node restarts
+
+A restarted node must take a new epoch for every volume, including
+ones whose newest manifest still names it as owner. Its crashed
+incarnation may have uploaded segments above the committed high-water
+mark under the old epoch; reusing that epoch would reuse those keys.
+So "resume" and "takeover" are the same operation: create the next
+manifest with `epoch+1`.
+
+If the node restarts before the controller has reassigned its
+volumes, it reclaims them this way without waiting for `T`: no other
+node can hold them, and the conditional create settles any race with
+a takeover that is already under way. This assumes a node id belongs
+to at most one running process; starting two servers with the same
+id must be prevented (for example by a host-local lock).
+
+### Other roles
+
+- **Controller.** Volumes keep being served; the controller is not on
+  the data path. Failover and rebalancing pause until another node
+  wins the next entry in `cluster/ctl/`.
+- **Reader** (replica, backup, fsck). Its pin expires once its
+  heartbeat stops, and GC proceeds.
+- **Node serving only referrals.** No state is lost; clients use
+  another node.
+
+### Whole-cluster restart
+
+No controller and no owners are alive. The first node up wins the
+controller log and assigns volumes as nodes register heartbeats. Each
+assigned node takes a new epoch as above. No waiting for `T` is
+needed for a volume whose last owner has itself re-registered with a
+new incarnation; otherwise the normal wait applies.
+
+### Timing
+
+The outage a client sees after an owner crash is roughly
+`T` + margin + takeover + NFS grace period.
+
+| Parameter | Starting value | Notes |
+|---|---|---|
+| Heartbeat interval | 2 s | One PUT per node per interval |
+| `T` (ownership confirmation limit) | 10 s | Owner stops serving past this |
+| Margin | 5 s | Covers clock-rate drift and request latency |
+| Takeover | about 1 s | One LIST, one GET, one conditional PUT, cache warm-up |
+| Grace period | existing `--grace-period-secs` | Usually the largest term |
+
+These are starting values to be measured, not recommendations. A
+planned move skips `T` and the margin entirely.
+
+### Not covered
+
+- Client behavior during failover is untested (see Limits and risks).
+- Loss or corruption of objects by the store itself. Parent-stored
+  checksums detect it; recovery would come from replication or backup.
 
 ## Where metadata lives
 
