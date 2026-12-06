@@ -27,9 +27,12 @@ pub struct LayoutTable {
 impl LayoutTable {
     pub fn new() -> Self {
         LayoutTable {
-            // DS block IDs start at 1<<32 to avoid colliding with any
-            // small IDs a test might use directly.
-            next_block_id: 1 << 32,
+            // DS block IDs start at 1<<20 to avoid colliding with any
+            // small IDs a test might use directly. The DS stores block id
+            // N at byte offset N*4096 of a sparse file, so the base must
+            // stay well under filesystem file-size limits: 1<<32 put the
+            // first block at 16 TiB, past ext4's maximum (EFBIG on Linux).
+            next_block_id: 1 << 20,
             layouts: Vec::new(),
         }
     }
