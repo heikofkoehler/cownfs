@@ -1,6 +1,6 @@
 # Shared object storage — implementation phases
 
-Date: 2026-12-05. Status: agreed. 1a–1d merged; 1e, 2a and 2b in review.
+Date: 2026-12-05. Status: agreed. 1a–1e merged; 2a, 2b and 2c in review.
 
 Plan for [shared-object-design.md](shared-object-design.md). Each item below is
 one reviewable PR. Design phase 1 ("volume format") is too large for one
@@ -132,6 +132,21 @@ granularity expected now, to be refined when we get there.
     generation, swaps it in, then moves its pin. `cownfs-server
     --read-only s3://…` is a replica that follows the log every second.
     Expiry by node heartbeat comes with phase 3.
+  - 2c done as `ObjectVolume::compact`. A sealed segment with at most
+    `compact_live_percent` (default 25) of its blocks live is rewritten
+    as a sparse copy `seg/<epoch>/<segno>.c<gen>` (`cowsps01` trailer,
+    presence bitmap, crc over body and trailer) holding the blocks
+    reachable at the last generation; block numbers do not change. The
+    next commit points the override table at the copy, records how many
+    blocks it holds (`compacted`: a copy is compacted again only once
+    enough of those died) and retires the old object (`retired`), which
+    GC deletes under the same generation, delay and pin rules as a dead
+    segment. The owner pins its own generation while it walks the
+    trees. A copy written but never committed is an orphan for the next
+    owner. Copies are made only when the walk and the live count agree;
+    this caught `reachable_blocks` missing extents stored in internal
+    extent-tree nodes (also used by incremental backup and restore),
+    fixed here.
 - **3 Multi-node**: 3a heartbeats + stale-read bound `T`; 3b takeover +
   planned moves; 3c `--cluster` e2e (3 nodes, kill/pause/partition,
   ledger check).

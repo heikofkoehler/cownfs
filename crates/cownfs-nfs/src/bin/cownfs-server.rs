@@ -418,16 +418,19 @@ fn main() {
     };
 
     // Metrics/health HTTP endpoint (on addr port + 1000).
+    // None above port 64535 (ephemeral test ports): no metrics then.
     let metrics_shared = shared.clone();
     let metrics_addr = {
         let mut parts = addr.rsplitn(2, ':');
         let port: u16 = parts.next().unwrap().parse().unwrap_or(2049);
         let host = parts.next().unwrap_or("127.0.0.1");
-        format!("{host}:{}", port + 1000)
+        port.checked_add(1000).map(|p| format!("{host}:{p}"))
     };
-    std::thread::spawn(move || {
-        let _ = server::serve_metrics(&metrics_addr, &metrics_shared);
-    });
+    if let Some(metrics_addr) = metrics_addr {
+        std::thread::spawn(move || {
+            let _ = server::serve_metrics(&metrics_addr, &metrics_shared);
+        });
+    }
 
     // State mutation log tail server (primary side, §4.3 step 4).
     if let Some(log_addr) = state_log_addr {

@@ -56,6 +56,11 @@ pub struct GcPolicy {
     pub keep_manifests: u64,
     /// Manifests younger than this (as seen by the owner) are kept.
     pub manifest_min_age: Duration,
+    /// Compact segments with at most this percentage of live blocks
+    /// (0 turns compaction off).
+    pub compact_live_percent: u32,
+    /// Segments compacted per round.
+    pub compact_batch: usize,
 }
 
 impl Default for GcPolicy {
@@ -67,12 +72,14 @@ impl Default for GcPolicy {
             idle_commit_interval: Duration::from_secs(1),
             keep_manifests: 16,
             manifest_min_age: Duration::from_secs(600),
+            compact_live_percent: 25,
+            compact_batch: 8,
         }
     }
 }
 
 impl GcPolicy {
-    /// Everything immediately (tests).
+    /// Everything immediately, no compaction (tests).
     pub fn eager() -> Self {
         Self {
             min_delay: Duration::ZERO,
@@ -81,6 +88,9 @@ impl GcPolicy {
             idle_commit_interval: Duration::ZERO,
             keep_manifests: 4,
             manifest_min_age: Duration::ZERO,
+            // Off: tests that want compaction turn it on.
+            compact_live_percent: 0,
+            compact_batch: 64,
         }
     }
 }
@@ -145,19 +155,36 @@ pub fn plan_commit(
         .collect();
     let mut decided_gen = prev.gc_intent.decided_gen;
     let min_delay = policy.min_delay.as_secs();
+    let ripe = |gen: u64, secs: u64| {
+        gen + policy.min_generations.max(2) <= next.generation
+            && now_secs.saturating_sub(secs) >= min_delay
+            && min_pin.is_none_or(|p| p >= gen)
+    };
+    let mut gone_overrides = HashSet::new();
     dead.retain(|d| {
-        let ripe = d.died_gen + policy.min_generations.max(2) <= next.generation
-            && now_secs.saturating_sub(d.died_secs) >= min_delay
-            && min_pin.is_none_or(|p| p >= d.died_gen);
+        let ripe = ripe(d.died_gen, d.died_secs);
         if ripe {
             if let Some(key) = next.segment_key(keys, d.segno) {
                 intent.push(key);
                 decided_gen = next.generation;
             }
+            gone_overrides.insert(d.segno);
         }
         !ripe
     });
     next.dead_segments = dead;
+    next.overrides
+        .retain(|o| !gone_overrides.contains(&o.segno));
+    next.compacted.retain(|c| !gone_overrides.contains(&c.0));
+    let retired = std::mem::take(&mut next.retired);
+    for r in retired {
+        if ripe(r.retired_gen, r.retired_secs) {
+            intent.push(r.key);
+            decided_gen = next.generation;
+        } else {
+            next.retired.push(r);
+        }
+    }
     next.gc_intent = if intent.is_empty() {
         GcIntent::default()
     } else {
@@ -166,6 +193,32 @@ pub fn plan_commit(
             keys: intent,
         }
     };
+}
+
+/// Segments worth compacting in `m`: sealed, with live blocks, at most
+/// `percent`% of them live. Sparsest first.
+pub fn compaction_candidates(m: &Manifest, percent: u32, limit: usize) -> Vec<(u64, u32)> {
+    if percent == 0 {
+        return Vec::new();
+    }
+    let sb = m.segment_blocks as u64;
+    let sealed = m.next_block / sb;
+    let mut c: Vec<(u64, u32)> = m
+        .seg_live
+        .iter()
+        .copied()
+        .filter(|&(s, live)| {
+            // A compacted copy counts against what it holds.
+            let held = match m.compacted.binary_search_by_key(&s, |c| c.0) {
+                Ok(i) => m.compacted[i].1 as u64,
+                Err(_) => sb,
+            };
+            s < sealed && (live as u64) * 100 <= held * percent as u64
+        })
+        .collect();
+    c.sort_by_key(|&(s, live)| (live, s));
+    c.truncate(limit);
+    c
 }
 
 /// Does an idle volume need a commit to make GC progress? `min_pin` as
@@ -178,21 +231,35 @@ pub fn has_ripe_work(
     min_pin: Option<u64>,
 ) -> bool {
     let min_delay = policy.min_delay.as_secs();
-    last.dead_segments.iter().any(|d| {
-        now_secs.saturating_sub(d.died_secs) >= min_delay && min_pin.is_none_or(|p| p >= d.died_gen)
-    }) || last.gc_intent.keys.iter().any(|k| deleted.contains(k))
+    let due = |gen: u64, secs: u64| {
+        now_secs.saturating_sub(secs) >= min_delay && min_pin.is_none_or(|p| p >= gen)
+    };
+    last.dead_segments
+        .iter()
+        .any(|d| due(d.died_gen, d.died_secs))
+        || last
+            .retired
+            .iter()
+            .any(|r| due(r.retired_gen, r.retired_secs))
+        || last.gc_intent.keys.iter().any(|k| deleted.contains(k))
 }
 
 /// Segment keys in `listing` (every key under the volume's `seg/`) that
 /// `m`, the owner's newest manifest, never references: older epochs
 /// than `m.epoch` at segment numbers the epoch map gives to another
-/// epoch, and that are not compaction overrides.
+/// epoch, and compacted copies of older epochs that are neither an
+/// override nor retired (a compaction that never committed).
 pub fn orphans<'a>(
     m: &Manifest,
     keys: &VolumeKeys,
     listing: &'a [String],
 ) -> impl Iterator<Item = &'a String> + 'a {
-    let overrides: HashSet<String> = m.overrides.iter().map(|o| o.key.clone()).collect();
+    let overrides: HashSet<String> = m
+        .overrides
+        .iter()
+        .map(|o| o.key.clone())
+        .chain(m.retired.iter().map(|r| r.key.clone()))
+        .collect();
     let epoch = m.epoch;
     let map: Vec<(u64, u64)> = m
         .epoch_ranges
@@ -203,6 +270,9 @@ pub fn orphans<'a>(
     listing.iter().filter(move |k| {
         if overrides.contains(k.as_str()) {
             return false;
+        }
+        if let Some((e, _, _)) = keys.parse_compacted(k) {
+            return e < epoch;
         }
         let Some((e, segno)) = keys.parse_segment(k) else {
             return false;
@@ -308,6 +378,7 @@ pub fn audit_segments(
         .dead_segments
         .iter()
         .filter_map(|d| m.segment_key(keys, d.segno))
+        .chain(m.retired.iter().map(|r| r.key.clone()))
         .chain(m.gc_intent.keys.iter().cloned());
     for k in pending {
         if listing.contains(&k) && accounted.insert(k) {
