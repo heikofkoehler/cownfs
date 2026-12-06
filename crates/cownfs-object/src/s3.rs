@@ -17,9 +17,10 @@ use std::sync::{Arc, Mutex};
 use cownfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
 use cownfs_core::{Block, BLOCK_SIZE};
 use futures::future::join_all;
-use object_store::aws::AmazonS3Builder;
+use futures::TryStreamExt;
+use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use object_store::path::Path as ObjPath;
-use object_store::{ObjectStore, PutPayload};
+use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
 use tokio::runtime::Runtime;
 
 use crate::block_key;
@@ -255,6 +256,122 @@ impl BlockDevice for S3ObjectDevice {
                 .map(|m| m.into_inner().unwrap())
                 .unwrap_or_else(|arc| arc.lock().unwrap().clone()),
             None => Vec::new(),
+        }
+    }
+}
+
+/// A [`crate::Bucket`] on an S3-compatible store via `object_store`.
+/// Conditional create is `If-None-Match: *` (`PutMode::Create`).
+pub struct S3Bucket {
+    store: Arc<dyn ObjectStore>,
+    rt: Runtime,
+}
+
+impl S3Bucket {
+    /// Connect to an S3-compatible endpoint. Same parameters as
+    /// [`S3ObjectDevice::connect`]; conditional writes are enabled.
+    pub fn connect(
+        endpoint: &str,
+        bucket: &str,
+        region: &str,
+        access_key: &str,
+        secret_key: &str,
+    ) -> io::Result<Self> {
+        let store = AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_bucket_name(bucket)
+            .with_region(region)
+            .with_access_key_id(access_key)
+            .with_secret_access_key(secret_key)
+            .with_allow_http(true)
+            // Create => `If-None-Match: *`, Update => `If-Match: <etag>`.
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .build()
+            .map_err(io::Error::other)?;
+        Ok(Self::from_store(Arc::new(store)))
+    }
+
+    /// Wrap an already-built store. It must support `PutMode::Create`.
+    pub fn from_store(store: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            store,
+            rt: Runtime::new().expect("tokio runtime for object store"),
+        }
+    }
+}
+
+impl crate::Bucket for S3Bucket {
+    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), crate::CreateError> {
+        let opts = PutOptions {
+            mode: PutMode::Create,
+            ..Default::default()
+        };
+        match self.rt.block_on(self.store.put_opts(
+            &ObjPath::from(key),
+            PutPayload::from(data),
+            opts,
+        )) {
+            Ok(_) => Ok(()),
+            Err(object_store::Error::AlreadyExists { .. })
+            | Err(object_store::Error::Precondition { .. }) => Err(crate::CreateError::Exists),
+            Err(e) => Err(crate::CreateError::Io(io::Error::other(e))),
+        }
+    }
+
+    fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        let fut = async {
+            let res = self.store.get(&ObjPath::from(key)).await?;
+            res.bytes().await
+        };
+        match self.rt.block_on(fut) {
+            Ok(bytes) => Ok(Some(bytes.to_vec())),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(io::Error::other(e)),
+        }
+    }
+
+    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range overflows"))?;
+        match self
+            .rt
+            .block_on(self.store.get_range(&ObjPath::from(key), start..end))
+        {
+            Ok(bytes) if bytes.len() as u64 == len => Ok(Some(bytes.to_vec())),
+            Ok(bytes) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("range {start}+{len} of {key}: got {} bytes", bytes.len()),
+            )),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(io::Error::other(e)),
+        }
+    }
+
+    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
+        let prefix = ObjPath::from(dir);
+        let prefix = if dir.is_empty() { None } else { Some(&prefix) };
+        let fut = async {
+            let stream = match after {
+                Some(a) => self.store.list_with_offset(prefix, &ObjPath::from(a)),
+                None => self.store.list(prefix),
+            };
+            stream
+                .map_ok(|meta| meta.location.to_string())
+                .try_collect::<Vec<_>>()
+                .await
+        };
+        let mut keys = self.rt.block_on(fut).map_err(io::Error::other)?;
+        // S3 lists in key order already; sorting keeps the contract
+        // independent of the store.
+        keys.sort();
+        Ok(keys)
+    }
+
+    fn delete(&self, key: &str) -> io::Result<()> {
+        match self.rt.block_on(self.store.delete(&ObjPath::from(key))) {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(io::Error::other(e)),
         }
     }
 }

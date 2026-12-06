@@ -1,0 +1,969 @@
+//! Volume manifests: the write-once commit records of an object-backed
+//! volume (`docs/shared-object-design.md`, "Manifest").
+//!
+//! A manifest replaces the dual superblock slots and the lease block.
+//! Each one is self-contained: only the newest is needed to open a
+//! volume. Creating `manifest/<gen+1>` is the commit; the single
+//! winner of each generation is the volume's owner from then on.
+//!
+//! # Encoding
+//!
+//! ```text
+//! magic "cowmfst1" (8) | version u32 | reserved u32 | body_len u64 | crc32c(body) u64 | body
+//! body = section*
+//! section = tag u16 | len u32 | payload[len]
+//! ```
+//!
+//! All integers are little-endian. Sections let later phases add
+//! fields without a version bump. Two tag bits say what a decoder that
+//! does not know a section must do:
+//!
+//! - [`TAG_READ_CRITICAL`]: refuse to decode (the tree cannot be read
+//!   correctly without it, e.g. a segment override table).
+//! - [`TAG_WRITE_CRITICAL`]: decode for reading, but refuse to write
+//!   the next manifest ([`Manifest::writable`] is false), because a
+//!   writer would drop the section.
+//!
+//! Other unknown sections are skipped.
+
+use std::io;
+use std::sync::Arc;
+
+use cownfs_core::checksum::checksum;
+
+use crate::caslog::{CasError, CasLog, ObjectCasLog};
+use crate::keys::{validate_id, VolumeKeys};
+use crate::Bucket;
+
+pub const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"cowmfst1");
+pub const MANIFEST_VERSION: u32 = 1;
+const HEADER_LEN: usize = 32;
+
+/// Unknown section with this bit: the manifest cannot be read.
+pub const TAG_READ_CRITICAL: u16 = 0x8000;
+/// Unknown section with this bit: readable, but not a base for commits.
+pub const TAG_WRITE_CRITICAL: u16 = 0x4000;
+
+const TAG_CORE: u16 = 1 | TAG_READ_CRITICAL;
+const TAG_OWNER: u16 = 2 | TAG_READ_CRITICAL;
+const TAG_ROOTS: u16 = 3 | TAG_READ_CRITICAL;
+const TAG_EPOCHS: u16 = 4 | TAG_READ_CRITICAL;
+const TAG_OVERRIDES: u16 = 5 | TAG_READ_CRITICAL;
+const TAG_SEG_LIVE: u16 = 6 | TAG_WRITE_CRITICAL;
+const TAG_DEFERRED_FREE: u16 = 7 | TAG_WRITE_CRITICAL;
+const TAG_GC_INTENT: u16 = 8 | TAG_WRITE_CRITICAL;
+const TAG_QUOTA: u16 = 9 | TAG_WRITE_CRITICAL;
+const TAG_SUCCESSOR: u16 = 10 | TAG_WRITE_CRITICAL;
+
+/// Blocks per segment unless a volume is formatted otherwise (2 MiB).
+pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
+
+/// A B-tree root as the superblock records it: root block, its
+/// generation, the tree's entry count, and its live node count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TreeRoot {
+    pub block: u64,
+    pub gen: u32,
+    pub len: u64,
+    pub live_nodes: u64,
+}
+
+/// The four tree roots of a volume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Roots {
+    pub inodes: TreeRoot,
+    pub dirs: TreeRoot,
+    pub extents: TreeRoot,
+    pub snaps: TreeRoot,
+}
+
+/// Segments from `first_segno` up to the next range's start were
+/// written under ownership epoch `epoch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpochRange {
+    pub first_segno: u64,
+    pub epoch: u64,
+}
+
+/// Segment `segno` has been rewritten (compacted) to object `key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegOverride {
+    pub segno: u64,
+    pub key: String,
+}
+
+/// Objects the owner has committed to delete, and the generation in
+/// which that decision was committed (see "Readers and garbage
+/// collection"). A restarted owner resumes the list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcIntent {
+    pub decided_gen: u64,
+    pub keys: Vec<String>,
+}
+
+/// One volume manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    // --- identity and ownership
+    pub generation: u64,
+    /// Ownership epoch. Every takeover and every restart takes a new
+    /// one, so segment keys of different owners never collide.
+    pub epoch: u64,
+    pub owner: String,
+    pub volume_id: String,
+    pub uuid: [u8; 16],
+    // --- trees and allocators
+    pub roots: Roots,
+    pub next_inode: u64,
+    pub next_snap: u64,
+    /// Bump allocator: the next unused block number. Never decreases.
+    pub next_block: u64,
+    pub segment_blocks: u32,
+    /// Sorted by `first_segno`, strictly increasing; epochs never decrease.
+    pub epoch_ranges: Vec<EpochRange>,
+    /// (segno, live blocks); segments not listed have none.
+    pub seg_live: Vec<(u64, u32)>,
+    /// Sorted by segno, unique.
+    pub overrides: Vec<SegOverride>,
+    /// Two-generation deferred-free queue (R3): `[0]` freed in this
+    /// generation, `[1]` in the previous one.
+    pub deferred_free: [Vec<u64>; 2],
+    pub gc_intent: GcIntent,
+    // --- POSIX rules the design adds
+    /// Highest timestamp (ns since the epoch) the volume has issued.
+    pub ts_high_water_ns: u64,
+    /// Persisted NFS change counter; never decreases across owners.
+    pub change_counter: u64,
+    // --- space
+    pub logical_size_blocks: u64,
+    pub blocks_in_use: u64,
+    /// Per-uid block usage.
+    pub quota_usage: Vec<(u32, u64)>,
+    /// Planned move: the node that may take over without waiting.
+    pub successor: Option<String>,
+    /// Decoded from a manifest with unknown write-critical sections.
+    /// Never encoded.
+    pub writable: bool,
+}
+
+impl Manifest {
+    /// Generation 1 of a fresh volume, owned by `owner` with epoch 1.
+    pub fn genesis(volume_id: &str, owner: &str, uuid: [u8; 16], logical_size_blocks: u64) -> Self {
+        Self {
+            generation: 1,
+            epoch: 1,
+            owner: owner.to_string(),
+            volume_id: volume_id.to_string(),
+            uuid,
+            roots: Roots::default(),
+            next_inode: 0,
+            next_snap: 0,
+            next_block: 0,
+            segment_blocks: DEFAULT_SEGMENT_BLOCKS,
+            epoch_ranges: vec![EpochRange {
+                first_segno: 0,
+                epoch: 1,
+            }],
+            seg_live: Vec::new(),
+            overrides: Vec::new(),
+            deferred_free: [Vec::new(), Vec::new()],
+            gc_intent: GcIntent::default(),
+            ts_high_water_ns: 0,
+            change_counter: 0,
+            logical_size_blocks,
+            blocks_in_use: 0,
+            quota_usage: Vec::new(),
+            successor: None,
+            writable: true,
+        }
+    }
+
+    /// The next manifest of the same owner: generation + 1, same epoch,
+    /// no successor. The caller fills in the committed state.
+    pub fn next(&self) -> Self {
+        let mut m = self.clone();
+        m.generation += 1;
+        m.successor = None;
+        m
+    }
+
+    /// The manifest a takeover (or a restart) commits: generation + 1,
+    /// `owner`, a new epoch, and the same trees. New segments are
+    /// numbered from the next segment boundary under the new epoch.
+    pub fn takeover(&self, owner: &str) -> Self {
+        let mut m = self.next();
+        m.owner = owner.to_string();
+        m.epoch = self.epoch + 1;
+        let first_segno = self.next_block.div_ceil(self.segment_blocks as u64);
+        m.next_block = first_segno * self.segment_blocks as u64;
+        match m.epoch_ranges.last_mut() {
+            Some(last) if last.first_segno == first_segno => last.epoch = m.epoch,
+            _ => m.epoch_ranges.push(EpochRange {
+                first_segno,
+                epoch: m.epoch,
+            }),
+        }
+        m
+    }
+
+    /// The epoch segment `segno` was written under.
+    pub fn epoch_of_segment(&self, segno: u64) -> Option<u64> {
+        let i = self
+            .epoch_ranges
+            .partition_point(|r| r.first_segno <= segno);
+        i.checked_sub(1).map(|i| self.epoch_ranges[i].epoch)
+    }
+
+    /// The object key holding segment `segno`: an override if the
+    /// segment was compacted, else the key derived from its epoch.
+    pub fn segment_key(&self, keys: &VolumeKeys, segno: u64) -> Option<String> {
+        if let Ok(i) = self.overrides.binary_search_by_key(&segno, |o| o.segno) {
+            return Some(self.overrides[i].key.clone());
+        }
+        self.epoch_of_segment(segno)
+            .map(|epoch| keys.segment(epoch, segno))
+    }
+
+    /// Check the invariants a single manifest must hold.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_id("owner", &self.owner).map_err(|e| e.to_string())?;
+        validate_id("volume id", &self.volume_id).map_err(|e| e.to_string())?;
+        if let Some(s) = &self.successor {
+            validate_id("successor", s).map_err(|e| e.to_string())?;
+        }
+        if self.segment_blocks == 0 {
+            return Err("segment_blocks is 0".into());
+        }
+        if self.epoch == 0 {
+            return Err("epoch is 0".into());
+        }
+        let ranges = &self.epoch_ranges;
+        if ranges.first().map(|r| r.first_segno) != Some(0) {
+            return Err("epoch ranges must start at segment 0".into());
+        }
+        for w in ranges.windows(2) {
+            if w[1].first_segno <= w[0].first_segno || w[1].epoch < w[0].epoch {
+                return Err(format!("epoch ranges out of order at {:?}", w[1]));
+            }
+        }
+        let last = ranges.last().unwrap();
+        if last.epoch != self.epoch {
+            return Err("newest epoch range is not the manifest's epoch".into());
+        }
+        if last.first_segno.saturating_mul(self.segment_blocks as u64) > self.next_block {
+            return Err("newest epoch range starts past next_block".into());
+        }
+        for w in self.overrides.windows(2) {
+            if w[1].segno <= w[0].segno {
+                return Err(format!("override table out of order at {}", w[1].segno));
+            }
+        }
+        for w in self.seg_live.windows(2) {
+            if w[1].0 <= w[0].0 {
+                return Err(format!("segment live counts out of order at {}", w[1].0));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that `self` may follow `prev` in the log: the next
+    /// generation, and nothing that must never decrease does.
+    pub fn check_follows(&self, prev: &Manifest) -> Result<(), String> {
+        if self.generation != prev.generation + 1 {
+            return Err(format!(
+                "generation {} does not follow {}",
+                self.generation, prev.generation
+            ));
+        }
+        if self.volume_id != prev.volume_id || self.uuid != prev.uuid {
+            return Err("volume identity changed".into());
+        }
+        if self.segment_blocks != prev.segment_blocks {
+            return Err("segment size changed".into());
+        }
+        let monotonic = [
+            ("epoch", prev.epoch, self.epoch),
+            ("next_block", prev.next_block, self.next_block),
+            (
+                "ts_high_water_ns",
+                prev.ts_high_water_ns,
+                self.ts_high_water_ns,
+            ),
+            ("change_counter", prev.change_counter, self.change_counter),
+            ("next_inode", prev.next_inode, self.next_inode),
+            ("next_snap", prev.next_snap, self.next_snap),
+        ];
+        for (name, before, after) in monotonic {
+            if after < before {
+                return Err(format!("{name} decreased from {before} to {after}"));
+            }
+        }
+        if self.epoch == prev.epoch && self.owner != prev.owner {
+            return Err("owner changed without a new epoch".into());
+        }
+        Ok(())
+    }
+
+    // --- encoding
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut body = Vec::new();
+
+        let mut s = W::default();
+        s.u64(self.generation);
+        s.u64(self.epoch);
+        s.bytes(&self.uuid);
+        s.u64(self.next_inode);
+        s.u64(self.next_snap);
+        s.u64(self.next_block);
+        s.u32(self.segment_blocks);
+        s.u64(self.ts_high_water_ns);
+        s.u64(self.change_counter);
+        s.u64(self.logical_size_blocks);
+        s.u64(self.blocks_in_use);
+        section(&mut body, TAG_CORE, s);
+
+        let mut s = W::default();
+        s.str(&self.owner);
+        s.str(&self.volume_id);
+        section(&mut body, TAG_OWNER, s);
+
+        let mut s = W::default();
+        for r in [
+            &self.roots.inodes,
+            &self.roots.dirs,
+            &self.roots.extents,
+            &self.roots.snaps,
+        ] {
+            s.u64(r.block);
+            s.u32(r.gen);
+            s.u64(r.len);
+            s.u64(r.live_nodes);
+        }
+        section(&mut body, TAG_ROOTS, s);
+
+        let mut s = W::default();
+        s.u32(self.epoch_ranges.len() as u32);
+        for r in &self.epoch_ranges {
+            s.u64(r.first_segno);
+            s.u64(r.epoch);
+        }
+        section(&mut body, TAG_EPOCHS, s);
+
+        if !self.overrides.is_empty() {
+            let mut s = W::default();
+            s.u32(self.overrides.len() as u32);
+            for o in &self.overrides {
+                s.u64(o.segno);
+                s.str(&o.key);
+            }
+            section(&mut body, TAG_OVERRIDES, s);
+        }
+
+        let mut s = W::default();
+        s.u32(self.seg_live.len() as u32);
+        for &(segno, live) in &self.seg_live {
+            s.u64(segno);
+            s.u32(live);
+        }
+        section(&mut body, TAG_SEG_LIVE, s);
+
+        let mut s = W::default();
+        for q in &self.deferred_free {
+            s.u64s(q);
+        }
+        section(&mut body, TAG_DEFERRED_FREE, s);
+
+        if !self.gc_intent.keys.is_empty() {
+            let mut s = W::default();
+            s.u64(self.gc_intent.decided_gen);
+            s.u32(self.gc_intent.keys.len() as u32);
+            for k in &self.gc_intent.keys {
+                s.str(k);
+            }
+            section(&mut body, TAG_GC_INTENT, s);
+        }
+
+        if !self.quota_usage.is_empty() {
+            let mut s = W::default();
+            s.u32(self.quota_usage.len() as u32);
+            for &(uid, blocks) in &self.quota_usage {
+                s.u32(uid);
+                s.u64(blocks);
+            }
+            section(&mut body, TAG_QUOTA, s);
+        }
+
+        if let Some(succ) = &self.successor {
+            let mut s = W::default();
+            s.str(succ);
+            section(&mut body, TAG_SUCCESSOR, s);
+        }
+
+        let mut out = Vec::with_capacity(HEADER_LEN + body.len());
+        out.extend_from_slice(&MANIFEST_MAGIC.to_le_bytes());
+        out.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        out.extend_from_slice(&checksum(&body).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> io::Result<Self> {
+        if raw.len() < HEADER_LEN {
+            return Err(bad("manifest shorter than its header"));
+        }
+        let mut h = R::new(&raw[..HEADER_LEN]);
+        if h.u64()? != MANIFEST_MAGIC {
+            return Err(bad("bad manifest magic"));
+        }
+        let version = h.u32()?;
+        if version != MANIFEST_VERSION {
+            return Err(bad(&format!("unsupported manifest version {version}")));
+        }
+        if h.u32()? != 0 {
+            return Err(bad("manifest reserved field is not zero"));
+        }
+        let body_len = h.u64()?;
+        let crc = h.u64()?;
+        let body = &raw[HEADER_LEN..];
+        if body.len() as u64 != body_len {
+            return Err(bad("manifest length mismatch"));
+        }
+        if checksum(body) != crc {
+            return Err(bad("manifest checksum mismatch"));
+        }
+
+        let mut m = Manifest::genesis("x", "x", [0; 16], 0);
+        m.epoch_ranges.clear();
+        let (mut core, mut owner, mut roots, mut epochs) = (false, false, false, false);
+        let mut seen: Vec<u16> = Vec::new();
+        let mut r = R::new(body);
+        while !r.is_empty() {
+            let tag = r.u16()?;
+            let len = r.u32()? as usize;
+            let payload = r.take(len)?;
+            if seen.contains(&tag) {
+                return Err(bad(&format!("duplicate manifest section {tag:#06x}")));
+            }
+            seen.push(tag);
+            let mut s = R::new(payload);
+            match tag {
+                TAG_CORE => {
+                    m.generation = s.u64()?;
+                    m.epoch = s.u64()?;
+                    m.uuid = s.take(16)?.try_into().unwrap();
+                    m.next_inode = s.u64()?;
+                    m.next_snap = s.u64()?;
+                    m.next_block = s.u64()?;
+                    m.segment_blocks = s.u32()?;
+                    m.ts_high_water_ns = s.u64()?;
+                    m.change_counter = s.u64()?;
+                    m.logical_size_blocks = s.u64()?;
+                    m.blocks_in_use = s.u64()?;
+                    core = true;
+                }
+                TAG_OWNER => {
+                    m.owner = s.str()?;
+                    m.volume_id = s.str()?;
+                    owner = true;
+                }
+                TAG_ROOTS => {
+                    for root in [
+                        &mut m.roots.inodes,
+                        &mut m.roots.dirs,
+                        &mut m.roots.extents,
+                        &mut m.roots.snaps,
+                    ] {
+                        root.block = s.u64()?;
+                        root.gen = s.u32()?;
+                        root.len = s.u64()?;
+                        root.live_nodes = s.u64()?;
+                    }
+                    roots = true;
+                }
+                TAG_EPOCHS => {
+                    let n = s.count(16)?;
+                    for _ in 0..n {
+                        m.epoch_ranges.push(EpochRange {
+                            first_segno: s.u64()?,
+                            epoch: s.u64()?,
+                        });
+                    }
+                    epochs = true;
+                }
+                TAG_OVERRIDES => {
+                    let n = s.count(12)?;
+                    for _ in 0..n {
+                        m.overrides.push(SegOverride {
+                            segno: s.u64()?,
+                            key: s.str()?,
+                        });
+                    }
+                }
+                TAG_SEG_LIVE => {
+                    let n = s.count(12)?;
+                    for _ in 0..n {
+                        m.seg_live.push((s.u64()?, s.u32()?));
+                    }
+                }
+                TAG_DEFERRED_FREE => {
+                    m.deferred_free = [s.u64s()?, s.u64s()?];
+                }
+                TAG_GC_INTENT => {
+                    m.gc_intent.decided_gen = s.u64()?;
+                    let n = s.count(4)?;
+                    for _ in 0..n {
+                        m.gc_intent.keys.push(s.str()?);
+                    }
+                }
+                TAG_QUOTA => {
+                    let n = s.count(12)?;
+                    for _ in 0..n {
+                        m.quota_usage.push((s.u32()?, s.u64()?));
+                    }
+                }
+                TAG_SUCCESSOR => {
+                    m.successor = Some(s.str()?);
+                }
+                unknown if unknown & TAG_READ_CRITICAL != 0 => {
+                    return Err(bad(&format!(
+                        "manifest needs unknown section {unknown:#06x}"
+                    )));
+                }
+                unknown if unknown & TAG_WRITE_CRITICAL != 0 => {
+                    m.writable = false;
+                    continue;
+                }
+                _ => continue,
+            }
+            if !s.is_empty() {
+                return Err(bad(&format!(
+                    "trailing bytes in manifest section {tag:#06x}"
+                )));
+            }
+        }
+        if !(core && owner && roots && epochs) {
+            return Err(bad("manifest is missing a required section"));
+        }
+        m.validate().map_err(|e| bad(&e))?;
+        Ok(m)
+    }
+}
+
+fn bad(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
+}
+
+fn section(body: &mut Vec<u8>, tag: u16, w: W) {
+    body.extend_from_slice(&tag.to_le_bytes());
+    body.extend_from_slice(&(w.0.len() as u32).to_le_bytes());
+    body.extend_from_slice(&w.0);
+}
+
+#[derive(Default)]
+struct W(Vec<u8>);
+
+impl W {
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.0.extend_from_slice(b);
+    }
+    fn str(&mut self, s: &str) {
+        self.u32(s.len() as u32);
+        self.bytes(s.as_bytes());
+    }
+    fn u64s(&mut self, v: &[u64]) {
+        self.u32(v.len() as u32);
+        for &x in v {
+            self.u64(x);
+        }
+    }
+}
+
+struct R<'a>(&'a [u8]);
+
+impl<'a> R<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        R(b)
+    }
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        if self.0.len() < n {
+            return Err(bad("manifest truncated"));
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+    fn u16(&mut self) -> io::Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    /// An element count, rejected if `n * min_elem_len` cannot fit in
+    /// what is left (so a corrupt count cannot force a huge allocation).
+    fn count(&mut self, min_elem_len: usize) -> io::Result<usize> {
+        let n = self.u32()? as usize;
+        if n.saturating_mul(min_elem_len) > self.0.len() {
+            return Err(bad("manifest count exceeds section"));
+        }
+        Ok(n)
+    }
+    fn str(&mut self) -> io::Result<String> {
+        let n = self.count(1)?;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| bad("manifest string not UTF-8"))
+    }
+    fn u64s(&mut self) -> io::Result<Vec<u64>> {
+        let n = self.count(8)?;
+        (0..n).map(|_| self.u64()).collect()
+    }
+}
+
+/// Why committing a manifest failed.
+#[derive(Debug)]
+pub enum CommitError {
+    /// Another node created this generation: the caller no longer owns
+    /// the volume and must stop serving it.
+    Fenced,
+    Io(io::Error),
+}
+
+impl std::fmt::Display for CommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CommitError::Fenced => write!(f, "volume generation taken by another owner"),
+            CommitError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for CommitError {}
+
+impl From<io::Error> for CommitError {
+    fn from(e: io::Error) -> Self {
+        CommitError::Io(e)
+    }
+}
+
+/// The manifest log of one volume: typed access over a [`CasLog`].
+pub struct ManifestLog {
+    log: Box<dyn CasLog>,
+}
+
+impl ManifestLog {
+    pub fn new(log: Box<dyn CasLog>) -> Self {
+        Self { log }
+    }
+
+    /// The manifest log of `keys`' volume, as objects in `bucket`.
+    pub fn in_bucket(bucket: Arc<dyn Bucket>, keys: &VolumeKeys) -> Self {
+        Self::new(Box::new(ObjectCasLog::new(bucket, keys.manifest_dir())))
+    }
+
+    /// The newest manifest at or after generation `from`.
+    pub fn head(&self, from: u64) -> io::Result<Option<Manifest>> {
+        match self.log.head(from)? {
+            None => Ok(None),
+            Some((gen, bytes)) => {
+                let m = Manifest::decode(&bytes)?;
+                if m.generation != gen {
+                    return Err(bad(&format!(
+                        "manifest object {gen} holds generation {}",
+                        m.generation
+                    )));
+                }
+                Ok(Some(m))
+            }
+        }
+    }
+
+    pub fn get(&self, gen: u64) -> io::Result<Option<Manifest>> {
+        self.log.get(gen)?.map(|b| Manifest::decode(&b)).transpose()
+    }
+
+    /// Create the volume: commit generation 1. Fails with `Fenced` if
+    /// the volume already exists.
+    pub fn create(&self, genesis: &Manifest) -> Result<(), CommitError> {
+        if genesis.generation != 1 {
+            return Err(CommitError::Io(bad("a new volume starts at generation 1")));
+        }
+        self.append(genesis)
+    }
+
+    /// Commit `next`, which must follow `prev` (the caller's last
+    /// committed manifest). `Fenced` means another node won.
+    pub fn commit(&self, prev: &Manifest, next: &Manifest) -> Result<(), CommitError> {
+        if !prev.writable {
+            return Err(CommitError::Io(bad(
+                "manifest has sections this build cannot carry forward",
+            )));
+        }
+        next.check_follows(prev)
+            .map_err(|e| CommitError::Io(bad(&e)))?;
+        self.append(next)
+    }
+
+    /// Take ownership: read the head and commit the next generation
+    /// naming `owner` with a new epoch. A restart of the current owner
+    /// is the same operation. `Fenced` means another taker (or the old
+    /// owner) won the generation; the caller backs off.
+    pub fn take_over(&self, owner: &str) -> Result<Manifest, CommitError> {
+        let head = self.head(0)?.ok_or_else(|| {
+            CommitError::Io(io::Error::new(io::ErrorKind::NotFound, "no such volume"))
+        })?;
+        let next = head.takeover(owner);
+        self.commit(&head, &next)?;
+        Ok(next)
+    }
+
+    fn append(&self, m: &Manifest) -> Result<(), CommitError> {
+        m.validate().map_err(|e| CommitError::Io(bad(&e)))?;
+        match self.log.append(m.generation, &m.encode()) {
+            Ok(()) => Ok(()),
+            Err(CasError::Exists) => Err(CommitError::Fenced),
+            Err(CasError::Io(e)) => Err(CommitError::Io(e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemObjectStore;
+
+    fn full() -> Manifest {
+        let mut m = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);
+        m.generation = 42;
+        m.epoch = 3;
+        m.roots.inodes = TreeRoot {
+            block: 100,
+            gen: 2,
+            len: 50,
+            live_nodes: 4,
+        };
+        m.roots.dirs = TreeRoot {
+            block: 101,
+            gen: 1,
+            len: 20,
+            live_nodes: 2,
+        };
+        m.roots.extents = TreeRoot {
+            block: 102,
+            gen: 7,
+            len: 900,
+            live_nodes: 30,
+        };
+        m.roots.snaps = TreeRoot {
+            block: 103,
+            gen: 1,
+            len: 1,
+            live_nodes: 1,
+        };
+        m.next_inode = 77;
+        m.next_snap = 2;
+        m.next_block = 5000;
+        m.epoch_ranges = vec![
+            EpochRange {
+                first_segno: 0,
+                epoch: 1,
+            },
+            EpochRange {
+                first_segno: 4,
+                epoch: 2,
+            },
+            EpochRange {
+                first_segno: 8,
+                epoch: 3,
+            },
+        ];
+        m.seg_live = vec![(0, 12), (3, 512), (9, 1)];
+        m.overrides = vec![SegOverride {
+            segno: 0,
+            key: "vol/vol-7/seg/c/0".into(),
+        }];
+        m.deferred_free = [vec![1, 2, 3], vec![9]];
+        m.gc_intent = GcIntent {
+            decided_gen: 40,
+            keys: vec!["a".into(), "b".into()],
+        };
+        m.ts_high_water_ns = 1_700_000_000_000_000_000;
+        m.change_counter = 12345;
+        m.blocks_in_use = 4000;
+        m.quota_usage = vec![(0, 10), (1000, 3990)];
+        m.successor = Some("node-b".into());
+        m
+    }
+
+    #[test]
+    fn roundtrip() {
+        for m in [Manifest::genesis("v", "n", [1; 16], 10), full()] {
+            assert_eq!(Manifest::decode(&m.encode()).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn every_corruption_is_rejected() {
+        let raw = full().encode();
+        // Flipping any single bit, or truncating anywhere, never
+        // decodes to a manifest (header, checksum or body all covered).
+        for i in 0..raw.len() {
+            for bit in [0, 7] {
+                let mut bad = raw.clone();
+                bad[i] ^= 1 << bit;
+                assert!(Manifest::decode(&bad).is_err(), "bit {bit} of byte {i}");
+            }
+        }
+        for len in 0..raw.len() {
+            assert!(Manifest::decode(&raw[..len]).is_err(), "truncated to {len}");
+        }
+    }
+
+    /// Append a section to an encoded manifest and fix up the header.
+    fn with_extra_section(raw: &[u8], tag: u16, payload: &[u8]) -> Vec<u8> {
+        let mut body = raw[HEADER_LEN..].to_vec();
+        body.extend_from_slice(&tag.to_le_bytes());
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(payload);
+        let mut out = raw[..16].to_vec();
+        out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        out.extend_from_slice(&checksum(&body).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn unknown_sections_follow_their_class() {
+        let raw = full().encode();
+        let plain = Manifest::decode(&with_extra_section(&raw, 0x0100, b"xyz")).unwrap();
+        assert!(plain.writable);
+        let w =
+            Manifest::decode(&with_extra_section(&raw, 0x0100 | TAG_WRITE_CRITICAL, b"")).unwrap();
+        assert!(!w.writable);
+        assert!(
+            Manifest::decode(&with_extra_section(&raw, 0x0100 | TAG_READ_CRITICAL, b"")).is_err()
+        );
+        // A known section twice is corruption.
+        assert!(Manifest::decode(&with_extra_section(&raw, TAG_SUCCESSOR, b"\0\0\0\0")).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_inconsistent_manifests() {
+        let mut m = full();
+        m.epoch_ranges[1].first_segno = 0;
+        assert!(m.validate().is_err());
+        let mut m = full();
+        m.epoch = 9;
+        assert!(
+            m.validate().is_err(),
+            "last range must carry the manifest epoch"
+        );
+        let mut m = full();
+        m.owner = "bad/owner".into();
+        assert!(m.validate().is_err());
+        let mut m = full();
+        m.seg_live = vec![(3, 1), (3, 2)];
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn takeover_takes_new_epoch_at_segment_boundary() {
+        let m = full(); // next_block 5000 = segment 9, offset 392
+        let t = m.takeover("node-c");
+        assert_eq!(t.generation, 43);
+        assert_eq!(t.epoch, 4);
+        assert_eq!(t.owner, "node-c");
+        assert_eq!(t.next_block, 10 * 512);
+        assert_eq!(
+            t.epoch_ranges.last(),
+            Some(&EpochRange {
+                first_segno: 10,
+                epoch: 4
+            })
+        );
+        assert_eq!(t.successor, None);
+        assert_eq!(t.roots, m.roots);
+        t.validate().unwrap();
+        t.check_follows(&m).unwrap();
+        // Old segments keep their epochs; overrides win.
+        assert_eq!(t.epoch_of_segment(5), Some(2));
+        assert_eq!(t.epoch_of_segment(9), Some(3));
+        assert_eq!(t.epoch_of_segment(10), Some(4));
+        let keys = VolumeKeys::new("", "vol-7").unwrap();
+        assert_eq!(t.segment_key(&keys, 0).unwrap(), "vol/vol-7/seg/c/0");
+        assert_eq!(t.segment_key(&keys, 9).unwrap(), keys.segment(3, 9));
+        // Takeover of a manifest with no blocks written since its own
+        // epoch began reuses that range instead of adding an empty one.
+        let tt = t.takeover("node-d");
+        assert_eq!(tt.epoch_ranges.len(), t.epoch_ranges.len());
+        assert_eq!(
+            tt.epoch_ranges.last(),
+            Some(&EpochRange {
+                first_segno: 10,
+                epoch: 5
+            })
+        );
+        tt.validate().unwrap();
+    }
+
+    #[test]
+    fn check_follows_catches_regressions() {
+        let m = full();
+        let mut n = m.next();
+        n.check_follows(&m).unwrap();
+        n.ts_high_water_ns -= 1;
+        assert!(n.check_follows(&m).is_err());
+        let mut n = m.next();
+        n.change_counter = 0;
+        assert!(n.check_follows(&m).is_err());
+        let mut n = m.next();
+        n.owner = "node-z".into();
+        assert!(n.check_follows(&m).is_err(), "new owner needs a new epoch");
+        let mut n = m.next();
+        n.generation += 1;
+        assert!(n.check_follows(&m).is_err());
+    }
+
+    #[test]
+    fn log_commit_and_fence() {
+        let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let keys = VolumeKeys::new("r", "vol-1").unwrap();
+        let log = ManifestLog::in_bucket(bucket.clone(), &keys);
+        assert!(log.head(0).unwrap().is_none());
+        assert!(matches!(log.take_over("n1"), Err(CommitError::Io(_))));
+
+        let g1 = Manifest::genesis("vol-1", "n1", [1; 16], 1000);
+        log.create(&g1).unwrap();
+        assert!(
+            matches!(log.create(&g1.clone()), Ok(())),
+            "same bytes: own retry"
+        );
+        let other = Manifest::genesis("vol-1", "n2", [2; 16], 1000);
+        assert!(matches!(log.create(&other), Err(CommitError::Fenced)));
+
+        let mut g2 = g1.next();
+        g2.next_block = 10;
+        log.commit(&g1, &g2).unwrap();
+        assert_eq!(log.head(0).unwrap().unwrap(), g2);
+
+        // n2 takes over; n1's next commit is fenced.
+        let t = log.take_over("n2").unwrap();
+        assert_eq!((t.generation, t.epoch), (3, 2));
+        let g3 = g2.next();
+        assert!(matches!(log.commit(&g2, &g3), Err(CommitError::Fenced)));
+        assert_eq!(log.head(0).unwrap().unwrap().owner, "n2");
+        assert_eq!(log.get(2).unwrap().unwrap(), g2);
+    }
+}

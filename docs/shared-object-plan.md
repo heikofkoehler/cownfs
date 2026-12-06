@@ -1,0 +1,110 @@
+# Shared object storage — implementation phases
+
+Date: 2026-12-05. Status: agreed; 1a is in progress.
+
+Plan for [shared-object-design.md](shared-object-design.md). Each item below is
+one reviewable PR. Design phase 1 ("volume format") is too large for one
+PR, so it is split into 1a–1e. Design phases 2–5 are listed at the
+granularity expected now, to be refined when we get there.
+
+## What the code looks like today (relevant facts)
+
+- Data blocks are written to the device at `write()` time and may be
+  rewritten **in place** while they are in `txg_allocated` (same txg).
+  B-tree nodes go out at `flush_all()` via `write_many`.
+- The P1 three-phase commit (`prepare_sync` / `write_sync` /
+  `finish_sync`) runs `dev.sync()` **without** the Fs write lock, so
+  writes of txg N+1 can reach the device while txg N is being synced.
+- The bitmap allocator is wired through alloc, free, deferred-free
+  rotation, `check()`, snapshot pinning, `free_blocks` and both bitmap
+  areas. Replacing it is the biggest engine change.
+- `MemObjectStore` has no conditional create, list or delete.
+
+## Two design points settled up front (they shape 1b and 1d)
+
+1. **Partial segments.** A commit seals the open segments: the bump
+   pointer jumps to the next 512-block boundary, and the segment object
+   holds only the blocks up to the seal (segment objects are variable
+   length, ≤ 2 MiB). Block numbers are 64-bit and append-only, so the
+   skipped numbers cost nothing. Alternative (re-uploading a growing
+   segment under a new key) breaks write-once naming.
+2. **Seal point = `commit_async`.** The engine tells the device "seal
+   everything below block X" under the write lock; `sync()` uploads only
+   sealed segments. Blocks written by txg N+1 during N's sync land in
+   new, unsealed segments, so in-place rewrites within a txg stay
+   legal. The device rejects any write to a block in an uploaded
+   segment (a loud bug check, never expected).
+
+## Design phase 1 — volume format (single node)
+
+**1a. Store primitives + manifest log** (no engine changes; this PR)
+- `cownfs-object`: an internal `ObjectStore`-style abstraction with
+  `put_create` (create-if-absent), `get`, `get_range`, `list_after`,
+  `delete`; implemented for `MemObjectStore` (gaining conditional
+  create, ordered listing, delete, fault/latency hooks) and for S3 via
+  `object_store` (`PutMode::Create`, `list_with_offset`).
+- Key layout module (`vol/<id>/manifest/<gen:020>`,
+  `seg/<epoch:08x>/<segno:016x>`, `pins/`, `cluster/…`).
+- `CasLog` trait as in the doc (`append`, `head`) + object-store impl.
+- `Manifest` struct + versioned, checksummed codec with every field the
+  doc lists (generation, epoch, owner, roots, next block, epoch range
+  table, live counts, override table, deferred-free/GC intent,
+  timestamp HWM, change counter, logical size, blocks in use,
+  successor). Fields for later phases are encoded but unused.
+- Tests: codec roundtrip + corruption rejected; head-finding; two (and
+  N) writers racing on one gen — exactly one wins every generation, on
+  `MemObjectStore` and on RustFS (skips without a store, like
+  conformance). `e2e/run.sh --object` runs them.
+
+**1b. Segment device**
+- `SegmentDevice: BlockDevice` over the store + an epoch:
+  block n → segment n/512; writes buffer in memory; `seal(below)` +
+  `sync()` upload sealed segments with create-if-absent and bounded
+  concurrency; a retried upload that finds its own object verifies the
+  checksum and counts as success; reads via range GET with an LRU
+  segment cache; segment key derived from the epoch range table.
+- Same fault injection / recorder hooks as the other devices.
+- Tests at device level (mem + RustFS): roundtrip, seal/upload,
+  rewrite-after-upload rejected, retry idempotency, cache.
+
+**1c. Allocator abstraction (refactor, no behavior change)**
+- Pull the bitmap allocator behind an `Allocator` trait in
+  `cownfs-core` (alloc, alloc_hint, deferred free, rotate on commit,
+  free count, check support). File images keep today's format and pass
+  the whole existing suite unchanged.
+
+**1d. Object volumes in the engine**
+- Bump allocator (separate metadata and data segment streams, per-
+  segment live counts, logical-size `ENOSPC`, synthesized `statvfs`).
+- `Fs::format_volume` / `Fs::open_volume(store, vol_id, node_id)`:
+  open = read head, create gen+1 with epoch+1 (resume == takeover);
+  commit = seal + upload + `CasLog::append`; `Exists` → fenced: drop
+  dirty state, every later op returns an error.
+- Timestamp high-water mark and change counter persisted in the
+  manifest (POSIX rules 1–2). `check()` for object volumes.
+- No flock / lease block for object volumes; file images untouched.
+- Tests: the existing object e2e scenario on the new format; crash
+  enumeration over PUT boundaries (generalize `crash_enum` to object
+  ops); two `Fs` racing on one volume — exactly one wins each gen, the
+  loser is fenced; restart takes a new epoch and never reuses keys.
+
+**1e. Binaries + e2e on a bucket**
+- `s3://bucket/root/vol-id` URIs in cownfs-server, mkfs, fsck (creds
+  from env); server option to serve an object volume.
+- e2e: "single node on a bucket" (smoke, concurrent writers, fio,
+  restart, fsck with the server on RustFS) and "commit race" (two
+  servers on one volume). Pin the RustFS image version. CI runs
+  conformance + single-node on PRs.
+
+## Later design phases (refined when reached)
+
+- **2 GC and pins**: 2a deletion list in manifest + segment GC + orphan
+  cleanup; 2b pins + read replicas following the log; 2c compaction
+  (sparse segments + override table). e2e "space reclamation".
+- **3 Multi-node**: 3a heartbeats + stale-read bound `T`; 3b takeover +
+  planned moves; 3c `--cluster` e2e (3 nodes, kill/pause/partition,
+  ledger check).
+- **4 Global namespace**: 4a volume id in filehandles + `NFS4ERR_MOVED`
+  from any node; 4b namespace log + controller/placement; 4c per-volume
+  grace; referral / planned-move / whole-cluster-restart e2e.
+- **5 Optional**: etcd `CasLog`, state log in the volume, volume split.

@@ -1,6 +1,8 @@
 # Shared Object Storage Design: Write-Once Objects, Multi-Node, Global Namespace
 
-Date: 2026-12-05. Status: proposal — nothing here is implemented.
+Date: 2026-12-05. Status: being implemented in phases; see
+[shared-object-plan.md](shared-object-plan.md). Phase 1a (store
+primitives, `CasLog`, manifest format) is in `crates/cownfs-object`.
 Builds on the prototype in [object-storage.md](object-storage.md).
 
 ## Goals
