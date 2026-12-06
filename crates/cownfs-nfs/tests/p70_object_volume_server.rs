@@ -73,6 +73,10 @@ struct Server {
 
 impl Server {
     fn start(uri: &str, node: &str) -> Self {
+        Self::start_with(uri, node, &[])
+    }
+
+    fn start_with(uri: &str, node: &str, extra: &[&str]) -> Self {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -81,7 +85,9 @@ impl Server {
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let mut cmd = with_env(Command::new(env!("CARGO_BIN_EXE_cownfs-server")));
         let child = cmd
-            .args(["--node-id", node, "--grace-period-secs", "0", uri])
+            .args(["--node-id", node, "--grace-period-secs", "0"])
+            .args(extra)
+            .arg(uri)
             .arg(addr.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -228,4 +234,51 @@ fn server_on_object_volume_is_fenced_by_takeover() {
     assert!(out.status.success(), "fsck failed:\n{text}");
     assert!(text.contains("owner=node-b"), "{text}");
     assert!(text.contains("trees OK"), "{text}");
+}
+
+/// A `--read-only` server on a volume is a read replica: it serves the
+/// newest generation, follows the owner's commits, and pins what it
+/// serves (its pin goes away with it).
+#[test]
+fn read_replica_server_follows_the_owner() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let uri = format!("s3://{}/p70r-{}-{nanos}/vol1", bucket(), std::process::id());
+    if !store_available(&uri) {
+        return;
+    }
+    let owner = Server::start(&uri, "owner");
+    let mut co = NfsClient::connect(&owner.addr);
+    let uuid = root_uuid(&mut co);
+    let one = pattern(3, 80_000);
+    write_file(&mut co, &uuid, b"one", &one);
+
+    let replica = Server::start_with(&uri, "replica-1", &["--read-only"]);
+    let mut cr = NfsClient::connect(&replica.addr);
+    let ino = lookup_ino(&mut cr, &uuid, b"one");
+    assert_eq!(cr.read_all(&uuid, ino, one.len() as u64), one);
+
+    let two = pattern(4, 50_000);
+    write_file(&mut co, &uuid, b"two", &two);
+    let start = Instant::now();
+    let ino = loop {
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, ROOT_INO);
+        ops.lookup(b"two");
+        ops.getfh();
+        if let (0, res) = cr.call(b"lookup", ops) {
+            match &res[2] {
+                Reply::Fh(fh) => break fh.inode,
+                r => panic!("lookup: {r:?}"),
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "replica never caught up"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(cr.read_all(&uuid, ino, two.len() as u64), two);
 }

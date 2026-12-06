@@ -167,6 +167,11 @@ impl Bucket for MemObjectStore {
         self.objects.write().unwrap().remove(key);
         Ok(())
     }
+
+    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+        self.objects.write().unwrap().insert(key.to_string(), data);
+        Ok(())
+    }
 }
 
 /// A [`BlockDevice`] backed by a [`MemObjectStore`]: one object per

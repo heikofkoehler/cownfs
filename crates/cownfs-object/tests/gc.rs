@@ -156,6 +156,9 @@ impl Bucket for NoDeletes {
         }
         self.inner.delete(key)
     }
+    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+        self.inner.put(key, data)
+    }
 }
 
 /// The deletion list is committed before anything is deleted, and a

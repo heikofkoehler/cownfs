@@ -345,6 +345,9 @@ impl Bucket for RecordingBucket {
     fn delete(&self, key: &str) -> io::Result<()> {
         self.inner.delete(key)
     }
+    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+        self.inner.put(key, data)
+    }
 }
 
 /// Crash enumeration over PUT boundaries (design phase 1 test). A

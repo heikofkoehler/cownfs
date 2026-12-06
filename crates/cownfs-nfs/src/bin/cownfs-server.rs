@@ -232,8 +232,13 @@ fn main() {
     };
     // A read-only server takes no exclusive lock, so it can serve an image
     // that a primary or replication receiver holds open for writing.
+    let mut replica = None;
     let mut fs = match &volume_uri {
-        Some(uri) => open_object_volume(uri, read_only, node_id.as_deref(), gc_delay_secs),
+        Some(uri) => {
+            let (fs, r) = open_object_volume(uri, read_only, node_id.as_deref(), gc_delay_secs);
+            replica = r;
+            fs
+        }
         None => if read_only {
             Fs::open_read_only(image)
         } else {
@@ -323,6 +328,20 @@ fn main() {
     } else {
         server::Shared::new(fs)
     };
+    if let Some(replica) = replica {
+        // A read replica follows the manifest log: it swaps in each new
+        // generation the owner commits, then moves its pin.
+        let follow_shared = shared.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let swap = |new_fs| *follow_shared.fs.write().unwrap() = new_fs;
+            match replica.refresh(swap) {
+                Ok(Some(g)) => eprintln!("replica: now at generation {g}"),
+                Ok(None) => {}
+                Err(e) => eprintln!("replica: refresh failed: {e}"),
+            }
+        });
+    }
     if volume_uri.is_some() && !read_only {
         // A fenced owner must stop serving: another node owns the volume
         // and anything this one still answered from memory may be stale.
@@ -532,23 +551,11 @@ fn open_object_volume(
     read_only: bool,
     node_id: Option<&str>,
     gc_delay_secs: Option<u64>,
-) -> Fs {
+) -> (Fs, Option<std::sync::Arc<cownfs_object::ReadReplica>>) {
     let bucket = cownfs_object::uri::connect(uri).unwrap_or_else(|e| {
         eprintln!("error: connect {uri}: {e}");
         std::process::exit(1);
     });
-    if read_only {
-        return match cownfs_object::open_volume_read_only(bucket, &uri.root, &uri.volume, None) {
-            Ok((fs, m)) => {
-                eprintln!("opened {uri} read-only at generation {}", m.generation);
-                fs
-            }
-            Err(e) => {
-                eprintln!("error: open {uri}: {e}");
-                std::process::exit(1);
-            }
-        };
-    }
     let node = node_id.map(str::to_string).unwrap_or_else(|| {
         std::fs::read_to_string("/etc/hostname")
             .ok()
@@ -557,6 +564,19 @@ fn open_object_volume(
             .or_else(|| std::env::var("HOSTNAME").ok())
             .unwrap_or_else(|| "cownfs".to_string())
     });
+    if read_only {
+        // A read replica: pins what it serves, follows the log.
+        return match cownfs_object::open_replica(bucket, &uri.root, &uri.volume, &node) {
+            Ok((fs, r)) => {
+                eprintln!("replica '{node}' of {uri} at generation {}", r.generation());
+                (fs, Some(r))
+            }
+            Err(e) => {
+                eprintln!("error: open {uri}: {e}");
+                std::process::exit(1);
+            }
+        };
+    }
     match cownfs_object::open_volume(bucket, &uri.root, &uri.volume, &node) {
         Ok((fs, sink)) => {
             let m = sink.last_manifest();
@@ -576,7 +596,7 @@ fn open_object_volume(
                 eprintln!("gc delay {secs}s");
             }
             sink.start_gc_thread();
-            fs
+            (fs, None)
         }
         Err(e) => {
             eprintln!("error: take over {uri}: {e}");

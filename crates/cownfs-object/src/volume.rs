@@ -143,6 +143,9 @@ struct GcState {
     /// (for manifest trimming), ascending.
     known: Mutex<Vec<(u64, Instant)>>,
     last_commit: Mutex<Instant>,
+    /// The lowest live reader pin as last read (None: no pins).
+    min_pin: Mutex<Option<u64>>,
+    pins_read_at: Mutex<Instant>,
 }
 
 impl GcState {
@@ -159,6 +162,8 @@ impl GcState {
             // starts when this owner arrives.
             known: Mutex::new(if head > 0 { vec![(head, now)] } else { vec![] }),
             last_commit: Mutex::new(now),
+            min_pin: Mutex::new(None),
+            pins_read_at: Mutex::new(now),
         }
     }
 
@@ -261,11 +266,19 @@ impl ObjectVolume {
         Ok(n)
     }
 
+    /// Read the reader pins; remembers the lowest for idle decisions.
+    pub fn refresh_min_pin(&self) -> io::Result<Option<u64>> {
+        let p = crate::pins::min_pin(self.bucket.as_ref(), &self.keys)?;
+        *self.gc.min_pin.lock().unwrap() = p;
+        Ok(p)
+    }
+
     /// Trim manifests the policy no longer keeps. Returns how many.
     pub fn trim_manifests(&self) -> io::Result<u64> {
         let head = self.last_manifest().generation;
         let policy = self.gc_policy();
-        let bound = gc::trim_bound(head, &self.gc.known.lock().unwrap(), &policy);
+        let min_pin = self.refresh_min_pin()?;
+        let bound = gc::trim_bound(head, &self.gc.known.lock().unwrap(), &policy, min_pin);
         if bound <= 1 {
             return Ok(0);
         }
@@ -336,18 +349,28 @@ impl VolumeSink for Sink {
     fn commit(&self, st: &VolumeState) -> Result<(), SinkError> {
         let me = &self.0;
         let policy = me.gc_policy();
+        let now = gc::now_secs();
+        // Pins only matter when a dead segment is otherwise due; read
+        // them then, fresh.
+        let due = {
+            let last = me.last.lock().unwrap();
+            let min_delay = policy.min_delay.as_secs();
+            last.dead_segments
+                .iter()
+                .any(|d| now.saturating_sub(d.died_secs) >= min_delay)
+        };
+        let min_pin = if due {
+            me.refresh_min_pin().map_err(SinkError::Io)?
+        } else {
+            None
+        };
         let intent = {
             let mut last = me.last.lock().unwrap();
             let mut created = me.created.lock().unwrap();
             let mut next = manifest_from_state(&last, st);
             let confirmed = me.gc.deleted.lock().unwrap().clone();
             gc::plan_commit(
-                &last,
-                &mut next,
-                &me.keys,
-                &policy,
-                gc::now_secs(),
-                &confirmed,
+                &last, &mut next, &me.keys, &policy, now, &confirmed, min_pin,
             );
             let stalled =
                 me.gc.last_commit.lock().unwrap().elapsed() >= policy.manifest_min_age / 2;
@@ -402,11 +425,30 @@ impl VolumeSink for Sink {
         if me.gc.last_commit.lock().unwrap().elapsed() < policy.idle_commit_interval {
             return false;
         }
-        deferred_pending || {
+        if deferred_pending {
+            return true;
+        }
+        let now = gc::now_secs();
+        let ripe = |min_pin: Option<u64>| {
             let last = me.last.lock().unwrap();
             let deleted = me.gc.deleted.lock().unwrap();
-            gc::has_ripe_work(&last, &policy, gc::now_secs(), &deleted)
+            gc::has_ripe_work(&last, &policy, now, &deleted, min_pin)
+        };
+        if ripe(*me.gc.min_pin.lock().unwrap()) {
+            return true;
         }
+        // Maybe only a pin holds GC back; it may have moved. Re-read
+        // the pins now and then.
+        if ripe(Some(0)) == ripe(None) {
+            return false;
+        }
+        let mut at = me.gc.pins_read_at.lock().unwrap();
+        if at.elapsed() < policy.idle_commit_interval {
+            return false;
+        }
+        *at = Instant::now();
+        drop(at);
+        me.refresh_min_pin().is_ok_and(ripe)
     }
 }
 

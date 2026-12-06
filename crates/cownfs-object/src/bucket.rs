@@ -63,6 +63,11 @@ pub trait Bucket: Send + Sync {
 
     /// Delete `key`. Deleting a missing key succeeds.
     fn delete(&self, key: &str) -> io::Result<()>;
+
+    /// Create or overwrite `key`. Only for objects that carry no
+    /// filesystem state (reader pins, heartbeats): everything else is
+    /// written once with [`Bucket::put_create`].
+    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()>;
 }
 
 /// True if `key` lies under directory `dir` (or `dir` is the root).

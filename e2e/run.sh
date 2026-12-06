@@ -125,6 +125,16 @@ if [[ $OBJECT -eq 1 ]]; then
   step "obj: tree written across the crash is intact" oclient client-a verify ok-$RUN
   step "obj: no garbage left after the delay" reclaimed 100000
 
+  # --- read replica (plan 2b) -------------------------------------------
+  step "obj: read replica up" "${DC[@]}" --profile object up -d --wait --no-deps cownfs-ro
+  step "obj: write a tree on the owner"      oclient client-a write rp-$RUN
+  step "obj: replica serves it" bash -c '
+    for i in $(seq 1 10); do
+      '"${DC[*]}"' --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-ro client-b verify rp-'"$RUN"' && exit 0
+      sleep 2
+    done; exit 1'
+  step "obj: stop replica" "${DC[@]}" --profile object stop cownfs-ro
+
   # --- commit race: a second node takes the volume over -----------------
   step "obj: second node takes over" "${DC[@]}" --profile object up -d --wait --no-deps cownfs-obj2
   step "obj: old owner commits and is fenced" bash -c '
