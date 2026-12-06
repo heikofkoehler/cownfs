@@ -37,6 +37,19 @@
 //! Block `i` is at byte offset `i * 4096`. The trailer lets a reader
 //! verify it fetched the segment it asked for, intact.
 //!
+//! A **compacted** segment (plan step 2c) keeps only the blocks still
+//! reachable, and says which offsets they are:
+//!
+//! ```text
+//! present blocks | presence bitmap | trailer (40 bytes)
+//! trailer = magic "cowsps01" | segno u64 | epoch u64 | crc32c(blocks+bitmap) u32
+//!           | present blocks u32 | bitmap bytes u32 | high u32
+//! ```
+//!
+//! It is stored under a new key named in the manifest's override
+//! table; block numbers do not change. Offsets not present read as
+//! zeros, like never-written blocks: nothing reachable is ever absent.
+//!
 //! # Read path
 //!
 //! A read first checks the write buffer, then an LRU cache of whole
@@ -57,6 +70,8 @@ use crate::manifest::{EpochRange, Manifest, SegOverride};
 
 pub const SEGMENT_MAGIC: u64 = u64::from_le_bytes(*b"cowseg01");
 pub const TRAILER_LEN: usize = 32;
+pub const SPARSE_MAGIC: u64 = u64::from_le_bytes(*b"cowsps01");
+pub const SPARSE_TRAILER_LEN: usize = 40;
 
 /// Uploads in flight at once during a `sync`.
 pub const UPLOAD_CONCURRENCY: usize = 16;
@@ -143,6 +158,117 @@ pub fn decode_segment(raw: &[u8], segno: u64, epoch: Option<u64>) -> io::Result<
         return Err(bad(format!("segment {segno:#x}: checksum mismatch")));
     }
     Ok(blocks.to_vec())
+}
+
+/// Encode a compacted segment: of `payload` (offsets `0..high`), only
+/// the blocks at `present` offsets (ascending, each `< high`).
+pub fn encode_sparse(segno: u64, epoch: u64, payload: &[u8], present: &[u32]) -> Vec<u8> {
+    let high = (payload.len() / BLOCK_SIZE) as u32;
+    let mut bitmap = vec![0u8; (high as usize).div_ceil(8)];
+    let mut out =
+        Vec::with_capacity(present.len() * BLOCK_SIZE + bitmap.len() + SPARSE_TRAILER_LEN);
+    for &i in present {
+        assert!(i < high, "present offset {i} past the payload");
+        bitmap[i as usize / 8] |= 1 << (i % 8);
+        let off = i as usize * BLOCK_SIZE;
+        out.extend_from_slice(&payload[off..off + BLOCK_SIZE]);
+    }
+    out.extend_from_slice(&bitmap);
+    let crc = sparse_crc(
+        &out,
+        segno,
+        epoch,
+        present.len() as u32,
+        bitmap.len() as u32,
+        high,
+    );
+    out.extend_from_slice(&SPARSE_MAGIC.to_le_bytes());
+    out.extend_from_slice(&segno.to_le_bytes());
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(present.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(bitmap.len() as u32).to_le_bytes());
+    out.extend_from_slice(&high.to_le_bytes());
+    out
+}
+
+/// The checksum covers the body and every trailer field.
+fn sparse_crc(body: &[u8], segno: u64, epoch: u64, count: u32, bitmap_len: u32, high: u32) -> u32 {
+    let mut all = Vec::with_capacity(body.len() + 28);
+    all.extend_from_slice(body);
+    all.extend_from_slice(&segno.to_le_bytes());
+    all.extend_from_slice(&epoch.to_le_bytes());
+    all.extend_from_slice(&count.to_le_bytes());
+    all.extend_from_slice(&bitmap_len.to_le_bytes());
+    all.extend_from_slice(&high.to_le_bytes());
+    checksum32(&all)
+}
+
+/// Decode a compacted segment into its full payload (`high` blocks;
+/// absent offsets zero) and the present offsets.
+pub fn decode_sparse(raw: &[u8], segno: u64) -> io::Result<(Vec<u8>, Vec<u32>)> {
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
+    if raw.len() < SPARSE_TRAILER_LEN {
+        return Err(bad(format!("compacted segment {segno:#x}: too short")));
+    }
+    let (body, t) = raw.split_at(raw.len() - SPARSE_TRAILER_LEN);
+    let u64_at = |o: usize| u64::from_le_bytes(t[o..o + 8].try_into().unwrap());
+    let u32_at = |o: usize| u32::from_le_bytes(t[o..o + 4].try_into().unwrap());
+    if u64_at(0) != SPARSE_MAGIC {
+        return Err(bad(format!("compacted segment {segno:#x}: bad magic")));
+    }
+    if u64_at(8) != segno {
+        return Err(bad(format!(
+            "compacted segment {segno:#x}: object holds segment {:#x}",
+            u64_at(8)
+        )));
+    }
+    let (count, bitmap_len, high) = (u32_at(28) as usize, u32_at(32) as usize, u32_at(36));
+    if bitmap_len != (high as usize).div_ceil(8) || body.len() != count * BLOCK_SIZE + bitmap_len {
+        return Err(bad(format!("compacted segment {segno:#x}: bad layout")));
+    }
+    let crc = sparse_crc(
+        body,
+        segno,
+        u64_at(16),
+        count as u32,
+        bitmap_len as u32,
+        high,
+    );
+    if u32_at(24) != crc {
+        return Err(bad(format!(
+            "compacted segment {segno:#x}: checksum mismatch"
+        )));
+    }
+    let (blocks, bitmap) = body.split_at(count * BLOCK_SIZE);
+    let present: Vec<u32> = (0..high)
+        .filter(|i| bitmap[*i as usize / 8] & (1 << (i % 8)) != 0)
+        .collect();
+    if present.len() != count {
+        return Err(bad(format!(
+            "compacted segment {segno:#x}: bitmap/count mismatch"
+        )));
+    }
+    let mut payload = vec![0u8; high as usize * BLOCK_SIZE];
+    for (j, &i) in present.iter().enumerate() {
+        let off = i as usize * BLOCK_SIZE;
+        payload[off..off + BLOCK_SIZE]
+            .copy_from_slice(&blocks[j * BLOCK_SIZE..(j + 1) * BLOCK_SIZE]);
+    }
+    Ok((payload, present))
+}
+
+/// Decode either format: a whole segment (checked against `epoch` when
+/// known) or a compacted one.
+pub fn decode_any(raw: &[u8], segno: u64, epoch: Option<u64>) -> io::Result<Vec<u8>> {
+    let sparse = raw.len() >= SPARSE_TRAILER_LEN
+        && raw[raw.len() - SPARSE_TRAILER_LEN..raw.len() - SPARSE_TRAILER_LEN + 8]
+            == SPARSE_MAGIC.to_le_bytes();
+    if sparse {
+        Ok(decode_sparse(raw, segno)?.0)
+    } else {
+        decode_segment(raw, segno, epoch)
+    }
 }
 
 /// Blocks of one segment not yet uploaded.
@@ -384,7 +510,7 @@ impl SegmentDevice {
         let Some(raw) = self.bucket.get(&key)? else {
             return Ok(None);
         };
-        let data = Arc::new(decode_segment(&raw, segno, epoch)?);
+        let data = Arc::new(decode_any(&raw, segno, epoch)?);
         self.cache.lock().unwrap().insert(segno, Arc::clone(&data));
         Ok(Some(data))
     }
@@ -616,6 +742,25 @@ mod tests {
             "payload bit flip"
         );
         assert!(decode_segment(&obj[..obj.len() - 1], 5, Some(3)).is_err());
+
+        // Compacted: only the present blocks, the rest read as zeros.
+        let three = [blk(1), blk(2), blk(3)].concat();
+        let sparse = encode_sparse(5, 9, &three, &[0, 2]);
+        assert!(sparse.len() < encode_segment(5, 9, &three).len());
+        let (full, present) = decode_sparse(&sparse, 5).unwrap();
+        assert_eq!(present, vec![0, 2]);
+        assert_eq!(full.len(), three.len());
+        assert_eq!(full[..BLOCK_SIZE], three[..BLOCK_SIZE]);
+        assert!(full[BLOCK_SIZE..2 * BLOCK_SIZE].iter().all(|&b| b == 0));
+        assert_eq!(full[2 * BLOCK_SIZE..], three[2 * BLOCK_SIZE..]);
+        assert_eq!(decode_any(&sparse, 5, Some(3)).unwrap(), full);
+        assert_eq!(decode_any(&obj, 5, Some(3)).unwrap(), payload);
+        assert!(decode_sparse(&sparse, 6).is_err());
+        for i in 0..sparse.len() {
+            let mut bad = sparse.clone();
+            bad[i] ^= 1;
+            assert!(decode_sparse(&bad, 5).is_err(), "byte {i}");
+        }
         assert_eq!(
             decode_segment(&encode_segment(0, 1, &[]), 0, Some(1)).unwrap(),
             Vec::<u8>::new()

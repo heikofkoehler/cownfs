@@ -1,6 +1,6 @@
 # Shared object storage — implementation phases
 
-Date: 2026-12-05. Status: agreed. 1a–1d merged; 1e and 2a in review.
+Date: 2026-12-05. Status: agreed. 1a–1e, 2a and 2b merged; 2c and phase 3 in review.
 
 Plan for [shared-object-design.md](shared-object-design.md). Each item below is
 one reviewable PR. Design phase 1 ("volume format") is too large for one
@@ -122,9 +122,70 @@ granularity expected now, to be refined when we get there.
     generation. An idle volume commits (rate-limited) while GC work is
     due. fsck audits segment objects against the manifest. The server
     runs the sweeps in a background thread (`--gc-delay-secs` for tests).
+  - 2b done as `cownfs_object::pins` and `cownfs_object::replica`. A
+    reader writes `pins/<node>` (`Bucket::put`, the one overwritten
+    object kind) naming the lowest generation it reads, with an expiry
+    (default 5 min, renewed at a third). The owner keeps a segment that
+    died after the lowest live pin and never trims a manifest at or
+    above it; a malformed pin protects everything. A `ReadReplica`
+    pins, opens the head read-only, and on refresh opens the newer
+    generation, swaps it in, then moves its pin. `cownfs-server
+    --read-only s3://…` is a replica that follows the log every second.
+    Expiry by node heartbeat comes with phase 3.
+  - 2c done as `ObjectVolume::compact`. A sealed segment with at most
+    `compact_live_percent` (default 25) of its blocks live is rewritten
+    as a sparse copy `seg/<epoch>/<segno>.c<gen>` (`cowsps01` trailer,
+    presence bitmap, crc over body and trailer) holding the blocks
+    reachable at the last generation; block numbers do not change. The
+    next commit points the override table at the copy, records how many
+    blocks it holds (`compacted`: a copy is compacted again only once
+    enough of those died) and retires the old object (`retired`), which
+    GC deletes under the same generation, delay and pin rules as a dead
+    segment. The owner pins its own generation while it walks the
+    trees. A copy written but never committed is an orphan for the next
+    owner. Copies are made only when the walk and the live count agree;
+    this caught `reachable_blocks` missing extents stored in internal
+    extent-tree nodes (also used by incremental backup and restore),
+    fixed here. Compactions run one at a time, and a copy queued twice
+    (read the manifest while a commit applied it) is dropped without
+    being deleted: the cluster e2e lost live copies that way.
 - **3 Multi-node**: 3a heartbeats + stale-read bound `T`; 3b takeover +
   planned moves; 3c `--cluster` e2e (3 nodes, kill/pause/partition,
   ledger check).
+  - 3a done as `cownfs_object::liveness`. Each node overwrites
+    `cluster/nodes/<node>` every interval (`cowhb1 <node> <incarnation>
+    <seq> live|stopped`). A liveness round starts at `t0`, checks that
+    no newer generation of each owned volume exists (and that its own
+    still does, so trimming cannot hide one), then beats; only if the
+    beat succeeds do those volumes count as confirmed at `t0`. An owner
+    answers only within `T` of its last confirmation (`NFS4ERR_DELAY`
+    otherwise) and exits 3 once a round or commit finds it was replaced.
+    A taker waits until the owner's heartbeat has not changed for
+    `T + margin` on its own clock, then takes over from exactly the
+    generation it examined (`open_volume_at`), so losing a race means
+    waiting for the winner. No wait for a restart of the owner itself,
+    an owner that stopped cleanly (final `stopped` beat), or one that
+    never beat (mkfs). `cownfs-server` on an owned volume is therefore
+    a standby until the volume is free; `--force-takeover` skips the
+    wait; `--heartbeat-ms`, `--stale-ms`, `--stale-margin-ms` (defaults
+    2 s, 10 s, 5 s). Reader pins still expire by time.
+  - 3b done as `ObjectVolume::begin_handoff`. `POST /handoff?to=<node>`
+    on the admin port (`--admin-addr`, default metrics port) stops
+    serving, and the next commit names the successor in the manifest;
+    the owner then beats `stopped` and exits 0. The named successor
+    takes over without waiting (`Free::Successor`); any other node
+    still waits `T + margin`. A failed handoff commit is undone
+    (`cancel_handoff`) and the owner serves again.
+  - 3c done as `e2e/run.sh --cluster` (`--cluster-only` skips the
+    single-node suites): three nodes on one bucket, the store reachable
+    only on its own network. Owner `kill -9` under a write ledger (every
+    acknowledged fsync survives the takeover, which takes at least
+    `T + margin`), a paused owner (replaced, answers nothing stale after
+    resuming, exits 3), a partition from the store (stops serving within
+    `T`, fenced on return), a partition from the clients only (no
+    takeover), a planned move (no wait), then fsck: no missing segment,
+    contiguous log, epochs never decrease. `COWNFS_TRACE_DELETES=1`
+    logs every object a node deletes.
 - **4 Global namespace**: 4a volume id in filehandles + `NFS4ERR_MOVED`
   from any node; 4b namespace log + controller/placement; 4c per-volume
   grace; referral / planned-move / whole-cluster-restart e2e.

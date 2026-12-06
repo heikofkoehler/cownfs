@@ -1559,19 +1559,25 @@ impl Fs {
             for id in &changed {
                 blocks.push(id.idx);
             }
-            // Extent tree: changed leaves may reference new data blocks.
+            // Extent tree: changed nodes may reference new data blocks
+            // (internal nodes hold extents too).
             if tree == 2 {
                 for id in &changed {
                     let node = self.extents.get_node(*id)?;
-                    if node.is_leaf() {
-                        for v in &node.vals {
-                            blocks.push(v.blk);
-                        }
+                    for v in &node.vals {
+                        blocks.push(v.blk);
                     }
                 }
             }
         }
         Ok(blocks)
+    }
+
+    /// Every block the current trees reach (tree nodes, file data,
+    /// snapshot-pinned blocks). Object-volume compaction keeps exactly
+    /// these (plus the deferred-free queues) when it rewrites a segment.
+    pub fn reachable_block_set(&self) -> Result<std::collections::HashSet<u64>, FsError> {
+        self.reachable_blocks(&self.roots())
     }
 
     /// All block numbers reachable from `roots`: the four trees' node
@@ -1595,14 +1601,13 @@ impl Fs {
         for id in &eids {
             set.insert(id.idx);
         }
-        // Live extent data blocks.
+        // Live extent data blocks. A B-tree, not a B+tree: internal
+        // nodes hold extents too.
         for id in &eids {
             let node = ev.get_node(*id)?;
-            if node.is_leaf() {
-                for v in &node.vals {
-                    for b in v.blk..v.blk + v.len as u64 {
-                        set.insert(b);
-                    }
+            for v in &node.vals {
+                for b in v.blk..v.blk + v.len as u64 {
+                    set.insert(b);
                 }
             }
         }
@@ -1640,11 +1645,9 @@ impl Fs {
                         }
                         for id in &ids {
                             let node = v.get_node(*id)?;
-                            if node.is_leaf() {
-                                for ex in &node.vals {
-                                    for b in ex.blk..ex.blk + ex.len as u64 {
-                                        set.insert(b);
-                                    }
+                            for ex in &node.vals {
+                                for b in ex.blk..ex.blk + ex.len as u64 {
+                                    set.insert(b);
                                 }
                             }
                         }
@@ -4464,13 +4467,17 @@ mod tests {
     use crate::btree::NodeStore;
 
     fn test_fs(blocks: u64) -> (Fs, std::path::PathBuf) {
+        // A counter, not only the clock: macOS clocks tick in
+        // microseconds, so parallel tests could pick the same name.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "cownfs-engine-test-{}-{}.img",
+            "cownfs-engine-test-{}-{}-{}.img",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let fs = Fs::format(&path, blocks).unwrap();
         (fs, path)
@@ -4485,6 +4492,29 @@ mod tests {
         da.rebuild_refcounts(&[fs.dirs.root_id()]).unwrap();
         ea.rebuild_refcounts(&[fs.extents.root_id()]).unwrap();
         ia.rc_override_len() + da.rc_override_len() + ea.rc_override_len()
+    }
+
+    /// The extent tree is a B-tree: internal nodes hold extents too, and
+    /// the reachable set (compaction, incremental backup and restore)
+    /// must include their data blocks, as `check` counts them.
+    #[test]
+    fn reachable_set_includes_extents_in_internal_nodes() {
+        let (mut fs, path) = test_fs(16384);
+        let ino = fs.create(ROOT_INO, b"big", 0o644, 0, 0).unwrap();
+        let data = vec![0x5au8; 3000 * BLOCK_SIZE];
+        fs.write(ino, 0, &data).unwrap();
+        fs.commit().unwrap();
+        let root = fs.extents.get_node(fs.extents.root_id()).unwrap();
+        assert!(!root.is_leaf(), "the test needs a multi-level extent tree");
+        let report = fs.check().unwrap();
+        let set = fs.reachable_block_set().unwrap();
+        assert_eq!(
+            set.len() as u64,
+            report.meta_blocks + report.data_blocks,
+            "reachable set misses blocks"
+        );
+        drop(fs);
+        let _ = std::fs::remove_file(path);
     }
 
     /// Opening an image with no snapshots skips the refcount rebuild, so
@@ -4837,10 +4867,8 @@ mod tests {
                     continue;
                 }
                 let node = fs.extents.get_node(id).unwrap();
-                if node.is_leaf() {
-                    for v in &node.vals {
-                        base_blocks.insert(v.blk);
-                    }
+                for v in &node.vals {
+                    base_blocks.insert(v.blk);
                 }
                 for c in node.children {
                     stack.push(c);
@@ -4873,10 +4901,8 @@ mod tests {
                     continue;
                 }
                 let node = fs.extents.get_node(id).unwrap();
-                if node.is_leaf() {
-                    for v in &node.vals {
-                        cur_blocks.insert(v.blk);
-                    }
+                for v in &node.vals {
+                    cur_blocks.insert(v.blk);
                 }
                 for c in node.children {
                     stack.push(c);

@@ -55,6 +55,8 @@ const TAG_GC_INTENT: u16 = 8 | TAG_WRITE_CRITICAL;
 const TAG_QUOTA: u16 = 9 | TAG_WRITE_CRITICAL;
 const TAG_SUCCESSOR: u16 = 10 | TAG_WRITE_CRITICAL;
 const TAG_DEAD_SEGMENTS: u16 = 11 | TAG_WRITE_CRITICAL;
+const TAG_RETIRED: u16 = 12 | TAG_WRITE_CRITICAL;
+const TAG_COMPACTED: u16 = 13 | TAG_WRITE_CRITICAL;
 
 /// Blocks per segment unless a volume is formatted otherwise (2 MiB).
 pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
@@ -114,6 +116,16 @@ pub struct DeadSegment {
     pub died_secs: u64,
 }
 
+/// An object superseded by compaction: older generations may still
+/// read it, so it goes through the same GC rule as a dead segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetiredKey {
+    pub key: String,
+    /// The first generation that no longer references it.
+    pub retired_gen: u64,
+    pub retired_secs: u64,
+}
+
 /// One volume manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -144,6 +156,12 @@ pub struct Manifest {
     pub gc_intent: GcIntent,
     /// Sorted by segno, unique; none of them has live blocks.
     pub dead_segments: Vec<DeadSegment>,
+    /// Objects replaced by compaction, waiting for GC.
+    pub retired: Vec<RetiredKey>,
+    /// (segno, blocks) of each compacted copy an override names: how
+    /// many blocks it holds, so a copy is compacted again only once
+    /// enough of those died. Sorted by segno, unique.
+    pub compacted: Vec<(u64, u32)>,
     // --- POSIX rules the design adds
     /// Highest timestamp (ns since the epoch) the volume has issued.
     pub ts_high_water_ns: u64,
@@ -184,6 +202,8 @@ impl Manifest {
             deferred_free: [Vec::new(), Vec::new()],
             gc_intent: GcIntent::default(),
             dead_segments: Vec::new(),
+            retired: Vec::new(),
+            compacted: Vec::new(),
             ts_high_water_ns: 0,
             change_counter: 0,
             logical_size_blocks,
@@ -282,6 +302,28 @@ impl Manifest {
         for w in self.dead_segments.windows(2) {
             if w[1].segno <= w[0].segno {
                 return Err(format!("dead segments out of order at {}", w[1].segno));
+            }
+        }
+        for w in self.compacted.windows(2) {
+            if w[1].0 <= w[0].0 {
+                return Err(format!("compacted copies out of order at {}", w[1].0));
+            }
+        }
+        for &(segno, _) in &self.compacted {
+            if self
+                .overrides
+                .binary_search_by_key(&segno, |o| o.segno)
+                .is_err()
+            {
+                return Err(format!("compacted segment {segno} has no override"));
+            }
+        }
+        for r in &self.retired {
+            if r.retired_gen > self.generation {
+                return Err(format!("{} retired in a future generation", r.key));
+            }
+            if self.overrides.iter().any(|o| o.key == r.key) {
+                return Err(format!("{} is retired but still an override", r.key));
             }
         }
         for d in &self.dead_segments {
@@ -428,6 +470,27 @@ impl Manifest {
             section(&mut body, TAG_DEAD_SEGMENTS, s);
         }
 
+        if !self.retired.is_empty() {
+            let mut s = W::default();
+            s.u32(self.retired.len() as u32);
+            for r in &self.retired {
+                s.str(&r.key);
+                s.u64(r.retired_gen);
+                s.u64(r.retired_secs);
+            }
+            section(&mut body, TAG_RETIRED, s);
+        }
+
+        if !self.compacted.is_empty() {
+            let mut s = W::default();
+            s.u32(self.compacted.len() as u32);
+            for &(segno, blocks) in &self.compacted {
+                s.u64(segno);
+                s.u32(blocks);
+            }
+            section(&mut body, TAG_COMPACTED, s);
+        }
+
         if !self.quota_usage.is_empty() {
             let mut s = W::default();
             s.u32(self.quota_usage.len() as u32);
@@ -570,6 +633,22 @@ impl Manifest {
                 }
                 TAG_SUCCESSOR => {
                     m.successor = Some(s.str()?);
+                }
+                TAG_RETIRED => {
+                    let n = s.count(20)?;
+                    for _ in 0..n {
+                        m.retired.push(RetiredKey {
+                            key: s.str()?,
+                            retired_gen: s.u64()?,
+                            retired_secs: s.u64()?,
+                        });
+                    }
+                }
+                TAG_COMPACTED => {
+                    let n = s.count(12)?;
+                    for _ in 0..n {
+                        m.compacted.push((s.u64()?, s.u32()?));
+                    }
                 }
                 TAG_DEAD_SEGMENTS => {
                     let n = s.count(24)?;
@@ -783,6 +862,16 @@ impl ManifestLog {
         Ok(next)
     }
 
+    /// Take ownership from generation `gen` exactly: commit `gen + 1`
+    /// naming `owner`. Fails with [`CommitError::Fenced`] if `gen` is no
+    /// longer the head (someone else moved on since the caller looked).
+    pub fn take_over_at(&self, owner: &str, gen: u64) -> Result<Manifest, CommitError> {
+        let head = self.get(gen)?.ok_or(CommitError::Fenced)?;
+        let next = head.takeover(owner);
+        self.commit(&head, &next)?;
+        Ok(next)
+    }
+
     /// Delete manifests below generation `gen`, lowest first.
     pub fn trim_below(&self, gen: u64) -> io::Result<u64> {
         self.log.trim_below(gen)
@@ -853,6 +942,7 @@ mod tests {
             segno: 0,
             key: "vol/vol-7/seg/c/0".into(),
         }];
+        m.compacted = vec![(0, 12)];
         m.deferred_free = [vec![1, 2, 3], vec![9]];
         m.gc_intent = GcIntent {
             decided_gen: 40,
@@ -870,6 +960,11 @@ mod tests {
                 died_secs: 1_700_000_001,
             },
         ];
+        m.retired = vec![RetiredKey {
+            key: "vol/vol-7/seg/00000001/0000000000000000".into(),
+            retired_gen: 30,
+            retired_secs: 1_700_000_002,
+        }];
         m.ts_high_water_ns = 1_700_000_000_000_000_000;
         m.change_counter = 12345;
         m.blocks_in_use = 4000;

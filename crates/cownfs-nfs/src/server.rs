@@ -172,7 +172,18 @@ pub struct Shared {
     /// the WRITE verifier with the COMMIT verifier to detect server restart
     /// (which loses UNSTABLE writes).
     pub boot_verifier: [u8; 8],
+    /// Object volumes: false while this node cannot confirm it still
+    /// owns the volume (stale-read bound, plan step 3a). Every request
+    /// gets NFS4ERR_DELAY meanwhile. None: always serving.
+    pub serving_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Object volumes: `POST /handoff?to=<node>` on the metrics port
+    /// starts a planned move (plan step 3b). Returns a message or an
+    /// error. None: the endpoint answers 404.
+    pub admin_handoff: Option<HandoffFn>,
 }
+
+/// See [`Shared::admin_handoff`].
+pub type HandoffFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
 /// createattrs decoded for OPEN/CREATE.
 struct CreateAttrs {
@@ -319,6 +330,8 @@ impl Shared {
                 crate::throttle::ThrottleConfig::default(),
             )),
             // R2: random boot verifier from OS entropy.
+            serving_gate: None,
+            admin_handoff: None,
             boot_verifier: {
                 let mut v = [0u8; 8];
                 std::fs::File::open("/dev/urandom")
@@ -386,6 +399,8 @@ impl Shared {
             throttle: Arc::new(crate::throttle::Throttle::new(
                 crate::throttle::ThrottleConfig::default(),
             )),
+            serving_gate: None,
+            admin_handoff: None,
             boot_verifier: {
                 let mut v = [0u8; 8];
                 std::fs::File::open("/dev/urandom")
@@ -412,6 +427,11 @@ impl Shared {
     }
 
     /// Set the admission-control overflow target (§4.1 step 5).
+    /// See [`Shared::serving_gate`].
+    pub fn set_serving_gate(&mut self, gate: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.serving_gate = Some(gate);
+    }
+
     pub fn set_overflow_addr(&mut self, addr: String) {
         self.overflow_addr = Some(addr);
     }
@@ -656,8 +676,13 @@ impl Session {
     /// runs. When throttled, the reply is NFS4ERR_DELAY on the first op, so
     /// nothing in the compound has taken effect and the client's retry is
     /// safe (RFC 7530 §15.1.1.3).
+    /// Also DELAY while the volume's ownership is unconfirmed: nothing
+    /// may be answered from state that another owner may have replaced.
     fn throttle_compound(&self, compound: &Compound) -> Option<OpResult> {
         let n = compound.ops.len();
+        if n > 0 && self.shared.serving_gate.as_ref().is_some_and(|g| !g()) {
+            return Some(OpResult::err(compound.ops[0].number(), NFS4ERR_DELAY));
+        }
         if n == 0 || self.shared.throttle.check_client_ops(&self.client_addr, n) {
             return None;
         }
@@ -3041,6 +3066,14 @@ fn handle_metrics_request(mut s: TcpStream, shared: &Shared) {
         ("200 OK", "text/plain", render_status(shared))
     } else if req.starts_with("GET /healthz") {
         ("200 OK", "text/plain", "ok\n".to_string())
+    } else if let (Some(rest), Some(handoff)) =
+        (req.strip_prefix("POST /handoff?to="), &shared.admin_handoff)
+    {
+        let to = rest.split([' ', '&', '\r', '\n']).next().unwrap_or("");
+        match handoff(to) {
+            Ok(msg) => ("200 OK", "text/plain", format!("{msg}\n")),
+            Err(e) => ("409 Conflict", "text/plain", format!("{e}\n")),
+        }
     } else {
         ("404 Not Found", "text/plain", "not found\n".to_string())
     };

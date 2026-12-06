@@ -168,6 +168,16 @@ fn check_volume(uri: &str, generation: Option<u64>) -> i32 {
     );
     let keys = cownfs_object::VolumeKeys::new(&parsed.root, &parsed.volume).expect("parsed");
     let mut healthy = true;
+    // The log: retained generations are contiguous, each names its own
+    // generation, epochs never decrease (one manifest per generation is
+    // what conditional create guarantees; this checks what it left).
+    match check_log(&bucket, &keys) {
+        Ok(line) => println!("{line}"),
+        Err(e) => {
+            println!("MANIFEST LOG BROKEN: {e}");
+            healthy = false;
+        }
+    }
     match cownfs_object::gc::audit_segments(bucket.as_ref(), &keys, &m) {
         Ok(a) => {
             println!(
@@ -204,4 +214,47 @@ fn check_volume(uri: &str, generation: Option<u64>) -> i32 {
             1
         }
     }
+}
+
+/// Walk the retained manifests of a volume.
+fn check_log(
+    bucket: &std::sync::Arc<dyn cownfs_object::Bucket>,
+    keys: &cownfs_object::VolumeKeys,
+) -> Result<String, String> {
+    let log = cownfs_object::ManifestLog::in_bucket(bucket.clone(), keys);
+    let mut gens: Vec<u64> = bucket
+        .list_after(&keys.manifest_dir(), None)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .filter_map(|k| k.rsplit('/').next())
+        .filter_map(cownfs_object::keys::parse_gen_name)
+        .collect();
+    gens.sort_unstable();
+    let (Some(&first), Some(&last)) = (gens.first(), gens.last()) else {
+        return Err("no manifests".into());
+    };
+    if gens.len() as u64 != last - first + 1 {
+        return Err(format!("generations {first}..{last} have gaps"));
+    }
+    let mut epoch = 0;
+    let mut takeovers = 0;
+    for g in gens {
+        let m = log
+            .get(g)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("generation {g} vanished"))?;
+        if m.generation != g {
+            return Err(format!("manifest {g} names generation {}", m.generation));
+        }
+        if m.epoch < epoch {
+            return Err(format!("epoch went back at generation {g}"));
+        }
+        if m.epoch > epoch && epoch != 0 {
+            takeovers += 1;
+        }
+        epoch = m.epoch;
+    }
+    Ok(format!(
+        "log: generations={first}..{last} epochs_up_to={epoch} takeovers_retained={takeovers} OK"
+    ))
 }

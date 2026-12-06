@@ -5,6 +5,10 @@
 #   e2e/run.sh --object     also run the object-storage tests against RustFS (S3),
 #                           and the client suites against a server on an
 #                           object volume, plus a takeover/fencing race
+#   e2e/run.sh --cluster    three nodes on one bucket: owner crash under load
+#                           (ledger check), stalled owner, partitions from the
+#                           store and from clients, planned move (plan 3c)
+#   e2e/run.sh --cluster-only   the cluster tests alone
 #   e2e/run.sh --keep       leave the stack up afterwards (mount from host on :22049)
 #
 # Needs Docker with privileged containers and an NFS-capable kernel
@@ -12,10 +16,12 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 
-OBJECT=0; KEEP=0
+OBJECT=0; KEEP=0; CLUSTER=0; BASE=1
 for a in "$@"; do
   case "$a" in
     --object) OBJECT=1 ;;
+    --cluster) CLUSTER=1 ;;
+    --cluster-only) CLUSTER=1; BASE=0 ;;
     --keep)   KEEP=1 ;;
     *) echo "unknown arg $a"; exit 2 ;;
   esac
@@ -36,9 +42,14 @@ cleanup() {
   if [[ $FAILED -ne 0 ]]; then
     echo; echo "=== cownfs server log (tail) ==="
     "${DC[@]}" logs --tail 80 cownfs || true
+    if [[ $CLUSTER -eq 1 ]]; then
+      echo; echo "=== cluster node logs (tail) ==="
+      "${DC[@]}" --profile cluster logs --tail 40 node-1 node-2 node-3 || true
+    fi
   fi
   if [[ $KEEP -eq 0 ]]; then
-    "${DC[@]}" --profile client --profile object down -v --remove-orphans >/dev/null 2>&1 || true
+    "${DC[@]}" --profile cluster unpause node-1 node-2 node-3 >/dev/null 2>&1 || true
+    "${DC[@]}" --profile client --profile object --profile cluster down -v --remove-orphans >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -48,12 +59,13 @@ echo "=== build ==="
 [[ $OBJECT -eq 1 ]] && { "${DC[@]}" --profile object build || exit 1; }
 
 # Fresh volume every run.
-"${DC[@]}" --profile client --profile object down -v --remove-orphans >/dev/null 2>&1
+"${DC[@]}" --profile client --profile object --profile cluster down -v --remove-orphans >/dev/null 2>&1
 "${DC[@]}" up -d --wait cownfs || { FAILED=1; exit 1; }
 
 RUN=$(date +%s)
 export COWNFS_RUN=$RUN   # object volumes live under e2e-$RUN in the bucket
 
+if [[ $BASE -eq 1 ]]; then
 step "smoke (client-a)"                    client client-a smoke
 step "concurrent writers (a, b)" bash -c "
   ${DC[*]} --profile client run --rm client-a write a-$RUN & pa=\$!
@@ -71,6 +83,7 @@ step "data survives restart (b's tree)"    client client-a verify b-$RUN
 step "stop server" "${DC[@]}" stop cownfs
 step "offline fsck" "${DC[@]}" run --rm --no-deps --entrypoint cownfs-fsck cownfs /data/cownfs.img
 [[ $KEEP -eq 1 ]] && "${DC[@]}" up -d --wait cownfs
+fi
 
 if [[ $OBJECT -eq 1 ]]; then
   step "object store conformance + e2e vs RustFS" "${DC[@]}" --profile object run --rm object-tests
@@ -125,6 +138,16 @@ if [[ $OBJECT -eq 1 ]]; then
   step "obj: tree written across the crash is intact" oclient client-a verify ok-$RUN
   step "obj: no garbage left after the delay" reclaimed 100000
 
+  # --- read replica (plan 2b) -------------------------------------------
+  step "obj: read replica up" "${DC[@]}" --profile object up -d --wait --no-deps cownfs-ro
+  step "obj: write a tree on the owner"      oclient client-a write rp-$RUN
+  step "obj: replica serves it" bash -c '
+    for i in $(seq 1 10); do
+      '"${DC[*]}"' --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-ro client-b verify rp-'"$RUN"' && exit 0
+      sleep 2
+    done; exit 1'
+  step "obj: stop replica" "${DC[@]}" --profile object stop cownfs-ro
+
   # --- commit race: a second node takes the volume over -----------------
   step "obj: second node takes over" "${DC[@]}" --profile object up -d --wait --no-deps cownfs-obj2
   step "obj: old owner commits and is fenced" bash -c '
@@ -143,6 +166,131 @@ if [[ $OBJECT -eq 1 ]]; then
   step "obj: stop new owner" "${DC[@]}" --profile object stop cownfs-obj2
   step "obj: fsck via s3 URI" "${DC[@]}" --profile object run --rm --no-deps \
     --entrypoint cownfs-fsck cownfs-obj "s3://cownfs-test/e2e-$RUN/vol1"
+fi
+
+
+if [[ $CLUSTER -eq 1 ]]; then
+  # --- three nodes on one volume (plan 3c) --------------------------------
+  # Timings from compose.yaml: T = 4 s, margin 2 s, heartbeat 0.5 s.
+  CDC=("${DC[@]}" --profile cluster)
+  NODES=(node-1 node-2 node-3)
+  NET_STORE=cownfs-e2e_storenet
+  NET_CLIENTS=cownfs-e2e_default
+  cclient() { local srv=$1; shift; "${DC[@]}" --profile client run --rm --no-deps -e COWNFS_SERVER="$srv" "$@"; }
+  health() { "${CDC[@]}" ps -a --format '{{.Health}}' "$1" 2>/dev/null; }
+  nstate() { "${CDC[@]}" ps -a --format '{{.State}} {{.ExitCode}}' "$1" 2>/dev/null; }
+  cid() { "${CDC[@]}" ps -aq "$1"; }
+  others() { local n; for n in "${NODES[@]}"; do [[ " $* " == *" $n "* ]] || echo "$n"; done; }
+  wait_owner() {  # wait_owner <secs> <candidates...>: sets OWNER to the first that serves
+    local limit=$1 i n; shift
+    for i in $(seq 1 $((limit * 2))); do
+      for n in "$@"; do
+        [[ "$(health "$n")" == healthy ]] && { OWNER=$n; echo "owner: $n"; return 0; }
+      done
+      sleep 0.5
+    done; return 1
+  }
+  wait_exit() {  # wait_exit <node> <code> <secs>
+    local i st
+    for i in $(seq 1 "$3"); do
+      st=$(nstate "$1"); [[ "$st" == exited* ]] && { echo "$1: $st"; [[ "$st" == "exited $2" ]]; return; }
+      sleep 1
+    done; echo "$1 still $(nstate "$1")"; return 1
+  }
+  standby() {  # standby <node>: running, not serving, for a while
+    local i
+    for i in $(seq 1 8); do
+      [[ "$(nstate "$1")" == running* && "$(health "$1")" != healthy ]] || { echo "$1: $(nstate "$1") $(health "$1")"; return 1; }
+      sleep 1
+    done
+  }
+  cfsck() {
+    "${CDC[@]}" run --rm --no-deps --entrypoint cownfs-fsck node-1 "s3://cownfs-test/cluster-$RUN/vol1" 2>/dev/null
+  }
+  manifest_owner() { cfsck | sed -n 's/^manifest: .* owner=\([^ ]*\) .*/\1/p'; }
+  manifest_epoch() { cfsck | sed -n 's/^manifest: .* epoch=\([0-9]*\) .*/\1/p'; }
+
+  step "cluster: node-1 owns the volume" "${CDC[@]}" up -d --wait node-1
+  step "cluster: node-2, node-3 start as standbys" bash -c "
+    ${CDC[*]} up -d node-2 node-3 && sleep 2"
+  step "cluster: node-2 waits"               standby node-2
+  step "cluster: node-3 waits"               standby node-3
+  step "cluster: write a tree on node-1"     cclient node-1 client-a write c1-$RUN
+
+  # Owner crash under load: every write the client saw acknowledged
+  # (fsync returned) is on the node that takes over.
+  cclient node-1 client-a ledger crash-$RUN 45 & LEDGER=$!
+  sleep 8
+  KILLED=$SECONDS
+  step "crash: kill -9 node-1 under write load" "${CDC[@]}" kill -s KILL node-1
+  step "crash: a standby takes over"         wait_owner 60 node-2 node-3
+  echo "takeover after $((SECONDS - KILLED)) s (T + margin = 6 s)"
+  step "crash: took T + margin at least" test $((SECONDS - KILLED)) -ge 5
+  step "crash: ledger writer stopped"        wait $LEDGER
+  step "crash: every acknowledged write survived" cclient "$OWNER" client-b ledger-verify crash-$RUN
+  step "crash: committed tree survived"      cclient "$OWNER" client-b verify c1-$RUN
+  step "crash: node-1 rejoins as a standby" bash -c "${CDC[*]} up -d node-1"
+  step "crash: node-1 waits"                 standby node-1
+
+  # Stalled owner: paused, replaced, resumed. It must not answer from
+  # its stale state, and exits once it notices.
+  OLD=$OWNER
+  step "stall: pause the owner ($OLD)"       "${CDC[@]}" pause "$OLD"
+  step "stall: another node takes over"      wait_owner 60 $(others "$OLD")
+  step "stall: write a tree on the new owner" cclient "$OWNER" client-a write s-$RUN
+  step "stall: resume the old owner"         "${CDC[@]}" unpause "$OLD"
+  step "stall: old owner serves nothing stale" cclient "$OLD" client-b probe-stale s-$RUN
+  step "stall: old owner exits 3 (fenced)"   wait_exit "$OLD" 3 30
+  step "stall: new owner serves the tree"    cclient "$OWNER" client-b verify s-$RUN
+  step "stall: old owner rejoins as a standby" bash -c "${CDC[*]} up -d $OLD && sleep 1"
+
+  # Partition from the store: the owner stops serving within T, a
+  # standby takes over; back on the store, the old owner is fenced.
+  OLD=$OWNER
+  step "store partition: cut $OLD off the store" docker network disconnect "$NET_STORE" "$(cid "$OLD")"
+  step "store partition: another node takes over" wait_owner 60 $(others "$OLD")
+  step "store partition: write a tree on the new owner" cclient "$OWNER" client-a write p-$RUN
+  step "store partition: cut-off owner serves nothing stale" cclient "$OLD" client-b probe-stale p-$RUN
+  step "store partition: reconnect $OLD"     docker network connect "$NET_STORE" "$(cid "$OLD")"
+  step "store partition: old owner exits 3 (fenced)" wait_exit "$OLD" 3 30
+  step "store partition: old owner rejoins as a standby" bash -c "${CDC[*]} up -d $OLD && sleep 1"
+
+  # Partition from the clients only: heartbeats go on, nobody takes over.
+  E0=$(manifest_epoch)
+  step "client partition: cut $OWNER off its clients" docker network disconnect "$NET_CLIENTS" "$(cid "$OWNER")"
+  sleep 15
+  step "client partition: no takeover"      bash -c "[[ \$(${CDC[*]} ps -a --format '{{.Health}}' $OWNER) == healthy ]]"
+  E1=$(manifest_epoch); O1=$(manifest_owner)
+  echo "epoch $E0 -> $E1, owner $O1"
+  step "client partition: same owner and epoch" test "$O1" == "$OWNER" -a "$E0" == "$E1"
+  step "client partition: reconnect"         docker network connect "$NET_CLIENTS" "$(cid "$OWNER")"
+  step "client partition: owner serves again" cclient "$OWNER" client-b verify p-$RUN
+
+  # Planned move: the owner hands off to a standby, which takes over
+  # without waiting T + margin.
+  OLD=$OWNER
+  TO=$(others "$OLD" | head -1)
+  step "move: $TO is a standby"              standby "$TO"
+  MOVED=$SECONDS
+  step "move: hand off $OLD -> $TO" "${CDC[@]}" exec "$OLD" curl -fsS -X POST "http://127.0.0.1:3049/handoff?to=$TO"
+  step "move: $TO serves"                    wait_owner 30 "$TO"
+  echo "planned move took $((SECONDS - MOVED)) s"
+  step "move: faster than T + margin"        test $((SECONDS - MOVED)) -lt 6
+  step "move: old owner exits 0"             wait_exit "$OLD" 0 30
+  step "move: trees moved along"             cclient "$TO" client-a verify c1-$RUN
+  step "move: ledger moved along"            cclient "$TO" client-a ledger-verify crash-$RUN
+
+  # Invariants: fsck (trees, segments, manifest log) and no garbage.
+  step "cluster: fsck clean, log contiguous, epochs never decrease" bash -c "
+    out=\$(${CDC[*]} run --rm --no-deps --entrypoint cownfs-fsck node-1 s3://cownfs-test/cluster-$RUN/vol1)
+    rc=\$?; echo \"\$out\"; [[ \$rc -eq 0 ]] && grep -q '^log: .* OK' <<<\"\$out\""
+  step "cluster: no garbage left after the delay" bash -c '
+    for i in $(seq 1 30); do
+      st=$('"${CDC[*]}"' run --rm --no-deps --entrypoint cownfs-fsck node-1 s3://cownfs-test/cluster-'"$RUN"'/vol1 2>/dev/null | grep ^segments:)
+      echo "$st"
+      [[ "$st" == *"pending_gc=0 unreferenced=0" ]] && exit 0
+      sleep 3
+    done; exit 1'
 fi
 
 echo; echo "=== results ==="

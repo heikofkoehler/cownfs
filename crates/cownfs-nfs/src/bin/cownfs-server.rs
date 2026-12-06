@@ -2,8 +2,11 @@
 //!
 //! The image may instead be an object volume, `s3://bucket/[root/]volume`
 //! (credentials from the AWS_* environment variables). The server takes
-//! the volume over as `--node-id` (default: the hostname) and exits if
-//! another node takes it over in turn (it is fenced).
+//! the volume over as `--node-id` (default: the hostname) once it is
+//! free (its owner stopped, or its heartbeat stayed still for the
+//! stale-read bound plus a margin; `--force-takeover` skips the wait),
+//! answers only while it can confirm it still owns the volume, and
+//! exits 3 once another node took it over (it is fenced).
 use std::env;
 
 use cownfs_core::engine::Fs;
@@ -12,7 +15,7 @@ use cownfs_nfs::server;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: cownfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] <image|s3://bucket/[root/]volume> [addr]");
+        eprintln!("usage: cownfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] <image|s3://bucket/[root/]volume> [addr]");
         std::process::exit(1);
     }
     let read_only = args.iter().any(|a| a == "--read-only");
@@ -166,6 +169,41 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned();
     let gc_delay_secs: Option<u64> = gc_delay_arg.as_deref().and_then(|s| s.parse().ok());
+    // Object volumes: heartbeat interval, stale-read bound T and the
+    // takeover margin (defaults 2000 / 10000 / 5000 ms), and
+    // --force-takeover to skip waiting for the current owner's
+    // heartbeat to stop (operators, fencing tests).
+    let ms_arg = |name: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let heartbeat_arg = ms_arg("--heartbeat-ms");
+    let stale_arg = ms_arg("--stale-ms");
+    let margin_arg = ms_arg("--stale-margin-ms");
+    let liveness = {
+        let mut p = cownfs_object::LivenessPolicy::default();
+        let ms = |a: &Option<String>| {
+            a.as_deref()
+                .and_then(|s| s.parse().ok())
+                .map(std::time::Duration::from_millis)
+        };
+        if let Some(d) = ms(&heartbeat_arg) {
+            p.interval = d;
+        }
+        if let Some(d) = ms(&stale_arg) {
+            p.stale_after = d;
+        }
+        if let Some(d) = ms(&margin_arg) {
+            p.margin = d;
+        }
+        p
+    };
+    let force_takeover = args.iter().any(|a| a == "--force-takeover");
+    // --admin-addr <addr>: metrics/health/admin HTTP (default: the NFS
+    // port + 1000 on the same host).
+    let admin_arg = ms_arg("--admin-addr");
     let positional: Vec<&String> = args[1..]
         .iter()
         .filter(|a| {
@@ -187,6 +225,11 @@ fn main() {
                 && *a != "--state-wal"
                 && *a != "--quota"
                 && *a != "--gc-delay-secs"
+                && *a != "--heartbeat-ms"
+                && *a != "--stale-ms"
+                && *a != "--stale-margin-ms"
+                && *a != "--force-takeover"
+                && *a != "--admin-addr"
         })
         .collect();
     // Remove the option values from positionals.
@@ -211,6 +254,10 @@ fn main() {
                 && Some(*a) != overflow_addr.as_ref()
                 && Some(*a) != state_wal_path.as_ref()
                 && Some(*a) != gc_delay_arg.as_ref()
+                && Some(*a) != heartbeat_arg.as_ref()
+                && Some(*a) != stale_arg.as_ref()
+                && Some(*a) != margin_arg.as_ref()
+                && Some(*a) != admin_arg.as_ref()
                 && !quota_args.iter().any(|q| *a == q)
         })
         .collect();
@@ -232,8 +279,22 @@ fn main() {
     };
     // A read-only server takes no exclusive lock, so it can serve an image
     // that a primary or replication receiver holds open for writing.
+    let mut replica = None;
+    let mut owned = None;
     let mut fs = match &volume_uri {
-        Some(uri) => open_object_volume(uri, read_only, node_id.as_deref(), gc_delay_secs),
+        Some(uri) => {
+            let (fs, r, o) = open_object_volume(
+                uri,
+                read_only,
+                node_id.as_deref(),
+                gc_delay_secs,
+                &liveness,
+                force_takeover,
+            );
+            replica = r;
+            owned = o;
+            fs
+        }
         None => if read_only {
             Fs::open_read_only(image)
         } else {
@@ -323,17 +384,33 @@ fn main() {
     } else {
         server::Shared::new(fs)
     };
+    if let Some(replica) = replica {
+        // A read replica follows the manifest log: it swaps in each new
+        // generation the owner commits, then moves its pin.
+        let follow_shared = shared.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let swap = |new_fs| *follow_shared.fs.write().unwrap() = new_fs;
+            match replica.refresh(swap) {
+                Ok(Some(g)) => eprintln!("replica: now at generation {g}"),
+                Ok(None) => {}
+                Err(e) => eprintln!("replica: refresh failed: {e}"),
+            }
+        });
+    }
     if volume_uri.is_some() && !read_only {
         // A fenced owner must stop serving: another node owns the volume
         // and anything this one still answered from memory may be stale.
         let fenced_shared = shared.clone();
+        let fenced_sink = owned.as_ref().map(|(s, _)| s.clone());
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            let fenced = fenced_shared
-                .fs
-                .read()
-                .map(|f| f.is_fenced())
-                .unwrap_or(true);
+            let fenced = fenced_sink.as_ref().is_some_and(|s| s.is_fenced())
+                || fenced_shared
+                    .fs
+                    .read()
+                    .map(|f| f.is_fenced())
+                    .unwrap_or(true);
             if fenced {
                 eprintln!("fenced: another node took the volume over; exiting");
                 std::process::exit(3);
@@ -347,6 +424,37 @@ fn main() {
         eprintln!("admission control: max {max_clients} clients");
     }
     let mut shared = shared;
+    if let Some((sink, _)) = &owned {
+        // Stale-read bound: DELAY everything while ownership is
+        // unconfirmed.
+        let gate = sink.clone();
+        shared.set_serving_gate(std::sync::Arc::new(move || gate.serving()));
+        // Planned move: stop serving, commit a last manifest naming the
+        // successor (writers excluded), then stop cleanly.
+        let sink = sink.clone();
+        let fs = shared.fs.clone();
+        let lease = owned.as_ref().map(|(_, l)| l.clone()).expect("owned");
+        shared.admin_handoff = Some(std::sync::Arc::new(move |to: &str| {
+            let mut fs = fs
+                .write()
+                .map_err(|_| "filesystem lock poisoned".to_string())?;
+            sink.begin_handoff(to).map_err(|e| e.to_string())?;
+            if let Err(e) = fs.commit() {
+                sink.cancel_handoff();
+                return Err(format!("handoff commit failed: {e:?}"));
+            }
+            let gen = sink.last_manifest().generation;
+            eprintln!("handed the volume off to '{to}' at generation {gen}; exiting");
+            let lease = lease.clone();
+            std::thread::spawn(move || {
+                // Let the HTTP reply go out first.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let _ = lease.stop();
+                std::process::exit(0);
+            });
+            Ok(format!("handed off to {to} at generation {gen}"))
+        }));
+    }
     if let Some(addr) = overflow_addr {
         shared.set_overflow_addr(addr.clone());
         eprintln!("admission control overflow -> {addr}");
@@ -399,16 +507,21 @@ fn main() {
     };
 
     // Metrics/health HTTP endpoint (on addr port + 1000).
+    // None above port 64535 (ephemeral test ports): no metrics then.
     let metrics_shared = shared.clone();
     let metrics_addr = {
         let mut parts = addr.rsplitn(2, ':');
         let port: u16 = parts.next().unwrap().parse().unwrap_or(2049);
         let host = parts.next().unwrap_or("127.0.0.1");
-        format!("{host}:{}", port + 1000)
+        admin_arg
+            .clone()
+            .or_else(|| port.checked_add(1000).map(|p| format!("{host}:{p}")))
     };
-    std::thread::spawn(move || {
-        let _ = server::serve_metrics(&metrics_addr, &metrics_shared);
-    });
+    if let Some(metrics_addr) = metrics_addr {
+        std::thread::spawn(move || {
+            let _ = server::serve_metrics(&metrics_addr, &metrics_shared);
+        });
+    }
 
     // State mutation log tail server (primary side, §4.3 step 4).
     if let Some(log_addr) = state_log_addr {
@@ -523,7 +636,19 @@ fn main() {
         eprintln!("server error: {e:?}");
         std::process::exit(1);
     }
+    // Stopped serving and committed: takers need not wait for us.
+    if let Some((_, lease)) = owned {
+        match lease.stop() {
+            Ok(()) => eprintln!("heartbeat: stopped"),
+            Err(e) => eprintln!("heartbeat: final beat failed: {e}"),
+        }
+    }
 }
+
+type Owned = (
+    std::sync::Arc<cownfs_object::ObjectVolume>,
+    std::sync::Arc<cownfs_object::NodeLease>,
+);
 
 /// Open an object volume: take it over as `node_id` (default: the
 /// hostname), or open its newest generation read-only.
@@ -532,23 +657,17 @@ fn open_object_volume(
     read_only: bool,
     node_id: Option<&str>,
     gc_delay_secs: Option<u64>,
-) -> Fs {
+    liveness: &cownfs_object::LivenessPolicy,
+    force_takeover: bool,
+) -> (
+    Fs,
+    Option<std::sync::Arc<cownfs_object::ReadReplica>>,
+    Option<Owned>,
+) {
     let bucket = cownfs_object::uri::connect(uri).unwrap_or_else(|e| {
         eprintln!("error: connect {uri}: {e}");
         std::process::exit(1);
     });
-    if read_only {
-        return match cownfs_object::open_volume_read_only(bucket, &uri.root, &uri.volume, None) {
-            Ok((fs, m)) => {
-                eprintln!("opened {uri} read-only at generation {}", m.generation);
-                fs
-            }
-            Err(e) => {
-                eprintln!("error: open {uri}: {e}");
-                std::process::exit(1);
-            }
-        };
-    }
     let node = node_id.map(str::to_string).unwrap_or_else(|| {
         std::fs::read_to_string("/etc/hostname")
             .ok()
@@ -557,11 +676,51 @@ fn open_object_volume(
             .or_else(|| std::env::var("HOSTNAME").ok())
             .unwrap_or_else(|| "cownfs".to_string())
     });
-    match cownfs_object::open_volume(bucket, &uri.root, &uri.volume, &node) {
-        Ok((fs, sink)) => {
+    if read_only {
+        // A read replica: pins what it serves, follows the log.
+        return match cownfs_object::open_replica(bucket, &uri.root, &uri.volume, &node) {
+            Ok((fs, r)) => {
+                eprintln!("replica '{node}' of {uri} at generation {}", r.generation());
+                (fs, Some(r), None)
+            }
+            Err(e) => {
+                eprintln!("error: open {uri}: {e}");
+                std::process::exit(1);
+            }
+        };
+    }
+    // Announce this node, then wait until the volume is free: its owner
+    // stopped, its heartbeat went still, or it names us.
+    let lease = cownfs_object::NodeLease::start(bucket.clone(), &uri.root, &node, liveness.clone())
+        .unwrap_or_else(|e| {
+            eprintln!("error: heartbeat for '{node}' in {uri}: {e}");
+            std::process::exit(1);
+        });
+    let acquired = if force_takeover {
+        cownfs_object::open_volume(bucket, &uri.root, &uri.volume, &node).map(|(fs, sink)| {
+            lease.add_volume(&sink);
+            (fs, sink, "forced")
+        })
+    } else {
+        cownfs_object::acquire_volume(&bucket, &uri.root, &uri.volume, &lease, |m| {
+            eprintln!("{m}")
+        })
+        .map(|(fs, sink, why)| {
+            let why = match why {
+                cownfs_object::liveness::Free::Ours => "restart",
+                cownfs_object::liveness::Free::Successor => "planned move",
+                cownfs_object::liveness::Free::NoHeartbeat => "owner never beat",
+                cownfs_object::liveness::Free::Stopped => "owner stopped",
+                cownfs_object::liveness::Free::Stale => "owner's heartbeat went still",
+            };
+            (fs, sink, why)
+        })
+    };
+    match acquired {
+        Ok((fs, sink, why)) => {
             let m = sink.last_manifest();
             eprintln!(
-                "took over {uri} as '{node}': generation {} epoch {}",
+                "took over {uri} as '{node}' ({why}): generation {} epoch {}",
                 m.generation, m.epoch
             );
             if let Some(secs) = gc_delay_secs {
@@ -576,7 +735,7 @@ fn open_object_volume(
                 eprintln!("gc delay {secs}s");
             }
             sink.start_gc_thread();
-            fs
+            (fs, None, Some((sink, lease)))
         }
         Err(e) => {
             eprintln!("error: take over {uri}: {e}");

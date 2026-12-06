@@ -73,6 +73,17 @@ struct Server {
 
 impl Server {
     fn start(uri: &str, node: &str) -> Self {
+        Self::start_with(uri, node, &[])
+    }
+
+    fn start_with(uri: &str, node: &str, extra: &[&str]) -> Self {
+        let mut s = Self::spawn(uri, node, extra);
+        assert!(s.wait_listening(30), "server {node} did not start");
+        s
+    }
+
+    /// Start without waiting for it to listen (a taker may wait first).
+    fn spawn(uri: &str, node: &str, extra: &[&str]) -> Self {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -81,25 +92,36 @@ impl Server {
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let mut cmd = with_env(Command::new(env!("CARGO_BIN_EXE_cownfs-server")));
         let child = cmd
-            .args(["--node-id", node, "--grace-period-secs", "0", uri])
+            .args(["--node-id", node, "--grace-period-secs", "0"])
+            .args(extra)
+            .arg(uri)
             .arg(addr.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn cownfs-server");
-        let mut s = Server { child, addr };
+        Server { child, addr }
+    }
+
+    /// Wait up to `secs` for it to accept connections.
+    fn wait_listening(&mut self, secs: u64) -> bool {
         let start = Instant::now();
-        while TcpStream::connect(addr).is_err() {
-            if let Ok(Some(st)) = s.child.try_wait() {
-                panic!("server {node} exited during startup: {st}");
+        while TcpStream::connect(self.addr).is_err() {
+            if let Ok(Some(st)) = self.child.try_wait() {
+                panic!("server exited during startup: {st}");
             }
-            assert!(
-                start.elapsed() < Duration::from_secs(30),
-                "server {node} did not start"
-            );
+            if start.elapsed() >= Duration::from_secs(secs) {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
-        s
+        true
+    }
+
+    fn terminate(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .output();
     }
 
     /// Wait up to `secs` for the process to exit; its exit code.
@@ -193,8 +215,9 @@ fn server_on_object_volume_is_fenced_by_takeover() {
     let ino = lookup_ino(&mut ca, &uuid, b"from-a");
     assert_eq!(ca.read_all(&uuid, ino, data_a.len() as u64), data_a);
 
-    // Node b takes the volume over while a still runs.
-    let b = Server::start(&uri, "node-b");
+    // Node b is forced in while a still runs (no waiting for a's
+    // heartbeat to stop).
+    let b = Server::start_with(&uri, "node-b", &["--force-takeover"]);
 
     // a's next commit loses the generation: the write fails and the
     // process exits 3 (fenced) instead of serving stale state.
@@ -228,4 +251,182 @@ fn server_on_object_volume_is_fenced_by_takeover() {
     assert!(out.status.success(), "fsck failed:\n{text}");
     assert!(text.contains("owner=node-b"), "{text}");
     assert!(text.contains("trees OK"), "{text}");
+}
+
+/// A `--read-only` server on a volume is a read replica: it serves the
+/// newest generation, follows the owner's commits, and pins what it
+/// serves (its pin goes away with it).
+#[test]
+fn read_replica_server_follows_the_owner() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let uri = format!("s3://{}/p70r-{}-{nanos}/vol1", bucket(), std::process::id());
+    if !store_available(&uri) {
+        return;
+    }
+    let owner = Server::start(&uri, "owner");
+    let mut co = NfsClient::connect(&owner.addr);
+    let uuid = root_uuid(&mut co);
+    let one = pattern(3, 80_000);
+    write_file(&mut co, &uuid, b"one", &one);
+
+    let replica = Server::start_with(&uri, "replica-1", &["--read-only"]);
+    let mut cr = NfsClient::connect(&replica.addr);
+    let ino = lookup_ino(&mut cr, &uuid, b"one");
+    assert_eq!(cr.read_all(&uuid, ino, one.len() as u64), one);
+
+    let two = pattern(4, 50_000);
+    write_file(&mut co, &uuid, b"two", &two);
+    let start = Instant::now();
+    let ino = loop {
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, ROOT_INO);
+        ops.lookup(b"two");
+        ops.getfh();
+        if let (0, res) = cr.call(b"lookup", ops) {
+            match &res[2] {
+                Reply::Fh(fh) => break fh.inode,
+                r => panic!("lookup: {r:?}"),
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "replica never caught up"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(cr.read_all(&uuid, ino, two.len() as u64), two);
+}
+
+/// Fast liveness for tests: T = 1.5 s, margin 0.5 s.
+const FAST: &[&str] = &[
+    "--heartbeat-ms",
+    "200",
+    "--stale-ms",
+    "1500",
+    "--stale-margin-ms",
+    "500",
+];
+
+/// Plan step 3a: a second node started on an owned volume waits while
+/// the owner's heartbeat changes, takes over once the owner is killed
+/// and its heartbeat went still for T + margin, and serves everything
+/// the owner committed.
+#[test]
+fn standby_takes_over_after_the_owner_dies() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let uri = format!("s3://{}/p70c-{}-{nanos}/vol1", bucket(), std::process::id());
+    if !store_available(&uri) {
+        return;
+    }
+    let mut a = Server::start_with(&uri, "node-a", FAST);
+    let mut ca = NfsClient::connect(&a.addr);
+    let uuid = root_uuid(&mut ca);
+    let data = pattern(5, 120_000);
+    write_file(&mut ca, &uuid, b"before", &data);
+
+    let mut b = Server::spawn(&uri, "node-b", FAST);
+    assert!(
+        !b.wait_listening(6),
+        "b took the volume over while a was alive"
+    );
+    let killed = Instant::now();
+    let _ = a.child.kill();
+    let _ = a.child.wait();
+    assert!(b.wait_listening(20), "b never took over");
+    assert!(
+        killed.elapsed() >= Duration::from_millis(1500),
+        "b did not wait for T"
+    );
+    let mut cb = NfsClient::connect(&b.addr);
+    let ino = lookup_ino(&mut cb, &uuid, b"before");
+    assert_eq!(cb.read_all(&uuid, ino, data.len() as u64), data);
+    drop(cb);
+
+    // A clean stop: b's final heartbeat lets c in at once.
+    b.terminate();
+    assert_eq!(b.wait_exit(20), Some(0), "clean stop");
+    let start = Instant::now();
+    let c = Server::start_with(&uri, "node-c", FAST);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "c waited for a stopped owner"
+    );
+    let mut cc = NfsClient::connect(&c.addr);
+    let ino = lookup_ino(&mut cc, &uuid, b"before");
+    assert_eq!(cc.read_all(&uuid, ino, data.len() as u64), data);
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// POST to the admin endpoint; (status line, body).
+fn admin_post(addr: &str, path: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = TcpStream::connect(addr).expect("admin endpoint");
+    s.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
+/// Plan step 3b: a planned move through the admin endpoint. The owner
+/// commits a last manifest naming its successor and exits 0; the
+/// successor, waiting as a standby, takes over without waiting T.
+#[test]
+fn planned_move_to_a_standby() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let uri = format!("s3://{}/p70m-{}-{nanos}/vol1", bucket(), std::process::id());
+    if !store_available(&uri) {
+        return;
+    }
+    // Long T: a takeover that waited for it would not fit the test.
+    let slow = [
+        "--heartbeat-ms",
+        "200",
+        "--stale-ms",
+        "30000",
+        "--stale-margin-ms",
+        "5000",
+    ];
+    let admin = format!("127.0.0.1:{}", free_port());
+    let mut args_a: Vec<&str> = slow.to_vec();
+    args_a.extend(["--admin-addr", &admin]);
+    let mut a = Server::start_with(&uri, "node-a", &args_a);
+    let mut ca = NfsClient::connect(&a.addr);
+    let uuid = root_uuid(&mut ca);
+    let data = pattern(6, 90_000);
+    write_file(&mut ca, &uuid, b"moved", &data);
+
+    let mut b = Server::spawn(&uri, "node-b", &slow);
+    assert!(!b.wait_listening(2), "b took over from a live owner");
+
+    // Not to an invalid node id; then to b.
+    assert!(admin_post(&admin, "/handoff?to=../x").starts_with("HTTP/1.1 409"));
+    let reply = admin_post(&admin, "/handoff?to=node-b");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let moved = Instant::now();
+    assert_eq!(a.wait_exit(10), Some(0), "owner exits after the handoff");
+    assert!(b.wait_listening(10), "successor never took over");
+    assert!(
+        moved.elapsed() < Duration::from_secs(10),
+        "successor waited for T"
+    );
+    let mut cb = NfsClient::connect(&b.addr);
+    let ino = lookup_ino(&mut cb, &uuid, b"moved");
+    assert_eq!(cb.read_all(&uuid, ino, data.len() as u64), data);
 }

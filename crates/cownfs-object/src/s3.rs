@@ -369,9 +369,25 @@ impl crate::Bucket for S3Bucket {
     }
 
     fn delete(&self, key: &str) -> io::Result<()> {
+        if trace_deletes() {
+            eprintln!("trace: delete {key}");
+        }
         match self.rt.block_on(self.store.delete(&ObjPath::from(key))) {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(io::Error::other(e)),
         }
     }
+
+    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+        self.rt
+            .block_on(self.store.put(&ObjPath::from(key), PutPayload::from(data)))
+            .map(|_| ())
+            .map_err(io::Error::other)
+    }
+}
+
+/// `COWNFS_TRACE_DELETES=1` logs every object deleted (debugging GC).
+fn trace_deletes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("COWNFS_TRACE_DELETES").is_some_and(|v| v == "1"))
 }

@@ -1,0 +1,151 @@
+//! Plan step 2b: reader pins and read replicas that follow the
+//! manifest log. A pinned reader keeps its segments and manifests; a
+//! replica moves to newer generations and releases what it no longer
+//! reads; an expired pin does not hold GC back.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use common::on_each_store;
+use cownfs_core::engine::{Fs, ROOT_INO};
+use cownfs_object::pins::Pin;
+use cownfs_object::{
+    create_volume, open_replica, Bucket, GcPolicy, MemObjectStore, ObjectVolume, VolumeKeys,
+};
+
+const SIZE: u64 = 1 << 20;
+const SEG: usize = 512 * 4096;
+
+fn pattern(len: usize, salt: u8) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8 ^ salt).collect()
+}
+
+fn settle(fs: &mut Fs, sink: &ObjectVolume) {
+    for _ in 0..12 {
+        fs.commit().unwrap();
+        sink.wait_gc();
+    }
+}
+
+/// The replica's served `Fs`, swappable like the server's.
+fn served(fs: Fs) -> Arc<Mutex<Fs>> {
+    Arc::new(Mutex::new(fs))
+}
+
+#[test]
+fn replica_follows_the_log_on_each_store() {
+    on_each_store("rep-follow", |bucket, root| {
+        let (mut fs, _) = create_volume(bucket(), root, "v", "owner", SIZE).unwrap();
+        let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        fs.write(ino, 0, b"one").unwrap();
+        fs.commit().unwrap();
+
+        let (rfs, replica) = open_replica(bucket(), root, "v", "replica-1").unwrap();
+        let rfs = served(rfs);
+        assert_eq!(rfs.lock().unwrap().read(ino, 0, 3).unwrap(), b"one");
+        assert_eq!(replica.refresh(|_| panic!("nothing new")).unwrap(), None);
+
+        fs.write(ino, 0, b"two").unwrap();
+        let g = fs.create(ROOT_INO, b"g", 0o644, 0, 0).unwrap();
+        fs.commit().unwrap();
+        let target = Arc::clone(&rfs);
+        let got = replica
+            .refresh(move |new| *target.lock().unwrap() = new)
+            .unwrap();
+        assert_eq!(got, Some(fs.generation()));
+        let mut r = rfs.lock().unwrap();
+        assert_eq!(r.read(ino, 0, 3).unwrap(), b"two");
+        assert_eq!(r.lookup(ROOT_INO, b"g").unwrap().map(|e| e.0), Some(g));
+        assert!(r.write(ino, 0, b"x").is_err(), "replicas are read-only");
+    });
+}
+
+#[test]
+fn pinned_reader_keeps_its_segments_on_each_store() {
+    on_each_store("rep-pin", |bucket, root| {
+        let (mut fs, sink) = create_volume(bucket(), root, "v", "owner", SIZE).unwrap();
+        sink.set_gc_policy(GcPolicy::eager());
+        let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        let data = pattern(SEG * 3, 7);
+        fs.write(ino, 0, &data).unwrap();
+        fs.commit().unwrap();
+
+        let (rfs, replica) = open_replica(bucket(), root, "v", "replica-1").unwrap();
+        let rfs = served(rfs);
+        fs.unlink(ROOT_INO, b"f").unwrap();
+        settle(&mut fs, &sink);
+        // The replica still reads the whole file: its segments stayed.
+        // (A fresh replica Fs has no cache, so every read hits the store.)
+        assert_eq!(rfs.lock().unwrap().read(ino, 0, data.len()).unwrap(), data);
+        let m = sink.last_manifest();
+        assert!(m.dead_segments.len() >= 3, "{:?}", m.dead_segments);
+        assert!(m.gc_intent.keys.is_empty());
+
+        // The replica moves on; the owner may delete now.
+        let target = Arc::clone(&rfs);
+        replica
+            .refresh(move |new| *target.lock().unwrap() = new)
+            .unwrap()
+            .expect("newer generation");
+        settle(&mut fs, &sink);
+        assert!(sink.last_manifest().dead_segments.is_empty());
+        assert_eq!(rfs.lock().unwrap().lookup(ROOT_INO, b"f").unwrap(), None);
+        let keys = VolumeKeys::new(root, "v").unwrap();
+        let a = cownfs_object::gc::audit_segments(bucket().as_ref(), &keys, &sink.last_manifest())
+            .unwrap();
+        assert!(a.missing.is_empty() && a.unreferenced.is_empty(), "{a:?}");
+
+        // Dropping the replica removes its pin.
+        drop(replica);
+        assert!(bucket()
+            .list_after(&keys.pins_dir(), None)
+            .unwrap()
+            .is_empty());
+    });
+}
+
+#[test]
+fn pinned_manifests_are_not_trimmed() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "owner", SIZE).unwrap();
+    sink.set_gc_policy(GcPolicy::eager());
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    fs.commit().unwrap();
+    let (_rfs, replica) = open_replica(store.clone(), "r", "v", "replica-1").unwrap();
+    let pinned = replica.generation();
+    for i in 0..20u8 {
+        fs.write(ino, 0, &[i; 8]).unwrap();
+        fs.commit().unwrap();
+        sink.wait_gc();
+    }
+    sink.trim_manifests().unwrap();
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    assert!(store.get(&keys.manifest(pinned)).unwrap().is_some());
+    assert!(
+        store.get(&keys.manifest(1)).unwrap().is_none(),
+        "below the pin"
+    );
+}
+
+#[test]
+fn an_expired_pin_does_not_hold_gc() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "owner", SIZE).unwrap();
+    sink.set_gc_policy(GcPolicy::eager());
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    fs.write(ino, 0, &pattern(SEG * 2, 1)).unwrap();
+    fs.commit().unwrap();
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let stale = Pin {
+        node: "crashed".into(),
+        generation: 1,
+        expires_secs: 1,
+    };
+    store
+        .put(&keys.pin("crashed").unwrap(), stale.encode())
+        .unwrap();
+    fs.unlink(ROOT_INO, b"f").unwrap();
+    settle(&mut fs, &sink);
+    assert!(sink.last_manifest().dead_segments.is_empty());
+}
