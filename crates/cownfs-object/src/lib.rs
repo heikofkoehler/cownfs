@@ -34,6 +34,7 @@ pub mod mem;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod segment;
+pub mod uri;
 pub mod volume;
 
 pub use bucket::{Bucket, CreateError};
@@ -44,6 +45,7 @@ pub use mem::{MemObjectDevice, MemObjectStore};
 #[cfg(feature = "s3")]
 pub use s3::{S3Bucket, S3ObjectDevice};
 pub use segment::{SegmentDevice, SegmentMap};
+pub use uri::VolumeUri;
 pub use volume::{create_volume, open_volume, open_volume_read_only, ObjectVolume};
 
 /// Object key for block `n` under `prefix`. Zero-padded so

@@ -1,8 +1,12 @@
-//! cownfs-mkfs: format a cownfs image (root directory only).
+//! cownfs-mkfs: format a cownfs image (root directory only), or create
+//! an object volume when given `s3://bucket/[root/]volume` (`--size` is
+//! then the volume's logical size; credentials come from the AWS_*
+//! environment variables).
 
 use std::path::PathBuf;
 
 use cownfs_core::engine::Fs;
+use cownfs_object::VolumeUri;
 
 fn parse_size(s: &str) -> Result<u64, String> {
     let (num, mult) = match s.chars().last() {
@@ -49,7 +53,7 @@ fn main() {
         i += 1;
     }
     let image = image.unwrap_or_else(|| {
-        eprintln!("usage: cownfs-mkfs [--size 1G] IMAGE");
+        eprintln!("usage: cownfs-mkfs [--size 1G] IMAGE|s3://BUCKET/[ROOT/]VOLUME");
         std::process::exit(2);
     });
 
@@ -57,11 +61,14 @@ fn main() {
         eprintln!("size must be a multiple of 4K and at least 64K");
         std::process::exit(2);
     }
+    let blocks = size / 4096;
+    if VolumeUri::is_volume_uri(&image) {
+        std::process::exit(make_volume(&image, blocks));
+    }
     if PathBuf::from(&image).exists() {
         eprintln!("{image}: already exists");
         std::process::exit(1);
     }
-    let blocks = size / 4096;
 
     match Fs::format(&PathBuf::from(&image), blocks) {
         Ok(fs) => println!(
@@ -74,6 +81,46 @@ fn main() {
         Err(e) => {
             eprintln!("format {image}: {e}");
             std::process::exit(1);
+        }
+    }
+}
+
+/// Create the object volume `uri`; returns the exit code.
+fn make_volume(uri: &str, blocks: u64) -> i32 {
+    let parsed = match VolumeUri::parse(uri) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let bucket = match cownfs_object::uri::connect(&parsed) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("connect {uri}: {e}");
+            return 1;
+        }
+    };
+    match cownfs_object::create_volume(bucket, &parsed.root, &parsed.volume, "mkfs", blocks) {
+        Ok((fs, sink)) => {
+            let m = sink.last_manifest();
+            println!(
+                "created volume {parsed}: logical size {} blocks ({} MiB), uuid={}, generation={}, epoch={}",
+                blocks,
+                blocks * 4096 / 1024 / 1024,
+                hex_uuid(&fs.uuid()),
+                m.generation,
+                m.epoch,
+            );
+            0
+        }
+        Err(cownfs_core::engine::FsError::AlreadyExists) => {
+            eprintln!("{parsed}: volume already exists");
+            1
+        }
+        Err(e) => {
+            eprintln!("create {parsed}: {e}");
+            1
         }
     }
 }

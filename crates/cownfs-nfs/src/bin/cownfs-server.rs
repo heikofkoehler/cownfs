@@ -1,4 +1,9 @@
 //! cownfs NFSv4.0 server: serves an image file over TCP (default 127.0.0.1:2049).
+//!
+//! The image may instead be an object volume, `s3://bucket/[root/]volume`
+//! (credentials from the AWS_* environment variables). The server takes
+//! the volume over as `--node-id` (default: the hostname) and exits if
+//! another node takes it over in turn (it is fenced).
 use std::env;
 
 use cownfs_core::engine::Fs;
@@ -205,14 +210,27 @@ fn main() {
         .cloned()
         .unwrap_or_else(|| "127.0.0.1:2049".into());
     let image = std::path::Path::new(positional[0]);
+    let volume_uri = if cownfs_object::VolumeUri::is_volume_uri(positional[0]) {
+        Some(
+            cownfs_object::VolumeUri::parse(positional[0]).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }),
+        )
+    } else {
+        None
+    };
     // A read-only server takes no exclusive lock, so it can serve an image
     // that a primary or replication receiver holds open for writing.
-    let mut fs = if read_only {
-        Fs::open_read_only(image)
-    } else {
-        Fs::open(image)
-    }
-    .expect("open image");
+    let mut fs = match &volume_uri {
+        Some(uri) => open_object_volume(uri, read_only, node_id.as_deref()),
+        None => if read_only {
+            Fs::open_read_only(image)
+        } else {
+            Fs::open(image)
+        }
+        .expect("open image"),
+    };
 
     // Per-UID block quotas (write limits; meaningless when read-only).
     if read_only && !quota_specs.is_empty() {
@@ -225,7 +243,10 @@ fn main() {
 
     // Leader lease: acquire on startup if --node-id is given (and not read-only).
     // The lease prevents split-brain: two primaries cannot both hold it.
-    if let Some(ref nid) = node_id {
+    // Object volumes need no lease: the manifest log fences a replaced
+    // owner (its next commit fails, and the watchdog below exits).
+    let lease_node = node_id.clone().filter(|_| volume_uri.is_none());
+    if let Some(ref nid) = lease_node {
         if read_only {
             eprintln!("warning: --node-id ignored in read-only mode");
         } else {
@@ -283,10 +304,32 @@ fn main() {
             .unwrap_or_default(),
     );
     let shared = if read_only {
-        server::Shared::new_read_only(fs, Some(std::path::PathBuf::from(&positional[0])))
+        // Reload-on-change watches an image file; a read-only object
+        // volume serves the generation it opened.
+        let path = volume_uri
+            .is_none()
+            .then(|| std::path::PathBuf::from(&positional[0]));
+        server::Shared::new_read_only(fs, path)
     } else {
         server::Shared::new(fs)
     };
+    if volume_uri.is_some() && !read_only {
+        // A fenced owner must stop serving: another node owns the volume
+        // and anything this one still answered from memory may be stale.
+        let fenced_shared = shared.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let fenced = fenced_shared
+                .fs
+                .read()
+                .map(|f| f.is_fenced())
+                .unwrap_or(true);
+            if fenced {
+                eprintln!("fenced: another node took the volume over; exiting");
+                std::process::exit(3);
+            }
+        });
+    }
     shared.set_server_id(server_id);
     eprintln!("server-id {server_id} (qualifies clientids/stateids)");
     if max_clients > 0 {
@@ -469,5 +512,52 @@ fn main() {
     if let Err(e) = server::serve(&addr, shared) {
         eprintln!("server error: {e:?}");
         std::process::exit(1);
+    }
+}
+
+/// Open an object volume: take it over as `node_id` (default: the
+/// hostname), or open its newest generation read-only.
+fn open_object_volume(
+    uri: &cownfs_object::VolumeUri,
+    read_only: bool,
+    node_id: Option<&str>,
+) -> Fs {
+    let bucket = cownfs_object::uri::connect(uri).unwrap_or_else(|e| {
+        eprintln!("error: connect {uri}: {e}");
+        std::process::exit(1);
+    });
+    if read_only {
+        return match cownfs_object::open_volume_read_only(bucket, &uri.root, &uri.volume, None) {
+            Ok((fs, m)) => {
+                eprintln!("opened {uri} read-only at generation {}", m.generation);
+                fs
+            }
+            Err(e) => {
+                eprintln!("error: open {uri}: {e}");
+                std::process::exit(1);
+            }
+        };
+    }
+    let node = node_id.map(str::to_string).unwrap_or_else(|| {
+        std::fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .unwrap_or_else(|| "cownfs".to_string())
+    });
+    match cownfs_object::open_volume(bucket, &uri.root, &uri.volume, &node) {
+        Ok((fs, sink)) => {
+            let m = sink.last_manifest();
+            eprintln!(
+                "took over {uri} as '{node}': generation {} epoch {}",
+                m.generation, m.epoch
+            );
+            fs
+        }
+        Err(e) => {
+            eprintln!("error: take over {uri}: {e}");
+            std::process::exit(1);
+        }
     }
 }

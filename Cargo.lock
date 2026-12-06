@@ -182,6 +182,7 @@ name = "cownfs-fsck"
 version = "0.1.0"
 dependencies = [
  "cownfs-core",
+ "cownfs-object",
 ]
 
 [[package]]
@@ -189,6 +190,7 @@ name = "cownfs-mkfs"
 version = "0.1.0"
 dependencies = [
  "cownfs-core",
+ "cownfs-object",
 ]
 
 [[package]]
@@ -196,6 +198,7 @@ name = "cownfs-nfs"
 version = "0.1.0"
 dependencies = [
  "cownfs-core",
+ "cownfs-object",
  "signal-hook",
 ]
 

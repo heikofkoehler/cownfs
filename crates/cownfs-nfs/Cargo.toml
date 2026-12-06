@@ -5,4 +5,5 @@ edition = "2021"
 
 [dependencies]
 cownfs-core = { path = "../cownfs-core" }
+cownfs-object = { path = "../cownfs-object" }
 signal-hook = "0.3"

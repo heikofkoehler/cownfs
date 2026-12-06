@@ -47,7 +47,7 @@ services:
 
   # --- object storage: RustFS, S3-compatible (profile: object) -------------
   rustfs:
-    image: rustfs/rustfs:latest
+    image: rustfs/rustfs:1.0.7       # pinned: conditional-create semantics are what we test
     environment:
       RUSTFS_ACCESS_KEY: minioadmin      # matches the creds e2e.rs uses
       RUSTFS_SECRET_KEY: minioadmin
@@ -65,6 +65,33 @@ services:
     command: ["-fsS", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "minioadmin:minioadmin",
               "-X", "PUT", "http://rustfs:9000/cownfs-test"]
     profiles: [object]
+
+  # cownfs serving an object volume on RustFS (plan step 1e). The image
+  # path is an s3:// URI; the entrypoint creates the volume if needed.
+  # cownfs-obj2 is a second node used only to take the volume over
+  # (commit race / fencing step).
+  cownfs-obj: &objserver
+    image: cownfs-e2e-server
+    hostname: obj-node-1
+    command: ["--grace-period-secs", "0"]
+    depends_on: { rustfs-init: { condition: service_completed_successfully } }
+    environment: &objenv
+      COWNFS_IMAGE: s3://cownfs-test/e2e-${COWNFS_RUN:-0}/vol1
+      COWNFS_SIZE: ${COWNFS_SIZE:-1G}
+      AWS_ENDPOINT_URL: http://rustfs:9000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_REGION: us-east-1
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
+      interval: 1s
+      retries: 60
+    restart: "no"
+    profiles: [object]
+
+  cownfs-obj2:                # started only by the commit-race step
+    <<: *objserver
+    hostname: obj-node-2
 
   object-tests:
     build:

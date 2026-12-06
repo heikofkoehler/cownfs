@@ -1907,6 +1907,13 @@ impl Fs {
         self.volume_kind()
     }
 
+    /// True once another node took this object volume over: every
+    /// later mutation and commit fails with [`FsError::Fenced`], and the
+    /// server must stop serving.
+    pub fn is_fenced(&self) -> bool {
+        self.volume_fenced.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn volume_kind(&self) -> bool {
         self.shared.lock().unwrap().space.bump().is_some()
     }
