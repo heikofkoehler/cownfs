@@ -83,6 +83,8 @@ volume:
 - per-segment live-block counts (or the root of a tree holding them)
 - segment override table (see Compaction)
 - deferred-free queue and GC intent
+- timestamp high-water mark and change counter (see POSIX semantics)
+- logical size limit and blocks in use, for `statvfs` and quotas
 - optional `successor` node id (see Planned moves)
 
 Finding the head: LIST `manifest/` starting after the last known
@@ -360,6 +362,76 @@ and per-volume credentials issued at assignment time, so that the
 store or the readers can reject a commit from a node that was not
 assigned the volume.
 
+## POSIX semantics
+
+The design changes where blocks are stored and who owns a volume, not
+how files and directories behave. Inside one volume, behavior should
+equal the file backend's. The differences are at volume boundaries
+and during failover. How compliant the current engine is has not been
+measured here; this section covers only what the object design adds
+or removes.
+
+### Unchanged inside a volume
+
+- **Namespace operations.** Rename, link, unlink and truncate stay
+  atomic; they commit as one manifest instead of one superblock write.
+- **Read-after-write.** One owner serves all reads and writes of a
+  volume, so clients see a single consistent state.
+- **`fsync` and `O_SYNC`.** The reply waits for the manifest to be
+  created. Correct, but each sync costs a commit (see Commit).
+- **Unlinked-but-open files.** The NFS client renames the file; the
+  rename is committed in the tree and survives failover.
+- **Existing NFS limits** are unaffected: close-to-open caching between
+  clients, no ACLs, `AUTH_SYS` only.
+
+### Volume boundaries
+
+- **Rename and hard link across volumes fail with `EXDEV`.** POSIX
+  allows this between filesystems, and each volume is one. `mv` falls
+  back to copy and delete, which is not atomic.
+- **Inode numbers are unique only per volume.** Each volume reports
+  its own filesystem id, so `(st_dev, st_ino)` stays unique.
+- **Junctions.** Renaming or removing a junction directory is refused
+  over NFS; the namespace changes only through the namespace log.
+
+### Failover
+
+- **Opens and byte-range locks are lost when an owner crashes.**
+  Clients reclaim them in the grace period, as after any NFS server
+  reboot. A client that misses the grace period loses its lock.
+- **Lock grants are not fenced by the store.** A replaced owner could
+  grant a lock until its timer stops it. Safety rests on the takeover
+  wait being longer than `T` (see Fault model).
+- **I/O stalls during the outage.** Hard mounts block; soft mounts
+  return `EIO` to applications.
+
+### Rules the design adds
+
+1. **Timestamps never decrease across owners.** Each manifest carries
+   the highest timestamp the volume has issued. An owner assigns
+   `max(clock, high-water mark)`. Without this, a new owner with a
+   slower clock would issue `mtime`/`ctime` values in the past, which
+   breaks tools such as `make`.
+2. **The NFS change attribute never decreases across owners.** It
+   comes from a counter persisted in the manifest, not from the clock.
+   Otherwise clients keep stale caches after a takeover.
+3. **Read replicas serve only read-only mounts and snapshots.** They
+   lag the owner, so they would break read-after-write between
+   clients. They never appear in `fs_locations` for a writable volume.
+4. **Free space is synthesized.** An append-only block space on a
+   bucket has no natural "disk full". Each volume has a configured
+   logical size; `statvfs` reports that size minus live blocks, and
+   `ENOSPC` is returned when live blocks reach it. Per-UID quotas work
+   as today. Space held only by snapshots or by garbage awaiting
+   collection counts against the bucket, not against the volume's
+   free space as clients see it.
+
+### Verification
+
+Run a POSIX test suite through the kernel clients in the e2e suite
+against both backends and compare results; run the timestamp and
+change-attribute checks across a forced takeover.
+
 ## Where metadata lives
 
 Two kinds of metadata scale very differently:
@@ -468,10 +540,24 @@ first and gates everything else:
    object as soon as its PUT is acknowledged.
 3. **Range GET** returns exactly the requested bytes.
 
-Whether RustFS implements conditional create correctly under
-concurrency has not been verified. If it does not, the options are to
-test with the etcd `CasLog` in front of RustFS, or to pick another
-store for e2e. Decide this before phase 1.
+A manual check on 2026-12-06 against the `rustfs/rustfs:latest` image
+(built 2026-11-26, single node, as started by `e2e/compose.yaml`)
+passed all three:
+
+| Check | Result |
+|---|---|
+| Second create of an existing key | 412 `PreconditionFailed`; body unchanged |
+| 32 concurrent creates of one key, 50 rounds | Exactly one 200 per round, 1,550 × 412 |
+| 48 concurrent 2 MiB creates of one key, 40 rounds | Exactly one 200 per round, 1,880 × 412; stored body is the winner's |
+| LIST starting after the previous key, right after each of 200 PUTs | New key returned every time; listing sorted |
+| Range GET of 4 KiB at an offset | 206, bytes match |
+| `If-Match` with a current and a stale ETag | 200 and 412 |
+
+This was done with `curl`, not through the `object_store` crate, and
+on one RustFS version. It still has to become an automated test, and
+it says nothing about a multi-node RustFS deployment. If a later
+version fails it, the fallback is the etcd `CasLog` in front of the
+store.
 
 The RustFS image is pinned to a version, not `latest`, so a store
 upgrade cannot silently change test results.
@@ -504,6 +590,7 @@ client-a, client-b         privileged containers, kernel NFSv4.0 client
 | Owner crash | 3 | `kill -9` the owner under write load: another node takes over, clients continue, every write acknowledged as `FILE_SYNC` is present (ledger check, as in T7) |
 | Stalled owner | 3 | `pause` the owner, let another node take over, `unpause`: the old owner's next commit is rejected, it stops serving, and no client read returns data older than the takeover |
 | Partition | 3 | Disconnect the owner from the store only: it stops serving within `T`; disconnect it from clients only: no takeover happens |
+| POSIX | 1, 3 | A POSIX test suite (for example pjdfstest) through the kernel client gives the same results on the file backend and on a bucket; timestamps and the change attribute never decrease across a takeover |
 | Referral | 4 | A client mounts node-1 and walks into a volume owned by node-2 |
 | Planned move | 4 | Move a mounted volume between nodes during I/O; records what the Linux client does on `NFS4ERR_MOVED` |
 | Whole-cluster restart | 4 | Stop all nodes, start them in a different order: all volumes come back with new epochs and intact data |
