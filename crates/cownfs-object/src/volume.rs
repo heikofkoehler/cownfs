@@ -122,11 +122,24 @@ pub struct ObjectVolume {
     dev: Arc<SegmentDevice>,
     bucket: Arc<dyn Bucket>,
     keys: VolumeKeys,
+    root: String,
+    vol: String,
     /// The last manifest this node committed, or (before generation 1
     /// exists) the genesis template.
     last: Mutex<Manifest>,
     created: Mutex<bool>,
     gc: Arc<GcState>,
+}
+
+/// A compacted copy of a segment, uploaded, not yet committed.
+#[derive(Debug, Clone)]
+struct Compaction {
+    segno: u64,
+    /// The key the manifest names now (replaced by `key` on commit).
+    old_key: String,
+    key: String,
+    /// Blocks the copy holds.
+    blocks: u32,
 }
 
 /// GC bookkeeping shared with the background delete threads.
@@ -145,7 +158,16 @@ struct GcState {
     last_commit: Mutex<Instant>,
     /// The lowest live reader pin as last read (None: no pins).
     min_pin: Mutex<Option<u64>>,
+    /// The generation a running compaction walks: GC keeps what it
+    /// needs, like a reader pin.
+    self_pin: Mutex<Option<u64>>,
+    /// Compacted copies uploaded and waiting for the next commit.
+    compactions: Mutex<Vec<Compaction>>,
     pins_read_at: Mutex<Instant>,
+    /// Held by a running compaction: the GC thread and post-commit
+    /// housekeeping must not compact at once (they would share
+    /// `self_pin` and queue the same copy twice).
+    compacting: Mutex<()>,
 }
 
 impl GcState {
@@ -163,7 +185,10 @@ impl GcState {
             known: Mutex::new(if head > 0 { vec![(head, now)] } else { vec![] }),
             last_commit: Mutex::new(now),
             min_pin: Mutex::new(None),
+            self_pin: Mutex::new(None),
+            compactions: Mutex::new(Vec::new()),
             pins_read_at: Mutex::new(now),
+            compacting: Mutex::new(()),
         }
     }
 
@@ -175,24 +200,28 @@ impl GcState {
 }
 
 impl ObjectVolume {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         log: ManifestLog,
         dev: Arc<SegmentDevice>,
         bucket: Arc<dyn Bucket>,
-        keys: VolumeKeys,
+        root: &str,
+        vol: &str,
         last: Manifest,
         created: bool,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, FsError> {
         let head = if created { last.generation } else { 0 };
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             log,
             dev,
             bucket,
-            keys,
+            keys: keys_for(root, vol)?,
+            root: root.to_string(),
+            vol: vol.to_string(),
             last: Mutex::new(last),
             created: Mutex::new(created),
             gc: Arc::new(GcState::new(head)),
-        })
+        }))
     }
 
     /// The manifest this node committed last.
@@ -273,11 +302,137 @@ impl ObjectVolume {
         Ok(p)
     }
 
+    /// The pin GC must honour: the lowest reader pin, or the generation a
+    /// running compaction walks.
+    fn effective_pin(&self, readers: Option<u64>) -> Option<u64> {
+        let own = *self.gc.self_pin.lock().unwrap();
+        match (readers, own) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Compact sparse segments (plan step 2c): rewrite each segment with
+    /// at most `compact_live_percent`% live blocks as a compacted copy
+    /// holding only the blocks reachable at the last committed
+    /// generation, and queue it for the next commit, which points the
+    /// manifest's override table at it and retires the old object.
+    /// Block numbers, trees and snapshots do not change. Returns how many
+    /// copies were queued.
+    pub fn compact(&self) -> Result<usize, FsError> {
+        let Ok(_running) = self.gc.compacting.try_lock() else {
+            return Ok(0);
+        };
+        let policy = self.gc_policy();
+        let m = self.last_manifest();
+        if !*self.created.lock().unwrap() {
+            return Ok(0);
+        }
+        let queued: HashSet<u64> = self
+            .gc
+            .compactions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.segno)
+            .collect();
+        let candidates: Vec<(u64, u32)> =
+            gc::compaction_candidates(&m, policy.compact_live_percent, policy.compact_batch)
+                .into_iter()
+                .filter(|(s, _)| !queued.contains(s))
+                .collect();
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        // Walk generation m: keep GC off what it reads meanwhile.
+        *self.gc.self_pin.lock().unwrap() = Some(m.generation);
+        let res = self.compact_at(&m, &candidates);
+        *self.gc.self_pin.lock().unwrap() = None;
+        res
+    }
+
+    /// Compact as if generation `gen` were the last committed one: the
+    /// view a compaction has when a commit lands while it runs (tests).
+    #[doc(hidden)]
+    pub fn compact_as_of(&self, gen: u64) -> Result<usize, FsError> {
+        let m = self
+            .log
+            .get(gen)
+            .map_err(io_err)?
+            .ok_or(FsError::NotFound)?;
+        let policy = self.gc_policy();
+        let candidates =
+            gc::compaction_candidates(&m, policy.compact_live_percent, policy.compact_batch);
+        self.compact_at(&m, &candidates)
+    }
+
+    fn compact_at(&self, m: &Manifest, candidates: &[(u64, u32)]) -> Result<usize, FsError> {
+        let (fs, _) = open_volume_read_only(
+            Arc::clone(&self.bucket),
+            &self.root,
+            &self.vol,
+            Some(m.generation),
+        )?;
+        let mut keep = fs.reachable_block_set()?;
+        keep.extend(m.deferred_free.iter().flatten().copied());
+        drop(fs);
+        let sb = m.segment_blocks as u64;
+        let mut n = 0;
+        for &(segno, live) in candidates {
+            let Some(old_key) = m.segment_key(&self.keys, segno) else {
+                continue;
+            };
+            let Some(raw) = self.bucket.get(&old_key).map_err(io_err)? else {
+                continue;
+            };
+            let epoch = m
+                .overrides
+                .iter()
+                .all(|o| o.segno != segno)
+                .then(|| m.epoch_of_segment(segno))
+                .flatten();
+            let payload = crate::segment::decode_any(&raw, segno, epoch).map_err(io_err)?;
+            let high = (payload.len() / cownfs_core::BLOCK_SIZE) as u64;
+            let present: Vec<u32> = (0..high)
+                .filter(|i| keep.contains(&(segno * sb + i)))
+                .map(|i| i as u32)
+                .collect();
+            // The walk and the live count must agree. They may not for a
+            // commit: blocks released after `m` was staged still count
+            // in it (the manifest lags in-memory space by one commit);
+            // the segment is compacted later. Any other mismatch is for
+            // fsck to report: leave the segment alone.
+            if present.len() != live as usize {
+                continue;
+            }
+            let obj = crate::segment::encode_sparse(segno, m.epoch, &payload, &present);
+            let key = self.keys.compacted(m.epoch, segno, m.generation);
+            match self.bucket.put_create(&key, obj.clone()) {
+                Ok(()) => {}
+                Err(crate::CreateError::Exists) => {
+                    // Our own earlier attempt, or junk: only reuse ours.
+                    if self.bucket.get(&key).map_err(io_err)?.as_deref() != Some(&obj[..]) {
+                        continue;
+                    }
+                }
+                Err(crate::CreateError::Io(e)) => return Err(io_err(e)),
+            }
+            self.gc.compactions.lock().unwrap().push(Compaction {
+                segno,
+                old_key,
+                key,
+                blocks: present.len() as u32,
+            });
+            n += 1;
+        }
+        Ok(n)
+    }
+
     /// Trim manifests the policy no longer keeps. Returns how many.
     pub fn trim_manifests(&self) -> io::Result<u64> {
         let head = self.last_manifest().generation;
         let policy = self.gc_policy();
-        let min_pin = self.refresh_min_pin()?;
+        let min_pin = self.effective_pin(self.refresh_min_pin()?);
         let bound = gc::trim_bound(head, &self.gc.known.lock().unwrap(), &policy, min_pin);
         if bound <= 1 {
             return Ok(0);
@@ -302,6 +457,7 @@ impl ObjectVolume {
         self.gc.spawn(move || {
             let _ = me.sweep_orphans();
             let _ = me.trim_manifests();
+            let _ = me.compact();
         });
     }
 
@@ -325,6 +481,7 @@ impl ObjectVolume {
             if due {
                 let _ = v.sweep_orphans();
                 let _ = v.trim_manifests();
+                let _ = v.compact();
             }
         });
     }
@@ -358,16 +515,58 @@ impl VolumeSink for Sink {
             last.dead_segments
                 .iter()
                 .any(|d| now.saturating_sub(d.died_secs) >= min_delay)
+                || last
+                    .retired
+                    .iter()
+                    .any(|r| now.saturating_sub(r.retired_secs) >= min_delay)
         };
         let min_pin = if due {
-            me.refresh_min_pin().map_err(SinkError::Io)?
+            me.effective_pin(me.refresh_min_pin().map_err(SinkError::Io)?)
         } else {
             None
         };
+        let compactions = std::mem::take(&mut *me.gc.compactions.lock().unwrap());
+        let mut unused = Vec::new();
         let intent = {
             let mut last = me.last.lock().unwrap();
             let mut created = me.created.lock().unwrap();
             let mut next = manifest_from_state(&last, st);
+            // Compacted copies replace the object the manifest names,
+            // unless the segment died or moved since they were made.
+            for c in &compactions {
+                let still = next.seg_live.iter().any(|&(s, _)| s == c.segno)
+                    && next.segment_key(&me.keys, c.segno).as_deref() == Some(&c.old_key);
+                if !still {
+                    // A copy queued twice (a compaction that read the
+                    // manifest while a commit was applying the same copy)
+                    // is the live override now: never delete that.
+                    let referenced = next.overrides.iter().any(|o| o.key == c.key)
+                        || next.retired.iter().any(|r| r.key == c.key);
+                    if !referenced {
+                        unused.push(c.key.clone());
+                    }
+                    continue;
+                }
+                match next.overrides.binary_search_by_key(&c.segno, |o| o.segno) {
+                    Ok(i) => next.overrides[i].key = c.key.clone(),
+                    Err(i) => next.overrides.insert(
+                        i,
+                        crate::manifest::SegOverride {
+                            segno: c.segno,
+                            key: c.key.clone(),
+                        },
+                    ),
+                }
+                match next.compacted.binary_search_by_key(&c.segno, |x| x.0) {
+                    Ok(i) => next.compacted[i].1 = c.blocks,
+                    Err(i) => next.compacted.insert(i, (c.segno, c.blocks)),
+                }
+                next.retired.push(crate::manifest::RetiredKey {
+                    key: c.old_key.clone(),
+                    retired_gen: next.generation,
+                    retired_secs: now,
+                });
+            }
             let confirmed = me.gc.deleted.lock().unwrap().clone();
             gc::plan_commit(
                 &last, &mut next, &me.keys, &policy, now, &confirmed, min_pin,
@@ -382,7 +581,11 @@ impl VolumeSink for Sink {
             match res {
                 Ok(()) => {}
                 Err(CommitError::Fenced) => return Err(SinkError::Fenced),
-                Err(CommitError::Io(e)) => return Err(SinkError::Io(e)),
+                Err(CommitError::Io(e)) => {
+                    // Not committed: try the copies again next time.
+                    me.gc.compactions.lock().unwrap().extend(compactions);
+                    return Err(SinkError::Io(e));
+                }
             }
             // A stalled owner's create can succeed on a generation that
             // was committed by another owner and trimmed since. Trimming
@@ -401,6 +604,10 @@ impl VolumeSink for Sink {
                 .lock()
                 .unwrap()
                 .retain(|k| next.gc_intent.keys.contains(k));
+            if last.overrides != next.overrides {
+                me.dev
+                    .set_map(crate::segment::SegmentMap::from_manifest(&next));
+            }
             *last = next;
             *created = true;
             *me.gc.last_commit.lock().unwrap() = Instant::now();
@@ -412,6 +619,15 @@ impl VolumeSink for Sink {
             last.gc_intent.keys.clone()
         };
         me.schedule_deletes(&intent);
+        if !unused.is_empty() {
+            // Copies of segments that died or moved: never referenced.
+            let bucket = Arc::clone(&me.bucket);
+            me.gc.spawn(move || {
+                for k in unused {
+                    let _ = bucket.delete(&k);
+                }
+            });
+        }
         me.maybe_housekeep();
         Ok(())
     }
@@ -425,7 +641,7 @@ impl VolumeSink for Sink {
         if me.gc.last_commit.lock().unwrap().elapsed() < policy.idle_commit_interval {
             return false;
         }
-        if deferred_pending {
+        if deferred_pending || !me.gc.compactions.lock().unwrap().is_empty() {
             return true;
         }
         let now = gc::now_secs();
@@ -521,10 +737,11 @@ pub fn create_volume(
         log,
         Arc::clone(&dev),
         Arc::clone(&bucket),
-        keys_for(root, vol_id)?,
+        root,
+        vol_id,
         genesis.clone(),
         false,
-    );
+    )?;
     let fs = Fs::format_volume(
         dev,
         Arc::new(Sink(Arc::clone(&sink))) as Arc<dyn VolumeSink>,
@@ -559,10 +776,11 @@ pub fn open_volume(
         log,
         Arc::clone(&dev),
         Arc::clone(&bucket),
-        keys_for(root, vol_id)?,
+        root,
+        vol_id,
         m,
         true,
-    );
+    )?;
     let fs = Fs::open_volume(
         dev,
         Some(Arc::new(Sink(Arc::clone(&sink))) as Arc<dyn VolumeSink>),

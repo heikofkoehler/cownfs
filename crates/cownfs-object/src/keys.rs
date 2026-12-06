@@ -117,8 +117,24 @@ impl VolumeKeys {
         format!("{}/seg/{epoch:08x}/{segno:016x}", self.base)
     }
 
+    /// A compacted copy of segment `segno`, written by the owner of
+    /// `epoch` from generation `gen`.
+    pub fn compacted(&self, epoch: u64, segno: u64, gen: u64) -> String {
+        format!("{}/seg/{epoch:08x}/{segno:016x}.c{gen:016x}", self.base)
+    }
+
+    /// `(epoch, segno, gen)` of a compacted-segment key of this volume.
+    pub fn parse_compacted(&self, key: &str) -> Option<(u64, u64, u64)> {
+        let (seg, gen) = key.rsplit_once(".c")?;
+        let (epoch, segno) = self.parse_segment(seg)?;
+        if gen.len() != 16 {
+            return None;
+        }
+        Some((epoch, segno, u64::from_str_radix(gen, 16).ok()?))
+    }
+
     /// `(epoch, segno)` of a segment key of this volume, or `None` for
-    /// anything else (overrides written by compaction, junk).
+    /// anything else (compacted copies, junk).
     pub fn parse_segment(&self, key: &str) -> Option<(u64, u64)> {
         let rest = key.strip_prefix(&self.seg_root())?.strip_prefix('/')?;
         let (epoch, segno) = rest.split_once('/')?;
