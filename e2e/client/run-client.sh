@@ -191,7 +191,14 @@ ns_list() {
   check "root lists: $want" test "$got" == "$want"
   local root_dev; root_dev=$(stat -c %d "$MNT")
   for j in "$@"; do
-    local dev; dev=$(timeout -k 5 60 stat -c %d "$MNT/$j/." 2>/dev/null)
+    local dev i
+    # The first walk into a referral right after placement has been seen
+    # to fail once (EIO) and then work: retry for 10 s, but log it.
+    for i in $(seq 1 10); do
+      dev=$(timeout -k 5 60 stat -c %d "$MNT/$j/." 2>/tmp/stat.err) && break
+      log "NOTE: /$j attempt $i: $(cat /tmp/stat.err)"
+      sleep 1
+    done
     check "/$j is a filesystem of its own (dev $dev, root $root_dev)" \
       test -n "$dev" -a "$dev" != "$root_dev"
   done

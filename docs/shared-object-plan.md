@@ -1,6 +1,6 @@
 # Shared object storage — implementation phases
 
-Date: 2026-12-05. Status: agreed. 1a–1e, 2a–2c and 3 merged; phase 4 in review; phase 5 (5a–5c) in review.
+Date: 2026-12-05. Status: agreed. Phases 1–4 merged; phase 5 (5a–5c) in review.
 
 Plan for [shared-object-design.md](shared-object-design.md). Each item below is
 one reviewable PR. Design phase 1 ("volume format") is too large for one
