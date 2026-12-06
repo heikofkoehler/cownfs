@@ -77,6 +77,7 @@ echo "=== build ==="
 
 RUN=$(date +%s)
 export COWNFS_RUN=$RUN   # object volumes live under e2e-$RUN in the bucket
+echo "run id: $RUN (export COWNFS_RUN=$RUN to use a --keep stack by hand)"
 
 if [[ $BASE -eq 1 ]]; then
 step "smoke (client-a)"                    client client-a smoke
