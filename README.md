@@ -204,6 +204,9 @@ space reclamation (segments are deleted after a 96 MiB file is removed),
 `kill -9` of the owner mid-write, and a takeover in which the old owner is
 fenced and the new one serves all committed data.
 
+Services, client modes and the step list are described in
+[e2e/README.md](e2e/README.md).
+
 Nightly CI also runs fuzzing, loom models and a kill-9 chaos test.
 
 ---
