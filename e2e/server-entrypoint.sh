@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Format the image on first start, then serve it on 0.0.0.0:2049
 # (metrics/health on :3049). Extra args go straight to cownfs-server.
+# COWNFS_IMAGE may be an object volume (s3://bucket/[root/]volume): it
+# is created if it does not exist yet.
 set -euo pipefail
 IMG=${COWNFS_IMAGE:-/data/cownfs.img}
 SIZE=${COWNFS_SIZE:-1G}
-if [[ ! -f "$IMG" ]]; then
+if [[ "$IMG" == s3://* ]]; then
+  out=$(cownfs-mkfs --size "$SIZE" "$IMG" 2>&1) || [[ "$out" == *"already exists"* ]] \
+    || { echo "$out"; exit 1; }
+  echo "$out"
+elif [[ ! -f "$IMG" ]]; then
   echo "formatting $IMG ($SIZE)"
   cownfs-mkfs --size "$SIZE" "$IMG"
 fi

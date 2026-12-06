@@ -1,6 +1,10 @@
 //! cownfs-fsck: validate superblock slots, walk all four trees
 //! (checksums, key order, link resolvability), and reconcile every
 //! reachable block against the active bitmap area (exit 1 on any error).
+//!
+//! Given `s3://bucket/[root/]volume`, checks an object volume instead:
+//! the newest manifest (or `--generation N`), its trees, and its
+//! per-segment live counts. It takes no ownership and writes nothing.
 
 use std::path::PathBuf;
 
@@ -15,9 +19,17 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut reclaim = false;
     let mut image = None;
-    for a in &args[1..] {
+    let mut generation = None;
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
         if a == "--reclaim" {
             reclaim = true;
+        } else if a == "--generation" {
+            generation = it.next().and_then(|g| g.parse::<u64>().ok());
+            if generation.is_none() {
+                eprintln!("--generation needs a number");
+                std::process::exit(2);
+            }
         } else if image.is_none() {
             image = Some(a.clone());
         } else {
@@ -26,9 +38,16 @@ fn main() {
         }
     }
     let image = image.unwrap_or_else(|| {
-        eprintln!("usage: cownfs-fsck [--reclaim] IMAGE");
+        eprintln!("usage: cownfs-fsck [--reclaim] IMAGE | cownfs-fsck [--generation N] s3://BUCKET/[ROOT/]VOLUME");
         std::process::exit(2);
     });
+    if cownfs_object::VolumeUri::is_volume_uri(&image) {
+        if reclaim {
+            eprintln!("--reclaim is not supported for object volumes");
+            std::process::exit(2);
+        }
+        std::process::exit(check_volume(&image, generation));
+    }
     let path = PathBuf::from(&image);
     let dev = FileDevice::open(&path).unwrap_or_else(|e| {
         eprintln!("open {image}: {e}");
@@ -101,4 +120,58 @@ fn main() {
     }
 
     std::process::exit(if healthy { 0 } else { 1 });
+}
+
+/// Check an object volume; returns the exit code.
+fn check_volume(uri: &str, generation: Option<u64>) -> i32 {
+    let parsed = match cownfs_object::VolumeUri::parse(uri) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let bucket = match cownfs_object::uri::connect(&parsed) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("CONNECT FAILED: {e}");
+            return 1;
+        }
+    };
+    let (fs, m) = match cownfs_object::open_volume_read_only(
+        bucket,
+        &parsed.root,
+        &parsed.volume,
+        generation,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("OPEN FAILED: {e}");
+            return 1;
+        }
+    };
+    println!(
+        "manifest: generation={} epoch={} owner={} uuid={} next_block={} blocks_in_use={} logical_size={} segments_live={}",
+        m.generation,
+        m.epoch,
+        m.owner,
+        hex_uuid(&m.uuid),
+        m.next_block,
+        m.blocks_in_use,
+        m.logical_size_blocks,
+        m.seg_live.len(),
+    );
+    match fs.check() {
+        Ok(rep) => {
+            println!(
+                "trees OK: meta_blocks={} data_blocks={} allocated_blocks={}",
+                rep.meta_blocks, rep.data_blocks, rep.allocated_blocks,
+            );
+            0
+        }
+        Err(e) => {
+            println!("CHECK FAILED: {e}");
+            1
+        }
+    }
 }

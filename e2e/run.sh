@@ -2,7 +2,9 @@
 # Compose e2e runner: cownfs server + Linux kernel NFSv4.0 clients.
 #
 #   e2e/run.sh              server + kernel-client suites
-#   e2e/run.sh --object     also run the object-storage e2e against RustFS (S3)
+#   e2e/run.sh --object     also run the object-storage tests against RustFS (S3),
+#                           and the client suites against a server on an
+#                           object volume, plus a takeover/fencing race
 #   e2e/run.sh --keep       leave the stack up afterwards (mount from host on :22049)
 #
 # Needs Docker with privileged containers and an NFS-capable kernel
@@ -50,6 +52,7 @@ echo "=== build ==="
 "${DC[@]}" up -d --wait cownfs || { FAILED=1; exit 1; }
 
 RUN=$(date +%s)
+export COWNFS_RUN=$RUN   # object volumes live under e2e-$RUN in the bucket
 
 step "smoke (client-a)"                    client client-a smoke
 step "concurrent writers (a, b)" bash -c "
@@ -71,6 +74,41 @@ step "offline fsck" "${DC[@]}" run --rm --no-deps --entrypoint cownfs-fsck cownf
 
 if [[ $OBJECT -eq 1 ]]; then
   step "object store conformance + e2e vs RustFS" "${DC[@]}" --profile object run --rm object-tests
+
+  # --- single node on a bucket (plan 1e) ---------------------------------
+  OBJ=(-e COWNFS_SERVER=cownfs-obj)
+  oclient() { "${DC[@]}" --profile client run --rm --no-deps "${OBJ[@]}" "$@"; }
+  ostate() { "${DC[@]}" --profile object ps -a --format '{{.State}} {{.ExitCode}}' cownfs-obj; }
+  step "object volume server up" "${DC[@]}" --profile object up -d --wait cownfs-obj
+  step "obj: smoke (client-a)"               oclient client-a smoke
+  step "obj: concurrent writers (a, b)" bash -c "
+    ${DC[*]} --profile client run --rm --no-deps ${OBJ[*]} client-a write oa-$RUN & pa=\$!
+    ${DC[*]} --profile client run --rm --no-deps ${OBJ[*]} client-b write ob-$RUN & pb=\$!
+    wait \$pa && wait \$pb"
+  step "obj: cross-verify b reads a's tree"  oclient client-b verify oa-$RUN
+  step "obj: fio randwrite verify"           oclient client-a fio
+  step "obj: server restart (takeover by itself)" "${DC[@]}" --profile object restart cownfs-obj
+  step "obj: healthy after restart"          "${DC[@]}" --profile object up -d --wait cownfs-obj
+  step "obj: data survives restart"          oclient client-a verify ob-$RUN
+
+  # --- commit race: a second node takes the volume over -----------------
+  step "obj: second node takes over" "${DC[@]}" --profile object up -d --wait --no-deps cownfs-obj2
+  step "obj: old owner commits and is fenced" bash -c '
+    '"${DC[*]}"' --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-obj client-a poke '"$RUN"'
+    for i in $(seq 1 60); do
+      st=$('"${DC[*]}"' --profile object ps -a --format "{{.State}} {{.ExitCode}}" cownfs-obj)
+      echo "cownfs-obj: $st"
+      [[ "$st" == "exited 3" ]] && exit 0
+      [[ "$st" == exited* ]] && exit 1
+      sleep 1
+    done; exit 1'
+  step "obj: new owner serves committed data" \
+    "${DC[@]}" --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-obj2 client-b verify oa-$RUN
+  step "obj: new owner serves committed data (b)" \
+    "${DC[@]}" --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-obj2 client-a verify ob-$RUN
+  step "obj: stop new owner" "${DC[@]}" --profile object stop cownfs-obj2
+  step "obj: fsck via s3 URI" "${DC[@]}" --profile object run --rm --no-deps \
+    --entrypoint cownfs-fsck cownfs-obj "s3://cownfs-test/e2e-$RUN/vol1"
 fi
 
 echo; echo "=== results ==="

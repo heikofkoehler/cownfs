@@ -5,6 +5,8 @@
 #   run-client.sh write  <tag>     write a tree under /xclient/<tag> + manifest
 #   run-client.sh verify <tag>     remount and verify /xclient/<tag> against its manifest
 #   run-client.sh fio              fio random read/write with data verification
+#   run-client.sh poke <tag>       write one file and fsync it, give up after 30s
+#                                  (makes a fenced server attempt a commit)
 #
 # Env: COWNFS_SERVER (default cownfs), COWNFS_PORT (2049), MOUNT_OPTS (extra).
 set -uo pipefail
@@ -12,6 +14,9 @@ set -uo pipefail
 SERVER=${COWNFS_SERVER:-cownfs}
 PORT=${COWNFS_PORT:-2049}
 OPTS="vers=4.0,proto=tcp,port=${PORT},hard,timeo=50,retrans=3${MOUNT_OPTS:+,$MOUNT_OPTS}"
+# poke talks to a server that may die mid-request: a hard mount would
+# hang the client (and its container) forever.
+[[ "${1:-}" == poke ]] && OPTS="${OPTS/hard/soft}" && OPTS="${OPTS/retrans=3/retrans=1}"
 MNT=/mnt/cownfs
 NAME=${CLIENT_NAME:-$(hostname)}
 PASS=0; FAIL=0
@@ -106,6 +111,15 @@ run_fio() {
   rm -rf "$D"
 }
 
+# Best effort: the server may be fenced and exit mid-request.
+poke() {
+  local f="$MNT/poke-$1"
+  timeout -k 5 30 bash -c "echo poke > '$f' && sync '$f'" 2>/dev/null
+  log "poke $1 returned $? (ignored)"
+  umount -l "$MNT" 2>/dev/null || true
+  exit 0
+}
+
 do_mount
 log "mounted ${SERVER}:/ (${OPTS})"
 case "${1:-smoke}" in
@@ -113,6 +127,7 @@ case "${1:-smoke}" in
   write)  write_tree "${2:?tag}" ;;
   verify) verify_tree "${2:?tag}" ;;
   fio)    run_fio ;;
+  poke)   poke "${2:?tag}" ;;
   *) log "unknown mode $1"; exit 2 ;;
 esac
 finish

@@ -49,3 +49,34 @@ jobs:
       # P4 scaling gate requires 16 cores (GitHub runners have 4).
       # The test is RED by design on smaller machines; do not weaken.
       - run: cargo test --workspace --exclude cownfs-bench -- --skip p4_parallel_reads_scale
+
+  object:
+    name: Object store (RustFS)
+    runs-on: ubuntu-latest
+    services:
+      rustfs:
+        image: rustfs/rustfs:1.0.7   # pinned, as in e2e/compose.yaml
+        env:
+          RUSTFS_ACCESS_KEY: minioadmin
+          RUSTFS_SECRET_KEY: minioadmin
+        ports: ["9000:9000"]
+    env:
+      COWNFS_MINIO_ENDPOINT: http://127.0.0.1:9000
+      COWNFS_MINIO_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - name: Create the test bucket
+        run: |
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:9000/health && break; sleep 1; done
+          curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 --user minioadmin:minioadmin \
+            -X PUT http://127.0.0.1:9000/cownfs-test
+      - run: cargo build --workspace --exclude cownfs-bench --bins
+      # Store conformance, manifest log, segments and volumes on RustFS.
+      - run: >
+          cargo test -p cownfs-object --test conformance --test manifest_log
+          --test segment_device --test volume --test e2e
+      # Single node on a bucket + commit race, through the binaries.
+      - run: cargo test -p cownfs-nfs --test p70_object_volume_server

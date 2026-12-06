@@ -1,6 +1,6 @@
 # Shared object storage — implementation phases
 
-Date: 2026-12-05. Status: agreed. 1a–1c merged; 1d in review.
+Date: 2026-12-05. Status: agreed. 1a–1d merged; 1e in review.
 
 Plan for [shared-object-design.md](shared-object-design.md). Each item below is
 one reviewable PR. Design phase 1 ("volume format") is too large for one
@@ -95,6 +95,13 @@ granularity expected now, to be refined when we get there.
   restart, fsck with the server on RustFS) and "commit race" (two
   servers on one volume). Pin the RustFS image version. CI runs
   conformance + single-node on PRs.
+- Done as: `cownfs_object::uri` (`VolumeUri`, `connect` from `AWS_*`
+  env). The server takes the volume over as `--node-id` (default the
+  hostname); a fenced server exits with status 3. CI's "Object store
+  (RustFS)" job runs the object tests and `p70_object_volume_server`
+  (mkfs, two server processes on one volume, fsck) without kernel
+  mounts; `e2e/run.sh --object` runs the kernel-client suites against a
+  server on a bucket and the takeover race.
 
 ## Later design phases (refined when reached)
 
