@@ -40,6 +40,7 @@ pub mod replica;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod segment;
+pub mod split;
 pub mod uri;
 pub mod volume;
 

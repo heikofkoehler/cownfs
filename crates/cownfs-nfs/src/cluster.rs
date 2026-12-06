@@ -28,6 +28,7 @@ use cownfs_object::namespace::{controller_step, Control, ControlLog, NamespaceLo
 use cownfs_object::{Bucket, GcPolicy, LivenessPolicy, NodeLease, ObjectVolume, VolumeKeys};
 
 use crate::server::{ClusterView, NsJunction, Shared};
+use crate::state::StateLogRecord;
 
 /// How a node is set up.
 pub struct ClusterConfig {
@@ -63,7 +64,49 @@ pub enum AgentEvent {
 
 struct Owned {
     volume: String,
+    uuid: [u8; 16],
     sink: Arc<ObjectVolume>,
+}
+
+const STATE_MAGIC: &[u8; 4] = b"CWST";
+
+/// NFS state as a planned move stores it in the volume (plan 5b).
+pub fn encode_state(records: &[StateLogRecord]) -> Vec<u8> {
+    let mut out = STATE_MAGIC.to_vec();
+    out.extend_from_slice(&(records.len() as u32).to_be_bytes());
+    for r in records {
+        let b = r.encode();
+        out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        out.extend_from_slice(&b);
+    }
+    out
+}
+
+pub fn decode_state(raw: &[u8]) -> std::io::Result<Vec<StateLogRecord>> {
+    let bad = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "malformed handed-over state",
+        )
+    };
+    let rest = raw.strip_prefix(STATE_MAGIC).ok_or_else(bad)?;
+    let n = u32::from_be_bytes(rest.get(..4).ok_or_else(bad)?.try_into().unwrap());
+    let mut rest = &rest[4..];
+    let mut out = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let len = u32::from_be_bytes(rest.get(..4).ok_or_else(bad)?.try_into().unwrap()) as usize;
+        let body = rest.get(4..4 + len).ok_or_else(bad)?;
+        let (r, used) = StateLogRecord::decode(body).ok_or_else(bad)?;
+        if used != len {
+            return Err(bad());
+        }
+        out.push(r);
+        rest = &rest[4 + len..];
+    }
+    if !rest.is_empty() {
+        return Err(bad());
+    }
+    Ok(out)
 }
 
 /// One node's agent. See the module docs.
@@ -102,6 +145,16 @@ impl ClusterAgent {
             &cfg.node,
             cfg.liveness.clone(),
         )?;
+        // Clientids and stateids carry the server id, and state moves
+        // between nodes with a volume (plan 5b): unless one was given,
+        // every process takes a random one, so a restarted node never
+        // reissues ids its previous process handed out.
+        if shared.state.server_id() == 0 {
+            let mut b = [0u8; 4];
+            use std::io::Read;
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+            shared.set_server_id(u32::from_le_bytes(b).max(1));
+        }
         let view = Arc::new(ClusterView::new(crate::server::ns_uuid_for(&cfg.root)));
         shared.cluster = Some(Arc::clone(&view));
         // The stale-read bound is per volume, applied by the namespace
@@ -311,8 +364,23 @@ impl ClusterAgent {
             sink.set_gc_policy(p.clone());
         }
         sink.start_gc_thread();
+        // A planned move hands its NFS state over: clients keep their
+        // opens and locks, and nobody needs a grace period to reclaim.
+        let mut handed_over = None;
+        if why == cownfs_object::liveness::Free::Successor {
+            match self.take_state(vol, sink.last_manifest().generation - 1) {
+                Ok(n) => handed_over = n,
+                Err(e) => (self.events)(AgentEvent::Note(format!(
+                    "volume {vol}: handed-over state unusable ({e}); clients reclaim"
+                ))),
+            }
+        }
         *self.shared.fs.write().unwrap() = fs;
-        if !self.cfg.grace.is_zero() {
+        if let Some(n) = handed_over {
+            (self.events)(AgentEvent::Note(format!(
+                "volume {vol}: took over {n} state records, no grace period"
+            )));
+        } else if !self.cfg.grace.is_zero() {
             self.shared.enter_grace_period_for(self.cfg.grace);
         }
         let gate = Arc::clone(&sink);
@@ -320,6 +388,7 @@ impl ClusterAgent {
             .set_own(Some(uuid), Some(Arc::new(move || gate.serving())));
         *self.owned.lock().unwrap() = Some(Owned {
             volume: vol.to_string(),
+            uuid,
             sink,
         });
         let why = match why {
@@ -338,18 +407,51 @@ impl ClusterAgent {
         Ok(())
     }
 
+    /// Import the state a planned move stored under generation `gen`;
+    /// `None` if there is none.
+    fn take_state(&self, vol: &str, gen: u64) -> std::io::Result<Option<usize>> {
+        let key = VolumeKeys::new(&self.cfg.root, vol)?.handoff_state(gen);
+        let Some(raw) = self.cfg.bucket.get(&key)? else {
+            return Ok(None);
+        };
+        let records = decode_state(&raw)?;
+        let n = self.shared.state.import_records(&records);
+        let _ = self.cfg.bucket.delete(&key);
+        Ok(Some(n))
+    }
+
     fn hand_off(&self, vol: &str, to: &str) {
-        let sink = match self.owned.lock().unwrap().as_ref() {
-            Some(o) => Arc::clone(&o.sink),
+        let (sink, uuid) = match self.owned.lock().unwrap().as_ref() {
+            Some(o) => (Arc::clone(&o.sink), o.uuid),
             None => return,
         };
         let mut fs = self.shared.fs.write().unwrap();
+        // Stop serving the volume (clients get NFS4ERR_DELAY until they
+        // follow it), so the state written below is final.
+        let gate = Arc::clone(&sink);
+        let resume = || {
+            self.view
+                .set_own(Some(uuid), Some(Arc::new(move || gate.serving())))
+        };
+        self.view.set_own(Some(uuid), Some(Arc::new(|| false)));
+        let gen = sink.last_manifest().generation + 1;
+        let state = encode_state(&self.shared.state.export_records());
+        let stored = VolumeKeys::new(&self.cfg.root, vol)
+            .and_then(|k| self.cfg.bucket.put(&k.handoff_state(gen), state));
+        if let Err(e) = stored {
+            // Not fatal: the successor runs a grace period instead.
+            (self.events)(AgentEvent::Note(format!(
+                "hand off {vol} to {to}: state not stored ({e}); clients will reclaim"
+            )));
+        }
         if let Err(e) = sink.begin_handoff(to) {
+            resume();
             (self.events)(AgentEvent::Note(format!("hand off {vol} to {to}: {e}")));
             return;
         }
         if let Err(e) = fs.commit() {
             sink.cancel_handoff();
+            resume();
             (self.events)(AgentEvent::Note(format!(
                 "hand off {vol} to {to}: commit failed: {e:?}"
             )));
@@ -366,5 +468,32 @@ impl ClusterAgent {
         self.view.set_own(None, Some(Arc::new(|| false)));
         self.done.store(true, std::sync::atomic::Ordering::SeqCst);
         (self.events)(ev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_blob_roundtrip() {
+        let recs = vec![
+            StateLogRecord::ClientConfirmed {
+                clientid: 7,
+                verifier: [3; 8],
+                name: b"n".to_vec(),
+            },
+            StateLogRecord::Close {
+                stateid: crate::nfs4::StateId {
+                    seqid: 2,
+                    other: [9; 12],
+                },
+            },
+        ];
+        let raw = encode_state(&recs);
+        let back = decode_state(&raw).unwrap();
+        assert_eq!(format!("{back:?}"), format!("{recs:?}"));
+        assert!(decode_state(&raw[..raw.len() - 1]).is_err());
+        assert!(decode_state(b"nope").is_err());
     }
 }

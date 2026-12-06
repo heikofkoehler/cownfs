@@ -196,9 +196,9 @@ GC rule.
   cannot break safety, because the manifest log arbitrates.
 - **Failover and NFS state**: NFSv4.0 opens and locks are lost when an
   owner dies. The new owner runs a grace period for that volume and
-  clients reclaim. Later, the state log (`state_wal.rs`,
-  `state_log.rs`) could be stored in the volume to make planned moves
-  transparent.
+  clients reclaim. A planned move stores the NFS state in the volume
+  for the successor, so clients keep their opens and locks and no
+  grace period runs (plan 5b).
 
 ## Crash handling
 
@@ -474,8 +474,9 @@ Blob, R2 and MinIO do.
 ## Limits and risks
 
 - **One volume is capped by one node.** Scaling out means more
-  volumes. Splitting a hot volume needs segments shared between
-  volumes, which complicates GC; it is a later project.
+  volumes. Splitting a hot volume by sharing segments between volumes
+  would complicate GC; the split that exists copies a directory into
+  a new volume (plan 5c).
 - **Linux client migration.** The NFSv4.0 client's handling of
   `NFS4ERR_MOVED` on an already-mounted filesystem has historically
   been fragile. Initial referrals at a junction are well supported;

@@ -363,6 +363,8 @@ if [[ $NS -eq 1 ]]; then
   step "ns: $FREE serves vol2" wait_ns_owner vol2 30 "$B_OWNER"
   echo "planned move took $((SECONDS - MOVED)) s"
   step "ns: move faster than T + margin" test $((SECONDS - MOVED)) -lt 6
+  step "ns: NFS state handed over, no grace (plan 5b)" bash -c \
+    "${NDC[*]} logs --no-log-prefix $FREE | grep 'state records, no grace period'"
   wait $LEDGER; echo "ledger writer exit: $? (Linux 4.0 client on a moved volume, recorded)"
   step "ns: acknowledged writes on the new owner" \
     nsclient "$FREE" -e COWNFS_SUBDIR=b client-b ledger-verify mv-$RUN
@@ -381,6 +383,17 @@ if [[ $NS -eq 1 ]]; then
   step "ns: /a intact after restart" nsclient ns-1 -e COWNFS_SUBDIR=a client-a verify ra-$RUN
   step "ns: /b intact after restart" nsclient ns-1 -e COWNFS_SUBDIR=b client-b verify rb-$RUN
 
+  # Split (plan 5c): /a/proj becomes a volume of its own at /c, placed on
+  # the node that is free, and reached through a referral.
+  step "ns: write /a/proj" nsclient ns-1 -e COWNFS_SUBDIR=a/proj client-a write sp-$RUN
+  sleep 3   # the owner's txg commits it; the split copies the newest commit
+  step "ns: split /a/proj into vol3 at /c" "${NDC[@]}" run --rm --no-deps --entrypoint cownfs-mkfs \
+    ns-1 "s3://cownfs-test/ns-$RUN/vol3" --split-from vol1 --path /proj --junction c
+  step "ns: vol3 placed" wait_ns_owner vol3 60
+  step "ns: /c holds the split tree (through ns-1)" \
+    nsclient ns-1 -e COWNFS_SUBDIR=c client-b verify sp-$RUN
+  step "ns: /a/proj still there" nsclient ns-1 -e COWNFS_SUBDIR=a/proj client-b verify sp-$RUN
+
   if [[ -n "${COWNFS_ETCD:-}" ]]; then
     # Logs in etcd, none in the bucket.
     step "ns(etcd): manifests in etcd" bash -c "
@@ -393,7 +406,7 @@ if [[ $NS -eq 1 ]]; then
       echo \"\$(wc -l <<<\"\$keys\") objects\"; ! grep -E '/(manifest|ns|ctl)/' <<<\"\$keys\""
   fi
 
-  for v in vol1 vol2; do
+  for v in vol1 vol2 vol3; do
     step "ns: fsck $v clean" bash -c "
       out=\$(${NDC[*]} run --rm --no-deps --entrypoint cownfs-fsck ns-1 s3://cownfs-test/ns-$RUN/$v)
       rc=\$?; echo \"\$out\"; [[ \$rc -eq 0 ]] && grep -q '^log: .* OK' <<<\"\$out\""

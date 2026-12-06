@@ -268,6 +268,19 @@ fn namespace_root_referrals_move_and_restart() {
     // Planned move: va from n1 to a third node, which takes it at once.
     let n3 = Node::start(&bucket, "n3");
     n3.agent.round().unwrap();
+    // A client holds a file of va open across the move (plan 5b).
+    let mut holder = NfsClient::connect(&n1.addr);
+    let held_client = establish_client(&mut holder, b"holder");
+    let mut ops = Ops::new();
+    ops.putfh(&ua, ROOT_INO);
+    ops.open_create(held_client, b"held-owner", 3, b"held", 0o644);
+    ops.getfh();
+    let res = holder.check_ok(b"open held", ops);
+    let (held_sid, held_ino) = match (&res[1], &res[2]) {
+        (Reply::Open { stateid }, Reply::Fh(fh)) => (*stateid, fh.inode),
+        r => panic!("{r:?}"),
+    };
+    drop(holder);
     let moved = Instant::now();
     n1.agent.request_move("va", "n3").unwrap();
     rounds(&[&n1, &n2, &n3], "va moved to n3", || {
@@ -279,6 +292,22 @@ fn namespace_root_referrals_move_and_restart() {
         moved.elapsed()
     );
     assert_eq!(read_file(&n3.addr, &ua, b"hello"), b"from n1");
+    // The state moved along: n3 knows the client and its open.
+    let mut holder = NfsClient::connect(&n3.addr);
+    let mut ops = Ops::new();
+    ops.renew(held_client);
+    holder.check_ok(b"renew moved client", ops);
+    let mut ops = Ops::new();
+    ops.putfh(&ua, held_ino);
+    ops.close(1, &held_sid);
+    holder.check_ok(b"close moved open", ops);
+    drop(holder);
+    assert!(
+        n3.events.lock().unwrap().iter().any(
+            |e| matches!(e, AgentEvent::Note(m) if m.contains("state records, no grace period"))
+        ),
+        "n3 took the state over"
+    );
     // n1 (done) now refers a to n3.
     let mut c = NfsClient::connect(&n2.addr);
     let mut ops = Ops::new();

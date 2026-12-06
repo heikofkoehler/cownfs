@@ -1,6 +1,6 @@
 # Shared object storage — implementation phases
 
-Date: 2026-12-05. Status: agreed. 1a–1e, 2a–2c and 3 merged; phase 4 in review; phase 5 in progress.
+Date: 2026-12-05. Status: agreed. 1a–1e, 2a–2c and 3 merged; phase 4 in review; phase 5 (5a–5c) in review.
 
 Plan for [shared-object-design.md](shared-object-design.md). Each item below is
 one reviewable PR. Design phase 1 ("volume format") is too large for one
@@ -252,3 +252,29 @@ granularity expected now, to be refined when we get there.
     1 MiB (etcd's request limit is 1.5 MiB). A volume made with etcd
     is not found without it. Tests: `tests/etcd.rs` (with an etcd) and
     `e2e/run.sh --namespace-only --etcd`.
+  - 5b: a planned move hands the NFS state over in the volume. The
+    owner stops serving the volume (clients get `NFS4ERR_DELAY`), writes
+    every confirmed client, open and lock (`StateManager::
+    export_records`) to `vol/<id>/state/<gen>`, `gen` being the
+    generation of the manifest naming the successor, then commits that
+    manifest. The successor imports the records before it serves and
+    runs no grace period: clientids and stateids stay valid (each
+    cluster process has a random server id, so imported ids never
+    collide with its own). Without the object (a crash takeover, or the
+    put failed) clients reclaim in a grace period as before. Not
+    covered: a CLOSE or LOCK already past the serving check when the
+    owner stops serving may miss the export. Tests: `p71` (RENEW and
+    CLOSE on the new owner with the old ids), state unit tests, and
+    the namespace e2e checks the successor took the state.
+  - 5c: `cownfs_object::split`, `cownfs-mkfs s3://.../NEW --split-from
+    VOL --path DIR [--junction NAME]`. A split copies: it reads VOL at
+    its newest committed generation (the owner keeps serving) and
+    writes DIR's tree (directories, files, symlinks, hard links, modes,
+    owners, times) into the new volume, whose root DIR becomes; the
+    junction makes the controller place it. Volumes never share
+    segments, so GC stays per volume; the cost is the copy and the
+    space. The source directory stays; switching clients over and
+    removing it is the operator's step. Writes after the source's last
+    commit are not in the copy. Tests: `tests/split.rs` and the
+    namespace e2e (split `/a/proj` to `/c`, read through a referral,
+    fsck).

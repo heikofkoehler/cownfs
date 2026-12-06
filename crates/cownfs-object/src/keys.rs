@@ -151,6 +151,12 @@ impl VolumeKeys {
         format!("{}/pins", self.base)
     }
 
+    /// NFS state a planned move hands over (plan 5b), keyed by the
+    /// generation of the manifest that names the successor.
+    pub fn handoff_state(&self, gen: u64) -> String {
+        format!("{}/state/{}", self.base, gen_name(gen))
+    }
+
     pub fn pin(&self, node_id: &str) -> io::Result<String> {
         validate_id("node id", node_id)?;
         Ok(format!("{}/pins/{node_id}", self.base))
