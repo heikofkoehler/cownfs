@@ -4,7 +4,10 @@ This suite runs `cownfs-server` in a container and tests it with the Linux
 kernel NFSv4.0 client from other containers. With `--object` it also runs a
 server on an S3 bucket (RustFS) and tests takeover, fencing, garbage
 collection and a read replica. With `--cluster` it runs three nodes on one
-volume and tests crashes, partitions and a planned move.
+volume and tests crashes, partitions and a planned move. With `--namespace`
+it runs three nodes serving a namespace of two volumes and tests referrals,
+a planned move with NFS state, a whole-cluster restart and a split; add
+`--etcd` to keep every log in etcd.
 
 It needs Docker Compose with privileged containers and a kernel that has the
 NFS client: native Linux, or OrbStack / Docker Desktop on macOS. Nothing is
@@ -15,6 +18,8 @@ e2e/run.sh                 # server on an image file + two kernel clients
 e2e/run.sh --object        # also the object-store tests and a server on a bucket
 e2e/run.sh --cluster       # also three nodes on one volume
 e2e/run.sh --cluster-only  # the cluster steps alone
+e2e/run.sh --namespace     # also a namespace of two volumes on three nodes
+e2e/run.sh --namespace-only --etcd   # the namespace steps alone, logs in etcd
 e2e/run.sh --keep          # leave the stack up afterwards
 ```
 
@@ -33,6 +38,7 @@ kernel mounts.
 | `server-entrypoint.sh` | Formats the image or volume on first start, then runs the server |
 | `client/Dockerfile` | Debian with `nfs-common` and `fio` |
 | `client/run-client.sh` | Mounts the server and runs one test mode |
+| `ns-init.sh` | Makes the namespace volumes `vol1` at `/a` and `vol2` at `/b` |
 
 ## Services
 
@@ -51,7 +57,11 @@ flowchart LR
     subgraph cluster["profile: cluster"]
         N["node-1, node-2, node-3<br/>one owner, two standbys"]
     end
+    subgraph ns["profile: ns"]
+        NS["ns-1, ns-2, ns-3<br/>shared root, volumes /a /b /c"]
+    end
     R[("rustfs<br/>bucket cownfs-test")]
+    E[("etcd<br/>logs with --etcd")]
 
     A -->|NFSv4.0| S
     B -->|NFSv4.0| S
@@ -62,6 +72,9 @@ flowchart LR
     RO --> R
     T --> R
     N -->|"network storenet"| R
+    clients -.->|"NFSv4.0, referrals"| NS
+    NS --> R
+    NS -.-> E
 ```
 
 | Service | Profile | Image | Role |
@@ -75,6 +88,9 @@ flowchart LR
 | `cownfs-ro` | `object` | `cownfs-e2e-server` | `--read-only` replica of the same volume |
 | `object-tests` | `object` | `cownfs-e2e-builder` | Runs the `cownfs-object` store tests against RustFS |
 | `node-1`, `node-2`, `node-3` | `cluster` | `cownfs-e2e-server` | Three servers on `s3://cownfs-test/cluster-<run>/vol1` |
+| `etcd` | `object`, `ns` | `quay.io/coreos/etcd:v3.5.17` | Log store for the etcd tests and `--etcd` |
+| `ns-init` | `ns` | `cownfs-e2e-server` | Runs `ns-init.sh` before the nodes start; keeps volumes that exist |
+| `ns-1`, `ns-2`, `ns-3` | `ns` | `cownfs-e2e-server` | `--cluster` nodes on `s3://cownfs-test/ns-<run>` |
 
 How the pieces fit:
 
@@ -103,6 +119,13 @@ How the pieces fit:
   network to partition it from the store or from its clients.
 - **The `ledger` volume** is mounted in the clients at `/ledger`. It keeps the
   list of acknowledged writes outside the filesystem under test.
+- **Namespace nodes are healthy as soon as they serve the root**, whether or
+  not they own a volume. `run.sh` finds a volume's owner from the manifest
+  (`cownfs-fsck`) and the node's `serving volume` log line. Namespace nodes
+  restart on exit (`restart: unless-stopped`), so a node that handed a
+  volume off comes back as a fresh node.
+- **`--etcd`** sets `COWNFS_ETCD=http://etcd:2379` and
+  `COWNFS_S3_CONDITIONAL=0` for `ns-init` and the namespace nodes.
 - **RustFS is pinned** because the suite depends on its conditional-create
   behavior.
 
@@ -124,7 +147,12 @@ hard mount would hang the container.
 | `poke <tag>` | Writes and fsyncs one file, giving up after 30 s |
 | `ledger <tag> <secs>` | Writes numbered records, each fsynced, and appends a record's number and SHA-256 to `/ledger/<tag>` only after its fsync returned |
 | `ledger-verify <tag>` | Checks that every record in the ledger is present with the right content |
+| `ns-list <name>...` | The mounted root lists exactly these names, each on its own filesystem (retried for 10 s) |
 | `probe-stale <tag>` | Fails if the server answers and `/xclient/<tag>` is missing; an error or a refused mount passes |
+
+`COWNFS_SUBDIR=<dir>` makes a mode work under that directory of the mount,
+for example `b` to write into the volume at `/b`, through a referral if
+another node owns it.
 
 Remounting before a read-back drops the client's page cache, so the data comes
 from the server.
@@ -185,9 +213,68 @@ Steps with `--cluster`:
 7. **Invariants**: `cownfs-fsck` must pass and report the manifest log as OK,
    and no segment may be left pending or unreferenced.
 
-## Working with the stack by hand
+Steps with `--namespace`:
 
-`--keep` leaves everything running. Ports on the host:
+1. **Start**: `ns-init` makes `vol1` at `/a` and `vol2` at `/b`; three nodes
+   start and the controller places both volumes on different nodes.
+2. **Referrals**: the free node's root lists `a` and `b`, each on its own
+   filesystem. Trees are written and read through nodes that do not own the
+   volume, so the kernel follows referrals.
+3. **Planned move under I/O**: a `ledger` writer runs on `/b` while
+   `POST /move?volume=vol2&to=<free node>` moves it. The new owner must serve
+   in under 6 s, must log that it took over the NFS state with no grace
+   period, and every acknowledged write must be there.
+4. **Whole-cluster restart**: all nodes stop and start in reverse order. Both
+   volumes come back with their trees.
+5. **Split**: a tree is written under `/a/proj`, then
+   `cownfs-mkfs ... vol3 --split-from vol1 --path /proj --junction c`. The
+   controller places `vol3` and `/c` holds the tree; `/a/proj` is unchanged.
+6. **etcd** (with `--etcd`): the manifests are in etcd and the bucket holds no
+   manifest, namespace or controller objects.
+7. **Invariants**: `cownfs-fsck` passes on all three volumes with the log OK.
+
+## Running it locally
+
+### Prerequisites
+
+- Docker with Compose v2 and privileged containers. On macOS use OrbStack or
+  Docker Desktop; their Linux VM has the NFS client. On Linux the host kernel
+  needs `nfs` and `nfsv4` (`modprobe nfs`).
+- A few GB of disk for the images and the Cargo build. The first build
+  takes several minutes; later builds reuse the Docker layer cache.
+- No NFS client or Rust toolchain on the host is needed.
+
+### Run the suites
+
+From the repository root:
+
+```sh
+e2e/run.sh                          # image-file server and two clients
+e2e/run.sh --object                 # + object store tests and a server on RustFS
+e2e/run.sh --cluster-only           # three nodes on one volume
+e2e/run.sh --namespace-only         # namespace on three nodes
+e2e/run.sh --namespace-only --etcd  # the same with the logs in etcd
+```
+
+Flags combine: `e2e/run.sh --object --cluster --namespace --etcd` runs
+everything. Only one `run.sh` may run at a time, because they share the
+Compose project name `cownfs-e2e`. Each run starts with `down -v`, so a
+failed earlier run leaves nothing behind that matters.
+
+### Keep a stack up and use it
+
+`--keep` leaves the containers running after the steps. The run prints its
+id (`run id: ...`); Compose needs the same `COWNFS_RUN` (and with `--etcd` the same
+`COWNFS_ETCD` and `COWNFS_S3_CONDITIONAL`) in later commands, or an `up`
+recreates the nodes on a different prefix. Or read it back from a namespace node:
+
+```sh
+cd e2e
+export COWNFS_RUN=$(docker compose --profile ns exec ns-1 sh -c 'echo ${COWNFS_CLUSTER##*-}')
+```
+
+Ports on the host (image-file and RustFS only; the object, cluster and
+namespace nodes are reached from the client containers):
 
 | Port | Service |
 |---|---|
@@ -197,19 +284,71 @@ Steps with `--cluster`:
 
 `COWNFS_SIZE` (default `1G`) sets the image size or the volume's logical size.
 
-Run from `e2e/`:
+Run a client mode against any server:
 
 ```sh
 docker compose --profile client run --rm client-a smoke
+docker compose --profile client run --rm --no-deps -e COWNFS_SERVER=ns-2 \
+    -e COWNFS_SUBDIR=b client-a write mytree
 ```
+
+Get a shell in a client with the namespace mounted:
 
 ```sh
-docker compose logs -f cownfs
+docker compose --profile client run --rm --no-deps --entrypoint bash client-a -c \
+  'mount -t nfs -o vers=4.0 ns-1:/ /mnt && ls /mnt /mnt/a /mnt/b && exec bash'
 ```
+
+Start a namespace by hand, without `run.sh`:
 
 ```sh
-docker compose --profile client --profile object down -v
+cd e2e
+export COWNFS_RUN=dev
+docker compose --profile client build
+docker compose --profile ns up -d --wait ns-1 ns-2 ns-3
+docker compose --profile ns logs -f ns-1 ns-2 ns-3     # "serving volume vol1 ..."
 ```
 
-Add `--profile cluster` to the last command after a `--cluster` run. It removes the containers and volumes, including the cached
-Cargo build used by `object-tests`.
+Add `COWNFS_ETCD=http://etcd:2379 COWNFS_S3_CONDITIONAL=0` to the
+environment before `up` for the etcd variant.
+
+Move a volume, see who owns it, split a directory off:
+
+```sh
+docker compose --profile ns exec ns-1 curl -fsS -X POST \
+    'http://127.0.0.1:3049/move?volume=vol2&to=ns-3'
+docker compose --profile ns run --rm --no-deps --entrypoint cownfs-fsck ns-1 \
+    s3://cownfs-test/ns-$COWNFS_RUN/vol2                 # "manifest: ... owner=ns-3"
+docker compose --profile ns run --rm --no-deps --entrypoint cownfs-mkfs ns-1 \
+    s3://cownfs-test/ns-$COWNFS_RUN/vol3 --split-from vol1 --path /proj --junction c
+```
+
+With etcd, list the logs:
+
+```sh
+docker compose --profile ns exec etcd etcdctl get --prefix --keys-only cownfs/
+```
+
+Planned move of a single cluster volume (profile `cluster`), on the owner:
+
+```sh
+docker compose --profile cluster exec node-1 curl -fsS -X POST \
+    'http://127.0.0.1:3049/handoff?to=node-2'
+```
+
+### Tear down
+
+```sh
+docker compose --profile client --profile object --profile cluster --profile ns down -v
+```
+
+This removes the containers and volumes, including the cached Cargo build
+used by `object-tests`. `docker image rm cownfs-e2e-server cownfs-e2e-client
+cownfs-e2e-builder` removes the images.
+
+### When a step fails
+
+`run.sh` prints the tail of the server and node logs. For more, rerun with
+`--keep` and use `docker compose --profile ns logs ns-1` (or the profile and
+service of the failing step). A node that was fenced exits with status 3;
+`docker compose ps -a` shows it.

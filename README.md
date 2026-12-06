@@ -130,6 +130,43 @@ cownfs-server --read-only s3://my-bucket/prod/vol1 0.0.0.0:2050       # replica
 cownfs-fsck s3://my-bucket/prod/vol1
 ```
 
+### Cluster namespace
+
+`--cluster` serves many object volumes as one namespace from a set of
+nodes. Each volume is made with `cownfs-mkfs --junction NAME`, which puts it
+at `/NAME` in the shared root.
+
+- **Shared root**: every node serves the root. A volume the node does not
+  own is a referral (`NFS4ERR_MOVED` with `fs_locations`), which the Linux
+  client follows to the owner. While a volume has no owner, LOOKUP answers
+  `NFS4ERR_DELAY`.
+- **Placement**: one node at a time acts as controller, fenced
+  through the controller log, and assigns each volume to a live node. Heartbeats list the volumes a node holds, so
+  a whole-cluster restart in any order comes back.
+- **Planned move**: `POST /move?volume=<v>&to=<node>` on any node's admin
+  port. The old owner hands the volume and its NFS opens and locks to the
+  new one, which serves without a grace period (about 2 s).
+- **Logs in etcd**: with `COWNFS_ETCD=http://host:2379` the manifest,
+  namespace and controller logs live in etcd under `COWNFS_ETCD_PREFIX`
+  (default `cownfs`). `COWNFS_S3_CONDITIONAL=0` then writes segments
+  without conditional PUTs, for stores that lack `If-None-Match`; it
+  needs `COWNFS_ETCD`.
+- **Split**: `cownfs-mkfs NEWVOL --split-from VOL --path DIR --junction NAME`
+  copies `DIR` of a volume into a new volume at `/NAME`. It is a copy, so
+  the two volumes share no segments.
+
+```sh
+cownfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a
+cownfs-mkfs --size 1T s3://my-bucket/ns/vol2 --junction b
+cownfs-server --cluster --node-id n1 --admin-addr 0.0.0.0:3049 s3://my-bucket/ns 0.0.0.0:2049
+cownfs-server --cluster --node-id n2 --admin-addr 0.0.0.0:3049 s3://my-bucket/ns 0.0.0.0:2049
+curl -X POST 'http://n1:3049/move?volume=vol2&to=n2'
+cownfs-mkfs s3://my-bucket/ns/vol3 --split-from vol1 --path /proj --junction c
+```
+
+Design and phases: [docs/shared-object-design.md](docs/shared-object-design.md),
+[docs/shared-object-plan.md](docs/shared-object-plan.md).
+
 The store must support conditional create, read-after-write listing and range
 GET. `crates/cownfs-object/tests/conformance.rs` checks these; RustFS 1.0.7
 passes.
@@ -210,8 +247,12 @@ containers using the kernel NFSv4.0 client. This works on macOS too
 e2e/run.sh            # server on an image file + two kernel clients
 e2e/run.sh --object   # also a server on a RustFS bucket, and the store tests
 e2e/run.sh --cluster  # also three nodes on one volume: crash, partitions, move
+e2e/run.sh --namespace         # also a cluster namespace of two volumes
+e2e/run.sh --namespace --etcd  # the same with every log in etcd
 e2e/run.sh --keep     # leave the stack up; server on localhost:22049
 ```
+
+`--cluster-only` and `--namespace-only` skip the image-file steps.
 
 It covers POSIX smoke tests (rename, links, truncate, 2000-entry readdir,
 64 MiB read-back after remount), two concurrent writers with cross-client
@@ -228,6 +269,12 @@ against a tree written on the owner.
 under a write ledger (every acknowledged fsync survives), a paused owner, a
 partition from the store, a partition from the clients only (no takeover) and
 a planned move.
+
+`e2e/run.sh --namespace` runs three nodes serving two volumes at `/a` and
+`/b`: referrals followed by the kernel client, a planned move under a write
+ledger with the NFS state handed over, a whole-cluster restart in reverse
+order, and a split of `/a/proj` into a third volume at `/c`. With `--etcd`
+the logs live in etcd and the bucket holds only segments.
 
 Services, client modes and the step list are described in
 [e2e/README.md](e2e/README.md).
@@ -276,8 +323,9 @@ cownfs-backup create /data/cow.img /backups/cow.bak
   [docs/security-decisions.md](docs/security-decisions.md).
 - **Features**: no ACLs or delegations. Quotas are per-UID accounting keyed by
   the client-asserted UID, not a security boundary.
-- **Object backend**: no global namespace yet, and NFS opens and locks do not
-  survive a change of owner (see above).
+- **Object backend**: NFS opens and locks survive a planned move in
+  cluster mode but not a crash takeover. The `/move` and `/handoff` admin endpoints have no
+  authentication; keep the admin port on a private network.
 - **Scale-out**: referrals are the supported path
   ([docs/v40-scaleout.md](docs/v40-scaleout.md)); pNFS and NFSv4.1 sessions
   are experimental.
