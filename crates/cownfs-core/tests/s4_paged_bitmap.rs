@@ -39,6 +39,32 @@ fn tmp_path(tag: &str) -> PathBuf {
     ))
 }
 
+/// Format a sparse 16 TiB image, or one block less where the host
+/// filesystem caps files just below 16 TiB. ext4 with 4 KiB blocks
+/// (GitHub's runners) allows at most 16 TiB - 4 KiB and answers EFBIG
+/// to exactly 16 TiB. Returns the filesystem and the block count used.
+#[cfg(target_os = "linux")]
+fn format_16tib(img: &std::path::Path) -> (Fs, u64) {
+    use cownfs_core::engine::FsError;
+    use cownfs_core::store::StoreError;
+
+    // 16 TiB in 4 KiB blocks.
+    let full: u64 = 16 * 1024 * 1024 * 1024 * 1024 / 4096;
+    assert_eq!(full, 4_294_967_296);
+
+    match Fs::format(img, full) {
+        Ok(fs) => (fs, full),
+        Err(FsError::Store(StoreError::Io(e))) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+            let _ = std::fs::remove_file(img);
+            let capped = full - 1;
+            println!("S4: filesystem refuses a 16 TiB file; using {capped} blocks");
+            let fs = Fs::format(img, capped).expect("format 16 TiB minus one block");
+            (fs, capped)
+        }
+        Err(e) => panic!("format 16 TiB: {e:?}"),
+    }
+}
+
 /// S4.1: 16 TiB sparse image opens with bounded RSS.
 /// 16 TiB = 4 GiB blocks; a resident bitmap would be 512 MiB per area.
 /// Linux-only: RSS is read from /proc/self/status.
@@ -48,13 +74,10 @@ fn s4_rss_bound_16tib() {
     let img = tmp_path("16tib");
     let _ = std::fs::remove_file(&img);
 
-    // 16 TiB in 4 KiB blocks.
-    let blocks: u64 = 16 * 1024 * 1024 * 1024 * 1024 / 4096;
-    assert_eq!(blocks, 4_294_967_296);
-
     let rss_before = rss_bytes();
     {
-        let mut fs = Fs::format(&img, blocks).expect("format 16 TiB");
+        let (mut fs, blocks) = format_16tib(&img);
+        println!("S4: formatted {blocks} blocks");
         // Do a little work so pages get touched.
         let ino = fs
             .create(cownfs_core::engine::ROOT_INO, b"f", 0o644, 0, 0)
