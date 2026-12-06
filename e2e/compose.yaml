@@ -13,6 +13,8 @@ x-client: &client
       condition: service_healthy
   environment:
     COWNFS_SERVER: cownfs
+  volumes:
+    - ledger:/ledger
   profiles: [client]          # only started via `compose run`
 
 services:
@@ -57,14 +59,19 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health || wget -qO- http://127.0.0.1:9000/health"]
       interval: 1s
       retries: 60
-    profiles: [object]
+    # Cluster nodes reach the store only as `store` on storenet, so the
+    # runner can cut a node off from the store and not from clients.
+    networks:
+      default: {}
+      storenet: { aliases: [store] }
+    profiles: [object, cluster]
 
   rustfs-init:               # create the test bucket (SigV4 via curl, no mc needed)
     image: curlimages/curl:latest
     depends_on: { rustfs: { condition: service_healthy } }
     command: ["-fsS", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "minioadmin:minioadmin",
               "-X", "PUT", "http://rustfs:9000/cownfs-test"]
-    profiles: [object]
+    profiles: [object, cluster]
 
   # cownfs serving an object volume on RustFS (plan step 1e). The image
   # path is an s3:// URI; the entrypoint creates the volume if needed.
@@ -98,6 +105,8 @@ services:
   cownfs-obj2:                # started only by the commit-race step
     <<: *objserver
     hostname: obj-node-2
+    # Forced in while obj-node-1 still beats: the race is the point.
+    command: ["--grace-period-secs", "0", "--gc-delay-secs", "2", "--force-takeover"]
 
   object-tests:
     build:
@@ -120,7 +129,46 @@ services:
       - cargo-registry:/usr/local/cargo/registry
     profiles: [object]
 
+  # --- multi-node cluster on one bucket (plan 3c, profile: cluster) -----
+  # Three nodes on one volume: the first to start owns it, the others
+  # wait as standbys until its heartbeat stops (or it hands off).
+  # Short timings: heartbeat 0.5 s, T 4 s, margin 2 s.
+  node-1: &clusternode
+    image: cownfs-e2e-server
+    hostname: node-1
+    command: ["--grace-period-secs", "0", "--gc-delay-secs", "2",
+              "--heartbeat-ms", "500", "--stale-ms", "4000", "--stale-margin-ms", "2000",
+              "--admin-addr", "0.0.0.0:3049"]
+    depends_on: { rustfs-init: { condition: service_completed_successfully } }
+    environment:
+      COWNFS_IMAGE: s3://cownfs-test/cluster-${COWNFS_RUN:-0}/vol1
+      COWNFS_SIZE: ${COWNFS_SIZE:-1G}
+      AWS_ENDPOINT_URL: http://store:9000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_REGION: us-east-1
+    networks: [default, storenet]
+    healthcheck:              # healthy = owns the volume and serves it
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
+      interval: 1s
+      retries: 600
+    restart: "no"
+    profiles: [cluster]
+
+  node-2:
+    <<: *clusternode
+    hostname: node-2
+
+  node-3:
+    <<: *clusternode
+    hostname: node-3
+
+networks:
+  default: {}
+  storenet: {}
+
 volumes:
+  ledger:                     # client-side record of acknowledged writes
   cownfs-data:
   cargo-target:
   cargo-registry:

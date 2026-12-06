@@ -9,6 +9,14 @@
 #   run-client.sh remove <tag>     remove what write/fill created under <tag>
 #   run-client.sh poke <tag>       write one file and fsync it, give up after 30s
 #                                  (makes a fenced server attempt a commit)
+#   run-client.sh ledger <tag> <secs>  write numbered records, each fsynced,
+#                                  for <secs> or until the server is gone;
+#                                  every acknowledged record goes to
+#                                  /ledger/<tag> (a volume shared by runs)
+#   run-client.sh ledger-verify <tag>  every acknowledged record is present
+#   run-client.sh probe-stale <tag>    a server that may be stale or gone must
+#                                  not answer without xclient/<tag> (written
+#                                  on the new owner): errors are fine
 #
 # Env: COWNFS_SERVER (default cownfs), COWNFS_PORT (2049), MOUNT_OPTS (extra).
 set -uo pipefail
@@ -18,7 +26,10 @@ PORT=${COWNFS_PORT:-2049}
 OPTS="vers=4.0,proto=tcp,port=${PORT},hard,timeo=50,retrans=3${MOUNT_OPTS:+,$MOUNT_OPTS}"
 # poke talks to a server that may die mid-request: a hard mount would
 # hang the client (and its container) forever.
-[[ "${1:-}" == poke ]] && OPTS="${OPTS/hard/soft}" && OPTS="${OPTS/retrans=3/retrans=1}"
+case "${1:-}" in
+  poke|ledger|probe-stale) OPTS="${OPTS/hard/soft}"; OPTS="${OPTS/timeo=50/timeo=20}"
+                           OPTS="${OPTS/retrans=3/retrans=1}" ;;
+esac
 MNT=/mnt/cownfs
 NAME=${CLIENT_NAME:-$(hostname)}
 PASS=0; FAIL=0
@@ -131,6 +142,59 @@ poke() {
   exit 0
 }
 
+# Records: rec-<n> holds "<tag> <n> <random>"; the ledger line is
+# "<n> <sha256 of the content>", written only after fsync succeeded.
+ledger() {
+  local tag=$1 secs=$2 D="$MNT/ledger/$1" L="/ledger/$1" n=0 fails=0
+  mkdir -p "$D" || { log "mkdir failed"; exit 1; }
+  : > "$L"
+  local end=$((SECONDS + secs))
+  while (( SECONDS < end )); do
+    n=$((n + 1))
+    local body; body="$tag $n $(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    if timeout -k 2 15 dd of="$D/rec-$n" conv=fsync status=none <<<"$body" 2>/dev/null; then
+      echo "$n $(sha256sum <<<"$body" | cut -d' ' -f1)" >> "$L"
+      fails=0
+    else
+      fails=$((fails + 1))
+      (( fails >= 3 )) && break   # the server is gone
+    fi
+  done
+  log "ledger $tag: $(wc -l < "$L") records acknowledged of $n attempted"
+  umount -l "$MNT" 2>/dev/null || true
+  [[ -s "$L" ]]; exit $?
+}
+
+ledger_verify() {
+  local tag=$1 D="$MNT/ledger/$1" L="/ledger/$1" bad=0 n=0
+  [[ -s "$L" ]] || { fail "ledger $tag is empty"; finish; }
+  while read -r i sum; do
+    n=$((n + 1))
+    [[ "$(sha256sum < "$D/rec-$i" 2>/dev/null | cut -d' ' -f1)" == "$sum" ]] || { bad=$((bad + 1)); log "record $i lost"; }
+  done < "$L"
+  check "all $n acknowledged records of ledger $tag present ($bad lost)" test "$bad" -eq 0
+}
+
+probe_stale() {
+  local out
+  out=$(timeout -k 5 30 stat "$MNT/xclient/$1/MANIFEST.sha256" 2>&1); local rc=$?
+  log "probe: rc=$rc ${out%%$'\n'*}"
+  umount -l "$MNT" 2>/dev/null || true
+  # Stale means: the server answered, and without the new tree.
+  if [[ $rc -ne 0 && "$out" == *"No such file"* ]]; then
+    log "FAIL  stale read: the old owner answered without xclient/$1"; exit 1
+  fi
+  exit 0
+}
+
+if [[ "${1:-}" == probe-stale ]]; then
+  # The server may refuse even the mount (gone, or not serving).
+  mkdir -p "$MNT"
+  if ! timeout -k 5 30 mount -t nfs -o "$OPTS" "${SERVER}:/" "$MNT" 2>/tmp/mount.err; then
+    log "probe: mount refused ($(head -c 200 /tmp/mount.err)): not stale"; exit 0
+  fi
+  probe_stale "${2:?tag}"
+fi
 do_mount
 log "mounted ${SERVER}:/ (${OPTS})"
 case "${1:-smoke}" in
@@ -141,6 +205,8 @@ case "${1:-smoke}" in
   poke)   poke "${2:?tag}" ;;
   fill)   fill "${2:?tag}" "${3:?MiB}" ;;
   remove) remove "${2:?tag}" ;;
+  ledger) ledger "${2:?tag}" "${3:?secs}" ;;
+  ledger-verify) ledger_verify "${2:?tag}" ;;
   *) log "unknown mode $1"; exit 2 ;;
 esac
 finish

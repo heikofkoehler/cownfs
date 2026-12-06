@@ -14,9 +14,10 @@
 
 use std::collections::HashSet;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cownfs_core::engine::{Fs, FsError};
 use cownfs_core::space::BumpSpace;
@@ -129,6 +130,23 @@ pub struct ObjectVolume {
     last: Mutex<Manifest>,
     created: Mutex<bool>,
     gc: Arc<GcState>,
+    own: Ownership,
+}
+
+/// What this node knows about holding the volume (plan step 3a).
+#[derive(Default)]
+struct Ownership {
+    /// Another owner committed after us: never serve again.
+    fenced: AtomicBool,
+    /// Start of the last liveness round that confirmed we still held the
+    /// log head and published our heartbeat.
+    confirmed: Mutex<Option<Instant>>,
+    /// Serve only within this of `confirmed` (None: no liveness, always).
+    stale_after: Mutex<Option<Duration>>,
+    /// A planned move in progress: the next commit names this successor.
+    handoff: Mutex<Option<String>>,
+    /// The handoff manifest committed: no more commits, never serve.
+    handed_off: AtomicBool,
 }
 
 /// A compacted copy of a segment, uploaded, not yet committed.
@@ -221,7 +239,110 @@ impl ObjectVolume {
             last: Mutex::new(last),
             created: Mutex::new(created),
             gc: Arc::new(GcState::new(head)),
+            own: Ownership::default(),
         }))
+    }
+
+    /// True once this node learned that another owner took the volume
+    /// over (a commit or a liveness round found a newer generation).
+    pub fn is_fenced(&self) -> bool {
+        self.own.fenced.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_fenced(&self) {
+        self.own.fenced.store(true, Ordering::SeqCst);
+    }
+
+    /// Bound stale reads (design "Ownership and fencing"): serve only
+    /// within `t` of the last liveness round that confirmed ownership.
+    /// `None` (the default) serves until fenced.
+    pub fn set_stale_bound(&self, t: Option<Duration>) {
+        *self.own.stale_after.lock().unwrap() = t;
+    }
+
+    /// Start a planned move to `successor` (plan step 3b): stop serving
+    /// now; the next commit names the successor in the manifest, which
+    /// lets it take over without waiting, and is this node's last.
+    /// Commit (with the filesystem's writers excluded) right after.
+    pub fn begin_handoff(&self, successor: &str) -> io::Result<()> {
+        crate::keys::validate_id("node id", successor)?;
+        if self.is_fenced() || self.handed_off() {
+            return Err(io::Error::other("volume no longer owned here"));
+        }
+        if successor == self.last_manifest().owner {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "successor is this node",
+            ));
+        }
+        *self.own.handoff.lock().unwrap() = Some(successor.to_string());
+        Ok(())
+    }
+
+    /// Give up a planned move whose commit failed: serve again.
+    pub fn cancel_handoff(&self) {
+        if !self.handed_off() {
+            *self.own.handoff.lock().unwrap() = None;
+        }
+    }
+
+    /// True once the handoff manifest was committed.
+    pub fn handed_off(&self) -> bool {
+        self.own.handed_off.load(Ordering::SeqCst)
+    }
+
+    /// May this node answer requests for the volume now?
+    pub fn serving(&self) -> bool {
+        if self.is_fenced() || self.handed_off() || self.own.handoff.lock().unwrap().is_some() {
+            return false;
+        }
+        match *self.own.stale_after.lock().unwrap() {
+            None => true,
+            Some(t) => self
+                .own
+                .confirmed
+                .lock()
+                .unwrap()
+                .is_some_and(|c| c.elapsed() < t),
+        }
+    }
+
+    /// A liveness round that started at `t0` confirmed ownership.
+    pub(crate) fn confirm(&self, t0: Instant) {
+        let mut c = self.own.confirmed.lock().unwrap();
+        if c.is_none_or(|prev| prev < t0) {
+            *c = Some(t0);
+        }
+    }
+
+    /// Does this node still hold the log head? `Ok(false)`: another
+    /// owner committed (the volume is lost for good).
+    pub fn check_head(&self) -> io::Result<bool> {
+        if !*self.created.lock().unwrap() {
+            return Ok(true);
+        }
+        let last = self.last_manifest();
+        match self.log.get(last.generation + 1)? {
+            None => {}
+            // Our own commit raced the check: still ours.
+            Some(next) if next.epoch == last.epoch => return Ok(true),
+            Some(_) => return Ok(false),
+        }
+        // Trimming goes lowest first: if our generation is still there,
+        // a later one was not committed and trimmed away meanwhile.
+        match self.log.get(last.generation)? {
+            Some(m) if m.epoch == last.epoch => Ok(true),
+            Some(_) => Ok(false),
+            // Our own newer commit may have trimmed it: look again.
+            None => {
+                let now = self.last_manifest();
+                if now.generation > last.generation {
+                    self.check_head()
+                } else {
+                    Ok(false)
+                }
+            }
+        }
     }
 
     /// The manifest this node committed last.
@@ -505,6 +626,11 @@ impl VolumeSink for Sink {
 
     fn commit(&self, st: &VolumeState) -> Result<(), SinkError> {
         let me = &self.0;
+        if me.handed_off() {
+            // The successor may own it already.
+            return Err(SinkError::Fenced);
+        }
+        let handoff = me.own.handoff.lock().unwrap().clone();
         let policy = me.gc_policy();
         let now = gc::now_secs();
         // Pins only matter when a dead segment is otherwise due; read
@@ -531,6 +657,7 @@ impl VolumeSink for Sink {
             let mut last = me.last.lock().unwrap();
             let mut created = me.created.lock().unwrap();
             let mut next = manifest_from_state(&last, st);
+            next.successor = handoff.clone();
             // Compacted copies replace the object the manifest names,
             // unless the segment died or moved since they were made.
             for c in &compactions {
@@ -580,7 +707,10 @@ impl VolumeSink for Sink {
             };
             match res {
                 Ok(()) => {}
-                Err(CommitError::Fenced) => return Err(SinkError::Fenced),
+                Err(CommitError::Fenced) => {
+                    me.mark_fenced();
+                    return Err(SinkError::Fenced);
+                }
                 Err(CommitError::Io(e)) => {
                     // Not committed: try the copies again next time.
                     me.gc.compactions.lock().unwrap().extend(compactions);
@@ -594,7 +724,10 @@ impl VolumeSink for Sink {
             if *created && stalled {
                 match me.log.get(last.generation) {
                     Ok(Some(prev)) if prev == *last => {}
-                    Ok(_) => return Err(SinkError::Fenced),
+                    Ok(_) => {
+                        me.mark_fenced();
+                        return Err(SinkError::Fenced);
+                    }
                     Err(e) => return Err(SinkError::Io(e)),
                 }
             }
@@ -607,6 +740,9 @@ impl VolumeSink for Sink {
             if last.overrides != next.overrides {
                 me.dev
                     .set_map(crate::segment::SegmentMap::from_manifest(&next));
+            }
+            if next.successor.is_some() {
+                me.own.handed_off.store(true, Ordering::SeqCst);
             }
             *last = next;
             *created = true;
@@ -636,6 +772,9 @@ impl VolumeSink for Sink {
         let me = &self.0;
         if !*me.created.lock().unwrap() {
             return false;
+        }
+        if me.own.handoff.lock().unwrap().is_some() {
+            return !me.handed_off();
         }
         let policy = me.gc_policy();
         if me.gc.last_commit.lock().unwrap().elapsed() < policy.idle_commit_interval {
@@ -761,12 +900,39 @@ pub fn open_volume(
     vol_id: &str,
     node_id: &str,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
+    open_volume_from(bucket, root, vol_id, node_id, None)
+}
+
+/// Take volume `vol_id` over from generation `gen` exactly (the head
+/// the caller examined, for example to see that its owner is gone).
+/// Fails with [`FsError::Fenced`] if the head moved on since.
+pub fn open_volume_at(
+    bucket: Arc<dyn Bucket>,
+    root: &str,
+    vol_id: &str,
+    node_id: &str,
+    gen: u64,
+) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
+    open_volume_from(bucket, root, vol_id, node_id, Some(gen))
+}
+
+fn open_volume_from(
+    bucket: Arc<dyn Bucket>,
+    root: &str,
+    vol_id: &str,
+    node_id: &str,
+    gen: Option<u64>,
+) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
     let keys = VolumeKeys::new(root, vol_id).map_err(io_err)?;
     let log = ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
     if log.head(0).map_err(io_err)?.is_none() {
         return Err(FsError::NotFound);
     }
-    let m = log.take_over(node_id).map_err(commit_err)?;
+    let m = match gen {
+        None => log.take_over(node_id),
+        Some(g) => log.take_over_at(node_id, g),
+    }
+    .map_err(commit_err)?;
     let dev = Arc::new(
         SegmentDevice::for_manifest(Arc::clone(&bucket), keys, &m, VOLUME_BLOCK_LIMIT)
             .map_err(io_err)?,

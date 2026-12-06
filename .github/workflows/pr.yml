@@ -78,5 +78,6 @@ jobs:
       - run: >
           cargo test -p cownfs-object --test conformance --test manifest_log
           --test segment_device --test volume --test e2e
+          --test gc --test replica --test compaction
       # Single node on a bucket + commit race, through the binaries.
       - run: cargo test -p cownfs-nfs --test p70_object_volume_server
