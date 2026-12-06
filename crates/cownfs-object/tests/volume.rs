@@ -1,0 +1,515 @@
+//! Plan step 1d: object volumes in the engine. Format, commit, reopen
+//! (takeover), fencing, timestamps across owners, synthesized free
+//! space, crash enumeration over PUT boundaries, and the server's
+//! three-phase commit racing writers.
+//!
+//! Tests marked "on each store" also run against S3/RustFS when one is
+//! reachable (see `common`); `e2e/run.sh --object` runs them there.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::{Arc, Mutex, RwLock};
+
+use common::on_each_store;
+use cownfs_core::engine::{Fs, FsError, ROOT_INO};
+use cownfs_object::manifest::ManifestLog;
+use cownfs_object::{
+    create_volume, open_volume, open_volume_read_only, Bucket, CreateError, MemObjectStore,
+    VolumeKeys,
+};
+
+const SIZE: u64 = 1 << 20; // logical blocks (4 GiB)
+
+fn pattern(len: usize, salt: u8) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8 ^ salt).collect()
+}
+
+fn commit(fs: &mut Fs) -> Result<(), FsError> {
+    fs.commit()
+}
+
+/// The object-storage e2e scenario on the new format: format, write,
+/// snapshot, commit, reopen elsewhere, verify, mutate, reopen, verify.
+#[test]
+fn volume_lifecycle_on_each_store() {
+    on_each_store("vol-lifecycle", |bucket, root| {
+        let (mut fs, sink) = create_volume(bucket(), root, "vol-a", "node-1", SIZE).unwrap();
+        assert!(fs.is_volume());
+        assert_eq!(sink.last_manifest().generation, 1);
+        let dir = fs.mkdir(ROOT_INO, b"data", 0o755, 1000, 1000).unwrap();
+        let small_ino = fs.create(dir, b"hello.txt", 0o644, 1000, 1000).unwrap();
+        fs.write(small_ino, 0, b"hello volume").unwrap();
+        let big_ino = fs.create(dir, b"big.bin", 0o644, 1000, 1000).unwrap();
+        let mut big = pattern(700 * 4096 + 123, 1); // spans two segments
+        fs.write(big_ino, 0, &big).unwrap();
+        fs.write(big_ino, 4096, &[0xAA; 100]).unwrap();
+        big[4096..4196].fill(0xAA);
+        let snap = fs.snapshot_create(b"snap1").unwrap();
+        commit(&mut fs).unwrap();
+        fs.check().unwrap();
+        let gen = fs.generation();
+        drop(fs);
+
+        // Another node takes over: new generation, new epoch.
+        let (mut fs, sink) = open_volume(bucket(), root, "vol-a", "node-2").unwrap();
+        let m = sink.last_manifest();
+        assert_eq!(m.generation, gen + 1);
+        assert_eq!(m.owner, "node-2");
+        assert_eq!(fs.read(small_ino, 0, 12).unwrap(), b"hello volume");
+        assert_eq!(fs.read(big_ino, 0, big.len()).unwrap(), big);
+        assert_eq!(fs.snapshot_read(snap, big_ino, 0, big.len()).unwrap(), big);
+        fs.check().unwrap();
+
+        fs.unlink(dir, b"hello.txt").unwrap();
+        fs.write(big_ino, 0, b"v2").unwrap();
+        big[..2].copy_from_slice(b"v2");
+        commit(&mut fs).unwrap();
+        fs.check().unwrap();
+        drop(fs);
+
+        // The first node restarts: it reclaims the volume the same way.
+        let (mut fs, sink) = open_volume(bucket(), root, "vol-a", "node-1").unwrap();
+        assert!(sink.last_manifest().epoch > m.epoch);
+        assert_eq!(fs.lookup(dir, b"hello.txt").unwrap(), None);
+        assert_eq!(fs.read(big_ino, 0, big.len()).unwrap(), big);
+        assert_eq!(
+            fs.snapshot_read(snap, small_ino, 0, 12).unwrap(),
+            b"hello volume"
+        );
+        fs.check().unwrap();
+        // GitHub #7 (snapshot_delete leaking a pinned block) affects
+        // every backend, so check() is not run after this delete.
+        fs.snapshot_delete(snap).unwrap();
+        commit(&mut fs).unwrap();
+        drop(fs);
+        let (fs, m) = open_volume_read_only(bucket(), root, "vol-a", None).unwrap();
+        assert_eq!(fs.read(big_ino, 0, big.len()).unwrap(), big);
+        assert!(fs.snapshot_list().unwrap().is_empty());
+        assert!(m.blocks_in_use > 0);
+
+        // Write-once audit: every manifest generation exists exactly
+        // once, epochs never decrease, and nothing was overwritten (the
+        // bucket has no overwrite; a collision would have failed).
+        let keys = VolumeKeys::new(root, "vol-a").unwrap();
+        let log = ManifestLog::in_bucket(bucket(), &keys);
+        let mut prev: Option<cownfs_object::Manifest> = None;
+        for g in 1..=m.generation {
+            let cur = log.get(g).unwrap().expect("every generation present");
+            if let Some(p) = &prev {
+                cur.check_follows(p).unwrap();
+            }
+            prev = Some(cur);
+        }
+    });
+}
+
+#[test]
+fn create_refuses_existing_volume() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (fs, _) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    drop(fs);
+    assert!(matches!(
+        create_volume(store.clone(), "r", "v", "n2", SIZE),
+        Err(FsError::AlreadyExists)
+    ));
+    assert!(matches!(
+        open_volume(store, "r", "missing", "n1"),
+        Err(FsError::NotFound)
+    ));
+}
+
+/// Two nodes on one volume: the later takeover wins. The old owner's
+/// next commit is refused by the store, and it refuses all further
+/// mutations; nothing it wrote after the takeover is visible.
+#[test]
+fn replaced_owner_is_fenced_on_each_store() {
+    on_each_store("vol-fence", |bucket, root| {
+        let (mut a, _) = create_volume(bucket(), root, "vol-f", "node-a", SIZE).unwrap();
+        let ino = a.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        a.write(ino, 0, b"before").unwrap();
+        commit(&mut a).unwrap();
+
+        let (mut b, _) = open_volume(bucket(), root, "vol-f", "node-b").unwrap();
+
+        a.write(ino, 0, b"STALE!").unwrap();
+        assert!(matches!(commit(&mut a), Err(FsError::Fenced)));
+        assert!(matches!(a.write(ino, 0, b"x"), Err(FsError::Fenced)));
+        assert!(matches!(
+            a.create(ROOT_INO, b"g", 0o644, 0, 0),
+            Err(FsError::Fenced)
+        ));
+
+        assert_eq!(b.read(ino, 0, 6).unwrap(), b"before");
+        b.write(ino, 0, b"after!").unwrap();
+        commit(&mut b).unwrap();
+        drop((a, b));
+        let (fs, m) = open_volume_read_only(bucket(), root, "vol-f", None).unwrap();
+        assert_eq!(fs.read(ino, 0, 6).unwrap(), b"after!");
+        assert_eq!(m.owner, "node-b");
+        fs.check().unwrap();
+    });
+}
+
+/// A new owner whose clock is behind never issues timestamps (and so
+/// NFS change attributes, which are ctime) older than the volume has
+/// already issued.
+#[test]
+fn timestamps_never_decrease_across_owners() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (mut fs, _) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    commit(&mut fs).unwrap();
+    drop(fs);
+
+    // Simulate an owner whose clock ran an hour ahead: it committed a
+    // high-water mark in the future.
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let log = ManifestLog::in_bucket(store.clone(), &keys);
+    let head = log.head(0).unwrap().unwrap();
+    let mut ahead = head.takeover("fast-clock");
+    let future_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    ahead.ts_high_water_ns = future_secs * 1_000_000_000;
+    log.commit(&head, &ahead).unwrap();
+
+    let (mut fs, _) = open_volume(store.clone(), "r", "v", "slow-clock").unwrap();
+    let before = fs.getattr(ino).unwrap();
+    fs.write(ino, 0, b"x").unwrap();
+    let after = fs.getattr(ino).unwrap();
+    assert!(after.mtime >= future_secs && after.ctime >= future_secs);
+    assert!(
+        after.ctime >= before.ctime,
+        "change attribute never goes back"
+    );
+    let g = fs.create(ROOT_INO, b"g", 0o644, 0, 0).unwrap();
+    assert!(fs.getattr(g).unwrap().ctime >= future_secs);
+    commit(&mut fs).unwrap();
+    let m = log.head(0).unwrap().unwrap();
+    assert!(m.ts_high_water_ns >= future_secs * 1_000_000_000);
+    assert!(m.change_counter > head.change_counter);
+}
+
+/// Free space is synthesized from the logical size: statvfs numbers
+/// and ENOSPC follow blocks in use, not block numbers.
+#[test]
+fn logical_size_bounds_space() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (mut fs, _) = create_volume(store.clone(), "r", "v", "n1", 300).unwrap();
+    assert_eq!(fs.block_count(), 300);
+    let free0 = fs.free_block_count();
+    assert!(free0 < 300 && free0 > 250, "{free0}");
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    let mut written = 0;
+    let err = loop {
+        match fs.write(ino, written, &[7u8; 4096]) {
+            Ok(()) => written += 4096,
+            Err(e) => break e,
+        }
+        assert!(written < 400 * 4096, "never ran out of space");
+    };
+    assert!(matches!(err, FsError::NoSpace), "{err:?}");
+    assert!(fs.free_block_count() < 10);
+    fs.truncate(ino, 0).unwrap();
+    commit(&mut fs).unwrap();
+    fs.check().unwrap();
+    drop(fs);
+    // The truncated blocks sit in the committed deferred-free queue (a
+    // reader of the previous generation may still use them). A new
+    // owner releases that queue on open, so the space is back.
+    let (mut fs, _) = open_volume(store, "r", "v", "n2").unwrap();
+    assert!(
+        fs.free_block_count() > free0 - 10,
+        "{}",
+        fs.free_block_count()
+    );
+    fs.write(ino, 0, &[1u8; 100 * 4096]).unwrap();
+    commit(&mut fs).unwrap();
+    fs.check().unwrap();
+}
+
+/// Readers open any committed generation without touching ownership.
+#[test]
+fn read_only_open_of_older_generation() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (mut fs, _) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    fs.write(ino, 0, b"one").unwrap();
+    commit(&mut fs).unwrap();
+    let g1 = fs.generation();
+    fs.write(ino, 0, b"two").unwrap();
+    commit(&mut fs).unwrap();
+
+    let (old, m) = open_volume_read_only(store.clone(), "r", "v", Some(g1)).unwrap();
+    assert_eq!(m.generation, g1);
+    assert_eq!(old.read(ino, 0, 3).unwrap(), b"one");
+    let mut old = old;
+    assert!(matches!(old.write(ino, 0, b"x"), Err(FsError::ReadOnly)));
+    // The writer is unaffected.
+    fs.write(ino, 0, b"three").unwrap();
+    commit(&mut fs).unwrap();
+}
+
+/// The server's commit protocol: commit_async under a read lock, then
+/// prepare / write (no lock) / finish, while writers keep mutating in
+/// the gaps. Every commit must persist exactly what was sealed, so a
+/// reopen at any generation passes check() and the final state matches.
+#[test]
+fn three_phase_commit_with_concurrent_writers() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (fs, _) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let fs = Arc::new(RwLock::new(fs));
+    let files: Vec<u64> = {
+        let mut f = fs.write().unwrap();
+        (0..4)
+            .map(|i| {
+                f.create(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0)
+                    .unwrap()
+            })
+            .collect()
+    };
+    let expected = Mutex::new(BTreeMap::<u64, Vec<u8>>::new());
+    std::thread::scope(|s| {
+        for (w, &ino) in files.iter().enumerate() {
+            let (fs, expected) = (&fs, &expected);
+            s.spawn(move || {
+                for round in 0..60u32 {
+                    let data = pattern(
+                        3 * 4096 + (round as usize * 37) % 4096,
+                        w as u8 ^ round as u8,
+                    );
+                    let mut f = fs.write().unwrap();
+                    f.truncate(ino, 0).unwrap();
+                    f.write(ino, 0, &data).unwrap();
+                    expected.lock().unwrap().insert(ino, data);
+                    drop(f);
+                    std::thread::yield_now();
+                }
+            });
+        }
+        let fs = &fs;
+        s.spawn(move || {
+            for _ in 0..40 {
+                fs.read().unwrap().commit_async().unwrap();
+                std::thread::yield_now();
+                let p = fs.write().unwrap().prepare_sync().unwrap();
+                if let Some(p) = p {
+                    std::thread::yield_now();
+                    fs.read().unwrap().write_sync(&p).unwrap();
+                    fs.write().unwrap().finish_sync(p).unwrap();
+                }
+            }
+        });
+    });
+    fs.write().unwrap().commit().unwrap();
+    let last = fs.read().unwrap().generation();
+    let expected = expected.into_inner().unwrap();
+    drop(fs);
+
+    for g in 2..=last {
+        let (ro, _) = open_volume_read_only(store.clone(), "r", "v", Some(g)).unwrap();
+        ro.check()
+            .unwrap_or_else(|e| panic!("generation {g} fails check: {e:?}"));
+    }
+    let (ro, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+    for (ino, data) in expected {
+        assert_eq!(ro.read(ino, 0, data.len()).unwrap(), data);
+    }
+}
+
+/// A bucket that records every successful create, in order.
+struct RecordingBucket {
+    inner: MemObjectStore,
+    log: Mutex<Vec<(String, Vec<u8>)>>,
+}
+
+impl Bucket for RecordingBucket {
+    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+        self.inner.put_create(key, data.clone())?;
+        self.log.lock().unwrap().push((key.to_string(), data));
+        Ok(())
+    }
+    fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        self.inner.get(key)
+    }
+    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+        self.inner.get_range(key, start, len)
+    }
+    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
+        self.inner.list_after(dir, after)
+    }
+    fn delete(&self, key: &str) -> io::Result<()> {
+        self.inner.delete(key)
+    }
+}
+
+/// Crash enumeration over PUT boundaries (design phase 1 test). A
+/// workload of commits is recorded as the sequence of objects created.
+/// Every prefix of that sequence is a state a crash can leave behind.
+/// For each one, the volume must open at the newest manifest present,
+/// show exactly the content committed at that generation, pass
+/// check(), and accept a new owner that commits without colliding with
+/// anything the crashed node uploaded.
+#[test]
+fn crash_at_every_put_boundary_recovers_last_commit() {
+    let rec = Arc::new(RecordingBucket {
+        inner: MemObjectStore::new(),
+        log: Mutex::new(Vec::new()),
+    });
+    let (mut fs, _) = create_volume(rec.clone(), "r", "v", "n1", SIZE).unwrap();
+    // generation -> (ino -> content) as committed.
+    let mut committed: BTreeMap<u64, BTreeMap<u64, Vec<u8>>> = BTreeMap::new();
+    committed.insert(fs.generation(), BTreeMap::new());
+    let mut state: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    for step in 0..8u8 {
+        let name = format!("f{}", step % 3);
+        let ino = match fs.lookup(ROOT_INO, name.as_bytes()).unwrap() {
+            Some((ino, _)) => ino,
+            None => fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap(),
+        };
+        let data = pattern(4096 * (1 + step as usize % 3) + step as usize, step);
+        fs.truncate(ino, 0).unwrap();
+        fs.write(ino, 0, &data).unwrap();
+        state.insert(ino, data);
+        if step == 5 {
+            let (f0, _) = fs.lookup(ROOT_INO, b"f0").unwrap().unwrap();
+            fs.unlink(ROOT_INO, b"f0").unwrap();
+            state.remove(&f0);
+        }
+        commit(&mut fs).unwrap();
+        committed.insert(fs.generation(), state.clone());
+    }
+    drop(fs);
+
+    let ops = rec.log.lock().unwrap().clone();
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let mut recovered: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    for k in 0..=ops.len() {
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        for (key, data) in &ops[..k] {
+            store.put_create(key, data.clone()).unwrap();
+        }
+        let head = ManifestLog::in_bucket(store.clone(), &keys)
+            .head(0)
+            .unwrap();
+        let Some(head) = head else {
+            // Crashed before the volume existed: nothing to recover.
+            continue;
+        };
+        let want = &committed[&head.generation];
+        let (ro, _) = open_volume_read_only(store.clone(), "r", "v", None).unwrap();
+        ro.check()
+            .unwrap_or_else(|e| panic!("prefix {k}, generation {}: {e:?}", head.generation));
+        for (ino, data) in want {
+            assert_eq!(
+                &ro.read(*ino, 0, data.len()).unwrap(),
+                data,
+                "prefix {k} ino {ino}"
+            );
+        }
+        drop(ro);
+        // A new owner takes over and commits on top of the crash state.
+        let (mut fs, _) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+        let ino = fs.create(ROOT_INO, b"after-crash", 0o644, 0, 0).unwrap();
+        fs.write(ino, 0, &pattern(5000, 9)).unwrap();
+        commit(&mut fs).unwrap();
+        fs.check().unwrap();
+        recovered.insert(head.generation);
+    }
+    let all: std::collections::BTreeSet<u64> = committed.keys().copied().collect();
+    assert_eq!(
+        recovered, all,
+        "every committed generation is a recovery point"
+    );
+}
+
+/// A commit whose upload fails part-way leaves the previous generation
+/// intact; after the store heals, the same Fs commits successfully.
+#[test]
+fn failed_upload_keeps_previous_generation() {
+    let store = Arc::new(MemObjectStore::new());
+    let (mut fs, _) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    fs.write(ino, 0, b"one").unwrap();
+    commit(&mut fs).unwrap();
+    let g = fs.generation();
+
+    fs.write(ino, 0, &pattern(600 * 4096, 3)).unwrap();
+    store.fail_creates_after(1);
+    assert!(commit(&mut fs).is_err());
+    let (ro, m) = open_volume_read_only(store.clone(), "r", "v", None).unwrap();
+    assert_eq!(m.generation, g);
+    assert_eq!(ro.read(ino, 0, 3).unwrap(), b"one");
+    drop(ro);
+
+    store.heal_creates();
+    commit(&mut fs).unwrap();
+    assert!(fs.generation() > g);
+    let (ro, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+    assert_eq!(ro.read(ino, 0, 600 * 4096).unwrap(), pattern(600 * 4096, 3));
+    ro.check().unwrap();
+}
+
+/// Several nodes open the same volume at once and keep committing.
+/// Every commit a node was told succeeded is the one manifest of its
+/// generation, naming that node; every other attempt was refused.
+#[test]
+fn concurrent_owners_one_winner_per_generation_on_each_store() {
+    on_each_store("vol-owners", |bucket, root| {
+        let (fs, _) = create_volume(bucket(), root, "vol-o", "creator", SIZE).unwrap();
+        drop(fs);
+        let acked = Mutex::new(Vec::<(u64, String)>::new());
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for n in 0..4 {
+                let (acked, start) = (&acked, &start);
+                let b = bucket();
+                s.spawn(move || {
+                    let me = format!("node-{n}");
+                    start.wait();
+                    let Ok((mut fs, _)) = open_volume(b, root, "vol-o", &me) else {
+                        return; // lost the takeover race itself
+                    };
+                    for i in 0..8u8 {
+                        let name = format!("{me}-{i}");
+                        let ino = match fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0) {
+                            Ok(ino) => ino,
+                            Err(FsError::Fenced) => return,
+                            Err(e) => panic!("{me}: {e:?}"),
+                        };
+                        fs.write(ino, 0, &pattern(4096, i)).unwrap();
+                        match fs.commit() {
+                            Ok(()) => acked.lock().unwrap().push((fs.generation(), me.clone())),
+                            Err(FsError::Fenced) => return,
+                            Err(e) => panic!("{me}: {e:?}"),
+                        }
+                    }
+                });
+            }
+        });
+        let keys = VolumeKeys::new(root, "vol-o").unwrap();
+        let log = ManifestLog::in_bucket(bucket(), &keys);
+        let acked = acked.into_inner().unwrap();
+        let mut gens: Vec<u64> = acked.iter().map(|(g, _)| *g).collect();
+        gens.sort_unstable();
+        gens.dedup();
+        assert_eq!(
+            gens.len(),
+            acked.len(),
+            "a generation was acknowledged twice"
+        );
+        for (g, owner) in &acked {
+            assert_eq!(
+                &log.get(*g).unwrap().unwrap().owner,
+                owner,
+                "generation {g}"
+            );
+        }
+        let (ro, _) = open_volume_read_only(bucket(), root, "vol-o", None).unwrap();
+        ro.check().unwrap();
+    });
+}

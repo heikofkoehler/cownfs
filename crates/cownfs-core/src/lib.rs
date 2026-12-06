@@ -18,3 +18,4 @@ pub mod lease;
 pub mod space;
 pub mod store;
 pub mod superblock;
+pub mod volume;

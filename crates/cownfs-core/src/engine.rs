@@ -684,6 +684,21 @@ pub struct Fs {
     /// The Fs write lock is NOT held during Phase 2, allowing readers
     /// to proceed during fsync.
     commit_mutex: std::sync::Mutex<()>,
+    /// Object volume (plan step 1d): commits go to the manifest log
+    /// through this sink instead of superblock slots. None for images.
+    volume: Option<Arc<dyn crate::volume::VolumeSink>>,
+    /// Object volume: another node won a generation. Every later
+    /// mutation and commit fails with [`FsError::Fenced`].
+    volume_fenced: std::sync::atomic::AtomicBool,
+    /// Object volume: the space map and deferred-free queues captured
+    /// at the `commit_async` seal point; the next `prepare_sync`
+    /// persists them with the roots flushed at that point.
+    staged_space: std::sync::Mutex<Option<crate::volume::VolumeState>>,
+    /// Highest timestamp (seconds) issued. Restored from the manifest of
+    /// an object volume so a new owner never issues an older one.
+    ts_hwm: std::sync::atomic::AtomicU64,
+    /// Object volume: commits made so far (persisted).
+    change_counter: std::sync::atomic::AtomicU64,
 }
 
 /// Name of the hidden file backing extended attributes.
@@ -708,6 +723,8 @@ pub struct PreparedCommit {
     /// E2: the txg being synced. Set at the flush point (commit_async);
     /// new writes after that join the next txg.
     pub(crate) txg: u64,
+    /// Object volume: the state the sink commits.
+    pub(crate) volume_state: Option<crate::volume::VolumeState>,
 }
 
 impl Fs {
@@ -956,44 +973,41 @@ impl Fs {
         let (ea, eroot) = BlockArena::new_tree(Arc::clone(&shared), T_EXTENT)?;
         let (sa, sroot) = BlockArena::new_tree(Arc::clone(&shared), T_SNAP)?;
 
-        let mut fs = Fs {
-            shared: Arc::clone(&shared),
-            dev: Arc::clone(&dev),
-            image_path: None,
-            _lock_file: None,
-            lease_block: Some(crate::lease::LEASE_BLOCK),
-            lease_epoch: None,
-            read_only: false,
-            sb: Superblock::blank(blocks, bitmap_start, bblocks),
-            active_slot: 0,
-            inodes: InodeTree::open(ia, iroot, 0),
-            dirs: DirTree::open(da, droot, 0),
-            extents: ExtentTree::open(ea, eroot, 0),
-            snaps: SnapTree::open(sa, sroot, 0),
-            next_inode: ROOT_INO + 1,
-            next_snap: 1,
-            snapshot_pinned: None,
-            txg: Arc::new(TxgCoord::new()),
-            quotas: std::collections::HashMap::new(),
-            quota_usage: std::collections::HashMap::new(),
-            // S3: xattrs load lazily on first access (see ensure_xattrs).
-            // Fresh format: nothing to load.
-            xattrs: std::collections::HashMap::new(),
-            xattrs_loaded: true,
-            commits_since_checkpoint: std::sync::Mutex::new(0),
-            last_bitmap_write_bytes: std::sync::Mutex::new(0),
-            persisted_area_stats: std::sync::Mutex::new(None),
-            dirty_bytes: std::sync::atomic::AtomicU64::new(0),
-            dirty_backpressure_threshold: std::sync::atomic::AtomicU64::new(256 * 1024 * 1024),
-            txg_allocated: std::sync::Mutex::new(std::collections::HashSet::new()),
-            has_bitmap_crcs: true, // fresh format always has CRC sidecars
-            readahead: std::sync::Mutex::new(std::collections::HashMap::new()),
-            sync_count: std::sync::atomic::AtomicU64::new(0),
-            commit_mutex: std::sync::Mutex::new(()),
-        };
+        let mut fs = Fs::assemble(
+            Arc::clone(&shared),
+            Arc::clone(&dev),
+            Superblock::blank(blocks, bitmap_start, bblocks),
+            (
+                InodeTree::open(ia, iroot, 0),
+                DirTree::open(da, droot, 0),
+                ExtentTree::open(ea, eroot, 0),
+                SnapTree::open(sa, sroot, 0),
+            ),
+            ROOT_INO + 1,
+            1,
+        );
+        fs.lease_block = Some(crate::lease::LEASE_BLOCK);
+        // S3: xattrs load lazily on first access (see ensure_xattrs).
+        // Fresh format: nothing to load.
+        fs.xattrs_loaded = true;
+        fs.has_bitmap_crcs = true; // fresh format always has CRC sidecars
 
-        let now = now_secs();
-        fs.inodes.insert(
+        fs.insert_root_dir()?;
+
+        fs.sb.generation = 1;
+        // Delta bitmap: area 0 holds the full bitmap at gen 1, no delta pending.
+        fs.sb.bitmap_full_gen = 1;
+        fs.sb.bitmap_delta_gen = 1;
+        fs.sb.bitmap_base_area = 0;
+        fs.commit_to_slots()?;
+        Ok(fs)
+    }
+
+    /// Create the root directory (inode, `.` and `..`) of a fresh
+    /// filesystem.
+    fn insert_root_dir(&mut self) -> Result<(), FsError> {
+        let now = self.now();
+        self.inodes.insert(
             ROOT_INO,
             Inode {
                 mode: 0o777,
@@ -1009,14 +1023,14 @@ impl Fs {
                 parent: ROOT_INO,
             },
         )?;
-        fs.dirs.insert(
+        self.dirs.insert(
             DirKey::new(ROOT_INO, b".")?,
             DirEnt {
                 ino: ROOT_INO,
                 typ: FTYPE_DIR,
             },
         )?;
-        fs.dirs.insert(
+        self.dirs.insert(
             DirKey::new(ROOT_INO, b"..")?,
             DirEnt {
                 ino: ROOT_INO,
@@ -1024,13 +1038,59 @@ impl Fs {
             },
         )?;
 
-        fs.sb.generation = 1;
-        // Delta bitmap: area 0 holds the full bitmap at gen 1, no delta pending.
-        fs.sb.bitmap_full_gen = 1;
-        fs.sb.bitmap_delta_gen = 1;
-        fs.sb.bitmap_base_area = 0;
-        fs.commit_to_slots()?;
-        Ok(fs)
+        Ok(())
+    }
+
+    /// An `Fs` over `shared` with default runtime state: writable, no
+    /// lock file, no lease, no object volume, slot 0, xattrs not loaded.
+    /// Constructors override what differs.
+    fn assemble(
+        shared: Arc<Mutex<Shared>>,
+        dev: Arc<dyn BlockDevice>,
+        sb: Superblock,
+        trees: (InodeTree, DirTree, ExtentTree, SnapTree),
+        next_inode: u64,
+        next_snap: u64,
+    ) -> Fs {
+        let (inodes, dirs, extents, snaps) = trees;
+        Fs {
+            shared,
+            dev,
+            image_path: None,
+            _lock_file: None,
+            lease_block: None,
+            lease_epoch: None,
+            read_only: false,
+            sb,
+            active_slot: 0,
+            inodes,
+            dirs,
+            extents,
+            snaps,
+            next_inode,
+            next_snap,
+            snapshot_pinned: None,
+            txg: Arc::new(TxgCoord::new()),
+            quotas: std::collections::HashMap::new(),
+            quota_usage: std::collections::HashMap::new(),
+            xattrs: std::collections::HashMap::new(),
+            xattrs_loaded: false,
+            commits_since_checkpoint: std::sync::Mutex::new(0),
+            last_bitmap_write_bytes: std::sync::Mutex::new(0),
+            persisted_area_stats: std::sync::Mutex::new(None),
+            dirty_bytes: std::sync::atomic::AtomicU64::new(0),
+            dirty_backpressure_threshold: std::sync::atomic::AtomicU64::new(256 * 1024 * 1024),
+            txg_allocated: std::sync::Mutex::new(std::collections::HashSet::new()),
+            has_bitmap_crcs: false,
+            readahead: std::sync::Mutex::new(std::collections::HashMap::new()),
+            sync_count: std::sync::atomic::AtomicU64::new(0),
+            commit_mutex: std::sync::Mutex::new(()),
+            volume: None,
+            volume_fenced: std::sync::atomic::AtomicBool::new(false),
+            staged_space: std::sync::Mutex::new(None),
+            ts_hwm: std::sync::atomic::AtomicU64::new(0),
+            change_counter: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     /// Open the image file at `path`, locating all trees from the
@@ -1212,6 +1272,65 @@ impl Fs {
             fault_point: None,
         }));
 
+        let (inodes, dirs, extents, snaps) = Self::open_trees(&shared, &sb)?;
+
+        // R6: detect the lease block by its magic. Legacy images
+        // (block 2 = bitmap) have no magic → lease ops are unsupported.
+        // Path-based opens read via the O_DIRECT fd; device-based opens
+        // read through the device.
+        let lease_present = match path {
+            Some(p) => crate::lease::read_lease(p, crate::lease::LEASE_BLOCK),
+            None => crate::lease::read_lease_dev(dev.as_ref(), crate::lease::LEASE_BLOCK),
+        };
+        let lease_block = match lease_present {
+            Ok(Some(_)) => Some(crate::lease::LEASE_BLOCK),
+            Ok(None) => None,
+            Err(e) => return Err(FsError::Store(crate::store::StoreError::Io(e))),
+        };
+
+        let mut fs = Fs::assemble(
+            shared,
+            Arc::clone(&dev),
+            sb,
+            (inodes, dirs, extents, snaps),
+            next_inode,
+            next_snap,
+        );
+        fs.image_path = path.map(|p| p.to_path_buf());
+        fs._lock_file = lock_file;
+        fs.lease_block = lease_block;
+        fs.read_only = read_only;
+        fs.active_slot = active_slot;
+        fs.has_bitmap_crcs = has_bitmap_crcs;
+        // S3: snapshot_pinned is lazy (None) — rebuilt on first use via
+        // ensure_pinned(). No O(snapshots*extents) walk on the mount path.
+        // S3: quota usage comes from the persisted table when available;
+        // otherwise fall back to the O(inodes) rebuild (legacy images,
+        // corrupt table, or UID overflow).
+        // N6: Do NOT write the rebuilt table here. Writing to the active
+        // slot's block on open races with a live writer (the renewal
+        // thread opens every ttl/3 s). The table stays in memory and the
+        // next commit persists it via the normal superblock write path.
+        match superblock::read_quota_table(dev.as_ref(), active_slot) {
+            Some(Ok(map)) => {
+                fs.quota_usage = map;
+            }
+            _ => {
+                fs.rebuild_quota_usage()?;
+            }
+        };
+        // S3: xattrs load lazily on first access (ensure_xattrs).
+        Ok(fs)
+    }
+
+    /// Open the four trees at the roots recorded in `sb`, seeding each
+    /// arena's live-node count (and rebuilding refcounts when snapshots
+    /// share nodes). Shared by image and object-volume opens.
+    fn open_trees(
+        shared: &Arc<Mutex<Shared>>,
+        sb: &Superblock,
+    ) -> Result<(InodeTree, DirTree, ExtentTree, SnapTree), FsError> {
+        let shared = Arc::clone(shared);
         let ia: Arc<BlockArena<u64, Inode>> =
             Arc::new(BlockArena::new(Arc::clone(&shared), T_INODE));
         let da: Arc<BlockArena<DirKey, DirEnt>> =
@@ -1309,74 +1428,7 @@ impl Fs {
             }
         }
 
-        // R6: detect the lease block by its magic. Legacy images
-        // (block 2 = bitmap) have no magic → lease ops are unsupported.
-        // Path-based opens read via the O_DIRECT fd; device-based opens
-        // read through the device.
-        let lease_present = match path {
-            Some(p) => crate::lease::read_lease(p, crate::lease::LEASE_BLOCK),
-            None => crate::lease::read_lease_dev(dev.as_ref(), crate::lease::LEASE_BLOCK),
-        };
-        let lease_block = match lease_present {
-            Ok(Some(_)) => Some(crate::lease::LEASE_BLOCK),
-            Ok(None) => None,
-            Err(e) => return Err(FsError::Store(crate::store::StoreError::Io(e))),
-        };
-
-        let mut fs = Fs {
-            shared,
-            dev: Arc::clone(&dev),
-            image_path: path.map(|p| p.to_path_buf()),
-            _lock_file: lock_file,
-            lease_block,
-            lease_epoch: None,
-            read_only,
-            sb,
-            active_slot,
-            inodes,
-            dirs,
-            extents,
-            snaps,
-            next_inode,
-            next_snap,
-            snapshot_pinned: None,
-            txg: Arc::new(TxgCoord::new()),
-            quotas: std::collections::HashMap::new(),
-            // S3: filled in below (persisted table or rebuild).
-            quota_usage: std::collections::HashMap::new(),
-            // S3: xattrs load lazily on first access (see ensure_xattrs).
-            xattrs: std::collections::HashMap::new(),
-            xattrs_loaded: false,
-            commits_since_checkpoint: std::sync::Mutex::new(0),
-            last_bitmap_write_bytes: std::sync::Mutex::new(0),
-            persisted_area_stats: std::sync::Mutex::new(None),
-            dirty_bytes: std::sync::atomic::AtomicU64::new(0),
-            dirty_backpressure_threshold: std::sync::atomic::AtomicU64::new(256 * 1024 * 1024),
-            txg_allocated: std::sync::Mutex::new(std::collections::HashSet::new()),
-            has_bitmap_crcs,
-            readahead: std::sync::Mutex::new(std::collections::HashMap::new()),
-            sync_count: std::sync::atomic::AtomicU64::new(0),
-            commit_mutex: std::sync::Mutex::new(()),
-        };
-        // S3: snapshot_pinned is lazy (None) — rebuilt on first use via
-        // ensure_pinned(). No O(snapshots*extents) walk on the mount path.
-        // S3: quota usage comes from the persisted table when available;
-        // otherwise fall back to the O(inodes) rebuild (legacy images,
-        // corrupt table, or UID overflow).
-        // N6: Do NOT write the rebuilt table here. Writing to the active
-        // slot's block on open races with a live writer (the renewal
-        // thread opens every ttl/3 s). The table stays in memory and the
-        // next commit persists it via the normal superblock write path.
-        match superblock::read_quota_table(dev.as_ref(), active_slot) {
-            Some(Ok(map)) => {
-                fs.quota_usage = map;
-            }
-            _ => {
-                fs.rebuild_quota_usage()?;
-            }
-        };
-        // S3: xattrs load lazily on first access (ensure_xattrs).
-        Ok(fs)
+        Ok((inodes, dirs, extents, snaps))
     }
 
     /// Rebuild the snapshot-pinned data-block set from the snapshot
@@ -1446,6 +1498,7 @@ impl Fs {
 
     /// All allocated block numbers. Used for full replication sends.
     pub fn allocated_blocks(&self) -> Result<Vec<u64>, FsError> {
+        self.not_volume("allocated_blocks")?;
         let mut sh = self.shared.lock().unwrap();
         let mut out = Vec::new();
         for b in 0..self.sb.block_count {
@@ -1646,6 +1699,7 @@ impl Fs {
         next_snap: u64,
         changed: &[(u64, [u8; crate::BLOCK_SIZE])],
     ) -> Result<(), FsError> {
+        self.not_volume("apply_incremental")?;
         // Exact-base check: the data-tree roots must match. (The snap-tree
         // root is excluded: snapshot_roots() reports the current snap root,
         // which legitimately advances as new snapshots are created. The
@@ -1738,6 +1792,272 @@ impl Fs {
         }
         self.active_slot = 1 - self.active_slot;
         Ok(())
+    }
+
+    // -- object volumes (plan step 1d) ---------------------------------------
+
+    /// Format a new object volume on `dev`, a device whose first block
+    /// is 0 (see `cownfs_object::SegmentDevice`). Commits generation 1
+    /// through `sink`, which creates the volume.
+    pub fn format_volume(
+        dev: Arc<dyn BlockDevice>,
+        sink: Arc<dyn crate::volume::VolumeSink>,
+        uuid: [u8; 16],
+        segment_blocks: u64,
+        logical_size: u64,
+    ) -> Result<Self, FsError> {
+        let shared = Arc::new(Mutex::new(Shared {
+            dev: Arc::clone(&dev),
+            space: crate::space::SpaceMap::Bump(crate::space::BumpSpace::new(
+                segment_blocks,
+                logical_size,
+            )),
+            pending_free: [Vec::new(), Vec::new()],
+            last_gen: std::collections::HashMap::new(),
+            fault_point: None,
+        }));
+        let (ia, iroot) = BlockArena::new_tree(Arc::clone(&shared), T_INODE)?;
+        let (da, droot) = BlockArena::new_tree(Arc::clone(&shared), T_DIR)?;
+        let (ea, eroot) = BlockArena::new_tree(Arc::clone(&shared), T_EXTENT)?;
+        let (sa, sroot) = BlockArena::new_tree(Arc::clone(&shared), T_SNAP)?;
+        let mut sb = Superblock::blank(logical_size, 0, 0);
+        sb.uuid = uuid;
+        let mut fs = Fs::assemble(
+            shared,
+            dev,
+            sb,
+            (
+                InodeTree::open(ia, iroot, 0),
+                DirTree::open(da, droot, 0),
+                ExtentTree::open(ea, eroot, 0),
+                SnapTree::open(sa, sroot, 0),
+            ),
+            ROOT_INO + 1,
+            1,
+        );
+        fs.volume = Some(sink);
+        fs.xattrs_loaded = true;
+        fs.insert_root_dir()?;
+        fs.commit()?;
+        Ok(fs)
+    }
+
+    /// Open an object volume at the committed `state`. With a sink the
+    /// volume is writable (the caller already owns it, under a fresh
+    /// epoch); without one it is read-only.
+    pub fn open_volume(
+        dev: Arc<dyn BlockDevice>,
+        sink: Option<Arc<dyn crate::volume::VolumeSink>>,
+        state: &crate::volume::VolumeState,
+    ) -> Result<Self, FsError> {
+        let io = |e| FsError::Store(crate::store::StoreError::Io(e));
+        // The deferred-free queues hold blocks the committed generation
+        // no longer references; release them, as an image open does.
+        let mut space = state.space.clone();
+        for b in state.deferred_free.iter().flatten() {
+            space.release(*b).map_err(io)?;
+        }
+        let shared = Arc::new(Mutex::new(Shared {
+            dev: Arc::clone(&dev),
+            space: crate::space::SpaceMap::Bump(space.clone()),
+            pending_free: [Vec::new(), Vec::new()],
+            last_gen: std::collections::HashMap::new(),
+            fault_point: None,
+        }));
+        let mut sb = Superblock::blank(space.logical_size(), 0, 0);
+        sb.uuid = state.uuid;
+        sb.generation = state.generation;
+        let r = &state.roots;
+        (
+            sb.inode_root,
+            sb.inode_root_gen,
+            sb.inode_len,
+            sb.live_inodes,
+        ) = (r[0].block, r[0].gen, r[0].len, r[0].live_nodes);
+        (sb.dir_root, sb.dir_root_gen, sb.dir_len, sb.live_dirs) =
+            (r[1].block, r[1].gen, r[1].len, r[1].live_nodes);
+        (
+            sb.extent_root,
+            sb.extent_root_gen,
+            sb.extent_len,
+            sb.live_extents,
+        ) = (r[2].block, r[2].gen, r[2].len, r[2].live_nodes);
+        (sb.snap_root, sb.snap_root_gen, sb.snap_len, sb.live_snaps) =
+            (r[3].block, r[3].gen, r[3].len, r[3].live_nodes);
+        sb.next_inode = state.next_inode;
+        sb.next_snap = state.next_snap;
+        sb.free_blocks = space.free_count();
+        sb.has_live_counts = true;
+        let trees = Self::open_trees(&shared, &sb)?;
+        let mut fs = Fs::assemble(shared, dev, sb, trees, state.next_inode, state.next_snap);
+        fs.read_only = sink.is_none();
+        fs.volume = sink;
+        fs.quota_usage = state.quota_usage.iter().copied().collect();
+        fs.ts_hwm.store(
+            state.ts_high_water_secs,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        fs.change_counter
+            .store(state.change_counter, std::sync::atomic::Ordering::Relaxed);
+        Ok(fs)
+    }
+
+    /// True for an object volume (bump allocator, manifest commits).
+    pub fn is_volume(&self) -> bool {
+        self.volume_kind()
+    }
+
+    fn volume_kind(&self) -> bool {
+        self.shared.lock().unwrap().space.bump().is_some()
+    }
+
+    /// The object volume's allocator state (None for images).
+    pub fn volume_space(&self) -> Option<crate::space::BumpSpace> {
+        self.shared.lock().unwrap().space.bump().cloned()
+    }
+
+    fn not_volume(&self, what: &str) -> Result<(), FsError> {
+        if self.volume_kind() {
+            return Err(FsError::Invalid(format!(
+                "{what} is not supported on object volumes"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Current time in seconds, never below a timestamp this volume has
+    /// already issued (design: "timestamps never decrease across
+    /// owners"). Advances the high-water mark.
+    fn now(&self) -> u64 {
+        let clock = now_secs();
+        let prev = self
+            .ts_hwm
+            .fetch_max(clock, std::sync::atomic::Ordering::Relaxed);
+        prev.max(clock)
+    }
+
+    /// Highest timestamp issued so far (seconds).
+    pub fn timestamp_high_water(&self) -> u64 {
+        self.ts_hwm.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Commits made on this object volume so far.
+    pub fn change_counter(&self) -> u64 {
+        self.change_counter
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Close the current segment and capture the state the next commit
+    /// persists: the flushed roots, the space map and the deferred-free
+    /// queues, all as of this instant. Called right after a flush.
+    fn stage_volume(&self) -> Result<(), FsError> {
+        let root = |id: NodeId, len: usize, live: usize| crate::volume::RootState {
+            block: id.idx,
+            gen: id.gen,
+            len: len as u64,
+            live_nodes: live as u64,
+        };
+        let roots = [
+            root(
+                self.inodes.root_id(),
+                self.inodes.len(),
+                self.inodes.store_handle().live(),
+            ),
+            root(
+                self.dirs.root_id(),
+                self.dirs.len(),
+                self.dirs.store_handle().live(),
+            ),
+            root(
+                self.extents.root_id(),
+                self.extents.len(),
+                self.extents.store_handle().live(),
+            ),
+            root(
+                self.snaps.root_id(),
+                self.snaps.len(),
+                self.snaps.store_handle().live(),
+            ),
+        ];
+        let (boundary, space, deferred) = {
+            let mut sh = self.shared.lock().unwrap();
+            let deferred = sh.pending_free.clone();
+            let bump = sh
+                .space
+                .bump_mut()
+                .ok_or_else(|| FsError::Invalid("not an object volume".into()))?;
+            let boundary = bump.seal();
+            (boundary, bump.clone(), deferred)
+        };
+        self.volume
+            .as_ref()
+            .expect("stage_volume on an Fs without a volume sink")
+            .seal_below(boundary)?;
+        let mut quota_usage: Vec<(u32, u64)> =
+            self.quota_usage.iter().map(|(&u, &b)| (u, b)).collect();
+        quota_usage.sort_unstable();
+        *self.staged_space.lock().unwrap() = Some(crate::volume::VolumeState {
+            generation: 0,
+            uuid: self.sb.uuid,
+            roots,
+            next_inode: self.next_inode,
+            next_snap: self.next_snap,
+            space,
+            deferred_free: deferred,
+            ts_high_water_secs: self.timestamp_high_water(),
+            change_counter: 0,
+            quota_usage,
+        });
+        Ok(())
+    }
+
+    /// `check()` for object volumes: every reachable or deferred block
+    /// lies below the bump pointer, and each segment's recorded live
+    /// count equals the reachable plus deferred blocks in it.
+    fn check_volume_space(
+        &self,
+        reachable: &std::collections::HashSet<u64>,
+        meta_blocks: u64,
+        data_blocks: u64,
+    ) -> Result<CheckReport, FsError> {
+        let sh = self.shared.lock().unwrap();
+        let bump = sh.space.bump().expect("object volume");
+        let sb = bump.segment_blocks();
+        let mut counts: std::collections::BTreeMap<u64, u32> = std::collections::BTreeMap::new();
+        let deferred: std::collections::HashSet<u64> = sh.pending_free[0]
+            .iter()
+            .chain(sh.pending_free[1].iter())
+            .copied()
+            .filter(|b| !reachable.contains(b))
+            .collect();
+        for &b in reachable.iter().chain(deferred.iter()) {
+            if b >= bump.next_block() {
+                return Err(FsError::Invalid(format!(
+                    "block {b} in use but beyond the allocator ({})",
+                    bump.next_block()
+                )));
+            }
+            *counts.entry(b / sb).or_insert(0) += 1;
+        }
+        let recorded: std::collections::BTreeMap<u64, u32> = bump.seg_live().into_iter().collect();
+        if counts != recorded {
+            let seg = counts
+                .keys()
+                .chain(recorded.keys())
+                .find(|s| counts.get(s) != recorded.get(s))
+                .copied()
+                .unwrap();
+            return Err(FsError::Invalid(format!(
+                "segment {seg}: {} live blocks recorded, {} in use",
+                recorded.get(&seg).copied().unwrap_or(0),
+                counts.get(&seg).copied().unwrap_or(0)
+            )));
+        }
+        Ok(CheckReport {
+            meta_blocks,
+            data_blocks,
+            allocated_blocks: bump.in_use(),
+        })
     }
 
     // -- transactions ------------------------------------------------------
@@ -2086,6 +2406,9 @@ impl Fs {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
+        if self.volume_fenced.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(FsError::Fenced);
+        }
         Ok(())
     }
 
@@ -2094,6 +2417,7 @@ impl Fs {
     /// it) and clears the read-only flag. The caller must ensure the
     /// underlying image is up to date (via cownfs-replicate).
     pub fn promote(&mut self) -> Result<(), FsError> {
+        self.not_volume("promote")?;
         if !self.read_only {
             return Ok(());
         }
@@ -2150,7 +2474,11 @@ impl Fs {
             {
                 let sh = self.shared.lock().unwrap();
             }
-            self.persist_bitmap(0)?; // area_start unused (delta bitmap)
+            if self.volume.is_some() {
+                self.stage_volume()?;
+            } else {
+                self.persist_bitmap(0)?; // area_start unused (delta bitmap)
+            }
             self.check_fault(FaultPoint::AfterBitmap)?;
         }
         // Blocks are now durable (will be after sync_txg); clear the set.
@@ -2221,6 +2549,52 @@ impl Fs {
             None => self.shared.lock().unwrap().space.free_count(),
         };
         new_sb.free_blocks = free_blocks;
+        // Object volume: commit exactly what was flushed and sealed in
+        // commit_async. Writers may have changed the in-memory trees
+        // since (the server drops the lock between the phases), so the
+        // roots come from the seal point, not from sync_roots above.
+        let volume_state = if self.volume.is_some() {
+            let staged = self.staged_space.lock().unwrap().take();
+            let mut st = match staged {
+                Some(st) => st,
+                None => {
+                    self.flush_all()?;
+                    self.stage_volume()?;
+                    self.staged_space
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("just staged")
+                }
+            };
+            st.generation = new_sb.generation;
+            st.change_counter = self
+                .change_counter
+                .load(std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            new_sb.inode_root = st.roots[0].block;
+            new_sb.inode_root_gen = st.roots[0].gen;
+            new_sb.inode_len = st.roots[0].len;
+            new_sb.dir_root = st.roots[1].block;
+            new_sb.dir_root_gen = st.roots[1].gen;
+            new_sb.dir_len = st.roots[1].len;
+            new_sb.extent_root = st.roots[2].block;
+            new_sb.extent_root_gen = st.roots[2].gen;
+            new_sb.extent_len = st.roots[2].len;
+            new_sb.snap_root = st.roots[3].block;
+            new_sb.snap_root_gen = st.roots[3].gen;
+            new_sb.snap_len = st.roots[3].len;
+            new_sb.live_inodes = st.roots[0].live_nodes;
+            new_sb.live_dirs = st.roots[1].live_nodes;
+            new_sb.live_extents = st.roots[2].live_nodes;
+            new_sb.live_snaps = st.roots[3].live_nodes;
+            new_sb.next_inode = st.next_inode;
+            new_sb.next_snap = st.next_snap;
+            new_sb.free_blocks = st.space.free_count();
+            Some(st)
+        } else {
+            None
+        };
         // E2: the txg being synced. Normally set by commit_async at the flush
         // point; if sync_txg is called directly (background sync disabled),
         // fall back to t.current, which mark_txg_dirty allocated for this
@@ -2233,6 +2607,7 @@ impl Fs {
             new_sb,
             slot: new_slot,
             txg,
+            volume_state,
         }))
     }
 
@@ -2241,6 +2616,30 @@ impl Fs {
     pub fn write_sync(&self, prepared: &PreparedCommit) -> Result<(), FsError> {
         self.check_writable()?;
         let _guard = self.commit_mutex.lock().unwrap();
+        if let Some(sink) = &self.volume {
+            // Upload the sealed segments (outside the Shared lock, so
+            // allocation for the next txg is not blocked), then create
+            // the manifest: the commit point.
+            self.dev.sync()?;
+            self.check_fault(FaultPoint::AfterSync)?;
+            let st = prepared
+                .volume_state
+                .as_ref()
+                .expect("object volume commit without staged state");
+            match sink.commit(st) {
+                Ok(()) => {}
+                Err(crate::volume::SinkError::Fenced) => {
+                    self.volume_fenced
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err(FsError::Fenced);
+                }
+                Err(crate::volume::SinkError::Io(e)) => {
+                    return Err(FsError::Store(crate::store::StoreError::Io(e)))
+                }
+            }
+            self.check_fault(FaultPoint::AfterSlotWrite)?;
+            return Ok(());
+        }
         // The new generation's blocks must be on stable storage *before*
         // any superblock slot points at them.
         self.shared.lock().unwrap().dev.sync()?;
@@ -2270,6 +2669,10 @@ impl Fs {
     /// P1 Phase 3: Finish the commit (under write lock, brief).
     /// Updates in-memory state to match what was written.
     pub fn finish_sync(&mut self, prepared: PreparedCommit) -> Result<bool, FsError> {
+        if let Some(st) = &prepared.volume_state {
+            self.change_counter
+                .store(st.change_counter, std::sync::atomic::Ordering::Relaxed);
+        }
         self.active_slot = prepared.slot;
         self.sb = prepared.new_sb;
         // E1: rotate the deferred-free queue once per slot flip (not per
@@ -2655,6 +3058,11 @@ impl Fs {
             reachable.insert(b);
         }
 
+        // Object volume: reconcile per-segment live counts instead.
+        if self.volume_kind() {
+            return self.check_volume_space(&reachable, meta_blocks, data_blocks);
+        }
+
         // Reconcile against the active bitmap area.
         let mut sh = self.shared.lock().unwrap();
         let cb = superblock::bitmap_crc_blocks(self.sb.bitmap_blocks);
@@ -2712,6 +3120,7 @@ impl Fs {
     /// set. Returns the number of blocks reclaimed. The caller must `commit()`
     /// to persist the new bitmap.
     pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
+        self.not_volume("reclaim_unreachable")?;
         use std::collections::HashSet;
 
         let mut reachable: HashSet<u64> = HashSet::new();
@@ -2877,7 +3286,7 @@ impl Fs {
         self.check_quota(uid, 1)?;
         let ino = self.next_inode;
         self.next_inode += 1;
-        let now = now_secs();
+        let now = self.now();
         self.inodes.insert(
             ino,
             Inode {
@@ -2990,7 +3399,7 @@ impl Fs {
             return Err(FsError::Invalid("is a directory".into()));
         }
         self.drop_link(ent.ino)?;
-        let now = now_secs();
+        let now = self.now();
         let mut p = self.getattr(parent)?;
         p.mtime = now;
         p.ctime = now;
@@ -3018,9 +3427,9 @@ impl Fs {
         )?;
         let mut inode = inode;
         inode.nlink += 1;
-        inode.ctime = now_secs();
+        inode.ctime = self.now();
         self.inodes.insert(target, inode)?;
-        let now = now_secs();
+        let now = self.now();
         let mut p = self.getattr(parent)?;
         p.mtime = now;
         p.ctime = now;
@@ -3054,7 +3463,7 @@ impl Fs {
             self.sub_usage(inode.uid, blocks);
         }
         self.inodes.remove(&ent.ino)?;
-        let now = now_secs();
+        let now = self.now();
         let mut p = self.getattr(parent)?;
         p.mtime = now;
         p.ctime = now;
@@ -3164,7 +3573,7 @@ impl Fs {
                 },
             )?;
         }
-        let now = now_secs();
+        let now = self.now();
         for p in [sp, dp] {
             let mut pin = self.getattr(p)?;
             pin.mtime = now;
@@ -3273,7 +3682,7 @@ impl Fs {
         if let Some(g) = attrs.gid {
             inode.gid = g;
         }
-        let now = now_secs();
+        let now = self.now();
         inode.atime = attrs.atime.unwrap_or(inode.atime);
         inode.mtime = attrs.mtime.unwrap_or(now);
         inode.ctime = now;
@@ -3448,7 +3857,7 @@ impl Fs {
         if end > inode.size {
             inode.size = end;
         }
-        let now = now_secs();
+        let now = self.now();
         inode.mtime = now;
         inode.ctime = now;
         let uid = inode.uid;
@@ -3520,7 +3929,7 @@ impl Fs {
             }
             inode.size = size; // holes read as zeros
         }
-        let now = now_secs();
+        let now = self.now();
         inode.mtime = now;
         inode.ctime = now;
         self.inodes.insert(ino, inode)?;
@@ -3831,6 +4240,7 @@ impl Fs {
     /// Try to acquire the write lease. Returns true if acquired.
     /// Returns false if another node holds a live lease.
     pub fn lease_acquire(&mut self, node_id: &str, ttl_secs: u64) -> Result<bool, FsError> {
+        self.not_volume("lease_acquire")?;
         self.check_writable()?;
         let blk = self.lease_blk()?;
         // Cross-host safety: flock only serializes processes on THIS host.
@@ -3931,6 +4341,7 @@ impl Fs {
     /// only extends a lease `node_id` already holds, so a read-only handle
     /// can never take one over (acquire/release stay write-gated).
     pub fn lease_renew(&mut self, node_id: &str, ttl_secs: u64) -> Result<bool, FsError> {
+        self.not_volume("lease_renew")?;
         let blk = self.lease_blk()?;
         let has_path = self.image_path.is_some();
         let sh = self.shared.lock().unwrap();
@@ -3954,6 +4365,7 @@ impl Fs {
 
     /// Check if we still hold the lease (without renewing).
     pub fn lease_check(&self, node_id: &str) -> Result<bool, FsError> {
+        self.not_volume("lease_check")?;
         let blk = self.lease_blk()?;
         let st = Self::lease_read(&self.image_path, &self.dev, blk)
             .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
@@ -3963,6 +4375,7 @@ impl Fs {
 
     /// Voluntarily release the lease.
     pub fn lease_release(&mut self, node_id: &str) -> Result<(), FsError> {
+        self.not_volume("lease_release")?;
         self.check_writable()?;
         let blk = self.lease_blk()?;
         let has_path = self.image_path.is_some();
@@ -3991,6 +4404,9 @@ impl Fs {
     /// the epoch from our acquire; otherwise another node took the lease
     /// and our commit is rejected.
     fn check_fenced(&self) -> Result<(), FsError> {
+        if self.volume_fenced.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(FsError::Fenced);
+        }
         if let Some(our_epoch) = self.lease_epoch {
             let blk = self.lease_blk()?;
             let st = Self::lease_read(&self.image_path, &self.dev, blk)

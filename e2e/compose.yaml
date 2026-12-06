@@ -80,7 +80,7 @@ services:
     # (conditional create, listing, range GET); e2e: the engine on the store.
     command: ["cargo", "test", "--release", "-p", "cownfs-object",
               "--test", "conformance", "--test", "manifest_log", "--test", "segment_device",
-              "--test", "e2e",
+              "--test", "volume", "--test", "e2e",
               "--", "--nocapture"]
     volumes:                  # keep the test build between runs
       - cargo-target:/src/target
