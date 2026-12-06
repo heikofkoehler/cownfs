@@ -5,10 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn backup_bin() -> PathBuf {
-    let mut p = std::env::current_exe().unwrap();
-    p.pop(); // deps -> debug
-    p.pop();
-    p.join("cownfs-backup")
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_cownfs-backup"))
 }
 
 #[test]

@@ -12,20 +12,8 @@ fn backup_bin() -> String {
     env!("CARGO_BIN_EXE_cownfs-backup").to_string()
 }
 fn fsck_bin() -> String {
-    // cownfs-fsck lives in a separate package; locate it via the target dir.
-    let test_exe = std::env::current_exe().expect("current test exe");
-    // test_exe is target/debug/deps/p54_backup_e2e-<hash>; binary is at target/debug/cownfs-fsck
-    let target_debug = test_exe
-        .parent() // deps/
-        .and_then(|p| p.parent()) // debug/
-        .expect("target dir");
-    let fsck = target_debug.join("cownfs-fsck");
-    assert!(
-        fsck.exists(),
-        "cownfs-fsck binary not found at {}; run `cargo build -p cownfs-fsck` first",
-        fsck.display()
-    );
-    fsck.to_string_lossy().to_string()
+    // cownfs-fsck lives in a separate package.
+    workspace_bin("cownfs-fsck").to_string_lossy().to_string()
 }
 
 fn run_backup(args: &[&str]) {
@@ -282,4 +270,22 @@ fn backup_e2e_full_plus_three_incrementals() {
     ] {
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// Locate a binary built by another workspace package. Walks up from the test
+/// executable because Cargo's output layout differs across versions
+/// (`target/debug/deps/<test>` vs `target/debug/build/<pkg>/<hash>/out/<test>`).
+fn workspace_bin(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().expect("current test exe");
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    exe.ancestors()
+        .skip(1)
+        .map(|d| d.join(&file))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "{file} not found above {}; run `cargo build --workspace` first",
+                exe.display()
+            )
+        })
 }

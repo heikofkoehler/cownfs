@@ -16,28 +16,12 @@ fn server_bin() -> String {
 
 fn mkfs_bin() -> String {
     // cownfs-mkfs is in a separate package; locate via target dir.
-    let test_exe = std::env::current_exe().expect("current test exe");
-    let target_debug = test_exe
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("target dir");
-    target_debug
-        .join("cownfs-mkfs")
-        .to_string_lossy()
-        .to_string()
+    workspace_bin("cownfs-mkfs").to_string_lossy().to_string()
 }
 
 fn fsck_bin() -> String {
     // cownfs-fsck is in a separate package; locate via target dir.
-    let test_exe = std::env::current_exe().expect("current test exe");
-    let target_debug = test_exe
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("target dir");
-    target_debug
-        .join("cownfs-fsck")
-        .to_string_lossy()
-        .to_string()
+    workspace_bin("cownfs-fsck").to_string_lossy().to_string()
 }
 
 fn free_port() -> u16 {
@@ -240,4 +224,22 @@ fn sigkill_mid_traffic_recovers() {
     );
 
     let _ = std::fs::remove_file(&img);
+}
+
+/// Locate a binary built by another workspace package. Walks up from the test
+/// executable because Cargo's output layout differs across versions
+/// (`target/debug/deps/<test>` vs `target/debug/build/<pkg>/<hash>/out/<test>`).
+fn workspace_bin(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().expect("current test exe");
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    exe.ancestors()
+        .skip(1)
+        .map(|d| d.join(&file))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "{file} not found above {}; run `cargo build --workspace` first",
+                exe.display()
+            )
+        })
 }

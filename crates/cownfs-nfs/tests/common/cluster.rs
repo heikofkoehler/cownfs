@@ -19,10 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn server_bin() -> PathBuf {
-    let mut p = std::env::current_exe().unwrap();
-    p.pop();
-    p.pop();
-    p.join("cownfs-server")
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_cownfs-server"))
 }
 
 fn free_port() -> u16 {
