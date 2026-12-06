@@ -247,7 +247,10 @@ fn main() {
                 let renew_interval = std::time::Duration::from_secs((lease_ttl / 3).max(1));
                 loop {
                     std::thread::sleep(renew_interval);
-                    let mut fs = match Fs::open(std::path::Path::new(&image_path)) {
+                    // Read-only: the serving Fs holds the exclusive-open
+                    // lock, so a plain Fs::open would collide with it.
+                    // Lease renewal works on a read-only handle.
+                    let mut fs = match Fs::open_read_only(std::path::Path::new(&image_path)) {
                         Ok(fs) => fs,
                         Err(e) => {
                             eprintln!("lease renew: failed to open image: {e:?}; fencing");
