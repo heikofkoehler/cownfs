@@ -232,7 +232,10 @@ granularity expected now, to be refined when we get there.
     once; without this the new assignee waited forever for a heartbeat
     that never stops. Safe because a volume is served only after a
     liveness round confirmed its head, which fences a node that had not
-    listed it yet.
+    listed it yet. A taker lists the volume from before its takeover
+    commit, so a second taker never reads the new manifest beside a
+    heartbeat that does not list it (it would take the volume straight
+    back).
   - Tests: `p71_cluster_namespace` (in-process nodes on a memory bucket:
     root listing, own junction, referral, foreign handles, planned move
     without waiting, whole-cluster restart) and `e2e/run.sh
