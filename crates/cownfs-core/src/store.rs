@@ -115,7 +115,9 @@ pub struct Shared {
     pub dev: Arc<dyn BlockDevice>,
     /// S4: paged bitmap (bounded memory). Pages load on demand from the
     /// active bitmap area; dirty pages flush on commit.
-    pub bitmap: crate::bitmap::PagedBitmap,
+    /// Allocator: the paged bitmap for file images, or the bump
+    /// allocator of an object volume.
+    pub space: crate::space::SpaceMap,
     /// Blocks freed in the current (uncommitted) transaction ([0]) and the
     /// previous transaction ([1]). R3 fix: two-generation deferred free.
     ///
@@ -135,6 +137,17 @@ pub struct Shared {
     pub last_gen: HashMap<u64, u32>,
     /// Armed deterministic crash point (P7). Checked at commit boundaries.
     pub fault_point: Option<crate::engine::FaultPoint>,
+}
+
+impl Shared {
+    /// The free-space bitmap. Only file images have one; the callers
+    /// are the bitmap persistence, open and check paths, which object
+    /// volumes do not take.
+    pub fn bitmap(&mut self) -> &mut crate::bitmap::PagedBitmap {
+        self.space
+            .bitmap_mut()
+            .expect("bitmap path taken on a volume without a bitmap")
+    }
 }
 
 /// Number of blocks needed to persist a bitmap of `nbits` bits starting at
@@ -755,7 +768,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         let (block, gen) = {
             let mut shared = self.shared.lock().unwrap();
             let block = shared
-                .bitmap
+                .space
                 .alloc()
                 .map_err(StoreError::Io)?
                 .ok_or(StoreError::NoSpace)?;
@@ -972,7 +985,7 @@ mod tests {
             TestDevice {
                 shared: Arc::new(Mutex::new(Shared {
                     dev: Arc::clone(&dev),
-                    bitmap,
+                    space: crate::space::SpaceMap::Bitmap(bitmap),
                     pending_free: [Vec::new(), Vec::new()],
                     last_gen: HashMap::new(),
                     fault_point: None,
