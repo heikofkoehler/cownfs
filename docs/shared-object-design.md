@@ -540,24 +540,27 @@ first and gates everything else:
    object as soon as its PUT is acknowledged.
 3. **Range GET** returns exactly the requested bytes.
 
-A manual check on 2026-12-06 against the `rustfs/rustfs:latest` image
-(built 2026-11-26, single node, as started by `e2e/compose.yaml`)
-passed all three:
+`crates/cownfs-object/tests/conformance.rs` checks these through the
+`object_store` crate, the same client the engine uses:
 
-| Check | Result |
+| Test | What it checks |
 |---|---|
-| Second create of an existing key | 412 `PreconditionFailed`; body unchanged |
-| 32 concurrent creates of one key, 50 rounds | Exactly one 200 per round, 1,550 × 412 |
-| 48 concurrent 2 MiB creates of one key, 40 rounds | Exactly one 200 per round, 1,880 × 412; stored body is the winner's |
-| LIST starting after the previous key, right after each of 200 PUTs | New key returned every time; listing sorted |
-| Range GET of 4 KiB at an offset | 206, bytes match |
-| `If-Match` with a current and a stale ETag | 200 and 412 |
+| `create_is_refused_when_object_exists` | A second create fails with "already exists"; the body is unchanged |
+| `concurrent_create_has_exactly_one_winner` | 32 writers create one key at once with 256 KiB bodies, 20 rounds: one success per round, every other writer is refused, the stored body is the winner's |
+| `listing_sees_acknowledged_puts_in_order` | After each of 100 PUTs, a listing that starts after the previous key returns exactly the new key; the full listing is complete and sorted |
+| `range_get_returns_requested_bytes` | 4 KiB ranges at the start, middle and end of a 1 MiB object |
+| `update_requires_current_version` | Compare-and-swap on the ETag (used only for heartbeats) |
 
-This was done with `curl`, not through the `object_store` crate, and
-on one RustFS version. It still has to become an automated test, and
-it says nothing about a multi-node RustFS deployment. If a later
-version fails it, the fallback is the etcd `CasLog` in front of the
-store.
+`e2e/run.sh --object` runs it against RustFS before the engine test.
+Under plain `cargo test` it skips when no store is reachable; set
+`COWNFS_MINIO_REQUIRED=1` to make it mandatory.
+
+As of 2026-12-06 all five pass against the `rustfs/rustfs:latest`
+image (built 2026-11-26, single node). An earlier manual run with
+`curl` gave the same result with 48 concurrent 2 MiB creates over 40
+rounds. This covers one RustFS version on one node; it says nothing
+about a multi-node RustFS deployment. If a store fails the test, the
+fallback is the etcd `CasLog` in front of it.
 
 The RustFS image is pinned to a version, not `latest`, so a store
 upgrade cannot silently change test results.
