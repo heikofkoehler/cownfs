@@ -96,6 +96,15 @@ impl Throttle {
 
     /// Check if a client op is allowed. Returns false if throttled.
     pub fn check_client_op(&self, client: &str) -> bool {
+        self.check_client_ops(client, 1)
+    }
+
+    /// Charge a whole COMPOUND of `n` ops at once. All-or-nothing: either
+    /// every op is admitted or none is, so a throttled compound never runs
+    /// partway (a REMOVE that ran before a later op got DELAY would be
+    /// replayed by the client's retry and fail NOENT). A compound larger
+    /// than the bucket is charged the full bucket, so it can still run.
+    pub fn check_client_ops(&self, client: &str, n: usize) -> bool {
         let mut buckets = self.client_ops.lock().unwrap();
         let bucket = buckets.entry(client.to_string()).or_insert_with(|| {
             Bucket::new(
@@ -103,7 +112,8 @@ impl Throttle {
                 self.config.client_ops_per_sec,
             )
         });
-        bucket.try_consume(1.0)
+        let cost = (n.max(1) as f64).min(bucket.max_tokens);
+        bucket.try_consume(cost)
     }
 
     /// Check if client can send `bytes`. Returns false if throttled.

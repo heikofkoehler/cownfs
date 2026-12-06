@@ -43,6 +43,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+      # Some tests spawn other packages' binaries (cownfs-mkfs, ...);
+      # cargo test only builds a package's binaries for its own tests.
+      - run: cargo build --workspace --exclude cownfs-bench --bins
       # P4 scaling gate requires 16 cores (GitHub runners have 4).
       # The test is RED by design on smaller machines; do not weaken.
       - run: cargo test --workspace --exclude cownfs-bench -- --skip p4_parallel_reads_scale

@@ -3922,8 +3922,15 @@ impl Fs {
 
     /// Renew the lease. Returns true if renewed, false if we lost it.
     /// Renewal extends the expiry; the fencing epoch is unchanged.
+    ///
+    /// Allowed on a read-only handle: the lease block lives outside the CoW
+    /// tree and path-based lease I/O uses its own read-write fd under the
+    /// lease flock, so renewing needs no write access to the filesystem.
+    /// This is how a serving primary renews: its live handle holds the
+    /// exclusive-open lock, so the renewal thread opens read-only. Renewal
+    /// only extends a lease `node_id` already holds, so a read-only handle
+    /// can never take one over (acquire/release stay write-gated).
     pub fn lease_renew(&mut self, node_id: &str, ttl_secs: u64) -> Result<bool, FsError> {
-        self.check_writable()?;
         let blk = self.lease_blk()?;
         let has_path = self.image_path.is_some();
         let sh = self.shared.lock().unwrap();

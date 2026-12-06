@@ -402,9 +402,9 @@ impl<'a> Px<'a> {
         let dir = self.resolve(parent, true)?;
         // Server: cfh = existing file, saved_fh = dest dir.
         let mut ops = Ops::new();
-        ops.putfh(&self.uuid, dir);
+        ops.putfh(&self.uuid, src); // LINK: saved_fh = object, cfh = target dir
         ops.savefh();
-        ops.putfh(&self.uuid, src);
+        ops.putfh(&self.uuid, dir);
         ops.link(name.as_bytes());
         let (st, _) = self.c.call(b"px-link", ops);
         if st != NFS4_OK {
@@ -420,9 +420,9 @@ impl<'a> Px<'a> {
         let ndir = self.resolve(nparent, true)?;
         // Server: cfh = source dir, saved_fh = dest dir.
         let mut ops = Ops::new();
-        ops.putfh(&self.uuid, ndir);
+        ops.putfh(&self.uuid, odir); // RENAME: saved_fh = source dir, cfh = target dir
         ops.savefh();
-        ops.putfh(&self.uuid, odir);
+        ops.putfh(&self.uuid, ndir);
         ops.rename(oname.as_bytes(), nname.as_bytes());
         let (st, _) = self.c.call(b"px-rename", ops);
         if st != NFS4_OK {

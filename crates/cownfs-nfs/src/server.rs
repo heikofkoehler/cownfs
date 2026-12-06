@@ -19,8 +19,9 @@ use cownfs_core::engine::{Fs, FsError, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROO
 use crate::nfs4::{
     encode_compound, AnyFileHandle, AttrMask, AttrValues, Compound, FileAttrs, FileHandle,
     NfsError, Op, OpResult, SnapFileHandle, StateId, ACCESS4_DELETE, ACCESS4_EXECUTE,
-    ACCESS4_EXTEND, ACCESS4_LOOKUP, ACCESS4_MODIFY, ACCESS4_READ, DATA_SYNC4, FATTR4_MODE,
-    FATTR4_SIZE, FILE_SYNC4, GUARDED4, LAYOUT4_NFSV4_1_FILES, NF4DIR, NF4LNK, NF4REG,
+    ACCESS4_EXTEND, ACCESS4_LOOKUP, ACCESS4_MODIFY, ACCESS4_READ, DATA_SYNC4, EXCLUSIVE4,
+    FATTR4_MODE, FATTR4_SIZE, FATTR4_TIME_ACCESS, FATTR4_TIME_ACCESS_SET, FATTR4_TIME_MODIFY,
+    FATTR4_TIME_MODIFY_SET, FILE_SYNC4, GUARDED4, LAYOUT4_NFSV4_1_FILES, NF4DIR, NF4LNK, NF4REG,
     NFS4ERR_BADNAME, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT, NFS4ERR_BADTYPE, NFS4ERR_BADXDR,
     NFS4ERR_BAD_COOKIE, NFS4ERR_DELAY, NFS4ERR_DQUOT, NFS4ERR_EXIST, NFS4ERR_EXPIRED,
     NFS4ERR_INVAL, NFS4ERR_IO, NFS4ERR_ISDIR, NFS4ERR_MOVED, NFS4ERR_NAMETOOLONG, NFS4ERR_NOENT,
@@ -32,7 +33,7 @@ use crate::nfs4::{
     OP_LAYOUTCOMMIT, OP_LAYOUTGET, OP_LAYOUTRETURN, OP_LINK, OP_LOCK, OP_LOCKU, OP_LOOKUP,
     OP_LOOKUPP, OP_OPEN, OP_OPEN_DOWNGRADE, OP_PUTFH, OP_PUTROOTFH, OP_READ, OP_READDIR, OP_REMOVE,
     OP_RENAME, OP_RENEW, OP_RESTOREFH, OP_SAVEFH, OP_SECINFO, OP_SEQUENCE, OP_SETATTR,
-    OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE, UNCHECKED4,
+    OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE, SET_TO_CLIENT_TIME4, SET_TO_SERVER_TIME4,
 };
 use crate::rpc::{self, Call, RecordReader, RpcError};
 use crate::state::{OpenRecord, StateManager, OPEN4_SHARE_ACCESS_WRITE};
@@ -171,6 +172,16 @@ pub struct Shared {
     /// the WRITE verifier with the COMMIT verifier to detect server restart
     /// (which loses UNSTABLE writes).
     pub boot_verifier: [u8; 8],
+}
+
+/// createattrs decoded for OPEN/CREATE.
+struct CreateAttrs {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    size: Option<u64>,
+    /// Bits of the createattrs that were accepted (returned as attrset).
+    attrset: AttrMask,
 }
 
 impl Shared {
@@ -622,6 +633,9 @@ impl Session {
         {
             return self.run_sessioned(compound, *sessionid, *sequenceid, *slotid, *cachethis);
         }
+        if let Some(delay) = self.throttle_compound(compound) {
+            return vec![delay];
+        }
         let mut out = Vec::new();
         for op in &compound.ops {
             let start = std::time::Instant::now();
@@ -636,6 +650,18 @@ impl Session {
             }
         }
         out
+    }
+
+    /// Per-client op rate limit, charged once per COMPOUND before any op
+    /// runs. When throttled, the reply is NFS4ERR_DELAY on the first op, so
+    /// nothing in the compound has taken effect and the client's retry is
+    /// safe (RFC 7530 §15.1.1.3).
+    fn throttle_compound(&self, compound: &Compound) -> Option<OpResult> {
+        let n = compound.ops.len();
+        if n == 0 || self.shared.throttle.check_client_ops(&self.client_addr, n) {
+            return None;
+        }
+        Some(OpResult::err(compound.ops[0].number(), NFS4ERR_DELAY))
     }
 
     /// Execute a compound whose first op is SEQUENCE, with replay protection.
@@ -676,6 +702,12 @@ impl Session {
         };
         if let Some(cached) = replay {
             return cached;
+        }
+        // Throttle only new requests (a replay is served from the cache).
+        // DELAY on SEQUENCE leaves the slot unused, so the retry is a new
+        // request with the same sequenceid.
+        if let Some(delay) = self.throttle_compound(compound) {
+            return vec![delay];
         }
 
         // New request: SEQUENCE result first, then the rest of the compound.
@@ -722,30 +754,6 @@ impl Session {
     }
 
     fn exec(&mut self, op: &Op) -> OpResult {
-        // Throttling: per-client op rate limit.
-        // Returns NFS4ERR_DELAY if the client is over the limit.
-        if !self.shared.throttle.check_client_op(&self.client_addr) {
-            let opnum = match op {
-                Op::PutFh(_) => OP_PUTFH,
-                Op::PutRootFh => OP_PUTROOTFH,
-                Op::GetFh => OP_GETFH,
-                Op::Lookup(_) => OP_LOOKUP,
-                Op::LookupP => OP_LOOKUPP,
-                Op::GetAttr(_) => OP_GETATTR,
-                Op::SetAttr { .. } => OP_SETATTR,
-                Op::Read { .. } => OP_READ,
-                Op::Write { .. } => OP_WRITE,
-                Op::Create { .. } => OP_CREATE,
-                Op::Remove(_) => OP_REMOVE,
-                Op::Rename { .. } => OP_RENAME,
-                Op::Link { .. } => OP_LINK,
-                Op::ReadDir { .. } => OP_READDIR,
-                Op::Open { .. } => OP_OPEN,
-                Op::Close { .. } => OP_CLOSE,
-                _ => OP_ILLEGAL,
-            };
-            return OpResult::err(opnum, NFS4ERR_DELAY);
-        }
         match op {
             Op::PutFh(fh) => match self.check_fh(fh) {
                 Ok(fh) => {
@@ -813,6 +821,7 @@ impl Session {
                 opentype,
                 createmode,
                 createattrs,
+                createverf,
                 claim_type,
                 filename,
             } => {
@@ -834,6 +843,7 @@ impl Session {
                     *opentype,
                     *createmode,
                     createattrs,
+                    createverf,
                     *claim_type,
                     filename,
                 )
@@ -1882,37 +1892,52 @@ impl Session {
         OpResult::ok(OP_READ, w.into_bytes())
     }
 
-    /// Extract mode/uid/gid from createattrs (fattr4). OWNER/OWNER_GROUP
-    /// values arrive as XDR strings (length prefix + padding); decode the
-    /// framing before parsing the "uid"/"gid" text.
-    fn parse_createattrs(attrs: &[(u32, Vec<u8>)]) -> Result<(u32, u32, u32), u32> {
-        let mut mode = 0o644u32;
-        let mut uid = 0u32;
-        let mut gid = 0u32;
+    /// Extract mode/uid/gid (and, for OPEN, size) from createattrs
+    /// (fattr4). OWNER/OWNER_GROUP values arrive as XDR strings (length
+    /// prefix + padding); decode the framing before parsing the
+    /// "uid"/"gid" text.
+    ///
+    /// `allow_size`: OPEN(UNCHECKED4/GUARDED4) may carry SIZE — Linux sends
+    /// size=0 for `O_CREAT|O_TRUNC` (RFC 7530 §16.16.5). CREATE has no use
+    /// for it, so there it stays INVAL like every other unsupported attr.
+    fn parse_createattrs(attrs: &[(u32, Vec<u8>)], allow_size: bool) -> Result<CreateAttrs, u32> {
+        let mut ca = CreateAttrs {
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            size: None,
+            attrset: AttrMask { words: vec![0, 0] },
+        };
         for (attr, val) in attrs {
             match *attr {
                 FATTR4_MODE => {
                     if val.len() >= 4 {
-                        mode = u32::from_be_bytes(val[..4].try_into().unwrap());
+                        ca.mode = u32::from_be_bytes(val[..4].try_into().unwrap());
+                    }
+                }
+                FATTR4_SIZE if allow_size => {
+                    if val.len() >= 8 {
+                        ca.size = Some(u64::from_be_bytes(val[..8].try_into().unwrap()));
                     }
                 }
                 36 => {
                     // FATTR4_OWNER: "uid" string
                     if let Some(s) = fattr_str(val) {
-                        uid = s.parse().unwrap_or(0);
+                        ca.uid = s.parse().unwrap_or(0);
                     }
                 }
                 37 => {
                     // FATTR4_OWNER_GROUP
                     if let Some(s) = fattr_str(val) {
-                        gid = s.parse().unwrap_or(0);
+                        ca.gid = s.parse().unwrap_or(0);
                     }
                 }
                 // Read-only or unsupported attrs in CREATE -> INVAL (pynfs CR11).
                 _ => return Err(NFS4ERR_INVAL),
             }
+            ca.attrset.words[(*attr / 32) as usize] |= 1 << (*attr % 32);
         }
-        Ok((mode, uid, gid))
+        Ok(ca)
     }
 
     fn op_open(
@@ -1925,6 +1950,7 @@ impl Session {
         opentype: u32,
         createmode: u32,
         createattrs: &[(u32, Vec<u8>)],
+        createverf: &[u8; 8],
         claim_type: u32,
         filename: &[u8],
     ) -> OpResult {
@@ -1986,26 +2012,109 @@ impl Session {
             Err(e) => return OpResult::err(OP_OPEN, fs_to_nfs(e)),
         };
 
+        // EXCLUSIVE4 (RFC 7530 §16.16.5): the verifier is stored in the new
+        // file's atime/mtime (as knfsd does). A retransmitted OPEN finds the
+        // file with a matching verifier and succeeds; any other existing
+        // file is NFS4ERR_EXIST. The client then sends a SETATTR to put
+        // real times (and mode) in place, prompted by the attrset bits.
+        let verf_atime = u32::from_be_bytes(createverf[..4].try_into().unwrap()) as u64;
+        let verf_mtime = u32::from_be_bytes(createverf[4..].try_into().unwrap()) as u64;
+        let exclusive = opentype == OPEN4_CREATE && createmode == EXCLUSIVE4;
+        let mut attrset = AttrMask { words: vec![0, 0] };
+
         // Snapshots are read-only: CREATE was already rejected above, so a
         // missing file here is always NOENT (never create).
         let file_ino = match (existing, opentype == OPEN4_CREATE) {
             (Some(_), _) if createmode == GUARDED4 && opentype == OPEN4_CREATE => {
                 return OpResult::err(OP_OPEN, NFS4ERR_EXIST)
             }
-            (Some((ino, _)), _) => ino,
-            (None, true) => {
-                // Create the file.
-                if createmode != UNCHECKED4 && createmode != GUARDED4 {
-                    return OpResult::err(OP_OPEN, NFS4ERR_NOTSUPP);
+            (Some((ino, _)), true) if exclusive => match self.fs().getattr(ino) {
+                Ok(a)
+                    if a.ftype == FTYPE_FILE && a.atime == verf_atime && a.mtime == verf_mtime =>
+                {
+                    attrset.words[1] |=
+                        (1 << (FATTR4_TIME_ACCESS - 32)) | (1 << (FATTR4_TIME_MODIFY - 32));
+                    ino
                 }
-                let (mode, uid, gid) = match Self::parse_createattrs(createattrs) {
+                Ok(_) => return OpResult::err(OP_OPEN, NFS4ERR_EXIST),
+                Err(e) => return OpResult::err(OP_OPEN, fs_to_nfs(e)),
+            },
+            (Some((ino, _)), true) => {
+                // UNCHECKED4 on an existing file: createattrs apply as a
+                // SETATTR would. In practice only SIZE (O_TRUNC) matters;
+                // mode/owner are ignored for an existing file.
+                let ca = match Self::parse_createattrs(createattrs, true) {
                     Ok(v) => v,
                     Err(s) => return OpResult::err(OP_OPEN, s),
                 };
-                match self.fs_mut().create(dir_ino, filename, mode, uid, gid) {
+                if let Some(size) = ca.size {
+                    match self.fs().getattr(ino) {
+                        Ok(a) if a.ftype == FTYPE_DIR => {
+                            return OpResult::err(OP_OPEN, NFS4ERR_ISDIR)
+                        }
+                        Ok(a) if a.ftype != FTYPE_FILE => {
+                            return OpResult::err(OP_OPEN, NFS4ERR_INVAL)
+                        }
+                        Ok(_) => {}
+                        Err(e) => return OpResult::err(OP_OPEN, fs_to_nfs(e)),
+                    }
+                    if share_access & OPEN4_SHARE_ACCESS_WRITE == 0 {
+                        return OpResult::err(OP_OPEN, NFS4ERR_INVAL);
+                    }
+                    if let Err(e) = self.fs_mut().truncate(ino, size) {
+                        return OpResult::err(OP_OPEN, fs_to_nfs(e));
+                    }
+                    attrset.words[0] |= 1 << FATTR4_SIZE;
+                }
+                ino
+            }
+            (Some((ino, _)), false) => ino,
+            (None, true) => {
+                // Create the file.
+                let ca = if exclusive {
+                    CreateAttrs {
+                        mode: 0o600,
+                        uid: 0,
+                        gid: 0,
+                        size: None,
+                        attrset: AttrMask { words: vec![0, 0] },
+                    }
+                } else {
+                    match Self::parse_createattrs(createattrs, true) {
+                        Ok(v) => v,
+                        Err(s) => return OpResult::err(OP_OPEN, s),
+                    }
+                };
+                let ino = match self
+                    .fs_mut()
+                    .create(dir_ino, filename, ca.mode, ca.uid, ca.gid)
+                {
                     Ok(ino) => ino,
                     Err(e) => return OpResult::err(OP_OPEN, fs_to_nfs(e)),
+                };
+                let mut post = SetAttrs {
+                    mode: None,
+                    uid: None,
+                    gid: None,
+                    size: ca.size.filter(|&s| s != 0),
+                    atime: None,
+                    mtime: None,
+                };
+                if exclusive {
+                    post.atime = Some(verf_atime);
+                    post.mtime = Some(verf_mtime);
                 }
+                if post.size.is_some() || exclusive {
+                    if let Err(e) = self.fs_mut().setattr(ino, &post) {
+                        return OpResult::err(OP_OPEN, fs_to_nfs(e));
+                    }
+                }
+                attrset = ca.attrset;
+                if exclusive {
+                    attrset.words[1] |=
+                        (1 << (FATTR4_TIME_ACCESS - 32)) | (1 << (FATTR4_TIME_MODIFY - 32));
+                }
+                ino
             }
             (None, false) => return OpResult::err(OP_OPEN, NFS4ERR_NOENT),
         };
@@ -2038,12 +2147,14 @@ impl Session {
             Err(NfsError::Status(s)) => return OpResult::err(OP_OPEN, s),
             Err(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
         };
-        Self::encode_open_response(&open_rec)
+        Self::encode_open_response(&open_rec, &attrset)
     }
 
     /// Encode the OPEN response for an open record (shared by the
-    /// CLAIM_NULL and CLAIM_PREVIOUS paths).
-    fn encode_open_response(open_rec: &OpenRecord) -> OpResult {
+    /// CLAIM_NULL and CLAIM_PREVIOUS paths). `attrset` lists the
+    /// createattrs the server applied (for EXCLUSIVE4: the attrs that hold
+    /// the verifier, which the client must overwrite with a SETATTR).
+    fn encode_open_response(open_rec: &OpenRecord, attrset: &AttrMask) -> OpResult {
         let mut w = Writer::new();
         open_rec.stateid.encode(&mut w);
         // change_info4: atomic(bool) + before(u64) + after(u64)  [RFC 7530 §16.16]
@@ -2052,8 +2163,8 @@ impl Session {
         w.u64(0); // after changeid
                   // rflags (OPEN4_RESULT_* bits; 0 = nothing special)
         w.u32(0);
-        // attrset: bitmap4 of attributes set during create (empty)
-        AttrMask { words: vec![0, 0] }.encode(&mut w);
+        // attrset: bitmap4 of attributes set during create
+        attrset.encode(&mut w);
         // delegation type: OPEN_DELEGATE_NONE = 0
         w.u32(0);
         OpResult::ok(OP_OPEN, w.into_bytes())
@@ -2092,7 +2203,7 @@ impl Session {
             Err(NfsError::Status(s)) => return OpResult::err(OP_OPEN, s),
             Err(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
         };
-        Self::encode_open_response(&open_rec)
+        Self::encode_open_response(&open_rec, &AttrMask { words: vec![0, 0] })
     }
 
     fn op_create(
@@ -2112,23 +2223,19 @@ impl Session {
             Ok(i) => i,
             Err(r) => return r,
         };
-        let (mode, uid, gid) = match Self::parse_createattrs(attrs) {
+        let ca = match Self::parse_createattrs(attrs, false) {
             Ok(v) => v,
             Err(s) => return OpResult::err(OP_CREATE, s),
         };
+        let (mode, uid, gid) = (ca.mode, ca.uid, ca.gid);
         let result = match ftype {
-            NF4DIR => self
-                .fs_mut()
-                .mkdir(dir_ino, name, mode, uid, gid)
-                .map(|_| ()),
+            NF4DIR => self.fs_mut().mkdir(dir_ino, name, mode, uid, gid),
             NF4LNK => {
                 // Empty symlink target is invalid (pynfs CR9a).
                 if linkdata.is_empty() {
                     return OpResult::err(OP_CREATE, NFS4ERR_INVAL);
                 }
-                self.fs_mut()
-                    .symlink(dir_ino, name, linkdata, uid, gid)
-                    .map(|_| ())
+                self.fs_mut().symlink(dir_ino, name, linkdata, uid, gid)
             }
             // RFC 7530 16.7: CREATE is for non-regular files; regular files
             // use OPEN. NF4REG via CREATE is NFS4ERR_BADTYPE.
@@ -2136,14 +2243,17 @@ impl Session {
             _ => return OpResult::err(OP_CREATE, NFS4ERR_NOTSUPP),
         };
         match result {
-            Ok(()) => {
-                // cfh stays at the directory; cinfo for the change.
+            Ok(new_ino) => {
+                // RFC 7530 §16.4.4: on success the current filehandle is
+                // the new object. Clients follow CREATE with GETFH/GETATTR
+                // and would otherwise alias the new entry to its parent
+                // (Linux: mkdir fails with ELOOP).
+                self.cfh = Some(Fh::Live(new_ino));
                 let mut w = Writer::new();
                 w.bool(true); // atomic
                 w.u64(0); // before changeid
                 w.u64(0); // after changeid
-                          // attrset
-                AttrMask { words: vec![0, 0] }.encode(&mut w);
+                ca.attrset.encode(&mut w);
                 OpResult::ok(OP_CREATE, w.into_bytes())
             }
             Err(e) => OpResult::err(OP_CREATE, fs_to_nfs(e)),
@@ -2223,15 +2333,16 @@ impl Session {
         if let Err(e) = Self::check_dots(new, OP_RENAME) {
             return e;
         }
-        // cfh = source dir, saved_fh = dest dir (via SAVEFH).
-        let src_dir = match self.current_live(OP_RENAME) {
+        // RFC 7530 §16.26: saved FH (SAVEFH) = source dir, current FH =
+        // target dir. Without a saved FH, treat it as a same-dir rename.
+        let dst_dir = match self.current_live(OP_RENAME) {
             Ok(i) => i,
             Err(r) => return r,
         };
-        let dst_dir = match self.saved_fh {
+        let src_dir = match self.saved_fh {
             Some(Fh::Live(ino)) => ino,
             Some(_) => return OpResult::err(OP_RENAME, NFS4ERR_ROFS),
-            None => src_dir,
+            None => dst_dir,
         };
         match self.fs_mut().rename(src_dir, old, dst_dir, new) {
             Ok(()) => {
@@ -2256,12 +2367,13 @@ impl Session {
         if let Err(e) = Self::check_dots(name, OP_LINK) {
             return e;
         }
-        // cfh = existing file, saved_fh = dest dir.
-        let file_ino = match self.current_live(OP_LINK) {
+        // RFC 7530 §16.9: saved FH (SAVEFH) = existing object, current FH
+        // = target directory.
+        let dir_ino = match self.current_live(OP_LINK) {
             Ok(i) => i,
             Err(r) => return r,
         };
-        let dir_ino = match self.saved_fh {
+        let file_ino = match self.saved_fh {
             Some(Fh::Live(ino)) => ino,
             Some(_) => return OpResult::err(OP_LINK, NFS4ERR_ROFS),
             None => return OpResult::err(OP_LINK, NFS4ERR_NOFILEHANDLE),
@@ -2322,6 +2434,31 @@ impl Session {
                 37 => {
                     if let Some(s) = fattr_str(val) {
                         sa.gid = Some(s.parse().unwrap_or(0));
+                    }
+                }
+                FATTR4_TIME_ACCESS_SET | FATTR4_TIME_MODIFY_SET => {
+                    // settime4: SET_TO_SERVER_TIME4, or SET_TO_CLIENT_TIME4
+                    // followed by nfstime4 (seconds, nseconds).
+                    let how = val
+                        .get(..4)
+                        .map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+                    let t = match how {
+                        Some(SET_TO_SERVER_TIME4) => Some(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0),
+                        ),
+                        Some(SET_TO_CLIENT_TIME4) if val.len() >= 16 => {
+                            let secs = i64::from_be_bytes(val[4..12].try_into().unwrap());
+                            (secs >= 0).then_some(secs as u64)
+                        }
+                        _ => return OpResult::err(OP_SETATTR, NFS4ERR_INVAL),
+                    };
+                    if *attr == FATTR4_TIME_ACCESS_SET {
+                        sa.atime = t;
+                    } else {
+                        sa.mtime = t;
                     }
                 }
                 47 | 53 => {

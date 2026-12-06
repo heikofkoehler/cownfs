@@ -83,6 +83,8 @@ volume:
 - per-segment live-block counts (or the root of a tree holding them)
 - segment override table (see Compaction)
 - deferred-free queue and GC intent
+- timestamp high-water mark and change counter (see POSIX semantics)
+- logical size limit and blocks in use, for `statvfs` and quotas
 - optional `successor` node id (see Planned moves)
 
 Finding the head: LIST `manifest/` starting after the last known
@@ -360,6 +362,76 @@ and per-volume credentials issued at assignment time, so that the
 store or the readers can reject a commit from a node that was not
 assigned the volume.
 
+## POSIX semantics
+
+The design changes where blocks are stored and who owns a volume, not
+how files and directories behave. Inside one volume, behavior should
+equal the file backend's. The differences are at volume boundaries
+and during failover. How compliant the current engine is has not been
+measured here; this section covers only what the object design adds
+or removes.
+
+### Unchanged inside a volume
+
+- **Namespace operations.** Rename, link, unlink and truncate stay
+  atomic; they commit as one manifest instead of one superblock write.
+- **Read-after-write.** One owner serves all reads and writes of a
+  volume, so clients see a single consistent state.
+- **`fsync` and `O_SYNC`.** The reply waits for the manifest to be
+  created. Correct, but each sync costs a commit (see Commit).
+- **Unlinked-but-open files.** The NFS client renames the file; the
+  rename is committed in the tree and survives failover.
+- **Existing NFS limits** are unaffected: close-to-open caching between
+  clients, no ACLs, `AUTH_SYS` only.
+
+### Volume boundaries
+
+- **Rename and hard link across volumes fail with `EXDEV`.** POSIX
+  allows this between filesystems, and each volume is one. `mv` falls
+  back to copy and delete, which is not atomic.
+- **Inode numbers are unique only per volume.** Each volume reports
+  its own filesystem id, so `(st_dev, st_ino)` stays unique.
+- **Junctions.** Renaming or removing a junction directory is refused
+  over NFS; the namespace changes only through the namespace log.
+
+### Failover
+
+- **Opens and byte-range locks are lost when an owner crashes.**
+  Clients reclaim them in the grace period, as after any NFS server
+  reboot. A client that misses the grace period loses its lock.
+- **Lock grants are not fenced by the store.** A replaced owner could
+  grant a lock until its timer stops it. Safety rests on the takeover
+  wait being longer than `T` (see Fault model).
+- **I/O stalls during the outage.** Hard mounts block; soft mounts
+  return `EIO` to applications.
+
+### Rules the design adds
+
+1. **Timestamps never decrease across owners.** Each manifest carries
+   the highest timestamp the volume has issued. An owner assigns
+   `max(clock, high-water mark)`. Without this, a new owner with a
+   slower clock would issue `mtime`/`ctime` values in the past, which
+   breaks tools such as `make`.
+2. **The NFS change attribute never decreases across owners.** It
+   comes from a counter persisted in the manifest, not from the clock.
+   Otherwise clients keep stale caches after a takeover.
+3. **Read replicas serve only read-only mounts and snapshots.** They
+   lag the owner, so they would break read-after-write between
+   clients. They never appear in `fs_locations` for a writable volume.
+4. **Free space is synthesized.** An append-only block space on a
+   bucket has no natural "disk full". Each volume has a configured
+   logical size; `statvfs` reports that size minus live blocks, and
+   `ENOSPC` is returned when live blocks reach it. Per-UID quotas work
+   as today. Space held only by snapshots or by garbage awaiting
+   collection counts against the bucket, not against the volume's
+   free space as clients see it.
+
+### Verification
+
+Run a POSIX test suite through the kernel clients in the e2e suite
+against both backends and compare results; run the timestamp and
+change-attribute checks across a forced takeover.
+
 ## Where metadata lives
 
 Two kinds of metadata scale very differently:
@@ -428,6 +500,9 @@ Blob, R2 and MinIO do.
 
 ## Phasing
 
+0. **Store conformance**: verify that the test store (RustFS) and the
+   target store implement conditional create, consistent listing and
+   range GET (see End-to-end testing).
 1. **Volume format**: segment device, bump allocator, manifest log
    with conditional create. Single node. Tests: the existing e2e
    scenario; crash enumeration over PUT boundaries; two writers racing
@@ -441,3 +516,112 @@ Blob, R2 and MinIO do.
    referrals from any node, controller and placement, per-volume grace.
    Linux client tests for referral and migration.
 5. **Optional**: etcd `CasLog`; state log in the volume; volume split.
+
+Each phase has matching suites in End-to-end testing.
+
+## End-to-end testing
+
+The Compose suite in `e2e/` is the test bed. It already runs RustFS, an
+S3-compatible store, under the `object` profile, next to the cownfs
+server and two Linux kernel NFS clients. RustFS is the reference store
+for these tests: MinIO's community server is archived (see
+[object-storage.md](object-storage.md)), and RustFS runs as a single
+container with no account or network dependency.
+
+### Prerequisite: store conformance
+
+The design depends on three store behaviors. A conformance test runs
+first and gates everything else:
+
+1. **Conditional create**: of N concurrent PUTs with `If-None-Match: *`
+   to one key, exactly one succeeds and the rest get a precondition
+   failure.
+2. **Consistent listing**: a LIST starting after key K returns an
+   object as soon as its PUT is acknowledged.
+3. **Range GET** returns exactly the requested bytes.
+
+`crates/cownfs-object/tests/conformance.rs` checks these through the
+`object_store` crate, the same client the engine uses:
+
+| Test | What it checks |
+|---|---|
+| `create_is_refused_when_object_exists` | A second create fails with "already exists"; the body is unchanged |
+| `concurrent_create_has_exactly_one_winner` | 32 writers create one key at once with 256 KiB bodies, 20 rounds: one success per round, every other writer is refused, the stored body is the winner's |
+| `listing_sees_acknowledged_puts_in_order` | After each of 100 PUTs, a listing that starts after the previous key returns exactly the new key; the full listing is complete and sorted |
+| `range_get_returns_requested_bytes` | 4 KiB ranges at the start, middle and end of a 1 MiB object |
+| `update_requires_current_version` | Compare-and-swap on the ETag (used only for heartbeats) |
+
+`e2e/run.sh --object` runs it against RustFS before the engine test.
+Under plain `cargo test` it skips when no store is reachable; set
+`COWNFS_MINIO_REQUIRED=1` to make it mandatory.
+
+As of 2026-12-06 all five pass against the `rustfs/rustfs:latest`
+image (built 2026-11-26, single node). An earlier manual run with
+`curl` gave the same result with 48 concurrent 2 MiB creates over 40
+rounds. This covers one RustFS version on one node; it says nothing
+about a multi-node RustFS deployment. If a store fails the test, the
+fallback is the etcd `CasLog` in front of it.
+
+The RustFS image is pinned to a version, not `latest`, so a store
+upgrade cannot silently change test results.
+
+### Topology
+
+```
+rustfs  +  rustfs-init (creates the bucket)
+node-1, node-2, node-3     cownfs-server, all on the same bucket
+client-a, client-b         privileged containers, kernel NFSv4.0 client
+```
+
+- Each node has its own hostname on the Compose network, so the
+  addresses in `fs_locations` resolve from the clients.
+- Faults are injected from the runner with Docker itself:
+  `kill -s KILL` (crash), `pause` / `unpause` (a stalled node that
+  later resumes with stale state), and `network disconnect` (partition
+  from the store, the clients, or both).
+- `e2e/run.sh --cluster` runs these suites; `--object` keeps running
+  the existing single-process object test.
+
+### Suites
+
+| Suite | Phase | What it proves |
+|---|---|---|
+| Store conformance | 0 | The three behaviors above |
+| Single node on a bucket | 1 | The existing smoke, concurrent-writer, `fio`, restart and fsck steps pass with the server on a bucket instead of an image file |
+| Commit race | 1 | Two servers started on one volume: exactly one wins each generation, the other stops serving |
+| Space reclamation | 2 | After deleting files and snapshots, the object count returns to a bound; orphans from a killed commit disappear after the delay; a pinned reader keeps its segments |
+| Owner crash | 3 | `kill -9` the owner under write load: another node takes over, clients continue, every write acknowledged as `FILE_SYNC` is present (ledger check, as in T7) |
+| Stalled owner | 3 | `pause` the owner, let another node take over, `unpause`: the old owner's next commit is rejected, it stops serving, and no client read returns data older than the takeover |
+| Partition | 3 | Disconnect the owner from the store only: it stops serving within `T`; disconnect it from clients only: no takeover happens |
+| POSIX | 1, 3 | A POSIX test suite (for example pjdfstest) through the kernel client gives the same results on the file backend and on a bucket; timestamps and the change attribute never decrease across a takeover |
+| Referral | 4 | A client mounts node-1 and walks into a volume owned by node-2 |
+| Planned move | 4 | Move a mounted volume between nodes during I/O; records what the Linux client does on `NFS4ERR_MOVED` |
+| Whole-cluster restart | 4 | Stop all nodes, start them in a different order: all volumes come back with new epochs and intact data |
+
+### Invariants checked after every suite
+
+- **fsck** of each volume, read from the bucket, is clean.
+- **Write-once audit**: no key was written twice. With bucket
+  versioning on, every key has exactly one version; if RustFS
+  versioning is not usable, the audit reads the store's request log
+  instead.
+- **One manifest per generation**, with epochs that never decrease.
+- **No leftover garbage**: no unreferenced segment older than the GC
+  delay.
+
+### What this does not cover
+
+- A single-container RustFS has no realistic latency and never fails
+  partially. Slow-store and store-error cases are covered below the
+  NFS layer by fault injection on `MemObjectDevice`.
+- Behavior on the production store. Run the conformance test and the
+  single-node suite against the real target (for example AWS S3)
+  before relying on it.
+- The macOS NFS client; the Compose clients are Linux only.
+
+### CI
+
+The conformance and single-node suites run on pull requests once phase
+1 lands. The multi-node suites start as nightly jobs, since they need
+privileged containers and take minutes, and move to pull requests when
+they are stable.

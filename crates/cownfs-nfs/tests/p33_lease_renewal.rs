@@ -50,8 +50,9 @@ fn lease_renewal_keeps_lease_alive() {
     // Wait for server to start and acquire lease.
     std::thread::sleep(Duration::from_secs(2));
 
-    // Check lease is held.
-    let fs = Fs::open(&img).unwrap();
+    // Check lease is held. The server holds the exclusive-open lock, so
+    // inspect the lease through a read-only handle.
+    let fs = Fs::open_read_only(&img).unwrap();
     assert!(
         fs.lease_check("test-node").unwrap(),
         "lease should be held after startup"
@@ -62,7 +63,7 @@ fn lease_renewal_keeps_lease_alive() {
     // Renewal happens every ttl/3 ≈ 1.6s.
     std::thread::sleep(Duration::from_secs(7));
 
-    let fs = Fs::open(&img).unwrap();
+    let fs = Fs::open_read_only(&img).unwrap();
     assert!(
         fs.lease_check("test-node").unwrap(),
         "lease should still be held after renewal (background thread works)"
@@ -73,8 +74,12 @@ fn lease_renewal_keeps_lease_alive() {
     let _ = child.kill();
     let _ = child.wait();
 
-    // Lease should expire soon (5s TTL). Wait and verify another node can acquire.
-    std::thread::sleep(Duration::from_secs(6));
+    // The lease expires 5s (TTL) after the last renewal, and a new holder
+    // must then wait out the post-expiry grace (LEASE_GRACE_SECS). Wait
+    // for both, then verify another node can acquire.
+    std::thread::sleep(Duration::from_secs(
+        5 + cownfs_core::lease::LEASE_GRACE_SECS + 1,
+    ));
     let mut fs = Fs::open(&img).unwrap();
     assert!(
         fs.lease_acquire("other-node", 60).unwrap(),

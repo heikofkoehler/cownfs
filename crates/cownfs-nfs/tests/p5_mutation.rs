@@ -485,9 +485,9 @@ fn p5_mutation_gate() {
 
     // LINK (hard link) f1 -> f1link. Need SAVEFH of d1, then PUTFH f1.
     let mut ops = Ops::new();
-    ops.putfh(&uuid, d1_ino);
+    ops.putfh(&uuid, f1_ino); // LINK: saved_fh = object, cfh = target dir
     ops.savefh();
-    ops.putfh(&uuid, f1_ino);
+    ops.putfh(&uuid, d1_ino);
     ops.link(b"f1link");
     ops.restorefh();
     c.check_ok(ops, 5);
