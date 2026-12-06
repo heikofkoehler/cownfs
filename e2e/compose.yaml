@@ -123,6 +123,15 @@ services:
     # Forced in while obj-node-1 still beats: the race is the point.
     command: ["--grace-period-secs", "0", "--gc-delay-secs", "2", "--force-takeover"]
 
+  # One-off tools (fsck) for the object volume. `compose run` of
+  # cownfs-obj would answer to the name cownfs-obj, which clients mount.
+  obj-tools:
+    <<: *objserver
+    hostname: obj-tools
+    healthcheck: { disable: true }
+    entrypoint: ["true"]        # `up` starts no server; run --entrypoint
+    restart: "no"
+
   object-tests:
     build:
       context: ..
@@ -182,11 +191,22 @@ services:
     <<: *clusternode
     hostname: node-3
 
+  # One-off tools (fsck) for the cluster volume, on storenet like the
+  # nodes. `compose run` of node-1 would answer to the name node-1.
+  cluster-tools:
+    <<: *clusternode
+    hostname: cluster-tools
+    healthcheck: { disable: true }
+    entrypoint: ["true"]        # `up` starts no server; run --entrypoint
+    restart: "no"
+
   # --- cluster namespace (plan phase 4, profile: ns) ---------------------
   # Two volumes at /a and /b of one namespace; three nodes serve the
   # root, each owns at most one volume, the controller places them.
   # A node exits after handing its volume off (or when fenced) and is
   # restarted as a fresh node.
+  # ns-init also runs the one-off tools (fsck, mkfs --split-from): a
+  # `compose run` of a node's service would share the node's DNS name.
   ns-init:
     image: cownfs-e2e-server
     depends_on:
