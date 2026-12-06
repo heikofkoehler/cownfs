@@ -206,9 +206,11 @@ dependencies = [
 name = "cownfs-object"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "cownfs-core",
  "futures",
  "object_store",
+ "serde_json",
  "tokio",
 ]
 

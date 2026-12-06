@@ -222,14 +222,7 @@ fn check_log(
     keys: &cownfs_object::VolumeKeys,
 ) -> Result<String, String> {
     let log = cownfs_object::ManifestLog::in_bucket(bucket.clone(), keys);
-    let mut gens: Vec<u64> = bucket
-        .list_after(&keys.manifest_dir(), None)
-        .map_err(|e| e.to_string())?
-        .iter()
-        .filter_map(|k| k.rsplit('/').next())
-        .filter_map(cownfs_object::keys::parse_gen_name)
-        .collect();
-    gens.sort_unstable();
+    let gens = log.generations(0).map_err(|e| e.to_string())?;
     let (Some(&first), Some(&last)) = (gens.first(), gens.last()) else {
         return Err("no manifests".into());
     };

@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use cownfs_core::checksum::checksum;
 
-use crate::caslog::{CasError, CasLog, ObjectCasLog};
+use crate::caslog::{CasError, CasLog};
 use crate::keys::{validate_id, VolumeKeys};
 use crate::Bucket;
 
@@ -803,7 +803,12 @@ impl ManifestLog {
 
     /// The manifest log of `keys`' volume, as objects in `bucket`.
     pub fn in_bucket(bucket: Arc<dyn Bucket>, keys: &VolumeKeys) -> Self {
-        Self::new(Box::new(ObjectCasLog::new(bucket, keys.manifest_dir())))
+        Self::new(crate::etcd::open_log(bucket, &keys.manifest_dir()))
+    }
+
+    /// The retained generations at or after `from`, ascending.
+    pub fn generations(&self, from: u64) -> io::Result<Vec<u64>> {
+        self.log.generations(from)
     }
 
     /// The newest manifest at or after generation `from`.

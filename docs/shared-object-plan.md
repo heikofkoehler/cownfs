@@ -239,3 +239,16 @@ granularity expected now, to be refined when we get there.
     --namespace` (three nodes, the Linux client walking referrals, a
     move under a write ledger, restart in another order, fsck).
 - **5 Optional**: etcd `CasLog`, state log in the volume, volume split.
+  - 5a: `cownfs_object::etcd`. `EtcdCasLog` keeps entry `gen` of a log
+    at `dir` as the etcd key `<prefix>/<dir>/<gen:020>`, created by a
+    transaction comparing its create revision with 0; it speaks etcd's
+    JSON gateway over HTTP/1.1, so no gRPC stack. `COWNFS_ETCD=http://
+    host:2379` (and `COWNFS_ETCD_PREFIX`, default `cownfs`) puts every
+    log of the process there: manifests, namespace, controller. Data
+    objects stay in the store; with `COWNFS_S3_CONDITIONAL=0` (only
+    allowed together with etcd) the store needs no conditional writes:
+    segments are created by check-then-put, safe because only the
+    owner of an epoch writes its segment names. Entries are capped at
+    1 MiB (etcd's request limit is 1.5 MiB). A volume made with etcd
+    is not found without it. Tests: `tests/etcd.rs` (with an etcd) and
+    `e2e/run.sh --namespace-only --etcd`.

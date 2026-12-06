@@ -1,0 +1,381 @@
+//! A [`CasLog`] in etcd, for stores without conditional create
+//! (`docs/shared-object-design.md`, "Where metadata lives"; plan phase 5).
+//!
+//! Data objects stay in the object store, write-once under unique
+//! names; only the logs (a volume's manifest log, the cluster's
+//! namespace and controller logs) move to etcd. Entry `gen` of a log at
+//! `dir` is the etcd key `<prefix>/<dir>/<gen:020>`, created with a
+//! transaction that succeeds only if the key's create revision is 0.
+//!
+//! The client speaks etcd's JSON gateway (`POST /v3/kv/...`) over plain
+//! HTTP/1.1, so it needs no gRPC stack. Which logs use etcd is a process
+//! setting: [`open_log`] returns an etcd log when `COWNFS_ETCD` names an
+//! endpoint (`http://host:2379`), else an [`ObjectCasLog`].
+
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use serde_json::{json, Value};
+
+use crate::bucket::Bucket;
+use crate::caslog::{CasError, CasLog, ObjectCasLog};
+use crate::keys::gen_name;
+
+/// etcd's default request size limit is 1.5 MiB; stay well below it.
+pub const MAX_ENTRY: usize = 1024 * 1024;
+
+/// Connection settings for an etcd cluster (one endpoint is enough:
+/// any member forwards to the leader).
+#[derive(Clone, Debug)]
+pub struct EtcdConfig {
+    /// `host:port` of an etcd member.
+    pub addr: String,
+    /// Key prefix for every log (default `cownfs`), so several clusters
+    /// can share one etcd.
+    pub prefix: String,
+    pub timeout: Duration,
+}
+
+impl EtcdConfig {
+    /// From an endpoint such as `http://etcd:2379` or `etcd:2379`.
+    pub fn from_endpoint(endpoint: &str, prefix: &str) -> io::Result<Self> {
+        let addr = endpoint
+            .strip_prefix("http://")
+            .unwrap_or(endpoint)
+            .trim_end_matches('/');
+        if endpoint.starts_with("https://") || addr.is_empty() || addr.contains('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("etcd endpoint {endpoint:?}: expected http://host:port"),
+            ));
+        }
+        Ok(Self {
+            addr: addr.to_string(),
+            prefix: prefix.trim_matches('/').to_string(),
+            timeout: Duration::from_secs(10),
+        })
+    }
+
+    /// `COWNFS_ETCD` (and `COWNFS_ETCD_PREFIX`), if set.
+    pub fn from_env() -> io::Result<Option<Self>> {
+        match std::env::var("COWNFS_ETCD") {
+            Ok(e) if !e.is_empty() => {
+                let prefix =
+                    std::env::var("COWNFS_ETCD_PREFIX").unwrap_or_else(|_| "cownfs".into());
+                Self::from_endpoint(&e, &prefix).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// POST a JSON body to `path` of the gateway; the reply's JSON.
+    fn call(&self, path: &str, body: &Value) -> io::Result<Value> {
+        let addr = self
+            .addr
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::other(format!("etcd {}: no address", self.addr)))?;
+        let mut s = TcpStream::connect_timeout(&addr, self.timeout)?;
+        s.set_read_timeout(Some(self.timeout))?;
+        s.set_write_timeout(Some(self.timeout))?;
+        let body = body.to_string();
+        write!(
+            s,
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.addr,
+            body.len()
+        )?;
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw)?;
+        let (status, payload) = parse_http(&raw)?;
+        let v: Value = serde_json::from_slice(&payload)
+            .map_err(|e| io::Error::other(format!("etcd {path}: bad reply: {e}")))?;
+        if status != 200 {
+            return Err(io::Error::other(format!("etcd {path}: HTTP {status}: {v}")));
+        }
+        Ok(v)
+    }
+}
+
+/// Status and body of an HTTP/1.1 response (Content-Length, chunked or
+/// read-to-close).
+fn parse_http(raw: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+    let bad = |m: &str| io::Error::other(format!("etcd: malformed HTTP reply: {m}"));
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| bad("no header end"))?;
+    let head = std::str::from_utf8(&raw[..split]).map_err(|_| bad("header not UTF-8"))?;
+    let mut body = raw[split + 4..].to_vec();
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| bad("status line"))?;
+    let mut chunked = false;
+    for l in lines {
+        let (k, v) = l.split_once(':').unwrap_or((l, ""));
+        if k.eq_ignore_ascii_case("transfer-encoding") && v.trim().eq_ignore_ascii_case("chunked") {
+            chunked = true;
+        } else if k.eq_ignore_ascii_case("content-length") {
+            let n: usize = v.trim().parse().map_err(|_| bad("content-length"))?;
+            body.truncate(n);
+        }
+    }
+    if chunked {
+        let mut out = Vec::new();
+        let mut rest = &body[..];
+        loop {
+            let eol = rest
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .ok_or_else(|| bad("chunk size"))?;
+            let size_str = std::str::from_utf8(&rest[..eol]).map_err(|_| bad("chunk size"))?;
+            let size = usize::from_str_radix(size_str.split(';').next().unwrap().trim(), 16)
+                .map_err(|_| bad("chunk size"))?;
+            rest = &rest[eol + 2..];
+            if size == 0 {
+                break;
+            }
+            if rest.len() < size + 2 {
+                return Err(bad("short chunk"));
+            }
+            out.extend_from_slice(&rest[..size]);
+            rest = &rest[size + 2..];
+        }
+        body = out;
+    }
+    Ok((status, body))
+}
+
+fn b64(b: &[u8]) -> String {
+    B64.encode(b)
+}
+
+fn unb64(v: &Value) -> io::Result<Vec<u8>> {
+    let s = v.as_str().unwrap_or("");
+    B64.decode(s)
+        .map_err(|e| io::Error::other(format!("etcd: bad base64: {e}")))
+}
+
+/// The key after every key with prefix `p` (etcd's `range_end` idiom).
+fn prefix_end(p: &[u8]) -> Vec<u8> {
+    let mut e = p.to_vec();
+    while let Some(last) = e.pop() {
+        if last < 0xff {
+            e.push(last + 1);
+            return e;
+        }
+    }
+    vec![0]
+}
+
+/// A [`CasLog`] whose entries are etcd keys.
+pub struct EtcdCasLog {
+    cfg: EtcdConfig,
+    /// `<prefix>/<dir>/`
+    base: String,
+}
+
+impl EtcdCasLog {
+    pub fn new(cfg: EtcdConfig, dir: &str) -> Self {
+        let base = format!("{}/{}/", cfg.prefix, dir.trim_matches('/'));
+        Self { cfg, base }
+    }
+
+    fn key(&self, gen: u64) -> String {
+        format!("{}{}", self.base, gen_name(gen))
+    }
+
+    fn gen_of(&self, key: &[u8]) -> Option<u64> {
+        let k = std::str::from_utf8(key).ok()?;
+        crate::keys::parse_gen_name(k.strip_prefix(&self.base)?)
+    }
+
+    /// Range `[key(from), end of the log)`, newest first if `newest`.
+    fn range(
+        &self,
+        from: u64,
+        limit: Option<u64>,
+        newest: bool,
+    ) -> io::Result<Vec<(u64, Vec<u8>)>> {
+        let mut req = json!({
+            "key": b64(self.key(from).as_bytes()),
+            "range_end": b64(&prefix_end(self.base.as_bytes())),
+        });
+        if let Some(l) = limit {
+            req["limit"] = json!(l.to_string());
+        }
+        if newest {
+            req["sort_order"] = json!("DESCEND");
+            req["sort_target"] = json!("KEY");
+        }
+        let v = self.cfg.call("/v3/kv/range", &req)?;
+        let mut out = Vec::new();
+        for kv in v["kvs"].as_array().into_iter().flatten() {
+            let key = unb64(&kv["key"])?;
+            if let Some(g) = self.gen_of(&key) {
+                out.push((g, unb64(&kv["value"])?));
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl CasLog for EtcdCasLog {
+    fn append(&self, gen: u64, bytes: &[u8]) -> Result<(), CasError> {
+        if bytes.len() > MAX_ENTRY {
+            return Err(CasError::Io(io::Error::other(format!(
+                "{}: entry of {} bytes exceeds the etcd limit of {MAX_ENTRY}",
+                self.key(gen),
+                bytes.len()
+            ))));
+        }
+        let key = b64(self.key(gen).as_bytes());
+        let txn = json!({
+            "compare": [{
+                "key": key, "target": "CREATE", "result": "EQUAL", "create_revision": "0"
+            }],
+            "success": [{ "request_put": { "key": key, "value": b64(bytes) } }],
+            "failure": [{ "request_range": { "key": key } }],
+        });
+        let v = match self.cfg.call("/v3/kv/txn", &txn) {
+            Ok(v) => v,
+            Err(e) => {
+                // The outcome is unknown: our own bytes there mean our
+                // put took effect and the reply was lost.
+                return match self.get(gen) {
+                    Ok(Some(existing)) if existing == bytes => Ok(()),
+                    Ok(Some(_)) => Err(CasError::Exists),
+                    _ => Err(CasError::Io(e)),
+                };
+            }
+        };
+        if v["succeeded"].as_bool() == Some(true) {
+            return Ok(());
+        }
+        let existing = v["responses"][0]["response_range"]["kvs"][0]["value"].clone();
+        if unb64(&existing)? == bytes {
+            Ok(())
+        } else {
+            Err(CasError::Exists)
+        }
+    }
+
+    fn head(&self, from: u64) -> io::Result<Option<(u64, Vec<u8>)>> {
+        Ok(self.range(from, Some(1), true)?.into_iter().next())
+    }
+
+    fn get(&self, gen: u64) -> io::Result<Option<Vec<u8>>> {
+        let v = self.cfg.call(
+            "/v3/kv/range",
+            &json!({ "key": b64(self.key(gen).as_bytes()) }),
+        )?;
+        match v["kvs"].as_array().and_then(|a| a.first()) {
+            Some(kv) => unb64(&kv["value"]).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn generations(&self, from: u64) -> io::Result<Vec<u64>> {
+        let req = json!({
+            "key": b64(self.key(from).as_bytes()),
+            "range_end": b64(&prefix_end(self.base.as_bytes())),
+            "keys_only": true,
+        });
+        let v = self.cfg.call("/v3/kv/range", &req)?;
+        let mut out: Vec<u64> = Vec::new();
+        for kv in v["kvs"].as_array().into_iter().flatten() {
+            if let Some(g) = self.gen_of(&unb64(&kv["key"])?) {
+                out.push(g);
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    fn trim_below(&self, gen: u64) -> io::Result<u64> {
+        if gen == 0 {
+            return Ok(0);
+        }
+        // One range delete is atomic, so what remains is a suffix.
+        let v = self.cfg.call(
+            "/v3/kv/deleterange",
+            &json!({
+                "key": b64(self.key(0).as_bytes()),
+                "range_end": b64(self.key(gen).as_bytes()),
+            }),
+        )?;
+        Ok(v["deleted"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| v["deleted"].as_u64())
+            .unwrap_or(0))
+    }
+}
+
+static OVERRIDE: RwLock<Option<Option<EtcdConfig>>> = RwLock::new(None);
+static FROM_ENV: OnceLock<Option<EtcdConfig>> = OnceLock::new();
+
+/// Make [`open_log`] use etcd (`Some`) or the object store (`None`) in
+/// this process, whatever `COWNFS_ETCD` says.
+pub fn set_log_backend(cfg: Option<EtcdConfig>) {
+    *OVERRIDE.write().unwrap() = Some(cfg);
+}
+
+/// The etcd settings [`open_log`] uses, if any.
+pub fn log_backend() -> Option<EtcdConfig> {
+    if let Some(o) = OVERRIDE.read().unwrap().as_ref() {
+        return o.clone();
+    }
+    FROM_ENV
+        .get_or_init(|| match EtcdConfig::from_env() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("COWNFS_ETCD ignored: {e}");
+                None
+            }
+        })
+        .clone()
+}
+
+/// The log at `dir`: in etcd if this process uses etcd, else objects
+/// under `dir` in `bucket`.
+pub fn open_log(bucket: Arc<dyn Bucket>, dir: &str) -> Box<dyn CasLog> {
+    match log_backend() {
+        Some(cfg) => Box::new(EtcdCasLog::new(cfg, dir)),
+        None => Box::new(ObjectCasLog::new(bucket, dir)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_bodies() {
+        let r = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}junk";
+        assert_eq!(parse_http(r).unwrap(), (200, b"{}".to_vec()));
+        let r = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n{\"a\r\n4\r\n\":1}\r\n0\r\n\r\n";
+        assert_eq!(parse_http(r).unwrap(), (200, b"{\"a\":1}".to_vec()));
+    }
+
+    #[test]
+    fn keys_and_ranges() {
+        let cfg = EtcdConfig::from_endpoint("http://etcd:2379", "/cownfs/").unwrap();
+        assert_eq!(cfg.addr, "etcd:2379");
+        let log = EtcdCasLog::new(cfg, "r/vol/v/manifest");
+        let k = log.key(7);
+        assert!(k.starts_with("cownfs/r/vol/v/manifest/"));
+        assert_eq!(log.gen_of(k.as_bytes()), Some(7));
+        assert_eq!(log.gen_of(b"cownfs/r/other/00000000000000000007"), None);
+        assert_eq!(prefix_end(b"a/"), b"a0".to_vec());
+        assert!(EtcdConfig::from_endpoint("https://x:1", "p").is_err());
+    }
+}
