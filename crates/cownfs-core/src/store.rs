@@ -340,6 +340,14 @@ pub struct BlockArena<K, V> {
     lru: Mutex<LruState>,
     /// Blocks currently allocated to this arena's nodes (leak-check aid).
     alloc_count: AtomicU64,
+    /// Authoritative refcounts that differ from the value encoded in the
+    /// node's block, keyed by block index. Committed (frozen) nodes are
+    /// never rewritten, so a refcount change on one (a snapshot pin, or a
+    /// CoW copy sharing it) exists only in memory. Keeping it here rather
+    /// than only in the cache entry means cache eviction cannot lose it;
+    /// `ensure_loaded` re-applies it on every load. Rebuilt on open by
+    /// [`BlockArena::rebuild_refcounts`] (on-disk values are stale).
+    rc_override: Mutex<HashMap<u64, u32>>,
 }
 
 /// Maximum cached nodes per arena (A5: bounds memory; ~40 MiB for 10k nodes).
@@ -368,6 +376,17 @@ impl<K, V> BlockArena<K, V> {
                 index: HashMap::new(),
             }),
             alloc_count: AtomicU64::new(0),
+            rc_override: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Record `rc` as the authoritative refcount of `block` (0 = freed).
+    fn set_rc_override(&self, block: u64, rc: u32) {
+        let mut ov = self.rc_override.lock().unwrap();
+        if rc == 0 {
+            ov.remove(&block);
+        } else {
+            ov.insert(block, rc);
         }
     }
 
@@ -473,7 +492,7 @@ impl<K, V> BlockArena<K, V> {
         // Shared mutex.
         let mut buf = [0u8; BLOCK_SIZE];
         self.dev.read_block(id.idx, &mut buf)?;
-        let (node, gen) = decode_node::<K, V>(id.idx, &buf)?;
+        let (mut node, gen) = decode_node::<K, V>(id.idx, &buf)?;
         // A stale id (wrong generation) means a use-after-free bug: the
         // block was recycled for another node. R4: return Corrupt instead
         // of panicking (like a checksum failure).
@@ -482,6 +501,11 @@ impl<K, V> BlockArena<K, V> {
                 block: id.idx,
                 what: "stale NodeId generation",
             });
+        }
+        // The on-disk refcount is stale if it changed after the block was
+        // committed (see `rc_override`).
+        if let Some(&rc) = self.rc_override.lock().unwrap().get(&id.idx) {
+            node.refcount = rc;
         }
         // Insert under write lock (re-check for a racing loader).
         {
@@ -513,6 +537,7 @@ impl<K, V> BlockArena<K, V> {
     fn free_block(&self, block: u64) {
         self.cache.write().unwrap().remove(&block);
         self.lru_remove(block);
+        self.set_rc_override(block, 0);
         // Deferred: the bit is cleared at commit, after the new bitmap
         // area is written. See `Shared::pending_free`.
         self.shared.lock().unwrap().pending_free[0].push(block);
@@ -524,6 +549,64 @@ impl<K, V> BlockArena<K, V> {
     /// underflows the counter and panics.
     pub fn set_live(&self, n: usize) {
         self.alloc_count.store(n as u64, Ordering::Relaxed);
+    }
+
+    /// Recompute every refcount from the graph reachable from `roots` and
+    /// return the number of distinct nodes (as [`Self::reachable_multi`]).
+    ///
+    /// Each entry of `roots` is one owning reference (the live tree's root,
+    /// each snapshot record's pinned root; list a node once per holder).
+    /// A node's refcount is the number of such holders plus the number of
+    /// reachable parent nodes linking to it. Values encoded on disk can be
+    /// stale for committed nodes (see `rc_override`), so this must run on
+    /// open whenever nodes may be shared, i.e. whenever snapshots exist.
+    pub fn rebuild_refcounts(&self, roots: &[NodeId]) -> Result<usize, StoreError>
+    where
+        K: BlockCodec + Clone,
+        V: BlockCodec + Clone,
+    {
+        let mut counts: HashMap<u64, u32> = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = Vec::new();
+        for r in roots {
+            *counts.entry(r.idx).or_insert(0) += 1;
+            stack.push(*r);
+        }
+        while let Some(id) = stack.pop() {
+            if !seen.insert((id.idx, id.gen)) {
+                continue;
+            }
+            let children = self.get(id)?.children.clone();
+            for c in children {
+                *counts.entry(c.idx).or_insert(0) += 1;
+                stack.push(c);
+            }
+        }
+        // Keep only counts that differ from what each node carries now, and
+        // fix up cached copies so `get` reports the corrected value.
+        // Lock order: cache, then rc_override (as in dec_ref).
+        let mut cache = self.cache.write().unwrap();
+        let mut ov = self.rc_override.lock().unwrap();
+        ov.clear();
+        for (idx, rc) in counts {
+            match cache.get_mut(&idx) {
+                Some(e) if e.node.refcount == rc => {}
+                Some(e) => {
+                    Arc::make_mut(&mut e.node).refcount = rc;
+                    ov.insert(idx, rc);
+                }
+                // Evicted during the walk: record it; applied on reload.
+                None => {
+                    ov.insert(idx, rc);
+                }
+            }
+        }
+        Ok(seen.len())
+    }
+
+    /// Refcount overrides currently held (tests / diagnostics).
+    pub fn rc_override_len(&self) -> usize {
+        self.rc_override.lock().unwrap().len()
     }
 
     /// Nodes reachable from any of `roots`, counted once (union).
@@ -694,6 +777,8 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
             shared.last_gen.insert(block, gen);
             (block, gen)
         };
+        // A reused block starts with the new node's refcount (1).
+        self.set_rc_override(block, 0);
         {
             let mut cache = self.cache.write().unwrap();
             // Evict if full (same policy as ensure_loaded).
@@ -728,6 +813,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         let entry = cache.remove(&id.idx).expect("just loaded");
         drop(cache);
         self.lru_remove(id.idx);
+        self.set_rc_override(id.idx, 0);
         self.shared.lock().unwrap().pending_free[0].push(id.idx);
         self.alloc_count.fetch_sub(1, Ordering::Relaxed);
         // Caller owns the only reference (debug_asserted above).
@@ -738,9 +824,14 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         self.ensure_loaded(id)?;
         let mut cache = self.cache.write().unwrap();
         let e = cache.get_mut(&id.idx).expect("just loaded");
-        // Refcount is in-memory metadata; frozen nodes can have their
-        // refcount adjusted (it does not mark the block dirty for rewrite).
-        Arc::make_mut(&mut e.node).refcount += 1;
+        // Frozen nodes can have their refcount adjusted without a rewrite
+        // (CoW forbids rewriting committed blocks); `rc_override` keeps the
+        // new value authoritative across cache eviction.
+        let node = Arc::make_mut(&mut e.node);
+        node.refcount += 1;
+        let rc = node.refcount;
+        drop(cache);
+        self.set_rc_override(id.idx, rc);
         Ok(())
     }
 
@@ -759,6 +850,8 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
                 if node.refcount == 0 {
                     Some(node.children.clone())
                 } else {
+                    // Freed nodes drop their override in free_block.
+                    self.set_rc_override(nid.idx, node.refcount);
                     None
                 }
             };
@@ -949,6 +1042,65 @@ mod tests {
         let n = b.get(id).unwrap();
         assert_eq!(n.keys, vec![1u64]);
         assert_eq!(n.refcount, 1);
+    }
+
+    /// A refcount bump on a committed node (a snapshot pin) is never
+    /// written to its block; it must survive cache eviction.
+    #[test]
+    fn rc_on_frozen_node_survives_eviction() {
+        let td = TestDevice::new(256);
+        let a = td.arena::<u64, u64>(4);
+        let id = a.alloc(Node::leaf()).unwrap();
+        a.flush().unwrap(); // commit: node is frozen, rc 1 on disk
+        a.inc_ref(id).unwrap();
+        assert_eq!(a.get(id).unwrap().refcount, 2);
+        a.cache.write().unwrap().clear(); // as LRU eviction would
+        assert_eq!(a.get(id).unwrap().refcount, 2, "override lost on reload");
+        // Back to one owner, then free: the override is dropped with it.
+        a.dec_ref(id).unwrap();
+        assert_eq!(a.get(id).unwrap().refcount, 1);
+        a.dec_ref(id).unwrap();
+        assert_eq!(a.rc_override_len(), 0);
+    }
+
+    /// After reopen, `rebuild_refcounts` restores counts the disk lost:
+    /// a child shared by two committed parents, one root pinned twice.
+    #[test]
+    fn rebuild_refcounts_restores_sharing() {
+        let td = TestDevice::new(256);
+        let (child, p1, p2) = {
+            let a = td.arena::<u64, u64>(4);
+            let child = a.alloc(Node::leaf()).unwrap();
+            let parent = |a: &BlockArena<u64, u64>| {
+                a.alloc(Node {
+                    keys: vec![],
+                    vals: vec![],
+                    children: vec![child],
+                    refcount: 1,
+                })
+                .unwrap()
+            };
+            let p1 = parent(&a);
+            a.flush().unwrap();
+            // Share child with a second parent after it was committed: its
+            // on-disk refcount stays 1.
+            a.inc_ref(child).unwrap();
+            let p2 = parent(&a);
+            a.flush().unwrap();
+            (child, p1, p2)
+        };
+        // Fresh arena = reopen. The disk says rc 1 everywhere.
+        let b = td.arena::<u64, u64>(4);
+        assert_eq!(b.get(child).unwrap().refcount, 1);
+        // p1 is held twice (live root + snapshot pin), p2 once.
+        let n = b.rebuild_refcounts(&[p1, p1, p2]).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(b.get(child).unwrap().refcount, 2);
+        assert_eq!(b.get(p1).unwrap().refcount, 2);
+        assert_eq!(b.get(p2).unwrap().refcount, 1);
+        // Dropping p2 must not free the child p1 still references.
+        b.dec_ref(p2).unwrap();
+        assert_eq!(b.get(child).unwrap().refcount, 1);
     }
 
     #[test]

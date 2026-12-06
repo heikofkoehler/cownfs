@@ -923,8 +923,13 @@ impl Driver {
                 self.verify()?;
             }
             Op::Reopen => {
-                let new_fs = Fs::open(&self.img).map_err(|e| format!("reopen failed: {e:?}"))?;
-                let _ = std::mem::replace(&mut self.fs, new_fs);
+                // Close the old Fs first so its exclusive-open lock is
+                // released; a lock-free read-only open holds the slot
+                // in between.
+                let placeholder = Fs::open_read_only(&self.img)
+                    .map_err(|e| format!("reopen (read-only) failed: {e:?}"))?;
+                drop(std::mem::replace(&mut self.fs, placeholder));
+                self.fs = Fs::open(&self.img).map_err(|e| format!("reopen failed: {e:?}"))?;
                 // Roll back the model to the last commit. Quota limits are
                 // not persisted by the engine, so they are cleared.
                 match self.w.committed.clone() {

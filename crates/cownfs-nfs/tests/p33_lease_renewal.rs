@@ -5,17 +5,11 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 fn server_bin() -> std::path::PathBuf {
-    let mut p = std::env::current_exe().unwrap();
-    p.pop();
-    p.pop();
-    p.join("cownfs-server")
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_cownfs-server"))
 }
 
 fn mkfs_bin() -> std::path::PathBuf {
-    let mut p = std::env::current_exe().unwrap();
-    p.pop();
-    p.pop();
-    p.join("cownfs-mkfs")
+    workspace_bin("cownfs-mkfs")
 }
 
 #[test]
@@ -88,4 +82,22 @@ fn lease_renewal_keeps_lease_alive() {
     );
 
     let _ = std::fs::remove_file(&img);
+}
+
+/// Locate a binary built by another workspace package. Walks up from the test
+/// executable because Cargo's output layout differs across versions
+/// (`target/debug/deps/<test>` vs `target/debug/build/<pkg>/<hash>/out/<test>`).
+fn workspace_bin(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().expect("current test exe");
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    exe.ancestors()
+        .skip(1)
+        .map(|d| d.join(&file))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "{file} not found above {}; run `cargo build --workspace` first",
+                exe.display()
+            )
+        })
 }

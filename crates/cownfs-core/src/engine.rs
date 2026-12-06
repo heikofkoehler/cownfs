@@ -1037,7 +1037,17 @@ impl Fs {
     /// superblock.
     pub fn open(path: &Path) -> Result<Self, FsError> {
         let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(path)?);
-        Self::open_inner(dev, Some(path))
+        Self::open_inner(dev, Some(path), false)
+    }
+
+    /// Open the image file at `path` read-only. Takes no exclusive-open
+    /// lock, so it can inspect an image another writer holds (read-only
+    /// replicas, verification). Mutations and commits fail with
+    /// [`FsError::ReadOnly`]. The view is the newest committed generation
+    /// at open time; it does not follow later commits by the writer.
+    pub fn open_read_only(path: &Path) -> Result<Self, FsError> {
+        let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(path)?);
+        Self::open_inner(dev, Some(path), true)
     }
 
     /// Open a filesystem on any block device. The device must already
@@ -1045,14 +1055,19 @@ impl Fs {
     /// lock file is taken: single-writer discipline for device-backed
     /// images comes from the lease (see `lease_acquire`) or the caller.
     pub fn open_on(dev: Arc<dyn BlockDevice>) -> Result<Self, FsError> {
-        Self::open_inner(dev, None)
+        Self::open_inner(dev, None, false)
     }
 
     /// Shared open logic. `path` is Some for file-backed opens (lock
     /// file + O_DIRECT lease fd); None for device-backed opens. One
     /// device handle serves every fallback attempt: devices are
     /// stateless w.r.t. reads, so no fresh open per attempt is needed.
-    fn open_inner(dev: Arc<dyn BlockDevice>, path: Option<&Path>) -> Result<Self, FsError> {
+    /// `force_read_only` opens read-only (no lock) regardless of flags.
+    fn open_inner(
+        dev: Arc<dyn BlockDevice>,
+        path: Option<&Path>,
+        force_read_only: bool,
+    ) -> Result<Self, FsError> {
         // Collect valid superblock slots, newest generation first.
         let slots: Vec<(superblock::Superblock, usize)> = {
             let mut slots = Vec::new();
@@ -1096,7 +1111,7 @@ impl Fs {
                 "unknown incompat flags {unknown_incompat:#x}"
             )));
         }
-        let read_only = newest.ro_compat & !superblock::KNOWN_RO_COMPAT != 0;
+        let read_only = force_read_only || newest.ro_compat & !superblock::KNOWN_RO_COMPAT != 0;
 
         // Try each slot newest-first; fall back to the older generation if
         // the bitmap CRCs don't verify OR if the tree blocks are corrupt
@@ -1238,25 +1253,36 @@ impl Fs {
             },
             sb.snap_len as usize,
         );
+        // Snapshot records pin tree roots. Refcounts encoded in committed
+        // nodes go stale once a node is shared with a snapshot (committed
+        // blocks are never rewritten), so with any snapshot present the
+        // refcounts are rebuilt from the graph: otherwise a later CoW frees
+        // nodes a snapshot still references.
+        let snap_records = if sb.snap_len > 0 {
+            snaps.to_sorted_vec()?
+        } else {
+            Vec::new()
+        };
         // S3: seed each arena's live-node count from the persisted superblock
-        // counts (O(1)) instead of the O(tree) `reachable_multi` walk.
-        // Legacy images (pre-S3) have no counts → fall back to the walk.
+        // counts (O(1)) instead of the O(tree) walk. Legacy images (pre-S3)
+        // have no counts → walk. Images with snapshots walk anyway (above).
         if sb.has_live_counts {
             ia.set_live(sb.live_inodes as usize);
             da.set_live(sb.live_dirs as usize);
             ea.set_live(sb.live_extents as usize);
             sa.set_live(sb.live_snaps as usize);
-        } else {
-            // Seed each arena's live-node count from the on-disk trees; without
-            // this the first take/free after reopen underflows the counter.
-            // The seed must union the live roots with every snapshot record's
+        }
+        if !sb.has_live_counts || !snap_records.is_empty() {
+            // The walk covers the live roots and every snapshot record's
             // pinned roots: a snapshot keeps tree blocks alive that the live
             // tree has CoW-cloned away from, and those blocks are allocated
-            // (releasing the snapshot later frees them).
+            // (releasing the snapshot later frees them). Each root entry is
+            // one owning reference, so a root shared by the live tree and a
+            // snapshot is listed twice.
             let mut inode_roots = vec![inodes.root_id()];
             let mut dir_roots = vec![dirs.root_id()];
             let mut extent_roots = vec![extents.root_id()];
-            for (_, rec) in snaps.to_sorted_vec()? {
+            for (_, rec) in &snap_records {
                 inode_roots.push(NodeId {
                     idx: rec.roots[0],
                     gen: rec.root_gens[0],
@@ -1270,14 +1296,17 @@ impl Fs {
                     gen: rec.root_gens[2],
                 });
             }
-            let n_inodes = ia.reachable_multi(&inode_roots)?;
-            let n_dirs = da.reachable_multi(&dir_roots)?;
-            let n_extents = ea.reachable_multi(&extent_roots)?;
-            let n_snaps = snaps.count_reachable()?;
-            ia.set_live(n_inodes);
-            da.set_live(n_dirs);
-            ea.set_live(n_extents);
-            sa.set_live(n_snaps);
+            let n_inodes = ia.rebuild_refcounts(&inode_roots)?;
+            let n_dirs = da.rebuild_refcounts(&dir_roots)?;
+            let n_extents = ea.rebuild_refcounts(&extent_roots)?;
+            if !sb.has_live_counts {
+                // Seed each arena's live-node count from the walk; without
+                // this the first take/free after reopen underflows it.
+                ia.set_live(n_inodes);
+                da.set_live(n_dirs);
+                ea.set_live(n_extents);
+                sa.set_live(snaps.count_reachable()?);
+            }
         }
 
         // R6: detect the lease block by its magic. Legacy images
@@ -3984,6 +4013,55 @@ mod tests {
         ));
         let fs = Fs::format(&path, blocks).unwrap();
         (fs, path)
+    }
+
+    /// Refcounts that a rebuild would change (0 = on-disk values are right).
+    fn stale_refcounts(fs: &Fs) -> usize {
+        let ia = fs.inodes.store_handle();
+        let da = fs.dirs.store_handle();
+        let ea = fs.extents.store_handle();
+        ia.rebuild_refcounts(&[fs.inodes.root_id()]).unwrap();
+        da.rebuild_refcounts(&[fs.dirs.root_id()]).unwrap();
+        ea.rebuild_refcounts(&[fs.extents.root_id()]).unwrap();
+        ia.rc_override_len() + da.rc_override_len() + ea.rc_override_len()
+    }
+
+    /// Opening an image with no snapshots skips the refcount rebuild, so
+    /// the refcounts on disk must already be exact: with no snapshots, and
+    /// after every snapshot has been deleted again.
+    #[test]
+    fn refcounts_on_disk_exact_without_snapshots() {
+        for (label, snapshot) in [("never", 0), ("committed", 1), ("dirty", 2)] {
+            let (mut fs, path) = test_fs(8192);
+            fs.commit().unwrap();
+            for i in 0..200u32 {
+                let ino = fs
+                    .create(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0)
+                    .unwrap();
+                fs.write(ino, 0, &[i as u8; 100]).unwrap();
+            }
+            // 1: snapshot of a committed tree; 2: of a dirty (uncommitted)
+            // tree, whose pinned root is then written with refcount 2.
+            if snapshot == 1 {
+                fs.commit().unwrap();
+            }
+            let snap = (snapshot > 0).then(|| fs.snapshot_create(b"s").unwrap());
+            fs.commit().unwrap();
+            // A few unlinks: most of the tree stays shared with the snapshot.
+            for i in 0..5u32 {
+                fs.unlink(ROOT_INO, format!("f{i}").as_bytes()).unwrap();
+            }
+            fs.commit().unwrap();
+            if let Some(s) = snap {
+                fs.snapshot_delete(s).unwrap();
+                fs.commit().unwrap();
+            }
+            drop(fs);
+            let fs = Fs::open(&path).unwrap();
+            assert_eq!(stale_refcounts(&fs), 0, "snapshot {label}");
+            drop(fs);
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     #[test]

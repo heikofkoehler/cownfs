@@ -18,10 +18,15 @@ fn r2_boot_verifier_changes_on_restart() {
     fs.commit().unwrap();
     drop(fs);
 
-    // Simulate two server boots (restarts).
+    // Simulate two server boots (restarts). The first server must close
+    // the image before the second can open it.
     let fs1 = Fs::open(&img).unwrap();
     let shared1 = Shared::new(fs1);
     let v1 = shared1.boot_verifier;
+    assert!(
+        shared1.close(std::time::Duration::from_secs(10)),
+        "first server did not release the image"
+    );
 
     let fs2 = Fs::open(&img).unwrap();
     let shared2 = Shared::new(fs2);

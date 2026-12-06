@@ -91,10 +91,8 @@ fn backup_verify_detects_corruption() {
     fs.commit().unwrap();
     drop(fs);
 
-    let mut bin = std::env::current_exe().unwrap();
-    bin.pop();
-    bin.pop();
-    bin.push("cownfs-backup");
+    // cownfs-backup is built by the cownfs-nfs package.
+    let bin = workspace_bin("cownfs-backup");
 
     let out = Command::new(&bin)
         .args(["create", img.to_str().unwrap(), bak.to_str().unwrap()])
@@ -121,4 +119,22 @@ fn backup_verify_detects_corruption() {
     for p in [&img, &bak] {
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// Locate a binary built by another workspace package. Walks up from the test
+/// executable because Cargo's output layout differs across versions
+/// (`target/debug/deps/<test>` vs `target/debug/build/<pkg>/<hash>/out/<test>`).
+fn workspace_bin(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().expect("current test exe");
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    exe.ancestors()
+        .skip(1)
+        .map(|d| d.join(&file))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "{file} not found above {}; run `cargo build --workspace` first",
+                exe.display()
+            )
+        })
 }

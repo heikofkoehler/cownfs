@@ -24,26 +24,42 @@
 #![allow(dead_code)]
 
 use std::io::{Read, Write};
+use std::mem::ManuallyDrop;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use cownfs_core::engine::Fs;
 use cownfs_nfs::nfs4::{self, AttrMask, FileHandle};
 use cownfs_nfs::rpc::{self, RecordReader};
+use cownfs_nfs::server::Shared;
 use cownfs_nfs::xdr::{Reader, Writer};
 
 // -- test server -----------------------------------------------------------
 
 static IMG_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// How long dropping a `TestServer` waits for its serving threads to stop
+/// and for the filesystem to close.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A formatted image served on an ephemeral localhost port.
+///
+/// Dropping it stops the serving threads and waits until the filesystem is
+/// closed, so the image's exclusive-open lock is released and the test can
+/// reopen the image right away. Drop clients before the server: a
+/// connection that stays open delays shutdown (bounded by a timeout).
 pub struct TestServer {
     pub addr: SocketAddr,
     pub uuid: [u8; 16],
-    pub shared: cownfs_nfs::server::Shared,
+    /// `ManuallyDrop` so `Drop` can hand it to `Shared::close`.
+    pub shared: ManuallyDrop<Shared>,
     img: Option<PathBuf>,
+    stop: Arc<AtomicBool>,
+    /// One receiver per serving thread; each thread sends when it exits.
+    done: Vec<mpsc::Receiver<()>>,
 }
 
 impl TestServer {
@@ -56,6 +72,86 @@ impl TestServer {
             .expect("fs lock")
             .set_fault_point(point);
     }
+
+    /// Start serving `shared` on `listener` with the thread-per-connection
+    /// server.
+    fn concurrent(
+        listener: TcpListener,
+        uuid: [u8; 16],
+        shared: Shared,
+        img: Option<PathBuf>,
+    ) -> TestServer {
+        let addr = listener.local_addr().expect("listener local addr");
+        let mut srv = TestServer {
+            addr,
+            uuid,
+            shared: ManuallyDrop::new(shared),
+            img,
+            stop: Arc::new(AtomicBool::new(false)),
+            done: Vec::new(),
+        };
+        let (shared, stop) = (Shared::clone(&srv.shared), Arc::clone(&srv.stop));
+        srv.spawn(move || {
+            let _ = cownfs_nfs::server::serve_concurrent_until(listener, shared, stop);
+        });
+        srv
+    }
+
+    /// Run `f` on a serving thread that signals when it exits.
+    fn spawn(&mut self, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        self.done.push(rx);
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + SHUTDOWN_TIMEOUT;
+        let mut stopped = true;
+        for rx in &self.done {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            // Err(Disconnected) means the thread already exited (or panicked).
+            if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(left) {
+                stopped = false;
+            }
+        }
+        // SAFETY: `shared` is never used again after this point.
+        let shared = unsafe { ManuallyDrop::take(&mut self.shared) };
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let closed = stopped && shared.close(left);
+        if !closed && !std::thread::panicking() {
+            eprintln!(
+                "warning: test server on {} did not shut down within {SHUTDOWN_TIMEOUT:?}; \
+                 its image stays open (is a client still connected?)",
+                self.addr
+            );
+        }
+        if let Some(img) = &self.img {
+            let _ = std::fs::remove_file(img);
+        }
+    }
+}
+
+/// Format a fresh temp image with `blocks` blocks and return its path and
+/// uuid. The image is closed on return.
+fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
+    let n = IMG_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let img = std::env::temp_dir().join(format!("cownfs-it-{}-{n}.img", std::process::id()));
+    let _ = std::fs::remove_file(&img);
+    let mut fs = Fs::format(&img, blocks).expect("format test image");
+    fs.commit().expect("commit fresh image");
+    let uuid = fs.uuid();
+    drop(fs);
+    (img, uuid)
+}
+
+fn bind_ephemeral() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").expect("bind test listener")
 }
 
 /// Format a fresh image and serve it on 127.0.0.1:0. The listener is bound
@@ -67,40 +163,36 @@ pub fn spawn_server(blocks: u64) -> TestServer {
 
 /// Spawn a server with a referral table loaded from `conf`.
 /// If `conf` does not exist or is empty, referrals are disabled.
+/// Serves one connection at a time, with a metrics endpoint on port+1000.
 /// Note: Shared::new auto-starts the txg sync thread (FILE_SYNC4 needs it).
 pub fn spawn_server_with_referrals(blocks: u64, conf: &std::path::Path) -> TestServer {
-    let n = IMG_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-it-{}-{n}.img", std::process::id()));
-    let _ = std::fs::remove_file(&img);
-    let mut fs = Fs::format(&img, blocks).expect("format test image");
-    fs.commit().expect("commit fresh image");
-    let uuid = fs.uuid();
-    drop(fs);
-
+    let (img, uuid) = fresh_image(blocks);
     let table = cownfs_nfs::referrals::ReferralTable::load(conf).unwrap_or_default();
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+    let listener = bind_ephemeral();
     let addr = listener.local_addr().expect("listener local addr");
     // Metrics on port+1000.
     let metrics_addr = format!("127.0.0.1:{}", addr.port() + 1000);
     // Create Shared here so tests can arm faults / tweak config (T9, P9).
-    let fs2 = Fs::open(&img).expect("open test image for shared");
-    let shared = cownfs_nfs::server::Shared::new(fs2).with_referrals(table);
-    let shared_srv = shared.clone();
-    let shared_metrics = shared.clone();
-    std::thread::spawn(move || {
-        let metrics_addr2 = metrics_addr.clone();
-        std::thread::spawn(move || {
-            let _ = cownfs_nfs::server::serve_metrics(&metrics_addr2, &shared_metrics);
-        });
-        let _ = cownfs_nfs::server::serve_listener(listener, &shared_srv);
-    });
-    TestServer {
+    let fs = Fs::open(&img).expect("open test image for shared");
+    let shared = Shared::new(fs).with_referrals(table);
+    let mut srv = TestServer {
         addr,
         uuid,
-        shared,
+        shared: ManuallyDrop::new(shared),
         img: Some(img),
-    }
+        stop: Arc::new(AtomicBool::new(false)),
+        done: Vec::new(),
+    };
+    let (shared, stop) = (Shared::clone(&srv.shared), Arc::clone(&srv.stop));
+    srv.spawn(move || {
+        let _ = cownfs_nfs::server::serve_metrics_until(&metrics_addr, &shared, &stop);
+    });
+    let (shared, stop) = (Shared::clone(&srv.shared), Arc::clone(&srv.stop));
+    srv.spawn(move || {
+        let _ = cownfs_nfs::server::serve_listener_until(listener, &shared, &stop);
+    });
+    srv
 }
 
 /// Spawn a server on an ephemeral port that serves connections concurrently
@@ -117,132 +209,53 @@ pub fn spawn_read_only_server(blocks: u64) -> TestServer {
 }
 
 fn spawn_concurrent_server_inner(blocks: u64, read_only: bool) -> TestServer {
-    let n = IMG_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-it-{}-{n}.img", std::process::id()));
-    let _ = std::fs::remove_file(&img);
-    let mut fs = Fs::format(&img, blocks).expect("format test image");
-    fs.commit().expect("commit fresh image");
-    let uuid = fs.uuid();
-    drop(fs);
-
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-    let addr = listener.local_addr().expect("listener local addr");
+    let (img, uuid) = fresh_image(blocks);
     // Create Shared here so tests can arm faults / tweak config (T9, P9).
-    let fs2 = Fs::open(&img).expect("open test image for shared");
     let shared = if read_only {
-        cownfs_nfs::server::Shared::new_read_only(fs2, Some(img.clone()))
+        let fs = Fs::open_read_only(&img).expect("open test image read-only");
+        Shared::new_read_only(fs, Some(img.clone()))
     } else {
-        cownfs_nfs::server::Shared::new(fs2)
+        Shared::new(Fs::open(&img).expect("open test image for shared"))
     };
-    let shared_srv = shared.clone();
-    std::thread::spawn(move || {
-        let _ = cownfs_nfs::server::serve_concurrent(listener, shared_srv);
-    });
-    TestServer {
-        addr,
-        uuid,
-        shared,
-        img: Some(img),
-    }
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        if let Some(img) = &self.img {
-            let _ = std::fs::remove_file(img);
-        }
-    }
+    TestServer::concurrent(bind_ephemeral(), uuid, shared, Some(img))
 }
 
 /// Serve an existing image file read-write on 127.0.0.1:0. The image is
 /// NOT removed on drop (caller owns it).
 pub fn spawn_server_on(img: &std::path::Path) -> TestServer {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-    let addr = listener.local_addr().expect("listener local addr");
     let fs = Fs::open(img).expect("open test image");
     let uuid = fs.uuid();
-    let shared = cownfs_nfs::server::Shared::new(fs);
-    let shared_srv = shared.clone();
-    std::thread::spawn(move || {
-        let _ = cownfs_nfs::server::serve_concurrent(listener, shared_srv);
-    });
-    TestServer {
-        addr,
-        uuid,
-        shared,
-        img: None,
-    }
+    TestServer::concurrent(bind_ephemeral(), uuid, Shared::new(fs), None)
 }
 
 /// Serve an existing image file with per-UID quotas set.
 /// Quotas are (uid, max_blocks) pairs.
 pub fn spawn_server_with_quotas(img: &std::path::Path, quotas: &[(u32, u64)]) -> TestServer {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-    let addr = listener.local_addr().expect("listener local addr");
     let mut fs = Fs::open(img).expect("open test image");
     let uuid = fs.uuid();
     for (uid, blocks) in quotas {
-        fs.set_quota(*uid, *blocks);
+        fs.set_quota(*uid, *blocks).expect("set quota");
     }
-    let shared = cownfs_nfs::server::Shared::new(fs);
-    let shared_srv = shared.clone();
-    std::thread::spawn(move || {
-        let _ = cownfs_nfs::server::serve_concurrent(listener, shared_srv);
-    });
-    TestServer {
-        addr,
-        uuid,
-        shared,
-        img: None,
-    }
+    TestServer::concurrent(bind_ephemeral(), uuid, Shared::new(fs), None)
 }
 
-/// Serve an existing image file read-only on 127.0.0.1:0. The image is
-/// NOT removed on drop (caller owns it).
+/// Serve an existing image file read-only on 127.0.0.1:0. Takes no
+/// exclusive-open lock, so the caller may hold or reopen the image while
+/// it is served. The image is NOT removed on drop (caller owns it).
 pub fn spawn_read_only_server_on(img: &std::path::Path) -> TestServer {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-    let addr = listener.local_addr().expect("listener local addr");
-    let fs = Fs::open(img).expect("open test image");
+    let fs = Fs::open_read_only(img).expect("open test image read-only");
     let uuid = fs.uuid();
-    let shared = cownfs_nfs::server::Shared::new_read_only(fs, Some(img.to_path_buf()));
-    let shared_srv = shared.clone();
-    std::thread::spawn(move || {
-        let _ = cownfs_nfs::server::serve_concurrent(listener, shared_srv);
-    });
-    TestServer {
-        addr,
-        uuid,
-        shared,
-        img: None,
-    }
+    let shared = Shared::new_read_only(fs, Some(img.to_path_buf()));
+    TestServer::concurrent(bind_ephemeral(), uuid, shared, None)
 }
 
 /// Spawn a server with pNFS layouts enabled (ds_addr configured).
 /// Returns the server and the DS address it was given.
 pub fn spawn_layout_server(blocks: u64, ds_addr: &str) -> TestServer {
-    let n = IMG_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-it-{}-{n}.img", std::process::id()));
-    let _ = std::fs::remove_file(&img);
-    let mut fs = Fs::format(&img, blocks).expect("format test image");
-    fs.commit().expect("commit fresh image");
-    let uuid = fs.uuid();
-    drop(fs);
-
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-    let addr = listener.local_addr().expect("listener local addr");
-    let ds = ds_addr.to_string();
-    let fs2 = Fs::open(&img).expect("open test image for shared");
-    let shared = cownfs_nfs::server::Shared::new(fs2).with_ds_addr(ds);
-    let shared_srv = shared.clone();
-    std::thread::spawn(move || {
-        let _ = cownfs_nfs::server::serve_concurrent(listener, shared_srv);
-    });
-    TestServer {
-        addr,
-        uuid,
-        shared,
-        img: Some(img),
-    }
+    let (img, uuid) = fresh_image(blocks);
+    let fs = Fs::open(&img).expect("open test image for shared");
+    let shared = Shared::new(fs).with_ds_addr(ds_addr.to_string());
+    TestServer::concurrent(bind_ephemeral(), uuid, shared, Some(img))
 }
 
 // -- replies ---------------------------------------------------------------

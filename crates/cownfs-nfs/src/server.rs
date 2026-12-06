@@ -174,6 +174,24 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// Drop this handle and wait up to `timeout` for the filesystem to
+    /// close, i.e. for every other holder (serving threads, the txg sync
+    /// thread mid-cycle) to let go. Once this returns `true` the image's
+    /// exclusive-open lock is released and the image can be reopened.
+    /// Stop the serving loop first (see [`serve_concurrent_until`]).
+    pub fn close(self, timeout: std::time::Duration) -> bool {
+        let weak = Arc::downgrade(&self.fs);
+        drop(self);
+        let start = std::time::Instant::now();
+        while weak.strong_count() > 0 {
+            if start.elapsed() > timeout {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
     pub fn new(fs: Fs) -> Self {
         let txg = fs.txg();
         let fs = Arc::new(RwLock::new(fs));
@@ -432,10 +450,10 @@ impl Shared {
         // We use Fs::open which handles the full init; if the generation
         // hasn't changed, we drop it immediately (cheap: just superblock reads).
         let current_gen = self.fs.read().unwrap().generation();
-        // Open a new Fs to check the on-disk generation.
-        // Note: Fs::open takes the exclusive lock, but for read-only it
-        // returns None (no lock), so this is safe on a live primary.
-        match cownfs_core::engine::Fs::open(&path) {
+        // Open a new Fs to check the on-disk generation. A read-only open
+        // takes no exclusive lock, so this is safe on a live primary (a
+        // plain Fs::open would collide with the lock and never reload).
+        match cownfs_core::engine::Fs::open_read_only(&path) {
             Ok(new_fs) => {
                 let new_gen = new_fs.generation();
                 if new_gen > current_gen {
@@ -2813,14 +2831,25 @@ fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u
     framed
 }
 
-/// Run the server on an already-bound `listener` (e.g. port 0 for an
-/// ephemeral port in tests), serving one connection at a time. Returns
-/// when the listener errors.
-pub fn serve_listener(listener: TcpListener, shared: &Shared) -> Result<(), ServerError> {
-    for stream in listener.incoming() {
-        match stream {
-            Ok(s) => {
-                let _ = serve_connection(s, shared);
+/// Accept connections on `listener` until `stop` is set, passing each
+/// accepted stream (switched back to blocking) to `handle`. The listener is
+/// polled non-blocking, so `stop` is noticed within ~10 ms.
+fn accept_until(
+    listener: &TcpListener,
+    stop: &std::sync::atomic::AtomicBool,
+    mut handle: impl FnMut(TcpStream),
+) -> Result<(), ServerError> {
+    use std::sync::atomic::Ordering;
+    listener.set_nonblocking(true).map_err(ServerError::Io)?;
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((s, _)) => {
+                // Accepted sockets inherit non-blocking from the listener.
+                let _ = s.set_nonblocking(false);
+                handle(s);
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Err(e) => return Err(ServerError::Io(e)),
         }
@@ -2828,36 +2857,63 @@ pub fn serve_listener(listener: TcpListener, shared: &Shared) -> Result<(), Serv
     Ok(())
 }
 
+/// Run the server on an already-bound `listener` (e.g. port 0 for an
+/// ephemeral port in tests), serving one connection at a time. Returns
+/// when the listener errors.
+pub fn serve_listener(listener: TcpListener, shared: &Shared) -> Result<(), ServerError> {
+    serve_listener_until(listener, shared, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// [`serve_listener`] that also returns once `stop` is set (checked
+/// between connections), releasing its use of `shared`.
+pub fn serve_listener_until(
+    listener: TcpListener,
+    shared: &Shared,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), ServerError> {
+    accept_until(&listener, stop, |s| {
+        let _ = serve_connection(s, shared);
+    })
+}
+
 /// Serve metrics/health HTTP endpoint on the given address.
 /// Runs in the calling thread (spawn it for background).
 pub fn serve_metrics(addr: &str, shared: &Shared) -> Result<(), ServerError> {
+    serve_metrics_until(addr, shared, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// [`serve_metrics`] that also returns once `stop` is set.
+pub fn serve_metrics_until(
+    addr: &str,
+    shared: &Shared,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), ServerError> {
     let listener = std::net::TcpListener::bind(addr).map_err(ServerError::Io)?;
     eprintln!("metrics on http://{addr}/metrics");
-    for stream in listener.incoming() {
-        if let Ok(mut s) = stream {
-            use std::io::{Read, Write};
-            let mut buf = [0u8; 1024];
-            let _ = s.read(&mut buf);
-            let req = String::from_utf8_lossy(&buf);
-            let (status, ctype, body) = if req.starts_with("GET /metrics") {
-                ("200 OK", "text/plain", shared.metrics.render())
-            } else if req.starts_with("GET /status") {
-                ("200 OK", "text/plain", render_status(shared))
-            } else if req.starts_with("GET /healthz") {
-                ("200 OK", "text/plain", "ok\n".to_string())
-            } else {
-                ("404 Not Found", "text/plain", "not found\n".to_string())
-            };
-            let _ = s.write_all(
-                format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            );
-        }
-    }
-    Ok(())
+    accept_until(&listener, stop, |s| handle_metrics_request(s, shared))
+}
+
+/// Answer one metrics/health HTTP request.
+fn handle_metrics_request(mut s: TcpStream, shared: &Shared) {
+    let mut buf = [0u8; 1024];
+    let _ = s.read(&mut buf);
+    let req = String::from_utf8_lossy(&buf);
+    let (status, ctype, body) = if req.starts_with("GET /metrics") {
+        ("200 OK", "text/plain", shared.metrics.render())
+    } else if req.starts_with("GET /status") {
+        ("200 OK", "text/plain", render_status(shared))
+    } else if req.starts_with("GET /healthz") {
+        ("200 OK", "text/plain", "ok\n".to_string())
+    } else {
+        ("404 Not Found", "text/plain", "not found\n".to_string())
+    };
+    let _ = s.write_all(
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    );
 }
 
 /// Render operational diagnostics (P7): filesystem generation, space,
@@ -2889,10 +2945,23 @@ fn render_status(shared: &Shared) -> String {
 /// Handles SIGTERM/SIGINT gracefully: stops accepting, drains connections
 /// (30s timeout), commits, then returns.
 pub fn serve_concurrent(listener: TcpListener, shared: Shared) -> Result<(), ServerError> {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    serve_concurrent_until(listener, shared, stop)
+}
+
+/// [`serve_concurrent`] that also shuts down (drain, commit, return) once
+/// `stop` is set, e.g. by an embedding application or a test harness.
+/// On return, this function and its connection threads hold no `Shared`
+/// clone.
+pub fn serve_concurrent_until(
+    listener: TcpListener,
+    shared: Shared,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), ServerError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let active = std::sync::Arc::new(AtomicUsize::new(0));
-    let shutdown = std::sync::Arc::new(AtomicBool::new(false));
+    let shutdown = stop;
 
     // Signal handler.
     unsafe {
@@ -2908,38 +2977,23 @@ pub fn serve_concurrent(listener: TcpListener, shared: Shared) -> Result<(), Ser
         .unwrap();
     }
 
-    listener.set_nonblocking(true).map_err(ServerError::Io)?;
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            eprintln!("shutdown signal received, draining...");
-            break;
+    accept_until(&listener, &shutdown, |s| {
+        // Connection limit: refuse if too many active.
+        if active.load(Ordering::Relaxed) >= 1000 {
+            eprintln!("connection limit reached, refusing");
+            return;
         }
-        match listener.accept() {
-            Ok((s, _)) => {
-                // Accepted sockets inherit non-blocking from the listener;
-                // set back to blocking for serve_connection.
-                let _ = s.set_nonblocking(false);
-                let shared = shared.clone();
-                let active = active.clone();
-                // Connection limit: refuse if too many active.
-                if active.load(Ordering::Relaxed) >= 1000 {
-                    eprintln!("connection limit reached, refusing");
-                    continue;
-                }
-                active.fetch_add(1, Ordering::Relaxed);
-                std::thread::spawn(move || {
-                    // Set read timeout: idle connections are closed.
-                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(300)));
-                    let _ = serve_connection(s, &shared);
-                    active.fetch_sub(1, Ordering::Relaxed);
-                });
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(e) => return Err(ServerError::Io(e)),
-        }
-    }
+        let shared = shared.clone();
+        let active = active.clone();
+        active.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            // Set read timeout: idle connections are closed.
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(300)));
+            let _ = serve_connection(s, &shared);
+            active.fetch_sub(1, Ordering::Relaxed);
+        });
+    })?;
+    eprintln!("shutdown requested, draining...");
 
     // Drain active connections (30s timeout).
     let start = std::time::Instant::now();
@@ -2951,12 +3005,14 @@ pub fn serve_concurrent(listener: TcpListener, shared: Shared) -> Result<(), Ser
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
-    // Commit before exiting.
-    if let Ok(mut fs) = shared.fs.write() {
-        if let Err(e) = fs.commit() {
-            eprintln!("shutdown: commit failed: {e:?}");
-        } else {
-            eprintln!("shutdown: committed");
+    // Commit before exiting (a read-only server has nothing to commit).
+    if !shared.read_only.load(Ordering::Relaxed) {
+        if let Ok(mut fs) = shared.fs.write() {
+            if let Err(e) = fs.commit() {
+                eprintln!("shutdown: commit failed: {e:?}");
+            } else {
+                eprintln!("shutdown: committed");
+            }
         }
     }
     eprintln!("shutdown complete");
