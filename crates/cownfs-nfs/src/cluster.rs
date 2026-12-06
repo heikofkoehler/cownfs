@@ -124,11 +124,11 @@ pub struct ClusterAgent {
 /// A placeholder filesystem for a node that owns no volume: nothing
 /// reaches it (the namespace layer answers until a volume is owned),
 /// but the server needs an `Fs`.
+/// A plain in-memory device, not a volume: a volume's manifest log
+/// would go wherever this process keeps logs (etcd, plan 5a).
 pub fn placeholder_fs() -> Fs {
-    let store: Arc<dyn Bucket> = Arc::new(cownfs_object::MemObjectStore::new());
-    cownfs_object::create_volume(store, "placeholder", "none", "none", 1024)
-        .expect("in-memory volume")
-        .0
+    let dev = Arc::new(cownfs_object::MemObjectDevice::new(1024));
+    Fs::format_on(dev, 1024).expect("in-memory filesystem")
 }
 
 impl ClusterAgent {
