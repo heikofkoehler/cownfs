@@ -1037,7 +1037,17 @@ impl Fs {
     /// superblock.
     pub fn open(path: &Path) -> Result<Self, FsError> {
         let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(path)?);
-        Self::open_inner(dev, Some(path))
+        Self::open_inner(dev, Some(path), false)
+    }
+
+    /// Open the image file at `path` read-only. Takes no exclusive-open
+    /// lock, so it can inspect an image another writer holds (read-only
+    /// replicas, verification). Mutations and commits fail with
+    /// [`FsError::ReadOnly`]. The view is the newest committed generation
+    /// at open time; it does not follow later commits by the writer.
+    pub fn open_read_only(path: &Path) -> Result<Self, FsError> {
+        let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(path)?);
+        Self::open_inner(dev, Some(path), true)
     }
 
     /// Open a filesystem on any block device. The device must already
@@ -1045,14 +1055,19 @@ impl Fs {
     /// lock file is taken: single-writer discipline for device-backed
     /// images comes from the lease (see `lease_acquire`) or the caller.
     pub fn open_on(dev: Arc<dyn BlockDevice>) -> Result<Self, FsError> {
-        Self::open_inner(dev, None)
+        Self::open_inner(dev, None, false)
     }
 
     /// Shared open logic. `path` is Some for file-backed opens (lock
     /// file + O_DIRECT lease fd); None for device-backed opens. One
     /// device handle serves every fallback attempt: devices are
     /// stateless w.r.t. reads, so no fresh open per attempt is needed.
-    fn open_inner(dev: Arc<dyn BlockDevice>, path: Option<&Path>) -> Result<Self, FsError> {
+    /// `force_read_only` opens read-only (no lock) regardless of flags.
+    fn open_inner(
+        dev: Arc<dyn BlockDevice>,
+        path: Option<&Path>,
+        force_read_only: bool,
+    ) -> Result<Self, FsError> {
         // Collect valid superblock slots, newest generation first.
         let slots: Vec<(superblock::Superblock, usize)> = {
             let mut slots = Vec::new();
@@ -1096,7 +1111,7 @@ impl Fs {
                 "unknown incompat flags {unknown_incompat:#x}"
             )));
         }
-        let read_only = newest.ro_compat & !superblock::KNOWN_RO_COMPAT != 0;
+        let read_only = force_read_only || newest.ro_compat & !superblock::KNOWN_RO_COMPAT != 0;
 
         // Try each slot newest-first; fall back to the older generation if
         // the bitmap CRCs don't verify OR if the tree blocks are corrupt

@@ -204,10 +204,21 @@ fn main() {
         .cloned()
         .cloned()
         .unwrap_or_else(|| "127.0.0.1:2049".into());
-    let mut fs = Fs::open(std::path::Path::new(positional[0])).expect("open image");
+    let image = std::path::Path::new(positional[0]);
+    // A read-only server takes no exclusive lock, so it can serve an image
+    // that a primary or replication receiver holds open for writing.
+    let mut fs = if read_only {
+        Fs::open_read_only(image)
+    } else {
+        Fs::open(image)
+    }
+    .expect("open image");
 
-    // Per-UID block quotas.
-    for (uid, blocks) in &quota_specs {
+    // Per-UID block quotas (write limits; meaningless when read-only).
+    if read_only && !quota_specs.is_empty() {
+        eprintln!("warning: --quota ignored in read-only mode");
+    }
+    for (uid, blocks) in quota_specs.iter().filter(|_| !read_only) {
         fs.set_quota(*uid, *blocks).unwrap();
         eprintln!("quota: uid {uid} limited to {blocks} blocks");
     }

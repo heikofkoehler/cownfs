@@ -276,13 +276,13 @@ fn open_errors() {
     assert_eq!(overall, NFS4ERR_NOENT);
     assert!(matches!(res[1], Reply::Err(NFS4ERR_NOENT)));
 
-    // Non-CLAIM_NULL claims are unsupported.
+    // CLAIM_PREVIOUS outside the grace period -> NO_GRACE (RFC 7530 §8.4).
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.open(id, b"o", 3, OPEN4_NOCREATE, 0, &[], 1, b"");
     let (overall, res) = c.call(b"open-claim", ops);
-    assert_eq!(overall, NFS4ERR_NOTSUPP);
-    assert!(matches!(res[1], Reply::Err(NFS4ERR_NOTSUPP)));
+    assert_eq!(overall, NFS4ERR_NO_GRACE);
+    assert!(matches!(res[1], Reply::Err(NFS4ERR_NO_GRACE)));
 
     // cfh must be a directory.
     let f = common::create_file(&mut c, &srv.uuid, id, ROOT_INO, b"f", 0o644);

@@ -101,6 +101,8 @@ fn r6_helper_entry() {
 
 /// P0: bypass the exclusive-open lock for tests that simulate cross-host
 /// lease races by opening the same image twice in one process.
+/// Process-wide and never unset: tests in this binary run concurrently, and
+/// every one that opens an image twice relies on it for its whole run.
 fn skip_lock() {
     std::env::set_var("COWNFS_SKIP_LOCK", "1");
 }
@@ -329,10 +331,7 @@ fn r6_cross_host_race_one_winner() {
     // (simulating separate SAN hosts) we bypass the local flock by racing
     // the acquire calls from threads; the unique-epoch + re-read protocol
     // must ensure only one reports success.
-    // P0: COWNFS_SKIP_LOCK bypasses the exclusive-open lock for this test.
-    std::env::set_var("COWNFS_SKIP_LOCK", "1");
-    // the acquire calls from threads; the unique-epoch + re-read protocol
-    // must ensure only one reports success.
+    skip_lock();
     let img1 = img.clone();
     let img2 = img.clone();
     let h1 = std::thread::spawn(move || {
@@ -345,7 +344,6 @@ fn r6_cross_host_race_one_winner() {
     });
     let a_won = h1.join().expect("t1");
     let b_won = h2.join().expect("t2");
-    std::env::remove_var("COWNFS_SKIP_LOCK");
 
     // Exactly one winner.
     assert!(

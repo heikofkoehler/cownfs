@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use cownfs_core::engine::Fs;
 
 /// Current RSS in bytes (Linux /proc).
+#[cfg(target_os = "linux")]
 fn rss_bytes() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").expect("read status");
     for line in status.lines() {
@@ -40,6 +41,8 @@ fn tmp_path(tag: &str) -> PathBuf {
 
 /// S4.1: 16 TiB sparse image opens with bounded RSS.
 /// 16 TiB = 4 GiB blocks; a resident bitmap would be 512 MiB per area.
+/// Linux-only: RSS is read from /proc/self/status.
+#[cfg(target_os = "linux")]
 #[test]
 fn s4_rss_bound_16tib() {
     let img = tmp_path("16tib");

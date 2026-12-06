@@ -553,9 +553,9 @@ fn p5_mutation_gate() {
 
     // Engine-side: fsck check passes.
     drop(c);
-    // Give the server a moment; then verify with fsck via a fresh open.
-    // (Server is single-threaded; connecting again is fine.)
-    let fs = Fs::open(&img).unwrap();
+    // Verify with fsck via a fresh read-only open: the server thread still
+    // holds the image (and its exclusive-open lock), so open without one.
+    let fs = Fs::open_read_only(&img).unwrap();
     let report = fs.check().unwrap();
     let _ = report; // check() returns Err on inconsistency
 
