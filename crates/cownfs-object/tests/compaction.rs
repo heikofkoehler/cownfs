@@ -255,3 +255,39 @@ fn pinned_replica_reads_across_a_compaction() {
     );
     assert_clean(store.as_ref(), "r", "v", &sink);
 }
+
+/// A compaction that read the manifest just before a commit applied the
+/// same copy queues it again; the next commit must drop the duplicate
+/// without deleting the copy the manifest now names. (The GC thread and
+/// post-commit housekeeping used to compact at once and hit this.)
+#[test]
+fn a_copy_queued_twice_is_not_deleted() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    sink.set_gc_policy(GcPolicy::eager());
+    let files = interleaved(&mut fs, &[b"a", b"b"], SEG * 2);
+    fs.unlink(ROOT_INO, b"a").unwrap();
+    settle(&mut fs, &sink);
+
+    sink.set_gc_policy(compacting());
+    let stale = sink.last_manifest().generation;
+    let n = sink.compact().unwrap();
+    assert!(n >= 1, "{n} segments compacted");
+    fs.commit().unwrap();
+    let applied = sink.last_manifest().overrides;
+    assert_eq!(applied.len(), n);
+    // The same copies again, from the generation before they applied.
+    assert_eq!(sink.compact_as_of(stale).unwrap(), n);
+    sink.set_gc_policy(GcPolicy::eager());
+    settle(&mut fs, &sink);
+    assert_eq!(sink.last_manifest().overrides, applied);
+    for o in &applied {
+        assert!(store.get(&o.key).unwrap().is_some(), "{} deleted", o.key);
+    }
+    assert_clean(store.as_ref(), "r", "v", &sink);
+    drop(fs);
+    let (fs, _) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let (ino, data) = &files[1];
+    assert_eq!(&fs.read(*ino, 0, data.len()).unwrap(), data);
+    fs.check().unwrap();
+}

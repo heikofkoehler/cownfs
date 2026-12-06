@@ -164,6 +164,10 @@ struct GcState {
     /// Compacted copies uploaded and waiting for the next commit.
     compactions: Mutex<Vec<Compaction>>,
     pins_read_at: Mutex<Instant>,
+    /// Held by a running compaction: the GC thread and post-commit
+    /// housekeeping must not compact at once (they would share
+    /// `self_pin` and queue the same copy twice).
+    compacting: Mutex<()>,
 }
 
 impl GcState {
@@ -184,6 +188,7 @@ impl GcState {
             self_pin: Mutex::new(None),
             compactions: Mutex::new(Vec::new()),
             pins_read_at: Mutex::new(now),
+            compacting: Mutex::new(()),
         }
     }
 
@@ -315,6 +320,9 @@ impl ObjectVolume {
     /// Block numbers, trees and snapshots do not change. Returns how many
     /// copies were queued.
     pub fn compact(&self) -> Result<usize, FsError> {
+        let Ok(_running) = self.gc.compacting.try_lock() else {
+            return Ok(0);
+        };
         let policy = self.gc_policy();
         let m = self.last_manifest();
         if !*self.created.lock().unwrap() {
@@ -341,6 +349,21 @@ impl ObjectVolume {
         let res = self.compact_at(&m, &candidates);
         *self.gc.self_pin.lock().unwrap() = None;
         res
+    }
+
+    /// Compact as if generation `gen` were the last committed one: the
+    /// view a compaction has when a commit lands while it runs (tests).
+    #[doc(hidden)]
+    pub fn compact_as_of(&self, gen: u64) -> Result<usize, FsError> {
+        let m = self
+            .log
+            .get(gen)
+            .map_err(io_err)?
+            .ok_or(FsError::NotFound)?;
+        let policy = self.gc_policy();
+        let candidates =
+            gc::compaction_candidates(&m, policy.compact_live_percent, policy.compact_batch);
+        self.compact_at(&m, &candidates)
     }
 
     fn compact_at(&self, m: &Manifest, candidates: &[(u64, u32)]) -> Result<usize, FsError> {
@@ -514,7 +537,14 @@ impl VolumeSink for Sink {
                 let still = next.seg_live.iter().any(|&(s, _)| s == c.segno)
                     && next.segment_key(&me.keys, c.segno).as_deref() == Some(&c.old_key);
                 if !still {
-                    unused.push(c.key.clone());
+                    // A copy queued twice (a compaction that read the
+                    // manifest while a commit was applying the same copy)
+                    // is the live override now: never delete that.
+                    let referenced = next.overrides.iter().any(|o| o.key == c.key)
+                        || next.retired.iter().any(|r| r.key == c.key);
+                    if !referenced {
+                        unused.push(c.key.clone());
+                    }
                     continue;
                 }
                 match next.overrides.binary_search_by_key(&c.segno, |o| o.segno) {
