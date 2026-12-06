@@ -328,6 +328,7 @@ impl ClusterAgent {
             cownfs_object::liveness::Free::NoHeartbeat => "owner never beat",
             cownfs_object::liveness::Free::Stopped => "owner stopped",
             cownfs_object::liveness::Free::Stale => "owner's heartbeat went still",
+            cownfs_object::liveness::Free::NotHeld => "owner restarted without it",
         };
         (self.events)(AgentEvent::Acquired {
             volume: vol.to_string(),

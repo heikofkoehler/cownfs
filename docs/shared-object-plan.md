@@ -226,7 +226,13 @@ granularity expected now, to be refined when we get there.
     the stale-read bound applies to the volume only (the root is
     always served). Whole-cluster restart needs nothing extra: the
     controller log keeps assignments, a node that owned a volume takes
-    it back as a restart, others wait `T + margin`.
+    it back as a restart, others wait `T + margin`. Heartbeats list the
+    volumes the process holds: a live owner whose heartbeat does not
+    list the volume (it restarted and was placed elsewhere) frees it at
+    once; without this the new assignee waited forever for a heartbeat
+    that never stops. Safe because a volume is served only after a
+    liveness round confirmed its head, which fences a node that had not
+    listed it yet.
   - Tests: `p71_cluster_namespace` (in-process nodes on a memory bucket:
     root listing, own junction, referral, foreign handles, planned move
     without waiting, whole-cluster restart) and `e2e/run.sh

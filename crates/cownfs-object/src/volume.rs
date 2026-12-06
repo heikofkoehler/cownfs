@@ -245,6 +245,11 @@ impl ObjectVolume {
 
     /// True once this node learned that another owner took the volume
     /// over (a commit or a liveness round found a newer generation).
+    /// The volume's id (its directory under the root).
+    pub fn vol_id(&self) -> &str {
+        &self.vol
+    }
+
     pub fn is_fenced(&self) -> bool {
         self.own.fenced.load(Ordering::SeqCst)
     }

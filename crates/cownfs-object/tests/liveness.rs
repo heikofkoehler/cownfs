@@ -2,7 +2,8 @@
 //! only while its liveness rounds succeed; a taker waits until the
 //! owner's heartbeat has been still for T + margin, and by then the
 //! owner has stopped serving; a cleanly stopped owner, an owner that
-//! never beat and a restart of the owner itself need no wait; a fenced
+//! never beat, a restart of the owner itself and an owner restarted
+//! without the volume need no wait; a fenced
 //! owner learns it from its next round; two takers race and one wins.
 
 use std::io;
@@ -183,6 +184,28 @@ fn clean_stop_and_restart_need_no_wait() {
     let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
     let (_fs_b, sink_b, why) = acquire_volume(&store, "r", "v", &lease_b, |_| {}).unwrap();
     assert_eq!(why, Free::Stopped);
+    assert!(start.elapsed() < policy().takeover_wait());
+    assert!(sink_b.serving());
+}
+
+/// The owner restarts but is not given its volume back (the controller
+/// placed it elsewhere while it was down): its live heartbeat no longer
+/// lists the volume, so the new assignee need not wait for it to stop.
+#[test]
+fn owner_restarted_without_the_volume_frees_it() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    new_volume(&store);
+    let lease_a = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
+    let (mut fs_a, sink_a, _) = acquire_volume(&store, "r", "v", &lease_a, |_| {}).unwrap();
+    fs_a.commit().unwrap();
+    drop((fs_a, sink_a));
+    drop(lease_a);
+    // a's new process beats, holding nothing.
+    let _lease_a2 = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
+    let start = Instant::now();
+    let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
+    let (_fs_b, sink_b, why) = acquire_volume(&store, "r", "v", &lease_b, |_| {}).unwrap();
+    assert_eq!(why, Free::NotHeld);
     assert!(start.elapsed() < policy().takeover_wait());
     assert!(sink_b.serving());
 }

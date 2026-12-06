@@ -81,27 +81,49 @@ pub struct Heartbeat {
     pub seq: u64,
     /// Written once by a node that stopped cleanly.
     pub stopped: bool,
+    /// The volumes this incarnation holds (`None` in a heartbeat from
+    /// before the list existed). A live heartbeat that does not list a
+    /// volume its manifest names frees it: that process is gone (the
+    /// node restarted) or never got to serve it.
+    pub volumes: Option<Vec<String>>,
 }
 
 impl Heartbeat {
     pub fn encode(&self) -> Vec<u8> {
-        format!(
-            "{HB_MAGIC} {} {:016x} {} {}\n",
+        let mut s = format!(
+            "{HB_MAGIC} {} {:016x} {} {}",
             self.node,
             self.incarnation,
             self.seq,
             if self.stopped { "stopped" } else { "live" }
-        )
-        .into_bytes()
+        );
+        if let Some(v) = &self.volumes {
+            s.push_str(" vols=");
+            s.push_str(&v.join(","));
+        }
+        s.push('\n');
+        s.into_bytes()
     }
 
     pub fn decode(raw: &[u8]) -> io::Result<Self> {
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed heartbeat");
         let text = std::str::from_utf8(raw).map_err(|_| bad())?;
         let f: Vec<&str> = text.split_whitespace().collect();
-        if f.len() != 5 || f[0] != HB_MAGIC {
+        if !(5..=6).contains(&f.len()) || f[0] != HB_MAGIC {
             return Err(bad());
         }
+        let volumes = match f.get(5) {
+            None => None,
+            Some(v) => {
+                let list = v.strip_prefix("vols=").ok_or_else(bad)?;
+                Some(
+                    list.split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                )
+            }
+        };
         Ok(Self {
             node: f[1].to_string(),
             incarnation: u64::from_str_radix(f[2], 16).map_err(|_| bad())?,
@@ -111,6 +133,7 @@ impl Heartbeat {
                 "stopped" => true,
                 _ => return Err(bad()),
             },
+            volumes,
         })
     }
 }
@@ -183,11 +206,20 @@ impl NodeLease {
     }
 
     fn beat(&self, stopped: bool) -> io::Result<()> {
+        let volumes = {
+            let v = self.volumes.lock().unwrap();
+            v.iter()
+                .filter_map(Weak::upgrade)
+                .filter(|v| !v.is_fenced())
+                .map(|v| v.vol_id().to_string())
+                .collect()
+        };
         let hb = Heartbeat {
             node: self.node.clone(),
             incarnation: self.incarnation,
             seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
             stopped,
+            volumes: Some(volumes),
         };
         self.bucket.put(&self.key, hb.encode())
     }
@@ -255,6 +287,10 @@ pub enum Free {
     Stopped,
     /// The owner's heartbeat did not change for `T + margin`.
     Stale,
+    /// The owner is live but does not hold the volume: it restarted
+    /// since, or never got to serve it (it would be fenced at its next
+    /// liveness round, before serving).
+    NotHeld,
 }
 
 /// Wait until `vol` may be taken over by `node`; returns the head to
@@ -298,8 +334,12 @@ fn wait_free(
         let Some(raw) = read_heartbeat(bucket.as_ref(), root, &head.owner).map_err(io_err)? else {
             return Ok(Some((head, Free::NoHeartbeat)));
         };
-        if Heartbeat::decode(&raw).is_ok_and(|h| h.stopped) {
-            return Ok(Some((head, Free::Stopped)));
+        match Heartbeat::decode(&raw) {
+            Ok(h) if h.stopped => return Ok(Some((head, Free::Stopped))),
+            Ok(Heartbeat {
+                volumes: Some(v), ..
+            }) if !v.iter().any(|x| x == vol) => return Ok(Some((head, Free::NotHeld))),
+            _ => {}
         }
         match &mut watching {
             Some((owner, last, since)) if *owner == head.owner => {
@@ -390,9 +430,18 @@ mod tests {
                 incarnation: 0xdead_beef_0123,
                 seq: 42,
                 stopped,
+                volumes: None,
             };
             assert_eq!(Heartbeat::decode(&h.encode()).unwrap(), h);
+            for vols in [vec![], vec!["v1".to_string(), "v2".to_string()]] {
+                let h = Heartbeat {
+                    volumes: Some(vols),
+                    ..h.clone()
+                };
+                assert_eq!(Heartbeat::decode(&h.encode()).unwrap(), h);
+            }
         }
+        assert!(Heartbeat::decode(b"cowhb1 n 1 2 live v1").is_err());
         assert!(Heartbeat::decode(b"cowhb1 n 1 2").is_err());
         assert!(Heartbeat::decode(b"cowhb1 n zz 2 live").is_err());
         assert!(Heartbeat::decode(b"cowpin1 n 1 2 live").is_err());
