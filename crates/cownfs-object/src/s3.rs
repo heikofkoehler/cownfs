@@ -265,6 +265,12 @@ impl BlockDevice for S3ObjectDevice {
 pub struct S3Bucket {
     store: Arc<dyn ObjectStore>,
     rt: Runtime,
+    /// `put_create` with `If-None-Match: *`. Off for stores without
+    /// conditional writes: then logs must live in etcd (plan phase 5),
+    /// and the remaining write-once objects have names only one writer
+    /// ever uses (segments carry their epoch), so a check-then-put is
+    /// enough to make a retry idempotent.
+    conditional: bool,
 }
 
 impl S3Bucket {
@@ -296,12 +302,34 @@ impl S3Bucket {
         Self {
             store,
             rt: Runtime::new().expect("tokio runtime for object store"),
+            conditional: true,
         }
+    }
+
+    /// For stores without conditional writes: `put_create` checks for the
+    /// object, then writes it unconditionally. Only safe when no two
+    /// writers ever create the same key, which holds for everything but
+    /// the logs; those must then be in etcd.
+    pub fn without_conditional_create(mut self) -> Self {
+        self.conditional = false;
+        self
     }
 }
 
 impl crate::Bucket for S3Bucket {
     fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), crate::CreateError> {
+        if !self.conditional {
+            let path = ObjPath::from(key);
+            return match self.rt.block_on(self.store.head(&path)) {
+                Ok(_) => Err(crate::CreateError::Exists),
+                Err(object_store::Error::NotFound { .. }) => self
+                    .rt
+                    .block_on(self.store.put(&path, PutPayload::from(data)))
+                    .map(|_| ())
+                    .map_err(|e| crate::CreateError::Io(io::Error::other(e))),
+                Err(e) => Err(crate::CreateError::Io(io::Error::other(e))),
+            };
+        }
         let opts = PutOptions {
             mode: PutMode::Create,
             ..Default::default()

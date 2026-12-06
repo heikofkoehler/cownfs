@@ -149,6 +149,10 @@ pub struct NodeLease {
     seq: AtomicU64,
     policy: LivenessPolicy,
     volumes: Mutex<Vec<Weak<ObjectVolume>>>,
+    /// Volumes this process is taking over: listed in its heartbeat
+    /// from before its takeover commit, so another taker never reads
+    /// the new manifest beside a heartbeat that does not list it.
+    acquiring: Mutex<Vec<String>>,
     stopped: AtomicBool,
     round: Mutex<()>,
 }
@@ -176,6 +180,7 @@ impl NodeLease {
             seq: AtomicU64::new(0),
             policy,
             volumes: Mutex::new(Vec::new()),
+            acquiring: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
             round: Mutex::new(()),
         });
@@ -208,11 +213,18 @@ impl NodeLease {
     fn beat(&self, stopped: bool) -> io::Result<()> {
         let volumes = {
             let v = self.volumes.lock().unwrap();
-            v.iter()
+            let mut held: Vec<String> = v
+                .iter()
                 .filter_map(Weak::upgrade)
                 .filter(|v| !v.is_fenced())
                 .map(|v| v.vol_id().to_string())
-                .collect()
+                .collect();
+            for a in self.acquiring.lock().unwrap().iter() {
+                if !held.contains(a) {
+                    held.push(a.clone());
+                }
+            }
+            held
         };
         let hb = Heartbeat {
             node: self.node.clone(),
@@ -222,6 +234,23 @@ impl NodeLease {
             volumes: Some(volumes),
         };
         self.bucket.put(&self.key, hb.encode())
+    }
+
+    /// List `vol` in this node's heartbeat while it takes it over (and
+    /// write that heartbeat now), or stop listing it as being acquired.
+    fn set_acquiring(&self, vol: &str, on: bool) -> io::Result<()> {
+        {
+            let mut a = self.acquiring.lock().unwrap();
+            a.retain(|v| v != vol);
+            if on {
+                a.push(vol.to_string());
+            }
+        }
+        if !on {
+            return Ok(());
+        }
+        let _one = self.round.lock().unwrap();
+        self.beat(false)
     }
 
     /// Bound `v`'s stale reads by this lease and confirm it now. It
@@ -404,9 +433,17 @@ pub fn acquire_volume_unless(
         else {
             return Ok(None);
         };
-        match open_volume_at(Arc::clone(bucket), root, vol, lease.node(), head.generation) {
+        // Announce the takeover before committing it (see `acquiring`).
+        lease
+            .set_acquiring(vol, true)
+            .map_err(|e| FsError::Store(cownfs_core::store::StoreError::Io(e)))?;
+        let opened = open_volume_at(Arc::clone(bucket), root, vol, lease.node(), head.generation);
+        if let Ok((_, sink)) = &opened {
+            lease.add_volume(sink);
+        }
+        let _ = lease.set_acquiring(vol, false);
+        match opened {
             Ok((fs, sink)) => {
-                lease.add_volume(&sink);
                 return Ok(Some((fs, sink, why)));
             }
             Err(FsError::Fenced) => note(&format!(

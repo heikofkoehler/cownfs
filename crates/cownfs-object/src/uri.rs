@@ -78,13 +78,19 @@ pub fn connect(uri: &VolumeUri) -> io::Result<std::sync::Arc<dyn crate::Bucket>>
     let sk = env("AWS_SECRET_ACCESS_KEY")
         .ok_or_else(|| invalid("AWS_SECRET_ACCESS_KEY is not set".into()))?;
     let endpoint = endpoint.unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
-    Ok(std::sync::Arc::new(crate::s3::S3Bucket::connect(
-        &endpoint,
-        &uri.bucket,
-        &region,
-        &ak,
-        &sk,
-    )?))
+    let bucket = crate::s3::S3Bucket::connect(&endpoint, &uri.bucket, &region, &ak, &sk)?;
+    // A store without conditional writes: only with the logs in etcd.
+    if env("COWNFS_S3_CONDITIONAL").as_deref() == Some("0") {
+        if crate::etcd::log_backend().is_none() {
+            return Err(invalid(
+                "COWNFS_S3_CONDITIONAL=0 needs COWNFS_ETCD: without conditional \
+                 writes the logs must be in etcd"
+                    .into(),
+            ));
+        }
+        return Ok(std::sync::Arc::new(bucket.without_conditional_create()));
+    }
+    Ok(std::sync::Arc::new(bucket))
 }
 
 #[cfg(test)]

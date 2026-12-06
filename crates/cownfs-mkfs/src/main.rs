@@ -3,6 +3,8 @@
 //! then the volume's logical size; credentials come from the AWS_*
 //! environment variables). `--junction NAME` also adds the volume to the
 //! cluster namespace under the URI's root, at `/NAME` (plan phase 4).
+//! `--split-from VOLUME --path DIR` fills the new volume with a copy of
+//! directory DIR of volume VOLUME under the same root (plan phase 5c).
 
 use std::path::PathBuf;
 
@@ -30,6 +32,8 @@ fn main() {
     let mut size = 1024u64.pow(3); // default 1 GiB
     let mut image: Option<String> = None;
     let mut junction: Option<String> = None;
+    let mut split_from: Option<String> = None;
+    let mut split_path: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -57,13 +61,27 @@ fn main() {
                     std::process::exit(2);
                 }));
             }
+            "--split-from" | "--path" => {
+                let flag = args[i].clone();
+                i += 1;
+                let v = args.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("{flag} needs a value");
+                    std::process::exit(2);
+                });
+                if flag == "--path" {
+                    split_path = Some(v);
+                } else {
+                    split_from = Some(v);
+                }
+            }
             other => image = Some(other.to_string()),
         }
         i += 1;
     }
     let image = image.unwrap_or_else(|| {
         eprintln!(
-            "usage: cownfs-mkfs [--size 1G] IMAGE|s3://BUCKET/[ROOT/]VOLUME [--junction NAME]"
+            "usage: cownfs-mkfs [--size 1G] IMAGE|s3://BUCKET/[ROOT/]VOLUME [--junction NAME] \\
+             [--split-from VOLUME --path DIR]"
         );
         std::process::exit(2);
     });
@@ -73,8 +91,20 @@ fn main() {
         std::process::exit(2);
     }
     let blocks = size / 4096;
+    let split = match (split_from, split_path) {
+        (Some(v), Some(p)) => Some((v, p)),
+        (None, None) => None,
+        _ => {
+            eprintln!("--split-from and --path go together");
+            std::process::exit(2);
+        }
+    };
     if VolumeUri::is_volume_uri(&image) {
-        std::process::exit(make_volume(&image, blocks, junction.as_deref()));
+        std::process::exit(make_volume(&image, blocks, junction.as_deref(), split));
+    }
+    if split.is_some() {
+        eprintln!("--split-from needs an s3:// volume");
+        std::process::exit(2);
     }
     if junction.is_some() {
         eprintln!("--junction needs an s3:// volume");
@@ -101,7 +131,12 @@ fn main() {
 }
 
 /// Create the object volume `uri`; returns the exit code.
-fn make_volume(uri: &str, blocks: u64, junction: Option<&str>) -> i32 {
+fn make_volume(
+    uri: &str,
+    blocks: u64,
+    junction: Option<&str>,
+    split: Option<(String, String)>,
+) -> i32 {
     let parsed = match VolumeUri::parse(uri) {
         Ok(u) => u,
         Err(e) => {
@@ -116,8 +151,31 @@ fn make_volume(uri: &str, blocks: u64, junction: Option<&str>) -> i32 {
             return 1;
         }
     };
-    let created =
-        cownfs_object::create_volume(bucket.clone(), &parsed.root, &parsed.volume, "mkfs", blocks);
+    let created = match &split {
+        None => cownfs_object::create_volume(
+            bucket.clone(),
+            &parsed.root,
+            &parsed.volume,
+            "mkfs",
+            blocks,
+        ),
+        Some((src, path)) => cownfs_object::split::split_volume(
+            bucket.clone(),
+            &parsed.root,
+            src,
+            path,
+            &parsed.volume,
+            "mkfs",
+            blocks,
+        )
+        .map(|(fs, sink, st)| {
+            println!(
+                "split {src}:{path} (generation {}): {} dirs, {} files, {} symlinks, {} hard links, {} bytes",
+                st.source_generation, st.dirs, st.files, st.symlinks, st.hardlinks, st.bytes
+            );
+            (fs, sink)
+        }),
+    };
     let code = report_created(&parsed, blocks, created);
     if code != 0 {
         return code;

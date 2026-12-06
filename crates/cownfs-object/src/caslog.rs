@@ -56,6 +56,9 @@ pub trait CasLog: Send + Sync {
     /// Entry `gen`, or `None` if it does not exist.
     fn get(&self, gen: u64) -> io::Result<Option<Vec<u8>>>;
 
+    /// The generations at or after `from`, ascending.
+    fn generations(&self, from: u64) -> io::Result<Vec<u64>>;
+
     /// Delete every entry below `gen`, lowest first, stopping at the
     /// first failure, so the entries that remain always form a suffix
     /// of the log. Returns how many were deleted.
@@ -146,6 +149,10 @@ impl CasLog for ObjectCasLog {
 
     fn get(&self, gen: u64) -> io::Result<Option<Vec<u8>>> {
         self.bucket.get(&self.key(gen))
+    }
+
+    fn generations(&self, from: u64) -> io::Result<Vec<u64>> {
+        self.list_gens(from)
     }
 
     fn trim_below(&self, gen: u64) -> io::Result<u64> {

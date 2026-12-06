@@ -716,7 +716,12 @@ impl StateManager {
         let idx = Self::bucket_idx(clientid);
         let mut b = self.buckets[idx].lock().unwrap();
         if let Some(c) = b.clients.remove(&clientid) {
-            self.names.lock().unwrap().remove(&c.name);
+            // An imported client may share its name with another (see
+            // import_records): drop the name only if it is this one's.
+            let mut names = self.names.lock().unwrap();
+            if names.get(&c.name) == Some(&clientid) {
+                names.remove(&c.name);
+            }
         }
         b.opens.retain(|(cid, _), _| *cid != clientid);
         b.locks.retain(|(cid, _), _| *cid != clientid);
@@ -1431,6 +1436,81 @@ impl StateManager {
 
     /// Attach a persistent state WAL (§4.4 step 6). From this point, every
     /// log_append is also fsynced to the WAL.
+    /// All current state as records that rebuild it (plan phase 5b):
+    /// confirmed clients first, then their opens and locks. A planned
+    /// move stores these in the volume for the successor.
+    pub fn export_records(&self) -> Vec<StateLogRecord> {
+        let mut clients = Vec::new();
+        let mut rest = Vec::new();
+        for bucket in &self.buckets {
+            let b = bucket.lock().unwrap();
+            for (id, c) in &b.clients {
+                if c.confirmed {
+                    clients.push(StateLogRecord::ClientConfirmed {
+                        clientid: *id,
+                        verifier: c.verifier,
+                        name: c.name.clone(),
+                    });
+                }
+            }
+            for o in b.opens.values() {
+                rest.push(StateLogRecord::Open {
+                    clientid: o.clientid,
+                    owner: o.owner.clone(),
+                    file_ino: o.file_ino,
+                    share_access: o.share_access,
+                    share_deny: o.share_deny,
+                    stateid: o.stateid.clone(),
+                    seqid: o.seqid,
+                });
+            }
+            for l in b.locks.values() {
+                rest.push(StateLogRecord::Lock {
+                    clientid: l.clientid,
+                    owner: l.owner.clone(),
+                    file_ino: l.file_ino,
+                    offset: l.offset,
+                    length: l.length,
+                    locktype: l.locktype,
+                    stateid: l.stateid.clone(),
+                    seqid: l.seqid,
+                });
+            }
+        }
+        clients.extend(rest);
+        clients
+    }
+
+    /// Take over state another server exported ([`Self::export_records`]).
+    /// Its clientids and stateids carry that server's id, so they never
+    /// collide with ours. A client already known here under its name
+    /// keeps that registration; the imported one is added beside it.
+    /// Returns how many records were applied.
+    pub fn import_records(&self, records: &[StateLogRecord]) -> usize {
+        for r in records {
+            match r {
+                StateLogRecord::ClientConfirmed {
+                    clientid,
+                    verifier,
+                    name,
+                } if self.names.lock().unwrap().contains_key(name) => {
+                    let mut b = self.buckets[Self::bucket_idx(*clientid)].lock().unwrap();
+                    b.clients.insert(
+                        *clientid,
+                        ClientRecord {
+                            verifier: *verifier,
+                            name: name.clone(),
+                            confirmed: true,
+                            lease_expiry: Instant::now() + self.lease_duration,
+                        },
+                    );
+                }
+                _ => self.apply_record(r),
+            }
+        }
+        records.len()
+    }
+
     pub fn set_wal(&self, wal: crate::state_wal::StateWal) {
         *self.wal.lock().unwrap() = Some(wal);
     }
@@ -1843,5 +1923,31 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(sm.client_count(), 100);
+    }
+
+    /// Plan 5b: state exported by one server and imported by another
+    /// keeps its clientids and stateids; a client already registered
+    /// under the same name keeps its own registration.
+    #[test]
+    fn exported_state_moves_to_another_server() {
+        let a = StateManager::with_server_id(11);
+        let (cid, _) = a.setclientid([1; 8], b"c1".to_vec()).unwrap();
+        assert!(a.confirm(cid, [1; 8]));
+        let o = a.open(0, cid, b"o".to_vec(), 42, 3, 0, false).unwrap();
+        let recs = a.export_records();
+        assert_eq!(recs.len(), 2);
+
+        let b = StateManager::with_server_id(22);
+        let (own, _) = b.setclientid([2; 8], b"c1".to_vec()).unwrap();
+        assert!(b.confirm(own, [2; 8]));
+        assert_eq!(b.import_records(&recs), 2);
+        assert!(b.renew(cid), "imported client known");
+        assert!(b.renew(own), "own client kept");
+        assert_eq!(b.find_open(&o.stateid).map(|r| r.file_ino), Some(42));
+        b.close(&o.stateid, 1).unwrap();
+        // Removing the imported client leaves the other's name alone.
+        b.apply_record(&StateLogRecord::ClientExpired { clientid: cid });
+        let (again, _) = b.setclientid([2; 8], b"c1".to_vec()).unwrap();
+        assert_eq!(again, own);
     }
 }

@@ -17,7 +17,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::caslog::{CasError, CasLog, ObjectCasLog};
+use crate::caslog::{CasError, CasLog};
 use crate::keys::{validate_id, ClusterKeys, VolumeKeys};
 use crate::liveness::{Heartbeat, LivenessPolicy};
 use crate::manifest::ManifestLog;
@@ -126,13 +126,13 @@ impl Namespace {
 
 /// Append-only log of [`Namespace`] generations.
 pub struct NamespaceLog {
-    log: ObjectCasLog,
+    log: Box<dyn CasLog>,
 }
 
 impl NamespaceLog {
     pub fn new(bucket: Arc<dyn Bucket>, root: &str) -> io::Result<Self> {
         Ok(Self {
-            log: ObjectCasLog::new(bucket, ClusterKeys::new(root)?.ns_dir()),
+            log: crate::etcd::open_log(bucket, &ClusterKeys::new(root)?.ns_dir()),
         })
     }
 
@@ -255,13 +255,13 @@ impl Control {
 
 /// Append-only log of [`Control`] decisions.
 pub struct ControlLog {
-    log: ObjectCasLog,
+    log: Box<dyn CasLog>,
 }
 
 impl ControlLog {
     pub fn new(bucket: Arc<dyn Bucket>, root: &str) -> io::Result<Self> {
         Ok(Self {
-            log: ObjectCasLog::new(bucket, ClusterKeys::new(root)?.ctl_dir()),
+            log: crate::etcd::open_log(bucket, &ClusterKeys::new(root)?.ctl_dir()),
         })
     }
 

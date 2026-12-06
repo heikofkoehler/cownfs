@@ -28,6 +28,7 @@
 
 pub mod bucket;
 pub mod caslog;
+pub mod etcd;
 pub mod gc;
 pub mod keys;
 pub mod liveness;
@@ -39,11 +40,13 @@ pub mod replica;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod segment;
+pub mod split;
 pub mod uri;
 pub mod volume;
 
 pub use bucket::{Bucket, CreateError};
 pub use caslog::{CasError, CasLog, ObjectCasLog};
+pub use etcd::{open_log, set_log_backend, EtcdCasLog, EtcdConfig};
 pub use gc::GcPolicy;
 pub use keys::{ClusterKeys, VolumeKeys};
 pub use liveness::{acquire_volume, acquire_volume_unless, LivenessPolicy, NodeLease};

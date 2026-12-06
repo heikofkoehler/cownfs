@@ -13,6 +13,8 @@
 #                           referrals, a planned move under I/O, a
 #                           whole-cluster restart (plan phase 4)
 #   e2e/run.sh --namespace-only   the namespace tests alone
+#   e2e/run.sh --etcd       with --namespace: every log in etcd and segments
+#                           written without conditional PUTs (plan phase 5a)
 #   e2e/run.sh --keep       leave the stack up afterwards (mount from host on :22049)
 #
 # Needs Docker with privileged containers and an NFS-capable kernel
@@ -28,6 +30,7 @@ for a in "$@"; do
     --cluster-only) CLUSTER=1; BASE=0 ;;
     --namespace) NS=1 ;;
     --namespace-only) NS=1; BASE=0 ;;
+    --etcd)   export COWNFS_ETCD=http://etcd:2379 COWNFS_S3_CONDITIONAL=0 ;;
     --keep)   KEEP=1 ;;
     *) echo "unknown arg $a"; exit 2 ;;
   esac
@@ -360,6 +363,8 @@ if [[ $NS -eq 1 ]]; then
   step "ns: $FREE serves vol2" wait_ns_owner vol2 30 "$B_OWNER"
   echo "planned move took $((SECONDS - MOVED)) s"
   step "ns: move faster than T + margin" test $((SECONDS - MOVED)) -lt 6
+  step "ns: NFS state handed over, no grace (plan 5b)" bash -c \
+    "${NDC[*]} logs --no-log-prefix $FREE | grep 'state records, no grace period'"
   wait $LEDGER; echo "ledger writer exit: $? (Linux 4.0 client on a moved volume, recorded)"
   step "ns: acknowledged writes on the new owner" \
     nsclient "$FREE" -e COWNFS_SUBDIR=b client-b ledger-verify mv-$RUN
@@ -378,7 +383,30 @@ if [[ $NS -eq 1 ]]; then
   step "ns: /a intact after restart" nsclient ns-1 -e COWNFS_SUBDIR=a client-a verify ra-$RUN
   step "ns: /b intact after restart" nsclient ns-1 -e COWNFS_SUBDIR=b client-b verify rb-$RUN
 
-  for v in vol1 vol2; do
+  # Split (plan 5c): /a/proj becomes a volume of its own at /c, placed on
+  # the node that is free, and reached through a referral.
+  step "ns: write /a/proj" nsclient ns-1 -e COWNFS_SUBDIR=a/proj client-a write sp-$RUN
+  sleep 3   # the owner's txg commits it; the split copies the newest commit
+  step "ns: split /a/proj into vol3 at /c" "${NDC[@]}" run --rm --no-deps --entrypoint cownfs-mkfs \
+    ns-1 "s3://cownfs-test/ns-$RUN/vol3" --split-from vol1 --path /proj --junction c
+  step "ns: vol3 placed" wait_ns_owner vol3 60
+  step "ns: /c holds the split tree (through ns-1)" \
+    nsclient ns-1 -e COWNFS_SUBDIR=c client-b verify sp-$RUN
+  step "ns: /a/proj still there" nsclient ns-1 -e COWNFS_SUBDIR=a/proj client-b verify sp-$RUN
+
+  if [[ -n "${COWNFS_ETCD:-}" ]]; then
+    # Logs in etcd, none in the bucket.
+    step "ns(etcd): manifests in etcd" bash -c "
+      n=\$(${NDC[*]} exec -T etcd etcdctl get --prefix --keys-only cownfs/ns-$RUN/ | grep -c /manifest/)
+      echo \"\$n manifest keys\"; [[ \$n -ge 2 ]]"
+    step "ns(etcd): no log objects in the bucket" bash -c "
+      out=\$(${NDC[*]} run --rm --no-deps rustfs-init -fsS --aws-sigv4 aws:amz:us-east-1:s3 \
+        --user minioadmin:minioadmin 'http://rustfs:9000/cownfs-test?list-type=2&prefix=ns-$RUN/')
+      keys=\$(grep -o '<Key>[^<]*' <<<\"\$out\" | sed 's/<Key>//')
+      echo \"\$(wc -l <<<\"\$keys\") objects\"; ! grep -E '/(manifest|ns|ctl)/' <<<\"\$keys\""
+  fi
+
+  for v in vol1 vol2 vol3; do
     step "ns: fsck $v clean" bash -c "
       out=\$(${NDC[*]} run --rm --no-deps --entrypoint cownfs-fsck ns-1 s3://cownfs-test/ns-$RUN/$v)
       rc=\$?; echo \"\$out\"; [[ \$rc -eq 0 ]] && grep -q '^log: .* OK' <<<\"\$out\""

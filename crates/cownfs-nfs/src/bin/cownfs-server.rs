@@ -278,7 +278,12 @@ fn main() {
             grace_period_secs,
             txg_interval_ms,
             admin_addr: admin_arg,
-            server_id,
+            // Only an explicit --server-id: see run_cluster.
+            server_id: if server_id_arg.is_some() {
+                server_id
+            } else {
+                0
+            },
         });
     }
     let image = std::path::Path::new(positional[0]);
@@ -821,6 +826,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         address_of,
     };
     let mut shared = server::Shared::new(cownfs_nfs::cluster::placeholder_fs());
+    // 0: ClusterAgent picks a random one (see there).
     shared.set_server_id(a.server_id);
     let agent_cell: Arc<OnceLock<Arc<cownfs_nfs::cluster::ClusterAgent>>> =
         Arc::new(OnceLock::new());
