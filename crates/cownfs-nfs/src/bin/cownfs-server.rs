@@ -15,7 +15,7 @@ use cownfs_nfs::server;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: cownfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] <image|s3://bucket/[root/]volume> [addr]");
+        eprintln!("usage: cownfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
         std::process::exit(1);
     }
     let read_only = args.iter().any(|a| a == "--read-only");
@@ -230,6 +230,7 @@ fn main() {
                 && *a != "--stale-margin-ms"
                 && *a != "--force-takeover"
                 && *a != "--admin-addr"
+                && *a != "--cluster"
         })
         .collect();
     // Remove the option values from positionals.
@@ -266,6 +267,20 @@ fn main() {
         .cloned()
         .cloned()
         .unwrap_or_else(|| "127.0.0.1:2049".into());
+    if args.iter().any(|a| a == "--cluster") {
+        // Plan phase 4: a node of the cluster at s3://bucket/root.
+        run_cluster(&ClusterArgs {
+            uri: positional[0].clone(),
+            addr,
+            node_id,
+            liveness,
+            gc_delay_secs,
+            grace_period_secs,
+            txg_interval_ms,
+            admin_addr: admin_arg,
+            server_id,
+        });
+    }
     let image = std::path::Path::new(positional[0]);
     let volume_uri = if cownfs_object::VolumeUri::is_volume_uri(positional[0]) {
         Some(
@@ -668,14 +683,7 @@ fn open_object_volume(
         eprintln!("error: connect {uri}: {e}");
         std::process::exit(1);
     });
-    let node = node_id.map(str::to_string).unwrap_or_else(|| {
-        std::fs::read_to_string("/etc/hostname")
-            .ok()
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty())
-            .or_else(|| std::env::var("HOSTNAME").ok())
-            .unwrap_or_else(|| "cownfs".to_string())
-    });
+    let node = node_id.map(str::to_string).unwrap_or_else(default_node);
     if read_only {
         // A read replica: pins what it serves, follows the log.
         return match cownfs_object::open_replica(bucket, &uri.root, &uri.volume, &node) {
@@ -712,6 +720,7 @@ fn open_object_volume(
                 cownfs_object::liveness::Free::NoHeartbeat => "owner never beat",
                 cownfs_object::liveness::Free::Stopped => "owner stopped",
                 cownfs_object::liveness::Free::Stale => "owner's heartbeat went still",
+                cownfs_object::liveness::Free::NotHeld => "owner restarted without it",
             };
             (fs, sink, why)
         })
@@ -742,4 +751,131 @@ fn open_object_volume(
             std::process::exit(1);
         }
     }
+}
+
+/// This node's id when `--node-id` is not given: the hostname.
+fn default_node() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "cownfs".to_string())
+}
+
+struct ClusterArgs {
+    uri: String,
+    addr: String,
+    node_id: Option<String>,
+    liveness: cownfs_object::LivenessPolicy,
+    gc_delay_secs: Option<u64>,
+    grace_period_secs: u64,
+    txg_interval_ms: u64,
+    admin_addr: Option<String>,
+    server_id: u32,
+}
+
+/// Serve as a node of the cluster at `s3://bucket/root` (plan phase 4):
+/// the namespace root, plus the volume the controller assigns to this
+/// node. Exits 0 after handing its volume off (planned move) and 3 when
+/// fenced; a supervisor restarts it as a fresh node.
+fn run_cluster(a: &ClusterArgs) -> ! {
+    use std::sync::{Arc, OnceLock};
+    let parsed = cownfs_object::VolumeUri::parse(&format!("{}/_", a.uri.trim_end_matches('/')))
+        .unwrap_or_else(|e| {
+            eprintln!("error: --cluster {}: {e}", a.uri);
+            std::process::exit(2);
+        });
+    let bucket = cownfs_object::uri::connect(&parsed).unwrap_or_else(|e| {
+        eprintln!("error: connect {}: {e}", a.uri);
+        std::process::exit(1);
+    });
+    let node = a.node_id.clone().unwrap_or_else(default_node);
+    let gc = a.gc_delay_secs.map(|secs| {
+        let d = std::time::Duration::from_secs(secs);
+        cownfs_object::GcPolicy {
+            min_delay: d,
+            orphan_scan_interval: d,
+            manifest_min_age: d,
+            ..cownfs_object::GcPolicy::default()
+        }
+    });
+    // Clients reach a node by its address on the clients' network; the
+    // node id resolves to it here (fs_locations carries no port: 2049).
+    let address_of = Arc::new(|n: &str| {
+        use std::net::ToSocketAddrs;
+        (n, 2049)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.find(|s| s.is_ipv4()))
+            .map(|s| s.ip().to_string())
+            .unwrap_or_else(|| n.to_string())
+    });
+    let cfg = cownfs_nfs::cluster::ClusterConfig {
+        bucket,
+        root: parsed.root.clone(),
+        node: node.clone(),
+        liveness: a.liveness.clone(),
+        gc,
+        grace: std::time::Duration::from_secs(a.grace_period_secs),
+        address_of,
+    };
+    let mut shared = server::Shared::new(cownfs_nfs::cluster::placeholder_fs());
+    shared.set_server_id(a.server_id);
+    let agent_cell: Arc<OnceLock<Arc<cownfs_nfs::cluster::ClusterAgent>>> =
+        Arc::new(OnceLock::new());
+    let cell = Arc::clone(&agent_cell);
+    let agent = cownfs_nfs::cluster::ClusterAgent::new(cfg, &mut shared, move |ev| {
+        use cownfs_nfs::cluster::AgentEvent;
+        match ev {
+            AgentEvent::Acquired { volume, name, why } => {
+                eprintln!("serving volume {volume} at /{name} ({why})")
+            }
+            AgentEvent::Note(m) => eprintln!("{m}"),
+            AgentEvent::Released { volume, to } => {
+                eprintln!("handed volume {volume} off to '{to}'; exiting");
+                let cell = Arc::clone(&cell);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    if let Some(agent) = cell.get() {
+                        let _ = agent.lease().stop();
+                    }
+                    std::process::exit(0);
+                });
+            }
+            AgentEvent::Fenced { volume } => {
+                eprintln!("fenced: another node took volume {volume} over; exiting");
+                std::process::exit(3);
+            }
+        }
+    })
+    .unwrap_or_else(|e| {
+        eprintln!("error: join cluster {} as '{node}': {e}", a.uri);
+        std::process::exit(1);
+    });
+    let _ = agent_cell.set(Arc::clone(&agent));
+    eprintln!(
+        "cluster {} node '{node}': serving the namespace on {}",
+        a.uri, a.addr
+    );
+    shared.set_txg_interval_ms(a.txg_interval_ms);
+    let metrics_addr = a.admin_addr.clone().or_else(|| {
+        let mut parts = a.addr.rsplitn(2, ':');
+        let port: u16 = parts.next().unwrap().parse().unwrap_or(2049);
+        let host = parts.next().unwrap_or("127.0.0.1");
+        port.checked_add(1000).map(|p| format!("{host}:{p}"))
+    });
+    if let Some(m) = metrics_addr {
+        let s = shared.clone();
+        std::thread::spawn(move || {
+            let _ = server::serve_metrics(&m, &s);
+        });
+    }
+    agent.spawn();
+    if let Err(e) = server::serve(&a.addr, shared) {
+        eprintln!("server error: {e:?}");
+        std::process::exit(1);
+    }
+    let _ = agent.lease().stop();
+    std::process::exit(0);
 }

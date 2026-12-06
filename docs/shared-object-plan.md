@@ -1,6 +1,6 @@
 # Shared object storage — implementation phases
 
-Date: 2026-12-05. Status: agreed. 1a–1e, 2a and 2b merged; 2c and phase 3 in review.
+Date: 2026-12-05. Status: agreed. 1a–1e, 2a–2c and 3 merged; phase 4 in review; phase 5 in progress.
 
 Plan for [shared-object-design.md](shared-object-design.md). Each item below is
 one reviewable PR. Design phase 1 ("volume format") is too large for one
@@ -189,4 +189,53 @@ granularity expected now, to be refined when we get there.
 - **4 Global namespace**: 4a volume id in filehandles + `NFS4ERR_MOVED`
   from any node; 4b namespace log + controller/placement; 4c per-volume
   grace; referral / planned-move / whole-cluster-restart e2e.
+  - 4a: filehandles already carried the volume uuid (`[magic][fs
+    uuid][inode][gen]`). In cluster mode (`cownfs-server --cluster
+    s3://bucket/root`) every node serves one synthetic root (handle
+    magic `CWNS` + a namespace id derived from the cluster root, the
+    same on every node) listing a junction per volume. The junction of
+    the volume a node owns leads into it (LOOKUPP from its root leads
+    back). Any other junction, and any handle of a volume the node does
+    not serve, is an absent filesystem (RFC 7530 §8.4.3): LOOKUP and
+    PUTFH succeed, GETATTR of `fsid`/`fs_locations`/`mounted_on_fileid`
+    answers the owner and `/<junction>`, every other op returns
+    `NFS4ERR_MOVED`. That is the sequence the Linux client follows. The
+    root is read-only. `FATTR4_FS_LOCATIONS` was 32 (mimetype); it is
+    24, encoded in attribute order. `NFS4ERR_MOVED` was 87; it is
+    10019 (Linux mapped 87 to EREMOTEIO). What the Linux client needs
+    to follow a referral: `fl_root` naming the junction (`/a`), a
+    GETATTR that asks for its whole attribute set plus `fs_locations`
+    answered with just the absent-filesystem attributes (as knfsd
+    does), and `NFS4ERR_DELAY` on LOOKUP, not on that GETATTR, while
+    no owner is known (the client retries only the former).
+  - 4b as `cownfs_object::namespace` and `cownfs_nfs::cluster`.
+    `cluster/ns/<gen>` holds the junction table (`cownfs-mkfs
+    --junction NAME`), `cluster/ctl/<gen>` the controller's decisions.
+    Every node runs the controller step each heartbeat; only the
+    controller (or a node replacing a dead one) appends. Placement:
+    at most one volume per node; keep assignments to live nodes, else
+    prefer the volume's current owner, else the first free live node.
+    A node's agent takes over the volume assigned to it (waiting like a
+    standby, giving up if it is reassigned meanwhile), swaps it in for
+    a placeholder, and hands it off when it is assigned elsewhere
+    (`POST /move?volume=V&to=N` on any node's admin port). A node that
+    handed off or was fenced exits and restarts fresh. Referrals name
+    the manifest's owner (or successor) if its heartbeat is live,
+    resolved to an address; otherwise clients get `NFS4ERR_DELAY`.
+  - 4c: the grace period starts when a node takes a volume over, and
+    the stale-read bound applies to the volume only (the root is
+    always served). Whole-cluster restart needs nothing extra: the
+    controller log keeps assignments, a node that owned a volume takes
+    it back as a restart, others wait `T + margin`. Heartbeats list the
+    volumes the process holds: a live owner whose heartbeat does not
+    list the volume (it restarted and was placed elsewhere) frees it at
+    once; without this the new assignee waited forever for a heartbeat
+    that never stops. Safe because a volume is served only after a
+    liveness round confirmed its head, which fences a node that had not
+    listed it yet.
+  - Tests: `p71_cluster_namespace` (in-process nodes on a memory bucket:
+    root listing, own junction, referral, foreign handles, planned move
+    without waiting, whole-cluster restart) and `e2e/run.sh
+    --namespace` (three nodes, the Linux client walking referrals, a
+    move under a write ledger, restart in another order, fsck).
 - **5 Optional**: etcd `CasLog`, state log in the volume, volume split.

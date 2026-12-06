@@ -179,6 +179,7 @@ fn owner_is_fenced_by_takeover() {
         owner_log.create(&g1).unwrap();
 
         let start = Barrier::new(2);
+        let trying = std::sync::atomic::AtomicBool::new(false);
         let (owner_last, taken) = std::thread::scope(|s| {
             let owner = s.spawn(|| {
                 start.wait();
@@ -187,8 +188,16 @@ fn owner_is_fenced_by_takeover() {
                     // Commit once per short transaction-group interval,
                     // as the server does; a tight loop would starve the
                     // taker forever (it reads the head, then loses).
+                    // Once the taker is trying, commit no faster than it
+                    // can read the head on a real store (a RustFS head
+                    // read in CI takes longer than 2 ms).
                     assert!(last.generation < 5_000, "taker never won");
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    let pause = if trying.load(std::sync::atomic::Ordering::SeqCst) {
+                        50
+                    } else {
+                        2
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(pause));
                     let mut next = last.next();
                     next.next_block = last.next_block + 3;
                     next.change_counter = last.change_counter + 1;
@@ -206,6 +215,7 @@ fn owner_is_fenced_by_takeover() {
                 while log.head(0).unwrap().unwrap().generation < 5 {
                     std::thread::yield_now();
                 }
+                trying.store(true, std::sync::atomic::Ordering::SeqCst);
                 loop {
                     match log.take_over("taker") {
                         Ok(m) => return m,

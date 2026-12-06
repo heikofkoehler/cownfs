@@ -18,7 +18,12 @@
 #                                  not answer without xclient/<tag> (written
 #                                  on the new owner): errors are fine
 #
-# Env: COWNFS_SERVER (default cownfs), COWNFS_PORT (2049), MOUNT_OPTS (extra).
+#   run-client.sh ns-list <name>...  the mounted root lists exactly these
+#                                  names, each a filesystem of its own
+#
+# Env: COWNFS_SERVER (default cownfs), COWNFS_PORT (2049), MOUNT_OPTS (extra),
+# COWNFS_SUBDIR: work under this directory of the mount (a junction of a
+# cluster namespace, possibly served by another node: a referral).
 set -uo pipefail
 
 SERVER=${COWNFS_SERVER:-cownfs}
@@ -31,6 +36,7 @@ case "${1:-}" in
                            OPTS="${OPTS/retrans=3/retrans=1}" ;;
 esac
 MNT=/mnt/cownfs
+BASE="$MNT${COWNFS_SUBDIR:+/$COWNFS_SUBDIR}"
 NAME=${CLIENT_NAME:-$(hostname)}
 PASS=0; FAIL=0
 
@@ -59,7 +65,7 @@ finish() {
 
 # ---------------------------------------------------------------------------
 smoke() {
-  local R="$MNT/smoke-$NAME-$$"
+  local R="$BASE/smoke-$NAME-$$"
   check "mkdir -p nested" mkdir -p "$R/a/b/c"
   check "small file write/read" bash -c "echo hello-cownfs > '$R/a/hello' && [[ \$(cat '$R/a/hello') == hello-cownfs ]]"
   check "append" bash -c "echo more >> '$R/a/hello' && [[ \$(wc -l < '$R/a/hello') -eq 2 ]]"
@@ -91,7 +97,7 @@ smoke() {
 # ---------------------------------------------------------------------------
 # Deterministic tree: N files of varying size; manifest holds sha256 sums.
 write_tree() {
-  local tag=$1 D="$MNT/xclient/$1"
+  local tag=$1 D="$BASE/xclient/$1"
   mkdir -p "$D"
   local n=${XCLIENT_FILES:-200}
   for i in $(seq 1 "$n"); do
@@ -104,7 +110,7 @@ write_tree() {
 }
 
 verify_tree() {
-  local tag=$1 D="$MNT/xclient/$1"
+  local tag=$1 D="$BASE/xclient/$1"
   remount
   check "manifest for xclient/$tag visible" test -s "$D/MANIFEST.sha256"
   check "xclient/$tag contents match manifest" bash -c "cd '$D' && sha256sum --quiet -c MANIFEST.sha256"
@@ -112,7 +118,7 @@ verify_tree() {
 
 # ---------------------------------------------------------------------------
 run_fio() {
-  local D="$MNT/fio-$NAME"
+  local D="$BASE/fio-$NAME"
   mkdir -p "$D"
   # Fixed block size and one pass: with variable sizes and time_based
   # looping, later passes overwrite blocks at different sizes and fio's
@@ -125,17 +131,17 @@ run_fio() {
 }
 
 fill() {
-  mkdir -p "$MNT/fill"
-  check "fill $1 with $2 MiB" bash -c "dd if=/dev/urandom of='$MNT/fill/$1' bs=1M count=$2 status=none && sync"
+  mkdir -p "$BASE/fill"
+  check "fill $1 with $2 MiB" bash -c "dd if=/dev/urandom of='$BASE/fill/$1' bs=1M count=$2 status=none && sync"
 }
 
 remove() {
-  check "remove $1" bash -c "rm -rf '$MNT/fill/$1' '$MNT/xclient/$1' && sync"
+  check "remove $1" bash -c "rm -rf '$BASE/fill/$1' '$BASE/xclient/$1' && sync"
 }
 
 # Best effort: the server may be fenced and exit mid-request.
 poke() {
-  local f="$MNT/poke-$1"
+  local f="$BASE/poke-$1"
   timeout -k 5 30 bash -c "echo poke > '$f' && sync '$f'" 2>/dev/null
   log "poke $1 returned $? (ignored)"
   umount -l "$MNT" 2>/dev/null || true
@@ -145,7 +151,7 @@ poke() {
 # Records: rec-<n> holds "<tag> <n> <random>"; the ledger line is
 # "<n> <sha256 of the content>", written only after fsync succeeded.
 ledger() {
-  local tag=$1 secs=$2 D="$MNT/ledger/$1" L="/ledger/$1" n=0 fails=0
+  local tag=$1 secs=$2 D="$BASE/ledger/$1" L="/ledger/$1" n=0 fails=0
   mkdir -p "$D" || { log "mkdir failed"; exit 1; }
   : > "$L"
   local end=$((SECONDS + secs))
@@ -166,7 +172,7 @@ ledger() {
 }
 
 ledger_verify() {
-  local tag=$1 D="$MNT/ledger/$1" L="/ledger/$1" bad=0 n=0
+  local tag=$1 D="$BASE/ledger/$1" L="/ledger/$1" bad=0 n=0
   [[ -s "$L" ]] || { fail "ledger $tag is empty"; finish; }
   while read -r i sum; do
     n=$((n + 1))
@@ -175,9 +181,27 @@ ledger_verify() {
   check "all $n acknowledged records of ledger $tag present ($bad lost)" test "$bad" -eq 0
 }
 
+# The namespace root lists exactly the given junctions, and each is the
+# root of another filesystem (the kernel mounts it when walked into,
+# following a referral if another node serves it).
+ns_list() {
+  local want got
+  want=$(printf '%s\n' "$@" | sort | tr '\n' ' ')
+  got=$(ls -1 "$MNT" | sort | tr '\n' ' ')
+  check "root lists: $want" test "$got" == "$want"
+  local root_dev; root_dev=$(stat -c %d "$MNT")
+  for j in "$@"; do
+    local dev; dev=$(timeout -k 5 60 stat -c %d "$MNT/$j/." 2>/dev/null)
+    check "/$j is a filesystem of its own (dev $dev, root $root_dev)" \
+      test -n "$dev" -a "$dev" != "$root_dev"
+  done
+  log "mounts: $(grep " $MNT" /proc/mounts | awk '{print $1" "$2}' | tr '\n' ';')"
+  finish
+}
+
 probe_stale() {
   local out
-  out=$(timeout -k 5 30 stat "$MNT/xclient/$1/MANIFEST.sha256" 2>&1); local rc=$?
+  out=$(timeout -k 5 30 stat "$BASE/xclient/$1/MANIFEST.sha256" 2>&1); local rc=$?
   log "probe: rc=$rc ${out%%$'\n'*}"
   umount -l "$MNT" 2>/dev/null || true
   # Stale means: the server answered, and without the new tree.
@@ -199,6 +223,7 @@ do_mount
 log "mounted ${SERVER}:/ (${OPTS})"
 case "${1:-smoke}" in
   smoke)  smoke ;;
+  ns-list) shift; ns_list "$@" ;;
   write)  write_tree "${2:?tag}" ;;
   verify) verify_tree "${2:?tag}" ;;
   fio)    run_fio ;;

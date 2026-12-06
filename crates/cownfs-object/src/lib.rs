@@ -33,6 +33,7 @@ pub mod keys;
 pub mod liveness;
 pub mod manifest;
 pub mod mem;
+pub mod namespace;
 pub mod pins;
 pub mod replica;
 #[cfg(feature = "s3")]
@@ -45,7 +46,7 @@ pub use bucket::{Bucket, CreateError};
 pub use caslog::{CasError, CasLog, ObjectCasLog};
 pub use gc::GcPolicy;
 pub use keys::{ClusterKeys, VolumeKeys};
-pub use liveness::{acquire_volume, LivenessPolicy, NodeLease};
+pub use liveness::{acquire_volume, acquire_volume_unless, LivenessPolicy, NodeLease};
 pub use manifest::{CommitError, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};
 pub use replica::{open_replica, ReadReplica};
