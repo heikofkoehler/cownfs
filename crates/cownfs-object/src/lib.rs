@@ -28,6 +28,7 @@
 
 pub mod bucket;
 pub mod caslog;
+pub mod gc;
 pub mod keys;
 pub mod manifest;
 pub mod mem;
@@ -39,6 +40,7 @@ pub mod volume;
 
 pub use bucket::{Bucket, CreateError};
 pub use caslog::{CasError, CasLog, ObjectCasLog};
+pub use gc::GcPolicy;
 pub use keys::{ClusterKeys, VolumeKeys};
 pub use manifest::{CommitError, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};

@@ -84,4 +84,13 @@ pub trait VolumeSink: Send + Sync {
     /// device `sync` succeeded, so every block the state references is
     /// durable. Generation 1 creates the volume.
     fn commit(&self, state: &VolumeState) -> Result<(), SinkError>;
+
+    /// Whether a commit is worth making although nothing is dirty:
+    /// garbage collection advances one step per generation, so an idle
+    /// volume with GC work pending still has to commit now and then.
+    /// `deferred_pending` says the deferred-free queues are not empty.
+    fn wants_commit(&self, deferred_pending: bool) -> bool {
+        let _ = deferred_pending;
+        false
+    }
 }

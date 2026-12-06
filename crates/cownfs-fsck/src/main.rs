@@ -139,7 +139,7 @@ fn check_volume(uri: &str, generation: Option<u64>) -> i32 {
         }
     };
     let (fs, m) = match cownfs_object::open_volume_read_only(
-        bucket,
+        bucket.clone(),
         &parsed.root,
         &parsed.volume,
         generation,
@@ -161,13 +161,43 @@ fn check_volume(uri: &str, generation: Option<u64>) -> i32 {
         m.logical_size_blocks,
         m.seg_live.len(),
     );
+    println!(
+        "gc: dead_segments={} deletion_list={}",
+        m.dead_segments.len(),
+        m.gc_intent.keys.len(),
+    );
+    let keys = cownfs_object::VolumeKeys::new(&parsed.root, &parsed.volume).expect("parsed");
+    let mut healthy = true;
+    match cownfs_object::gc::audit_segments(bucket.as_ref(), &keys, &m) {
+        Ok(a) => {
+            println!(
+                "segments: objects={} live={} pending_gc={} unreferenced={}",
+                a.objects,
+                a.live,
+                a.pending,
+                a.unreferenced.len(),
+            );
+            if !a.missing.is_empty() {
+                println!("MISSING SEGMENTS: {:?}", a.missing);
+                healthy = false;
+            }
+        }
+        Err(e) => {
+            println!("SEGMENT LISTING FAILED: {e}");
+            healthy = false;
+        }
+    }
     match fs.check() {
         Ok(rep) => {
             println!(
                 "trees OK: meta_blocks={} data_blocks={} allocated_blocks={}",
                 rep.meta_blocks, rep.data_blocks, rep.allocated_blocks,
             );
-            0
+            if healthy {
+                0
+            } else {
+                1
+            }
         }
         Err(e) => {
             println!("CHECK FAILED: {e}");

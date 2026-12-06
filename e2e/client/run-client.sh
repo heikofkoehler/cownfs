@@ -5,6 +5,8 @@
 #   run-client.sh write  <tag>     write a tree under /xclient/<tag> + manifest
 #   run-client.sh verify <tag>     remount and verify /xclient/<tag> against its manifest
 #   run-client.sh fio              fio random read/write with data verification
+#   run-client.sh fill <tag> <MiB> write one file of random data, then sync
+#   run-client.sh remove <tag>     remove what write/fill created under <tag>
 #   run-client.sh poke <tag>       write one file and fsync it, give up after 30s
 #                                  (makes a fenced server attempt a commit)
 #
@@ -111,6 +113,15 @@ run_fio() {
   rm -rf "$D"
 }
 
+fill() {
+  mkdir -p "$MNT/fill"
+  check "fill $1 with $2 MiB" bash -c "dd if=/dev/urandom of='$MNT/fill/$1' bs=1M count=$2 status=none && sync"
+}
+
+remove() {
+  check "remove $1" bash -c "rm -rf '$MNT/fill/$1' '$MNT/xclient/$1' && sync"
+}
+
 # Best effort: the server may be fenced and exit mid-request.
 poke() {
   local f="$MNT/poke-$1"
@@ -128,6 +139,8 @@ case "${1:-smoke}" in
   verify) verify_tree "${2:?tag}" ;;
   fio)    run_fio ;;
   poke)   poke "${2:?tag}" ;;
+  fill)   fill "${2:?tag}" "${3:?MiB}" ;;
+  remove) remove "${2:?tag}" ;;
   *) log "unknown mode $1"; exit 2 ;;
 esac
 finish

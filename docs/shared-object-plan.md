@@ -1,6 +1,6 @@
 # Shared object storage — implementation phases
 
-Date: 2026-12-05. Status: agreed. 1a–1d merged; 1e in review.
+Date: 2026-12-05. Status: agreed. 1a–1d merged; 1e and 2a in review.
 
 Plan for [shared-object-design.md](shared-object-design.md). Each item below is
 one reviewable PR. Design phase 1 ("volume format") is too large for one
@@ -108,6 +108,20 @@ granularity expected now, to be refined when we get there.
 - **2 GC and pins**: 2a deletion list in manifest + segment GC + orphan
   cleanup; 2b pins + read replicas following the log; 2c compaction
   (sparse segments + override table). e2e "space reclamation".
+  - 2a done as `cownfs_object::gc`. Manifests carry `dead_segments`
+    (segno, generation and time of death); a dead segment moves to the
+    `gc_intent` deletion list after `min_generations` (≥ 2) and
+    `min_delay`, is deleted after that manifest commits, and leaves the
+    list in a later commit only once its delete succeeded, so a new
+    owner resumes it. Orphans: older-epoch segments the epoch map does
+    not use, deleted once seen for the delay; newer epochs are never
+    touched. Old manifests are trimmed lowest first behind
+    `keep_manifests` and `manifest_min_age`; an owner that has not
+    committed for half that age verifies its previous generation still
+    exists after each create, so a stalled owner cannot reuse a trimmed
+    generation. An idle volume commits (rate-limited) while GC work is
+    due. fsck audits segment objects against the manifest. The server
+    runs the sweeps in a background thread (`--gc-delay-secs` for tests).
 - **3 Multi-node**: 3a heartbeats + stale-read bound `T`; 3b takeover +
   planned moves; 3c `--cluster` e2e (3 nodes, kill/pause/partition,
   ledger check).
