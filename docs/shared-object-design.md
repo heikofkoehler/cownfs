@@ -90,7 +90,8 @@ generation. S3 listing is strongly consistent.
 
 ### Commit
 
-1. Upload new segments (parallel PUTs, bounded concurrency).
+1. Upload new segments (parallel PUTs, bounded concurrency, each with
+   create-if-absent; see Fault model).
 2. Create `manifest/<gen+1>` with create-if-absent.
 3. On success the transaction group is durable. On "already exists",
    the node has been replaced: stop serving the volume, drop dirty
@@ -290,6 +291,74 @@ planned move skips `T` and the margin entirely.
 - Client behavior during failover is untested (see Limits and risks).
 - Loss or corruption of objects by the store itself. Parent-stored
   checksums detect it; recovery would come from replication or backup.
+
+## Fault model
+
+The design tolerates **crash and partition faults by honest nodes**:
+nodes that crash, stall, lose connectivity or act on stale
+information, but run correct code. It does not defend against a buggy
+or malicious node that holds bucket credentials.
+
+A node does not have to cooperate, or even know it was replaced, to
+be stopped from committing. That part is enforced by the store.
+
+### Enforced by the store, no cooperation needed
+
+- **Commits.** A stale node's commit is rejected because the
+  generation it tries to create already exists.
+- **Stray segment uploads.** A fenced node can keep uploading. The
+  segments land under its old epoch, nothing references them, and the
+  current owner's GC deletes them after the delay.
+- **Late deletes.** A stale node finishing a deletion pass is
+  harmless: block numbers are never reused, so anything dead in its
+  last committed manifest stays dead.
+- **Controller mistakes.** Two nodes assigned the same volume race on
+  the conditional create; exactly one wins.
+
+### Relies on the node running correct code
+
+- **Stale reads.** A replaced owner stops serving reads because its
+  own timer says so. A node whose clock stalls or drifts badly could
+  serve old data past `T`.
+- **Write-once.** Segment keys avoid collisions by naming. Without the
+  hardening below, nothing stops a faulty node from overwriting or
+  deleting any object; deletes are never conditional.
+- **Manifest contents.** The store checks only that the generation is
+  new. It does not check that the writer was assigned the volume or
+  that the tree roots are valid. A buggy node can win a generation and
+  commit a bad tree.
+- **Unique node ids.** Two processes sharing a node id break the
+  restart shortcut in Crash handling.
+
+### Hardening
+
+Adopted as part of the design, because they are cheap:
+
+1. **Conditional create on every upload**, segments included, so an
+   overwrite fails even from a faulty node. Where the store allows it,
+   a bucket policy requires the condition (S3 supports this), so the
+   rule does not depend on the client code. A retried upload that
+   finds its own segment already present (the first attempt succeeded
+   but the reply was lost) verifies the checksum and treats it as
+   success.
+2. **Split credentials.** Serving nodes have no delete permission. A
+   separate GC role, run by the owner under different credentials or
+   as a separate process, does all deleting.
+
+Optional, for deployments that want more:
+
+3. **Versioning or Object Lock** on the manifest prefix, so a bad
+   commit or a wrongful delete can be rolled back.
+4. **Validation on takeover.** A new owner runs a bounded check of the
+   manifest it inherits (roots readable, checksums match, epoch and
+   generation consistent) before serving.
+
+### Out of scope
+
+Protection against a malicious node. That would need signed manifests
+and per-volume credentials issued at assignment time, so that the
+store or the readers can reject a commit from a node that was not
+assigned the volume.
 
 ## Where metadata lives
 
