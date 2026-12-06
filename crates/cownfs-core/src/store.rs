@@ -776,7 +776,11 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
             // unflushed blocks) or from disk (for blocks not in memory).
             // This prevents stale NodeId aliasing when a block is freed and
             // reallocated before the free is flushed to disk.
-            let disk_gen = {
+            // Object volumes never reuse a block number, so there is no
+            // older node on disk to outrun (and reading would cost a GET).
+            let disk_gen = if shared.space.bump().is_some() {
+                0
+            } else {
                 let mut buf = [0u8; BLOCK_SIZE];
                 let _ = self.dev.read_block(block, &mut buf);
                 if u16::from_le_bytes([buf[0], buf[1]]) == NODE_MAGIC {

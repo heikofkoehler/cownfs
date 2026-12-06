@@ -1,6 +1,6 @@
 # Shared object storage — implementation phases
 
-Date: 2026-12-05. Status: agreed; 1a is in progress.
+Date: 2026-12-05. Status: agreed. 1a–1c merged; 1d in review.
 
 Plan for [shared-object-design.md](shared-object-design.md). Each item below is
 one reviewable PR. Design phase 1 ("volume format") is too large for one
@@ -37,7 +37,7 @@ granularity expected now, to be refined when we get there.
 
 ## Design phase 1 — volume format (single node)
 
-**1a. Store primitives + manifest log** (no engine changes; this PR)
+**1a. Store primitives + manifest log** (no engine changes) — done
 - `cownfs-object`: an internal `ObjectStore`-style abstraction with
   `put_create` (create-if-absent), `get`, `get_range`, `list_after`,
   `delete`; implemented for `MemObjectStore` (gaining conditional

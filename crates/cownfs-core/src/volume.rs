@@ -1,0 +1,87 @@
+//! Object volumes: the engine side of the shared, write-once design
+//! (`docs/shared-object-design.md`; plan step 1d).
+//!
+//! An object volume has no superblock slots, lease block or bitmap. Its
+//! commit point is a manifest created with create-if-absent; its blocks
+//! live in write-once segments; its allocator is a bump pointer
+//! ([`crate::space::BumpSpace`]). The engine does not know about object
+//! stores: it talks to a [`VolumeSink`], which `cownfs-object`
+//! implements on top of its manifest log and segment device.
+//!
+//! Commit sequence for an object volume:
+//!
+//! 1. `commit_async` flushes dirty nodes, closes the current segment
+//!    (`BumpSpace::seal`), captures the space map and deferred-free
+//!    queues, and calls [`VolumeSink::seal_below`] so the device stops
+//!    accepting writes below the boundary.
+//! 2. `write_sync` calls the device's `sync` (uploads the sealed
+//!    segments), then [`VolumeSink::commit`] with the new
+//!    [`VolumeState`]. [`SinkError::Fenced`] means another node owns
+//!    the volume now: the `Fs` refuses everything from then on.
+
+use std::fmt;
+use std::io;
+
+use crate::space::BumpSpace;
+
+/// One B-tree root as committed: root block, its generation, the
+/// tree's entry count and live node count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RootState {
+    pub block: u64,
+    pub gen: u32,
+    pub len: u64,
+    pub live_nodes: u64,
+}
+
+/// Everything the engine persists in a commit of an object volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeState {
+    pub generation: u64,
+    pub uuid: [u8; 16],
+    /// Inodes, directories, extents, snapshots.
+    pub roots: [RootState; 4],
+    pub next_inode: u64,
+    pub next_snap: u64,
+    pub space: BumpSpace,
+    /// `[0]` freed in this generation, `[1]` in the previous one.
+    pub deferred_free: [Vec<u64>; 2],
+    /// Highest timestamp (seconds) the volume has issued. Owners never
+    /// issue an older one, so mtime, ctime and the NFS change attribute
+    /// (which is ctime) never go backwards across a takeover.
+    pub ts_high_water_secs: u64,
+    /// Commits made so far; never decreases.
+    pub change_counter: u64,
+    pub quota_usage: Vec<(u32, u64)>,
+}
+
+/// Why an object-volume commit failed.
+#[derive(Debug)]
+pub enum SinkError {
+    /// Another node created this generation: this node was replaced.
+    Fenced,
+    Io(io::Error),
+}
+
+impl fmt::Display for SinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SinkError::Fenced => write!(f, "fenced: another node owns the volume"),
+            SinkError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SinkError {}
+
+/// Where an object volume's commits go.
+pub trait VolumeSink: Send + Sync {
+    /// Stop accepting writes below `boundary` (a segment boundary); the
+    /// next device `sync` uploads those segments.
+    fn seal_below(&self, boundary: u64) -> io::Result<()>;
+
+    /// Commit `state` as generation `state.generation`. Called after the
+    /// device `sync` succeeded, so every block the state references is
+    /// durable. Generation 1 creates the volume.
+    fn commit(&self, state: &VolumeState) -> Result<(), SinkError>;
+}
