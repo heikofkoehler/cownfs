@@ -862,6 +862,16 @@ impl ManifestLog {
         Ok(next)
     }
 
+    /// Take ownership from generation `gen` exactly: commit `gen + 1`
+    /// naming `owner`. Fails with [`CommitError::Fenced`] if `gen` is no
+    /// longer the head (someone else moved on since the caller looked).
+    pub fn take_over_at(&self, owner: &str, gen: u64) -> Result<Manifest, CommitError> {
+        let head = self.get(gen)?.ok_or(CommitError::Fenced)?;
+        let next = head.takeover(owner);
+        self.commit(&head, &next)?;
+        Ok(next)
+    }
+
     /// Delete manifests below generation `gen`, lowest first.
     pub fn trim_below(&self, gen: u64) -> io::Result<u64> {
         self.log.trim_below(gen)

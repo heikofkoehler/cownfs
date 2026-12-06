@@ -30,6 +30,7 @@ pub mod bucket;
 pub mod caslog;
 pub mod gc;
 pub mod keys;
+pub mod liveness;
 pub mod manifest;
 pub mod mem;
 pub mod pins;
@@ -44,6 +45,7 @@ pub use bucket::{Bucket, CreateError};
 pub use caslog::{CasError, CasLog, ObjectCasLog};
 pub use gc::GcPolicy;
 pub use keys::{ClusterKeys, VolumeKeys};
+pub use liveness::{acquire_volume, LivenessPolicy, NodeLease};
 pub use manifest::{CommitError, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};
 pub use replica::{open_replica, ReadReplica};
@@ -51,7 +53,7 @@ pub use replica::{open_replica, ReadReplica};
 pub use s3::{S3Bucket, S3ObjectDevice};
 pub use segment::{SegmentDevice, SegmentMap};
 pub use uri::VolumeUri;
-pub use volume::{create_volume, open_volume, open_volume_read_only, ObjectVolume};
+pub use volume::{create_volume, open_volume, open_volume_at, open_volume_read_only, ObjectVolume};
 
 /// Object key for block `n` under `prefix`. Zero-padded so
 /// lexicographic order matches numeric order (matters for listing/GC).

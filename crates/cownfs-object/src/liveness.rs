@@ -1,0 +1,359 @@
+//! Node heartbeats, the stale-read bound and waiting for a dead owner
+//! (plan step 3a; design "Ownership and fencing" and "Crash handling").
+//!
+//! Fencing (a replaced owner's next commit fails) needs no clocks. What
+//! it does not cover is reads: a replaced owner could keep answering
+//! from memory. So:
+//!
+//! - Every node overwrites `cluster/nodes/<node>` each heartbeat
+//!   interval. The object changes on every beat (a sequence number).
+//! - A **liveness round** starts at `t0`, checks that each volume the
+//!   node owns still has no newer generation, then writes the
+//!   heartbeat. Only if the heartbeat write succeeds do the volumes
+//!   that passed count as confirmed at `t0`.
+//! - An owner serves a volume only within `T` (`stale_after`) of its
+//!   last confirmation.
+//! - A taker takes a volume over only after the owner's heartbeat has
+//!   not changed for `T + margin`, measured on the taker's own clock
+//!   from when it last saw it change.
+//!
+//! The owner's last confirmation `t0` precedes its last heartbeat write,
+//! which precedes the taker seeing it, so the owner stops serving at
+//! `t0 + T`, before the taker moves at `seen + T + margin`. Only clock
+//! *rates* matter (monotonic clocks, the margin absorbs drift and
+//! request latency), never synchronized time.
+//!
+//! A node that stops cleanly writes a final heartbeat marked `stopped`
+//! after it stopped serving: its volumes can be taken over at once. A
+//! node with no heartbeat object never ran as a cluster node (mkfs, an
+//! older build); its volumes too are free at once. A volume whose
+//! manifest names this node, or names it as `successor` (a planned
+//! move), is taken over at once.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use cownfs_core::engine::{Fs, FsError};
+
+use crate::keys::{ClusterKeys, VolumeKeys};
+use crate::manifest::{Manifest, ManifestLog};
+use crate::volume::{open_volume_at, ObjectVolume};
+use crate::Bucket;
+
+const HB_MAGIC: &str = "cowhb1";
+
+/// Timing of heartbeats and takeovers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivenessPolicy {
+    /// Heartbeat (and liveness round) interval.
+    pub interval: Duration,
+    /// `T`: an owner serves only this long after its last confirmation.
+    pub stale_after: Duration,
+    /// Added to `T` by a taker: clock-rate drift and request latency.
+    pub margin: Duration,
+}
+
+impl Default for LivenessPolicy {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(2),
+            stale_after: Duration::from_secs(10),
+            margin: Duration::from_secs(5),
+        }
+    }
+}
+
+impl LivenessPolicy {
+    /// How long a taker waits after the owner's heartbeat last changed.
+    pub fn takeover_wait(&self) -> Duration {
+        self.stale_after + self.margin
+    }
+}
+
+/// One node's heartbeat object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heartbeat {
+    pub node: String,
+    /// Random per process: a restarted node is a new incarnation.
+    pub incarnation: u64,
+    pub seq: u64,
+    /// Written once by a node that stopped cleanly.
+    pub stopped: bool,
+}
+
+impl Heartbeat {
+    pub fn encode(&self) -> Vec<u8> {
+        format!(
+            "{HB_MAGIC} {} {:016x} {} {}\n",
+            self.node,
+            self.incarnation,
+            self.seq,
+            if self.stopped { "stopped" } else { "live" }
+        )
+        .into_bytes()
+    }
+
+    pub fn decode(raw: &[u8]) -> io::Result<Self> {
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed heartbeat");
+        let text = std::str::from_utf8(raw).map_err(|_| bad())?;
+        let f: Vec<&str> = text.split_whitespace().collect();
+        if f.len() != 5 || f[0] != HB_MAGIC {
+            return Err(bad());
+        }
+        Ok(Self {
+            node: f[1].to_string(),
+            incarnation: u64::from_str_radix(f[2], 16).map_err(|_| bad())?,
+            seq: f[3].parse().map_err(|_| bad())?,
+            stopped: match f[4] {
+                "live" => false,
+                "stopped" => true,
+                _ => return Err(bad()),
+            },
+        })
+    }
+}
+
+/// This node's heartbeat and the liveness rounds of the volumes it owns.
+/// Dropping the last handle stops the background thread (without a
+/// `stopped` heartbeat: that is [`NodeLease::stop`]).
+pub struct NodeLease {
+    bucket: Arc<dyn Bucket>,
+    key: String,
+    node: String,
+    incarnation: u64,
+    seq: AtomicU64,
+    policy: LivenessPolicy,
+    volumes: Mutex<Vec<Weak<ObjectVolume>>>,
+    stopped: AtomicBool,
+    round: Mutex<()>,
+}
+
+impl NodeLease {
+    /// Write the first heartbeat (it must succeed: a node announces
+    /// itself before it takes anything over) and start beating.
+    pub fn start(
+        bucket: Arc<dyn Bucket>,
+        root: &str,
+        node: &str,
+        policy: LivenessPolicy,
+    ) -> io::Result<Arc<Self>> {
+        let key = ClusterKeys::new(root)?.node(node)?;
+        let mut inc = [0u8; 8];
+        {
+            use std::io::Read;
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut inc)?;
+        }
+        let lease = Arc::new(Self {
+            bucket,
+            key,
+            node: node.to_string(),
+            incarnation: u64::from_le_bytes(inc),
+            seq: AtomicU64::new(0),
+            policy,
+            volumes: Mutex::new(Vec::new()),
+            stopped: AtomicBool::new(false),
+            round: Mutex::new(()),
+        });
+        lease.beat(false)?;
+        let weak = Arc::downgrade(&lease);
+        let interval = lease.policy.interval;
+        std::thread::spawn(move || loop {
+            std::thread::sleep(interval);
+            let Some(me) = weak.upgrade() else { break };
+            if me.stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            me.round();
+        });
+        Ok(lease)
+    }
+
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    pub fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
+
+    pub fn policy(&self) -> &LivenessPolicy {
+        &self.policy
+    }
+
+    fn beat(&self, stopped: bool) -> io::Result<()> {
+        let hb = Heartbeat {
+            node: self.node.clone(),
+            incarnation: self.incarnation,
+            seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
+            stopped,
+        };
+        self.bucket.put(&self.key, hb.encode())
+    }
+
+    /// Bound `v`'s stale reads by this lease and confirm it now. It
+    /// serves from the first round that succeeds.
+    pub fn add_volume(&self, v: &Arc<ObjectVolume>) {
+        v.set_stale_bound(Some(self.policy.stale_after));
+        self.volumes.lock().unwrap().push(Arc::downgrade(v));
+        self.round();
+    }
+
+    /// One liveness round (the background thread runs one per interval).
+    pub fn round(&self) {
+        let _one = self.round.lock().unwrap();
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let t0 = Instant::now();
+        let vols: Vec<Arc<ObjectVolume>> = {
+            let mut v = self.volumes.lock().unwrap();
+            v.retain(|w| w.strong_count() > 0);
+            v.iter().filter_map(Weak::upgrade).collect()
+        };
+        let mut held = Vec::new();
+        for v in vols {
+            match v.check_head() {
+                Ok(true) => held.push(v),
+                Ok(false) => v.mark_fenced(),
+                Err(_) => {}
+            }
+        }
+        if self.beat(false).is_ok() {
+            for v in held {
+                v.confirm(t0);
+            }
+        }
+    }
+
+    /// Clean stop: no more rounds, then a final `stopped` heartbeat so
+    /// takers need not wait. Call only after the node stopped serving
+    /// and committed its volumes.
+    pub fn stop(&self) -> io::Result<()> {
+        let _one = self.round.lock().unwrap();
+        self.stopped.store(true, Ordering::SeqCst);
+        self.beat(true)
+    }
+}
+
+/// Read a node's heartbeat object (raw bytes: any change counts).
+pub fn read_heartbeat(bucket: &dyn Bucket, root: &str, node: &str) -> io::Result<Option<Vec<u8>>> {
+    bucket.get(&ClusterKeys::new(root)?.node(node)?)
+}
+
+/// Why a volume may be taken over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Free {
+    /// The manifest names this node (a restart).
+    Ours,
+    /// The manifest names this node as successor (a planned move).
+    Successor,
+    /// The owner never wrote a heartbeat.
+    NoHeartbeat,
+    /// The owner stopped cleanly.
+    Stopped,
+    /// The owner's heartbeat did not change for `T + margin`.
+    Stale,
+}
+
+/// Wait until `vol` may be taken over by `node`; returns the head to
+/// take it over from and why. `note` hears progress (for logs).
+pub fn wait_until_free(
+    bucket: &Arc<dyn Bucket>,
+    root: &str,
+    vol: &str,
+    node: &str,
+    policy: &LivenessPolicy,
+    mut note: impl FnMut(&str),
+) -> Result<(Manifest, Free), FsError> {
+    let io_err = |e: io::Error| FsError::Store(cownfs_core::store::StoreError::Io(e));
+    let keys = VolumeKeys::new(root, vol).map_err(io_err)?;
+    let log = ManifestLog::in_bucket(Arc::clone(bucket), &keys);
+    // (owner, heartbeat bytes, when they last changed)
+    let mut watching: Option<(String, Vec<u8>, Instant)> = None;
+    let poll = (policy.interval / 2).max(Duration::from_millis(10));
+    loop {
+        let head = log.head(0).map_err(io_err)?.ok_or(FsError::NotFound)?;
+        if head.owner == node {
+            return Ok((head, Free::Ours));
+        }
+        if head.successor.as_deref() == Some(node) {
+            return Ok((head, Free::Successor));
+        }
+        let Some(raw) = read_heartbeat(bucket.as_ref(), root, &head.owner).map_err(io_err)? else {
+            return Ok((head, Free::NoHeartbeat));
+        };
+        if Heartbeat::decode(&raw).is_ok_and(|h| h.stopped) {
+            return Ok((head, Free::Stopped));
+        }
+        match &mut watching {
+            Some((owner, last, since)) if *owner == head.owner => {
+                if *last != raw {
+                    *last = raw;
+                    *since = Instant::now();
+                }
+            }
+            _ => {
+                note(&format!(
+                    "volume {vol} is owned by '{}': waiting for its heartbeat to stop",
+                    head.owner
+                ));
+                watching = Some((head.owner.clone(), raw, Instant::now()));
+            }
+        }
+        let since = watching.as_ref().map(|w| w.2).expect("set above");
+        if since.elapsed() >= policy.takeover_wait() {
+            return Ok((head, Free::Stale));
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// Wait until `vol` is free, take it over and bound it by `lease`.
+/// Losing a takeover race to another node means waiting again, now for
+/// the winner.
+pub fn acquire_volume(
+    bucket: &Arc<dyn Bucket>,
+    root: &str,
+    vol: &str,
+    lease: &NodeLease,
+    mut note: impl FnMut(&str),
+) -> Result<(Fs, Arc<ObjectVolume>, Free), FsError> {
+    loop {
+        let (head, why) =
+            wait_until_free(bucket, root, vol, lease.node(), lease.policy(), &mut note)?;
+        match open_volume_at(Arc::clone(bucket), root, vol, lease.node(), head.generation) {
+            Ok((fs, sink)) => {
+                lease.add_volume(&sink);
+                return Ok((fs, sink, why));
+            }
+            Err(FsError::Fenced) => note(&format!(
+                "volume {vol}: another node took generation {} first",
+                head.generation + 1
+            )),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_roundtrip() {
+        for stopped in [false, true] {
+            let h = Heartbeat {
+                node: "node-1".into(),
+                incarnation: 0xdead_beef_0123,
+                seq: 42,
+                stopped,
+            };
+            assert_eq!(Heartbeat::decode(&h.encode()).unwrap(), h);
+        }
+        assert!(Heartbeat::decode(b"cowhb1 n 1 2").is_err());
+        assert!(Heartbeat::decode(b"cowhb1 n zz 2 live").is_err());
+        assert!(Heartbeat::decode(b"cowpin1 n 1 2 live").is_err());
+    }
+}
