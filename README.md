@@ -16,42 +16,44 @@ flowchart TD
     Clients["NFS clients<br/>Linux and macOS kernel clients"]
     NFS["cownfs-nfs<br/>RPC/XDR, NFSv4.0 COMPOUND, opens, locks, leases, referrals"]
     Engine["cownfs-core<br/>transactions, CoW B-trees, snapshots, allocator, checksums"]
-    Dev{{"BlockDevice trait<br/>4 KiB blocks"}}
-    File[("File backend<br/>image file or raw block device")]
-    Object[("Object backend<br/>S3-compatible bucket (prototype)")]
+    File[("File backend<br/>image file or raw block device<br/>superblock commit")]
+    Object[("Object backend<br/>S3-compatible bucket<br/>2 MiB segments + manifest log")]
 
     Clients -->|"TCP :2049"| NFS
     NFS --> Engine
-    Engine --> Dev
-    Dev --> File
-    Dev --> Object
+    Engine -->|"image path"| File
+    Engine -->|"s3:// URI"| Object
 ```
 
 - **Engine (`cownfs-core`)**: every write allocates new 4 KiB blocks and copies
-  the tree path up to the root. There is no journal: a transaction is durable
-  once the next superblock generation is written to the alternate of two slots.
-  CRC32C checksums are stored in parent pointers and verified on every read.
-  A snapshot is a copy of the tree roots.
+  the tree path up to the root. There is no journal. CRC32C checksums are
+  stored in parent pointers and verified on every read. A snapshot is a copy
+  of the tree roots.
 - **Server (`cownfs-nfs`)**: hand-written ONC RPC/XDR and NFSv4.0, including
   client ids, open owners, byte-range locks and leases. Referrals
   (`NFS4ERR_MOVED` + `fs_locations`) shard a namespace across servers.
   Prometheus metrics and `/healthz` are served on the NFS port + 1000.
-- **Storage**: the engine talks only to the `BlockDevice` trait, so the same
-  on-disk format runs on either backend below.
+- **Storage**: the trees are the same on both backends. What differs is where
+  blocks go, how space is allocated, and what makes a commit durable.
 
 ---
 
 ## Storage backends
 
+`cownfs-mkfs`, `cownfs-server` and `cownfs-fsck` take either an image path or
+an `s3://bucket/[root/]volume` URI.
+
 | | File | Object |
 |---|---|---|
 | Backing store | Image file or raw block device | S3-compatible bucket |
-| Status | Default; used by every binary | Prototype; library only |
-| Implementation | `FileDevice` in `cownfs-core` | `S3ObjectDevice` in `cownfs-object` |
-| Block I/O | Positional read/write | One object per 4 KiB block, GET/PUT |
-| Durability | `fsync` before the superblock write | PUT acknowledgment |
-| Single-writer protection | `<image>.lock` + leader lease | None yet; caller must ensure it |
-| Tools (mkfs, fsck, backup, replicate) | Yes | Not wired up |
+| Blocks | Written in place at block × 4 KiB | Packed into write-once segments of up to 512 blocks (2 MiB) |
+| Allocator | Bitmap; freed blocks are reused | Append-only block numbers; per-segment live counts |
+| Commit point | Superblock written to the alternate of two slots | Manifest `gen+1` created with a conditional PUT |
+| Durability | `fsync` before the superblock write | Segment uploads acknowledged before the manifest |
+| Single writer | `<image>.lock` + leader lease | The manifest log: losing a create fences the writer |
+| Space reclamation | Deferred free back to the bitmap | Dead segments deleted by GC |
+| Capacity | Image size | Logical size set at mkfs |
+| Tools | mkfs, fsck, backup, replicate, snapshot | mkfs, fsck |
 
 ### File backend
 
@@ -72,40 +74,63 @@ cownfs-mkfs --size 1G /tmp/cow.img
 cownfs-server /tmp/cow.img 127.0.0.1:2049
 ```
 
-### Object backend (prototype)
+### Object backend
 
-The same format, stored as objects: block `n` is the object
-`<prefix>/blocks/<n, zero-padded to 20 digits>`. An image formatted on one
-backend has the same layout as on the other.
+A volume is a set of write-once objects under one prefix. No object is ever
+overwritten.
 
-- **Commit**: a PUT is atomic, so the superblock write cannot be torn. Data
-  PUTs are awaited before the superblock PUT; `sync` is a no-op.
-- **Sparse**: a missing object reads as a zero block.
-- **Devices**: `S3ObjectDevice` (via the `object_store` crate; tested against
-  MinIO and RustFS) and `MemObjectDevice`, an in-memory fake with fault
-  injection for tests.
-
-It is reachable only through the library today:
-
-```rust
-let dev = Arc::new(S3ObjectDevice::connect(
-    endpoint, bucket, prefix, region, access_key, secret_key, blocks)?);
-let fs = Fs::format_on(dev, blocks)?;   // later: Fs::open_on(dev)
+```text
+<root>/vol/<volume>/manifest/<generation>     one per commit
+<root>/vol/<volume>/seg/<epoch>/<segment>     up to 512 blocks of 4 KiB
 ```
 
-Current limits:
+- **Segments**: block `n` lives in segment `n / 512`. Writes are buffered in
+  memory; a commit seals the open segments and uploads them, 16 at a time.
+  Reads fetch whole segments into an LRU cache (256 segments by default).
+- **Commit**: after the segments are uploaded, the server creates the next
+  manifest with `If-None-Match: *`. The manifest holds the tree roots, the
+  allocator state and the GC lists, so it is the whole commit.
+- **Ownership and fencing**: opening a volume for writing commits a manifest
+  with a new epoch. If another server created the generation first, the
+  writer is fenced: every later operation fails and `cownfs-server` exits
+  with status 3. A restart is a takeover by the same node.
+- **Garbage collection**: a segment with no live blocks is recorded in the
+  manifest, then deleted after two more generations and a delay (60 s by
+  default). The deletion list survives a change of owner. Segments left by a
+  killed commit and old manifests are swept in the background.
+- **Timestamps**: a high-water mark in the manifest keeps `mtime`, `ctime`
+  and the NFS change attribute from going backwards across owners.
 
-- The server and tools accept only file paths, not bucket URIs.
-- One object per block does not scale: a 1 TiB filesystem is 268M objects, and
-  every cache miss is a network round trip.
-- Objects of freed blocks are never deleted.
-- Each commit rewrites the whole bitmap area.
-- Nothing stops two servers from writing to the same prefix.
+```sh
+export AWS_ENDPOINT_URL=http://127.0.0.1:9000   # unset for AWS
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
 
-See [docs/object-storage.md](docs/object-storage.md) for details and
-[docs/shared-object-design.md](docs/shared-object-design.md) for the proposed
-next step: write-once objects, segment packing, safe sharing between servers
-and a global namespace.
+cownfs-mkfs --size 1T s3://my-bucket/prod/vol1
+cownfs-server --node-id node1 s3://my-bucket/prod/vol1 0.0.0.0:2049
+cownfs-fsck s3://my-bucket/prod/vol1
+```
+
+The store must support conditional create, read-after-write listing and range
+GET. `crates/cownfs-object/tests/conformance.rs` checks these; RustFS 1.0.7
+passes.
+
+Not implemented yet:
+
+- **Compaction**: a segment is deleted only when every block in it is dead, so
+  long-lived blocks pin partly empty segments.
+- **Read replicas**: `--read-only` serves the generation that was newest at
+  startup and does not follow new commits.
+- **Multi-node operation**: automatic takeover, heartbeats and the global
+  namespace. Today a second server takes a volume over only when started by
+  hand.
+- **Other tools**: backup, replicate and offline snapshot management are
+  file-only.
+
+The design is in [docs/shared-object-design.md](docs/shared-object-design.md)
+and the phase plan in [docs/shared-object-plan.md](docs/shared-object-plan.md).
+The earlier prototype that stored one object per block
+([docs/object-storage.md](docs/object-storage.md)) remains in the crate as
+`S3ObjectDevice` for tests; no binary uses it.
 
 ---
 
@@ -153,9 +178,9 @@ cargo test --workspace
 ```
 
 `p4_parallel_reads_scale` needs 16 cores and fails on smaller hosts by design.
-The object backend's store tests (engine e2e and store conformance) skip when
-no S3-compatible store is reachable; set `COWNFS_MINIO_REQUIRED=1` to make them
-mandatory.
+The object backend's store tests skip when no S3-compatible store is reachable
+at `COWNFS_MINIO_ENDPOINT`; set `COWNFS_MINIO_REQUIRED=1` to make them
+mandatory. CI runs them against RustFS on every pull request.
 
 ### Compose e2e suite (real kernel NFS clients)
 
@@ -164,15 +189,20 @@ containers using the kernel NFSv4.0 client. This works on macOS too
 (OrbStack / Docker Desktop), with no host mount privileges needed.
 
 ```sh
-e2e/run.sh            # server + two kernel clients
-e2e/run.sh --object   # also store conformance + object e2e against RustFS (S3)
+e2e/run.sh            # server on an image file + two kernel clients
+e2e/run.sh --object   # also a server on a RustFS bucket, and the store tests
 e2e/run.sh --keep     # leave the stack up; server on localhost:22049
 ```
 
 It covers POSIX smoke tests (rename, links, truncate, 2000-entry readdir,
 64 MiB read-back after remount), two concurrent writers with cross-client
-verification, `fio` randrw with crc32c verification, data surviving a server
-restart, and an offline `cownfs-fsck` of the image at the end.
+verification, `fio` with crc32c verification, data surviving a server
+restart, and an offline `cownfs-fsck` at the end.
+
+With `--object` the same suites run against a server on a bucket, followed by
+space reclamation (segments are deleted after a 96 MiB file is removed),
+`kill -9` of the owner mid-write, and a takeover in which the old owner is
+fenced and the new one serves all committed data.
 
 Nightly CI also runs fuzzing, loom models and a kill-9 chaos test.
 
@@ -183,6 +213,9 @@ Nightly CI also runs fuzzing, loom models and a kill-9 chaos test.
 ```sh
 # Primary with leader lease fencing
 cownfs-server --node-id primary1 --lease-ttl 30 /data/cow.img 0.0.0.0:2049
+
+# Object volume; a fenced server exits with status 3
+cownfs-server --node-id node1 s3://my-bucket/prod/vol1 0.0.0.0:2049
 
 # Read-only replica
 cownfs-server --read-only /data/replica.img 0.0.0.0:2050
@@ -210,6 +243,8 @@ cownfs-backup create /data/cow.img /backups/cow.bak
   [docs/security-decisions.md](docs/security-decisions.md).
 - **Features**: no ACLs or delegations. Quotas are per-UID accounting keyed by
   the client-asserted UID, not a security boundary.
+- **Object backend**: single node per volume in practice; no compaction, no
+  following read replicas, no automatic takeover (see above).
 - **Scale-out**: referrals are the supported path
   ([docs/v40-scaleout.md](docs/v40-scaleout.md)); pNFS and NFSv4.1 sessions
   are experimental.
@@ -236,7 +271,8 @@ Release build on a virtual disk, file backend
 
 - [`crates/cownfs-core/`](crates/cownfs-core/) — block device trait and file
   backend, superblocks, bitmap, CoW B-tree, filesystem engine.
-- [`crates/cownfs-object/`](crates/cownfs-object/) — object storage backend.
+- [`crates/cownfs-object/`](crates/cownfs-object/) — object backend: bucket
+  primitives, manifest log, segment device, volumes, GC.
 - [`crates/cownfs-nfs/`](crates/cownfs-nfs/) — RPC/XDR, NFSv4.0 server, and the
   binaries `cownfs-server`, `cownfs-backup`, `cownfs-replicate`,
   `cownfs-snapshot`, `cownfs-shard`, `cownfs-cluster`, `cownfs-ds`
@@ -247,6 +283,7 @@ Release build on a virtual disk, file backend
 - [`e2e/`](e2e/) — Compose suite with kernel NFS clients.
 - [`docs/`](docs/) — design and operations notes. Start with
   [architecture-plan.md](docs/architecture-plan.md) (design and on-disk format),
+  [shared-object-design.md](docs/shared-object-design.md),
   [garbage-collection.md](docs/garbage-collection.md),
   [snapshot-schedules.md](docs/snapshot-schedules.md) and
   [production-readiness-plan.md](docs/production-readiness-plan.md).
