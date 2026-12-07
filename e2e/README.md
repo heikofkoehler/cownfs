@@ -38,6 +38,7 @@ kernel mounts.
 | `server-entrypoint.sh` | Formats the image or volume on first start, then runs the server |
 | `client/Dockerfile` | Debian with `nfs-common` and `fio` |
 | `client/run-client.sh` | Mounts the server and runs one test mode |
+| `client-shell.sh` | Starts a server if needed and opens a shell in a client with it mounted |
 | `ns-init.sh` | Makes the namespace volumes `vol1` at `/a` and `vol2` at `/b` |
 
 ## Services
@@ -155,6 +156,7 @@ hard mount would hang the container.
 | `ledger <tag> <secs>` | Writes numbered records, each fsynced, and appends a record's number and SHA-256 to `/ledger/<tag>` only after its fsync returned |
 | `ledger-verify <tag>` | Checks that every record in the ledger is present with the right content |
 | `ns-list <name>...` | The mounted root lists exactly these names, each on its own filesystem |
+| `shell [cmd...]` | Manual testing: an interactive bash in the mount, or one command; unmounts on exit |
 | `probe-stale <tag>` | Fails if the server answers and `/xclient/<tag>` is missing; an error or a refused mount passes |
 
 `COWNFS_SUBDIR=<dir>` makes a mode work under that directory of the mount,
@@ -269,6 +271,37 @@ everything. Only one `run.sh` may run at a time, because they share the
 Compose project name `cownfs-e2e`. Each run starts with `down -v`, so a
 failed earlier run leaves nothing behind that matters.
 
+### Manual testing in a client shell
+
+`e2e/client-shell.sh` opens a bash in a Linux kernel NFS client container
+with a server mounted at `/mnt/cownfs` (NFSv4.0, hard mount), the same way
+the tests mount it. It starts the server's stack first if it is not
+running. Exiting the shell unmounts and removes the client container; the
+servers keep running.
+
+```sh
+e2e/client-shell.sh                  # image-file server (cownfs)
+e2e/client-shell.sh cownfs-obj       # object volume on RustFS
+e2e/client-shell.sh cownfs-ro        # its read-only replica
+e2e/client-shell.sh node-1           # cluster volume: name the owner
+e2e/client-shell.sh ns-2 b           # namespace, starting in /b (a referral if ns-2 does not own it)
+e2e/client-shell.sh ns-1 -- ls -l a b   # run one command instead of a shell
+e2e/client-shell.sh --down           # stop everything and remove the volumes
+```
+
+- **Two clients**: `COWNFS_CLIENT=client-b e2e/client-shell.sh ...` in a
+  second terminal, for cross-client checks.
+- **Mount options**: `MOUNT_OPTS=soft,timeo=20,retrans=1` makes calls fail
+  instead of hang while you kill or partition a server.
+- **Cluster volume**: only the owner serves. The script says which node owns
+  the volume if you name a standby.
+- **Namespace with etcd**: export `COWNFS_ETCD=http://etcd:2379
+  COWNFS_S3_CONDITIONAL=0` before the first call that starts `ns-*`.
+- **A new stack** uses the volume prefix `COWNFS_RUN=dev`; `--down` removes
+  it. A stack left by `run.sh --keep` is used as it is.
+- The client has `less`, `vi`, `strace` and `fio`. Server logs:
+  `docker compose -f e2e/compose.yaml --profile ns logs -f ns-1`.
+
 ### Keep a stack up and use it
 
 `--keep` leaves the containers running after the steps. The run prints its
@@ -300,11 +333,11 @@ docker compose --profile client run --rm --no-deps -e COWNFS_SERVER=ns-2 \
     -e COWNFS_SUBDIR=b client-a write mytree
 ```
 
-Get a shell in a client with the namespace mounted:
+Get a shell in a client with the namespace mounted (see also
+`client-shell.sh` above):
 
 ```sh
-docker compose --profile client run --rm --no-deps --entrypoint bash client-a -c \
-  'mount -t nfs -o vers=4.0 ns-1:/ /mnt && ls /mnt /mnt/a /mnt/b && exec bash'
+docker compose --profile client run --rm --no-deps -e COWNFS_SERVER=ns-1 client-a shell
 ```
 
 Start a namespace by hand, without `run.sh`:
