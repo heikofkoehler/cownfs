@@ -184,7 +184,8 @@ Additional steps with `--object`:
 2. **Single node on a bucket**: `smoke`, concurrent `write`, cross-verify and
    `fio` against `cownfs-obj`; then a restart (the node takes its own volume
    over with a new epoch) and a verify.
-3. **Space reclamation**: `fill` 96 MiB, check that the segment count grew by
+3. **Space reclamation**: wait until no segment is pending or unreferenced,
+   then `fill` 96 MiB, check that the segment count grew by
    at least 40, `remove` the file, and wait for the count to return to within
    8 of the start with nothing pending or unreferenced. Counts come from the
    `segments:` line of `cownfs-fsck s3://...`.

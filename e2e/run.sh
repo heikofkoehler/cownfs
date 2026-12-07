@@ -135,6 +135,18 @@ if [[ $OBJECT -eq 1 ]]; then
       sleep 3
     done; return 1
   }
+  # Baseline once GC has nothing left to delete: garbage from the steps
+  # above (fio's files) is otherwise deleted during the fill, and the
+  # count can drop although the fill added segments.
+  settled() {  # wait up to 90s for no pending or unreferenced segments
+    local st o p u
+    for i in $(seq 1 30); do
+      st=$(objstat); read -r o _ p u <<<"$st"
+      [[ -n "$o" && $p -eq 0 && $u -eq 0 ]] && { echo "$st"; return 0; }
+      sleep 3
+    done; echo "$st"; return 1
+  }
+  step "obj: no garbage pending before the fill" settled
   read -r O0 _ <<<"$(objstat)"
   echo "segments before fill: $O0"
   step "obj: fill 96 MiB"                    oclient client-a fill big-$RUN 96
