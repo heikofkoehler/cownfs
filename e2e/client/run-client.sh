@@ -21,6 +21,10 @@
 #   run-client.sh ns-list <name>...  the mounted root lists exactly these
 #                                  names, each a filesystem of its own
 #
+#   run-client.sh shell [cmd...]   manual testing: an interactive bash in
+#                                  the mount (or run cmd there), unmount
+#                                  on exit. See e2e/client-shell.sh.
+#
 # Env: COWNFS_SERVER (default cownfs), COWNFS_PORT (2049), MOUNT_OPTS (extra),
 # COWNFS_SUBDIR: work under this directory of the mount (a junction of a
 # cluster namespace, possibly served by another node: a referral).
@@ -200,6 +204,17 @@ ns_list() {
   finish
 }
 
+# Manual testing: a shell (or one command) in the mounted tree. The
+# trap unmounts when it exits, so no exec.
+shell_mode() {
+  cd "$BASE" || exit 1
+  if [[ $# -gt 0 ]]; then bash -c "$*"; exit $?; fi
+  log "${SERVER}:/ mounted at $MNT ($OPTS)"
+  log "cwd $BASE; exit (or Ctrl-D) unmounts and removes this container"
+  PS1="[$NAME -> $SERVER \w]# " bash --norc -i
+  exit 0
+}
+
 probe_stale() {
   local out
   out=$(timeout -k 5 30 stat "$BASE/xclient/$1/MANIFEST.sha256" 2>&1); local rc=$?
@@ -233,6 +248,7 @@ case "${1:-smoke}" in
   remove) remove "${2:?tag}" ;;
   ledger) ledger "${2:?tag}" "${3:?secs}" ;;
   ledger-verify) ledger_verify "${2:?tag}" ;;
+  shell)  shift; shell_mode "$@" ;;
   *) log "unknown mode $1"; exit 2 ;;
 esac
 finish

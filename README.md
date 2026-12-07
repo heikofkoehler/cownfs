@@ -276,6 +276,9 @@ ledger with the NFS state handed over, a whole-cluster restart in reverse
 order, and a split of `/a/proj` into a third volume at `/c`. With `--etcd`
 the logs live in etcd and the bucket holds only segments.
 
+For manual testing, `e2e/client-shell.sh [server]` opens a shell in a
+kernel NFS client container with the server mounted.
+
 Services, client modes and the step list are described in
 [e2e/README.md](e2e/README.md).
 
