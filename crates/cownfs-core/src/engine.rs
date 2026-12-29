@@ -580,15 +580,11 @@ pub struct Fs {
     /// Bytes written by the last persist_bitmap (for benchmarking).
     /// P1: Mutex for commit_async(&self).
     last_bitmap_write_bytes: std::sync::Mutex<u64>,
-    /// #6: stats from the latest persist_bitmap: (dropped queue entries,
-    /// popcount of free bits in the written area). Set on every persist;
-    /// consumed (take) by prepare_sync for sb.free_blocks. None means the
-    /// area the next slot flip commits is out of date.
-    /// written_free is the exact free count of the area the next slot
-    /// flip commits — unlike the in-memory counter it accounts for
-    /// deferred-free bits cleared in the written area when the queue
-    /// didn't fit, and for writes between persist and prepare.
-    persisted_area_stats: std::sync::Mutex<Option<(u64, u64)>>,
+    /// The one commit that is staged and not yet finished. While it is
+    /// here nothing else is staged, so its superblock slot, bitmap area
+    /// and generation are its own. Held while staging, never across an
+    /// upload or fsync, and never together with `commit_mutex`.
+    inflight: Mutex<Option<Arc<PreparedCommit>>>,
     /// P9: uncommitted dirty data bytes (backpressure). Incremented on
     /// write(), reset to 0 when sync_txg() makes a txg durable.
     dirty_bytes: std::sync::atomic::AtomicU64,
@@ -597,7 +593,7 @@ pub struct Fs {
     dirty_backpressure_threshold: std::sync::atomic::AtomicU64,
     /// Blocks allocated in the current txg (not yet committed).
     /// In-place overwrites are only safe for these blocks.
-    /// P1: Mutex for commit_async(&self).
+    /// P1: Mutex because staging takes &self.
     txg_allocated: std::sync::Mutex<std::collections::HashSet<u64>>,
     /// True if the image has bitmap CRC sidecar areas (magic present).
     /// v3 images lack them → CRC verification skipped.
@@ -623,10 +619,6 @@ pub struct Fs {
     /// Object volume: blocks were released after the last manifest was
     /// staged, so the in-memory space map is ahead of it.
     volume_released: std::sync::atomic::AtomicBool,
-    /// Object volume: the space map and deferred-free queues captured
-    /// at the `commit_async` seal point; the next `prepare_sync`
-    /// persists them with the roots flushed at that point.
-    staged_space: std::sync::Mutex<Option<crate::volume::VolumeState>>,
     /// Highest timestamp (seconds) issued. Restored from the manifest of
     /// an object volume so a new owner never issues an older one.
     ts_hwm: std::sync::atomic::AtomicU64,
@@ -648,16 +640,21 @@ pub struct SetAttrs {
     pub mtime: Option<u64>,
 }
 
-/// P1: Staged commit data for three-phase sync.
-/// Prepared under the write lock, written without it, then finished.
+/// P1: One staged commit: everything the write phase needs, captured in one
+/// step right after the flush. It never changes, so a failed write is
+/// retried with exactly the same state.
 pub struct PreparedCommit {
     pub(crate) new_sb: superblock::Superblock,
     pub(crate) slot: usize,
-    /// E2: the txg being synced. Set at the flush point (commit_async);
-    /// new writes after that join the next txg.
+    /// E2: the txg this commit makes durable, closed when it was staged.
+    /// Later writes join the next txg.
     pub(crate) txg: u64,
     /// Object volume: the state the sink commits.
     pub(crate) volume_state: Option<crate::volume::VolumeState>,
+    /// Image: the quota table (a volume has it in `volume_state`).
+    quota_usage: std::collections::HashMap<u32, u64>,
+    /// Set once the commit is durable; only then may it be finished.
+    written: std::sync::atomic::AtomicBool,
 }
 
 impl Fs {
@@ -1010,7 +1007,7 @@ impl Fs {
             xattrs_loaded: false,
             commits_since_checkpoint: std::sync::Mutex::new(0),
             last_bitmap_write_bytes: std::sync::Mutex::new(0),
-            persisted_area_stats: std::sync::Mutex::new(None),
+            inflight: Mutex::new(None),
             dirty_bytes: std::sync::atomic::AtomicU64::new(0),
             dirty_backpressure_threshold: std::sync::atomic::AtomicU64::new(256 * 1024 * 1024),
             txg_allocated: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1021,7 +1018,6 @@ impl Fs {
             volume: None,
             volume_fenced: std::sync::atomic::AtomicBool::new(false),
             volume_released: std::sync::atomic::AtomicBool::new(false),
-            staged_space: std::sync::Mutex::new(None),
             ts_hwm: std::sync::atomic::AtomicU64::new(0),
             change_counter: std::sync::atomic::AtomicU64::new(0),
         }
@@ -1637,6 +1633,10 @@ impl Fs {
         changed: &[(u64, [u8; crate::BLOCK_SIZE])],
     ) -> Result<(), FsError> {
         self.not_volume("apply_incremental")?;
+        // Both would write the inactive slot.
+        if self.inflight.get_mut().unwrap().is_some() {
+            return Err(FsError::Invalid("a commit is in flight".into()));
+        }
         // Exact-base check: the data-tree roots must match. (The snap-tree
         // root is excluded: snapshot_roots() reports the current snap root,
         // which legitimately advances as new snapshots are created. The
@@ -1710,7 +1710,7 @@ impl Fs {
         self.sb.snap_root_gen = new.snap.gen;
         self.sb.snap_len = new_lens[3];
         // Persist the full bitmap (updates sb.bitmap_* for generation+1).
-        // Write to the target slot's area (like commit_async).
+        // Write to the target slot's area (like a staged commit).
         let target_slot = 1 - self.active_slot;
         let (_, written_free) = self.persist_bitmap_full(target_slot)?;
         // #6: the area just written is what the flip below commits;
@@ -1909,10 +1909,11 @@ impl Fs {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Close the current segment and capture the state the next commit
-    /// persists: the flushed roots, the space map and the deferred-free
-    /// queues, all as of this instant. Called right after a flush.
-    fn stage_volume(&self) -> Result<(), FsError> {
+    /// Close the current segment and capture the state that commit
+    /// `generation` persists: the flushed roots, the space map and the
+    /// deferred-free queues, all as of this instant. Called right after a
+    /// flush.
+    fn stage_volume(&self, generation: u64) -> Result<crate::volume::VolumeState, FsError> {
         let root = |id: NodeId, len: usize, live: usize| crate::volume::RootState {
             block: id.idx,
             gen: id.gen,
@@ -1960,8 +1961,8 @@ impl Fs {
         let mut quota_usage: Vec<(u32, u64)> =
             self.quota_usage.iter().map(|(&u, &b)| (u, b)).collect();
         quota_usage.sort_unstable();
-        *self.staged_space.lock().unwrap() = Some(crate::volume::VolumeState {
-            generation: 0,
+        Ok(crate::volume::VolumeState {
+            generation,
             uuid: self.sb.uuid,
             roots,
             next_inode: self.next_inode,
@@ -1969,10 +1970,9 @@ impl Fs {
             space,
             deferred_free: deferred,
             ts_high_water_secs: self.timestamp_high_water(),
-            change_counter: 0,
+            change_counter: self.change_counter() + 1,
             quota_usage,
-        });
-        Ok(())
+        })
     }
 
     /// `check()` for object volumes: every reachable or deferred block
@@ -2112,20 +2112,11 @@ impl Fs {
         Ok(out)
     }
 
-    /// Read the delta area and apply word updates to the bitmap.
-    /// Apply deferred frees, then persist the bitmap: a delta if few words
-    /// changed, else a full write (checkpoint). Updates the superblock's
-    /// delta fields; the caller writes the superblock.
-    fn persist_bitmap(&self, _area_start: u64) -> Result<(), FsError> {
-        {
-            let mut sh = self.shared.lock().unwrap();
-            // E1: Do NOT rotate here. Rotation happens in finish_sync, once
-            // per slot flip. Rotating on every commit_async is unsafe because
-            // commit_async can be called multiple times without a flip
-            // (e.g., NFS COMMIT), freeing blocks prematurely.
-            // The bitmap written to the new slot keeps deferred blocks marked
-            // as allocated; they are freed in-memory after the flip.
-        }
+    /// Write the bitmap to the area of the slot the next commit flips to.
+    /// Returns what `persist_bitmap_full` does. Does not rotate the
+    /// deferred-free queues (E1): the written bitmap keeps deferred blocks
+    /// allocated, and finish_sync rotates once per slot flip.
+    fn persist_bitmap(&self) -> Result<(u64, u64), FsError> {
         // R1 fix: always write a full checkpoint, never a delta.
         //
         // The delta scheme wrote the new delta over the area that the
@@ -2140,12 +2131,7 @@ impl Fs {
         // area, which no committed generation references. A crash before the
         // slot flip leaves the previous slot (and its bitmap) fully intact.
         let target_slot = 1 - self.active_slot;
-        let stats = self.persist_bitmap_full(target_slot)?;
-        // #6: stash the written area's stats for prepare_sync's
-        // free_blocks (each persist fully rewrites the area, so the latest
-        // persist's stats describe the area the next flip will commit).
-        *self.persisted_area_stats.lock().unwrap() = Some(stats);
-        Ok(())
+        self.persist_bitmap_full(target_slot)
     }
 
     /// Write the full bitmap to area 0 and reset delta state.
@@ -2296,26 +2282,26 @@ impl Fs {
         Ok((dropped_count, written_free))
     }
 
-    /// Write only dirty words as a delta to area 1.
-    fn sync_roots(&mut self) {
+    /// Set the tree roots and id counters of `sb` to the current ones.
+    fn fill_roots(&self, sb: &mut Superblock) {
         let r = self.inodes.root_id();
-        self.sb.inode_root = r.idx;
-        self.sb.inode_root_gen = r.gen;
-        self.sb.inode_len = self.inodes.len() as u64;
+        sb.inode_root = r.idx;
+        sb.inode_root_gen = r.gen;
+        sb.inode_len = self.inodes.len() as u64;
         let r = self.dirs.root_id();
-        self.sb.dir_root = r.idx;
-        self.sb.dir_root_gen = r.gen;
-        self.sb.dir_len = self.dirs.len() as u64;
+        sb.dir_root = r.idx;
+        sb.dir_root_gen = r.gen;
+        sb.dir_len = self.dirs.len() as u64;
         let r = self.extents.root_id();
-        self.sb.extent_root = r.idx;
-        self.sb.extent_root_gen = r.gen;
-        self.sb.extent_len = self.extents.len() as u64;
+        sb.extent_root = r.idx;
+        sb.extent_root_gen = r.gen;
+        sb.extent_len = self.extents.len() as u64;
         let r = self.snaps.root_id();
-        self.sb.snap_root = r.idx;
-        self.sb.snap_root_gen = r.gen;
-        self.sb.snap_len = self.snaps.len() as u64;
-        self.sb.next_inode = self.next_inode;
-        self.sb.next_snap = self.next_snap;
+        sb.snap_root = r.idx;
+        sb.snap_root_gen = r.gen;
+        sb.snap_len = self.snaps.len() as u64;
+        sb.next_inode = self.next_inode;
+        sb.next_snap = self.next_snap;
     }
 
     /// Write both superblock slots as-is (mkfs path). The bitmap goes to
@@ -2337,9 +2323,11 @@ impl Fs {
         // Queues were drained above, so nothing is dropped; written_free
         // is the exact free count for the fresh image.
         let (_, written_free) = self.persist_bitmap_full(self.active_slot)?;
-        self.sb.free_blocks = written_free;
+        let mut sb = self.sb.clone();
+        sb.free_blocks = written_free;
         self.shared.lock().unwrap().dev.sync()?;
-        self.sync_roots();
+        self.fill_roots(&mut sb);
+        self.sb = sb;
         let sh = self.shared.lock().unwrap();
         superblock::write_slots(sh.dev.as_ref(), &self.sb)?;
         Ok(())
@@ -2354,13 +2342,13 @@ impl Fs {
     /// leaves the previous slot pointing at the previous bitmap area: the
     /// previous generation stays fully consistent.
     pub fn commit(&mut self) -> Result<(), FsError> {
-        // R7: read-only filesystems refuse durable commits.
-        self.check_writable()?;
-        // R6: fencing — refuse the durable commit if another node took the
-        // lease since our acquire. Checked before staging so a fenced node
-        // cannot advance the generation.
-        self.check_fenced()?;
-        self.commit_async()?;
+        // An earlier commit may still be in flight (staged, or its upload
+        // failed). Complete it first; this one needs its own generation.
+        if self.inflight.get_mut().unwrap().is_some() {
+            self.sync_txg()?;
+        }
+        // The read-only (R7) and fencing (R6) checks are in prepare_sync,
+        // before anything is staged.
         self.sync_txg()?;
         Ok(())
     }
@@ -2394,13 +2382,6 @@ impl Fs {
         Ok(())
     }
 
-    /// Stage the current changes into the open transaction group without
-    /// making them durable. Returns the txg id containing these changes.
-    ///
-    /// Flushes dirty B-tree nodes and persists the bitmap to the inactive
-    /// area, but does NOT fsync and does NOT flip the superblock slot: a
-    /// crash before [`Fs::sync_txg`] loses the open txg, leaving the
-    /// previous generation intact.
     /// P2: Mark the current txg dirty without flushing.
     /// Used by FILE_SYNC writes: they just need to ensure the txg will be
     /// synced, not flush per-write. The background txg thread does the
@@ -2410,74 +2391,75 @@ impl Fs {
         self.txg.mark_dirty()
     }
 
-    pub fn commit_async(&self) -> Result<u64, FsError> {
+    /// Checks before any commit phase that may stage.
+    fn check_commit(&self) -> Result<(), FsError> {
         self.check_writable()?;
-        // N3: fencing — the server's txg thread commits via commit_async,
-        // not commit(). Check here so a fenced node stops immediately
-        // instead of waiting for the renewal thread (up to ttl/3 s).
+        // N3: fencing — the server's txg thread does not go through
+        // commit(). Check here so a fenced node stops immediately instead
+        // of waiting for the renewal thread (up to ttl/3 s).
         self.check_fenced()?;
-        // T9: new commit attempt; clear stale txg errors (see mark_txg_dirty).
+        // T9: new commit attempt; clear stale txg errors (see mark_dirty).
         self.txg.clear_error();
-        let flushed = self.flush_all()?;
-        self.check_fault(FaultPoint::AfterFlush)?;
-        // Only persist the bitmap if something was actually flushed.
-        // Persisting an unchanged bitmap writes a spurious delta with a
-        // future generation number that is never committed to the
-        // superblock, leaving the image in a state that fails fsck.
-        if flushed {
-            {
-                let sh = self.shared.lock().unwrap();
-            }
-            if self.volume.is_some() {
-                self.stage_volume()?;
-            } else {
-                self.persist_bitmap(0)?; // area_start unused (delta bitmap)
-            }
-            self.check_fault(FaultPoint::AfterBitmap)?;
-        }
-        // Blocks are now durable (will be after sync_txg); clear the set.
-        // Actually, clear after sync_txg to be safe. For now, clear here
-        // since commit_async is the persist point.
-        self.txg_allocated.lock().unwrap().clear();
-        Ok(self.txg.close(flushed))
+        Ok(())
     }
 
-    /// P1 Phase 1: Prepare the commit (under write lock).
-    /// Returns None if nothing to sync. Does no I/O if commit_async staged
-    /// the commit. Otherwise (a dirty mark with nothing new to flush) it
-    /// flushes and stages here; on an image that writes the whole bitmap
-    /// area under the write lock. Doing it here rather than in commit_async
-    /// leaves no gap for a write between the stage and this call.
-    pub fn prepare_sync(&mut self) -> Result<Option<PreparedCommit>, FsError> {
-        self.txg.clear_error();
-        // N3: fencing — check here too, in case commit_async was bypassed
-        // or the lease was lost between commit_async and prepare_sync.
-        self.check_fenced()?;
-        if !self.txg.is_dirty() && self.volume_wants_commit() {
-            self.mark_txg_dirty();
+    /// Stage the current changes without making them durable: a crash
+    /// before the commit is written leaves the previous generation intact.
+    /// Returns the txg id that will contain these changes. If a commit is
+    /// in flight, or nothing needed a flush, that is the open txg.
+    pub fn commit_async(&self) -> Result<u64, FsError> {
+        self.check_commit()?;
+        let mut inflight = self.inflight.lock().unwrap();
+        if inflight.is_none() && self.stage(&mut inflight, true)? {
+            return Ok(inflight.as_ref().expect("just staged").txg);
         }
-        if !self.txg.is_dirty() {
-            self.txg.ack_empty();
-            return Ok(None);
+        Ok(self.txg.current())
+    }
+
+    /// Flush the trees and put a new commit in flight. The caller holds the
+    /// inflight lock and has checked that no commit is in flight. Returns
+    /// false if there was nothing to commit; with `only_if_flushed` also if
+    /// a dirty mark or GC work is all there is.
+    fn stage(
+        &self,
+        inflight: &mut Option<Arc<PreparedCommit>>,
+        only_if_flushed: bool,
+    ) -> Result<bool, FsError> {
+        debug_assert!(inflight.is_none());
+        let staged = self.stage_inner(only_if_flushed);
+        match staged {
+            Ok(Some(p)) => {
+                *inflight = Some(Arc::new(p));
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(e) => {
+                // The trees may be clean already: remember that there is
+                // something to commit, or an empty cycle would acknowledge.
+                self.txg.stage_failed();
+                Err(e)
+            }
         }
-        // Image: the bitmap area of the slot this commit flips to must be
-        // current. commit_async writes it only if it flushed something, so
-        // a dirty mark alone (a COMMIT with nothing new, or a retry after a
-        // failed stage) gets here without one. Committing an older
-        // generation's bitmap would let a reopen reuse live blocks.
-        if self.volume.is_none() && self.persisted_area_stats.lock().unwrap().is_none() {
-            self.flush_all()?;
-            self.persist_bitmap(0)?;
-            // As in commit_async: these blocks are committed now, no more
-            // in-place overwrites.
-            self.txg_allocated.lock().unwrap().clear();
+    }
+
+    fn stage_inner(&self, only_if_flushed: bool) -> Result<Option<PreparedCommit>, FsError> {
+        // The blocks written so far belong to this commit: no more in-place
+        // overwrites, not even if a later step fails.
+        self.txg_allocated.lock().unwrap().clear();
+        let flushed = self.flush_all()?;
+        self.check_fault(FaultPoint::AfterFlush)?;
+        if !flushed {
+            if only_if_flushed {
+                return Ok(None);
+            }
+            // close_empty refuses if a ticket was taken meanwhile.
+            if !self.txg.is_dirty() && !self.volume_wants_commit() && self.txg.close_empty() {
+                return Ok(None);
+            }
         }
-        // Update in-memory roots first, then clone the SB for the commit.
-        // The actual disk write happens in write_sync() without the Fs lock.
-        self.sync_roots();
-        let new_slot = 1 - self.active_slot;
         let mut new_sb = self.sb.clone();
         new_sb.generation += 1;
+        self.fill_roots(&mut new_sb);
         // S3: persist per-arena live counts so open() skips the O(tree)
         // reachability walk.
         new_sb.live_inodes = self.inodes.store_handle().live() as u64;
@@ -2485,80 +2467,64 @@ impl Fs {
         new_sb.live_extents = self.extents.store_handle().live() as u64;
         new_sb.live_snaps = self.snaps.store_handle().live() as u64;
         new_sb.has_live_counts = true;
-        // S4: persist the P3 free-block counter.
-        // #6: prefer the exact popcount of the bitmap area the upcoming
-        // slot flip commits (stashed by persist_bitmap_full). Unlike the
-        // in-memory counter it accounts for deferred-free bits cleared in
-        // the written area when the queue didn't fit in the padding, and
-        // for allocations/frees between persist and prepare. An image
-        // always has the stash here; None is only reached for volumes,
-        // where the staged space map sets the final value below.
-        let free_blocks = match self.persisted_area_stats.lock().unwrap().take() {
-            Some((_, written_free)) => written_free,
-            None => self.shared.lock().unwrap().space.free_count(),
-        };
-        new_sb.free_blocks = free_blocks;
-        // Object volume: commit exactly what was flushed and sealed in
-        // commit_async. Writers may have changed the in-memory trees
-        // since (the server drops the lock between the phases), so the
-        // roots come from the seal point, not from sync_roots above.
+        let mut quota_usage = std::collections::HashMap::new();
         let volume_state = if self.volume.is_some() {
-            let staged = self.staged_space.lock().unwrap().take();
-            let mut st = match staged {
-                Some(st) => st,
-                None => {
-                    self.flush_all()?;
-                    self.stage_volume()?;
-                    self.txg_allocated.lock().unwrap().clear();
-                    self.staged_space
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .expect("just staged")
-                }
-            };
-            st.generation = new_sb.generation;
-            st.change_counter = self
-                .change_counter
-                .load(std::sync::atomic::Ordering::Relaxed)
-                + 1;
-            new_sb.inode_root = st.roots[0].block;
-            new_sb.inode_root_gen = st.roots[0].gen;
-            new_sb.inode_len = st.roots[0].len;
-            new_sb.dir_root = st.roots[1].block;
-            new_sb.dir_root_gen = st.roots[1].gen;
-            new_sb.dir_len = st.roots[1].len;
-            new_sb.extent_root = st.roots[2].block;
-            new_sb.extent_root_gen = st.roots[2].gen;
-            new_sb.extent_len = st.roots[2].len;
-            new_sb.snap_root = st.roots[3].block;
-            new_sb.snap_root_gen = st.roots[3].gen;
-            new_sb.snap_len = st.roots[3].len;
-            new_sb.live_inodes = st.roots[0].live_nodes;
-            new_sb.live_dirs = st.roots[1].live_nodes;
-            new_sb.live_extents = st.roots[2].live_nodes;
-            new_sb.live_snaps = st.roots[3].live_nodes;
-            new_sb.next_inode = st.next_inode;
-            new_sb.next_snap = st.next_snap;
+            let st = self.stage_volume(new_sb.generation)?;
             new_sb.free_blocks = st.space.free_count();
             Some(st)
         } else {
+            // #6: the exact free count of the written area. Unlike the
+            // in-memory counter it accounts for deferred-free bits cleared
+            // there when the queue did not fit in the padding.
+            let (_, written_free) = self.persist_bitmap()?;
+            new_sb.free_blocks = written_free;
+            quota_usage.clone_from(&self.quota_usage);
             None
         };
-        let txg = self.txg.syncing_txg();
+        self.check_fault(FaultPoint::AfterBitmap)?;
+        // Nothing can fail after this.
         Ok(Some(PreparedCommit {
             new_sb,
-            slot: new_slot,
-            txg,
+            slot: 1 - self.active_slot,
+            txg: self.txg.close(),
             volume_state,
+            quota_usage,
+            written: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
+    /// P1 Phase 1: The commit to write next: the one in flight (staged by
+    /// commit_async, or left by a failed write), else a new one. Returns
+    /// None if there is nothing to commit; waiters are then acknowledged.
+    /// The Fs read lock is enough. Staging an image writes its bitmap area.
+    pub fn prepare_sync(&self) -> Result<Option<Arc<PreparedCommit>>, FsError> {
+        self.check_commit()?;
+        let mut inflight = self.inflight.lock().unwrap();
+        if inflight.is_none() {
+            self.stage(&mut inflight, false)?;
+        }
+        Ok(inflight.clone())
+    }
+
     /// P1 Phase 2: Write the prepared commit (WITHOUT the Fs write lock).
-    /// Does fsync + superblock write under the commit_mutex.
+    /// Does fsync + superblock write under the commit_mutex. After an error
+    /// the commit stays in flight and can be written again.
     pub fn write_sync(&self, prepared: &PreparedCommit) -> Result<(), FsError> {
+        use std::sync::atomic::Ordering::SeqCst;
         self.check_writable()?;
+        let in_flight = {
+            let inflight = self.inflight.lock().unwrap();
+            inflight
+                .as_ref()
+                .is_some_and(|p| std::ptr::eq(Arc::as_ptr(p), prepared))
+        };
         let _guard = self.commit_mutex.lock().unwrap();
+        if prepared.written.load(SeqCst) {
+            return Ok(());
+        }
+        if !in_flight {
+            return Err(FsError::Invalid("not the commit in flight".into()));
+        }
         if let Some(sink) = &self.volume {
             // Upload the sealed segments (outside the Shared lock, so
             // allocation for the next txg is not blocked), then create
@@ -2580,6 +2546,7 @@ impl Fs {
                     return Err(FsError::Store(crate::store::StoreError::Io(e)))
                 }
             }
+            prepared.written.store(true, SeqCst);
             self.check_fault(FaultPoint::AfterSlotWrite)?;
             return Ok(());
         }
@@ -2598,44 +2565,57 @@ impl Fs {
         {
             let sh = self.shared.lock().unwrap();
             // S3: persist the quota usage table in the slot's padding.
-            superblock::write_quota_table(sh.dev.as_ref(), prepared.slot, &self.quota_usage)?;
+            superblock::write_quota_table(sh.dev.as_ref(), prepared.slot, &prepared.quota_usage)?;
         }
         self.check_fault(FaultPoint::AfterQuotaTable)?;
         {
             let sh = self.shared.lock().unwrap();
             sh.dev.sync()?;
         }
+        prepared.written.store(true, SeqCst);
         self.check_fault(FaultPoint::AfterFinalSync)?;
         Ok(())
     }
 
     /// P1 Phase 3: Finish the commit (under write lock, brief).
-    /// Updates in-memory state to match what was written.
-    pub fn finish_sync(&mut self, prepared: PreparedCommit) -> Result<bool, FsError> {
+    /// Updates in-memory state to match what was written. Returns false,
+    /// changing nothing, if `prepared` is not in flight: a direct commit()
+    /// completed it already, or it belongs to another Fs.
+    pub fn finish_sync(&mut self, prepared: Arc<PreparedCommit>) -> Result<bool, FsError> {
+        // Compare pointers, not txg ids: those repeat across Fs instances.
+        let inflight = self.inflight.get_mut().unwrap();
+        if !inflight.as_ref().is_some_and(|p| Arc::ptr_eq(p, &prepared)) {
+            return Ok(false);
+        }
+        if !prepared.written.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(FsError::Invalid("the commit is not written".into()));
+        }
+        // E1: rotate the deferred-free queue once per slot flip. Blocks in
+        // [1] were freed two generations ago; neither slot references them
+        // now, so they can be marked free. Blocks in [0] move to [1].
+        {
+            let mut sh = self.shared.lock().unwrap();
+            if !sh.pending_free[1].is_empty() {
+                self.volume_released
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            // Drop a block only once it is released: after an error the
+            // commit is still in flight, and the next finish goes on here.
+            while let Some(&b) = sh.pending_free[1].last() {
+                sh.space
+                    .release(b)
+                    .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
+                sh.pending_free[1].pop();
+            }
+            sh.pending_free[1] = std::mem::take(&mut sh.pending_free[0]);
+        }
         if let Some(st) = &prepared.volume_state {
             self.change_counter
                 .store(st.change_counter, std::sync::atomic::Ordering::Relaxed);
         }
         self.active_slot = prepared.slot;
-        self.sb = prepared.new_sb;
-        // E1: rotate the deferred-free queue once per slot flip (not per
-        // commit_async). Blocks in [1] were freed two generations ago;
-        // neither slot references them now, so they can be marked free.
-        // Blocks in [0] (freed in the just-committed generation) move to [1].
-        {
-            let mut sh = self.shared.lock().unwrap();
-            let prev_freed = std::mem::take(&mut sh.pending_free[1]);
-            if !prev_freed.is_empty() {
-                self.volume_released
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            for b in prev_freed {
-                sh.space
-                    .release(b)
-                    .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
-            }
-            sh.pending_free[1] = std::mem::take(&mut sh.pending_free[0]);
-        }
+        self.sb = prepared.new_sb.clone();
+        *self.inflight.get_mut().unwrap() = None;
         self.txg.finish(prepared.txg);
         self.dirty_bytes
             .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2644,19 +2624,13 @@ impl Fs {
         Ok(true)
     }
 
-    /// Make the staged transaction group durable: fsync, then flip the
-    /// superblock slot. Called by the background sync thread; returns true
+    /// Complete one commit: the one in flight, else a new one. Returns true
     /// if a txg was synced. Wakes all [`TxgCoord::wait`] waiters.
     ///
-    /// P1: This is now a convenience wrapper around the three-phase API.
-    /// For true lock-free commit, use prepare_sync/write_sync/finish_sync
-    /// directly to avoid holding the write lock across fsync.
+    /// Holds the Fs write lock across all three phases. The background
+    /// thread uses prepare_sync/write_sync/finish_sync directly instead, so
+    /// that readers proceed during the fsync.
     pub fn sync_txg(&mut self) -> Result<bool, FsError> {
-        // P1: Use the three-phase API. Note: this wrapper still holds
-        // the &mut (write lock) across the phases, so it does NOT achieve
-        // the P1 goal. Callers seeking the P1 benefit must use
-        // prepare_sync/write_sync/finish_sync directly with lock release
-        // between phases.
         let prepared = self.prepare_sync()?;
         match prepared {
             None => Ok(false),
