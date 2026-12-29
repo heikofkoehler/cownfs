@@ -79,12 +79,11 @@ fn volume_lifecycle_on_each_store() {
             b"hello volume"
         );
         fs.check().unwrap();
-        // GitHub #7 (snapshot_delete leaking a pinned block) affects
-        // every backend, so check() is not run after this delete.
         fs.snapshot_delete(snap).unwrap();
         commit(&mut fs).unwrap();
         drop(fs);
         let (fs, m) = open_volume_read_only(bucket(), root, "vol-a", None).unwrap();
+        fs.check().unwrap();
         assert_eq!(fs.read(big_ino, 0, big.len()).unwrap(), big);
         assert!(fs.snapshot_list().unwrap().is_empty());
         assert!(m.blocks_in_use > 0);
@@ -103,6 +102,26 @@ fn volume_lifecycle_on_each_store() {
             prev = Some(cur);
         }
     });
+}
+
+/// Issue #7: nodes flushed while shared with a snapshot carry refcount 2
+/// on the store; after the snapshot is deleted and the volume reopened,
+/// copy-on-write must still free them.
+#[test]
+fn nodes_flushed_while_shared_do_not_leak() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (mut fs, _) = create_volume(Arc::clone(&store), "", "vol-a", "node-1", SIZE).unwrap();
+    let ino = fs.create(ROOT_INO, b"a", 0o644, 0, 0).unwrap();
+    let snap = fs.snapshot_create(b"s").unwrap();
+    commit(&mut fs).unwrap();
+    fs.snapshot_delete(snap).unwrap();
+    commit(&mut fs).unwrap();
+    drop(fs);
+
+    let (mut fs, _) = open_volume(Arc::clone(&store), "", "vol-a", "node-1").unwrap();
+    fs.write(ino, 0, b"x").unwrap();
+    commit(&mut fs).unwrap();
+    fs.check().unwrap();
 }
 
 #[test]

@@ -128,3 +128,123 @@ fn snapshot_survives_cow_before_and_after_reopen() {
     drop(fs);
     let _ = std::fs::remove_file(&img);
 }
+
+/// Issue #7: unlink and overwrite files a snapshot pins, then delete the
+/// snapshot, with a reopen between the steps. No block may leak.
+#[test]
+fn snapshot_delete_after_unlink_and_reopen() {
+    let img = tmp_img("unlink");
+    let mut fs = Fs::format(&img, 8192).unwrap();
+    let dir = fs.mkdir(ROOT_INO, b"dir", 0o755, 0, 0).unwrap();
+    let hello = fs.create(dir, b"hello.txt", 0o644, 0, 0).unwrap();
+    fs.write(hello, 0, b"hello").unwrap();
+    let big = fs.create(dir, b"big.bin", 0o644, 0, 0).unwrap();
+    fs.write(big, 0, &[7u8; 3 * 4096]).unwrap();
+    fs.write(big, 4096, &[8u8; 100]).unwrap();
+    let s = fs.snapshot_create(b"snap1").unwrap();
+    fs.commit().unwrap();
+    drop(fs);
+
+    let mut fs = Fs::open(&img).unwrap();
+    fs.unlink(dir, b"hello.txt").unwrap();
+    fs.write(big, 0, b"v2").unwrap();
+    fs.commit().unwrap();
+    drop(fs);
+
+    let mut fs = Fs::open(&img).unwrap();
+    assert_eq!(fs.snapshot_read(s, hello, 0, 100).unwrap(), b"hello");
+    fs.snapshot_delete(s).unwrap();
+    fs.commit().unwrap();
+    drop(fs);
+
+    let fs = Fs::open(&img).unwrap();
+    fs.check().expect("fsck after snapshot delete and reopen");
+    drop(fs);
+    let _ = std::fs::remove_file(&img);
+}
+
+/// Issue #7: a node flushed while a snapshot shares it is encoded with
+/// refcount 2. Deleting the last snapshot corrects that in memory only, and
+/// opening an image without snapshots does not rebuild refcounts, so the
+/// next copy-on-write must not take the encoded value at face value.
+#[test]
+fn nodes_flushed_while_shared_do_not_leak() {
+    let img = tmp_img("flushed-shared");
+    let mut fs = Fs::format(&img, 4096).unwrap();
+    let ino = fs.create(ROOT_INO, b"a", 0o644, 0, 0).unwrap();
+    let s = fs.snapshot_create(b"s").unwrap();
+    fs.commit().unwrap();
+    fs.snapshot_delete(s).unwrap();
+    fs.commit().unwrap();
+    drop(fs);
+
+    let mut fs = Fs::open(&img).unwrap();
+    fs.write(ino, 0, b"x").unwrap();
+    fs.commit().unwrap();
+    fs.check().expect("fsck after CoW");
+    drop(fs);
+    let fs = Fs::open(&img).unwrap();
+    fs.check().expect("fsck after reopen");
+    drop(fs);
+    let _ = std::fs::remove_file(&img);
+}
+
+/// Random writes, unlinks and snapshot create/delete, with frequent reopens
+/// and an fsck after each one.
+#[test]
+fn random_ops_with_reopens_stay_consistent() {
+    std::thread::scope(|sc| {
+        for t in 0..4u64 {
+            sc.spawn(move || (1..=40u64).filter(|s| s % 4 == t).for_each(random_ops));
+        }
+    });
+}
+
+fn random_ops(seed: u64) {
+    let img = tmp_img(&format!("rand{seed}"));
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut rnd = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let mut fs = Fs::format(&img, 2048).unwrap();
+    let mut snaps: Vec<u64> = Vec::new();
+    for step in 0..60u32 {
+        for op in 0..1 + rnd(4) {
+            let name = format!("f{}", rnd(12));
+            match rnd(8) {
+                0..=3 => {
+                    let ino = match fs.lookup(ROOT_INO, name.as_bytes()).unwrap() {
+                        Some((ino, _)) => ino,
+                        None => fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap(),
+                    };
+                    let data = vec![step as u8; 1 + rnd(20_000) as usize];
+                    fs.write(ino, rnd(5) * 4096, &data).unwrap();
+                }
+                4 | 5 => {
+                    let _ = fs.unlink(ROOT_INO, name.as_bytes());
+                }
+                6 if snaps.len() < 4 => {
+                    let name = format!("s{step}-{op}");
+                    snaps.push(fs.snapshot_create(name.as_bytes()).unwrap());
+                }
+                7 if !snaps.is_empty() => {
+                    let i = rnd(snaps.len() as u64) as usize;
+                    fs.snapshot_delete(snaps.swap_remove(i)).unwrap();
+                }
+                _ => {}
+            }
+        }
+        fs.commit().unwrap();
+        if rnd(2) == 0 {
+            drop(fs);
+            fs = Fs::open(&img).unwrap();
+            fs.check()
+                .unwrap_or_else(|e| panic!("seed {seed} step {step}: {e:?}"));
+        }
+    }
+    drop(fs);
+    let _ = std::fs::remove_file(&img);
+}

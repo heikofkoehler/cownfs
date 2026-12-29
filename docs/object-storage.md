@@ -120,13 +120,12 @@ reruns never collide.
    and readahead blunt this, but a cold btree lookup is 3–4 GETs
    (~100–200 ms). Prefetch + segment cache belong with (1).
 
-## Known engine issue found by the e2e
+## Engine issue found by the e2e (fixed)
 
-GitHub issue #7: `check()` fails after `snapshot_delete` + reopen
-when the snapshot pinned a deleted file's blocks. The snapshot's
-extent enumeration misses the block, so it never reaches the
-persisted deferred-free queue; the bit stays set and the reopened
-`check()` reports it allocated-but-unreachable. Pre-existing and
-backend-independent (reproduces on plain files at `51fc107`). The
-e2e scenario skips `check()` after snapshot-delete + reopen until
-#7 is fixed.
+GitHub issue #7: `check()` failed after `snapshot_delete` + reopen on
+every backend. Refcount changes on committed nodes exist only in memory,
+so the counts encoded in node blocks can be stale. They are no longer
+used: shared nodes are counted when an image with snapshots is opened,
+and every other node has one owner. Image files that leaked blocks before
+the fix can be cleaned with `cownfs-fsck --reclaim`; object volumes have
+no equivalent yet.
