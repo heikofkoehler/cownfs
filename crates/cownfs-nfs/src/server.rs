@@ -17,23 +17,24 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use cownfs_core::engine::{Fs, FsError, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO};
 
 use crate::nfs4::{
-    encode_compound, AnyFileHandle, AttrMask, AttrValues, Compound, FileAttrs, FileHandle,
-    NfsError, Op, OpResult, SnapFileHandle, StateId, ACCESS4_DELETE, ACCESS4_EXECUTE,
+    base_lock_type, encode_compound, AnyFileHandle, AttrMask, AttrValues, Compound, FileAttrs,
+    FileHandle, NfsError, Op, OpResult, SnapFileHandle, StateId, ACCESS4_DELETE, ACCESS4_EXECUTE,
     ACCESS4_EXTEND, ACCESS4_LOOKUP, ACCESS4_MODIFY, ACCESS4_READ, DATA_SYNC4, EXCLUSIVE4,
     FATTR4_MODE, FATTR4_SIZE, FATTR4_TIME_ACCESS, FATTR4_TIME_ACCESS_SET, FATTR4_TIME_MODIFY,
     FATTR4_TIME_MODIFY_SET, FILE_SYNC4, GUARDED4, LAYOUT4_NFSV4_1_FILES, NF4DIR, NF4LNK, NF4REG,
     NFS4ERR_BADNAME, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT, NFS4ERR_BADTYPE, NFS4ERR_BADXDR,
-    NFS4ERR_BAD_COOKIE, NFS4ERR_DELAY, NFS4ERR_DQUOT, NFS4ERR_EXIST, NFS4ERR_EXPIRED,
-    NFS4ERR_INVAL, NFS4ERR_IO, NFS4ERR_ISDIR, NFS4ERR_MOVED, NFS4ERR_NAMETOOLONG, NFS4ERR_NOENT,
-    NFS4ERR_NOFILEHANDLE, NFS4ERR_NOSPC, NFS4ERR_NOTDIR, NFS4ERR_NOTSUPP, NFS4ERR_OP_ILLEGAL,
-    NFS4ERR_RECALLCONFLICT, NFS4ERR_RESOURCE, NFS4ERR_ROFS, NFS4ERR_SEQ_MISORDERED,
-    NFS4ERR_SERVERFAULT, NFS4ERR_STALE, NFS4ERR_STALE_CLIENTID, NFS4ERR_TOOSMALL, NFS4_OK,
-    OPEN4_CREATE, OP_ACCESS, OP_CLOSE, OP_COMMIT, OP_CREATE, OP_CREATE_SESSION,
-    OP_DESTROY_CLIENTID, OP_DESTROY_SESSION, OP_EXCHANGE_ID, OP_GETATTR, OP_GETFH, OP_ILLEGAL,
-    OP_LAYOUTCOMMIT, OP_LAYOUTGET, OP_LAYOUTRETURN, OP_LINK, OP_LOCK, OP_LOCKU, OP_LOOKUP,
-    OP_LOOKUPP, OP_OPEN, OP_OPEN_DOWNGRADE, OP_PUTFH, OP_PUTROOTFH, OP_READ, OP_READDIR, OP_REMOVE,
-    OP_RENAME, OP_RENEW, OP_RESTOREFH, OP_SAVEFH, OP_SECINFO, OP_SEQUENCE, OP_SETATTR,
-    OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE, SET_TO_CLIENT_TIME4, SET_TO_SERVER_TIME4,
+    NFS4ERR_BAD_COOKIE, NFS4ERR_DELAY, NFS4ERR_DENIED, NFS4ERR_DQUOT, NFS4ERR_EXIST,
+    NFS4ERR_EXPIRED, NFS4ERR_INVAL, NFS4ERR_IO, NFS4ERR_ISDIR, NFS4ERR_MOVED, NFS4ERR_NAMETOOLONG,
+    NFS4ERR_NOENT, NFS4ERR_NOFILEHANDLE, NFS4ERR_NOSPC, NFS4ERR_NOTDIR, NFS4ERR_NOTSUPP,
+    NFS4ERR_OP_ILLEGAL, NFS4ERR_RECALLCONFLICT, NFS4ERR_RESOURCE, NFS4ERR_ROFS,
+    NFS4ERR_SEQ_MISORDERED, NFS4ERR_SERVERFAULT, NFS4ERR_STALE, NFS4ERR_STALE_CLIENTID,
+    NFS4ERR_TOOSMALL, NFS4_OK, OPEN4_CREATE, OP_ACCESS, OP_CLOSE, OP_COMMIT, OP_CREATE,
+    OP_CREATE_SESSION, OP_DESTROY_CLIENTID, OP_DESTROY_SESSION, OP_EXCHANGE_ID, OP_GETATTR,
+    OP_GETFH, OP_ILLEGAL, OP_LAYOUTCOMMIT, OP_LAYOUTGET, OP_LAYOUTRETURN, OP_LINK, OP_LOCK,
+    OP_LOCKU, OP_LOOKUP, OP_LOOKUPP, OP_OPEN, OP_OPEN_DOWNGRADE, OP_PUTFH, OP_PUTROOTFH, OP_READ,
+    OP_READDIR, OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH, OP_SAVEFH, OP_SECINFO, OP_SEQUENCE,
+    OP_SETATTR, OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE, SET_TO_CLIENT_TIME4,
+    SET_TO_SERVER_TIME4,
 };
 use crate::rpc::{self, Call, RecordReader, RpcError};
 use crate::state::{OpenRecord, StateManager, OPEN4_SHARE_ACCESS_WRITE};
@@ -2730,6 +2731,13 @@ impl Session {
             Ok(i) => i,
             Err(r) => return r,
         };
+        let Some(locktype) = base_lock_type(locktype) else {
+            return OpResult::err(OP_LOCK, NFS4ERR_INVAL);
+        };
+        // Length u64::MAX means to end of file.
+        if length == 0 || (length != u64::MAX && offset.checked_add(length).is_none()) {
+            return OpResult::err(OP_LOCK, NFS4ERR_INVAL);
+        }
         // Attribute the lock to a client. For reclaim, the open_stateid is
         // pre-restart and unresolvable, so the lock_owner's clientid (on the
         // wire per RFC 7530) is authoritative. Otherwise resolve via the
@@ -2770,6 +2778,15 @@ impl Session {
                 let mut w = Writer::new();
                 rec.stateid.encode(&mut w);
                 OpResult::ok(OP_LOCK, w.into_bytes())
+            }
+            Err(NfsError::LockDenied(d)) => {
+                let mut w = Writer::new();
+                d.encode(&mut w);
+                OpResult {
+                    opnum: OP_LOCK,
+                    status: NFS4ERR_DENIED,
+                    body: w.into_bytes(),
+                }
             }
             Err(NfsError::Status(s)) => OpResult::err(OP_LOCK, s),
             Err(_) => OpResult::err(OP_LOCK, NFS4ERR_SERVERFAULT),

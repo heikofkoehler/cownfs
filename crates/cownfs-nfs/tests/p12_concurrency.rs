@@ -194,7 +194,7 @@ fn cross_connection_lock_conflict() {
     let res = ca.check_ok(b"lock-a", ops);
     let sla = lock_stateid(&res[2]);
 
-    // Four other connections try an overlapping lock: all must be LOCKED.
+    // Four other connections try an overlapping lock: all must be DENIED.
     // A disjoint range on each must succeed.
     const N: usize = 4;
     let barrier = Arc::new(Barrier::new(N));
@@ -217,8 +217,8 @@ fn cross_connection_lock_conflict() {
             ops.lookup(b"lock.dat");
             ops.lock_new(id, WRITE_LT, 50, 100, &sb, b"lb");
             let (overall, res) = c.call(b"lock-overlap", ops);
-            assert_eq!(overall, NFS4ERR_LOCKED, "thread {i}: expected LOCKED");
-            assert!(matches!(res[2], Reply::Err(NFS4ERR_LOCKED)));
+            assert_eq!(overall, NFS4ERR_DENIED, "thread {i}: expected DENIED");
+            assert!(matches!(res[2], Reply::LockDenied { .. }));
             // Disjoint range is fine even while A holds 0..100.
             let mut ops = Ops::new();
             ops.putfh(&uuid, ROOT_INO);

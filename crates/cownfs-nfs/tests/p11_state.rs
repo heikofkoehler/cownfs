@@ -178,14 +178,14 @@ fn lock_conflict_and_unlock() {
     let res = c.check_ok(b"lock-a", ops);
     let sla = lock_stateid(&res[2]);
 
-    // Overlapping WRITE from another owner -> LOCKED.
+    // Overlapping WRITE from another owner -> DENIED.
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.lookup(b"f");
     ops.lock_new(idb, WRITE_LT, 50, 100, &sb, b"lb");
     let (overall, res) = c.call(b"lock-conflict", ops);
-    assert_eq!(overall, NFS4ERR_LOCKED);
-    assert!(matches!(res[2], Reply::Err(NFS4ERR_LOCKED)));
+    assert_eq!(overall, NFS4ERR_DENIED);
+    assert!(matches!(res[2], Reply::LockDenied { .. }));
 
     // Disjoint range is fine.
     let mut ops = Ops::new();
@@ -238,6 +238,154 @@ fn read_locks_do_not_conflict() {
         ops.locku(READ_LT, 1, &sid, off, len);
         c.check_ok(b"locku", ops);
     }
+}
+
+/// Two clients A and B (one connection) that both have file "f" open.
+struct LockPair {
+    // Declared before `srv`: the client must disconnect first.
+    c: NfsClient,
+    srv: common::TestServer,
+    ida: u64,
+    idb: u64,
+    sa: [u8; 16],
+    sb: [u8; 16],
+}
+
+impl LockPair {
+    fn new() -> Self {
+        let srv = spawn_server(4096);
+        let mut c = NfsClient::connect(&srv.addr);
+        let ida = establish_client(&mut c, b"ca");
+        let idb = establish_client(&mut c, b"cb");
+        common::create_file(&mut c, &srv.uuid, ida, ROOT_INO, b"f", 0o644);
+        let sa = open_stateid(&open_file(&mut c, &srv.uuid, ida, b"oa", 3, b"f"));
+        let sb = open_stateid(&open_file(&mut c, &srv.uuid, idb, b"ob", 3, b"f"));
+        LockPair {
+            c,
+            srv,
+            ida,
+            idb,
+            sa,
+            sb,
+        }
+    }
+
+    /// LOCK "f"; returns the overall status and the LOCK reply.
+    fn lock(
+        &mut self,
+        id: u64,
+        sid: [u8; 16],
+        owner: &[u8],
+        locktype: u32,
+        offset: u64,
+        length: u64,
+    ) -> (u32, Reply) {
+        let mut ops = Ops::new();
+        ops.putfh(&self.srv.uuid, ROOT_INO);
+        ops.lookup(b"f");
+        ops.lock_new(id, locktype, offset, length, &sid, owner);
+        let (overall, mut res) = self.c.call(b"lock", ops);
+        (overall, res.remove(2))
+    }
+
+    fn lock_a(&mut self, locktype: u32, offset: u64, length: u64) -> (u32, Reply) {
+        self.lock(self.ida, self.sa, b"la", locktype, offset, length)
+    }
+
+    fn lock_b(&mut self, locktype: u32, offset: u64, length: u64) -> (u32, Reply) {
+        self.lock(self.idb, self.sb, b"lb", locktype, offset, length)
+    }
+
+    fn unlock(&mut self, granted: &Reply, locktype: u32, offset: u64, length: u64) {
+        let mut ops = Ops::new();
+        ops.locku(locktype, 1, &lock_stateid(granted), offset, length);
+        self.c.check_ok(b"locku", ops);
+    }
+}
+
+/// The blocking types READW_LT(3) and WRITEW_LT(4), which Linux sends for
+/// F_SETLKW and flock, conflict exactly like READ_LT(1) and WRITE_LT(2).
+#[test]
+fn blocking_lock_types_conflict() {
+    let mut p = LockPair::new();
+    let mut wrong = Vec::new();
+    for a in 1..=4 {
+        for b in 1..=4 {
+            let (st, ra) = p.lock_a(a, 0, 100);
+            assert_eq!(st, 0, "A type {a}");
+            let (st, rb) = p.lock_b(b, 50, 100);
+            let is_write = |t| t == 2 || t == 4;
+            if is_write(a) || is_write(b) {
+                let as_expected = st == 10010
+                    && matches!(
+                        &rb,
+                        Reply::LockDenied {
+                            offset: 0,
+                            length: 100,
+                            locktype,
+                            clientid,
+                            owner,
+                        } if *locktype == if is_write(a) { 2 } else { 1 }
+                            && *clientid == p.ida
+                            && owner == b"la"
+                    );
+                if !as_expected {
+                    wrong.push(format!("A {a}, B {b}: status {st}, {rb:?}"));
+                }
+            } else if st != 0 {
+                wrong.push(format!("A {a}, B {b}: read locks conflict, status {st}"));
+            }
+            if st == 0 {
+                p.unlock(&rb, b, 50, 100);
+            }
+            p.unlock(&ra, a, 0, 100);
+        }
+    }
+    assert!(wrong.is_empty(), "wrong replies:\n{}", wrong.join("\n"));
+}
+
+/// How a client waits for a blocking lock: it repeats the LOCK until the
+/// holder has unlocked.
+#[test]
+fn denied_lock_succeeds_after_unlock() {
+    let mut p = LockPair::new();
+    let (st, ra) = p.lock_a(WRITEW_LT, 0, 100);
+    assert_eq!(st, 0);
+    let (st, _) = p.lock_b(WRITEW_LT, 0, 100);
+    assert_eq!(st, 10010);
+    p.unlock(&ra, WRITEW_LT, 0, 100);
+    let (st, _) = p.lock_b(WRITEW_LT, 0, 100);
+    assert_eq!(st, 0);
+}
+
+#[test]
+fn lock_arguments_are_validated() {
+    let mut p = LockPair::new();
+    for (locktype, offset, length) in [
+        (0, 0, 100),
+        (5, 0, 100),
+        (WRITE_LT, 0, 0),
+        (WRITE_LT, u64::MAX - 10, 20),
+    ] {
+        let (st, _) = p.lock_a(locktype, offset, length);
+        assert_eq!(st, 22, "type {locktype}, offset {offset}, length {length}");
+    }
+    // Length u64::MAX means to end of file, from any offset.
+    let (st, _) = p.lock_a(WRITE_LT, 5, u64::MAX);
+    assert_eq!(st, 0);
+    let (st, r) = p.lock_b(READ_LT, 1 << 40, 1);
+    assert_eq!(st, 10010);
+    assert!(
+        matches!(
+            r,
+            Reply::LockDenied {
+                offset: 5,
+                length: u64::MAX,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
 }
 
 #[test]

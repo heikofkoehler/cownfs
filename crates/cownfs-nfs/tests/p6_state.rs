@@ -6,8 +6,8 @@ use std::net::TcpStream;
 
 use cownfs_core::engine::{Fs, ROOT_INO};
 use cownfs_nfs::nfs4::{
-    AttrMask, FileHandle, NF4DIR, NFS4ERR_DENIED, NFS4ERR_LOCKED, NFS4_OK, OPEN4_CREATE, OP_CLOSE,
-    OP_CREATE, OP_GETFH, OP_LOCK, OP_LOCKU, OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_SETCLIENTID,
+    AttrMask, FileHandle, NF4DIR, NFS4ERR_DENIED, NFS4_OK, OPEN4_CREATE, OP_CLOSE, OP_CREATE,
+    OP_GETFH, OP_LOCK, OP_LOCKU, OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_SETCLIENTID,
     OP_SETCLIENTID_CONFIRM, UNCHECKED4, WRITE_LT,
 };
 use cownfs_nfs::rpc::{self, RecordReader};
@@ -230,6 +230,11 @@ impl Client {
             let opnum = r.u32().unwrap();
             let status = r.u32().unwrap();
             if status != NFS4_OK {
+                if opnum == OP_LOCK && status == NFS4ERR_DENIED {
+                    // LOCK4denied: offset, length, locktype, lock owner.
+                    let _ = r.opaque_fixed(8 + 8 + 4 + 8).unwrap();
+                    let _ = r.opaque().unwrap();
+                }
                 out.push(R::Err(status));
                 continue;
             }
@@ -397,7 +402,7 @@ fn p6_state_gate() {
     assert!(matches!(res[1], R::StateId(_)), "no lock stateid: {res:?}");
     println!("Client1 locked [0,1000)");
 
-    // Client 2: try to LOCK overlapping range — should be LOCKED.
+    // Client 2: try to LOCK overlapping range — should be DENIED.
     // First, client2 needs to open the file (without deny conflict).
     // Client1 has DENY_WRITE, so client2 can't open for write. Let's have
     // client1 close and reopen without deny for the lock test.
@@ -457,8 +462,8 @@ fn p6_state_gate() {
     );
     let res = c.call(ops.finish());
     assert!(
-        matches!(res[1], R::Err(NFS4ERR_LOCKED)),
-        "expected LOCKED, got {res:?}"
+        matches!(res[1], R::Err(NFS4ERR_DENIED)),
+        "expected DENIED, got {res:?}"
     );
     println!("Byte-range lock conflict enforced");
 

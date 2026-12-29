@@ -158,6 +158,16 @@ pub const WRITE_LT: u32 = 2;
 pub const READW_LT: u32 = 3;
 pub const WRITEW_LT: u32 = 4;
 
+/// READ_LT or WRITE_LT for any lock type: the blocking types (READW_LT,
+/// WRITEW_LT) lock the same way. None for an invalid type.
+pub fn base_lock_type(t: u32) -> Option<u32> {
+    match t {
+        READ_LT | READW_LT => Some(READ_LT),
+        WRITE_LT | WRITEW_LT => Some(WRITE_LT),
+        _ => None,
+    }
+}
+
 // Stable write modes.
 pub const UNSTABLE4: u32 = 0;
 pub const DATA_SYNC4: u32 = 1;
@@ -202,6 +212,28 @@ pub enum NfsError {
     BadMinor,
     /// NFS status code (for state management errors).
     Status(u32),
+    /// LOCK conflicts with this lock (NFS4ERR_DENIED plus a body).
+    LockDenied(LockDenied),
+}
+
+/// The lock that made a LOCK fail (RFC 7530 LOCK4denied).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockDenied {
+    pub offset: u64,
+    pub length: u64,
+    pub locktype: u32,
+    pub clientid: u64,
+    pub owner: Vec<u8>,
+}
+
+impl LockDenied {
+    pub fn encode(&self, w: &mut Writer) {
+        w.u64(self.offset);
+        w.u64(self.length);
+        w.u32(self.locktype);
+        w.u64(self.clientid);
+        w.opaque(&self.owner);
+    }
 }
 
 impl From<XdrError> for NfsError {

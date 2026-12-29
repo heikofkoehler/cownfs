@@ -90,7 +90,7 @@ fn stress_open_lock_close_cycles() {
             let (st, res) = c.call(b"cycle-lock", ops);
             let lst = match st {
                 NFS4_OK => Some(lock_stateid(&res[2])),
-                NFS4ERR_LOCKED | NFS4ERR_DENIED => None,
+                NFS4ERR_DENIED => None,
                 s => panic!("t{i} iter {j}: unexpected lock status {s}"),
             };
 

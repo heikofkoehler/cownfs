@@ -7,8 +7,9 @@
 //! - Expired leases reap all client state.
 
 use crate::nfs4::{
-    NfsError, StateId, NFS4ERR_BAD_SEQID, NFS4ERR_DENIED, NFS4ERR_EXPIRED, NFS4ERR_GRACE,
-    NFS4ERR_INVAL, NFS4ERR_LOCKED, NFS4ERR_NO_GRACE, NFS4ERR_STALE_CLIENTID,
+    base_lock_type, LockDenied, NfsError, StateId, NFS4ERR_BAD_SEQID, NFS4ERR_DENIED,
+    NFS4ERR_EXPIRED, NFS4ERR_GRACE, NFS4ERR_INVAL, NFS4ERR_NO_GRACE, NFS4ERR_STALE_CLIENTID,
+    WRITE_LT,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1305,12 +1306,17 @@ impl StateManager {
                     }
                     if ranges_overlap(l.offset, l.length, offset, length) {
                         // WRITE lock conflicts with any; READ conflicts with WRITE.
-                        let conflict = match (l.locktype, locktype) {
-                            (2, _) | (_, 2) => true, // WRITE_LT conflicts
-                            _ => false,
-                        };
-                        if conflict {
-                            return Err(NfsError::Status(NFS4ERR_LOCKED));
+                        // Records replayed from an older log may still hold
+                        // the blocking types.
+                        let is_write = |t| base_lock_type(t) == Some(WRITE_LT);
+                        if is_write(l.locktype) || is_write(locktype) {
+                            return Err(NfsError::LockDenied(LockDenied {
+                                offset: l.offset,
+                                length: l.length,
+                                locktype: base_lock_type(l.locktype).unwrap_or(l.locktype),
+                                clientid: l.clientid,
+                                owner: l.owner.clone(),
+                            }));
                         }
                     }
                 }
@@ -1611,6 +1617,39 @@ mod tests {
             false,
         )
         .unwrap();
+    }
+
+    /// Logs written before the blocking types were normalized hold
+    /// WRITEW_LT(4); such a replayed lock must still conflict.
+    #[test]
+    fn replayed_blocking_lock_conflicts() {
+        let sm = StateManager::new();
+        let (cid, _) = sm.setclientid([2u8; 8], b"c2".to_vec()).unwrap();
+        sm.confirm(cid, [2u8; 8]);
+        let holder = cid + 1;
+        sm.apply_record(&StateLogRecord::Lock {
+            clientid: holder,
+            owner: b"l1".to_vec(),
+            file_ino: 1,
+            offset: 0,
+            length: 1000,
+            locktype: 4,
+            stateid: sm.new_stateid(),
+            seqid: 0,
+        });
+        let err = sm
+            .lock(cid, b"l2".to_vec(), 1, 1, 500, 1000, None, false)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            NfsError::LockDenied(LockDenied {
+                offset: 0,
+                length: 1000,
+                locktype: 2,
+                clientid: holder,
+                owner: b"l1".to_vec(),
+            })
+        );
     }
 
     // --- Server-qualified ids (docs/v40-state-partitioning.md §4.2) ---
