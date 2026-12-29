@@ -1,7 +1,7 @@
 //! T4: loom concurrency models for TxgCoord.
 //!
 //! Models the wait/notify/error protocol of `TxgCoord` (engine.rs).
-//! Run with: `RUSTFLAGS="--cfg loom" cargo test --test t4_loom --release`
+//! Run with: `RUSTFLAGS="--cfg loom" cargo test --release -p cownfs-core --test t4_loom`
 
 #![cfg(loom)]
 

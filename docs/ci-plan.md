@@ -48,7 +48,7 @@ Already in `.github/workflows/pr.yml`:
 - `loom_txg_wait_gets_error`
 - `loom_txg_multiple_waiters`
 
-**Command**: `cargo test --release --test t4_loom` (loom requires release mode)
+**Command**: `RUSTFLAGS="--cfg loom" cargo test --release -p cownfs-core --test t4_loom` (loom requires release mode; without the flag the file is empty)
 
 **Resources**: CPU-intensive; each test explores thread interleavings. On 2-core box, takes hours. Needs 8+ cores for practical nightly runs.
 
@@ -100,7 +100,9 @@ jobs:
       - uses: actions-rust-lang/rustup@v1
         with:
           toolchain: stable
-      - run: cargo test --release --test t4_loom
+      - run: cargo test --release -p cownfs-core --test t4_loom
+        env:
+          RUSTFLAGS: --cfg loom
 
   chaos:
     runs-on: ubuntu-latest

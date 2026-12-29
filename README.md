@@ -235,7 +235,9 @@ cargo test --workspace
 `p4_parallel_reads_scale` needs 16 cores and fails on smaller hosts by design.
 The object backend's store tests skip when no S3-compatible store is reachable
 at `COWNFS_MINIO_ENDPOINT`; set `COWNFS_MINIO_REQUIRED=1` to make them
-mandatory. CI runs them against RustFS on every pull request.
+mandatory. The etcd tests likewise skip without `COWNFS_ETCD_TEST`
+(`http://host:2379`), and `COWNFS_ETCD_REQUIRED=1` makes them mandatory. CI
+runs both against RustFS and etcd on every pull request.
 
 ### Compose e2e suite (real kernel NFS clients)
 
