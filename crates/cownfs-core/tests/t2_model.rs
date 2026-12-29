@@ -42,6 +42,7 @@ fn disc(e: &FsError) -> &'static str {
         FsError::QuotaExceeded => "QuotaExceeded",
         FsError::BitmapCorrupt => "BitmapCorrupt",
         FsError::Fenced => "Fenced",
+        FsError::HalfApplied(_) => "HalfApplied",
         FsError::IncompatibleFeature(_) => "IncompatibleFeature",
         FsError::ReadOnly => "ReadOnly",
         FsError::Locked(_) => "Locked",

@@ -375,7 +375,7 @@ impl ClusterAgent {
                 ))),
             }
         }
-        *self.shared.fs.write().unwrap() = fs;
+        self.shared.fs.write().unwrap().replace_with(fs);
         if let Some(n) = handed_over {
             (self.events)(AgentEvent::Note(format!(
                 "volume {vol}: took over {n} state records, no grace period"

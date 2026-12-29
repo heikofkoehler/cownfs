@@ -104,6 +104,10 @@ pub enum FsError {
     /// followed by commit would overwrite the new holder's generation.
     /// N12: re-acquiring on a fenced Fs is unsafe.
     Fenced,
+    /// A change failed halfway with a storage error, so the state in memory
+    /// is part old and part new. Nothing more is committed; the caller must
+    /// reopen, which finds the last committed state.
+    HalfApplied(String),
     /// R7: image uses an unknown incompat feature flag; refused to open.
     IncompatibleFeature(String),
     /// R7: filesystem opened read-only (unknown ro_compat flag, or
@@ -127,6 +131,9 @@ impl std::fmt::Display for FsError {
             FsError::QuotaExceeded => write!(f, "disk quota exceeded"),
             FsError::BitmapCorrupt => write!(f, "bitmap CRC mismatch"),
             FsError::Fenced => write!(f, "fenced: lease lost to another node"),
+            FsError::HalfApplied(s) => {
+                write!(f, "a change failed halfway ({s}); reopen the filesystem")
+            }
             FsError::IncompatibleFeature(s) => write!(f, "incompatible feature flags: {s}"),
             FsError::ReadOnly => write!(f, "filesystem is read-only"),
             FsError::BadName => write!(f, "invalid file name"),
@@ -624,7 +631,18 @@ pub struct Fs {
     ts_hwm: std::sync::atomic::AtomicU64,
     /// Object volume: commits made so far (persisted).
     change_counter: std::sync::atomic::AtomicU64,
+    /// Counts changes to the state outside the trees (allocator, quota
+    /// usage, xattrs). See [`Fs::change`].
+    changes: u64,
+    /// Set for good once a change failed halfway: the storage error.
+    /// Nothing is staged or written after that.
+    failed: Option<String>,
+    /// Called once when `failed` is set (see [`Fs::set_on_failed`]).
+    on_failed: Option<OnFailed>,
 }
+
+/// See [`Fs::set_on_failed`].
+pub type OnFailed = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Name of the hidden file backing extended attributes.
 pub const XATTR_FILE: &[u8] = b".xattrs";
@@ -1020,6 +1038,9 @@ impl Fs {
             volume_released: std::sync::atomic::AtomicBool::new(false),
             ts_hwm: std::sync::atomic::AtomicU64::new(0),
             change_counter: std::sync::atomic::AtomicU64::new(0),
+            changes: 0,
+            failed: None,
+            on_failed: None,
         }
     }
 
@@ -1390,16 +1411,14 @@ impl Fs {
     }
 
     /// Check if a block is pinned by a snapshot. If the pinned set hasn't
-    /// been built yet (lazy), builds it. On build failure, conservatively
-    /// returns true (treat as pinned; don't free).
-    fn is_pinned(&mut self, blk: u64) -> bool {
-        if self.ensure_pinned().is_err() {
-            return true;
-        }
-        self.snapshot_pinned
+    /// been built yet (lazy), builds it.
+    fn is_pinned(&mut self, blk: u64) -> Result<bool, FsError> {
+        self.ensure_pinned()?;
+        Ok(self
+            .snapshot_pinned
             .as_ref()
             .map(|s| s.contains(&blk))
-            .unwrap_or(true)
+            .unwrap_or(true))
     }
 
     /// Filesystem UUID (for filehandles).
@@ -1632,6 +1651,20 @@ impl Fs {
         next_snap: u64,
         changed: &[(u64, [u8; crate::BLOCK_SIZE])],
     ) -> Result<(), FsError> {
+        self.change(|fs| {
+            fs.do_apply_incremental(base, new, new_lens, next_inode, next_snap, changed)
+        })
+    }
+
+    fn do_apply_incremental(
+        &mut self,
+        base: &FsRoots,
+        new: &FsRoots,
+        new_lens: [u64; 4],
+        next_inode: u64,
+        next_snap: u64,
+        changed: &[(u64, [u8; crate::BLOCK_SIZE])],
+    ) -> Result<(), FsError> {
         self.not_volume("apply_incremental")?;
         // Both would write the inactive slot.
         if self.inflight.get_mut().unwrap().is_some() {
@@ -1659,6 +1692,7 @@ impl Fs {
             }
         }
         // Adopt the new roots.
+        self.changes += 1;
         self.inodes = InodeTree::open(self.inodes.store_handle(), new.inode, new_lens[0] as usize);
         self.dirs = DirTree::open(self.dirs.store_handle(), new.dir, new_lens[1] as usize);
         self.extents = ExtentTree::open(
@@ -2361,7 +2395,84 @@ impl Fs {
         if self.volume_fenced.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(FsError::Fenced);
         }
+        if let Some(e) = &self.failed {
+            return Err(FsError::HalfApplied(e.clone()));
+        }
         Ok(())
+    }
+
+    /// Run one mutating operation. It has several steps and no rollback, so
+    /// a storage error after its first change leaves the state in memory
+    /// half old and half new. That state must never be committed: the
+    /// filesystem then refuses every later change and commit. A storage
+    /// error before the first change is harmless, and so are errors like
+    /// NotFound or NoSpace; the caller may go on.
+    ///
+    /// A commit staged before the change is good. If it is written already
+    /// it can still be finished; if not, it is not written any more.
+    fn change<R>(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> Result<R, FsError>,
+    ) -> Result<R, FsError> {
+        self.check_writable()?;
+        let before = self.change_count();
+        let r = op(self);
+        if let Err(e) = &r {
+            let storage = matches!(
+                e,
+                FsError::Store(StoreError::Io(_) | StoreError::Corrupt { .. })
+                    | FsError::Corrupt(_)
+                    | FsError::BitmapCorrupt
+            );
+            if storage && self.change_count() != before {
+                self.fail(e.to_string());
+            }
+        }
+        r
+    }
+
+    /// Changes made in memory so far. Only useful to compare.
+    fn change_count(&self) -> u64 {
+        self.changes
+            + self.inodes.store_handle().changes()
+            + self.dirs.store_handle().changes()
+            + self.extents.store_handle().changes()
+            + self.snaps.store_handle().changes()
+    }
+
+    fn fail(&mut self, reason: String) {
+        if self.failed.is_some() {
+            return; // an operation inside this one failed
+        }
+        self.failed = Some(reason.clone());
+        self.txg.fail(reason.clone());
+        if let Some(f) = &self.on_failed {
+            f(&reason);
+        }
+    }
+
+    /// Call `f` with the storage error when a change fails halfway (see
+    /// [`FsError::HalfApplied`]). It runs before the operation returns, with
+    /// the caller's lock on this `Fs` held, so it must not use the `Fs`. A
+    /// server exits here, before anyone can read the half-applied state.
+    pub fn set_on_failed(&mut self, f: OnFailed) {
+        self.on_failed = Some(f);
+    }
+
+    /// Replace this filesystem with `new`, keeping the hook of
+    /// [`Fs::set_on_failed`].
+    pub fn replace_with(&mut self, mut new: Fs) {
+        new.on_failed = self.on_failed.take();
+        *self = new;
+    }
+
+    /// Limit the cached nodes of each tree (tests).
+    #[doc(hidden)]
+    pub fn set_node_cache_cap(&self, n: usize) {
+        self.inodes.store_handle().set_cache_cap(n);
+        self.dirs.store_handle().set_cache_cap(n);
+        self.extents.store_handle().set_cache_cap(n);
+        self.snaps.store_handle().set_cache_cap(n);
     }
 
     /// Promote a read-only Fs to writable (standby failover, §4.3 step 4).
@@ -2744,11 +2855,13 @@ impl Fs {
 
     /// Add `delta` blocks to `uid`'s usage.
     fn add_usage(&mut self, uid: u32, delta: u64) {
+        self.changes += 1;
         *self.quota_usage.entry(uid).or_insert(0) += delta;
     }
 
     /// Subtract `delta` blocks from `uid`'s usage (saturating).
     fn sub_usage(&mut self, uid: u32, delta: u64) {
+        self.changes += 1;
         let e = self.quota_usage.entry(uid).or_insert(0);
         *e = e.saturating_sub(delta);
     }
@@ -2777,7 +2890,10 @@ impl Fs {
 
     /// Set an extended attribute on an inode.
     pub fn setxattr(&mut self, ino: u64, name: &[u8], value: &[u8]) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.change(|fs| fs.do_setxattr(ino, name, value))
+    }
+
+    fn do_setxattr(&mut self, ino: u64, name: &[u8], value: &[u8]) -> Result<(), FsError> {
         self.ensure_xattrs()?;
         // Verify the inode exists.
         self.getattr(ino)?;
@@ -2787,6 +2903,7 @@ impl Fs {
         if value.len() > 65536 {
             return Err(FsError::Invalid("xattr value too large".into()));
         }
+        self.changes += 1;
         self.xattrs.insert((ino, name.to_vec()), value.to_vec());
         self.persist_xattrs()?;
         Ok(())
@@ -2813,11 +2930,15 @@ impl Fs {
 
     /// Remove an extended attribute. Returns None if not set.
     pub fn removexattr(&mut self, ino: u64, name: &[u8]) -> Result<bool, FsError> {
-        self.check_writable()?;
+        self.change(|fs| fs.do_removexattr(ino, name))
+    }
+
+    fn do_removexattr(&mut self, ino: u64, name: &[u8]) -> Result<bool, FsError> {
         self.ensure_xattrs()?;
         self.getattr(ino)?;
         let removed = self.xattrs.remove(&(ino, name.to_vec())).is_some();
         if removed {
+            self.changes += 1;
             self.persist_xattrs()?;
         }
         Ok(removed)
@@ -3108,6 +3229,7 @@ impl Fs {
             .alloc()
             .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
             .ok_or(FsError::NoSpace)?;
+        self.changes += 1;
         self.txg_allocated.lock().unwrap().insert(blk);
         Ok(blk)
     }
@@ -3130,6 +3252,7 @@ impl Fs {
                     .ok_or(FsError::NoSpace)?
             }
         };
+        self.changes += 1;
         self.txg_allocated.lock().unwrap().insert(blk);
         Ok(blk)
     }
@@ -3139,14 +3262,16 @@ impl Fs {
     /// committed generation still references it. Blocks pinned by a
     /// snapshot keep their bit set until the last pinning snapshot is
     /// deleted (see `snapshot_delete`).
-    fn free_block(&mut self, blk: u64) {
-        if self.is_pinned(blk) {
+    fn free_block(&mut self, blk: u64) -> Result<(), FsError> {
+        if self.is_pinned(blk)? {
             // Pinned by a snapshot: keep the bit set. The block is
             // reclaimed in `snapshot_delete` when the last pinning
             // snapshot goes away.
         } else {
+            self.changes += 1;
             self.shared.lock().unwrap().pending_free[0].push(blk);
         }
+        Ok(())
     }
 
     fn read_block(&self, blk: u64, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), FsError> {
@@ -3248,8 +3373,7 @@ impl Fs {
         uid: u32,
         gid: u32,
     ) -> Result<u64, FsError> {
-        self.check_writable()?;
-        self.mknode(parent, name, FTYPE_FILE, mode, uid, gid)
+        self.change(|fs| fs.mknode(parent, name, FTYPE_FILE, mode, uid, gid))
     }
 
     pub fn mkdir(
@@ -3260,8 +3384,7 @@ impl Fs {
         uid: u32,
         gid: u32,
     ) -> Result<u64, FsError> {
-        self.check_writable()?;
-        self.mknode(parent, name, FTYPE_DIR, mode, uid, gid)
+        self.change(|fs| fs.mknode(parent, name, FTYPE_DIR, mode, uid, gid))
     }
 
     pub fn symlink(
@@ -3272,7 +3395,17 @@ impl Fs {
         uid: u32,
         gid: u32,
     ) -> Result<u64, FsError> {
-        self.check_writable()?;
+        self.change(|fs| fs.do_symlink(parent, name, target, uid, gid))
+    }
+
+    fn do_symlink(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        target: &[u8],
+        uid: u32,
+        gid: u32,
+    ) -> Result<u64, FsError> {
         // T2: validate in mknode's order (parent, name, existence) first
         // to preserve error precedence, then pre-check the total quota
         // charge (mknode's 1 block plus the target write's growth) so a
@@ -3302,14 +3435,19 @@ impl Fs {
 
     /// Remove a name. Frees the inode (and its blocks) at the last link.
     pub fn unlink(&mut self, parent: u64, name: &[u8]) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.change(|fs| fs.do_unlink(parent, name))
+    }
+
+    fn do_unlink(&mut self, parent: u64, name: &[u8]) -> Result<(), FsError> {
         let key = DirKey::new(parent, name)?;
-        let ent = self.dirs.remove(&key)?.ok_or(FsError::NotFound)?;
+        let ent = self.dirs.get(&key)?.ok_or(FsError::NotFound)?;
         if ent.typ == FTYPE_DIR {
-            // Put it back: rmdir() is the way to remove directories.
-            self.dirs.insert(key, ent)?;
+            // rmdir() is the way to remove directories.
             return Err(FsError::Invalid("is a directory".into()));
         }
+        // Read what freeing blocks needs before the first change.
+        self.ensure_pinned()?;
+        self.dirs.remove(&key)?;
         self.drop_link(ent.ino)?;
         let now = self.now();
         let mut p = self.getattr(parent)?;
@@ -3321,7 +3459,10 @@ impl Fs {
 
     /// Create a hard link to `target` named `name` in `parent`.
     pub fn link(&mut self, target: u64, parent: u64, name: &[u8]) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.change(|fs| fs.do_link(target, parent, name))
+    }
+
+    fn do_link(&mut self, target: u64, parent: u64, name: &[u8]) -> Result<(), FsError> {
         let inode = self.getattr(target)?;
         if inode.ftype == FTYPE_DIR {
             return Err(FsError::Invalid("cannot hard-link a directory".into()));
@@ -3350,7 +3491,10 @@ impl Fs {
     }
 
     pub fn rmdir(&mut self, parent: u64, name: &[u8]) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.change(|fs| fs.do_rmdir(parent, name))
+    }
+
+    fn do_rmdir(&mut self, parent: u64, name: &[u8]) -> Result<(), FsError> {
         let key = DirKey::new(parent, name)?;
         let ent = self.dirs.get(&key)?.ok_or(FsError::NotFound)?;
         if ent.typ != FTYPE_DIR {
@@ -3364,13 +3508,14 @@ impl Fs {
         if self.dirs.range(&lo, &hi)?.len() != 2 {
             return Err(FsError::NotEmpty);
         }
+        let victim = self.inodes.get(&ent.ino)?;
         self.dirs.remove(&DirKey::new(ent.ino, b".")?)?;
         self.dirs.remove(&DirKey::new(ent.ino, b"..")?)?;
         self.dirs.remove(&key)?;
         // Directory nlink drops by 2 (".." of the child pointed here, plus
         // the named link); v1 keeps it simple: remove the inode directly.
         // Release quota for the directory inode.
-        if let Ok(inode) = self.getattr(ent.ino) {
+        if let Some(inode) = victim {
             let blocks = Self::blocks_for_size(inode.size);
             self.sub_usage(inode.uid, blocks);
         }
@@ -3397,7 +3542,7 @@ impl Fs {
         for blk_off in 0..nblocks {
             let k = ExtentKey { ino, off: blk_off };
             if let Some(ext) = self.extents.remove(&k)? {
-                self.free_block(ext.blk);
+                self.free_block(ext.blk)?;
             }
         }
         self.inodes.remove(&ino)?;
@@ -3410,6 +3555,7 @@ impl Fs {
             .map(|(_, n)| n.clone())
             .collect();
         if !names.is_empty() {
+            self.changes += 1;
             for n in names {
                 self.xattrs.remove(&(ino, n));
             }
@@ -3419,7 +3565,10 @@ impl Fs {
     }
 
     pub fn rename(&mut self, sp: u64, sn: &[u8], dp: u64, dn: &[u8]) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.change(|fs| fs.do_rename(sp, sn, dp, dn))
+    }
+
+    fn do_rename(&mut self, sp: u64, sn: &[u8], dp: u64, dn: &[u8]) -> Result<(), FsError> {
         let skey = DirKey::new(sp, sn)?;
         let ent = self.dirs.get(&skey)?.ok_or(FsError::NotFound)?;
         let d = self.getattr(dp)?;
@@ -3449,16 +3598,18 @@ impl Fs {
                 if self.dirs.range(&lo, &hi)?.len() != 2 {
                     return Err(FsError::NotEmpty);
                 }
+                let victim = self.inodes.get(&existing.ino)?;
                 self.dirs.remove(&DirKey::new(existing.ino, b".")?)?;
                 self.dirs.remove(&DirKey::new(existing.ino, b"..")?)?;
                 // T2: release the victim dir's quota (rmdir does this;
                 // rename-overwrite was leaking the block).
-                if let Ok(victim) = self.getattr(existing.ino) {
+                if let Some(victim) = victim {
                     let blocks = Self::blocks_for_size(victim.size);
                     self.sub_usage(victim.uid, blocks);
                 }
                 self.inodes.remove(&existing.ino)?;
             } else {
+                self.ensure_pinned()?;
                 self.dirs.remove(&dkey)?;
                 self.drop_link(existing.ino)?;
             }
@@ -3571,7 +3722,10 @@ impl Fs {
     }
 
     pub fn setattr(&mut self, ino: u64, attrs: &SetAttrs) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.change(|fs| fs.do_setattr(ino, attrs))
+    }
+
+    fn do_setattr(&mut self, ino: u64, attrs: &SetAttrs) -> Result<(), FsError> {
         if let Some(size) = attrs.size {
             self.truncate(ino, size)?;
         }
@@ -3674,7 +3828,10 @@ impl Fs {
     /// symlink or directory returns `NotFile` (POSIX has no write-to-symlink;
     /// `open(O_WRONLY)` follows the link). `symlink()` uses `write_raw()`.
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.change(|fs| fs.do_write(ino, offset, data))
+    }
+
+    fn do_write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<(), FsError> {
         if data.is_empty() {
             return Ok(());
         }
@@ -3724,6 +3881,8 @@ impl Fs {
                     let mut buf = [0u8; BLOCK_SIZE];
                     self.read_block(blk, &mut buf)?;
                     buf[in_blk..in_blk + n].copy_from_slice(&data[pos..pos + n]);
+                    // A failed write may leave the block torn.
+                    self.changes += 1;
                     self.write_block(blk, &buf)?;
                     let cksum = checksum32(&buf);
                     let new_ext = Extent {
@@ -3737,17 +3896,16 @@ impl Fs {
                     continue;
                 }
                 _ => {
-                    // CoW path.
+                    // CoW path. Read the old block before the first change.
+                    let mut buf = [0u8; BLOCK_SIZE];
+                    if let Some(ext) = &old {
+                        self.read_block(ext.blk, &mut buf)?;
+                    }
                     let new_blk = match last_blk {
                         Some(lb) => self.alloc_block_hint(lb + 1)?,
                         None => self.alloc_block()?,
                     };
                     last_blk = Some(new_blk);
-                    let mut buf = [0u8; BLOCK_SIZE];
-                    if let Some(ext) = old {
-                        self.read_block(ext.blk, &mut buf)?;
-                        self.free_block(ext.blk);
-                    }
                     buf[in_blk..in_blk + n].copy_from_slice(&data[pos..pos + n]);
                     self.write_block(new_blk, &buf)?;
                     let cksum = checksum32(&buf);
@@ -3759,6 +3917,9 @@ impl Fs {
                             cksum,
                         },
                     )?;
+                    if let Some(ext) = old {
+                        self.free_block(ext.blk)?;
+                    }
                     pos += n;
                     continue;
                 }
@@ -3788,7 +3949,10 @@ impl Fs {
     /// Resize a regular file. Symlinks and directories return `NotFile`
     /// (POSIX: ftruncate on a symlink is not possible).
     pub fn truncate(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.change(|fs| fs.do_truncate(ino, size))
+    }
+
+    fn do_truncate(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
         let inode = self.getattr(ino)?;
         if inode.ftype != FTYPE_FILE {
             return Err(FsError::NotFile);
@@ -3801,12 +3965,13 @@ impl Fs {
         let old_size = inode.size;
         let uid = inode.uid;
         if size < old_size {
+            self.ensure_pinned()?;
             let first_gone = size.div_ceil(BLOCK_SIZE as u64);
             let last = old_size.div_ceil(BLOCK_SIZE as u64);
             for blk_off in first_gone..last {
                 let k = ExtentKey { ino, off: blk_off };
                 if let Some(ext) = self.extents.remove(&k)? {
-                    self.free_block(ext.blk);
+                    self.free_block(ext.blk)?;
                 }
             }
             if size % BLOCK_SIZE as u64 != 0 && first_gone > 0 {
@@ -3828,7 +3993,7 @@ impl Fs {
                             cksum,
                         },
                     )?;
-                    self.free_block(ext.blk);
+                    self.free_block(ext.blk)?;
                 }
             }
             inode.size = size;
@@ -3862,10 +4027,17 @@ impl Fs {
     /// reference-counted; later CoW mutations copy instead of rewriting,
     /// so the snapshot's blocks stay intact. Returns the snapshot id.
     pub fn snapshot_create(&mut self, name: &[u8]) -> Result<u64, FsError> {
-        self.check_writable()?;
+        self.change(|fs| fs.do_snapshot_create(name))
+    }
+
+    fn do_snapshot_create(&mut self, name: &[u8]) -> Result<u64, FsError> {
         if name.is_empty() || name.len() > 64 {
             return Err(FsError::BadName);
         }
+        // Read what pinning the data blocks below needs before the first
+        // change. S3: the pinned set is lazy.
+        self.ensure_pinned()?;
+        let extents = self.extents.to_sorted_vec()?;
         // Pin the roots before inserting: the insert may fail (NoSpace),
         // in which case the pins are released again.
         let roots = [
@@ -3898,10 +4070,8 @@ impl Fs {
         }
         // Pin the snapshot's data blocks: the live tree may overwrite
         // them, but they must not be reallocated until this snapshot dies.
-        // S3: ensure the lazy set is built first.
-        self.ensure_pinned()?;
         let pinned = self.snapshot_pinned.as_mut().unwrap();
-        for (_, ext) in self.extents.to_sorted_vec()? {
+        for (_, ext) in extents {
             for b in ext.blk..ext.blk + ext.len as u64 {
                 // P2: Vec is sorted; insert maintaining order.
                 match pinned.binary_search(&b) {
@@ -3918,7 +4088,10 @@ impl Fs {
     /// commit); blocks still shared with the live trees just lose one
     /// reference.
     pub fn snapshot_delete(&mut self, snap_id: u64) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.change(|fs| fs.do_snapshot_delete(snap_id))
+    }
+
+    fn do_snapshot_delete(&mut self, snap_id: u64) -> Result<(), FsError> {
         // Collect the snapshot's data blocks BEFORE removing the record:
         // any of them not referenced by the live tree or a remaining
         // snapshot become free (their bits were kept set while pinned).
@@ -3968,6 +4141,7 @@ impl Fs {
         }
         for blk in deleted_blocks {
             if pinned.binary_search(&blk).is_err() && !live.contains(&blk) {
+                self.changes += 1;
                 self.shared.lock().unwrap().pending_free[0].push(blk);
             }
         }
