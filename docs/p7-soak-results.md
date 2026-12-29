@@ -36,7 +36,9 @@ equivalent for context.
 Workload: create/write/rename/delete/snapshot mix. Verifies the image is
 clean after the run.
 
-Status: RUNNING (started 2026-10-02 ~15:30 PDT, expected done ~18:30 PDT)
+Status: started 2026-10-02; no result of this 100M run was recorded. For the
+long soak that did finish, see
+[2M-operation soak, two machines](#2m-operation-soak-two-machines-issue-3).
 
 ## 2026-10-03: 10K validation soak (post A1-A4, B1-B3)
 
@@ -45,7 +47,20 @@ Status: RUNNING (started 2026-10-02 ~15:30 PDT, expected done ~18:30 PDT)
 - **Result:** PASS — 96 files, 1692 snapshots, check clean.
 - **Notes:** Validates delta bitmap, allocation cursor, in-place
   overwrite, vectored reads, txg error propagation, and fault
-  injection harness. Full 100M multi-hour soak still pending.
+  injection harness. The longer run is in the next section.
+
+## 2M-operation soak, two machines (issue #3)
+
+`p7_soak` with `COWNFS_SOAK_ITERS=2000000` on a 256 MiB image file, recorded in
+[issue #3](https://github.com/heikofkoehler/cownfs/issues/3):
+
+| Machine | Duration | Result |
+|---|---|---|
+| Linux | 63.5 min | PASS |
+| Mac mini (2026-10-12) | 39,608 s (about 11 h) | PASS: 1,487 files, 326 live snapshots, final check clean |
+
+The Mac run used the debug test binary. Both ran on an image file, not on a
+bucket, and drove the engine directly, not through an NFS mount.
 
 ## fio over NFS
 

@@ -1,5 +1,7 @@
 # cownfs — Performance, Resiliency & Scale Plan v2
 
+> **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [federation-readiness-plan.md](federation-readiness-plan.md).
+
 Basis: code at `2c5a9c3` (origin/main, 2026-10-04), plus `docs/performance-resiliency-scale-plan.md` (v1, 2026-10-03), `docs/test-gaps.md`, README status.
 Scope: `cownfs-core` engine, `cownfs-nfs` server, tooling, and test infrastructure.
 

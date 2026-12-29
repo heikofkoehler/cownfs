@@ -20,8 +20,8 @@ target use case.
   the RPC credential, and the server trusts it. Any client on the network
   can claim to be UID 0.
 - UID spoofing is trivial: `mount` with a crafted AUTH_SYS credential gives
-  full access to any file, regardless of the server's UID-based quotas or
-  ownership checks.
+  full access to any file, regardless of the server's UID-based quotas.
+  The server does not check ownership or mode bits either (see §3).
 - There is no integrity protection. RPCs can be tampered with in transit.
 
 **When Kerberos would be needed:** Multi-user environments where clients
@@ -93,18 +93,22 @@ clients.
 
 ### NFSv4 ACLs (RFC 7530 §5.11)
 
-**Not implemented.** cownfs uses POSIX mode bits (owner/group/other,
-rwx) exclusively. The `FATTR4_ACL` attribute is not supported; attempts
-to set it return `NFS4ERR_ATTRNOTSUPP`.
+**Not implemented.** cownfs stores and returns POSIX mode bits
+(owner/group/other, rwx) but does **not** enforce them. The `FATTR4_ACL`
+attribute is not supported; setting it fails with `NFS4ERR_NOTSUPP` in
+SETATTR and with `NFS4ERR_INVAL` when creating a file.
 
 **What this means:**
 - No fine-grained access control lists.
 - No inheritance, no named users/groups in ACLs.
-- Permission checks are the traditional Unix mode-bit checks.
+- No permission checks at all: no operation checks the caller's UID or GID.
+  ACCESS grants everything on live files and only read access in snapshots.
+  Mode-bit checks are planned in M2 of
+  [federation-readiness-plan.md](federation-readiness-plan.md).
 
-**Why:** POSIX mode bits cover the target use case. Full NFSv4 ACL
-semantics (ALLOW/DENY ACEs, inheritance flags, audit alarms) are complex
-and rarely used in practice outside Windows-interop scenarios.
+**Why no ACLs:** POSIX mode bits, once enforced, cover the target use case.
+Full NFSv4 ACL semantics (ALLOW/DENY ACEs, inheritance flags, audit alarms)
+are complex and rarely used in practice outside Windows-interop scenarios.
 
 ### Delegations (RFC 7530 §9)
 
@@ -131,8 +135,8 @@ where delegations provide less benefit.
 | RPCSEC_GSS / Kerberos | §2.2 | Not implemented (see §1) |
 | NFSv4 ACLs | §5.11 | Not implemented (see above) |
 | Delegations | §9 | Not implemented (see above) |
-| pNFS layouts | §12 | Not implemented |
-| NFSv4.1+ sessions | §2.10 | 4.0 only |
+| pNFS layouts | RFC 5661 §12 | Experimental, not interoperable with real 4.1 clients ([nfsv41-compliance.md](nfsv41-compliance.md)) |
+| NFSv4.1 sessions | RFC 5661 §2.10 | Experimental, not interoperable with real 4.1 clients ([nfsv41-compliance.md](nfsv41-compliance.md)) |
 
 ## 4. Quotas
 
@@ -141,8 +145,9 @@ are accounting-based, not reservations — a UID can exceed its quota
 only if the check races, which the engine prevents via the txg.
 
 **Caveat:** Quotas are keyed by the file owner's UID, which for AUTH_SYS
-is client-asserted (see §1). Quotas are a resource-management feature,
-not a security boundary.
+is client-asserted (see §1). A file created without an explicit owner
+belongs to UID 0, so its blocks count against root, not the caller. Quotas
+are a resource-management feature, not a security boundary.
 
 ## 5. Deferred: A3 Full In-Place Overwrite
 
@@ -170,9 +175,9 @@ overwrite-heavy workloads on snapshotted files. Not a correctness issue.
 | Malicious client exceeding quota | Partial (quotas enforced, but UID is spoofable) |
 | Crash consistency | **Yes** (CoW, ping-pong superblock) |
 | Bit rot (bitmap) | **Yes** (CRC32C sidecars, generation fallback) |
-| Unauthorized file access via mode bits | **Yes** (POSIX permissions enforced) |
+| Unauthorized file access via mode bits | **No** (mode bits are not checked; planned, M2) |
 | Fine-grained ACL bypass | N/A (ACLs not implemented) |
 
 **Bottom line:** cownfs is a correct, crash-safe filesystem for trusted
-networks. It is not a hardened multi-tenant storage system. Deploy
-accordingly.
+networks. It is not a hardened multi-tenant storage system: every client
+that can reach the port has full access to every file. Deploy accordingly.

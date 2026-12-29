@@ -1,6 +1,6 @@
 # cownfs: architecture and implementation plan
 
-**Status:** initial design, Rust selected as the primary implementation language  
+**Status:** original image-file design, implemented; S3 volumes and clustering are in [shared-object-design.md](shared-object-design.md)  
 **Scope:** single-node, single-device, userspace copy-on-write filesystem exported only through NFSv4.0
 
 ## 1. Design in one page

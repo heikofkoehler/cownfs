@@ -16,11 +16,12 @@ fn parse_size(s: &str) -> Result<u64, String> {
         Some('K') | Some('k') => (&s[..s.len() - 1], 1024u64),
         Some('M') | Some('m') => (&s[..s.len() - 1], 1024u64.pow(2)),
         Some('G') | Some('g') => (&s[..s.len() - 1], 1024u64.pow(3)),
+        Some('T') | Some('t') => (&s[..s.len() - 1], 1024u64.pow(4)),
         _ => (s, 1),
     };
-    num.parse::<u64>()
-        .map(|n| n * mult)
-        .map_err(|_| format!("bad size: {s}"))
+    let n = num.parse::<u64>().map_err(|_| format!("bad size: {s}"))?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("size too large: {s}"))
 }
 
 fn hex_uuid(uuid: &[u8; 16]) -> String {
@@ -225,6 +226,37 @@ fn report_created(
         Err(e) => {
             eprintln!("create {parsed}: {e}");
             1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_size;
+
+    #[test]
+    fn parse_size_suffixes() {
+        assert_eq!(parse_size("4096"), Ok(4096));
+        assert_eq!(parse_size("64K"), Ok(64 << 10));
+        assert_eq!(parse_size("256m"), Ok(256 << 20));
+        assert_eq!(parse_size("1G"), Ok(1 << 30));
+        assert_eq!(parse_size("1T"), Ok(1 << 40));
+        assert_eq!(parse_size("1t"), Ok(1 << 40));
+    }
+
+    #[test]
+    fn parse_size_overflow_is_an_error() {
+        // 2^24 T and 2^34 G are both 2^64.
+        for s in ["16777216T", "17179869184G"] {
+            let e = parse_size(s).unwrap_err();
+            assert!(e.contains("too large"), "{s}: {e}");
+        }
+    }
+
+    #[test]
+    fn parse_size_rejects_garbage() {
+        for s in ["", "T", "1X", "-1G"] {
+            assert_eq!(parse_size(s), Err(format!("bad size: {s}")));
         }
     }
 }

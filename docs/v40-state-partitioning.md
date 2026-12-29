@@ -1,6 +1,7 @@
 # NFSv4.0 State Partitioning for 100M+ Clients
 
-**Status:** Design — not yet implemented.
+**Status:** Partly implemented: bucketed state, server-qualified ids, state
+log and WAL, admission control (see §7).
 **Date:** 2026-10-06.
 **Scope:** How `cownfs-server`'s NFSv4.0 client/open/lock state scales from
 ~1K clients per server to a 100M-client fleet. Companion to
