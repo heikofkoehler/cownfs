@@ -307,6 +307,14 @@ pub enum Reply {
     Lock {
         stateid: [u8; 16],
     },
+    /// LOCK4denied: the conflicting lock (status NFS4ERR_DENIED).
+    LockDenied {
+        offset: u64,
+        length: u64,
+        locktype: u32,
+        clientid: u64,
+        owner: Vec<u8>,
+    },
     ClientId(u64),
     Session([u8; 16]),
     Layout {
@@ -326,6 +334,7 @@ impl Reply {
     pub fn status(&self) -> u32 {
         match self {
             Reply::Err(s) => *s,
+            Reply::LockDenied { .. } => nfs4::NFS4ERR_DENIED,
             _ => nfs4::NFS4_OK,
         }
     }
@@ -1134,6 +1143,16 @@ impl NfsClient {
         for _ in 0..n {
             let opnum = r.u32().expect("opnum");
             let status = r.u32().expect("status");
+            if opnum == nfs4::OP_LOCK && status == nfs4::NFS4ERR_DENIED {
+                out.push(Reply::LockDenied {
+                    offset: r.u64().expect("denied offset"),
+                    length: r.u64().expect("denied length"),
+                    locktype: r.u32().expect("denied locktype"),
+                    clientid: r.u64().expect("denied clientid"),
+                    owner: r.opaque().expect("denied owner").to_vec(),
+                });
+                continue;
+            }
             if status != nfs4::NFS4_OK {
                 out.push(Reply::Err(status));
                 continue;
