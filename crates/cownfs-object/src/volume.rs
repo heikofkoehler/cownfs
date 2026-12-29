@@ -129,8 +129,22 @@ pub struct ObjectVolume {
     /// exists) the genesis template.
     last: Mutex<Manifest>,
     created: Mutex<bool>,
+    /// The commit whose outcome is unknown. Locked only to read or set
+    /// it, never during I/O.
+    pending: Mutex<Option<Arc<Pending>>>,
     gc: Arc<GcState>,
     own: Ownership,
+}
+
+/// A commit whose manifest create was tried and not confirmed: the
+/// manifest may be in the log. A retry must send exactly this one, or
+/// the owner would take its own manifest for another owner's.
+struct Pending {
+    state: VolumeState,
+    manifest: Manifest,
+    /// Compacted copies that `manifest` made useless: deleted once it
+    /// is committed.
+    unused: Vec<String>,
 }
 
 /// What this node knows about holding the volume (plan step 3a).
@@ -238,6 +252,7 @@ impl ObjectVolume {
             vol: vol.to_string(),
             last: Mutex::new(last),
             created: Mutex::new(created),
+            pending: Mutex::new(None),
             gc: Arc::new(GcState::new(head)),
             own: Ownership::default(),
         }))
@@ -281,15 +296,30 @@ impl ObjectVolume {
                 "successor is this node",
             ));
         }
+        if self.pending.lock().unwrap().is_some() {
+            return Err(io::Error::other("an earlier commit is not settled"));
+        }
         *self.own.handoff.lock().unwrap() = Some(successor.to_string());
         Ok(())
     }
 
-    /// Give up a planned move whose commit failed: serve again.
-    pub fn cancel_handoff(&self) {
-        if !self.handed_off() {
-            *self.own.handoff.lock().unwrap() = None;
+    /// Give up a planned move whose commit failed: serve again. Returns
+    /// false, and goes on not serving, if the manifest naming the
+    /// successor may be in the log: the successor may own the volume
+    /// already. Retry the commit then, until [`Self::handed_off`]. Call
+    /// with the filesystem's writers excluded, like `begin_handoff`.
+    pub fn cancel_handoff(&self) -> bool {
+        let named = self
+            .pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.manifest.successor.is_some());
+        if named || self.handed_off() {
+            return false;
         }
+        *self.own.handoff.lock().unwrap() = None;
+        true
     }
 
     /// True once the handoff manifest was committed.
@@ -619,6 +649,83 @@ impl ObjectVolume {
         let keys = self.last_manifest().gc_intent.keys;
         self.schedule_deletes(&keys);
     }
+
+    /// Build the manifest that commits `st`. It depends on the time and
+    /// on what the background threads did meanwhile, so it is built once
+    /// per commit.
+    fn plan(&self, st: &VolumeState) -> io::Result<Pending> {
+        let handoff = self.own.handoff.lock().unwrap().clone();
+        let policy = self.gc_policy();
+        let now = gc::now_secs();
+        // Pins only matter when a dead segment is otherwise due; read
+        // them then, fresh.
+        let due = {
+            let last = self.last.lock().unwrap();
+            let min_delay = policy.min_delay.as_secs();
+            last.dead_segments
+                .iter()
+                .any(|d| now.saturating_sub(d.died_secs) >= min_delay)
+                || last
+                    .retired
+                    .iter()
+                    .any(|r| now.saturating_sub(r.retired_secs) >= min_delay)
+        };
+        let min_pin = if due {
+            self.effective_pin(self.refresh_min_pin()?)
+        } else {
+            None
+        };
+        let compactions = std::mem::take(&mut *self.gc.compactions.lock().unwrap());
+        let mut unused = Vec::new();
+        let last = self.last.lock().unwrap();
+        let mut next = manifest_from_state(&last, st);
+        next.successor = handoff.clone();
+        // Compacted copies replace the object the manifest names,
+        // unless the segment died or moved since they were made.
+        for c in &compactions {
+            let still = next.seg_live.iter().any(|&(s, _)| s == c.segno)
+                && next.segment_key(&self.keys, c.segno).as_deref() == Some(&c.old_key);
+            if !still {
+                // A copy queued twice (a compaction that read the
+                // manifest while a commit was applying the same copy)
+                // is the live override now: never delete that.
+                let referenced = next.overrides.iter().any(|o| o.key == c.key)
+                    || next.retired.iter().any(|r| r.key == c.key);
+                if !referenced {
+                    unused.push(c.key.clone());
+                }
+                continue;
+            }
+            match next.overrides.binary_search_by_key(&c.segno, |o| o.segno) {
+                Ok(i) => next.overrides[i].key = c.key.clone(),
+                Err(i) => next.overrides.insert(
+                    i,
+                    crate::manifest::SegOverride {
+                        segno: c.segno,
+                        key: c.key.clone(),
+                    },
+                ),
+            }
+            match next.compacted.binary_search_by_key(&c.segno, |x| x.0) {
+                Ok(i) => next.compacted[i].1 = c.blocks,
+                Err(i) => next.compacted.insert(i, (c.segno, c.blocks)),
+            }
+            next.retired.push(crate::manifest::RetiredKey {
+                key: c.old_key.clone(),
+                retired_gen: next.generation,
+                retired_secs: now,
+            });
+        }
+        let confirmed = self.gc.deleted.lock().unwrap().clone();
+        gc::plan_commit(
+            &last, &mut next, &self.keys, &policy, now, &confirmed, min_pin,
+        );
+        Ok(Pending {
+            state: st.clone(),
+            manifest: next,
+            unused,
+        })
+    }
 }
 
 /// The sink handed to the engine: an [`ObjectVolume`] behind an `Arc`,
@@ -636,92 +743,42 @@ impl VolumeSink for Sink {
             // The successor may own it already.
             return Err(SinkError::Fenced);
         }
-        let handoff = me.own.handoff.lock().unwrap().clone();
-        let policy = me.gc_policy();
-        let now = gc::now_secs();
-        // Pins only matter when a dead segment is otherwise due; read
-        // them then, fresh.
-        let due = {
-            let last = me.last.lock().unwrap();
-            let min_delay = policy.min_delay.as_secs();
-            last.dead_segments
-                .iter()
-                .any(|d| now.saturating_sub(d.died_secs) >= min_delay)
-                || last
-                    .retired
-                    .iter()
-                    .any(|r| now.saturating_sub(r.retired_secs) >= min_delay)
+        let pending = me.pending.lock().unwrap().clone();
+        let p = match pending {
+            Some(p) if p.state == *st => p,
+            // The engine retries a failed commit as it was staged.
+            Some(_) => {
+                return Err(SinkError::Io(io::Error::other(
+                    "an earlier commit is not settled",
+                )))
+            }
+            None => {
+                let p = Arc::new(me.plan(st).map_err(SinkError::Io)?);
+                *me.pending.lock().unwrap() = Some(Arc::clone(&p));
+                p
+            }
         };
-        let min_pin = if due {
-            me.effective_pin(me.refresh_min_pin().map_err(SinkError::Io)?)
-        } else {
-            None
+        let fenced = || {
+            me.mark_fenced();
+            *me.pending.lock().unwrap() = None;
+            Err(SinkError::Fenced)
         };
-        let compactions = std::mem::take(&mut *me.gc.compactions.lock().unwrap());
-        let mut unused = Vec::new();
         let intent = {
             let mut last = me.last.lock().unwrap();
             let mut created = me.created.lock().unwrap();
-            let mut next = manifest_from_state(&last, st);
-            next.successor = handoff.clone();
-            // Compacted copies replace the object the manifest names,
-            // unless the segment died or moved since they were made.
-            for c in &compactions {
-                let still = next.seg_live.iter().any(|&(s, _)| s == c.segno)
-                    && next.segment_key(&me.keys, c.segno).as_deref() == Some(&c.old_key);
-                if !still {
-                    // A copy queued twice (a compaction that read the
-                    // manifest while a commit was applying the same copy)
-                    // is the live override now: never delete that.
-                    let referenced = next.overrides.iter().any(|o| o.key == c.key)
-                        || next.retired.iter().any(|r| r.key == c.key);
-                    if !referenced {
-                        unused.push(c.key.clone());
-                    }
-                    continue;
-                }
-                match next.overrides.binary_search_by_key(&c.segno, |o| o.segno) {
-                    Ok(i) => next.overrides[i].key = c.key.clone(),
-                    Err(i) => next.overrides.insert(
-                        i,
-                        crate::manifest::SegOverride {
-                            segno: c.segno,
-                            key: c.key.clone(),
-                        },
-                    ),
-                }
-                match next.compacted.binary_search_by_key(&c.segno, |x| x.0) {
-                    Ok(i) => next.compacted[i].1 = c.blocks,
-                    Err(i) => next.compacted.insert(i, (c.segno, c.blocks)),
-                }
-                next.retired.push(crate::manifest::RetiredKey {
-                    key: c.old_key.clone(),
-                    retired_gen: next.generation,
-                    retired_secs: now,
-                });
-            }
-            let confirmed = me.gc.deleted.lock().unwrap().clone();
-            gc::plan_commit(
-                &last, &mut next, &me.keys, &policy, now, &confirmed, min_pin,
-            );
+            let policy = me.gc_policy();
             let stalled =
                 me.gc.last_commit.lock().unwrap().elapsed() >= policy.manifest_min_age / 2;
             let res = if *created {
-                me.log.commit(&last, &next)
+                me.log.commit(&last, &p.manifest)
             } else {
-                me.log.create(&next)
+                me.log.create(&p.manifest)
             };
             match res {
                 Ok(()) => {}
-                Err(CommitError::Fenced) => {
-                    me.mark_fenced();
-                    return Err(SinkError::Fenced);
-                }
-                Err(CommitError::Io(e)) => {
-                    // Not committed: try the copies again next time.
-                    me.gc.compactions.lock().unwrap().extend(compactions);
-                    return Err(SinkError::Io(e));
-                }
+                Err(CommitError::Fenced) => return fenced(),
+                // It may be committed, or still arrive: `pending` stays.
+                Err(CommitError::Io(e)) => return Err(SinkError::Io(e)),
             }
             // A stalled owner's create can succeed on a generation that
             // was committed by another owner and trimmed since. Trimming
@@ -730,13 +787,12 @@ impl VolumeSink for Sink {
             if *created && stalled {
                 match me.log.get(last.generation) {
                     Ok(Some(prev)) if prev == *last => {}
-                    Ok(_) => {
-                        me.mark_fenced();
-                        return Err(SinkError::Fenced);
-                    }
+                    Ok(_) => return fenced(),
+                    // The retry finds its own manifest and checks again.
                     Err(e) => return Err(SinkError::Io(e)),
                 }
             }
+            let next = p.manifest.clone();
             // Confirmed deletes that left the intent are done with.
             me.gc
                 .deleted
@@ -752,6 +808,7 @@ impl VolumeSink for Sink {
             }
             *last = next;
             *created = true;
+            *me.pending.lock().unwrap() = None;
             *me.gc.last_commit.lock().unwrap() = Instant::now();
             me.gc
                 .known
@@ -761,12 +818,12 @@ impl VolumeSink for Sink {
             last.gc_intent.keys.clone()
         };
         me.schedule_deletes(&intent);
-        if !unused.is_empty() {
+        if !p.unused.is_empty() {
             // Copies of segments that died or moved: never referenced.
             let bucket = Arc::clone(&me.bucket);
             me.gc.spawn(move || {
-                for k in unused {
-                    let _ = bucket.delete(&k);
+                for k in &p.unused {
+                    let _ = bucket.delete(k);
                 }
             });
         }
