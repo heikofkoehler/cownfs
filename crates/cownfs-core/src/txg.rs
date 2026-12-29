@@ -9,20 +9,17 @@ use std::sync::{Condvar, Mutex};
 
 /// Transaction group coordination (ZFS-style txg).
 ///
-/// Writes are staged into the open txg via [`Fs::commit_async`]; a
-/// background sync thread makes them durable with [`Fs::sync_txg`]
-/// (single fsync per group). [`TxgCoord::wait`] blocks until a txg is
+/// Changes collect in the open txg. Staging a commit closes it and opens the
+/// next one; at most one closed txg exists at a time, and it is published
+/// when its commit is durable. [`TxgCoord::wait`] blocks until a txg is
 /// durable, coalescing many concurrent FILE_SYNC4 writes onto one fsync.
 ///
-/// Crash semantics: a crash before `sync_txg` loses the open txg but the
-/// previous superblock generation is intact (the slot flip only happens
-/// inside `sync_txg`, after the fsync).
+/// `synced < current` always: the open txg is never acknowledged. `Fs`
+/// closes and finishes a txg only while it holds its commit-in-flight lock,
+/// so `syncing` is set exactly while a commit is in flight.
 ///
 /// The lock is a leaf: no method calls out while holding it. The hidden
 /// public methods are for `Fs` and the loom models only.
-///
-/// [`Fs::commit_async`]: crate::engine::Fs::commit_async
-/// [`Fs::sync_txg`]: crate::engine::Fs::sync_txg
 #[derive(Debug)]
 pub struct TxgCoord {
     state: Mutex<TxgInner>,
@@ -35,13 +32,13 @@ struct TxgInner {
     current: u64,
     /// The highest txg made durable.
     synced: u64,
-    /// The open txg has staged changes not yet synced.
+    /// The open txg needs a commit even if the next flush finds nothing: a
+    /// ticket was taken, or an earlier stage failed after its flush.
     dirty: bool,
     /// If sync failed, the error. Waiters wake with this error.
     /// Cleared on the next successful sync.
     error: Option<String>,
-    /// E2: the txg currently being synced (closed at flush point).
-    /// None if no sync in progress.
+    /// E2: the closed txg of the commit in flight, if there is one.
     syncing: Option<u64>,
 }
 
@@ -109,70 +106,62 @@ impl TxgCoord {
         t.current
     }
 
-    pub(crate) fn is_dirty(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_dirty(&self) -> bool {
         self.state.lock().unwrap().dirty
     }
 
-    /// Close the open txg at the flush point and return its id.
+    /// A stage failed. The trees may be clean by now, so the next one must
+    /// not take that for an empty txg.
     #[doc(hidden)]
-    pub fn close(&self, flushed: bool) -> u64 {
-        let mut t = self.state.lock().unwrap();
-        // Only mark dirty if we actually wrote something. The old
-        // unconditional dirty=true caused spurious generation advances
-        // on empty commits, which could leave the two superblock slots
-        // with divergent generations.
-        // E2: close the txg at the flush point (ZFS-style). Increment
-        // `current` so new writes join the next txg; the syncing txg is
-        // the old `current` value. This prevents a WRITE in the gap
-        // between phases from being acknowledged as durable when it isn't.
-        let syncing = t.current;
-        t.current += 1;
-        t.syncing = Some(syncing);
-        if flushed {
-            t.dirty = true;
-        }
-        syncing
+    pub fn stage_failed(&self) {
+        self.state.lock().unwrap().dirty = true;
     }
 
-    /// Acknowledge a closed txg that has nothing to sync.
-    pub(crate) fn ack_empty(&self) {
+    /// Close the open txg, whose changes are all staged, and return its id.
+    /// New writes and tickets join the next one.
+    #[doc(hidden)]
+    pub fn close(&self) -> u64 {
         let mut t = self.state.lock().unwrap();
-        // The closed txg is empty, so it is vacuously durable. Advance
-        // synced only to the closed txg (t.syncing), NOT to t.current:
-        // a dirty mark arriving after this point allocates a fresh id
-        // (see mark_dirty) and must wait for a real sync.
-        if let Some(syncing) = t.syncing {
-            t.synced = t.synced.max(syncing);
+        assert!(t.syncing.is_none(), "a commit is already in flight");
+        let closed = t.current;
+        t.syncing = Some(closed);
+        t.current += 1;
+        t.dirty = false;
+        closed
+    }
+
+    /// Close and acknowledge the open txg, which has nothing to commit.
+    /// Returns false, changing nothing, if it needs a commit after all (a
+    /// ticket was taken since the caller looked).
+    #[doc(hidden)]
+    pub fn close_empty(&self) -> bool {
+        let mut t = self.state.lock().unwrap();
+        assert!(t.syncing.is_none(), "a commit is already in flight");
+        if t.dirty {
+            return false;
         }
+        t.synced = t.current;
+        t.current += 1;
         drop(t);
         self.cv.notify_all();
+        true
     }
 
-    /// E2: the txg being synced. Normally set by commit_async at the flush
-    /// point; if sync_txg is called directly (background sync disabled),
-    /// fall back to `current`, which mark_dirty allocated for this dirty
-    /// mark.
-    pub(crate) fn syncing_txg(&self) -> u64 {
-        let t = self.state.lock().unwrap();
-        t.syncing.unwrap_or(t.current)
-    }
-
-    /// Publish `txg` as durable and wake all waiters.
+    /// Publish the closed txg `txg` as durable and wake all waiters. Leaves
+    /// `dirty` alone: it is about the open txg, which is not in this commit.
     #[doc(hidden)]
     pub fn finish(&self, txg: u64) {
         let mut t = self.state.lock().unwrap();
-        // E2: mark the specific txg as synced (not t.current, which has
-        // already advanced). Clear the syncing flag. Use max: a newer empty
-        // cycle may have already advanced synced past this txg.
-        t.synced = t.synced.max(txg);
+        assert_eq!(t.syncing, Some(txg), "not the txg in flight");
+        t.synced = txg;
         t.syncing = None;
-        t.dirty = false;
         t.error = None;
         drop(t);
         self.cv.notify_all();
     }
 
-    /// The highest durable txg. Only the loom models need it.
+    /// The highest durable txg. Only tests and the loom models need it.
     #[doc(hidden)]
     pub fn synced(&self) -> u64 {
         self.state.lock().unwrap().synced

@@ -202,6 +202,26 @@ pub use ns_exec::{ns_uuid_for, ClusterView, NsJunction};
 /// See [`Shared::admin_handoff`].
 pub type HandoffFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
+/// One cycle of the background sync thread. Staging and writing share one
+/// read guard, so readers proceed during the upload and no writer sees a
+/// staged commit that was not even tried. A commit left in flight by an
+/// error is written again, unchanged, by the next call.
+fn background_commit(fs: &RwLock<Fs>) -> Result<(), FsError> {
+    let poisoned = || FsError::Invalid("lock poisoned".to_string());
+    let prepared = {
+        let f = fs.read().map_err(|_| poisoned())?;
+        let Some(p) = f.prepare_sync()? else {
+            return Ok(());
+        };
+        f.write_sync(&p)?;
+        p
+    };
+    // Cluster mode may have swapped the Fs, or a direct commit() may have
+    // finished this commit; finish_sync then does nothing.
+    fs.write().map_err(|_| poisoned())?.finish_sync(prepared)?;
+    Ok(())
+}
+
 /// createattrs decoded for OPEN/CREATE.
 struct CreateAttrs {
     mode: u32,
@@ -246,62 +266,11 @@ impl Shared {
             ));
             match weak_fs.upgrade() {
                 Some(fs) => {
-                    // P1: commit_async (I/O) runs under read lock; sync_txg
-                    // (fast) runs under write lock. Retry up to 3 times.
+                    // Retry up to 3 times.
                     let mut last_err = None;
                     for _ in 0..3 {
-                        // Stage dirty in-memory trees (flush, persist bitmap)
-                        // without holding the write lock.
-                        // UNSTABLE writes leave trees dirty in memory;
-                        // the background thread stages them here.
-                        let stage = if let Ok(f) = fs.read() {
-                            f.commit_async()
-                        } else {
-                            Err(FsError::Invalid("lock poisoned".to_string()))
-                        };
-                        // P1: Three-phase sync to avoid holding the write lock
-                        // across fsync. Phase 1 (prepare) under write lock,
-                        // Phase 2 (write) with NO Fs lock held, Phase 3
-                        // (finish) under write lock (brief).
-                        let sync = match stage {
-                            Ok(_) => {
-                                // Phase 1: prepare (write lock, brief).
-                                let prepared = if let Ok(mut f) = fs.write() {
-                                    f.prepare_sync()
-                                } else {
-                                    Err(FsError::Invalid("lock poisoned".to_string()))
-                                };
-                                match prepared {
-                                    Ok(Some(p)) => {
-                                        // Phase 2: write (NO Fs lock held).
-                                        // Readers can proceed during fsync.
-                                        let write_res = if let Ok(f) = fs.read() {
-                                            f.write_sync(&p)
-                                        } else {
-                                            Err(FsError::Invalid("lock poisoned".to_string()))
-                                        };
-                                        match write_res {
-                                            Ok(()) => {
-                                                // Phase 3: finish (write lock, brief).
-                                                if let Ok(mut f) = fs.write() {
-                                                    f.finish_sync(p)
-                                                } else {
-                                                    Err(FsError::Invalid(
-                                                        "lock poisoned".to_string(),
-                                                    ))
-                                                }
-                                            }
-                                            Err(e) => Err(e),
-                                        }
-                                    }
-                                    Ok(None) => Ok(false),
-                                    Err(e) => Err(e),
-                                }
-                            }
-                            Err(e) => Err(e),
-                        };
-                        match sync {
-                            Ok(_) => {
+                        match background_commit(&fs) {
+                            Ok(()) => {
                                 last_err = None;
                                 break;
                             }

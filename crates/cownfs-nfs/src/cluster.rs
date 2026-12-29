@@ -426,6 +426,16 @@ impl ClusterAgent {
             None => return,
         };
         let mut fs = self.shared.fs.write().unwrap();
+        // Commit first: a commit left by a failed upload must not be the
+        // one that names the successor, because nothing can follow it.
+        // Under the write lock nothing new can be staged before the last
+        // commit below.
+        if let Err(e) = fs.commit() {
+            (self.events)(AgentEvent::Note(format!(
+                "hand off {vol} to {to}: commit failed: {e:?}"
+            )));
+            return;
+        }
         // Stop serving the volume (clients get NFS4ERR_DELAY until they
         // follow it), so the state written below is final.
         let gate = Arc::clone(&sink);

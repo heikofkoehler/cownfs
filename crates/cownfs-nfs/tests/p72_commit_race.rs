@@ -14,7 +14,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -266,6 +266,56 @@ fn parallel_commits_all_succeed_image() {
 #[test]
 fn parallel_commits_all_succeed_volume() {
     parallel_commits(Storage::volume());
+}
+
+/// COMMITs over the wire while another thread commits directly, as the
+/// snapshot scheduler, LAYOUTCOMMIT and a handoff do.
+fn commits_with_direct_commits((storage, fs): (Storage, Fs)) {
+    const ROUNDS: usize = 100;
+    let content = |round: usize| format!("round {round:03}");
+
+    let (srv, inos) = serve(fs, 1);
+    let ino = inos[0];
+    srv.shared.set_txg_interval_ms(1);
+    let done = AtomicBool::new(false);
+    let (failed, direct) = std::thread::scope(|s| {
+        let direct = s.spawn(|| {
+            let mut failed = Vec::new();
+            while !done.load(Ordering::Relaxed) {
+                if let Err(e) = srv.shared.fs.write().unwrap().commit() {
+                    failed.push(format!("{e:?}"));
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            failed
+        });
+        let mut c = NfsClient::connect(&srv.addr);
+        let mut failed = Vec::new();
+        for round in 0..ROUNDS {
+            write(&mut c, &srv.uuid, ino, UNSTABLE4, content(round).as_bytes());
+            let status = commit(&mut c, &srv.uuid, ino);
+            if status != 0 {
+                failed.push(format!("round {round}: {status}"));
+                break;
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        (failed, direct.join().unwrap())
+    });
+    assert!(failed.is_empty(), "COMMITs failed: {failed:?}");
+    assert!(direct.is_empty(), "direct commits failed: {direct:?}");
+    park(&srv);
+    storage.assert_durable(&[(ino, content(ROUNDS - 1).as_bytes())]);
+}
+
+#[test]
+fn commits_with_direct_commits_image() {
+    commits_with_direct_commits(Storage::image());
+}
+
+#[test]
+fn commits_with_direct_commits_volume() {
+    commits_with_direct_commits(Storage::volume());
 }
 
 /// With background sync disabled, FILE_SYNC WRITE and COMMIT commit

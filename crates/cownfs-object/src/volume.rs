@@ -268,7 +268,8 @@ impl ObjectVolume {
     /// Start a planned move to `successor` (plan step 3b): stop serving
     /// now; the next commit names the successor in the manifest, which
     /// lets it take over without waiting, and is this node's last.
-    /// Commit (with the filesystem's writers excluded) right after.
+    /// Commit right before and right after, with the filesystem's writers
+    /// excluded: a commit still in flight here would be the last one.
     pub fn begin_handoff(&self, successor: &str) -> io::Result<()> {
         crate::keys::validate_id("node id", successor)?;
         if self.is_fenced() || self.handed_off() {

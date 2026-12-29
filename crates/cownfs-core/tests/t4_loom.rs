@@ -8,6 +8,8 @@
 #![cfg(loom)]
 
 use cownfs_core::txg::TxgCoord;
+use loom::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use loom::sync::RwLock;
 use loom::thread;
 use std::sync::Arc;
 
@@ -24,7 +26,7 @@ fn loom_txg_wait_wakes_on_sync() {
         let t2 = {
             let txg = Arc::clone(&txg);
             thread::spawn(move || {
-                let t = txg.close(true);
+                let t = txg.close();
                 txg.finish(t);
             })
         };
@@ -69,7 +71,7 @@ fn loom_txg_multiple_waiters() {
         }
         let txg2 = Arc::clone(&txg);
         let syncer = thread::spawn(move || {
-            let t = txg2.close(true);
+            let t = txg2.close();
             txg2.finish(t);
         });
         for h in handles {
@@ -86,7 +88,7 @@ fn loom_e2_split_no_early_ack() {
     loom::model(|| {
         let txg = Arc::new(TxgCoord::new());
 
-        let t = txg.close(true);
+        let t = txg.close();
         // A concurrent write joins the next txg.
         let id = txg.mark_dirty();
 
@@ -97,6 +99,10 @@ fn loom_e2_split_no_early_ack() {
         // Only the closed txg is durable, not the later write.
         assert_eq!(txg.synced(), t);
         assert!(txg.synced() < id);
+        // The later ticket still asks for a commit.
+        assert!(txg.is_dirty());
+        assert!(!txg.close_empty());
+        assert!(txg.synced() < id);
     });
 }
 
@@ -106,15 +112,122 @@ fn loom_e2_sequential_commits() {
     loom::model(|| {
         let txg = Arc::new(TxgCoord::new());
 
-        let t1 = txg.close(true);
+        let t1 = txg.close();
         assert_eq!(txg.current(), t1 + 1);
         txg.finish(t1);
         assert_eq!(txg.synced(), t1);
 
-        let t2 = txg.close(true);
+        let t2 = txg.close();
         assert_eq!(t2, t1 + 1);
         assert_eq!(txg.current(), t2 + 1);
         txg.finish(t2);
         assert_eq!(txg.synced(), t2);
+    });
+}
+
+/// T4.6's stand-in for `Fs`: one bit of data that a writer sets and a
+/// committer makes durable.
+struct World {
+    txg: TxgCoord,
+    /// The in-memory trees, under the "Fs lock".
+    mem: RwLock<bool>,
+    /// What a crash would leave.
+    durable: AtomicBool,
+}
+
+impl World {
+    /// The commit phases of `Fs`. `flushed` is what the trees have written
+    /// out so far. With `fail`, the stage fails right after its flush.
+    fn cycle(&self, flushed: &mut bool, fail: bool) {
+        let (staged, id) = {
+            let mem = self.mem.read().unwrap();
+            let changed = *mem != *flushed;
+            *flushed = *mem;
+            if fail {
+                self.txg.stage_failed();
+                return;
+            }
+            if !changed && !self.txg.is_dirty() && self.txg.close_empty() {
+                return;
+            }
+            (*mem, self.txg.close())
+        };
+        if staged {
+            self.durable.store(true, SeqCst);
+        }
+        self.txg.finish(id);
+    }
+}
+
+/// T4.6: a write that takes a ticket races two commit cycles, the first of
+/// which may fail. The ticket is acknowledged only once the data is
+/// durable, and one more cycle is enough to acknowledge it.
+fn ticket_means_durable(fail_first: bool) {
+    loom::model(move || {
+        let w = Arc::new(World {
+            txg: TxgCoord::new(),
+            mem: RwLock::new(false),
+            durable: AtomicBool::new(false),
+        });
+        let writer = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                *w.mem.write().unwrap() = true;
+                let ticket = {
+                    let _fs = w.mem.read().unwrap();
+                    w.txg.mark_dirty()
+                };
+                if w.txg.synced() >= ticket {
+                    assert!(w.durable.load(SeqCst), "acknowledged but not durable");
+                }
+                ticket
+            })
+        };
+        let committer = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                let mut flushed = false;
+                w.cycle(&mut flushed, fail_first);
+                w.cycle(&mut flushed, false);
+                flushed
+            })
+        };
+        let ticket = writer.join().unwrap();
+        let mut flushed = committer.join().unwrap();
+        if w.txg.synced() >= ticket {
+            assert!(w.durable.load(SeqCst), "acknowledged but not durable");
+        }
+        w.cycle(&mut flushed, false);
+        w.txg.wait(ticket).unwrap();
+        assert!(w.durable.load(SeqCst), "acknowledged but not durable");
+    });
+}
+
+#[test]
+fn loom_ticket_means_durable() {
+    ticket_means_durable(false);
+}
+
+#[test]
+fn loom_ticket_means_durable_after_failed_stage() {
+    ticket_means_durable(true);
+}
+
+/// T4.7: a failed stage without any ticket: the next cycle flushes nothing,
+/// and must commit instead of acknowledging an empty txg.
+#[test]
+fn loom_failed_stage_is_not_empty() {
+    loom::model(|| {
+        let w = World {
+            txg: TxgCoord::new(),
+            mem: RwLock::new(true),
+            durable: AtomicBool::new(false),
+        };
+        let mut flushed = false;
+        w.cycle(&mut flushed, true);
+        let open = w.txg.current();
+        w.cycle(&mut flushed, false);
+        w.txg.wait(open).unwrap();
+        assert!(w.durable.load(SeqCst), "acknowledged but not durable");
     });
 }

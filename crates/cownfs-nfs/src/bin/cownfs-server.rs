@@ -487,8 +487,10 @@ fn main() {
         // unconfirmed.
         let gate = sink.clone();
         shared.set_serving_gate(std::sync::Arc::new(move || gate.serving()));
-        // Planned move: stop serving, commit a last manifest naming the
-        // successor (writers excluded), then stop cleanly.
+        // Planned move: commit, stop serving, commit a last manifest
+        // naming the successor (writers excluded), then stop cleanly. The
+        // first commit completes one left by a failed upload, which must
+        // not name the successor: nothing can follow the one that does.
         let sink = sink.clone();
         let fs = shared.fs.clone();
         let lease = owned.as_ref().map(|(_, l)| l.clone()).expect("owned");
@@ -496,6 +498,8 @@ fn main() {
             let mut fs = fs
                 .write()
                 .map_err(|_| "filesystem lock poisoned".to_string())?;
+            fs.commit()
+                .map_err(|e| format!("commit before the handoff failed: {e:?}"))?;
             sink.begin_handoff(to).map_err(|e| e.to_string())?;
             if let Err(e) = fs.commit() {
                 sink.cancel_handoff();

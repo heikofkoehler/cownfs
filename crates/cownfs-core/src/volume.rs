@@ -10,14 +10,17 @@
 //!
 //! Commit sequence for an object volume:
 //!
-//! 1. `commit_async` flushes dirty nodes, closes the current segment
-//!    (`BumpSpace::seal`), captures the space map and deferred-free
-//!    queues, and calls [`VolumeSink::seal_below`] so the device stops
-//!    accepting writes below the boundary.
+//! 1. `prepare_sync` (or `commit_async`) stages: it flushes dirty nodes,
+//!    closes the current segment (`BumpSpace::seal`), captures the roots,
+//!    space map and deferred-free queues, and calls
+//!    [`VolumeSink::seal_below`] so the device stops accepting writes
+//!    below the boundary. Nothing else is staged until step 3 is done.
 //! 2. `write_sync` calls the device's `sync` (uploads the sealed
 //!    segments), then [`VolumeSink::commit`] with the new
 //!    [`VolumeState`]. [`SinkError::Fenced`] means another node owns
-//!    the volume now: the `Fs` refuses everything from then on.
+//!    the volume now: the `Fs` refuses everything from then on. After
+//!    any other error the same state is written again.
+//! 3. `finish_sync` publishes the commit and wakes its waiters.
 
 use std::fmt;
 use std::io;
