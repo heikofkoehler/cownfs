@@ -2545,7 +2545,11 @@ impl Fs {
     }
 
     /// P1 Phase 1: Prepare the commit (under write lock).
-    /// Returns None if nothing to sync. Does NOT do I/O.
+    /// Returns None if nothing to sync. Does no I/O if commit_async staged
+    /// the commit. Otherwise (a dirty mark with nothing new to flush) it
+    /// flushes and stages here; on an image that writes the whole bitmap
+    /// area under the write lock. Doing it here rather than in commit_async
+    /// leaves no gap for a write between the stage and this call.
     pub fn prepare_sync(&mut self) -> Result<Option<PreparedCommit>, FsError> {
         self.txg.clear_error();
         // N3: fencing — check here too, in case commit_async was bypassed
@@ -2597,9 +2601,9 @@ impl Fs {
         // slot flip commits (stashed by persist_bitmap_full). Unlike the
         // in-memory counter it accounts for deferred-free bits cleared in
         // the written area when the queue didn't fit in the padding, and
-        // for allocations/frees between persist and prepare. Falls back
-        // to the in-memory counter when no persist preceded this prepare
-        // (pre-existing behavior).
+        // for allocations/frees between persist and prepare. An image
+        // always has the stash here; None is only reached for volumes,
+        // where the staged space map sets the final value below.
         let free_blocks = match self.persisted_area_stats.lock().unwrap().take() {
             Some((_, written_free)) => written_free,
             None => self.shared.lock().unwrap().space.free_count(),
