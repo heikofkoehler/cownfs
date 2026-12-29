@@ -9,6 +9,8 @@
 #   run-client.sh remove <tag>     remove what write/fill created under <tag>
 #   run-client.sh poke <tag>       write one file and fsync it, give up after 30s
 #                                  (makes a fenced server attempt a commit)
+#   run-client.sh grace <tag>      a new open right after the mount waits out
+#                                  the server's grace period and succeeds
 #   run-client.sh ledger <tag> <secs>  write numbered records, each fsynced,
 #                                  for <secs> or until the server is gone;
 #                                  every acknowledged record goes to
@@ -152,6 +154,19 @@ poke() {
   exit 0
 }
 
+# The server just started with a grace period: it answers a new open with
+# NFS4ERR_GRACE, and the kernel must retry until the period is over. The
+# minimum time shows that the open really met it.
+grace() {
+  local f="$BASE/grace-$1" t0=$SECONDS took
+  check "new open during grace succeeds" \
+    timeout -k 5 90 bash -c "echo grace > '$f' && sync '$f'"
+  took=$((SECONDS - t0))
+  check "it waited for the grace period (${took}s)" test "$took" -ge 3
+  remount
+  check "content after remount" bash -c "[[ \"\$(cat '$f')\" == grace ]]"
+}
+
 # Records: rec-<n> holds "<tag> <n> <random>"; the ledger line is
 # "<n> <sha256 of the content>", written only after fsync succeeded.
 ledger() {
@@ -246,6 +261,7 @@ case "${1:-smoke}" in
   poke)   poke "${2:?tag}" ;;
   fill)   fill "${2:?tag}" "${3:?MiB}" ;;
   remove) remove "${2:?tag}" ;;
+  grace)  grace "${2:?tag}" ;;
   ledger) ledger "${2:?tag}" "${3:?secs}" ;;
   ledger-verify) ledger_verify "${2:?tag}" ;;
   shell)  shift; shell_mode "$@" ;;

@@ -37,6 +37,18 @@ services:
       interval: 1s
       retries: 60
 
+  # The only server with a grace period, for the grace step. A service of
+  # its own keeps every other step at grace 0 and the logs of cownfs whole.
+  # No named volume: each new container formats a fresh image.
+  cownfs-grace:
+    image: cownfs-e2e-server
+    command: ["--grace-period-secs", "20"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
+      interval: 1s
+      retries: 60
+    profiles: [client]
+
   client-a:
     <<: *client
     hostname: client-a
@@ -82,7 +94,7 @@ services:
     profiles: [object, ns]
 
   rustfs-init:               # create the test bucket (SigV4 via curl, no mc needed)
-    image: curlimages/curl:latest
+    image: curlimages/curl:8.24.0
     depends_on: { rustfs: { condition: service_healthy } }
     command: ["-fsS", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "minioadmin:minioadmin",
               "-X", "PUT", "http://rustfs:9000/cownfs-test"]
