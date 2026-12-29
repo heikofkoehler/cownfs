@@ -6,15 +6,13 @@
 //! without the volume need no wait; a fenced
 //! owner learns it from its next round; two takers race and one wins.
 
-use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cownfs_core::engine::{FsError, ROOT_INO};
 use cownfs_object::liveness::{acquire_volume, Free, LivenessPolicy, NodeLease};
-use cownfs_object::{create_volume, open_volume, Bucket, CreateError, MemObjectStore};
+use cownfs_object::{create_volume, open_volume, Bucket, FaultBucket, MemObjectStore};
 
 const SIZE: u64 = 1 << 20;
 
@@ -23,49 +21,6 @@ fn policy() -> LivenessPolicy {
         interval: Duration::from_millis(40),
         stale_after: Duration::from_millis(300),
         margin: Duration::from_millis(150),
-    }
-}
-
-/// A store this node can be cut off from.
-struct Cuttable {
-    inner: Arc<dyn Bucket>,
-    cut: AtomicBool,
-}
-
-impl Cuttable {
-    fn check(&self) -> io::Result<()> {
-        if self.cut.load(Ordering::SeqCst) {
-            Err(io::Error::other("partitioned"))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-impl Bucket for Cuttable {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
-        self.check().map_err(CreateError::Io)?;
-        self.inner.put_create(key, data)
-    }
-    fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        self.check()?;
-        self.inner.get(key)
-    }
-    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-        self.check()?;
-        self.inner.get_range(key, start, len)
-    }
-    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-        self.check()?;
-        self.inner.list_after(dir, after)
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        self.check()?;
-        self.inner.delete(key)
-    }
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-        self.check()?;
-        self.inner.put(key, data)
     }
 }
 
@@ -87,10 +42,7 @@ fn new_volume(store: &Arc<dyn Bucket>) {
 fn owner_serves_only_while_rounds_succeed() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     new_volume(&store);
-    let net = Arc::new(Cuttable {
-        inner: store.clone(),
-        cut: AtomicBool::new(false),
-    });
+    let net = Arc::new(FaultBucket::new(store.clone()));
     let bucket: Arc<dyn Bucket> = net.clone();
     let lease = NodeLease::start(bucket.clone(), "r", "a", policy()).unwrap();
     let (_fs, sink, why) = acquire_volume(&bucket, "r", "v", &lease, |_| {}).unwrap();
@@ -98,7 +50,7 @@ fn owner_serves_only_while_rounds_succeed() {
     assert!(sink.serving());
 
     // Cut off from the store: it stops serving within T.
-    net.cut.store(true, Ordering::SeqCst);
+    net.set_down(true);
     let cut_at = Instant::now();
     wait_for("serving to stop", Duration::from_secs(5), || {
         !sink.serving()
@@ -107,7 +59,7 @@ fn owner_serves_only_while_rounds_succeed() {
     assert!(!sink.is_fenced(), "unconfirmed is not fenced");
 
     // Back, and nobody took over: it serves again.
-    net.cut.store(false, Ordering::SeqCst);
+    net.set_down(false);
     wait_for("serving to resume", Duration::from_secs(5), || {
         sink.serving()
     });
