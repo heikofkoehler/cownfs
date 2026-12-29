@@ -37,6 +37,7 @@ struct Node {
     name: String,
     addr: SocketAddr,
     agent: Arc<ClusterAgent>,
+    shared: Shared,
     events: Arc<Mutex<Vec<AgentEvent>>>,
     stop: Arc<AtomicBool>,
 }
@@ -61,13 +62,15 @@ impl Node {
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
+        let served = shared.clone();
         std::thread::spawn(move || {
-            let _ = cownfs_nfs::server::serve_listener_until(listener, &shared, &s);
+            let _ = cownfs_nfs::server::serve_listener_until(listener, &served, &s);
         });
         Node {
             name: name.into(),
             addr,
             agent,
+            shared,
             events,
             stop,
         }
@@ -79,6 +82,14 @@ impl Node {
             .unwrap()
             .iter()
             .any(|e| matches!(e, AgentEvent::Released { .. }))
+    }
+
+    fn noted(&self, text: &str) -> bool {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Note(m) if m.contains(text)))
     }
 
     /// Stop cleanly, as a server process does on SIGTERM.
@@ -342,4 +353,73 @@ fn namespace_root_referrals_move_and_restart() {
     let _ = (va_node.name.clone(), vb_node.name.clone());
     m2.stop();
     m3.stop();
+}
+
+/// A planned move that starts while a failed upload waits for its retry
+/// moves everything, and the old owner is released. The older commit must
+/// not be the one that names the successor.
+fn move_after_a_failed_upload(newer_file: bool) {
+    let store = Arc::new(MemObjectStore::new());
+    let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
+    let (fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, "va", "mkfs", 4096).unwrap();
+    let uuid = fs.uuid();
+    drop(fs);
+    let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
+    ns.add(&bucket, ROOT, "a", "va").unwrap();
+    let n1 = Node::start(&bucket, "n1");
+    // The test plays the background sync thread; let that one go to sleep.
+    n1.shared.set_txg_interval_ms(3_600_000);
+    std::thread::sleep(Duration::from_millis(300));
+    rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
+    let n2 = Node::start(&bucket, "n2");
+    n2.agent.round().unwrap();
+    n1.agent.request_move("va", "n2").unwrap();
+
+    let create = |name: &[u8]| {
+        let mut fs = n1.shared.fs.write().unwrap();
+        let ino = fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
+        fs.write(ino, 0, name).unwrap();
+    };
+    create(b"early");
+    store.fail_creates_after(0);
+    {
+        let fs = n1.shared.fs.read().unwrap();
+        let p = fs.prepare_sync().unwrap().unwrap();
+        assert!(fs.write_sync(&p).is_err());
+    }
+    if newer_file {
+        create(b"late");
+    } else {
+        // Only a client that waits for its COMMIT.
+        n1.shared.fs.read().unwrap().mark_txg_dirty();
+    }
+
+    // The store is still down: no move, and n1 goes on serving.
+    n1.agent.round().unwrap();
+    assert!(n1.noted("hand off va to n2"), "no move was tried");
+    assert!(!n1.released());
+    assert_eq!(read_file(&n1.addr, &uuid, b"early"), b"early");
+
+    store.heal_creates();
+    rounds(&[&n1, &n2], "va moved to n2", || {
+        n1.released() && n2.agent.owned_volume().as_deref() == Some("va")
+    });
+    assert_eq!(read_file(&n2.addr, &uuid, b"early"), b"early");
+    if newer_file {
+        assert_eq!(read_file(&n2.addr, &uuid, b"late"), b"late");
+    }
+    // The client state was stored under the generation n2 looks at.
+    assert!(n2.noted("state records, no grace period"));
+    n1.stop();
+    n2.stop();
+}
+
+#[test]
+fn move_after_a_failed_upload_keeps_newer_changes() {
+    move_after_a_failed_upload(true);
+}
+
+#[test]
+fn move_after_a_failed_upload_with_a_waiting_commit() {
+    move_after_a_failed_upload(false);
 }

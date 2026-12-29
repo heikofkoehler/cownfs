@@ -167,6 +167,41 @@ fn retry_writes_the_staged_state() {
     assert_eq!(stored(&store).read(ino, 0, 6).unwrap(), b"later!");
 }
 
+/// The order both handoff callers use: commit, name the successor, commit.
+/// Without the first commit, one left by a failed upload would name the
+/// successor, and the newer changes would be refused.
+#[test]
+fn handoff_after_a_failed_upload_keeps_newer_changes() {
+    for (newer_file, ticket) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (store, mut fs, sink) = volume();
+        create(&mut fs, "b");
+        let p = fs.prepare_sync().unwrap().unwrap();
+        store.fail_creates_after(0);
+        assert!(fs.write_sync(&p).is_err());
+        store.heal_creates();
+        if newer_file {
+            create(&mut fs, "c");
+        }
+        let ticket = ticket.then(|| fs.mark_txg_dirty());
+
+        fs.commit().unwrap();
+        let gen = sink.last_manifest().generation + 1;
+        assert!(sink.last_manifest().successor.is_none());
+        sink.begin_handoff("n2").unwrap();
+        fs.commit().unwrap();
+        assert!(sink.handed_off());
+        let last = sink.last_manifest();
+        assert_eq!(last.successor.as_deref(), Some("n2"));
+        assert_eq!(last.generation, gen, "exactly one commit after the first");
+        if let Some(id) = ticket {
+            fs.txg().wait(id).unwrap();
+        }
+        let stored = stored(&store);
+        assert!(exists(&stored, "b"));
+        assert_eq!(exists(&stored, "c"), newer_file);
+    }
+}
+
 #[test]
 fn fenced_owner_never_acknowledges() {
     let (store, mut fs, _sink) = volume();
