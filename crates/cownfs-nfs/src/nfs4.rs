@@ -36,14 +36,14 @@ pub const NFS4ERR_BAD_SEQID: u32 = 10026;
 pub const NFS4ERR_STALE: u32 = 70;
 pub const NFS4ERR_MOVED: u32 = 10019;
 pub const NFS4ERR_STALE_CLIENTID: u32 = 10022;
-pub const NFS4ERR_GRACE: u32 = 10032;
+pub const NFS4ERR_GRACE: u32 = 10013;
 pub const NFS4ERR_NO_GRACE: u32 = 10033;
 pub const NFS4ERR_OP_ILLEGAL: u32 = 10044;
 // NFSv4.1 session errors (RFC 5661 §18).
-pub const NFS4ERR_BADSESSION: u32 = 10064;
-pub const NFS4ERR_BADSLOT: u32 = 10065;
-pub const NFS4ERR_SEQ_MISORDERED: u32 = 10066;
-pub const NFS4ERR_RECALLCONFLICT: u32 = 10067;
+pub const NFS4ERR_BADSESSION: u32 = 10052;
+pub const NFS4ERR_BADSLOT: u32 = 10053;
+pub const NFS4ERR_SEQ_MISORDERED: u32 = 10063;
+pub const NFS4ERR_RECALLCONFLICT: u32 = 10061;
 
 // Operation numbers.
 pub const OP_ACCESS: u32 = 3;
@@ -77,13 +77,13 @@ pub const OP_ILLEGAL: u32 = 10044;
 // NFSv4.1 session ops (RFC 5661).
 pub const OP_EXCHANGE_ID: u32 = 42;
 pub const OP_CREATE_SESSION: u32 = 43;
-pub const OP_DESTROY_SESSION: u32 = 47;
-pub const OP_SEQUENCE: u32 = 44;
+pub const OP_DESTROY_SESSION: u32 = 44;
+pub const OP_SEQUENCE: u32 = 53;
 pub const OP_DESTROY_CLIENTID: u32 = 57;
 // pNFS file layout ops (RFC 5661 §12). Single data server in v1.
 pub const OP_LAYOUTGET: u32 = 50;
-pub const OP_LAYOUTCOMMIT: u32 = 51;
-pub const OP_LAYOUTRETURN: u32 = 52;
+pub const OP_LAYOUTCOMMIT: u32 = 49;
+pub const OP_LAYOUTRETURN: u32 = 51;
 /// Layout type for NFSv4.1 files (RFC 5661 §12.2).
 pub const LAYOUT4_NFSV4_1_FILES: u32 = 1;
 
