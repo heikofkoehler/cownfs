@@ -224,3 +224,4 @@ ID      Name
 1. **Space Monitoring:** While snapshot creation is instantaneous and zero-cost initially, data blocks overwritten in the live filesystem are kept pinned by snapshots. Monitor free space using Prometheus metrics (`curl http://localhost:3049/metrics | grep cownfs_space`).
 2. **Replication Integration:** Snapshot schedules work hand-in-hand with `cownfs-replicate`. `cownfs-replicate` uses snapshot diffs to send incremental block runs to off-site replicas.
 3. **Read-Only Server Replicas:** If running `cownfs-server --read-only`, the snapshot scheduler is automatically disabled (with a log warning). Only write primaries create scheduled snapshots.
+4. **Cluster Mode:** Scheduled snapshots are not available with `--cluster` yet; the server refuses `--snapshot-policy` there.

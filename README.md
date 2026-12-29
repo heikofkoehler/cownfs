@@ -154,6 +154,8 @@ at `/NAME` in the shared root.
 - **Split**: `cownfs-mkfs NEWVOL --split-from VOL --path DIR --junction NAME`
   copies `DIR` of a volume into a new volume at `/NAME`. It is a copy, so
   the two volumes share no segments.
+- **Flags**: a cluster node refuses flags it does not support, such as
+  `--snapshot-policy`, `--quota` and `--max-clients`, and exits with status 2.
 
 ```sh
 cownfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a
