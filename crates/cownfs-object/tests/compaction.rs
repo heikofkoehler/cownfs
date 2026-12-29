@@ -192,12 +192,17 @@ fn uncommitted_copy_is_an_orphan_on_each_store() {
         settle(&mut fs, &sink);
         sink.set_gc_policy(compacting());
         assert!(sink.compact().unwrap() > 0);
+        // Housekeeping after the create commit may have compacted a segment
+        // before the policy above turned that off. A copy the last manifest
+        // names is committed, not an orphan.
+        let committed = sink.last_manifest().overrides;
         let keys = VolumeKeys::new(root, "v").unwrap();
         let copies: Vec<String> = bucket()
             .list_after(&keys.seg_root(), None)
             .unwrap()
             .into_iter()
             .filter(|k| keys.parse_compacted(k).is_some())
+            .filter(|k| committed.iter().all(|o| o.key != *k))
             .collect();
         assert!(!copies.is_empty());
         drop(fs);
@@ -205,7 +210,7 @@ fn uncommitted_copy_is_an_orphan_on_each_store() {
 
         let (fs, sink) = open_volume(bucket(), root, "v", "n2").unwrap();
         sink.set_gc_policy(GcPolicy::eager());
-        assert!(sink.last_manifest().overrides.is_empty());
+        assert_eq!(sink.last_manifest().overrides, committed);
         assert!(sink.sweep_orphans().unwrap() >= copies.len() as u64);
         for k in &copies {
             assert_eq!(bucket().get(k).unwrap(), None, "{k} left behind");
