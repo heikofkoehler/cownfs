@@ -535,3 +535,25 @@ fn concurrent_owners_one_winner_per_generation_on_each_store() {
         ro.check().unwrap();
     });
 }
+
+/// A write that lands after an empty stage (an idle NFS COMMIT forces one
+/// with `mark_txg_dirty`) goes into that commit. Its blocks are then sealed
+/// and must not be overwritten in place.
+#[test]
+fn write_after_empty_stage_is_committed_once() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (mut fs, _sink) = create_volume(Arc::clone(&store), "r", "v", "n1", 1 << 16).unwrap();
+    let a = fs.create(ROOT_INO, b"a", 0o644, 0, 0).unwrap();
+    fs.commit().unwrap();
+
+    fs.mark_txg_dirty();
+    fs.commit_async().unwrap();
+    fs.write(a, 0, b"committed").unwrap();
+    let prepared = fs.prepare_sync().unwrap().unwrap();
+    fs.write(a, 0, b"discarded").unwrap();
+    fs.write_sync(&prepared).unwrap();
+    fs.finish_sync(prepared).unwrap();
+
+    let (ro, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+    assert_eq!(ro.read(a, 0, 9).unwrap(), b"committed");
+}
