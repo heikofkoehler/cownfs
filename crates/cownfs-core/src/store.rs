@@ -353,11 +353,12 @@ pub struct BlockArena<K, V> {
     lru: Mutex<LruState>,
     /// Blocks currently allocated to this arena's nodes (leak-check aid).
     alloc_count: AtomicU64,
-    /// Authoritative refcounts that differ from the value encoded in the
-    /// node's block, keyed by block index. Committed (frozen) nodes are
-    /// never rewritten, so a refcount change on one (a snapshot pin, or a
-    /// CoW copy sharing it) exists only in memory. Keeping it here rather
-    /// than only in the cache entry means cache eviction cannot lose it;
+    /// Authoritative refcounts, keyed by block index; a node without an
+    /// entry has refcount 1. The value encoded in a node's block is only
+    /// the count at flush time and is not used on load. Committed (frozen)
+    /// nodes are never rewritten, so a refcount change on one (a snapshot
+    /// pin, or a CoW copy sharing it) exists only in memory. Keeping it here
+    /// rather than only in the cache entry means eviction cannot lose it;
     /// `ensure_loaded` re-applies it on every load. Rebuilt on open by
     /// [`BlockArena::rebuild_refcounts`] (on-disk values are stale).
     rc_override: Mutex<HashMap<u64, u32>>,
@@ -515,11 +516,19 @@ impl<K, V> BlockArena<K, V> {
                 what: "stale NodeId generation",
             });
         }
-        // The on-disk refcount is stale if it changed after the block was
-        // committed (see `rc_override`).
-        if let Some(&rc) = self.rc_override.lock().unwrap().get(&id.idx) {
-            node.refcount = rc;
-        }
+        // Ignore the on-disk refcount: it is whatever the count was when
+        // the block was flushed. In particular a node flushed while shared
+        // with a snapshot says 2 even after the snapshot is gone, and
+        // trusting that after a reopen leaks the node on its next CoW.
+        // Every shared node has an entry in `rc_override`; the rest have
+        // exactly one owner.
+        node.refcount = self
+            .rc_override
+            .lock()
+            .unwrap()
+            .get(&id.idx)
+            .copied()
+            .unwrap_or(1);
         // Insert under write lock (re-check for a racing loader).
         {
             let mut cache = self.cache.write().unwrap();

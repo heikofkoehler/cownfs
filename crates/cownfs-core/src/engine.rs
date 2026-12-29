@@ -4483,7 +4483,7 @@ mod tests {
         (fs, path)
     }
 
-    /// Refcounts that a rebuild would change (0 = on-disk values are right).
+    /// Refcounts that a rebuild would change (0 = loaded values are right).
     fn stale_refcounts(fs: &Fs) -> usize {
         let ia = fs.inodes.store_handle();
         let da = fs.dirs.store_handle();
@@ -4518,11 +4518,16 @@ mod tests {
     }
 
     /// Opening an image with no snapshots skips the refcount rebuild, so
-    /// the refcounts on disk must already be exact: with no snapshots, and
-    /// after every snapshot has been deleted again.
+    /// the refcounts nodes load with must already be exact: with no
+    /// snapshots, and after every snapshot has been deleted again.
     #[test]
-    fn refcounts_on_disk_exact_without_snapshots() {
-        for (label, snapshot) in [("never", 0), ("committed", 1), ("dirty", 2)] {
+    fn refcounts_exact_on_open_without_snapshots() {
+        for (label, snapshot) in [
+            ("never", 0),
+            ("committed", 1),
+            ("dirty", 2),
+            ("dirty, roots unchanged since", 3),
+        ] {
             let (mut fs, path) = test_fs(8192);
             fs.commit().unwrap();
             for i in 0..200u32 {
@@ -4532,14 +4537,15 @@ mod tests {
                 fs.write(ino, 0, &[i as u8; 100]).unwrap();
             }
             // 1: snapshot of a committed tree; 2: of a dirty (uncommitted)
-            // tree, whose pinned root is then written with refcount 2.
+            // tree, whose pinned root is then written with refcount 2;
+            // 3: as 2, but the live tree still has that root at the end.
             if snapshot == 1 {
                 fs.commit().unwrap();
             }
             let snap = (snapshot > 0).then(|| fs.snapshot_create(b"s").unwrap());
             fs.commit().unwrap();
             // A few unlinks: most of the tree stays shared with the snapshot.
-            for i in 0..5u32 {
+            for i in 0..if snapshot == 3 { 0 } else { 5u32 } {
                 fs.unlink(ROOT_INO, format!("f{i}").as_bytes()).unwrap();
             }
             fs.commit().unwrap();

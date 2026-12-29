@@ -81,18 +81,12 @@ fn run_scenario(open: impl Fn() -> Arc<dyn BlockDevice>) {
     fs.check().unwrap();
 
     // Phase 4: delete the snapshot, commit, reopen, verify data.
-    // NOTE: check() is deliberately NOT run after this reopen: a
-    // pre-existing engine bug (GitHub issue #7: snapshot_delete leaks
-    // a pinned block when the file was unlinked while the snapshot was
-    // live — the block's bit stays set but it never reaches the
-    // persisted deferred-free queue, so check() fails on reopen) makes
-    // it fail on every backend, including plain files. The e2e covers
-    // the object-storage path; the engine bug is tracked separately.
     fs.snapshot_delete(snap).unwrap();
     fs.commit_async().unwrap();
     assert!(fs.sync_txg().unwrap());
     drop(fs);
     let fs = Fs::open_on(open()).unwrap();
+    fs.check().unwrap();
     assert_eq!(fs.read(big_ino, 0, big.len()).unwrap(), big);
     assert!(fs.snapshot_list().unwrap().is_empty());
 }
