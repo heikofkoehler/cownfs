@@ -45,16 +45,13 @@ Already in `.github/workflows/pr.yml`:
 
 ### 2. Loom (concurrency model checking)
 
-**Tests** (in `crates/cownfs-core/tests/t4_loom.rs`):
-- `loom_txg_wait_wakes_on_sync`
-- `loom_txg_wait_gets_error`
-- `loom_txg_multiple_waiters`
+**Tests**: the models in `crates/cownfs-core/tests/t4_loom.rs`. They run on the real `TxgCoord` (`crates/cownfs-core/src/txg.rs`).
 
 **Command**: `RUSTFLAGS="--cfg loom" cargo test --release -p cownfs-core --test t4_loom` (loom requires release mode; without the flag the file is empty)
 
-**Resources**: CPU-intensive; each test explores thread interleavings. On 2-core box, takes hours. Needs 8+ cores for practical nightly runs.
+**Resources**: Little. All models together take under a second on a laptop; most of the time is the build.
 
-**Note**: Full T4 model (P1 commit-split) not yet written — current loom covers TxgCoord only.
+**Note**: The models cover `TxgCoord` only, not `Fs`, its lock or its I/O.
 
 ### 3. T7 Chaos (1-hour SIGKILL loop)
 

@@ -1,77 +1,32 @@
 //! T4: loom concurrency models for TxgCoord.
 //!
-//! Models the wait/notify/error protocol of `TxgCoord` (engine.rs).
+//! These run the real `TxgCoord` (src/txg.rs), built on loom's primitives.
+//! They cover the coordinator only, not `Fs`: its lock and I/O are outside
+//! loom, so do not construct an `Fs` here.
 //! Run with: `RUSTFLAGS="--cfg loom" cargo test --release -p cownfs-core --test t4_loom`
 
 #![cfg(loom)]
 
-use loom::sync::{Condvar, Mutex};
+use cownfs_core::txg::TxgCoord;
 use loom::thread;
 use std::sync::Arc;
-
-/// Mirror of TxgCoord's inner state.
-struct TxgInner {
-    current: u64,
-    synced: u64,
-    dirty: bool,
-    error: Option<String>,
-}
-
-struct TxgModel {
-    state: Mutex<TxgInner>,
-    cv: Condvar,
-}
-
-impl TxgModel {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(TxgInner {
-                current: 1,
-                synced: 0,
-                dirty: false,
-                error: None,
-            }),
-            cv: Condvar::new(),
-        }
-    }
-
-    fn wait(&self, id: u64) -> Result<(), String> {
-        let mut s = self.state.lock().unwrap();
-        while s.synced < id {
-            if let Some(e) = s.error.clone() {
-                return Err(e);
-            }
-            s = self.cv.wait(s).unwrap();
-        }
-        Ok(())
-    }
-
-    fn set_error(&self, e: String) {
-        let mut s = self.state.lock().unwrap();
-        s.error = Some(e);
-        self.cv.notify_all();
-    }
-
-    fn sync_done(&self, id: u64) {
-        let mut s = self.state.lock().unwrap();
-        s.synced = id;
-        s.error = None;
-        self.cv.notify_all();
-    }
-}
 
 /// T4.1: waiter wakes when sync completes.
 #[test]
 fn loom_txg_wait_wakes_on_sync() {
     loom::model(|| {
-        let txg = Arc::new(TxgModel::new());
+        let txg = Arc::new(TxgCoord::new());
+        let id = txg.mark_dirty();
         let t1 = {
             let txg = Arc::clone(&txg);
-            thread::spawn(move || txg.wait(1).unwrap())
+            thread::spawn(move || txg.wait(id).unwrap())
         };
         let t2 = {
             let txg = Arc::clone(&txg);
-            thread::spawn(move || txg.sync_done(1))
+            thread::spawn(move || {
+                let t = txg.close(true);
+                txg.finish(t);
+            })
         };
         t1.join().unwrap();
         t2.join().unwrap();
@@ -82,11 +37,12 @@ fn loom_txg_wait_wakes_on_sync() {
 #[test]
 fn loom_txg_wait_gets_error() {
     loom::model(|| {
-        let txg = Arc::new(TxgModel::new());
+        let txg = Arc::new(TxgCoord::new());
+        let id = txg.mark_dirty();
         let t1 = {
             let txg = Arc::clone(&txg);
             thread::spawn(move || {
-                let r = txg.wait(1);
+                let r = txg.wait(id);
                 assert!(r.is_err());
             })
         };
@@ -99,18 +55,23 @@ fn loom_txg_wait_gets_error() {
     });
 }
 
-/// T4.3: multiple waiters all wake.
+/// T4.3: multiple waiters all wake. Two are enough to tell notify_all from
+/// notify_one; each further thread makes the model far slower.
 #[test]
 fn loom_txg_multiple_waiters() {
     loom::model(|| {
-        let txg = Arc::new(TxgModel::new());
+        let txg = Arc::new(TxgCoord::new());
+        let id = txg.mark_dirty();
         let mut handles = vec![];
-        for _ in 0..3 {
+        for _ in 0..2 {
             let txg = Arc::clone(&txg);
-            handles.push(thread::spawn(move || txg.wait(1).unwrap()));
+            handles.push(thread::spawn(move || txg.wait(id).unwrap()));
         }
         let txg2 = Arc::clone(&txg);
-        let syncer = thread::spawn(move || txg2.sync_done(1));
+        let syncer = thread::spawn(move || {
+            let t = txg2.close(true);
+            txg2.finish(t);
+        });
         for h in handles {
             h.join().unwrap();
         }
@@ -118,124 +79,42 @@ fn loom_txg_multiple_waiters() {
     });
 }
 
-/// E2: P1 commit-split model.
-///
-/// Mirrors the TxgCoord E2 protocol:
-/// - `commit_async` captures `syncing = current`, increments `current`.
-/// - `finish_sync(txg)` sets `synced = txg` (the specific txg), clears `syncing`.
-/// - Waiters for txg <= synced wake; waiters for newer txgs do not.
-///
-/// This model verifies that a WRITE joining the next txg (after the flush
-/// point) is NOT acknowledged as durable when the previous txg syncs.
-
-/// Mirror of TxgCoord with E2 syncing field.
-struct TxgE2Model {
-    state: Mutex<TxgE2Inner>,
-    cv: Condvar,
-}
-
-struct TxgE2Inner {
-    current: u64,
-    synced: u64,
-    syncing: Option<u64>,
-    dirty: bool,
-}
-
-impl TxgE2Model {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(TxgE2Inner {
-                current: 1,
-                synced: 0,
-                syncing: None,
-                dirty: false,
-            }),
-            cv: Condvar::new(),
-        }
-    }
-
-    /// E2 commit_async: close txg at flush point.
-    /// Returns the syncing txg.
-    fn commit_async(&self) -> u64 {
-        let mut s = self.state.lock().unwrap();
-        let syncing = s.current;
-        s.current += 1;
-        s.syncing = Some(syncing);
-        s.dirty = true;
-        syncing
-    }
-
-    /// E2 finish_sync: publish the specific txg.
-    fn finish_sync(&self, txg: u64) {
-        let mut s = self.state.lock().unwrap();
-        // Must be the txg that was syncing.
-        assert_eq!(s.syncing, Some(txg));
-        s.synced = txg;
-        s.syncing = None;
-        s.dirty = false;
-        self.cv.notify_all();
-    }
-
-    /// Wait for txg to be durable.
-    fn wait(&self, id: u64) {
-        let mut s = self.state.lock().unwrap();
-        while s.synced < id {
-            s = self.cv.wait(s).unwrap();
-        }
-    }
-
-    fn current(&self) -> u64 {
-        self.state.lock().unwrap().current
-    }
-
-    fn synced(&self) -> u64 {
-        self.state.lock().unwrap().synced
-    }
-}
-
-/// T4.4: E2 split — finish_sync publishes the specific txg, not current.
-/// Verifies that after commit_async (txg 1) and a concurrent write (txg 2),
-/// finish_sync(1) sets synced=1 (not 2), so the txg-2 waiter does not wake early.
+/// T4.4: E2 split. A write that joins after the flush point gets a newer
+/// txg, and finishing the closed one must not acknowledge it.
 #[test]
 fn loom_e2_split_no_early_ack() {
     loom::model(|| {
-        let txg = Arc::new(TxgE2Model::new());
+        let txg = Arc::new(TxgCoord::new());
 
-        // Main: commit_async closes txg 1.
-        let syncing = txg.commit_async();
-        assert_eq!(syncing, 1);
-        // A concurrent write would now get txg 2 (current advanced).
-        let write_txg = txg.current();
-        assert_eq!(write_txg, 2);
+        let t = txg.close(true);
+        // A concurrent write joins the next txg.
+        let id = txg.mark_dirty();
 
-        // Thread D: finish_sync(1).
         let txg_d = Arc::clone(&txg);
-        let d = thread::spawn(move || txg_d.finish_sync(1));
+        let d = thread::spawn(move || txg_d.finish(t));
         d.join().unwrap();
 
-        // Synced must be exactly 1, not 2. The txg-2 write is not durable.
-        assert_eq!(txg.synced(), 1);
+        // Only the closed txg is durable, not the later write.
+        assert_eq!(txg.synced(), t);
+        assert!(txg.synced() < id);
     });
 }
 
-/// T4.5: E2 sequential commits — second commit gets next txg.
+/// T4.5: E2 sequential commits: the second commit gets the next txg.
 #[test]
 fn loom_e2_sequential_commits() {
     loom::model(|| {
-        let txg = Arc::new(TxgE2Model::new());
+        let txg = Arc::new(TxgCoord::new());
 
-        let t1 = txg.commit_async();
-        assert_eq!(t1, 1);
-        assert_eq!(txg.current(), 2);
+        let t1 = txg.close(true);
+        assert_eq!(txg.current(), t1 + 1);
+        txg.finish(t1);
+        assert_eq!(txg.synced(), t1);
 
-        txg.finish_sync(t1);
-        assert_eq!(txg.synced(), 1);
-
-        let t2 = txg.commit_async();
-        assert_eq!(t2, 2);
-        assert_eq!(txg.current(), 3);
-
-        txg.finish_sync(t2);
-        assert_eq!(txg.synced(), 2);
+        let t2 = txg.close(true);
+        assert_eq!(t2, t1 + 1);
+        assert_eq!(txg.current(), t2 + 1);
+        txg.finish(t2);
+        assert_eq!(txg.synced(), t2);
     });
 }
