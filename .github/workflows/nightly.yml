@@ -45,7 +45,16 @@ jobs:
         with:
           toolchain: stable
       - name: Run loom tests (release)
-        run: cargo test --release --test t4_loom
+        shell: bash   # sets pipefail: tee must not hide a test failure
+        timeout-minutes: 60
+        env:
+          RUSTFLAGS: --cfg loom   # without it the test file is empty
+        run: |
+          cargo test --release -p cownfs-core --test t4_loom 2>&1 | tee loom.log
+          if ! grep -qE '^running [1-9][0-9]* tests?' loom.log; then
+            echo "::error::the loom job ran 0 tests"
+            exit 1
+          fi
         # Loom is CPU-intensive; may take 30+ min on 2-core GH runners
 
   chaos:

@@ -4,7 +4,8 @@
 //! manifest log lives in etcd while its segments stay in the store.
 //!
 //! Needs an etcd: `COWNFS_ETCD_TEST=http://host:2379`. Skipped without
-//! one unless `COWNFS_ETCD_REQUIRED=1` (the compose e2e sets both).
+//! one unless `COWNFS_ETCD_REQUIRED=1` (the PR object job and the compose
+//! e2e set both).
 
 use std::sync::{Arc, Barrier};
 use std::time::{SystemTime, UNIX_EPOCH};
