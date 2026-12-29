@@ -12,10 +12,27 @@ use std::env;
 use cownfs_core::engine::Fs;
 use cownfs_nfs::server;
 
+/// The flags --cluster mode uses. Every other flag is refused there, so a
+/// flag added later stays refused until it is wired into `run_cluster` and
+/// listed here.
+const CLUSTER_FLAGS: &[&str] = &[
+    "--cluster",
+    "--node-id",
+    "--server-id",
+    "--log-level",
+    "--heartbeat-ms",
+    "--stale-ms",
+    "--stale-margin-ms",
+    "--gc-delay-secs",
+    "--grace-period-secs",
+    "--txg-interval-ms",
+    "--admin-addr",
+];
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: cownfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
+        eprintln!("usage: cownfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
         std::process::exit(1);
     }
     let read_only = args.iter().any(|a| a == "--read-only");
@@ -61,13 +78,12 @@ fn main() {
                 .map(|n| ((fnv1a_64(n) ^ (fnv1a_64(n) >> 32)) as u32).max(1))
         })
         .unwrap_or(0);
-    let log_level = args
+    let log_level_arg = args
         .iter()
         .position(|a| a == "--log-level")
         .and_then(|i| args.get(i + 1))
-        .map(|s| s.as_str())
-        .unwrap_or("info");
-    cownfs_nfs::log::set_level(log_level);
+        .cloned();
+    cownfs_nfs::log::set_level(log_level_arg.as_deref().unwrap_or("info"));
     let lease_ttl: u64 = args
         .iter()
         .position(|a| a == "--lease-ttl")
@@ -240,6 +256,7 @@ fn main() {
             Some(*a) != ds_addr.as_ref()
                 && Some(*a) != referrals_file.as_ref()
                 && Some(*a) != node_id.as_ref()
+                && Some(*a) != log_level_arg.as_ref()
                 && Some(*a)
                     != args
                         .iter()
@@ -262,12 +279,33 @@ fn main() {
                 && !quota_args.iter().any(|q| *a == q)
         })
         .collect();
+    let cluster = args.iter().any(|a| a == "--cluster");
+    // An unknown flag must not be taken for the image path, and cluster
+    // mode must not ignore a flag it does not use.
+    let mut bad_flags: Vec<String> = positional
+        .iter()
+        .filter(|a| a.starts_with("--"))
+        .map(|a| format!("unknown flag {a}"))
+        .collect();
+    if bad_flags.is_empty() && cluster {
+        bad_flags = args[1..]
+            .iter()
+            .filter(|a| a.starts_with("--") && !CLUSTER_FLAGS.contains(&a.as_str()))
+            .map(|a| format!("{a} is not supported with --cluster"))
+            .collect();
+    }
+    if !bad_flags.is_empty() {
+        for e in &bad_flags {
+            eprintln!("error: {e}");
+        }
+        std::process::exit(2);
+    }
     let addr = positional
         .get(1)
         .cloned()
         .cloned()
         .unwrap_or_else(|| "127.0.0.1:2049".into());
-    if args.iter().any(|a| a == "--cluster") {
+    if cluster {
         // Plan phase 4: a node of the cluster at s3://bucket/root.
         run_cluster(&ClusterArgs {
             uri: positional[0].clone(),

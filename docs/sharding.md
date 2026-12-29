@@ -36,11 +36,9 @@ cownfs-shard check shard-map.txt    # TCP-probe every shard
 One server per shard:
 
 ```sh
-cownfs-server --image /data/shard-home.img --port 2049 &
-cownfs-server --image /data/shard-data.img --port 2050 &
+cownfs-server /data/shard-home.img 127.0.0.1:2049 &
+cownfs-server /data/shard-data.img 127.0.0.1:2050 &
 ```
-
-(Adjust flags to the actual `cownfs-server` CLI.)
 
 Clients mount each shard separately:
 
