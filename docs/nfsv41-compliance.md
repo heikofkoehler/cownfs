@@ -13,15 +13,15 @@ Status: **Prototype — not interoperable with real v4.1 clients**
 - **CREATE_SESSION** (43): Creates session with slot table. Returns
   simplified channel attributes (fixed 1MiB max sizes, no backchannel
   attrs negotiation).
-- **SEQUENCE** (44): Per-slot sequence tracking with replay cache.
+- **SEQUENCE** (53): Per-slot sequence tracking with replay cache.
   Returns BADSLOT, BADSESSION, SEQ_MISORDERED correctly.
-- **DESTROY_SESSION** (47), **DESTROY_CLIENTID** (57): Basic teardown.
+- **DESTROY_SESSION** (44), **DESTROY_CLIENTID** (57): Basic teardown.
 
 ### Layout operations (pNFS file layouts)
 - **LAYOUTGET** (50): Returns a layout segment for a file range.
-- **LAYOUTCOMMIT** (51): Verifies DS block checksums, writes through
+- **LAYOUTCOMMIT** (49): Verifies DS block checksums, writes through
   the CoW filesystem path.
-- **LAYOUTRETURN** (52): Releases layout ranges.
+- **LAYOUTRETURN** (51): Releases layout ranges.
 
 ## Critical gaps
 
@@ -29,12 +29,12 @@ Status: **Prototype — not interoperable with real v4.1 clients**
 | Op | Code | Purpose |
 |----|------|---------|
 | BIND_CONN_TO_SESSION | 41 | Session trunking (multi-conn) |
-| BACKCHANNEL_CTL | 45 | Backchannel setup |
-| GETDEVICEINFO | 48 | DS discovery |
-| GETDEVICELIST | 49 | List DS devices |
+| BACKCHANNEL_CTL | 40 | Backchannel setup |
+| GETDEVICEINFO | 47 | DS discovery |
+| GETDEVICELIST | 48 | List DS devices |
 | RECLAIM_COMPLETE | 58 | End of recovery |
-| LAYOUTERROR | 59 | Client reports layout I/O error |
-| LAYOUTSTATS | 60 | Client reports layout stats |
+| LAYOUTERROR | 64 | Client reports layout I/O error (NFSv4.2) |
+| LAYOUTSTATS | 65 | Client reports layout stats (NFSv4.2) |
 
 Without GETDEVICEINFO, a real client cannot discover the data server.
 Our LAYOUTGET embeds the DS address as a custom string — a hack that
