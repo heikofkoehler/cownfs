@@ -29,6 +29,7 @@
 pub mod bucket;
 pub mod caslog;
 pub mod etcd;
+pub mod fault;
 pub mod gc;
 pub mod keys;
 pub mod liveness;
@@ -47,6 +48,7 @@ pub mod volume;
 pub use bucket::{Bucket, CreateError};
 pub use caslog::{CasError, CasLog, ObjectCasLog};
 pub use etcd::{open_log, set_log_backend, EtcdCasLog, EtcdConfig};
+pub use fault::{BucketOp, Fault, FaultBucket};
 pub use gc::GcPolicy;
 pub use keys::{ClusterKeys, VolumeKeys};
 pub use liveness::{acquire_volume, acquire_volume_unless, LivenessPolicy, NodeLease};

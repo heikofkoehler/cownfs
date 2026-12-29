@@ -1,0 +1,352 @@
+//! A [`Bucket`] wrapper for tests: delays, failures of a chosen call,
+//! truncated reads and outages, over any store.
+//!
+//! It lives in `src` like [`crate::MemObjectStore`] so that tests of
+//! other crates can use it; no production path constructs one. Faults
+//! fire exactly where a test arms them; nothing here is random.
+
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::bucket::{Bucket, CreateError};
+
+/// The operations of a [`Bucket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BucketOp {
+    PutCreate,
+    Put,
+    Get,
+    GetRange,
+    List,
+    Delete,
+}
+
+const OPS: usize = BucketOp::Delete as usize + 1;
+
+/// What goes wrong with a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// It fails and the store never saw it.
+    Before,
+    /// It takes effect, then the reply is lost.
+    After,
+    /// `Get` and `GetRange` only: it succeeds but returns only the
+    /// first `n` bytes.
+    Short(usize),
+}
+
+/// One armed [`FaultBucket::fail_nth`].
+struct Rule {
+    op: BucketOp,
+    key_part: String,
+    /// Matching calls left, the failing one included.
+    left: usize,
+    fault: Fault,
+}
+
+#[derive(Default)]
+struct State {
+    down: bool,
+    calls: [u64; OPS],
+    delays: [Duration; OPS],
+    /// In the order they were armed.
+    rules: Vec<Rule>,
+}
+
+/// A [`Bucket`] that passes calls on to `inner`, with injected faults.
+pub struct FaultBucket {
+    inner: Arc<dyn Bucket>,
+    state: Mutex<State>,
+}
+
+impl FaultBucket {
+    pub fn new(inner: Arc<dyn Bucket>) -> Self {
+        Self {
+            inner,
+            state: Mutex::default(),
+        }
+    }
+
+    /// Delay every call of `op` before it reaches the store.
+    /// `Duration::ZERO` removes the delay.
+    pub fn set_delay(&self, op: BucketOp, delay: Duration) {
+        self.state.lock().unwrap().delays[op as usize] = delay;
+    }
+
+    /// Inject `fault` once, into the `n`th call (1 is the next one) of
+    /// `op` whose key contains `key_part` (for `List`, the directory).
+    ///
+    /// Several rules may be armed. Each counts every call that matches
+    /// it, whatever happens to that call. If two are due on one call,
+    /// the one armed first is injected and the other is dropped.
+    ///
+    /// Calls from a volume's background threads count too: wait for
+    /// them ([`crate::ObjectVolume::wait_gc`]) before arming a fault
+    /// meant for a call of the test's own.
+    pub fn fail_nth(&self, op: BucketOp, key_part: &str, n: usize, fault: Fault) {
+        assert!(n > 0, "calls are counted from 1");
+        assert!(
+            !matches!(fault, Fault::Short(_)) || matches!(op, BucketOp::Get | BucketOp::GetRange),
+            "{op:?} returns no bytes to cut short"
+        );
+        self.state.lock().unwrap().rules.push(Rule {
+            op,
+            key_part: key_part.to_string(),
+            left: n,
+            fault,
+        });
+    }
+
+    /// While down, every call fails without reaching the store.
+    pub fn set_down(&self, down: bool) {
+        self.state.lock().unwrap().down = down;
+    }
+
+    /// Calls of `op` so far, failed ones included.
+    pub fn calls(&self, op: BucketOp) -> u64 {
+        self.state.lock().unwrap().calls[op as usize]
+    }
+
+    /// Count a call, delay it, and fail it if it must not reach the
+    /// store. Returns the fault left to apply to its reply.
+    fn begin(&self, op: BucketOp, key: &str) -> io::Result<Option<Fault>> {
+        // The lock is released before sleeping, so that parallel calls
+        // stay parallel.
+        let (down, delay, fault) = {
+            let mut st = self.state.lock().unwrap();
+            st.calls[op as usize] += 1;
+            let mut due = None;
+            st.rules.retain_mut(|r| {
+                if r.op != op || !key.contains(&r.key_part) {
+                    return true;
+                }
+                r.left -= 1;
+                if r.left == 0 {
+                    due.get_or_insert(r.fault);
+                }
+                r.left > 0
+            });
+            (st.down, st.delays[op as usize], due)
+        };
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        if down {
+            return Err(io::Error::other("injected outage"));
+        }
+        if fault == Some(Fault::Before) {
+            return Err(io::Error::other(format!("injected {op:?} failure")));
+        }
+        Ok(fault)
+    }
+}
+
+/// The error of a call that took effect, if its reply is to be lost.
+fn lose_reply(fault: Option<Fault>) -> io::Result<()> {
+    match fault {
+        Some(Fault::After) => Err(io::Error::other("injected lost reply")),
+        _ => Ok(()),
+    }
+}
+
+/// What a read returns under `fault`.
+fn cut(fault: Option<Fault>, mut data: Option<Vec<u8>>) -> io::Result<Option<Vec<u8>>> {
+    lose_reply(fault)?;
+    if let (Some(Fault::Short(n)), Some(d)) = (fault, data.as_mut()) {
+        d.truncate(n);
+    }
+    Ok(data)
+}
+
+impl Bucket for FaultBucket {
+    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+        let fault = self.begin(BucketOp::PutCreate, key)?;
+        self.inner.put_create(key, data)?;
+        Ok(lose_reply(fault)?)
+    }
+
+    fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        let fault = self.begin(BucketOp::Get, key)?;
+        cut(fault, self.inner.get(key)?)
+    }
+
+    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+        let fault = self.begin(BucketOp::GetRange, key)?;
+        cut(fault, self.inner.get_range(key, start, len)?)
+    }
+
+    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
+        let fault = self.begin(BucketOp::List, dir)?;
+        let keys = self.inner.list_after(dir, after)?;
+        lose_reply(fault)?;
+        Ok(keys)
+    }
+
+    fn delete(&self, key: &str) -> io::Result<()> {
+        let fault = self.begin(BucketOp::Delete, key)?;
+        self.inner.delete(key)?;
+        lose_reply(fault)
+    }
+
+    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+        let fault = self.begin(BucketOp::Put, key)?;
+        self.inner.put(key, data)?;
+        lose_reply(fault)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::MemObjectStore;
+
+    fn setup() -> (Arc<MemObjectStore>, FaultBucket) {
+        let store = Arc::new(MemObjectStore::new());
+        (store.clone(), FaultBucket::new(store))
+    }
+
+    #[test]
+    fn before_fails_only_the_nth_call_and_stores_nothing() {
+        let (store, b) = setup();
+        b.fail_nth(BucketOp::PutCreate, "", 2, Fault::Before);
+        b.put_create("a", vec![1]).unwrap();
+        let e = b.put_create("b", vec![2]).unwrap_err();
+        assert!(matches!(&e, CreateError::Io(_)));
+        assert!(e.to_string().starts_with("injected"));
+        b.put_create("c", vec![3]).unwrap();
+        assert_eq!(store.object_keys(), ["a", "c"]);
+        b.put_create("b", vec![2]).unwrap();
+    }
+
+    #[test]
+    fn after_takes_effect_then_errors() {
+        let (store, b) = setup();
+        for op in [BucketOp::PutCreate, BucketOp::Put, BucketOp::Delete] {
+            b.fail_nth(op, "", 1, Fault::After);
+        }
+        assert!(matches!(
+            b.put_create("a", vec![1]),
+            Err(CreateError::Io(_))
+        ));
+        assert_eq!(store.get("a").unwrap(), Some(vec![1]));
+        assert!(b.put("a", vec![2]).is_err());
+        assert_eq!(store.get("a").unwrap(), Some(vec![2]));
+        assert!(b.delete("a").is_err());
+        assert_eq!(store.get("a").unwrap(), None);
+
+        // The reads lose their reply too.
+        store.put("a", vec![3]).unwrap();
+        for op in [BucketOp::Get, BucketOp::GetRange, BucketOp::List] {
+            b.fail_nth(op, "", 1, Fault::After);
+        }
+        assert!(b.get("a").is_err());
+        assert!(b.get_range("a", 0, 1).is_err());
+        assert!(b.list_after("", None).is_err());
+
+        // The store's own error wins over the injected one.
+        b.fail_nth(BucketOp::PutCreate, "", 1, Fault::After);
+        assert!(matches!(
+            b.put_create("a", vec![4]),
+            Err(CreateError::Exists)
+        ));
+    }
+
+    #[test]
+    fn rules_count_their_own_op_and_keys() {
+        let (store, b) = setup();
+        b.fail_nth(BucketOp::Put, "", 1, Fault::Before);
+        b.fail_nth(BucketOp::PutCreate, "/manifest/", 2, Fault::Before);
+        b.get("v/seg/1").unwrap();
+        b.put_create("v/seg/1", vec![1]).unwrap();
+        b.put_create("v/seg/2", vec![1]).unwrap();
+        b.put_create("v/manifest/1", vec![1]).unwrap();
+        b.put_create("v/seg/3", vec![1]).unwrap();
+        assert!(b.put_create("v/manifest/2", vec![1]).is_err());
+        assert!(b.put("v/pin", vec![1]).is_err());
+        assert_eq!(store.object_count(), 4);
+
+        // For a listing the key is the directory.
+        b.fail_nth(BucketOp::List, "manifest", 1, Fault::Before);
+        assert_eq!(b.list_after("v/seg", None).unwrap().len(), 3);
+        assert!(b.list_after("v/manifest", None).is_err());
+    }
+
+    #[test]
+    fn two_rules_due_on_one_call() {
+        let (store, b) = setup();
+        // Both count the first call; the one armed first wins the second.
+        b.fail_nth(BucketOp::PutCreate, "", 2, Fault::After);
+        b.fail_nth(BucketOp::PutCreate, "", 2, Fault::Before);
+        b.fail_nth(BucketOp::PutCreate, "", 3, Fault::Before);
+        b.put_create("a", vec![]).unwrap();
+        assert!(b.put_create("b", vec![]).is_err());
+        assert!(b.put_create("c", vec![]).is_err());
+        b.put_create("d", vec![]).unwrap();
+        assert_eq!(store.object_keys(), ["a", "b", "d"]);
+    }
+
+    #[test]
+    fn short_reads_return_a_prefix_once() {
+        let (store, b) = setup();
+        store.put("a", vec![1, 2, 3, 4, 5]).unwrap();
+        b.fail_nth(BucketOp::Get, "", 1, Fault::Short(2));
+        assert_eq!(b.get("a").unwrap(), Some(vec![1, 2]));
+        assert_eq!(b.get("a").unwrap(), Some(vec![1, 2, 3, 4, 5]));
+        b.fail_nth(BucketOp::GetRange, "", 1, Fault::Short(2));
+        assert_eq!(b.get_range("a", 1, 3).unwrap(), Some(vec![2, 3]));
+        assert_eq!(b.get_range("a", 1, 3).unwrap(), Some(vec![2, 3, 4]));
+        b.fail_nth(BucketOp::Get, "", 1, Fault::Short(2));
+        assert_eq!(b.get("missing").unwrap(), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "no bytes to cut short")]
+    fn short_is_refused_for_other_ops() {
+        setup().1.fail_nth(BucketOp::List, "", 1, Fault::Short(1));
+    }
+
+    #[test]
+    fn delay_applies_to_its_op_until_removed() {
+        let (_, b) = setup();
+        let delay = Duration::from_millis(30);
+        b.set_delay(BucketOp::Get, delay);
+        let start = Instant::now();
+        b.get("a").unwrap();
+        assert!(start.elapsed() >= delay);
+
+        // A delay no test would survive: only a List would wait for it.
+        b.set_delay(BucketOp::Get, Duration::ZERO);
+        b.set_delay(BucketOp::List, Duration::from_secs(3600));
+        b.get("a").unwrap();
+        b.put("a", vec![]).unwrap();
+    }
+
+    #[test]
+    fn down_fails_every_op_until_healed() {
+        use BucketOp::*;
+        let (store, b) = setup();
+        store.put("a", vec![1]).unwrap();
+        let ok = || {
+            [
+                b.put_create("b", vec![1]).is_ok(),
+                b.put("b", vec![2]).is_ok(),
+                b.get("a").is_ok(),
+                b.get_range("a", 0, 1).is_ok(),
+                b.list_after("", None).is_ok(),
+                b.delete("a").is_ok(),
+            ]
+        };
+        b.set_down(true);
+        assert_eq!(ok(), [false; 6]);
+        assert_eq!(store.object_keys(), ["a"]);
+        b.set_down(false);
+        assert_eq!(ok(), [true; 6]);
+        assert_eq!(store.object_keys(), ["b"]);
+        for op in [PutCreate, Put, Get, GetRange, List, Delete] {
+            assert_eq!(b.calls(op), 2, "{op:?}: failed calls count");
+        }
+    }
+}
