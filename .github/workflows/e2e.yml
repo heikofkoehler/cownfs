@@ -1,0 +1,76 @@
+name: Compose e2e (kernel NFS clients)
+
+# Runs e2e/run.sh: cownfs servers in containers, mounted by the runner's
+# kernel NFSv4.0 client. Nightly and by hand; not a required PR check yet.
+
+on:
+  schedule:
+    - cron: '0 3 * * *'  # 3am UTC daily
+  workflow_dispatch:      # manual trigger from Actions tab
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: e2e (${{ matrix.name }})
+    runs-on: ubuntu-24.04   # pinned: the suite depends on the runner's kernel
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: object          # also the image-file steps and the grace step
+            args: --object
+          - name: cluster
+            args: --cluster-only
+          - name: namespace
+            args: --namespace-only
+          - name: namespace-etcd
+            args: --namespace-only --etcd
+    steps:
+      # Containers mount with the runner's kernel, so check that first. The
+      # modprobe status decides: /proc/filesystems lists nfs4 as soon as the
+      # nfs module is loaded, with or without nfsv4.
+      - name: Check for an NFSv4.0 client
+        run: |
+          kernel=$(uname -r)
+          echo "kernel $kernel"
+          if ! sudo modprobe nfsv4; then
+            sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$kernel" || true
+            if ! sudo modprobe nfsv4; then
+              echo "::error::no NFSv4 client module for kernel $kernel on this runner; the e2e suite cannot run here"
+              exit 1
+            fi
+          fi
+          grep CONFIG_NFS_V4 "/boot/config-$kernel" || true
+          # A missing option is fine: older kernels always include 4.0.
+          if grep -q '^# CONFIG_NFS_V4_0 is not set' "/boot/config-$kernel"; then
+            echo "::error::kernel $kernel is built without NFSv4.0; the e2e suite cannot run here"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      # --keep leaves the stack up, so the logs can be collected even after
+      # a timeout. The runner is thrown away afterwards.
+      - name: Run e2e/run.sh ${{ matrix.args }}
+        timeout-minutes: 45
+        run: e2e/run.sh --keep ${{ matrix.args }}
+      - name: Collect logs
+        if: failure()
+        run: |
+          mkdir -p e2e-logs
+          dc() {
+            docker compose -f e2e/compose.yaml --profile client --profile object \
+              --profile cluster --profile ns "$@"
+          }
+          dc ps -a > e2e-logs/ps.txt 2>&1 || true
+          for svc in $(dc ps -a --services || true); do
+            dc logs --no-color --timestamps "$svc" > "e2e-logs/$svc.log" 2>&1 || true
+          done
+          sudo dmesg | tail -n 300 > e2e-logs/dmesg.txt || true
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs-${{ matrix.name }}
+          path: e2e-logs/

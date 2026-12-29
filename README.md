@@ -285,7 +285,8 @@ kernel NFS client container with the server mounted.
 Services, client modes and the step list are described in
 [e2e/README.md](e2e/README.md).
 
-Nightly CI also runs fuzzing, loom models and a kill-9 chaos test.
+Nightly CI also runs fuzzing, loom models, a kill-9 chaos test and the Compose
+e2e profiles.
 
 ---
 

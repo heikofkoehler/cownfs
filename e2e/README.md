@@ -24,9 +24,10 @@ e2e/run.sh --keep          # leave the stack up afterwards
 ```
 
 The script prints a `PASS`/`FAIL` line per step and exits non-zero if any step
-failed. On failure it also prints the tail of the server log. It is not part
-of CI; the "Object store (RustFS)" CI job covers the object tests without
-kernel mounts.
+failed. On failure it also prints the tail of the server log. It runs nightly
+and on demand in the Compose e2e workflow (`.github/workflows/e2e.yml`); it is
+not a required PR check. On pull requests the "Object store (RustFS)" CI job
+covers the object tests without kernel mounts.
 
 ## Files
 
@@ -81,9 +82,10 @@ flowchart LR
 | Service | Profile | Image | Role |
 |---|---|---|---|
 | `cownfs` | default | `cownfs-e2e-server` | Server on `/data/cownfs.img` (volume `cownfs-data`) |
+| `cownfs-grace` | `client` | `cownfs-e2e-server` | Server on a fresh image with `--grace-period-secs 20`, for the grace step |
 | `client-a`, `client-b` | `client` | `cownfs-e2e-client` | Privileged kernel NFS clients, started with `compose run` |
 | `rustfs` | `object`, `cluster` | `rustfs/rustfs:1.0.7` | S3-compatible store |
-| `rustfs-init` | `object`, `cluster` | `curlimages/curl` | Creates the bucket `cownfs-test`, then exits |
+| `rustfs-init` | `object`, `cluster` | `curlimages/curl:8.24.0` | Creates the bucket `cownfs-test`, then exits |
 | `cownfs-obj` | `object` | `cownfs-e2e-server` | Server on `s3://cownfs-test/e2e-<run>/vol1` |
 | `cownfs-obj2` | `object` | `cownfs-e2e-server` | Second node on the same volume, started with `--force-takeover` for the fencing step |
 | `cownfs-ro` | `object` | `cownfs-e2e-server` | `--read-only` replica of the same volume |
@@ -105,7 +107,8 @@ How the pieces fit:
   exist, or if `COWNFS_IMAGE` is an `s3://` URI and the volume does not exist.
   Arguments from `command:` are passed to `cownfs-server`.
 - **Servers run with `--grace-period-secs 0`** so clients do not wait out the
-  NFS grace period after each restart. The object servers also run with
+  NFS grace period after each restart. The exception is `cownfs-grace`, which
+  has a 20 s grace period. The object servers also run with
   `--gc-delay-secs 2` so deletions happen within the test.
 - **Clients choose a server by name.** `COWNFS_SERVER` defaults to `cownfs`;
   the object steps pass `-e COWNFS_SERVER=cownfs-obj` or `cownfs-obj2`.
@@ -153,6 +156,7 @@ hard mount would hang the container.
 | `fill <tag> <MiB>` | Writes one file of random data and syncs |
 | `remove <tag>` | Removes what `write` or `fill` created |
 | `poke <tag>` | Writes and fsyncs one file, giving up after 30 s |
+| `grace <tag>` | Opens a new file right after the mount: it must succeed, take at least 3 s (the server is in its grace period) and read back after a remount |
 | `ledger <tag> <secs>` | Writes numbered records, each fsynced, and appends a record's number and SHA-256 to `/ledger/<tag>` only after its fsync returned |
 | `ledger-verify <tag>` | Checks that every record in the ledger is present with the right content |
 | `ns-list <name>...` | The mounted root lists exactly these names, each on its own filesystem |
@@ -176,7 +180,9 @@ Default steps, against the server on an image file:
    other's tree.
 4. `fio` from client-a.
 5. Restart the server; both trees are verified again.
-6. Stop the server and run `cownfs-fsck` on the image.
+6. Start `cownfs-grace` and run `grace` from client-a: the kernel client must
+   wait out the grace period.
+7. Stop the server and run `cownfs-fsck` on the image.
 
 Additional steps with `--object`:
 

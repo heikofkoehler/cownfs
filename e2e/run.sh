@@ -50,7 +50,7 @@ client() { "${DC[@]}" --profile client run --rm "$@"; }
 cleanup() {
   if [[ $FAILED -ne 0 ]]; then
     echo; echo "=== cownfs server log (tail) ==="
-    "${DC[@]}" logs --tail 80 cownfs || true
+    "${DC[@]}" --profile client logs --tail 80 cownfs cownfs-grace || true
     if [[ $CLUSTER -eq 1 ]]; then
       echo; echo "=== cluster node logs (tail) ==="
       "${DC[@]}" --profile cluster logs --tail 40 node-1 node-2 node-3 || true
@@ -93,6 +93,13 @@ step "server restart" "${DC[@]}" restart cownfs
 step "server healthy after restart" "${DC[@]}" up -d --wait cownfs
 step "data survives restart (a's tree)"    client client-b verify a-$RUN
 step "data survives restart (b's tree)"    client client-a verify b-$RUN
+
+# Every other server runs with grace 0. This needs NFS4ERR_GRACE = 10013
+# (PR #31): with 10032 the client does not recognize it and the open fails.
+step "grace: server with a 20 s grace period up" "${DC[@]}" --profile client up -d --wait cownfs-grace
+step "grace: a new open waits it out" \
+  "${DC[@]}" --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-grace client-a grace $RUN
+step "grace: stop server" "${DC[@]}" --profile client stop cownfs-grace
 
 step "stop server" "${DC[@]}" stop cownfs
 step "offline fsck" "${DC[@]}" run --rm --no-deps --entrypoint cownfs-fsck cownfs /data/cownfs.img
