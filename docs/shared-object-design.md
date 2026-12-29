@@ -1,8 +1,8 @@
 # Shared Object Storage Design: Write-Once Objects, Multi-Node, Global Namespace
 
-Date: 2026-12-05. Status: being implemented in phases; see
-[shared-object-plan.md](shared-object-plan.md). Phase 1a (store
-primitives, `CasLog`, manifest format) is in `crates/cownfs-object`.
+Date: 2026-12-05. Status: all phases merged, see
+[shared-object-plan.md](shared-object-plan.md). Not implemented: split
+credentials (Hardening, item 2).
 Builds on the prototype in [object-storage.md](object-storage.md).
 
 ## Goals
@@ -346,9 +346,9 @@ Adopted as part of the design, because they are cheap:
    finds its own segment already present (the first attempt succeeded
    but the reply was lost) verifies the checksum and treats it as
    success.
-2. **Split credentials.** Serving nodes have no delete permission. A
-   separate GC role, run by the owner under different credentials or
-   as a separate process, does all deleting.
+2. **Split credentials** (not implemented yet). Serving nodes have no
+   delete permission. A separate GC role, run by the owner under
+   different credentials or as a separate process, does all deleting.
 
 Optional, for deployments that want more:
 

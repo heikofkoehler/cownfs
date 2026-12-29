@@ -1,5 +1,7 @@
 # Performance, Resiliency & Scale Plan
 
+> **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [federation-readiness-plan.md](federation-readiness-plan.md). Direct successor: [prs-plan-v2.md](prs-plan-v2.md).
+
 Date: 2026-10-03. Author: Neo (for Heiko Koehler).
 Basis: codebase analysis at `6919569` + `docs/benchmark.md` (2026-09-29)
 + `docs/production-readiness.md` + `docs/test-gaps.md` + GH issue #3.

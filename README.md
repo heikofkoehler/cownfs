@@ -173,11 +173,10 @@ passes.
 
 Not implemented yet:
 
-- **Global namespace**: one volume per server. Volume ids in filehandles,
-  `NFS4ERR_MOVED` from any node, the namespace log and placement are the next
-  phase, so clients must be pointed at the new owner after a takeover.
-- **NFS state across owners**: opens and locks are not stored in the volume,
-  so they do not move with it.
+- **Several volumes per node**: with `--cluster` a node serves at most one
+  volume, so run one node per volume plus a spare.
+- **Failover without `--cluster`**: a standby has its own address, so clients
+  must be pointed at the new owner after a takeover.
 - **Other tools**: backup, replicate and offline snapshot management are
   file-only.
 
@@ -324,6 +323,10 @@ cownfs-backup create /data/cow.img /backups/cow.bak
 - **Authentication**: `AUTH_SYS` only; no Kerberos. Traffic is cleartext; use
   WireGuard, IPsec or stunnel on untrusted networks. See
   [docs/security-decisions.md](docs/security-decisions.md).
+- **Permissions**: mode bits and owners are stored but not checked; any client
+  that can connect can read and change every file. Files created without an
+  explicit owner belong to root. Checks are planned in M2 of
+  [docs/federation-readiness-plan.md](docs/federation-readiness-plan.md).
 - **Features**: no ACLs or delegations. Quotas are per-UID accounting keyed by
   the client-asserted UID, not a security boundary.
 - **Object backend**: NFS opens and locks survive a planned move in
@@ -332,10 +335,14 @@ cownfs-backup create /data/cow.img /backups/cow.bak
 - **Scale-out**: referrals are the supported path
   ([docs/v40-scaleout.md](docs/v40-scaleout.md)); pNFS and NFSv4.1 sessions
   are experimental.
-- **Performance gate**: `commit_p99` regressed about 25% against the baseline
-  after the bitmap CRC work and has not been re-baselined.
-- **Unverified at scale**: 8× parallel read scaling (needs 16 cores), 10M-inode
-  mount time, and multi-hour soak runs.
+- **Performance gate**: `commit_p99` rose about 25% with the bitmap CRCs; the
+  baseline was updated to accept it on 2026-10-04
+  ([docs/perf-baseline.txt](docs/perf-baseline.txt)).
+- **Unverified at scale**: 8× parallel read scaling (needs 16 cores) and
+  10M-inode mount time. The image-file engine passed a 2,000,000-operation
+  soak on two machines (63.5 min on Linux, about 11 h on a Mac;
+  [issue #3](https://github.com/heikofkoehler/cownfs/issues/3)). No long soak
+  has run on object volumes or through mounted clients.
 
 ---
 
@@ -367,11 +374,12 @@ Release build on a virtual disk, file backend
   reclaimer, benchmarks.
 - [`e2e/`](e2e/) — Compose suite with kernel NFS clients.
 - [`docs/`](docs/) — design and operations notes. Start with
-  [architecture-plan.md](docs/architecture-plan.md) (design and on-disk format),
+  [architecture-plan.md](docs/architecture-plan.md) (original image-file design
+  and on-disk format),
   [shared-object-design.md](docs/shared-object-design.md),
   [garbage-collection.md](docs/garbage-collection.md),
   [snapshot-schedules.md](docs/snapshot-schedules.md) and
-  [production-readiness-plan.md](docs/production-readiness-plan.md).
+  [federation-readiness-plan.md](docs/federation-readiness-plan.md).
 
 ---
 

@@ -1,5 +1,7 @@
 # cownfs Horizontal Scaling Plan
 
+> **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [federation-readiness-plan.md](federation-readiness-plan.md).
+
 **Status:** Active — Phases 1-3 complete (v4.0 only). Phase 4 (pNFS) DEPRECATED.
 **Author:** Neo (for Heiko Koehler)
 **Date:** 2026-10-02 (updated: pNFS deprecated, referrals complete)

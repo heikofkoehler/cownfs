@@ -1,5 +1,7 @@
 # Production Readiness Plan
 
+> **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [federation-readiness-plan.md](federation-readiness-plan.md).
+
 Date: 2026-10-03. Every item below was verified against the code at
 `main` (b84b582). Status marks: ✅ verified present, ❌ verified
 missing, ⚠️ partial. Supersedes `docs/production-readiness.md`
