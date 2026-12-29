@@ -1,8 +1,7 @@
 # Federated NFS on S3: readiness plan
 
-Date: 2026-12-28. Status: work started on M0. The owner accepted the
-recommendations for decisions 1 and 3-9 on 2026-12-28; decision 2 (AWS account)
-is still open and blocks M3.
+Date: 2026-12-28. Status: work started on M0. Decisions 1 and 3-9
+follow the recommendations below; decision 2 (AWS account) is open and blocks M3.
 Code state audited: `408ec9b`.
 
 The shared-object phases ([shared-object-plan.md](shared-object-plan.md)) are
@@ -22,8 +21,9 @@ Sizes are relative: S, M, L.
 
 ## Owner decisions
 
-The owner accepted the recommendations for decisions 1 and 3-9 on 2026-12-28.
-Decision 2 (AWS account) is still open and blocks M3.
+On 2026-12-28 the owner left the open questions to the implementer's judgement.
+Decisions 1 and 3-9 therefore follow the recommendations; the owner can change
+any of them. Decision 2 (AWS account) is still open and blocks M3.
 
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
