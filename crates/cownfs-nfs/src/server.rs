@@ -2583,28 +2583,8 @@ impl Session {
         // it as FILE_SYNC4 (full sync); this is stronger than required
         // (data-only) but correct.
         let committed = if stable == FILE_SYNC4 || stable == DATA_SYNC4 {
-            // P2: FILE_SYNC only marks the txg dirty and waits for the
-            // background thread to sync (no flush per write). This
-            // coalesces many concurrent FILE_SYNCs onto one physical commit.
-            let txg = self.fs().mark_txg_dirty();
-            // If background sync is disabled, do a direct sync.
-            let interval = self
-                .shared
-                .txg_interval_ms
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if interval == u64::MAX {
-                if let Err(e) = self.fs_mut().sync_txg() {
-                    return OpResult::err(OP_WRITE, fs_to_nfs(e));
-                }
-            } else {
-                // Wait can fail if the background sync thread hit a persistent
-                // error (disk failure). Map to NFS4ERR_IO, don't hang.
-                // The coordinator of the Fs served now (cluster mode
-                // swaps the Fs); never wait holding the Fs lock.
-                let coord = self.fs().txg();
-                if let Err(_) = coord.wait(txg) {
-                    return OpResult::err(OP_WRITE, NFS4ERR_IO);
-                }
+            if let Err(s) = self.sync_open_txg() {
+                return OpResult::err(OP_WRITE, s);
             }
             FILE_SYNC4
         } else {
@@ -2622,34 +2602,36 @@ impl Session {
         OpResult::ok(OP_WRITE, w.into_bytes())
     }
 
-    fn op_commit(&mut self, _offset: u64, _count: u32) -> OpResult {
-        // P2: COMMIT goes through the txg for group commit. commit_async
-        // (I/O) runs under the read lock; then wait for the txg to sync
-        // (coalescing concurrent COMMITs onto one physical sync). Do NOT
-        // call sync_txg() directly -- that bypasses group commit.
-        let txg = match self.fs().commit_async() {
-            Ok(t) => t,
-            Err(e) => return OpResult::err(OP_COMMIT, fs_to_nfs(e)),
+    /// Make everything written so far durable (FILE_SYNC WRITE, COMMIT).
+    /// Client ops never stage a commit themselves: staging while the
+    /// background commit is between its phases loses the staged data. Mark
+    /// the txg dirty and wait for the background thread, which coalesces
+    /// many callers onto one physical commit.
+    fn sync_open_txg(&self) -> Result<(), u32> {
+        // Ticket and coordinator from the same Fs (cluster mode swaps it);
+        // never wait holding the Fs lock.
+        let (txg, coord) = {
+            let fs = self.fs();
+            // A read-only server has no background thread to wait for.
+            fs.check_writable().map_err(fs_to_nfs)?;
+            (fs.mark_txg_dirty(), fs.txg())
         };
-        // If background sync is disabled (interval = u64::MAX, as in some
-        // tests), do a direct sync instead of waiting forever.
         let interval = self
             .shared
             .txg_interval_ms
             .load(std::sync::atomic::Ordering::Relaxed);
         if interval == u64::MAX {
-            // Background disabled: sync directly under write lock.
-            if let Err(e) = self.fs_mut().sync_txg() {
-                return OpResult::err(OP_COMMIT, fs_to_nfs(e));
-            }
-        } else {
-            // Wait for the background txg thread to sync (group commit).
-            // The background interval should be short (e.g., 50ms) for
-            // reasonable COMMIT latency.
-            let coord = self.fs().txg();
-            if coord.wait(txg).is_err() {
-                return OpResult::err(OP_COMMIT, NFS4ERR_IO);
-            }
+            // Background sync disabled (tests): flush and commit directly.
+            return self.fs_mut().commit().map_err(fs_to_nfs);
+        }
+        // Fails if the background thread hit a persistent error (disk
+        // failure): report it, don't hang.
+        coord.wait(txg).map_err(|_| NFS4ERR_IO)
+    }
+
+    fn op_commit(&mut self, _offset: u64, _count: u32) -> OpResult {
+        if let Err(s) = self.sync_open_txg() {
+            return OpResult::err(OP_COMMIT, s);
         }
         let mut w = Writer::new();
         // R2: boot verifier.

@@ -577,6 +577,12 @@ impl TxgCoord {
         Ok(())
     }
 
+    /// The open txg's id. It rises whenever a commit is staged or a waiter
+    /// takes a ticket (see [`Fs::mark_txg_dirty`]).
+    pub fn current(&self) -> u64 {
+        self.state.lock().unwrap().current
+    }
+
     /// Record a sync error and wake all waiters.
     pub fn set_error(&self, e: String) {
         let mut s = self.state.lock().unwrap();
@@ -651,9 +657,10 @@ pub struct Fs {
     /// Bytes written by the last persist_bitmap (for benchmarking).
     /// P1: Mutex for commit_async(&self).
     last_bitmap_write_bytes: std::sync::Mutex<u64>,
-    /// #6: stats from the latest persist_bitmap_full: (dropped queue
-    /// entries, popcount of free bits in the written area). Set on every
-    /// persist; consumed (take) by prepare_sync for sb.free_blocks.
+    /// #6: stats from the latest persist_bitmap: (dropped queue entries,
+    /// popcount of free bits in the written area). Set on every persist;
+    /// consumed (take) by prepare_sync for sb.free_blocks. None means the
+    /// area the next slot flip commits is out of date.
     /// written_free is the exact free count of the area the next slot
     /// flip commits — unlike the in-memory counter it accounts for
     /// deferred-free bits cleared in the written area when the queue
@@ -2210,7 +2217,11 @@ impl Fs {
         // area, which no committed generation references. A crash before the
         // slot flip leaves the previous slot (and its bitmap) fully intact.
         let target_slot = 1 - self.active_slot;
-        self.persist_bitmap_full(target_slot)?;
+        let stats = self.persist_bitmap_full(target_slot)?;
+        // #6: stash the written area's stats for prepare_sync's
+        // free_blocks (each persist fully rewrites the area, so the latest
+        // persist's stats describe the area the next flip will commit).
+        *self.persisted_area_stats.lock().unwrap() = Some(stats);
         Ok(())
     }
 
@@ -2344,10 +2355,6 @@ impl Fs {
         // but is no longer used for area selection.)
         *self.last_bitmap_write_bytes.lock().unwrap() = blocks * BLOCK_SIZE as u64;
         sh.bitmap().mark_all_clean();
-        // #6: stash the written area's stats for prepare_sync's
-        // free_blocks (each persist fully rewrites the area, so the latest
-        // persist's stats describe the area the next flip will commit).
-        *self.persisted_area_stats.lock().unwrap() = Some((dropped_count, written_free));
         drop(sh);
         *self.commits_since_checkpoint.lock().unwrap() = 0;
         // Update the CRC sidecar for the target slot's area (if CRCs present).
@@ -2436,7 +2443,7 @@ impl Fs {
     }
 
     /// R7: refuse mutations on a read-only open.
-    fn check_writable(&self) -> Result<(), FsError> {
+    pub fn check_writable(&self) -> Result<(), FsError> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
@@ -2560,6 +2567,18 @@ impl Fs {
             self.txg.cv.notify_all();
             return Ok(None);
         }
+        // Image: the bitmap area of the slot this commit flips to must be
+        // current. commit_async writes it only if it flushed something, so
+        // a dirty mark alone (a COMMIT with nothing new, or a retry after a
+        // failed stage) gets here without one. Committing an older
+        // generation's bitmap would let a reopen reuse live blocks.
+        if self.volume.is_none() && self.persisted_area_stats.lock().unwrap().is_none() {
+            self.flush_all()?;
+            self.persist_bitmap(0)?;
+            // As in commit_async: these blocks are committed now, no more
+            // in-place overwrites.
+            self.txg_allocated.lock().unwrap().clear();
+        }
         // Update in-memory roots first, then clone the SB for the commit.
         // The actual disk write happens in write_sync() without the Fs lock.
         self.sync_roots();
@@ -2597,6 +2616,7 @@ impl Fs {
                 None => {
                     self.flush_all()?;
                     self.stage_volume()?;
+                    self.txg_allocated.lock().unwrap().clear();
                     self.staged_space
                         .lock()
                         .unwrap()

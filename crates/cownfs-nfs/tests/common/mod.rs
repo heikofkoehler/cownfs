@@ -234,6 +234,12 @@ pub fn spawn_server_on(img: &std::path::Path) -> TestServer {
     TestServer::concurrent(bind_ephemeral(), uuid, Shared::new(fs), None)
 }
 
+/// Serve an already open filesystem (e.g. an object volume).
+pub fn spawn_server_with(fs: Fs) -> TestServer {
+    let uuid = fs.uuid();
+    TestServer::concurrent(bind_ephemeral(), uuid, Shared::new(fs), None)
+}
+
 /// Serve an existing image file with per-UID quotas set.
 /// Quotas are (uid, max_blocks) pairs.
 pub fn spawn_server_with_quotas(img: &std::path::Path, quotas: &[(u32, u64)]) -> TestServer {
