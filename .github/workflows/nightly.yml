@@ -55,7 +55,7 @@ jobs:
             echo "::error::the loom job ran 0 tests"
             exit 1
           fi
-        # Loom is CPU-intensive; may take 30+ min on 2-core GH runners
+        # The models take under a second on a laptop; most of the job is the build
 
   chaos:
     name: T7 chaos (1h SIGKILL loop)
