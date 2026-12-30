@@ -103,6 +103,14 @@ impl FaultBucket {
         self.state.lock().unwrap().down = down;
     }
 
+    /// End the outage and remove every armed fault and delay.
+    pub fn heal(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.down = false;
+        st.delays = Default::default();
+        st.rules.clear();
+    }
+
     /// Calls of `op` so far, failed ones included.
     pub fn calls(&self, op: BucketOp) -> u64 {
         self.state.lock().unwrap().calls[op as usize]
@@ -322,6 +330,16 @@ mod tests {
         b.set_delay(BucketOp::List, Duration::from_secs(3600));
         b.get("a").unwrap();
         b.put("a", vec![]).unwrap();
+    }
+
+    #[test]
+    fn heal_removes_every_fault() {
+        let (_, b) = setup();
+        b.set_down(true);
+        b.set_delay(BucketOp::Put, Duration::from_secs(3600));
+        b.fail_nth(BucketOp::Put, "", 1, Fault::Before);
+        b.heal();
+        b.put("a", vec![1]).unwrap();
     }
 
     #[test]

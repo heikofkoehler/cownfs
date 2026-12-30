@@ -23,11 +23,13 @@ const VOLUME: Kind = Kind {
     name: "volume",
     test: "-p cownfs-object --test ack_check ack_check_volume",
     run: volume_scenario,
+    min_acks: 30,
 };
 const IMAGE: Kind = Kind {
     name: "image",
     test: "-p cownfs-object --test ack_check ack_check_image",
     run: image_scenario,
+    min_acks: 40,
 };
 
 /// How the time of an owner ends.
@@ -92,7 +94,7 @@ impl Life {
             ops: AtomicU64::new(0),
             left: AtomicUsize::new(WORKERS),
             replaced: AtomicBool::new(false),
-            reads_fail: AtomicBool::new(end == End::HalfApplied),
+            reads_fail: AtomicBool::new(false),
         });
         if let Store::Image(_, _, live) = &world.store {
             *live.lock().unwrap() = Some(Arc::clone(&life.fs));
@@ -170,6 +172,10 @@ impl Life {
             if last && self.end == End::Takeover {
                 return;
             }
+            // Not always: this commit makes the crash below harmless.
+            if last && rng.one_in(2) && self.fs.read().unwrap().check_writable().is_ok() {
+                return self.recovers(rng);
+            }
             if down > 0 {
                 down -= 1;
                 if down == 0 {
@@ -200,6 +206,37 @@ impl Life {
                 return self.event(who, format!("crash after {steps} steps of a commit"));
             }
             rng.sleep_up_to(Duration::from_millis(2));
+        }
+    }
+
+    /// The workers are done and nobody else has the volume: without faults
+    /// the next change and commit must succeed, whatever failed before.
+    fn recovers(&self, rng: Rng) {
+        let who = "recovery";
+        // First what is committed now: a new commit could save a lost change.
+        self.world.check_all(&self.ctx, self.n, None);
+        if let Some(net) = &self.net {
+            net.heal();
+        }
+        self.fs.write().unwrap().clear_fault_point();
+        self.reads_fail.store(false, SeqCst);
+        self.event(who, "no more faults");
+        let mut worker = Worker {
+            life: self,
+            rng,
+            dir: self.bank() * WORKERS,
+            who: who.into(),
+        };
+        if !worker.change() {
+            return; // reported
+        }
+        let r = self.fs.write().unwrap().commit();
+        match r {
+            Ok(()) => {
+                let k = worker.applied();
+                self.world.check_ack(&self.ctx, self.n, who, worker.dir, k);
+            }
+            Err(e) => self.fail(who, format!("commit failed without a fault: {e}")),
         }
     }
 
@@ -260,6 +297,7 @@ impl Life {
             net.fail_nth(op, part, n, fault);
         };
         if self.end == End::HalfApplied && rng.one_in(4) {
+            self.reads_fail.store(true, SeqCst);
             let n = 1 + rng.below(60) as usize;
             let fault = if rng.one_in(2) {
                 Before

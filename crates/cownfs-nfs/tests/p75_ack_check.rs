@@ -18,7 +18,7 @@ mod common;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -36,6 +36,7 @@ const SERVER: Kind = Kind {
     name: "server",
     test: "-p cownfs-nfs --test p75_ack_check ack_check_server",
     run: server_scenario,
+    min_acks: 15,
 };
 
 /// What the clients of one server share.
@@ -50,9 +51,12 @@ struct Life {
     left: AtomicUsize,
     /// Another owner may have the volume.
     replaced: AtomicBool,
+    /// Held while faults are armed, and while there must be none.
+    faults: Mutex<()>,
 }
 
 struct Running {
+    net: Arc<FaultBucket>,
     life: Arc<Life>,
     threads: Vec<JoinHandle<()>>,
     srv: TestServer,
@@ -73,6 +77,7 @@ fn start(ctx: &Arc<Ctx>, world: &Arc<World>, n: u64, owner: Owner, eager: bool) 
         ops: AtomicU64::new(0),
         left: AtomicUsize::new(WORKERS),
         replaced: AtomicBool::new(false),
+        faults: Mutex::new(()),
     });
     let mut threads: Vec<_> = (0..WORKERS)
         .map(|w| {
@@ -85,16 +90,51 @@ fn start(ctx: &Arc<Ctx>, world: &Arc<World>, n: u64, owner: Owner, eager: bool) 
         })
         .collect();
     let (l, fs) = (Arc::clone(&life), Arc::clone(&srv.shared.fs));
+    let faulty = Arc::clone(&net);
     threads.push(std::thread::spawn(move || {
         let mut rng = Rng::new(l.ctx.seed, n, 100);
         while l.left.load(SeqCst) > 0 && !l.ctx.failed() {
-            if let Some(point) = arm(&l, &net, &mut rng) {
-                fs.write().unwrap().set_fault_point(point);
+            {
+                let _faults = l.faults.lock().unwrap();
+                if let Some(point) = arm(&l, &faulty, &mut rng) {
+                    fs.write().unwrap().set_fault_point(point);
+                }
             }
             rng.sleep_up_to(Duration::from_millis(100));
         }
     }));
-    Running { life, threads, srv }
+    Running {
+        net,
+        life,
+        threads,
+        srv,
+    }
+}
+
+/// While there are no faults and nobody else has the volume, a COMMIT must
+/// succeed, whatever failed before. The clients go on meanwhile.
+fn recovers(run: &Running, dir: u64) {
+    let life = &run.life;
+    let who = "recovery";
+    let _faults = life.faults.lock().unwrap();
+    run.net.heal();
+    run.srv.shared.fs.write().unwrap().clear_fault_point();
+    life.ctx.event(life.n, who, "no faults now");
+    let mut nfs = NfsClient::connect(&life.addr);
+    let mut commit = || {
+        let mut ops = Ops::new();
+        ops.putfh(&life.uuid, dir);
+        ops.commit();
+        nfs.call(b"commit", ops).0
+    };
+    // The first one can still get the error of an attempt from before.
+    if commit() != NFS4_OK {
+        let status = commit();
+        if status != NFS4_OK {
+            let what = format!("COMMIT failed without a fault: status {status}");
+            life.ctx.fail(life.n, who, what);
+        }
+    }
 }
 
 /// Draw a fault. The server waits 100 ms after a failed commit, so there
@@ -326,6 +366,9 @@ fn server_scenario(ctx: &Arc<Ctx>) {
         let at = rng.below(WORKERS as u64 * OPS * 3 / 4);
         while run.life.ops.load(SeqCst) < at && run.life.left.load(SeqCst) > 0 {
             std::thread::sleep(Duration::from_micros(100));
+        }
+        if !ctx.failed() {
+            recovers(&run, world.dirs[0]);
         }
         node += rng.below(2); // the same node or another one
         run.life.replaced.store(true, SeqCst);

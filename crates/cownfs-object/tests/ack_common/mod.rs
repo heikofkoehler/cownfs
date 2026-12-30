@@ -306,16 +306,23 @@ impl Counters {
         ]
     }
 
-    /// The summary line. The nightly job looks for it.
-    pub fn report(&self) {
+    /// The summary line; the nightly job looks for it. Fails if fewer than
+    /// `min_acks` acknowledgements per scenario were checked.
+    fn report(&self, kind: &Kind, min_acks: u64) {
         let [n, acks, deferred, faults, failed, takeovers, half, crashes, fenced] =
             self.all().map(|c| c.load(SeqCst));
         println!(
-            "ack check: {n} scenarios, {acks} acknowledgements checked, {deferred} deferred, \
+            "ack check: {}: {n} scenarios, {acks} acknowledgements checked, {deferred} deferred, \
              {faults} faults drawn, {failed} failed commits, {takeovers} takeovers, {half} half-applied stops, \
-             {crashes} crashes, {fenced} fenced workers"
+             {crashes} crashes, {fenced} fenced workers",
+            kind.name
         );
-        assert!(acks > 0, "no acknowledgement was checked");
+        assert!(
+            acks > 0 && acks >= n * min_acks,
+            "{}: only {acks} acknowledgements checked in {n} scenarios, \
+             expected at least {min_acks} each on average",
+            kind.name
+        );
     }
 }
 
@@ -325,6 +332,10 @@ pub struct Kind {
     /// Arguments of `cargo test` that run its fixed seeds.
     pub test: &'static str,
     pub run: fn(&Arc<Ctx>),
+    /// Acknowledgements to check per scenario, on average: well below the
+    /// normal number, but far above that of an engine that can hardly
+    /// commit.
+    pub min_acks: u64,
 }
 
 /// The state of a running scenario.
@@ -449,28 +460,32 @@ pub fn run_fixed(kind: &'static Kind, seeds: &[u64]) -> Option<Counters> {
         for _ in 0..100 {
             run_seed(kind, seed, &total);
         }
-        total.report();
+        total.report(kind, 0);
         return None;
     }
     for &seed in seeds {
         run_seed(kind, seed, &total);
     }
-    total.report();
+    total.report(kind, kind.min_acks);
     Some(total)
 }
 
 /// Run new random seeds for COWNFS_ACK_SECS seconds (default 60).
 pub fn run_nightly(kinds: &[&'static Kind]) {
     let limit = Duration::from_secs(env("COWNFS_ACK_SECS").unwrap_or(60));
-    let (start, total) = (Instant::now(), Counters::default());
+    let start = Instant::now();
+    // Each kind has its own, so that none can hide behind another.
+    let totals: Vec<_> = kinds.iter().map(|_| Counters::default()).collect();
     let mut seed = random_seed();
     while start.elapsed() < limit {
-        for kind in kinds {
-            run_seed(kind, seed, &total);
+        for (kind, total) in kinds.iter().zip(&totals) {
+            run_seed(kind, seed, total);
         }
         seed += 1;
     }
-    total.report();
+    for (kind, total) in kinds.iter().zip(&totals) {
+        total.report(kind, kind.min_acks);
+    }
 }
 
 // -- the store and its checks ----------------------------------------------
@@ -639,6 +654,11 @@ impl World {
     /// shows that the old owner acknowledged nothing that the new one does
     /// not have, however late.
     pub fn check_life(&self, ctx: &Ctx, life: u64, bank: usize) {
+        self.check_all(ctx, life, Some(bank));
+    }
+
+    /// Check all directories. `ended`: the bank whose owner is gone.
+    pub fn check_all(&self, ctx: &Ctx, life: u64, ended: Option<usize>) {
         let mut tracks: Vec<_> = (0..DIRS).map(|d| self.track(d)).collect();
         let view = loop {
             match self.store.view(&self.dirs, true) {
@@ -650,7 +670,7 @@ impl World {
         ctx.event(life, "end check", format!("generation {}", view.0));
         for (d, (t, s)) in tracks.iter_mut().zip(&view.1).enumerate() {
             match t.judge(s) {
-                Ok(k) if d / WORKERS == bank => t.adopt(k),
+                Ok(k) if ended == Some(d / WORKERS) => t.adopt(k),
                 Ok(_) => {}
                 Err(e) => ctx.fail(
                     life,

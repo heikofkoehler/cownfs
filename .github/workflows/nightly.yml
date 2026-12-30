@@ -86,13 +86,15 @@ jobs:
       - name: The checks were not empty
         shell: bash
         run: |
-          for log in ack.log ack-server.log; do
+          # The tests themselves fail if they checked too few.
+          for run in "ack.log volume" "ack.log image" "ack-server.log server"; do
+            read -r log kind <<< "$run"
             if ! grep -qE '^running [1-9][0-9]* tests?' "$log"; then
               echo "::error::$log: ran 0 tests"
               exit 1
             fi
-            if ! grep -qE 'ack check: .* [1-9][0-9]* acknowledgements checked' "$log"; then
-              echo "::error::$log: checked 0 acknowledgements"
+            if ! grep -qE "ack check: $kind: .* [1-9][0-9]* acknowledgements checked" "$log"; then
+              echo "::error::$log: checked 0 acknowledgements ($kind)"
               exit 1
             fi
           done
