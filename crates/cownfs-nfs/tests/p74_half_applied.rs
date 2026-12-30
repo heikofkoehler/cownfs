@@ -1,11 +1,13 @@
 //! A storage error in the middle of a change stops the real server with
-//! status 4, and a restart finds the state before the change.
+//! status 4, and a restart finds the state before the change. Damage that
+//! stays makes it exit each time; with --read-only it keeps serving.
 
 mod common;
 
 use std::collections::BTreeSet;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -47,6 +49,46 @@ fn inode_leaf(block: &[u8]) -> Option<BTreeSet<u64>> {
     Some(inos)
 }
 
+fn start(img: &Path, args: &[&str]) -> (Server, SocketAddr) {
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let server = Server(
+        Command::new(env!("CARGO_BIN_EXE_cownfs-server"))
+            .args(args)
+            .arg(img)
+            .arg(addr.to_string())
+            .args(["--grace-period-secs", "0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    while TcpStream::connect(addr).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(10), "no server");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (server, addr)
+}
+
+/// Rename f010 to `to`; the status, or an error if the server closed the
+/// connection without a reply.
+fn rename(addr: SocketAddr, uuid: [u8; 16], to: &str) -> std::thread::Result<u32> {
+    let to = to.to_string();
+    std::thread::spawn(move || {
+        let mut c = NfsClient::connect(&addr);
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, ROOT_INO);
+        ops.savefh();
+        ops.rename(b"f010", to.as_bytes());
+        c.call(b"rename", ops).0
+    })
+    .join()
+}
+
 #[test]
 fn server_exits_when_a_rename_fails_halfway() {
     let img = std::env::temp_dir().join(format!("cownfs-p74-{}.img", std::process::id()));
@@ -79,50 +121,30 @@ fn server_exits_when_a_rename_fails_halfway() {
     let file = std::fs::OpenOptions::new().write(true).open(&img).unwrap();
     file.write_all_at(&[0xff; 100], at as u64 + 40).unwrap();
 
-    let port = {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_cownfs-server"))
-            .arg(&img)
-            .arg(addr.to_string())
-            .args(["--grace-period-secs", "0"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let start = Instant::now();
-    while TcpStream::connect(addr).is_err() {
-        assert!(start.elapsed() < Duration::from_secs(10), "no server");
-        std::thread::sleep(Duration::from_millis(20));
+    // A client resends the rename after each restart.
+    for _ in 0..2 {
+        let (mut server, addr) = start(&img, &[]);
+        let reply = rename(addr, uuid, &victim);
+        assert!(reply.is_err(), "the server answered: {reply:?}");
+        let start = Instant::now();
+        let status = loop {
+            if let Some(s) = server.0.try_wait().unwrap() {
+                break s;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "still running");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut err = String::new();
+        std::io::Read::read_to_string(server.0.stderr.as_mut().unwrap(), &mut err).unwrap();
+        assert_eq!(status.code(), Some(4), "{err}");
+        assert!(err.contains("a change failed halfway"), "{err}");
+        assert!(err.contains("cownfs-fsck"), "{err}");
     }
-    let to = victim.clone();
-    let reply = std::thread::spawn(move || {
-        let mut c = NfsClient::connect(&addr);
-        let mut ops = Ops::new();
-        ops.putfh(&uuid, ROOT_INO);
-        ops.savefh();
-        ops.rename(b"f010", to.as_bytes());
-        // Panics if the server closes the connection without a reply.
-        c.call(b"rename", ops).0
-    })
-    .join();
-    assert!(reply.is_err(), "the server answered: {reply:?}");
-    let start = Instant::now();
-    let status = loop {
-        if let Some(s) = server.0.try_wait().unwrap() {
-            break s;
-        }
-        assert!(start.elapsed() < Duration::from_secs(10), "still running");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let mut err = String::new();
-    std::io::Read::read_to_string(server.0.stderr.as_mut().unwrap(), &mut err).unwrap();
-    assert_eq!(status.code(), Some(4), "{err}");
-    assert!(err.contains("a change failed halfway"), "{err}");
+    let (mut server, addr) = start(&img, &["--read-only"]);
+    let reply = rename(addr, uuid, &victim);
+    assert!(reply.is_ok_and(|status| status != 0));
+    assert!(server.0.try_wait().unwrap().is_none(), "the server stopped");
+    drop(server);
 
     // With the block back, both files are as they were.
     file.write_all_at(&raw[at..at + BLOCK], at as u64).unwrap();

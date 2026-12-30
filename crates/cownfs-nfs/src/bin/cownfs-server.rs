@@ -811,7 +811,9 @@ fn exit_on_half_applied(fs: &mut Fs) {
         use std::io::Write;
         let _ = writeln!(
             std::io::stderr(),
-            "fatal: a change failed halfway ({e}); exiting to reopen the last committed state"
+            "fatal: a change failed halfway ({e}); exiting to reopen the last committed state. \
+             If this repeats or a block is corrupt, restarting does not help: \
+             run cownfs-fsck and restore, or serve with --read-only"
         );
         std::process::exit(4);
     }));
