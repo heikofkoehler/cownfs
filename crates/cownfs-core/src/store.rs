@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 
 use crate::bitmap::Bitmap;
 use crate::block::BlockDevice;
@@ -327,16 +327,12 @@ struct CacheEntry<K, V> {
     /// mutation goes through copy-on-write. Set on disk load and by
     /// `flush` (which runs at commit).
     frozen: bool,
+    /// Time of the last use ([`BlockArena::tick`]).
+    used: AtomicU64,
 }
 
-/// LRU state for cache eviction (interior mutability for `&self` methods).
-struct LruState {
-    /// Block indices in use order (index 0 = least recently used,
-    /// back = most recently used).
-    stack: Vec<u64>,
-    /// Maps a block index to its position in `stack` (O(1) hits).
-    index: HashMap<u64, usize>,
-}
+/// Cached nodes by block index.
+type Cache<K, V> = HashMap<u64, CacheEntry<K, V>>;
 
 /// Block-backed [`NodeStore`]: nodes live in 4 KiB blocks, cached in memory
 /// and written back on [`flush`](NodeStore::flush).
@@ -348,9 +344,10 @@ pub struct BlockArena<K, V> {
     /// Node cache with interior mutability: `get(&self)` takes a read lock
     /// (parallel readers), `with_mut` takes a write lock. Cache-miss I/O
     /// is done without holding the lock.
-    cache: RwLock<HashMap<u64, CacheEntry<K, V>>>,
-    /// Indexed LRU for cache eviction.
-    lru: Mutex<LruState>,
+    cache: RwLock<Cache<K, V>>,
+    /// Counts uses of cached nodes; the node with the lowest stamp is the
+    /// least recently used one.
+    clock: AtomicU64,
     /// Blocks currently allocated to this arena's nodes (leak-check aid).
     alloc_count: AtomicU64,
     /// Authoritative refcounts, keyed by block index; a node without an
@@ -359,7 +356,7 @@ pub struct BlockArena<K, V> {
     /// nodes are never rewritten, so a refcount change on one (a snapshot
     /// pin, or a CoW copy sharing it) exists only in memory. Keeping it here
     /// rather than only in the cache entry means eviction cannot lose it;
-    /// `ensure_loaded` re-applies it on every load. Rebuilt on open by
+    /// `lock_loaded` re-applies it on every load. Rebuilt on open by
     /// [`BlockArena::rebuild_refcounts`] (on-disk values are stale).
     rc_override: Mutex<HashMap<u64, u32>>,
     /// Counts changes to the nodes and their refcounts, so that the
@@ -391,10 +388,7 @@ impl<K, V> BlockArena<K, V> {
             shared,
             dev,
             cache: RwLock::new(HashMap::new()),
-            lru: Mutex::new(LruState {
-                stack: Vec::new(),
-                index: HashMap::new(),
-            }),
+            clock: AtomicU64::new(0),
             alloc_count: AtomicU64::new(0),
             rc_override: Mutex::new(HashMap::new()),
             changes: AtomicU64::new(0),
@@ -416,11 +410,34 @@ impl<K, V> BlockArena<K, V> {
         self.evict_to_cap(&mut self.cache.write().unwrap());
     }
 
-    /// Make room for one more node. If all nodes are dirty the cache
-    /// grows; the next flush cleans them.
-    fn evict_to_cap(&self, cache: &mut HashMap<u64, CacheEntry<K, V>>) {
+    /// Make room for one more node by evicting the least recently used clean
+    /// ones. If all nodes are dirty the cache grows; the next flush cleans
+    /// them.
+    fn evict_to_cap(&self, cache: &mut Cache<K, V>) {
         let cap = self.cache_cap.load(Ordering::Relaxed);
-        while cache.len() >= cap && self.lru_evict_oldest_clean(cache).is_some() {}
+        if cache.len() < cap {
+            return;
+        }
+        // Evict a few more than needed, so that not every miss has to scan
+        // the cache.
+        let want = cache.len() - cap + 1 + cap / 16;
+        let mut clean: Vec<(u64, u64)> = cache
+            .iter()
+            .filter(|(_, e)| !e.dirty)
+            .map(|(idx, e)| (e.used.load(Ordering::Relaxed), *idx))
+            .collect();
+        if want < clean.len() {
+            clean.select_nth_unstable(want - 1);
+            clean.truncate(want);
+        }
+        for (_, idx) in clean {
+            cache.remove(&idx);
+        }
+    }
+
+    /// The stamp for a use of a cached node.
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Record `rc` as the authoritative refcount of `block` (0 = freed).
@@ -431,67 +448,6 @@ impl<K, V> BlockArena<K, V> {
         } else {
             ov.insert(block, rc);
         }
-    }
-
-    /// Remove `idx` from the LRU position index (if present). O(1).
-    fn lru_remove(&self, idx: u64) {
-        let mut lru = self.lru.lock().unwrap();
-        if let Some(&pos) = lru.index.get(&idx) {
-            Self::lru_remove_at(&mut lru, pos);
-        }
-    }
-
-    /// Remove the entry at `pos` from `lru.stack`, fixing up the index
-    /// of the element swapped into its place. O(1).
-    fn lru_remove_at(lru: &mut LruState, pos: usize) {
-        let idx = lru.stack[pos];
-        lru.index.remove(&idx);
-        let last = lru.stack.len() - 1;
-        if pos != last {
-            lru.stack.swap(pos, last);
-            let moved = lru.stack[pos];
-            lru.index.insert(moved, pos);
-        }
-        lru.stack.pop();
-    }
-
-    /// Record a use of `idx` (move to most-recently-used). O(1).
-    fn lru_touch(&self, idx: u64) {
-        self.lru_remove(idx);
-        let mut lru = self.lru.lock().unwrap();
-        let pos = lru.stack.len();
-        lru.stack.push(idx);
-        lru.index.insert(idx, pos);
-    }
-
-    /// Evict the least-recently-used clean node from cache.
-    /// Returns the evicted block index, or None if every cached node is
-    /// dirty (callers then skip eviction; flush will clean them).
-    /// Stale LRU entries (node freed without LRU removal) are cleaned up.
-    /// Caller must hold the cache write lock.
-    fn lru_evict_oldest_clean(&self, cache: &mut HashMap<u64, CacheEntry<K, V>>) -> Option<u64> {
-        let mut lru = self.lru.lock().unwrap();
-        let mut pos = 0;
-        while pos < lru.stack.len() {
-            let idx = lru.stack[pos];
-            match cache.get(&idx) {
-                Some(entry) if entry.dirty => {
-                    pos += 1; // dirty: cannot evict, try next oldest
-                }
-                Some(_) => {
-                    // Oldest clean node: evict from LRU and cache.
-                    Self::lru_remove_at(&mut lru, pos);
-                    cache.remove(&idx);
-                    return Some(idx);
-                }
-                None => {
-                    // Stale LRU entry (freed without removal): drop it and
-                    // re-examine this position (swap moved a new element here).
-                    Self::lru_remove_at(&mut lru, pos);
-                }
-            }
-        }
-        None
     }
 
     /// Allocate a fresh empty root and return the arena in an `Arc`.
@@ -505,37 +461,32 @@ impl<K, V> BlockArena<K, V> {
         Ok((Arc::new(arena), root))
     }
 
-    /// Load a node into the cache (verifying magic/checksum/generation).
-    /// Ensure the node is in cache, loading from disk on miss.
-    /// Cache-miss I/O is done without holding the cache lock, so parallel
-    /// readers are not blocked by a miss.
-    fn ensure_loaded(&self, id: NodeId) -> Result<(), StoreError>
+    /// Check that the cached node `e` is the one `id` names, and record a use.
+    /// The generation matters on cache hits too: the block may have been
+    /// freed and reallocated since `id` was issued, in which case the cached
+    /// entry belongs to a different node generation.
+    fn use_entry(&self, id: NodeId, e: &CacheEntry<K, V>) -> Result<(), StoreError> {
+        if e.gen != id.gen {
+            return Err(StoreError::Corrupt {
+                block: id.idx,
+                what: "stale NodeId generation",
+            });
+        }
+        e.used.store(self.tick(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Read a node from disk (verifying magic/checksum/generation).
+    fn read_node(&self, id: NodeId) -> Result<Node<K, V>, StoreError>
     where
         K: BlockCodec,
         V: BlockCodec,
     {
-        // Fast path: read lock, check cache.
-        {
-            let cache = self.cache.read().unwrap();
-            if let Some(e) = cache.get(&id.idx) {
-                // The generation check applies on cache hits too: the block may
-                // have been freed and reallocated since `id` was issued, in which
-                // case the cached entry belongs to a different node generation.
-                if e.gen != id.gen {
-                    return Err(StoreError::Corrupt {
-                        block: id.idx,
-                        what: "stale NodeId generation",
-                    });
-                }
-                return Ok(());
-            }
-        }
-        // Miss: do I/O without holding the lock.
         // P4: cache-miss I/O goes straight to the device, bypassing the
         // Shared mutex.
         let mut buf = [0u8; BLOCK_SIZE];
         self.dev.read_block(id.idx, &mut buf)?;
-        let (mut node, gen) = decode_node::<K, V>(id.idx, &buf)?;
+        let (node, gen) = decode_node::<K, V>(id.idx, &buf)?;
         // A stale id (wrong generation) means a use-after-free bug: the
         // block was recycled for another node. R4: return Corrupt instead
         // of panicking (like a checksum failure).
@@ -545,45 +496,81 @@ impl<K, V> BlockArena<K, V> {
                 what: "stale NodeId generation",
             });
         }
-        // Ignore the on-disk refcount: it is whatever the count was when
-        // the block was flushed. In particular a node flushed while shared
-        // with a snapshot says 2 even after the snapshot is gone, and
-        // trusting that after a reopen leaks the node on its next CoW.
-        // Every shared node has an entry in `rc_override`; the rest have
-        // exactly one owner.
-        node.refcount = self
-            .rc_override
-            .lock()
-            .unwrap()
-            .get(&id.idx)
-            .copied()
-            .unwrap_or(1);
-        // Insert under write lock (re-check for a racing loader).
-        {
-            let mut cache = self.cache.write().unwrap();
+        Ok(node)
+    }
+
+    /// The write-locked cache with node `id` in it, loaded from disk on a
+    /// miss. The caller must use the node under this same guard: once the
+    /// lock is released, another reader's miss may evict it.
+    /// Cache-miss I/O is done without holding the cache lock, so parallel
+    /// readers are not blocked by a miss.
+    fn lock_loaded(&self, id: NodeId) -> Result<RwLockWriteGuard<'_, Cache<K, V>>, StoreError>
+    where
+        K: BlockCodec,
+        V: BlockCodec,
+    {
+        let mut cache = self.cache.write().unwrap();
+        if !cache.contains_key(&id.idx) {
+            drop(cache);
+            let mut node = self.read_node(id)?;
+            cache = self.cache.write().unwrap();
+            // Re-check for a racing loader.
             if !cache.contains_key(&id.idx) {
-                // A5: LRU eviction if cache is full. Only evict clean nodes;
-                // dirty nodes must be flushed first.
+                // Ignore the on-disk refcount: it is whatever the count was
+                // when the block was flushed. In particular a node flushed
+                // while shared with a snapshot says 2 even after the snapshot
+                // is gone, and trusting that after a reopen leaks the node on
+                // its next CoW. Every shared node has an entry in
+                // `rc_override`; the rest have exactly one owner.
+                // Lock order: cache, then rc_override (as in dec_ref).
+                node.refcount = self
+                    .rc_override
+                    .lock()
+                    .unwrap()
+                    .get(&id.idx)
+                    .copied()
+                    .unwrap_or(1);
+                // A5: LRU eviction if cache is full. Before the insert, so
+                // the new node is not evicted itself.
                 self.evict_to_cap(&mut cache);
                 cache.insert(
                     id.idx,
                     CacheEntry {
                         node: Arc::new(node),
-                        gen,
+                        gen: id.gen,
                         dirty: false,
                         frozen: true,
+                        used: AtomicU64::new(0), // set below
                     },
                 );
             }
         }
-        // A5: move to most-recent on load. O(1) via the position index.
-        self.lru_touch(id.idx);
-        Ok(())
+        self.use_entry(id, &cache[&id.idx])?;
+        Ok(cache)
+    }
+
+    /// The node `id` and whether it is frozen. A hit takes only the cache
+    /// read lock. The node is cloned out before the lock is released, so
+    /// the reader keeps it even if it is evicted right after.
+    fn load(&self, id: NodeId) -> Result<(Arc<Node<K, V>>, bool), StoreError>
+    where
+        K: BlockCodec,
+        V: BlockCodec,
+    {
+        {
+            let cache = self.cache.read().unwrap();
+            if let Some(e) = cache.get(&id.idx) {
+                self.use_entry(id, e)?;
+                return Ok((Arc::clone(&e.node), e.frozen));
+            }
+        }
+        let cache = self.lock_loaded(id)?;
+        let e = &cache[&id.idx];
+        Ok((Arc::clone(&e.node), e.frozen))
     }
 
     fn free_block(&self, block: u64) {
         self.cache.write().unwrap().remove(&block);
-        self.lru_remove(block);
         self.set_rc_override(block, 0);
         // Deferred: the bit is cleared at commit, after the new bitmap
         // area is written. See `Shared::pending_free`.
@@ -745,15 +732,7 @@ impl<K, V> BlockArena<K, V> {
 
 impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockArena<K, V> {
     fn get(&self, id: NodeId) -> Result<Arc<Node<K, V>>, StoreError> {
-        self.ensure_loaded(id)?;
-        let cache = self.cache.read().unwrap();
-        let e = cache.get(&id.idx).expect("just loaded");
-        debug_assert_eq!(e.gen, id.gen, "stale NodeId");
-        let arc = Arc::clone(&e.node);
-        drop(cache);
-        // A5: move to most-recent on hit. O(1) via the position index.
-        self.lru_touch(id.idx);
-        Ok(arc)
+        Ok(self.load(id)?.0)
     }
 
     fn with_mut<R>(
@@ -761,15 +740,8 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         id: NodeId,
         f: impl FnOnce(&mut Node<K, V>) -> R,
     ) -> Result<R, StoreError> {
-        self.ensure_loaded(id)?;
-        let mut cache = self.cache.write().unwrap();
-        let e = cache.get_mut(&id.idx).expect("just loaded");
-        if e.gen != id.gen {
-            return Err(StoreError::Corrupt {
-                block: id.idx,
-                what: "stale NodeId generation",
-            });
-        }
+        let mut cache = self.lock_loaded(id)?;
+        let e = cache.get_mut(&id.idx).expect("loaded above");
         if e.frozen {
             // Committed nodes must never be rewritten in place: the caller
             // (ensure_unique) must copy-on-write instead. This is a
@@ -787,15 +759,11 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         self.changed();
         let result = f(node);
         e.dirty = true;
-        drop(cache);
-        self.lru_touch(id.idx);
         Ok(result)
     }
 
     fn is_committed(&self, id: NodeId) -> Result<bool, StoreError> {
-        self.ensure_loaded(id)?;
-        let cache = self.cache.read().unwrap();
-        Ok(cache.get(&id.idx).expect("just loaded").frozen)
+        Ok(self.load(id)?.1)
     }
 
     fn alloc(&self, node: Node<K, V>) -> Result<NodeId, StoreError> {
@@ -834,37 +802,29 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         self.set_rc_override(block, 0);
         {
             let mut cache = self.cache.write().unwrap();
-            // Evict if full (same policy as ensure_loaded).
+            // Evict if full (same policy as lock_loaded).
             self.evict_to_cap(&mut cache);
             cache.insert(
                 block,
                 CacheEntry {
                     node: Arc::new(node),
                     gen,
-                    dirty: true,
+                    dirty: true, // so eviction skips it until flushed
                     frozen: false,
+                    used: AtomicU64::new(self.tick()),
                 },
             );
         }
-        // Track newly allocated nodes in the LRU (most-recent). They are
-        // dirty so eviction will skip them until flushed.
-        self.lru_touch(block);
         self.alloc_count.fetch_add(1, Ordering::Relaxed);
         Ok(NodeId { idx: block, gen })
     }
 
     fn take(&self, id: NodeId) -> Result<Node<K, V>, StoreError> {
-        self.ensure_loaded(id)?;
-        let rc = {
-            let cache = self.cache.read().unwrap();
-            cache.get(&id.idx).expect("just loaded").node.refcount
-        };
-        debug_assert_eq!(rc, 1, "take of shared node");
-        let mut cache = self.cache.write().unwrap();
-        let entry = cache.remove(&id.idx).expect("just loaded");
+        let mut cache = self.lock_loaded(id)?;
+        debug_assert_eq!(cache[&id.idx].node.refcount, 1, "take of shared node");
+        let entry = cache.remove(&id.idx).expect("loaded above");
         self.changed();
         drop(cache);
-        self.lru_remove(id.idx);
         self.set_rc_override(id.idx, 0);
         self.shared.lock().unwrap().pending_free[0].push(id.idx);
         self.alloc_count.fetch_sub(1, Ordering::Relaxed);
@@ -873,18 +833,16 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
     }
 
     fn inc_ref(&self, id: NodeId) -> Result<(), StoreError> {
-        self.ensure_loaded(id)?;
-        let mut cache = self.cache.write().unwrap();
-        let e = cache.get_mut(&id.idx).expect("just loaded");
+        let mut cache = self.lock_loaded(id)?;
+        let e = cache.get_mut(&id.idx).expect("loaded above");
         // Frozen nodes can have their refcount adjusted without a rewrite
         // (CoW forbids rewriting committed blocks); `rc_override` keeps the
         // new value authoritative across cache eviction.
         let node = Arc::make_mut(&mut e.node);
         node.refcount += 1;
         self.changed();
-        let rc = node.refcount;
-        drop(cache);
-        self.set_rc_override(id.idx, rc);
+        // Before the cache is unlocked: a reload must see the new value.
+        self.set_rc_override(id.idx, node.refcount);
         Ok(())
     }
 
@@ -892,12 +850,11 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         // Iterative post-order release.
         let mut stack = vec![id];
         while let Some(nid) = stack.pop() {
-            self.ensure_loaded(nid)?;
             // Decrement; if it hits zero, extract children (without holding
             // the lock across the recursive frees below).
             let children = {
-                let mut cache = self.cache.write().unwrap();
-                let e = cache.get_mut(&nid.idx).expect("just loaded");
+                let mut cache = self.lock_loaded(nid)?;
+                let e = cache.get_mut(&nid.idx).expect("loaded above");
                 let node = Arc::make_mut(&mut e.node);
                 node.refcount -= 1;
                 self.changed();
@@ -1178,6 +1135,104 @@ mod tests {
         // Dropping p2 must not free the child p1 still references.
         b.dec_ref(p2).unwrap();
         assert_eq!(b.get(child).unwrap().refcount, 1);
+    }
+
+    /// `n` committed leaves in the cache of a new arena; leaf i holds key i.
+    fn leaves(td: &TestDevice, n: u64) -> (Arc<BlockArena<u64, u64>>, Vec<NodeId>) {
+        let a = td.arena::<u64, u64>(4);
+        let ids = (0..n)
+            .map(|k| {
+                a.alloc(Node {
+                    keys: vec![k],
+                    vals: vec![k * 10],
+                    children: vec![],
+                    refcount: 1,
+                })
+                .unwrap()
+            })
+            .collect();
+        a.flush().unwrap();
+        (a, ids)
+    }
+
+    /// Between loading a node and using it, a reader must not lose it to
+    /// the eviction done for another reader's miss.
+    #[test]
+    fn eviction_never_takes_a_node_from_its_reader() {
+        let td = TestDevice::new(256);
+        let (a, ids) = leaves(&td, 64);
+        a.set_cache_cap(2);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let (a, ids, start) = (&a, &ids, &start);
+                s.spawn(move || {
+                    let mut x = t + 1;
+                    start.wait();
+                    for _ in 0..3000 {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let k = (x >> 33) % 64;
+                        assert_eq!(a.get(ids[k as usize]).unwrap().keys, [k]);
+                    }
+                });
+            }
+        });
+        assert!(a.cache.read().unwrap().len() <= 2);
+    }
+
+    #[test]
+    fn evicts_the_least_recently_used() {
+        let td = TestDevice::new(256);
+        let (a, ids) = leaves(&td, 5);
+        a.cache.write().unwrap().clear();
+        a.set_cache_cap(4);
+        // The use of 0 makes 1 the oldest when 4 needs room.
+        for i in [0, 1, 2, 0, 3, 4] {
+            a.get(ids[i]).unwrap();
+        }
+        let cache = a.cache.read().unwrap();
+        let cached: Vec<usize> = (0..5)
+            .filter(|&i| cache.contains_key(&ids[i].idx))
+            .collect();
+        assert_eq!(cached, [0, 2, 3, 4]);
+    }
+
+    /// A dirty node may exist nowhere but in the cache.
+    #[test]
+    fn dirty_nodes_are_never_evicted() {
+        let td = TestDevice::new(256);
+        let (a, clean) = leaves(&td, 10);
+        a.set_cache_cap(2);
+        let dirty: Vec<NodeId> = (0..10u64)
+            .map(|k| {
+                let id = a.alloc(Node::leaf()).unwrap();
+                a.get(clean[k as usize]).unwrap();
+                a.with_mut(id, |n| {
+                    n.keys.push(100 + k);
+                    n.vals.push(k);
+                })
+                .unwrap();
+                id
+            })
+            .collect();
+        for id in &clean {
+            a.get(*id).unwrap();
+        }
+        {
+            let cache = a.cache.read().unwrap();
+            for (k, id) in dirty.iter().enumerate() {
+                assert!(cache[&id.idx].dirty);
+                assert_eq!(cache[&id.idx].node.keys, [100 + k as u64]);
+            }
+        }
+        a.flush().unwrap();
+        // The next load brings the cache back to its limit.
+        a.get(clean[0]).unwrap();
+        assert!(a.cache.read().unwrap().len() <= 2);
+        a.cache.write().unwrap().clear();
+        for (k, id) in dirty.iter().enumerate() {
+            assert_eq!(a.get(*id).unwrap().keys, [100 + k as u64]);
+        }
     }
 
     #[test]
