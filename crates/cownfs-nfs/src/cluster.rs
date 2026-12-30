@@ -237,6 +237,12 @@ impl ClusterAgent {
             return Ok(());
         }
         if let Some(o) = self.owned.lock().unwrap().as_ref() {
+            // The last commit of a move, retried in the background after
+            // an unknown outcome, went through.
+            if o.sink.handed_off() {
+                self.released(&o.volume, &o.sink);
+                return Ok(());
+            }
             if o.sink.is_fenced() {
                 self.finish(AgentEvent::Fenced {
                     volume: o.volume.clone(),
@@ -430,7 +436,15 @@ impl ClusterAgent {
         // one that names the successor, because nothing can follow it.
         // Under the write lock nothing new can be staged before the last
         // commit below.
-        if let Err(e) = fs.commit() {
+        let committed = fs.commit();
+        if sink.handed_off() {
+            // It was the last commit of an earlier try, whose outcome was
+            // unknown. Nothing can follow it, so `committed` may be an error.
+            drop(fs);
+            self.released(vol, &sink);
+            return;
+        }
+        if let Err(e) = committed {
             (self.events)(AgentEvent::Note(format!(
                 "hand off {vol} to {to}: commit failed: {e:?}"
             )));
@@ -460,17 +474,27 @@ impl ClusterAgent {
             return;
         }
         if let Err(e) = fs.commit() {
-            sink.cancel_handoff();
+            let state = if sink.cancel_handoff() {
+                ""
+            } else {
+                "; the move may already be visible: not serving, retrying"
+            };
+            // After a refused cancel the sink itself still says no.
             resume();
             (self.events)(AgentEvent::Note(format!(
-                "hand off {vol} to {to}: commit failed: {e:?}"
+                "hand off {vol} to {to}: commit failed: {e:?}{state}"
             )));
             return;
         }
         drop(fs);
+        self.released(vol, &sink);
+    }
+
+    /// The manifest naming the successor is committed: done.
+    fn released(&self, vol: &str, sink: &ObjectVolume) {
         self.finish(AgentEvent::Released {
             volume: vol.to_string(),
-            to: to.to_string(),
+            to: sink.last_manifest().successor.unwrap_or_default(),
         });
     }
 

@@ -11,7 +11,7 @@
 mod common;
 
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,9 @@ use cownfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfi
 use cownfs_nfs::nfs4;
 use cownfs_nfs::server::Shared;
 use cownfs_object::namespace::NamespaceLog;
-use cownfs_object::{create_volume, Bucket, LivenessPolicy, MemObjectStore};
+use cownfs_object::{
+    create_volume, Bucket, CreateError, LivenessPolicy, MemObjectStore, VolumeKeys,
+};
 
 const ROOT: &str = "c";
 
@@ -82,6 +84,14 @@ impl Node {
             .unwrap()
             .iter()
             .any(|e| matches!(e, AgentEvent::Released { .. }))
+    }
+
+    fn fenced(&self) -> bool {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Fenced { .. }))
     }
 
     fn noted(&self, text: &str) -> bool {
@@ -422,4 +432,144 @@ fn move_after_a_failed_upload_keeps_newer_changes() {
 #[test]
 fn move_after_a_failed_upload_with_a_waiting_commit() {
     move_after_a_failed_upload(false);
+}
+
+/// A store that loses the reply to the next create of a manifest of `va`
+/// that names a successor, and then fails every read of that manifest
+/// and every further create of it until healed. The rounds read
+/// manifests too, so counting calls would not hit the right one.
+struct LostHandoff {
+    inner: MemObjectStore,
+    dir: String,
+    armed: AtomicBool,
+    lost: Mutex<Option<String>>,
+}
+
+impl LostHandoff {
+    fn check(&self, key: &str) -> std::io::Result<()> {
+        if self.lost.lock().unwrap().as_deref() == Some(key) {
+            return Err(std::io::Error::other("unreachable"));
+        }
+        Ok(())
+    }
+
+    fn heal(&self) {
+        *self.lost.lock().unwrap() = None;
+    }
+}
+
+impl Bucket for LostHandoff {
+    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+        self.check(key)?;
+        let lose = key.starts_with(&self.dir)
+            && cownfs_object::Manifest::decode(&data).is_ok_and(|m| m.successor.is_some())
+            && self.armed.swap(false, SeqCst);
+        self.inner.put_create(key, data)?;
+        if lose {
+            *self.lost.lock().unwrap() = Some(key.to_string());
+            return Err(std::io::Error::other("reply lost").into());
+        }
+        Ok(())
+    }
+    fn get(&self, key: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.check(key)?;
+        self.inner.get(key)
+    }
+    fn get_range(&self, key: &str, start: u64, len: u64) -> std::io::Result<Option<Vec<u8>>> {
+        self.inner.get_range(key, start, len)
+    }
+    fn list_after(&self, dir: &str, after: Option<&str>) -> std::io::Result<Vec<String>> {
+        self.inner.list_after(dir, after)
+    }
+    fn delete(&self, key: &str) -> std::io::Result<()> {
+        self.inner.delete(key)
+    }
+    fn put(&self, key: &str, data: Vec<u8>) -> std::io::Result<()> {
+        self.inner.put(key, data)
+    }
+}
+
+/// The outcome of a move's last commit is unknown: the old owner does not
+/// serve again, and once it learns the outcome it is released, not fenced.
+/// Either the background sync or the agent's next round finds out.
+fn move_with_an_unknown_outcome(background: bool) {
+    let keys = VolumeKeys::new(ROOT, "va").unwrap();
+    let store = Arc::new(LostHandoff {
+        inner: MemObjectStore::new(),
+        dir: keys.manifest_dir(),
+        armed: AtomicBool::new(false),
+        lost: Mutex::new(None),
+    });
+    let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
+    let (fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, "va", "mkfs", 4096).unwrap();
+    let uuid = fs.uuid();
+    drop(fs);
+    let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
+    ns.add(&bucket, ROOT, "a", "va").unwrap();
+    let n1 = Node::start(&bucket, "n1");
+    if !background {
+        n1.shared.set_txg_interval_ms(3_600_000);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
+    let n2 = Node::start(&bucket, "n2");
+    n2.agent.round().unwrap();
+    {
+        let mut fs = n1.shared.fs.write().unwrap();
+        for i in 0..4 {
+            let ino = fs
+                .create(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0)
+                .unwrap();
+            fs.write(ino, 0, b"moved").unwrap();
+            fs.commit().unwrap();
+        }
+    }
+
+    n1.agent.request_move("va", "n2").unwrap();
+    store.armed.store(true, SeqCst);
+    // The round also reads the manifest that cannot be read now.
+    let _ = n1.agent.round();
+    assert!(n1.noted("hand off va to n2"), "no move was tried");
+    assert!(store.lost.lock().unwrap().is_some());
+    assert!(!n1.released() && !n1.fenced());
+    let root_status = || {
+        let mut c = NfsClient::connect(&n1.addr);
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, ROOT_INO);
+        ops.getattr(&[nfs4::FATTR4_TYPE]);
+        c.call(b"root of va", ops).1.last().unwrap().status()
+    };
+    assert_ne!(root_status(), nfs4::NFS4_OK, "n2 may be serving already");
+
+    // The manifest records times in seconds: retry in a later one.
+    std::thread::sleep(Duration::from_millis(1100));
+    store.heal();
+    if background {
+        // Several sync intervals: the commit lands before the next round.
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    rounds(&[&n1, &n2], "va moved to n2", || {
+        assert!(!n1.fenced(), "n1 fenced itself");
+        n1.released() && n2.agent.owned_volume().as_deref() == Some("va")
+    });
+    assert!(n1
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, AgentEvent::Released { volume, to } if volume == "va" && to == "n2")));
+    assert_eq!(read_file(&n2.addr, &uuid, b"f3"), b"moved");
+    assert!(n2.noted("state records, no grace period"));
+    n1.stop();
+    n2.stop();
+}
+
+#[test]
+fn move_with_an_unknown_outcome_settled_by_a_round() {
+    move_with_an_unknown_outcome(false);
+}
+
+#[test]
+fn move_with_an_unknown_outcome_settled_in_the_background() {
+    move_with_an_unknown_outcome(true);
 }

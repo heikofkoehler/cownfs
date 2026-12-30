@@ -459,11 +459,22 @@ fn main() {
     if volume_uri.is_some() && !read_only {
         // A fenced owner must stop serving: another node owns the volume
         // and anything this one still answered from memory may be stale.
+        // One that handed the volume off is done, whether the request or a
+        // retry in the background made the last commit.
         let fenced_shared = shared.clone();
-        let fenced_sink = owned.as_ref().map(|(s, _)| s.clone());
+        let watched = owned.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            let fenced = fenced_sink.as_ref().is_some_and(|s| s.is_fenced())
+            if let Some((sink, lease)) = &watched {
+                if sink.handed_off() {
+                    eprintln!("the volume was handed off; exiting");
+                    // Let the reply to the handoff request go out first.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    let _ = lease.stop();
+                    std::process::exit(0);
+                }
+            }
+            let fenced = watched.as_ref().is_some_and(|(s, _)| s.is_fenced())
                 || fenced_shared
                     .fs
                     .read()
@@ -491,29 +502,33 @@ fn main() {
         // naming the successor (writers excluded), then stop cleanly. The
         // first commit completes one left by a failed upload, which must
         // not name the successor: nothing can follow the one that does.
+        // The watchdog above exits once the last commit is made.
         let sink = sink.clone();
         let fs = shared.fs.clone();
-        let lease = owned.as_ref().map(|(_, l)| l.clone()).expect("owned");
         shared.admin_handoff = Some(std::sync::Arc::new(move |to: &str| {
             let mut fs = fs
                 .write()
                 .map_err(|_| "filesystem lock poisoned".to_string())?;
-            fs.commit()
-                .map_err(|e| format!("commit before the handoff failed: {e:?}"))?;
+            let committed = fs.commit();
+            if sink.handed_off() {
+                // It was the last commit of an earlier request.
+                let to = sink.last_manifest().successor.unwrap_or_default();
+                return Ok(format!("already handed off to {to}"));
+            }
+            committed.map_err(|e| format!("commit before the handoff failed: {e:?}"))?;
             sink.begin_handoff(to).map_err(|e| e.to_string())?;
             if let Err(e) = fs.commit() {
-                sink.cancel_handoff();
-                return Err(format!("handoff commit failed: {e:?}"));
+                return Err(if sink.cancel_handoff() {
+                    format!("handoff commit failed: {e:?}")
+                } else {
+                    format!(
+                        "handoff commit failed: {e:?}; its outcome is unknown: \
+                         no longer serving the volume, retrying the commit"
+                    )
+                });
             }
             let gen = sink.last_manifest().generation;
-            eprintln!("handed the volume off to '{to}' at generation {gen}; exiting");
-            let lease = lease.clone();
-            std::thread::spawn(move || {
-                // Let the HTTP reply go out first.
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                let _ = lease.stop();
-                std::process::exit(0);
-            });
+            eprintln!("handed the volume off to '{to}' at generation {gen}");
             Ok(format!("handed off to {to} at generation {gen}"))
         }));
     }
