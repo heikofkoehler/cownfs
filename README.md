@@ -32,7 +32,8 @@ flowchart TD
 - **Server (`cownfs-nfs`)**: hand-written ONC RPC/XDR and NFSv4.0, including
   client ids, open owners, byte-range locks and leases. Referrals
   (`NFS4ERR_MOVED` + `fs_locations`) shard a namespace across servers.
-  Prometheus metrics and `/healthz` are served on the NFS port + 1000.
+  Prometheus metrics and `/healthz` are served on 127.0.0.1, on the NFS
+  port + 1000 (`--admin-addr` changes it).
 - **Storage**: the trees are the same on both backends. What differs is where
   blocks go, how space is allocated, and what makes a commit durable.
 
@@ -105,7 +106,8 @@ Only pins and heartbeats are overwritten; they hold no filesystem state.
   `T` + 5 s, then takes over. `--force-takeover` skips the wait.
 - **Planned move**: `POST /handoff?to=<node>` on the admin port names a
   successor in the next manifest; that node takes over without waiting and
-  the old owner exits 0.
+  the old owner exits 0. From another machine this needs a token, as shown
+  under "Cluster namespace".
 - **Read replicas**: `--read-only` on an `s3://` volume follows the owner's
   commits about once a second. A replica pins the generation it reads, and
   GC keeps every segment and manifest a live pin needs.
@@ -144,8 +146,9 @@ at `/NAME` in the shared root.
   through the controller log, and assigns each volume to a live node. Heartbeats list the volumes a node holds, so
   a whole-cluster restart in any order comes back.
 - **Planned move**: `POST /move?volume=<v>&to=<node>` on any node's admin
-  port. The old owner hands the volume and its NFS opens and locks to the
-  new one, which serves without a grace period (about 2 s).
+  port, from the node itself or with a token. The old owner hands the volume
+  and its NFS opens and locks to the new one, which serves without a grace
+  period (about 2 s).
 - **Logs in etcd**: with `COWNFS_ETCD=http://host:2379` the manifest,
   namespace and controller logs live in etcd under `COWNFS_ETCD_PREFIX`
   (default `cownfs`). `COWNFS_S3_CONDITIONAL=0` then writes segments
@@ -160,10 +163,21 @@ at `/NAME` in the shared root.
 ```sh
 cownfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a
 cownfs-mkfs --size 1T s3://my-bucket/ns/vol2 --junction b
-cownfs-server --cluster --node-id n1 --admin-addr 0.0.0.0:3049 s3://my-bucket/ns 0.0.0.0:2049
-cownfs-server --cluster --node-id n2 --admin-addr 0.0.0.0:3049 s3://my-bucket/ns 0.0.0.0:2049
-curl -X POST 'http://n1:3049/move?volume=vol2&to=n2'
+cownfs-server --cluster --node-id n1 s3://my-bucket/ns 0.0.0.0:2049
+cownfs-server --cluster --node-id n2 s3://my-bucket/ns 0.0.0.0:2049
+curl -X POST 'http://127.0.0.1:3049/move?volume=vol2&to=n2'   # on any node
 cownfs-mkfs s3://my-bucket/ns/vol3 --split-from vol1 --path /proj --junction c
+```
+
+To move volumes from another machine, give the admin port a reachable
+address and a token. The file holds the token alone; make it readable only
+for the server's user (mode 0600). The server reads it at the start.
+
+```sh
+cownfs-server --cluster --node-id n1 --admin-addr 0.0.0.0:3049 \
+    --admin-token-file /etc/cownfs/admin.token s3://my-bucket/ns 0.0.0.0:2049
+curl -X POST -H "Authorization: Bearer $(cat /etc/cownfs/admin.token)" \
+    'http://n1:3049/move?volume=vol2&to=n2'
 ```
 
 Design and phases: [docs/shared-object-design.md](docs/shared-object-design.md),
@@ -313,9 +327,10 @@ cownfs-server --referrals /etc/cownfs/referrals.conf /data/namespace.img 0.0.0.0
 # Scheduled snapshots: 24 hourly, 7 daily, 4 weekly; browse at .snapshots/
 cownfs-server --snapshot-policy hourly:24,daily:7,weekly:4 /data/cow.img 0.0.0.0:2049
 
-# Metrics and health (NFS port + 1000)
-curl http://localhost:3049/metrics
-curl http://localhost:3049/healthz
+# Metrics and health: 127.0.0.1, NFS port + 1000. To read them from another
+# machine, start the server with --admin-addr, e.g. 0.0.0.0:3049
+curl http://127.0.0.1:3049/metrics
+curl http://127.0.0.1:3049/healthz
 
 # Exit status 4: a storage error in the middle of a change. Nothing of that
 # change was committed; restart the server to reopen the last committed state.
@@ -342,8 +357,9 @@ cownfs-backup create /data/cow.img /backups/cow.bak
 - **Features**: no ACLs or delegations. Quotas are per-UID accounting keyed by
   the client-asserted UID, not a security boundary.
 - **Object backend**: NFS opens and locks survive a planned move in
-  cluster mode but not a crash takeover. The `/move` and `/handoff` admin endpoints have no
-  authentication; keep the admin port on a private network.
+  cluster mode but not a crash takeover. The `/move` and `/handoff` admin endpoints work
+  on loopback, or with a token (`--admin-token-file`) that travels in clear
+  text; keep the admin port on a private network.
 - **Scale-out**: referrals are the supported path
   ([docs/v40-scaleout.md](docs/v40-scaleout.md)); pNFS and NFSv4.1 sessions
   are experimental.

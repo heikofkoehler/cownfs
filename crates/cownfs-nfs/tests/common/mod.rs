@@ -21,7 +21,7 @@
 //! The server under test is single-threaded (one connection at a time), so
 //! each test uses exactly one `NfsClient` per spawned server.
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
@@ -1492,3 +1492,5 @@ pub fn create_file(
 }
 
 pub mod cluster;
+mod port;
+pub use port::free_port;

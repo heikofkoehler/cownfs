@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Format the image on first start, then serve it on 0.0.0.0:2049
-# (metrics/health on :3049). Extra args go straight to cownfs-server.
+# (metrics/health on 127.0.0.1:3049 unless --admin-addr). Extra args go
+# straight to cownfs-server.
 # COWNFS_IMAGE may be an object volume (s3://bucket/[root/]volume): it
 # is created if it does not exist yet.
 set -euo pipefail
