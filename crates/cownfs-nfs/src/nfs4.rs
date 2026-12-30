@@ -6,6 +6,7 @@ use crate::xdr::{Reader, Writer, XdrError};
 // -- protocol constants ----------------------------------------------------
 
 pub const NFS4_OK: u32 = 0;
+pub const NFS4ERR_PERM: u32 = 1;
 pub const NFS4ERR_NOENT: u32 = 2;
 pub const NFS4ERR_IO: u32 = 5;
 pub const NFS4ERR_ACCESS: u32 = 13;
@@ -17,6 +18,7 @@ pub const NFS4ERR_NOFILEHANDLE: u32 = 10020;
 pub const NFS4ERR_BADXDR: u32 = 10036;
 pub const NFS4ERR_NAMETOOLONG: u32 = 63;
 pub const NFS4ERR_BADNAME: u32 = 10041;
+pub const NFS4ERR_BADOWNER: u32 = 10039;
 pub const NFS4ERR_BADTYPE: u32 = 10007;
 pub const NFS4ERR_BAD_COOKIE: u32 = 10003;
 pub const NFS4ERR_TOOSMALL: u32 = 10005;

@@ -652,11 +652,15 @@ impl Ops {
     }
 
     pub fn create_symlink(&mut self, name: &[u8], target: &[u8]) {
+        self.create_symlink_attrs(name, target, &[]);
+    }
+
+    pub fn create_symlink_attrs(&mut self, name: &[u8], target: &[u8], attrs: &[(u32, Vec<u8>)]) {
         self.w.u32(nfs4::OP_CREATE);
         self.w.u32(nfs4::NF4LNK);
         self.w.string(target);
         self.w.string(name);
-        self.fattr(&[]);
+        self.fattr(attrs);
         self.op();
     }
 
@@ -982,6 +986,8 @@ pub struct NfsClient {
     stream: TcpStream,
     rr: RecordReader,
     xid: u32,
+    /// AUTH_SYS uid, gid and supplementary groups; None sends AUTH_NONE.
+    cred: Option<(u32, u32, Vec<u32>)>,
 }
 
 impl NfsClient {
@@ -994,7 +1000,34 @@ impl NfsClient {
             stream,
             rr: RecordReader::new(),
             xid: 0x4000,
+            cred: Some((0, 0, vec![])),
         }
+    }
+
+    /// Send the following calls as this user (the default is root).
+    pub fn set_cred(&mut self, uid: u32, gid: u32, groups: &[u32]) {
+        self.cred = Some((uid, gid, groups.to_vec()));
+    }
+
+    /// Send the following calls with AUTH_NONE.
+    pub fn set_auth_none(&mut self) {
+        self.cred = None;
+    }
+
+    fn write_cred(&self, w: &mut Writer) {
+        let mut body = Writer::new();
+        if let Some((uid, gid, groups)) = &self.cred {
+            body.u32(0); // stamp
+            body.string(b"test");
+            body.u32(*uid);
+            body.u32(*gid);
+            body.u32(groups.len() as u32);
+            for g in groups {
+                body.u32(*g);
+            }
+        }
+        w.u32(self.cred.is_some() as u32); // AUTH_SYS = 1, AUTH_NONE = 0
+        w.opaque(&body.into_bytes());
     }
 
     /// Send a COMPOUND with an explicit RPC xid (R5: for retransmit tests).
@@ -1008,15 +1041,7 @@ impl NfsClient {
         w.u32(rpc::NFS_PROGRAM);
         w.u32(rpc::NFS_VERSION);
         w.u32(rpc::PROC_COMPOUND);
-        // AUTH_SYS credential (same as call_raw).
-        w.u32(1);
-        let mut cred = Writer::new();
-        cred.u32(0);
-        cred.string(b"test");
-        cred.u32(0);
-        cred.u32(0);
-        cred.u32(0);
-        w.opaque(&cred.into_bytes());
+        self.write_cred(&mut w);
         // AUTH_NONE verifier.
         w.u32(0);
         w.u32(0);
@@ -1042,15 +1067,7 @@ impl NfsClient {
         w.u32(rpc::NFS_PROGRAM);
         w.u32(rpc::NFS_VERSION);
         w.u32(rpc::PROC_COMPOUND);
-        // AUTH_SYS credential.
-        w.u32(1);
-        let mut cred = Writer::new();
-        cred.u32(0);
-        cred.string(b"test");
-        cred.u32(0);
-        cred.u32(0);
-        cred.u32(0);
-        w.opaque(&cred.into_bytes());
+        self.write_cred(&mut w);
         // AUTH_NONE verifier.
         w.u32(0);
         w.u32(0);

@@ -8,6 +8,7 @@ use cownfs_nfs::nfs4::*;
 #[test]
 fn error_codes_match_rfc() {
     assert_eq!(NFS4_OK, 0);
+    assert_eq!(NFS4ERR_PERM, 1);
     assert_eq!(NFS4ERR_NOENT, 2);
     assert_eq!(NFS4ERR_IO, 5);
     assert_eq!(NFS4ERR_ACCESS, 13);
@@ -39,6 +40,7 @@ fn error_codes_match_rfc() {
     assert_eq!(NFS4ERR_NO_GRACE, 10033);
     assert_eq!(NFS4ERR_BADXDR, 10036);
     assert_eq!(NFS4ERR_OPENMODE, 10038);
+    assert_eq!(NFS4ERR_BADOWNER, 10039);
     assert_eq!(NFS4ERR_BADNAME, 10041);
     assert_eq!(NFS4ERR_OP_ILLEGAL, 10044);
 }
