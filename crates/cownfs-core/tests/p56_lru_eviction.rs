@@ -6,6 +6,7 @@
 
 use cownfs_core::engine::Fs;
 use std::path::PathBuf;
+use std::sync::{Barrier, RwLock};
 
 fn test_image(name: &str) -> PathBuf {
     let img = std::env::temp_dir().join(name);
@@ -72,5 +73,62 @@ fn lru_eviction_bounds_cache_and_reread_works() {
     }
     fs.check().unwrap();
 
+    let _ = std::fs::remove_file(&img);
+}
+
+/// Readers share the Fs read lock, so one reader's cache miss can evict the
+/// node another one has just loaded. Every reader must still get its node.
+#[test]
+fn readers_keep_their_nodes_while_others_evict() {
+    let img = test_image(&format!("cownfs-p56-race-{}.img", std::process::id()));
+    let mut fs = Fs::format(&img, 16384).unwrap();
+    let name = |i: usize| format!("f{i:03}");
+    // The uid tells the inodes apart.
+    let inos: Vec<u64> = (0..300)
+        .map(|i| {
+            fs.create(1, name(i).as_bytes(), 0o644, i as u32, 0)
+                .unwrap()
+        })
+        .collect();
+    fs.commit().unwrap();
+    fs.set_node_cache_cap(4);
+
+    let fs = RwLock::new(fs);
+    let start = Barrier::new(9);
+    std::thread::scope(|s| {
+        for t in 0..8 {
+            let (fs, inos, start) = (&fs, &inos, &start);
+            s.spawn(move || {
+                start.wait();
+                for n in 0..1000 {
+                    let i = (n * 7 + t * 37) % 300;
+                    let fs = fs.read().unwrap();
+                    assert_eq!(fs.getattr(inos[i]).unwrap().uid, i as u32);
+                    let found = fs.lookup(1, name(i).as_bytes()).unwrap().unwrap();
+                    assert_eq!(found.0, inos[i]);
+                }
+            });
+        }
+        start.wait();
+        for i in 0..50 {
+            let new = format!("new{i}");
+            fs.write()
+                .unwrap()
+                .create(1, new.as_bytes(), 0o644, 0, 0)
+                .unwrap();
+            let p = {
+                let fs = fs.read().unwrap();
+                let p = fs.prepare_sync().unwrap().unwrap();
+                fs.write_sync(&p).unwrap();
+                p
+            };
+            assert!(fs.write().unwrap().finish_sync(p).unwrap());
+        }
+    });
+
+    let fs = fs.into_inner().unwrap();
+    assert_eq!(fs.readdir(1).unwrap().len(), 350);
+    fs.check().unwrap();
+    drop(fs);
     let _ = std::fs::remove_file(&img);
 }
