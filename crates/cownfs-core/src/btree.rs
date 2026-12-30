@@ -800,28 +800,26 @@ fn split_child<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
     };
     a.with_mut(parent, |n| n.children[i] = child_id)?;
 
-    let leaf = a.get(child_id)?.is_leaf();
-    let mut z_keys = Vec::with_capacity(T - 1);
-    let mut z_vals = Vec::with_capacity(T - 1);
-    let mut z_children = Vec::new();
-    a.with_mut(child_id, |child| {
-        z_keys.extend(child.keys.drain(T..));
-        z_vals.extend(child.vals.drain(T..));
-        if !leaf {
-            z_children.extend(child.children.drain(T..));
+    // Allocate the sibling from copies before the child gives anything
+    // up: with no space left the child must keep all its entries.
+    let sibling = {
+        let child = a.get(child_id)?;
+        Node {
+            keys: child.keys[T..].to_vec(),
+            vals: child.vals[T..].to_vec(),
+            children: child.children.get(T..).unwrap_or_default().to_vec(),
+            refcount: 1,
         }
-    })?;
+    };
+    let z_id = a.alloc(sibling)?;
     let (mk, mv) = a.with_mut(child_id, |child| {
+        child.keys.truncate(T);
+        child.vals.truncate(T);
+        child.children.truncate(T);
         (
             child.keys.pop().expect("full child has median"),
             child.vals.pop().expect("full child has median"),
         )
-    })?;
-    let z_id = a.alloc(Node {
-        keys: z_keys,
-        vals: z_vals,
-        children: z_children,
-        refcount: 1,
     })?;
     a.with_mut(parent, |p| {
         p.keys.insert(i, mk);

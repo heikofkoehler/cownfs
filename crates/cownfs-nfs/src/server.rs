@@ -123,6 +123,8 @@ fn fs_to_nfs(e: FsError) -> u32 {
         // The renewal thread exits on lease loss; a commit hitting this
         // is a server fault from the client's perspective.
         FsError::Fenced => NFS4ERR_SERVERFAULT,
+        // The server binary exits before anyone sees this one.
+        FsError::HalfApplied(_) => NFS4ERR_SERVERFAULT,
         // R7: refusing to open (incompat) or mutating a read-only FS.
         FsError::IncompatibleFeature(_) => NFS4ERR_SERVERFAULT,
         FsError::ReadOnly => NFS4ERR_ROFS,
@@ -479,7 +481,7 @@ impl Shared {
                 let new_gen = new_fs.generation();
                 if new_gen > current_gen {
                     // New generation available; swap it in.
-                    *self.fs.write().unwrap() = new_fs;
+                    self.fs.write().unwrap().replace_with(new_fs);
                 }
                 // Else: drop new_fs, keep current.
             }

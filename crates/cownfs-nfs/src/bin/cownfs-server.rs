@@ -432,6 +432,7 @@ fn main() {
             .map(|a| format!(" (ds: {a})"))
             .unwrap_or_default(),
     );
+    exit_on_half_applied(&mut fs);
     let shared = if read_only {
         // Reload-on-change watches an image file; a read-only object
         // volume serves the generation it opened.
@@ -448,7 +449,7 @@ fn main() {
         let follow_shared = shared.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
-            let swap = |new_fs| *follow_shared.fs.write().unwrap() = new_fs;
+            let swap = |new_fs| follow_shared.fs.write().unwrap().replace_with(new_fs);
             match replica.refresh(swap) {
                 Ok(Some(g)) => eprintln!("replica: now at generation {g}"),
                 Ok(None) => {}
@@ -815,6 +816,24 @@ fn open_object_volume(
     }
 }
 
+/// Exit when a change fails halfway, before anyone reads the half-applied
+/// state: the next start reopens the last committed state. This is a crash,
+/// not a clean stop, so the heartbeat is not stopped either. A volume or
+/// generation swapped in later keeps this ([`Fs::replace_with`]).
+fn exit_on_half_applied(fs: &mut Fs) {
+    fs.set_on_failed(std::sync::Arc::new(|e: &str| {
+        // Not eprintln!, which panics if stderr is closed.
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "fatal: a change failed halfway ({e}); exiting to reopen the last committed state. \
+             If this repeats or a block is corrupt, restarting does not help: \
+             run cownfs-fsck and restore, or serve with --read-only"
+        );
+        std::process::exit(4);
+    }));
+}
+
 /// This node's id when `--node-id` is not given: the hostname.
 fn default_node() -> String {
     std::fs::read_to_string("/etc/hostname")
@@ -882,7 +901,9 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         grace: std::time::Duration::from_secs(a.grace_period_secs),
         address_of,
     };
-    let mut shared = server::Shared::new(cownfs_nfs::cluster::placeholder_fs());
+    let mut fs = cownfs_nfs::cluster::placeholder_fs();
+    exit_on_half_applied(&mut fs);
+    let mut shared = server::Shared::new(fs);
     // 0: ClusterAgent picks a random one (see there).
     shared.set_server_id(a.server_id);
     let agent_cell: Arc<OnceLock<Arc<cownfs_nfs::cluster::ClusterAgent>>> =

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::bitmap::Bitmap;
@@ -362,6 +362,12 @@ pub struct BlockArena<K, V> {
     /// `ensure_loaded` re-applies it on every load. Rebuilt on open by
     /// [`BlockArena::rebuild_refcounts`] (on-disk values are stale).
     rc_override: Mutex<HashMap<u64, u32>>,
+    /// Counts changes to the nodes and their refcounts, so that the
+    /// engine can tell whether a failed operation changed anything.
+    /// Loading, evicting and flushing nodes are not changes.
+    changes: AtomicU64,
+    /// Cached nodes to aim for ([`MAX_CACHE_NODES`]; tests lower it).
+    cache_cap: AtomicUsize,
 }
 
 /// Maximum cached nodes per arena (A5: bounds memory; ~40 MiB for 10k nodes).
@@ -391,7 +397,30 @@ impl<K, V> BlockArena<K, V> {
             }),
             alloc_count: AtomicU64::new(0),
             rc_override: Mutex::new(HashMap::new()),
+            changes: AtomicU64::new(0),
+            cache_cap: AtomicUsize::new(MAX_CACHE_NODES),
         }
+    }
+
+    /// See the field.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
+    }
+
+    fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_cache_cap(&self, n: usize) {
+        self.cache_cap.store(n, Ordering::Relaxed);
+        self.evict_to_cap(&mut self.cache.write().unwrap());
+    }
+
+    /// Make room for one more node. If all nodes are dirty the cache
+    /// grows; the next flush cleans them.
+    fn evict_to_cap(&self, cache: &mut HashMap<u64, CacheEntry<K, V>>) {
+        let cap = self.cache_cap.load(Ordering::Relaxed);
+        while cache.len() >= cap && self.lru_evict_oldest_clean(cache).is_some() {}
     }
 
     /// Record `rc` as the authoritative refcount of `block` (0 = freed).
@@ -534,12 +563,8 @@ impl<K, V> BlockArena<K, V> {
             let mut cache = self.cache.write().unwrap();
             if !cache.contains_key(&id.idx) {
                 // A5: LRU eviction if cache is full. Only evict clean nodes;
-                // dirty nodes must be flushed first. If all nodes are dirty,
-                // we skip eviction (cache grows temporarily; flush will clean
-                // them).
-                if cache.len() >= MAX_CACHE_NODES {
-                    self.lru_evict_oldest_clean(&mut cache);
-                }
+                // dirty nodes must be flushed first.
+                self.evict_to_cap(&mut cache);
                 cache.insert(
                     id.idx,
                     CacheEntry {
@@ -759,6 +784,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         // Arc is unaffected. ensure_unique guarantees the common case
         // (unshared) mutates in place.
         let node = Arc::make_mut(&mut e.node);
+        self.changed();
         let result = f(node);
         e.dirty = true;
         drop(cache);
@@ -781,6 +807,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
                 .alloc()
                 .map_err(StoreError::Io)?
                 .ok_or(StoreError::NoSpace)?;
+            self.changed();
             // Generation: bump from the in-memory last_gen (authoritative for
             // unflushed blocks) or from disk (for blocks not in memory).
             // This prevents stale NodeId aliasing when a block is freed and
@@ -808,9 +835,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         {
             let mut cache = self.cache.write().unwrap();
             // Evict if full (same policy as ensure_loaded).
-            if cache.len() >= MAX_CACHE_NODES {
-                self.lru_evict_oldest_clean(&mut cache);
-            }
+            self.evict_to_cap(&mut cache);
             cache.insert(
                 block,
                 CacheEntry {
@@ -837,6 +862,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         debug_assert_eq!(rc, 1, "take of shared node");
         let mut cache = self.cache.write().unwrap();
         let entry = cache.remove(&id.idx).expect("just loaded");
+        self.changed();
         drop(cache);
         self.lru_remove(id.idx);
         self.set_rc_override(id.idx, 0);
@@ -855,6 +881,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         // new value authoritative across cache eviction.
         let node = Arc::make_mut(&mut e.node);
         node.refcount += 1;
+        self.changed();
         let rc = node.refcount;
         drop(cache);
         self.set_rc_override(id.idx, rc);
@@ -873,6 +900,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
                 let e = cache.get_mut(&nid.idx).expect("just loaded");
                 let node = Arc::make_mut(&mut e.node);
                 node.refcount -= 1;
+                self.changed();
                 if node.refcount == 0 {
                     Some(node.children.clone())
                 } else {
@@ -1068,6 +1096,29 @@ mod tests {
         let n = b.get(id).unwrap();
         assert_eq!(n.keys, vec![1u64]);
         assert_eq!(n.refcount, 1);
+    }
+
+    /// A node split that finds no space must not lose the entries it was
+    /// about to move.
+    #[test]
+    fn no_space_in_a_split_loses_nothing() {
+        for blocks in 4..24 {
+            let td = TestDevice::new(blocks);
+            let arena = td.arena::<u64, u64>(2);
+            let root = arena.alloc(Node::leaf()).unwrap();
+            let mut t = crate::btree::BTree::<u64, u64, _, 2>::open(arena, root, 0);
+            let mut n = 0u64;
+            let e = loop {
+                match t.insert(n, n * 10) {
+                    Ok(_) => n += 1,
+                    Err(e) => break e,
+                }
+            };
+            assert!(matches!(e, StoreError::NoSpace), "{e:?}");
+            t.verify().unwrap();
+            let want: Vec<_> = (0..n).map(|k| (k, k * 10)).collect();
+            assert_eq!(t.to_sorted_vec().unwrap(), want, "{blocks} blocks");
+        }
     }
 
     /// A refcount bump on a committed node (a snapshot pin) is never

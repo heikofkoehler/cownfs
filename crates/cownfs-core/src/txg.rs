@@ -40,6 +40,17 @@ struct TxgInner {
     error: Option<String>,
     /// E2: the closed txg of the commit in flight, if there is one.
     syncing: Option<u64>,
+    /// Nothing more will be staged or written (see [`TxgCoord::fail`]):
+    /// `error` stays set.
+    failed: bool,
+}
+
+impl TxgInner {
+    fn clear_error(&mut self) {
+        if !self.failed {
+            self.error = None;
+        }
+    }
 }
 
 impl TxgCoord {
@@ -52,6 +63,7 @@ impl TxgCoord {
                 dirty: false,
                 error: None,
                 syncing: None,
+                failed: false,
             }),
             cv: Condvar::new(),
         }
@@ -84,10 +96,19 @@ impl TxgCoord {
         self.cv.notify_all();
     }
 
+    /// Record an error that no later commit can clear, and wake all
+    /// waiters. Only a txg that is already written can still be finished.
+    #[doc(hidden)]
+    pub fn fail(&self, e: String) {
+        let mut s = self.state.lock().unwrap();
+        s.error = Some(e);
+        s.failed = true;
+        self.cv.notify_all();
+    }
+
     /// Clear a previous error (on successful sync).
     pub(crate) fn clear_error(&self) {
-        let mut s = self.state.lock().unwrap();
-        s.error = None;
+        self.state.lock().unwrap().clear_error();
     }
 
     /// Mark the open txg dirty and return a fresh id to wait for.
@@ -97,7 +118,7 @@ impl TxgCoord {
         t.dirty = true;
         // T9: new transaction, old errors are stale. A persistent failure
         // will set the error again on the next background attempt.
-        t.error = None;
+        t.clear_error();
         // Allocate a fresh txg id for this dirty mark. The id must not have
         // been acknowledged as synced by an earlier empty cycle: otherwise
         // wait() would return immediately and the new data would never reach
@@ -156,7 +177,7 @@ impl TxgCoord {
         assert_eq!(t.syncing, Some(txg), "not the txg in flight");
         t.synced = txg;
         t.syncing = None;
-        t.error = None;
+        t.clear_error();
         drop(t);
         self.cv.notify_all();
     }

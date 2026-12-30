@@ -231,3 +231,35 @@ fn loom_failed_stage_is_not_empty() {
         assert!(w.durable.load(SeqCst), "acknowledged but not durable");
     });
 }
+
+/// T4.8: a change fails halfway while a written commit is being finished.
+/// The waiter of the finished txg may get the error or the success, the one
+/// of the open txg always gets the error, and neither sleeps forever. A
+/// ticket taken in between must not clear the error.
+#[test]
+fn loom_fail_is_final() {
+    loom::model(|| {
+        let txg = Arc::new(TxgCoord::new());
+        let written = txg.close();
+        let open = txg.mark_dirty();
+        let waiter = {
+            let txg = Arc::clone(&txg);
+            thread::spawn(move || {
+                let _ = txg.wait(written);
+                txg.wait(open)
+            })
+        };
+        let failing = {
+            let txg = Arc::clone(&txg);
+            thread::spawn(move || {
+                txg.fail("half applied".to_string());
+                txg.finish(written);
+            })
+        };
+        let late = txg.mark_dirty();
+        assert!(waiter.join().unwrap().is_err());
+        failing.join().unwrap();
+        txg.wait(written).unwrap();
+        assert!(txg.wait(late).is_err());
+    });
+}

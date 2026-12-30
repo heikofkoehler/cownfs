@@ -317,6 +317,13 @@ cownfs-server --snapshot-policy hourly:24,daily:7,weekly:4 /data/cow.img 0.0.0.0
 curl http://localhost:3049/metrics
 curl http://localhost:3049/healthz
 
+# Exit status 4: a storage error in the middle of a change. Nothing of that
+# change was committed; restart the server to reopen the last committed state.
+# If the error names a corrupt block, or status 4 repeats, restarting does not
+# help: clients resend the change and the server exits again. Keep the
+# supervisor from restarting it, run cownfs-fsck and restore from a backup;
+# until then, serve with --read-only
+
 # Offline full backup
 cownfs-backup create /data/cow.img /backups/cow.bak
 ```

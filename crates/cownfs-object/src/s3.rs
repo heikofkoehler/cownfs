@@ -13,6 +13,7 @@
 
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cownfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
 use cownfs_core::{Block, BLOCK_SIZE};
@@ -271,6 +272,17 @@ pub struct S3Bucket {
     /// ever uses (segments carry their epoch), so a check-then-put is
     /// enough to make a retry idempotent.
     conditional: bool,
+    /// How long to repeat a failed segment read (see [`S3Bucket::read`]).
+    segment_wait: Duration,
+}
+
+/// The default of `S3Bucket::segment_wait`.
+const SEGMENT_WAIT: Duration = Duration::from_secs(60);
+
+/// Whether `key` is a segment: `.../vol/<id>/seg/<epoch>/<segno>`.
+fn is_segment(key: &str) -> bool {
+    let mut parts = key.rsplit('/').skip(2);
+    parts.next() == Some("seg") && parts.nth(1) == Some("vol")
 }
 
 impl S3Bucket {
@@ -303,6 +315,40 @@ impl S3Bucket {
             store,
             rt: Runtime::new().expect("tokio runtime for object store"),
             conditional: true,
+            segment_wait: SEGMENT_WAIT,
+        }
+    }
+
+    /// Run one GET; a missing object is `None`.
+    ///
+    /// The client gives up after 10 quick retries, a few seconds in all. A
+    /// segment read that fails in the middle of a change stops the whole
+    /// server (`Fs::change`), so repeat it for up to `segment_wait`. That is
+    /// safe because segments are write-once. The caller may hold the
+    /// filesystem lock meanwhile, as it does during the client's retries.
+    /// Heartbeats, manifests and other keys fail at once: their callers have
+    /// their own timing.
+    fn read<T>(
+        &self,
+        key: &str,
+        get: impl Fn() -> object_store::Result<T>,
+    ) -> io::Result<Option<T>> {
+        let start = Instant::now();
+        let mut pause = Duration::from_secs(1);
+        loop {
+            match get() {
+                Ok(v) => return Ok(Some(v)),
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                // Generic: no connection, a timeout, or a 5xx reply.
+                Err(e @ object_store::Error::Generic { .. })
+                    if is_segment(key) && start.elapsed() + pause < self.segment_wait =>
+                {
+                    eprintln!("s3: read of {key} failed, trying again: {e}");
+                }
+                Err(e) => return Err(io::Error::other(e)),
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_secs(5));
         }
     }
 
@@ -347,32 +393,27 @@ impl crate::Bucket for S3Bucket {
     }
 
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let fut = async {
-            let res = self.store.get(&ObjPath::from(key)).await?;
-            res.bytes().await
-        };
-        match self.rt.block_on(fut) {
-            Ok(bytes) => Ok(Some(bytes.to_vec())),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(io::Error::other(e)),
-        }
+        let path = ObjPath::from(key);
+        let bytes = self.read(key, || {
+            self.rt
+                .block_on(async { self.store.get(&path).await?.bytes().await })
+        })?;
+        Ok(bytes.map(|b| b.to_vec()))
     }
 
     fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
         let end = start
             .checked_add(len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range overflows"))?;
-        match self
-            .rt
-            .block_on(self.store.get_range(&ObjPath::from(key), start..end))
-        {
-            Ok(bytes) if bytes.len() as u64 == len => Ok(Some(bytes.to_vec())),
-            Ok(bytes) => Err(io::Error::new(
+        let path = ObjPath::from(key);
+        match self.read(key, || {
+            self.rt.block_on(self.store.get_range(&path, start..end))
+        })? {
+            Some(bytes) if bytes.len() as u64 != len => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!("range {start}+{len} of {key}: got {} bytes", bytes.len()),
             )),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(io::Error::other(e)),
+            bytes => Ok(bytes.map(|b| b.to_vec())),
         }
     }
 
@@ -418,4 +459,100 @@ impl crate::Bucket for S3Bucket {
 fn trace_deletes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("COWNFS_TRACE_DELETES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Bucket;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SEGMENT: &str = "r/vol/v/seg/00000001/0000000000000000";
+    /// Requests the client sends for one call before it gives up.
+    const CLIENT_TRIES: usize = 11;
+
+    /// A server whose every object is "hello". It answers the first
+    /// `failures` requests with 503. Returns its URL and a request counter.
+    fn flaky_server(failures: usize) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let mut range = false;
+                for line in BufReader::new(&conn).lines() {
+                    let line = line.unwrap();
+                    range |= line.eq_ignore_ascii_case("range: bytes=1-3");
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let (status, body) = if count.fetch_add(1, Ordering::SeqCst) < failures {
+                    ("503 Slow Down", "")
+                } else if range {
+                    ("206 Partial Content\r\nContent-Range: bytes 1-3/5", "ell")
+                } else {
+                    ("200 OK", "hello")
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"e\"\r\n\
+                     Last-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, requests)
+    }
+
+    fn connect(url: &str) -> S3Bucket {
+        S3Bucket::connect(url, "b", "us-east-1", "test", "test").unwrap()
+    }
+
+    #[test]
+    fn segment_get_outlasts_the_client_retries() {
+        let (url, requests) = flaky_server(CLIENT_TRIES + 1);
+        let got = connect(&url).get(SEGMENT).unwrap();
+        assert_eq!(got, Some(b"hello".to_vec()));
+        assert_eq!(requests.load(Ordering::SeqCst), CLIENT_TRIES + 2);
+    }
+
+    #[test]
+    fn segment_get_range_outlasts_the_client_retries() {
+        let (url, requests) = flaky_server(CLIENT_TRIES + 1);
+        let got = connect(&url).get_range(SEGMENT, 1, 3).unwrap();
+        assert_eq!(got, Some(b"ell".to_vec()));
+        assert_eq!(requests.load(Ordering::SeqCst), CLIENT_TRIES + 2);
+    }
+
+    #[test]
+    fn segment_reads_give_up_in_the_end() {
+        let (url, requests) = flaky_server(usize::MAX);
+        let mut b = connect(&url);
+        b.segment_wait = Duration::ZERO;
+        assert!(b.get(SEGMENT).is_err());
+        assert_eq!(requests.load(Ordering::SeqCst), CLIENT_TRIES);
+    }
+
+    #[test]
+    fn other_reads_fail_without_waiting() {
+        let (url, requests) = flaky_server(usize::MAX);
+        assert!(connect(&url).get("r/vol/v/manifest/1").is_err());
+        assert_eq!(requests.load(Ordering::SeqCst), CLIENT_TRIES);
+    }
+
+    #[test]
+    fn only_segment_keys_are_segments() {
+        let keys = crate::keys::VolumeKeys::new("a/seg", "v").unwrap();
+        assert!(is_segment(&keys.segment(1, 2)));
+        assert!(is_segment("vol/v/seg/c/0"));
+        for key in ["a/seg/node/n1", "a/vol/seg/manifest/1", "seg/1/2", "x"] {
+            assert!(!is_segment(key), "{key}");
+        }
+    }
 }

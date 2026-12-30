@@ -111,7 +111,7 @@ matches ext4, and a client outside the allow-list is disconnected.
 | Stop compacting small segments for no gain | S |
 | Find the newest log entry without listing the whole log | S |
 | Do not hold the filesystem lock during an upload | S |
-| **One outage rule:** reads answer "try later"; writes, commits and metadata changes wait until committed or fenced; leases do not expire meanwhile | M |
+| **One outage rule:** reads answer "try later"; writes, commits and metadata changes wait until committed or fenced; leases do not expire meanwhile. A read inside a change must wait too: if it fails, the server exits (status 4). Today it waits 60 s | M |
 | Change attribute that moves on every change (today: whole seconds) | M |
 | Remember replies across reconnects, so a resent rename does not fail falsely | M |
 | Commit as soon as a client waits | S |
