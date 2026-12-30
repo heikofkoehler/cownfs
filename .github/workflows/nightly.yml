@@ -57,6 +57,54 @@ jobs:
           fi
         # The models take under a second on a laptop; most of the job is the build
 
+  ack-check:
+    name: Acknowledgement check (random faults)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      # New random seeds every night. The log names each seed; to replay
+      # one, see crates/cownfs-object/tests/ack_common/mod.rs.
+      - name: Engine, volumes and images (25 min)
+        shell: bash   # sets pipefail: tee must not hide a test failure
+        env:
+          COWNFS_ACK_SECS: 1500
+        run: |
+          cargo test --release -p cownfs-object --test ack_check ack_check_nightly \
+            -- --ignored --nocapture 2>&1 | tee ack.log
+      - name: Server (15 min)
+        if: success() || failure()   # also when the engine check failed
+        shell: bash
+        env:
+          COWNFS_ACK_SECS: 900
+        run: |
+          cargo test --release -p cownfs-nfs --test p75_ack_check ack_check_server_nightly \
+            -- --ignored --nocapture 2>&1 | tee ack-server.log
+      - name: The checks were not empty
+        shell: bash
+        run: |
+          for log in ack.log ack-server.log; do
+            if ! grep -qE '^running [1-9][0-9]* tests?' "$log"; then
+              echo "::error::$log: ran 0 tests"
+              exit 1
+            fi
+            if ! grep -qE 'ack check: .* [1-9][0-9]* acknowledgements checked' "$log"; then
+              echo "::error::$log: checked 0 acknowledgements"
+              exit 1
+            fi
+          done
+      - name: Upload the logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ack-check-logs
+          path: |
+            ack.log
+            ack-server.log
+
   chaos:
     name: T7 chaos (1h SIGKILL loop)
     runs-on: ubuntu-latest
