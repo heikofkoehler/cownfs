@@ -156,11 +156,11 @@ pub fn metrics_port(port: u16) -> u16 {
     port.checked_add(1000).unwrap_or(port - 1000)
 }
 
-fn bind_ephemeral() -> TcpListener {
-    TcpListener::bind("127.0.0.1:0").expect("bind test listener")
+fn bind_free() -> TcpListener {
+    TcpListener::bind(("127.0.0.1", free_port())).expect("bind test listener")
 }
 
-/// Format a fresh image and serve it on 127.0.0.1:0. The listener is bound
+/// Format a fresh image and serve it on a free port. The listener is bound
 /// before the serving thread spawns, so `NfsClient::connect` cannot race the
 /// bind. The image file is removed when the server is dropped.
 pub fn spawn_server(blocks: u64) -> TestServer {
@@ -175,7 +175,7 @@ pub fn spawn_server_with_referrals(blocks: u64, conf: &std::path::Path) -> TestS
     let (img, uuid) = fresh_image(blocks);
     let table = cownfs_nfs::referrals::ReferralTable::load(conf).unwrap_or_default();
 
-    let listener = bind_ephemeral();
+    let listener = bind_free();
     let addr = listener.local_addr().expect("listener local addr");
     // Metrics on port+1000.
     let metrics_addr = format!("127.0.0.1:{}", metrics_port(addr.port()));
@@ -223,21 +223,21 @@ fn spawn_concurrent_server_inner(blocks: u64, read_only: bool) -> TestServer {
     } else {
         Shared::new(Fs::open(&img).expect("open test image for shared"))
     };
-    TestServer::concurrent(bind_ephemeral(), uuid, shared, Some(img))
+    TestServer::concurrent(bind_free(), uuid, shared, Some(img))
 }
 
-/// Serve an existing image file read-write on 127.0.0.1:0. The image is
+/// Serve an existing image file read-write on a free port. The image is
 /// NOT removed on drop (caller owns it).
 pub fn spawn_server_on(img: &std::path::Path) -> TestServer {
     let fs = Fs::open(img).expect("open test image");
     let uuid = fs.uuid();
-    TestServer::concurrent(bind_ephemeral(), uuid, Shared::new(fs), None)
+    TestServer::concurrent(bind_free(), uuid, Shared::new(fs), None)
 }
 
 /// Serve an already open filesystem (e.g. an object volume).
 pub fn spawn_server_with(fs: Fs) -> TestServer {
     let uuid = fs.uuid();
-    TestServer::concurrent(bind_ephemeral(), uuid, Shared::new(fs), None)
+    TestServer::concurrent(bind_free(), uuid, Shared::new(fs), None)
 }
 
 /// Serve an existing image file with per-UID quotas set.
@@ -248,17 +248,17 @@ pub fn spawn_server_with_quotas(img: &std::path::Path, quotas: &[(u32, u64)]) ->
     for (uid, blocks) in quotas {
         fs.set_quota(*uid, *blocks).expect("set quota");
     }
-    TestServer::concurrent(bind_ephemeral(), uuid, Shared::new(fs), None)
+    TestServer::concurrent(bind_free(), uuid, Shared::new(fs), None)
 }
 
-/// Serve an existing image file read-only on 127.0.0.1:0. Takes no
+/// Serve an existing image file read-only on a free port. Takes no
 /// exclusive-open lock, so the caller may hold or reopen the image while
 /// it is served. The image is NOT removed on drop (caller owns it).
 pub fn spawn_read_only_server_on(img: &std::path::Path) -> TestServer {
     let fs = Fs::open_read_only(img).expect("open test image read-only");
     let uuid = fs.uuid();
     let shared = Shared::new_read_only(fs, Some(img.to_path_buf()));
-    TestServer::concurrent(bind_ephemeral(), uuid, shared, None)
+    TestServer::concurrent(bind_free(), uuid, shared, None)
 }
 
 /// Spawn a server with pNFS layouts enabled (ds_addr configured).
@@ -267,7 +267,7 @@ pub fn spawn_layout_server(blocks: u64, ds_addr: &str) -> TestServer {
     let (img, uuid) = fresh_image(blocks);
     let fs = Fs::open(&img).expect("open test image for shared");
     let shared = Shared::new(fs).with_ds_addr(ds_addr.to_string());
-    TestServer::concurrent(bind_ephemeral(), uuid, shared, Some(img))
+    TestServer::concurrent(bind_free(), uuid, shared, Some(img))
 }
 
 // -- replies ---------------------------------------------------------------
@@ -1492,3 +1492,5 @@ pub fn create_file(
 }
 
 pub mod cluster;
+mod port;
+pub use port::free_port;

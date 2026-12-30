@@ -12,6 +12,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use common::free_port;
+
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -84,11 +86,7 @@ impl Server {
 
     /// Start without waiting for it to listen (a taker may wait first).
     fn spawn(uri: &str, node: &str, extra: &[&str]) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = free_port();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let mut cmd = with_env(Command::new(env!("CARGO_BIN_EXE_cownfs-server")));
         let child = cmd
@@ -360,14 +358,6 @@ fn standby_takes_over_after_the_owner_dies() {
     let mut cc = NfsClient::connect(&c.addr);
     let ino = lookup_ino(&mut cc, &uuid, b"before");
     assert_eq!(cc.read_all(&uuid, ino, data.len() as u64), data);
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// POST to the admin endpoint; (status line, body).

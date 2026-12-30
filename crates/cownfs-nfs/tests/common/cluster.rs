@@ -13,6 +13,7 @@
 //! A test client traverses the cluster by following NFS4ERR_MOVED +
 //! fs_locations, exactly like a real client.
 
+use super::free_port;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -20,13 +21,6 @@ use std::time::{Duration, Instant};
 
 fn server_bin() -> PathBuf {
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_cownfs-server"))
-}
-
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let p = l.local_addr().unwrap().port();
-    drop(l);
-    p
 }
 
 fn wait_ready(addr: &SocketAddr) {

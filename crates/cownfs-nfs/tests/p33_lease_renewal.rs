@@ -1,6 +1,10 @@
 //! Lease renewal: background thread keeps the lease alive.
 
+#[path = "common/port.rs"]
+mod port;
+
 use cownfs_core::engine::Fs;
+use port::free_port;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -26,9 +30,7 @@ fn lease_renewal_keeps_lease_alive() {
     assert!(out.status.success());
 
     // Start server with short TTL (5s) and node-id.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let port = free_port();
     let addr = format!("127.0.0.1:{port}");
 
     let mut child = Command::new(server_bin())

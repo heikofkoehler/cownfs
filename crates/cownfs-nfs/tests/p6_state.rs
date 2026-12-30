@@ -1,6 +1,10 @@
 //! P6 gate: state management — SETCLIENTID, OPEN with share
 //! reservations, LOCK/LOCKU with conflict detection, lease expiry.
 
+#[path = "common/port.rs"]
+mod port;
+
+use port::free_port;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
@@ -298,16 +302,18 @@ fn p6_state_gate() {
     drop(fs);
 
     let img2 = img.clone();
+    let addr = format!("127.0.0.1:{}", free_port());
+    let addr2 = addr.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let fs = Fs::open(&img2).unwrap();
         tx.send(()).unwrap();
-        let _ = cownfs_nfs::server::serve("127.0.0.1:12052", cownfs_nfs::server::Shared::new(fs));
+        let _ = cownfs_nfs::server::serve(&addr2, cownfs_nfs::server::Shared::new(fs));
     });
     rx.recv().unwrap();
 
     // One TCP connection, two NFSv4 clients (identified by clientid).
-    let mut c = Client::connect("127.0.0.1:12052");
+    let mut c = Client::connect(&addr);
 
     // Client 1: SETCLIENTID + CONFIRM.
     let v1 = [1u8, 2, 3, 4, 5, 6, 7, 8];

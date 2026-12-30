@@ -8,11 +8,11 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{establish_client, spawn_read_only_server_on, NfsClient, Ops, Reply};
+use common::{establish_client, free_port, spawn_read_only_server_on, NfsClient, Ops, Reply};
 use cownfs_core::engine::{Fs, ROOT_INO};
 use cownfs_nfs::nfs4::*;
 use std::io::Write;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -21,14 +21,6 @@ fn test_dir(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("cownfs-repl-fault-{}-{}", name, std::process::id()));
     std::fs::create_dir_all(&p).unwrap();
     p
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn bin() -> PathBuf {

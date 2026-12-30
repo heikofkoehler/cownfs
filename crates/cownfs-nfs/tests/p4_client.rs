@@ -1,6 +1,10 @@
 //! P4 gate: userspace NFSv4 client. Serves an image, walks it over NFS,
 //! and compares `ls -R` + file contents against an engine-side manifest.
 
+#[path = "common/port.rs"]
+mod port;
+
+use port::free_port;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -444,16 +448,18 @@ fn p4_readonly_gate() {
 
     // Serve it in a background thread.
     let img2 = img.clone();
+    let addr = format!("127.0.0.1:{}", free_port());
+    let addr2 = addr.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let fs = Fs::open(&img2).unwrap();
         tx.send(()).unwrap();
-        let _ = cownfs_nfs::server::serve("127.0.0.1:12049", cownfs_nfs::server::Shared::new(fs));
+        let _ = cownfs_nfs::server::serve(&addr2, cownfs_nfs::server::Shared::new(fs));
     });
     rx.recv().unwrap();
 
     // Walk over NFS and compare.
-    let mut client = Client::connect("127.0.0.1:12049", uuid);
+    let mut client = Client::connect(&addr, uuid);
     // Root fh sanity: PUTFH(root) + GETATTR(type).
     let mut ops = Ops::new();
     ops.putfh(&uuid, ROOT_INO);
