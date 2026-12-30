@@ -10,7 +10,7 @@
 //! and then:
 //!
 //! ```ignore
-//! let srv = common::spawn_server(4096);          // temp image + server on an ephemeral port
+//! let srv = common::spawn_server(4096);          // temp image + server on a free port
 //! let mut c = common::NfsClient::connect(&srv.addr);
 //! let mut ops = common::Ops::new();
 //! ops.putfh(&srv.uuid, ROOT_INO);
@@ -45,7 +45,7 @@ static IMG_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// and for the filesystem to close.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A formatted image served on an ephemeral localhost port.
+/// A formatted image served on a free localhost port.
 ///
 /// Dropping it stops the serving threads and waits until the filesystem is
 /// closed, so the image's exclusive-open lock is released and the test can
@@ -150,14 +150,16 @@ fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
     (img, uuid)
 }
 
-/// Metrics port for a server on `port`: port+1000, or port-1000 when that
-/// would overflow (macOS hands out ephemeral ports sequentially up to 65535).
+/// Metrics port for a server on `port`, which came from [`free_port`].
 pub fn metrics_port(port: u16) -> u16 {
-    port.checked_add(1000).unwrap_or(port - 1000)
+    port + 1000
 }
 
 fn bind_free() -> TcpListener {
-    TcpListener::bind(("127.0.0.1", free_port())).expect("bind test listener")
+    // Another process may take the port first: try a few.
+    (0..10)
+        .find_map(|_| TcpListener::bind(("127.0.0.1", free_port())).ok())
+        .expect("bind test listener")
 }
 
 /// Format a fresh image and serve it on a free port. The listener is bound
@@ -201,7 +203,7 @@ pub fn spawn_server_with_referrals(blocks: u64, conf: &std::path::Path) -> TestS
     srv
 }
 
-/// Spawn a server on an ephemeral port that serves connections concurrently
+/// Spawn a server on a free port that serves connections concurrently
 /// (one thread per connection, shared filesystem and NFSv4 state).
 /// The image file is removed when the server is dropped.
 pub fn spawn_concurrent_server(blocks: u64) -> TestServer {

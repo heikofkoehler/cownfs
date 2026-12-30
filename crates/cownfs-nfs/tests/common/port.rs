@@ -1,4 +1,4 @@
-//! Ports for test servers that are told their port on the command line.
+//! Ports for test servers.
 
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU32, Ordering};
