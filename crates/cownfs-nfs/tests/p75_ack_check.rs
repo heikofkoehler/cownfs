@@ -296,6 +296,7 @@ impl<'a> Client<'a> {
             }
             Op::Rename(a, b) => {
                 ops.putfh(&life.uuid, dir);
+                ops.savefh();
                 ops.rename(a.as_bytes(), b.as_bytes());
             }
             Op::Unlink(n) => {

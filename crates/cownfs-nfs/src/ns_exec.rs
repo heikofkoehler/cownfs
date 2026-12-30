@@ -275,6 +275,15 @@ impl Session {
             | Op::DestroyClientid { .. } => return None,
             _ => {}
         }
+        // RENAME and LINK work within one filesystem only. Two handles
+        // without namespace state are both in the one volume a node owns.
+        if matches!(op, Op::Rename { .. } | Op::Link(_)) {
+            let saved = self.ns_saved.is_some() || self.saved_fh.is_some();
+            let current = self.ns_cfh.is_some() || self.cfh.is_some();
+            if saved && current && self.ns_saved != self.ns_cfh {
+                return Some(OpResult::err(opnum, NFS4ERR_XDEV));
+            }
+        }
         match self.ns_cfh {
             Some(NsFh::Root) => Some(self.ns_root_op(cl, op)),
             Some(NsFh::Absent(uuid)) => Some(match op {

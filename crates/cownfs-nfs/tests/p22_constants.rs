@@ -12,6 +12,7 @@ fn error_codes_match_rfc() {
     assert_eq!(NFS4ERR_IO, 5);
     assert_eq!(NFS4ERR_ACCESS, 13);
     assert_eq!(NFS4ERR_EXIST, 17);
+    assert_eq!(NFS4ERR_XDEV, 18);
     assert_eq!(NFS4ERR_NOTDIR, 20);
     assert_eq!(NFS4ERR_ISDIR, 21);
     assert_eq!(NFS4ERR_INVAL, 22);
@@ -36,6 +37,7 @@ fn error_codes_match_rfc() {
     assert_eq!(NFS4ERR_STALE_CLIENTID, 10022);
     assert_eq!(NFS4ERR_BAD_STATEID, 10025);
     assert_eq!(NFS4ERR_BAD_SEQID, 10026);
+    assert_eq!(NFS4ERR_RESTOREFH, 10030);
     assert_eq!(NFS4ERR_NO_GRACE, 10033);
     assert_eq!(NFS4ERR_BADXDR, 10036);
     assert_eq!(NFS4ERR_OPENMODE, 10038);

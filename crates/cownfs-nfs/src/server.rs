@@ -26,7 +26,7 @@ use crate::nfs4::{
     NFS4ERR_BAD_COOKIE, NFS4ERR_DELAY, NFS4ERR_DENIED, NFS4ERR_DQUOT, NFS4ERR_EXIST,
     NFS4ERR_EXPIRED, NFS4ERR_INVAL, NFS4ERR_IO, NFS4ERR_ISDIR, NFS4ERR_MOVED, NFS4ERR_NAMETOOLONG,
     NFS4ERR_NOENT, NFS4ERR_NOFILEHANDLE, NFS4ERR_NOSPC, NFS4ERR_NOTDIR, NFS4ERR_NOTSUPP,
-    NFS4ERR_OP_ILLEGAL, NFS4ERR_RECALLCONFLICT, NFS4ERR_RESOURCE, NFS4ERR_ROFS,
+    NFS4ERR_OP_ILLEGAL, NFS4ERR_RECALLCONFLICT, NFS4ERR_RESOURCE, NFS4ERR_RESTOREFH, NFS4ERR_ROFS,
     NFS4ERR_SEQ_MISORDERED, NFS4ERR_SERVERFAULT, NFS4ERR_STALE, NFS4ERR_STALE_CLIENTID,
     NFS4ERR_TOOSMALL, NFS4_OK, OPEN4_CREATE, OP_ACCESS, OP_CLOSE, OP_COMMIT, OP_CREATE,
     OP_CREATE_SESSION, OP_DESTROY_CLIENTID, OP_DESTROY_SESSION, OP_EXCHANGE_ID, OP_GETATTR,
@@ -954,7 +954,7 @@ impl Session {
                     self.cfh = Some(ino);
                     OpResult::ok(OP_RESTOREFH, Vec::new())
                 }
-                None => OpResult::err(OP_RESTOREFH, NFS4ERR_INVAL),
+                None => OpResult::err(OP_RESTOREFH, NFS4ERR_RESTOREFH),
             },
             Op::SetAttr { attrs } => {
                 if self
@@ -2367,7 +2367,7 @@ impl Session {
             return e;
         }
         // RFC 7530 §16.26: saved FH (SAVEFH) = source dir, current FH =
-        // target dir. Without a saved FH, treat it as a same-dir rename.
+        // target dir.
         let dst_dir = match self.current_live(OP_RENAME) {
             Ok(i) => i,
             Err(r) => return r,
@@ -2375,7 +2375,7 @@ impl Session {
         let src_dir = match self.saved_fh {
             Some(Fh::Live(ino)) => ino,
             Some(_) => return OpResult::err(OP_RENAME, NFS4ERR_ROFS),
-            None => dst_dir,
+            None => return OpResult::err(OP_RENAME, NFS4ERR_NOFILEHANDLE),
         };
         match self.fs_mut().rename(src_dir, old, dst_dir, new) {
             Ok(()) => {
