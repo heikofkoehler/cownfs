@@ -250,3 +250,69 @@ fn apply_incremental_is_refused_during_a_commit() {
     assert!(fs.sync_txg().unwrap());
     fs.check().unwrap();
 }
+
+/// Create "b" with one committed data block and drain the deferred frees.
+/// Then stage a commit, and return it with the inode of "b".
+fn stage_after_drain(fs: &mut Fs) -> (u64, std::sync::Arc<cownfs_core::engine::PreparedCommit>) {
+    let ino = create(fs, "b");
+    fs.write(ino, 0, &[7; 4096]).unwrap();
+    fs.commit().unwrap();
+    while cycle(fs) {}
+    create(fs, "c");
+    fs.commit_async().unwrap();
+    (ino, fs.prepare_sync().unwrap().unwrap())
+}
+
+/// The staged generation still uses a block freed after the stage.
+#[test]
+fn i6_free_after_stage_is_deferred_two_generations() {
+    let img = Image::new("i6");
+    let mut fs = img.open();
+    let (ino, p) = stage_after_drain(&mut fs);
+    let (staged, _) = fs.deferred_queue_depth();
+    fs.write(ino, 0, &[8; 4096]).unwrap();
+    let (all, _) = fs.deferred_queue_depth();
+    assert!(all > staged);
+    fs.write_sync(&p).unwrap();
+    fs.finish_sync(p).unwrap();
+    assert_eq!(fs.deferred_queue_depth(), (all - staged, staged));
+    fs.commit().unwrap();
+    fs.check().unwrap();
+}
+
+#[test]
+fn bytes_written_after_staging_stay_counted() {
+    let img = Image::new("dirty-bytes");
+    let mut fs = img.open();
+    let ino = create(&mut fs, "b");
+    fs.write(ino, 0, &[1; 10 * 4096]).unwrap();
+    fs.commit_async().unwrap();
+    let p = fs.prepare_sync().unwrap().unwrap();
+    fs.write(ino, 0, &[2; 3 * 4096]).unwrap();
+    assert_eq!(fs.dirty_bytes(), 13 * 4096);
+    fs.write_sync(&p).unwrap();
+    fs.finish_sync(p).unwrap();
+    assert_eq!(fs.dirty_bytes(), 3 * 4096);
+    fs.commit().unwrap();
+    assert_eq!(fs.dirty_bytes(), 0);
+}
+
+#[test]
+fn bytes_written_during_a_failed_commit_stay_counted() {
+    let img = Image::new("dirty-bytes-retry");
+    let mut fs = img.open();
+    let ino = create(&mut fs, "b");
+    fs.write(ino, 0, &[1; 10 * 4096]).unwrap();
+    // A failed stage commits nothing, so it must not change the count.
+    fs.set_fault_point(FaultPoint::AfterBitmap);
+    assert!(fs.commit_async().is_err());
+    assert_eq!(fs.dirty_bytes(), 10 * 4096);
+    fs.set_fault_point(FaultPoint::AfterSync);
+    assert!(fs.sync_txg().is_err());
+    fs.write(ino, 0, &[2; 3 * 4096]).unwrap();
+    assert_eq!(fs.dirty_bytes(), 13 * 4096);
+    assert!(fs.sync_txg().unwrap()); // the same commit
+    assert_eq!(fs.dirty_bytes(), 3 * 4096);
+    fs.commit().unwrap();
+    assert_eq!(fs.dirty_bytes(), 0);
+}

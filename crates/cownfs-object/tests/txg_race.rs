@@ -241,3 +241,47 @@ fn failed_gc_only_commit_is_retried() {
     assert_eq!(fs.generation(), gen + 1);
     stored(&store);
 }
+
+/// The staged generation still uses a block freed after the stage, so the
+/// next manifest must list it as freed by that manifest's own generation.
+#[test]
+fn v8_free_after_stage_is_deferred_two_generations() {
+    let (store, mut fs, sink) = volume();
+    let ino = create(&mut fs, "b");
+    fs.write(ino, 0, &[7; 4096]).unwrap();
+    fs.commit().unwrap();
+    while cycle(&mut fs) {}
+    create(&mut fs, "c");
+    fs.commit_async().unwrap();
+    let p = fs.prepare_sync().unwrap().unwrap();
+    let (staged, _) = fs.deferred_queue_depth();
+    let blk = fs.debug_extent_blocks(ino).unwrap()[0];
+    fs.write(ino, 0, &[8; 4096]).unwrap();
+    let (all, _) = fs.deferred_queue_depth();
+    assert!(all > staged);
+    fs.write_sync(&p).unwrap();
+    fs.finish_sync(p).unwrap();
+    assert_eq!(fs.deferred_queue_depth(), (all - staged, staged));
+    stored(&store);
+
+    fs.commit().unwrap();
+    let [newest, older] = sink.last_manifest().deferred_free;
+    assert!(newest.contains(&blk), "{blk} not in {newest:?}");
+    assert!(!older.contains(&blk), "{blk} in {older:?}");
+    stored(&store);
+}
+
+#[test]
+fn bytes_written_during_a_failed_commit_stay_counted() {
+    let (store, mut fs, _sink) = volume();
+    let ino = create(&mut fs, "b");
+    fs.write(ino, 0, &[1; 10 * 4096]).unwrap();
+    store.fail_creates_after(0);
+    assert!(fs.sync_txg().is_err());
+    store.heal_creates();
+    fs.write(ino, 0, &[2; 3 * 4096]).unwrap();
+    assert!(fs.sync_txg().unwrap()); // the same commit
+    assert_eq!(fs.dirty_bytes(), 3 * 4096);
+    fs.commit().unwrap();
+    assert_eq!(fs.dirty_bytes(), 0);
+}

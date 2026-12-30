@@ -586,7 +586,7 @@ pub struct Fs {
     /// upload or fsync, and never together with `commit_mutex`.
     inflight: Mutex<Option<Arc<PreparedCommit>>>,
     /// P9: uncommitted dirty data bytes (backpressure). Incremented on
-    /// write(), reset to 0 when sync_txg() makes a txg durable.
+    /// write(); a finished commit subtracts what it staged.
     dirty_bytes: std::sync::atomic::AtomicU64,
     /// P9: dirty-bytes threshold above which WRITEs get NFS4ERR_DELAY.
     /// Default 256 MiB; tests lower it via set_dirty_backpressure_threshold.
@@ -653,6 +653,11 @@ pub struct PreparedCommit {
     pub(crate) volume_state: Option<crate::volume::VolumeState>,
     /// Image: the quota table (a volume has it in `volume_state`).
     quota_usage: std::collections::HashMap<u32, u64>,
+    /// Length of `pending_free[0]` when staged. Later frees belong to the
+    /// next commit.
+    freed: usize,
+    /// `Fs::dirty_bytes` when staged. Later writes are not in this commit.
+    dirty_bytes: u64,
     /// Set once the commit is durable; only then may it be finished.
     written: std::sync::atomic::AtomicBool,
 }
@@ -2457,6 +2462,9 @@ impl Fs {
                 return Ok(None);
             }
         }
+        // Exact: frees and writes need &mut Fs, so none can come in between.
+        let freed = self.shared.lock().unwrap().pending_free[0].len();
+        let dirty_bytes = self.dirty_bytes();
         let mut new_sb = self.sb.clone();
         new_sb.generation += 1;
         self.fill_roots(&mut new_sb);
@@ -2489,6 +2497,8 @@ impl Fs {
             txg: self.txg.close(),
             volume_state,
             quota_usage,
+            freed,
+            dirty_bytes,
             written: std::sync::atomic::AtomicBool::new(false),
         }))
     }
@@ -2592,7 +2602,8 @@ impl Fs {
         }
         // E1: rotate the deferred-free queue once per slot flip. Blocks in
         // [1] were freed two generations ago; neither slot references them
-        // now, so they can be marked free. Blocks in [0] move to [1].
+        // now, so they can be marked free. Blocks in [0] move to [1], except
+        // those freed after the stage: this commit still uses them.
         {
             let mut sh = self.shared.lock().unwrap();
             if !sh.pending_free[1].is_empty() {
@@ -2607,7 +2618,8 @@ impl Fs {
                     .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
                 sh.pending_free[1].pop();
             }
-            sh.pending_free[1] = std::mem::take(&mut sh.pending_free[0]);
+            let later = sh.pending_free[0].split_off(prepared.freed);
+            sh.pending_free[1] = std::mem::replace(&mut sh.pending_free[0], later);
         }
         if let Some(st) = &prepared.volume_state {
             self.change_counter
@@ -2618,7 +2630,7 @@ impl Fs {
         *self.inflight.get_mut().unwrap() = None;
         self.txg.finish(prepared.txg);
         self.dirty_bytes
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+            .fetch_sub(prepared.dirty_bytes, std::sync::atomic::Ordering::Relaxed);
         self.sync_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(true)
@@ -5060,6 +5072,51 @@ mod tests {
         // Both slots corrupt -> open must fail loudly, not silently.
         assert!(Fs::open(&path).is_err());
 
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A block freed while a commit is in flight is still used by that
+    /// commit. It must not be reused while that generation is the fallback.
+    #[test]
+    fn fallback_generation_survives_reuse() {
+        let (mut fs, path) = test_fs(512);
+        let f = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        fs.write(f, 0, &[0xaa; BLOCK_SIZE]).unwrap();
+        fs.commit().unwrap();
+        while fs.sync_txg().unwrap() {}
+
+        // Overwrite f between the stage and the finish of `fallback`.
+        fs.create(ROOT_INO, b"c", 0o644, 0, 0).unwrap();
+        let p = fs.prepare_sync().unwrap().unwrap();
+        fs.write(f, 0, &[0xbb; BLOCK_SIZE]).unwrap();
+        fs.write_sync(&p).unwrap();
+        assert!(fs.finish_sync(p).unwrap());
+        let fallback = fs.generation();
+        fs.create(ROOT_INO, b"d", 0o644, 0, 0).unwrap();
+        fs.commit().unwrap();
+        assert_eq!(fs.generation(), fallback + 1);
+
+        // Fill the image, so that every released block is used again.
+        let big = fs.create(ROOT_INO, b"big", 0o644, 0, 0).unwrap();
+        let mut off = 0;
+        let err = loop {
+            match fs.write(big, off, &[0xcc; BLOCK_SIZE]) {
+                Ok(()) => off += BLOCK_SIZE as u64,
+                Err(e) => break e,
+            }
+        };
+        assert!(matches!(err, FsError::NoSpace), "{err:?}");
+        let newest = fs.active_slot;
+        drop(fs);
+
+        let mut blk = read_slot_block(&path, newest);
+        blk[100] ^= 0x01;
+        write_slot_block(&path, newest, &blk);
+        let fs = Fs::open(&path).unwrap();
+        assert_eq!(fs.generation(), fallback);
+        assert_eq!(fs.read(f, 0, BLOCK_SIZE).unwrap(), [0xaa; BLOCK_SIZE]);
+        fs.check().unwrap();
+        drop(fs);
         std::fs::remove_file(&path).unwrap();
     }
 
