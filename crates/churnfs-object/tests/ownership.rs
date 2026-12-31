@@ -364,6 +364,25 @@ fn outage_of_the_liveness_handle_only() {
     });
 }
 
+/// The proof that two nodes never serve at once needs the heartbeat before the
+/// checks: a round whose heartbeat failed must not confirm anything.
+#[test]
+fn round_without_a_heartbeat_confirms_nothing() {
+    on_each_store("nobeat", |connect, root| {
+        let store = connect();
+        new_volume(&store, root);
+        let net = Arc::new(FaultBucket::new(store.clone()));
+        let lease = NodeLease::start(net.clone(), root, "p", by_hand()).unwrap();
+        let (_fs, p, _) = acquire(&store, root, &lease);
+        std::thread::sleep(by_hand().stale_after * 3 / 2);
+        net.fail_nth(BucketOp::Put, "", 1, Fault::Before);
+        lease.round();
+        assert!(!p.serving(), "confirmed without a heartbeat");
+        lease.round();
+        assert!(p.serving());
+    });
+}
+
 /// The way to the store for heartbeats and checks when the link is slow:
 /// reading a whole manifest there runs out of time, in every try.
 struct SlowLink(Arc<dyn Bucket>);
