@@ -46,7 +46,7 @@ pub mod uri;
 pub mod volume;
 
 pub use bucket::{Bucket, CreateError};
-pub use caslog::{CasError, CasLog, LogTail, ObjectCasLog, Retention};
+pub use caslog::{CasError, CasLog, ObjectCasLog};
 pub use etcd::{open_log, set_log_backend, EtcdCasLog, EtcdConfig};
 pub use fault::{BucketOp, Fault, FaultBucket};
 pub use gc::GcPolicy;

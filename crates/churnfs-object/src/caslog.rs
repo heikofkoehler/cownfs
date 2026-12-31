@@ -15,6 +15,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -203,6 +204,11 @@ struct Seen {
 /// How many entries `LogTail::head` follows one by one before it lists.
 const TAIL_STEPS: usize = 8;
 
+/// After this many looks that found nothing newer, `LogTail::head` also
+/// reads the remembered entry again: about once an hour at one look every
+/// 2 s.
+const CHECK_EVERY: u32 = 1800;
+
 /// The newest end of a log that is read often and trimmed.
 ///
 /// It remembers the newest entry and asks only for the next number. A
@@ -211,6 +217,10 @@ const TAIL_STEPS: usize = 8;
 /// within that time after the last look, missing means never written.
 /// Half of it is used, for clocks that run at different speeds; later
 /// than that, the log is listed.
+///
+/// Both clocks can be wrong, as in a virtual machine that was paused. So
+/// now and then it also checks that the remembered entry is still there.
+/// Trimming is lowest first: if it is, the next one was not trimmed.
 ///
 /// May be shared by threads. No lock is held during a request.
 pub struct LogTail {
@@ -222,6 +232,9 @@ pub struct LogTail {
     first_seen: Mutex<Vec<(u64, Instant)>>,
     /// Everything below this was trimmed.
     trimmed: Mutex<u64>,
+    /// Looks that found nothing newer since the remembered entry was last
+    /// checked.
+    unchecked: AtomicU32,
 }
 
 impl LogTail {
@@ -232,6 +245,7 @@ impl LogTail {
             last: Mutex::new(None),
             first_seen: Mutex::new(Vec::new()),
             trimmed: Mutex::new(0),
+            unchecked: AtomicU32::new(0),
         }
     }
 
@@ -345,7 +359,7 @@ impl LogTail {
                         s.bytes = bytes;
                     }
                     // Asked after the reply, which may have taken long.
-                    None if self.is_recent(&s) => {
+                    None if self.is_recent(&s) && self.is_still_there(&s)? => {
                         (s.at, s.wall) = (at, wall);
                         self.remember(&s);
                         return Ok(Some(s));
@@ -375,6 +389,17 @@ impl LogTail {
     fn is_recent(&self, s: &Seen) -> bool {
         let limit = self.keep.age / 2;
         s.at.elapsed() < limit && s.wall.elapsed().is_ok_and(|d| d < limit)
+    }
+
+    /// Needs no clock, but a request, so only once in [`CHECK_EVERY`] looks.
+    /// Call it after the next entry was found missing, not before.
+    fn is_still_there(&self, s: &Seen) -> io::Result<bool> {
+        if self.unchecked.fetch_add(1, Ordering::Relaxed) + 1 < CHECK_EVERY {
+            return Ok(true);
+        }
+        let found = self.log.get(s.gen)?;
+        self.unchecked.store(0, Ordering::Relaxed);
+        Ok(found.as_deref() == Some(&s.bytes[..]))
     }
 
     fn remember(&self, s: &Seen) {
@@ -627,6 +652,41 @@ mod tests {
         }
         t.last.lock().unwrap().as_mut().unwrap().wall -= 11 * hour;
         assert_eq!(s.cost(|| head_is(&t, 1)), (0, 1));
+    }
+
+    /// Both clocks stood still while others appended and trimmed.
+    #[test]
+    fn tail_recovers_without_a_clock() {
+        let s = Tails::new();
+        s.fill(1..=1);
+        let t = s.tail(Retention::default());
+        head_is(&t, 1);
+        // At rest: one more GET in all these looks, and no LIST.
+        let looks = u64::from(CHECK_EVERY);
+        let rest = || (0..looks).for_each(|_| head_is(&t, 1));
+        assert_eq!(s.cost(rest), (0, looks + 1));
+
+        s.fill(2..=10);
+        s.raw().trim_below(7).unwrap();
+        let stale = (0..looks).take_while(|_| t.head().unwrap() == Some((1, entry(1))));
+        assert_eq!(stale.count() as u64, looks - 1);
+        head_is(&t, 10);
+
+        // Another writer's entry under the remembered number is no proof.
+        s.raw().trim_below(11).unwrap();
+        s.raw().append(10, b"stray").unwrap();
+        s.fill(20..=20);
+        for _ in 0..looks {
+            t.head().unwrap();
+        }
+        head_is(&t, 20);
+
+        // A check that fails is repeated by the next look.
+        t.unchecked.store(CHECK_EVERY - 1, Ordering::Relaxed);
+        s.0.fail_nth(BucketOp::Get, "", 2, Fault::Before);
+        t.head().unwrap_err();
+        assert_eq!(s.cost(|| head_is(&t, 20)), (0, 2));
+        assert_eq!(s.cost(|| head_is(&t, 20)), (0, 1));
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //!   break safety, only delay placement.
 //!
 //! Both logs change rarely; nodes poll them every heartbeat interval.
-//! The controller trims them ([`crate::Retention`]).
+//! The controller trims them ([`Retention`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;

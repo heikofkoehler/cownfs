@@ -11,9 +11,10 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::ROOT_INO;
+use churnfs_object::caslog::{LogTail, Retention};
 use churnfs_object::{
     create_volume, open_volume, set_log_backend, Bucket, CasError, CasLog, EtcdCasLog, EtcdConfig,
-    LogTail, MemObjectStore, Retention, VolumeKeys,
+    MemObjectStore, VolumeKeys,
 };
 
 fn etcd() -> Option<EtcdConfig> {

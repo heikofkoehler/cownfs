@@ -623,7 +623,7 @@ mod tests {
 
     #[test]
     fn trim_logs_trims_both() {
-        use churnfs_object::Retention;
+        use churnfs_object::caslog::Retention;
         let bucket: Arc<dyn Bucket> = Arc::new(churnfs_object::MemObjectStore::new());
         let keep = Retention {
             entries: 2,

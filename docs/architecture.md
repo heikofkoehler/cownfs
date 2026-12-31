@@ -159,7 +159,9 @@ exist. For stores that cannot, the logs can live in etcd; everything else
 
 Nodes poll the `ns` and `ctl` logs. A node remembers the newest entry and asks
 only for the next number; it lists the log at start, and if it could not look
-for 12 hours. Once an hour the controller deletes old entries of these two
+for 12 hours. About once an hour it also checks that the remembered entry still
+exists, and lists the log if not: this helps when the clocks stood still, as in
+a paused virtual machine. Once an hour the controller deletes old entries of these two
 logs. The newest 100 always stay, and so does every entry until the controller
 process has known it for a day. A controller that restarts more often than once
 a day therefore never trims; the logs then grow until one runs longer.
