@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -680,20 +681,28 @@ impl crate::Bucket for S3Bucket {
                 .iter()
                 .map(|key| Ok(ObjPath::from(key.as_str())))
                 .collect();
-            let sent = self.run(
-                self.store
-                    .delete_stream(stream::iter(paths).boxed())
-                    .collect::<Vec<_>>(),
-            );
+            // The client panics if the reply names a key as failed that was
+            // not in the request.
+            let sent = catch_unwind(AssertUnwindSafe(|| {
+                self.run(
+                    self.store
+                        .delete_stream(stream::iter(paths).boxed())
+                        .collect::<Vec<_>>(),
+                )
+            }));
             let answers = match sent {
-                Ok(answers) if answers.len() == batch.len() => answers,
-                failed => {
-                    // The request as a whole failed, which is one single error.
-                    let why = match failed.map(|a| a.into_iter().find_map(Result::err)) {
-                        Ok(Some(e)) => e.to_string(),
-                        Ok(None) => "batch delete: answers are missing".to_string(),
-                        Err(e) => e.to_string(),
-                    };
+                Ok(Ok(answers)) if answers.len() == batch.len() => Ok(answers),
+                // The request as a whole failed, which is one single error.
+                Ok(Ok(answers)) => Err(match answers.into_iter().find_map(Result::err) {
+                    Some(e) => e.to_string(),
+                    None => "batch delete: answers are missing".to_string(),
+                }),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("batch delete: the reply names a key not asked for".to_string()),
+            };
+            let answers = match answers {
+                Ok(answers) => answers,
+                Err(why) => {
                     results.extend(batch.iter().map(|_| Err(io::Error::other(why.clone()))));
                     continue;
                 }
@@ -1042,6 +1051,30 @@ mod tests {
         assert_eq!(r.len(), 2500);
         for (i, r) in r.iter().enumerate() {
             assert_eq!(r.is_err(), (1000..2000).contains(&i), "{i}: {r:?}");
+        }
+    }
+
+    /// The reply names a key that is not in the request, or an empty one:
+    /// the client panics on both.
+    #[test]
+    fn delete_many_survives_a_reply_about_other_keys() {
+        const FAILED: &str = "<Code>AccessDenied</Code><Message>no</Message>";
+        for key in ["other", ""] {
+            let body =
+                format!("<DeleteResult><Error><Key>{key}</Key>{FAILED}</Error></DeleteResult>");
+            let (url, _) = stub(move |n, _| match n {
+                0 => ("200 OK".into(), body.clone()),
+                _ => (
+                    "200 OK".into(),
+                    "<DeleteResult><Deleted><Key>k0</Key></Deleted></DeleteResult>".into(),
+                ),
+            });
+            let b = connect(&url);
+            let r = b.delete_many(&keys(3));
+            assert_eq!(r.len(), 3);
+            assert!(r.iter().all(|r| r.is_err()), "{key:?}: {r:?}");
+            // The handle still works.
+            assert!(b.delete_many(&keys(3)).iter().all(|r| r.is_ok()));
         }
     }
 
