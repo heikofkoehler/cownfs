@@ -1,0 +1,253 @@
+//! Volume slots: what the server keeps per served volume.
+//!
+//! Every mode (image, read-only image, object volume, cluster node) serves
+//! its volume through a [`VolumeSlot`]. A request finds the slot by the
+//! volume uuid in its filehandle and keeps the `Arc` until the COMPOUND
+//! ends, so that filesystem, gate and write verifier always come from the
+//! same volume. A node without a volume has no slot.
+//!
+//! Lock order: the table of [`Slots`] is a leaf, never held while a slot is
+//! used; then one `VolumeSlot::fs`, then what is inside the `Fs`. Nobody
+//! locks the `fs` of two slots.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+use churnfs_core::engine::Fs;
+use churnfs_object::ObjectVolume;
+
+/// A file in any volume: inode numbers repeat between volumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FileKey {
+    pub volume: [u8; 16],
+    pub ino: u64,
+}
+
+/// One served volume. It lives as long as anyone holds the `Arc`; new
+/// requests reach it only while it is in [`Slots`]. Made by
+/// [`Shared::make_slot`](crate::server::Shared::make_slot).
+pub struct VolumeSlot {
+    /// Never changes; `fs` always has this uuid.
+    uuid: [u8; 16],
+    pub fs: RwLock<Fs>,
+    /// Write verifier (RFC 7530 §16.8.3), returned by WRITE and COMMIT.
+    /// Random per slot: a client that sees another one sends its UNSTABLE
+    /// writes again.
+    verifier: [u8; 8],
+    /// None: an image, a read-only server or a test.
+    volume: Option<Arc<ObjectVolume>>,
+    /// The gate was closed by hand (a move, or the volume is gone).
+    closed: AtomicBool,
+    /// Txg sync interval, shared by all slots of the process.
+    pub(crate) txg_interval_ms: Arc<AtomicU64>,
+}
+
+impl VolumeSlot {
+    pub(crate) fn new(
+        fs: Fs,
+        volume: Option<Arc<ObjectVolume>>,
+        txg_interval_ms: Arc<AtomicU64>,
+    ) -> Self {
+        let mut verifier = [0u8; 8];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut verifier))
+            .expect("/dev/urandom readable");
+        VolumeSlot {
+            uuid: fs.uuid(),
+            fs: RwLock::new(fs),
+            verifier,
+            volume,
+            closed: AtomicBool::new(false),
+            txg_interval_ms,
+        }
+    }
+
+    pub fn uuid(&self) -> [u8; 16] {
+        self.uuid
+    }
+
+    pub fn verifier(&self) -> [u8; 8] {
+        self.verifier
+    }
+
+    pub fn volume(&self) -> Option<&Arc<ObjectVolume>> {
+        self.volume.as_ref()
+    }
+
+    /// The key of this volume's file `ino`.
+    pub fn key(&self, ino: u64) -> FileKey {
+        FileKey {
+            volume: self.uuid,
+            ino,
+        }
+    }
+
+    /// May requests for this volume be answered now? False while an object
+    /// volume cannot confirm that it is still owned here (stale-read bound).
+    /// Clients get NFS4ERR_DELAY meanwhile.
+    pub fn serving(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst) && self.volume.as_ref().is_none_or(|v| v.serving())
+    }
+
+    pub fn close_gate(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Take back [`Self::close_gate`]. The object volume still has its say.
+    pub fn open_gate(&self) {
+        self.closed.store(false, Ordering::SeqCst);
+    }
+
+    /// Swap in a newer generation of the same volume (replica, reload).
+    /// Gives `new` back if it is another volume.
+    pub fn swap_fs(&self, new: Fs) -> Result<(), Fs> {
+        if new.uuid() != self.uuid {
+            return Err(new);
+        }
+        self.fs.write().unwrap().replace_with(new);
+        Ok(())
+    }
+}
+
+/// The volumes this process serves, by uuid.
+#[derive(Default)]
+pub struct Slots {
+    by_uuid: RwLock<HashMap<[u8; 16], Arc<VolumeSlot>>>,
+}
+
+impl Slots {
+    pub fn get(&self, uuid: &[u8; 16]) -> Option<Arc<VolumeSlot>> {
+        self.by_uuid.read().unwrap().get(uuid).cloned()
+    }
+
+    /// The single slot; None if there is none (or more than one).
+    pub fn only(&self) -> Option<Arc<VolumeSlot>> {
+        let map = self.by_uuid.read().unwrap();
+        let mut slots = map.values();
+        slots.next().filter(|_| slots.next().is_none()).cloned()
+    }
+
+    pub fn all(&self) -> Vec<Arc<VolumeSlot>> {
+        self.by_uuid.read().unwrap().values().cloned().collect()
+    }
+
+    /// Serve `slot`. Gives it back if another one is there: a process
+    /// serves one volume for now.
+    pub fn insert(&self, slot: Arc<VolumeSlot>) -> Result<(), Arc<VolumeSlot>> {
+        let mut map = self.by_uuid.write().unwrap();
+        if !map.is_empty() {
+            return Err(slot);
+        }
+        map.insert(slot.uuid, slot);
+        Ok(())
+    }
+
+    /// No new request reaches the slot after this. Those that hold it
+    /// finish; close its gate first to stop them at their next operation.
+    pub fn remove(&self, uuid: &[u8; 16]) -> Option<Arc<VolumeSlot>> {
+        self.by_uuid.write().unwrap().remove(uuid)
+    }
+
+    /// [`Self::insert`] without the limit.
+    #[cfg(test)]
+    pub(crate) fn insert_another(&self, slot: Arc<VolumeSlot>) {
+        self.by_uuid.write().unwrap().insert(slot.uuid, slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::placeholder_fs;
+
+    fn slot() -> Arc<VolumeSlot> {
+        Arc::new(VolumeSlot::new(placeholder_fs(), None, Arc::default()))
+    }
+
+    #[test]
+    fn the_table_holds_one_slot() {
+        let slots = Slots::default();
+        assert!(slots.only().is_none() && slots.all().is_empty());
+        let (a, b) = (slot(), slot());
+        assert_ne!(a.uuid(), b.uuid());
+        assert!(slots.insert(Arc::clone(&a)).is_ok());
+        let back = slots.insert(Arc::clone(&b)).err().expect("a second slot");
+        assert!(Arc::ptr_eq(&back, &b));
+        assert!(Arc::ptr_eq(&slots.only().unwrap(), &a));
+        assert!(Arc::ptr_eq(&slots.get(&a.uuid()).unwrap(), &a));
+        assert!(slots.get(&b.uuid()).is_none());
+        assert_eq!(slots.all().len(), 1);
+        assert!(slots.remove(&b.uuid()).is_none());
+        assert!(Arc::ptr_eq(&slots.remove(&a.uuid()).unwrap(), &a));
+        assert!(slots.only().is_none() && slots.get(&a.uuid()).is_none());
+        assert!(slots.insert(b).is_ok());
+    }
+
+    #[test]
+    fn only_does_not_choose() {
+        let slots = Slots::default();
+        slots.insert_another(slot());
+        slots.insert_another(slot());
+        assert!(slots.only().is_none());
+        assert_eq!(slots.all().len(), 2);
+    }
+
+    #[test]
+    fn gate_and_verifier() {
+        let (a, b) = (slot(), slot());
+        assert!(a.serving());
+        a.close_gate();
+        assert!(!a.serving() && b.serving());
+        a.open_gate();
+        assert!(a.serving());
+        assert_ne!(a.verifier(), b.verifier());
+        assert_ne!(a.verifier(), [0; 8]);
+        assert_ne!(a.key(7), b.key(7));
+        assert_eq!(a.key(7), a.key(7));
+    }
+
+    /// An object volume closes the gate too, and opening it by hand does
+    /// not overrule that.
+    #[test]
+    fn the_object_volume_has_its_say() {
+        let bucket: Arc<dyn churnfs_object::Bucket> =
+            Arc::new(churnfs_object::MemObjectStore::new());
+        let (fs, sink) = churnfs_object::create_volume(bucket, "r", "v", "n1", 1024).unwrap();
+        let s = VolumeSlot::new(fs, Some(Arc::clone(&sink)), Arc::default());
+        assert!(s.serving());
+        sink.begin_handoff("n2").unwrap();
+        assert!(!s.serving());
+        s.close_gate();
+        s.open_gate();
+        assert!(!s.serving());
+        assert!(sink.cancel_handoff());
+        assert!(s.serving());
+    }
+
+    #[test]
+    fn swap_takes_only_the_same_volume() {
+        let s = slot();
+        let gen = |s: &VolumeSlot| s.fs.read().unwrap().generation();
+        let before = gen(&s);
+        let mut other = placeholder_fs();
+        other.create(1, b"f", 0o644, 0, 0).unwrap();
+        other.commit().unwrap();
+        let uuid = other.uuid();
+        let back = s.swap_fs(other).err().expect("another volume");
+        assert_eq!(back.uuid(), uuid);
+        assert_eq!(s.fs.read().unwrap().uuid(), s.uuid());
+        assert_eq!(gen(&s), before);
+
+        // The newer generation of a volume goes in.
+        let dev = Arc::new(churnfs_object::MemObjectDevice::new(1024));
+        let old = Fs::format_on(Arc::clone(&dev) as _, 1024).unwrap();
+        let s = VolumeSlot::new(old, None, Arc::default());
+        let before = gen(&s);
+        let mut new = Fs::open_on(dev).unwrap();
+        new.create(1, b"f", 0o644, 0, 0).unwrap();
+        new.commit().unwrap();
+        assert!(s.swap_fs(new).is_ok());
+        assert!(gen(&s) > before);
+    }
+}

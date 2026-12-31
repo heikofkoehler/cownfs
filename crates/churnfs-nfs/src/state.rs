@@ -11,6 +11,7 @@ use crate::nfs4::{
     NFS4ERR_EXPIRED, NFS4ERR_GRACE, NFS4ERR_INVAL, NFS4ERR_NO_GRACE, NFS4ERR_STALE_CLIENTID,
     WRITE_LT,
 };
+use crate::slot::FileKey;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -42,7 +43,7 @@ pub struct ClientRecord {
 pub struct OpenRecord {
     pub clientid: u64,
     pub owner: Vec<u8>,
-    pub file_ino: u64,
+    pub file: FileKey,
     pub stateid: StateId,
     pub share_access: u32,
     pub share_deny: u32,
@@ -54,7 +55,7 @@ pub struct OpenRecord {
 pub struct LockRecord {
     pub clientid: u64,
     pub owner: Vec<u8>,
-    pub file_ino: u64,
+    pub file: FileKey,
     pub stateid: StateId,
     pub offset: u64,
     pub length: u64, // u64::MAX means to EOF
@@ -85,7 +86,7 @@ pub enum StateLogRecord {
     Open {
         clientid: u64,
         owner: Vec<u8>,
-        file_ino: u64,
+        file: FileKey,
         share_access: u32,
         share_deny: u32,
         stateid: StateId,
@@ -103,7 +104,7 @@ pub enum StateLogRecord {
     Lock {
         clientid: u64,
         owner: Vec<u8>,
-        file_ino: u64,
+        file: FileKey,
         offset: u64,
         length: u64,
         locktype: u32,
@@ -137,6 +138,8 @@ impl StateLogRecord {
     }
 
     /// Encode to a byte vector (simple binary format for the tail stream).
+    /// A file is only its inode number: the format does not name the volume
+    /// yet, which is right only while a process serves one.
     pub fn encode(&self) -> Vec<u8> {
         fn u64b(out: &mut Vec<u8>, v: u64) {
             out.extend_from_slice(&v.to_be_bytes());
@@ -170,7 +173,7 @@ impl StateLogRecord {
             StateLogRecord::Open {
                 clientid,
                 owner,
-                file_ino,
+                file,
                 share_access,
                 share_deny,
                 stateid,
@@ -178,7 +181,7 @@ impl StateLogRecord {
             } => {
                 u64b(&mut out, *clientid);
                 bytes(&mut out, owner);
-                u64b(&mut out, *file_ino);
+                u64b(&mut out, file.ino);
                 u32b(&mut out, *share_access);
                 u32b(&mut out, *share_deny);
                 sid(&mut out, stateid);
@@ -201,7 +204,7 @@ impl StateLogRecord {
             StateLogRecord::Lock {
                 clientid,
                 owner,
-                file_ino,
+                file,
                 offset,
                 length,
                 locktype,
@@ -210,7 +213,7 @@ impl StateLogRecord {
             } => {
                 u64b(&mut out, *clientid);
                 bytes(&mut out, owner);
-                u64b(&mut out, *file_ino);
+                u64b(&mut out, file.ino);
                 u64b(&mut out, *offset);
                 u64b(&mut out, *length);
                 u32b(&mut out, *locktype);
@@ -232,8 +235,9 @@ impl StateLogRecord {
         out
     }
 
-    /// Decode from a byte slice. Returns (record, bytes_consumed).
-    pub fn decode(buf: &[u8]) -> Option<(Self, usize)> {
+    /// Decode from a byte slice. `volume`: the volume the files are in.
+    /// Returns (record, bytes_consumed).
+    pub fn decode(buf: &[u8], volume: [u8; 16]) -> Option<(Self, usize)> {
         if buf.is_empty() {
             return None;
         }
@@ -297,7 +301,10 @@ impl StateLogRecord {
             3 => {
                 let clientid = u64b(buf, &mut pos)?;
                 let owner = bytes(buf, &mut pos)?;
-                let file_ino = u64b(buf, &mut pos)?;
+                let file = FileKey {
+                    volume,
+                    ino: u64b(buf, &mut pos)?,
+                };
                 let share_access = u32b(buf, &mut pos)?;
                 let share_deny = u32b(buf, &mut pos)?;
                 let stateid = sid(buf, &mut pos)?;
@@ -305,7 +312,7 @@ impl StateLogRecord {
                 StateLogRecord::Open {
                     clientid,
                     owner,
-                    file_ino,
+                    file,
                     share_access,
                     share_deny,
                     stateid,
@@ -331,7 +338,10 @@ impl StateLogRecord {
             6 => {
                 let clientid = u64b(buf, &mut pos)?;
                 let owner = bytes(buf, &mut pos)?;
-                let file_ino = u64b(buf, &mut pos)?;
+                let file = FileKey {
+                    volume,
+                    ino: u64b(buf, &mut pos)?,
+                };
                 let offset = u64b(buf, &mut pos)?;
                 let length = u64b(buf, &mut pos)?;
                 let locktype = u32b(buf, &mut pos)?;
@@ -340,7 +350,7 @@ impl StateLogRecord {
                 StateLogRecord::Lock {
                     clientid,
                     owner,
-                    file_ino,
+                    file,
                     offset,
                     length,
                     locktype,
@@ -610,7 +620,7 @@ impl StateManager {
             StateLogRecord::Open {
                 clientid,
                 owner,
-                file_ino,
+                file,
                 share_access,
                 share_deny,
                 stateid,
@@ -623,7 +633,7 @@ impl StateManager {
                     OpenRecord {
                         clientid: *clientid,
                         owner: owner.clone(),
-                        file_ino: *file_ino,
+                        file: *file,
                         stateid: stateid.clone(),
                         share_access: *share_access,
                         share_deny: *share_deny,
@@ -665,7 +675,7 @@ impl StateManager {
             StateLogRecord::Lock {
                 clientid,
                 owner,
-                file_ino,
+                file,
                 offset,
                 length,
                 locktype,
@@ -679,7 +689,7 @@ impl StateManager {
                     LockRecord {
                         clientid: *clientid,
                         owner: owner.clone(),
-                        file_ino: *file_ino,
+                        file: *file,
                         stateid: stateid.clone(),
                         offset: *offset,
                         length: *length,
@@ -1014,14 +1024,14 @@ impl StateManager {
         seqid: u32,
         clientid: u64,
         owner: Vec<u8>,
-        file_ino: u64,
+        file: FileKey,
         share_access: u32,
         share_deny: u32,
         reclaim: bool,
     ) -> Result<OpenRecord, NfsError> {
         self.check_open(clientid, reclaim)?;
         let rec = if reclaim {
-            self.insert_open(seqid, clientid, owner, file_ino, share_access, share_deny)
+            self.insert_open(seqid, clientid, owner, file, share_access, share_deny)
         } else {
             // Serialize conflict-check+insert vs other open()/lock() calls.
             // Lock ordering: conflict -> bucket.
@@ -1031,7 +1041,7 @@ impl StateManager {
             for bucket in &self.buckets {
                 let b = bucket.lock().unwrap();
                 for o in b.opens.values() {
-                    if o.file_ino != file_ino || o.clientid == clientid {
+                    if o.file != file || o.clientid == clientid {
                         continue;
                     }
                     // If existing denies what we want, or we deny what existing has.
@@ -1048,7 +1058,7 @@ impl StateManager {
                 seqid,
                 clientid,
                 owner,
-                file_ino,
+                file,
                 share_access,
                 share_deny,
             )
@@ -1056,7 +1066,7 @@ impl StateManager {
         self.log_append(StateLogRecord::Open {
             clientid: rec.clientid,
             owner: rec.owner.clone(),
-            file_ino: rec.file_ino,
+            file: rec.file,
             share_access: rec.share_access,
             share_deny: rec.share_deny,
             stateid: rec.stateid.clone(),
@@ -1074,7 +1084,7 @@ impl StateManager {
         seqid: u32,
         clientid: u64,
         owner: Vec<u8>,
-        file_ino: u64,
+        file: FileKey,
         share_access: u32,
         share_deny: u32,
     ) -> OpenRecord {
@@ -1083,7 +1093,7 @@ impl StateManager {
         // (upgrade) instead of creating a duplicate. Accept any seqid for
         // the upgrade to be lenient with client seqid tracking.
         if let Some(existing) = b.opens.get_mut(&key) {
-            if existing.file_ino == file_ino {
+            if existing.file == file {
                 existing.share_access |= share_access;
                 existing.share_deny |= share_deny;
                 existing.seqid = seqid;
@@ -1097,7 +1107,7 @@ impl StateManager {
         let rec = OpenRecord {
             clientid,
             owner,
-            file_ino,
+            file,
             stateid,
             share_access,
             share_deny,
@@ -1115,7 +1125,7 @@ impl StateManager {
         seqid: u32,
         clientid: u64,
         owner: Vec<u8>,
-        file_ino: u64,
+        file: FileKey,
         share_access: u32,
         share_deny: u32,
     ) -> OpenRecord {
@@ -1125,7 +1135,7 @@ impl StateManager {
             seqid,
             clientid,
             owner,
-            file_ino,
+            file,
             share_access,
             share_deny,
         )
@@ -1261,7 +1271,7 @@ impl StateManager {
         &self,
         clientid: u64,
         lock_owner: Vec<u8>,
-        file_ino: u64,
+        file: FileKey,
         locktype: u32,
         offset: u64,
         length: u64,
@@ -1278,7 +1288,7 @@ impl StateManager {
             let rec = LockRecord {
                 clientid,
                 owner: lock_owner.clone(),
-                file_ino,
+                file,
                 stateid,
                 offset,
                 length,
@@ -1303,7 +1313,7 @@ impl StateManager {
             for bucket in &self.buckets {
                 let b = bucket.lock().unwrap();
                 for l in b.locks.values() {
-                    if l.file_ino != file_ino {
+                    if l.file != file {
                         continue;
                     }
                     // Same owner: allow (it's an upgrade/downgrade or overlapping).
@@ -1332,7 +1342,7 @@ impl StateManager {
             let rec = LockRecord {
                 clientid,
                 owner: lock_owner.clone(),
-                file_ino,
+                file,
                 stateid,
                 offset,
                 length,
@@ -1346,7 +1356,7 @@ impl StateManager {
         self.log_append(StateLogRecord::Lock {
             clientid: rec.clientid,
             owner: rec.owner.clone(),
-            file_ino: rec.file_ino,
+            file: rec.file,
             offset: rec.offset,
             length: rec.length,
             locktype: rec.locktype,
@@ -1469,7 +1479,7 @@ impl StateManager {
                 rest.push(StateLogRecord::Open {
                     clientid: o.clientid,
                     owner: o.owner.clone(),
-                    file_ino: o.file_ino,
+                    file: o.file,
                     share_access: o.share_access,
                     share_deny: o.share_deny,
                     stateid: o.stateid.clone(),
@@ -1480,7 +1490,7 @@ impl StateManager {
                 rest.push(StateLogRecord::Lock {
                     clientid: l.clientid,
                     owner: l.owner.clone(),
-                    file_ino: l.file_ino,
+                    file: l.file,
                     offset: l.offset,
                     length: l.length,
                     locktype: l.locktype,
@@ -1545,6 +1555,13 @@ fn ranges_overlap(off1: u64, len1: u64, off2: u64, len2: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(ino: u64) -> FileKey {
+        FileKey {
+            volume: [9; 16],
+            ino,
+        }
+    }
     use std::time::Duration;
 
     #[test]
@@ -1553,7 +1570,8 @@ mod tests {
         let (cid, _) = sm.setclientid([1u8; 8], b"test".to_vec()).unwrap();
         assert!(sm.confirm(cid, [1u8; 8]));
         // Create an open.
-        sm.open(1, cid, b"owner".to_vec(), 1, 3, 0, false).unwrap();
+        sm.open(1, cid, b"owner".to_vec(), key(1), 3, 0, false)
+            .unwrap();
         assert!(sm.client_has_state(cid));
         // Wait for lease to expire.
         std::thread::sleep(Duration::from_millis(150));
@@ -1561,7 +1579,9 @@ mod tests {
         // State should be gone.
         assert!(!sm.client_has_state(cid));
         // Open should fail with stale clientid.
-        assert!(sm.open(1, cid, b"owner2".to_vec(), 1, 3, 0, false).is_err());
+        assert!(sm
+            .open(1, cid, b"owner2".to_vec(), key(1), 3, 0, false)
+            .is_err());
     }
 
     #[test]
@@ -1572,9 +1592,10 @@ mod tests {
         sm.confirm(cid1, [1u8; 8]);
         sm.confirm(cid2, [2u8; 8]);
         // c1 opens with DENY_WRITE.
-        sm.open(1, cid1, b"o1".to_vec(), 1, 3, 2, false).unwrap();
+        sm.open(1, cid1, b"o1".to_vec(), key(1), 3, 2, false)
+            .unwrap();
         // c2 tries to open for WRITE — should be denied.
-        let res = sm.open(1, cid2, b"o2".to_vec(), 1, 2, 0, false);
+        let res = sm.open(1, cid2, b"o2".to_vec(), key(1), 2, 0, false);
         assert!(res.is_err());
     }
 
@@ -1585,13 +1606,17 @@ mod tests {
         let (cid2, _) = sm.setclientid([2u8; 8], b"c2".to_vec()).unwrap();
         sm.confirm(cid1, [1u8; 8]);
         sm.confirm(cid2, [2u8; 8]);
-        let o1 = sm.open(1, cid1, b"o1".to_vec(), 1, 3, 0, false).unwrap();
-        let o2 = sm.open(1, cid2, b"o2".to_vec(), 1, 3, 0, false).unwrap();
+        let o1 = sm
+            .open(1, cid1, b"o1".to_vec(), key(1), 3, 0, false)
+            .unwrap();
+        let o2 = sm
+            .open(1, cid2, b"o2".to_vec(), key(1), 3, 0, false)
+            .unwrap();
         // c1 locks [0,1000) WRITE.
         sm.lock(
             cid1,
             b"l1".to_vec(),
-            1,
+            key(1),
             2,
             0,
             1000,
@@ -1603,7 +1628,7 @@ mod tests {
         let res = sm.lock(
             cid2,
             b"l2".to_vec(),
-            1,
+            key(1),
             2,
             500,
             1000,
@@ -1615,7 +1640,7 @@ mod tests {
         sm.lock(
             cid2,
             b"l2".to_vec(),
-            1,
+            key(1),
             2,
             2000,
             1000,
@@ -1636,7 +1661,7 @@ mod tests {
         sm.apply_record(&StateLogRecord::Lock {
             clientid: holder,
             owner: b"l1".to_vec(),
-            file_ino: 1,
+            file: key(1),
             offset: 0,
             length: 1000,
             locktype: 4,
@@ -1644,7 +1669,7 @@ mod tests {
             seqid: 0,
         });
         let err = sm
-            .lock(cid, b"l2".to_vec(), 1, 1, 500, 1000, None, false)
+            .lock(cid, b"l2".to_vec(), key(1), 1, 500, 1000, None, false)
             .unwrap_err();
         assert_eq!(
             err,
@@ -1710,7 +1735,9 @@ mod tests {
         let sm = StateManager::with_server_id(42);
         let (cid, _) = sm.setclientid([1u8; 8], b"c1".to_vec()).unwrap();
         sm.confirm(cid, [1u8; 8]);
-        let o = sm.open(1, cid, b"o1".to_vec(), 1, 3, 0, false).unwrap();
+        let o = sm
+            .open(1, cid, b"o1".to_vec(), key(1), 3, 0, false)
+            .unwrap();
         assert_eq!(StateManager::stateid_server_id(&o.stateid), 42);
         assert!(sm.owns_stateid(&o.stateid));
         // A stateid from another server is not ours.
@@ -1729,8 +1756,12 @@ mod tests {
         let (cid2, _) = boot2.setclientid([1u8; 8], b"c".to_vec()).unwrap();
         boot1.confirm(cid1, [1u8; 8]);
         boot2.confirm(cid2, [1u8; 8]);
-        let o1 = boot1.open(1, cid1, b"o".to_vec(), 1, 3, 0, false).unwrap();
-        let o2 = boot2.open(1, cid2, b"o".to_vec(), 1, 3, 0, false).unwrap();
+        let o1 = boot1
+            .open(1, cid1, b"o".to_vec(), key(1), 3, 0, false)
+            .unwrap();
+        let o2 = boot2
+            .open(1, cid2, b"o".to_vec(), key(1), 3, 0, false)
+            .unwrap();
         assert_ne!(
             StateManager::stateid_boot_gen(&o1.stateid),
             StateManager::stateid_boot_gen(&o2.stateid),
@@ -1783,7 +1814,7 @@ mod tests {
                             1,
                             cid,
                             format!("owner-{j}").into_bytes(),
-                            1000 + j,
+                            key(1000 + j),
                             3,
                             0,
                             false,
@@ -1821,7 +1852,7 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 // OPEN for WRITE with DENY_WRITE: conflicts with any writer.
-                sm.open(1, cid, b"o".to_vec(), 777, 2, 2, false)
+                sm.open(1, cid, b"o".to_vec(), key(777), 2, 2, false)
             }));
         }
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
@@ -1839,7 +1870,9 @@ mod tests {
         let sm = StateManager::with_lease(Duration::from_secs(3600));
         let (cid1, _) = sm.setclientid([1u8; 8], b"cli".to_vec()).unwrap();
         sm.confirm(cid1, [1u8; 8]);
-        let rec = sm.open(1, cid1, b"o".to_vec(), 5, 3, 0, false).unwrap();
+        let rec = sm
+            .open(1, cid1, b"o".to_vec(), key(5), 3, 0, false)
+            .unwrap();
         assert!(sm.client_has_state(cid1));
         let (cid2, _) = sm.setclientid([2u8; 8], b"cli".to_vec()).unwrap();
         assert_eq!(cid1, cid2);
@@ -1863,8 +1896,8 @@ mod tests {
         assert!(sm.in_grace());
         let cid = confirmed_client(&sm, b"c1");
         // Reclaim during grace: granted.
-        let rec = sm.open(1, cid, b"o".to_vec(), 7, 3, 0, true).unwrap();
-        assert_eq!(rec.file_ino, 7);
+        let rec = sm.open(1, cid, b"o".to_vec(), key(7), 3, 0, true).unwrap();
+        assert_eq!(rec.file, key(7));
         assert!(sm.client_has_state(cid));
     }
 
@@ -1873,7 +1906,9 @@ mod tests {
         let sm = StateManager::new();
         sm.enter_grace_period();
         let cid = confirmed_client(&sm, b"c1");
-        let err = sm.open(1, cid, b"o".to_vec(), 7, 3, 0, false).unwrap_err();
+        let err = sm
+            .open(1, cid, b"o".to_vec(), key(7), 3, 0, false)
+            .unwrap_err();
         assert_eq!(err, NfsError::Status(NFS4ERR_GRACE));
     }
 
@@ -1882,7 +1917,9 @@ mod tests {
         let sm = StateManager::new();
         assert!(!sm.in_grace());
         let cid = confirmed_client(&sm, b"c1");
-        let err = sm.open(1, cid, b"o".to_vec(), 7, 3, 0, true).unwrap_err();
+        let err = sm
+            .open(1, cid, b"o".to_vec(), key(7), 3, 0, true)
+            .unwrap_err();
         assert_eq!(err, NfsError::Status(NFS4ERR_NO_GRACE));
     }
 
@@ -1891,12 +1928,14 @@ mod tests {
         let sm = StateManager::new();
         sm.enter_grace_period_for(Duration::from_millis(50));
         let cid = confirmed_client(&sm, b"c1");
-        assert!(sm.open(1, cid, b"o".to_vec(), 7, 3, 0, false).is_err());
+        assert!(sm.open(1, cid, b"o".to_vec(), key(7), 3, 0, false).is_err());
         std::thread::sleep(Duration::from_millis(80));
         assert!(!sm.in_grace());
         // Grace over: normal open works, reclaim is rejected.
-        sm.open(1, cid, b"o".to_vec(), 7, 3, 0, false).unwrap();
-        let err = sm.open(1, cid, b"o2".to_vec(), 8, 3, 0, true).unwrap_err();
+        sm.open(1, cid, b"o".to_vec(), key(7), 3, 0, false).unwrap();
+        let err = sm
+            .open(1, cid, b"o2".to_vec(), key(8), 3, 0, true)
+            .unwrap_err();
         assert_eq!(err, NfsError::Status(NFS4ERR_NO_GRACE));
     }
 
@@ -1908,8 +1947,10 @@ mod tests {
         sm.enter_grace_period();
         let cid1 = confirmed_client(&sm, b"c1");
         let cid2 = confirmed_client(&sm, b"c2");
-        sm.open(1, cid1, b"o1".to_vec(), 7, 2, 2, true).unwrap();
-        sm.open(1, cid2, b"o2".to_vec(), 7, 2, 2, true).unwrap();
+        sm.open(1, cid1, b"o1".to_vec(), key(7), 2, 2, true)
+            .unwrap();
+        sm.open(1, cid2, b"o2".to_vec(), key(7), 2, 2, true)
+            .unwrap();
     }
 
     #[test]
@@ -1919,17 +1960,17 @@ mod tests {
         let cid = confirmed_client(&sm, b"c1");
         // Reclaim lock during grace: granted without open_stateid validation
         // (pre-restart stateids are unresolvable).
-        sm.lock(cid, b"l".to_vec(), 7, 2, 0, 100, None, true)
+        sm.lock(cid, b"l".to_vec(), key(7), 2, 0, 100, None, true)
             .unwrap();
         // New lock during grace: rejected.
         let err = sm
-            .lock(cid, b"l2".to_vec(), 7, 2, 200, 100, None, false)
+            .lock(cid, b"l2".to_vec(), key(7), 2, 200, 100, None, false)
             .unwrap_err();
         assert_eq!(err, NfsError::Status(NFS4ERR_GRACE));
         sm.exit_grace_period();
         // Reclaim after grace: rejected.
         let err = sm
-            .lock(cid, b"l3".to_vec(), 7, 2, 300, 100, None, true)
+            .lock(cid, b"l3".to_vec(), key(7), 2, 300, 100, None, true)
             .unwrap_err();
         assert_eq!(err, NfsError::Status(NFS4ERR_NO_GRACE));
     }
@@ -1978,7 +2019,7 @@ mod tests {
         let a = StateManager::with_server_id(11);
         let (cid, _) = a.setclientid([1; 8], b"c1".to_vec()).unwrap();
         assert!(a.confirm(cid, [1; 8]));
-        let o = a.open(0, cid, b"o".to_vec(), 42, 3, 0, false).unwrap();
+        let o = a.open(0, cid, b"o".to_vec(), key(42), 3, 0, false).unwrap();
         let recs = a.export_records();
         assert_eq!(recs.len(), 2);
 
@@ -1988,11 +2029,85 @@ mod tests {
         assert_eq!(b.import_records(&recs), 2);
         assert!(b.renew(cid), "imported client known");
         assert!(b.renew(own), "own client kept");
-        assert_eq!(b.find_open(&o.stateid).map(|r| r.file_ino), Some(42));
+        assert_eq!(b.find_open(&o.stateid).map(|r| r.file), Some(key(42)));
         b.close(&o.stateid, 1).unwrap();
         // Removing the imported client leaves the other's name alone.
         b.apply_record(&StateLogRecord::ClientExpired { clientid: cid });
         let (again, _) = b.setclientid([2; 8], b"c1".to_vec()).unwrap();
         assert_eq!(again, own);
+    }
+
+    /// Inode numbers repeat between volumes: opens and locks conflict only
+    /// within one.
+    #[test]
+    fn volumes_do_not_conflict() {
+        let sm = StateManager::new();
+        let client = |n: u8| {
+            let (id, _) = sm.setclientid([n; 8], vec![n]).unwrap();
+            sm.confirm(id, [n; 8]);
+            id
+        };
+        let (c1, c2) = (client(1), client(2));
+        let (x, y) = (
+            key(7),
+            FileKey {
+                volume: [8; 16],
+                ino: 7,
+            },
+        );
+        // c1 has X/7 open and denies everybody else everything.
+        sm.open(1, c1, b"o".to_vec(), x, 3, 3, false).unwrap();
+        assert!(sm.open(1, c2, b"o".to_vec(), x, 1, 0, false).is_err());
+        sm.open(1, c2, b"o".to_vec(), y, 3, 3, false).unwrap();
+        sm.lock(c1, b"l".to_vec(), x, WRITE_LT, 0, 100, None, false)
+            .unwrap();
+        let denied = sm.lock(c2, b"l".to_vec(), x, WRITE_LT, 0, 100, None, false);
+        assert!(matches!(denied, Err(NfsError::LockDenied(_))));
+        sm.lock(c2, b"l".to_vec(), y, WRITE_LT, 0, 100, None, false)
+            .unwrap();
+    }
+
+    /// The WAL, the tail stream and the state a move hands over hold these
+    /// bytes, written down before records had a [`FileKey`].
+    #[test]
+    fn record_bytes_do_not_name_the_volume() {
+        let sid = StateId {
+            seqid: 0x01020304,
+            other: *b"abcdefghijkl",
+        };
+        let volume = [9; 16];
+        let open = StateLogRecord::Open {
+            clientid: 0x1122334455667788,
+            owner: b"own".to_vec(),
+            file: key(0x99aabbccddeeff00),
+            share_access: 3,
+            share_deny: 2,
+            stateid: sid.clone(),
+            seqid: 5,
+        };
+        let lock = StateLogRecord::Lock {
+            clientid: 0x1122334455667788,
+            owner: b"own".to_vec(),
+            file: key(0x99aabbccddeeff00),
+            offset: 16,
+            length: u64::MAX,
+            locktype: 2,
+            stateid: sid,
+            seqid: 5,
+        };
+        let open_bytes: &[u8] = b"\x03\x11\x22\x33\x44\x55\x66\x77\x88\
+            \0\0\0\x03own\x99\xaa\xbb\xcc\xdd\xee\xff\0\
+            \0\0\0\x03\0\0\0\x02\x01\x02\x03\x04abcdefghijkl\0\0\0\x05";
+        let lock_bytes: &[u8] = b"\x06\x11\x22\x33\x44\x55\x66\x77\x88\
+            \0\0\0\x03own\x99\xaa\xbb\xcc\xdd\xee\xff\0\
+            \0\0\0\0\0\0\0\x10\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\x02\
+            \x01\x02\x03\x04abcdefghijkl\0\0\0\x05";
+        for (rec, bytes) in [(open, open_bytes), (lock, lock_bytes)] {
+            assert_eq!(rec.encode(), bytes);
+            // Decoding adds the volume the reader names.
+            let (back, used) = StateLogRecord::decode(bytes, volume).unwrap();
+            assert_eq!(used, bytes.len());
+            assert_eq!(format!("{back:?}"), format!("{rec:?}"));
+        }
     }
 }

@@ -42,7 +42,7 @@ impl Session {
         // The commit must fall inside an outstanding, non-recalled layout.
         {
             let layouts = self.shared.layouts.lock().unwrap();
-            match layouts.find(&sessionid, ino, offset, length) {
+            match layouts.find(&sessionid, self.key(ino), offset, length) {
                 None => return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_BADSESSION),
                 Some(l) if l.recalled => {
                     return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_RECALLCONFLICT)
@@ -52,7 +52,7 @@ impl Session {
         }
         // Verify each block from the DS and write it into the CoW file.
         // Blocks are in offset order, 4KiB each.
-        let mut fs = self.shared.fs.write().unwrap();
+        let mut fs = self.fs_mut();
         let inode = match self.check_write(&fs, ino) {
             Ok(i) => i,
             Err(st) => return OpResult::err(OP_LAYOUTCOMMIT, st),
@@ -278,9 +278,9 @@ impl Session {
         let mut w = Writer::new();
         w.u32(data.len() as u32);
         w.u32(committed);
-        // R2: return the server boot verifier (RFC 7530 §16.8.3). Clients
+        // R2: return the volume's write verifier (RFC 7530 §16.8.3). Clients
         // compare WRITE and COMMIT verifiers to detect server restart.
-        w.opaque_fixed(&self.shared.boot_verifier);
+        w.opaque_fixed(&self.slot().verifier());
         OpResult::ok(OP_WRITE, w.into_bytes())
     }
 }

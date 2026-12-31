@@ -22,7 +22,7 @@ fn r2_boot_verifier_changes_on_restart() {
     // the image before the second can open it.
     let fs1 = Fs::open(&img).unwrap();
     let shared1 = Shared::new(fs1);
-    let v1 = shared1.boot_verifier;
+    let v1 = shared1.slot().verifier();
     assert!(
         shared1.close(std::time::Duration::from_secs(10)),
         "first server did not release the image"
@@ -30,7 +30,7 @@ fn r2_boot_verifier_changes_on_restart() {
 
     let fs2 = Fs::open(&img).unwrap();
     let shared2 = Shared::new(fs2);
-    let v2 = shared2.boot_verifier;
+    let v2 = shared2.slot().verifier();
 
     // Verifiers must differ (random per boot). With the bug, both are zeros.
     assert_ne!(v1, v2, "R2: boot verifier must change on restart");

@@ -64,7 +64,7 @@ impl T {
 
     /// Prepare something in the engine, past all checks.
     fn setup<R>(&self, f: impl FnOnce(&mut Fs) -> R) -> R {
-        f(&mut self.srv.shared.fs.write().unwrap())
+        f(&mut self.srv.shared.slot().fs.write().unwrap())
     }
 
     /// A file of 1000:3000 with some data.

@@ -98,7 +98,8 @@ impl StateWal {
     /// Replay the WAL into `state`. Returns the number of records applied.
     /// The caller must have already set the server_id/boot_gen on `state`
     /// (from the WAL header) so applied records land under the right identity.
-    pub fn replay(path: &Path, state: &StateManager) -> std::io::Result<usize> {
+    /// The WAL does not name the volume its files are in: `volume` does.
+    pub fn replay(path: &Path, state: &StateManager, volume: [u8; 16]) -> std::io::Result<usize> {
         let mut file = File::open(path)?;
         let len = file.metadata()?.len();
         if len < WAL_HEADER_LEN as u64 {
@@ -119,7 +120,7 @@ impl StateWal {
             let rec_len = u32::from_be_bytes(len_buf) as usize;
             let mut rec_buf = vec![0u8; rec_len];
             file.read_exact(&mut rec_buf)?;
-            if let Some((record, _)) = StateLogRecord::decode(&rec_buf) {
+            if let Some((record, _)) = StateLogRecord::decode(&rec_buf, volume) {
                 state.apply_record(&record);
                 count += 1;
             }
@@ -168,7 +169,7 @@ mod tests {
 
         // Replay into a fresh StateManager.
         let sm2 = StateManager::with_server_id(42);
-        let n = StateWal::replay(&path, &sm2).unwrap();
+        let n = StateWal::replay(&path, &sm2, [9; 16]).unwrap();
         assert_eq!(n, 1);
         assert_eq!(sm2.client_count(), 1);
 

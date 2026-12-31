@@ -109,7 +109,8 @@ fn answers(addr: SocketAddr) -> bool {
 
 /// A file made in the engine, past all checks.
 fn file(srv: &TestServer, name: &str, mode: u32, uid: u32, gid: u32) -> u64 {
-    let mut fs = srv.shared.fs.write().unwrap();
+    let slot = srv.shared.slot();
+    let mut fs = slot.fs.write().unwrap();
     let ino = fs
         .create(ROOT_INO, name.as_bytes(), mode, uid, gid)
         .unwrap();
@@ -118,7 +119,7 @@ fn file(srv: &TestServer, name: &str, mode: u32, uid: u32, gid: u32) -> u64 {
 }
 
 fn owner(srv: &TestServer, ino: u64) -> (u32, u32) {
-    let inode = srv.shared.fs.read().unwrap().getattr(ino).unwrap();
+    let inode = srv.shared.slot().fs.read().unwrap().getattr(ino).unwrap();
     (inode.uid, inode.gid)
 }
 
@@ -265,7 +266,7 @@ fn a_read_only_client_reads_and_changes_nothing() {
             let reclaim = |o: &mut Ops| o.open_reclaim(id, b"o4", 3);
             assert_eq!(call(&mut c, &srv, f, reclaim).0, ROFS);
             assert_eq!(
-                srv.shared.fs.read().unwrap().read(f, 0, 9).unwrap(),
+                srv.shared.slot().fs.read().unwrap().read(f, 0, 9).unwrap(),
                 b"data"
             );
             assert_eq!(c.readdir_all(&srv.uuid, ROOT_INO, 4096, &[]).len(), 1);
@@ -277,6 +278,7 @@ fn a_read_only_client_reads_and_changes_nothing() {
 fn squashed_root_is_nobody() {
     let srv = spawn_concurrent_server(1024);
     srv.shared
+        .slot()
         .fs
         .write()
         .unwrap()

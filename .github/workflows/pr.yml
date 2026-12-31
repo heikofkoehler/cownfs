@@ -89,6 +89,6 @@ jobs:
           cargo test -p churnfs-object --test conformance --test manifest_log
           --test segment_device --test volume --test e2e
           --test gc --test replica --test compaction --test etcd
-          --test ownership
+          --test ownership --test sparse_files
       # Single node on a bucket + commit race, through the binaries.
       - run: cargo test -p churnfs-nfs --test p70_object_volume_server

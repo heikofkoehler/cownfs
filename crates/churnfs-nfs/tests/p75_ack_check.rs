@@ -89,7 +89,7 @@ fn start(ctx: &Arc<Ctx>, world: &Arc<World>, n: u64, owner: Owner, eager: bool) 
             })
         })
         .collect();
-    let (l, fs) = (Arc::clone(&life), Arc::clone(&srv.shared.fs));
+    let (l, slot) = (Arc::clone(&life), srv.shared.slot());
     let faulty = Arc::clone(&net);
     threads.push(std::thread::spawn(move || {
         let mut rng = Rng::new(l.ctx.seed, n, 100);
@@ -97,7 +97,7 @@ fn start(ctx: &Arc<Ctx>, world: &Arc<World>, n: u64, owner: Owner, eager: bool) 
             {
                 let _faults = l.faults.lock().unwrap();
                 if let Some(point) = arm(&l, &faulty, &mut rng) {
-                    fs.write().unwrap().set_fault_point(point);
+                    slot.fs.write().unwrap().set_fault_point(point);
                 }
             }
             rng.sleep_up_to(Duration::from_millis(100));
@@ -118,7 +118,13 @@ fn recovers(run: &Running, dir: u64) {
     let who = "recovery";
     let _faults = life.faults.lock().unwrap();
     run.net.heal();
-    run.srv.shared.fs.write().unwrap().clear_fault_point();
+    run.srv
+        .shared
+        .slot()
+        .fs
+        .write()
+        .unwrap()
+        .clear_fault_point();
     life.ctx.event(life.n, who, "no faults now");
     let mut nfs = NfsClient::connect(&life.addr);
     let mut commit = || {

@@ -15,6 +15,7 @@ pub mod referrals;
 pub mod rpc;
 pub mod server;
 pub mod sessions;
+pub mod slot;
 pub mod snapshot_sched;
 pub mod state;
 pub mod state_log;

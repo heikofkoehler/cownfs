@@ -218,13 +218,13 @@ impl Session {
             Fh::Live(ino) => ino,
             Fh::SnapshotsDir => return OpResult::err(OP_OPEN, NFS4ERR_ISDIR),
         };
-        self.cfh = Some(file);
+        self.move_fh(file);
         // P6: create real open state with share reservation checking.
         let open_rec = match self.shared.state.open(
             seqid,
             clientid,
             owner.to_vec(),
-            state_ino,
+            self.key(state_ino),
             share_access,
             share_deny,
             false,
@@ -290,7 +290,7 @@ impl Session {
             seqid,
             clientid,
             owner.to_vec(),
-            file_ino,
+            self.key(file_ino),
             share_access,
             share_deny,
             true,
@@ -392,7 +392,7 @@ impl Session {
         match self.shared.state.lock(
             clientid,
             lock_owner_bytes.to_vec(),
-            file_ino,
+            self.key(file_ino),
             locktype,
             offset,
             length,

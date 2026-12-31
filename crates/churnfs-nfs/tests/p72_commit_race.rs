@@ -114,7 +114,7 @@ fn serve(mut fs: Fs, n: usize) -> (TestServer, Vec<u64>) {
 }
 
 fn sync_count(srv: &TestServer) -> u64 {
-    srv.shared.fs.read().unwrap().sync_count()
+    srv.shared.slot().fs.read().unwrap().sync_count()
 }
 
 /// Put the background sync thread to sleep so the test can play its role.
@@ -122,7 +122,7 @@ fn sync_count(srv: &TestServer) -> u64 {
 fn park(srv: &TestServer) {
     srv.shared.set_txg_interval_ms(3_600_000);
     let before = sync_count(srv);
-    srv.shared.fs.read().unwrap().mark_txg_dirty();
+    srv.shared.slot().fs.read().unwrap().mark_txg_dirty();
     // A cycle that ends after the store above is the thread's last one. No
     // cycle within 2 s: the thread was already asleep.
     let start = Instant::now();
@@ -151,7 +151,8 @@ fn commit_during_background_commit((storage, fs): (Storage, Fs)) {
     let (a, b) = (inos[0], inos[1]);
     let (addr, uuid) = (srv.addr, srv.uuid);
     park(&srv);
-    let fs = &srv.shared.fs;
+    let slot = srv.shared.slot();
+    let fs = &slot.fs;
     let coord = fs.read().unwrap().txg();
     let count = sync_count(&srv);
 
@@ -282,7 +283,7 @@ fn commits_with_direct_commits((storage, fs): (Storage, Fs)) {
         let direct = s.spawn(|| {
             let mut failed = Vec::new();
             while !done.load(Ordering::Relaxed) {
-                if let Err(e) = srv.shared.fs.write().unwrap().commit() {
+                if let Err(e) = srv.shared.slot().fs.write().unwrap().commit() {
                     failed.push(format!("{e:?}"));
                 }
                 std::thread::sleep(Duration::from_micros(200));

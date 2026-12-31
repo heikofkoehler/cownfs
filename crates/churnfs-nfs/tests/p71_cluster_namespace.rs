@@ -164,7 +164,7 @@ fn read_file(addr: &SocketAddr, uuid: &[u8; 16], name: &[u8]) -> Vec<u8> {
     c.read_all(uuid, fh.inode, 1 << 16)
 }
 
-/// The server's exit hook is set on the placeholder; it must still be there
+/// The server's exit hook is set before the node has a volume; it must hold
 /// for the volume the node acquires later.
 #[test]
 fn half_applied_hook_survives_the_takeover() {
@@ -179,16 +179,13 @@ fn half_applied_hook_survives_the_takeover() {
     let n1 = Node::start(&bucket, "n1");
     let failed = Arc::new(Mutex::new(Vec::new()));
     let f = Arc::clone(&failed);
-    n1.shared
-        .fs
-        .write()
-        .unwrap()
-        .set_on_failed(Arc::new(move |e: &str| {
-            f.lock().unwrap().push(e.to_string())
-        }));
+    n1.shared.set_on_half_applied(Arc::new(move |e: &str| {
+        f.lock().unwrap().push(e.to_string())
+    }));
     rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
 
-    let mut fs = n1.shared.fs.write().unwrap();
+    let slot = n1.shared.slot();
+    let mut fs = slot.fs.write().unwrap();
     // Have every tree cached, so that only file data is still read.
     assert_eq!(fs.read(ino, 0, 1).unwrap(), [1]);
     assert!(fs.snapshot_list().unwrap().is_empty());
@@ -536,14 +533,16 @@ fn move_after_a_failed_upload(newer_file: bool) {
     n1.agent.request_move("va", "n2").unwrap();
 
     let create = |name: &[u8]| {
-        let mut fs = n1.shared.fs.write().unwrap();
+        let slot = n1.shared.slot();
+        let mut fs = slot.fs.write().unwrap();
         let ino = fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
         fs.write(ino, 0, name).unwrap();
     };
     create(b"early");
     store.fail_creates_after(0);
     {
-        let fs = n1.shared.fs.read().unwrap();
+        let slot = n1.shared.slot();
+        let fs = slot.fs.read().unwrap();
         let p = fs.prepare_sync().unwrap().unwrap();
         assert!(fs.write_sync(&p).is_err());
     }
@@ -551,7 +550,7 @@ fn move_after_a_failed_upload(newer_file: bool) {
         create(b"late");
     } else {
         // Only a client that waits for its COMMIT.
-        n1.shared.fs.read().unwrap().mark_txg_dirty();
+        n1.shared.slot().fs.read().unwrap().mark_txg_dirty();
     }
 
     // The store is still down: no move, and n1 goes on serving.
@@ -665,7 +664,8 @@ fn move_with_an_unknown_outcome(background: bool) {
     let n2 = Node::start(&bucket, "n2");
     n2.agent.round().unwrap();
     {
-        let mut fs = n1.shared.fs.write().unwrap();
+        let slot = n1.shared.slot();
+        let mut fs = slot.fs.write().unwrap();
         for i in 0..4 {
             let ino = fs
                 .create(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0)
