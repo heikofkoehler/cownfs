@@ -137,6 +137,8 @@ Correctness. Clients keep stale data when two changes fall in one second.
 
 core/engine/{files,dirs}.rs, server/{ops_names,ops_open,ops_read}.rs. PS-08. Before and after values under one write guard, before any durable wait. While the inode format is open, add a flags word and reserve the 'frozen' bit for V4.10. A build that meets a flag it does not know refuses to write the volume. V5.2 uses the flags word's rule that an old build refuses to write.
 
+From 3.5: a write that runs out of space leaves blocks beyond the file size. Deleting the file now frees them, but if the file grows first, their content becomes visible. The failed write must remove them.
+
 ### 3.20 Clean stop without the 30 s wait (S)
 
 Every later cluster test restarts nodes.
@@ -185,6 +187,8 @@ Test: all orders of beat, break, takeover, read and write for one owner and one 
 
 From 3.2: read all beats with one `list_meta`, which returns the ETags. With role credentials a second store handle fetches its own keys; if the role service fails in the last 5 minutes before they expire, beats stop although the old keys still work.
 
+From 3.6: a volume that was taken over and never committed to makes the next taker wait up to T+margin even after a clean stop, because its log cannot show whether the last owner served. The session object can: let the clean stop say so.
+
 ### 3.27 Metadata changes are durable before the reply (M)
 
 Correctness. A crash can undo acknowledged creates and renames today.
@@ -201,7 +205,9 @@ e2e only, docs/benchmark.md. 80,000 small files at 0 and 80 ms per request; two-
 
 The in-memory store keeps every byte and the block size is fixed at 4 KiB, so a 100 GiB volume does not fit in memory.
 
-New object/sparse_mem.rs, for tests only. Keeps tree nodes, tables and manifests in full. For data blocks it keeps length and checksum and generates the bytes from the block number on read. Repeated content is stored once. First check how long building a volume with 100 million extents takes; if too long, use fewer and rely on the ratio between two sizes. Must pass the conformance tests with generated data.
+New object/sparse_mem.rs, for tests only. Lossless: zero blocks cost nothing, blocks made by its generator are kept as a seed, every other block is kept in full, equal ones once. Passes the conformance tests with generated data.
+
+Measured in a release build: a volume with 100 million extents takes 19 minutes and 5.3 GB of memory, one with 10 million 2 minutes and 2 GB. Build time and manifest size grow in step with the extents, so tests use the small sizes and compare ratios.
 
 ### 3.30 Commit state carries a delta (M)
 
@@ -216,6 +222,8 @@ core/{space,volume}.rs, core/engine/commit.rs, and the conversion in object/volu
 One unknown operation fails the whole request today.
 
 nfs/nfs4.rs, server/exec.rs. PS-06. READ of a symlink becomes an error.
+
+From 3.5, both only with a data server: LAYOUTCOMMIT with more blocks than its length covers underflows while it holds the filesystem lock, and LAYOUTGET near 2^64 makes a layout whose end overflows. Check both ranges first. From 4.12: a read-only standby that rereads its image at the moment it is promoted can swap a read-only copy back in; test and close that.
 
 ### 4.2 Stale client IDs after a restart; IDs never reused (S)
 
