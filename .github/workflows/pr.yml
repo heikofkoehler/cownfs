@@ -27,13 +27,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-      - run: cargo build --workspace --all-targets 2>&1 | tee build.log
-      - run: |
-          if grep -q "warning:" build.log; then
-            echo "Build produced warnings:"
-            grep "warning:" build.log
-            exit 1
-          fi
+      - run: cargo build --workspace --all-targets
+        env:
+          RUSTFLAGS: "-D warnings"
 
   test:
     name: Test

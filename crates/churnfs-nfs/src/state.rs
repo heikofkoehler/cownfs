@@ -239,7 +239,7 @@ impl StateLogRecord {
         }
         let tag = buf[0];
         let mut pos = 1usize;
-        let mut u64b = |buf: &[u8], pos: &mut usize| -> Option<u64> {
+        let u64b = |buf: &[u8], pos: &mut usize| -> Option<u64> {
             if buf.len() < *pos + 8 {
                 return None;
             }
@@ -247,7 +247,7 @@ impl StateLogRecord {
             *pos += 8;
             Some(v)
         };
-        let mut u32b = |buf: &[u8], pos: &mut usize| -> Option<u32> {
+        let u32b = |buf: &[u8], pos: &mut usize| -> Option<u32> {
             if buf.len() < *pos + 4 {
                 return None;
             }
@@ -255,7 +255,7 @@ impl StateLogRecord {
             *pos += 4;
             Some(v)
         };
-        let mut bytes = |buf: &[u8], pos: &mut usize| -> Option<Vec<u8>> {
+        let bytes = |buf: &[u8], pos: &mut usize| -> Option<Vec<u8>> {
             let len = u32b(buf, pos)? as usize;
             if buf.len() < *pos + len {
                 return None;
@@ -264,7 +264,7 @@ impl StateLogRecord {
             *pos += len;
             Some(v)
         };
-        let mut sid = |buf: &[u8], pos: &mut usize| -> Option<StateId> {
+        let sid = |buf: &[u8], pos: &mut usize| -> Option<StateId> {
             let seqid = u32b(buf, pos)?;
             if buf.len() < *pos + 12 {
                 return None;
