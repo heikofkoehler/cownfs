@@ -150,6 +150,23 @@ fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
     (img, uuid)
 }
 
+/// Open an image for writing. A test that starts a program while another one
+/// closes its image can keep that image locked for a moment: the new process
+/// holds a copy of the open file until it runs the program. So wait a little.
+fn open_image(img: &std::path::Path) -> Fs {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match Fs::open(img) {
+            Err(cownfs_core::engine::FsError::Locked(_))
+                if std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            fs => return fs.expect("open test image"),
+        }
+    }
+}
+
 /// Metrics port for a server on `port`, which came from [`free_port`].
 pub fn metrics_port(port: u16) -> u16 {
     port + 1000
@@ -182,7 +199,7 @@ pub fn spawn_server_with_referrals(blocks: u64, conf: &std::path::Path) -> TestS
     // Metrics on port+1000.
     let metrics_addr = format!("127.0.0.1:{}", metrics_port(addr.port()));
     // Create Shared here so tests can arm faults / tweak config (T9, P9).
-    let fs = Fs::open(&img).expect("open test image for shared");
+    let fs = open_image(&img);
     let shared = Shared::new(fs).with_referrals(table);
     let mut srv = TestServer {
         addr,
@@ -223,7 +240,7 @@ fn spawn_concurrent_server_inner(blocks: u64, read_only: bool) -> TestServer {
         let fs = Fs::open_read_only(&img).expect("open test image read-only");
         Shared::new_read_only(fs, Some(img.clone()))
     } else {
-        Shared::new(Fs::open(&img).expect("open test image for shared"))
+        Shared::new(open_image(&img))
     };
     TestServer::concurrent(bind_free(), uuid, shared, Some(img))
 }
@@ -231,7 +248,7 @@ fn spawn_concurrent_server_inner(blocks: u64, read_only: bool) -> TestServer {
 /// Serve an existing image file read-write on a free port. The image is
 /// NOT removed on drop (caller owns it).
 pub fn spawn_server_on(img: &std::path::Path) -> TestServer {
-    let fs = Fs::open(img).expect("open test image");
+    let fs = open_image(img);
     let uuid = fs.uuid();
     TestServer::concurrent(bind_free(), uuid, Shared::new(fs), None)
 }
@@ -245,7 +262,7 @@ pub fn spawn_server_with(fs: Fs) -> TestServer {
 /// Serve an existing image file with per-UID quotas set.
 /// Quotas are (uid, max_blocks) pairs.
 pub fn spawn_server_with_quotas(img: &std::path::Path, quotas: &[(u32, u64)]) -> TestServer {
-    let mut fs = Fs::open(img).expect("open test image");
+    let mut fs = open_image(img);
     let uuid = fs.uuid();
     for (uid, blocks) in quotas {
         fs.set_quota(*uid, *blocks).expect("set quota");
@@ -267,7 +284,7 @@ pub fn spawn_read_only_server_on(img: &std::path::Path) -> TestServer {
 /// Returns the server and the DS address it was given.
 pub fn spawn_layout_server(blocks: u64, ds_addr: &str) -> TestServer {
     let (img, uuid) = fresh_image(blocks);
-    let fs = Fs::open(&img).expect("open test image for shared");
+    let fs = open_image(&img);
     let shared = Shared::new(fs).with_ds_addr(ds_addr.to_string());
     TestServer::concurrent(bind_free(), uuid, shared, Some(img))
 }
