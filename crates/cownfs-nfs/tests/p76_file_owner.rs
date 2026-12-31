@@ -54,7 +54,9 @@ impl T {
         name: &str,
         attrs: &[(u32, Vec<u8>)],
     ) -> Result<u64, u32> {
-        let mut with_mode = vec![(FATTR4_MODE, av_u32(0o644))];
+        // A directory needs x for anything to be created in it.
+        let mode = if how == Dir { 0o755 } else { 0o644 };
+        let mut with_mode = vec![(FATTR4_MODE, av_u32(mode))];
         with_mode.extend_from_slice(attrs);
         let n = name.as_bytes();
         let mut ops = Ops::new();
@@ -166,7 +168,8 @@ fn setgid_directory_passes_on_its_group() {
     let set = [group("3000"), (FATTR4_MODE, av_u32(0o2777))];
     assert_eq!(t.setattr(shared, &set), 0);
     let plain = t.create(Dir, ROOT_INO, "plain", &[]).unwrap();
-    assert_eq!(t.setattr(plain, &[group("3000")]), 0);
+    let set = [group("3000"), (FATTR4_MODE, av_u32(0o777))];
+    assert_eq!(t.setattr(plain, &set), 0);
 
     t.as_user();
     for how in [Unchecked, Guarded, Exclusive, Dir, Symlink] {
@@ -177,7 +180,7 @@ fn setgid_directory_passes_on_its_group() {
         assert_eq!(inherits, how == Dir, "setgid bit of {name}");
         if how == Dir {
             let sub = t.create(Dir, ino, "sub", &[]).unwrap();
-            assert_eq!(t.owner(sub), ("1000".into(), "3000".into(), 0o2644));
+            assert_eq!(t.owner(sub), ("1000".into(), "3000".into(), 0o2755));
         }
 
         let ino = t.create(how, plain, &name, &[]).unwrap();
@@ -312,6 +315,8 @@ fn setattr_with_the_same_owner_works() {
 fn open_of_an_existing_file_ignores_the_owner() {
     let mut t = T::new(spawn_server(4096));
     let ino = t.create(Unchecked, ROOT_INO, "f", &[]).unwrap();
+    // The user must be allowed to open it.
+    assert_eq!(t.setattr(ino, &[(FATTR4_MODE, av_u32(0o666))]), 0);
     let before = t.owner(ino);
     t.as_user();
     for s in ["alice", "2000", "1000"] {
