@@ -166,7 +166,6 @@ fn handle_client(mut s: TcpStream, store: Arc<Mutex<Store>>) -> std::io::Result<
 }
 
 fn main() {
-    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: churnfs-ds <store-file> [listen-addr]");

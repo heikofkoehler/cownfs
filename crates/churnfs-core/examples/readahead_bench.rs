@@ -5,7 +5,6 @@ use churnfs_core::engine::Fs;
 use std::path::PathBuf;
 
 fn main() {
-    churnfs_core::env::refuse_old_names();
     let img = PathBuf::from("/tmp/churnfs-readahead-bench.img");
     let _ = std::fs::remove_file(&img);
 

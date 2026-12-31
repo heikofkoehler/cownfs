@@ -17,10 +17,6 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# The names from before the rename are not read any more.
-old=$(compgen -e COWNFS_ || true)
-[[ -z $old ]] || { echo "error: set CHURNFS_* instead of:" $old >&2; exit 2; }
-
 DC=(docker compose -f compose.yaml)
 ALL=(--profile client --profile object --profile cluster --profile ns)
 

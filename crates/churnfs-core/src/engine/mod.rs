@@ -928,7 +928,7 @@ impl Fs {
         };
         if slots.is_empty() {
             return Err(FsError::Store(crate::store::StoreError::Io(
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "no valid superblock slot"),
+                superblock::no_valid_slot(dev.as_ref()),
             )));
         }
         let mut slots = slots;

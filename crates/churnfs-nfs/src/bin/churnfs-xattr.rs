@@ -87,7 +87,6 @@ fn do_remove(image: &Path, path: &str, name: &str) -> Result<(), String> {
 }
 
 fn main() {
-    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = env::args().collect();
     if args.len() < 4 {
         usage();

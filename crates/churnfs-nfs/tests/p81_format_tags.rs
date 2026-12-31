@@ -1,19 +1,18 @@
-//! The project was once called cownfs. This file holds what must survive
-//! the rename, and what must not pass silently.
+//! The fixed tags of everything that is stored or sent. A tag is data, not a
+//! name: a program that writes or expects another one cannot open the
+//! existing volumes, backups and logs, and cannot talk to the other nodes.
+//! So the literals here change only together with the format.
 //!
-//! The old name stays in every tag that is stored or sent. A tag is data,
-//! not a name: a program that writes or expects another one cannot open the
-//! existing volumes, backups and logs, and cannot talk to a node of the
-//! version before. So do not "finish the rename" here; the literals below
-//! are what is on disk.
+//! And what the programs do with a file that has another tag: they say so,
+//! and leave it as it is.
 
 #[path = "common/mod.rs"]
 mod common;
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,7 +23,7 @@ use churnfs_nfs::nfs4;
 use churnfs_object::liveness::Heartbeat;
 use churnfs_object::namespace::{Control, Namespace};
 use churnfs_object::pins::Pin;
-use churnfs_object::{Bucket, EtcdConfig, MemObjectStore, VolumeKeys};
+use churnfs_object::{Bucket, MemObjectStore, VolumeKeys};
 use common::Ops;
 
 fn tmp(name: &str) -> PathBuf {
@@ -43,7 +42,7 @@ fn image(name: &str) -> PathBuf {
     img
 }
 
-fn remove(img: &std::path::Path) {
+fn remove(img: &Path) {
     let _ = std::fs::remove_file(img);
     let _ = std::fs::remove_file(format!("{}.lock", img.display()));
 }
@@ -60,15 +59,15 @@ fn image_tags() {
             dev.read_block(b, &mut block).unwrap();
             block[..8].to_vec()
         };
-        assert_eq!(head(0), b"cownfs01", "superblock slot 0");
-        assert_eq!(head(1), b"cownfs01", "superblock slot 1");
+        assert_eq!(head(0), b"churnfs1", "superblock slot 0");
+        assert_eq!(head(1), b"churnfs1", "superblock slot 1");
         assert_eq!(head(2), b"COWLEASE", "lease block");
         let (sb, _) = churnfs_core::superblock::open(&dev).unwrap();
         let sidecar = sb.bitmap_start + 2 * sb.bitmap_blocks;
         assert_eq!(head(sidecar), b"cowbmcrc", "bitmap checksums");
     }
 
-    // An old and a new program exclude each other through this file.
+    // Two programs exclude each other through this file.
     let lock = PathBuf::from(format!("{}.lock", img.display()));
     std::fs::remove_file(&lock).unwrap();
     let fs = Fs::open(&img).unwrap();
@@ -186,7 +185,9 @@ fn backup_tag() {
     assert!(out.status.success(), "{}", stderr(&out));
     let raw = std::fs::read(&bak).unwrap();
     let tag = u64::from_le_bytes(raw[..8].try_into().unwrap());
-    assert_eq!(&tag.to_be_bytes(), b"COWNBUKP");
+    assert_eq!(&tag.to_be_bytes(), b"CHURNBKP");
+    // The parser has the tag a second time.
+    churnfs_nfs::backup_parse::parse_backup_stream(&raw).unwrap();
     let _ = std::fs::remove_file(&bak);
     remove(&img);
 }
@@ -212,7 +213,7 @@ fn replication_tag() {
     remove(&img);
 }
 
-/// What a client with a mount keeps across the upgrade.
+/// What a client with a mount keeps across a restart of the server.
 #[test]
 fn names_a_client_keeps() {
     // Another tag in a filehandle would make every open file stale.
@@ -242,46 +243,17 @@ fn names_a_client_keeps() {
     let mut reply = vec![0u8; (u32::from_be_bytes(len) & 0x7fff_ffff) as usize];
     s.read_exact(&mut reply).unwrap();
     drop(s);
-    let name = b"\0\0\0\x06cownfs\0\0";
+    let name = b"\0\0\0\x07churnfs\0";
     assert!(
         reply.ends_with(&[&name[..], &name[..]].concat()),
         "{reply:?}"
     );
 }
 
-// -- old settings are refused ------------------------------------------------
+// -- files with another tag are refused ---------------------------------------
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
-#[test]
-fn every_program_refuses_old_variables() {
-    for bin in [
-        env!("CARGO_BIN_EXE_churnfs-backup"),
-        env!("CARGO_BIN_EXE_churnfs-cluster"),
-        env!("CARGO_BIN_EXE_churnfs-ds"),
-        env!("CARGO_BIN_EXE_churnfs-replicate"),
-        env!("CARGO_BIN_EXE_churnfs-server"),
-        env!("CARGO_BIN_EXE_churnfs-shard"),
-        env!("CARGO_BIN_EXE_churnfs-snapshot"),
-        env!("CARGO_BIN_EXE_churnfs-xattr"),
-        &workspace_bin("churnfs-mkfs"),
-        &workspace_bin("churnfs-fsck"),
-    ] {
-        // No arguments: the check comes before the usage text.
-        let out = Command::new(bin)
-            .env("COWNFS_ETCD", "http://etcd:2379")
-            .output()
-            .unwrap();
-        let err = stderr(&out);
-        assert_eq!(out.status.code(), Some(2), "{bin}: {err}");
-        assert!(
-            err.contains("COWNFS_ETCD is now called CHURNFS_ETCD"),
-            "{bin}: {err}"
-        );
-        assert!(!err.contains("usage"), "{bin}: {err}");
-    }
 }
 
 fn workspace_bin(name: &str) -> String {
@@ -295,162 +267,100 @@ fn workspace_bin(name: &str) -> String {
         .to_string()
 }
 
-fn unb64(s: &str) -> Vec<u8> {
-    const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let (mut out, mut acc, mut bits) = (vec![], 0u32, 0);
-    for c in s.trim_end_matches('=').bytes() {
-        acc = acc << 6 | ABC.iter().position(|&a| a == c).unwrap() as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    out
-}
-
-/// An etcd that holds `keys` and only says whether a range is empty.
-fn fake_etcd(keys: &'static [&'static str]) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        for s in listener.incoming() {
-            let mut r = BufReader::new(s.unwrap());
-            let (mut line, mut len) = (String::new(), 0usize);
-            while r.read_line(&mut line).unwrap() > 2 {
-                if let Some(n) = line.strip_prefix("Content-Length: ") {
-                    len = n.trim().parse().unwrap();
-                }
-                line.clear();
-            }
-            let mut body = vec![0u8; len];
-            r.read_exact(&mut body).unwrap();
-            let body = String::from_utf8(body).unwrap();
-            let field = |name: &str| {
-                let (_, v) = body.split_once(&format!("\"{name}\":\"")).unwrap();
-                unb64(v.split_once('"').unwrap().0)
-            };
-            let (from, to) = (field("key"), field("range_end"));
-            let hit = keys
-                .iter()
-                .any(|k| *from <= *k.as_bytes() && *k.as_bytes() < *to);
-            let reply = if hit {
-                r#"{"kvs":[{"key":"eA=="}]}"#
-            } else {
-                "{}"
-            };
-            write!(
-                r.get_mut(),
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
-        }
-    });
-    format!("http://{addr}")
-}
-
-/// Run `bin` with its logs in the etcd at `etcd` and no store; its output
-/// (fsck reports on stdout). It must fail either way.
-fn run_with_etcd(etcd: &str, bin: &str, args: &[&str]) -> String {
-    let out = Command::new(bin)
-        .args(args)
-        .env("CHURNFS_ETCD", etcd)
-        .env_remove("CHURNFS_ETCD_PREFIX")
-        .env("AWS_ENDPOINT_URL", "http://127.0.0.1:1")
-        .env("AWS_ACCESS_KEY_ID", "k")
-        .env("AWS_SECRET_ACCESS_KEY", "s")
-        .output()
-        .unwrap();
+/// Run `bin`, which must fail; what it prints.
+fn fails(bin: &str, args: &[&Path]) -> String {
+    let out = Command::new(bin).args(args).output().unwrap();
     let text = stderr(&out) + &String::from_utf8_lossy(&out.stdout);
-    assert!(!out.status.success(), "{bin} {args:?}: {text}");
+    assert_eq!(out.status.code(), Some(1), "{bin} {args:?}: {text}");
     text
 }
 
-/// The program refuses, and says that the old logs are under `dir`.
-fn assert_refused(etcd: &str, bin: &str, args: &[&str], dir: &str) {
-    let text = run_with_etcd(etcd, bin, args);
-    assert!(
-        text.contains("Set CHURNFS_ETCD_PREFIX=cownfs")
-            && text.contains(&format!("holds logs under {dir} and none")),
-        "{bin} {args:?}: {text}"
-    );
-    // The e2e scripts take these words for success.
-    assert!(!text.contains("already exists"), "{text}");
-}
-
 #[test]
-fn old_etcd_prefix_is_refused() {
-    let etcd = fake_etcd(&["cownfs/r/vol/v/manifest/1"]);
+fn image_with_another_tag_is_refused() {
+    let img = image("other.img");
+    let bak = tmp("other-image.bak");
+    let mut raw = std::fs::read(&img).unwrap();
+    for slot in 0..2 {
+        raw[slot * churnfs_core::BLOCK_SIZE..][..8].copy_from_slice(b"otherfs1");
+    }
+    std::fs::write(&img, &raw).unwrap();
+
     let server = env!("CARGO_BIN_EXE_churnfs-server");
+    let addr = Path::new("127.0.0.1:0");
+    let fsck = workspace_bin("churnfs-fsck");
+    let backup = env!("CARGO_BIN_EXE_churnfs-backup");
     for (bin, args) in [
-        (server, vec!["s3://b/r/v"]),
-        (server, vec!["--cluster", "--node-id", "n1", "s3://b/r"]),
-        (&workspace_bin("churnfs-mkfs"), vec!["s3://b/r/v"]),
-        (&workspace_bin("churnfs-fsck"), vec!["s3://b/r/v"]),
+        (server, vec![&*img, addr]),
+        (server, vec![Path::new("--read-only"), &img, addr]),
+        (&fsck, vec![&img]),
+        (&fsck, vec![Path::new("--reclaim"), &img]),
+        (backup, vec![Path::new("create"), &img, &bak]),
     ] {
-        assert_refused(&etcd, bin, &args, "cownfs/");
+        let text = fails(bin, &args);
+        let want = r#"starts with "otherfs1" instead of "churnfs1""#;
+        assert!(text.contains(want), "{bin} {args:?}: {text}");
     }
+    let text = fails(&workspace_bin("churnfs-mkfs"), &[&img]);
+    assert!(text.contains("already exists"), "{text}");
+
+    assert!(raw == std::fs::read(&img).unwrap(), "the image was changed");
+    assert!(!bak.exists());
+    remove(&img);
 }
 
-/// Other clusters on this etcd, and other volumes of this one, already use
-/// the new prefix; the logs these programs open are still the old ones.
+/// An image whose blocks were never written, or with a damaged slot of ours,
+/// is not taken for another format.
 #[test]
-fn old_logs_beside_new_ones_are_refused() {
-    let server = env!("CARGO_BIN_EXE_churnfs-server");
-    let (mkfs, fsck) = (workspace_bin("churnfs-mkfs"), workspace_bin("churnfs-fsck"));
-
-    // No key root: the volume's directory is all that tells clusters apart.
-    let etcd = fake_etcd(&[
-        "cownfs/cluster/ctl/1",
-        "cownfs/cluster/ns/1",
-        "cownfs/vol/v/manifest/1",
-        "churnfs/other/vol/v/manifest/1",
-    ]);
-    let dir = "cownfs/vol/v/manifest/";
-    assert_refused(&etcd, server, &["s3://b/v"], dir);
-    assert_refused(&etcd, server, &["--read-only", "s3://b/v"], dir);
-    assert_refused(&etcd, &mkfs, &["s3://b/v"], dir);
-    assert_refused(&etcd, &fsck, &["s3://b/v"], dir);
-    let dir = "cownfs/cluster/ns/";
-    let cluster = |root| ["--cluster", "--node-id", "n1", root];
-    assert_refused(&etcd, server, &cluster("s3://b"), dir);
-    assert_refused(&etcd, &mkfs, &["s3://b/w", "--junction", "w"], dir);
-
-    // A sibling volume was made under the new prefix.
-    let etcd = fake_etcd(&[
-        "cownfs/r/cluster/ctl/1",
-        "cownfs/r/vol/v1/manifest/1",
-        "churnfs/r/cluster/ns/1",
-        "churnfs/r/vol/v2/manifest/1",
-    ]);
-    let dir = "cownfs/r/vol/v1/manifest/";
-    assert_refused(&etcd, server, &["s3://b/r/v1"], dir);
-    assert_refused(&etcd, &mkfs, &["s3://b/r/v1"], dir);
-    assert_refused(&etcd, &fsck, &["s3://b/r/v1"], dir);
-    let split = ["s3://b/r/v3", "--split-from", "v1", "--path", "/d"];
-    assert_refused(&etcd, &mkfs, &split, dir);
-    let dir = "cownfs/r/cluster/ctl/";
-    assert_refused(&etcd, server, &cluster("s3://b/r"), dir);
-    // The sibling itself, and a volume that never was, get past the check.
-    for vol in ["s3://b/r/v2", "s3://b/r/v3"] {
-        let text = run_with_etcd(&etcd, &fsck, &[vol]);
-        assert!(!text.contains("CHURNFS_ETCD_PREFIX"), "{vol}: {text}");
-    }
-}
-
-#[test]
-fn new_etcd_prefix_is_accepted() {
-    let check = |held: &'static [&'static str], old: Option<&str>| {
-        let mut cfg = EtcdConfig::from_endpoint(&fake_etcd(held), "churnfs").unwrap();
-        cfg.old_prefix = old.map(str::to_string);
-        cfg.refuse_old_logs("")
+fn damaged_image_is_not_another_format() {
+    let img = image("damaged.img");
+    let mut raw = std::fs::read(&img).unwrap();
+    let error = |raw: &[u8]| {
+        std::fs::write(&img, raw).unwrap();
+        Fs::open(&img).err().unwrap().to_string()
     };
-    let old = Some("cownfs");
-    check(&[], old).unwrap();
-    check(&["churnfs/r/1"], old).unwrap();
-    check(&["cownfs/r/1", "churnfs/r/1"], old).unwrap();
-    assert!(check(&["cownfs/r/1"], old).is_err());
-    // The operator chose the prefix.
-    check(&["cownfs/r/1"], None).unwrap();
+    for slot in 0..2 {
+        raw[slot * churnfs_core::BLOCK_SIZE + 100] ^= 1;
+    }
+    assert!(error(&raw).contains("no valid superblock slot"));
+    raw[..8].copy_from_slice(b"otherfs1");
+    assert!(error(&raw).contains("no valid superblock slot"));
+    raw[..2 * churnfs_core::BLOCK_SIZE].fill(0);
+    assert!(error(&raw).contains("no valid superblock slot"));
+    remove(&img);
+}
+
+#[test]
+fn backup_with_another_tag_is_refused() {
+    let img = image("other-target.img");
+    let bak = tmp("other.bak");
+    let new = tmp("other-restored.img");
+    let backup = env!("CARGO_BIN_EXE_churnfs-backup");
+    let out = Command::new(backup)
+        .arg("create")
+        .args([&img, &bak])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let mut raw = std::fs::read(&bak).unwrap();
+    raw[..8].copy_from_slice(&u64::from_be_bytes(*b"OTHERBKP").to_le_bytes());
+    std::fs::write(&bak, &raw).unwrap();
+
+    let before = std::fs::read(&img).unwrap();
+    for args in [
+        vec![Path::new("verify"), &bak],
+        vec![Path::new("list"), &bak],
+        vec![Path::new("restore"), &bak, &new],
+        vec![Path::new("restore-inc"), &img, &bak],
+    ] {
+        let text = fails(backup, &args);
+        let want = r#"its tag is "OTHERBKP" instead of "CHURNBKP""#;
+        assert!(text.contains(want), "{args:?}: {text}");
+    }
+    assert!(!new.exists());
+    assert!(
+        before == std::fs::read(&img).unwrap(),
+        "the image was changed"
+    );
+    let _ = std::fs::remove_file(&bak);
+    remove(&img);
 }
