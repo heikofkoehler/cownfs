@@ -351,7 +351,7 @@ cownfs-backup create /data/cow.img /backups/cow.bak
   WireGuard, IPsec or stunnel on untrusted networks. See
   [docs/security-decisions.md](docs/security-decisions.md).
 - **Permissions**: owners and mode bits are checked, but the server believes
-  the UID a client sends, and any client can claim to be root.
+  the UID a client sends, so they do not stop a hostile client.
   Files that earlier versions created belong to root until you `chown` them;
   do that before users need them. See
   [docs/security-decisions.md](docs/security-decisions.md#permission-checks).

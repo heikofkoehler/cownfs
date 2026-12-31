@@ -597,9 +597,10 @@ fn a_new_mode_holds_for_every_later_call() {
     // or a chmod is on its way.
     let phase = AtomicU64::new(0);
     std::thread::scope(|s| {
-        s.spawn(|| {
+        let chmods = s.spawn(|| {
             let mut c = NfsClient::connect(&t.srv.addr);
-            for _ in 0..300 {
+            // 800 operations: a client may send 1000 at once.
+            for _ in 0..200 {
                 for bits in [0o755, 0o777] {
                     if bits == 0o777 {
                         phase.fetch_add(1, Ordering::SeqCst);
@@ -614,15 +615,12 @@ fn a_new_mode_holds_for_every_later_call() {
                     }
                 }
             }
-            phase.store(u64::MAX - 1, Ordering::SeqCst);
         });
         t.c.set_cred(1002, 1002, &[]);
         let (mut closed, mut i) = (0, 0);
-        loop {
+        // Also ends if a chmod fails; the scope then reports the panic.
+        while !chmods.is_finished() {
             let before = phase.load(Ordering::SeqCst);
-            if before == u64::MAX - 1 {
-                break;
-            }
             let mut ops = Ops::new();
             ops.putfh(&uuid, d);
             ops.create_dir(format!("n{i}").as_bytes(), 0o755);

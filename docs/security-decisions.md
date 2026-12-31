@@ -206,8 +206,8 @@ an owner may do gives `NFS4ERR_PERM`.
 Earlier versions gave new files to root. Such a file with mode 0644 can be
 read but not opened for writing by the user it is meant for; with mode 0600 it
 cannot be read either. In a directory of root's with mode 0755 users cannot
-create, rename or remove anything. Correct the owners before the upgrade, or afterwards
-from a Linux client whose root is not squashed:
+create, rename or remove anything. Correct the owners before the upgrade, or
+afterwards from a Linux client whose root is not squashed:
 
 ```
 find /mnt/cow -xdev -uid 0                # what belongs to root
