@@ -24,6 +24,7 @@ const NOTDIR: u32 = 20;
 const ROFS: u32 = 30;
 const GRACE: u32 = 10013;
 const STALE_CLIENTID: u32 = 10022;
+const SEQ_FALSE_RETRY: u32 = 10076;
 
 /// uid, gid and supplementary groups of a caller. Fixtures are 1000:3000.
 type Who = (u32, u32, &'static [u32]);
@@ -619,5 +620,52 @@ fn each_call_is_judged_by_its_own_caller() {
         (OWNER, OK),
     ] {
         assert_eq!(t.read(who, f), want);
+    }
+}
+
+/// A cached reply is only for the caller it was made for.
+#[test]
+fn replies_are_not_replayed_to_others() {
+    let mut t = T::new();
+    let f = t.file(ROOT_INO, "f", 0o600);
+    let uuid = t.srv.uuid;
+    let is_data = |r: &Reply| matches!(r, Reply::Read { data, .. } if data == b"data");
+
+    // By xid, on one connection.
+    let read = || {
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, f);
+        ops.read(0, 100);
+        ops.finish()
+    };
+    for (who, want) in [(OWNER, OK), (STRANGER, ACCESS), (OWNER, OK)] {
+        t.c.set_cred(who.0, who.1, who.2);
+        let (status, res) = t.c.call_with_xid(b"p78", read(), 0x7800);
+        assert_eq!(status, want, "uid {}", who.0);
+        assert_eq!(is_data(&res[1]), want == OK);
+    }
+
+    // By session slot, from any connection.
+    t.c.set_cred(OWNER.0, OWNER.1, OWNER.2);
+    let mut ops = Ops::new();
+    ops.exchange_id(&[0x78; 8], b"p78");
+    let Reply::ClientId(client) = t.c.check_ok(b"exchange_id", ops)[0] else {
+        panic!("no client id")
+    };
+    let mut ops = Ops::new();
+    ops.create_session(client, 1, 1);
+    let Reply::Session(sid) = t.c.check_ok(b"create_session", ops)[0] else {
+        panic!("no session")
+    };
+    for (who, want) in [(OWNER, OK), (STRANGER, SEQ_FALSE_RETRY), (OWNER, OK)] {
+        let mut c = NfsClient::connect(&t.srv.addr);
+        c.set_cred(who.0, who.1, who.2);
+        let mut ops = Ops::new();
+        ops.sequence(&sid, 1, 0, true);
+        ops.putfh(&uuid, f);
+        ops.read(0, 100);
+        let (status, res) = c.call(b"p78", ops);
+        assert_eq!(status, want, "uid {}", who.0);
+        assert_eq!(res.iter().any(is_data), want == OK);
     }
 }

@@ -47,6 +47,7 @@ pub const NFS4ERR_OP_ILLEGAL: u32 = 10044;
 pub const NFS4ERR_BADSESSION: u32 = 10052;
 pub const NFS4ERR_BADSLOT: u32 = 10053;
 pub const NFS4ERR_SEQ_MISORDERED: u32 = 10063;
+pub const NFS4ERR_SEQ_FALSE_RETRY: u32 = 10076;
 pub const NFS4ERR_RECALLCONFLICT: u32 = 10061;
 
 // Operation numbers.
