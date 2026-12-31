@@ -647,7 +647,7 @@ object/split.rs, object/namespace.rs, admin tool. Repeat passes over the differe
 
 A volume under constant writing costs about $260 a month at ten commits per second (estimate).
 
-server/commit_loop.rs. After 3.24. Up to one second when no client waits. Needs decision 14.
+server/commit_loop.rs. After 3.24. Up to one second when no client waits (decision 14).
 
 ### V4.7 Branch command and admin call; branch of a live volume (S)
 

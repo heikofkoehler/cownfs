@@ -2,7 +2,7 @@
 
 Date: 2026-12-30. Status: accepted into the
 [readiness plan](federation-readiness-plan.md), nothing here is implemented. The
-owner has confirmed decisions 1 and 2 of section 11 so far.
+owner confirmed all decisions of section 11 on the same day.
 
 The core idea of ChurnFS is one global namespace holding millions, later
 billions, of NFS volumes, where taking a snapshot of a volume or branching it
@@ -816,12 +816,14 @@ segments", heartbeats, assignment),
 object volumes), [snapshot-schedules.md](snapshot-schedules.md) (the O(1) claim
 is wrong today) and [architecture.md](architecture.md).
 
-## 11. Decisions for the owner
+## 11. Decisions of the owner
+
+All five were confirmed as recommended on 2026-12-30.
 
 | # | Question | Recommendation |
 |---|---|---|
-| 1 | Do the format steps go before the freeze, and so before the trial with real data? | **Decided on 2026-12-30: yes.** The trial starts later, but the data in it never needs a migration to get branches |
-| 2 | Is the namespace made of volumes, or a separate table? | **Decided on 2026-12-30: volumes** |
+| 1 | Do the format steps go before the freeze, and so before the trial with real data? | Yes. The trial starts later, but the data in it never needs a migration to get branches |
+| 2 | Is the namespace made of volumes, or a separate table? | Volumes |
 | 3 | Is a schedule allowed to skip closed volumes and catch up when they open? | Yes. The contents are the same; only the time of creation differs |
 | 4 | What happens on deleting a volume that has branches? | It is hidden and its space stays in use until the last branch is gone or detached |
 | 5 | Up to one second between commits when no client waits? | Yes. It lowers the cost of a writing volume by a factor of ten |

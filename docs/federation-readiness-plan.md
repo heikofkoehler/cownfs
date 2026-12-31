@@ -36,9 +36,8 @@ On 2026-12-28 the owner left the open questions to the implementer's judgement.
 Decisions 1 and 3-9 therefore follow the recommendations; the owner can change
 any of them. On 2026-12-30 the owner chose RustFS in place of AWS for all tests,
 so decision 2 no longer blocks anything, and asked for scalability first, which
-settles decision 9. The owner answered decisions 10 and 11 on the same day. Decisions
-12-14 follow the recommendations of the volume scale design; the owner has not
-confirmed them yet.
+settles decision 9. The owner answered decisions 10 to 14, which come from the
+volume scale design, on the same day.
 
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
