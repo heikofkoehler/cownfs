@@ -860,9 +860,9 @@ mod tests {
     /// stay full for good.
     #[test]
     fn a_disk_full_of_names_can_be_emptied() {
-        // At 169 and 176 blocks it was a rename that took too much, at the
-        // other sizes the links.
-        for (volume, blocks) in [(true, 169), (false, 176), (true, 180), (false, 300)] {
+        // Sizes that fail if a rename (the first two) or a link (the others)
+        // asks for just what it needs.
+        for (volume, blocks) in [(true, 169), (false, 176), (true, 172), (false, 180)] {
             let left = fill_with_names_and_empty(volume, blocks);
             assert_eq!(left, 0, "volume {volume}, {blocks} blocks");
         }
