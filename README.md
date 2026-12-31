@@ -159,6 +159,7 @@ at `/NAME` in the shared root.
   the two volumes share no segments.
 - **Flags**: a cluster node refuses flags it does not support, such as
   `--snapshot-policy`, `--quota` and `--max-clients`, and exits with status 2.
+  Give every node the same `--export` rules.
 
 ```sh
 cownfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a
@@ -310,6 +311,11 @@ e2e profiles.
 # Primary with leader lease fencing
 cownfs-server --node-id primary1 --lease-ttl 30 /data/cow.img 0.0.0.0:2049
 
+# Who may connect: root on one admin host, squashed on the others, the rest is
+# disconnected. The first match counts; without --export everyone may connect
+cownfs-server --export 10.0.0.5/32:rw,no_root_squash \
+    --export 10.0.0.0/24:rw,root_squash /data/cow.img 0.0.0.0:2049
+
 # Object volume; a fenced server exits with status 3
 cownfs-server --node-id node1 s3://my-bucket/prod/vol1 0.0.0.0:2049
 
@@ -347,9 +353,11 @@ cownfs-backup create /data/cow.img /backups/cow.bak
 
 ## Known gaps
 
-- **Authentication**: `AUTH_SYS` only; no Kerberos. Traffic is cleartext; use
-  WireGuard, IPsec or stunnel on untrusted networks. See
-  [docs/security-decisions.md](docs/security-decisions.md).
+- **Authentication**: `AUTH_SYS` only; no Kerberos. `--export` limits clients
+  by address, which is no proof of identity; without it every host may connect
+  and its root is root. Traffic is cleartext; use WireGuard, IPsec or stunnel
+  on untrusted networks. See
+  [docs/security-decisions.md](docs/security-decisions.md#export-rules).
 - **Permissions**: mode bits are checked for reads only. Any client that can
   connect can still change every file, and any client can claim to be root.
   Files that earlier versions created belong to root until you `chown` them;

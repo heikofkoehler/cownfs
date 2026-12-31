@@ -5,6 +5,7 @@
 
 pub mod backup_parse;
 pub mod cluster;
+pub mod exports;
 pub mod layouts;
 pub mod log;
 pub mod metrics;
