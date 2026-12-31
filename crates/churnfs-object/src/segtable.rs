@@ -1121,6 +1121,9 @@ impl Page {
         if seg_blocks == 0 || seg_blocks > MAX_SEG_BLOCKS {
             return corrupt(format!("segments of {seg_blocks} blocks"));
         }
+        if kind == Kind::Segments && first >= MAX_BLOCK / seg_blocks as u64 {
+            return corrupt(format!("a page of segments from {first} on"));
+        }
         let mut b = R(h.take(len)?);
         h.take(4)?;
         h.end()?;
@@ -1603,6 +1606,9 @@ impl TableRoot {
     }
 
     fn record_move(&mut self, segno: u64, at: Location, held: u16) -> Result<()> {
+        if segno >= self.max_segno() {
+            return Err(TableError::OutOfRange { segno });
+        }
         if held == 0 || held > self.seg_blocks {
             return conflict(format!("segment {segno} is moved with {held} blocks"));
         }
@@ -1612,9 +1618,6 @@ impl TableRoot {
             || c.drops.overlap(segno, segno + 1).is_some()
         {
             return conflict(format!("segment {segno} is moved but has changes"));
-        }
-        if segno >= self.max_segno() {
-            return Err(TableError::OutOfRange { segno });
         }
         self.use_pack(&at)?;
         self.changes.moves.insert(segno, (at, held));
@@ -3588,6 +3591,7 @@ mod tests {
         );
         refused(&t, free_range(u64::MAX, 2));
         refused(&t, free_range(1 << 62, 1));
+        refused(&t, moved(u64::MAX));
         refused(
             &t,
             Change::Move {
@@ -4406,6 +4410,19 @@ mod tests {
         assert!(matches!(e, TableError::Corrupt(_)), "{e}");
         bad.record(free_range(128 * 512, 1)).unwrap();
         let e = bad.merge_to(&s, stamp(2, 0), 0, ALL).unwrap_err();
+        assert!(matches!(e, TableError::Corrupt(_)), "{e}");
+    }
+
+    #[test]
+    fn a_page_beyond_the_last_block_is_refused() {
+        let page = Page {
+            kind: Kind::Segments,
+            level: 0,
+            first: 1 << 60,
+            seg_blocks: 512,
+            body: Body::Segments(slots([own(5)])),
+        };
+        let e = Page::parse(&page.encode()).unwrap_err();
         assert!(matches!(e, TableError::Corrupt(_)), "{e}");
     }
 
