@@ -50,7 +50,9 @@ client() { "${DC[@]}" --profile client run --rm "$@"; }
 cleanup() {
   if [[ $FAILED -ne 0 ]]; then
     echo; echo "=== cownfs server log (tail) ==="
-    "${DC[@]}" --profile client logs --tail 80 cownfs cownfs-grace cownfs-export || true
+    "${DC[@]}" --profile client logs --tail 80 cownfs cownfs-grace || true
+    # A refused client retries many times a second; keep its warnings out.
+    "${DC[@]}" --profile client logs cownfs-export | grep -v 'no export rule' | tail -n 80 || true
     if [[ $CLUSTER -eq 1 ]]; then
       echo; echo "=== cluster node logs (tail) ==="
       "${DC[@]}" --profile cluster logs --tail 40 node-1 node-2 node-3 || true
@@ -110,7 +112,7 @@ step "exports: server with export rules up" "${DC[@]}" --profile client up -d --
 step "exports: read-write client, root is root" xclient 10 admin
 step "exports: a client without a rule cannot mount" xclient 13 denied
 step "exports: the server logged the refusal" bash -c "
-  ${DC[*]} --profile client logs --no-log-prefix cownfs-export | grep 'no export rule for this client.*\\.13'"
+  ${DC[*]} --profile client logs --no-log-prefix cownfs-export | grep -m1 'no export rule for this client.*\\.13'"
 step "exports: root is squashed"           xclient 11 squash
 step "exports: read-only client"           xclient 12 ro
 step "exports: stop server" "${DC[@]}" --profile client stop cownfs-export

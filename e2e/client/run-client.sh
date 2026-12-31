@@ -329,6 +329,8 @@ users() {
   local t1=$SECONDS
   check "matrix on cownfs" users_side "$BASE/$W" fresh_mount /tmp/users.cownfs
   log "matrix took $((t1 - t0))s on ext4, $((SECONDS - t1))s on cownfs"
+  # A side that stopped early would only add a "(missing)" line per result.
+  [[ $FAIL -eq 0 ]] || finish
 
   # The reference itself, so that equal nonsense on both sides fails.
   check "at least 500 results" test "$(wc -l < /tmp/users.ext4)" -ge 500
