@@ -11,6 +11,7 @@
 //! sequential. Fault injection and the operation recorder mirror
 //! [`FileDevice`] / [`MemObjectDevice`].
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,13 +19,16 @@ use std::time::{Duration, Instant};
 use churnfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
 use churnfs_core::{Block, BLOCK_SIZE};
 use futures::future::join_all;
-use futures::TryStreamExt;
+use futures::{stream, StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use object_store::path::Path as ObjPath;
-use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
+use object_store::{
+    GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, PutResult, UpdateVersion,
+};
 use tokio::runtime::Runtime;
 
-use crate::block_key;
+use crate::bucket::unsupported;
+use crate::{block_key, CreateError, ETag, Fetched, ObjectMeta, ReplaceError};
 
 /// A [`BlockDevice`] backed by an S3-compatible bucket.
 pub struct S3ObjectDevice {
@@ -262,7 +266,8 @@ impl BlockDevice for S3ObjectDevice {
 }
 
 /// A [`crate::Bucket`] on an S3-compatible store via `object_store`.
-/// Conditional create is `If-None-Match: *` (`PutMode::Create`).
+/// Conditional create is `If-None-Match: *` (`PutMode::Create`),
+/// conditional replace is `If-Match: <etag>` (`PutMode::Update`).
 pub struct S3Bucket {
     store: Arc<dyn ObjectStore>,
     rt: Runtime,
@@ -279,6 +284,33 @@ pub struct S3Bucket {
 /// The default of `S3Bucket::segment_wait`.
 const SEGMENT_WAIT: Duration = Duration::from_secs(60);
 
+/// Pauses between the attempts of a create that S3 answers with 409.
+const CONFLICT_PAUSES_MS: [u64; 4] = [50, 100, 200, 400];
+
+/// The most keys S3 takes in one batch delete.
+const DELETE_BATCH: usize = 1000;
+
+/// Whether a refused create got a 409 (S3's ConditionalRequestConflict: a
+/// concurrent request is under way, try again) and not a 412 (the object
+/// exists). `object_store` returns `AlreadyExists` for both. For a 412 it
+/// wraps its own error, for a 409 the bare HTTP error.
+fn is_conflict(e: &object_store::Error) -> bool {
+    matches!(e, object_store::Error::AlreadyExists { source, .. }
+        if !source.is::<object_store::Error>())
+}
+
+/// Whether a delete failed only because there is no such object. For one
+/// key of a batch the client passes the store's code on as text only.
+fn is_missing(e: &object_store::Error) -> bool {
+    matches!(e, object_store::Error::NotFound { .. })
+        || e.to_string().ends_with("(code: NoSuchKey)")
+}
+
+fn etag(tag: Option<String>, key: &str) -> io::Result<ETag> {
+    tag.map(ETag::new)
+        .ok_or_else(|| io::Error::other(format!("{key}: the store sent no ETag")))
+}
+
 /// Whether `key` is a segment: `.../vol/<id>/seg/<epoch>/<segno>`.
 fn is_segment(key: &str) -> bool {
     let mut parts = key.rsplit('/').skip(2);
@@ -287,7 +319,7 @@ fn is_segment(key: &str) -> bool {
 
 impl S3Bucket {
     /// Connect to an S3-compatible endpoint. Same parameters as
-    /// [`S3ObjectDevice::connect`]; conditional writes are enabled.
+    /// [`S3ObjectDevice::connect`].
     pub fn connect(
         endpoint: &str,
         bucket: &str,
@@ -295,13 +327,21 @@ impl S3Bucket {
         access_key: &str,
         secret_key: &str,
     ) -> io::Result<Self> {
-        let store = AmazonS3Builder::new()
-            .with_endpoint(endpoint)
-            .with_bucket_name(bucket)
-            .with_region(region)
-            .with_access_key_id(access_key)
-            .with_secret_access_key(secret_key)
-            .with_allow_http(true)
+        Self::from_builder(
+            AmazonS3Builder::new()
+                .with_endpoint(endpoint)
+                .with_bucket_name(bucket)
+                .with_region(region)
+                .with_access_key_id(access_key)
+                .with_secret_access_key(secret_key)
+                .with_allow_http(true),
+        )
+    }
+
+    /// Connect with the settings of `builder` (credentials, retries).
+    /// Conditional writes are enabled whatever it says.
+    pub fn from_builder(builder: AmazonS3Builder) -> io::Result<Self> {
+        let store = builder
             // Create => `If-None-Match: *`, Update => `If-Match: <etag>`.
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .build()
@@ -309,7 +349,9 @@ impl S3Bucket {
         Ok(Self::from_store(Arc::new(store)))
     }
 
-    /// Wrap an already-built store. It must support `PutMode::Create`.
+    /// Wrap an already-built S3 client. It must support `PutMode::Create`
+    /// and `PutMode::Update`. Not for the other stores of `object_store`:
+    /// their "already exists" would be taken for a 409.
     pub fn from_store(store: Arc<dyn ObjectStore>) -> Self {
         Self {
             store,
@@ -352,10 +394,49 @@ impl S3Bucket {
         }
     }
 
+    /// The PUT behind `put_create` and `put_create_etag`.
+    fn create(&self, key: &str, data: Vec<u8>) -> Result<PutResult, CreateError> {
+        let path = ObjPath::from(key);
+        let payload = PutPayload::from(data);
+        if !self.conditional {
+            return match self.rt.block_on(self.store.head(&path)) {
+                Ok(_) => Err(CreateError::Exists),
+                Err(object_store::Error::NotFound { .. }) => self
+                    .rt
+                    .block_on(self.store.put(&path, payload))
+                    .map_err(|e| CreateError::Io(io::Error::other(e))),
+                Err(e) => Err(CreateError::Io(io::Error::other(e))),
+            };
+        }
+        let mut pauses = CONFLICT_PAUSES_MS.iter();
+        loop {
+            let opts = PutOptions {
+                mode: PutMode::Create,
+                ..Default::default()
+            };
+            let put = self.store.put_opts(&path, payload.clone(), opts);
+            match self.rt.block_on(put) {
+                Ok(r) => return Ok(r),
+                // Says nothing about whether the object exists.
+                Err(e) if is_conflict(&e) => match pauses.next() {
+                    Some(&ms) => std::thread::sleep(Duration::from_millis(ms)),
+                    None => {
+                        return Err(CreateError::Io(io::Error::other(format!(
+                            "create of {key} kept getting 409 Conflict: {e}"
+                        ))))
+                    }
+                },
+                Err(object_store::Error::AlreadyExists { .. })
+                | Err(object_store::Error::Precondition { .. }) => return Err(CreateError::Exists),
+                Err(e) => return Err(CreateError::Io(io::Error::other(e))),
+            }
+        }
+    }
+
     /// For stores without conditional writes: `put_create` checks for the
     /// object, then writes it unconditionally. Only safe when no two
     /// writers ever create the same key, which holds for everything but
-    /// the logs; those must then be in etcd.
+    /// the logs; those must then be in etcd. `put_if_match` is refused.
     pub fn without_conditional_create(mut self) -> Self {
         self.conditional = false;
         self
@@ -363,33 +444,8 @@ impl S3Bucket {
 }
 
 impl crate::Bucket for S3Bucket {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), crate::CreateError> {
-        if !self.conditional {
-            let path = ObjPath::from(key);
-            return match self.rt.block_on(self.store.head(&path)) {
-                Ok(_) => Err(crate::CreateError::Exists),
-                Err(object_store::Error::NotFound { .. }) => self
-                    .rt
-                    .block_on(self.store.put(&path, PutPayload::from(data)))
-                    .map(|_| ())
-                    .map_err(|e| crate::CreateError::Io(io::Error::other(e))),
-                Err(e) => Err(crate::CreateError::Io(io::Error::other(e))),
-            };
-        }
-        let opts = PutOptions {
-            mode: PutMode::Create,
-            ..Default::default()
-        };
-        match self.rt.block_on(self.store.put_opts(
-            &ObjPath::from(key),
-            PutPayload::from(data),
-            opts,
-        )) {
-            Ok(_) => Ok(()),
-            Err(object_store::Error::AlreadyExists { .. })
-            | Err(object_store::Error::Precondition { .. }) => Err(crate::CreateError::Exists),
-            Err(e) => Err(crate::CreateError::Io(io::Error::other(e))),
-        }
+    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+        self.create(key, data).map(drop)
     }
 
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
@@ -453,6 +509,128 @@ impl crate::Bucket for S3Bucket {
             .map(|_| ())
             .map_err(io::Error::other)
     }
+
+    fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
+        match self.rt.block_on(self.store.head(&ObjPath::from(key))) {
+            Ok(meta) => Ok(Some(ObjectMeta {
+                etag: etag(meta.e_tag, key)?,
+                size: meta.size,
+            })),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(io::Error::other(e)),
+        }
+    }
+
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
+        let opts = GetOptions {
+            if_none_match: known.map(|t| t.as_str().to_string()),
+            ..Default::default()
+        };
+        let got = self.rt.block_on(async {
+            let r = self.store.get_opts(&ObjPath::from(key), opts).await?;
+            let tag = r.meta.e_tag.clone();
+            Ok((r.bytes().await?, tag))
+        });
+        match got {
+            Ok((data, tag)) => Ok(Fetched::Object {
+                data: data.to_vec(),
+                etag: etag(tag, key)?,
+            }),
+            Err(object_store::Error::NotModified { .. }) if known.is_some() => {
+                Ok(Fetched::Unchanged)
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(Fetched::Missing),
+            Err(e) => Err(io::Error::other(e)),
+        }
+    }
+
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
+        Ok(etag(self.create(key, data)?.e_tag, key)?)
+    }
+
+    fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
+        let put = self
+            .rt
+            .block_on(self.store.put(&ObjPath::from(key), PutPayload::from(data)))
+            .map_err(io::Error::other)?;
+        etag(put.e_tag, key)
+    }
+
+    fn put_if_match(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        expected: &ETag,
+    ) -> Result<ETag, ReplaceError> {
+        if !self.conditional {
+            return Err(unsupported("put_if_match").into());
+        }
+        let opts = PutOptions {
+            mode: PutMode::Update(UpdateVersion {
+                e_tag: Some(expected.as_str().to_string()),
+                version: None,
+            }),
+            ..Default::default()
+        };
+        match self.rt.block_on(self.store.put_opts(
+            &ObjPath::from(key),
+            PutPayload::from(data),
+            opts,
+        )) {
+            Ok(r) => Ok(etag(r.e_tag, key)?),
+            Err(object_store::Error::Precondition { .. })
+            | Err(object_store::Error::NotFound { .. }) => Err(ReplaceError::Stale),
+            // The client repeats a 409 itself; `AlreadyExists` means that
+            // it gave up. The object may still be the expected one.
+            Err(e @ object_store::Error::AlreadyExists { .. }) => Err(ReplaceError::Io(
+                io::Error::other(format!("replace of {key} kept getting 409 Conflict: {e}")),
+            )),
+            Err(e) => Err(ReplaceError::Io(io::Error::other(e))),
+        }
+    }
+
+    /// One DeleteObjects request per 1,000 keys, one after the other. The
+    /// client reports a key as deleted unless the reply names it as failed,
+    /// so this relies on the store to name every failure, as S3 does.
+    fn delete_many(&self, keys: &[String]) -> Vec<io::Result<()>> {
+        let mut results = Vec::with_capacity(keys.len());
+        for batch in keys.chunks(DELETE_BATCH) {
+            if trace_deletes() {
+                for key in batch {
+                    eprintln!("trace: delete {key}");
+                }
+            }
+            let paths: Vec<_> = batch
+                .iter()
+                .map(|key| Ok(ObjPath::from(key.as_str())))
+                .collect();
+            let answers: Vec<object_store::Result<ObjPath>> = self.rt.block_on(
+                self.store
+                    .delete_stream(stream::iter(paths).boxed())
+                    .collect(),
+            );
+            if answers.len() != batch.len() {
+                // The request as a whole failed, which is one single error.
+                let why = match answers.into_iter().find_map(Result::err) {
+                    Some(e) => e.to_string(),
+                    None => "batch delete: answers are missing".to_string(),
+                };
+                results.extend(batch.iter().map(|_| Err(io::Error::other(why.clone()))));
+                continue;
+            }
+            // By key: for a key given twice only one answer has the error.
+            let failed: HashMap<&String, String> = batch
+                .iter()
+                .zip(answers)
+                .filter_map(|(key, r)| Some((key, r.err().filter(|e| !is_missing(e))?.to_string())))
+                .collect();
+            results.extend(batch.iter().map(|key| match failed.get(key) {
+                Some(why) => Err(io::Error::other(why.clone())),
+                None => Ok(()),
+            }));
+        }
+        results
+    }
 }
 
 /// `CHURNFS_TRACE_DELETES=1` logs every object deleted (debugging GC).
@@ -465,7 +643,8 @@ fn trace_deletes() -> bool {
 mod tests {
     use super::*;
     use crate::Bucket;
-    use std::io::{BufRead, BufReader, Write};
+    use object_store::{BackoffConfig, RetryConfig};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -473,31 +652,60 @@ mod tests {
     /// Requests the client sends for one call before it gives up.
     const CLIENT_TRIES: usize = 11;
 
-    /// A server whose every object is "hello". It answers the first
-    /// `failures` requests with 503. Returns its URL and a request counter.
-    fn flaky_server(failures: usize) -> (String, Arc<AtomicUsize>) {
+    /// A request as the stub server saw it.
+    #[derive(Debug, Clone)]
+    struct Request {
+        /// Method and path.
+        line: String,
+        /// In lower case, as `name: value`.
+        headers: Vec<String>,
+        body: String,
+    }
+
+    /// A stub store. `answer` gets each request and its number, from 0, and
+    /// returns the status line (with headers, if any) and the body.
+    fn stub(
+        answer: impl Fn(usize, &Request) -> (String, String) + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<Request>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&requests);
+        let seen: Arc<Mutex<Vec<Request>>> = Arc::default();
+        let log = Arc::clone(&seen);
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let mut conn = conn.unwrap();
-                let mut range = false;
-                for line in BufReader::new(&conn).lines() {
-                    let line = line.unwrap();
-                    range |= line.eq_ignore_ascii_case("range: bytes=1-3");
-                    if line.is_empty() {
-                        break;
+                let mut input = BufReader::new(&conn);
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    input.read_line(&mut line).unwrap();
+                    match line.trim_end() {
+                        "" => break,
+                        l => lines.push(l.to_string()),
                     }
                 }
-                let (status, body) = if count.fetch_add(1, Ordering::SeqCst) < failures {
-                    ("503 Slow Down", "")
-                } else if range {
-                    ("206 Partial Content\r\nContent-Range: bytes 1-3/5", "ell")
-                } else {
-                    ("200 OK", "hello")
+                if lines.is_empty() {
+                    continue;
+                }
+                let headers: Vec<String> =
+                    lines[1..].iter().map(|l| l.to_ascii_lowercase()).collect();
+                let len = headers
+                    .iter()
+                    .find_map(|h| h.strip_prefix("content-length: "))
+                    .map_or(0, |n| n.parse().unwrap());
+                let mut body = vec![0; len];
+                input.read_exact(&mut body).unwrap();
+                let request = Request {
+                    line: lines[0].trim_end_matches(" HTTP/1.1").to_string(),
+                    headers,
+                    body: String::from_utf8_lossy(&body).into_owned(),
                 };
+                let n = {
+                    let mut log = log.lock().unwrap();
+                    log.push(request.clone());
+                    log.len() - 1
+                };
+                let (status, body) = answer(n, &request);
                 let _ = write!(
                     conn,
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"e\"\r\n\
@@ -507,11 +715,254 @@ mod tests {
                 );
             }
         });
+        (url, seen)
+    }
+
+    /// A server whose every object is "hello". It answers the first
+    /// `failures` requests with 503. Returns its URL and a request counter.
+    fn flaky_server(failures: usize) -> (String, Arc<AtomicUsize>) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        let (url, _) = stub(move |_, r| {
+            let range = r.headers.iter().any(|h| h == "range: bytes=1-3");
+            let (status, body) = if count.fetch_add(1, Ordering::SeqCst) < failures {
+                ("503 Slow Down", "")
+            } else if range {
+                ("206 Partial Content\r\nContent-Range: bytes 1-3/5", "ell")
+            } else {
+                ("200 OK", "hello")
+            };
+            (status.to_string(), body.to_string())
+        });
         (url, requests)
     }
 
+    /// A server that answers with these status lines (and bodies) in turn;
+    /// the last one repeats.
+    fn scripted(
+        replies: &'static [(&'static str, &'static str)],
+    ) -> (String, Arc<Mutex<Vec<Request>>>) {
+        stub(move |n, _| {
+            let (status, body) = replies[n.min(replies.len() - 1)];
+            (status.to_string(), body.to_string())
+        })
+    }
+
+    const CONFLICT: (&str, &str) = (
+        "409 Conflict",
+        "<Error><Code>ConditionalRequestConflict</Code></Error>",
+    );
+    const REFUSED: (&str, &str) = (
+        "412 Precondition Failed",
+        "<Error><Code>PreconditionFailed</Code></Error>",
+    );
+    const SLOW_DOWN: (&str, &str) = ("503 Slow Down", "<Error><Code>SlowDown</Code></Error>");
+
     fn connect(url: &str) -> S3Bucket {
         S3Bucket::connect(url, "b", "us-east-1", "test", "test").unwrap()
+    }
+
+    /// Like [`connect`], but the client repeats a request only twice and
+    /// hardly waits.
+    fn connect_impatient(url: &str) -> S3Bucket {
+        let retry = RetryConfig {
+            backoff: BackoffConfig {
+                init_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(5),
+                base: 2.0,
+            },
+            max_retries: 2,
+            ..Default::default()
+        };
+        S3Bucket::from_builder(
+            AmazonS3Builder::new()
+                .with_endpoint(url)
+                .with_bucket_name("b")
+                .with_access_key_id("test")
+                .with_secret_access_key("test")
+                .with_allow_http(true)
+                .with_retry(retry),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn create_repeats_a_409() {
+        let (url, seen) = scripted(&[CONFLICT, ("200 OK", "")]);
+        connect(&url).put_create("k", vec![1]).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for r in &*seen {
+            assert_eq!(r.line, "PUT /b/k");
+            assert!(r.headers.iter().any(|h| h == "if-none-match: *"), "{r:?}");
+            assert_eq!(r.body, "\u{1}");
+        }
+    }
+
+    #[test]
+    fn create_never_takes_a_409_for_an_existing_object() {
+        let (url, seen) = scripted(&[CONFLICT]);
+        let start = Instant::now();
+        let r = connect(&url).put_create("k", vec![1]);
+        assert!(matches!(&r, Err(CreateError::Io(_))), "{r:?}");
+        assert_eq!(seen.lock().unwrap().len(), CONFLICT_PAUSES_MS.len() + 1);
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        // 409 first, then the other writer has won.
+        let (url, seen) = scripted(&[CONFLICT, REFUSED]);
+        let r = connect(&url).put_create_etag("k", vec![1]);
+        assert!(matches!(r, Err(CreateError::Exists)), "{r:?}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn create_reports_a_412_at_once() {
+        let (url, seen) = scripted(&[REFUSED]);
+        let r = connect(&url).put_create("k", vec![1]);
+        assert!(matches!(r, Err(CreateError::Exists)), "{r:?}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// The first attempt took effect, but was answered with 503. The
+    /// client's repeat is refused, and only reading back tells the truth.
+    #[test]
+    fn a_create_refused_after_a_503_may_be_our_own() {
+        use crate::{CasLog, ObjectCasLog};
+        let (url, _) = scripted(&[SLOW_DOWN, REFUSED]);
+        let r = connect(&url).put_create("k", vec![1]);
+        assert!(matches!(r, Err(CreateError::Exists)), "{r:?}");
+
+        let (url, seen) = scripted(&[SLOW_DOWN, REFUSED, ("200 OK", "mine")]);
+        let log = ObjectCasLog::new(Arc::new(connect(&url)), "log");
+        log.append(1, b"mine").unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn replace_sends_the_etag_and_maps_the_refusals() {
+        let v1 = ETag::new("\"v1\"".into());
+        let (url, seen) = scripted(&[("200 OK", "")]);
+        let new = connect(&url).put_if_match("k", vec![1], &v1).unwrap();
+        assert_eq!(new.as_str(), "\"e\"");
+        let headers = seen.lock().unwrap()[0].headers.clone();
+        assert!(headers.iter().any(|h| h == "if-match: \"v1\""));
+
+        for refusal in [&[REFUSED], &[("404 Not Found", "")]] {
+            let (url, seen) = scripted(refusal);
+            let r = connect(&url).put_if_match("k", vec![1], &v1);
+            assert!(matches!(r, Err(ReplaceError::Stale)), "{r:?}");
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn replace_never_takes_a_409_for_a_stale_version() {
+        let v1 = ETag::new("\"v1\"".into());
+        let (url, seen) = scripted(&[CONFLICT]);
+        let r = connect_impatient(&url).put_if_match("k", vec![1], &v1);
+        assert!(matches!(&r, Err(ReplaceError::Io(_))), "{r:?}");
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        // The client repeats a 409 by itself.
+        let (url, _) = scripted(&[CONFLICT, ("200 OK", "")]);
+        let r = connect_impatient(&url).put_if_match("k", vec![1], &v1);
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn replace_needs_conditional_writes() {
+        let (url, seen) = scripted(&[("200 OK", "")]);
+        let b = connect(&url).without_conditional_create();
+        match b.put_if_match("k", vec![1], &ETag::new("\"e\"".into())) {
+            Err(ReplaceError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::Unsupported),
+            other => panic!("{other:?}"),
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_etag_without_conditional_writes_checks_first() {
+        let (url, seen) = scripted(&[("404 Not Found", ""), ("200 OK", "")]);
+        let b = connect(&url).without_conditional_create();
+        assert_eq!(b.put_create_etag("k", vec![1]).unwrap().as_str(), "\"e\"");
+        let lines: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.line.clone())
+            .collect();
+        assert_eq!(lines, ["HEAD /b/k", "PUT /b/k"]);
+        let r = b.put_create_etag("k", vec![1]);
+        assert!(matches!(r, Err(CreateError::Exists)), "{r:?}");
+    }
+
+    fn keys(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("k{i}")).collect()
+    }
+
+    const DELETE_REPLY: &str = "<DeleteResult>\
+        <Deleted><Key>k0</Key></Deleted>\
+        <Error><Key>k1</Key><Code>AccessDenied</Code><Message>no</Message></Error>\
+        <Error><Key>k2</Key><Code>NoSuchKey</Code><Message>gone</Message></Error>\
+        </DeleteResult>";
+
+    #[test]
+    fn delete_many_answers_per_key() {
+        let (url, seen) = scripted(&[("200 OK", DELETE_REPLY)]);
+        let b = connect(&url);
+        let r = b.delete_many(&keys(3));
+        assert_eq!(r.len(), 3);
+        assert!(r[0].is_ok() && r[2].is_ok(), "{r:?}");
+        let why = r[1].as_ref().unwrap_err().to_string();
+        assert!(why.contains("AccessDenied"), "{why}");
+        assert_eq!(seen.lock().unwrap()[0].line, "POST /b?delete");
+
+        // Both answers of a key that is given twice are errors.
+        let twice = ["k0", "k1", "k2", "k1"].map(String::from);
+        let ok: Vec<bool> = b.delete_many(&twice).iter().map(|r| r.is_ok()).collect();
+        assert_eq!(ok, [true, false, true, false]);
+    }
+
+    #[test]
+    fn delete_many_fails_every_key_with_the_request() {
+        for reply in [
+            &[("500 Internal Server Error", "")],
+            &[("400 Bad Request", "")],
+            &[("200 OK", "not xml")],
+        ] {
+            let (url, _) = scripted(reply);
+            for n in [1, 3] {
+                let r = connect_impatient(&url).delete_many(&keys(n));
+                assert_eq!(r.len(), n);
+                assert!(r.iter().all(|r| r.is_err()), "{reply:?}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn delete_many_sends_a_thousand_keys_at_a_time() {
+        // The second request fails; the others are not affected.
+        let (url, seen) = stub(|n, _| match n {
+            1 => ("400 Bad Request".into(), String::new()),
+            _ => (
+                "200 OK".into(),
+                "<DeleteResult><Deleted><Key>k</Key></Deleted></DeleteResult>".into(),
+            ),
+        });
+        let b = connect(&url);
+        assert!(b.delete_many(&[]).is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+        let r = b.delete_many(&keys(2500));
+        let sizes: Vec<usize> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.body.matches("<Key>").count())
+            .collect();
+        assert_eq!(sizes, [1000, 1000, 500]);
+        assert_eq!(r.len(), 2500);
+        for (i, r) in r.iter().enumerate() {
+            assert_eq!(r.is_err(), (1000..2000).contains(&i), "{i}: {r:?}");
+        }
     }
 
     #[test]

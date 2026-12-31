@@ -45,7 +45,7 @@ pub mod split;
 pub mod uri;
 pub mod volume;
 
-pub use bucket::{Bucket, CreateError};
+pub use bucket::{Bucket, CreateError, ETag, Fetched, ObjectMeta, ReplaceError};
 pub use caslog::{CasError, CasLog, ObjectCasLog};
 pub use etcd::{open_log, set_log_backend, EtcdCasLog, EtcdConfig};
 pub use fault::{BucketOp, Fault, FaultBucket};

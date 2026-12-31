@@ -553,7 +553,18 @@ first and gates everything else:
 | `concurrent_create_has_exactly_one_winner` | 32 writers create one key at once with 256 KiB bodies, 20 rounds: one success per round, every other writer is refused, the stored body is the winner's |
 | `listing_sees_acknowledged_puts_in_order` | After each of 100 PUTs, a listing that starts after the previous key returns exactly the new key; the full listing is complete and sorted |
 | `range_get_returns_requested_bytes` | 4 KiB ranges at the start, middle and end of a 1 MiB object |
-| `update_requires_current_version` | Compare-and-swap on the ETag (used only for heartbeats) |
+| `update_requires_current_version` | Compare-and-swap on the ETag |
+
+More tests check the calls of the `Bucket` trait that nothing uses yet, on the
+in-memory store and on S3:
+
+| Test | What it checks |
+|---|---|
+| `etags_agree_between_calls` | Create, overwrite, HEAD and GET return the same ETag; a GET with the known ETag returns "unchanged" |
+| `replace_requires_the_current_version` | A replace (`If-Match`) with an old ETag or on a missing object is refused and changes nothing |
+| `concurrent_replace_has_exactly_one_winner` | 8 writers replace one version at once: one success, the stored body is the winner's |
+| `equal_content_brings_an_old_etag_back` | Equal bytes have equal ETags, so every replace must write different content |
+| `delete_many_deletes_all_and_only_the_given_keys` | Batch delete of 1,100 keys, 50 of which never existed |
 
 `e2e/run.sh --object` runs it against RustFS before the engine test.
 Under plain `cargo test` it skips when no store is reachable; set

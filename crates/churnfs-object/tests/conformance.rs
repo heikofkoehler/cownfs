@@ -9,6 +9,8 @@
 //!   and keys come back in order.
 //! - Range GET returns exactly the requested bytes.
 //! - Conditional update (compare-and-swap on the ETag).
+//! - HEAD, conditional GET, conditional replace and batch delete, through
+//!   [`churnfs_object::Bucket`] and also on the in-memory store.
 //!
 //! Runs against the S3-compatible store at `CHURNFS_MINIO_ENDPOINT`
 //! (default `http://127.0.0.1:9000`), bucket `CHURNFS_MINIO_BUCKET`
@@ -18,9 +20,13 @@
 
 #![cfg(feature = "s3")]
 
-use std::sync::Arc;
+mod common;
+
+use std::sync::{Arc, Barrier};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use churnfs_object::{CreateError, ETag, Fetched, ReplaceError};
+use common::on_each_store;
 use futures::future::join_all;
 use futures::TryStreamExt;
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
@@ -292,5 +298,166 @@ fn update_requires_current_version() {
             "update against a stale version must fail with Precondition, got {stale:?}"
         );
         assert_eq!(read(store.as_ref(), &key).await, b"v2");
+    });
+}
+
+// The calls of `Bucket` that the engine will use for cheap ownership checks,
+// leases and mass deletes, on the in-memory store and on S3.
+
+fn body(got: Fetched) -> (Vec<u8>, ETag) {
+    match got {
+        Fetched::Object { data, etag } => (data, etag),
+        other => panic!("expected an object, got {other:?}"),
+    }
+}
+
+/// Every call names the same version, and a known version is not sent
+/// again.
+#[test]
+fn etags_agree_between_calls() {
+    on_each_store("etags", |bucket, root| {
+        let b = bucket();
+        let key = format!("{root}/obj");
+        assert_eq!(b.head(&key).unwrap(), None);
+        assert_eq!(b.get_if_changed(&key, None).unwrap(), Fetched::Missing);
+
+        let v1 = b.put_create_etag(&key, b"first".to_vec()).unwrap();
+        let meta = b.head(&key).unwrap().unwrap();
+        assert_eq!((&meta.etag, meta.size), (&v1, 5));
+        let got = body(b.get_if_changed(&key, None).unwrap());
+        assert_eq!(got, (b"first".to_vec(), v1.clone()));
+        assert_eq!(
+            b.get_if_changed(&key, Some(&v1)).unwrap(),
+            Fetched::Unchanged
+        );
+        let again = b.put_create_etag(&key, b"other".to_vec());
+        assert!(matches!(again, Err(CreateError::Exists)), "{again:?}");
+        assert_eq!(b.head(&key).unwrap().unwrap().etag, v1);
+
+        let v2 = b.put_etag(&key, b"second!".to_vec()).unwrap();
+        assert_ne!(v1, v2);
+        let meta = b.head(&key).unwrap().unwrap();
+        assert_eq!((&meta.etag, meta.size), (&v2, 7));
+        let got = body(b.get_if_changed(&key, Some(&v1)).unwrap());
+        assert_eq!(got, (b"second!".to_vec(), v2.clone()));
+
+        b.delete(&key).unwrap();
+        assert_eq!(b.head(&key).unwrap(), None);
+        assert_eq!(b.get_if_changed(&key, Some(&v2)).unwrap(), Fetched::Missing);
+    });
+}
+
+/// A replace needs the current version. A stale one and a missing object
+/// are refused, and nothing changes.
+#[test]
+fn replace_requires_the_current_version() {
+    on_each_store("replace", |bucket, root| {
+        let b = bucket();
+        let key = format!("{root}/obj");
+        let v1 = b.put_create_etag(&key, b"v1".to_vec()).unwrap();
+        let v2 = b.put_if_match(&key, b"v2".to_vec(), &v1).unwrap();
+        assert_eq!(b.head(&key).unwrap().unwrap().etag, v2);
+
+        let stale = b.put_if_match(&key, b"v3".to_vec(), &v1);
+        assert!(matches!(stale, Err(ReplaceError::Stale)), "{stale:?}");
+        assert_eq!(b.get(&key).unwrap().as_deref(), Some(&b"v2"[..]));
+
+        b.delete(&key).unwrap();
+        for key in [key, format!("{root}/never")] {
+            let missing = b.put_if_match(&key, b"v3".to_vec(), &v2);
+            assert!(matches!(missing, Err(ReplaceError::Stale)), "{missing:?}");
+            assert_eq!(b.get(&key).unwrap(), None);
+        }
+    });
+}
+
+/// Of several replaces of one version, exactly one succeeds.
+#[test]
+fn concurrent_replace_has_exactly_one_winner() {
+    const ROUNDS: usize = 10;
+    const WRITERS: usize = 8;
+
+    on_each_store("replace-race", |bucket, root| {
+        let nodes: Vec<_> = (0..WRITERS).map(|_| bucket()).collect();
+        for round in 0..ROUNDS {
+            let key = format!("{root}/{round}");
+            let start = nodes[0].put_create_etag(&key, b"start".to_vec()).unwrap();
+            let body_of = |w: usize| vec![w as u8 + 1; 64 * 1024];
+            let gate = Barrier::new(WRITERS);
+            let results: Vec<_> = std::thread::scope(|s| {
+                let writers: Vec<_> = nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(w, b)| {
+                        let (key, start, gate) = (&key, &start, &gate);
+                        s.spawn(move || {
+                            gate.wait();
+                            b.put_if_match(key, body_of(w), start)
+                        })
+                    })
+                    .collect();
+                writers.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let (mut won, mut lost) = (Vec::new(), 0);
+            for (w, r) in results.into_iter().enumerate() {
+                match r {
+                    Ok(etag) => won.push((body_of(w), etag)),
+                    Err(ReplaceError::Stale) => lost += 1,
+                    Err(e) => panic!("round {round} writer {w}: {e}"),
+                }
+            }
+            assert_eq!((won.len(), lost), (1, WRITERS - 1), "round {round}");
+            let stored = body(nodes[0].get_if_changed(&key, None).unwrap());
+            assert!(stored == won[0], "round {round}: not the winner's content");
+        }
+    });
+}
+
+/// Why every replace must write different content: equal bytes have equal
+/// ETags, so a version that was replaced can become current again.
+#[test]
+fn equal_content_brings_an_old_etag_back() {
+    on_each_store("aba", |bucket, root| {
+        let b = bucket();
+        let key = format!("{root}/obj");
+        let first = b.put_create_etag(&key, b"A".to_vec()).unwrap();
+        let second = b.put_if_match(&key, b"B".to_vec(), &first).unwrap();
+        let third = b.put_if_match(&key, b"A".to_vec(), &second).unwrap();
+        assert_eq!(first, third);
+        b.put_if_match(&key, b"C".to_vec(), &first).unwrap();
+    });
+}
+
+/// More keys than one request takes, some of which never existed.
+#[test]
+fn delete_many_deletes_all_and_only_the_given_keys() {
+    on_each_store("delete-many", |bucket, root| {
+        let b = bucket();
+        let key_of = |i: usize| format!("{root}/dir/{i:05}");
+        let made: Vec<usize> = (0..1100).filter(|i| i % 22 != 0).collect();
+        assert_eq!(made.len(), 1050);
+        std::thread::scope(|s| {
+            for part in made.chunks(150) {
+                s.spawn(move || {
+                    let b = bucket();
+                    for &i in part {
+                        b.put_create(&key_of(i), vec![1]).unwrap();
+                    }
+                });
+            }
+        });
+        let neighbour = format!("{root}/dir/00000x");
+        b.put_create(&neighbour, vec![1]).unwrap();
+        let dir = format!("{root}/dir");
+        assert_eq!(b.list_after(&dir, None).unwrap().len(), 1051);
+
+        assert!(b.delete_many(&[]).is_empty());
+        let keys: Vec<String> = (0..1100).map(key_of).collect();
+        let results = b.delete_many(&keys);
+        assert_eq!(results.len(), keys.len());
+        for (key, r) in keys.iter().zip(&results) {
+            assert!(r.is_ok(), "{key}: {r:?}");
+        }
+        assert_eq!(b.list_after(&dir, None).unwrap(), [neighbour]);
     });
 }

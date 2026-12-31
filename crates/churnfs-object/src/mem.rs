@@ -19,7 +19,16 @@ use churnfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
 use churnfs_core::{Block, BLOCK_SIZE};
 
 use crate::block_key;
-use crate::bucket::{under_dir, Bucket, CreateError};
+use crate::bucket::{under_dir, Bucket, CreateError, ETag, Fetched, ObjectMeta, ReplaceError};
+
+/// The ETag of an object: from its content, so that equal bytes have
+/// equal ETags, as on S3.
+fn etag_of(data: &[u8]) -> ETag {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(data);
+    ETag::new(format!("\"{:x}-{:016x}\"", data.len(), h.finish()))
+}
 
 /// Shared in-memory object storage: key -> object bytes.
 ///
@@ -28,15 +37,16 @@ use crate::bucket::{under_dir, Bucket, CreateError};
 #[derive(Default)]
 pub struct MemObjectStore {
     objects: RwLock<BTreeMap<String, Vec<u8>>>,
-    /// Fault injection: this many upcoming `put_create` calls store
-    /// their object and then report an I/O error, as when the store
+    /// Fault injection: this many upcoming `put_create` calls (or
+    /// `put_create_etag`, here and below) store their object and then report an I/O error, as when the store
     /// applied a request but the reply was lost.
     lose_create_replies: Mutex<usize>,
     /// Fault injection: when `Some(n)`, `n` more creates succeed and
     /// every later one fails with an I/O error without storing
     /// anything (a node cut off from the store mid-upload).
     fail_creates_after: Mutex<Option<usize>>,
-    /// Bucket reads served (`get` + `get_range`), for cache tests.
+    /// Bucket reads served (`get`, `get_range`, `get_if_changed`), for
+    /// cache tests.
     reads: std::sync::atomic::AtomicU64,
 }
 
@@ -80,7 +90,8 @@ impl MemObjectStore {
         *self.fail_creates_after.lock().unwrap() = None;
     }
 
-    /// Number of bucket reads (`get`, `get_range`) served so far.
+    /// Number of bucket reads (`get`, `get_range`, `get_if_changed`)
+    /// served so far.
     pub fn read_count(&self) -> u64 {
         self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -171,6 +182,54 @@ impl Bucket for MemObjectStore {
     fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
         self.objects.write().unwrap().insert(key.to_string(), data);
         Ok(())
+    }
+
+    fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
+        let objects = self.objects.read().unwrap();
+        Ok(objects.get(key).map(|data| ObjectMeta {
+            etag: etag_of(data),
+            size: data.len() as u64,
+        }))
+    }
+
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
+        let Some(data) = self.get(key)? else {
+            return Ok(Fetched::Missing);
+        };
+        let etag = etag_of(&data);
+        Ok(if known == Some(&etag) {
+            Fetched::Unchanged
+        } else {
+            Fetched::Object { data, etag }
+        })
+    }
+
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
+        let etag = etag_of(&data);
+        self.put_create(key, data)?;
+        Ok(etag)
+    }
+
+    fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
+        let etag = etag_of(&data);
+        self.put(key, data)?;
+        Ok(etag)
+    }
+
+    fn put_if_match(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        expected: &ETag,
+    ) -> Result<ETag, ReplaceError> {
+        let etag = etag_of(&data);
+        // Compare and replace under one lock.
+        let mut objects = self.objects.write().unwrap();
+        match objects.get_mut(key) {
+            Some(current) if etag_of(current) == *expected => *current = data,
+            _ => return Err(ReplaceError::Stale),
+        }
+        Ok(etag)
     }
 }
 
@@ -373,6 +432,25 @@ impl BlockDevice for MemObjectDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_faults_apply_to_put_create_etag() {
+        let store = MemObjectStore::new();
+        store.lose_create_replies(1);
+        assert!(matches!(
+            store.put_create_etag("a", vec![1]),
+            Err(CreateError::Io(_))
+        ));
+        assert_eq!(store.object_keys(), ["a"]);
+        store.fail_creates_after(0);
+        assert!(matches!(
+            store.put_create_etag("b", vec![1]),
+            Err(CreateError::Io(_))
+        ));
+        assert_eq!(store.object_keys(), ["a"]);
+        store.heal_creates();
+        store.put_create_etag("b", vec![1]).unwrap();
+    }
 
     #[test]
     fn missing_block_reads_zero() {

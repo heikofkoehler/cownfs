@@ -9,9 +9,11 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::bucket::{Bucket, CreateError};
+use crate::bucket::{Bucket, CreateError, ETag, Fetched, ObjectMeta, ReplaceError};
 
-/// The operations of a [`Bucket`].
+/// The operations of a [`Bucket`]. The calls that also return an ETag
+/// count as the plain ones: `put_create_etag` is a `PutCreate`,
+/// `put_etag` a `Put` and `get_if_changed` a `Get`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BucketOp {
     PutCreate,
@@ -20,16 +22,20 @@ pub enum BucketOp {
     GetRange,
     List,
     Delete,
+    Head,
+    PutIfMatch,
+    DeleteMany,
 }
 
-const OPS: usize = BucketOp::Delete as usize + 1;
+const OPS: usize = BucketOp::DeleteMany as usize + 1;
 
 /// What goes wrong with a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     /// It fails and the store never saw it.
     Before,
-    /// It takes effect, then the reply is lost.
+    /// It takes effect, then the reply is lost. After a `DeleteMany`
+    /// every key is reported as failed.
     After,
     /// `Get` and `GetRange` only: it succeeds but returns only the
     /// first `n` bytes.
@@ -75,7 +81,8 @@ impl FaultBucket {
     }
 
     /// Inject `fault` once, into the `n`th call (1 is the next one) of
-    /// `op` whose key contains `key_part` (for `List`, the directory).
+    /// `op` whose key contains `key_part` (for `List`, the directory; for
+    /// `DeleteMany`, any of the keys).
     ///
     /// Several rules may be armed. Each counts every call that matches
     /// it, whatever happens to that call. If two are due on one call,
@@ -202,6 +209,66 @@ impl Bucket for FaultBucket {
         self.inner.put(key, data)?;
         lose_reply(fault)
     }
+
+    fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
+        let fault = self.begin(BucketOp::Head, key)?;
+        let meta = self.inner.head(key)?;
+        lose_reply(fault)?;
+        Ok(meta)
+    }
+
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
+        let fault = self.begin(BucketOp::Get, key)?;
+        let mut got = self.inner.get_if_changed(key, known)?;
+        lose_reply(fault)?;
+        if let (Some(Fault::Short(n)), Fetched::Object { data, .. }) = (fault, &mut got) {
+            data.truncate(n);
+        }
+        Ok(got)
+    }
+
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
+        let fault = self.begin(BucketOp::PutCreate, key)?;
+        let etag = self.inner.put_create_etag(key, data)?;
+        lose_reply(fault)?;
+        Ok(etag)
+    }
+
+    fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
+        let fault = self.begin(BucketOp::Put, key)?;
+        let etag = self.inner.put_etag(key, data)?;
+        lose_reply(fault)?;
+        Ok(etag)
+    }
+
+    fn put_if_match(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        expected: &ETag,
+    ) -> Result<ETag, ReplaceError> {
+        let fault = self.begin(BucketOp::PutIfMatch, key)?;
+        let etag = self.inner.put_if_match(key, data, expected)?;
+        lose_reply(fault)?;
+        Ok(etag)
+    }
+
+    fn delete_many(&self, keys: &[String]) -> Vec<io::Result<()>> {
+        // No key contains a line break, so a rule matches within one key.
+        let failed = match self.begin(BucketOp::DeleteMany, &keys.join("\n")) {
+            Ok(fault) => {
+                let results = self.inner.delete_many(keys);
+                match lose_reply(fault) {
+                    Ok(()) => return results,
+                    Err(e) => e,
+                }
+            }
+            Err(e) => e,
+        };
+        keys.iter()
+            .map(|_| Err(io::Error::other(failed.to_string())))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +378,66 @@ mod tests {
     }
 
     #[test]
+    fn a_replace_that_lost_its_reply_is_found_by_reading_back() {
+        let (store, b) = setup();
+        let v1 = b.put_create_etag("a", vec![1]).unwrap();
+
+        b.fail_nth(BucketOp::PutIfMatch, "", 1, Fault::Before);
+        let r = b.put_if_match("a", vec![2], &v1);
+        assert!(matches!(r, Err(ReplaceError::Io(_))), "{r:?}");
+        assert_eq!(store.get("a").unwrap(), Some(vec![1]));
+
+        b.fail_nth(BucketOp::PutIfMatch, "", 1, Fault::After);
+        let r = b.put_if_match("a", vec![2], &v1);
+        assert!(matches!(r, Err(ReplaceError::Io(_))), "{r:?}");
+        let Fetched::Object { data, etag } = b.get_if_changed("a", Some(&v1)).unwrap() else {
+            panic!("the replace took effect");
+        };
+        assert_eq!(data, [2]);
+        // The next replace starts from the version that was read back.
+        assert!(matches!(
+            b.put_if_match("a", vec![3], &v1),
+            Err(ReplaceError::Stale)
+        ));
+        b.put_if_match("a", vec![3], &etag).unwrap();
+        assert_eq!(b.calls(BucketOp::PutIfMatch), 4);
+        assert_eq!(b.calls(BucketOp::PutCreate), 1);
+        assert_eq!(b.calls(BucketOp::Get), 1);
+    }
+
+    #[test]
+    fn delete_many_faults_report_every_key_as_failed() {
+        let (store, b) = setup();
+        let keys = ["a", "b"].map(String::from);
+        for key in &keys {
+            b.put_etag(key, vec![1]).unwrap();
+        }
+        b.fail_nth(BucketOp::DeleteMany, "b", 1, Fault::Before);
+        assert!(b.delete_many(&keys).iter().all(|r| r.is_err()));
+        assert_eq!(store.object_keys(), keys);
+        b.fail_nth(BucketOp::DeleteMany, "b", 1, Fault::After);
+        let results = b.delete_many(&keys);
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.is_err()));
+        assert_eq!(store.object_count(), 0);
+        assert!(b.delete_many(&keys).iter().all(|r| r.is_ok()));
+        assert_eq!(b.calls(BucketOp::DeleteMany), 3);
+        assert_eq!(b.calls(BucketOp::Delete), 0);
+    }
+
+    #[test]
+    fn get_if_changed_can_be_cut_short() {
+        let (store, b) = setup();
+        store.put("a", vec![1, 2, 3]).unwrap();
+        b.fail_nth(BucketOp::Get, "", 1, Fault::Short(2));
+        let Fetched::Object { data, etag } = b.get_if_changed("a", None).unwrap() else {
+            panic!("no object");
+        };
+        assert_eq!(data, [1, 2]);
+        assert_eq!(etag, store.head("a").unwrap().unwrap().etag);
+    }
+
+    #[test]
     #[should_panic(expected = "no bytes to cut short")]
     fn short_is_refused_for_other_ops() {
         setup().1.fail_nth(BucketOp::List, "", 1, Fault::Short(1));
@@ -346,9 +473,15 @@ mod tests {
     fn down_fails_every_op_until_healed() {
         use BucketOp::*;
         let (store, b) = setup();
-        store.put("a", vec![1]).unwrap();
+        let etag = store.put_etag("a", vec![1]).unwrap();
         let ok = || {
             [
+                b.head("a").is_ok(),
+                b.get_if_changed("a", None).is_ok(),
+                b.put_if_match("a", vec![1], &etag).is_ok(),
+                b.put_create_etag("c", vec![1]).is_ok(),
+                b.put_etag("c", vec![1]).is_ok(),
+                b.delete_many(&["c".to_string()])[0].is_ok(),
                 b.put_create("b", vec![1]).is_ok(),
                 b.put("b", vec![2]).is_ok(),
                 b.get("a").is_ok(),
@@ -358,13 +491,16 @@ mod tests {
             ]
         };
         b.set_down(true);
-        assert_eq!(ok(), [false; 6]);
+        assert_eq!(ok(), [false; 12]);
         assert_eq!(store.object_keys(), ["a"]);
         b.set_down(false);
-        assert_eq!(ok(), [true; 6]);
+        assert_eq!(ok(), [true; 12]);
         assert_eq!(store.object_keys(), ["b"]);
-        for op in [PutCreate, Put, Get, GetRange, List, Delete] {
+        for op in [GetRange, List, Delete, Head, PutIfMatch, DeleteMany] {
             assert_eq!(b.calls(op), 2, "{op:?}: failed calls count");
+        }
+        for op in [PutCreate, Put, Get] {
+            assert_eq!(b.calls(op), 4, "{op:?}: with and without ETag");
         }
     }
 }
