@@ -15,7 +15,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use common::{
-    av_u32, establish_client, free_port, spawn_concurrent_server, NfsClient, Ops, Reply, TestServer,
+    av_string, av_u32, establish_client, free_port, spawn_concurrent_server, NfsClient, Ops, Reply,
+    TestServer,
 };
 use cownfs_core::engine::{Fs, ROOT_INO};
 use cownfs_nfs::exports::ExportRule;
@@ -25,6 +26,7 @@ use cownfs_nfs::server::{serve_concurrent_until, serve_listener_until, Shared};
 use cownfs_nfs::xdr::Writer;
 
 const OK: u32 = 0;
+const PERM: u32 = 1;
 const ACCESS: u32 = 13;
 const ROFS: u32 = 30;
 const DQUOT: u32 = 69;
@@ -322,6 +324,12 @@ fn squashed_root_is_nobody() {
         })
         .0;
         assert_eq!(status, if squash { DQUOT } else { OK }, "{rule}");
+        // Only a real root may give its file away.
+        let status = call(&mut c, &srv, ino, |o| {
+            o.setattr(&[(FATTR4_OWNER, av_string(b"1000"))])
+        })
+        .0;
+        assert_eq!(status, if squash { PERM } else { OK }, "{rule}");
     }
 }
 
