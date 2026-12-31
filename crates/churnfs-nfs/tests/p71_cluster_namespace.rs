@@ -171,7 +171,7 @@ fn half_applied_hook_survives_the_takeover() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let (mut fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, "va", "mkfs", 4096).unwrap();
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
-    fs.write(ino, 0, &[1; 3 * 4096]).unwrap();
+    fs.write(ino, 4096, &[1; 4096]).unwrap();
     fs.commit().unwrap();
     drop(fs);
     let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
@@ -187,13 +187,13 @@ fn half_applied_hook_survives_the_takeover() {
     let slot = n1.shared.slot();
     let mut fs = slot.fs.write().unwrap();
     // Have every tree cached, so that only file data is still read.
-    assert_eq!(fs.read(ino, 0, 1).unwrap(), [1]);
+    assert_eq!(fs.read(ino, 4096, 1).unwrap(), [1]);
     assert!(fs.snapshot_list().unwrap().is_empty());
     let mut faults = churnfs_core::block::FaultInjector::new();
     faults.fail_reads = true;
     fs.set_device_faults(faults);
-    // Drops the third block, then fails to read the second.
-    assert!(fs.truncate(ino, 4096 + 5).is_err());
+    // Writes the first block, then fails to read the second.
+    assert!(fs.write(ino, 0, &[2; 4096 + 5]).is_err());
     drop(fs);
     assert_eq!(failed.lock().unwrap().len(), 1);
     n1.stop();

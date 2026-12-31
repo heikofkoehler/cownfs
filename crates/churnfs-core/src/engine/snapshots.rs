@@ -310,6 +310,7 @@ impl Fs {
                 }
             }
         }
+        self.snaps_change = self.next_change();
         Ok(id)
     }
 
@@ -353,6 +354,7 @@ impl Fs {
         self.inodes.release(ids[0])?;
         self.dirs.release(ids[1])?;
         self.extents.release(ids[2])?;
+        self.snaps_change = self.next_change();
         self.reclaim_pinned(deleted_blocks)?;
         Ok(())
     }

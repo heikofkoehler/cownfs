@@ -18,6 +18,7 @@ use crate::btree::{BTree, NodeId};
 use crate::store::{self, BlockArena, BlockCodec, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 pub use crate::txg::TxgCoord;
+use crate::volume::now_nanos;
 use crate::BLOCK_SIZE;
 
 mod check;
@@ -204,7 +205,20 @@ impl From<io::Error> for FsError {
 // Records
 // ---------------------------------------------------------------------------
 
-/// Inode record, 128 bytes on disk.
+/// Flag of an inode: the directory tree below it is frozen. Reserved for
+/// dividing a volume; this build does not enforce it, so it is not in
+/// [`KNOWN_INODE_FLAGS`].
+pub const INODE_FROZEN: u32 = 1;
+
+/// The inode flags this build enforces. It never writes to a volume again
+/// once it was about to change an inode with another one. That is the second
+/// line of defence: the commit that first sets a new flag must also write a
+/// write-critical manifest section (or, on an image, an `ro_compat` bit), so
+/// that an older build does not open the volume for writing at all.
+pub const KNOWN_INODE_FLAGS: u32 = 0;
+
+/// Inode record, 128 bytes on disk. Free: 57..64 and 84..128, zero. 88..104
+/// is meant for the uuid of a junction (another volume).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inode {
     pub mode: u32, // permission bits (file type lives in `ftype`)
@@ -218,6 +232,11 @@ pub struct Inode {
     pub gen: u64, // inode generation (filehandle stale detection)
     pub ftype: u8,
     pub parent: u64, // parent inode (single-parent: no hardlinks in v1)
+    /// NFS change attribute: a new number from the volume's counter for each
+    /// change (see `Fs::stamp`). 0 in inodes older than the field.
+    pub change: u64,
+    /// `INODE_*`. Bits this build does not know are kept.
+    pub flags: u32,
 }
 
 impl BlockCodec for Inode {
@@ -234,6 +253,8 @@ impl BlockCodec for Inode {
         out[48..56].copy_from_slice(&self.gen.to_le_bytes());
         out[56] = self.ftype;
         out[64..72].copy_from_slice(&self.parent.to_le_bytes());
+        out[72..80].copy_from_slice(&self.change.to_le_bytes());
+        out[80..84].copy_from_slice(&self.flags.to_le_bytes());
     }
     fn decode(raw: &[u8]) -> Self {
         let u32_at = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
@@ -250,6 +271,8 @@ impl BlockCodec for Inode {
             gen: u64_at(48),
             ftype: raw[56],
             parent: u64_at(64),
+            change: u64_at(72),
+            flags: u32_at(80),
         }
     }
 }
@@ -423,6 +446,7 @@ fn now_secs() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
 // ---------------------------------------------------------------------------
 // Fs
 // ---------------------------------------------------------------------------
@@ -519,8 +543,16 @@ pub struct Fs {
     /// Highest timestamp (seconds) issued. Restored from the manifest of
     /// an object volume so a new owner never issues an older one.
     ts_hwm: std::sync::atomic::AtomicU64,
-    /// Object volume: commits made so far (persisted).
+    /// The next change value to issue (see [`Fs::stamp`]).
     change_counter: std::sync::atomic::AtomicU64,
+    /// Object volume: `change_counter` in the newest manifest known to be in
+    /// the log. The next owner starts [`crate::volume::CHANGE_STEP`] above it.
+    change_landed: u64,
+    /// The change attribute of the `.snapshots` directory.
+    snaps_change: u64,
+    /// An operation was about to change an inode with flags this build does
+    /// not know. Nothing is changed or committed after that.
+    foreign_flags: std::sync::atomic::AtomicBool,
     /// Counts changes to the state outside the trees (allocator, quota
     /// usage, xattrs). See [`Fs::change`].
     changes: u64,
@@ -773,6 +805,10 @@ impl Fs {
         next_snap: u64,
     ) -> Fs {
         let (inodes, dirs, extents, snaps) = trees;
+        // An image stores no counter. Its change values start at the clock:
+        // fewer than one is issued per nanosecond, so they are above those
+        // of every earlier open.
+        let snaps_change = now_nanos();
         Fs {
             shared,
             dev,
@@ -807,7 +843,10 @@ impl Fs {
             volume: None,
             volume_released: std::sync::atomic::AtomicBool::new(false),
             ts_hwm: std::sync::atomic::AtomicU64::new(0),
-            change_counter: std::sync::atomic::AtomicU64::new(0),
+            change_counter: std::sync::atomic::AtomicU64::new(snaps_change + 1),
+            change_landed: snaps_change + 1,
+            snaps_change,
+            foreign_flags: std::sync::atomic::AtomicBool::new(false),
             changes: 0,
             failed: None,
             on_failed: None,
@@ -1304,6 +1343,12 @@ impl Fs {
         );
         fs.change_counter
             .store(state.change_counter, std::sync::atomic::Ordering::Relaxed);
+        fs.change_landed = state.change_counter;
+        fs.snaps_change = if fs.read_only {
+            state.change_counter
+        } else {
+            fs.next_change()
+        };
         Ok(fs)
     }
 
@@ -1346,10 +1391,43 @@ impl Fs {
         self.ts_hwm.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Commits made on this object volume so far.
+    /// The next change value this filesystem will issue. All values it has
+    /// ever stored are below.
     pub fn change_counter(&self) -> u64 {
         self.change_counter
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A change value that was never used before.
+    fn next_change(&self) -> u64 {
+        self.change_counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record in `inode` that it, or what it stands for, changes at `now`.
+    /// Every change of an inode goes through here.
+    fn stamp(&self, inode: &mut Inode, now: u64) {
+        inode.ctime = now;
+        inode.change = self.next_change();
+    }
+
+    /// The change attribute of the `.snapshots` directory: moves when a
+    /// snapshot is made or deleted.
+    pub fn snapshots_change(&self) -> u64 {
+        self.snaps_change
+    }
+
+    /// Say up to which change value the log would let us go on (tests).
+    #[doc(hidden)]
+    pub fn debug_set_change_landed(&mut self, landed: u64) {
+        self.change_landed = landed;
+    }
+
+    /// Store `inode` as it is (tests).
+    #[doc(hidden)]
+    pub fn debug_put_inode(&mut self, ino: u64, inode: Inode) -> Result<(), FsError> {
+        self.inodes.insert(ino, inode)?;
+        Ok(())
     }
 
     /// Replace this filesystem with `new`, keeping the hook of
@@ -1449,27 +1527,35 @@ impl Fs {
         Ok(blk)
     }
 
-    /// Allocate a block, preferring `hint` (for contiguous runs). Falls back
-    /// to the cursor-based alloc if the hinted block is taken.
-    fn alloc_block_hint(&mut self, hint: u64) -> Result<u64, FsError> {
-        let blk = {
-            let mut sh = self.shared.lock().unwrap();
-            if sh
-                .space
-                .alloc_at(hint)
-                .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
-            {
-                hint
-            } else {
-                sh.space
-                    .alloc()
-                    .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
-                    .ok_or(FsError::NoSpace)?
+    /// Allocate a block for file data, preferring `hint` (for contiguous
+    /// runs). The last free blocks are not for data: a write that runs out
+    /// of space must still be able to change the trees, to clean up.
+    fn alloc_data_block(&mut self, hint: Option<u64>) -> Result<u64, FsError> {
+        // More than the trees can need, so that their height is looked up
+        // only when space is short.
+        const SHORT: u64 = 256;
+        let free = self.free_block_count();
+        if free <= SHORT && free <= self.tree_reserve()? {
+            return Err(FsError::NoSpace);
+        }
+        if let Some(hint) = hint {
+            let taken = self.shared.lock().unwrap().space.alloc_at(hint);
+            if taken.map_err(|e| FsError::Store(StoreError::Io(e)))? {
+                self.changes += 1;
+                self.txg_allocated.lock().unwrap().insert(hint);
+                return Ok(hint);
             }
-        };
-        self.changes += 1;
-        self.txg_allocated.lock().unwrap().insert(blk);
-        Ok(blk)
+        }
+        self.alloc_block()
+    }
+
+    /// The tree nodes that one more data block and the clean-up of its write
+    /// may allocate. Per level of the extent tree: 2 to insert the block, 2
+    /// neighbours to remove what lies beyond the size, 1 to change the last
+    /// block. Per level of the inode tree: 2 to insert. And 1 for each of
+    /// the inserts, for a new root.
+    fn tree_reserve(&self) -> Result<u64, FsError> {
+        Ok(5 * self.extents.height()? + 2 * self.inodes.height()? + 3)
     }
 
     /// Free a data block. Deferred like metadata frees: the bitmap bit is
@@ -1645,6 +1731,12 @@ mod tests {
         }
     }
 
+    /// A volume of `blocks` blocks that is nowhere.
+    pub(super) fn test_volume(blocks: u64) -> Fs {
+        let dev = Arc::new(MemDevice::default());
+        Fs::format_volume(dev, Arc::new(NoSink), [1; 16], 512, blocks).unwrap()
+    }
+
     struct NoSink;
 
     impl crate::volume::VolumeSink for NoSink {
@@ -1660,8 +1752,7 @@ mod tests {
     /// generations would only grow for the life of the server.
     #[test]
     fn a_volume_keeps_no_block_generations() {
-        let dev = Arc::new(MemDevice::default());
-        let mut fs = Fs::format_volume(dev, Arc::new(NoSink), [1; 16], 512, 1 << 30).unwrap();
+        let mut fs = test_volume(1 << 30);
         let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
         for i in 0..400 {
             fs.write(ino, i << 20, &vec![0; 1 << 20]).unwrap();

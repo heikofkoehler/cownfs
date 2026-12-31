@@ -3,7 +3,7 @@
 
 use super::{
     check_new_size, write_end, Extent, ExtentKey, ExtentTree, Fs, FsError, Inode, SetAttrs,
-    FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO, XATTR_FILE,
+    FTYPE_FILE, FTYPE_SYMLINK, KNOWN_INODE_FLAGS, ROOT_INO, XATTR_FILE,
 };
 use crate::block::BlockDevice;
 use crate::checksum::checksum32;
@@ -249,7 +249,7 @@ impl Fs {
     fn do_setxattr(&mut self, ino: u64, name: &[u8], value: &[u8]) -> Result<(), FsError> {
         self.ensure_xattrs()?;
         // Verify the inode exists.
-        self.getattr(ino)?;
+        self.getattr_mut(ino)?;
         if name.is_empty() || name.len() > 255 {
             return Err(FsError::Invalid("bad xattr name".into()));
         }
@@ -288,7 +288,7 @@ impl Fs {
 
     fn do_removexattr(&mut self, ino: u64, name: &[u8]) -> Result<bool, FsError> {
         self.ensure_xattrs()?;
-        self.getattr(ino)?;
+        self.getattr_mut(ino)?;
         let removed = self.xattrs.remove(&(ino, name.to_vec())).is_some();
         if removed {
             self.changes += 1;
@@ -355,7 +355,7 @@ impl Fs {
             return Ok(ino);
         }
         // Create it (owned by root, hidden from NFS readdir).
-        self.create(ROOT_INO, XATTR_FILE, 0o600, 0, 0)
+        self.mknode(ROOT_INO, XATTR_FILE, FTYPE_FILE, 0o600, 0, 0)
     }
 
     // -- metadata ops ------------------------------------------------------
@@ -364,15 +364,31 @@ impl Fs {
         self.inodes.get(&ino)?.ok_or(FsError::NotFound)
     }
 
+    /// Load an inode that is about to be changed. One with flags this build
+    /// does not know is refused, and with it every later change and commit:
+    /// this build would not keep the rules that such a flag stands for.
+    pub(super) fn getattr_mut(&self, ino: u64) -> Result<Inode, FsError> {
+        let inode = self.getattr(ino)?;
+        let unknown = inode.flags & !KNOWN_INODE_FLAGS;
+        if unknown != 0 {
+            self.foreign_flags
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(FsError::IncompatibleFeature(format!(
+                "inode {ino} has unknown flags {unknown:#x}"
+            )));
+        }
+        Ok(inode)
+    }
+
     pub fn setattr(&mut self, ino: u64, attrs: &SetAttrs) -> Result<(), FsError> {
         self.change(|fs| fs.do_setattr(ino, attrs))
     }
 
     fn do_setattr(&mut self, ino: u64, attrs: &SetAttrs) -> Result<(), FsError> {
         if let Some(size) = attrs.size {
-            self.truncate(ino, size)?;
+            self.do_truncate(ino, size)?;
         }
-        let mut inode = self.getattr(ino)?;
+        let mut inode = self.getattr_mut(ino)?;
         if let Some(m) = attrs.mode {
             inode.mode = m & 0o7777;
         }
@@ -395,7 +411,7 @@ impl Fs {
         inode.atime = attrs.atime.unwrap_or(inode.atime);
         // Only the content's age; a new size has set it above.
         inode.mtime = attrs.mtime.unwrap_or(inode.mtime);
-        inode.ctime = now;
+        self.stamp(&mut inode, now);
         self.inodes.insert(ino, inode)?;
         Ok(())
     }
@@ -488,7 +504,7 @@ impl Fs {
             return Ok(());
         }
         let end = write_end(offset, data.len())?;
-        let mut inode = self.getattr(ino)?;
+        let mut inode = self.getattr_mut(ino)?;
         // Quota: check the growth (extension) before allocating.
         let old_blocks = Self::blocks_for_size(inode.size);
         let new_size = end.max(inode.size);
@@ -496,9 +512,49 @@ impl Fs {
         if new_blocks > old_blocks {
             self.check_quota(inode.uid, new_blocks - old_blocks)?;
         }
-        let mut pos = 0usize;
+        let mut done = 0;
+        let written = self.write_blocks(ino, offset, data, &mut done);
+        // P9: track dirty bytes for backpressure.
+        self.dirty_bytes
+            .fetch_add(done as u64, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = written {
+            if matches!(e, FsError::NoSpace) && done > 0 {
+                if let Err(e) = self.end_partial_write(ino, inode, offset, offset + done as u64) {
+                    self.fail(format!("cleaning up after a full disk: {e}"));
+                    return Err(e);
+                }
+            }
+            return Err(e);
+        }
+        inode.size = new_size;
+        let now = self.now();
+        inode.mtime = now;
+        self.stamp(&mut inode, now);
+        let uid = inode.uid;
+        if let Err(e) = self.inodes.insert(ino, inode) {
+            // The data is in place, and nothing says so.
+            self.fail(format!("writing the inode: {e}"));
+            return Err(e.into());
+        }
+        // Quota: account for growth.
+        if new_blocks > old_blocks {
+            self.add_usage(uid, new_blocks - old_blocks);
+        }
+        Ok(())
+    }
+
+    /// Write the blocks of a write, without the inode. `done` counts the
+    /// bytes that are in place, also after an error.
+    fn write_blocks(
+        &mut self,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+        done: &mut usize,
+    ) -> Result<(), FsError> {
         let mut last_blk: Option<u64> = None;
-        while pos < data.len() {
+        while *done < data.len() {
+            let pos = *done;
             let foff = offset + pos as u64;
             let blk_off = foff / BLOCK_SIZE as u64;
             let in_blk = (foff % BLOCK_SIZE as u64) as usize;
@@ -511,77 +567,111 @@ impl Fs {
             // S3: ensure the lazy pinned set is built before checking.
             self.ensure_pinned()?;
             let pinned = self.snapshot_pinned.as_ref().unwrap();
+            // Read the old block before the first change.
+            let mut buf = [0u8; BLOCK_SIZE];
+            if let Some(ext) = &old {
+                self.read_block(ext.blk, &mut buf)?;
+            }
+            buf[in_blk..in_blk + n].copy_from_slice(&data[pos..pos + n]);
             match old {
                 Some(ext)
                     if self.txg_allocated.lock().unwrap().contains(&ext.blk)
                         && pinned.binary_search(&ext.blk).is_err() =>
                 {
-                    // In-place: reuse the block.
-                    let blk = ext.blk;
-                    let mut buf = [0u8; BLOCK_SIZE];
-                    self.read_block(blk, &mut buf)?;
-                    buf[in_blk..in_blk + n].copy_from_slice(&data[pos..pos + n]);
-                    // A failed write may leave the block torn.
-                    self.changes += 1;
-                    self.write_block(blk, &buf)?;
-                    let cksum = checksum32(&buf);
-                    let new_ext = Extent {
-                        blk,
-                        len: ext.len,
-                        cksum,
-                    };
-                    self.extents.insert(key, new_ext)?;
-                    last_blk = Some(blk);
-                    pos += n;
-                    continue;
+                    last_blk = Some(ext.blk);
+                    self.rewrite_block(key, ext, &buf)?;
                 }
                 _ => {
-                    // CoW path. Read the old block before the first change.
-                    let mut buf = [0u8; BLOCK_SIZE];
-                    if let Some(ext) = &old {
-                        self.read_block(ext.blk, &mut buf)?;
-                    }
-                    let new_blk = match last_blk {
-                        Some(lb) => self.alloc_block_hint(lb + 1)?,
-                        None => self.alloc_block()?,
-                    };
+                    let new_blk = self.alloc_data_block(last_blk.map(|b| b + 1))?;
                     last_blk = Some(new_blk);
-                    buf[in_blk..in_blk + n].copy_from_slice(&data[pos..pos + n]);
                     self.write_block(new_blk, &buf)?;
-                    let cksum = checksum32(&buf);
-                    self.extents.insert(
-                        key,
-                        Extent {
-                            blk: new_blk,
-                            len: 1,
-                            cksum,
-                        },
-                    )?;
-                    if let Some(ext) = old {
-                        self.free_block(ext.blk)?;
-                    }
-                    pos += n;
-                    continue;
+                    self.point_extent(key, new_blk, &buf, old)?;
                 }
-            };
+            }
+            *done += n;
         }
-        let old_size = inode.size;
-        if end > inode.size {
-            inode.size = end;
+        Ok(())
+    }
+
+    /// Overwrite a block in place. Only for one that was allocated in the
+    /// open txg and that no snapshot pins.
+    fn rewrite_block(
+        &mut self,
+        key: ExtentKey,
+        ext: Extent,
+        buf: &[u8; BLOCK_SIZE],
+    ) -> Result<(), FsError> {
+        let blk = ext.blk;
+        // The checksum first: this may find no space for a tree node, and
+        // then the block must still be the old one.
+        self.extents.insert(
+            key,
+            Extent {
+                cksum: checksum32(buf),
+                ..ext
+            },
+        )?;
+        // A failed write may leave the block torn.
+        self.changes += 1;
+        self.write_block(blk, buf)
+    }
+
+    /// Let the file block `key` be `blk`, which holds `buf`, and free the
+    /// block it was before. With no space left for the tree it stays what it
+    /// was, and `blk` is free again.
+    fn point_extent(
+        &mut self,
+        key: ExtentKey,
+        blk: u64,
+        buf: &[u8; BLOCK_SIZE],
+        old: Option<Extent>,
+    ) -> Result<(), FsError> {
+        let new = Extent {
+            blk,
+            len: 1,
+            cksum: checksum32(buf),
+        };
+        if let Err(e) = self.extents.insert(key, new) {
+            self.free_block(blk)?;
+            return Err(e.into());
         }
-        let now = self.now();
-        inode.mtime = now;
-        inode.ctime = now;
-        let uid = inode.uid;
-        self.inodes.insert(ino, inode)?;
-        // Quota: account for growth.
-        let grown = Self::blocks_for_size(end.max(old_size)) - Self::blocks_for_size(old_size);
-        if grown > 0 {
-            self.add_usage(uid, grown);
+        if let Some(ext) = old {
+            self.free_block(ext.blk)?;
         }
-        // P9: track dirty bytes for backpressure.
-        self.dirty_bytes
-            .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// A write to `ino` ran out of space after `offset..end` was in place.
+    /// Its size stays, so nothing may be left beyond it: that would become
+    /// visible when the file grows. `inode` is as it was before the write.
+    fn end_partial_write(
+        &mut self,
+        ino: u64,
+        mut inode: Inode,
+        offset: u64,
+        end: u64,
+    ) -> Result<(), FsError> {
+        let size = inode.size;
+        self.remove_extents_from(ino, size.div_ceil(BLOCK_SIZE as u64))?;
+        let in_blk = (size % BLOCK_SIZE as u64) as usize;
+        let key = ExtentKey {
+            ino,
+            off: size / BLOCK_SIZE as u64,
+        };
+        if in_blk != 0 && end > size && offset / BLOCK_SIZE as u64 <= key.off {
+            // The write put this block there, so it may change in place.
+            let ext = self.extents.get(&key)?.ok_or(FsError::NotFound)?;
+            let mut buf = [0u8; BLOCK_SIZE];
+            self.read_block(ext.blk, &mut buf)?;
+            buf[in_blk..].fill(0);
+            self.rewrite_block(key, ext, &buf)?;
+        }
+        if offset < size {
+            let now = self.now();
+            inode.mtime = now;
+            self.stamp(&mut inode, now);
+            self.inodes.insert(ino, inode)?;
+        }
         Ok(())
     }
 
@@ -622,35 +712,21 @@ impl Fs {
     }
 
     fn truncate_raw(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
-        let mut inode = self.getattr(ino)?;
+        let mut inode = self.getattr_mut(ino)?;
         let old_size = inode.size;
         check_new_size(old_size, size)?;
         let uid = inode.uid;
+        let mut shrunk = false;
         if size < old_size {
             self.ensure_pinned()?;
+            // With no space left for these two nothing has changed.
+            shrunk = self.zero_tail(ino, size)?;
+            let before = self.extents.len();
             let first_gone = size.div_ceil(BLOCK_SIZE as u64);
-            self.remove_extents_from(ino, first_gone)?;
-            if size % BLOCK_SIZE as u64 != 0 && first_gone > 0 {
-                // Zero the tail of the new last block (CoW: never modify a
-                // live data block in place).
-                let blk_off = first_gone - 1;
-                if let Some(ext) = self.extents.get(&ExtentKey { ino, off: blk_off })? {
-                    let mut buf = [0u8; BLOCK_SIZE];
-                    self.read_block(ext.blk, &mut buf)?;
-                    buf[(size % BLOCK_SIZE as u64) as usize..].fill(0);
-                    let nb = self.alloc_block()?;
-                    self.write_block(nb, &buf)?;
-                    let cksum = checksum32(&buf);
-                    self.extents.insert(
-                        ExtentKey { ino, off: blk_off },
-                        Extent {
-                            blk: nb,
-                            len: 1,
-                            cksum,
-                        },
-                    )?;
-                    self.free_block(ext.blk)?;
-                }
+            let removed = self.remove_extents_from(ino, first_gone);
+            shrunk |= self.extents.len() != before;
+            if let Err(e) = removed {
+                return Err(self.half_truncated(shrunk, e));
             }
             inode.size = size;
         } else if size > inode.size {
@@ -664,8 +740,10 @@ impl Fs {
         }
         let now = self.now();
         inode.mtime = now;
-        inode.ctime = now;
-        self.inodes.insert(ino, inode)?;
+        self.stamp(&mut inode, now);
+        if let Err(e) = self.inodes.insert(ino, inode) {
+            return Err(self.half_truncated(shrunk, e.into()));
+        }
         // Quota: account for the size delta.
         let old_blocks = Self::blocks_for_size(old_size);
         let new_blocks = Self::blocks_for_size(size);
@@ -675,6 +753,39 @@ impl Fs {
             self.sub_usage(uid, old_blocks - new_blocks);
         }
         Ok(())
+    }
+
+    /// Zero the last block of a file of `size` bytes from there on (CoW:
+    /// never modify a live data block in place). False if there is nothing
+    /// to zero.
+    fn zero_tail(&mut self, ino: u64, size: u64) -> Result<bool, FsError> {
+        let in_blk = (size % BLOCK_SIZE as u64) as usize;
+        let key = ExtentKey {
+            ino,
+            off: size / BLOCK_SIZE as u64,
+        };
+        if in_blk == 0 {
+            return Ok(false);
+        }
+        let Some(ext) = self.extents.get(&key)? else {
+            return Ok(false);
+        };
+        let mut buf = [0u8; BLOCK_SIZE];
+        self.read_block(ext.blk, &mut buf)?;
+        buf[in_blk..].fill(0);
+        let blk = self.alloc_block()?;
+        self.write_block(blk, &buf)?;
+        self.point_extent(key, blk, &buf, Some(ext))?;
+        Ok(true)
+    }
+
+    /// A truncate ended with `e`. If a part of the file is `gone` already, no
+    /// space for the rest is as bad as a storage error.
+    fn half_truncated(&mut self, gone: bool, e: FsError) -> FsError {
+        if gone && matches!(e, FsError::NoSpace) {
+            self.fail(format!("truncating: {e}"));
+        }
+        e
     }
 }
 
@@ -802,6 +913,160 @@ mod tests {
         fs.check().unwrap();
         // The root directory and nothing else.
         assert_eq!(fs.quota_usage(0), 1);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Take free blocks until `free` are left.
+    fn fill(fs: &Fs, free: u64) -> Vec<u64> {
+        let mut sh = fs.shared.lock().unwrap();
+        let n = sh.space.free_count() - free;
+        (0..n).map(|_| sh.space.alloc().unwrap().unwrap()).collect()
+    }
+
+    fn give_back(fs: &Fs, blocks: Vec<u64>) {
+        let mut sh = fs.shared.lock().unwrap();
+        for b in blocks {
+            sh.space.release(b).unwrap();
+        }
+    }
+
+    /// A write that stops after `k` blocks because the disk is full: the
+    /// file keeps its size, nothing is left beyond it, and the change value
+    /// moves only with the content.
+    #[test]
+    fn a_write_that_runs_out_of_space_leaves_nothing_behind() {
+        const B: u64 = BLOCK_SIZE as u64;
+        let size = 3 * B + 100;
+        // Inside the file, in its last block before and after the end, and
+        // behind it.
+        let offsets = [50, B, 3 * B, 3 * B + 200, 4 * B, 6 * B + 7];
+        for case in 0..8 {
+            let (volume, snapshot, committed) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+            for (offset, k) in offsets.iter().flat_map(|&o| (0..=8).map(move |k| (o, k))) {
+                let ctx = format!("case {case}, offset {offset}, {k} blocks");
+                let (mut fs, path) = match volume {
+                    true => (crate::engine::tests::test_volume(4096), None),
+                    false => {
+                        let (fs, path) = test_fs(4096);
+                        (fs, Some(path))
+                    }
+                };
+                let f = fs.create(ROOT_INO, b"f", 0o644, 1000, 0).unwrap();
+                let old = vec![1; size as usize];
+                fs.write(f, 0, &old).unwrap();
+                let snap = snapshot.then(|| fs.snapshot_create(b"s").unwrap());
+                if committed {
+                    fs.commit().unwrap();
+                }
+                let before = fs.getattr(f).unwrap();
+                let usage = fs.quota_usage(1000);
+                let taken = fill(&fs, fs.tree_reserve().unwrap() + k);
+                let len = 9 * B as usize;
+                // In the open txg the file's own blocks take no new space.
+                let e = fs.write(f, offset, &vec![2; len + 5 * B as usize]);
+                assert!(matches!(e, Err(FsError::NoSpace)), "{ctx}: {e:?}");
+                give_back(&fs, taken);
+                fs.check_writable().unwrap();
+
+                let after = fs.getattr(f).unwrap();
+                assert_eq!(after.size, size, "{ctx}");
+                assert_eq!(fs.quota_usage(1000), usage, "{ctx}");
+                let new = fs.read(f, 0, size as usize).unwrap();
+                assert_eq!(after.change != before.change, new != old, "{ctx}");
+                // Old up to some place, new after the offset.
+                let end = new.iter().rposition(|&b| b == 2).map_or(0, |i| i + 1);
+                for (i, &b) in new.iter().enumerate() {
+                    let want = 1 + (i as u64 >= offset && i < end) as u8;
+                    assert_eq!(b, want, "{ctx}: byte {i}");
+                }
+                assert!(end as u64 == size || end as u64 % B == 0, "{ctx}");
+                fs.check().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                // What the file grows by is zero.
+                fs.truncate(f, 30 * B).unwrap();
+                let grown = fs.read(f, size, 30 * B as usize).unwrap();
+                assert!(grown.iter().all(|&b| b == 0), "{ctx}: old data is back");
+                if let Some(s) = snap {
+                    assert_eq!(fs.snapshot_read(s, f, 0, 1 << 20).unwrap(), old, "{ctx}");
+                }
+                fs.commit().unwrap();
+                fs.check().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                if let Some(path) = path {
+                    drop(fs);
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+
+    /// The clean-up changes the trees, which takes blocks too. They are kept
+    /// back, or a full disk would stop the filesystem.
+    #[test]
+    fn a_full_disk_leaves_space_to_clean_up() {
+        let mut fs = crate::engine::tests::test_volume(16_384);
+        let mut files = Vec::new();
+        for i in 0..40u32 {
+            let name = format!("f{i}");
+            files.push(fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap());
+        }
+        // Extents of all files, in nodes as empty as they get.
+        for (i, &f) in files.iter().enumerate() {
+            fs.write(f, 0, &vec![0; (150 + i * 3) * BLOCK_SIZE])
+                .unwrap();
+        }
+        for &f in &files {
+            for blk in 0..50 {
+                fs.truncate(f, (260 - blk) * BLOCK_SIZE as u64).unwrap();
+            }
+        }
+        fs.commit().unwrap();
+        assert!(fs.extents.height().unwrap() >= 3);
+        let mut x = 1u64;
+        for round in 0..400u64 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let f = files[(x >> 40) as usize % files.len()];
+            let size = fs.getattr(f).unwrap().size;
+            let taken = fill(&fs, fs.tree_reserve().unwrap() + 1 + round % 200);
+            // From a block or two before the end.
+            let offset = size - (x >> 20) % 9000;
+            let e = fs.write(f, offset, &vec![0; 256 * BLOCK_SIZE]);
+            assert!(matches!(e, Err(FsError::NoSpace)), "{round}: {e:?}");
+            fs.check_writable()
+                .unwrap_or_else(|e| panic!("round {round}: {e}"));
+            give_back(&fs, taken);
+            fs.commit().unwrap();
+            if round % 20 == 0 {
+                fs.check().unwrap();
+            }
+        }
+    }
+
+    /// Shrinking a file into a block takes a new block first. Without one
+    /// nothing may be gone.
+    #[test]
+    fn a_truncate_without_space_changes_nothing() {
+        let (mut fs, path) = test_fs(512);
+        let f = fs.create(ROOT_INO, b"f", 0o644, 1000, 0).unwrap();
+        fs.write(f, 0, &[1; 20_000]).unwrap();
+        fs.commit().unwrap();
+        // Copies the tree nodes, so that only the block is missing.
+        fs.write(f, 19_999, &[1]).unwrap();
+        let before = (fs.getattr(f).unwrap(), fs.read(f, 0, 1 << 20).unwrap());
+        let taken = fill(&fs, 0);
+        assert!(matches!(fs.truncate(f, 5000), Err(FsError::NoSpace)));
+        assert!(matches!(fs.write(f, 0, b"x"), Err(FsError::NoSpace)));
+        let after = (fs.getattr(f).unwrap(), fs.read(f, 0, 1 << 20).unwrap());
+        assert!(before == after);
+        // A block of the open txg can be written all the same.
+        fs.write(f, 19_990, b"y").unwrap();
+        // The size of whole blocks needs none.
+        fs.truncate(f, 8192).unwrap();
+        give_back(&fs, taken);
+        fs.truncate(f, 5000).unwrap();
+        assert_eq!(fs.read(f, 0, 1 << 20).unwrap(), [1; 5000]);
+        fs.commit().unwrap();
+        fs.check().unwrap();
         std::fs::remove_file(&path).unwrap();
     }
 

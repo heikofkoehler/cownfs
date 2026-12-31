@@ -234,6 +234,8 @@ mod tests {
         gen: 1,
         ftype: 2,
         parent: 1,
+        change: 0,
+        flags: 0,
     };
 
     #[test]

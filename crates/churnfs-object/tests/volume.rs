@@ -13,6 +13,7 @@ use std::io;
 use std::sync::{Arc, Mutex, RwLock};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_core::volume::CHANGE_STEP;
 use churnfs_object::manifest::ManifestLog;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, CreateError, MemObjectStore,
@@ -171,9 +172,8 @@ fn replaced_owner_is_fenced_on_each_store() {
     });
 }
 
-/// A new owner whose clock is behind never issues timestamps (and so
-/// NFS change attributes, which are ctime) older than the volume has
-/// already issued.
+/// A new owner whose clock is behind never issues timestamps or change
+/// values older than the volume has already issued.
 #[test]
 fn timestamps_never_decrease_across_owners() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
@@ -194,6 +194,7 @@ fn timestamps_never_decrease_across_owners() {
         .as_secs()
         + 3600;
     ahead.ts_high_water_ns = future_secs * 1_000_000_000;
+    ahead.change_counter = ahead.ts_high_water_ns;
     log.commit(&head, &ahead).unwrap();
 
     let (mut fs, _) = open_volume(store.clone(), "r", "v", "slow-clock").unwrap();
@@ -201,16 +202,108 @@ fn timestamps_never_decrease_across_owners() {
     fs.write(ino, 0, b"x").unwrap();
     let after = fs.getattr(ino).unwrap();
     assert!(after.mtime >= future_secs && after.ctime >= future_secs);
-    assert!(
-        after.ctime >= before.ctime,
-        "change attribute never goes back"
-    );
+    assert!(after.ctime >= before.ctime);
+    assert!(after.change > ahead.change_counter + CHANGE_STEP - 1);
     let g = fs.create(ROOT_INO, b"g", 0o644, 0, 0).unwrap();
     assert!(fs.getattr(g).unwrap().ctime >= future_secs);
     commit(&mut fs).unwrap();
     let m = log.head(0).unwrap().unwrap();
     assert!(m.ts_high_water_ns >= future_secs * 1_000_000_000);
-    assert!(m.change_counter > head.change_counter);
+    assert!(m.change_counter > after.change);
+}
+
+/// Change a file `n` times; returns every change value it had.
+fn values(fs: &mut Fs, ino: u64, n: u8) -> Vec<u64> {
+    (0..n)
+        .map(|i| {
+            fs.write(ino, 0, &[i]).unwrap();
+            fs.getattr(ino).unwrap().change
+        })
+        .collect()
+}
+
+/// No change value is given out twice, whatever part of an owner's work was
+/// lost: clients would take the old content in their cache for the new one.
+#[test]
+fn change_values_are_never_used_twice() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let (mut fs, _) = create_volume(store.clone(), "r", "v", "n0", SIZE).unwrap();
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    commit(&mut fs).unwrap();
+    drop(fs);
+    // The counter is years ahead of every clock, so that the clock does not
+    // hide a mistake.
+    let log = ManifestLog::in_bucket(store.clone(), &keys);
+    let head = log.head(0).unwrap().unwrap();
+    let mut far = head.takeover("fast-clock");
+    far.change_counter = 1 << 62;
+    log.commit(&head, &far).unwrap();
+
+    let mut issued = Vec::new();
+    // Every owner crashes, most without a commit of their own.
+    for n in 1..=8 {
+        let (mut fs, _) = open_volume(store.clone(), "r", "v", &format!("n{n}")).unwrap();
+        issued.extend(values(&mut fs, ino, 10));
+        match n {
+            3 => commit(&mut fs).unwrap(),
+            // The manifest lands, and the owner dies before it knows. What
+            // it gave out during the upload is not in the manifest.
+            5 => {
+                let p = fs.prepare_sync().unwrap().unwrap();
+                issued.extend(values(&mut fs, ino, 10));
+                fs.write_sync(&p).unwrap();
+                issued.extend(values(&mut fs, ino, 10));
+            }
+            // The next owner is faster than the upload.
+            7 => {
+                let p = fs.prepare_sync().unwrap().unwrap();
+                issued.extend(values(&mut fs, ino, 10));
+                let (mut next, _) = open_volume(store.clone(), "r", "v", "fast").unwrap();
+                issued.extend(values(&mut next, ino, 10));
+                assert!(fs.write_sync(&p).is_err(), "the old owner is fenced");
+            }
+            _ => {}
+        }
+    }
+    let all = issued.len();
+    issued.sort_unstable();
+    issued.dedup();
+    assert_eq!(issued.len(), all, "values were used twice");
+}
+
+/// Going back to an older generation: the values of the generations that are
+/// given up stay used.
+#[test]
+fn rollback_does_not_reuse_change_values() {
+    let store = Arc::new(MemObjectStore::new());
+    let (mut fs, _) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    commit(&mut fs).unwrap();
+    let back_to = fs.generation();
+    let mut issued = Vec::new();
+    for _ in 0..5 {
+        issued.extend(values(&mut fs, ino, 100));
+        commit(&mut fs).unwrap();
+    }
+    drop(fs);
+
+    // The older generation in another store.
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let old: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    for key in store.object_keys() {
+        if (back_to + 1..=back_to + 5).any(|g| key == keys.manifest(g)) {
+            continue;
+        }
+        let data = store.get(&key).unwrap().unwrap();
+        old.put_create(&key, data).unwrap();
+    }
+    let (mut fs, _) = open_volume(old, "r", "v", "n2").unwrap();
+    assert_eq!(fs.generation(), back_to + 1);
+    let highest = *issued.iter().max().unwrap();
+    for v in values(&mut fs, ino, 100) {
+        assert!(v > highest, "{v} is not above {highest}");
+    }
 }
 
 /// Free space is synthesized from the logical size: statvfs numbers
@@ -232,7 +325,8 @@ fn logical_size_bounds_space() {
         assert!(written < 400 * 4096, "never ran out of space");
     };
     assert!(matches!(err, FsError::NoSpace), "{err:?}");
-    assert!(fs.free_block_count() < 10);
+    // A few blocks are kept back for the trees.
+    assert!(fs.free_block_count() < 20);
     fs.truncate(ino, 0).unwrap();
     commit(&mut fs).unwrap();
     fs.check().unwrap();

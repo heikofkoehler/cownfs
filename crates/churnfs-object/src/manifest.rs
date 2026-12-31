@@ -30,6 +30,7 @@ use std::io;
 use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
+use churnfs_core::volume::{now_nanos, CHANGE_STEP};
 
 use crate::bucket::ETag;
 use crate::caslog::{CasError, CasLog, EntryTag};
@@ -196,7 +197,8 @@ pub struct Manifest {
     // --- POSIX rules the design adds
     /// Highest timestamp (ns since the epoch) the volume has issued.
     pub ts_high_water_ns: u64,
-    /// Persisted NFS change counter; never decreases across owners.
+    /// The next NFS change value; all that were issued before this manifest
+    /// was made are below. Never decreases.
     pub change_counter: u64,
     // --- space
     pub logical_size_blocks: u64,
@@ -263,6 +265,12 @@ impl Manifest {
         let mut m = self.next();
         m.owner = owner.to_string();
         m.epoch = self.epoch + 1;
+        // Above every value the owners before may have issued, committed or
+        // not. The clock counts for a log cut back to an older generation.
+        m.change_counter = self
+            .change_counter
+            .saturating_add(CHANGE_STEP)
+            .max(now_nanos());
         let first_segno = self.next_block.div_ceil(self.segment_blocks as u64);
         m.next_block = first_segno * self.segment_blocks as u64;
         m.old_epochs.push(OldEpoch {

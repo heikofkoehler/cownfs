@@ -14,6 +14,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::{Barrier, Mutex};
 
+use churnfs_core::volume::CHANGE_STEP;
 use churnfs_object::manifest::Manifest;
 use churnfs_object::{CommitError, CreateError, ManifestLog, VolumeKeys};
 use common::on_each_store;
@@ -230,7 +231,8 @@ fn owner_is_fenced_by_takeover() {
         assert_eq!(taken.generation, owner_last.generation + 1);
         assert_eq!(taken.epoch, owner_last.epoch + 1);
         assert_eq!(taken.roots, owner_last.roots);
-        assert_eq!(taken.change_counter, owner_last.change_counter);
+        // Above all values that the old owner can have given out.
+        assert!(taken.change_counter >= owner_last.change_counter + CHANGE_STEP);
         assert!(taken.next_block >= owner_last.next_block);
         let log = ManifestLog::in_bucket(bucket(), &keys);
         let all = check_log(&log, taken.generation);

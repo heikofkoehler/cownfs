@@ -305,7 +305,7 @@ fn a_replaced_image_gets_its_own_slot() {
     let old = shared.slot();
     let mut new = placeholder_fs();
     let ino = new.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
-    new.write(ino, 0, &[1; 3 * 4096]).unwrap();
+    new.write(ino, 4096, &[1; 4096]).unwrap();
     new.commit().unwrap();
     let uuid = new.uuid();
     shared.follow(new);
@@ -316,12 +316,13 @@ fn a_replaced_image_gets_its_own_slot() {
 
     // The hook set for the first one holds for this one too.
     let mut fs = slot.fs.write().unwrap();
-    assert_eq!(fs.read(ino, 0, 1).unwrap(), [1]);
+    assert_eq!(fs.read(ino, 4096, 1).unwrap(), [1]);
     assert!(fs.snapshot_list().unwrap().is_empty());
     let mut faults = churnfs_core::block::FaultInjector::new();
     faults.fail_reads = true;
     fs.set_device_faults(faults);
-    assert!(fs.truncate(ino, 4096 + 5).is_err());
+    // Writes the first block, then fails to read the second.
+    assert!(fs.write(ino, 0, &[2; 4096 + 5]).is_err());
     assert_eq!(failed.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 

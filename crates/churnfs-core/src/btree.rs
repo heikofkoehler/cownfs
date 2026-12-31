@@ -367,6 +367,17 @@ impl<K, V, S: NodeStore<K, V>, const T: usize> BTree<K, V, S, T> {
         self.len == 0
     }
 
+    /// Levels of nodes; 1 if the root is a leaf.
+    pub fn height(&self) -> Result<u64, StoreError> {
+        let mut levels = 1;
+        let mut node = self.store.get(self.root)?;
+        while let Some(&child) = node.children.first() {
+            node = self.store.get(child)?;
+            levels += 1;
+        }
+        Ok(levels)
+    }
+
     /// `(allocated nodes, nodes reachable from root)` — leak-check aid.
     pub fn store_stats(&self) -> Result<(usize, usize), StoreError> {
         let live = self.store.live();

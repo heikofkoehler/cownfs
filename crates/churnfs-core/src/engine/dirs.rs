@@ -9,22 +9,23 @@ impl Fs {
     /// filesystem.
     pub(super) fn insert_root_dir(&mut self) -> Result<(), FsError> {
         let now = self.now();
-        self.inodes.insert(
-            ROOT_INO,
-            Inode {
-                mode: 0o777,
-                uid: 0,
-                gid: 0,
-                nlink: 2,
-                size: 0,
-                atime: now,
-                mtime: now,
-                ctime: now,
-                gen: ROOT_INO,
-                ftype: FTYPE_DIR,
-                parent: ROOT_INO,
-            },
-        )?;
+        let mut root = Inode {
+            mode: 0o777,
+            uid: 0,
+            gid: 0,
+            nlink: 2,
+            size: 0,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            gen: ROOT_INO,
+            ftype: FTYPE_DIR,
+            parent: ROOT_INO,
+            change: 0,
+            flags: 0,
+        };
+        self.stamp(&mut root, now);
+        self.inodes.insert(ROOT_INO, root)?;
         self.dirs.insert(
             DirKey::new(ROOT_INO, b".")?,
             DirEnt {
@@ -54,7 +55,7 @@ impl Fs {
             .map(|e| (e.ino, e.typ)))
     }
 
-    fn mknode(
+    pub(super) fn mknode(
         &mut self,
         parent: u64,
         name: &[u8],
@@ -63,7 +64,7 @@ impl Fs {
         uid: u32,
         gid: u32,
     ) -> Result<u64, FsError> {
-        let p = self.getattr(parent)?;
+        let mut p = self.getattr_mut(parent)?;
         if p.ftype != FTYPE_DIR {
             return Err(FsError::NotDir);
         }
@@ -76,22 +77,23 @@ impl Fs {
         let ino = self.next_inode;
         self.next_inode += 1;
         let now = self.now();
-        self.inodes.insert(
-            ino,
-            Inode {
-                mode: mode & 0o7777,
-                uid,
-                gid,
-                nlink: if ftype == FTYPE_DIR { 2 } else { 1 },
-                size: 0,
-                atime: now,
-                mtime: now,
-                ctime: now,
-                gen: ino,
-                ftype,
-                parent,
-            },
-        )?;
+        let mut inode = Inode {
+            mode: mode & 0o7777,
+            uid,
+            gid,
+            nlink: if ftype == FTYPE_DIR { 2 } else { 1 },
+            size: 0,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            gen: ino,
+            ftype,
+            parent,
+            change: 0,
+            flags: 0,
+        };
+        self.stamp(&mut inode, now);
+        self.inodes.insert(ino, inode)?;
         self.dirs.insert(key, DirEnt { ino, typ: ftype })?;
         if ftype == FTYPE_DIR {
             self.dirs.insert(
@@ -109,12 +111,17 @@ impl Fs {
                 },
             )?;
         }
-        let mut pp = p;
-        pp.mtime = now;
-        pp.ctime = now;
-        self.inodes.insert(parent, pp)?;
+        self.touch_dir(parent, &mut p, now)?;
         self.add_usage(uid, 1);
         Ok(ino)
+    }
+
+    /// The entries of the directory `ino` changed at `now`.
+    fn touch_dir(&mut self, ino: u64, dir: &mut Inode, now: u64) -> Result<(), FsError> {
+        dir.mtime = now;
+        self.stamp(dir, now);
+        self.inodes.insert(ino, dir.clone())?;
+        Ok(())
     }
 
     pub fn create(
@@ -197,16 +204,14 @@ impl Fs {
             // rmdir() is the way to remove directories.
             return Err(FsError::Invalid("is a directory".into()));
         }
-        // Read what freeing blocks needs before the first change.
+        // Read what the steps below need before the first change.
+        let mut p = self.getattr_mut(parent)?;
+        let inode = self.getattr_mut(ent.ino)?;
         self.ensure_pinned()?;
         self.dirs.remove(&key)?;
-        self.drop_link(ent.ino)?;
         let now = self.now();
-        let mut p = self.getattr(parent)?;
-        p.mtime = now;
-        p.ctime = now;
-        self.inodes.insert(parent, p)?;
-        Ok(())
+        self.drop_link(ent.ino, inode, now)?;
+        self.touch_dir(parent, &mut p, now)
     }
 
     /// Create a hard link to `target` named `name` in `parent`.
@@ -215,7 +220,7 @@ impl Fs {
     }
 
     fn do_link(&mut self, target: u64, parent: u64, name: &[u8]) -> Result<(), FsError> {
-        let inode = self.getattr(target)?;
+        let mut inode = self.getattr_mut(target)?;
         if inode.ftype == FTYPE_DIR {
             return Err(FsError::Invalid("cannot hard-link a directory".into()));
         }
@@ -223,6 +228,7 @@ impl Fs {
         if self.dirs.get(&key)?.is_some() {
             return Err(FsError::AlreadyExists);
         }
+        let mut p = self.getattr_mut(parent)?;
         self.dirs.insert(
             key,
             DirEnt {
@@ -230,16 +236,11 @@ impl Fs {
                 typ: inode.ftype,
             },
         )?;
-        let mut inode = inode;
-        inode.nlink += 1;
-        inode.ctime = self.now();
-        self.inodes.insert(target, inode)?;
         let now = self.now();
-        let mut p = self.getattr(parent)?;
-        p.mtime = now;
-        p.ctime = now;
-        self.inodes.insert(parent, p)?;
-        Ok(())
+        inode.nlink += 1;
+        self.stamp(&mut inode, now);
+        self.inodes.insert(target, inode)?;
+        self.touch_dir(parent, &mut p, now)
     }
 
     pub fn rmdir(&mut self, parent: u64, name: &[u8]) -> Result<(), FsError> {
@@ -260,31 +261,26 @@ impl Fs {
         if self.dirs.range_limit(&lo, &hi, 3)?.len() != 2 {
             return Err(FsError::NotEmpty);
         }
-        let victim = self.inodes.get(&ent.ino)?;
+        let mut p = self.getattr_mut(parent)?;
+        let victim = self.getattr_mut(ent.ino)?;
         self.dirs.remove(&DirKey::new(ent.ino, b".")?)?;
         self.dirs.remove(&DirKey::new(ent.ino, b"..")?)?;
         self.dirs.remove(&key)?;
         // Directory nlink drops by 2 (".." of the child pointed here, plus
         // the named link); v1 keeps it simple: remove the inode directly.
         // Release quota for the directory inode.
-        if let Some(inode) = victim {
-            let blocks = Self::blocks_for_size(inode.size);
-            self.sub_usage(inode.uid, blocks);
-        }
+        self.sub_usage(victim.uid, Self::blocks_for_size(victim.size));
         self.inodes.remove(&ent.ino)?;
         let now = self.now();
-        let mut p = self.getattr(parent)?;
-        p.mtime = now;
-        p.ctime = now;
-        self.inodes.insert(parent, p)?;
-        Ok(())
+        self.touch_dir(parent, &mut p, now)
     }
 
-    /// Decrement `nlink`; at zero, free extents and the inode.
-    fn drop_link(&mut self, ino: u64) -> Result<(), FsError> {
-        let mut inode = self.getattr(ino)?;
+    /// Decrement `nlink` of `inode`, which the caller loaded with
+    /// `getattr_mut`; at zero, free extents and the inode.
+    fn drop_link(&mut self, ino: u64, mut inode: Inode, now: u64) -> Result<(), FsError> {
         inode.nlink -= 1;
         if inode.nlink > 0 {
+            self.stamp(&mut inode, now);
             self.inodes.insert(ino, inode)?;
             return Ok(());
         }
@@ -339,26 +335,28 @@ impl Fs {
                 cur = self.getattr(cur)?.parent;
             }
         }
+        // Look at every inode that changes before the first change.
+        let mut from = self.getattr_mut(sp)?;
+        let mut to = self.getattr_mut(dp)?;
+        self.getattr_mut(ent.ino)?;
+        let now = self.now();
         if let Some(existing) = self.dirs.get(&dkey)? {
+            let victim = self.getattr_mut(existing.ino)?;
             if existing.typ == FTYPE_DIR {
                 let (lo, hi) = DirKey::range_for(existing.ino);
                 if self.dirs.range_limit(&lo, &hi, 3)?.len() != 2 {
                     return Err(FsError::NotEmpty);
                 }
-                let victim = self.inodes.get(&existing.ino)?;
                 self.dirs.remove(&DirKey::new(existing.ino, b".")?)?;
                 self.dirs.remove(&DirKey::new(existing.ino, b"..")?)?;
                 // T2: release the victim dir's quota (rmdir does this;
                 // rename-overwrite was leaking the block).
-                if let Some(victim) = victim {
-                    let blocks = Self::blocks_for_size(victim.size);
-                    self.sub_usage(victim.uid, blocks);
-                }
+                self.sub_usage(victim.uid, Self::blocks_for_size(victim.size));
                 self.inodes.remove(&existing.ino)?;
             } else {
                 self.ensure_pinned()?;
                 self.dirs.remove(&dkey)?;
-                self.drop_link(existing.ino)?;
+                self.drop_link(existing.ino, victim, now)?;
             }
         }
         self.dirs.remove(&skey)?;
@@ -370,8 +368,10 @@ impl Fs {
             },
         )?;
         // The moved inode's parent always changes (single-parent model).
+        // Loaded again: the replaced name may have been a link to it.
         let mut moved = self.getattr(ent.ino)?;
         moved.parent = dp;
+        self.stamp(&mut moved, now);
         self.inodes.insert(ent.ino, moved)?;
         if ent.typ == FTYPE_DIR {
             // Re-point ".." at the new parent.
@@ -383,14 +383,10 @@ impl Fs {
                 },
             )?;
         }
-        let now = self.now();
-        for p in [sp, dp] {
-            let mut pin = self.getattr(p)?;
-            pin.mtime = now;
-            pin.ctime = now;
-            self.inodes.insert(p, pin)?;
+        if sp != dp {
+            self.touch_dir(sp, &mut from, now)?;
         }
-        Ok(())
+        self.touch_dir(dp, &mut to, now)
     }
 
     /// `(name, inode, type)` sorted by name. Excludes "." and "..".

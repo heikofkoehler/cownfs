@@ -26,9 +26,10 @@ impl Drop for Server {
     }
 }
 
-/// The inode numbers in `block` if it is a leaf of the inode tree: a
-/// 32-byte header, then an 8-byte key and a 128-byte inode per entry.
-fn inode_leaf(block: &[u8]) -> Option<BTreeSet<u64>> {
+/// The files whose blocks `block` lists if it is a leaf of the extent tree:
+/// a 32-byte header, then per entry the inode, the place in the file, the
+/// block (8 bytes each), a length and a checksum (4 bytes each).
+fn extent_leaf(block: &[u8]) -> Option<BTreeSet<u64>> {
     if block[0..2] != 0xB72Eu16.to_le_bytes() || block[2] != 1 {
         return None;
     }
@@ -36,12 +37,9 @@ fn inode_leaf(block: &[u8]) -> Option<BTreeSet<u64>> {
     let u64_at = |at: usize| u64::from_le_bytes(block[at..at + 8].try_into().unwrap());
     let mut inos = BTreeSet::new();
     for i in 0..count {
-        let at = 32 + i * 136;
-        if at + 136 > BLOCK {
-            return None;
-        }
-        // An inode repeats its number as its generation.
-        if u64_at(at) != u64_at(at + 8 + 48) {
+        let at = 32 + i * 32;
+        // Every file has one block, its first, and the length is 1.
+        if at + 32 > BLOCK || u64_at(at + 8) != 0 || block[at + 24..at + 28] != [1, 0, 0, 0] {
             return None;
         }
         inos.insert(u64_at(at));
@@ -103,16 +101,16 @@ fn server_exits_when_a_rename_fails_halfway() {
     drop(fs);
     let source = inos[10];
 
-    // Damage a leaf away from the root and the source, and rename the
-    // source over a file in it.
+    // Damage a leaf of the extent tree and rename a file over one in it. The
+    // name goes first, then the blocks.
     let raw = std::fs::read(&img).unwrap();
     let (at, victims) = raw
         .chunks(BLOCK)
         .enumerate()
-        .filter_map(|(b, block)| Some((b * BLOCK, inode_leaf(block)?)))
+        .filter_map(|(b, block)| Some((b * BLOCK, extent_leaf(block)?)))
         .find(|(_, l)| l.contains(&inos[200]) || l.contains(&inos[201]))
         .expect("the victim's leaf");
-    assert!(!victims.contains(&ROOT_INO) && !victims.contains(&source));
+    assert!(!victims.contains(&source));
     let victim = inos.iter().position(|i| victims.contains(i)).unwrap();
     let victim = format!("f{victim:03}");
     let file = std::fs::OpenOptions::new().write(true).open(&img).unwrap();
