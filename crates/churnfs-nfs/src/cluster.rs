@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
 use churnfs_object::namespace::{controller_step, Control, ControlLog, NamespaceLog, NodeWatch};
@@ -115,10 +115,34 @@ pub struct ClusterAgent {
     shared: Shared,
     view: Arc<ClusterView>,
     lease: Arc<NodeLease>,
+    ns: Arc<NamespaceLog>,
+    ctl: Arc<ControlLog>,
+    /// When the logs were last trimmed (or this node started), and the
+    /// thread that did it.
+    trimmed: Mutex<(Instant, Option<std::thread::JoinHandle<()>>)>,
     watch: Mutex<NodeWatch>,
     owned: Mutex<Option<Owned>>,
     done: std::sync::atomic::AtomicBool,
     events: Box<dyn Fn(AgentEvent) + Send + Sync>,
+}
+
+/// How often the controller trims the namespace and control logs.
+const TRIM_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Trim both logs in a thread, so that a round never waits for it.
+fn trim_logs(
+    ns: Arc<NamespaceLog>,
+    ctl: Arc<ControlLog>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("trim-logs".into())
+        .spawn(move || {
+            for (name, r) in [("namespace", ns.trim()), ("control", ctl.trim())] {
+                if let Err(e) = r {
+                    eprintln!("trimming the {name} log failed: {e}");
+                }
+            }
+        })
 }
 
 /// A placeholder filesystem for a node that owns no volume: nothing
@@ -139,6 +163,8 @@ impl ClusterAgent {
         shared: &mut Shared,
         events: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> std::io::Result<Arc<Self>> {
+        let ns = Arc::new(NamespaceLog::new(Arc::clone(&cfg.bucket), &cfg.root)?);
+        let ctl = Arc::new(ControlLog::new(Arc::clone(&cfg.bucket), &cfg.root)?);
         let lease = NodeLease::start(
             Arc::clone(&cfg.bucket),
             &cfg.root,
@@ -165,6 +191,9 @@ impl ClusterAgent {
             shared: shared.clone(),
             view,
             lease,
+            ns,
+            ctl,
+            trimmed: Mutex::new((Instant::now(), None)),
             watch: Mutex::new(NodeWatch::default()),
             owned: Mutex::new(None),
             done: std::sync::atomic::AtomicBool::new(false),
@@ -203,15 +232,11 @@ impl ClusterAgent {
     /// An operator's planned move: assign `vol` to `to`. The owner
     /// hands it off on its next round; `to` takes it without waiting.
     pub fn request_move(&self, vol: &str, to: &str) -> Result<String, String> {
-        let ns = NamespaceLog::new(Arc::clone(&self.cfg.bucket), &self.cfg.root)
-            .and_then(|l| l.head())
-            .map_err(|e| e.to_string())?;
+        let ns = self.ns.head().map_err(|e| e.to_string())?;
         if !ns.junctions.iter().any(|j| j.volume == vol) {
             return Err(format!("no volume {vol} in the namespace"));
         }
-        let c = ControlLog::new(Arc::clone(&self.cfg.bucket), &self.cfg.root)
-            .and_then(|l| l.reassign(vol, to))
-            .map_err(|e| e.to_string())?;
+        let c = self.ctl.reassign(vol, to).map_err(|e| e.to_string())?;
         Ok(format!(
             "{vol} assigned to {to} (control generation {})",
             c.generation
@@ -252,7 +277,10 @@ impl ClusterAgent {
         }
         let bucket = &self.cfg.bucket;
         let root = &self.cfg.root;
-        let ns = NamespaceLog::new(Arc::clone(bucket), root)?.head()?;
+        // Before the namespace, see `controller_step`; but a failure here
+        // must not keep new junctions from being published.
+        let head = self.ctl.head();
+        let ns = self.ns.head()?;
         self.view.set_junctions(
             ns.junctions
                 .iter()
@@ -264,13 +292,42 @@ impl ClusterAgent {
         );
         let control = {
             let mut watch = self.watch.lock().unwrap();
-            controller_step(bucket, root, &self.cfg.node, &self.cfg.liveness, &mut watch)?
+            controller_step(
+                bucket,
+                root,
+                &self.cfg.node,
+                &self.cfg.liveness,
+                &mut watch,
+                &self.ctl,
+                head?,
+                &ns,
+            )?
         };
+        // Before acting, which may wait long or fail every round.
+        self.trim_if_due(control.as_ref());
         // Before acting (a takeover may wait a while) and after (it may
         // have changed who serves what).
         self.publish_owners(&ns.junctions)?;
         self.act(&ns.junctions, control.as_ref())?;
         self.publish_owners(&ns.junctions)
+    }
+
+    /// If this node is the controller, trim the logs about once an hour.
+    /// Any node could; one is enough.
+    fn trim_if_due(&self, control: Option<&Control>) {
+        if control.is_none_or(|c| c.controller != self.cfg.node) {
+            return;
+        }
+        let mut trimmed = self.trimmed.lock().unwrap();
+        let (at, running) = &mut *trimmed;
+        if at.elapsed() < TRIM_INTERVAL || running.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        *at = Instant::now();
+        match trim_logs(Arc::clone(&self.ns), Arc::clone(&self.ctl)) {
+            Ok(t) => *running = Some(t),
+            Err(e) => eprintln!("trimming the cluster logs failed: {e}"),
+        }
     }
 
     fn publish_owners(&self, js: &[churnfs_object::namespace::Junction]) -> std::io::Result<()> {
@@ -331,13 +388,13 @@ impl ClusterAgent {
 
     fn acquire(&self, vol: &str, name: &str, uuid: [u8; 16]) -> std::io::Result<()> {
         let still_assigned = || {
-            ControlLog::new(Arc::clone(&self.cfg.bucket), &self.cfg.root)
-                .and_then(|l| l.head())
+            self.ctl
+                .head()
                 .ok()
                 .flatten()
                 .is_some_and(|c| c.volume_of(&self.cfg.node) == Some(vol))
         };
-        let mut last_check = std::time::Instant::now();
+        let mut last_check = Instant::now();
         let got = churnfs_object::acquire_volume_unless(
             &self.cfg.bucket,
             &self.cfg.root,
@@ -350,7 +407,7 @@ impl ClusterAgent {
                 if last_check.elapsed() < self.cfg.liveness.interval {
                     return false;
                 }
-                last_check = std::time::Instant::now();
+                last_check = Instant::now();
                 !still_assigned()
             },
         )
@@ -529,5 +586,68 @@ mod tests {
         assert_eq!(format!("{back:?}"), format!("{recs:?}"));
         assert!(decode_state(&raw[..raw.len() - 1]).is_err());
         assert!(decode_state(b"nope").is_err());
+    }
+
+    /// The controller trims once an hour, other nodes never.
+    #[test]
+    fn only_the_controller_trims_and_rarely() {
+        let bucket: Arc<dyn Bucket> = Arc::new(churnfs_object::MemObjectStore::new());
+        let cfg = ClusterConfig {
+            bucket: Arc::clone(&bucket),
+            root: "c".into(),
+            node: "n1".into(),
+            liveness: LivenessPolicy::default(),
+            gc: None,
+            grace: Duration::ZERO,
+            address_of: Arc::new(|n: &str| n.to_string()),
+        };
+        let mut shared = Shared::new(placeholder_fs());
+        let agent = ClusterAgent::new(cfg, &mut shared, |_| {}).unwrap();
+        let by = |n: &str| Control {
+            controller: n.into(),
+            ..Control::default()
+        };
+        let started = || agent.trimmed.lock().unwrap().1.is_some();
+        agent.trim_if_due(Some(&by("n1")));
+        assert!(!started(), "not in the first hour");
+        let long_ago = Instant::now().checked_sub(TRIM_INTERVAL).unwrap();
+        agent.trimmed.lock().unwrap().0 = long_ago;
+        agent.trim_if_due(None);
+        agent.trim_if_due(Some(&by("n2")));
+        assert!(!started(), "not the controller");
+        agent.trim_if_due(Some(&by("n1")));
+        assert!(started());
+        assert!(agent.trimmed.lock().unwrap().0 > long_ago);
+        let _ = agent.lease().stop();
+    }
+
+    #[test]
+    fn trim_logs_trims_both() {
+        use churnfs_object::caslog::Retention;
+        let bucket: Arc<dyn Bucket> = Arc::new(churnfs_object::MemObjectStore::new());
+        let keep = Retention {
+            entries: 2,
+            age: Duration::ZERO,
+        };
+        let ns = Arc::new(NamespaceLog::with_retention(Arc::clone(&bucket), "c", keep).unwrap());
+        let ctl = Arc::new(ControlLog::with_retention(Arc::clone(&bucket), "c", keep).unwrap());
+        for generation in 1..=5 {
+            ns.update(|_| Ok(())).unwrap();
+            let c = Control {
+                generation,
+                controller: "n".into(),
+                ..Control::default()
+            };
+            assert!(ctl.append(&c).unwrap());
+        }
+        trim_logs(Arc::clone(&ns), Arc::clone(&ctl))
+            .unwrap()
+            .join()
+            .unwrap();
+        for dir in ["c/cluster/ns", "c/cluster/ctl"] {
+            assert_eq!(bucket.list_after(dir, None).unwrap().len(), 3, "{dir}");
+        }
+        assert_eq!(ns.head().unwrap().generation, 5);
+        assert_eq!(ctl.head().unwrap().unwrap().generation, 5);
     }
 }
