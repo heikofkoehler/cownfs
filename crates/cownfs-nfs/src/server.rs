@@ -36,6 +36,8 @@ use crate::nfs4::{
     OP_SETATTR, OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE, SET_TO_CLIENT_TIME4,
     SET_TO_SERVER_TIME4,
 };
+use crate::nfs4::{FATTR4_OWNER, FATTR4_OWNER_GROUP};
+use crate::perm::{self, Cred, S_ISGID};
 use crate::rpc::{self, Call, RecordReader, RpcError};
 use crate::state::{OpenRecord, StateManager, OPEN4_SHARE_ACCESS_WRITE};
 use crate::xdr::{Writer, XdrError};
@@ -230,8 +232,9 @@ fn background_commit(fs: &RwLock<Fs>) -> Result<(), FsError> {
 /// createattrs decoded for OPEN/CREATE.
 struct CreateAttrs {
     mode: u32,
-    uid: u32,
-    gid: u32,
+    /// Raw OWNER and OWNER_GROUP values; parsed only when an object is made.
+    owner: Option<Vec<u8>>,
+    group: Option<Vec<u8>>,
     size: Option<u64>,
     /// Bits of the createattrs that were accepted (returned as attrset).
     attrset: AttrMask,
@@ -512,10 +515,8 @@ struct Session {
     session41: Option<[u8; 16]>,
     /// Client address for audit logging.
     client_addr: String,
-    /// UID from AUTH_SYS credentials (for audit logging).
-    uid: u32,
-    /// GID from AUTH_SYS credentials (for audit logging).
-    gid: u32,
+    /// Caller of the current RPC.
+    cred: Cred,
     /// R5: duplicate request cache — (RPC xid, framed reply) for the most
     /// recent COMPOUNDs. A retransmitted RPC (same xid) gets the cached
     /// reply instead of re-executing non-idempotent ops.
@@ -546,8 +547,7 @@ impl Session {
             ns_saved: None,
             session41: None,
             client_addr: addr,
-            uid: 0,
-            gid: 0,
+            cred: Cred::nobody(),
             drc: std::collections::VecDeque::new(),
         }
     }
@@ -903,7 +903,7 @@ impl Session {
                     crate::log::audit(
                         "CREATE",
                         &self.client_addr,
-                        self.uid,
+                        self.cred.uid,
                         &String::from_utf8_lossy(name),
                     );
                 }
@@ -922,7 +922,7 @@ impl Session {
                     crate::log::audit(
                         "REMOVE",
                         &self.client_addr,
-                        self.uid,
+                        self.cred.uid,
                         &String::from_utf8_lossy(name),
                     );
                 }
@@ -1930,10 +1930,9 @@ impl Session {
         OpResult::ok(OP_READ, w.into_bytes())
     }
 
-    /// Extract mode/uid/gid (and, for OPEN, size) from createattrs
-    /// (fattr4). OWNER/OWNER_GROUP values arrive as XDR strings (length
-    /// prefix + padding); decode the framing before parsing the
-    /// "uid"/"gid" text.
+    /// Extract mode/owner/group (and, for OPEN, size) from createattrs
+    /// (fattr4). OWNER/OWNER_GROUP stay raw XDR strings; `new_object`
+    /// parses them.
     ///
     /// `allow_size`: OPEN(UNCHECKED4/GUARDED4) may carry SIZE — Linux sends
     /// size=0 for `O_CREAT|O_TRUNC` (RFC 7530 §16.16.5). CREATE has no use
@@ -1941,8 +1940,8 @@ impl Session {
     fn parse_createattrs(attrs: &[(u32, Vec<u8>)], allow_size: bool) -> Result<CreateAttrs, u32> {
         let mut ca = CreateAttrs {
             mode: 0o644,
-            uid: 0,
-            gid: 0,
+            owner: None,
+            group: None,
             size: None,
             attrset: AttrMask { words: vec![0, 0] },
         };
@@ -1958,24 +1957,35 @@ impl Session {
                         ca.size = Some(u64::from_be_bytes(val[..8].try_into().unwrap()));
                     }
                 }
-                36 => {
-                    // FATTR4_OWNER: "uid" string
-                    if let Some(s) = fattr_str(val) {
-                        ca.uid = s.parse().unwrap_or(0);
-                    }
-                }
-                37 => {
-                    // FATTR4_OWNER_GROUP
-                    if let Some(s) = fattr_str(val) {
-                        ca.gid = s.parse().unwrap_or(0);
-                    }
-                }
+                FATTR4_OWNER => ca.owner = Some(val.clone()),
+                FATTR4_OWNER_GROUP => ca.group = Some(val.clone()),
                 // Read-only or unsupported attrs in CREATE -> INVAL (pynfs CR11).
                 _ => return Err(NFS4ERR_INVAL),
             }
             ca.attrset.words[(*attr / 32) as usize] |= 1 << (*attr % 32);
         }
         Ok(ca)
+    }
+
+    /// Owner, group and mode of a new object in `dir`. The caller holds the
+    /// lock and creates the object under the same guard.
+    fn new_object(
+        &self,
+        fs: &Fs,
+        dir: u64,
+        ca: &CreateAttrs,
+        is_dir: bool,
+    ) -> Result<(u32, u32, u32), u32> {
+        let parent = fs.getattr(dir).map_err(fs_to_nfs)?;
+        let id = |val: &Option<Vec<u8>>| {
+            val.as_deref()
+                .map(|v| perm::parse_id(fattr_str(v)))
+                .transpose()
+        };
+        let (uid, gid) = perm::new_owner(&self.cred, &parent, id(&ca.owner)?, id(&ca.group)?)?;
+        // A directory in a setgid directory is setgid too.
+        let inherit = if is_dir { parent.mode & S_ISGID } else { 0 };
+        Ok((uid, gid, ca.mode | inherit))
     }
 
     fn op_open(
@@ -2112,8 +2122,8 @@ impl Session {
                 let ca = if exclusive {
                     CreateAttrs {
                         mode: 0o600,
-                        uid: 0,
-                        gid: 0,
+                        owner: None,
+                        group: None,
                         size: None,
                         attrset: AttrMask { words: vec![0, 0] },
                     }
@@ -2123,12 +2133,17 @@ impl Session {
                         Err(s) => return OpResult::err(OP_OPEN, s),
                     }
                 };
-                let ino = match self
-                    .fs_mut()
-                    .create(dir_ino, filename, ca.mode, ca.uid, ca.gid)
-                {
+                let mut fs = self.fs_mut();
+                let created =
+                    self.new_object(&fs, dir_ino, &ca, false)
+                        .and_then(|(uid, gid, mode)| {
+                            fs.create(dir_ino, filename, mode, uid, gid)
+                                .map_err(fs_to_nfs)
+                        });
+                drop(fs);
+                let ino = match created {
                     Ok(ino) => ino,
-                    Err(e) => return OpResult::err(OP_OPEN, fs_to_nfs(e)),
+                    Err(s) => return OpResult::err(OP_OPEN, s),
                 };
                 let mut post = SetAttrs {
                     mode: None,
@@ -2265,22 +2280,30 @@ impl Session {
             Ok(v) => v,
             Err(s) => return OpResult::err(OP_CREATE, s),
         };
-        let (mode, uid, gid) = (ca.mode, ca.uid, ca.gid);
-        let result = match ftype {
-            NF4DIR => self.fs_mut().mkdir(dir_ino, name, mode, uid, gid),
-            NF4LNK => {
-                // Empty symlink target is invalid (pynfs CR9a).
-                if linkdata.is_empty() {
-                    return OpResult::err(OP_CREATE, NFS4ERR_INVAL);
-                }
-                self.fs_mut().symlink(dir_ino, name, linkdata, uid, gid)
-            }
+        match ftype {
+            NF4DIR => {}
+            // Empty symlink target is invalid (pynfs CR9a).
+            NF4LNK if linkdata.is_empty() => return OpResult::err(OP_CREATE, NFS4ERR_INVAL),
+            NF4LNK => {}
             // RFC 7530 16.7: CREATE is for non-regular files; regular files
             // use OPEN. NF4REG via CREATE is NFS4ERR_BADTYPE.
             NF4REG => return OpResult::err(OP_CREATE, NFS4ERR_BADTYPE),
             _ => return OpResult::err(OP_CREATE, NFS4ERR_NOTSUPP),
-        };
-        match result {
+        }
+        let is_dir = ftype == NF4DIR;
+        let mut fs = self.fs_mut();
+        let created = self
+            .new_object(&fs, dir_ino, &ca, is_dir)
+            .and_then(|(uid, gid, mode)| {
+                if is_dir {
+                    fs.mkdir(dir_ino, name, mode, uid, gid)
+                } else {
+                    fs.symlink(dir_ino, name, linkdata, uid, gid)
+                }
+                .map_err(fs_to_nfs)
+            });
+        drop(fs);
+        match created {
             Ok(new_ino) => {
                 // RFC 7530 §16.4.4: on success the current filehandle is
                 // the new object. Clients follow CREATE with GETFH/GETATTR
@@ -2294,7 +2317,7 @@ impl Session {
                 ca.attrset.encode(&mut w);
                 OpResult::ok(OP_CREATE, w.into_bytes())
             }
-            Err(e) => OpResult::err(OP_CREATE, fs_to_nfs(e)),
+            Err(s) => OpResult::err(OP_CREATE, s),
         }
     }
 
@@ -2430,19 +2453,20 @@ impl Session {
     }
 
     fn op_setattr(&mut self, attrs: &[(u32, Vec<u8>)]) -> OpResult {
+        // RFC 7530 §16.34: SETATTR4res always includes attrsset, even on
+        // error.
+        let setattr_err = |status| {
+            let mut w = Writer::new();
+            w.u32(0); // empty bitmap
+            OpResult {
+                opnum: OP_SETATTR,
+                status,
+                body: w.into_bytes(),
+            }
+        };
         let ino = match self.current_live(OP_SETATTR) {
             Ok(i) => i,
-            Err(_) => {
-                // RFC 7530 §16.34: SETATTR4res always includes attrsset,
-                // even on error.
-                let mut w = Writer::new();
-                w.u32(0); // empty bitmap
-                return OpResult {
-                    opnum: OP_SETATTR,
-                    status: NFS4ERR_NOFILEHANDLE,
-                    body: w.into_bytes(),
-                };
-            }
+            Err(_) => return setattr_err(NFS4ERR_NOFILEHANDLE),
         };
         let mut sa = SetAttrs {
             mode: None,
@@ -2464,16 +2488,14 @@ impl Session {
                         sa.size = Some(u64::from_be_bytes(val[..8].try_into().unwrap()));
                     }
                 }
-                36 => {
-                    if let Some(s) = fattr_str(val) {
-                        sa.uid = Some(s.parse().unwrap_or(0));
-                    }
-                }
-                37 => {
-                    if let Some(s) = fattr_str(val) {
-                        sa.gid = Some(s.parse().unwrap_or(0));
-                    }
-                }
+                FATTR4_OWNER => match perm::parse_id(fattr_str(val)) {
+                    Ok(uid) => sa.uid = Some(uid),
+                    Err(s) => return setattr_err(s),
+                },
+                FATTR4_OWNER_GROUP => match perm::parse_id(fattr_str(val)) {
+                    Ok(gid) => sa.gid = Some(gid),
+                    Err(s) => return setattr_err(s),
+                },
                 FATTR4_TIME_ACCESS_SET | FATTR4_TIME_MODIFY_SET => {
                     // settime4: SET_TO_SERVER_TIME4, or SET_TO_CLIENT_TIME4
                     // followed by nfstime4 (seconds, nseconds).
@@ -2930,9 +2952,12 @@ fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u
         }
         Err(_) => return Vec::new(), // drop malformed records silently
     };
-    // Extract UID/GID from AUTH_SYS credentials for audit logging.
-    session.uid = call.auth.uid;
-    session.gid = call.auth.gid;
+    // One connection can carry calls of many users.
+    session.cred = Cred {
+        uid: call.auth.uid,
+        gid: call.auth.gid,
+        groups: call.auth.gids,
+    };
     let mut params = call.params;
     let results = match call.proc {
         crate::rpc::PROC_NULL => rpc::encode_reply(call.xid, &[]),

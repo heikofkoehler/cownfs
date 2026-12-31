@@ -1,6 +1,7 @@
 //! ONC RPC over TCP (RFC 5531): record marking, CALL/REPLY framing,
 //! AUTH_SYS credential parsing. Only what NFSv4 needs.
 
+use crate::perm::NOBODY;
 use crate::xdr::{Reader, Writer, XdrError};
 
 pub const RPC_VERSION: u32 = 2;
@@ -88,11 +89,11 @@ fn decode_cred(r: &mut Reader) -> Result<AuthSys, RpcError> {
     let body = r.opaque()?;
     match flavor {
         0 => Ok(AuthSys {
-            // AUTH_NONE: treat as root, no groups.
+            // AUTH_NONE: the caller is nobody, no groups.
             stamp: 0,
             machine: Vec::new(),
-            uid: 0,
-            gid: 0,
+            uid: NOBODY,
+            gid: NOBODY,
             gids: Vec::new(),
         }),
         1 => {
@@ -199,6 +200,14 @@ pub fn frame_record(payload: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_none_is_nobody() {
+        // Flavor 0, empty body.
+        let auth = decode_cred(&mut Reader::new(&[0; 8])).unwrap();
+        assert_eq!((auth.uid, auth.gid), (65534, 65534));
+        assert!(auth.gids.is_empty());
+    }
 
     #[test]
     fn record_roundtrip() {

@@ -81,8 +81,7 @@ possible single read failure leaves the old or the new state, never a mix.
 
 ### M2. Users are separated
 
-Today no permission check exists, and files created without an explicit owner
-belong to root. `security-decisions.md` says otherwise.
+Today no permission check exists.
 
 | Item | Size |
 |---|---|

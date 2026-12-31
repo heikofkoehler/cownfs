@@ -19,6 +19,7 @@ target use case.
 - AUTH_SYS provides **no authentication**. The client asserts a UID/GID in
   the RPC credential, and the server trusts it. Any client on the network
   can claim to be UID 0.
+- AUTH_NONE calls carry no identity. They run as nobody (UID and GID 65534).
 - UID spoofing is trivial: `mount` with a crafted AUTH_SYS credential gives
   full access to any file, regardless of the server's UID-based quotas.
   The server does not check ownership or mode bits either (see §3).
@@ -123,6 +124,19 @@ SETATTR and with `NFS4ERR_INVAL` when creating a file.
   Mode-bit checks are planned in M2 of
   [federation-readiness-plan.md](federation-readiness-plan.md).
 
+**Ownership of new files:** a new file, directory or symlink belongs to the
+caller's UID and GID. In a setgid directory it takes the directory's group,
+and new subdirectories are setgid too. A caller other than UID 0 cannot
+create for another UID, nor for a group that is neither its own nor the
+parent directory's (`NFS4ERR_PERM`). SETATTR is not checked yet, so any
+client can still change the owner afterwards.
+
+Owners and groups must be decimal ids; there is no mapping of names. Anything
+else fails with `NFS4ERR_BADOWNER`. Linux sends numbers by default. macOS
+prefers names when it sends an owner, so `chown` to another user or group
+from macOS fails (`root` included); run it from a Linux client. Creating
+files from macOS works, because it sends no owner for the caller's own files.
+
 **Why no ACLs:** POSIX mode bits, once enforced, cover the target use case.
 Full NFSv4 ACL semantics (ALLOW/DENY ACEs, inheritance flags, audit alarms)
 are complex and rarely used in practice outside Windows-interop scenarios.
@@ -162,9 +176,10 @@ are accounting-based, not reservations — a UID can exceed its quota
 only if the check races, which the engine prevents via the txg.
 
 **Caveat:** Quotas are keyed by the file owner's UID, which for AUTH_SYS
-is client-asserted (see §1). A file created without an explicit owner
-belongs to UID 0, so its blocks count against root, not the caller. Quotas
-are a resource-management feature, not a security boundary.
+is client-asserted (see §1). New files are charged to the caller. Files
+created by earlier versions without an explicit owner belong to UID 0 and
+count against root until an operator changes their owner. Quotas are a
+resource-management feature, not a security boundary.
 
 ## 5. Deferred: A3 Full In-Place Overwrite
 
