@@ -58,6 +58,7 @@ const TAG_SUCCESSOR: u16 = 10 | TAG_WRITE_CRITICAL;
 const TAG_DEAD_SEGMENTS: u16 = 11 | TAG_WRITE_CRITICAL;
 const TAG_RETIRED: u16 = 12 | TAG_WRITE_CRITICAL;
 const TAG_COMPACTED: u16 = 13 | TAG_WRITE_CRITICAL;
+const TAG_HOUSEKEEPING: u16 = 14 | TAG_WRITE_CRITICAL;
 
 /// Blocks per segment unless a volume is formatted otherwise (2 MiB).
 pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
@@ -127,6 +128,28 @@ pub struct RetiredKey {
     pub retired_secs: u64,
 }
 
+/// An earlier ownership epoch that may have left uploads which no commit
+/// names, and where to look for them (see [`crate::gc`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OldEpoch {
+    pub epoch: u64,
+    /// Its commits used no segment number from here on.
+    pub first_segno: u64,
+    /// Its [`Manifest::copy_from`] when it ended.
+    pub copy_from: u64,
+    /// The last generation it committed (0: none). Whatever it uploaded for
+    /// a later one was never committed.
+    pub last_gen: u64,
+    /// When it ended, by the clock of the owner that took over.
+    pub ended_secs: u64,
+    /// The first of the two searches is done.
+    pub searched: bool,
+}
+
+/// Entries kept in [`Manifest::old_epochs`], so that a volume whose owners
+/// change all the time does not carry an ever longer list.
+pub const MAX_OLD_EPOCHS: usize = 64;
+
 /// One volume manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -163,6 +186,13 @@ pub struct Manifest {
     /// many blocks it holds, so a copy is compacted again only once
     /// enough of those died. Sorted by segno, unique.
     pub compacted: Vec<(u64, u32)>,
+    /// Every copy that this epoch uploaded from a generation below this one
+    /// is an override, retired, in the deletion list, or deleted.
+    pub copy_from: u64,
+    /// Earlier epochs whose abandoned uploads were not searched for the
+    /// last time. Sorted by epoch, unique, all below `epoch`. A takeover
+    /// keeps at most [`MAX_OLD_EPOCHS`].
+    pub old_epochs: Vec<OldEpoch>,
     // --- POSIX rules the design adds
     /// Highest timestamp (ns since the epoch) the volume has issued.
     pub ts_high_water_ns: u64,
@@ -205,6 +235,8 @@ impl Manifest {
             dead_segments: Vec::new(),
             retired: Vec::new(),
             compacted: Vec::new(),
+            copy_from: 0,
+            old_epochs: Vec::new(),
             ts_high_water_ns: 0,
             change_counter: 0,
             logical_size_blocks,
@@ -233,6 +265,20 @@ impl Manifest {
         m.epoch = self.epoch + 1;
         let first_segno = self.next_block.div_ceil(self.segment_blocks as u64);
         m.next_block = first_segno * self.segment_blocks as u64;
+        m.old_epochs.push(OldEpoch {
+            epoch: self.epoch,
+            first_segno,
+            copy_from: self.copy_from,
+            last_gen: self.generation,
+            ended_secs: crate::gc::now_secs(),
+            searched: false,
+        });
+        // Dropping an entry only leaves objects behind, for fsck to find.
+        while m.old_epochs.len() > MAX_OLD_EPOCHS {
+            let i = m.old_epochs.iter().position(|o| o.searched);
+            m.old_epochs.remove(i.unwrap_or(0));
+        }
+        m.copy_from = m.generation;
         match m.epoch_ranges.last_mut() {
             Some(last) if last.first_segno == first_segno => last.epoch = m.epoch,
             _ => m.epoch_ranges.push(EpochRange {
@@ -318,6 +364,26 @@ impl Manifest {
             {
                 return Err(format!("compacted segment {segno} has no override"));
             }
+        }
+        if self.copy_from > self.generation {
+            return Err("copies are accounted for up to a future generation".into());
+        }
+        for w in self.old_epochs.windows(2) {
+            if w[1].epoch <= w[0].epoch {
+                return Err(format!("old epochs out of order at {}", w[1].epoch));
+            }
+        }
+        for o in &self.old_epochs {
+            if o.copy_from > o.last_gen || o.last_gen >= self.generation {
+                return Err(format!("old epoch {} has a wrong generation", o.epoch));
+            }
+        }
+        if self
+            .old_epochs
+            .last()
+            .is_some_and(|o| o.epoch >= self.epoch)
+        {
+            return Err("an old epoch is not below the manifest's epoch".into());
         }
         for r in &self.retired {
             if r.retired_gen > self.generation {
@@ -498,6 +564,19 @@ impl Manifest {
             section(&mut body, TAG_COMPACTED, s)?;
         }
 
+        let mut s = W::default();
+        s.u64(self.copy_from);
+        s.u32(self.old_epochs.len() as u32);
+        for o in &self.old_epochs {
+            s.u64(o.epoch);
+            s.u64(o.first_segno);
+            s.u64(o.copy_from);
+            s.u64(o.last_gen);
+            s.u64(o.ended_secs);
+            s.u32(o.searched as u32);
+        }
+        section(&mut body, TAG_HOUSEKEEPING, s)?;
+
         if !self.quota_usage.is_empty() {
             let mut s = W::default();
             s.u32(self.quota_usage.len() as u32);
@@ -655,6 +734,20 @@ impl Manifest {
                     let n = s.count(12)?;
                     for _ in 0..n {
                         m.compacted.push((s.u64()?, s.u32()?));
+                    }
+                }
+                TAG_HOUSEKEEPING => {
+                    m.copy_from = s.u64()?;
+                    let n = s.count(44)?;
+                    for _ in 0..n {
+                        m.old_epochs.push(OldEpoch {
+                            epoch: s.u64()?,
+                            first_segno: s.u64()?,
+                            copy_from: s.u64()?,
+                            last_gen: s.u64()?,
+                            ended_secs: s.u64()?,
+                            searched: s.u32()? != 0,
+                        });
                     }
                 }
                 TAG_DEAD_SEGMENTS => {
@@ -1084,6 +1177,25 @@ mod tests {
             key: "vol/vol-7/seg/c/0".into(),
         }];
         m.compacted = vec![(0, 12)];
+        m.copy_from = 39;
+        m.old_epochs = vec![
+            OldEpoch {
+                epoch: 1,
+                first_segno: 4,
+                copy_from: 0,
+                last_gen: 16,
+                ended_secs: 1_700_000_000,
+                searched: true,
+            },
+            OldEpoch {
+                epoch: 2,
+                first_segno: 8,
+                copy_from: 17,
+                last_gen: 30,
+                ended_secs: 1_700_000_100,
+                searched: false,
+            },
+        ];
         m.deferred_free = [vec![1, 2, 3], vec![9]];
         m.gc_intent = GcIntent {
             decided_gen: 40,
@@ -1183,6 +1295,38 @@ mod tests {
         let mut m = full();
         m.seg_live = vec![(3, 1), (3, 2)];
         assert!(m.validate().is_err());
+        let mut m = full();
+        m.old_epochs.reverse();
+        assert!(m.validate().is_err());
+        let mut m = full();
+        m.old_epochs[1].epoch = m.epoch;
+        assert!(m.validate().is_err());
+        let mut m = full();
+        m.copy_from = m.generation + 1;
+        assert!(m.validate().is_err());
+        let mut m = full();
+        m.old_epochs[0].last_gen = m.generation;
+        assert!(m.validate().is_err());
+        let mut m = full();
+        m.old_epochs[1].copy_from = m.old_epochs[1].last_gen + 1;
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn a_takeover_keeps_the_newest_old_epochs() {
+        let mut m = full(); // epoch 1 is searched once, epoch 2 is not
+        for _ in 0..MAX_OLD_EPOCHS {
+            m = m.takeover("node-c");
+            m.validate().unwrap();
+        }
+        let epochs: Vec<u64> = m.old_epochs.iter().map(|o| o.epoch).collect();
+        assert_eq!(epochs.len(), MAX_OLD_EPOCHS);
+        // The searched one went first, then the oldest.
+        assert_eq!((epochs[0], epochs[63]), (3, m.epoch - 1));
+        m.old_epochs[9].searched = true;
+        let next = m.takeover("node-d");
+        assert_eq!(next.old_epochs[0], m.old_epochs[0]);
+        assert!(next.old_epochs.iter().all(|o| !o.searched));
     }
 
     #[test]
@@ -1205,6 +1349,20 @@ mod tests {
         t.validate().unwrap();
         t.check_follows(&m).unwrap();
         // Old segments keep their epochs; overrides win.
+        // What epoch 3 may have left is searched from its boundary on.
+        assert_eq!(t.old_epochs[..2], m.old_epochs);
+        assert_eq!(
+            t.old_epochs[2],
+            OldEpoch {
+                epoch: 3,
+                first_segno: 10,
+                copy_from: 39,
+                last_gen: 42,
+                ended_secs: t.old_epochs[2].ended_secs,
+                searched: false,
+            }
+        );
+        assert_eq!(t.copy_from, 43);
         assert_eq!(t.epoch_of_segment(5), Some(2));
         assert_eq!(t.epoch_of_segment(9), Some(3));
         assert_eq!(t.epoch_of_segment(10), Some(4));
@@ -1223,6 +1381,44 @@ mod tests {
             })
         );
         tt.validate().unwrap();
+        // Epoch 4 may still have uploaded something.
+        assert_eq!(
+            tt.old_epochs[3],
+            OldEpoch {
+                epoch: 4,
+                first_segno: 10,
+                copy_from: 43,
+                last_gen: 43,
+                ended_secs: tt.old_epochs[3].ended_secs,
+                searched: false,
+            }
+        );
+        assert_eq!(tt.copy_from, 44);
+    }
+
+    /// A manifest written before the section existed.
+    #[test]
+    fn housekeeping_section_may_be_missing() {
+        let mut m = full();
+        let raw = m.encode();
+        let body = &raw[HEADER_LEN..];
+        let (mut at, mut without) = (0, Vec::new());
+        while at < body.len() {
+            let tag = u16::from_le_bytes(body[at..at + 2].try_into().unwrap());
+            let len = u32::from_le_bytes(body[at + 2..at + 6].try_into().unwrap()) as usize;
+            if tag != TAG_HOUSEKEEPING {
+                without.extend_from_slice(&body[at..at + 6 + len]);
+            }
+            at += 6 + len;
+        }
+        assert!(without.len() < body.len());
+        let mut old = raw[..16].to_vec();
+        old.extend_from_slice(&(without.len() as u64).to_le_bytes());
+        old.extend_from_slice(&checksum(&without).to_le_bytes());
+        old.extend_from_slice(&without);
+        m.copy_from = 0;
+        m.old_epochs.clear();
+        assert_eq!(Manifest::decode(&old).unwrap(), m);
     }
 
     #[test]

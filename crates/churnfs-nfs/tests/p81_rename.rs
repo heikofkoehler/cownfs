@@ -82,9 +82,16 @@ fn object_volume_tags() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let (mut fs, sink) =
         churnfs_object::create_volume(Arc::clone(&bucket), "r", "v", "n", 1 << 16).unwrap();
+    // A segment with many blocks, of which few stay in use.
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
-    fs.write(ino, 0, b"data").unwrap();
+    fs.write(ino, 0, &[7; 100 * 4096]).unwrap();
     fs.commit().unwrap();
+    fs.write(ino, 0, &[8; 90 * 4096]).unwrap();
+    for i in 0..4 {
+        fs.create(ROOT_INO, format!("g{i}").as_bytes(), 0o644, 0, 0)
+            .unwrap();
+        fs.commit().unwrap();
+    }
     let head = |key: &str| bucket.get(key).unwrap().unwrap()[..8].to_vec();
 
     let keys = VolumeKeys::new("r", "v").unwrap();
@@ -98,8 +105,10 @@ fn object_volume_tags() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let segments = loop {
         sink.compact().unwrap();
-        let segments = bucket.list_after(&keys.seg_root(), None).unwrap();
-        if segments.iter().any(|s| keys.parse_compacted(s).is_some()) {
+        let mut segments = bucket.list_after(&keys.seg_root(), None).unwrap();
+        let copies = bucket.list_after(&keys.copy_root(), None).unwrap();
+        if !copies.is_empty() {
+            segments.extend(copies);
             break segments;
         }
         assert!(Instant::now() < deadline, "no compacted copy: {segments:?}");
@@ -107,7 +116,7 @@ fn object_volume_tags() {
     };
     let mut seen = [false; 2];
     for s in &segments {
-        let compacted = keys.parse_compacted(s).is_some();
+        let compacted = keys.parse_copy(s).is_some();
         let tag: &[u8] = if compacted { b"cowsps01" } else { b"cowseg01" };
         // The tag is in the trailer, at the end.
         let raw = bucket.get(s).unwrap().unwrap();

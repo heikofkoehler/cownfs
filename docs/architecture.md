@@ -242,6 +242,7 @@ waits a minute and the others go on.
 <root>/cluster/members           live nodes               overwritten by the controller
 <root>/vol/<volume>/manifest/…   commits and ownership    write-once log
 <root>/vol/<volume>/seg/…        data                     write-once
+<root>/vol/<volume>/copy/…       compacted data           write-once
 <root>/vol/<volume>/pins/<node>  generation a reader uses overwritten
 <root>/vol/<volume>/state/<gen>  opens, locks in a move   deleted after import
 ```

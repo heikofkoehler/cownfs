@@ -43,6 +43,8 @@ same bucket, using the same primitive. etcd is optional.
 ```
 <root>/vol/<vol-id>/manifest/<gen:020>          write-once; the commit point
 <root>/vol/<vol-id>/seg/<epoch:08x>/<segno:016x> write-once; segment of 4 KiB blocks
+<root>/vol/<vol-id>/copy/<epoch:08x>/<gen:016x>-<segno:016x>-<n:08x>
+                                                write-once; compacted copy of a segment
 <root>/vol/<vol-id>/pins/<node-id>              reader pin (generation in use)
 <root>/cluster/ns/<gen:020>                     write-once; namespace map
 <root>/cluster/ctl/<gen:020>                    write-once; controller election + placement
@@ -153,9 +155,16 @@ The only hazard is GC deleting an object a reader still needs.
   write, so a replaced owner might still be deleting. That is safe:
   block numbers are never reused, so anything dead in a committed
   manifest stays dead in every later one.
-- **Orphans**: segments uploaded but never committed. The owner lists
-  `seg/<older epochs>/` above the committed high-water mark and deletes
-  them after the delay.
+- **Orphans**: segments and copies uploaded but never committed. The
+  manifest lists the older epochs that may have left some, each with its
+  committed high-water mark: a segment number, and a generation for the
+  copies. The owner lists only what is above it, once after the delay and
+  once 30 minutes after the epoch ended, for uploads that were still under
+  way; then the next commit drops the epoch. The entry says when the epoch
+  ended and whether it was searched once, so short ownerships do not start
+  the searches again. At most 64 epochs are listed. An owner deletes its own
+  abandoned copies through the deletion list. What is left or arrives later
+  is found by `churnfs-fsck --delete-orphans`, which lists the whole volume.
 - **Read replicas** follow the manifest log. This is the existing
   read-only mode (R7), with "reload the superblock" replaced by "list
   for a newer manifest".
@@ -168,7 +177,8 @@ mean rewriting every tree that points to it.
 
 Instead, block numbers stay stable. The owner rewrites the segment as
 a smaller sparse object (a header listing which block offsets are
-present, then only the live blocks) under a new key, and records
+present, then only the live blocks) under a new key, which is never used
+again, and records
 `segno → new key` in the manifest's override table. Tree pointers and
 snapshots are untouched. The old object is deleted through the normal
 GC rule.

@@ -5,8 +5,12 @@
 //! Given `s3://bucket/[root/]volume`, checks an object volume instead:
 //! the newest manifest (or `--generation N`), its trees, and its
 //! per-segment live counts. It takes no ownership and writes nothing.
+//! `--orphans` prints the objects that this manifest does not name.
+//! `--delete-orphans` deletes those that no commit can ever name (see
+//! `churnfs_object::gc::delete_orphans`); the volume may be in use.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use churnfs_core::block::FileDevice;
 use churnfs_core::superblock;
@@ -21,6 +25,8 @@ fn main() {
     let mut reclaim = false;
     let mut image = None;
     let mut generation = None;
+    let mut orphans = Orphans::Count;
+    let mut delay_secs = None;
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         if a == "--reclaim" {
@@ -31,6 +37,16 @@ fn main() {
                 eprintln!("--generation needs a number");
                 std::process::exit(2);
             }
+        } else if a == "--orphans" {
+            orphans = orphans.max(Orphans::Print);
+        } else if a == "--delete-orphans" {
+            orphans = Orphans::Delete;
+        } else if a == "--delay-secs" {
+            delay_secs = it.next().and_then(|d| d.parse::<u64>().ok());
+            if delay_secs.is_none() {
+                eprintln!("--delay-secs needs a number");
+                std::process::exit(2);
+            }
         } else if image.is_none() {
             image = Some(a.clone());
         } else {
@@ -39,15 +55,28 @@ fn main() {
         }
     }
     let image = image.unwrap_or_else(|| {
-        eprintln!("usage: churnfs-fsck [--reclaim] IMAGE | churnfs-fsck [--generation N] s3://BUCKET/[ROOT/]VOLUME");
+        eprintln!("usage: churnfs-fsck [--reclaim] IMAGE | churnfs-fsck [--generation N] [--orphans | --delete-orphans [--delay-secs 60]] s3://BUCKET/[ROOT/]VOLUME");
         std::process::exit(2);
     });
+    if delay_secs.is_some() && orphans != Orphans::Delete {
+        eprintln!("--delay-secs belongs to --delete-orphans");
+        std::process::exit(2);
+    }
+    if generation.is_some() && orphans == Orphans::Delete {
+        eprintln!("--delete-orphans works on the newest generation only");
+        std::process::exit(2);
+    }
     if churnfs_object::VolumeUri::is_volume_uri(&image) {
         if reclaim {
             eprintln!("--reclaim is not supported for object volumes");
             std::process::exit(2);
         }
-        std::process::exit(check_volume(&image, generation));
+        let delay = Duration::from_secs(delay_secs.unwrap_or(60));
+        std::process::exit(check_volume(&image, generation, orphans, delay));
+    }
+    if orphans != Orphans::Count {
+        eprintln!("--orphans and --delete-orphans are for object volumes; see --reclaim");
+        std::process::exit(2);
     }
     let path = PathBuf::from(&image);
     let dev = FileDevice::open(&path).unwrap_or_else(|e| {
@@ -123,8 +152,16 @@ fn main() {
     std::process::exit(if healthy { 0 } else { 1 });
 }
 
+/// What to do with objects that the manifest does not name.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Orphans {
+    Count,
+    Print,
+    Delete,
+}
+
 /// Check an object volume; returns the exit code.
-fn check_volume(uri: &str, generation: Option<u64>) -> i32 {
+fn check_volume(uri: &str, generation: Option<u64>, orphans: Orphans, delay: Duration) -> i32 {
     let parsed = match churnfs_object::VolumeUri::parse(uri) {
         Ok(u) => u,
         Err(e) => {
@@ -188,6 +225,11 @@ fn check_volume(uri: &str, generation: Option<u64>) -> i32 {
                 a.pending,
                 a.unreferenced.len(),
             );
+            if orphans == Orphans::Print {
+                for key in &a.unreferenced {
+                    println!("unreferenced: {key}");
+                }
+            }
             if !a.missing.is_empty() {
                 println!("MISSING SEGMENTS: {:?}", a.missing);
                 healthy = false;
@@ -199,22 +241,33 @@ fn check_volume(uri: &str, generation: Option<u64>) -> i32 {
         }
     }
     match fs.check() {
-        Ok(rep) => {
-            println!(
-                "trees OK: meta_blocks={} data_blocks={} allocated_blocks={}",
-                rep.meta_blocks, rep.data_blocks, rep.allocated_blocks,
-            );
-            if healthy {
-                0
-            } else {
-                1
-            }
-        }
+        Ok(rep) => println!(
+            "trees OK: meta_blocks={} data_blocks={} allocated_blocks={}",
+            rep.meta_blocks, rep.data_blocks, rep.allocated_blocks,
+        ),
         Err(e) => {
             println!("CHECK FAILED: {e}");
-            1
+            healthy = false;
         }
     }
+    if orphans == Orphans::Delete {
+        // Whatever is wrong with a damaged volume, its objects may still
+        // help to repair it.
+        if !healthy {
+            println!("NOTHING DELETED: the volume is damaged");
+            return 1;
+        }
+        let log = churnfs_object::ManifestLog::in_bucket(bucket.clone(), &keys);
+        let report = |key: &str| println!("deleting {key}");
+        match churnfs_object::gc::delete_orphans(bucket.as_ref(), &log, &keys, delay, report) {
+            Ok(n) => println!("deleted {n} orphans"),
+            Err(e) => {
+                println!("DELETING ORPHANS FAILED: {e}");
+                healthy = false;
+            }
+        }
+    }
+    i32::from(!healthy)
 }
 
 /// Walk the retained manifests of a volume.

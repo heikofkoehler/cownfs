@@ -853,6 +853,7 @@ fn open_object_volume(
                 let d = std::time::Duration::from_secs(secs);
                 sink.set_gc_policy(churnfs_object::GcPolicy {
                     min_delay: d,
+                    settle_delay: d,
                     orphan_scan_interval: d,
                     manifest_min_age: d,
                     ..churnfs_object::GcPolicy::default()
@@ -1094,6 +1095,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         let d = std::time::Duration::from_secs(secs);
         churnfs_object::GcPolicy {
             min_delay: d,
+            settle_delay: d,
             orphan_scan_interval: d,
             manifest_min_age: d,
             ..churnfs_object::GcPolicy::default()

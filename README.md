@@ -110,6 +110,7 @@ filesystem state is write-once.
 ```text
 <root>/vol/<volume>/manifest/<generation>     one per commit
 <root>/vol/<volume>/seg/<epoch>/<segment>     up to 512 blocks of 4 KiB
+<root>/vol/<volume>/copy/<epoch>/<gen>-<segment>-<n>   compacted copy
 <root>/vol/<volume>/pins/<node>               lowest generation a reader uses
 <root>/cluster/nodes/<node>                   heartbeat
 <root>/cluster/members                        live nodes
@@ -144,10 +145,12 @@ filesystem state.
   GC keeps every segment and manifest a live pin needs.
 - **Garbage collection**: a segment with no live blocks is recorded in the
   manifest, then deleted after two more generations and a delay (60 s by
-  default). The deletion list survives a change of owner. Segments left by a
-  killed commit and old manifests are swept in the background.
+  default). The deletion list survives a change of owner. Objects that a killed
+  commit left are looked for twice, that delay and 30 minutes after the
+  takeover, by whoever owns the volume then. Old manifests are trimmed in the background. An
+  idle volume sends no requests for any of this.
 - **Compaction**: a sealed segment with at most 25% of its blocks live is
-  rewritten as a sparse copy. Block numbers do not change; the manifest's
+  rewritten as a sparse copy, if that saves at least 256 KiB. Block numbers do not change; the manifest's
   override table points at the copy and GC deletes the original.
 - **Timestamps**: a high-water mark in the manifest keeps `mtime`, `ctime`
   and the NFS change attribute from going backwards across owners.
@@ -161,6 +164,7 @@ churnfs-server --node-id node1 s3://my-bucket/prod/vol1 0.0.0.0:2049
 churnfs-server --node-id node2 s3://my-bucket/prod/vol1 0.0.0.0:2049   # standby
 churnfs-server --read-only s3://my-bucket/prod/vol1 0.0.0.0:2050       # replica
 churnfs-fsck s3://my-bucket/prod/vol1
+churnfs-fsck --delete-orphans s3://my-bucket/prod/vol1  # also delete leftovers
 ```
 
 The tools take the first credentials they find, and log which kind:

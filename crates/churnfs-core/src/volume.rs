@@ -95,6 +95,8 @@ pub trait VolumeSink: Send + Sync {
     /// garbage collection advances one step per generation, so an idle
     /// volume with GC work pending still has to commit now and then.
     /// `deferred_pending` says the deferred-free queues are not empty.
+    /// Must not do I/O: it is called under the filesystem's lock, so a slow
+    /// store would stop all requests.
     fn wants_commit(&self, deferred_pending: bool) -> bool {
         let _ = deferred_pending;
         false

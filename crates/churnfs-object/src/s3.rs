@@ -353,10 +353,13 @@ fn etag(tag: Option<String>, key: &str) -> io::Result<ETag> {
         .ok_or_else(|| io::Error::other(format!("{key}: the store sent no ETag")))
 }
 
-/// Whether `key` is a segment: `.../vol/<id>/seg/<epoch>/<segno>`.
+/// Whether `key` is a segment or a compacted copy of one:
+/// `.../vol/<id>/seg/<epoch>/<name>` or `.../copy/<epoch>/<name>`.
 fn is_segment(key: &str) -> bool {
     let mut parts = key.rsplit('/').skip(2);
-    parts.next() == Some("seg") && parts.nth(1) == Some("vol")
+    let dir = parts.next();
+    (dir == Some(crate::keys::SEG_DIR) || dir == Some(crate::keys::COPY_DIR))
+        && parts.nth(1) == Some("vol")
 }
 
 impl S3Bucket {
@@ -1255,6 +1258,7 @@ mod tests {
     fn only_segment_keys_are_segments() {
         let keys = crate::keys::VolumeKeys::new("a/seg", "v").unwrap();
         assert!(is_segment(&keys.segment(1, 2)));
+        assert!(is_segment(&keys.copy(1, 2, 3, 4)));
         assert!(is_segment("vol/v/seg/c/0"));
         for key in ["a/seg/node/n1", "a/vol/seg/manifest/1", "seg/1/2", "x"] {
             assert!(!is_segment(key), "{key}");

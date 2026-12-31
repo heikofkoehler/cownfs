@@ -19,6 +19,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::ROOT_INO;
+use churnfs_object::{open_volume, Bucket, S3Bucket, VolumeKeys};
 use common::{create_file, establish_client, NfsClient, Ops, Reply};
 
 const FILE_SYNC4: u32 = 2;
@@ -249,6 +250,64 @@ fn server_on_object_volume_is_fenced_by_takeover() {
     assert!(out.status.success(), "fsck failed:\n{text}");
     assert!(text.contains("owner=node-b"), "{text}");
     assert!(text.contains("trees OK"), "{text}");
+}
+
+#[test]
+fn fsck_deletes_what_an_earlier_owner_left() {
+    let vol = format!("orphans-{}", std::process::id());
+    let uri = format!("s3://{}/p70/{vol}", bucket());
+    for bad in [
+        &["--delay-secs", "1", &uri][..],
+        &["--delete-orphans", "--delay-secs", "x", &uri],
+        &["--delete-orphans", "--generation", "1", &uri],
+        &["--orphans", "/no/such/image"],
+    ] {
+        assert_eq!(run("churnfs-fsck", bad).status.code(), Some(2), "{bad:?}");
+    }
+    if !store_available(&uri) {
+        return;
+    }
+    let store: std::sync::Arc<dyn Bucket> = std::sync::Arc::new(
+        S3Bucket::connect(
+            &endpoint(),
+            &bucket(),
+            "us-east-1",
+            "minioadmin",
+            "minioadmin",
+        )
+        .unwrap(),
+    );
+    // mkfs was the first owner.
+    drop(open_volume(store.clone(), "p70", &vol, "n2").unwrap());
+    let keys = VolumeKeys::new("p70", &vol).unwrap();
+    let (old, new) = (keys.segment(1, 0x999), keys.segment(2, 0x999));
+    for k in [&old, &new] {
+        store.put_create(k, vec![7; 100]).unwrap();
+    }
+    let fsck = |args: &[&str], code| {
+        let out = run("churnfs-fsck", &[args, &[&uri]].concat());
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(out.status.code(), Some(code), "{text}");
+        text
+    };
+    assert!(fsck(&[], 0).contains("unreferenced=2\n"));
+    let text = fsck(&["--orphans"], 0);
+    for k in [&old, &new] {
+        assert!(text.contains(&format!("unreferenced: {k}\n")), "{text}");
+    }
+    let text = fsck(&["--delete-orphans", "--delay-secs", "0"], 0);
+    assert!(text.contains(&format!("deleting {old}\ndeleted 1 orphans\n")));
+    assert!(store.get(&old).unwrap().is_none() && store.get(&new).unwrap().is_some());
+
+    // A damaged volume is left as it is.
+    store.put_create(&old, vec![7; 100]).unwrap();
+    let log = churnfs_object::ManifestLog::in_bucket(store.clone(), &keys);
+    let m = log.head(0).unwrap().unwrap();
+    let live = m.segment_key(&keys, m.seg_live[0].0).unwrap();
+    store.delete(&live).unwrap();
+    let text = fsck(&["--delete-orphans", "--delay-secs", "0"], 1);
+    assert!(!text.contains("deleting"), "{text}");
+    assert!(store.get(&old).unwrap().is_some());
 }
 
 /// A `--read-only` server on a volume is a read replica: it serves the

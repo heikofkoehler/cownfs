@@ -198,10 +198,9 @@ fn uncommitted_copy_is_an_orphan_on_each_store() {
         let committed = sink.last_manifest().overrides;
         let keys = VolumeKeys::new(root, "v").unwrap();
         let copies: Vec<String> = bucket()
-            .list_after(&keys.seg_root(), None)
+            .list_after(&keys.copy_root(), None)
             .unwrap()
             .into_iter()
-            .filter(|k| keys.parse_compacted(k).is_some())
             .filter(|k| committed.iter().all(|o| o.key != *k))
             .collect();
         assert!(!copies.is_empty());
@@ -252,6 +251,8 @@ fn pinned_replica_reads_across_a_compaction() {
     replica
         .refresh(move |new| *target.lock().unwrap() = new)
         .unwrap();
+    // As the next housekeeping pass does.
+    sink.look_at_pins().unwrap();
     settle(&mut fs, &sink);
     assert!(sink.last_manifest().retired.is_empty());
     assert_eq!(
