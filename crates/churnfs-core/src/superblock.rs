@@ -348,21 +348,6 @@ pub fn read_slot(dev: &dyn BlockDevice, slot: usize) -> Option<Superblock> {
     Superblock::decode(&hdr)
 }
 
-/// Check if a slot contains a v3 superblock (for R1 migration error).
-/// Returns true if the magic matches but the version is 3.
-pub fn is_v3_slot(dev: &dyn BlockDevice, slot: usize) -> bool {
-    let mut blk: Block = [0; BLOCK_SIZE];
-    if dev.read_block(SLOT_BLOCKS[slot], &mut blk).is_err() {
-        return false;
-    }
-    let magic = u64::from_le_bytes(blk[0..8].try_into().unwrap_or([0u8; 8]));
-    if magic != MAGIC {
-        return false;
-    }
-    let version = u32::from_le_bytes(blk[8..12].try_into().unwrap_or([0u8; 4]));
-    version == 3
-}
-
 /// The error for a device on which no slot is valid. It tells a file with
 /// another tag (not an image, or one of another version) from a damaged or
 /// empty image.
