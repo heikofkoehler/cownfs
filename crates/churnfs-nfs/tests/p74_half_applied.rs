@@ -13,7 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, ROOT_INO};
-use churnfs_nfs::nfs4::{FATTR4_SIZE, NFS4ERR_NOSPC};
+use churnfs_nfs::nfs4::FATTR4_SIZE;
 use common::{av_u64, free_port, NfsClient, Ops};
 
 const BLOCK: usize = 4096;
@@ -157,9 +157,9 @@ fn server_exits_when_a_rename_fails_halfway() {
 }
 
 /// Truncating a large file is how one gets space back. On a full disk it
-/// may take several requests, but none may stop the server.
+/// gets through at once, and does not stop the server.
 #[test]
-fn a_truncate_on_a_full_disk_does_not_stop_the_server() {
+fn a_truncate_on_a_full_disk_gets_through() {
     let img = std::env::temp_dir().join(format!("churnfs-p74-full-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 16_384).unwrap();
@@ -171,11 +171,16 @@ fn a_truncate_on_a_full_disk_does_not_stop_the_server() {
     }
     fs.commit().unwrap();
     let mut end = 0;
-    for _ in 0..4 {
-        for len in [1 << 20, BLOCK] {
-            while fs.write(g, end, &mib[..len]).is_ok() {
-                end += len as u64;
-            }
+    while fs.write(g, end, &mib).is_ok() {
+        end += mib.len() as u64;
+    }
+    // Then single blocks, until commits give back no more.
+    let mut refused = 0;
+    while refused < 3 {
+        refused += 1;
+        while fs.write(g, end, &mib[..BLOCK]).is_ok() {
+            end += BLOCK as u64;
+            refused = 0;
         }
         fs.commit().unwrap();
     }
@@ -184,21 +189,10 @@ fn a_truncate_on_a_full_disk_does_not_stop_the_server() {
 
     let (mut server, addr) = start(&img, &[]);
     let mut c = NfsClient::connect(&addr);
-    let begin = Instant::now();
-    let mut refused = 0;
-    loop {
-        let mut ops = Ops::new();
-        ops.putfh(&uuid, f);
-        ops.setattr(&[(FATTR4_SIZE, av_u64(0))]);
-        match c.call(b"truncate", ops).0 {
-            0 => break,
-            status => assert_eq!(status, NFS4ERR_NOSPC),
-        }
-        refused += 1;
-        assert!(begin.elapsed() < Duration::from_secs(60), "{refused} tries");
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    assert!(refused > 0, "the disk was not full");
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, f);
+    ops.setattr(&[(FATTR4_SIZE, av_u64(0))]);
+    assert_eq!(c.call(b"truncate", ops).0, 0);
     assert!(server.0.try_wait().unwrap().is_none(), "the server stopped");
     drop(server);
     Fs::open(&img).unwrap().check().unwrap();

@@ -75,34 +75,34 @@ impl Session {
             if off + 4096 > offset + length {
                 chunk = &chunk[..(offset + length - off) as usize];
             }
-            if i == 0 && self.drop_setid(&mut fs, ino, &inode).is_err() {
-                return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_SERVERFAULT);
+            if i == 0 {
+                if let Err(st) = self.drop_setid(&mut fs, ino, &inode) {
+                    return OpResult::err(OP_LAYOUTCOMMIT, st);
+                }
             }
-            if let Err(_) = fs.write(ino, off, chunk) {
-                return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_SERVERFAULT);
+            if let Err(e) = fs.write(ino, off, chunk) {
+                return OpResult::err(OP_LAYOUTCOMMIT, fs_to_nfs(e));
             }
         }
         if let Some(sz) = new_size {
             use churnfs_core::engine::SetAttrs;
-            if blocks.is_empty() && self.drop_setid(&mut fs, ino, &inode).is_err() {
-                return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_SERVERFAULT);
+            if blocks.is_empty() {
+                if let Err(st) = self.drop_setid(&mut fs, ino, &inode) {
+                    return OpResult::err(OP_LAYOUTCOMMIT, st);
+                }
             }
-            if fs
-                .setattr(
-                    ino,
-                    &SetAttrs {
-                        size: Some(sz),
-                        ..Default::default()
-                    },
-                )
-                .is_err()
-            {
-                return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_SERVERFAULT);
+            let size = SetAttrs {
+                size: Some(sz),
+                ..Default::default()
+            };
+            if let Err(e) = fs.setattr(ino, &size) {
+                return OpResult::err(OP_LAYOUTCOMMIT, fs_to_nfs(e));
             }
         }
         // Atomic CoW commit: the pointer swing.
-        if let Err(_) = fs.commit() {
-            return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_SERVERFAULT);
+        drop(fs);
+        if let Err(st) = self.sync_open_txg() {
+            return OpResult::err(OP_LAYOUTCOMMIT, st);
         }
         let mut w = Writer::new();
         w.bool(false); // no new size info to return

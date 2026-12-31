@@ -106,41 +106,104 @@ fn fresh_format_reopens_immediately() {
     let _ = std::fs::remove_file(&img);
 }
 
-/// Test 4: An image without the CRC magic opens and allows writes.
-/// Formats an image, then zeroes the sidecar magic.
-#[test]
-fn image_without_crc_magic_opens_and_writes() {
-    let img = test_img("legacy");
-    {
-        let _fs = Fs::format(&img, 4096).unwrap();
-    }
-    // Zero the sidecar magic.
+/// Write `bytes` over the start of block `block`.
+fn overwrite(img: &PathBuf, block: u64, at: usize, bytes: &[u8]) {
     use churnfs_core::block::{BlockDevice, FileDevice};
-    use churnfs_core::superblock;
-
-    let dev = FileDevice::open(&img).unwrap();
-    // Read superblock to find bitmap layout.
-    let (sb, _) = superblock::open(&dev).unwrap();
-    let bblocks = sb.bitmap_blocks;
-    let cb = superblock::bitmap_crc_blocks(bblocks);
-    let sidecar_start = sb.bitmap_start + 2 * bblocks;
-    // Zero both sidecar areas.
-    let zero = [0u8; 4096];
-    for i in 0..(2 * cb) {
-        dev.write_block(sidecar_start + i, &zero).unwrap();
-    }
+    let dev = FileDevice::open(img).unwrap();
+    let mut blk = [0u8; 4096];
+    dev.read_block(block, &mut blk).unwrap();
+    blk[at..at + bytes.len()].copy_from_slice(bytes);
+    dev.write_block(block, &blk).unwrap();
     dev.sync().unwrap();
-    drop(dev);
+}
 
-    // Open should succeed (no CRC verification).
-    let mut fs = Fs::open(&img).expect("should open without the CRC magic");
-    // Should allow writes.
-    let ino = fs.create(1, b"legacyfile", 0o644, 0, 0).unwrap();
-    fs.write(ino, 0, b"legacy data").unwrap();
-    fs.commit().unwrap();
-    // Verify the data.
-    let data = fs.read(ino, 0, 11).unwrap();
-    assert_eq!(data, b"legacy data");
+/// The first block with the checksums of slot `slot`'s bitmap.
+fn checksums_of(img: &PathBuf, slot: u64) -> u64 {
+    use churnfs_core::superblock;
+    let dev = churnfs_core::block::FileDevice::open(img).unwrap();
+    let (sb, _) = superblock::open(&dev).unwrap();
+    let cb = superblock::bitmap_crc_blocks(sb.bitmap_blocks);
+    sb.bitmap_start + 2 * sb.bitmap_blocks + slot * cb
+}
+
+/// Test 4: A bitmap whose checksums have lost their tag counts as damaged.
+#[test]
+fn a_missing_crc_magic_is_damage() {
+    let img = test_img("no-magic");
+    let before = {
+        let mut fs = Fs::format(&img, 4096).unwrap();
+        for name in [b"a", b"b", b"c"] {
+            fs.create(1, name, 0o644, 0, 0).unwrap();
+            fs.commit().unwrap();
+        }
+        fs.generation() - 1
+    };
+    let active = {
+        let dev = churnfs_core::block::FileDevice::open(&img).unwrap();
+        churnfs_core::superblock::open(&dev).unwrap().1 as u64
+    };
+    overwrite(&img, checksums_of(&img, active), 0, &[0; 8]);
+    {
+        let fs = Fs::open(&img).expect("the other slot is good");
+        assert_eq!(fs.generation(), before);
+        assert!(fs.lookup(1, b"b").unwrap().is_some());
+        assert!(fs.lookup(1, b"c").unwrap().is_none());
+        fs.check().unwrap();
+    }
+    overwrite(&img, checksums_of(&img, 1 - active), 0, &[0; 8]);
+    match Fs::open(&img) {
+        Err(FsError::BitmapCorrupt) => {}
+        Err(e) => panic!("expected BitmapCorrupt, got: {e:?}"),
+        Ok(_) => panic!("expected BitmapCorrupt, got Ok"),
+    }
+    let _ = std::fs::remove_file(&img);
+}
+
+/// Either superblock slot of a new image is enough.
+#[test]
+fn a_new_image_survives_the_loss_of_a_slot() {
+    // With one bitmap block, and with four.
+    for blocks in [4096, 100_000] {
+        for slot in 0..2 {
+            let img = test_img(&format!("new-{blocks}-{slot}"));
+            drop(Fs::format(&img, blocks).unwrap());
+            overwrite(&img, slot, 0, &[0xFF; 4096]);
+            {
+                let mut fs = Fs::open(&img).unwrap();
+                fs.check().unwrap_or_else(|e| panic!("slot {slot}: {e}"));
+                for i in 0..20u8 {
+                    let ino = fs.create(1, &[b'a' + i], 0o644, 0, 0).unwrap();
+                    fs.write(ino, 0, &vec![i; 20_000]).unwrap();
+                }
+                fs.commit().unwrap();
+            }
+            let fs = Fs::open(&img).unwrap_or_else(|e| panic!("slot {slot}: {e}"));
+            fs.check().unwrap_or_else(|e| panic!("slot {slot}: {e}"));
+            for i in 0..20u8 {
+                let (ino, _) = fs.lookup(1, &[b'a' + i]).unwrap().unwrap();
+                assert_eq!(fs.read(ino, 0, 30_000).unwrap(), vec![i; 20_000]);
+            }
+            let _ = std::fs::remove_file(&img);
+        }
+    }
+}
+
+/// An image of another format version is not a damaged one.
+#[test]
+fn another_format_version_is_named() {
+    let img = test_img("version");
+    drop(Fs::format(&img, 4096).unwrap());
+    overwrite(&img, 1, 8, &[5]);
+    Fs::open(&img).unwrap().check().unwrap();
+    // Named also if the other slot is damaged.
+    overwrite(&img, 0, 100, &[0xFF; 8]);
+    let named = |img: &PathBuf| {
+        let e = Fs::open(img).err().unwrap().to_string();
+        assert!(e.contains("version 5") && e.contains("version 4"), "{e}");
+    };
+    named(&img);
+    overwrite(&img, 0, 8, &[5]);
+    named(&img);
     let _ = std::fs::remove_file(&img);
 }
 

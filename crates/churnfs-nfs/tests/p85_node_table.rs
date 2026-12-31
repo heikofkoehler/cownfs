@@ -487,6 +487,7 @@ fn a_listing_makes_no_request() {
                 name: format!("z{i:04}"),
                 volume: format!("z{i:04}"),
                 uuid,
+                number: 0,
             }
         }));
         Ok(())

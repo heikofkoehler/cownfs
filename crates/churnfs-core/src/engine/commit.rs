@@ -8,33 +8,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::{now_secs, CommitParts, FaultPoint, Fs, FsError, OnFailed, PreparedCommit};
 use crate::block::BlockDevice;
 use crate::btree::{NodeId, NodeStore};
+use crate::health::patiently;
 use crate::store::{Shared, StoreError};
 use crate::superblock::{self, Superblock};
 use crate::txg::TxgCoord;
-use crate::volume::{SinkError, VolumeSink, CHANGE_STEP};
+use crate::volume::{
+    tree, RootState, SinkError, VolumeCommit, VolumeMeta, VolumeSink, CHANGE_STEP,
+};
 use crate::BLOCK_SIZE;
 
 impl Fs {
-    /// Write the CRC sidecar magic to the given area (cb blocks).
-    pub(super) fn write_crc_magic(
-        dev: &dyn BlockDevice,
-        sidecar_start: u64,
-        cb: u64,
-    ) -> Result<(), FsError> {
-        if cb == 0 {
-            return Ok(());
-        }
-        let mut blk = [0u8; crate::BLOCK_SIZE];
-        blk[0..8].copy_from_slice(&superblock::BITMAP_CRC_MAGIC.to_le_bytes());
-        dev.write_block(sidecar_start, &blk)?;
-        // Zero the remaining sidecar blocks.
-        let zero = [0u8; crate::BLOCK_SIZE];
-        for i in 1..cb {
-            dev.write_block(sidecar_start + i, &zero)?;
-        }
-        Ok(())
-    }
-
     /// Compute and write CRC32C for each bitmap block.
     /// Sidecar layout: [8-byte magic][4-byte CRC per block][padding].
     /// Public for use by churnfs-backup restore-inc.
@@ -63,24 +46,8 @@ impl Fs {
         Ok(())
     }
 
-    /// Check if the CRC sidecar at the given location has the magic.
-    /// Returns false without the magic or if cb is 0.
-    pub(super) fn has_crc_magic(dev: &dyn BlockDevice, sidecar_start: u64, cb: u64) -> bool {
-        use crate::BLOCK_SIZE;
-        if cb == 0 {
-            return false;
-        }
-        let mut blk = [0u8; BLOCK_SIZE];
-        if dev.read_block(sidecar_start, &mut blk).is_err() {
-            return false;
-        }
-        let magic = u64::from_le_bytes(blk[0..8].try_into().unwrap_or([0u8; 8]));
-        magic == superblock::BITMAP_CRC_MAGIC
-    }
-
-    /// Verify bitmap CRCs against the sidecar. Returns Ok(()) if valid or
-    /// if the image lacks CRC sidecars (no magic). Returns
-    /// Err(FsError::BitmapCorrupt) on mismatch.
+    /// Verify bitmap CRCs against the sidecar. Returns
+    /// Err(FsError::BitmapCorrupt) on a mismatch or without the magic.
     pub(super) fn verify_bitmap_crcs(
         dev: &dyn BlockDevice,
         bitmap_start: u64,
@@ -97,8 +64,7 @@ impl Fs {
         dev.read_block(sidecar_start, &mut blk)?;
         let magic = u64::from_le_bytes(blk[0..8].try_into().unwrap());
         if magic != superblock::BITMAP_CRC_MAGIC {
-            // No magic: skip verification.
-            return Ok(());
+            return Err(FsError::BitmapCorrupt);
         }
         // Read full sidecar.
         let mut sidecar = vec![0u8; (cb as usize) * BLOCK_SIZE];
@@ -149,69 +115,88 @@ impl Fs {
         sink.wants_commit(deferred_pending)
     }
 
-    /// Close the current segment and capture the state that commit
-    /// `generation` persists: the flushed roots, the space map and the
-    /// deferred-free queues, all as of this instant. Called right after a
-    /// flush.
-    fn stage_volume(&self, generation: u64) -> Result<crate::volume::VolumeState, FsError> {
-        let root = |id: NodeId, len: usize, live: usize| crate::volume::RootState {
-            block: id.idx,
-            gen: id.gen,
-            len: len as u64,
-            live_nodes: live as u64,
+    /// Close the current segment and capture what commit `generation`
+    /// persists: the flushed roots, the deferred-free queues and the change
+    /// of the space map, all as of this instant. Called right after a flush,
+    /// with the inflight lock held. After an error the change is still in
+    /// the allocator, for the next try. After Ok it is only in the result,
+    /// which must be put in flight.
+    fn stage_volume(&self, generation: u64) -> Result<VolumeCommit, FsError> {
+        let root = |id, node: NodeId, len: usize, live: usize| {
+            let root = RootState {
+                block: node.idx,
+                gen: node.gen,
+                len: len as u64,
+                live_nodes: live as u64,
+            };
+            (id, root)
         };
-        let roots = [
+        let roots = vec![
             root(
+                tree::INODES,
                 self.inodes.root_id(),
                 self.inodes.len(),
                 self.inodes.store_handle().live(),
             ),
             root(
+                tree::DIRS,
                 self.dirs.root_id(),
                 self.dirs.len(),
                 self.dirs.store_handle().live(),
             ),
             root(
+                tree::EXTENTS,
                 self.extents.root_id(),
                 self.extents.len(),
                 self.extents.store_handle().live(),
             ),
             root(
+                tree::SNAPS,
                 self.snaps.root_id(),
                 self.snaps.len(),
                 self.snaps.store_handle().live(),
             ),
         ];
-        let (boundary, space, deferred) = {
-            let mut sh = self.shared.lock().unwrap();
-            self.volume_released
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            let deferred = sh.pending_free.clone();
-            let bump = sh
-                .space
-                .bump_mut()
-                .ok_or_else(|| FsError::Invalid("not an object volume".into()))?;
-            let boundary = bump.seal();
-            (boundary, bump.clone(), deferred)
-        };
+        let boundary = self
+            .shared
+            .lock()
+            .unwrap()
+            .space
+            .bump_mut()
+            .ok_or_else(|| FsError::Invalid("not an object volume".into()))?
+            .seal();
         self.volume
             .as_ref()
             .expect("stage_volume on an Fs without a volume sink")
             .seal_below(boundary)?;
+        check_fault(&self.shared, FaultPoint::AfterBitmap)?;
+        // Nothing can fail after this. Nor did the allocator change since
+        // the seal: that needs `&mut Fs`.
+        let (totals, delta, deferred) = {
+            let mut sh = self.shared.lock().unwrap();
+            self.volume_released
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            let deferred = sh.pending_free.clone();
+            let bump = sh.space.bump_mut().expect("sealed above");
+            (bump.totals(), bump.take_delta(), deferred)
+        };
         let mut quota_usage: Vec<(u32, u64)> =
             self.quota_usage.iter().map(|(&u, &b)| (u, b)).collect();
         quota_usage.sort_unstable();
-        Ok(crate::volume::VolumeState {
-            generation,
-            uuid: self.sb.uuid,
-            roots,
-            next_inode: self.next_inode,
-            next_snap: self.next_snap,
-            space,
-            deferred_free: deferred,
-            ts_high_water_secs: self.timestamp_high_water(),
-            change_counter: self.change_counter(),
-            quota_usage,
+        Ok(VolumeCommit {
+            meta: VolumeMeta {
+                generation,
+                uuid: self.sb.uuid,
+                roots,
+                next_inode: self.next_inode,
+                next_snap: self.next_snap,
+                deferred_free: deferred,
+                ts_high_water_secs: self.timestamp_high_water(),
+                change_counter: self.change_counter(),
+                quota_usage,
+            },
+            totals,
+            delta,
         })
     }
 
@@ -512,8 +497,8 @@ impl Fs {
         sb.next_snap = self.next_snap;
     }
 
-    /// Write both superblock slots as-is (mkfs path). The bitmap goes to
-    /// the current area; no flip (generation 1 lives with area 0).
+    /// Write both superblock slots as-is (mkfs path), and the bitmap to the
+    /// areas of both, so that either slot can be opened alone; no flip.
     pub(super) fn commit_to_slots(&mut self) -> Result<(), FsError> {
         self.flush_all()?;
         {
@@ -527,9 +512,10 @@ impl Fs {
                     .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
             }
         }
-        // mkfs path: write bitmap to the *active* slot's area (no flip).
         // Queues were drained above, so nothing is dropped; written_free
-        // is the exact free count for the fresh image.
+        // is the exact free count for the fresh image. The active slot's area
+        // comes last: the bitmap goes on with the one written last.
+        self.persist_bitmap_full(1 - self.active_slot)?;
         let (_, written_free) = self.persist_bitmap_full(self.active_slot)?;
         let mut sb = self.sb.clone();
         sb.free_blocks = written_free;
@@ -564,8 +550,20 @@ impl Fs {
         Ok(())
     }
 
-    /// R7: refuse mutations on a read-only open.
+    /// May something be changed now? Not on a read-only open (R7), not after a
+    /// failure, and not in a volume that moves to another node.
     pub fn check_writable(&self) -> Result<(), FsError> {
+        self.check_may_commit()?;
+        // Asked under the caller's lock on this `Fs`, which a move holds from
+        // before its last commit. So a change is in that commit or refused.
+        if self.volume.as_ref().is_some_and(|v| v.moving()) {
+            return Err(FsError::Fenced);
+        }
+        Ok(())
+    }
+
+    /// As [`Self::check_writable`], but the last commit of a move may pass.
+    fn check_may_commit(&self) -> Result<(), FsError> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
@@ -588,6 +586,10 @@ impl Fs {
     /// error before the first change is harmless, and so are errors like
     /// NotFound or NoSpace; the caller may go on.
     ///
+    /// If the store does not answer, the operation waits for it with the
+    /// caller's lock held, so that it is never left half done while this
+    /// node owns the volume.
+    ///
     /// A commit staged before the change is good. If its write has begun it
     /// may complete and be finished; if not, it is not written any more.
     pub(super) fn change<R>(
@@ -597,7 +599,8 @@ impl Fs {
         self.check_writable()?;
         self.check_change_values()?;
         let before = self.change_count();
-        let r = op(self);
+        let r = patiently(|| op(self));
+        let counted = self.counted.take();
         if let Err(e) = &r {
             let storage = matches!(
                 e,
@@ -607,7 +610,10 @@ impl Fs {
                     // An inode it may not change, found too late.
                     | FsError::IncompatibleFeature(_)
             );
-            if storage && self.change_count() != before {
+            // The space was counted before the first change, and wrongly.
+            let short =
+                matches!(e, FsError::NoSpace) && counted.is_some_and(|c| c != self.change_count());
+            if short || storage && self.change_count() != before {
                 self.fail(e.to_string());
             }
             if matches!(e, FsError::NoSpace) {
@@ -635,7 +641,7 @@ impl Fs {
     }
 
     /// Changes made in memory so far. Only useful to compare.
-    fn change_count(&self) -> u64 {
+    pub(super) fn change_count(&self) -> u64 {
         self.changes
             + self.inodes.store_handle().changes()
             + self.dirs.store_handle().changes()
@@ -649,6 +655,11 @@ impl Fs {
         }
         self.failed = Some(reason.clone());
         self.txg.fail(reason.clone());
+        // Another node has the volume, or the server stops: nobody is served
+        // from this state, and other volumes need the process.
+        if self.patient.as_ref().is_some_and(|p| p.given_up()) {
+            return;
+        }
         if let Some(f) = &self.on_failed {
             f(&reason);
         }
@@ -673,7 +684,7 @@ impl Fs {
 
     /// Checks before any commit phase that may stage.
     fn check_commit(&self) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.check_may_commit()?;
         // N3: fencing — the server's txg thread does not go through
         // commit(). Check here so a fenced node stops immediately instead
         // of waiting for the renewal thread (up to ttl/3 s).
@@ -751,10 +762,10 @@ impl Fs {
         new_sb.live_snaps = self.snaps.store_handle().live() as u64;
         new_sb.has_live_counts = true;
         let mut quota_usage = std::collections::HashMap::new();
-        let volume_state = if self.volume.is_some() {
-            let st = self.stage_volume(new_sb.generation)?;
-            new_sb.free_blocks = st.space.free_count();
-            Some(st)
+        let volume_commit = if self.volume.is_some() {
+            let c = self.stage_volume(new_sb.generation)?;
+            new_sb.free_blocks = c.totals.free_count();
+            Some(c)
         } else {
             // #6: the exact free count of the written area. Unlike the
             // in-memory counter it accounts for deferred-free bits cleared
@@ -762,15 +773,16 @@ impl Fs {
             let (_, written_free) = self.persist_bitmap()?;
             new_sb.free_blocks = written_free;
             quota_usage.clone_from(&self.quota_usage);
+            check_fault(&self.shared, FaultPoint::AfterBitmap)?;
             None
         };
-        check_fault(&self.shared, FaultPoint::AfterBitmap)?;
-        // Nothing can fail after this.
+        // Nothing can fail after this, or the change in `volume_commit`
+        // would be lost.
         Ok(Some(PreparedCommit {
             new_sb,
             slot: 1 - self.active_slot,
             txg: self.txg.close(),
-            volume_state,
+            volume_commit,
             quota_usage,
             freed,
             dirty_bytes,
@@ -796,7 +808,7 @@ impl Fs {
     /// the commit stays in flight and can be written again. For an object
     /// volume, [`CommitHandle::write`] does the same without the `Fs`.
     pub fn write_sync(&self, prepared: &Arc<PreparedCommit>) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.check_may_commit()?;
         if let Some(h) = self.commit_handle(prepared) {
             return h.write();
         }
@@ -881,9 +893,9 @@ impl Fs {
             let later = sh.pending_free[0].split_off(prepared.freed);
             sh.pending_free[1] = std::mem::replace(&mut sh.pending_free[0], later);
         }
-        if let Some(st) = &prepared.volume_state {
+        if let Some(c) = &prepared.volume_commit {
             // More values may have been issued since it was staged.
-            self.change_landed = st.change_counter;
+            self.change_landed = c.meta.change_counter;
         }
         self.active_slot = prepared.slot;
         self.sb = prepared.new_sb.clone();
@@ -1213,8 +1225,9 @@ impl CommitParts {
 /// [`Fs::commit_handle`].
 ///
 /// What they change meanwhile cannot get into the commit: staging copied
-/// the state, sealed the segments that `sync` uploads and froze the tree
-/// nodes in them. New data goes to new blocks above the seal.
+/// the state, took the change of the space map, sealed the segments that
+/// `sync` uploads and froze the tree nodes in them. New data goes to new
+/// blocks above the seal.
 pub struct CommitHandle {
     parts: Arc<CommitParts>,
     prepared: Arc<PreparedCommit>,
@@ -1247,11 +1260,11 @@ impl CommitHandle {
         // point.
         self.dev.sync()?;
         check_fault(&self.shared, FaultPoint::AfterSync)?;
-        let st = prepared
-            .volume_state
+        let c = prepared
+            .volume_commit
             .as_ref()
             .expect("object volume commit without staged state");
-        match self.sink.commit(st) {
+        match self.sink.commit(c) {
             Ok(()) => {}
             Err(SinkError::Fenced) => {
                 parts.volume_fenced.store(true, SeqCst);

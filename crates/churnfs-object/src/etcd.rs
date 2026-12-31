@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use churnfs_core::health::unavailable;
 use serde_json::{json, Value};
 
 use crate::bucket::Bucket;
@@ -75,10 +76,11 @@ impl EtcdConfig {
         }
     }
 
-    /// POST a JSON body to `path` of the gateway; the reply's JSON.
+    /// POST a JSON body to `path` of the gateway; the reply's JSON. Any
+    /// error, also a refusal, says nothing about the log: it is an outage.
     fn call(&self, path: &str, body: &Value) -> io::Result<Value> {
         self.call_unnamed(path, body)
-            .map_err(|e| io::Error::new(e.kind(), format!("etcd {}: {e}", self.addr)))
+            .map_err(|e| unavailable(e.kind(), format!("etcd {}: {e}", self.addr)))
     }
 
     fn call_unnamed(&self, path: &str, body: &Value) -> io::Result<Value> {

@@ -269,6 +269,11 @@ pub fn spawn_server_with(fs: Fs) -> TestServer {
     TestServer::concurrent(bind_free(), uuid, Shared::new(fs), None)
 }
 
+/// Serve `shared`, whose volume has this uuid.
+pub fn spawn_shared(shared: Shared, uuid: [u8; 16]) -> TestServer {
+    TestServer::concurrent(bind_free(), uuid, shared, None)
+}
+
 /// Serve an existing image file with per-UID quotas set.
 /// Quotas are (uid, max_blocks) pairs.
 pub fn spawn_server_with_quotas(img: &std::path::Path, quotas: &[(u32, u64)]) -> TestServer {
@@ -1115,6 +1120,18 @@ impl NfsClient {
     /// Send a COMPOUND with an explicit minor version. Returns the overall
     /// status plus one reply per executed op.
     pub fn call_raw(&mut self, tag: &[u8], minor: u32, ops: Vec<u8>) -> (u32, Vec<Reply>) {
+        self.send_raw(tag, minor, ops);
+        self.receive().expect("server closed connection mid-reply")
+    }
+
+    /// Like `call`, or `None` if the server closes the connection instead.
+    pub fn try_call(&mut self, tag: &[u8], ops: Ops) -> Option<(u32, Vec<Reply>)> {
+        self.send_raw(tag, 0, ops.finish());
+        self.receive()
+    }
+
+    /// Send a COMPOUND without waiting for the reply.
+    pub fn send_raw(&mut self, tag: &[u8], minor: u32, ops: Vec<u8>) {
         self.xid += 1;
         let xid = self.xid;
         let mut w = Writer::new();
@@ -1134,21 +1151,41 @@ impl NfsClient {
         self.stream
             .write_all(&rpc::frame_record(&w.into_bytes()))
             .expect("write compound");
+    }
 
-        let record = self.read_record();
+    /// The reply to the last `send_raw`; `None` if the server closed the
+    /// connection.
+    pub fn receive(&mut self) -> Option<(u32, Vec<Reply>)> {
+        let record = self.try_read_record()?;
         self.changes.clear();
-        Self::decode(&record, xid, &mut self.changes)
+        Some(Self::decode(&record, self.xid, &mut self.changes))
+    }
+
+    pub fn set_reply_timeout(&self, limit: Duration) {
+        self.stream
+            .set_read_timeout(Some(limit))
+            .expect("set read timeout");
     }
 
     /// Read one full RPC record, tolerating TCP fragmentation.
     fn read_record(&mut self) -> Vec<u8> {
+        self.try_read_record()
+            .expect("server closed connection mid-reply")
+    }
+
+    fn try_read_record(&mut self) -> Option<Vec<u8>> {
         let mut buf = [0u8; 256 * 1024];
         loop {
-            let n = self.stream.read(&mut buf).expect("read rpc reply");
-            assert!(n > 0, "server closed connection mid-reply");
+            let n = match self.stream.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => 0,
+                n => n.expect("read rpc reply"),
+            };
+            if n == 0 {
+                return None;
+            }
             self.rr.feed(&buf[..n]);
             if let Some(record) = self.rr.next_record().expect("record decode") {
-                return record;
+                return Some(record);
             }
         }
     }

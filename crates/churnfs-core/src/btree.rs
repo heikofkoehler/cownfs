@@ -7,6 +7,7 @@
 //! child links as `(block, generation)` [`NodeId`]s.
 
 use std::cmp::Ordering;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::store::StoreError;
@@ -714,6 +715,223 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
         Ok(out)
     }
 
+    /// Removes all keys in `lo..=hi`, calls `each` with every removed value,
+    /// and returns how many there were. However large the range is, this
+    /// allocates at most two nodes per level less one, like [`BTree::remove`],
+    /// and all of them before the first change: after `NoSpace` the tree is
+    /// what it was.
+    ///
+    /// Only the nodes on the paths to both ends of the range are taken apart,
+    /// and here and there a neighbour. What they keep goes into new nodes.
+    /// All between the paths is dropped as whole subtrees.
+    pub fn remove_range(
+        &mut self,
+        lo: &K,
+        hi: &K,
+        mut each: impl FnMut(&V),
+    ) -> Result<usize, StoreError> {
+        if lo > hi {
+            return Ok(0);
+        }
+        let a = &*self.store;
+        // Nodes taken apart: is a node ours alone, and is its parent? Ours
+        // alone is one that no snapshot and no commit can reach, so that it
+        // may change in place. A node is listed with its parent's answer.
+        let mut apart: Vec<(NodeId, bool, bool)> = Vec::new();
+        let mut open = |(id, parent): (NodeId, bool)| {
+            let n = a.get(id)?;
+            let ours = parent && n.refcount == 1 && !a.is_committed(id)?;
+            apart.push((id, ours, parent));
+            Ok::<_, StoreError>((n, ours))
+        };
+
+        // What stays of each level, left and right of the child where both
+        // paths go on. The paths are one until the first key to remove.
+        let mut levels: Vec<[Side<K, V>; 2]> = Vec::new();
+        let mut gone: Vec<V> = Vec::new();
+        let mut dropped: Vec<(NodeId, bool)> = Vec::new();
+        let (mut left, mut right) = ((self.root, true), (self.root, true));
+        loop {
+            let one = left.0 == right.0;
+            let (l, l_ours) = open(left)?;
+            let (r, r_ours) = if one {
+                (Arc::clone(&l), l_ours)
+            } else {
+                open(right)?
+            };
+            let from = l.keys.partition_point(|k| k < lo);
+            let to = r.keys.partition_point(|k| k <= hi);
+            let mut drop_children = |children: Option<&[NodeId]>, ours| {
+                dropped.extend(children.unwrap_or_default().iter().map(|&c| (c, ours)))
+            };
+            if one {
+                gone.extend_from_slice(&l.vals[from..to]);
+                drop_children(l.children.get(from + 1..to), l_ours);
+            } else {
+                gone.extend_from_slice(&l.vals[from..]);
+                gone.extend_from_slice(&r.vals[..to]);
+                drop_children(l.children.get(from + 1..), l_ours);
+                drop_children(r.children.get(..to), r_ours);
+            }
+            levels.push([
+                Side::new(&l, 0..from, 0..from, l_ours),
+                Side::new(&r, to..r.keys.len(), to + 1..r.children.len(), r_ours),
+            ]);
+            if l.is_leaf() {
+                break;
+            }
+            (left, right) = ((l.children[from], l_ours), (r.children[to], r_ours));
+        }
+        if gone.is_empty() {
+            return Ok(0);
+        }
+
+        // A root without keys goes, and the level below becomes the root.
+        let size = |level: &[Side<K, V>; 2]| level[0].keys.len() + level[1].keys.len();
+        let root = levels.iter().position(|l| size(l) > 0);
+        levels.drain(..root.unwrap_or(levels.len() - 1));
+        // Any other level that is left with too few keys takes a neighbour of
+        // its node, and the key between them, from the level above. That one
+        // must have enough without them.
+        let mut short = vec![false; levels.len() + 1];
+        for i in (1..levels.len()).rev() {
+            short[i] = size(&levels[i]) < T - 1 + short[i + 1] as usize;
+        }
+        for i in (1..levels.len()).filter(|&i| short[i]) {
+            let (above, below) = levels.split_at_mut(i);
+            let ([l, r], [below_l, below_r]) = (&mut above[i - 1], &mut below[0]);
+            if let Some(id) = l.children.pop() {
+                let (n, ours) = open(id)?;
+                let mut side = Side::new(&n, 0..n.keys.len(), 0..n.children.len(), ours);
+                side.keys.extend(l.keys.pop());
+                side.vals.extend(l.vals.pop());
+                side.append(std::mem::take(below_l));
+                *below_l = side;
+            } else {
+                let (n, ours) = open(r.children.remove(0))?;
+                below_r.keys.push(r.keys.remove(0));
+                below_r.vals.push(r.vals.remove(0));
+                below_r.append(Side::new(&n, 0..n.keys.len(), 0..n.children.len(), ours));
+            }
+        }
+        // Children that stay, of parents that are not ours: those keep them,
+        // so they get one more parent.
+        let shared: Vec<NodeId> = levels
+            .iter()
+            .flatten()
+            .flat_map(|side| &side.children)
+            .filter(|(_, ours)| !ours)
+            .map(|&(id, _)| id)
+            .collect();
+
+        // Form the new nodes, from the leaves up. Two hold all that a level
+        // can have, with a key between them for the level above.
+        let mut free: Vec<NodeId> = apart
+            .iter()
+            .filter(|(_, ours, _)| *ours)
+            .map(|&(id, ..)| id)
+            .collect();
+        let mut fresh: Vec<NodeId> = Vec::new();
+        let mut formed: Vec<(NodeId, Node<K, V>)> = Vec::new();
+        let mut form = |keys, vals, children| {
+            let id = match free.pop() {
+                Some(id) => id,
+                None => {
+                    let id = a.alloc(Node::leaf())?;
+                    fresh.push(id);
+                    id
+                }
+            };
+            let refcount = 1;
+            let node = Node {
+                keys,
+                vals,
+                children,
+                refcount,
+            };
+            formed.push((id, node));
+            Ok::<_, StoreError>(id)
+        };
+        let form_all = || {
+            // What the level below became: one node or two.
+            let mut first: Option<NodeId> = None;
+            let mut second: Option<(K, V, NodeId)> = None;
+            for [l, r] in levels.into_iter().rev() {
+                let ids = |side: Vec<(NodeId, bool)>| side.into_iter().map(|(id, _)| id);
+                let (mut keys, mut vals) = (l.keys, l.vals);
+                let mut children: Vec<NodeId> = ids(l.children).chain(first).collect();
+                if let Some((k, v, id)) = second.take() {
+                    keys.push(k);
+                    vals.push(v);
+                    children.push(id);
+                }
+                keys.extend(r.keys);
+                vals.extend(r.vals);
+                children.extend(ids(r.children));
+                if keys.is_empty() && !children.is_empty() {
+                    break; // a root that gave its last key away
+                }
+                debug_assert!(keys.len() < 4 * T);
+                if keys.len() >= 2 * T {
+                    let mid = (keys.len() - 1) / 2;
+                    let (ks, vs) = (keys.split_off(mid + 1), vals.split_off(mid + 1));
+                    let cs = children.split_off(children.len().min(mid + 1));
+                    let (k, v) = (keys.pop().expect("mid"), vals.pop().expect("mid"));
+                    second = Some((k, v, form(ks, vs, cs)?));
+                }
+                first = Some(form(keys, vals, children)?);
+            }
+            let first = first.expect("a tree has a leaf");
+            match second {
+                Some((k, v, id)) => form(vec![k], vec![v], vec![first, id]),
+                None => Ok(first),
+            }
+        };
+        let new_root = match form_all() {
+            Ok(id) => id,
+            Err(e) => {
+                for id in fresh {
+                    a.take(id)?;
+                }
+                return Err(e);
+            }
+        };
+
+        // From here on the tree changes, and needs no more space.
+        let mut removed = gone.len();
+        gone.iter().for_each(&mut each);
+        let mut subtrees: Vec<NodeId> = dropped.iter().map(|&(id, _)| id).collect();
+        while let Some(id) = subtrees.pop() {
+            let n = a.get(id)?;
+            removed += n.vals.len();
+            n.vals.iter().for_each(&mut each);
+            subtrees.extend_from_slice(&n.children);
+        }
+        // First the nodes that get a parent, then those that lose one: a node
+        // that stays must not be without one in between.
+        for id in shared {
+            a.inc_ref(id)?;
+        }
+        for (id, _) in dropped.into_iter().filter(|(_, ours)| *ours) {
+            a.dec_ref(id)?;
+        }
+        // Below a node that is not ours the parent keeps its reference.
+        for (id, ours, parent) in apart {
+            if parent && !ours {
+                a.dec_ref(id)?;
+            }
+        }
+        for (id, node) in formed {
+            a.with_mut(id, |n| *n = node)?;
+        }
+        for id in free {
+            a.take(id)?;
+        }
+        self.root = new_root;
+        self.len -= removed;
+        Ok(removed)
+    }
+
     /// Sorted contents, for tests and scans.
     pub fn to_sorted_vec(&self) -> Result<Vec<(K, V)>, StoreError> {
         let a = &*self.store;
@@ -736,13 +954,6 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
         let a = &*self.store;
         let mut out = Vec::new();
         collect_range(&*a, self.root, lo, hi, &mut out, limit)?;
-        Ok(out)
-    }
-
-    /// The last `limit` entries of `[lo, hi]`, in descending order.
-    pub fn range_last(&self, lo: &K, hi: &K, limit: usize) -> Result<Vec<(K, V)>, StoreError> {
-        let mut out = Vec::new();
-        collect_last(&*self.store, self.root, lo, hi, &mut out, limit)?;
         Ok(out)
     }
 
@@ -770,6 +981,42 @@ impl<K, V, S: NodeStore<K, V>, const T: usize> Drop for BTree<K, V, S, T> {
         if self.owned {
             let _ = self.store.dec_ref(self.root);
         }
+    }
+}
+
+/// Entries of a node that stay when a range is removed: those on one side of
+/// the child where the path goes on. As many children as keys, or none in a
+/// leaf. Each child says whether its parent was ours alone.
+struct Side<K, V> {
+    keys: Vec<K>,
+    vals: Vec<V>,
+    children: Vec<(NodeId, bool)>,
+}
+
+impl<K, V> Default for Side<K, V> {
+    fn default() -> Self {
+        Side {
+            keys: Vec::new(),
+            vals: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+}
+
+impl<K: Clone, V: Clone> Side<K, V> {
+    fn new(n: &Node<K, V>, keys: Range<usize>, children: Range<usize>, ours: bool) -> Self {
+        let children = n.children.get(children).unwrap_or_default();
+        Side {
+            keys: n.keys[keys.clone()].to_vec(),
+            vals: n.vals[keys].to_vec(),
+            children: children.iter().map(|&c| (c, ours)).collect(),
+        }
+    }
+
+    fn append(&mut self, other: Self) {
+        self.keys.extend(other.keys);
+        self.vals.extend(other.vals);
+        self.children.extend(other.children);
     }
 }
 
@@ -827,36 +1074,6 @@ fn collect_range<K: Ord + Clone, V: Clone, S: NodeStore<K, V>>(
         out.push((keys[i].clone(), vals[i].clone()));
         if !leaf {
             collect_range(a, children[i + 1], lo, hi, out, limit)?;
-        }
-    }
-    Ok(())
-}
-
-/// Like `collect_range`, from the end.
-fn collect_last<K: Ord + Clone, V: Clone, S: NodeStore<K, V>>(
-    a: &S,
-    id: NodeId,
-    lo: &K,
-    hi: &K,
-    out: &mut Vec<(K, V)>,
-    limit: usize,
-) -> Result<(), StoreError> {
-    if out.len() >= limit {
-        return Ok(());
-    }
-    let n = a.get(id)?;
-    let start = n.keys.partition_point(|k| k < lo);
-    let end = n.keys.partition_point(|k| k <= hi);
-    if !n.is_leaf() {
-        collect_last(a, n.children[end], lo, hi, out, limit)?;
-    }
-    for i in (start..end).rev() {
-        if out.len() >= limit {
-            break;
-        }
-        out.push((n.keys[i].clone(), n.vals[i].clone()));
-        if !n.is_leaf() {
-            collect_last(a, n.children[i], lo, hi, out, limit)?;
         }
     }
     Ok(())
@@ -1193,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_and_range_last() {
+    fn replace_changes_only_what_is_there() {
         let mut t = MemBTree::<u64, u64, 2>::new();
         assert_eq!(t.replace(&1, 1).unwrap(), None);
         for i in 0..200u64 {
@@ -1211,14 +1428,6 @@ mod tests {
             .unwrap()
             .iter()
             .all(|(k, v)| *k == v * 2));
-        for (lo, hi) in [(0, 398), (0, 999), (37, 201), (40, 40), (41, 41), (50, 20)] {
-            let mut want = t.range(&lo, &hi).unwrap();
-            want.reverse();
-            for limit in [0, 1, 7, 1000] {
-                let got = t.range_last(&lo, &hi, limit).unwrap();
-                assert_eq!(got[..], want[..limit.min(want.len())], "{lo}..{hi}");
-            }
-        }
     }
 
     #[test]
@@ -1348,6 +1557,38 @@ mod tests {
     #[test]
     fn model_mem_t2() {
         run_model::<MemArena<u64, u64>, _, 2>(0x9e37_79b9, 75_000, &MemArena::new);
+    }
+
+    /// All ranges of small trees, with and without a snapshot.
+    #[test]
+    fn remove_range_of_every_range() {
+        for n in [0, 1, 2, 3, 7, 26, 53] {
+            for (lo, hi) in (0..=n).flat_map(|lo| (0..=n).map(move |hi| (lo, hi))) {
+                for shared in [false, true] {
+                    let mut t = MemBTree::<u64, u64, 2>::new();
+                    for k in 0..n {
+                        t.insert(k * 7 % 53, k).unwrap();
+                    }
+                    let all = t.to_sorted_vec().unwrap();
+                    let snap = shared.then(|| t.snapshot());
+                    let (out, keep): (Vec<_>, Vec<_>) =
+                        all.iter().partition(|(k, _)| (lo..=hi).contains(k));
+                    let mut got = Vec::new();
+                    let count = t.remove_range(&lo, &hi, |v| got.push(*v)).unwrap();
+                    let mut want: Vec<u64> = out.iter().map(|(_, v)| *v).collect();
+                    got.sort();
+                    want.sort();
+                    assert_eq!((count, got), (want.len(), want), "{n}: {lo}..={hi}");
+                    assert_eq!(t.to_sorted_vec().unwrap(), keep);
+                    assert_eq!(t.len(), keep.len());
+                    if let Some(s) = snap {
+                        assert_eq!(s.to_sorted_vec().unwrap(), all);
+                    }
+                    let (live, reach) = t.store_stats().unwrap();
+                    assert_eq!(live, reach, "{n}: {lo}..={hi}");
+                }
+            }
+        }
     }
 
     #[test]

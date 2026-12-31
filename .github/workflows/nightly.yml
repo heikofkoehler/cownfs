@@ -57,6 +57,25 @@ jobs:
           fi
         # The models take under a second on a laptop; most of the job is the build
 
+  full-disk:
+    name: Changes on a full disk (all sizes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - name: Every change with 0, 1, 2, ... free blocks
+        shell: bash   # sets pipefail: tee must not hide a test failure
+        run: |
+          cargo test --release -p churnfs-core --lib without_space_nothing_changes_nightly \
+            -- --ignored 2>&1 | tee full-disk.log
+          if ! grep -qE '^running [1-9][0-9]* tests?' full-disk.log; then
+            echo "::error::the full disk job ran 0 tests"
+            exit 1
+          fi
+
   ack-check:
     name: Acknowledgement check (random faults)
     runs-on: ubuntu-latest

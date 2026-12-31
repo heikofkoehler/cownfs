@@ -973,6 +973,8 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
 mod tests {
     use super::*;
     use crate::block::FileDevice;
+    use crate::btree::BTree;
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1098,6 +1100,160 @@ mod tests {
             t.verify().unwrap();
             let want: Vec<_> = (0..n).map(|k| (k, k * 10)).collect();
             assert_eq!(t.to_sorted_vec().unwrap(), want, "{blocks} blocks");
+        }
+    }
+
+    /// A tree and what is in it.
+    type Version<const T: usize> = (BTree<u64, u64, BlockArena<u64, u64>, T>, BTreeMap<u64, u64>);
+
+    /// The versions of a tree: sizes, order and refcounts of all nodes are
+    /// right, and nothing else is allocated. Returns the height of the last.
+    fn check_versions<const T: usize>(
+        a: &BlockArena<u64, u64>,
+        snaps: &[Version<T>],
+        root: NodeId,
+        model: &BTreeMap<u64, u64>,
+    ) -> u64 {
+        let snaps = snaps.iter().map(|(t, model)| (t.root_id(), model));
+        let mut parents: HashMap<NodeId, u32> = HashMap::new();
+        let mut height = 0;
+        for (root, want) in snaps.chain([(root, model)]) {
+            *parents.entry(root).or_default() += 1;
+            let mut got = Vec::new();
+            let mut leaves = std::collections::HashSet::new();
+            let mut stack = vec![(root, 1)];
+            while let Some((id, level)) = stack.pop() {
+                let n = a.get(id).unwrap();
+                assert!(n.keys.len() < 2 * T, "a node with {} keys", n.keys.len());
+                assert!(id == root || n.keys.len() >= T - 1);
+                assert!(id != root || n.is_leaf() || !n.keys.is_empty());
+                assert_eq!(n.vals.len(), n.keys.len());
+                got.extend(n.keys.iter().copied().zip(n.vals.iter().copied()));
+                if n.is_leaf() {
+                    leaves.insert(level);
+                } else {
+                    assert_eq!(n.children.len(), n.keys.len() + 1);
+                }
+                stack.extend(n.children.iter().map(|&c| (c, level + 1)));
+            }
+            assert_eq!(leaves.len(), 1, "leaves at several levels");
+            height = leaves.into_iter().next().unwrap();
+            got.sort();
+            assert!(got.iter().map(|(k, v)| (k, v)).eq(want.iter()));
+        }
+        let mut stack: Vec<NodeId> = parents.keys().copied().collect();
+        let mut seen: std::collections::HashSet<NodeId> = stack.iter().copied().collect();
+        while let Some(id) = stack.pop() {
+            for &c in &a.get(id).unwrap().children {
+                *parents.entry(c).or_default() += 1;
+                if seen.insert(c) {
+                    stack.push(c);
+                }
+            }
+        }
+        for (id, count) in &parents {
+            assert_eq!(a.get(*id).unwrap().refcount, *count, "refcount of {id:?}");
+        }
+        assert_eq!(a.live(), parents.len(), "nodes nobody uses");
+        height
+    }
+
+    fn remove_ranges<const T: usize>(seed: u64) {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 8) % n
+        };
+        let td = TestDevice::new(4000);
+        let a = td.arena::<u64, u64>(T);
+        let root = a.alloc(Node::leaf()).unwrap();
+        let mut t = BTree::<u64, u64, _, T>::open(Arc::clone(&a), root, 0);
+        let mut model = BTreeMap::new();
+        // Changes, commits and snapshots in turns. What a commit frees is not
+        // given back: this counts what is allocated.
+        let mut snaps: Vec<Version<T>> = Vec::new();
+        let n = [0, 1, 5, 30, 200, 600][rnd(6) as usize];
+        for _ in 0..rnd(4) {
+            for _ in 0..n {
+                let k = rnd(n * 2);
+                if rnd(3) == 0 {
+                    assert_eq!(t.remove(&k).unwrap(), model.remove(&k));
+                } else {
+                    let v = rnd(1 << 40);
+                    assert_eq!(t.insert(k, v).unwrap(), model.insert(k, v));
+                }
+            }
+            match rnd(3) {
+                0 => drop(a.flush().unwrap()),
+                1 if snaps.len() < 3 => snaps.push((t.snapshot(), model.clone())),
+                _ => {}
+            }
+        }
+        for _ in 0..4 {
+            let from = rnd(n * 2 + 1);
+            let (lo, hi) = match rnd(6) {
+                0 => (0, u64::MAX),
+                1 => (from, from),
+                2 => (from, u64::MAX),
+                3 => (0, from),
+                4 => (from, from + rnd(8)),
+                _ => (from, from + rnd(n + 1)),
+            };
+            let height = check_versions::<T>(&a, &snaps, t.root_id(), &model);
+            let before = (t.root_id(), t.len());
+            // With 0, 1, 2, ... free blocks, until it works.
+            for free in 0.. {
+                let (taken, changes) = {
+                    let mut sh = td.shared.lock().unwrap();
+                    let n = sh.space.free_count() - free;
+                    let taken: Vec<u64> =
+                        (0..n).map(|_| sh.space.alloc().unwrap().unwrap()).collect();
+                    (taken, sh.pending_free[0].len())
+                };
+                let mut got = Vec::new();
+                let r = t.remove_range(&lo, &hi, |v| got.push(*v));
+                let mut sh = td.shared.lock().unwrap();
+                for b in taken {
+                    sh.space.release(b).unwrap();
+                }
+                if let Err(e) = r {
+                    assert!(matches!(e, StoreError::NoSpace), "{e:?}");
+                    assert!(got.is_empty());
+                    // What it took is on the way back.
+                    assert_eq!(sh.pending_free[0].len() as u64, changes as u64 + free);
+                    for b in sh.pending_free[0].split_off(changes) {
+                        sh.space.release(b).unwrap();
+                    }
+                    drop(sh);
+                    assert_eq!((t.root_id(), t.len()), before);
+                    check_versions::<T>(&a, &snaps, t.root_id(), &model);
+                    continue;
+                }
+                drop(sh);
+                assert!(free < 2 * height, "{free} blocks, height {height}");
+                let mut want: Vec<u64> = model.range(lo..=hi).map(|(_, v)| *v).collect();
+                model.retain(|k, _| !(lo..=hi).contains(k));
+                assert_eq!(r.unwrap(), want.len());
+                got.sort();
+                want.sort();
+                assert_eq!(got, want);
+                assert_eq!(t.len(), model.len());
+                break;
+            }
+            check_versions::<T>(&a, &snaps, t.root_id(), &model);
+        }
+    }
+
+    /// Against a model, in trees that are new, committed or shared with
+    /// snapshots, and with every allocation failing.
+    #[test]
+    fn a_range_is_removed_in_a_few_nodes_or_not_at_all() {
+        for seed in 0..60 {
+            remove_ranges::<2>(seed);
+            remove_ranges::<3>(seed);
+            remove_ranges::<7>(seed);
         }
     }
 

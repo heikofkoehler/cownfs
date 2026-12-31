@@ -19,8 +19,14 @@ fn hex_uuid(uuid: &[u8; 16]) -> String {
     uuid.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+const USAGE: &str = "usage: churnfs-fsck [--reclaim] IMAGE | churnfs-fsck [--generation N] [--orphans | --delete-orphans [--delay-secs 60]] s3://BUCKET/[ROOT/]VOLUME";
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return;
+    }
     let mut reclaim = false;
     let mut image = None;
     let mut generation = None;
@@ -46,6 +52,9 @@ fn main() {
                 eprintln!("--delay-secs needs a number");
                 std::process::exit(2);
             }
+        } else if a.starts_with('-') {
+            eprintln!("unknown argument: {a}\n{USAGE}");
+            std::process::exit(2);
         } else if image.is_none() {
             image = Some(a.clone());
         } else {
@@ -54,7 +63,7 @@ fn main() {
         }
     }
     let image = image.unwrap_or_else(|| {
-        eprintln!("usage: churnfs-fsck [--reclaim] IMAGE | churnfs-fsck [--generation N] [--orphans | --delete-orphans [--delay-secs 60]] s3://BUCKET/[ROOT/]VOLUME");
+        eprintln!("{USAGE}");
         std::process::exit(2);
     });
     if delay_secs.is_some() && orphans != Orphans::Delete {

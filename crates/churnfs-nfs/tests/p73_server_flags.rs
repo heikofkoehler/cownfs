@@ -101,6 +101,7 @@ fn cluster_accepts_its_flags() {
         "--file-mib-per-sec", "50.5",
         "--file-max-writers", "10",
         "--max-connections", "2",
+        "--segment-cache-mib", "64",
         URI,
         "127.0.0.1:0",
     ];
@@ -147,7 +148,11 @@ fn a_bad_limit_is_refused() {
         "--client-mib-per-sec",
         "--file-mib-per-sec",
     ];
-    let counts = ["--file-max-writers", "--max-connections"];
+    let counts = [
+        "--file-max-writers",
+        "--max-connections",
+        "--segment-cache-mib",
+    ];
     let bad = |flag: &str, value: &str| {
         for args in [
             vec![flag, value, "/nonexistent/cow.img"],
@@ -169,6 +174,8 @@ fn a_bad_limit_is_refused() {
     for flag in counts {
         bad(flag, "1.5");
     }
+    // As bytes it is more than fits in a number.
+    bad("--segment-cache-mib", "17592186044416");
 }
 
 /// Stops the server also when a test fails.

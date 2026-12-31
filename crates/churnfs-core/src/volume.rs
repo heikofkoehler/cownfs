@@ -11,24 +11,35 @@
 //! Commit sequence for an object volume:
 //!
 //! 1. `prepare_sync` (or `commit_async`) stages: it flushes dirty nodes,
-//!    closes the current segment (`BumpSpace::seal`), captures the roots,
-//!    space map and deferred-free queues, and calls
+//!    closes the current segment (`BumpSpace::seal`), calls
 //!    [`VolumeSink::seal_below`] so the device stops accepting writes
-//!    below the boundary. Nothing else is staged until step 3 is done.
+//!    below the boundary, and captures the roots, the deferred-free
+//!    queues and what changed in the space map. Nothing else is staged
+//!    until step 3 is done.
 //! 2. `write_sync` calls the device's `sync` (uploads the sealed
 //!    segments), then [`VolumeSink::commit`] with the new
-//!    [`VolumeState`]. [`SinkError::Fenced`] means another node owns
+//!    [`VolumeCommit`]. [`SinkError::Fenced`] means another node owns
 //!    the volume now: the `Fs` refuses everything from then on. After
-//!    any other error the same state is written again. A
+//!    any other error the same commit is written again. A
 //!    [`CommitHandle`](crate::engine::CommitHandle) does this step
 //!    without the `Fs`, while others change it.
 //! 3. `finish_sync` publishes the commit and wakes its waiters.
+//!
+//! # No freed block is lost or freed twice
+//!
+//! A commit has the change of the space map, not the map. The live counts of
+//! the newest manifest, plus the change in the commit in flight, plus what
+//! was collected since, are always the counts in memory. A change leaves the
+//! allocator only for the commit in flight, in a step that cannot fail, and
+//! stays there until the manifest is in the log. A manifest is created or
+//! not; a new owner goes on with the counts and the deferred frees of the
+//! newest one and nothing else.
 
 use std::fmt;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::space::BumpSpace;
+use crate::space::{BumpSpace, SpaceDelta, SpaceTotals};
 
 /// How far the owner's change values may run ahead of the newest manifest.
 /// A new owner starts this much above that manifest, so it never issues a
@@ -53,16 +64,34 @@ pub struct RootState {
     pub live_nodes: u64,
 }
 
-/// Everything the engine persists in a commit of an object volume.
+/// Which tree a root belongs to. Stored in manifests: never use a number
+/// for another tree.
+pub type TreeId = u16;
+
+pub mod tree {
+    use super::TreeId;
+
+    pub const INODES: TreeId = 1;
+    pub const DIRS: TreeId = 2;
+    pub const EXTENTS: TreeId = 3;
+    pub const SNAPS: TreeId = 4;
+    /// Reserved for the blocks that only snapshots use (item 5.2 of
+    /// `docs/plan-items.md`). Not written yet.
+    pub const DEAD: TreeId = 5;
+}
+
+/// The trees this build maintains. It may not change a volume with others.
+pub const TREES: &[TreeId] = &[tree::INODES, tree::DIRS, tree::EXTENTS, tree::SNAPS];
+
+/// What the engine persists of an object volume, apart from the space map.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VolumeState {
+pub struct VolumeMeta {
     pub generation: u64,
     pub uuid: [u8; 16],
-    /// Inodes, directories, extents, snapshots.
-    pub roots: [RootState; 4],
+    /// Ascending by tree.
+    pub roots: Vec<(TreeId, RootState)>,
     pub next_inode: u64,
     pub next_snap: u64,
-    pub space: BumpSpace,
     /// `[0]` freed in this generation, `[1]` in the previous one.
     pub deferred_free: [Vec<u64>; 2],
     /// Highest timestamp (seconds) the volume has issued. Owners never
@@ -74,6 +103,29 @@ pub struct VolumeState {
     /// [`CHANGE_STEP`] more before its next commit is in the log.
     pub change_counter: u64,
     pub quota_usage: Vec<(u32, u64)>,
+}
+
+impl VolumeMeta {
+    pub fn root(&self, id: TreeId) -> Option<&RootState> {
+        self.roots.iter().find(|r| r.0 == id).map(|r| &r.1)
+    }
+}
+
+/// A committed generation, to open a volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeState {
+    pub meta: VolumeMeta,
+    pub space: BumpSpace,
+}
+
+/// One commit. Its size follows the change, not the volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeCommit {
+    pub meta: VolumeMeta,
+    /// After this commit.
+    pub totals: SpaceTotals,
+    /// Since the commit before.
+    pub delta: SpaceDelta,
 }
 
 /// Why an object-volume commit failed.
@@ -101,11 +153,12 @@ pub trait VolumeSink: Send + Sync {
     /// next device `sync` uploads those segments.
     fn seal_below(&self, boundary: u64) -> io::Result<()>;
 
-    /// Commit `state` as generation `state.generation`. Called after the
-    /// device `sync` succeeded, so every block the state references is
-    /// durable. Generation 1 creates the volume. One call at a time; the
-    /// `Fs` may change meanwhile.
-    fn commit(&self, state: &VolumeState) -> Result<(), SinkError>;
+    /// Make `c` the generation `c.meta.generation`. Called after the
+    /// device `sync` succeeded, so every block it references is durable.
+    /// Generation 1 creates the volume. One call at a time; the `Fs` may
+    /// change meanwhile. After [`SinkError::Io`] the next call has the same
+    /// `c`, whether it was stored or not, and must not apply it twice.
+    fn commit(&self, c: &VolumeCommit) -> Result<(), SinkError>;
 
     /// Whether a commit is worth making although nothing is dirty:
     /// garbage collection advances one step per generation, so an idle
@@ -115,6 +168,20 @@ pub trait VolumeSink: Send + Sync {
     /// store would stop all requests.
     fn wants_commit(&self, deferred_pending: bool) -> bool {
         let _ = deferred_pending;
+        false
+    }
+
+    /// Will no commit of this owner succeed any more, because another node
+    /// has the volume or it was handed off? Waiting for the store is
+    /// pointless then. Must not do I/O or wait.
+    fn gone(&self) -> bool {
+        false
+    }
+
+    /// Has a planned move begun, so that the next commit names a new owner, or
+    /// did the last one? The state it commits is final: a change made now
+    /// would be lost. Must not do I/O or wait.
+    fn moving(&self) -> bool {
         false
     }
 }

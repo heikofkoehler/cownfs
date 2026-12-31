@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::block::{BlockDevice, FileDevice};
 use crate::btree::{BTree, NodeId};
+use crate::health::{is_outage, PatientDevice, StoreHealth};
 use crate::store::{self, BlockArena, BlockCodec, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 pub use crate::txg::TxgCoord;
@@ -26,6 +27,8 @@ mod check;
 mod commit;
 mod dirs;
 mod files;
+#[cfg(test)]
+mod full_disk;
 mod snapshots;
 
 pub use check::CheckReport;
@@ -73,7 +76,102 @@ pub type SnapTree = BTree<u64, SnapRecord, BlockArena<u64, SnapRecord>, T_SNAP>;
 
 /// Free blocks from which on space is short. More than one change of the trees
 /// can need, so that their height is looked up only below.
-const SHORT: u64 = 256;
+const SHORT: u64 = 1024;
+
+/// Levels of the four trees.
+#[derive(Clone, Copy)]
+struct Heights {
+    inodes: u64,
+    dirs: u64,
+    extents: u64,
+    snaps: u64,
+}
+
+/// A change that needs all its space before it begins, so that without space
+/// nothing changes (see [`Fs::check_space`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    /// Create, mkdir, link, or a rename that replaces nothing.
+    Names,
+    /// A symlink with a target of so many blocks.
+    Symlink(u64),
+    /// A rename that replaces a file or a directory.
+    RenameOver,
+    /// Write the file of all extended attributes again: its blocks now (None:
+    /// there is no such file) and then.
+    Xattrs(Option<u64>, u64),
+    SnapshotCreate,
+    // These only take away.
+    Unlink,
+    Rmdir,
+    /// Make a file smaller.
+    Truncate,
+    /// Any other change of an inode.
+    Setattr,
+    SnapshotDelete,
+}
+
+impl Change {
+    /// The most blocks it may allocate in trees of these heights. Per level,
+    /// an insert allocates 2 nodes, a removal of any size 2, and storing a
+    /// value again 1. An insert may need 1 for a new root; a removal copies
+    /// no neighbour of the root. What was stored once in this operation can
+    /// be stored again for nothing.
+    fn blocks(self, h: Heights) -> u64 {
+        let insert = |levels: u64| 2 * levels + 1;
+        let remove = |levels: u64| 2 * levels - 1;
+        // New blocks at one place of a file, which fill new nodes at least
+        // half.
+        let write = |blocks: u64| blocks + insert(h.extents) + 2 * blocks / T_EXTENT as u64;
+        match self {
+            // A mkdir takes most, with three entries, one new inode and one
+            // changed; a rename of a directory comes next.
+            Change::Names => 3 * insert(h.dirs) + insert(h.inodes) + h.inodes,
+            Change::Symlink(blocks) => Change::Names.blocks(h) + write(blocks),
+            // A directory goes with its two entries, a file with its extents.
+            Change::RenameOver => {
+                let more = (2 * remove(h.dirs)).max(remove(h.extents));
+                Change::Names.blocks(h) + more + 2 * h.inodes
+            }
+            Change::Xattrs(old, new) => {
+                let create = old.map_or(Change::Names.blocks(h), |_| 0);
+                create + h.inodes + remove(h.extents) + write(new)
+            }
+            Change::SnapshotCreate => insert(h.snaps),
+            // The directory's inode is stored, the other one removed.
+            Change::Unlink => remove(h.dirs) + remove(h.extents) + h.inodes + remove(h.inodes),
+            Change::Rmdir => 3 * remove(h.dirs) + h.inodes + remove(h.inodes),
+            // With a new last block.
+            Change::Truncate => h.inodes + remove(h.extents) + 1 + h.extents,
+            Change::Setattr => h.inodes,
+            Change::SnapshotDelete => remove(h.snaps),
+        }
+    }
+
+    /// The free blocks it must leave, so that a full disk can always be
+    /// emptied. Whatever adds something leaves enough to take something away;
+    /// that in turn leaves enough to delete a snapshot, the only way out once
+    /// snapshots hold everything. Counted for trees one level higher, since
+    /// this change may make them grow.
+    fn leaves(self, h: Heights) -> u64 {
+        let up = Heights {
+            inodes: h.inodes + 1,
+            dirs: h.dirs + 1,
+            extents: h.extents + 1,
+            snaps: h.snaps + 1,
+        };
+        let snapshot = Change::SnapshotDelete.blocks(up);
+        match self {
+            Change::SnapshotDelete => 0,
+            Change::Unlink | Change::Rmdir | Change::Truncate | Change::Setattr => snapshot,
+            Change::Xattrs(Some(old), new) if new <= old => snapshot,
+            _ => {
+                let most = [Change::Unlink, Change::Rmdir, Change::Truncate].map(|c| c.blocks(up));
+                snapshot + most.into_iter().max().unwrap_or(0)
+            }
+        }
+    }
+}
 
 /// Tree roots captured at a commit point. Used as the base for
 /// incremental replication: `Fs::diff_roots` returns the blocks changed
@@ -152,6 +250,13 @@ pub enum FsError {
     /// P0: image is already open for writing by another process on this
     /// host (exclusive-open lock). Multiple writers are not allowed.
     Locked(String),
+}
+
+impl FsError {
+    /// Is it only that the store does not answer (see [`crate::health`])?
+    pub fn is_outage(&self) -> bool {
+        matches!(self, FsError::Store(StoreError::Io(e)) if is_outage(e))
+    }
 }
 
 impl std::fmt::Display for FsError {
@@ -543,6 +648,8 @@ pub struct Fs {
     /// Object volume (plan step 1d): commits go to the manifest log
     /// through this sink instead of superblock slots. None for images.
     volume: Option<Arc<dyn crate::volume::VolumeSink>>,
+    /// Object volume: `dev`, as the type that knows about outages.
+    patient: Option<Arc<PatientDevice>>,
     /// Object volume: blocks were released after the last manifest was
     /// staged, so the in-memory space map is ahead of it.
     volume_released: std::sync::atomic::AtomicBool,
@@ -562,6 +669,9 @@ pub struct Fs {
     /// Counts changes to the state outside the trees (allocator, quota
     /// usage, xattrs). See [`Fs::change`].
     changes: u64,
+    /// Set once the change in progress has counted its space: `change_count`
+    /// at that time. See [`Fs::check_space`].
+    counted: Option<u64>,
     /// Set for good once a change failed halfway: the storage error.
     /// Nothing is staged or written after that.
     failed: Option<String>,
@@ -614,9 +724,9 @@ pub struct PreparedCommit {
     /// E2: the txg this commit makes durable, closed when it was staged.
     /// Later writes join the next txg.
     pub(crate) txg: u64,
-    /// Object volume: the state the sink commits.
-    pub(crate) volume_state: Option<crate::volume::VolumeState>,
-    /// Image: the quota table (a volume has it in `volume_state`).
+    /// Object volume: what the sink commits.
+    pub(crate) volume_commit: Option<crate::volume::VolumeCommit>,
+    /// Image: the quota table (a volume has it in `volume_commit`).
     quota_usage: std::collections::HashMap<u32, u64>,
     /// Length of `pending_free[0]` when staged. Later frees belong to the
     /// next commit.
@@ -626,6 +736,14 @@ pub struct PreparedCommit {
     dirty_bytes: u64,
     /// Set once the commit is durable; only then may it be finished.
     written: std::sync::atomic::AtomicBool,
+}
+
+impl PreparedCommit {
+    /// Object volume: what the sink gets (tests).
+    #[doc(hidden)]
+    pub fn volume_commit(&self) -> Option<&crate::volume::VolumeCommit> {
+        self.volume_commit.as_ref()
+    }
 }
 
 impl Fs {
@@ -709,44 +827,12 @@ impl Fs {
         }
         // S4: persist the total free count in the superblock (P3 counter).
         bitmap.set_total_free(blocks - reserved);
-        // R1 fix: each slot owns its bitmap area (slot s → area s).
-        // Initialize both areas so either slot is readable.
+        // Both areas and their checksums are written in full at the end, by
+        // commit_to_slots.
         bitmap
             .flush_dirty()
             .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
-        // Copy the flushed area to the second area.
-        {
-            let mut buf = [0u8; crate::BLOCK_SIZE];
-            for p in 0..bblocks {
-                dev.read_block(bitmap_start + p, &mut buf)
-                    .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
-                dev.write_block(bitmap_start + bblocks + p, &buf)
-                    .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
-            }
-        }
         bitmap.mark_all_clean();
-        // Mark the CRC sidecar areas with magic so open() knows this image
-        // has bitmap CRCs (without the magic it skips verification).
-        Self::write_crc_magic(dev.as_ref(), bitmap_start + 2 * bblocks, cb)?;
-        Self::write_crc_magic(dev.as_ref(), bitmap_start + 2 * bblocks + cb, cb)?;
-        // Write initial CRCs for both bitmap areas.
-        // (Format has no fault injection; reading back is fine.)
-        {
-            let mut blk = [0u8; crate::BLOCK_SIZE];
-            let mut crcs = Vec::with_capacity(bblocks as usize);
-            for p in 0..bblocks {
-                dev.read_block(bitmap_start + p, &mut blk)
-                    .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
-                crcs.push(crate::checksum::checksum32(&blk));
-            }
-            Self::write_bitmap_crcs(dev.as_ref(), bblocks, bitmap_start + 2 * bblocks, &crcs)?;
-            Self::write_bitmap_crcs(
-                dev.as_ref(),
-                bblocks,
-                bitmap_start + 2 * bblocks + cb,
-                &crcs,
-            )?;
-        }
         // R6: initialize the lease block (empty holder, epoch 0).
         // Written through the device so device-based formats carry the
         // same lease block as path-based ones.
@@ -847,6 +933,7 @@ impl Fs {
             readahead: Default::default(),
             sync_count: std::sync::atomic::AtomicU64::new(0),
             volume: None,
+            patient: None,
             volume_released: std::sync::atomic::AtomicBool::new(false),
             ts_hwm: std::sync::atomic::AtomicU64::new(0),
             change_counter: std::sync::atomic::AtomicU64::new(snaps_change + 1),
@@ -854,6 +941,7 @@ impl Fs {
             snaps_change,
             foreign_flags: std::sync::atomic::AtomicBool::new(false),
             changes: 0,
+            counted: None,
             failed: None,
             on_failed: None,
         }
@@ -947,7 +1035,6 @@ impl Fs {
             // R1 fix: each slot owns its bitmap area (slot s → area s).
             let bitmap_start = sb.bitmap_start + slot as u64 * bblocks;
             let sidecar_start = sb.bitmap_start + 2 * bblocks + slot as u64 * cb;
-            let has_crcs = Self::has_crc_magic(dev.as_ref(), sidecar_start, cb);
             match Self::verify_bitmap_crcs(dev.as_ref(), bitmap_start, bblocks, sidecar_start) {
                 Ok(()) => {}
                 Err(FsError::BitmapCorrupt) => {
@@ -963,7 +1050,7 @@ impl Fs {
             // Bitmap CRCs pass; try to open the trees. If the tree blocks
             // are corrupt (torn write), fall back to the older generation.
             let gen = sb.generation;
-            match Self::open_with_sb(Arc::clone(&dev), path, sb, slot, has_crcs, read_only) {
+            match Self::open_with_sb(Arc::clone(&dev), path, sb, slot, cb > 0, read_only) {
                 Ok(mut fs) => {
                     fs._lock_file = lock_file;
                     return Ok(fs);
@@ -1241,6 +1328,8 @@ impl Fs {
         segment_blocks: u64,
         logical_size: u64,
     ) -> Result<Self, FsError> {
+        let patient = PatientDevice::new(dev, Some(Arc::clone(&sink)));
+        let dev: Arc<dyn BlockDevice> = patient.clone();
         let shared = Arc::new(Mutex::new(Shared {
             dev: Arc::clone(&dev),
             space: crate::space::SpaceMap::Bump(crate::space::BumpSpace::new(
@@ -1271,6 +1360,7 @@ impl Fs {
             1,
         );
         fs.volume = Some(sink);
+        fs.patient = Some(patient);
         fs.xattrs_loaded = true;
         fs.insert_root_dir()?;
         fs.commit()?;
@@ -1285,62 +1375,88 @@ impl Fs {
         sink: Option<Arc<dyn crate::volume::VolumeSink>>,
         state: &crate::volume::VolumeState,
     ) -> Result<Self, FsError> {
+        use crate::volume::{tree, TREES};
         let io = |e| FsError::Store(crate::store::StoreError::Io(e));
+        let meta = &state.meta;
+        // A commit would drop the root of a tree it does not know.
+        let unknown = meta.roots.iter().find(|r| !TREES.contains(&r.0));
+        if let (Some((id, _)), true) = (unknown, sink.is_some()) {
+            return Err(FsError::IncompatibleFeature(format!("tree {id}")));
+        }
+        let root = |id| {
+            meta.root(id)
+                .ok_or_else(|| FsError::Invalid(format!("the volume has no root of tree {id}")))
+        };
         // The deferred-free queues hold blocks the committed generation
         // no longer references; release them, as an image open does.
         let mut space = state.space.clone();
-        for b in state.deferred_free.iter().flatten() {
+        // That is part of the first commit's delta.
+        for b in meta.deferred_free.iter().flatten() {
             space.release(*b).map_err(io)?;
         }
+        let patient = PatientDevice::new(dev, sink.clone());
+        let dev: Arc<dyn BlockDevice> = patient.clone();
+        let totals = space.totals();
         let shared = Arc::new(Mutex::new(Shared {
             dev: Arc::clone(&dev),
-            space: crate::space::SpaceMap::Bump(space.clone()),
+            space: crate::space::SpaceMap::Bump(space),
             pending_free: [Vec::new(), Vec::new()],
             last_gen: std::collections::HashMap::new(),
             fault_point: None,
         }));
-        let mut sb = Superblock::blank(space.logical_size(), 0, 0);
-        sb.uuid = state.uuid;
-        sb.generation = state.generation;
-        let r = &state.roots;
+        let mut sb = Superblock::blank(totals.logical_size, 0, 0);
+        sb.uuid = meta.uuid;
+        sb.generation = meta.generation;
+        let r = root(tree::INODES)?;
         (
             sb.inode_root,
             sb.inode_root_gen,
             sb.inode_len,
             sb.live_inodes,
-        ) = (r[0].block, r[0].gen, r[0].len, r[0].live_nodes);
+        ) = (r.block, r.gen, r.len, r.live_nodes);
+        let r = root(tree::DIRS)?;
         (sb.dir_root, sb.dir_root_gen, sb.dir_len, sb.live_dirs) =
-            (r[1].block, r[1].gen, r[1].len, r[1].live_nodes);
+            (r.block, r.gen, r.len, r.live_nodes);
+        let r = root(tree::EXTENTS)?;
         (
             sb.extent_root,
             sb.extent_root_gen,
             sb.extent_len,
             sb.live_extents,
-        ) = (r[2].block, r[2].gen, r[2].len, r[2].live_nodes);
+        ) = (r.block, r.gen, r.len, r.live_nodes);
+        let r = root(tree::SNAPS)?;
         (sb.snap_root, sb.snap_root_gen, sb.snap_len, sb.live_snaps) =
-            (r[3].block, r[3].gen, r[3].len, r[3].live_nodes);
-        sb.next_inode = state.next_inode;
-        sb.next_snap = state.next_snap;
-        sb.free_blocks = space.free_count();
+            (r.block, r.gen, r.len, r.live_nodes);
+        sb.next_inode = meta.next_inode;
+        sb.next_snap = meta.next_snap;
+        sb.free_blocks = totals.free_count();
         sb.has_live_counts = true;
         let trees = Self::open_trees(&shared, &sb)?;
-        let mut fs = Fs::assemble(shared, dev, sb, trees, state.next_inode, state.next_snap);
+        let mut fs = Fs::assemble(shared, dev, sb, trees, meta.next_inode, meta.next_snap);
         fs.read_only = sink.is_none();
         fs.volume = sink;
-        fs.quota_usage = state.quota_usage.iter().copied().collect();
+        fs.patient = Some(patient);
+        fs.quota_usage = meta.quota_usage.iter().copied().collect();
         fs.ts_hwm.store(
-            state.ts_high_water_secs,
+            meta.ts_high_water_secs,
             std::sync::atomic::Ordering::Relaxed,
         );
         fs.change_counter
-            .store(state.change_counter, std::sync::atomic::Ordering::Relaxed);
-        fs.change_landed = state.change_counter;
+            .store(meta.change_counter, std::sync::atomic::Ordering::Relaxed);
+        fs.change_landed = meta.change_counter;
         fs.snaps_change = if fs.read_only {
-            state.change_counter
+            meta.change_counter
         } else {
             fs.next_change()
         };
         Ok(fs)
+    }
+
+    /// Tell `health` about the waits for the store of this volume.
+    pub fn set_health(&self, health: Arc<StoreHealth>) {
+        if let Some(p) = &self.patient {
+            p.set_health(health);
+        }
     }
 
     /// True for an object volume (bump allocator, manifest commits).
@@ -1425,6 +1541,9 @@ impl Fs {
     /// [`Fs::set_on_failed`].
     pub fn replace_with(&mut self, mut new: Fs) {
         new.on_failed = self.on_failed.take();
+        if let Some(p) = &self.patient {
+            new.set_health(p.health());
+        }
         *self = new;
     }
 
@@ -1520,11 +1639,14 @@ impl Fs {
 
     /// Allocate a block for file data, preferring `hint` (for contiguous
     /// runs). The last free blocks are not for data: a write that runs out
-    /// of space must still be able to change the trees, to clean up.
+    /// of space must still be able to change the trees, to clean up. A change
+    /// that has counted its blocks may take them.
     fn alloc_data_block(&mut self, hint: Option<u64>) -> Result<u64, FsError> {
-        let free = self.free_block_count();
-        if free <= SHORT && free <= self.tree_reserve()? {
-            return Err(FsError::NoSpace);
+        if self.counted.is_none() {
+            let free = self.free_block_count();
+            if free <= SHORT && free <= self.tree_reserve()? {
+                return Err(FsError::NoSpace);
+            }
         }
         if let Some(hint) = hint {
             let taken = self.shared.lock().unwrap().space.alloc_at(hint);
@@ -1537,41 +1659,47 @@ impl Fs {
         self.alloc_block()
     }
 
+    fn heights(&self) -> Result<Heights, FsError> {
+        Ok(Heights {
+            inodes: self.inodes.height()?,
+            dirs: self.dirs.height()?,
+            extents: self.extents.height()?,
+            snaps: self.snaps.height()?,
+        })
+    }
+
     /// The tree nodes that one more data block and the clean-up of its write
     /// may allocate. Per level of the extent tree: 2 to insert the block, 2
-    /// neighbours to remove what lies beyond the size, 1 to change the last
-    /// block. Per level of the inode tree: 2 to insert. And 1 for each of
-    /// the inserts, for a new root. After that there must still be space for
+    /// to remove what lies beyond the size, 1 to change the last block. Per
+    /// level of the inode tree: 1 to store the inode. And 2 in case the
+    /// extent tree gets a new root. After that there must still be space for
     /// a change of names, without waiting for a commit.
     fn tree_reserve(&self) -> Result<u64, FsError> {
-        let inodes = self.inodes.height()?;
-        let write = 5 * self.extents.height()? + 2 * inodes + 3;
-        Ok(write + Self::names_need(self.dirs.height()?, inodes))
+        let h = self.heights()?;
+        let write = 5 * h.extents + h.inodes + 2;
+        Ok(write + Change::Names.blocks(h) + Change::Names.leaves(h))
     }
 
-    /// The free blocks that a create, mkdir, link or rename asks for if it
-    /// replaces nothing, in trees of these heights: the most tree nodes that
-    /// any of them may allocate. An insert takes 2 per level and 1 for a new
-    /// root, a remove 2 per level less 1, and storing an inode again 1 per
-    /// level. A mkdir takes most, with three entries, one new inode and one
-    /// changed; a rename of a directory comes next.
-    ///
-    /// Counted for trees one level higher than they are, and the same for
-    /// all: whoever adds a name must leave what an rmdir needs, also if a
-    /// tree has grown. Otherwise a disk full of names can stay full for good.
-    fn names_need(dirs: u64, inodes: u64) -> u64 {
-        let (dirs, inodes) = (dirs + 1, inodes + 1);
-        3 * (2 * dirs + 1) + (2 * inodes + 1) + inodes
-    }
-
-    /// Refuse an operation on names before its first change if the space may
-    /// not last to its end. `need` gives the tree nodes it may allocate, from
-    /// the heights of the directory tree and of the inode tree.
-    fn check_space(&self, need: impl Fn(u64, u64) -> u64) -> Result<(), FsError> {
-        let free = self.free_block_count();
-        if free <= SHORT && free < need(self.dirs.height()?, self.inodes.height()?) {
-            return Err(FsError::NoSpace);
+    /// Refuse a change before it begins if the space may not last to its
+    /// end. After this it cannot run out of space; if it still does, that is
+    /// a bug, and [`Fs::change`] treats it like a storage error. A step of a
+    /// change that was counted as a whole passes.
+    fn check_space(&mut self, change: Change) -> Result<(), FsError> {
+        if self.counted.is_some() {
+            return Ok(());
         }
+        let data = match change {
+            Change::Symlink(blocks) | Change::Xattrs(_, blocks) => blocks,
+            _ => 0,
+        };
+        let free = self.free_block_count();
+        if free <= SHORT + 2 * data {
+            let h = self.heights()?;
+            if free < change.blocks(h) + change.leaves(h) {
+                return Err(FsError::NoSpace);
+            }
+        }
+        self.counted = Some(self.change_count());
         Ok(())
     }
 
@@ -1776,7 +1904,7 @@ mod tests {
         fn seal_below(&self, _: u64) -> io::Result<()> {
             Ok(())
         }
-        fn commit(&self, _: &crate::volume::VolumeState) -> Result<(), crate::volume::SinkError> {
+        fn commit(&self, _: &crate::volume::VolumeCommit) -> Result<(), crate::volume::SinkError> {
             Ok(())
         }
     }

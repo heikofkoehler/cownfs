@@ -24,6 +24,7 @@ fn junction(n: &str) -> Junction {
         name: n.into(),
         volume: format!("vol-{n}"),
         uuid,
+        number: 0,
     }
 }
 

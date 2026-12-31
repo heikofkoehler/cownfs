@@ -13,6 +13,7 @@
 use std::env;
 
 use churnfs_core::engine::Fs;
+use churnfs_nfs::cli;
 use churnfs_nfs::exports::ExportRule;
 use churnfs_nfs::server;
 use churnfs_nfs::throttle::{Throttle, ThrottleConfig};
@@ -39,6 +40,7 @@ const CLUSTER_FLAGS: &[&str] = &[
     "--file-mib-per-sec",
     "--file-max-writers",
     "--max-connections",
+    "--segment-cache-mib",
 ];
 
 /// The flags of [`parse_limits`]. Each takes a value.
@@ -48,13 +50,18 @@ const LIMIT_FLAGS: &[&str] = &[
     "--file-mib-per-sec",
     "--file-max-writers",
     "--max-connections",
+    "--segment-cache-mib",
 ];
+
+const USAGE: &str = "usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]
+limits: 0 means none, the default except for --max-connections (4096). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address
+--segment-cache-mib: memory for cached segments of all object volumes together (default 512; 0 keeps none)";
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    cli::help(&args[1..], USAGE);
     if args.len() < 2 {
-        eprintln!("usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
-        eprintln!("limits: 0 means none, the default except for --max-connections (4096). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address");
+        eprintln!("{USAGE}");
         std::process::exit(1);
     }
     let read_only = args.iter().any(|a| a == "--read-only");
@@ -330,7 +337,7 @@ fn main() {
     // mode must not ignore a flag it does not use.
     let mut bad_flags: Vec<String> = positional
         .iter()
-        .filter(|a| a.starts_with("--"))
+        .filter(|a| a.starts_with('-'))
         .map(|a| format!("unknown flag {a}"))
         .collect();
     if bad_flags.is_empty() && cluster {
@@ -348,6 +355,7 @@ fn main() {
         for e in &bad_flags {
             eprintln!("error: {e}");
         }
+        eprintln!("churnfs-server --help lists the flags");
         std::process::exit(2);
     }
     let admin_token = args.iter().any(|a| a == "--admin-token-file").then(|| {
@@ -362,6 +370,10 @@ fn main() {
         }
     }
     eprintln!("{limits}");
+    if cluster || churnfs_object::VolumeUri::is_volume_uri(positional[0]) {
+        // Before the first volume is opened.
+        churnfs_object::set_process_cache(limits.segment_cache);
+    }
     let addr = positional
         .get(1)
         .cloned()
@@ -547,7 +559,13 @@ fn main() {
                 }
             }
             let fenced = watched.as_ref().is_some_and(|(s, _)| s.is_fenced())
-                || fenced_slot.fs.read().map(|f| f.is_fenced()).unwrap_or(true);
+                || match fenced_slot.fs.try_read() {
+                    Ok(f) => f.is_fenced(),
+                    // A change may hold it for as long as the store does not
+                    // answer.
+                    Err(std::sync::TryLockError::WouldBlock) => false,
+                    Err(std::sync::TryLockError::Poisoned(_)) => true,
+                };
             if fenced {
                 eprintln!("fenced: another node took the volume over; exiting");
                 std::process::exit(3);
@@ -893,11 +911,19 @@ fn exit_on_half_applied(shared: &server::Shared) {
 /// This node's id when `--node-id` is not given: the hostname, or "churnfs"
 /// on a host without one.
 fn default_node() -> String {
-    std::fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok())
+    node_name(
+        std::fs::read_to_string("/etc/hostname").ok(),
+        std::env::var("HOSTNAME").ok(),
+    )
+}
+
+/// The name in /etc/hostname, else the one in $HOSTNAME.
+fn node_name(file: Option<String>, env: Option<String>) -> String {
+    [file, env]
+        .into_iter()
+        .flatten()
+        .map(|name| name.trim().to_string())
+        .find(|name| !name.is_empty())
         .unwrap_or_else(|| "churnfs".to_string())
 }
 
@@ -956,11 +982,13 @@ fn parse_exports(args: &[String]) -> Result<Vec<ExportRule>, String> {
         .collect()
 }
 
-/// The limits on clients. 0 means none.
+/// The limits on clients, where 0 means none, and on the segment cache.
 #[derive(Debug, Clone, PartialEq)]
 struct Limits {
     throttle: ThrottleConfig,
     max_connections: usize,
+    /// Bytes. Here 0 means that nothing is cached.
+    segment_cache: u64,
 }
 
 impl Limits {
@@ -1025,6 +1053,7 @@ fn parse_limits(args: &[String]) -> Result<Limits, String> {
     let mut limits = Limits {
         throttle: ThrottleConfig::default(),
         max_connections: server::DEFAULT_MAX_CONNECTIONS,
+        segment_cache: 512 << 20,
     };
     let t = &mut limits.throttle;
     for (flag, value) in limit_args(args) {
@@ -1033,6 +1062,10 @@ fn parse_limits(args: &[String]) -> Result<Limits, String> {
             "--client-ops-per-sec" => rate(v, 1.0).map(|n| t.client_ops_per_sec = n),
             "--client-mib-per-sec" => rate(v, MIB).map(|n| t.client_bytes_per_sec = n),
             "--file-mib-per-sec" => rate(v, MIB).map(|n| t.file_bytes_per_sec = n),
+            "--segment-cache-mib" => {
+                let bytes = v.parse::<u64>().ok().and_then(|n| n.checked_mul(1 << 20));
+                bytes.map(|n| limits.segment_cache = n)
+            }
             "--file-max-writers" => v.parse().ok().map(|n| t.file_max_writers = n),
             _ => v.parse().ok().map(|n| limits.max_connections = n),
         };
@@ -1074,14 +1107,17 @@ fn run_cluster(a: &ClusterArgs) -> ! {
             eprintln!("error: --cluster {}: {e}", a.uri);
             std::process::exit(2);
         });
-    let connect = |limits: &churnfs_object::Limits| {
-        churnfs_object::uri::connect_with(&parsed, limits).unwrap_or_else(|e| {
+    let connected = |bucket: std::io::Result<Arc<dyn churnfs_object::Bucket>>| {
+        bucket.unwrap_or_else(|e| {
             eprintln!("error: connect {}: {e}", a.uri);
             std::process::exit(1);
         })
     };
-    let bucket = connect(&churnfs_object::Limits::default());
-    let liveness_bucket = Some(connect(&a.liveness.limits()));
+    let bucket = connected(churnfs_object::uri::connect(&parsed));
+    let limits = a.liveness.limits();
+    let liveness_bucket = Some(connected(churnfs_object::uri::connect_with(
+        &parsed, &limits,
+    )));
     let node = a.node.clone();
     let gc = a.gc_delay_secs.map(|secs| {
         let d = std::time::Duration::from_secs(secs);
@@ -1200,12 +1236,20 @@ fn run_cluster(a: &ClusterArgs) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{admin_addr, default_node, is_ipv6, parse_exports, parse_limits};
+    use super::{admin_addr, default_node, is_ipv6, node_name, parse_exports, parse_limits};
 
     /// Also on a host without a name.
     #[test]
     fn default_node_id_is_a_valid_id() {
         churnfs_object::keys::validate_id("node id", &default_node()).unwrap();
+        let name = |file: Option<&str>, env: Option<&str>| {
+            node_name(file.map(str::to_string), env.map(str::to_string))
+        };
+        assert_eq!(name(Some("a\n"), Some("b")), "a");
+        assert_eq!(name(None, Some(" b\n")), "b");
+        assert_eq!(name(Some("\n"), Some("b")), "b");
+        assert_eq!(name(Some(""), Some("")), "churnfs");
+        assert_eq!(name(None, None), "churnfs");
     }
 
     #[test]

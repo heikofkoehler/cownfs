@@ -18,6 +18,8 @@
 use std::fmt;
 use std::io;
 
+use churnfs_core::health::{is_outage, unavailable};
+
 /// Why a [`Bucket::put_create`] did not create the object.
 #[derive(Debug)]
 pub enum CreateError {
@@ -102,6 +104,14 @@ impl std::error::Error for ReplaceError {}
 impl From<io::Error> for ReplaceError {
     fn from(e: io::Error) -> Self {
         ReplaceError::Io(e)
+    }
+}
+
+/// `e` once more, for each key of a batch that failed as a whole.
+pub(crate) fn copy_error(e: &io::Error) -> io::Error {
+    match is_outage(e) {
+        true => unavailable(e.kind(), e.to_string()),
+        false => io::Error::new(e.kind(), e.to_string()),
     }
 }
 

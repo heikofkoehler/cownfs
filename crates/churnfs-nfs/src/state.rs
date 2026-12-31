@@ -13,9 +13,11 @@ use crate::nfs4::{
 };
 use crate::slot::FileKey;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use churnfs_core::health::StoreHealth;
 
 /// Lease duration. Tests set a shorter one with `with_lease`.
 pub const LEASE_DURATION: Duration = Duration::from_secs(90);
@@ -444,7 +446,7 @@ pub struct StateManager {
     /// Serializes the conflict-check+insert of open() and lock(), which must
     /// observe a cross-bucket-consistent view of same-file state to keep
     /// share/lock conflict detection exact. Lock ordering: conflict ->
-    /// bucket. Never acquire in the reverse order.
+    /// names -> bucket. Never acquire in the reverse order.
     conflict: Mutex<()>,
     /// Post-restart grace period (RFC 7530 §8.4). While `Some(deadline)` is
     /// in the future, the server accepts reclaim (CLAIM_PREVIOUS / reclaim
@@ -466,7 +468,10 @@ pub struct StateManager {
     /// Low 32 bits of issued clientids. Never 0 (0 clientid = invalid).
     next_client_seq: AtomicU32,
     next_stateid_seq: AtomicU32,
-    lease_duration: Duration,
+    /// Milliseconds.
+    lease_duration: AtomicU64,
+    /// Waits for the store: no lease ends during an outage.
+    health: Arc<StoreHealth>,
     /// State mutation log (§4.3 step 4). Counts every mutation, and keeps
     /// them if a standby may tail it. Locked alone, never nested.
     log: Mutex<StateLog>,
@@ -525,7 +530,8 @@ impl StateManager {
             boot_gen: AtomicU32::new(random_boot_gen()),
             next_client_seq: AtomicU32::new(1),
             next_stateid_seq: AtomicU32::new(1),
-            lease_duration,
+            lease_duration: AtomicU64::new(lease_duration.as_millis() as u64),
+            health: Arc::default(),
             log: Mutex::new(StateLog::new()),
             max_clients: std::sync::atomic::AtomicUsize::new(0),
             wal: Mutex::new(None),
@@ -536,7 +542,7 @@ impl StateManager {
     /// duration elapses, reclaim is accepted and new state establishment
     /// fails with NFS4ERR_GRACE. Called once at server startup.
     pub fn enter_grace_period(&self) {
-        self.enter_grace_period_for(self.lease_duration);
+        self.enter_grace_period_for(self.lease());
     }
 
     /// Enter a grace period of custom length (for tests).
@@ -614,16 +620,17 @@ impl StateManager {
                 name,
             } => {
                 let idx = Self::bucket_idx(*clientid);
+                let mut names = self.names.lock().unwrap();
                 let mut b = self.buckets[idx].lock().unwrap();
                 let c = b.clients.entry(*clientid).or_insert_with(|| ClientRecord {
                     verifier: *verifier,
                     name: name.clone(),
                     confirmed: false,
-                    lease_expiry: Instant::now() + self.lease_duration,
+                    lease_expiry: Instant::now() + self.lease(),
                 });
                 c.confirmed = true;
-                c.lease_expiry = Instant::now() + self.lease_duration;
-                self.names.lock().unwrap().insert(name.clone(), *clientid);
+                c.lease_expiry = Instant::now() + self.lease();
+                names.insert(name.clone(), *clientid);
             }
             StateLogRecord::ClientExpired { clientid } => {
                 self.remove_client(*clientid);
@@ -736,11 +743,11 @@ impl StateManager {
     /// Remove a client and all its state (helper for apply/expiry).
     fn remove_client(&self, clientid: u64) {
         let idx = Self::bucket_idx(clientid);
+        let mut names = self.names.lock().unwrap();
         let mut b = self.buckets[idx].lock().unwrap();
         if let Some(c) = b.clients.remove(&clientid) {
             // An imported client may share its name with another (see
             // import_records): drop the name only if it is this one's.
-            let mut names = self.names.lock().unwrap();
             if names.get(&c.name) == Some(&clientid) {
                 names.remove(&c.name);
             }
@@ -827,6 +834,23 @@ impl StateManager {
             && Self::stateid_boot_gen(stateid) == self.boot_gen.load(Ordering::Relaxed)
     }
 
+    fn lease(&self) -> Duration {
+        Duration::from_millis(self.lease_duration.load(Ordering::Relaxed))
+    }
+
+    /// For tests: the lease of all clients from now on.
+    #[doc(hidden)]
+    pub fn set_lease(&self, lease: Duration) {
+        let ms = lease.as_millis() as u64;
+        self.lease_duration.store(ms, Ordering::Relaxed);
+    }
+
+    /// The waits for the store of this server process, on which the leases
+    /// depend.
+    pub fn health(&self) -> &Arc<StoreHealth> {
+        &self.health
+    }
+
     /// For tests: use a short lease.
     pub fn with_lease(lease: Duration) -> Self {
         Self::with_server_id_and_lease(0, lease)
@@ -847,21 +871,26 @@ impl StateManager {
         self.reap_all();
     }
 
-    /// Reap expired clients in one bucket (and their opens/locks).
-    /// Lock ordering: names -> bucket.
-    fn reap_bucket(&self, idx: usize) {
+    /// Reap expired clients in one bucket (and their opens/locks). Returns
+    /// whether there were any. Lock ordering: names -> bucket.
+    fn reap_bucket(&self, idx: usize) -> bool {
         let mut names = self.names.lock().unwrap();
         let mut b = self.buckets[idx].lock().unwrap();
         let now = Instant::now();
         let expired: Vec<u64> = b
             .clients
             .iter()
-            .filter(|(_, c)| c.lease_expiry < now)
+            .filter(|(_, c)| {
+                c.lease_expiry < now
+                    && self.health.lease_end(c.lease_expiry, now, self.lease()) < now
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in &expired {
             if let Some(c) = b.clients.remove(id) {
-                names.remove(&c.name);
+                if names.get(&c.name) == Some(id) {
+                    names.remove(&c.name); // see remove_client
+                }
             }
             b.opens.retain(|(cid, _), _| cid != id);
             b.locks.retain(|(cid, _), _| cid != id);
@@ -869,9 +898,23 @@ impl StateManager {
         // Log expiries after releasing bucket/names locks.
         drop(b);
         drop(names);
+        let any = !expired.is_empty();
         for id in expired {
             self.log_append(StateLogRecord::ClientExpired { clientid: id });
         }
+        any
+    }
+
+    /// Refuses with the conflict that `find` reports, unless the client that
+    /// holds it has expired: then its state goes, and `find` looks again
+    /// (RFC 7530 §9.6.3.1). Called with the conflict lock held.
+    fn no_conflict(&self, find: impl Fn() -> Option<(u64, NfsError)>) -> Result<(), NfsError> {
+        while let Some((holder, e)) = find() {
+            if !self.reap_bucket(Self::bucket_idx(holder)) {
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Reap expired clients across all buckets. Used where the old code
@@ -883,20 +926,38 @@ impl StateManager {
         }
     }
 
+    /// The client is known and confirmed. Like RENEW, a request that names
+    /// it renews its lease, also late.
     fn check_client(&self, clientid: u64) -> Result<(), NfsError> {
         let idx = Self::bucket_idx(clientid);
+        let known = {
+            let mut b = self.buckets[idx].lock().unwrap();
+            let known = b.clients.get(&clientid).is_some_and(|c| c.confirmed);
+            if known {
+                self.renew_lease_in(&mut b, clientid);
+            }
+            known
+        };
         self.reap_bucket(idx);
-        let b = self.buckets[idx].lock().unwrap();
-        match b.clients.get(&clientid) {
-            Some(c) if c.confirmed => Ok(()),
-            Some(_) => Err(NfsError::Status(NFS4ERR_STALE_CLIENTID)),
-            None => Err(NfsError::Status(NFS4ERR_STALE_CLIENTID)),
+        if known {
+            Ok(())
+        } else {
+            Err(NfsError::Status(NFS4ERR_STALE_CLIENTID))
+        }
+    }
+
+    /// The client is still known when something is stored for it. Nobody
+    /// would ever remove what is stored for one that was reaped meanwhile.
+    fn still_known(bucket: &Bucket, clientid: u64) -> Result<(), NfsError> {
+        match bucket.clients.contains_key(&clientid) {
+            true => Ok(()),
+            false => Err(NfsError::Status(NFS4ERR_STALE_CLIENTID)),
         }
     }
 
     fn renew_lease_in(&self, bucket: &mut Bucket, clientid: u64) {
         if let Some(c) = bucket.clients.get_mut(&clientid) {
-            c.lease_expiry = Instant::now() + self.lease_duration;
+            c.lease_expiry = Instant::now() + self.lease();
         }
     }
 
@@ -919,7 +980,7 @@ impl StateManager {
                 // Same client, restart. Keep id, mark unconfirmed.
                 let c = b.clients.get_mut(&id).unwrap();
                 c.confirmed = false;
-                c.lease_expiry = Instant::now() + self.lease_duration;
+                c.lease_expiry = Instant::now() + self.lease();
                 Ok((id, false))
             } else {
                 // Different verifier: new incarnation, drop old state.
@@ -931,7 +992,7 @@ impl StateManager {
                     .expect("name index and client map disagree");
                 c.verifier = verifier;
                 c.confirmed = false;
-                c.lease_expiry = Instant::now() + self.lease_duration;
+                c.lease_expiry = Instant::now() + self.lease();
                 Ok((id, false))
             }
         } else {
@@ -960,7 +1021,7 @@ impl StateManager {
                     verifier,
                     name: name.clone(),
                     confirmed: false,
-                    lease_expiry: Instant::now() + self.lease_duration,
+                    lease_expiry: Instant::now() + self.lease(),
                 },
             );
             names.insert(name, id);
@@ -975,7 +1036,7 @@ impl StateManager {
             match b.clients.get_mut(&clientid) {
                 Some(c) if c.verifier == verifier => {
                     c.confirmed = true;
-                    c.lease_expiry = Instant::now() + self.lease_duration;
+                    c.lease_expiry = Instant::now() + self.lease();
                     (true, c.name.clone())
                 }
                 _ => (false, Vec::new()),
@@ -992,17 +1053,19 @@ impl StateManager {
     }
 
     /// RENEW: renew the lease. Returns true if client exists.
+    ///
+    /// Also when the lease is over: as long as the client is known, nobody
+    /// else got its locks from this server. Its RENEW may have waited behind
+    /// slow commits on the same connection.
     pub fn renew(&self, clientid: u64) -> bool {
         let idx = Self::bucket_idx(clientid);
-        self.reap_bucket(idx);
-        let mut b = self.buckets[idx].lock().unwrap();
-        match b.clients.get_mut(&clientid) {
-            Some(c) => {
-                c.lease_expiry = Instant::now() + self.lease_duration;
-                true
-            }
-            None => false,
-        }
+        let known = {
+            let mut b = self.buckets[idx].lock().unwrap();
+            self.renew_lease_in(&mut b, clientid);
+            b.clients.contains_key(&clientid)
+        };
+        self.reap_bucket(idx); // the others in it
+        known
     }
 
     /// Whether an OPEN of this client can succeed now: the client is known
@@ -1048,20 +1111,23 @@ impl StateManager {
             let _conflict = self.conflict.lock().unwrap();
             // Check share conflicts with existing opens on the same file
             // (excluding our own opens from the same client).
-            for bucket in &self.buckets {
-                let b = bucket.lock().unwrap();
-                for o in b.opens.values() {
-                    if o.file != file || o.clientid == clientid {
-                        continue;
-                    }
-                    // If existing denies what we want, or we deny what existing has.
-                    let deny_conflict = (o.share_deny & share_access) != 0;
-                    let access_conflict = (share_deny & o.share_access) != 0;
-                    if deny_conflict || access_conflict {
-                        return Err(NfsError::Status(NFS4ERR_DENIED));
+            self.no_conflict(|| {
+                for bucket in &self.buckets {
+                    let b = bucket.lock().unwrap();
+                    for o in b.opens.values() {
+                        if o.file != file || o.clientid == clientid {
+                            continue;
+                        }
+                        // If existing denies what we want, or we deny what existing has.
+                        let deny_conflict = (o.share_deny & share_access) != 0;
+                        let access_conflict = (share_deny & o.share_access) != 0;
+                        if deny_conflict || access_conflict {
+                            return Some((o.clientid, NfsError::Status(NFS4ERR_DENIED)));
+                        }
                     }
                 }
-            }
+                None
+            })?;
             let mut b = self.buckets[Self::bucket_idx(clientid)].lock().unwrap();
             self.insert_open_in(
                 &mut b,
@@ -1072,7 +1138,7 @@ impl StateManager {
                 share_access,
                 share_deny,
             )
-        };
+        }?;
         self.log_append(StateLogRecord::Open {
             clientid: rec.clientid,
             owner: rec.owner.clone(),
@@ -1097,7 +1163,8 @@ impl StateManager {
         file: FileKey,
         share_access: u32,
         share_deny: u32,
-    ) -> OpenRecord {
+    ) -> Result<OpenRecord, NfsError> {
+        Self::still_known(b, clientid)?;
         let key = (clientid, owner.clone());
         // If the same open_owner reopens the same file, merge share modes
         // (upgrade) instead of creating a duplicate. Accept any seqid for
@@ -1110,7 +1177,7 @@ impl StateManager {
                 existing.stateid.seqid += 1;
                 let rec = existing.clone();
                 self.renew_lease_in(b, clientid);
-                return rec;
+                return Ok(rec);
             }
         }
         let stateid = self.new_stateid();
@@ -1125,7 +1192,7 @@ impl StateManager {
         };
         b.opens.insert(key, rec.clone());
         self.renew_lease_in(b, clientid);
-        rec
+        Ok(rec)
     }
 
     /// Insert an open record for the reclaim path (no conflict checks; the
@@ -1138,7 +1205,7 @@ impl StateManager {
         file: FileKey,
         share_access: u32,
         share_deny: u32,
-    ) -> OpenRecord {
+    ) -> Result<OpenRecord, NfsError> {
         let mut b = self.buckets[Self::bucket_idx(clientid)].lock().unwrap();
         self.insert_open_in(
             &mut b,
@@ -1294,6 +1361,7 @@ impl StateManager {
                 return Err(NfsError::Status(NFS4ERR_NO_GRACE));
             }
             let mut b = self.buckets[Self::bucket_idx(clientid)].lock().unwrap();
+            Self::still_known(&b, clientid)?;
             let stateid = self.new_stateid();
             let rec = LockRecord {
                 clientid,
@@ -1320,34 +1388,39 @@ impl StateManager {
             }
             let _conflict = self.conflict.lock().unwrap();
             // Check for conflicts with existing locks on the same file.
-            for bucket in &self.buckets {
-                let b = bucket.lock().unwrap();
-                for l in b.locks.values() {
-                    if l.file != file {
-                        continue;
-                    }
-                    // Same owner: allow (it's an upgrade/downgrade or overlapping).
-                    if l.clientid == clientid && l.owner == lock_owner {
-                        continue;
-                    }
-                    if ranges_overlap(l.offset, l.length, offset, length) {
-                        // WRITE lock conflicts with any; READ conflicts with WRITE.
-                        // Records replayed from an older log may still hold
-                        // the blocking types.
-                        let is_write = |t| base_lock_type(t) == Some(WRITE_LT);
-                        if is_write(l.locktype) || is_write(locktype) {
-                            return Err(NfsError::LockDenied(LockDenied {
-                                offset: l.offset,
-                                length: l.length,
-                                locktype: base_lock_type(l.locktype).unwrap_or(l.locktype),
-                                clientid: l.clientid,
-                                owner: l.owner.clone(),
-                            }));
+            self.no_conflict(|| {
+                for bucket in &self.buckets {
+                    let b = bucket.lock().unwrap();
+                    for l in b.locks.values() {
+                        if l.file != file {
+                            continue;
+                        }
+                        // Same owner: allow (it's an upgrade/downgrade or overlapping).
+                        if l.clientid == clientid && l.owner == lock_owner {
+                            continue;
+                        }
+                        if ranges_overlap(l.offset, l.length, offset, length) {
+                            // WRITE lock conflicts with any; READ conflicts with WRITE.
+                            // Records replayed from an older log may still hold
+                            // the blocking types.
+                            let is_write = |t| base_lock_type(t) == Some(WRITE_LT);
+                            if is_write(l.locktype) || is_write(locktype) {
+                                let denied = LockDenied {
+                                    offset: l.offset,
+                                    length: l.length,
+                                    locktype: base_lock_type(l.locktype).unwrap_or(l.locktype),
+                                    clientid: l.clientid,
+                                    owner: l.owner.clone(),
+                                };
+                                return Some((l.clientid, NfsError::LockDenied(denied)));
+                            }
                         }
                     }
                 }
-            }
+                None
+            })?;
             let mut b = self.buckets[Self::bucket_idx(clientid)].lock().unwrap();
+            Self::still_known(&b, clientid)?;
             let stateid = self.new_stateid();
             let rec = LockRecord {
                 clientid,
@@ -1531,7 +1604,7 @@ impl StateManager {
                             verifier: *verifier,
                             name: name.clone(),
                             confirmed: true,
-                            lease_expiry: Instant::now() + self.lease_duration,
+                            lease_expiry: Instant::now() + self.lease(),
                         },
                     );
                 }
@@ -1592,6 +1665,121 @@ mod tests {
         assert!(sm
             .open(1, cid, b"owner2".to_vec(), key(1), 3, 0, false)
             .is_err());
+    }
+
+    /// Lets the lease of a client end now.
+    fn expire(sm: &StateManager, cid: u64) {
+        let mut b = sm.buckets[StateManager::bucket_idx(cid)].lock().unwrap();
+        b.clients.get_mut(&cid).unwrap().lease_expiry = Instant::now() - Duration::from_secs(1);
+    }
+
+    /// A late RENEW, OPEN or LOCK keeps the state, until it is reaped.
+    #[test]
+    fn a_late_renew_counts_until_the_state_is_reaped() {
+        let sm = StateManager::new();
+        let (cid, _) = sm.setclientid([1u8; 8], b"test".to_vec()).unwrap();
+        assert!(sm.confirm(cid, [1u8; 8]));
+        let open = |n| sm.open(n, cid, b"owner".to_vec(), key(1), 3, 0, false);
+        open(1).unwrap();
+        let lock = || sm.lock(cid, b"l".to_vec(), key(1), 2, 0, 9, None, false);
+        lock().unwrap();
+        for late in 0..3 {
+            expire(&sm, cid);
+            match late {
+                0 => assert!(sm.renew(cid)),
+                1 => drop(open(2).unwrap()),
+                _ => drop(lock().unwrap()),
+            }
+            sm.reap_expired();
+            assert!(sm.client_has_state(cid));
+        }
+        expire(&sm, cid);
+        sm.reap_expired();
+        assert!(!sm.renew(cid) && open(3).is_err() && lock().is_err());
+    }
+
+    /// An imported client with the name of another expires: the other one
+    /// keeps its name.
+    #[test]
+    fn an_expired_client_takes_no_other_name_along() {
+        let sm = StateManager::with_server_id(1);
+        let (own, _) = sm.setclientid([2; 8], b"c".to_vec()).unwrap();
+        assert!(sm.confirm(own, [2; 8]));
+        let imported = (2 << 32) | 7;
+        sm.import_records(&[StateLogRecord::ClientConfirmed {
+            clientid: imported,
+            verifier: [1; 8],
+            name: b"c".to_vec(),
+        }]);
+        expire(&sm, imported);
+        sm.reap_expired();
+        assert!(!sm.renew(imported));
+        assert_eq!(sm.setclientid([2; 8], b"c".to_vec()).unwrap().0, own);
+    }
+
+    /// A node takes over state while clients renew, open and register.
+    #[test]
+    fn an_import_and_requests_do_not_block_each_other() {
+        let sm = std::sync::Arc::new(StateManager::with_server_id(1));
+        let (cid, _) = sm.setclientid([1; 8], b"a".to_vec()).unwrap();
+        assert!(sm.confirm(cid, [1; 8]));
+        // In the same bucket.
+        let imported = (2 << 32) | cid & 0xffff_ffff;
+        let (done, end) = std::sync::mpsc::channel();
+        let import = StateLogRecord::ClientConfirmed {
+            clientid: imported,
+            verifier: [1; 8],
+            name: b"b".to_vec(),
+        };
+        let expired = StateLogRecord::ClientExpired { clientid: imported };
+        for thread in 0..2 {
+            let (sm, done) = (sm.clone(), done.clone());
+            let (import, expired) = (import.clone(), expired.clone());
+            std::thread::spawn(move || {
+                for _ in 0..100_000 {
+                    if thread == 0 {
+                        sm.apply_record(&import);
+                        sm.apply_record(&expired);
+                    } else {
+                        assert!(sm.renew(cid));
+                    }
+                }
+                done.send(()).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            end.recv_timeout(Duration::from_secs(60)).expect("deadlock");
+        }
+    }
+
+    /// Whoever asks for what expired clients hold gets it, and they get it
+    /// back neither with a RENEW nor with another request.
+    #[test]
+    fn a_conflict_frees_what_expired_clients_hold() {
+        let sm = StateManager::new();
+        let clients: Vec<u64> = (0..4u8)
+            .map(|n| {
+                let (cid, _) = sm.setclientid([n; 8], vec![n]).unwrap();
+                assert!(sm.confirm(cid, [n; 8]));
+                cid
+            })
+            .collect();
+        let lock = |c: u64, kind| sm.lock(c, b"l".to_vec(), key(1), kind, 0, 9, None, false);
+        let open = |c: u64, deny| sm.open(1, c, b"o".to_vec(), key(1), 1, deny, false);
+        // Three readers share a lock, the fourth client wants to write.
+        for &c in &clients[..3] {
+            lock(c, 1).unwrap();
+            open(c, 0).unwrap();
+        }
+        expire(&sm, clients[0]);
+        expire(&sm, clients[1]);
+        assert!(lock(clients[3], 2).is_err(), "the third is alive");
+        expire(&sm, clients[2]);
+        assert!(open(clients[3], 3).is_ok());
+        assert!(lock(clients[3], 2).is_ok());
+        for &c in &clients[..3] {
+            assert!(!sm.renew(c) && lock(c, 1).is_err() && open(c, 0).is_err());
+        }
     }
 
     /// Records are counted always, and kept only for a standby.

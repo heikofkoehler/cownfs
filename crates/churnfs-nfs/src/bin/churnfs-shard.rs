@@ -31,6 +31,8 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
 
+use churnfs_nfs::cli;
+
 #[derive(Debug, Clone)]
 struct Shard {
     name: String,
@@ -180,8 +182,16 @@ fn do_check(map: &Path) -> Result<(), String> {
     }
 }
 
+const USAGE: &str = "usage:
+  churnfs-shard route <map-file> <path>
+  churnfs-shard list <map-file>
+  churnfs-shard init <map-file>
+  churnfs-shard check <map-file>";
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    cli::help(args.get(1..2).unwrap_or_default(), USAGE);
+    cli::no_flags(&args[1..], USAGE);
     let result = match args.get(1).map(|s| s.as_str()) {
         Some("route") => {
             if args.len() < 4 {
@@ -212,11 +222,7 @@ fn main() {
             do_check(Path::new(&args[2]))
         }
         _ => {
-            eprintln!("usage:");
-            eprintln!("  churnfs-shard route <map-file> <path>");
-            eprintln!("  churnfs-shard list <map-file>");
-            eprintln!("  churnfs-shard init <map-file>");
-            eprintln!("  churnfs-shard check <map-file>");
+            eprintln!("{USAGE}");
             std::process::exit(1);
         }
     };

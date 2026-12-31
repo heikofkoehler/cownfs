@@ -515,6 +515,7 @@ CHURNFS_MINIO_REQUIRED=1 cargo test -p churnfs-object --test conformance --test 
 | Fuzzing of six decoders (`fuzz_rpc_frame`, `fuzz_xdr_compound`, `fuzz_decode_node`, `fuzz_superblock`, `fuzz_referral`, `fuzz_backup`), one hour each. Needs nightly Rust and `cargo-fuzz` | `cargo fuzz run <target> -- -max_total_time=3600` |
 | Every order of threads in the commit coordinator (loom). Without the flag the test file is empty | `RUSTFLAGS="--cfg loom" cargo test --release -p churnfs-core --test t4_loom` |
 | No acknowledged change is lost under random faults, in the engine and in the server. `CHURNFS_ACK_SECS` sets the duration, `CHURNFS_ACK_SEED` repeats a run | `cargo test --release -p churnfs-object --test ack_check ack_check_nightly -- --ignored --nocapture`<br>`cargo test --release -p churnfs-nfs --test p75_ack_check ack_check_server_nightly -- --ignored --nocapture` |
+| Every change on a full disk, with all tree sizes and up to 40 snapshots | `cargo test --release -p churnfs-core --lib without_space_nothing_changes_nightly -- --ignored` |
 | The server is killed again and again for an hour, image files | `cargo test --release --test t7_chaos t7_chaos_nightly -- --ignored --nocapture` |
 
 **By hand only:** the [long run](../docs/benchmark.md#long-runs) of the engine, the

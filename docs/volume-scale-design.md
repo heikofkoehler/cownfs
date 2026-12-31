@@ -89,7 +89,8 @@ access to a closed volume, snapshots, branches and large volumes.
 **Since then:** opens, locks and throttles are keyed by volume uuid and inode,
 and a served volume sits in a slot of its own (`slot.rs`, item 4.12). The
 ownership check is two HEAD requests, without the manifest (3.6). An idle volume
-lists nothing (3.14). A node still owns at most one volume.
+lists nothing (3.14). All volumes of a process share one segment cache (3.12). A
+node still owns at most one volume.
 
 ### States of a volume
 

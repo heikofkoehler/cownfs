@@ -118,15 +118,21 @@ object/{liveness,manifest}.rs, binary. The incarnation check sits inside beat(),
 
 ### 3.12 Segment cache limited by bytes and shared by the process (M)
 
+*Merged.*
+
 Ten small commits per second replace the whole read cache in 26 seconds by the survey's estimate.
 
 object/segment.rs. One budget and one flag per process from the start, so several volumes share it. One download for concurrent misses. Evict only changed segments in set_map. Replace the full-map LRU scan.
 
 ### 3.13 One outage rule (M)
 
+*Merged.*
+
 Correctness. An S3 outage must not cause application errors or lost locks.
 
 server/{commit_loop,ops_read,ops_write}.rs, core/txg.rs, object/s3.rs, state.rs (lease extension). Reads answer DELAY; writes, commits and metadata changes wait until committed or fenced; leases do not expire meanwhile. Corrupt data stays an I/O error. Set the data request limits here (storage-ops 10).
+
+The rule as built is in [architecture.md](architecture.md#when-the-store-does-not-answer). A reply to CREATE, REMOVE, RENAME, LINK or SETATTR is still sent before the change is stored, until 3.27.
 
 ### 3.14 Housekeeping cost follows the work, not the stored bytes (S)
 
@@ -139,6 +145,8 @@ object/{volume,gc,keys}.rs. Fixes the key layout that 3.17 and 5.4 use: segments
 From 3.2: a key that the reply to a batch delete leaves out is returned as deleted. Only the orphan scan finds it again.
 
 ### 3.15 Junction table: read on change, indexed, stable cookie, extensible format (S)
+
+*Merged.*
 
 Linear scans hurt from several hundred volumes. A listing can skip names.
 
@@ -163,6 +171,8 @@ object/{manifest,volume,gc,segment,replica}.rs, core/{space,volume}.rs, core/eng
 From 3.14: the manifest records for each older epoch the last generation it committed (`last_gen`), so table pages above it belong to no commit.
 
 From 3.16: `Stamp::n` must go on after the pages of a failed try of the same generation, or two pages get one name. `PageSource::pages` should fetch side by side: a commit that merges reads about as many pages as it writes, 10 to 20 for a small one.
+
+From 3.30: a commit has what `TableRoot::record` takes. Each entry of `added` is a `Change::Add` with `Live::first(held)` and the epoch of the owner, each range of `freed` a `Change::Free`, in this order. The test `commit_delta.rs` does so. `change_live` in object/volume.rs is what the table replaces; the counts in `BumpSpace` go too, and with them the check there for a segment without live blocks.
 
 ### 3.18 Paged segment table (3 of 3): dead segments, freed blocks and batch deletes (M)
 
@@ -206,17 +216,23 @@ Correctness. A resent rename must not fail falsely once replies wait for S3.
 
 New nfs/drc.rs, server/conn.rs. Key: client address without port, xid, and a checksum over the whole RPC call including its credentials, so no user can get another user's reply. In-progress state. Limits in bytes per client and in total. Not carried to another node; document that. Repeat the existing two-user test across two connections.
 
+From 3.13: a request that ended with `Session::close` or `refused` must not be remembered.
+
 ### 3.24 Commit as soon as a client waits (S)
 
 Removes up to 100 ms per durable operation.
 
 core/txg.rs, server/commit_loop.rs. Durability 5. Only after 3.10, otherwise batches shrink to one change.
 
+From 3.13: the pauses of `sync_cycle` during an outage stay as they are; only the sleep before it becomes a wait for work.
+
 ### 3.25 A waiting request does not block its connection (M)
 
 If a Linux host uses one connection, one wait for S3 stops the whole host, lease renewal included.
 
-server/{conn,commit_loop}.rs. Execution stays in order. The finished reply is queued with its commit ticket and the reader takes the next request. At most 64 waiting replies per connection. If the commit fails for good, send no reply and close the connection. 3.3 checks whether nconnect would be a substitute.
+server/{conn,commit_loop}.rs. Execution stays in order. The finished reply is queued with its commit ticket and the reader takes the next request. At most 64 waiting replies per connection. If the commit fails for good, send no reply and close the connection. From 3.13: `TxgCoord::wait_for` with no time is one look at a ticket, `Session::close` ends a request without a reply, and a waiting reply needs a `Hold` so that leases last. 3.3 checks whether nconnect would be a substitute.
+
+From wave 5: a RENEW behind several waiting writes on one connection waits for one commit each. It still counts if it comes after the end of the lease, unless a request of another client has removed the state meanwhile: one that needs its locks, a SETCLIENTID, or any from a client in the same of the 64 buckets. The same goes for requests that wait for the filesystem lock during a long commit of the snapshot scheduler or of a move that failed: they take no `Hold`. Test: 5 synced writes, then RENEW, commits of 9 s, a lease of 30 s, and a second client that sends SETCLIENTID and asks for the lock.
 
 From 3.3: Linux 6.8.0 opens four connections with `vers=4.0,nconnect=4` and sends requests on all of them ([e2e](../e2e/README.md#observations)). Clients that mount without it still use one.
 
@@ -258,11 +274,15 @@ Measured in a release build: a volume with 100 million extents takes 19 minutes 
 
 ### 3.30 Commit state carries a delta (M)
 
+*Merged.*
+
 Each commit copies the live counts of the whole volume, so paging only the upload would leave CPU and memory growing with it.
 
 core/{space,volume}.rs, core/engine/commit.rs, and the conversion in object/volume.rs. The engine hands over segments added and blocks freed, not a copy of the space map. A retry compares deltas. Totals are kept apart. The fixed list of four tree roots becomes a versioned list with a reserved entry for the dead-list tree of 5.2. Behaviour stays the same; the old manifest is still written from a full map inside the object crate until 3.17.
 
 ### 3.31 Deletes and renames on a full disk change everything or nothing (M)
+
+*Merged.*
 
 Correctness. A delete that runs out of space loses blocks for good, and a rename loses the file it was to replace.
 
@@ -271,6 +291,14 @@ core/btree.rs, core/engine/{dirs,files}.rs. Today a delete needs a new tree node
 Examine first: a range delete in the B-tree. It drops whole inner nodes and copies only the two paths at the boundaries, so a delete of any size needs O(height) new nodes, and also less time (5.11 builds on that). Then the check before the first change that 3.19 gave create, mkdir, link, rmdir and rename also works here. That check counts the worst case from the tree heights, and whatever adds a name also leaves what an rmdir needs; it does not cover the blocks of a replaced file.
 
 Also here, all on a full volume: setxattr empties the file of stored attributes before it writes the new content, and loses them all if that does not fit. A symlink whose target does not fit leaves an empty symlink. Creates use up the reserve that is kept for truncates and deletes. They leave enough for an rmdir, so a disk full of names can be emptied, but a truncate or the delete of a large file can need more. With snapshots a full disk can still get stuck for good: unlink and setattr go down to a single free block, and from 28 snapshots on, deleting one needs more (reproduced with 41 snapshots on an image, and with 61 also on a volume). With fewer, by reading the code: one more snapshot and a chmod take the last block too. So unlink, setattr and creating a snapshot must refuse before they take what a snapshot delete needs, about two nodes per level of the snapshot tree. churnfs-mkfs accepts volumes from 64 KiB, but below 148 KiB they take no data; raise the smallest size. Tests: each operation with 0 to 30 free blocks and with files of 1 to 100,000 extents, on an image and on a volume, without a snapshot, with one, with a few and with 40 or more; check() learns to find inodes without a name.
+
+### 3.32 Image tools refuse what they cannot use (S)
+
+*Merged.*
+
+Correctness. `churnfs-replicate receive` overwrites any file of the right size, and a new image is lost if its first superblock slot is damaged before the first commit.
+
+nfs/bin/*, mkfs, fsck, bench, core/superblock.rs, core/engine/{mod,commit}.rs. A receiver takes changes only for a copy of the same primary, and nothing at all for a file that is no image. mkfs writes the bitmap and its checksums for both slots. An image of another format version is reported as such, and a slot whose bitmap checksums have lost their tag counts as damaged. Every program has `--help` and refuses arguments it does not know before it touches a file. The faults of `churnfs-replicate` that lose data ([scaleout.md](scaleout.md#known-faults)) stay.
 
 ## M4. Client state is right, and a volume is open only while it is used
 
@@ -426,6 +454,8 @@ Deletion cost follows what changed, not the volume.
 
 core/engine/snapshots.rs. A tree keyed by snapshot and block range, in the root that 3.30 reserved, so no object-crate file changes. A block freed by the live tree goes on the list of the newest snapshot. Deleting a snapshot goes through its own list only: it frees blocks born after the previous snapshot and hands the rest to the **previous** one, not the next, in batches across commits, resumed after a crash. Model test against full reachability. Is V3.2, **F**. The neighbour must match where freed blocks are filed; the other choice frees blocks that a snapshot needs. The model test must fail on it.
 
+From 3.30: the root is tree 5, `tree::DEAD` in core/volume.rs. Adding it to `TREES` makes a build maintain it, and such a volume is read-only for every older build. The engine must open a volume that has no such root yet.
+
 ### 5.3 Snapshots (3 of 3): same rule for tree nodes; constant-time open (M)
 
 Failover with a snapshot walks the whole volume today.
@@ -483,6 +513,8 @@ core/engine/files.rs. Partial overwrite and truncate split a run without reading
 Deleting a 100 GiB file blocks the volume for minutes today.
 
 core/engine/{files,commit}.rs. Move the inode to an orphan list in one commit, free at most 64,000 blocks per commit, resume after a crash. Agree with the open-file rules of 4.4. Space is reported free only when it is.
+
+From 3.31: `BTree::remove_range` changes only a few tree nodes, but reads every node that it drops, and its caller keeps the numbers of all freed blocks in memory. Clients still get NFS4ERR_NOSPC while freed blocks wait for the second commit. Files that lost their name before 3.31 are reported by check() and not repaired: `churnfs-fsck --reclaim` does not free their blocks, since the extent tree still refers to them.
 
 ### 5.12 Streaming check (M)
 

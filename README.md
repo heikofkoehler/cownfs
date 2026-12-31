@@ -115,7 +115,8 @@ bucket, [storage-layout.md](docs/storage-layout.md#the-object-volume) lists ever
 object. What to know when running it:
 
 - **Memory**: written data waits in memory for the next commit, at most 256 MiB per
-  volume. Reads fetch whole segments into a cache of 256 segments (up to 512 MiB).
+  volume. Reads fetch whole segments into one cache for all volumes of the server
+  process, limited by `--segment-cache-mib` (default 512; 0 keeps nothing).
 - **Ownership and fencing**: one server at a time may write a volume. If another
   one takes it over, the first is fenced: every later operation fails and
   `churnfs-server` exits with status 3.
@@ -172,6 +173,18 @@ The keys of a role are refreshed while the server runs, starting 5 minutes
 before they expire. If the role service fails during these 5 minutes, requests
 to the store fail too, although the old keys are still valid. A cluster node
 may then lose its volume to another node.
+
+If the bucket does not answer, clients wait and get no errors; the rules are in
+[architecture.md](docs/architecture.md#when-the-store-does-not-answer). Mount
+with `hard`, the default: a `soft` mount gives up by itself. These limits, in
+seconds, decide when a request for data has failed and is made anew. Heartbeats
+and ownership checks have shorter ones of their own:
+
+| Variable | Default | Limit for |
+|---|---|---|
+| `CHURNFS_S3_ATTEMPT_SECS` | 30 | one try of a request (1 to 600) |
+| `CHURNFS_S3_RETRY_SECS` | 60 | all tries of a request (1 to 600) |
+| `CHURNFS_S3_READ_SECS` | 30 | a read with its tries (1 to 60): how long an NFS client waits for `NFS4ERR_DELAY` |
 
 ### Cluster namespace
 
@@ -373,6 +386,10 @@ churnfs-server --snapshot-policy hourly:24,daily:7,weekly:4 /data/churn.img 0.0.
 churnfs-server --client-ops-per-sec 500 --client-mib-per-sec 200 \
     --file-mib-per-sec 100 --file-max-writers 8 --max-connections 10000 \
     /data/churn.img 0.0.0.0:2049
+
+# Object volumes: 2 GiB of memory for the segments read last, for all volumes of
+# the process together
+churnfs-server --segment-cache-mib 2048 s3://my-bucket/prod/vol1 0.0.0.0:2049
 
 # Metrics and health: 127.0.0.1, NFS port + 1000. To read them from another
 # machine, start the server with --admin-addr, e.g. 0.0.0.0:3049

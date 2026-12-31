@@ -188,6 +188,8 @@ fn unknown_operations_add_no_series() {
 #[test]
 fn an_object_volume_shows_its_numbers() {
     let store = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
+    // As the server does, before it opens a volume.
+    churnfs_object::set_process_cache(1 << 20);
     // As `uri::connect` does.
     let stats = Arc::clone(StoreStats::global());
     let bucket = Arc::new(MeteredBucket::new(store.clone(), stats, Handle::Data));
@@ -241,6 +243,17 @@ fn an_object_volume_shows_its_numbers() {
     assert_eq!(value(&before, "churnfs_s3_calls_total", &puts), 2.0);
     assert!(value(&before, "churnfs_s3_bytes_total", &["up", "segment"]) > 5000.0);
     assert!(value(&before, "churnfs_s3_call_seconds_count", &["put_create"]) >= 4.0);
+    // The uploaded segments are in the cache of the process.
+    let cache = |name: &str| value(&before, &format!("churnfs_segment_cache_{name}"), &[]);
+    assert!(cache("bytes") > 5000.0);
+    assert_eq!(cache("budget_bytes"), 1048576.0);
+    for name in ["hits", "misses", "joined", "evictions"] {
+        let name = format!("churnfs_segment_cache_{name}_total");
+        assert!(
+            before.contains_key(&(name.clone(), Labels::new())),
+            "{name}"
+        );
+    }
     // Served without a bound on stale reads: no such number.
     let confirmed = "churnfs_volume_seconds_since_confirmed";
     assert!(before.keys().all(|(name, _)| name != confirmed));

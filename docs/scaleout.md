@@ -36,7 +36,9 @@ the primary, which may be old. Changes get `NFS4ERR_ROFS`.
 | `churnfs-replicate send <image> <addr>` | One transfer. Opens the image itself, so **the primary server must be stopped** |
 | `churnfs-replicate drive <image> <addr>` | Repeats `send` every `--interval` seconds (default 60). Fails while the primary server runs, like `send` |
 | `churnfs-replicate status <image>` | Prints how far the replica is behind |
-| `churnfs-replicate receive <image> <addr>` | Takes **one** transfer and exits. Start it again before each `send` and each round of `drive`. **It overwrites any file of the right size**, also one that is no image, so check the path |
+| `churnfs-replicate receive <image> <addr>` | Takes **one** transfer and exits. Start it again before each `send` and each round of `drive`. It overwrites the image, so check the path. It refuses a file that is no image, an image of another size, and changes for an image that is not a copy of this primary |
+
+Primary and replica should run the same version of the programs.
 
 What was sent last is remembered in a file beside the image, or in the one given with
 `--state` ([storage-layout.md](storage-layout.md#files-beside-an-image)).
@@ -73,6 +75,9 @@ cluster on object volumes.
 - **Delete `<image>.repl` on the primary first**, which forces a full copy, if that
   later `send` fails with `diff:` or if the replica was written to.
 - `receive` overwrites a replica that was promoted or written to, without a warning.
+- Of the two superblock slots of a replica only the newer one can be used: the
+  free-block map of the other is not sent. If the newer slot is damaged, make the
+  replica again.
 - An incremental `send` leaves out blocks that only a snapshot uses, if the snapshot
   was taken after the previous `send` and the files changed since. That snapshot is
   broken on the copy.

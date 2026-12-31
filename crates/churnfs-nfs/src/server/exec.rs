@@ -1,10 +1,13 @@
 //! Runs a COMPOUND: dispatch of its operations, sessions and client IDs.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
+use churnfs_core::health::patiently;
 
-use super::{lock_recover, Fh, Session};
+use super::conn::only_reads;
+use super::{fs_to_nfs, lock_recover, Fh, Session};
 use crate::nfs4::{
     Compound, FileHandle, Op, OpResult, SnapFileHandle, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT,
     NFS4ERR_DELAY, NFS4ERR_EXPIRED, NFS4ERR_NOFILEHANDLE, NFS4ERR_OP_ILLEGAL, NFS4ERR_RESTOREFH,
@@ -17,6 +20,19 @@ use crate::nfs4::{
 use crate::state::{OPEN4_SHARE_ACCESS_WRITE, OPEN4_SHARE_DENY_READ};
 use crate::throttle::Limit;
 use crate::xdr::Writer;
+
+/// Does `op` change the opens or locks in a volume? They are not in its
+/// commits.
+fn changes_locks(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Open { .. }
+            | Op::OpenDowngrade { .. }
+            | Op::Close { .. }
+            | Op::Lock { .. }
+            | Op::LockU { .. }
+    )
+}
 
 impl Session {
     pub(super) fn run(&mut self, compound: &Compound) -> Vec<OpResult> {
@@ -42,24 +58,119 @@ impl Session {
         {
             return self.run_sessioned(compound, *sessionid, *sequenceid, *slotid, *cachethis);
         }
-        let full = self.hold_back(compound);
-        if let Some(delay) = full.or_else(|| self.throttle_compound(compound)) {
+        if let Some(delay) = self.keep_out(compound) {
             return vec![delay];
         }
         let mut out = Vec::new();
-        for op in &compound.ops {
-            let start = std::time::Instant::now();
-            let res = self.exec(op);
+        self.run_each(&compound.ops, &mut out);
+        match compound.ops.first() {
+            Some(first) if self.refused => vec![OpResult::err(first.number(), NFS4ERR_DELAY)],
+            _ => out,
+        }
+    }
+
+    /// Run `ops` until one fails, and see whether the results may be sent.
+    /// If the store does not answer or the volume may have a new owner, there
+    /// are three ways:
+    ///
+    /// - Nothing was changed: `refused` is set. The client gets
+    ///   NFS4ERR_DELAY for the first operation, not for the one that failed,
+    ///   because a refused OPEN or LOCK would still count for the sequence
+    ///   number of its owner.
+    /// - Something was changed: the rest waits for the store.
+    /// - The change may be lost: `close` is set.
+    fn run_each(&mut self, ops: &[Op], out: &mut Vec<OpResult>) {
+        self.changed = false;
+        self.settled = false;
+        // What succeeded: a change, and one of opens or locks.
+        let (mut done, mut locks) = (false, false);
+        for op in ops {
+            let start = Instant::now();
+            let reads = only_reads(op);
+            self.kept_out = false;
+            let res = if self.changed || !reads {
+                if !reads {
+                    self.settled = false;
+                }
+                patiently(|| self.exec(op))
+            } else {
+                self.exec(op)
+            };
             let failed = res.status != NFS4_OK;
             self.shared
                 .metrics
                 .record(res.opnum, start.elapsed(), failed);
+            if !self.changed && res.status == NFS4ERR_DELAY && (reads || self.kept_out) {
+                self.refused = true;
+                return;
+            }
+            self.changed |= !reads;
             out.push(res);
             if failed {
                 break;
             }
+            done |= !reads;
+            locks |= changes_locks(op);
         }
-        out
+        self.check_owner(done, locks);
+    }
+
+    /// The gate was open when the compound began. It may have closed since,
+    /// for example while a read hung, and another node may have changed the
+    /// volume. Decide as [`Self::run_each`] says. What is durable is so for
+    /// the new owner too. `done`: a change succeeded; `locks`: one of opens
+    /// or locks.
+    fn check_owner(&mut self, done: bool, locks: bool) {
+        if self.close || (self.settled && !locks) {
+            return;
+        }
+        let used = std::mem::take(&mut self.used);
+        if !done {
+            // An error may come from an old state too.
+            self.refused = used.iter().any(|slot| !slot.serving());
+            return;
+        }
+        let (start, second) = (Instant::now(), Duration::from_secs(1));
+        let mut hold = None;
+        for slot in used {
+            // Until the node knows. The change is not lost yet.
+            while slot.unconfirmed() && !self.nobody_waits() {
+                if start.elapsed() > second {
+                    let health = self.shared.state.health();
+                    hold.get_or_insert_with(|| health.hold());
+                }
+                std::thread::sleep(second / 10);
+            }
+            let fenced = slot.volume().is_some_and(|v| v.is_fenced());
+            // In a planned move a change of the volume is in the last commit,
+            // or `Fs::check_writable` refused it. Opens and locks are copied
+            // for the new owner once the gate is closed: what came later is
+            // not in there.
+            self.close |= fenced || slot.unconfirmed() || (locks && !slot.serving());
+        }
+    }
+
+    /// NFS4ERR_DELAY for a compound that must not begin now. The gate first:
+    /// the others may wait for the lock of the filesystem.
+    fn keep_out(&mut self, compound: &Compound) -> Option<OpResult> {
+        self.gate(compound)
+            .or_else(|| self.hold_back(compound))
+            .or_else(|| self.throttle_compound(compound))
+    }
+
+    /// DELAY while the volume's ownership is unconfirmed: nothing may be
+    /// answered from state that another owner may have replaced. RENEW too:
+    /// a new owner does not know the client. The lease does not end meanwhile
+    /// (`StoreHealth`). In a cluster `ns_exec` asks this per operation,
+    /// because the namespace root needs no volume.
+    fn gate(&mut self, compound: &Compound) -> Option<OpResult> {
+        let first = compound.ops.first()?.number();
+        if self.shared.cluster.is_some() || self.shared.slots.only().is_none_or(|s| s.serving()) {
+            return None;
+        }
+        self.shared.state.health().touch();
+        self.refused = true;
+        Some(OpResult::err(first, NFS4ERR_DELAY))
     }
 
     /// Limits per client address, charged once per COMPOUND before any op
@@ -67,27 +178,20 @@ impl Session {
     /// nothing in the compound has taken effect and the client's retry is
     /// safe (RFC 7530 §15.1.1.3). Refusing a later op would not be: the
     /// client would repeat a REMOVE or an OPEN that already ran.
-    /// RENEW alone always passes: the Linux client takes any error on it,
-    /// DELAY too, for a lost lease and starts to recover its state.
-    /// Also DELAY while the volume's ownership is unconfirmed: nothing
-    /// may be answered from state that another owner may have replaced. In a
-    /// cluster `ns_exec` asks this per operation, because the namespace root
-    /// needs no volume.
+    /// RENEW alone always passes: a client that sends too much must still be
+    /// able to keep its lease.
     fn throttle_compound(&mut self, compound: &Compound) -> Option<OpResult> {
         let first = compound.ops.first()?.number();
-        let gated = || self.shared.slots.only().is_some_and(|s| !s.serving());
-        if !(self.shared.cluster.is_none() && gated()) {
-            if compound.ops.iter().all(|op| matches!(op, Op::Renew { .. })) {
-                return None;
-            }
-            let written = |op: &Op| match op {
-                Op::Write { data, .. } => data.len() as u64,
-                _ => 0,
-            };
-            let bytes = compound.ops.iter().map(written).sum();
-            if self.shared.throttle.admit(self.client_ip, bytes).is_ok() {
-                return None;
-            }
+        if compound.ops.iter().all(|op| matches!(op, Op::Renew { .. })) {
+            return None;
+        }
+        let written = |op: &Op| match op {
+            Op::Write { data, .. } => data.len() as u64,
+            _ => 0,
+        };
+        let bytes = compound.ops.iter().map(written).sum();
+        if self.shared.throttle.admit(self.client_ip, bytes).is_ok() {
+            return None;
         }
         self.refused = true;
         Some(OpResult::err(first, NFS4ERR_DELAY))
@@ -139,8 +243,7 @@ impl Session {
         // Throttle only new requests (a replay is served from the cache).
         // DELAY on SEQUENCE leaves the slot unused, so the retry is a new
         // request with the same sequenceid.
-        let full = self.hold_back(compound);
-        if let Some(delay) = full.or_else(|| self.throttle_compound(compound)) {
+        if let Some(delay) = self.keep_out(compound) {
             return vec![delay];
         }
 
@@ -160,19 +263,14 @@ impl Session {
         // The rest of the compound runs under this v4.1 session.
         self.session41 = Some(sessionid);
         let mut out = vec![seq_res];
-        for op in &compound.ops[1..] {
-            let start = std::time::Instant::now();
-            let res = self.exec(op);
-            let failed = res.status != NFS4_OK;
-            self.shared
-                .metrics
-                .record(res.opnum, start.elapsed(), failed);
-            out.push(res);
-            if failed {
-                break;
-            }
-        }
+        self.run_each(&compound.ops[1..], &mut out);
         self.session41 = None;
+        if self.refused {
+            return vec![OpResult::err(OP_SEQUENCE, NFS4ERR_DELAY)];
+        }
+        if self.close {
+            return out; // not sent: the slot stays unused
+        }
 
         // Advance the slot and cache the reply.
         {
@@ -211,7 +309,12 @@ impl Session {
             Op::GetFh => match self.cfh {
                 Some(Fh::Live(ino)) => {
                     let mut w = Writer::new();
-                    let gen = self.fs().getattr(ino).map(|a| a.gen as u32).unwrap_or(0);
+                    let found = self.fs().getattr(ino);
+                    let gen = match found {
+                        Ok(a) => a.gen as u32,
+                        // 0 would be a handle that is never checked.
+                        Err(e) => return OpResult::err(OP_GETFH, fs_to_nfs(e)),
+                    };
                     FileHandle {
                         fs_uuid: self.fs().uuid(),
                         inode: ino,

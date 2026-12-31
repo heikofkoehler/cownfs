@@ -7,6 +7,7 @@
 use crate::server::{op_name, ConnStats};
 use crate::slot::VolumeSlot;
 use crate::throttle::Throttle;
+use churnfs_core::health::StoreHealth;
 use churnfs_object::{gc, VolumeStats};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -123,6 +124,18 @@ impl Metrics {
         }
         out
     }
+}
+
+/// The waits for the object store.
+pub fn render_waits(health: &StoreHealth, out: &mut String) {
+    let name = "churnfs_store_waiting";
+    head(
+        out,
+        name,
+        "gauge",
+        "Commits and requests that wait because the store does not answer",
+    );
+    out.push_str(&format!("{name} {}\n", health.waits()));
 }
 
 fn head(out: &mut String, name: &str, kind: &str, help: &str) {

@@ -10,7 +10,7 @@ use churnfs_core::block::BlockDevice;
 use churnfs_core::checksum::checksum;
 use churnfs_core::engine::{Fs, FsError, Inode, SetAttrs, INODE_FROZEN, ROOT_INO};
 use churnfs_core::store::BlockCodec;
-use churnfs_core::volume::{SinkError, VolumeSink, VolumeState, CHANGE_STEP};
+use churnfs_core::volume::{SinkError, VolumeCommit, VolumeSink, CHANGE_STEP};
 use churnfs_core::{Block, BLOCK_SIZE};
 
 /// A disk in memory. A copy of it is what a crash leaves.
@@ -53,14 +53,14 @@ fn image() -> (Arc<Disk>, Fs) {
 
 /// The commits of a volume that goes nowhere.
 #[derive(Default)]
-struct Log(Mutex<Vec<VolumeState>>);
+struct Log(Mutex<Vec<VolumeCommit>>);
 
 impl VolumeSink for Log {
     fn seal_below(&self, _: u64) -> io::Result<()> {
         Ok(())
     }
-    fn commit(&self, st: &VolumeState) -> Result<(), SinkError> {
-        self.0.lock().unwrap().push(st.clone());
+    fn commit(&self, c: &VolumeCommit) -> Result<(), SinkError> {
+        self.0.lock().unwrap().push(c.clone());
         Ok(())
     }
 }
@@ -387,7 +387,7 @@ fn values_stay_within_a_step_of_the_log() {
     let (log, mut fs) = volume();
     let f = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs.commit().unwrap();
-    let last = |log: &Log| log.0.lock().unwrap().last().unwrap().clone();
+    let last = |log: &Log| log.0.lock().unwrap().last().unwrap().meta.clone();
     assert_eq!(last(&log).change_counter, fs.change_counter());
     assert!(change(&fs, f) < fs.change_counter());
 

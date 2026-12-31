@@ -14,14 +14,20 @@ use std::env;
 use std::path::Path;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::cli;
+
+const USAGE: &str =
+    "usage: churnfs-cluster init --shards N --replicas M --base-dir DIR [--ports BASE]";
 
 fn usage() -> ! {
-    eprintln!("usage: churnfs-cluster init --shards N --replicas M --base-dir DIR [--ports BASE]");
+    eprintln!("{USAGE}");
     std::process::exit(1);
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    cli::help(&args[1..], USAGE);
+    cli::no_flags(args.get(1..2).unwrap_or_default(), USAGE);
     if args.len() < 2 || args[1] != "init" {
         usage();
     }
@@ -50,7 +56,10 @@ fn main() {
                 port_base = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(2049);
                 i += 2;
             }
-            _ => usage(),
+            a => {
+                cli::no_flags(&[a.to_string()], USAGE);
+                usage()
+            }
         }
     }
 

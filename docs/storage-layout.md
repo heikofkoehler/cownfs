@@ -123,7 +123,7 @@ Inode 1 is the root directory. Inode numbers count up and are never used again.
 | Truncate to a shorter size | The extents behind the end go; the rest of the last block is filled with zeros in a new copy |
 | Symlink | An inode of type 3 whose file content is the target |
 | Hard links | Several directory entries with the same inode number, and the link count |
-| Extended attributes | One hidden file `.xattrs` in the root directory holds those of **all** files of the volume, and is rewritten whole at each change. Entry: inode number (8), name length (4), name, value length (4), value. Set with `churnfs-xattr`; it does not appear in listings |
+| Extended attributes | One hidden file `.xattrs` in the root directory holds those of **all** files of the volume, and is rewritten whole at each change. Those of a deleted file stay in it until then, and are skipped when it is read. Entry: inode number (8), name length (4), name, value length (4), value. Set with `churnfs-xattr`; it does not appear in listings |
 
 ### Checksums
 
@@ -234,7 +234,8 @@ Freed blocks may be used again only two commits later, so that the older slot
 stays usable. Until then their numbers wait in a list. The list is stored in the
 unused end of the last bitmap block, as far as there is room; blocks that do not
 fit are marked free in the bitmap on disk, but not in memory. Checksum blocks
-start with the tag `cowbmcrc`, then one checksum (4 bytes) per bitmap block.
+start with the tag `cowbmcrc`, then one checksum (4 bytes) per bitmap block. If the
+tag or a checksum is wrong, the image is opened from the other slot.
 
 ### Lease
 
@@ -280,7 +281,7 @@ a restart of the same node. So two owners never write the same key.
 
 | Key below `<root>/cluster/` | Content | Written by | Written | Deleted |
 |---|---|---|---|---|
-| `ns/<gen>` | text: all junctions, one line `j <name> <volume> <uuid>` each | `churnfs-mkfs --junction` | once | by the controller, once it is old ([rule](architecture.md#the-shared-logs)) |
+| `ns/<gen>` | text: [all junctions](#the-junction-table) | `churnfs-mkfs --junction` | once | by the controller, once it is old ([rule](architecture.md#the-shared-logs)) |
 | `ctl/<gen>` | text: the controller, and one line `a <volume> <node>` per assignment | the controller, or a node that takes over that role; the node that gets `POST /move` | once | the same |
 | `nodes/<node>` | text: heartbeat with session, counter, and the volumes the node owns | each node, every [few seconds](architecture.md#timing) | overwritten, if unchanged since the node's last write | never |
 | `members` | text: live nodes with session and load | the controller | overwritten when it changes | never |
@@ -288,6 +289,27 @@ a restart of the same node. So two owners never write the same key.
 With `CHURNFS_ETCD` set, the three logs (`manifest/`, `ns/`, `ctl/`) are kept in
 etcd as `<prefix>/<directory of the log>/<gen>`, where an entry can have at most
 1 MiB. All other objects stay in the bucket.
+
+#### The junction table
+
+```text
+cowns1 <gen> next=<number>
+j <name> <volume> <uuid> n=<number>
+```
+
+Sorted by name. The number of a junction is its cookie in a listing of the root, so
+it never changes and is not used again: `next`, 3 or more, is the one for the next
+new junction. A listing is in the order of the numbers, which is the order in which
+the junctions were made. A table without `next` never had a junction, or was
+written by an earlier version. The latter has no numbers either, and every node
+counts its lines from 3; the next change of the table writes the numbers down.
+
+In the table, in the entries of `ctl` and in a heartbeat, further fields
+`key=value` at the end of a line are skipped, so a later version can add some.
+They are lost when a program that does not know them writes the next entry.
+Versions before this one refuse a table with numbers: all nodes, and the
+`churnfs-mkfs` that adds junctions, have to be updated before the table is changed
+for the first time.
 
 ### Segments
 
@@ -338,10 +360,17 @@ number (2), a length (4) and its content.
 | 12 | retired | objects that a compacted copy replaced, since when | read-only |
 | 13 | compacted | size of each compacted copy | read-only |
 | 14 | housekeeping | earlier epochs that may have left uploads behind | read-only |
+| 15 | more roots | trees beyond the first four: version of the section (2) = 1, count (4), then for each, ascending by number, the number of the tree (2) and its root as in section 3: block (8), generation (4), entries (8), nodes (8) | read-only |
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
-Sections 5 and 8 to 13 are left out while they are empty.
+Sections 5, 8 to 13 and 15 are left out while they are empty.
+
+Trees 1 to 4 are the inodes, directories, extents and snapshots, and always in
+section 3. Number 5 is reserved for the blocks that only snapshots use
+([item 5.2](plan-items.md)); no build writes section 15 yet. A volume with a tree
+that a build does not know, or with another version of this section, opens
+read-only.
 
 Sections 5, 6 and 11 to 13 get longer with the number of segments, and every
 commit writes them all again. The paged segment table
@@ -434,7 +463,7 @@ restored image has the same block numbers.
 | Snapshot name | 1 to 64 bytes | |
 | Extended attribute | name 1 to 255 bytes, value 65,536 bytes | |
 | One NFS read or write | 1 MiB | announced to the client |
-| Image size | at least 71 blocks (284 KiB), a multiple of 4 KiB | default of `churnfs-mkfs`: 1 GiB |
+| Image size | at least 1 MiB, a multiple of 4 KiB | checked by `churnfs-mkfs`, also for the logical size of a volume; its default is 1 GiB |
 | Block numbers of an object volume | 2⁵⁰ | they are never used again, so this limits what is written over its whole life |
 | Volume, node name | 1 to 64 of `A–Z a–z 0–9 . _ -` | not `.` or `..` |
 | Data not yet committed | 256 MiB per volume | writers wait above it |
