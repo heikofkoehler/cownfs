@@ -985,6 +985,18 @@ impl StateManager {
         }
     }
 
+    /// Whether an OPEN of this client can succeed now: the client is known
+    /// and, for all but a reclaim, the grace period is over. The server asks
+    /// before it creates or truncates a file for an OPEN.
+    pub fn check_open(&self, clientid: u64, reclaim: bool) -> Result<(), NfsError> {
+        self.check_client(clientid)?;
+        match (reclaim, self.in_grace()) {
+            (true, false) => Err(NfsError::Status(NFS4ERR_NO_GRACE)),
+            (false, true) => Err(NfsError::Status(NFS4ERR_GRACE)),
+            _ => Ok(()),
+        }
+    }
+
     /// OPEN: create open state. Checks share reservations.
     /// Returns the OpenRecord or an NFS error.
     ///
@@ -1007,16 +1019,10 @@ impl StateManager {
         share_deny: u32,
         reclaim: bool,
     ) -> Result<OpenRecord, NfsError> {
-        self.check_client(clientid)?;
+        self.check_open(clientid, reclaim)?;
         let rec = if reclaim {
-            if !self.in_grace() {
-                return Err(NfsError::Status(NFS4ERR_NO_GRACE));
-            }
             self.insert_open(seqid, clientid, owner, file_ino, share_access, share_deny)
         } else {
-            if self.in_grace() {
-                return Err(NfsError::Status(NFS4ERR_GRACE));
-            }
             // Serialize conflict-check+insert vs other open()/lock() calls.
             // Lock ordering: conflict -> bucket.
             let _conflict = self.conflict.lock().unwrap();

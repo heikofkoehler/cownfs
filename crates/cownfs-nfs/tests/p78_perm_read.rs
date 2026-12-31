@@ -22,6 +22,8 @@ const NOENT: u32 = 2;
 const ACCESS: u32 = 13;
 const NOTDIR: u32 = 20;
 const ROFS: u32 = 30;
+const GRACE: u32 = 10013;
+const STALE_CLIENTID: u32 = 10022;
 
 /// uid, gid and supplementary groups of a caller. Fixtures are 1000:3000.
 type Who = (u32, u32, &'static [u32]);
@@ -470,6 +472,40 @@ fn creators_keep_access_to_read_only_files() {
             t.open(OWNER, Live(ROOT_INO), &format!("{mode:o}"), 3),
             ACCESS
         );
+    }
+}
+
+/// An OPEN refused for the client or the grace period leaves no trace, so
+/// that repeating it creates the file: its mode would refuse the creator.
+#[test]
+fn a_refused_open_creates_and_truncates_nothing() {
+    let mut t = T::new();
+    let f = t.file(ROOT_INO, "f", 0o644);
+    let id = t.id;
+    for (mode, name) in [(0o444, "r"), (0o000, "none")] {
+        for want in [STALE_CLIENTID, GRACE] {
+            if want == GRACE {
+                let long = std::time::Duration::from_secs(60);
+                t.srv.shared.enter_grace_period_for(long);
+            } else {
+                t.id = id + 1000;
+            }
+            assert_eq!(t.create(OWNER, ROOT_INO, name, mode), Err(want));
+            assert_eq!(t.exclusive(OWNER, "x"), want);
+            let (client, owner) = (t.id, t.owner());
+            let truncate = |o: &mut Ops| {
+                let size = [(FATTR4_SIZE, av_u64(0))];
+                o.open(client, &owner, 3, OPEN4_CREATE, UNCHECKED4, &size, 0, b"f")
+            };
+            assert_eq!(t.call(OWNER, Live(ROOT_INO), truncate).0, want);
+            assert_eq!(t.data(f), b"data");
+            for name in [name, "x"] {
+                assert_eq!(t.lookup(OWNER, Live(ROOT_INO), name), NOENT);
+            }
+            t.id = id;
+            t.srv.shared.exit_grace_period();
+        }
+        assert!(t.create(OWNER, ROOT_INO, name, mode).is_ok(), "{name}");
     }
 }
 

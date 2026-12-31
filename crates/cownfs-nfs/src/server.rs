@@ -2022,6 +2022,14 @@ impl Session {
             };
             return OpResult::err(OP_OPEN, status);
         }
+        // An OPEN that state.open() below would refuse must not create or
+        // truncate anything: the client repeats it, and the mode of a file
+        // left behind (0444) could then keep out its own creator.
+        match self.shared.state.check_open(clientid, false) {
+            Ok(()) => {}
+            Err(NfsError::Status(s)) => return OpResult::err(OP_OPEN, s),
+            Err(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
+        }
 
         // EXCLUSIVE4 (RFC 7530 §16.16.5): the verifier is stored in the new
         // file's atime/mtime (as knfsd does). A retransmitted OPEN finds the

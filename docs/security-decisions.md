@@ -154,7 +154,10 @@ for the UID, GID and groups in that call. The rules are those of Linux with ext4
 - READ is checked on every call, not only at OPEN: someone who loses the
   right in between gets `NFS4ERR_ACCESS` on the next READ. The owner can
   always read, so a file created with mode 0444 or 0000 stays usable for its
-  creator, also when the open is reclaimed after a server restart.
+  creator, also when the open is reclaimed after a server restart. One case is
+  left: if the connection breaks before the client has the answer to an OPEN
+  that created such a file without O_EXCL, the client repeats the OPEN on a new
+  connection, and the mode of the file, which exists by then, refuses it.
 - An execute-only file (mode 0111) can be opened and read, because running a
   program over NFS reads it. ACCESS reports only x, and the client refuses a
   plain read.
