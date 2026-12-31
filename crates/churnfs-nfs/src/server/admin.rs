@@ -119,6 +119,9 @@ fn handle_metrics_request(mut s: TcpStream, shared: &Shared, loopback: bool) {
     } else if req.starts_with("GET /metrics") {
         let mut text = shared.metrics.render(&shared.connections, &shared.throttle);
         churnfs_object::StoreStats::global().render(&mut text);
+        if let Some(cache) = churnfs_object::process_cache() {
+            cache.render(&mut text);
+        }
         crate::metrics::render_volumes(&shared.slots.all(), &mut text);
         ("200 OK", "text/plain", text)
     } else if req.starts_with("GET /status") {

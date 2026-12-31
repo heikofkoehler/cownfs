@@ -39,6 +39,7 @@ const CLUSTER_FLAGS: &[&str] = &[
     "--file-mib-per-sec",
     "--file-max-writers",
     "--max-connections",
+    "--segment-cache-mib",
 ];
 
 /// The flags of [`parse_limits`]. Each takes a value.
@@ -48,13 +49,15 @@ const LIMIT_FLAGS: &[&str] = &[
     "--file-mib-per-sec",
     "--file-max-writers",
     "--max-connections",
+    "--segment-cache-mib",
 ];
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
+        eprintln!("usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
         eprintln!("limits: 0 means none, the default except for --max-connections (4096). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address");
+        eprintln!("--segment-cache-mib: memory for cached segments of all object volumes together (default 512; 0 keeps none)");
         std::process::exit(1);
     }
     let read_only = args.iter().any(|a| a == "--read-only");
@@ -362,6 +365,10 @@ fn main() {
         }
     }
     eprintln!("{limits}");
+    if cluster || churnfs_object::VolumeUri::is_volume_uri(positional[0]) {
+        // Before the first volume is opened.
+        churnfs_object::set_process_cache(limits.segment_cache);
+    }
     let addr = positional
         .get(1)
         .cloned()
@@ -956,11 +963,13 @@ fn parse_exports(args: &[String]) -> Result<Vec<ExportRule>, String> {
         .collect()
 }
 
-/// The limits on clients. 0 means none.
+/// The limits on clients, where 0 means none, and on the segment cache.
 #[derive(Debug, Clone, PartialEq)]
 struct Limits {
     throttle: ThrottleConfig,
     max_connections: usize,
+    /// Bytes. Here 0 means that nothing is cached.
+    segment_cache: u64,
 }
 
 impl Limits {
@@ -1025,6 +1034,7 @@ fn parse_limits(args: &[String]) -> Result<Limits, String> {
     let mut limits = Limits {
         throttle: ThrottleConfig::default(),
         max_connections: server::DEFAULT_MAX_CONNECTIONS,
+        segment_cache: 512 << 20,
     };
     let t = &mut limits.throttle;
     for (flag, value) in limit_args(args) {
@@ -1033,6 +1043,10 @@ fn parse_limits(args: &[String]) -> Result<Limits, String> {
             "--client-ops-per-sec" => rate(v, 1.0).map(|n| t.client_ops_per_sec = n),
             "--client-mib-per-sec" => rate(v, MIB).map(|n| t.client_bytes_per_sec = n),
             "--file-mib-per-sec" => rate(v, MIB).map(|n| t.file_bytes_per_sec = n),
+            "--segment-cache-mib" => {
+                let bytes = v.parse::<u64>().ok().and_then(|n| n.checked_mul(1 << 20));
+                bytes.map(|n| limits.segment_cache = n)
+            }
             "--file-max-writers" => v.parse().ok().map(|n| t.file_max_writers = n),
             _ => v.parse().ok().map(|n| limits.max_connections = n),
         };

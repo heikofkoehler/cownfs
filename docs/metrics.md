@@ -43,6 +43,20 @@ What is not in these numbers:
   not go to the bucket. Their requests and bytes are not counted.
   `churnfs_volume_manifest_bytes` is right there too.
 
+## Segment cache
+
+One cache for all object volumes of the process
+([architecture](architecture.md#storage-backends)). A server on an image file has
+none.
+
+| Name | Type | For |
+|---|---|---|
+| `churnfs_segment_cache_hits_total` | counter | reads from a cached segment. A read of several blocks counts once for each segment it touches |
+| `churnfs_segment_cache_misses_total` | counter | downloads started, also those that failed |
+| `churnfs_segment_cache_joined_total` | counter | misses that waited for the download of another read |
+| `churnfs_segment_cache_evictions_total` | counter | segments removed to stay in the budget. If it rises as fast as the misses, the budget (`--segment-cache-mib`) is too small for what is read |
+| `churnfs_segment_cache_bytes`, `churnfs_segment_cache_budget_bytes` | gauge | memory in use, and what it may use |
+
 ## Volumes
 
 One series per object volume this node owns. They end when the volume is moved

@@ -476,7 +476,7 @@ fn planned_move_to_a_standby() {
     ];
     let admin = format!("127.0.0.1:{}", free_port());
     let mut args_a: Vec<&str> = slow.to_vec();
-    args_a.extend(["--admin-addr", &admin]);
+    args_a.extend(["--admin-addr", &admin, "--segment-cache-mib", "64"]);
     let mut a = Server::start_with(&uri, "node-a", &args_a);
     let mut ca = NfsClient::connect(&a.addr);
     let uuid = root_uuid(&mut ca);
@@ -514,6 +514,8 @@ fn planned_move_to_a_standby() {
     ] {
         assert!(sum(series, label) > 0.0, "{series} {label}\n{text}");
     }
+    let budget = "\nchurnfs_segment_cache_budget_bytes 67108864\n";
+    assert!(text.contains(budget), "{text}");
 
     let mut b = Server::spawn(&uri, "node-b", &slow);
     assert!(!b.wait_listening(2), "b took over from a live owner");
