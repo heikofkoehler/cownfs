@@ -48,6 +48,27 @@ may connect. A file can be up to 1 PiB; requests for more get `NFS4ERR_FBIG`.
 Metrics, `/healthz` and the admin calls that move volumes are on a
 separate port, 127.0.0.1 by default.
 
+Limits protect the server from its clients. All but the number of connections
+are off unless a flag sets them, and all work with `--cluster`:
+
+| Limit | Default | A request over it |
+|---|---|---|
+| COMPOUNDs per second per client address | off | `NFS4ERR_DELAY` before its first operation, so nothing of it ran; the client sends it again |
+| Written MiB per second per client address | off | the same |
+| Written MiB per second per file | off | `NFS4ERR_DELAY` for the WRITE |
+| WRITEs at a time per file | off | `NFS4ERR_DELAY` for the WRITE |
+| Connections | 4096 | The connection is closed at once |
+| Size of one RPC record | 8 MiB | The connection is closed |
+
+All connections and mounts of a host share the limits of its address. A lone
+RENEW is never delayed, because the Linux client takes any error on it for a
+lost lease. `/metrics` counts what each limit refuses.
+
+Each connection remembers its last replies (up to 32, and 256 KiB unless the
+newest alone is larger), so that a request sent twice does not run twice.
+Replies to requests that change nothing, such as READ, are not kept: a repeated
+READ is run again.
+
 ### Storage backends
 
 The trees are the same on both backends. What differs is where blocks go, how

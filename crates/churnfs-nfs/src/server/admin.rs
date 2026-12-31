@@ -117,7 +117,8 @@ fn handle_metrics_request(mut s: TcpStream, shared: &Shared, loopback: bool) {
         let why = "POST needs a loopback address or --admin-token-file\n";
         ("403 Forbidden", "text/plain", why.to_string())
     } else if req.starts_with("GET /metrics") {
-        ("200 OK", "text/plain", shared.metrics.render())
+        let text = shared.metrics.render(&shared.connections, &shared.throttle);
+        ("200 OK", "text/plain", text)
     } else if req.starts_with("GET /status") {
         ("200 OK", "text/plain", render_status(shared))
     } else if req.starts_with("GET /healthz") {

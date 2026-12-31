@@ -32,7 +32,8 @@ fn two_volumes() -> (Shared, Arc<VolumeSlot>, Arc<VolumeSlot>, u64) {
 }
 
 fn session(shared: &Shared) -> Session {
-    let mut s = Session::new(shared, "test".into(), ExportRule::everyone());
+    let ip = std::net::Ipv4Addr::LOCALHOST.into();
+    let mut s = Session::new(shared, "test".into(), ip, ExportRule::everyone());
     s.cred = Cred {
         uid: 0,
         gid: 0,

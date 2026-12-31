@@ -5,7 +5,13 @@
 //! No store is needed: without AWS_ACCESS_KEY_ID a cluster node that gets
 //! past the flag check stops at once with exit 1, before any connection.
 
+#[path = "common/port.rs"]
+mod port;
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 const URI: &str = "s3://b/r";
 
@@ -89,6 +95,11 @@ fn cluster_accepts_its_flags() {
         "--admin-token-file", token.to_str().unwrap(),
         "--export", "10.0.0.5/32:rw,no_root_squash",
         "--export", "10.0.0.0/24:rw,root_squash",
+        "--client-ops-per-sec", "500",
+        "--client-mib-per-sec", "100",
+        "--file-mib-per-sec", "50.5",
+        "--file-max-writers", "10",
+        "--max-connections", "2",
         URI,
         "127.0.0.1:0",
     ];
@@ -96,6 +107,108 @@ fn cluster_accepts_its_flags() {
     let _ = std::fs::remove_file(&token);
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("AWS_ACCESS_KEY_ID"), "{err}");
+    let limits = "limits: client-ops/s 500, client-MiB/s 100, file-MiB/s 50.5, \
+                  writers per file 10, connections 2\n";
+    assert!(err.contains(limits), "{err}");
+}
+
+/// A limit the server cannot read ends the start, in both modes.
+#[test]
+fn a_bad_limit_is_refused() {
+    let rates = [
+        "--client-ops-per-sec",
+        "--client-mib-per-sec",
+        "--file-mib-per-sec",
+    ];
+    let counts = ["--file-max-writers", "--max-connections"];
+    let bad = |flag: &str, value: &str| {
+        for args in [
+            vec![flag, value, "/nonexistent/cow.img"],
+            vec!["--cluster", flag, value, URI],
+        ] {
+            let (code, err) = server(&args);
+            assert_eq!(code, Some(2), "{args:?}: {err}");
+            assert!(err.contains(&format!("error: {flag}")), "{args:?}: {err}");
+        }
+    };
+    for flag in rates.iter().chain(&counts) {
+        for value in ["", "-1", "nan", "inf", "ten", "--read-only"] {
+            bad(flag, value);
+        }
+        let (code, err) = server(&["/nonexistent/cow.img", flag]);
+        assert_eq!(code, Some(2), "{flag}: {err}");
+        assert!(err.contains(&format!("{flag} needs a number")), "{err}");
+    }
+    for flag in counts {
+        bad(flag, "1.5");
+    }
+}
+
+/// The real server: the values of the flags are not taken for the image or
+/// the address, and the connection limit is the one that was given.
+#[test]
+fn the_connection_limit_is_a_flag() {
+    let img = std::env::temp_dir().join(format!("p73-{}.img", std::process::id()));
+    let _ = std::fs::remove_file(&img);
+    churnfs_core::engine::Fs::format(&img, 4096)
+        .and_then(|mut fs| fs.commit())
+        .expect("format");
+    let port = port::free_port();
+    let nfs = format!("127.0.0.1:{port}");
+    #[rustfmt::skip]
+    let mut child = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
+        .args(["--max-connections", "1", "--max-connections", "2"])
+        .args(["--file-max-writers", "7", "--client-ops-per-sec", "0"])
+        .arg(&img)
+        .args(["--file-mib-per-sec", "9", &nfs, "--client-mib-per-sec", "8"])
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn churnfs-server");
+
+    let connect = |addr: &str| {
+        let start = Instant::now();
+        loop {
+            match TcpStream::connect(addr) {
+                Ok(s) => break s,
+                Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "{addr}: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let metrics = || {
+        let mut s = connect(&format!("127.0.0.1:{}", port + 1000));
+        s.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
+        let mut text = String::new();
+        s.read_to_string(&mut text).unwrap();
+        text
+    };
+    let wait_for = |line: &str| {
+        let start = Instant::now();
+        while !metrics().contains(line) {
+            assert!(start.elapsed() < Duration::from_secs(20), "{line}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let first = connect(&nfs);
+    let second = connect(&nfs);
+    wait_for("\nchurnfs_connections 2\n");
+    let mut third = connect(&nfs);
+    third
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    assert_eq!(third.read(&mut [0; 1]).unwrap_or(0), 0);
+    wait_for("\nchurnfs_connections_refused_total 1\n");
+    // One goes, and there is room again.
+    drop(first);
+    wait_for("\nchurnfs_connections 1\n");
+    let fourth = connect(&nfs);
+    wait_for("\nchurnfs_connections 2\n");
+    assert!(metrics().contains("\nchurnfs_connections_refused_total 1\n"));
+
+    drop((second, fourth));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&img);
 }
 
 #[test]
