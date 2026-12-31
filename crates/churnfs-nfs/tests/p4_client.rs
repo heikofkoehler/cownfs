@@ -12,7 +12,7 @@ use std::net::TcpStream;
 use churnfs_core::engine::{Fs, FTYPE_DIR, ROOT_INO};
 use churnfs_nfs::nfs4::{
     AttrMask, FileHandle, FATTR4_MODE, FATTR4_SIZE, FATTR4_TYPE, NF4DIR, NFS4_OK, OP_GETATTR,
-    OP_GETFH, OP_LOOKUP, OP_PUTFH, OP_READ, OP_READDIR,
+    OP_GETFH, OP_LOOKUP, OP_PUTFH, OP_READ, OP_READDIR, OP_READLINK,
 };
 use churnfs_nfs::nfs4::{NF4LNK, NF4REG};
 use churnfs_nfs::rpc::{self, RecordReader};
@@ -91,6 +91,10 @@ impl Ops {
         self.w.raw(&[0u8; 12]); // stateid other
         self.w.u64(offset);
         self.w.u32(count);
+        self.n += 1;
+    }
+    fn readlink(&mut self) {
+        self.w.u32(OP_READLINK);
         self.n += 1;
     }
     fn finish(self) -> Vec<u8> {
@@ -247,6 +251,7 @@ impl Client {
                         let data = r.opaque().unwrap().to_vec();
                         OpReply::Data(data)
                     }
+                    OP_READLINK => OpReply::Data(r.opaque().unwrap().to_vec()),
                     _ => OpReply::Ok,
                 }
             } else {
@@ -312,6 +317,17 @@ impl Client {
             }
         }
         out
+    }
+
+    fn readlink(&mut self, ino: u64) -> Vec<u8> {
+        let mut ops = Ops::new();
+        ops.putfh(&self.uuid, ino);
+        ops.readlink();
+        let res = self.call(ops.finish());
+        match &res[1] {
+            OpReply::Data(d) => d.clone(),
+            r => panic!("unexpected readlink reply {r:?}"),
+        }
     }
 }
 
@@ -379,7 +395,11 @@ fn ls_r(
             ls_r(client, child_ino, &path, manifest);
         } else {
             let (_, child_fh) = client.lookup_fh(dir_ino, e.name.as_slice());
-            let data = client.read(child_fh.unwrap().inode, size);
+            let ino = child_fh.unwrap().inode;
+            let data = match ftype {
+                NF4LNK => client.readlink(ino),
+                _ => client.read(ino, size),
+            };
             assert_eq!(&data, m_data, "data mismatch for {key}");
         }
         let _ = mode;
@@ -470,9 +490,9 @@ fn p4_readonly_gate() {
 
     ls_r(&mut client, ROOT_INO, "", &manifest);
 
-    // READ on a symlink returns its target (v4.0 behavior).
+    // READLINK returns the target of a symlink.
     let (_, fh) = client.lookup_fh(ROOT_INO, b"link");
-    let target = client.read(fh.unwrap().inode, 64);
+    let target = client.readlink(fh.unwrap().inode);
     assert_eq!(target, b"/sub/c.txt");
 
     // LOOKUP of a missing name -> NOENT.

@@ -227,7 +227,7 @@ fn remove_empty_dir() {
 }
 
 #[test]
-fn symlink_read_returns_target() {
+fn readlink_returns_target() {
     let srv = spawn_server(4096);
     let mut c = NfsClient::connect(&srv.addr);
     let mut ops = Ops::new();
@@ -239,14 +239,14 @@ fn symlink_read_returns_target() {
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, s.inode);
     ops.getattr(&[FATTR4_TYPE]);
-    ops.read(0, 64);
+    ops.readlink();
     let res = c.check_ok(b"readlink", ops);
     match &res[1] {
         Reply::Attrs(a) => assert_eq!(attr_u32(a, FATTR4_TYPE), NF4LNK),
         r => panic!("{r:?}"),
     }
     match &res[2] {
-        Reply::Read { data, .. } => assert_eq!(data, b"some/target/path"),
+        Reply::Link(target) => assert_eq!(target, b"some/target/path"),
         r => panic!("{r:?}"),
     }
 }
