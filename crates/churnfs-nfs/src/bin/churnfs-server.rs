@@ -969,8 +969,10 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     });
     // Clients reach a node by its address on the clients' network; the
     // node id resolves to it here (fs_locations carries no port: 2049).
-    // Empty if it does not resolve now.
-    let address_of = Arc::new(|n: &str| {
+    // Empty if it does not resolve now. IPv6 only if this node listens on
+    // it: the nodes of a cluster are set up alike.
+    let ipv6 = a.addr.starts_with('[');
+    let address_of = Arc::new(move |n: &str| {
         use std::net::ToSocketAddrs;
         let found: Vec<_> = (n, 2049)
             .to_socket_addrs()
@@ -979,7 +981,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         found
             .iter()
             .find(|s| s.is_ipv4())
-            .or(found.first())
+            .or(found.first().filter(|_| ipv6))
             .map(|s| s.ip().to_string())
             .unwrap_or_default()
     });
