@@ -1,7 +1,7 @@
 # Garbage Collection and Space Reclamation in churnfs
 
 **Status:** Design and Implementation Complete (P0–P7, P25)  
-**Modules:** `crates/churnfs-core/src/engine.rs`, `crates/churnfs-core/src/store.rs`, `crates/churnfs-core/src/bitmap.rs`
+**Modules:** `crates/churnfs-core/src/engine/`, `crates/churnfs-core/src/store.rs`, `crates/churnfs-core/src/bitmap.rs`
 
 ---
 
@@ -62,7 +62,7 @@ HAZARD (If freed immediately):
 
 1. When an extent or metadata node is freed, it is appended to `Shared::pending_free`:
    ```rust
-   // crates/churnfs-core/src/engine.rs
+   // crates/churnfs-core/src/engine/mod.rs
    fn free_block(&mut self, blk: u64) {
        if self.snapshot_pinned.contains(&blk) {
            // Guarded by snapshot (Tier 2)
@@ -165,7 +165,7 @@ Because file data extents do not store per-block reverse reference counts on dis
    - `rebuild_pinned()` recomputes the pinned set for all *remaining* snapshots.
    - `reclaim_pinned()` checks which blocks in `deleted_blocks` are no longer in `snapshot_pinned` AND no longer in the live extent tree:
      ```rust
-     // crates/churnfs-core/src/engine.rs
+     // crates/churnfs-core/src/engine/snapshots.rs
      for blk in deleted_blocks {
          if !self.snapshot_pinned.contains(&blk) && !live.contains(&blk) {
              self.shared.lock().unwrap().pending_free.push(blk);
@@ -219,7 +219,7 @@ flowchart TD
 ### 4.3 Code Implementation
 
 ```rust
-// crates/churnfs-core/src/engine.rs
+// crates/churnfs-core/src/engine/check.rs
 pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
     let mut reachable: HashSet<u64> = HashSet::new();
 

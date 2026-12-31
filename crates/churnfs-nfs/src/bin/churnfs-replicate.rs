@@ -234,7 +234,7 @@ fn do_send(
     {
         use churnfs_core::superblock::bitmap_crc_blocks;
         let cb = bitmap_crc_blocks(bitmap_blocks);
-        // Sidecar layout (engine.rs): sidecar_start = bitmap_start +
+        // Sidecar layout (engine/commit.rs): sidecar_start = bitmap_start +
         // 2*bblocks + slot*cb, where slot == active_slot for the active area.
         let sidecar_start = bitmap_start + 2 * bitmap_blocks + active_slot as u64 * cb;
         for b in sidecar_start..sidecar_start + cb {
