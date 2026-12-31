@@ -44,6 +44,9 @@ pub struct EtcdConfig {
     /// Key prefix for every log (default `churnfs`), so several clusters
     /// can share one etcd.
     pub prefix: String,
+    /// Where logs from before the rename may be: set only if `prefix` is
+    /// the default and nobody chose it.
+    pub old_prefix: Option<String>,
     pub timeout: Duration,
 }
 
@@ -63,6 +66,7 @@ impl EtcdConfig {
         Ok(Self {
             addr: addr.to_string(),
             prefix: prefix.trim_matches('/').to_string(),
+            old_prefix: None,
             timeout: Duration::from_secs(10),
         })
     }
@@ -71,35 +75,39 @@ impl EtcdConfig {
     pub fn from_env() -> io::Result<Option<Self>> {
         match std::env::var("CHURNFS_ETCD") {
             Ok(e) if !e.is_empty() => {
-                let prefix =
-                    std::env::var("CHURNFS_ETCD_PREFIX").unwrap_or_else(|_| DEFAULT_PREFIX.into());
-                Self::from_endpoint(&e, &prefix).map(Some)
+                let prefix = std::env::var("CHURNFS_ETCD_PREFIX").ok();
+                let mut cfg = Self::from_endpoint(&e, prefix.as_deref().unwrap_or(DEFAULT_PREFIX))?;
+                if prefix.is_none() {
+                    cfg.old_prefix = Some(OLD_DEFAULT_PREFIX.into());
+                }
+                Ok(Some(cfg))
             }
             _ => Ok(None),
         }
     }
 
-    /// Refuse (an error) if the logs lie under the prefix `old` and not
-    /// under this one: starting with empty logs would look like an empty
-    /// cluster, and a new volume could overwrite the old one's segments.
-    /// Checked for the whole prefix and for the logs of the cluster `root`
-    /// alone, because several clusters can share an etcd.
-    pub fn refuse_old_prefix(&self, old: &str, root: &str) -> io::Result<()> {
-        for dir in ["", root] {
-            let under = |prefix: &str| match dir {
-                "" => format!("{prefix}/"),
-                _ => format!("{prefix}/{dir}/"),
-            };
-            let (old_dir, new_dir) = (under(old), under(&self.prefix));
-            if self.holds_keys(&old_dir)? && !self.holds_keys(&new_dir)? {
-                return Err(io::Error::other(format!(
-                    "etcd {} holds logs under {old_dir} and none under {new_dir}: the \
-                     default prefix was {old} before the project was renamed. Set \
-                     CHURNFS_ETCD_PREFIX={old} to use these logs, or \
-                     CHURNFS_ETCD_PREFIX={} if this is a new cluster",
-                    self.addr, self.prefix
-                )));
-            }
+    /// Refuse (an error) if there are logs from before the rename under
+    /// `dir` (`""`: anywhere) and none under this prefix: starting with
+    /// empty logs would look like an empty cluster, and a new volume would
+    /// overwrite the old one's segments. Without an `old_prefix` nothing is
+    /// asked.
+    pub fn refuse_old_logs(&self, dir: &str) -> io::Result<()> {
+        let Some(old) = &self.old_prefix else {
+            return Ok(());
+        };
+        let under = |prefix: &str| match dir {
+            "" => format!("{prefix}/"),
+            _ => format!("{prefix}/{dir}/"),
+        };
+        let (old_dir, new_dir) = (under(old), under(&self.prefix));
+        if self.holds_keys(&old_dir)? && !self.holds_keys(&new_dir)? {
+            return Err(io::Error::other(format!(
+                "etcd {} holds logs under {old_dir} and none under {new_dir}: the \
+                 default prefix was {old} before the project was renamed. Set \
+                 CHURNFS_ETCD_PREFIX={old} to use these logs, or \
+                 CHURNFS_ETCD_PREFIX={} if this is a new cluster",
+                self.addr, self.prefix
+            )));
         }
         Ok(())
     }
@@ -225,14 +233,16 @@ fn prefix_end(p: &[u8]) -> Vec<u8> {
 /// A [`CasLog`] whose entries are etcd keys.
 pub struct EtcdCasLog {
     cfg: EtcdConfig,
+    dir: String,
     /// `<prefix>/<dir>/`
     base: String,
 }
 
 impl EtcdCasLog {
     pub fn new(cfg: EtcdConfig, dir: &str) -> Self {
-        let base = format!("{}/{}/", cfg.prefix, dir.trim_matches('/'));
-        Self { cfg, base }
+        let dir = dir.trim_matches('/').to_string();
+        let base = format!("{}/{dir}/", cfg.prefix);
+        Self { cfg, dir, base }
     }
 
     fn key(&self, gen: u64) -> String {
@@ -315,7 +325,13 @@ impl CasLog for EtcdCasLog {
     }
 
     fn head(&self, from: u64) -> io::Result<Option<(u64, Vec<u8>)>> {
-        Ok(self.range(from, Some(1), true)?.into_iter().next())
+        let head = self.range(from, Some(1), true)?.into_iter().next();
+        if head.is_none() && from == 0 {
+            // Every log is created after a look at its head, so no log
+            // gets a second beginning, whichever volume it belongs to.
+            self.cfg.refuse_old_logs(&self.dir)?;
+        }
+        Ok(head)
     }
 
     fn get(&self, gen: u64) -> io::Result<Option<Vec<u8>>> {
@@ -389,6 +405,17 @@ pub fn log_backend() -> Option<EtcdConfig> {
             }
         })
         .clone()
+}
+
+/// [`EtcdConfig::refuse_old_logs`] for the logs a program is about to
+/// open: fail before anything is written. Nothing without etcd.
+pub fn refuse_old_logs(dirs: &[&str]) -> io::Result<()> {
+    if let Some(cfg) = log_backend() {
+        for dir in dirs {
+            cfg.refuse_old_logs(dir)?;
+        }
+    }
+    Ok(())
 }
 
 /// The log at `dir`: in etcd if this process uses etcd, else objects

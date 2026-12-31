@@ -92,7 +92,10 @@ fn object_volume_tags() {
     for m in &manifests {
         assert_eq!(head(m), b"cowmfst1", "{m}");
     }
-    let segments = bucket.list_after(&keys.seg_root(), None).unwrap();
+    // Not the compacted copies a background thread may have made already:
+    // they have the sparse tag below.
+    let mut segments = bucket.list_after(&keys.seg_root(), None).unwrap();
+    segments.retain(|s| keys.parse_segment(s).is_some());
     assert!(!segments.is_empty());
     for s in &segments {
         // The tag is in the trailer, the last block or blocks.
@@ -267,9 +270,22 @@ fn workspace_bin(name: &str) -> String {
         .to_string()
 }
 
-/// An etcd that knows only range requests and holds one key under each of
-/// `prefixes`. `prefixes` are in base64, as they stand in a request.
-fn fake_etcd(prefixes: &'static [&'static str]) -> String {
+fn unb64(s: &str) -> Vec<u8> {
+    const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut out, mut acc, mut bits) = (vec![], 0u32, 0);
+    for c in s.trim_end_matches('=').bytes() {
+        acc = acc << 6 | ABC.iter().position(|&a| a == c).unwrap() as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
+/// An etcd that holds `keys` and only says whether a range is empty.
+fn fake_etcd(keys: &'static [&'static str]) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -285,9 +301,14 @@ fn fake_etcd(prefixes: &'static [&'static str]) -> String {
             let mut body = vec![0u8; len];
             r.read_exact(&mut body).unwrap();
             let body = String::from_utf8(body).unwrap();
-            let hit = prefixes
+            let field = |name: &str| {
+                let (_, v) = body.split_once(&format!("\"{name}\":\"")).unwrap();
+                unb64(v.split_once('"').unwrap().0)
+            };
+            let (from, to) = (field("key"), field("range_end"));
+            let hit = keys
                 .iter()
-                .any(|p| body.contains(&format!("\"key\":\"{p}")));
+                .any(|k| *from <= *k.as_bytes() && *k.as_bytes() < *to);
             let reply = if hit {
                 r#"{"kvs":[{"key":"eA=="}]}"#
             } else {
@@ -304,51 +325,106 @@ fn fake_etcd(prefixes: &'static [&'static str]) -> String {
     format!("http://{addr}")
 }
 
-const OLD_KEYS: &str = "Y293bmZz"; // "cownfs"
-const NEW_KEYS: &str = "Y2h1cm5m"; // "churnf"
+/// Run `bin` with its logs in the etcd at `etcd` and no store; its output
+/// (fsck reports on stdout). It must fail either way.
+fn run_with_etcd(etcd: &str, bin: &str, args: &[&str]) -> String {
+    let out = Command::new(bin)
+        .args(args)
+        .env("CHURNFS_ETCD", etcd)
+        .env_remove("CHURNFS_ETCD_PREFIX")
+        .env("AWS_ENDPOINT_URL", "http://127.0.0.1:1")
+        .env("AWS_ACCESS_KEY_ID", "k")
+        .env("AWS_SECRET_ACCESS_KEY", "s")
+        .output()
+        .unwrap();
+    let text = stderr(&out) + &String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{bin} {args:?}: {text}");
+    text
+}
+
+/// The program refuses, and says that the old logs are under `dir`.
+fn assert_refused(etcd: &str, bin: &str, args: &[&str], dir: &str) {
+    let text = run_with_etcd(etcd, bin, args);
+    assert!(
+        text.contains("Set CHURNFS_ETCD_PREFIX=cownfs")
+            && text.contains(&format!("holds logs under {dir} and none")),
+        "{bin} {args:?}: {text}"
+    );
+    // The e2e scripts take these words for success.
+    assert!(!text.contains("already exists"), "{text}");
+}
 
 #[test]
 fn old_etcd_prefix_is_refused() {
-    let etcd = fake_etcd(&[OLD_KEYS]);
+    let etcd = fake_etcd(&["cownfs/r/vol/v/manifest/1"]);
+    let server = env!("CARGO_BIN_EXE_churnfs-server");
     for (bin, args) in [
-        (env!("CARGO_BIN_EXE_churnfs-server"), vec!["s3://b/r/v"]),
-        (
-            env!("CARGO_BIN_EXE_churnfs-server"),
-            vec!["--cluster", "s3://b/r"],
-        ),
+        (server, vec!["s3://b/r/v"]),
+        (server, vec!["--cluster", "s3://b/r"]),
         (&workspace_bin("churnfs-mkfs"), vec!["s3://b/r/v"]),
         (&workspace_bin("churnfs-fsck"), vec!["s3://b/r/v"]),
     ] {
-        let out = Command::new(bin)
-            .args(&args)
-            .env("CHURNFS_ETCD", &etcd)
-            .env_remove("CHURNFS_ETCD_PREFIX")
-            .env("AWS_ENDPOINT_URL", "http://127.0.0.1:1")
-            .env("AWS_ACCESS_KEY_ID", "k")
-            .env("AWS_SECRET_ACCESS_KEY", "s")
-            .output()
-            .unwrap();
-        // fsck reports on stdout.
-        let err = stderr(&out) + &String::from_utf8_lossy(&out.stdout);
-        assert!(!out.status.success(), "{bin} {args:?}: {err}");
-        assert!(
-            err.contains("Set CHURNFS_ETCD_PREFIX=cownfs"),
-            "{bin} {args:?}: {err}"
-        );
+        assert_refused(&etcd, bin, &args, "cownfs/");
+    }
+}
+
+/// Other clusters on this etcd, and other volumes of this one, already use
+/// the new prefix; the logs these programs open are still the old ones.
+#[test]
+fn old_logs_beside_new_ones_are_refused() {
+    let server = env!("CARGO_BIN_EXE_churnfs-server");
+    let (mkfs, fsck) = (workspace_bin("churnfs-mkfs"), workspace_bin("churnfs-fsck"));
+
+    // No key root: the volume's directory is all that tells clusters apart.
+    let etcd = fake_etcd(&[
+        "cownfs/cluster/ctl/1",
+        "cownfs/cluster/ns/1",
+        "cownfs/vol/v/manifest/1",
+        "churnfs/other/vol/v/manifest/1",
+    ]);
+    let dir = "cownfs/vol/v/manifest/";
+    assert_refused(&etcd, server, &["s3://b/v"], dir);
+    assert_refused(&etcd, server, &["--read-only", "s3://b/v"], dir);
+    assert_refused(&etcd, &mkfs, &["s3://b/v"], dir);
+    assert_refused(&etcd, &fsck, &["s3://b/v"], dir);
+    let dir = "cownfs/cluster/ns/";
+    assert_refused(&etcd, server, &["--cluster", "s3://b"], dir);
+    assert_refused(&etcd, &mkfs, &["s3://b/w", "--junction", "w"], dir);
+
+    // A sibling volume was made under the new prefix.
+    let etcd = fake_etcd(&[
+        "cownfs/r/cluster/ctl/1",
+        "cownfs/r/vol/v1/manifest/1",
+        "churnfs/r/cluster/ns/1",
+        "churnfs/r/vol/v2/manifest/1",
+    ]);
+    let dir = "cownfs/r/vol/v1/manifest/";
+    assert_refused(&etcd, server, &["s3://b/r/v1"], dir);
+    assert_refused(&etcd, &mkfs, &["s3://b/r/v1"], dir);
+    assert_refused(&etcd, &fsck, &["s3://b/r/v1"], dir);
+    let split = ["s3://b/r/v3", "--split-from", "v1", "--path", "/d"];
+    assert_refused(&etcd, &mkfs, &split, dir);
+    let dir = "cownfs/r/cluster/ctl/";
+    assert_refused(&etcd, server, &["--cluster", "s3://b/r"], dir);
+    // The sibling itself, and a volume that never was, get past the check.
+    for vol in ["s3://b/r/v2", "s3://b/r/v3"] {
+        let text = run_with_etcd(&etcd, &fsck, &[vol]);
+        assert!(!text.contains("CHURNFS_ETCD_PREFIX"), "{vol}: {text}");
     }
 }
 
 #[test]
 fn new_etcd_prefix_is_accepted() {
-    let check = |held: &'static [&'static str]| {
-        EtcdConfig::from_endpoint(&fake_etcd(held), "churnfs")
-            .unwrap()
-            .refuse_old_prefix("cownfs", "r")
+    let check = |held: &'static [&'static str], old: Option<&str>| {
+        let mut cfg = EtcdConfig::from_endpoint(&fake_etcd(held), "churnfs").unwrap();
+        cfg.old_prefix = old.map(str::to_string);
+        cfg.refuse_old_logs("")
     };
-    check(&[]).unwrap();
-    check(&[NEW_KEYS]).unwrap();
-    check(&[OLD_KEYS, NEW_KEYS]).unwrap();
-    assert!(check(&[OLD_KEYS]).is_err());
-    // Both prefixes are in use, but this cluster's logs are in the old one.
-    assert!(check(&[OLD_KEYS, "Y2h1cm5mcy8="]).is_err());
+    let old = Some("cownfs");
+    check(&[], old).unwrap();
+    check(&["churnfs/r/1"], old).unwrap();
+    check(&["cownfs/r/1", "churnfs/r/1"], old).unwrap();
+    assert!(check(&["cownfs/r/1"], old).is_err());
+    // The operator chose the prefix.
+    check(&["cownfs/r/1"], None).unwrap();
 }

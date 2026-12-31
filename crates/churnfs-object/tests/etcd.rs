@@ -125,30 +125,63 @@ fn etcd_volume_lifecycle() {
     set_log_backend(None);
 }
 
-/// Logs under the default prefix from before the rename: refused until one
-/// is under the new prefix too, for the whole etcd and per cluster.
+/// Logs under the default prefix from before the rename: a log is refused
+/// until it is under the new prefix too, whatever else is there.
 #[test]
 fn etcd_refuses_logs_under_the_old_prefix() {
-    let Some(mut cfg) = etcd() else { return };
+    let Some(base) = etcd() else { return };
     let (old, new) = (fresh_dir("old"), fresh_dir("new"));
-    let log = |prefix: &str, dir: &str| {
-        let mut c = cfg.clone();
+    let log = |prefix: &str, old_prefix: Option<&str>, dir: &str| {
+        let mut c = base.clone();
         c.prefix = prefix.to_string();
+        c.old_prefix = old_prefix.map(str::to_string);
         EtcdCasLog::new(c, dir)
     };
-    let (old_a, new_a, new_b) = (log(&old, "a/m"), log(&new, "a/m"), log(&new, "b/m"));
+    let mut cfg = base.clone();
     cfg.prefix = new.clone();
+    cfg.old_prefix = Some(old.clone());
 
-    cfg.refuse_old_prefix(&old, "a").unwrap();
-    old_a.append(1, b"x").unwrap();
-    let e = cfg.refuse_old_prefix(&old, "a").unwrap_err().to_string();
-    assert!(e.contains(&format!("CHURNFS_ETCD_PREFIX={old} ")), "{e}");
-    assert!(cfg.refuse_old_prefix(&old, "").is_err());
+    for dir in ["", "a"] {
+        cfg.refuse_old_logs(dir).unwrap();
+    }
+    // Two volumes and a namespace, once under a root and once without one.
+    let old_dirs = [
+        "a/vol/v1/manifest",
+        "a/cluster/ns",
+        "vol/v1/manifest",
+        "cluster/ns",
+    ];
+    for dir in old_dirs {
+        log(&old, None, dir).append(1, b"x").unwrap();
+    }
+    for dir in ["", "a"] {
+        let e = cfg.refuse_old_logs(dir).unwrap_err().to_string();
+        assert!(e.contains(&format!("CHURNFS_ETCD_PREFIX={old} ")), "{e}");
+    }
 
-    // Another cluster has moved on; this one's logs are still the old ones.
-    new_b.append(1, b"x").unwrap();
-    assert!(cfg.refuse_old_prefix(&old, "a").is_err());
-    cfg.refuse_old_prefix(&old, "b").unwrap();
-    new_a.append(1, b"x").unwrap();
-    cfg.refuse_old_prefix(&old, "a").unwrap();
+    // Another cluster and a sibling volume have moved on; these logs have not.
+    for dir in ["b/vol/v1/manifest", "a/vol/v2/manifest"] {
+        log(&new, None, dir).append(1, b"x").unwrap();
+        log(&new, Some(&old), dir).head(0).unwrap().unwrap();
+    }
+    for dir in ["", "a", "b"] {
+        cfg.refuse_old_logs(dir).unwrap();
+    }
+    for dir in old_dirs {
+        assert!(cfg.refuse_old_logs(dir).is_err(), "{dir}");
+        // The log says so too: a cluster node opens volumes later on.
+        let e = log(&new, Some(&old), dir).head(0).unwrap_err();
+        assert!(e.to_string().contains("CHURNFS_ETCD_PREFIX="), "{e}");
+    }
+    // Neither here nor there: a new log.
+    let fresh = log(&new, Some(&old), "a/vol/v3/manifest");
+    assert!(fresh.head(0).unwrap().is_none());
+
+    // The operator chose the new prefix; from then on nothing is refused.
+    for dir in old_dirs {
+        log(&new, None, dir).append(1, b"y").unwrap();
+        cfg.refuse_old_logs(dir).unwrap();
+        let head = log(&new, Some(&old), dir).head(0).unwrap();
+        assert_eq!(head, Some((1, b"y".to_vec())));
+    }
 }
