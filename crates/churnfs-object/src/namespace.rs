@@ -328,13 +328,15 @@ impl ControlLog {
     }
 
     /// Assign `vol` to `node` (an operator's planned move), keeping the
-    /// controller. Retries on races.
+    /// controller. Retries on races. Fails before the first decision.
     pub fn reassign(&self, vol: &str, node: &str) -> io::Result<Control> {
         validate_id("volume id", vol)?;
         validate_id("node id", node)?;
         loop {
-            let head = self.head()?.unwrap_or_default();
-            let mut next = head.clone();
+            // An entry must name a controller, and there is none to keep.
+            let Some(mut next) = self.head()? else {
+                return Err(io::Error::other("no controller yet, try again later"));
+            };
             next.generation += 1;
             // One volume per node: whatever the target held is freed.
             next.assignments.retain(|_, n| n != node);

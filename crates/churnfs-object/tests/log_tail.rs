@@ -140,3 +140,18 @@ fn a_damaged_read_is_repeated() {
     assert_eq!(names(&ns), ["a"]);
     assert_eq!(ctl.head().unwrap(), Some(control(1, "n1")));
 }
+
+/// A move before the first decision has no controller to name. It must not
+/// write an entry that nobody can read.
+#[test]
+fn a_move_needs_a_controller() {
+    let (_, bucket) = store();
+    let ctl = ControlLog::new(Arc::clone(&bucket), ROOT).unwrap();
+    let e = ctl.reassign("vol-a", "n1").unwrap_err().to_string();
+    assert!(e.contains("no controller yet"), "{e}");
+    assert_eq!(ctl.head().unwrap(), None);
+    assert!(ctl.append(&control(1, "n1")).unwrap());
+    let c = ctl.reassign("vol-a", "n1").unwrap();
+    assert_eq!((c.generation, c.volume_of("n1")), (2, Some("vol-a")));
+    assert_eq!(ctl.head().unwrap(), Some(c));
+}
