@@ -10,8 +10,9 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use churnfs_object::metered::Handle;
 use churnfs_object::sparse_mem::SparseMemStore;
-use churnfs_object::{Bucket, MemObjectStore};
+use churnfs_object::{Bucket, MemObjectStore, MeteredBucket, StoreStats};
 
 /// A unique key root for this test run.
 pub fn unique_root(test: &str) -> String {
@@ -66,13 +67,21 @@ pub fn s3_bucket(_test: &str) -> Option<Arc<dyn Bucket>> {
     None
 }
 
-/// Run `f` with a bucket factory: on both in-memory stores (every "node"
-/// shares one store), then S3 (every node gets its own connection).
+/// Run `f` with a bucket factory: on both in-memory stores and on one with
+/// its calls counted (every "node" shares one store), then S3 (every node
+/// gets its own connection).
 pub fn on_each_store(test: &str, f: impl Fn(&(dyn Fn() -> Arc<dyn Bucket> + Sync), &str)) {
     let mem: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     f(&|| mem.clone(), &unique_root(test));
     let sparse: Arc<dyn Bucket> = Arc::new(SparseMemStore::new());
     f(&|| sparse.clone(), &unique_root(test));
+    // The counting wrapper must keep every promise of the store below it.
+    let metered: Arc<dyn Bucket> = Arc::new(MeteredBucket::new(
+        Arc::new(MemObjectStore::new()),
+        StoreStats::new(),
+        Handle::Data,
+    ));
+    f(&|| metered.clone(), &unique_root(test));
     if s3_bucket(test).is_some() {
         f(&|| s3_bucket(test).unwrap(), &unique_root(test));
     }

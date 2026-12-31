@@ -198,17 +198,30 @@ fn server_on_object_volume_is_fenced_by_takeover() {
     );
 
     // Node a serves the volume and commits a file.
-    let mut a = Server::start(&uri, "node-a");
+    let mut a = Server::start_with(&uri, "node-a", FAST);
     let mut ca = NfsClient::connect(&a.addr);
     let uuid = root_uuid(&mut ca);
     let data_a = pattern(1, 300_000);
     let ino_a = write_file(&mut ca, &uuid, b"from-a", &data_a);
     assert_eq!(ca.read_all(&uuid, ino_a, data_a.len() as u64), data_a);
 
-    // Restart of a: a takeover by the same node keeps the data.
+    // A second process as node-a: it is refused, and also one that is stopped
+    // while it still waits leaves the first one alone.
+    let mut second = Server::spawn(&uri, "node-a", FAST);
+    assert_eq!(second.wait_exit(20), Some(1), "two processes run as node-a");
+    let mut second = Server::spawn(&uri, "node-a", FAST);
+    std::thread::sleep(Duration::from_millis(300));
+    second.terminate();
+    second.child.wait().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(matches!(a.child.try_wait(), Ok(None)), "node-a has stopped");
+    assert_eq!(ca.read_all(&uuid, ino_a, data_a.len() as u64), data_a);
+
+    // Restart of a after a crash: once the first process has surely ended, the
+    // next one takes the volume over and keeps the data.
     drop(ca);
     drop(a);
-    a = Server::start(&uri, "node-a");
+    a = Server::start_with(&uri, "node-a", FAST);
     let mut ca = NfsClient::connect(&a.addr);
     assert_eq!(root_uuid(&mut ca), uuid, "uuid is the volume's");
     let ino = lookup_ino(&mut ca, &uuid, b"from-a");
@@ -424,10 +437,16 @@ fn standby_takes_over_after_the_owner_dies() {
 
 /// POST to the admin endpoint; (status line, body).
 fn admin_post(addr: &str, path: &str) -> String {
+    admin_request(addr, "POST", path)
+}
+
+fn admin_request(addr: &str, method: &str, path: &str) -> String {
     use std::io::{Read, Write};
     let mut s = TcpStream::connect(addr).expect("admin endpoint");
-    s.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n").as_bytes())
-        .unwrap();
+    s.write_all(
+        format!("{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+    )
+    .unwrap();
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);
     out
@@ -462,7 +481,39 @@ fn planned_move_to_a_standby() {
     let mut ca = NfsClient::connect(&a.addr);
     let uuid = root_uuid(&mut ca);
     let data = pattern(6, 90_000);
-    write_file(&mut ca, &uuid, b"moved", &data);
+    let ino = write_file(&mut ca, &uuid, b"moved", &data);
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ino);
+    ops.commit();
+    ca.check_ok(b"commit", ops);
+
+    // The binary counts the requests of both its connections to the store.
+    let text = admin_request(&admin, "GET", "/metrics");
+    let sum = |series: &str, label: &str| -> f64 {
+        let lines = text.lines();
+        let found = lines.filter(|l| l.starts_with(&format!("{series}{{")) && l.contains(label));
+        found
+            .map(|l| l.rsplit_once(' ').unwrap().1.parse::<f64>().unwrap())
+            .sum()
+    };
+    assert!(
+        sum("churnfs_volume_commits_total", "volume=\"vol1\"") >= 1.0,
+        "{text}"
+    );
+    for (series, label) in [
+        ("churnfs_volume_serving", "volume=\"vol1\""),
+        ("churnfs_volume_seconds_since_confirmed", "volume=\"vol1\""),
+        ("churnfs_s3_calls_total", "kind=\"manifest\""),
+        ("churnfs_s3_calls_total", "kind=\"heartbeat\""),
+        ("churnfs_s3_calls_total", "handle=\"liveness\""),
+        ("churnfs_s3_calls_total", "handle=\"data\""),
+        (
+            "churnfs_s3_bytes_total",
+            "direction=\"up\",kind=\"segment\"",
+        ),
+    ] {
+        assert!(sum(series, label) > 0.0, "{series} {label}\n{text}");
+    }
 
     let mut b = Server::spawn(&uri, "node-b", &slow);
     assert!(!b.wait_listening(2), "b took over from a live owner");

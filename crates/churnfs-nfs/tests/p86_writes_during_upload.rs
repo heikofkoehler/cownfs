@@ -359,6 +359,9 @@ fn metadata_changes_are_limited_during_an_upload() {
         assert_eq!(mkdir(&mut c, made + i), NFS4ERR_DELAY);
     }
     assert_eq!(mkdir(&mut c, made - 1), 0);
+    // The first one, 7 others, a WRITE and 39 more.
+    let refused = r.srv.shared.throttle.throttled()[4];
+    assert_eq!(refused, ("uncommitted", 48));
     // What changes nothing is answered.
     let mut ops = in_root();
     ops.open_nocreate(id, b"o", 1, b"f0");

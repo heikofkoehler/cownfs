@@ -157,6 +157,8 @@ How the pieces fit:
   volume off comes back as a fresh node.
 - **`--etcd`** sets `CHURNFS_ETCD=http://etcd:2379` and
   `CHURNFS_S3_CONDITIONAL=0` for `ns-init` and the namespace nodes.
+- **The node ID of a cluster or namespace node** is its hostname, unless
+  `CHURNFS_NODE_ID` is set. The other containers must find it under that name.
 - **One-off tools never run as a server's service.** A `compose run`
   container answers to its service's DNS name, so `run ... node-1` would
   make `node-1` resolve to two containers, and a client or a node building
@@ -234,8 +236,9 @@ Additional steps with `--object`:
    at least 40, `remove` the file, and wait for the count to return to within
    8 of the start with nothing pending or unreferenced. Counts come from the
    `segments:` line of `churnfs-fsck s3://...`.
-4. **Crash**: `kill -9` the owner 4 s into a `write`, start it again, verify
-   the tree, and wait until no unreferenced segments are left.
+4. **Crash**: `kill -9` the owner 4 s into a `write`, start it again (it waits
+   15 s before it serves), verify the tree, and wait until no unreferenced
+   segments are left.
 5. **Read replica**: start `churnfs-ro`, write a tree on the owner, and verify
    it through the replica (retried for up to 20 s).
 6. **Takeover and fencing**: start `churnfs-obj2` on the same volume with

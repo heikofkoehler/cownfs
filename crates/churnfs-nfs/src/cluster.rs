@@ -16,7 +16,7 @@
 //!
 //! A round makes no request for a volume this node does not own. Who
 //! serves such a volume is looked up when a client asks
-//! ([`Owners`]).
+//! ([`Owners`]), and so is the address of the node that serves it.
 //!
 //! A node that hands its volume off or finds it fenced is done
 //! ([`AgentEvent::Released`], [`AgentEvent::Fenced`]); the server
@@ -28,9 +28,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
-use churnfs_object::namespace::{
-    AddressOf, Control, ControlLog, Controller, MembersTable, NamespaceLog,
-};
+use churnfs_object::namespace::{Control, ControlLog, Controller, MembersTable, NamespaceLog};
 use churnfs_object::{
     Bucket, GcPolicy, LivenessPolicy, ManifestLog, NodeLease, ObjectVolume, VolumeKeys,
 };
@@ -53,9 +51,11 @@ pub struct ClusterConfig {
     pub gc: Option<GcPolicy>,
     /// Grace period after taking a volume over (RFC 7530 §8.4).
     pub grace: Duration,
-    /// How clients reach a node, by node id (for `fs_locations`), empty if
-    /// that is not known now. Only the controller asks.
-    pub address_of: AddressOf,
+    /// How clients reach another node, by node id (for `fs_locations`). Empty
+    /// if that is not known now: never the bare node id then, which clients
+    /// may not resolve either. May block. Never asked for this node: a
+    /// machine's own name often leads to an address only it can reach.
+    pub address_of: Arc<dyn Fn(&str) -> String + Send + Sync>,
 }
 
 /// What the agent reports to its host.
@@ -71,6 +71,8 @@ pub enum AgentEvent {
     Released { volume: String, to: String },
     /// Another node took `volume` over: stop serving and exit.
     Fenced { volume: String },
+    /// Another process runs as this node: stop serving and exit.
+    Replaced,
     /// Something to log.
     Note(String),
 }
@@ -170,7 +172,7 @@ fn trim_logs(
         })
 }
 
-/// How this node finds out who serves a volume.
+/// How this node finds out who serves a volume, and where.
 fn owners(
     cfg: &ClusterConfig,
     members: &Arc<MembersTable>,
@@ -178,6 +180,8 @@ fn owners(
 ) -> Owners {
     let (bucket, root) = (Arc::clone(&cfg.bucket), cfg.root.clone());
     let events = Arc::clone(events);
+    let note = move |m: String| events(AgentEvent::Note(m));
+    let find_note = note.clone();
     let noted = Mutex::new(None::<Instant>);
     let find = move |vol: &str, from: u64| {
         let found = VolumeKeys::new(&root, vol)
@@ -187,25 +191,26 @@ fn owners(
             let mut noted = noted.lock().unwrap();
             if noted.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
                 *noted = Some(Instant::now());
-                events(AgentEvent::Note(format!(
-                    "volume {vol}: cannot find out who serves it: {e}"
-                )));
+                find_note(format!("volume {vol}: cannot find out who serves it: {e}"));
             }
         }
         Ok(found?.map(|m| (m.generation, m.successor.unwrap_or(m.owner))))
     };
     let (members, me) = (Arc::clone(members), cfg.node.clone());
-    let address = move |node: &str| {
+    let session = move |node: &str| {
         // Never refer clients to ourselves: what is ours is in the slots, or
         // about to be.
         if node == me {
             return None;
         }
-        Some(members.get()?.get(node)?.address.clone())
+        Some(members.get()?.get(node)?.session)
     };
+    let address_of = Arc::clone(&cfg.address_of);
     Owners::new(
         find,
-        address,
+        session,
+        move |node| address_of(node),
+        note,
         cfg.liveness.stale_after / 2,
         cfg.liveness.interval,
     )
@@ -258,7 +263,6 @@ impl ClusterAgent {
             &cfg.root,
             &cfg.node,
             cfg.liveness.clone(),
-            Arc::clone(&cfg.address_of),
         );
         shared.cluster = Some(Arc::clone(&view));
         // The placeholder. From now on the node serves what it acquires.
@@ -351,6 +355,17 @@ impl ClusterAgent {
                 self.released(&o.volume, &o.slot, &o.sink);
                 return Ok(());
             }
+        }
+        // Before `is_fenced`, which it implies.
+        if self.lease.is_replaced() {
+            if let Some(o) = self.owned.lock().unwrap().as_ref() {
+                self.close(&o.slot);
+            }
+            self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+            (self.events)(AgentEvent::Replaced);
+            return Ok(());
+        }
+        if let Some(o) = self.owned.lock().unwrap().as_ref() {
             if o.sink.is_fenced() {
                 let volume = o.volume.clone();
                 self.finish(&o.slot, AgentEvent::Fenced { volume });
@@ -546,18 +561,10 @@ impl ClusterAgent {
             slot,
             sink,
         });
-        let why = match why {
-            churnfs_object::liveness::Free::Ours => "restart",
-            churnfs_object::liveness::Free::Successor => "planned move",
-            churnfs_object::liveness::Free::NoHeartbeat => "owner never beat",
-            churnfs_object::liveness::Free::Stopped => "owner stopped",
-            churnfs_object::liveness::Free::Stale => "owner's heartbeat went still",
-            churnfs_object::liveness::Free::NotHeld => "owner restarted without it",
-        };
         (self.events)(AgentEvent::Acquired {
             volume: vol.to_string(),
             name: name.to_string(),
-            why: why.to_string(),
+            why: why.reason().to_string(),
         });
         Ok(())
     }
@@ -646,9 +653,13 @@ impl ClusterAgent {
 
     /// Stop serving `slot` for good. The gate first: a request that still
     /// holds the slot gets NFS4ERR_DELAY at its next operation.
-    fn finish(&self, slot: &VolumeSlot, ev: AgentEvent) {
+    fn close(&self, slot: &VolumeSlot) {
         slot.close_gate();
         self.shared.slots.remove(&slot.uuid());
+    }
+
+    fn finish(&self, slot: &VolumeSlot, ev: AgentEvent) {
+        self.close(slot);
         self.done.store(true, std::sync::atomic::Ordering::SeqCst);
         (self.events)(ev);
     }

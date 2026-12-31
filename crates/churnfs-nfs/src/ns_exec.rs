@@ -18,7 +18,8 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
@@ -54,26 +55,38 @@ pub struct ClusterView {
 /// manifest there.
 type Find = dyn Fn(&str, u64) -> io::Result<Option<(u64, String)>> + Send + Sync;
 
-/// The address of a node, or None if clients must not be sent there.
-type Address = dyn Fn(&str) -> Option<String> + Send + Sync;
+/// The session of a node, or None if clients must not be sent there: it is not
+/// in the table of nodes, or it is this one.
+type SessionOf = dyn Fn(&str) -> Option<u64> + Send + Sync;
+
+/// The address of a node, empty if it cannot be found out now. May block.
+type AddressOf = dyn Fn(&str) -> String + Send + Sync;
+
+/// A node that serves a volume, and its session.
+type Owner = (String, u64);
 
 /// Finds out where a volume is served, when a client asks, and remembers it
-/// for a short time.
+/// for a short time. The address of the node is looked up here too, because
+/// other machines may see another one, above all the node itself.
 ///
 /// Every answer is a hint. The node a client is sent to refers it on if it
 /// does not serve the volume, and whether a node may serve is decided by its
 /// own checks of the manifest log, which never look here. So an old answer
 /// costs a client one more referral or a delay.
 ///
-/// The request to the store is made by a thread, and the caller waits for it
-/// only briefly: all requests of a client share a connection and are answered
-/// in order, those for a volume served here included.
+/// A thread asks the store and then the name service, and the caller waits for
+/// it only briefly: all requests of a client share a connection and are
+/// answered in order, those for a volume served here included. A name service
+/// that hangs holds one thread for each node, and none that asks the store.
 pub struct Owners {
     find: Box<Find>,
-    address: Box<Address>,
-    /// How long an answer is used.
+    session: Box<SessionOf>,
+    address_of: Box<AddressOf>,
+    note: Box<dyn Fn(String) + Send + Sync>,
+    /// How long an answer of the store is used.
     fresh: Duration,
-    /// The same for an answer that names nobody clients can be sent to.
+    /// The same for an answer that names nobody clients can be sent to, and
+    /// the least time between two look-ups of an unknown address.
     retry: Duration,
     state: Mutex<Remembered>,
     /// A look-up has ended.
@@ -83,8 +96,11 @@ pub struct Owners {
 #[derive(Default)]
 struct Remembered {
     volumes: HashMap<[u8; 16], Known>,
-    /// Look-ups under way.
+    /// Look-ups in the store under way.
     running: usize,
+    nodes: HashMap<String, Address>,
+    /// Look-ups of addresses under way.
+    resolving: usize,
 }
 
 /// What is known about one volume.
@@ -101,25 +117,46 @@ struct Known {
     running: Option<Instant>,
 }
 
-/// How long a request waits for a look-up that has just been started.
+/// What is known about the address of a node.
+struct Address {
+    /// The session of the node it was looked up for.
+    session: u64,
+    /// The last one that was found for this session.
+    address: Option<String>,
+    /// When to look it up again.
+    due: Instant,
+    /// Since when a look-up is under way.
+    running: Option<Instant>,
+    /// When a failed look-up was last reported.
+    noted: Option<Instant>,
+}
+
+/// How long an address is used before a request has it looked up again.
+const ADDRESS_FRESH: Duration = Duration::from_secs(60);
+
+/// How long a request waits for look-ups that have just been started.
 const LOOKUP_WAIT: Duration = Duration::from_secs(1);
 
-/// Look-ups under way at once, in all.
+/// Look-ups under way at once: so many in the store, and so many of addresses.
 const MAX_LOOKUPS: usize = 32;
 
-/// Volumes remembered at once.
+/// Volumes, and nodes, remembered at once.
 const MAX_REMEMBERED: usize = 10_000;
 
 impl Owners {
     pub fn new(
         find: impl Fn(&str, u64) -> io::Result<Option<(u64, String)>> + Send + Sync + 'static,
-        address: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+        session: impl Fn(&str) -> Option<u64> + Send + Sync + 'static,
+        address_of: impl Fn(&str) -> String + Send + Sync + 'static,
+        note: impl Fn(String) + Send + Sync + 'static,
         fresh: Duration,
         retry: Duration,
     ) -> Self {
         Self {
             find: Box::new(find),
-            address: Box::new(address),
+            session: Box::new(session),
+            address_of: Box::new(address_of),
+            note: Box::new(note),
             fresh,
             retry,
             state: Mutex::default(),
@@ -127,48 +164,82 @@ impl Owners {
         }
     }
 
-    /// What is remembered about a volume, not older than `max_age`. None: it
-    /// has to be looked up. Some(None): nobody to send clients to for now.
-    fn recall(&self, known: Option<&Known>, max_age: Duration) -> Option<Option<String>> {
-        let known = known?;
+    /// Who serves a volume by what is remembered, not older than `max_age`.
+    /// None: it has to be looked up. Some(None): nobody to send clients to
+    /// for now.
+    fn recall(
+        &self,
+        state: &Remembered,
+        uuid: &[u8; 16],
+        max_age: Duration,
+    ) -> Option<Option<Owner>> {
+        let known = state.volumes.get(uuid)?;
         let age = known.asked?.elapsed();
-        // Asked every time: the node may have left the table meanwhile.
-        let address = known.node.as_deref().and_then(|n| (self.address)(n));
-        let keep = match address {
+        // Asked every time: the node may have left the table meanwhile, or
+        // started again.
+        let owner = known.node.as_ref();
+        let owner = owner.and_then(|n| Some((n.clone(), (self.session)(n)?)));
+        let keep = match owner {
             Some(_) => max_age,
             None => self.retry,
         };
-        (age < keep).then_some(address)
+        (age < keep).then_some(owner)
     }
 
     /// The address remembered for `j`, without a request.
     fn remembered(&self, j: &NsJunction) -> Option<String> {
         let state = self.state.lock().unwrap();
-        self.recall(state.volumes.get(&j.uuid), self.fresh * 2)?
+        let owner = self.recall(&state, &j.uuid, self.fresh * 2)??;
+        state.address(&owner)?.address.clone()
     }
 
-    /// The address where `j` is served, by an answer not older than
-    /// `max_age`. None: nobody serves it, or the store did not answer in time.
+    /// The address where `j` is served, by an answer of the store not older
+    /// than `max_age`. None: nobody serves it, or an answer did not come in
+    /// time.
     fn locate(self: &Arc<Self>, j: &NsJunction, max_age: Duration) -> Option<String> {
+        let mut until = Instant::now() + LOOKUP_WAIT;
         let mut state = self.state.lock().unwrap();
-        let known = state.volumes.get(&j.uuid);
-        if let Some(address) = self.recall(known, max_age) {
-            return address;
-        }
-        let since = match known.and_then(|k| k.running) {
-            Some(since) => since,
-            None => self.start(&mut state, j)?,
-        };
-        // Counted from its start: a store that hangs holds up a connection
-        // once, not at every retry of the client.
-        let left = LOOKUP_WAIT.saturating_sub(since.elapsed());
-        let (state, _) = self
-            .arrived
-            .wait_timeout_while(state, left, |s| {
+        let mut owner = self.recall(&state, &j.uuid, max_age);
+        if owner.is_none() {
+            let since = match state.volumes.get(&j.uuid).and_then(|k| k.running) {
+                Some(since) => since,
+                None => self.start(&mut state, j)?,
+            };
+            // Counted from its start: a store that hangs holds up a connection
+            // once, not at every retry of the client.
+            until = until.min(since + LOOKUP_WAIT);
+            state = self.wait(state, until, |s| {
                 s.volumes.get(&j.uuid).is_some_and(|k| k.running.is_some())
-            })
-            .unwrap();
-        self.recall(state.volumes.get(&j.uuid), max_age)?
+            });
+            owner = self.recall(&state, &j.uuid, max_age);
+        }
+        let owner = owner??;
+        self.start_address(&mut state, &owner);
+        let known = state.address(&owner)?;
+        if known.address.is_some() {
+            // Good for this session. If it is being looked up again, the next
+            // requests get the new one.
+            return known.address.clone();
+        }
+        if let Some(since) = known.running {
+            // The same for a name service that hangs.
+            until = until.min(since + LOOKUP_WAIT);
+            state = self.wait(state, until, |s| {
+                s.address(&owner).is_some_and(|a| a.running.is_some())
+            });
+        }
+        state.address(&owner)?.address.clone()
+    }
+
+    fn wait<'a>(
+        &self,
+        state: MutexGuard<'a, Remembered>,
+        until: Instant,
+        running: impl Fn(&Remembered) -> bool,
+    ) -> MutexGuard<'a, Remembered> {
+        let left = until.saturating_duration_since(Instant::now());
+        let waited = self.arrived.wait_timeout_while(state, left, |s| running(s));
+        waited.unwrap().0
     }
 
     /// Start a look-up. None if there are too many.
@@ -190,48 +261,131 @@ impl Owners {
         let (me, volume, uuid) = (Arc::clone(self), j.volume.clone(), j.uuid);
         std::thread::Builder::new()
             .name("find-owner".into())
-            .spawn(move || {
-                let mut lookup = Lookup {
-                    owners: &me,
-                    uuid,
-                    found: None,
-                };
-                let asked = Instant::now();
-                let found = match (me.find)(&volume, from) {
-                    // Another volume of that name, or a log that was restored.
-                    Ok(None) if from > 0 => (me.find)(&volume, 0),
-                    r => r,
-                };
-                lookup.found = found.ok().map(|f| (asked, f));
-            })
+            .spawn(move || me.look_up(&volume, uuid, from))
             .ok()?;
         known.running = Some(since);
         state.running += 1;
         Some(since)
     }
-}
 
-/// A look-up under way. Dropping it ends it, also after a panic.
-struct Lookup<'a> {
-    owners: &'a Owners,
-    uuid: [u8; 16],
-    /// When it was asked and the answer. None: no answer.
-    found: Option<(Instant, Option<(u64, String)>)>,
-}
-
-impl Drop for Lookup<'_> {
-    fn drop(&mut self) {
-        let mut state = self.owners.state.lock().unwrap();
+    /// A look-up: ask the store who serves the volume, and then for the address
+    /// of that node if need be.
+    fn look_up(&self, volume: &str, uuid: [u8; 16], from: u64) {
+        let asked = Instant::now();
+        // A panic is an answer that did not come.
+        let found = catch_unwind(AssertUnwindSafe(|| match (self.find)(volume, from) {
+            // Another volume of that name, or a log that was restored.
+            Ok(None) if from > 0 => (self.find)(volume, 0),
+            r => r,
+        }));
+        let mut state = self.state.lock().unwrap();
         state.running -= 1;
-        let known = state.volumes.entry(self.uuid).or_default();
+        let known = state.volumes.entry(uuid).or_default();
         known.running = None;
-        if let Some((asked, found)) = self.found.take() {
+        if let Ok(Ok(found)) = found {
             let (generation, node) = found.map_or((0, None), |(g, n)| (g, Some(n)));
             known.generation = generation;
             known.node = node;
             known.asked = Some(asked);
         }
-        self.owners.arrived.notify_all();
+        let owner = self.recall(&state, &uuid, self.fresh).flatten();
+        let owner = owner.filter(|o| self.claim_address(&mut state, o));
+        self.arrived.notify_all();
+        drop(state);
+        if let Some(owner) = owner {
+            self.look_up_address(&owner);
+        }
+    }
+
+    /// Start to look up the address of `owner` if it is due.
+    fn start_address(self: &Arc<Self>, state: &mut Remembered, owner: &Owner) {
+        if !self.claim_address(state, owner) {
+            return;
+        }
+        let (me, asked) = (Arc::clone(self), owner.clone());
+        let started = std::thread::Builder::new()
+            .name("find-address".into())
+            .spawn(move || me.look_up_address(&asked));
+        if started.is_err() {
+            state.resolving -= 1;
+            if let Some(a) = state.nodes.get_mut(&owner.0) {
+                a.running = None;
+            }
+        }
+    }
+
+    /// Is the address of `owner` to be looked up now? Then the caller must do
+    /// it. Never two at once for a session: every later one would hang too.
+    fn claim_address(&self, state: &mut Remembered, owner: &Owner) -> bool {
+        let now = Instant::now();
+        let last = state.address(owner);
+        if last.is_some_and(|a| a.running.is_some() || a.due > now)
+            || state.resolving >= MAX_LOOKUPS
+        {
+            return false;
+        }
+        if state.nodes.len() >= MAX_REMEMBERED {
+            state.nodes.retain(|n, _| (self.session)(n).is_some());
+        }
+        let (node, session) = owner;
+        let a = state.nodes.entry(node.clone()).or_insert(Address {
+            session: *session,
+            address: None,
+            due: now,
+            running: None,
+            noted: None,
+        });
+        if a.session != *session {
+            // It has started again, perhaps elsewhere.
+            a.session = *session;
+            a.address = None;
+        }
+        a.running = Some(now);
+        state.resolving += 1;
+        true
+    }
+
+    fn look_up_address(&self, owner: &Owner) {
+        let (node, session) = owner;
+        let start = Instant::now();
+        let found = catch_unwind(AssertUnwindSafe(|| (self.address_of)(node))).unwrap_or_default();
+        let end = Instant::now();
+        let mut note = None;
+        let mut state = self.state.lock().unwrap();
+        state.resolving -= 1;
+        // Not for a node that has started again meanwhile.
+        if let Some(a) = state.nodes.get_mut(node).filter(|a| a.session == *session) {
+            a.running = None;
+            if !found.is_empty() {
+                a.address = Some(found);
+            } else if a.noted.is_none_or(|t| t.elapsed() >= ADDRESS_FRESH) {
+                a.noted = Some(end);
+                let then = match &a.address {
+                    Some(last) => format!("{last} stays in use"),
+                    None => "no client is sent there".to_string(),
+                };
+                note = Some(format!("node {node}: no usable address found; {then}"));
+            }
+            // The name of a new node may resolve a moment later. A name service
+            // that takes long to fail is not asked all the time.
+            a.due = end
+                + match a.address {
+                    Some(_) => ADDRESS_FRESH,
+                    None => (end - start).max(self.retry).min(ADDRESS_FRESH),
+                };
+        }
+        self.arrived.notify_all();
+        drop(state);
+        if let Some(m) = note {
+            (self.note)(m);
+        }
+    }
+}
+
+impl Remembered {
+    /// What is known about the address of a node, for its session only.
+    fn address(&self, (node, session): &Owner) -> Option<&Address> {
+        self.nodes.get(node).filter(|a| a.session == *session)
     }
 }
 
@@ -704,5 +858,288 @@ impl Session {
         w.u32(0);
         w.bool(eof);
         OpResult::ok(OP_READDIR, w.into_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    const FRESH: Duration = Duration::from_secs(20);
+    const RETRY: Duration = Duration::from_millis(50);
+
+    /// A cluster as one node sees it. Node `n` serves the volumes `n/...`.
+    #[derive(Default)]
+    struct World {
+        /// The table of nodes.
+        sessions: Mutex<HashMap<String, u64>>,
+        /// The names that resolve.
+        names: Mutex<HashMap<String, String>>,
+        /// The names at which the name service hangs. `n=a`: only look-ups
+        /// of `n` that will answer `a`.
+        hung: Mutex<HashSet<String>>,
+        freed: Condvar,
+        /// Every name that was looked up.
+        asked: Mutex<Vec<String>>,
+        notes: Mutex<Vec<String>>,
+    }
+
+    impl World {
+        fn new(nodes: &[(&str, &str)]) -> (Arc<Self>, Arc<Owners>) {
+            let w = Arc::new(Self::default());
+            for (n, address) in nodes {
+                w.start(n, 1);
+                w.name(n, address);
+            }
+            let find = |vol: &str, _| Ok(Some((1, vol.split('/').next().unwrap().to_string())));
+            let (s, r, n) = (Arc::clone(&w), Arc::clone(&w), Arc::clone(&w));
+            let session = move |node: &str| s.sessions.lock().unwrap().get(node).copied();
+            let resolve = move |node: &str| r.resolve(node);
+            let note = move |m| n.notes.lock().unwrap().push(m);
+            let owners = Owners::new(find, session, resolve, note, FRESH, RETRY);
+            (w, Arc::new(owners))
+        }
+
+        /// `node` is in the table with this session.
+        fn start(&self, node: &str, session: u64) {
+            self.sessions.lock().unwrap().insert(node.into(), session);
+        }
+
+        /// The name of `node` resolves to `address`, or not if that is empty.
+        fn name(&self, node: &str, address: &str) {
+            let mut names = self.names.lock().unwrap();
+            names.insert(node.into(), address.into());
+        }
+
+        fn hang(&self, nodes: &[&str]) {
+            *self.hung.lock().unwrap() = nodes.iter().map(|n| n.to_string()).collect();
+            self.freed.notify_all();
+        }
+
+        fn resolve(&self, node: &str) -> String {
+            self.asked.lock().unwrap().push(node.into());
+            // What the name service knew when it was asked.
+            let found = self.names.lock().unwrap().get(node).cloned();
+            let found = found.unwrap_or_default();
+            let hung = self.hung.lock().unwrap();
+            let one = format!("{node}={found}");
+            let hangs = |h: &mut HashSet<String>| h.contains(node) || h.contains(&one);
+            drop(self.freed.wait_while(hung, hangs).unwrap());
+            found
+        }
+
+        fn asked(&self, node: &str) -> usize {
+            let asked = self.asked.lock().unwrap();
+            asked.iter().filter(|n| *n == node).count()
+        }
+
+        /// Wait until `node` was looked up `n` times, and no more often.
+        fn wait_asked(&self, node: &str, n: usize) {
+            let start = Instant::now();
+            while self.asked(node) < n && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(self.asked(node), n);
+        }
+    }
+
+    fn ask(owners: &Arc<Owners>, volume: &str) -> Option<String> {
+        let mut uuid = [0; 16];
+        uuid[..volume.len()].copy_from_slice(volume.as_bytes());
+        let j = NsJunction {
+            name: volume.into(),
+            volume: volume.into(),
+            uuid,
+        };
+        owners.locate(&j, FRESH)
+    }
+
+    /// Ask until the answer is `want`, or for much longer than `RETRY`.
+    fn ask_until(owners: &Arc<Owners>, volume: &str, want: &str) {
+        let start = Instant::now();
+        while ask(owners, volume).as_deref() != Some(want) {
+            assert!(start.elapsed() < Duration::from_secs(10), "never {want}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Wait until no address is being looked up.
+    fn settle(owners: &Owners) {
+        while owners.state.lock().unwrap().resolving > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The addresses found so far are a minute old.
+    fn expire(owners: &Owners) {
+        for a in owners.state.lock().unwrap().nodes.values_mut() {
+            a.due = Instant::now();
+        }
+    }
+
+    #[test]
+    fn a_name_that_resolves_later() {
+        let (w, owners) = World::new(&[("n2", "")]);
+        for _ in 0..3 {
+            assert_eq!(ask(&owners, "n2/a"), None, "clients wait for n2");
+            // Not asked again at every retry of a client.
+            assert_eq!(ask(&owners, "n2/a"), None);
+            std::thread::sleep(RETRY * 2);
+        }
+        let asked = w.asked("n2");
+        assert!((2..=6).contains(&asked), "{asked}");
+        let notes = w.notes.lock().unwrap().clone();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("node n2: no usable address"));
+        w.name("n2", "10.0.0.2");
+        ask_until(&owners, "n2/a", "10.0.0.2");
+        // Found, it is not looked up for every request or volume.
+        let asked = w.asked("n2");
+        for v in ["n2/a", "n2/b", "n2/c"] {
+            assert_eq!(ask(&owners, v).as_deref(), Some("10.0.0.2"));
+        }
+        assert_eq!(w.asked("n2"), asked);
+    }
+
+    /// The name service fails for a while. An address stays in use for the
+    /// session it was found for, and for no other.
+    #[test]
+    fn an_address_outlives_a_failed_look_up() {
+        let (w, owners) = World::new(&[("n2", "10.0.0.2")]);
+        assert_eq!(ask(&owners, "n2/a").as_deref(), Some("10.0.0.2"));
+        w.name("n2", "");
+        for i in 1..=2 {
+            expire(&owners);
+            assert_eq!(ask(&owners, "n2/a").as_deref(), Some("10.0.0.2"));
+            settle(&owners);
+            assert_eq!(w.asked("n2"), 1 + i);
+        }
+        let start = Instant::now();
+        while w.notes.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let notes = w.notes.lock().unwrap().clone();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("10.0.0.2 stays in use"));
+        // It has moved, and the name works again.
+        w.name("n2", "10.0.0.3");
+        expire(&owners);
+        ask_until(&owners, "n2/a", "10.0.0.3");
+
+        // The node starts again elsewhere: looked up at once.
+        w.name("n2", "10.0.0.4");
+        assert_eq!(ask(&owners, "n2/a").as_deref(), Some("10.0.0.3"));
+        w.start("n2", 2);
+        assert_eq!(ask(&owners, "n2/a").as_deref(), Some("10.0.0.4"));
+        // And again, and nobody knows where.
+        w.name("n2", "");
+        w.start("n2", 3);
+        assert_eq!(ask(&owners, "n2/a"), None);
+        assert_eq!(w.notes.lock().unwrap().len(), 1, "once a minute");
+    }
+
+    /// The name service hangs for some nodes. It costs a connection a second
+    /// once, and the other nodes nothing.
+    #[test]
+    fn a_name_service_that_hangs() {
+        let (w, owners) = World::new(&[("n2", ""), ("n3", "10.0.0.3"), ("n4", "10.0.0.4")]);
+        assert_eq!(ask(&owners, "n3/a").as_deref(), Some("10.0.0.3"));
+        w.hang(&["n2", "n3"]);
+        let start = Instant::now();
+        assert_eq!(ask(&owners, "n2/a"), None);
+        let first = start.elapsed();
+        assert!(first >= LOOKUP_WAIT / 2 && first < LOOKUP_WAIT * 3);
+
+        // More volumes of n2 than there may be look-ups. Each is only asked of
+        // the store.
+        let start = Instant::now();
+        for i in 0..MAX_LOOKUPS * 2 {
+            assert_eq!(ask(&owners, &format!("n2/{i}")), None);
+        }
+        assert_eq!(ask(&owners, "n4/a").as_deref(), Some("10.0.0.4"));
+        assert_eq!(ask(&owners, "n3/b").as_deref(), Some("10.0.0.3"));
+        assert!(start.elapsed() < LOOKUP_WAIT, "{:?}", start.elapsed());
+        assert_eq!(w.asked("n2"), 1);
+
+        // A known address stays in use while its repeat hangs, and nobody
+        // waits.
+        expire(&owners);
+        let start = Instant::now();
+        for v in ["n3/a", "n3/b", "n3/c"] {
+            assert_eq!(ask(&owners, v).as_deref(), Some("10.0.0.3"));
+        }
+        assert!(start.elapsed() < LOOKUP_WAIT / 2, "{:?}", start.elapsed());
+        w.wait_asked("n3", 2);
+
+        // n2 starts again while a look-up hangs. The one for its new session
+        // does not wait for it, and the answer of the old one does not count.
+        w.name("n2", "10.0.0.2");
+        w.hang(&["n3"]);
+        ask_until(&owners, "n2/a", "10.0.0.2");
+        w.hang(&["n2", "n3"]);
+        expire(&owners);
+        let asked = w.asked("n2");
+        assert_eq!(ask(&owners, "n2/a").as_deref(), Some("10.0.0.2"));
+        w.wait_asked("n2", asked + 1);
+        w.name("n2", "10.0.0.5");
+        w.start("n2", 2);
+        assert_eq!(ask(&owners, "n2/a"), None);
+        let (asked, start) = (w.asked("n2"), Instant::now());
+        assert_eq!(ask(&owners, "n2/a"), None);
+        assert!(start.elapsed() < LOOKUP_WAIT / 2, "{:?}", start.elapsed());
+        assert_eq!(w.asked("n2"), asked);
+        // The old one ends last.
+        w.hang(&["n2=10.0.0.2", "n3"]);
+        ask_until(&owners, "n2/a", "10.0.0.5");
+        w.hang(&[]);
+        settle(&owners);
+        assert_eq!(ask(&owners, "n2/a").as_deref(), Some("10.0.0.5"));
+        assert_eq!(owners.state.lock().unwrap().running, 0);
+    }
+
+    /// It hangs for more nodes than there may be look-ups.
+    #[test]
+    fn many_names_that_hang() {
+        let many: Vec<String> = (0..MAX_LOOKUPS * 2).map(|i| format!("h{i}")).collect();
+        let mut nodes = vec![("n3", "10.0.0.3")];
+        nodes.extend(many.iter().map(|n| (n.as_str(), "10.0.1.1")));
+        let (w, owners) = World::new(&nodes);
+        assert_eq!(ask(&owners, "n3/a").as_deref(), Some("10.0.0.3"));
+        let names: Vec<&str> = many.iter().map(String::as_str).collect();
+        w.hang(&names);
+        std::thread::scope(|s| {
+            for n in &many {
+                let owners = &owners;
+                s.spawn(move || assert_eq!(ask(owners, &format!("{n}/a")), None));
+            }
+        });
+        assert_eq!(owners.state.lock().unwrap().resolving, MAX_LOOKUPS);
+        // Whoever serves a volume is still found, and sent to if known.
+        expire(&owners);
+        let start = Instant::now();
+        assert_eq!(ask(&owners, "n3/b").as_deref(), Some("10.0.0.3"));
+        assert!(start.elapsed() < LOOKUP_WAIT / 2, "{:?}", start.elapsed());
+        w.hang(&[]);
+        for n in &many {
+            ask_until(&owners, &format!("{n}/a"), "10.0.1.1");
+        }
+    }
+
+    #[test]
+    fn a_look_up_that_panics_ends() {
+        let find = |_: &str, _| Ok(Some((1, "n2".to_string())));
+        let resolve = |_: &str| panic!("on purpose");
+        let owners = Owners::new(find, |_| Some(1), resolve, |_| {}, FRESH, RETRY);
+        let owners = Arc::new(owners);
+        assert_eq!(ask(&owners, "n2/a"), None);
+        let find = |_: &str, _| panic!("on purpose");
+        let none = Owners::new(find, |_| Some(1), |_| String::new(), |_| {}, FRESH, RETRY);
+        let none = Arc::new(none);
+        assert_eq!(ask(&none, "n2/a"), None);
+        for o in [owners, none] {
+            let state = o.state.lock().unwrap();
+            assert_eq!((state.running, state.resolving), (0, 0));
+        }
     }
 }

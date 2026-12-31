@@ -3,7 +3,8 @@
 //! image path.
 //!
 //! No store is needed: without AWS_ACCESS_KEY_ID a cluster node that gets
-//! past the flag check stops at once with exit 1, before any connection.
+//! past the flag check stops at once with exit 1, before any connection. So
+//! does one whose own name does not resolve.
 
 #[path = "common/port.rs"]
 mod port;
@@ -110,6 +111,32 @@ fn cluster_accepts_its_flags() {
     let limits = "limits: client-ops/s 500, client-MiB/s 100, file-MiB/s 50.5, \
                   writers per file 10, connections 2\n";
     assert!(err.contains(limits), "{err}");
+}
+
+/// The hostname may not be a name others can find: the id is given.
+#[test]
+fn cluster_needs_a_node_id() {
+    let (code, err) = server(&["--cluster", URI]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("error: --cluster needs --node-id\n"), "{err}");
+}
+
+#[test]
+fn a_node_id_that_does_not_resolve_is_refused() {
+    let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
+        .args(["--cluster", "--node-id", "n1.invalid", URI, "127.0.0.1:0"])
+        // Nobody listens there, and nobody is asked.
+        .env("AWS_ENDPOINT_URL", "http://127.0.0.1:1")
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .env("AWS_REGION", "us-east-1")
+        .env_remove("CHURNFS_ETCD")
+        .output()
+        .expect("spawn churnfs-server");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let want = "error: node id n1.invalid does not resolve to an address\n";
+    assert!(err.contains(want), "{err}");
 }
 
 /// A limit the server cannot read ends the start, in both modes.

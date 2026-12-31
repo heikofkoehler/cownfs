@@ -27,15 +27,12 @@ waits, then sends (forcing the server to block on read).
 `p84_limits` what a client gets when it exceeds a limit. Not tested: how a
 kernel client behaves under a limit.
 
-### 3. Metrics/health endpoints — NOT TESTED
+### 3. Metrics/health endpoints — TESTED
 
-**Status:** The HTTP server on `:port+1000` serves `/metrics` and
-`/healthz`. No test verifies:
-- The endpoint starts
-- `/metrics` returns valid Prometheus format
-- `/healthz` returns 200
-
-**Gap:** A typo in the HTTP response formatting would go unnoticed.
+**Status:** `p31_metrics` parses all of `/metrics`, checks that labels come
+from fixed lists and that the numbers of a volume are there during an outage,
+and reads `/healthz`. `p70_object_volume_server` reads `/metrics` of the
+program over RustFS. Not tested: a real Prometheus server.
 
 ## Medium gaps
 

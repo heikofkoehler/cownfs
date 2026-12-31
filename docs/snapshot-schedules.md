@@ -221,7 +221,7 @@ ID      Name
 
 ## 7. Operational Best Practices
 
-1. **Space Monitoring:** A new snapshot takes almost no space, but data blocks overwritten in the live filesystem are kept pinned by snapshots. Monitor free space using Prometheus metrics (`curl http://localhost:3049/metrics | grep churnfs_space`).
+1. **Space Monitoring:** A new snapshot takes almost no space, but data blocks overwritten in the live filesystem are kept pinned by snapshots. Monitor free space on the status page (`curl http://localhost:3049/status | grep churnfs_free_blocks`).
 2. **Replication Integration:** Snapshot schedules work hand-in-hand with `churnfs-replicate`. `churnfs-replicate` uses snapshot diffs to send incremental block runs to off-site replicas.
 3. **Read-Only Server Replicas:** If running `churnfs-server --read-only`, the snapshot scheduler is automatically disabled (with a log warning). Only write primaries create scheduled snapshots.
 4. **Cluster Mode:** Scheduled snapshots are not available with `--cluster` yet; the server refuses `--snapshot-policy` there.

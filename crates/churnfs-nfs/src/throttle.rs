@@ -109,10 +109,19 @@ pub enum Limit {
     ClientBytes,
     FileBytes,
     FileWriters,
+    /// Too many changes of the volume wait for a commit. (Asked of the volume,
+    /// only counted here.)
+    Uncommitted,
 }
 
 /// The names of the limits in the metrics, in the order of [`Limit`].
-const LIMIT_NAMES: [&str; 4] = ["client_ops", "client_bytes", "file_bytes", "file_writers"];
+const LIMIT_NAMES: [&str; 5] = [
+    "client_ops",
+    "client_bytes",
+    "file_bytes",
+    "file_writers",
+    "uncommitted",
+];
 
 /// Throttle state.
 pub struct Throttle {
@@ -124,7 +133,7 @@ pub struct Throttle {
     /// Writers per file; no entry for none.
     file_writers: Mutex<HashMap<FileKey, usize>>,
     /// Refused requests, by [`Limit`].
-    throttled: [AtomicU64; 4],
+    throttled: [AtomicU64; 5],
 }
 
 /// A WRITE that [`Throttle::admit_file`] let in. Its place among the file's
@@ -161,7 +170,8 @@ impl Throttle {
         }
     }
 
-    fn refuse(&self, limit: Limit) -> Limit {
+    /// Count a request that `limit` refused.
+    pub fn refuse(&self, limit: Limit) -> Limit {
         self.throttled[limit as usize].fetch_add(1, Ordering::Relaxed);
         limit
     }
@@ -230,7 +240,7 @@ impl Throttle {
     }
 
     /// How many requests each limit refused.
-    pub fn throttled(&self) -> [(&'static str, u64); 4] {
+    pub fn throttled(&self) -> [(&'static str, u64); 5] {
         std::array::from_fn(|i| (LIMIT_NAMES[i], self.throttled[i].load(Ordering::Relaxed)))
     }
 }
