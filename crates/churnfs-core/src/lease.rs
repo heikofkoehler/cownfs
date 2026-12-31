@@ -12,8 +12,8 @@
 //! hosts sharing a SAN device observe each other's writes without page
 //! cache staleness.
 //!
-//! Fencing: the lease block carries a monotonically increasing `epoch`.
-//! An `Fs` that acquires the lease remembers the epoch; every durable
+//! Fencing: the lease block carries an `epoch`, a new unique number for
+//! every acquisition. An `Fs` that acquires the lease remembers the epoch; every durable
 //! commit re-reads the lease block and refuses (`FsError::Fenced`) if the
 //! epoch changed, i.e. another node took the lease. This bounds split-brain:
 //! at most the current lease holder's commits succeed.
@@ -47,7 +47,8 @@ pub struct LeaseState {
     pub holder: [u8; 32],
     /// Unix timestamp when the lease expires. 0 = no lease.
     pub expiry: u64,
-    /// Fencing epoch, bumped whenever the holder changes.
+    /// Fencing epoch: a new unique number whenever the lease is acquired,
+    /// also by the same holder. Later ones are not always larger.
     pub epoch: u64,
 }
 

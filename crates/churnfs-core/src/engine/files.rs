@@ -222,7 +222,8 @@ impl Fs {
         *e = e.saturating_sub(delta);
     }
 
-    /// Rebuild per-UID usage by scanning all inodes. Called on open.
+    /// Rebuild per-UID usage by scanning all inodes. Called on open if there
+    /// is no usable stored table.
     pub(super) fn rebuild_quota_usage(&mut self) -> Result<(), FsError> {
         self.quota_usage.clear();
         for (_ino, inode) in self.inodes.to_sorted_vec().map_err(FsError::Store)? {
@@ -284,7 +285,7 @@ impl Fs {
             .collect())
     }
 
-    /// Remove an extended attribute. Returns None if not set.
+    /// Remove an extended attribute. Returns false if not set.
     pub fn removexattr(&mut self, ino: u64, name: &[u8]) -> Result<bool, FsError> {
         self.change(|fs| fs.do_removexattr(ino, name))
     }
@@ -317,7 +318,7 @@ impl Fs {
         Ok(())
     }
 
-    /// Load xattrs from the hidden `.xattrs` file. Called on open.
+    /// Load xattrs from the hidden `.xattrs` file. Called on first use.
     fn load_xattrs(&mut self) -> Result<(), FsError> {
         self.xattrs.clear();
         let ino = match self.lookup(ROOT_INO, XATTR_FILE)? {
@@ -480,9 +481,8 @@ impl Fs {
         Ok(extents.into_iter().map(|(_, ext)| ext.blk).collect())
     }
 
-    /// Copy-on-write write: touched blocks are always freshly allocated;
-    /// old blocks are freed (P3: unless a snapshot still references them).
-    /// Write file data. Only regular files are writable: writing to a
+    /// Write file data, copy-on-write: committed blocks are replaced by new
+    /// ones and freed, unless a snapshot still uses them. Only regular files are writable: writing to a
     /// symlink or directory returns `NotFile` (POSIX has no write-to-symlink;
     /// `open(O_WRONLY)` follows the link). `symlink()` uses `write_raw()`.
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<(), FsError> {

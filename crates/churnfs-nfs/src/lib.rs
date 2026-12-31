@@ -1,4 +1,5 @@
-//! Hand-rolled ONC RPC / XDR / NFSv4.0 server (P4: read-only subset).
+//! Hand-rolled ONC RPC / XDR / NFSv4.0 server, with an experimental part of
+//! NFSv4.1.
 //!
 //! No external crates: the wire format is implemented from scratch so the
 //! protocol surface stays minimal and auditable.

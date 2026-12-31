@@ -1,6 +1,7 @@
 //! Fake in-memory object store implementing [`BlockDevice`].
 //!
-//! Same object layout and durability semantics as the real S3 device:
+//! Same object layout (that of the prototype, see the crate docs) and
+//! durability semantics as [`S3ObjectDevice`](crate::S3ObjectDevice):
 //! PUT is atomic, reads see the last completed PUT (strong
 //! read-after-write), and a missing object reads as a zero block
 //! (sparse, like a freshly created image file). Fault injection and

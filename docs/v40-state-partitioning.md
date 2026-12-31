@@ -1,52 +1,32 @@
 # NFSv4.0 State Partitioning for 100M+ Clients
 
-**Status:** Partly implemented: bucketed state, server-qualified ids, state
-log and WAL, admission control (see §7).
-**Date:** 2026-10-06.
+**Status:** Built: bucketed state, server-qualified ids, grace period, state
+log and WAL, admission control (see §7). Failover to a standby is experimental.
+Not built: drain for rolling upgrades, ordering and jitter during reclaim.
+**Date:** 2026-10-06, last checked against the code on 2026-12-31.
 **Scope:** How `churnfs-server`'s NFSv4.0 client/open/lock state scales from
 ~1K clients per server to a 100M-client fleet. Companion to
-`docs/horizontal-scaling-plan.md` (data path) — this doc is the state path.
+[scaleout.md](scaleout.md) (data path) — this doc is the state path.
 
-## 1. Current state model (as of `main`)
+## 1. What there was before
 
-`crates/churnfs-nfs/src/state.rs`: a single `StateManager` behind one
-`Arc<Mutex<…>>` per server process, all in memory:
+All state of the clients was in one table in memory behind one lock, and numbers for
+clients and state started at 1 again with each start of the server. That was correct
+for one server and a few thousand clients.
 
-- `clients: HashMap<u64, ClientRecord>` — verifier, name, confirmed flag,
-  lease expiry (90s lease).
-- `opens: HashMap<(clientid, owner), OpenRecord>` — file ino, stateid,
-  share access/deny, seqid.
-- `locks: HashMap<(clientid, owner), LockRecord>` — file ino, byte range,
-  lock type, seqid.
-- `clientid` / stateid counter: local monotonic `u64`s, restart at 1.
-- Lease expiry reaps all of a client's state. No persistence, no grace
-  period, no reclaim handling — a restart loses everything and clients
-  get `STALE_CLIENTID`.
+## 2. Why that didn't scale
 
-This is correct for a single server and a few thousand clients. It fails
-at fleet scale in four ways (§2).
+- **Memory**: about 100 bytes per client and 200 per open or lock. One million
+  clients with 10 opens each need about 2 GB, ten million with 50 about 100 GB.
+- **One lock** for every OPEN, CLOSE, LOCK, LOCKU, RENEW and SETCLIENTID.
+- **A restart lost everything**, without a grace period: all clients came back at the
+  same moment, and share reservations and locks were dropped without a word.
+- **Reused numbers**: a standby could give out a client ID that the primary had
+  given to someone else.
 
-## 2. Why it doesn't scale
-
-**Memory.** Roughly 100 B per client + 200 B per open + 200 B per lock.
-1M clients × 10 opens ≈ 2 GB per server — survivable. 10M × 50 ≈ 100 GB —
-not. Memory grows with clients × state, unbounded per server.
-
-**Lock contention.** Every stateful op (OPEN, CLOSE, LOCK, LOCKU, RENEW,
-SETCLIENTID) takes the single global state mutex. At tens of thousands of
-stateful ops/sec the mutex serializes the very path S7 is trying to
-parallelize.
-
-**Restart = total amnesia.** All state is lost. Every client must
-re-establish from scratch simultaneously — a reclaim storm with no
-server-side grace handling. Worse, share reservations and byte-range locks
-are silently dropped, which is a correctness hole, not just a
-performance cliff.
-
-**ID aliasing on failover.** Clientids restart at 1 on every boot. If a
-client fails over from primary A to standby B, B can reissue a clientid
-(and stateids) that A had already handed out — the new holder's state can
-alias the old holder's in-flight operations.
+Today the state is in 64 buckets, numbers name the server and its start, clients
+reclaim in a grace period, and opens and locks are filed by volume and inode. The
+state is still in memory, unless a WAL or a standby keeps a copy.
 
 ## 3. Partitioning decision: state follows the shard
 
@@ -81,45 +61,49 @@ Consequences, all acceptable:
 
 ### 4.1 Shard the StateManager itself
 
-Split the single mutex into N buckets (e.g. 64) by `hash(clientid)`:
-per-bucket `Mutex` guarding that bucket's clients/opens/locks. Every
-stateful op touches exactly one bucket. Lease reaping becomes per-bucket
-(sweep one bucket per tick, not the world).
+Built: the single mutex is split into 64 buckets by `hash(clientid)`:
+per-bucket `Mutex` guarding that bucket's clients/opens/locks. The check for
+conflicting opens and locks still looks at all buckets, under a lock of its own.
+Expired leases are removed as requests come in: an operation cleans the bucket of
+its client, SETCLIENTID cleans all of them.
 
-Memory is bounded by **admission control**: cap clients per shard server
-(configurable, e.g. 200K). At the cap, the server returns `NFS4ERR_DELAY`
-for new SETCLIENTID and, for existing clients doing fresh mounts, issues a
-referral (`fs_locations`) to a less-loaded shard server. Scale by adding
+Memory is bounded by **admission control**: `--max-clients` caps the clients per
+server (default 0 = no limit). At the cap, the server returns `NFS4ERR_DELAY`
+for new SETCLIENTID and, with `--overflow-addr`, refers fresh mounts
+(`fs_locations`) to another server. Scale by adding
 shards — the same answer as the data path.
 
 ### 4.2 Server-qualified IDs (failover without aliasing)
 
-- **clientid:** high 32 bits = server id (unique per shard primary,
-  assigned at cluster init and persisted in the image header), low 32 bits
-  = local counter. A standby never reissues a live id.
+- **clientid:** high 32 bits = server id, low 32 bits
+  = local counter. A standby never reissues a live id. The server id comes from
+  `--server-id`, else from a hash of `--node-id`, else it is 0. It is not stored
+  in the image; give each shard its own. With `--cluster` each process draws a
+  random one.
 - **stateid `other`:** embed server id + boot generation (12 bytes are
   plenty: 4 server id, 4 boot gen, 4 counter). A stateid from a dead
   primary fails clean with `STALE_STATEID` instead of aliasing a new
   holder's state.
 
 No protocol change: both fields are opaque bytes on the wire. This is a
-prerequisite for any failover story and is shippable alone.
+prerequisite for any failover story.
 
 ### 4.3 State change log (the failover story)
 
 Every state *mutation* — client confirm, open, close, open-downgrade,
 lock, locku — appends a small ordered record (tens of bytes: op type,
-clientid, owner hash, ino, range, stateid) to an in-memory log with
-sequence numbers. Lease *renewals* are deliberately not logged (they're
+clientid, owner, file, range, stateid) to an in-memory log with
+sequence numbers. The log is kept only with `--state-log-addr`, and holds the
+newest million records. Lease *renewals* are deliberately not logged (they're
 derivable from liveness; logging them would be write amplification for
 zero benefit).
 
-The shard standby tails the log over a dedicated TCP stream (or piggyback
-on the `churnfs-replicate` channel). On primary failure the standby
+The shard standby tails the log over a dedicated TCP stream (`--tail-state`).
+The design is that on primary failure the standby
 promotes with warm state: it takes over the virtual IP / updates DNS and
-serves immediately. Only the unreplicated tail (sub-second) falls back to
+serves immediately. Only the unreplicated tail falls back to
 client reclaim — and reclaim remains implemented anyway because the spec
-requires it.
+requires it. Moving the address is left to the operator; churnfs does not do it.
 
 **Automatic promotion is experimental; do not use it for data you need.**
 Found on 2026-12-31 by test and by reading the code. With
@@ -138,16 +122,8 @@ Found on 2026-12-31 by test and by reading the code. With
   no lease, so `--node-id` does not protect either. If the lock refuses it,
   the standby stops watching: promotion is tried once.
 
-With `churnfs-replicate`, whether or not the flag is set:
-
-- `receive` overwrites a standby that was promoted or written to, without a
-  warning.
-- If a `send` breaks off, the copy can open cleanly although its free-block
-  map and some blocks are from the newer generation. Old files may already be
-  unreadable, and new writes damage more.
-- An incremental `send` leaves out blocks that only a snapshot uses, if the
-  snapshot was taken after the previous `send` and the files changed since.
-  That snapshot is broken on the copy.
+`churnfs-replicate` has faults of its own, whether or not the flag is set: see
+[scaleout.md](scaleout.md#known-faults).
 
 Failover for real data is the cluster on object volumes
 ([architecture.md](architecture.md)).
@@ -160,17 +136,18 @@ orders of magnitude rarer than data I/O, so this is noise.
 Reclaim is the fallback (spec-required; also the path when no standby
 exists). Make it survivable:
 
-- **Bounded grace window** (implement the missing RFC 7530 §8.4 grace
-  handling): during grace, reclaim-flagged OPEN/LOCK are prioritized;
-  non-reclaim state ops get `NFS4ERR_DELAY`.
-- **Server-side shedding, not collapsing:** when the reclaim queue
-  exceeds a threshold, keep returning `DELAY` with jitter guidance
-  rather than melting. Clients already back off on `DELAY`.
-- **Optional phase 2 — persistent state WAL:** append the §4.3 log to a
-  reserved image area (small, sequential). On restart *without* a standby,
-  replay the WAL instead of reclaiming: the storm becomes a local disk
-  read. This is the robust answer for single-server deployments that
-  still want fast restart.
+- **Bounded grace window** (RFC 7530 §8.4, built): after a start the server
+  accepts reclaims of OPEN and LOCK for `--grace-period-secs` (default 90). New
+  opens and locks get `NFS4ERR_GRACE` until then, and a reclaim after it gets
+  `NFS4ERR_NO_GRACE`.
+- **Server-side shedding, not collapsing** (not built): when the reclaim queue
+  exceeds a threshold, return `DELAY` rather than melting. Clients already back
+  off on `DELAY`.
+- **Persistent state WAL** (built, optional): `--state-wal <path>` appends the
+  §4.3 log to a file of its own. On restart *without* a standby,
+  the server replays the WAL instead of asking clients to reclaim: the storm
+  becomes a local disk read. This is the answer for single-server deployments
+  that want a fast restart.
 
 ### 4.5 Lock manager
 
@@ -190,6 +167,9 @@ Renewal doubles as the failure detector, so don't extend it past the
 point where dead-client state lingers too long.
 
 ## 5. Failure modes
+
+These are the goals of the design. The first is only as good as the experimental
+promotion of §4.3, and the drain in the third is not built.
 
 1. **Shard primary dies.** Standby with tailed log promotes, takes the
    service address, serves with warm state. Sub-second unlogged tail →
@@ -218,38 +198,19 @@ point where dead-client state lingers too long.
   keep them that way — the server-id prefix gives all the uniqueness
   failover needs.
 
-## 7. Migration path (sequenced, each shippable independently)
+## 7. What is built
 
-1. **Server-qualified clientids/stateids** (§4.2). Small, no protocol
-   change, kills the aliasing hazard. Shippable alone.
-   ✅ DONE (commit f6c6a22): `clientid = (server_id << 32) | seq`,
-   `stateid.other = [server_id:4][boot_gen:4][seq:4]`, `--server-id` flag
-   (else FNV-1a of `--node-id`, else 0 = legacy layout).
-2. **Bucketed StateManager** (§4.1). Removes the mutex bottleneck; no
-   behavior change. Shippable alone.
-   ✅ DONE: 64 buckets by `hash(clientid)`, per-bucket locks, lock-free
-   atomic id sequences, global name→clientid index, cross-bucket
-   share/lock conflict checks serialized by a dedicated conflict lock so
-   detection stays exact. Outer `Mutex<StateManager>` removed;
-   `find_open` returns owned records. Lock ordering: names -> bucket,
-   conflict -> bucket (never reversed).
-3. **Grace period + reclaim per RFC** (§4.4, minus WAL). Spec compliance
-   that's currently missing; required before any failover story.
-4. **State change log + standby tailing** (§4.3). Failover without
-   reclaim storms. Depends on 1–3.
-5. **Admission control + client migration** (§4.1). Caps per-server
-   state; the 100M-client story only closes here. DONE (2026-10-06):
-   `--max-clients` (0=unlimited); new SETCLIENTID at cap → NFS4ERR_DELAY;
-   known-client re-establishment always allowed; `--overflow-addr` redirects
-   fresh mounts (LOOKUP on root → NFS4ERR_MOVED, fs_locations advertises
-   the overflow target). Tests: p64_admission + 2 unit tests.
-6. **Optional: persistent state WAL** (§4.4). Fast restart without a
-   standby. DONE (2026-10-06): `--state-wal <path>`; every log_append is
-   fsynced to the WAL (header: magic+server_id+boot_gen, then seq+len+record);
-   on restart the server adopts the WAL's identity and replays via
-   apply_record instead of forcing reclaim. Tests: p65_wal (kill -9,
-   restart, same clientid + old stateid CLOSE works), WAL roundtrip unit
-   test. 47 NFS lib + 49 core lib green.
+| Step | State | Tests |
+|---|---|---|
+| IDs that name the server (§4.2) | Built. `--server-id`, else a hash of `--node-id` | `p63_failover` |
+| Buckets (§4.1) | Built. Order of locks: names, then bucket; conflict check, then bucket; never the other way | |
+| Grace period and reclaim (§4.4) | Built: `--grace-period-secs` | `p62_grace_reclaim`, and the grace step of the [e2e suite](../e2e/README.md) |
+| Log of state changes and a standby that follows it (§4.3) | Built, but promotion is experimental: `--state-log-addr`, `--tail-state`, `--promote-on-primary-loss` | `p63_failover` |
+| Limit on clients (§4.1) | Built: `--max-clients`, `--overflow-addr`. A client the server knows may always come back | `p64_admission` |
+| WAL (§4.4) | Built: `--state-wal`. Every change is synced to the file; a restarted server takes over the numbers of the earlier one | `p65_wal` |
+
+The state of the server is reworked again in M4 of the
+[plan](plan.md) (items 4.2 and 4.4 to 4.10).
 
 ## 8. Open questions
 

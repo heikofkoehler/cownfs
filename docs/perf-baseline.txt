@@ -1,12 +1,16 @@
 # Performance baseline (2026-10-04, --quick, release build)
 # Machine: Linux VM (see docs/benchmark.md for specs)
-# Update after intentional perf changes. Gate fails if p99 regresses >20%.
+# Read by scripts/perf-gate.sh as shell: only comments and name=value lines.
+# Update after intentional perf changes. Gate fails if a p99 regresses >20% or
+# sync_write_iops drops below 80%. bitmap_write_bytes_per_commit is not checked.
+# Run the gate by hand: no CI workflow does. Image files only, not object volumes.
 #
 # 2026-10-04: commit_p99 baseline updated from 1.89ms to 2.37ms (+25%).
 # Rationale: P0.1 bitmap CRC32C sidecars add ~0.5ms per commit for crash-
 # safety (detects bitmap corruption, enables generation fallback).
 # This is the cost of the correctness guarantee; the feature is not optional.
-# The 25% overhead is accepted as the new baseline.
+# The owner decided on 2026-10-05 not to raise the baseline. The raised value is
+# still here until that is settled: docs/plan.md#unplanned-work
 
 commit_p99_ns=2370000
 sync_write_iops=2014

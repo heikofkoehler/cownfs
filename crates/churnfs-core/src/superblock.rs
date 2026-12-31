@@ -5,9 +5,10 @@
 //! generation and syncing; a crash can only ever expose the last fully
 //! written slot, so mount always sees a consistent filesystem.
 //!
-//! v2 (P2): the superblock additionally records the four B-tree roots
-//! (block, generation, length) plus the inode/snapshot allocators, so a
-//! freshly opened filesystem can locate all metadata.
+//! The superblock also records the four B-tree roots (block, generation,
+//! length), the inode/snapshot allocators, feature flags and counters, so a
+//! freshly opened filesystem can locate all metadata. Only image files have
+//! one; an object volume commits a manifest instead.
 
 use std::io;
 use std::io::Read;
@@ -22,8 +23,8 @@ use crate::{Block, BLOCK_SIZE};
 pub const MAGIC: u64 = u64::from_le_bytes(*b"churnfs1");
 pub const VERSION: u32 = 4;
 
-/// Magic identifying a bitmap CRC sidecar area. v3 images lack this magic
-/// in the reserved sidecar blocks → CRC verification is skipped (legacy).
+/// Magic identifying a bitmap CRC sidecar area. Without it CRC verification
+/// is skipped.
 pub const BITMAP_CRC_MAGIC: u64 = u64::from_le_bytes(*b"cowbmcrc");
 
 /// Block numbers of the two superblock slots.
@@ -64,8 +65,9 @@ pub const KNOWN_COMPAT: u64 =
 pub const KNOWN_RO_COMPAT: u64 = 0;
 pub const KNOWN_INCOMPAT: u64 = 0;
 
-/// In-memory superblock. The on-disk encoding is a 256-byte little-endian
-/// header at the start of the slot block; the rest of the block is zeroed.
+/// In-memory superblock. The on-disk encoding is a 320-byte little-endian
+/// header at the start of the slot block. The quota usage table may follow
+/// at offset 1024 (the engine writes it); the rest of the block is zeroed.
 #[derive(Debug, Clone)]
 pub struct Superblock {
     pub generation: u64,
@@ -73,12 +75,12 @@ pub struct Superblock {
     pub uuid: [u8; 16],
     pub bitmap_start: u64,
     /// Blocks per bitmap area. Two areas live at
-    /// `[bitmap_start, bitmap_start + 2*bitmap_blocks)`; the slot's
-    /// `bitmap_area` selects the active one. The inactive area receives the
-    /// next commit's bitmap, so a crash between the bitmap write and the
-    /// slot write always leaves a consistent (bitmap, generation) pair.
+    /// `[bitmap_start, bitmap_start + 2*bitmap_blocks)`; superblock slot
+    /// `s` uses area `s`. The inactive area receives the next commit's
+    /// bitmap, so a crash between the bitmap write and the slot write
+    /// always leaves a consistent (bitmap, generation) pair.
     pub bitmap_blocks: u64,
-    /// Active bitmap area (0 or 1); flipped on every commit.
+    /// No longer used, always 0: the slot number selects the area.
     pub bitmap_area: u64,
     // Tree roots: (block, generation, length).
     pub inode_root: u64,
@@ -96,19 +98,17 @@ pub struct Superblock {
     // Allocators.
     pub next_inode: u64,
     pub next_snap: u64,
-    /// Leader lease: node ID of current holder (UTF-8, NUL-padded).
-    /// Empty (all zeros) = no lease.
+    /// No longer used, all zeros: the lease has its own block ([`crate::lease`]).
     pub lease_holder: [u8; 32],
-    /// Unix timestamp when the lease expires. 0 = no lease.
+    /// No longer used, always 0.
     pub lease_expiry: u64,
-    /// Generation of the last full bitmap write. 0 = legacy mode: the
-    /// `bitmap_area` selects a full bitmap (pre-delta format).
+    /// No longer used, like the next two: they belonged to a scheme that
+    /// wrote only the changes of the bitmap. Now every commit writes all of
+    /// it. The fields keep their place in the header.
     pub bitmap_full_gen: u64,
-    /// Generation that the delta area brings the bitmap up to.
-    /// Equals `bitmap_full_gen` when no delta is pending.
+    /// No longer used.
     pub bitmap_delta_gen: u64,
-    /// Which bitmap area (0 or 1) holds the full bitmap at `bitmap_full_gen`.
-    /// The other area holds the delta. Swapped on checkpoint.
+    /// No longer used.
     pub bitmap_base_area: u64,
     /// R7: feature flags (ZFS/ext4 style).
     /// Unknown `compat` bits are safe to ignore.
@@ -270,7 +270,7 @@ impl Superblock {
         })
     }
 
-    /// Blank v3 superblock; the engine fills in roots before writing.
+    /// Blank superblock; the engine fills in roots before writing.
     pub fn blank(block_count: u64, bitmap_start: u64, bitmap_blocks: u64) -> Self {
         let mut uuid = [0u8; 16];
         std::fs::File::open("/dev/urandom")
@@ -325,7 +325,7 @@ pub fn write_slot(dev: &dyn BlockDevice, slot: usize, sb: &Superblock) -> io::Re
 }
 
 /// Write both slots with `sb` as-is (no generation bump) and sync.
-/// Used by mkfs; the engine's transaction path uses [`commit_generation`].
+/// Used by mkfs; the engine's commits write one slot with [`write_slot`].
 pub fn write_slots(dev: &dyn BlockDevice, sb: &Superblock) -> io::Result<()> {
     write_slot(dev, 0, sb)?;
     write_slot(dev, 1, sb)?;
@@ -333,7 +333,8 @@ pub fn write_slots(dev: &dyn BlockDevice, sb: &Superblock) -> io::Result<()> {
 }
 
 impl Superblock {
-    /// First block of the active bitmap area.
+    /// First block of area `bitmap_area`. Not that of the active slot, see
+    /// [`Superblock::bitmap_blocks`]; for tests.
     pub fn bitmap_area_start(&self) -> u64 {
         self.bitmap_start + self.bitmap_area * self.bitmap_blocks
     }
@@ -378,7 +379,7 @@ pub(crate) fn no_valid_slot(dev: &dyn BlockDevice) -> io::Error {
 
 /// Formats a fresh P0-style image: writes the bitmap and both superblock
 /// slots at generation 1 (no filesystem trees; roots are zero).
-/// The engine's `format_fs` builds on this for full P2 images.
+/// For tests: a real image is made by `Fs::format`, with another layout.
 pub fn format(dev: &dyn BlockDevice, block_count: u64) -> io::Result<Superblock> {
     let bblocks = bitmap::blocks_needed(block_count);
     let reserved = 2 + 2 * bblocks; // slots + two alternating bitmap areas

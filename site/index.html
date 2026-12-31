@@ -253,7 +253,7 @@
     <div class="scroll" tabindex="0" role="region" aria-label="Comparison of the two storage backends">
     <table class="table wide">
       <thead>
-        <tr><th class="th" scope="col" style="width: 20%">Backend</th><th class="th" scope="col" style="width: 40%">Image file or block device</th><th class="th" scope="col" style="width: 40%">S3-compatible bucket</th></tr>
+        <tr><th class="th" scope="col" style="width: 20%">Backend</th><th class="th" scope="col" style="width: 40%">Image file</th><th class="th" scope="col" style="width: 40%">S3-compatible bucket</th></tr>
       </thead>
       <tbody>
         <tr><th class="rowh" scope="row">Create it</th><td class="td"><code class="code">churnfs-mkfs --size 1G churn.img</code></td><td class="td"><code class="code">churnfs-mkfs --size 1T s3://bucket/vol1</code></td></tr>
@@ -261,7 +261,7 @@
         <tr><th class="rowh" scope="row">Commit</th><td class="td">Superblock written to the alternate of two slots</td><td class="td">Next manifest created with a conditional PUT</td></tr>
         <tr><th class="rowh" scope="row">Single writer</th><td class="td">Lock file, plus a leader lease on shared storage</td><td class="td">The manifest log: a server that loses the next entry is fenced</td></tr>
         <tr><th class="rowh" scope="row">Freed space</th><td class="td">Reused by later writes</td><td class="td">Empty segments deleted, sparse ones compacted</td></tr>
-        <tr><th class="rowh" scope="row">Tools</th><td class="td">mkfs, fsck, backup, replicate, snapshot</td><td class="td">mkfs, fsck</td></tr>
+        <tr><th class="rowh" scope="row">Tools</th><td class="td">mkfs, fsck, backup, replicate, snapshot, xattr</td><td class="td">mkfs, fsck</td></tr>
       </tbody>
     </table>
     </div>

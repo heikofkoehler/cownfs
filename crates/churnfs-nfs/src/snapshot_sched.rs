@@ -9,7 +9,7 @@
 //! Snapshot names are `{tier}-YYYYMMDD-HHMMSS` (UTC), e.g.
 //! `hourly-20261003-230000`. Only snapshots carrying a tier prefix are
 //! ever created or deleted by the scheduler; user snapshots (created via
-//! `churnfs-snapshot` or a future NFS op) are left alone.
+//! `churnfs-snapshot`) are left alone.
 
 use churnfs_core::engine::{Fs, FsError};
 use std::time::{SystemTime, UNIX_EPOCH};

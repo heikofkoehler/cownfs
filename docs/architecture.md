@@ -12,7 +12,7 @@ flowchart TD
     Clients["NFS clients<br/>Linux and macOS kernel clients"]
     NFS["churnfs-nfs<br/>RPC/XDR, NFSv4.0 COMPOUND, opens, locks, leases, referrals"]
     Engine["churnfs-core<br/>transactions, CoW B-trees, snapshots, allocator, checksums"]
-    File[("File backend<br/>image file or raw block device<br/>superblock commit")]
+    File[("File backend<br/>image file<br/>superblock commit")]
     Object[("Object backend<br/>S3-compatible bucket<br/>2 MiB segments + manifest log")]
 
     Clients -->|"TCP :2049"| NFS
@@ -38,6 +38,20 @@ header. They are verified when a block is read from storage.
 A snapshot keeps the tree roots and shares all blocks with the live volume.
 Creating one reads the whole extent tree and marks every data block as pinned,
 so it takes longer the more data the volume holds.
+
+These rules hold on both backends, and every change to the engine has to keep them:
+
+1. A block that a commit refers to is never changed in place. (Superblock slots,
+   bitmap areas and the lease of an image have fixed places; they are written in
+   turn, or have a checksum of their own.)
+2. An operation is committed as a whole or not at all, also if a read fails halfway.
+3. A change is acknowledged as stable only when the generation that holds it is
+   durable.
+4. A block is used again only when neither the last two generations nor a snapshot
+   refer to it; in an object volume a block number is never used again.
+5. A damaged block is an error for the reader, never wrong data.
+6. Lengths and counts from the network and from storage are checked against a limit
+   before memory is taken for them.
 
 ### Server (`churnfs-nfs`)
 
@@ -71,13 +85,18 @@ newest alone is larger), so that a request sent twice does not run twice.
 Replies to requests that change nothing, such as READ, are not kept: a repeated
 READ is run again.
 
+An `UNSTABLE` write that no COMMIT followed can be lost in a crash, as in any NFS
+server. Replies to WRITE and COMMIT carry a **write verifier**, a random number that
+is new for each start of the server and each time it takes a volume over. A client
+that sees another number sends its uncommitted writes again.
+
 ### Storage backends
 
 The trees are the same on both backends. What differs is where blocks go, how
 space is allocated, and what makes a commit durable.
 
-- **File**: an image file or raw block device. The commit point is a superblock
-  written to the alternate of two slots.
+- **File**: an image file. The commit point is a superblock written to the
+  alternate of two slots.
 - **Object** (`churnfs-object`): an S3-compatible bucket. Blocks are packed
   into write-once segments of up to 2 MiB. The commit point is the next entry
   of the volume's manifest log, created only if it does not exist yet.
@@ -97,7 +116,9 @@ until a commit is through, so a slow or hanging store stops the writers instead
 of filling the memory.
 
 The README compares the two under
-[Storage backends](../README.md#storage-backends).
+[Storage backends](../README.md#storage-backends). How a file, its tree nodes and
+a commit are stored in each is described in
+[storage-layout.md](storage-layout.md).
 
 ## Global namespace
 
@@ -261,25 +282,32 @@ waits a minute and the others go on.
 | Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first row | Not affected, except on a volume it owned |
 | Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear. After a crash every node first waits 15 s | Lost; clients reclaim them |
 
-### Where the shared state lives
+### Timing
 
-```text
-<root>/cluster/ns/<gen>          junction table           write-once log
-<root>/cluster/ctl/<gen>         controller, assignments  write-once log
-<root>/cluster/nodes/<node>      heartbeat                overwritten
-<root>/cluster/members           live nodes               overwritten by the controller
-<root>/vol/<volume>/manifest/…   commits and ownership    write-once log
-<root>/vol/<volume>/seg/…        data                     write-once
-<root>/vol/<volume>/copy/…       compacted data           write-once
-<root>/vol/<volume>/pins/<node>  generation a reader uses overwritten
-<root>/vol/<volume>/state/<gen>  opens, locks in a move   deleted after import
-```
+| What | Default | Flag |
+|---|---|---|
+| Heartbeat, ownership check, reading the cluster logs | 2 s | `--heartbeat-ms` |
+| `T`: how long an owner serves after its last successful check | 10 s | `--stale-ms` |
+| Margin that a taker waits on top of `T`, for clocks that run at different speeds and slow requests | 5 s | `--stale-margin-ms` |
+| Takeover itself: a few requests to the store | about 1 s expected | |
+| Grace period in which clients reclaim opens and locks | 90 s | `--grace-period-secs` |
+
+So "15 s" in this document is `T` plus the margin. Give all nodes the same
+values. They are starting values, not the result of measurements.
+
+### The shared logs
+
+All shared state is in the bucket, below `<root>/cluster/`; the keys are in
+[storage-layout.md](storage-layout.md#keys-of-the-cluster). The junction table
+(`ns`), the decisions of the controller (`ctl`) and the manifests of each volume are
+logs whose entries are written once.
 
 The three logs need a store that can create an object only if it does not
 exist, and heartbeats one that replaces an object only if it is still the
 expected version. For stores that cannot, the logs can live in etcd; everything
 else (segments, heartbeats, the table of nodes, pins, handed-over NFS state)
-stays in the bucket.
+stays in the bucket. A volume that was made with its logs in etcd can only be opened
+with etcd.
 
 Nodes poll the `ns` and `ctl` logs. A node remembers the newest entry and asks
 only for the next number; it lists the log at start, and if it could not look
@@ -307,15 +335,20 @@ never trims; the logs then grow until one runs longer.
   Only clients that reach the new owner within its grace period can reclaim
   their opens and locks.
 - A planned move hands over opens and locks, but whether a mounted Linux client
-  follows it without an error is not guaranteed yet.
+  follows it without an error is not guaranteed yet. A CLOSE or LOCK that is
+  already running when the move starts may be missing from what is handed over.
 - The cluster has not been tested on AWS S3 yet, nor with the macOS client.
 
 ### Planned: millions of volumes
 
-Nothing in this section is built yet. The goal is millions, later billions, of
-volumes in one namespace, each snapshotted or branched in under a second. The
-present cluster cannot reach that: a node owns one volume, every node reads the
-whole junction table, and the controller assigns every volume.
+Nothing in this section works yet. Only the code of the paged segment table
+exists, which will keep small commits small on large volumes, and nothing uses
+it.
+
+The goal is millions, later billions, of volumes in one namespace, each
+snapshotted or branched in under a second. The present cluster cannot reach
+that: a node owns one volume, every node reads the whole junction table, and the
+controller assigns every volume.
 The accepted design changes this:
 
 | | Today | Planned |
@@ -329,23 +362,31 @@ The accepted design changes this:
 
 The reasons, targets and risks are in
 [volume-scale-design.md](volume-scale-design.md), the order of work in the
-[federation readiness plan](federation-readiness-plan.md).
+[plan](plan.md).
 
 ### Static referrals
 
 The older way to split a namespace, without a cluster, is a `--referrals` file
 that maps directories to servers. Nothing moves by itself there. See
-[v40-scaleout.md](v40-scaleout.md).
+[scaleout.md](scaleout.md).
 
 ## Further reading
 
+- [storage-layout.md](storage-layout.md): what is stored for a file, in an image
+  and in a bucket
 - [shared-object-design.md](shared-object-design.md): design of the object
   backend and the cluster, with its fault model
-- [shared-object-plan.md](shared-object-plan.md): how it was built, by phase
 - [volume-scale-design.md](volume-scale-design.md): the accepted design for
   millions of volumes, constant-time snapshots and branches, not built yet
 - [garbage-collection.md](garbage-collection.md): how space is freed
 - [security-decisions.md](security-decisions.md): permissions, export rules,
   admin port
-- [architecture-plan.md](architecture-plan.md): the original design of the
-  image file backend and its on-disk format
+- [history.md](history.md): earlier plans, what came of them, and why some things
+  are not done
+- [README.md](README.md): all documents
+
+From outside: the copy-on-write B-trees with counted references follow O. Rodeh,
+*B-trees, Shadowing, and Clones* (ACM Transactions on Storage, 2008) and the
+[Btrfs design](https://btrfs.readthedocs.io/en/latest/dev/dev-btrfs-design.html);
+the protocol is NFSv4.0 in [RFC 7530](https://www.rfc-editor.org/rfc/rfc7530) and
+[RFC 7531](https://www.rfc-editor.org/rfc/rfc7531).

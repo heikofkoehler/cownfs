@@ -113,10 +113,9 @@ pub struct Shared {
     /// A trait object: the same engine runs over a file, a fake object
     /// store, or a real object store.
     pub dev: Arc<dyn BlockDevice>,
-    /// S4: paged bitmap (bounded memory). Pages load on demand from the
-    /// active bitmap area; dirty pages flush on commit.
-    /// Allocator: the paged bitmap for file images, or the bump
-    /// allocator of an object volume.
+    /// Allocator: the paged bitmap for file images, or the bump allocator
+    /// of an object volume. Bitmap pages load on demand from the active
+    /// bitmap area; a commit writes all of them to the other area.
     pub space: crate::space::SpaceMap,
     /// Blocks freed in the current (uncommitted) transaction ([0]) and the
     /// previous transaction ([1]). R3 fix: two-generation deferred free.
@@ -127,7 +126,7 @@ pub struct Shared {
     /// reachable as a fallback. This prevents premature reuse corrupting the
     /// fallback generation.
     ///
-    /// On `persist_bitmap` (for gen N+1): mark [1] (freed in N-1) as free,
+    /// `Fs::finish_sync` (for gen N+1): mark [1] (freed in N-1) as free,
     /// move [0] (freed in N) to [1], clear [0].
     pub pending_free: [Vec<u64>; 2],
     /// Last generation used for each block (in-memory). When a block is

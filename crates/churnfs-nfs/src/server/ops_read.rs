@@ -121,8 +121,6 @@ impl Session {
         OpResult::ok(OP_LAYOUTRETURN, w.into_bytes())
     }
 
-    /// Build a `FileAttrs` for the given inode, including filesystem-level
-    /// space statistics needed by the REQUIRED/RECOMMENDED GETATTR attrs.
     /// Filehandle bytes for FATTR4_FILEHANDLE, matching the Fh variant.
     /// Snapshot objects get snapshot filehandles so clients can PUTFH them
     /// back; a live filehandle here would fail validation with STALE.
@@ -153,6 +151,8 @@ impl Session {
         }
     }
 
+    /// Build a `FileAttrs` for the given inode, including filesystem-level
+    /// space statistics needed by the REQUIRED/RECOMMENDED GETATTR attrs.
     pub(super) fn make_file_attrs(&self, ino: u64, inode: &Inode, fh_bytes: Vec<u8>) -> FileAttrs {
         let ftype = match inode.ftype {
             FTYPE_DIR => NF4DIR,

@@ -9,7 +9,7 @@
 //! so after `p` too.
 //!
 //! A pin carries an expiry time; one past it is ignored (the reader
-//! crashed). Heartbeat-based expiry comes with phase 3.
+//! crashed).
 
 use std::io;
 use std::sync::Arc;

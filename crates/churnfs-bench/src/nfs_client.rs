@@ -1,7 +1,7 @@
 //! Minimal NFSv4 client for benchmarking: PUTFH/WRITE/READ/COMMIT round
 //! trips against the userspace server. Trimmed-down port of the p5 test
-//! client; the server is single-threaded and speaks the custom OPEN wire
-//! layout, but plain PUTFH by (uuid, ino) needs no state setup.
+//! client. It needs no OPEN: PUTFH by (uuid, ino) and the all-zero stateid
+//! are enough.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;

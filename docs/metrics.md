@@ -14,7 +14,7 @@ zero with the process, those of a volume when the node takes the volume over.
 
 | Name | Type | Labels | For |
 |---|---|---|---|
-| `churnfs_s3_calls_total` | counter | `handle`, `op`, `kind`, `result` | requests per round, requests for manifests and table pages; readiness plan 3.28, 4.17, 5.22 |
+| `churnfs_s3_calls_total` | counter | `handle`, `op`, `kind`, `result` | requests per round, requests for manifests and table pages; items 3.28, 4.17, 5.22 |
 | `churnfs_s3_bytes_total` | counter | `direction`, `kind` | manifest and table bytes per commit; 3.17, 5.13, 5.22 |
 | `churnfs_s3_call_seconds` | histogram | `handle`, `op`, `le` | a slow store; 3.28 |
 

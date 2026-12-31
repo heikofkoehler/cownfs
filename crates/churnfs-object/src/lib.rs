@@ -1,6 +1,19 @@
-//! Block devices backed by object storage.
+//! Volumes in object storage.
 //!
-//! Two implementations of [`churnfs_core::block::BlockDevice`]:
+//! The shared, write-once design (`docs/shared-object-design.md`) is what
+//! `churnfs-server` and the tools use for `s3://` volumes. From the bottom up:
+//! [`Bucket`] (conditional create, ordered listing, range GET),
+//! [`CasLog`] (write-once numbered logs, in the bucket or in etcd), the
+//! [`keys`] layout and the volume [`Manifest`] with its [`ManifestLog`], the
+//! [`SegmentDevice`] that packs blocks into write-once segments, and
+//! object volumes on top of them ([`create_volume`], [`open_volume`]).
+//! Tests of very large volumes use the store in `sparse_mem` (feature
+//! `sparse-mem`, never in release programs).
+//!
+//! # The earlier prototype
+//!
+//! Tests also use two implementations of [`churnfs_core::block::BlockDevice`]
+//! that keep an image, block by block, in an object store:
 //!
 //! - [`MemObjectDevice`]: a fake in-memory object store with the same
 //!   layout and durability semantics as the real thing (atomic PUT,
@@ -11,22 +24,10 @@
 //!   backend via the `object_store` crate, with a blocking bridge for
 //!   the engine's synchronous API.
 //!
-//! The shared, write-once design (`docs/shared-object-design.md`) is
-//! being built alongside, starting with its store primitives:
-//! [`Bucket`] (conditional create, ordered listing, range GET),
-//! [`CasLog`] (write-once numbered logs), the [`keys`] layout and the
-//! volume [`Manifest`] with its [`ManifestLog`], and the
-//! [`SegmentDevice`] that packs blocks into write-once segments, and
-//! object volumes on top of them ([`create_volume`], [`open_volume`]).
-//! Tests of very large volumes use the store in `sparse_mem` (feature
-//! `sparse-mem`, never in release programs).
-//!
-//! Prototype object layout (shared by both devices): one object per 4 KiB block at
+//! Its object layout (shared by both devices): one object per 4 KiB block at
 //! `<prefix>/blocks/<n:020>` — zero-padded so lexicographic order
 //! matches numeric order. Superblock slots, the lease block, and bitmap
-//! areas are ordinary blocks at their block numbers. This is the
-//! prototype layout; segment packing is follow-up work (see
-//! `docs/object-storage.md`).
+//! areas are ordinary blocks at their block numbers.
 
 // So that unit tests can share code with the integration tests.
 #[cfg(test)]

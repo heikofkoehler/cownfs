@@ -1,25 +1,34 @@
-# Federation plan: work items
+# Notes on the items of the plan
 
-Notes for whoever implements an item of the
-[readiness plan](federation-readiness-plan.md), milestones M3 to M7. They come
+Notes for whoever implements an item of the [plan](plan.md), milestones M3 to M7:
+why it is needed, which files it touches, what the reviews corrected. The order,
+the state and the gates are in the plan and not repeated here. The notes come
 from a reading of the code at `f390419` on 2026-12-30; check them against
-current code first. Names in the code were still `cownfs` then.
+current code first. S, M and L are relative sizes.
+
+"Merged" below a heading means that the item is in `main`. Its text stays as it
+was written before the work, so "today" there is the code before the item. Where
+an item that is not merged says "today", check whether a merged one changed it.
 
 Items named V come from the [volume scale design](volume-scale-design.md), called
-"the design" here. Its section 9 says when each one is done; the notes here add
-files and order, and are not repeated there. **F** marks steps of that design that
-change a stored format. Items that include a V step must meet its exit condition as
-well, except where a note says otherwise.
+"the design" here. Its [section 9](volume-scale-design.md#9-what-each-step-proves)
+says when each one is done. **F** marks steps of that design that change a stored
+format. Items that include a V step must meet its exit condition as well, except
+where a note says otherwise.
 
 ## M3. Correct on S3, with bounded cost
 
 ### 3.1 Split engine.rs and server.rs by topic, no behaviour change (M)
 
+*Merged.*
+
 Most later items touch these two files (5,703 and 3,514 lines). Without the split, waves cannot run side by side.
 
-core/engine/{mod,commit,files,dirs,snapshots,check}.rs; nfs/server/{mod,conn,exec,commit_loop,ops_read,ops_write,ops_open,ops_names,readdir,admin}.rs. Moves only. Starts after the rename is merged. All other file names in this plan assume this split.
+core/engine/{mod,commit,files,dirs,snapshots,check}.rs; nfs/server/{mod,conn,exec,commit_loop,ops_read,ops_write,ops_open,ops_names,readdir,admin}.rs. Moves only. All other file names in this plan assume this split.
 
 ### 3.2 Store interface: credentials, HEAD, conditional GET, conditional replace, batch delete (M)
+
+*Merged.*
 
 Cheap ownership checks, the lease per node and mass deletes need these calls.
 
@@ -27,11 +36,15 @@ object/{bucket,s3,mem,fault,uri}.rs, tests/conformance.rs. Design storage-ops 2 
 
 ### 3.3 Test rig: slow store in Compose and an in-process cluster simulator (M)
 
+*Merged.*
+
 Replaces the AWS runs. Every scale target needs counted requests and injected delay.
 
 e2e/compose.yaml, e2e/run.sh, new object/tests/scale_common and nfs/tests/scale_cluster.rs. Pinned Toxiproxy in front of RustFS (testing 12). The simulator runs many ClusterAgents on MemObjectStore behind FaultBucket. First step: check whether nconnect opens more than one connection on 4.0 (the Colima kernel mounts NFSv4.0; the e2e suite runs there). Compose sets a memory limit per container, and a run fails if any container was killed for memory. With V1.1: a test asserts the requests per node and per volume of today's code. Later items lower the numbers in the same test.
 
 ### 3.4 Find the newest log entry without listing; trim the namespace and control logs (S)
+
+*Merged.*
 
 Both logs grow forever and every node lists them each round.
 
@@ -39,11 +52,15 @@ object/{caslog,etcd,namespace}.rs. Remember the last generation and GET the next
 
 ### 3.5 Delete and truncate by existing extents; maximum file size; bounded maps (M)
 
+*Merged.*
+
 A sparse 1 PiB file can block a volume for days. Two maps grow for the life of the server.
 
 core/engine/{files,dirs}.rs, core/store.rs, object/manifest.rs. Iterate extents by range, set a maximum file size, section() returns an error above u32. rmdir reads at most a few entries. binary_search in is_pinned as a stop-gap until 5.1. Skip last_gen on object volumes; limit the readahead map to 10,000 inodes.
 
 ### 3.6 Ownership check: small, with its own time limits, and safe against late heartbeats (M)
+
+*Merged.*
 
 An idle 1 TiB volume downloads about 3 MB/s by the survey's estimate. Short limits also make late heartbeats more likely, so the protection must land here.
 
@@ -57,11 +74,15 @@ From 3.2: open the liveness handle with `uri::connect_with` and set `call_timeou
 
 ### 3.7 Configurable limits and a bounded reply cache (S)
 
+*Merged.*
+
 Fixed limits would be what every test measures. 1,000 streaming connections can pin 32 GiB.
 
 nfs/throttle.rs, server/conn.rs, binary flags. Charge per compound, key by client IP, 0 means unlimited, per-file limits off by default. The connection limit is a flag that also works with --cluster, with a metric and a log line. Do not cache replies of read-only compounds. Drop buckets when a connection closes. Keep the state log only when a standby address is set.
 
 ### 3.8 Table of nodes, owner looked up when needed: idle cost per node stays constant (M)
+
+*Merged.*
 
 Is V1.5. Background traffic is nodes times volumes today, the first limit a growing cluster hits.
 
@@ -71,6 +92,8 @@ Also here: errors handled per volume, no referral to a node that is not in the t
 
 ### 3.9 Metrics for S3, commits, ownership and garbage collection (M)
 
+*Merged.*
+
 Every later gate reads these numbers.
 
 nfs/metrics.rs, new object/metered.rs, object/{uri,volume}.rs. Storage-ops 7. Add requests per round, manifest and table bytes, commits per second, changes per commit, connections, throttled replies. Labels stay bounded; per-volume series only for owned volumes.
@@ -79,11 +102,15 @@ From 3.7: `/metrics` already shows connections, refused connections and throttle
 
 ### 3.10 Do not hold the filesystem lock during an upload (S)
 
+*Merged.*
+
 Group commit cannot form batches while the lock is held.
 
 core/engine/commit.rs, server/commit_loop.rs. Durability 3; storage-ops 15 stays dropped. Test: with 100 ms per PUT and 64 connections, the commit rate stays flat while changes per commit grow.
 
 ### 3.11 Node identity: one process per ID, its session in the manifest, a name that resolves **F** (M)
+
+*Merged.*
 
 Correctness. A duplicate node can break the stale-read bound.
 
@@ -103,6 +130,8 @@ server/{commit_loop,ops_read,ops_write}.rs, core/txg.rs, object/s3.rs, state.rs 
 
 ### 3.14 Housekeeping cost follows the work, not the stored bytes (S)
 
+*Merged.*
+
 Every segment object is listed each minute, even when idle.
 
 object/{volume,gc,keys}.rs. Fixes the key layout that 3.17 and 5.4 use: segments, compacted copies, table pages and packs each have their own prefix per epoch, and all but segments sort by generation. After a takeover, and again after the settling time, list only the part of each older epoch above its last committed segment or generation; the manifest records both. A living owner deletes its own abandoned uploads. fsck offers a full orphan scan on demand for leftovers of a crash in between. No trim, pin or compaction pass without a commit or waiting work. Random spread on timers. Includes 'stop compacting small segments for no gain'. Test: crash after each kind of upload and before the manifest, take over, object gone after the settling time; 3.17, 5.4 and 5.5 extend it.
@@ -118,6 +147,8 @@ nfs/ns_exec.rs, nfs/cluster.rs, object/namespace.rs. Maps by name and uuid, a st
 From 3.8: address look-ups are no longer part of a round. Every node still parses all junctions in every round, which was not measured at 100,000.
 
 ### 3.16 Paged segment table (1 of 3): format, model and pure table code (M)
+
+*Merged.*
 
 Every commit rewrites about 6.3 MB at 1 TiB today. This format decides the limit of a volume.
 
@@ -142,6 +173,8 @@ object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, 
 From 3.16: the retired list spills into pages of the table itself, so a manifest need not be kept until its own list is worked off. The merge puts a moved segment's old object on that list. Hold a deletion back while `TableRoot::load` is high. A busy volume needs no extra merges for changes on old pages: a quarter of each merge goes to the pages in turn. Until such a page is merged, a wrong release there is not found.
 
 ### 3.19 Change attribute that moves on every change; flags word in the inode (M)
+
+*Merged.*
 
 Correctness. Clients keep stale data when two changes fall in one second.
 
@@ -185,6 +218,8 @@ If a Linux host uses one connection, one wait for S3 stops the whole host, lease
 
 server/{conn,commit_loop}.rs. Execution stays in order. The finished reply is queued with its commit ticket and the reader takes the next request. At most 64 waiting replies per connection. If the commit fails for good, send no reply and close the connection. 3.3 checks whether nconnect would be a substitute.
 
+From 3.3: Linux 6.8.0 opens four connections with `vers=4.0,nconnect=4` and sends requests on all of them ([e2e](../e2e/README.md#observations)). Clients that mount without it still use one.
+
 ### 3.26 Takeover through one lease per node: check the volume first, wait once (L)
 
 Is V1.4. Correctness, and removes the second full wait from crash failover. Removes the ownership check per volume, which would cost 2 requests per open volume and round.
@@ -213,6 +248,8 @@ e2e only, docs/benchmark.md. 80,000 small files at 0 and 80 ms per request; two-
 
 ### 3.29 Test store for very large volumes (M)
 
+*Merged.*
+
 The in-memory store keeps every byte and the block size is fixed at 4 KiB, so a 100 GiB volume does not fit in memory.
 
 New object/sparse_mem.rs, for tests only. Lossless: zero blocks cost nothing, blocks made by its generator are kept as a seed, every other block is kept in full, equal ones once. Passes the conformance tests with generated data.
@@ -233,9 +270,9 @@ core/btree.rs, core/engine/{dirs,files}.rs. Today a delete needs a new tree node
 
 Examine first: a range delete in the B-tree. It drops whole inner nodes and copies only the two paths at the boundaries, so a delete of any size needs O(height) new nodes, and also less time (5.11 builds on that). Then the check before the first change that 3.19 gave create, mkdir, link, rmdir and rename also works here. That check counts the worst case from the tree heights, and whatever adds a name also leaves what an rmdir needs; it does not cover the blocks of a replaced file.
 
-Also here, all on a full volume: setxattr empties the file of stored attributes before it writes the new content, and loses them all if that does not fit. A symlink whose target does not fit leaves an empty symlink. Creates use up the reserve that is kept for truncates and deletes. They leave enough for an rmdir, so a disk full of names can be emptied, but a truncate or the delete of a large file can need more. Tests: each operation with 0 to 30 free blocks and with files of 1 to 100,000 extents, on an image and on a volume, with and without a snapshot; check() learns to find inodes without a name.
+Also here, all on a full volume: setxattr empties the file of stored attributes before it writes the new content, and loses them all if that does not fit. A symlink whose target does not fit leaves an empty symlink. Creates use up the reserve that is kept for truncates and deletes. They leave enough for an rmdir, so a disk full of names can be emptied, but a truncate or the delete of a large file can need more. With snapshots a full disk can still get stuck for good: unlink and setattr go down to a single free block, and from 28 snapshots on, deleting one needs more (reproduced with 41 snapshots on an image, and with 61 also on a volume). With fewer, by reading the code: one more snapshot and a chmod take the last block too. So unlink, setattr and creating a snapshot must refuse before they take what a snapshot delete needs, about two nodes per level of the snapshot tree. churnfs-mkfs accepts volumes from 64 KiB, but below 148 KiB they take no data; raise the smallest size. Tests: each operation with 0 to 30 free blocks and with files of 1 to 100,000 extents, on an image and on a volume, without a snapshot, with one, with a few and with 40 or more; check() learns to find inodes without a name.
 
-## M4. Client state is right, and one node serves many volumes
+## M4. Client state is right, and a volume is open only while it is used
 
 ### 4.1 Correct errors for unknown operations (S)
 
@@ -307,6 +344,8 @@ e2e/client. Two files, two ranges, F_GETLK, SQLite from two clients, a stream lo
 
 ### 4.12 Volume slots (1 of 2): one slot type for all modes. Runs in wave 2 (M)
 
+*Merged.*
+
 About 20 later items would otherwise be written against one global filesystem, gate and verifier, and then reworked.
 
 server/{mod,exec,commit_loop}.rs, new nfs/slot.rs, cluster.rs, state.rs (key type only). Directly after 3.1, no behaviour change. Slot: uuid, Fs, gate, verifier, ObjectVolume. Session keeps the slot of its current and saved filehandle; Session::fs() uses it. FileKey is volume uuid plus inode. All modes have exactly one slot for now. No handler locks two slots.
@@ -335,7 +374,7 @@ core/store.rs, object/{segment,volume}.rs, server/commit_loop.rs. One budget for
 
 Is V2.4. A dead node's volumes spread over the survivors, and the controller has no work per volume.
 
-object/namespace.rs, nfs/cluster.rs. The node that is asked for a free volume opens it, if it is below --max-volumes, which now counts open volumes. Otherwise it refers the client to the least loaded node of cluster/members. The conditional create of the takeover manifest decides between two nodes. The map from volume to node in the control log goes; only drains, moves and volumes tied to certain nodes are stored. Heartbeats stop listing volumes. The controller finds beats with one LIST per 1,000 nodes, by ETag, and reads address and load of each session every 30 s. No automatic rebalancing. The default stays 1 until 4.17 passes, then 64. All nodes must run the new version first.
+object/namespace.rs, nfs/cluster.rs. After V2.2. The node that is asked for a free volume opens it, if it is below --max-volumes, which now counts open volumes. Otherwise it refers the client to the least loaded node of cluster/members. The conditional create of the takeover manifest decides between two nodes. The map from volume to node in the control log goes; only drains, moves and volumes tied to certain nodes are stored. Heartbeats stop listing volumes. The controller finds beats with one LIST per 1,000 nodes, by ETag, and reads address and load of each session every 30 s. No automatic rebalancing. The default stays 1 until 4.17 passes, then 64. All nodes must run the new version first.
 
 ### 4.17 Scale test of the cluster (S)
 
@@ -347,7 +386,7 @@ nfs/tests/scale_cluster.rs, e2e. 50 simulated nodes with 1,000 volumes, all open
 
 The next owner need not wait or look at a session.
 
-object/{manifest,volume,liveness}.rs. Stop serving the volume first, then commit the manifest. After a lost answer the volume stays stopped and the identical manifest is sent again until the result is known, as cancel_handoff does. A clean stop (3.20) uses it too. Test lost answers as well as crashes.
+object/{manifest,volume,liveness}.rs. After 3.11. Stop serving the volume first, then commit the manifest. After a lost answer the volume stays stopped and the identical manifest is sent again until the result is known, as cancel_handoff does. A clean stop (3.20) uses it too. Test lost answers as well as crashes.
 
 ### V2.2 Open on demand (M)
 
@@ -365,7 +404,7 @@ nfs/{slot,cluster}.rs, object/volume.rs. After V2.1, V2.2 and 4.15. Idle for 5 m
 
 `ls` on a directory with a million volumes may not open them.
 
-nfs/ns_exec.rs, e2e. Mostly a kernel-client test: it settles whether Linux follows a junction for a plain stat.
+nfs/ns_exec.rs, e2e. After V2.2. Mostly a kernel-client test: it settles whether Linux follows a junction for a plain stat.
 
 ### V2.6 Due markers and cleaning of closed volumes (M)
 
@@ -373,7 +412,7 @@ A closed volume can leave garbage behind.
 
 object/{gc,volume,keys}.rs, nfs/cluster.rs. After V2.3; extends 3.14. On close, an owner with unfinished work writes cluster/due/<day>/<volume>. The controller hands out due volumes once a day.
 
-## M5. Format measured and frozen, then the trial
+## M5. Snapshots and branches, format measured and frozen, then the trial
 
 ### 5.1 Snapshots (1 of 3): decide by block number whether a block is pinned **F** (M)
 
@@ -517,7 +556,7 @@ object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' targ
 
 On an object volume a snapshot cannot be made or deleted by hand today: churnfs-snapshot opens a path only.
 
-nfs/server/admin.rs, nfs/slot.rs, core/engine/snapshots.rs, snapshot binary. Any node accepts the call, with the token of /move, and forwards it to the owner. The caller chooses an ID, so a retry makes no second snapshot.
+nfs/server/admin.rs, nfs/slot.rs, core/engine/snapshots.rs, snapshot binary. After 5.1 and 5.2. Any node accepts the call, with the token of /move, and forwards it to the owner. The caller chooses an ID, so a retry makes no second snapshot.
 
 ### V4.2 A missing segment is an error that names the object (S)
 
@@ -559,7 +598,7 @@ object/{keys,namespace,uri}.rs, mkfs. Names live in the junction table only, so 
 
 ### V5.2 Junction as an inode type, home in the manifest **F** (S)
 
-core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. Only the format and the engine; V5.4 uses it.
+core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. After 3.19. The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. Only the format and the engine; V5.4 uses it.
 
 ## M6. Rely on failover
 
@@ -617,7 +656,7 @@ No long-running test reuses one volume.
 
 object and nfs tests, nightly.yml. Testing 13 with compaction, packs, snapshots, large deletes and two or more volumes per process. Compares the live map with full reachability before each compaction round.
 
-## M7. Production
+## M7. Millions of volumes, production
 
 ### 7.1 Opens and locks kept across a clean restart (M)
 
@@ -699,11 +738,11 @@ nfs/server/admin.rs, object/namespace.rs, core/engine/dirs.rs, mkfs. After V5.2 
 
 ### V5.5 Nested namespace volumes and referral paths (M)
 
-nfs/ns_exec.rs, e2e. The path in fs_locations comes from the home of V5.2. The kernel client decides whether the paths are right.
+nfs/ns_exec.rs, e2e. After V5.4. The path in fs_locations comes from the home of V5.2. The kernel client decides whether the paths are right.
 
 ### V5.6 Move from the old junction table, then remove it (S)
 
-object/namespace.rs, admin tool. This is the one migration the trial cluster needs. It writes names only, no volume data. Keep the last old table until the operator removes it.
+object/namespace.rs, admin tool. After V5.5. This is the one migration the trial cluster needs. It writes names only, no volume data. Keep the last old table until the operator removes it.
 
 ### V5.7 A directory of a million junctions (S)
 
@@ -711,7 +750,7 @@ server/readdir.rs, tests. After 7.3 and 5.8.
 
 ### V6.1 Cluster simulation: 50 nodes, 1 million volumes, 1% open (M)
 
-nfs/tests/scale_cluster.rs. Extends 4.17.
+nfs/tests/scale_cluster.rs. After 4.16 and V5.5. Extends 4.17.
 
 ### V6.2 One million real volumes on RustFS (M)
 
@@ -719,8 +758,8 @@ e2e. After V4.7 and V5.7. All are branches of one image, so the disk holds littl
 
 ### V6.3 A billion names in a generated store (S)
 
-object tests. Tree nodes are generated from their block number, as in 3.29.
+object tests. After V5.7. Tree nodes are generated from their block number, as in 3.29.
 
 ### V6.4 Counted requests against the cost table (S)
 
-Tests, volume-scale-design.md. Corrects section 8 of the design where a count differs by more than 20%.
+Tests, volume-scale-design.md. After V6.1 and V6.2. Corrects section 8 of the design where a count differs by more than 20%.

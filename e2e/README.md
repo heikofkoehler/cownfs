@@ -29,6 +29,9 @@ and on demand in the Compose e2e workflow (`.github/workflows/e2e.yml`); it is
 not a required PR check. On pull requests the "Object store (RustFS)" CI job
 covers the object tests without kernel mounts.
 
+Tests that need no kernel client are described
+[at the end](#tests-without-the-compose-suite).
+
 ## Files
 
 | File | Purpose |
@@ -227,8 +230,9 @@ Default steps, against the server on an image file:
 Additional steps with `--object`:
 
 1. **Store tests**: `object-tests` runs the `conformance`, `manifest_log`,
-   `segment_device`, `volume` and `e2e` tests of `churnfs-object` with
-   `CHURNFS_MINIO_REQUIRED=1`.
+   `segment_device`, `volume`, `e2e`, `ownership`, `sparse_files` and `etcd`
+   tests of `churnfs-object` with `CHURNFS_MINIO_REQUIRED=1` and
+   `CHURNFS_ETCD_REQUIRED=1`.
 2. **Single node on a bucket**: `smoke`, concurrent `write`, cross-verify,
    `fio` and `users` against `churnfs-obj`; then a restart (the node takes its own volume
    over with a new epoch) and a verify.
@@ -479,3 +483,40 @@ churnfs-e2e-builder` removes the images.
 `--keep` and use `docker compose --profile ns logs ns-1` (or the profile and
 service of the failing step). A node that was fenced exits with status 3;
 `docker compose ps -a` shows it.
+
+## Tests without the Compose suite
+
+`cargo test --workspace` runs everything that needs neither a store nor a mount. These
+need more:
+
+**Store tests on RustFS and etcd.** Without a store they are skipped, unless
+`..._REQUIRED=1` is set. The "Object store (RustFS)" job of
+[pr.yml](../.github/workflows/pr.yml) has the full list.
+
+```sh
+docker run -d --name churnfs-rustfs -p 9000:9000 \
+    -e RUSTFS_ACCESS_KEY=minioadmin -e RUSTFS_SECRET_KEY=minioadmin rustfs/rustfs:1.0.7
+curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 --user minioadmin:minioadmin \
+    -X PUT http://127.0.0.1:9000/churnfs-test
+CHURNFS_MINIO_REQUIRED=1 cargo test -p churnfs-object --test conformance --test volume
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CHURNFS_MINIO_ENDPOINT` | `http://127.0.0.1:9000` | The store. The name is from the time when MinIO was used; its server is no longer maintained |
+| `CHURNFS_MINIO_BUCKET` | `churnfs-test` | A bucket that exists. Every run uses a prefix of its own |
+| `CHURNFS_MINIO_REQUIRED` | not set | `1`: fail instead of skipping when the store does not answer |
+| `CHURNFS_ETCD_TEST`, `CHURNFS_ETCD_REQUIRED` | not set | The same for etcd, for example `http://127.0.0.1:2379` |
+
+**Long tests**, which run every night ([nightly.yml](../.github/workflows/nightly.yml)):
+
+| Test | Command |
+|---|---|
+| Fuzzing of six decoders (`fuzz_rpc_frame`, `fuzz_xdr_compound`, `fuzz_decode_node`, `fuzz_superblock`, `fuzz_referral`, `fuzz_backup`), one hour each. Needs nightly Rust and `cargo-fuzz` | `cargo fuzz run <target> -- -max_total_time=3600` |
+| Every order of threads in the commit coordinator (loom). Without the flag the test file is empty | `RUSTFLAGS="--cfg loom" cargo test --release -p churnfs-core --test t4_loom` |
+| No acknowledged change is lost under random faults, in the engine and in the server. `CHURNFS_ACK_SECS` sets the duration, `CHURNFS_ACK_SEED` repeats a run | `cargo test --release -p churnfs-object --test ack_check ack_check_nightly -- --ignored --nocapture`<br>`cargo test --release -p churnfs-nfs --test p75_ack_check ack_check_server_nightly -- --ignored --nocapture` |
+| The server is killed again and again for an hour, image files | `cargo test --release --test t7_chaos t7_chaos_nightly -- --ignored --nocapture` |
+
+**By hand only:** the [long run](../docs/benchmark.md#long-runs) of the engine, the
+[benchmarks](../docs/benchmark.md), and the test for parallel reads
+(`p4_parallel_reads`), which needs 16 cores to say anything.

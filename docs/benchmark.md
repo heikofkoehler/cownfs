@@ -1,24 +1,33 @@
-# churnfs benchmarks and stress test
+# Benchmarks and long runs
 
-Date: 2026-09-29. Machine: 2× AMD EPYC 9D25, 8 GiB RAM, Linux 7.0.0-38-generic.
-Release build (`cargo build --release -p churnfs-bench`).
+What was measured, on which machine, and how to repeat it. Everything here is about
+**image files**; volumes in a bucket have not been measured yet (item 3.28 of the
+[plan](plan.md)). Numbers belong to the code of their date. Take them as orders of
+magnitude.
 
 ## How to run
 
 ```
-cargo run --release -p churnfs-bench          # full run
-cargo run --release -p churnfs-bench -- --quick
+cargo run --release -p churnfs-bench --bin churnfs-bench          # full run
+cargo run --release -p churnfs-bench --bin churnfs-bench -- --quick
 CHURNFS_BENCH_DIR=/path/to/disk ./target/release/churnfs-bench
+CHURNFS_LOADGEN_DIR=/path/to/disk cargo run --release -p churnfs-bench --bin nfs_loadgen
 ```
 
 `CHURNFS_BENCH_DIR` selects where bench images live (default: temp dir).
-The stress test: `cargo test -p churnfs-core --test stress`
-(`CHURNFS_STRESS_ITERS`, default 20000).
+`nfs_loadgen` runs sequential and random jobs over NFS on loopback, with a 1 GiB
+file, in the current directory or in `CHURNFS_LOADGEN_DIR`. Use an existing directory
+with room for that file.
+`scripts/perf-gate.sh` compares a quick run with
+[perf-baseline.txt](perf-baseline.txt) and fails if a p99 is more than 20% higher or
+the IOPS of synchronous writes are more than 20% lower. Run it by hand: no CI
+workflow does.
 
-## Results
+## Results of 2026-09-29
 
-Two configurations were measured: images on tmpfs (isolates engine/CPU
-cost — no disk in the path) and on a btrfs virtual disk (realistic).
+Machine: 2× AMD EPYC 9D25, 8 GiB RAM, Linux 7.0.0-38-generic. Release build. Two
+configurations were measured: images on tmpfs (isolates engine/CPU cost — no disk in
+the path) and on a btrfs virtual disk (realistic).
 
 ### Engine (direct `Fs` API)
 
@@ -43,7 +52,7 @@ cost — no disk in the path) and on a btrfs virtual disk (realistic).
 | COMMIT round trip, clean (mean) | 32–51µs | 24ms |
 | WRITE throughput, 32 KiB FILE_SYNC | 17–50 MiB/s | 1.1 MiB/s |
 
-## What the numbers say
+### What the numbers say
 
 - **Commit cost dominates on real disk.** A commit (flush dirty blocks,
   persist bitmap, fsync, flip superblock) costs ~24ms on this VM's disk,
@@ -66,7 +75,129 @@ cost — no disk in the path) and on a btrfs virtual disk (realistic).
   COMMIT round trip is ~25µs on tmpfs; on disk the 24ms is the commit
   itself, not the wire.
 
+## Results of 2026-10-02
+
+Release build, on a development host that the record does not describe, without a
+kernel mount.
+
+| Engine benchmark | Result |
+|---|---|
+| seq_write, 32 MiB, 64 KiB writes, commit/4 MiB | 84.7 MiB/s |
+| rand_write, 8192× 4 KiB over 64 MiB, commit/1024 | 24,529 IOPS |
+| seq_read, 32 MiB, 64 KiB reads | 2,145 MiB/s |
+| rand_read, 8192× 4 KiB over 64 MiB | 384,693 IOPS |
+| create, 20k files in one dir, commit/2000 | 22,542 files/s |
+| readdir, 20k entries | 1,199,422 entries/s |
+| commit latency, 128 B dirty (mean / p50 / p99) | 181 µs / 88 µs / 1.68 ms |
+| sync_write, 500× 4 KiB write + commit (mean / p50 / p99) | 741 µs / 194 µs / 5.97 ms, 1,349 IOPS |
+| snapshot create+delete, 20 times | 4.0 µs/op |
+
+| Over NFS on loopback | Result |
+|---|---|
+| WRITE round trip, 4 KiB FILE_SYNC (mean / p50 / p99) | 2.29 ms / 2.26 ms / 8.65 ms |
+| READ round trip, 4 KiB (mean / p50 / p99) | 58 µs / 23 µs / 1.14 ms |
+| COMMIT round trip (mean / p50 / p99) | 183 µs / 158 µs / 875 µs |
+| WRITE throughput, 32 KiB FILE_SYNC | 8.7 MiB/s |
+
+**Connections:** 100 clients at the same time, 10 GETATTR each, were done in 386 ms
+(`p51_conn_scale`, 2026-10-03).
+
+## Reading ahead
+
+The engine reads ahead when a file is read in order: 64 KiB at first, twice as much
+with each read, up to 1 MiB. It remembers this for the 10,000 files read last. What it
+reads goes into the page cache of the operating system, so it helps image files when
+the disk is slow or the client pauses between reads. An object volume keeps whole
+segments in a cache of its own instead.
+
+It does not save system calls. Measured on 2026-10-03 with a file of 10 MB, read in
+4 KiB pieces (`strace -c` on `crates/churnfs-core/examples/readahead_bench.rs`, 2,560
+reads):
+
+| | pread64 calls | Time in them |
+|---|---|---|
+| without | 2,700 | 3.6 ms |
+| with | 17,341 | 19.0 ms |
+
+Each read still makes its own calls, and looks up the extents of what it reads ahead.
+Fewer calls would need a buffer in the engine that is emptied by writes; that is not
+planned.
+
+## Long runs
+
+`p7_soak` creates, writes, renames and deletes files and snapshots in an image and
+checks it at the end. It drives the engine directly, not through a mount.
+
+| Date | Operations | Machine | Duration | Result |
+|---|---|---|---|---|
+| 2026-10-03 | 10,000 | Linux | 11.3 s | Passed: 96 files, 1,692 snapshots, check clean |
+| October 2026 | 2,000,000 | Linux | 63.5 min | Passed |
+| 2026-10-12 | 2,000,000 | Mac mini, debug build | 39,608 s (about 11 h) | Passed: 1,487 files, 326 snapshots, check clean |
+
+The runs of two million used an image of 256 MiB
+([issue #3](https://github.com/heikofkoehler/churnfs/issues/3)). A run of 100 million
+was started on 2026-10-02; no result was recorded. No long run was made on object
+volumes or a cluster yet (item 7.9 of the [plan](plan.md)).
+
+```sh
+CHURNFS_SOAK_ITERS=2000000 cargo test --release -p churnfs-core --test p7_soak
+```
+
+## fio over a mount
+
+Not run to measure yet. The `fio` step of the [e2e suite](../e2e/README.md) only
+checks data. To measure, mount a volume, install fio (`brew install fio`,
+`apt install fio`) and save this as `churnfs-fio.job`, with the directory of your
+mount:
+
+```ini
+[global]
+directory=/Volumes/churn/fio-test
+direct=1
+ioengine=sync
+group_reporting=1
+runtime=60
+
+[randread-4k]
+rw=randread
+bs=4k
+size=256m
+iodepth=1
+numjobs=4
+
+[randwrite-4k]
+rw=randwrite
+bs=4k
+size=256m
+iodepth=1
+numjobs=4
+
+[seqread-1m]
+rw=read
+bs=1m
+size=1g
+iodepth=16
+numjobs=1
+
+[seqwrite-1m]
+rw=write
+bs=1m
+size=1g
+iodepth=16
+numjobs=1
+```
+
+```sh
+mkdir -p /Volumes/churn/fio-test
+fio churnfs-fio.job --output-format=json --output=churnfs-fio-results.json
+```
+
+Add the results to this document: date, commit, fio version, IOPS and bandwidth of
+each job.
+
 ## Stress test
+
+`cargo test -p churnfs-core --test stress` (`CHURNFS_STRESS_ITERS`, default 20000).
 
 `crates/churnfs-core/tests/stress.rs`: 20k randomized ops (create,
 overlapping random writes, truncate, rename, unlink, hard link, mkdir,
@@ -78,7 +209,7 @@ pre-snapshot bytes. Final gate: every surviving file verified
 byte-for-byte (lookup → size → full read) and `check()` clean. Passes.
 
 **The stress test caught a real bug on its first full run** (fixed in
-`store.rs`/`engine.rs`): after reopening an image that contains
+`store.rs` and the engine): after reopening an image that contains
 snapshots, the arena live-node seed counted only blocks reachable from
 the *live* tree roots. Blocks referenced exclusively by a snapshot
 (a root the live tree CoW-cloned away from after the snapshot) are

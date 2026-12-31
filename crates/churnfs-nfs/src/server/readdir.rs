@@ -156,7 +156,8 @@ impl Session {
 
     /// Paged READDIR for live directories (C2). Uses `Fs::readdir_paged`
     /// to stream entries without materializing the whole directory.
-    /// Cookies are 3-based indices, stable across calls.
+    /// Cookies are 3-based positions in the directory. They stay right while
+    /// the directory does not change: a removed entry moves the later ones.
     fn op_readdir_paged(&self, ino: u64, cookie: u64, maxcount: u32, mask: &AttrMask) -> OpResult {
         // cookie 0 starts at the beginning; otherwise resume after the
         // entry whose cookie matches.

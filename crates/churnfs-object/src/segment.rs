@@ -1,6 +1,6 @@
 //! Segment device: 4 KiB blocks packed into write-once segment objects
 //! (`docs/shared-object-design.md`, "Segments and block addresses";
-//! plan step 1b in `docs/shared-object-plan.md`).
+//! plan step 1b in `docs/history.md`).
 //!
 //! Block `n` lives in segment `n / segment_blocks` at offset
 //! `n % segment_blocks`. A segment written under ownership epoch `e`

@@ -1,9 +1,19 @@
 # Shared Object Storage Design: Write-Once Objects, Multi-Node, Global Namespace
 
-Date: 2026-12-05. Status: all phases merged, see
-[shared-object-plan.md](shared-object-plan.md). Not implemented: split
-credentials (Hardening, item 2).
-Builds on the prototype in [object-storage.md](object-storage.md).
+Date: 2026-12-05. Status: built. This document holds the **reasons and rules** of
+object volumes and the cluster. The text says "planned" or "not built" where a part
+is missing: split credentials, a check of the volume at takeover, a cache on disk
+and reads of parts of a segment.
+
+| Question | Document |
+|---|---|
+| How do I use it? | [README](../README.md#object-backend) |
+| How do the parts work together today? | [architecture.md](architecture.md) |
+| Which objects are there, and what is in them? | [storage-layout.md](storage-layout.md#the-object-volume) |
+| How is space freed? | [garbage-collection.md](garbage-collection.md#7-object-volumes) |
+| How is it tested with kernel clients? | [e2e](../e2e/README.md) |
+| What comes next? | [plan.md](plan.md), [volume-scale-design.md](volume-scale-design.md) |
+| How was it built? | [history.md](history.md#phases-of-the-object-volumes) |
 
 ## Goals
 
@@ -20,7 +30,7 @@ Builds on the prototype in [object-storage.md](object-storage.md).
 
 - Multiple concurrent writers to one volume.
 - Cross-volume rename or hard links (clients get `EXDEV`, as with
-  shards today).
+  shards of image files).
 - NFSv4.1 / pNFS.
 
 ## Summary
@@ -29,7 +39,7 @@ Every object is write-once. A single primitive — "create this object
 only if it does not exist" (`If-None-Match: *` on S3; `PutMode::Create`
 in the `object_store` crate) — serves as commit, lock and fencing.
 
-A **volume** is one churnfs filesystem (today's shard). Each volume has
+A **volume** is one churnfs filesystem. Each volume has
 a write-once log of manifests. Creating manifest `gen+1` is the commit.
 Exactly one creator can win a generation, so a writer that has been
 replaced finds out at its next commit, from the store itself.
@@ -40,61 +50,57 @@ same bucket, using the same primitive. etcd is optional.
 
 ## Object layout
 
-```
-<root>/vol/<vol-id>/manifest/<gen:020>          write-once; the commit point
-<root>/vol/<vol-id>/seg/<epoch:08x>/<segno:016x> write-once; segment of 4 KiB blocks
-<root>/vol/<vol-id>/copy/<epoch:08x>/<gen:016x>-<segno:016x>-<n:08x>
-                                                write-once; compacted copy of a segment
-<root>/vol/<vol-id>/pins/<node-id>              reader pin (generation in use)
-<root>/cluster/ns/<gen:020>                     write-once; namespace map
-<root>/cluster/ctl/<gen:020>                    write-once; controller election + placement
-<root>/cluster/nodes/<node-id>                  heartbeat
-<root>/cluster/members                          live nodes, written by the controller
-```
+The keys of all objects are listed in
+[storage-layout.md](storage-layout.md#keys-of-a-volume). Two rules matter here:
 
-The heartbeats, the pins and the table of nodes are the only objects that are
-overwritten.
-They carry no filesystem state; losing one costs availability, never
-correctness. (They can be made write-once too, as numbered objects, at
-the cost of extra cleanup.)
+- Everything that holds filesystem state is **write-once**: manifests, segments,
+  compacted copies, and the logs of the namespace and the controller.
+- Only four kinds of objects can be overwritten: the heartbeats, the pins, the table
+  of nodes, and the NFS state that is handed over in a planned move (`state/<gen>`,
+  when a failed move is tried again). They carry no filesystem state; losing one
+  costs availability, never correctness. Without the handed-over state, clients
+  reclaim their opens and locks in a grace period. (These objects can be made
+  write-once too, with a number in the name, at the cost of extra cleanup.)
 
 ## Volume format
 
 ### Segments and block addresses
 
-- A segment is a fixed number of 4 KiB blocks (512 blocks = 2 MiB is
-  the starting point; tune against PUT cost and read latency).
+- A segment is a fixed number of 4 KiB blocks: 512 blocks = 2 MiB. The
+  number is in the manifest.
 - Block numbers are append-only and never reused. Block `n` lives in
   segment `n / 512` at offset `n % 512`. No block → segment index is
   needed, and tree pointers stay plain `u64` block numbers.
-- The allocator becomes a bump pointer. The free-space bitmap, both
-  bitmap areas and `persist_bitmap_full` go away.
+- The allocator is a bump pointer. An object volume has no free-space
+  bitmap; image files keep theirs.
+- A commit closes its last segment, however few blocks it holds, and the next
+  one starts at the next multiple of 512. Going on with an open segment would
+  mean uploading it again, and no key is written twice. Numbers are plentiful:
+  the limit is 2^50 blocks.
 - The segment key includes the writer's epoch. A replaced writer that
   is still uploading can never collide with the new owner's segments.
   The manifest holds a short range table (`first segno → epoch`) so a
   reader can derive any segment's key.
-- Reads use range GETs plus a local segment cache (memory, optionally
-  disk). Metadata and file data go to separate segments, because their
-  lifetimes differ and metadata is read far more often.
+- A read that misses the cache fetches the whole segment. The cache is in
+  memory and holds 256 segments. Metadata and file data share segments.
+- Planned: reads of parts of a segment with range GETs (item 5.4 of the
+  [plan](plan-items.md)), and separate segments for
+  metadata and file data, because their lifetimes differ and metadata is
+  read far more often (item 5.6).
 
 ### Manifest
 
-The manifest replaces the dual superblock slots and the lease block.
-Each one is self-contained, so only the newest is needed to open a
-volume:
+The manifest replaces the dual superblock slots and the lease block. Each one
+holds all there is to know about the volume, so only the newest is needed to open
+it. Its sections are listed in [storage-layout.md](storage-layout.md#the-manifest).
 
-- generation, ownership epoch, owner node id
-- tree roots (inodes, directories, extents, snapshots)
-- next block number; segment epoch range table
-- per-segment live-block counts (or the root of a tree holding them)
-- segment override table (see Compaction)
-- deferred-free queue and GC intent
-- timestamp high-water mark and change counter (see POSIX semantics)
-- logical size limit and blocks in use, for `statvfs` and quotas
-- optional `successor` node id (see Planned moves)
+The lists per segment make the manifest grow with the volume. A table in pages is to
+replace them ([volume-scale-design.md](volume-scale-design.md), section 7). Its
+module, `segtable.rs`, exists but is not used yet.
 
 Finding the head: LIST `manifest/` starting after the last known
-generation. S3 listing is strongly consistent.
+generation. S3 listing is strongly consistent. An owner does not list any more
+once it knows the head: it asks for the next generation by name.
 
 ### Commit
 
@@ -105,8 +111,7 @@ generation. S3 listing is strongly consistent.
    the node has been replaced: stop serving the volume, drop dirty
    state, return errors to clients.
 
-`flush_io → write_many` is the existing hook for step 1. A crash
-between 1 and 2 leaves unreferenced segments, which GC removes.
+A crash between 1 and 2 leaves unreferenced segments, which GC removes.
 
 Cost: two round trips per commit. Group commit per transaction group
 (`--txg-interval-ms`) amortizes it. On standard S3 expect 50–100 ms
@@ -141,30 +146,29 @@ Readers never conflict with the writer: a reader opens manifest N and
 sees a frozen, consistent tree. Reader/writer locking is not needed.
 The only hazard is GC deleting an object a reader still needs.
 
-- **Pins**: a reader (read replica, backup, fsck, replicate) writes
-  `pins/<node-id>` with the generation it is using and refreshes it. A
-  pin whose node heartbeat has stopped expires.
+- **Pins**: a read replica writes
+  `pins/<node-id>` with the generation it is using. A pin carries the
+  time when it ends. A reader renews it long before; the pin of a crashed
+  reader runs out. `churnfs-fsck` writes no pin. Backup
+  and replication tools for object volumes do not exist yet.
 - **GC rule**: the owner deletes a segment only when all of these hold:
   it has no live blocks in a committed manifest; no snapshot references
   it (already covered by tree refcounts); no pin is at or below the
   generation where it died; and a minimum delay has passed. The
-  existing two-generation deferred-free window (R3) carries over.
+  existing two-generation deferred-free window (R3) carries over. The
+  values are in [garbage-collection.md](garbage-collection.md#7-object-volumes).
 - **Crash safety**: the owner records the deletion list in a manifest
   before deleting, then deletes; a restart resumes the list.
 - **Replaced owners**: a delete is not protected by a conditional
   write, so a replaced owner might still be deleting. That is safe:
   block numbers are never reused, so anything dead in a committed
   manifest stays dead in every later one.
-- **Orphans**: segments and copies uploaded but never committed. The
-  manifest lists the older epochs that may have left some, each with its
-  committed high-water mark: a segment number, and a generation for the
-  copies. The owner lists only what is above it, once after the delay and
-  once 30 minutes after the epoch ended, for uploads that were still under
-  way; then the next commit drops the epoch. The entry says when the epoch
-  ended and whether it was searched once, so short ownerships do not start
-  the searches again. At most 64 epochs are listed. An owner deletes its own
-  abandoned copies through the deletion list. What is left or arrives later
-  is found by `churnfs-fsck --delete-orphans`, which lists the whole volume.
+- **Orphans**: segments and copies uploaded but never committed. No commit
+  can name them any more once a new owner has taken over, so the new owner may
+  delete them. The manifest lists the older epochs that may have left some,
+  each with the point up to which its uploads are accounted for, and with the
+  time it ended. So a search lists only a small part of the volume, and
+  short ownerships do not start it again.
 - **Read replicas** follow the manifest log. This is the existing
   read-only mode (R7), with "reload the superblock" replaced by "list
   for a newer manifest".
@@ -173,7 +177,8 @@ The only hazard is GC deleting an object a reader still needs.
 
 A segment that is mostly dead wastes space but cannot simply have its
 live blocks moved: snapshots share blocks, and moving a block would
-mean rewriting every tree that points to it.
+mean rewriting every tree that points to it. The numbers that are used today are in
+[garbage-collection.md](garbage-collection.md#7-object-volumes).
 
 Instead, block numbers stay stable. The owner rewrites the segment as
 a smaller sparse object (a header listing which block offsets are
@@ -187,12 +192,12 @@ GC rule.
 
 - **Namespace map**: `cluster/ns/<gen>` is a write-once log of the
   junction table (path → volume id). It is small and changes rarely.
-  Nodes poll it. It replaces the static `--referrals` file and the
-  `churnfs-shard` map file.
+  Nodes poll it. It takes the place of the static `--referrals` file and the
+  `churnfs-shard` map file, which remain for shards of image files.
 - **Routing**: every node serves the namespace root and all junctions.
-  A LOOKUP that crosses a junction returns `NFS4ERR_MOVED`, and
-  `fs_locations` names the owner — the existing `referrals.rs` path.
-  Clients can mount any node (DNS round-robin or a virtual IP).
+  A LOOKUP of a junction succeeds; the next operation on a volume that
+  another node owns returns `NFS4ERR_MOVED`, and `fs_locations` names the
+  owner. Clients can mount any node (DNS round-robin or a virtual IP).
 - **Owner lookup**: the volume's manifest head is authoritative. A node
   reads it when a client asks for the volume, remembers the owner for a
   few seconds as a hint, and refers clients to it if it is in the table of
@@ -200,10 +205,16 @@ GC rule.
   itself, since a name can lead elsewhere on another machine.
   A stale hint sends the client to a node that knows it is not the owner
   and refers again, so routing corrects itself.
+- **What the Linux client needs** to follow a referral, found by trying: LOOKUP
+  of the junction succeeds; a GETATTR that asks for all its attributes and
+  `fs_locations` gets only those that an absent filesystem has, not an error;
+  the root path in `fs_locations` names the junction (`/a`); and while no owner is
+  known, `NFS4ERR_DELAY` comes as the answer to LOOKUP, because the client does
+  not repeat that GETATTR.
 - **Filehandles** must carry the volume id, so any node can recognize
   a handle for a volume it does not own and answer `NFS4ERR_MOVED`.
   The handle already carries it: `[magic][volume uuid][inode][gen]`;
-  the namespace root has a handle of its own (see the plan, phase 4).
+  the namespace root has a handle of its own.
 - **Controller**: one node holds the controller role, elected through
   `cluster/ctl/` with the same create-if-absent rule. It watches node
   heartbeats, writes the table of live nodes, assigns volumes to nodes
@@ -214,7 +225,7 @@ GC rule.
   owner dies. The new owner runs a grace period for that volume and
   clients reclaim. A planned move stores the NFS state in the volume
   for the successor, so clients keep their opens and locks and no
-  grace period runs (plan 5b).
+  grace period runs.
 
 ## Crash handling
 
@@ -230,8 +241,10 @@ Nothing is repaired or replayed.
 2. **Reassignment.** The controller assigns each of the dead node's
    volumes to a live node.
 3. **Takeover.** The new owner reads the newest manifest and creates
-   the next one, naming itself with `epoch+1`. The volume is exactly
-   as of the last commit.
+   the next one, naming itself with `epoch+1`. It creates exactly the
+   generation after the one it examined, never "the newest plus one": else it
+   could take the volume from an owner that has just committed. The volume is
+   exactly as of the last commit.
 4. **Client recovery.** The new owner runs a grace period for the
    volume so clients can reclaim opens and locks. The old address is
    dead, so clients need another node's address (from `fs_locations`
@@ -280,8 +293,7 @@ changing, the id is in use and the new process does not start.
 - **Controller.** Volumes keep being served; the controller is not on
   the data path. Failover and rebalancing pause until another node
   wins the next entry in `cluster/ctl/`.
-- **Reader** (replica, backup, fsck). Its pin expires once its
-  heartbeat stops, and GC proceeds.
+- **Read replica.** Its pin runs out, and GC proceeds.
 - **Node serving only referrals.** No state is lost; clients use
   another node.
 
@@ -297,24 +309,17 @@ at once; otherwise the normal wait applies.
 ### Timing
 
 The outage a client sees after an owner crash is roughly
-`T` + margin + takeover + NFS grace period.
-
-| Parameter | Starting value | Notes |
-|---|---|---|
-| Heartbeat interval | 2 s | One PUT per node per interval |
-| `T` (ownership confirmation limit) | 10 s | Owner stops serving past this |
-| Margin | 5 s | Covers clock-rate drift and request latency |
-| Takeover | about 1 s | One LIST, one GET, one conditional PUT, cache warm-up |
-| Grace period | existing `--grace-period-secs` | Usually the largest term |
-
-These are starting values to be measured, not recommendations. A
-planned move skips `T` and the margin entirely.
+`T` + margin + takeover + NFS grace period. The values and their flags are in
+[architecture.md](architecture.md#timing). A planned move skips `T` and the
+margin entirely.
 
 ### Not covered
 
-- Client behavior during failover is untested (see Limits and risks).
-- Loss or corruption of objects by the store itself. Parent-stored
-  checksums detect it; recovery would come from replication or backup.
+- The Linux client is tested through crashes and planned moves in the
+  nightly e2e suite, the macOS client is not (see Limits and risks).
+- Loss or corruption of objects by the store itself.
+  [Checksums](storage-layout.md#checksums) detect corruption; recovery would
+  come from replication or backup.
 
 ## Fault model
 
@@ -359,7 +364,7 @@ be stopped from committing. That part is enforced by the store.
 
 ### Hardening
 
-Adopted as part of the design, because they are cheap:
+Part of the design, because they are cheap:
 
 1. **Conditional create on every upload**, segments included, so an
    overwrite fails even from a faulty node. Where the store allows it,
@@ -376,9 +381,11 @@ Optional, for deployments that want more:
 
 3. **Versioning or Object Lock** on the manifest prefix, so a bad
    commit or a wrongful delete can be rolled back.
-4. **Validation on takeover.** A new owner runs a bounded check of the
-   manifest it inherits (roots readable, checksums match, epoch and
-   generation consistent) before serving.
+4. **Validation on takeover** (planned, item 3.26 of the
+   [plan](plan-items.md)). A new owner runs a bounded
+   check of the manifest it inherits (roots readable, checksums match, epoch
+   and generation consistent) before serving. Today it only checks that the
+   manifest itself can be decoded.
 
 ### Out of scope
 
@@ -471,7 +478,7 @@ or removes.
    rmdir ask for more than they need, so that an rmdir still fits after
    them and a volume full of names can be emptied. A delete of
    a file, or a rename over one, can still stop halfway (item 3.31 of
-   the [work items](federation-work-items.md)).
+   the [plan](plan-items.md)).
 
 5. **Whoever introduces an inode flag also keeps old builds from
    writing.** The commit that first sets a new flag also writes a
@@ -483,9 +490,11 @@ or removes.
 
 ### Verification
 
-Run a POSIX test suite through the kernel clients in the e2e suite
-against both backends and compare results; run the timestamp and
-change-attribute checks across a forced takeover.
+The `users` mode of the e2e suite runs the same operations on ext4 and on
+churnfs through a kernel client, on an image file and on object volumes, and
+compares the results. The test `p87_change_attr.rs` checks the change
+attribute. A complete POSIX test suite such as pjdfstest is planned (item 4.3
+of the [plan](plan-items.md)).
 
 ## Where metadata lives
 
@@ -504,90 +513,57 @@ Two kinds of metadata scale very differently:
 | etcd for every volume's commit pointer | Every commit in the cluster goes through one Raft group (a few thousand writes per second in total) | Only if the store lacks conditional writes |
 | All file metadata in a database (JuiceFS / CephFS style) | The database is the ceiling; discards the CoW engine | A different product |
 
-Both logs sit behind one small trait, so the backing can change
-without touching the engine:
+The logs of the volumes and of the cluster sit behind one small trait, so the
+backing can change without touching the engine. Its main part (`caslog.rs`;
+the rest reads single entries and trims old ones):
 
 ```rust
 trait CasLog {
     /// Create entry `gen` if absent. Err(Exists) means another writer won.
     fn append(&self, gen: u64, bytes: &[u8]) -> Result<(), CasError>;
-    /// Newest entry at or after `from`.
-    fn head(&self, from: u64) -> io::Result<(u64, Vec<u8>)>;
+    /// Newest entry at or after `from`, or None if there is none.
+    fn head(&self, from: u64) -> io::Result<Option<(u64, Vec<u8>)>>;
 }
 ```
 
-The object-store implementation comes first. An etcd implementation
-covers stores without conditional writes: data objects stay write-once
-with unique names, and only the commit pointer moves to etcd.
+There are two implementations: one in the object store, and one in etcd for
+stores without conditional create. With etcd the data objects stay write-once
+with unique names, and only the logs move to etcd.
 
-Requirement: the store must support conditional create, and conditional
-replace for heartbeats. S3, GCS, Azure Blob, R2 and MinIO do.
+Requirement: the store must support conditional create (or etcd takes its
+place), and conditional replace for heartbeats. The tests run on RustFS.
+Other stores, AWS S3 among them, are not tested yet.
 
 ## Limits and risks
 
 - **One volume is capped by one node.** Scaling out means more
-  volumes. Splitting a hot volume by sharing segments between volumes
-  would complicate GC; the split that exists copies a directory into
-  a new volume (plan 5c).
-- **Linux client migration.** The NFSv4.0 client's handling of
+  volumes. The split that exists copies a directory into a new volume
+  (`churnfs-mkfs --split-from`). It is to be replaced by branches: a branch shares the segments
+  of its volume, so nothing is copied (planned, see
+  [volume-scale-design.md](volume-scale-design.md)).
+- **One volume per node.** A cluster node serves at most one volume today.
+  Many volumes per node are planned ([plan.md](plan.md)).
+- **Client migration.** The NFSv4.0 client's handling of
   `NFS4ERR_MOVED` on an already-mounted filesystem has historically
-  been fragile. Initial referrals at a junction are well supported;
-  moving a mounted volume is the risk. Test it in
-  `p67_linux_client.rs` before building failover on it.
+  been fragile. The e2e suite moves a mounted volume under write load with
+  the Linux kernel client. macOS clients are not tested automatically.
 - **Synchronous write latency** (see Commit).
-- **Cost of idle volumes.** Liveness is per node, so idle volumes
-  cost nothing to keep owned. Confirming log-head ownership for stale-
-  read bounding is a LIST per volume per interval; batch it under one
-  prefix listing or relax it for idle volumes.
-- **Format change.** Removing the bitmap and superblock slots is a new
-  on-disk format for object-backed volumes. File images keep the
-  current format; the two diverge below the tree layer.
+- **Cost of idle volumes.** The owner confirms that it still holds the head
+  of the log with two HEAD requests per volume and heartbeat interval. So the
+  cost of a node grows with its volumes. Item 3.26 of the
+  [plan](plan-items.md) removes these requests.
+- **Two formats.** Object volumes have no bitmap and no superblock slots.
+  Image files keep both; the two formats differ below the tree layer.
 
-## Engine changes
+## Tests
 
-| Today | Proposed |
-|---|---|
-| Dual superblock slots, overwritten | Write-once manifest log |
-| Lease block + `flock` | Epoch and owner in the manifest |
-| Bitmap allocator, two bitmap areas | Bump allocator; per-segment live counts |
-| One object per block | Segments, range GETs, segment cache |
-| Static referral file, shard map | Namespace log in the bucket |
-| Path-only binaries | `s3://bucket/root/vol-id` URIs |
-
-## Phasing
-
-0. **Store conformance**: verify that the test store (RustFS) and the
-   target store implement conditional create, consistent listing and
-   range GET (see End-to-end testing).
-1. **Volume format**: segment device, bump allocator, manifest log
-   with conditional create. Single node. Tests: the existing e2e
-   scenario; crash enumeration over PUT boundaries; two writers racing
-   on `MemObjectStore` and MinIO, exactly one wins every generation.
-2. **GC and pins**: segment deletion, orphan cleanup, read replicas
-   following the log, compaction.
-3. **Multi-node**: heartbeats, takeover, stale-read bound, planned
-   moves. Chaos test: kill and partition owners under load, verify the
-   ledger as in T7.
-4. **Global namespace**: namespace log, volume id in filehandles,
-   referrals from any node, controller and placement, per-volume grace.
-   Linux client tests for referral and migration.
-5. **Optional**: etcd `CasLog`; state log in the volume; volume split.
-
-Each phase has matching suites in End-to-end testing.
-
-## End-to-end testing
-
-The Compose suite in `e2e/` is the test bed. It already runs RustFS, an
-S3-compatible store, under the `object` profile, next to the churnfs
-server and two Linux kernel NFS clients. RustFS is the reference store
-for these tests: MinIO's community server is archived (see
-[object-storage.md](object-storage.md)), and RustFS runs as a single
-container with no account or network dependency.
+The suites that run servers, a store and kernel clients are described in
+[e2e](../e2e/README.md), which also says how to run the store tests alone. The race of
+two servers for each commit is the test `p72_commit_race.rs`.
 
 ### Prerequisite: store conformance
 
-The design depends on three store behaviors. A conformance test runs
-first and gates everything else:
+The design depends on four store behaviors:
 
 1. **Conditional create**: of N concurrent PUTs with `If-None-Match: *`
    to one key, exactly one succeeds and the rest get a precondition
@@ -595,102 +571,27 @@ first and gates everything else:
 2. **Consistent listing**: a LIST starting after key K returns an
    object as soon as its PUT is acknowledged.
 3. **Range GET** returns exactly the requested bytes.
+4. **Conditional replace**: a PUT with `If-Match` succeeds only if the
+   object still has that ETag. Heartbeats need it.
 
-`crates/churnfs-object/tests/conformance.rs` checks these through the
-`object_store` crate, the same client the engine uses:
+`crates/churnfs-object/tests/conformance.rs` checks them, through the same client
+that the engine uses, and also that all calls agree on the ETag, that long listings
+are complete, and that a batch delete deletes only what it was given. One thing to
+know from it: equal bytes have equal ETags, so every replace must write
+different content.
 
-| Test | What it checks |
-|---|---|
-| `create_is_refused_when_object_exists` | A second create fails with "already exists"; the body is unchanged |
-| `concurrent_create_has_exactly_one_winner` | 32 writers create one key at once with 256 KiB bodies, 20 rounds: one success per round, every other writer is refused, the stored body is the winner's |
-| `listing_sees_acknowledged_puts_in_order` | After each of 100 PUTs, a listing that starts after the previous key returns exactly the new key; the full listing is complete and sorted |
-| `range_get_returns_requested_bytes` | 4 KiB ranges at the start, middle and end of a 1 MiB object |
-| `update_requires_current_version` | Compare-and-swap on the ETag |
+It runs against `rustfs/rustfs:1.0.7`, a single node, on every pull request and
+every night. The version is pinned, so that an upgrade of the store cannot change
+test results unnoticed. The pull request checks also run a server on a bucket
+(`p70_object_volume_server.rs`). If a store fails the test of the conditional
+create, etcd can hold the logs instead.
 
-More tests check the calls of the `Bucket` trait that nothing uses yet, on the
-in-memory store and on S3:
+### What the tests do not cover
 
-| Test | What it checks |
-|---|---|
-| `etags_agree_between_calls` | Create, overwrite, HEAD and GET return the same ETag; a GET with the known ETag returns "unchanged" |
-| `listed_etags_agree_with_other_calls` | A listing returns the same ETags and sizes as PUT and HEAD, and only a replaced object's ETag changes |
-| `list_meta_reads_every_page` | A listing with ETags of 1,100 objects is complete |
-| `replace_requires_the_current_version` | A replace (`If-Match`) with an old ETag or on a missing object is refused and changes nothing |
-| `concurrent_replace_has_exactly_one_winner` | 8 writers replace one version at once: one success, the stored body is the winner's |
-| `equal_content_brings_an_old_etag_back` | Equal bytes have equal ETags, so every replace must write different content |
-| `delete_many_deletes_all_and_only_the_given_keys` | Batch delete of 1,100 keys, 50 of which never existed |
-
-`e2e/run.sh --object` runs it against RustFS before the engine test.
-Under plain `cargo test` it skips when no store is reachable; set
-`CHURNFS_MINIO_REQUIRED=1` to make it mandatory.
-
-As of 2026-12-06 all five pass against the `rustfs/rustfs:latest`
-image (built 2026-11-26, single node). An earlier manual run with
-`curl` gave the same result with 48 concurrent 2 MiB creates over 40
-rounds. This covers one RustFS version on one node; it says nothing
-about a multi-node RustFS deployment. If a store fails the test, the
-fallback is the etcd `CasLog` in front of it.
-
-The RustFS image is pinned to a version, not `latest`, so a store
-upgrade cannot silently change test results.
-
-### Topology
-
-```
-rustfs  +  rustfs-init (creates the bucket)
-node-1, node-2, node-3     churnfs-server, all on the same bucket
-client-a, client-b         privileged containers, kernel NFSv4.0 client
-```
-
-- Each node has its own hostname on the Compose network, so the
-  addresses in `fs_locations` resolve from the clients.
-- Faults are injected from the runner with Docker itself:
-  `kill -s KILL` (crash), `pause` / `unpause` (a stalled node that
-  later resumes with stale state), and `network disconnect` (partition
-  from the store, the clients, or both).
-- `e2e/run.sh --cluster` runs these suites; `--object` keeps running
-  the existing single-process object test.
-
-### Suites
-
-| Suite | Phase | What it proves |
-|---|---|---|
-| Store conformance | 0 | The three behaviors above |
-| Single node on a bucket | 1 | The existing smoke, concurrent-writer, `fio`, restart and fsck steps pass with the server on a bucket instead of an image file |
-| Commit race | 1 | Two servers started on one volume: exactly one wins each generation, the other stops serving |
-| Space reclamation | 2 | After deleting files and snapshots, the object count returns to a bound; orphans from a killed commit disappear after the delay; a pinned reader keeps its segments |
-| Owner crash | 3 | `kill -9` the owner under write load: another node takes over, clients continue, every write acknowledged as `FILE_SYNC` is present (ledger check, as in T7) |
-| Stalled owner | 3 | `pause` the owner, let another node take over, `unpause`: the old owner's next commit is rejected, it stops serving, and no client read returns data older than the takeover |
-| Partition | 3 | Disconnect the owner from the store only: it stops serving within `T`; disconnect it from clients only: no takeover happens |
-| POSIX | 1, 3 | A POSIX test suite (for example pjdfstest) through the kernel client gives the same results on the file backend and on a bucket; timestamps and the change attribute never decrease across a takeover |
-| Referral | 4 | A client mounts node-1 and walks into a volume owned by node-2 |
-| Planned move | 4 | Move a mounted volume between nodes during I/O; records what the Linux client does on `NFS4ERR_MOVED` |
-| Whole-cluster restart | 4 | Stop all nodes, start them in a different order: all volumes come back with new epochs and intact data |
-
-### Invariants checked after every suite
-
-- **fsck** of each volume, read from the bucket, is clean.
-- **Write-once audit**: no key was written twice. With bucket
-  versioning on, every key has exactly one version; if RustFS
-  versioning is not usable, the audit reads the store's request log
-  instead.
-- **One manifest per generation**, with epochs that never decrease.
-- **No leftover garbage**: no unreferenced segment older than the GC
-  delay.
-
-### What this does not cover
-
-- A single-container RustFS has no realistic latency and never fails
-  partially. Slow-store and store-error cases are covered below the
-  NFS layer by fault injection on `MemObjectDevice`.
-- Behavior on the production store. Run the conformance test and the
-  single-node suite against the real target (for example AWS S3)
-  before relying on it.
-- The macOS NFS client; the Compose clients are Linux only.
-
-### CI
-
-The conformance and single-node suites run on pull requests once phase
-1 lands. The multi-node suites start as nightly jobs, since they need
-privileged containers and take minutes, and move to pull requests when
-they are stable.
+- A store on several nodes, or one that fails in part. A single RustFS container
+  does neither. One step of the cluster run delays every answer of the store by
+  80 ms; errors of the store are injected below the NFS layer, on the store in
+  memory.
+- The store used in production. Run the conformance test and the suite for a
+  single node against the real target (for example AWS S3) before relying on it.
+- The macOS NFS client: the Compose clients are Linux only.

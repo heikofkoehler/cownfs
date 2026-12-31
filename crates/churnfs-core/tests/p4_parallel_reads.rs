@@ -157,7 +157,7 @@ fn p4_parallel_reads_scale() {
     let parallelism = std::thread::available_parallelism()
         .map(|p| p.get())
         .unwrap_or(2) as f64;
-    // P4 authoritative gate (prs-plan-v2): 16 readers scale >= 8x vs 1 reader
+    // P4 authoritative gate (docs/history.md): 16 readers scale >= 8x vs 1 reader
     // on cached data. UNCONDITIONAL — no adaptive relaxation.
     // This gate requires a 16-core machine to measure. On smaller hardware
     // the gate is RED (cannot be validated), not weakened.

@@ -1,8 +1,12 @@
 //! Free-space bitmap: one bit per block, persisted as ordinary blocks.
 //!
-//! The bitmap itself is CoW-updated per transaction (see the architecture
-//! plan); this type is the in-memory representation plus serialization.
+//! An image file has two bitmap areas, one per superblock slot. Every commit
+//! writes the whole bitmap to the area of the slot that it writes next, so
+//! the bitmap of the last commit stays intact.
 //!
+//! The engine uses [`PagedBitmap`], which keeps only a part in memory.
+//! [`Bitmap`] holds all of it; the engine does not use it, tests do.
+
 use std::io;
 use std::sync::Arc;
 
@@ -18,9 +22,8 @@ pub fn blocks_needed(nbits: u64) -> u64 {
 pub struct Bitmap {
     words: Vec<u64>,
     nbits: u64,
-    /// Word indices modified since the last full bitmap write (or since
-    /// load). Used for delta-bitmap persists: only dirty words are written
-    /// per txg instead of the full bitmap.
+    /// Word indices modified since [`Self::clear_dirty`]. Commits do not use
+    /// them: they write the full bitmap.
     dirty: std::collections::HashSet<u64>,
     /// Allocation cursor: word index where the last alloc succeeded.
     /// Next alloc starts here (wraps around) instead of scanning from 0.
@@ -148,12 +151,12 @@ impl Bitmap {
         self.dirty.clear();
     }
 
-    /// Get a word value (for delta serialization).
+    /// Get a word value.
     pub fn word(&self, wi: u64) -> u64 {
         self.words[wi as usize]
     }
 
-    /// Set a word value directly (for delta application on open).
+    /// Set a word value directly.
     /// Does not mark dirty.
     pub fn set_word(&mut self, wi: u64, val: u64) {
         let old = self.words[wi as usize];
@@ -247,7 +250,7 @@ pub struct PagedBitmap {
     dirty_pages: std::collections::HashSet<u64>,
     /// Free bit count per page. `u32::MAX` = unknown (lazy).
     free_counts: Vec<u32>,
-    /// Global word indices modified (for delta persists).
+    /// Global word indices modified. Commits do not use them.
     dirty_words: std::collections::HashSet<u64>,
     /// Allocation cursor: page index to start next alloc scan.
     cursor: u64,
@@ -282,14 +285,13 @@ impl PagedBitmap {
         self
     }
 
-    /// Update the active area (on slot flip).
-    /// The cache is cleared: cached pages belong to the old area and must
-    /// not be written to the new area on eviction.
-    /// Caller must have flushed dirty pages (commit does via write_full_to).
+    /// Switch to the area that pages are loaded from. `load_bitmap` calls it
+    /// on open, and a commit right after it wrote the whole bitmap to the
+    /// new area. The cache stays: its pages hold what was just written.
     pub fn set_area_start(&mut self, area_start: u64) {
         if self.area_start != area_start {
             self.area_start = area_start;
-            // Dirty pages were just written to the new area by write_full_to.
+            // Dirty pages were just written to the new area by the commit.
             // Do NOT clear the cache: the cached pages contain the just-written
             // data. Clearing forces a reload from disk which can race and
             // return stale bits (double-alloc). The cached data is authoritative.
@@ -464,7 +466,6 @@ impl PagedBitmap {
         self.touch(page_idx);
     }
 
-    /// Evict the LRU page. Returns (page_idx, words, was_dirty).
     /// Find a page with free space, starting from cursor (wraps).
     /// Returns None if all pages are full.
     pub fn find_free_page(&mut self) -> Option<u64> {
@@ -541,7 +542,7 @@ impl PagedBitmap {
         }
     }
 
-    /// Word indices changed (for delta persists).
+    /// Word indices changed since the last flush, in order.
     pub fn dirty_words(&self) -> Vec<u64> {
         let mut v: Vec<u64> = self.dirty_words.iter().copied().collect();
         v.sort_unstable();
@@ -553,14 +554,14 @@ impl PagedBitmap {
         self.dirty_pages.clear();
     }
 
-    /// Get a word value (for delta serialization). Page must be cached.
+    /// Get a word value. Page must be cached.
     pub fn word_cached(&self, wi: u64) -> u64 {
         let page = wi / WORDS_PER_PAGE as u64;
         let w_in_page = (wi % WORDS_PER_PAGE as u64) as usize;
         self.cache.get(&page).expect("page not cached")[w_in_page]
     }
 
-    /// Set a word directly (for delta application). Page must be cached.
+    /// Set a word directly. Page must be cached.
     /// Does not mark dirty (used when loading).
     pub fn set_word_cached(&mut self, wi: u64, val: u64) {
         let page = wi / WORDS_PER_PAGE as u64;
@@ -780,9 +781,8 @@ impl PagedBitmap {
         self.dirty_words.clear();
     }
 
-    /// S4: materialize into a fully-resident `Bitmap` (for commit).
-    /// Used on the commit path where correctness matters more than memory;
-    /// the open path (RSS-sensitive) uses paging.
+    /// S4: materialize into a fully-resident `Bitmap`. Commits do not need
+    /// it: they write the bitmap page by page.
     pub fn to_bitmap(&mut self) -> io::Result<Bitmap> {
         let dev = self
             .dev

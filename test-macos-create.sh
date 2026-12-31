@@ -50,7 +50,7 @@ echo "--- format 64 MiB image ---"
 "$BINDIR/churnfs-mkfs" --size 64M "$IMG"
 
 # ---- start server ---------------------------------------------------------
-echo "--- start server (port 2049, debug RPC off) ---"
+echo "--- start server (port 2049, debug RPC on) ---"
 CHURNFS_DEBUG_RPC="" "$BINDIR/churnfs-server" "$IMG" 127.0.0.1:2049 &
 SERVER_PID=$!
 sleep 0.4   # let the socket bind

@@ -1,7 +1,10 @@
-//! Real S3-compatible object store implementing [`BlockDevice`].
+//! S3-compatible object stores, via the `object_store` crate.
 //!
-//! One object per 4 KiB block at `<prefix>/blocks/<n:020>`, via the
-//! `object_store` crate. The engine is synchronous, so a small Tokio
+//! [`S3Bucket`] is the [`Bucket`](crate::Bucket) of object volumes.
+//!
+//! [`S3ObjectDevice`] is the earlier prototype, for tests: a
+//! [`BlockDevice`] with one object per 4 KiB block at
+//! `<prefix>/blocks/<n:020>`. The engine is synchronous, so a small Tokio
 //! runtime bridges the async client: every `write_block` awaits its
 //! PUT before returning, which is what makes the commit protocol's
 //! ordering (data PUTs complete before the slot PUT) hold. A missing

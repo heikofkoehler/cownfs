@@ -106,15 +106,15 @@ fn fresh_format_reopens_immediately() {
     let _ = std::fs::remove_file(&img);
 }
 
-/// Test 4: Legacy v3 image (without CRC magic) opens and allows writes.
-/// Creates a v3-style image by formatting then zeroing the sidecar magic.
+/// Test 4: An image without the CRC magic opens and allows writes.
+/// Formats an image, then zeroes the sidecar magic.
 #[test]
-fn legacy_v3_image_opens_and_writes() {
+fn image_without_crc_magic_opens_and_writes() {
     let img = test_img("legacy");
     {
         let _fs = Fs::format(&img, 4096).unwrap();
     }
-    // Zero the sidecar magic to simulate a v3 image.
+    // Zero the sidecar magic.
     use churnfs_core::block::{BlockDevice, FileDevice};
     use churnfs_core::superblock;
 
@@ -132,8 +132,8 @@ fn legacy_v3_image_opens_and_writes() {
     dev.sync().unwrap();
     drop(dev);
 
-    // Open should succeed (legacy mode, no CRC verification).
-    let mut fs = Fs::open(&img).expect("legacy v3 should open");
+    // Open should succeed (no CRC verification).
+    let mut fs = Fs::open(&img).expect("should open without the CRC magic");
     // Should allow writes.
     let ino = fs.create(1, b"legacyfile", 0o644, 0, 0).unwrap();
     fs.write(ino, 0, b"legacy data").unwrap();
