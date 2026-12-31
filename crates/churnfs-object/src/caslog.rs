@@ -9,12 +9,17 @@
 //!
 //! [`ObjectCasLog`] keeps one object per entry under a directory of a
 //! [`Bucket`], at `<dir>/<gen:020>`.
+//!
+//! [`LogTail`] is for the logs every node polls (namespace and control):
+//! it finds the newest entry without listing, and trims old ones.
 
 use std::fmt;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::bucket::{Bucket, CreateError};
+use crate::gc::{self, GcPolicy};
 use crate::keys::{gen_name, parse_gen_name};
 
 /// Why a [`CasLog::append`] did not create the entry.
@@ -165,10 +170,237 @@ impl CasLog for ObjectCasLog {
     }
 }
 
+/// How long entries of a trimmed log are kept at least. Every process
+/// that uses a log must use the same values.
+#[derive(Debug, Clone, Copy)]
+pub struct Retention {
+    /// Entries kept behind the newest one.
+    pub entries: u64,
+    /// An entry is kept until the trimming process has known it, or a
+    /// later one, for this long.
+    pub age: Duration,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            entries: 100,
+            age: Duration::from_secs(24 * 3600),
+        }
+    }
+}
+
+/// `gen` was the newest entry, and nothing newer had ever been written,
+/// at some moment after `at` (on the monotonic clock) and `wall`.
+#[derive(Debug, Clone)]
+struct Seen {
+    gen: u64,
+    bytes: Vec<u8>,
+    at: Instant,
+    wall: SystemTime,
+}
+
+/// How many entries `LogTail::head` follows one by one before it lists.
+const TAIL_STEPS: usize = 8;
+
+/// The newest end of a log that is read often and trimmed.
+///
+/// It remembers the newest entry and asks only for the next number. A
+/// missing next entry could also have been written and trimmed since the
+/// last look. But trimming spares every entry for [`Retention::age`], so
+/// within that time after the last look, missing means never written.
+/// Half of it is used, for clocks that run at different speeds; later
+/// than that, the log is listed.
+///
+/// May be shared by threads. No lock is held during a request.
+pub struct LogTail {
+    log: Box<dyn CasLog>,
+    keep: Retention,
+    last: Mutex<Option<Seen>>,
+    /// (generation, when this process first saw it as the newest),
+    /// ascending: the age of entries, which carry no time themselves.
+    first_seen: Mutex<Vec<(u64, Instant)>>,
+    /// Everything below this was trimmed.
+    trimmed: Mutex<u64>,
+}
+
+impl LogTail {
+    pub fn new(log: Box<dyn CasLog>, keep: Retention) -> Self {
+        Self {
+            log,
+            keep,
+            last: Mutex::new(None),
+            first_seen: Mutex::new(Vec::new()),
+            trimmed: Mutex::new(0),
+        }
+    }
+
+    /// The newest entry, or `None` if the log is empty.
+    pub fn head(&self) -> io::Result<Option<(u64, Vec<u8>)>> {
+        Ok(self.newest()?.map(|s| (s.gen, s.bytes)))
+    }
+
+    /// Append `gen`, the entry after the head this caller read. `Exists`
+    /// means that it is not the newest entry now: read the head again.
+    /// After `Io` it may or may not be.
+    pub fn append(&self, gen: u64, bytes: &[u8]) -> Result<(), CasError> {
+        let remembered = self.last.lock().unwrap().clone();
+        let prev = match remembered {
+            Some(s) if s.gen.saturating_add(1) >= gen => Some(s),
+            None if gen == 1 => None,
+            // Another thread may have dropped it since the caller's look.
+            _ => self.newest()?,
+        };
+        let head = prev.as_ref().map_or(0, |s| s.gen);
+        if head >= gen {
+            return Err(CasError::Exists);
+        }
+        if head + 1 != gen {
+            return Err(CasError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("entry {gen} does not follow the newest entry {head}"),
+            )));
+        }
+        let done = self
+            .log
+            .append(gen, bytes)
+            .and_then(|()| self.check_not_reused(prev.as_ref()));
+        if done.is_err() {
+            self.forget();
+            return done;
+        }
+        let (at, wall) = match prev {
+            // Not the time of the append: if the entry was there already
+            // with the same bytes, others may have followed it.
+            Some(p) => (p.at, p.wall),
+            // Nothing is known about what follows entry 1: look next time.
+            None => return Ok(()),
+        };
+        self.remember(&Seen {
+            gen,
+            bytes: bytes.to_vec(),
+            at,
+            wall,
+        });
+        Ok(())
+    }
+
+    /// After creating the entry that follows `prev`: had its number been
+    /// used and trimmed before? Then the new entry is below the real head
+    /// and nobody will read it (`Exists`). It stays until the next trim.
+    /// Trimming is lowest first, so if `prev` is there, it was not.
+    fn check_not_reused(&self, prev: Option<&Seen>) -> Result<(), CasError> {
+        let ok = match prev {
+            Some(p) => self.log.get(p.gen)?.as_deref() == Some(&p.bytes[..]),
+            // Entry 1 is trimmed only once `keep.entries` + 1 follow it.
+            None => {
+                let newest = self.log.generations(0)?.last().copied().unwrap_or(0);
+                newest <= self.keep.entries + 1
+            }
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(CasError::Exists)
+        }
+    }
+
+    /// Delete the entries [`Retention`] no longer covers, lowest first.
+    /// Returns how many went. Any process may do this at any time.
+    pub fn trim(&self) -> io::Result<u64> {
+        let Some(head) = self.newest()? else {
+            return Ok(0);
+        };
+        let policy = GcPolicy {
+            keep_manifests: self.keep.entries,
+            manifest_min_age: self.keep.age,
+            ..GcPolicy::default()
+        };
+        let bound = gc::trim_bound(head.gen, &self.first_seen.lock().unwrap(), &policy, None);
+        if bound <= 1 || bound <= *self.trimmed.lock().unwrap() {
+            return Ok(0);
+        }
+        let n = self.log.trim_below(bound)?;
+        let mut trimmed = self.trimmed.lock().unwrap();
+        *trimmed = bound.max(*trimmed);
+        Ok(n)
+    }
+
+    /// Drop what is remembered: the next look lists the log.
+    pub(crate) fn forget(&self) {
+        *self.last.lock().unwrap() = None;
+    }
+
+    fn newest(&self) -> io::Result<Option<Seen>> {
+        let remembered = self.last.lock().unwrap().clone();
+        if let Some(mut s) = remembered.filter(|s| self.is_recent(s)) {
+            for _ in 0..TAIL_STEPS {
+                let (at, wall) = (Instant::now(), SystemTime::now());
+                match self.log.get(s.gen + 1)? {
+                    // `s.at` stays: that this entry is there does not show
+                    // that the next was not trimmed a moment later. Only
+                    // the time since the last known end shows that.
+                    Some(bytes) => {
+                        s.gen += 1;
+                        s.bytes = bytes;
+                    }
+                    // Asked after the reply, which may have taken long.
+                    None if self.is_recent(&s) => {
+                        (s.at, s.wall) = (at, wall);
+                        self.remember(&s);
+                        return Ok(Some(s));
+                    }
+                    None => break,
+                }
+            }
+        }
+        let (at, wall) = (Instant::now(), SystemTime::now());
+        let Some((gen, bytes)) = self.log.head(0)? else {
+            self.forget();
+            return Ok(None);
+        };
+        let s = Seen {
+            gen,
+            bytes,
+            at,
+            wall,
+        };
+        self.remember(&s);
+        Ok(Some(s))
+    }
+
+    /// Less than half the kept age since `s.at`, on both clocks: the
+    /// monotonic one can stand still while the machine sleeps, the other
+    /// can be set.
+    fn is_recent(&self, s: &Seen) -> bool {
+        let limit = self.keep.age / 2;
+        s.at.elapsed() < limit && s.wall.elapsed().is_ok_and(|d| d < limit)
+    }
+
+    fn remember(&self, s: &Seen) {
+        {
+            // Threads may finish in another order than they looked.
+            let mut last = self.last.lock().unwrap();
+            match last.as_mut() {
+                Some(l) if l.gen > s.gen || (l.gen == s.gen && l.at >= s.at) => {}
+                Some(l) if l.gen == s.gen => (l.at, l.wall) = (s.at, s.wall),
+                _ => *last = Some(s.clone()),
+            }
+        }
+        let mut seen = self.first_seen.lock().unwrap();
+        if seen.last().is_none_or(|&(g, _)| s.gen > g) {
+            seen.push((s.gen, Instant::now()));
+        }
+        // Of those old enough to trim, the newest speaks for all.
+        let old = seen.partition_point(|(_, t)| t.elapsed() >= self.keep.age);
+        seen.drain(..old.saturating_sub(1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MemObjectStore;
+    use crate::{BucketOp, Fault, FaultBucket, MemObjectStore};
 
     fn log() -> (Arc<MemObjectStore>, ObjectCasLog) {
         let store = Arc::new(MemObjectStore::new());
@@ -232,5 +464,315 @@ mod tests {
             store.delete(&log.key(g)).unwrap();
         }
         assert_eq!(log.head(0).unwrap(), Some((5, b"m5".to_vec())));
+    }
+
+    const KEEP: Retention = Retention {
+        entries: 3,
+        age: Duration::from_millis(200),
+    };
+
+    /// A store counting calls, and tails of one log on it.
+    struct Tails(Arc<FaultBucket>);
+
+    impl Tails {
+        fn new() -> Self {
+            Tails(Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new()))))
+        }
+
+        fn raw(&self) -> ObjectCasLog {
+            ObjectCasLog::new(self.0.clone(), "r/cluster/ns")
+        }
+
+        fn tail(&self, keep: Retention) -> LogTail {
+            LogTail::new(Box::new(self.raw()), keep)
+        }
+
+        fn fill(&self, gens: std::ops::RangeInclusive<u64>) {
+            for g in gens {
+                self.raw().append(g, &entry(g)).unwrap();
+            }
+        }
+
+        /// (LISTs, GETs) made by `f`.
+        fn cost(&self, f: impl FnOnce()) -> (u64, u64) {
+            let now = || (self.0.calls(BucketOp::List), self.0.calls(BucketOp::Get));
+            let before = now();
+            f();
+            (now().0 - before.0, now().1 - before.1)
+        }
+    }
+
+    fn entry(g: u64) -> Vec<u8> {
+        format!("e{g}").into_bytes()
+    }
+
+    fn head_is(t: &LogTail, g: u64) {
+        assert_eq!(t.head().unwrap(), Some((g, entry(g))));
+    }
+
+    #[test]
+    fn tail_follows_without_listing() {
+        let s = Tails::new();
+        let t = s.tail(Retention::default());
+        // An empty log is listed every time.
+        assert_eq!(s.cost(|| assert!(t.head().unwrap().is_none())), (1, 0));
+        s.fill(1..=1);
+        assert_eq!(s.cost(|| head_is(&t, 1)), (1, 1));
+        assert_eq!(s.cost(|| head_is(&t, 1)), (0, 1));
+        s.fill(2..=6);
+        assert_eq!(s.cost(|| head_is(&t, 6)), (0, 6));
+        s.fill(7..=26);
+        assert_eq!(s.cost(|| head_is(&t, 26)), (1, TAIL_STEPS as u64 + 1));
+        assert_eq!(s.cost(|| t.append(27, &entry(27)).unwrap()), (0, 1));
+        assert_eq!(s.cost(|| head_is(&t, 27)), (0, 1));
+    }
+
+    #[test]
+    fn tail_lists_after_being_cut_off() {
+        let s = Tails::new();
+        s.fill(1..=1);
+        let (a, b) = (s.tail(KEEP), s.tail(KEEP));
+        head_is(&a, 1);
+        s.fill(2..=10);
+        head_is(&b, 10);
+        std::thread::sleep(KEEP.age);
+        assert_eq!(b.trim().unwrap(), 6);
+        head_is(&a, 10);
+    }
+
+    /// A log that runs `then` right after the first reply to `get`.
+    struct AfterGet {
+        log: ObjectCasLog,
+        then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl CasLog for AfterGet {
+        fn append(&self, gen: u64, bytes: &[u8]) -> Result<(), CasError> {
+            self.log.append(gen, bytes)
+        }
+        fn head(&self, from: u64) -> io::Result<Option<(u64, Vec<u8>)>> {
+            self.log.head(from)
+        }
+        fn get(&self, gen: u64) -> io::Result<Option<Vec<u8>>> {
+            let r = self.log.get(gen);
+            if let Some(f) = self.then.lock().unwrap().take() {
+                f();
+            }
+            r
+        }
+        fn generations(&self, from: u64) -> io::Result<Vec<u64>> {
+            self.log.generations(from)
+        }
+        fn trim_below(&self, gen: u64) -> io::Result<u64> {
+            self.log.trim_below(gen)
+        }
+    }
+
+    /// The next entry may still be there while the one after it is
+    /// trimmed: finding one does not renew the time of the last look.
+    #[test]
+    fn tail_is_not_fooled_by_a_trim_while_following() {
+        let s = Tails::new();
+        s.fill(1..=1);
+        let trimmer = s.raw();
+        let a = LogTail::new(
+            Box::new(AfterGet {
+                log: s.raw(),
+                then: Mutex::new(None),
+            }),
+            KEEP,
+        );
+        // Read entry 1 through the raw log's LIST and GET.
+        head_is(&a, 1);
+        s.fill(2..=10);
+        std::thread::sleep(KEEP.age);
+        let hooked = LogTail::new(
+            Box::new(AfterGet {
+                log: s.raw(),
+                then: Mutex::new(Some(Box::new(move || {
+                    trimmer.trim_below(7).unwrap();
+                }))),
+            }),
+            KEEP,
+        );
+        *hooked.last.lock().unwrap() = a.last.lock().unwrap().clone();
+        head_is(&hooked, 10);
+    }
+
+    #[test]
+    fn tail_distrusts_a_slow_reply() {
+        let s = Tails::new();
+        s.fill(1..=1);
+        let t = s.tail(KEEP);
+        head_is(&t, 1);
+        s.0.set_delay(BucketOp::Get, KEEP.age / 2);
+        // One GET for entry 2, one for the listed head.
+        assert_eq!(s.cost(|| head_is(&t, 1)), (1, 2));
+    }
+
+    #[test]
+    fn tail_distrusts_a_moved_wall_clock() {
+        let s = Tails::new();
+        s.fill(1..=1);
+        let t = s.tail(Retention::default());
+        let hour = Duration::from_secs(3600);
+        head_is(&t, 1);
+        for wall in [
+            SystemTime::now() + hour,      // set back since
+            SystemTime::now() - 13 * hour, // slept, or set forward
+        ] {
+            t.last.lock().unwrap().as_mut().unwrap().wall = wall;
+            assert_eq!(s.cost(|| head_is(&t, 1)), (1, 1));
+            assert_eq!(s.cost(|| head_is(&t, 1)), (0, 1));
+        }
+        t.last.lock().unwrap().as_mut().unwrap().wall -= 11 * hour;
+        assert_eq!(s.cost(|| head_is(&t, 1)), (0, 1));
+    }
+
+    #[test]
+    fn tail_append_must_follow_the_head() {
+        let s = Tails::new();
+        s.fill(1..=3);
+        let t = s.tail(Retention::default());
+        // Nothing remembered: it looks for itself.
+        assert!(matches!(t.append(3, b"x"), Err(CasError::Exists)));
+        for g in [0, 1, 2, 3] {
+            assert!(matches!(t.append(g, b"x"), Err(CasError::Exists)), "{g}");
+        }
+        assert!(matches!(t.append(5, b"x"), Err(CasError::Io(_))));
+        assert_eq!(s.raw().list_gens(0).unwrap(), [1, 2, 3]);
+        t.append(4, &entry(4)).unwrap();
+        head_is(&t, 4);
+        assert!(matches!(
+            s.tail(KEEP).append(0, b"x"),
+            Err(CasError::Exists)
+        ));
+        let empty = Tails::new();
+        assert!(matches!(
+            empty.tail(KEEP).append(2, b"x"),
+            Err(CasError::Io(_))
+        ));
+    }
+
+    /// A writer that slept until its number was used and trimmed.
+    #[test]
+    fn tail_append_notices_a_reused_number() {
+        let s = Tails::new();
+        s.fill(1..=1);
+        let a = s.tail(KEEP);
+        head_is(&a, 1);
+        s.fill(2..=10);
+        s.raw().trim_below(7).unwrap();
+        assert!(matches!(a.append(2, b"mine"), Err(CasError::Exists)));
+        // The stray entry misleads nobody.
+        assert_eq!(s.raw().list_gens(0).unwrap(), [2, 7, 8, 9, 10]);
+        head_is(&a, 10);
+        head_is(&s.tail(KEEP), 10);
+        a.append(11, &entry(11)).unwrap();
+        head_is(&a, 11);
+        std::thread::sleep(KEEP.age);
+        assert_eq!(a.trim().unwrap(), 2);
+        assert_eq!(s.raw().list_gens(0).unwrap(), [8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn tail_first_entry() {
+        // The number 1 was used and trimmed.
+        for newest in [5, 10] {
+            let s = Tails::new();
+            let t = s.tail(KEEP);
+            assert!(t.head().unwrap().is_none());
+            s.fill(1..=newest);
+            s.raw().trim_below(newest - KEEP.entries).unwrap();
+            assert!(matches!(t.append(1, b"mine"), Err(CasError::Exists)));
+            head_is(&t, newest);
+        }
+        // Really the first, also if the reply is lost or others follow.
+        let s = Tails::new();
+        let t = s.tail(KEEP);
+        s.0.fail_nth(BucketOp::PutCreate, "", 1, Fault::After);
+        t.append(1, &entry(1)).unwrap();
+        head_is(&t, 1);
+        assert_eq!(s.raw().list_gens(0).unwrap(), [1]);
+        s.fill(2..=4);
+        let again = s.tail(KEEP);
+        again.append(1, &entry(1)).unwrap();
+        head_is(&again, 4);
+    }
+
+    #[test]
+    fn tail_faults() {
+        let s = Tails::new();
+        s.fill(1..=1);
+        let t = s.tail(Retention::default());
+        for op in [BucketOp::List, BucketOp::Get, BucketOp::Get] {
+            s.0.fail_nth(op, "", 1, Fault::Before);
+            t.head().unwrap_err();
+            head_is(&t, 1);
+        }
+        // The first entry found is kept back when the next GET fails.
+        s.fill(2..=2);
+        s.0.fail_nth(BucketOp::Get, "", 2, Fault::Before);
+        t.head().unwrap_err();
+        head_is(&t, 2);
+        // Lost reply to the create.
+        s.0.fail_nth(BucketOp::PutCreate, "", 1, Fault::After);
+        t.append(3, &entry(3)).unwrap();
+        head_is(&t, 3);
+        // The entry before the new one cannot be read: unknown.
+        s.0.fail_nth(BucketOp::Get, "", 1, Fault::Before);
+        assert!(matches!(t.append(4, &entry(4)), Err(CasError::Io(_))));
+        head_is(&t, 4);
+        assert_eq!(s.raw().list_gens(0).unwrap(), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn trim_keeps_count_and_age() {
+        let s = Tails::new();
+        let by_count = Retention {
+            entries: 100,
+            age: Duration::ZERO,
+        };
+        s.fill(1..=101);
+        let t = s.tail(by_count);
+        assert_eq!(t.trim().unwrap(), 0);
+        s.fill(102..=150);
+        assert_eq!(t.trim().unwrap(), 49);
+        let left = s.raw().list_gens(0).unwrap();
+        assert_eq!(left, (50..=150).collect::<Vec<_>>());
+        head_is(&t, 150);
+        head_is(&s.tail(Retention::default()), 150);
+        // Nothing new: no LIST and no DELETE. Only age zero lists here.
+        let deletes = s.0.calls(BucketOp::Delete);
+        assert_eq!(t.trim().unwrap(), 0);
+        assert_eq!(s.0.calls(BucketOp::Delete), deletes);
+
+        // Young entries stay, however many there are.
+        let hour = Duration::from_secs(3600);
+        let old = s.tail(Retention {
+            entries: 3,
+            age: hour,
+        });
+        head_is(&old, 150);
+        old.first_seen.lock().unwrap()[0].1 -= 2 * hour;
+        s.fill(151..=160);
+        assert_eq!(old.trim().unwrap(), 101, "up to 150");
+        s.fill(161..=170);
+        assert_eq!(old.trim().unwrap(), 0);
+        assert_eq!(s.raw().list_gens(0).unwrap()[0], 151);
+    }
+
+    #[test]
+    fn trim_goes_on_after_a_failure() {
+        let s = Tails::new();
+        s.fill(1..=10);
+        let t = s.tail(KEEP);
+        head_is(&t, 10);
+        std::thread::sleep(KEEP.age);
+        s.0.fail_nth(BucketOp::Delete, "", 3, Fault::Before);
+        t.trim().unwrap_err();
+        assert_eq!(s.raw().list_gens(0).unwrap(), (3..=10).collect::<Vec<_>>());
+        assert_eq!(t.trim().unwrap(), 4);
+        assert_eq!(s.raw().list_gens(0).unwrap(), [7, 8, 9, 10]);
     }
 }

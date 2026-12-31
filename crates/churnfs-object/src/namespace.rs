@@ -11,13 +11,14 @@
 //!   break safety, only delay placement.
 //!
 //! Both logs change rarely; nodes poll them every heartbeat interval.
+//! The controller trims them ([`crate::Retention`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::caslog::{CasError, CasLog};
+use crate::caslog::{CasError, LogTail, Retention};
 use crate::keys::{validate_id, ClusterKeys, VolumeKeys};
 use crate::liveness::{Heartbeat, LivenessPolicy};
 use crate::manifest::ManifestLog;
@@ -126,28 +127,47 @@ impl Namespace {
 
 /// Append-only log of [`Namespace`] generations.
 pub struct NamespaceLog {
-    log: Box<dyn CasLog>,
+    log: LogTail,
 }
 
 impl NamespaceLog {
     pub fn new(bucket: Arc<dyn Bucket>, root: &str) -> io::Result<Self> {
+        Self::with_retention(bucket, root, Retention::default())
+    }
+
+    /// With another retention than every other process uses (tests).
+    pub fn with_retention(
+        bucket: Arc<dyn Bucket>,
+        root: &str,
+        keep: Retention,
+    ) -> io::Result<Self> {
+        let log = crate::etcd::open_log(bucket, &ClusterKeys::new(root)?.ns_dir());
         Ok(Self {
-            log: crate::etcd::open_log(bucket, &ClusterKeys::new(root)?.ns_dir()),
+            log: LogTail::new(log, keep),
         })
+    }
+
+    /// Delete old entries. Returns how many went.
+    pub fn trim(&self) -> io::Result<u64> {
+        self.log.trim()
     }
 
     /// The newest table (generation 0 and empty if none yet).
     pub fn head(&self) -> io::Result<Namespace> {
-        match self.log.head(0)? {
-            None => Ok(Namespace::default()),
-            Some((gen, bytes)) => {
-                let ns = Namespace::decode(&bytes)?;
-                if ns.generation != gen {
-                    return Err(bad("namespace entry names another generation"));
-                }
-                Ok(ns)
+        let Some((gen, bytes)) = self.log.head()? else {
+            return Ok(Namespace::default());
+        };
+        let ns = Namespace::decode(&bytes).and_then(|ns| {
+            if ns.generation != gen {
+                return Err(bad("namespace entry names another generation"));
             }
+            Ok(ns)
+        });
+        if ns.is_err() {
+            // Read it again next time: the read may have been at fault.
+            self.log.forget();
         }
+        ns
     }
 
     /// Change the table with `f` and append it; retries on races.
@@ -255,27 +275,46 @@ impl Control {
 
 /// Append-only log of [`Control`] decisions.
 pub struct ControlLog {
-    log: Box<dyn CasLog>,
+    log: LogTail,
 }
 
 impl ControlLog {
     pub fn new(bucket: Arc<dyn Bucket>, root: &str) -> io::Result<Self> {
+        Self::with_retention(bucket, root, Retention::default())
+    }
+
+    /// With another retention than every other process uses (tests).
+    pub fn with_retention(
+        bucket: Arc<dyn Bucket>,
+        root: &str,
+        keep: Retention,
+    ) -> io::Result<Self> {
+        let log = crate::etcd::open_log(bucket, &ClusterKeys::new(root)?.ctl_dir());
         Ok(Self {
-            log: crate::etcd::open_log(bucket, &ClusterKeys::new(root)?.ctl_dir()),
+            log: LogTail::new(log, keep),
         })
     }
 
+    /// Delete old entries. Returns how many went.
+    pub fn trim(&self) -> io::Result<u64> {
+        self.log.trim()
+    }
+
     pub fn head(&self) -> io::Result<Option<Control>> {
-        match self.log.head(0)? {
-            None => Ok(None),
-            Some((gen, bytes)) => {
-                let c = Control::decode(&bytes)?;
-                if c.generation != gen {
-                    return Err(bad("control entry names another generation"));
-                }
-                Ok(Some(c))
+        let Some((gen, bytes)) = self.log.head()? else {
+            return Ok(None);
+        };
+        let c = Control::decode(&bytes).and_then(|c| {
+            if c.generation != gen {
+                return Err(bad("control entry names another generation"));
             }
+            Ok(Some(c))
+        });
+        if c.is_err() {
+            // Read it again next time: the read may have been at fault.
+            self.log.forget();
         }
+        c
     }
 
     /// Append `next` (its generation must be the head's + 1). `Ok(false)`:
@@ -395,17 +434,21 @@ impl NodeWatch {
 }
 
 /// One controller round run by `me` (every node runs these; only the
-/// controller, or a node replacing a dead one, writes). Returns the
-/// newest decision.
+/// controller, or a node replacing a dead one, writes). `head` is the
+/// newest decision and `ns` the junction table, read after it: a table
+/// older than the decision may lack a volume the decision places, and
+/// the next decision would drop it. Returns the newest decision.
+#[allow(clippy::too_many_arguments)]
 pub fn controller_step(
     bucket: &Arc<dyn Bucket>,
     root: &str,
     me: &str,
     policy: &LivenessPolicy,
     watch: &mut NodeWatch,
+    ctl: &ControlLog,
+    head: Option<Control>,
+    ns: &Namespace,
 ) -> io::Result<Option<Control>> {
-    let ctl = ControlLog::new(Arc::clone(bucket), root)?;
-    let head = ctl.head()?;
     let live = watch.live(bucket.as_ref(), root, policy)?;
     let in_charge = match &head {
         None => true,
@@ -416,7 +459,6 @@ pub fn controller_step(
     if !in_charge {
         return Ok(head);
     }
-    let ns = NamespaceLog::new(Arc::clone(bucket), root)?.head()?;
     let mut owners = HashMap::new();
     for j in &ns.junctions {
         let keys = VolumeKeys::new(root, &j.volume)?;
@@ -425,7 +467,7 @@ pub fn controller_step(
         }
     }
     let prev = head.clone().unwrap_or_default();
-    let assignments = place(&ns, &prev.assignments, &live, &owners);
+    let assignments = place(ns, &prev.assignments, &live, &owners);
     if head.is_some() && prev.controller == me && prev.assignments == assignments {
         return Ok(head);
     }
@@ -505,5 +547,70 @@ mod tests {
         let live2: Vec<String> = ["n1", "n3"].iter().map(|s| s.to_string()).collect();
         let p2 = place(&ns, &p, &live2, &owners);
         assert_eq!(p2, s(&[("vol-b", "n3"), ("vol-c", "n1")]));
+    }
+
+    /// Eight writers, half of them on one shared handle, while a ninth
+    /// trims all the time: no junction is lost.
+    #[test]
+    fn concurrent_updates_survive_trimming() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        use std::time::Duration;
+
+        let bucket: Arc<dyn Bucket> = Arc::new(crate::MemObjectStore::new());
+        let open = || {
+            let keep = Retention {
+                entries: 3,
+                age: Duration::from_millis(20),
+            };
+            NamespaceLog::with_retention(Arc::clone(&bucket), "r", keep).unwrap()
+        };
+        let (shared, stop, trimmed) = (open(), AtomicBool::new(false), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let ns = open();
+                while !stop.load(SeqCst) {
+                    trimmed.fetch_add(ns.trim().unwrap(), SeqCst);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let writers: Vec<_> = (0..8u8)
+                .map(|w| {
+                    let (shared, open) = (&shared, &open);
+                    s.spawn(move || {
+                        let own = open();
+                        let ns = if w < 4 { shared } else { &own };
+                        for i in 0..5u8 {
+                            let name = format!("j{w}-{i}");
+                            let done = ns.update(|js| {
+                                // As `add` does.
+                                if js.iter().any(|j| j.name == name) {
+                                    return Err(io::ErrorKind::AlreadyExists.into());
+                                }
+                                js.push(Junction {
+                                    name: name.clone(),
+                                    volume: format!("v{w}-{i}"),
+                                    uuid: [w * 8 + i; 16],
+                                });
+                                Ok(())
+                            });
+                            assert!(
+                                done.as_ref()
+                                    .err()
+                                    .is_none_or(|e| e.kind() == io::ErrorKind::AlreadyExists),
+                                "{done:?}"
+                            );
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    })
+                })
+                .collect();
+            for w in writers {
+                w.join().unwrap();
+            }
+            stop.store(true, SeqCst);
+        });
+        assert_eq!(open().head().unwrap().junctions.len(), 40);
+        assert_eq!(shared.head().unwrap().junctions.len(), 40);
+        assert!(trimmed.load(SeqCst) > 0);
     }
 }

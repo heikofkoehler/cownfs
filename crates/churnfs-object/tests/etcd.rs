@@ -8,12 +8,12 @@
 //! e2e set both).
 
 use std::sync::{Arc, Barrier};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_object::{
     create_volume, open_volume, set_log_backend, Bucket, CasError, CasLog, EtcdCasLog, EtcdConfig,
-    MemObjectStore, VolumeKeys,
+    LogTail, MemObjectStore, Retention, VolumeKeys,
 };
 
 fn etcd() -> Option<EtcdConfig> {
@@ -123,6 +123,48 @@ fn etcd_volume_lifecycle() {
     let log = churnfs_object::ManifestLog::in_bucket(bucket, &keys);
     assert!(log.generations(0).unwrap().len() >= 2);
     set_log_backend(None);
+}
+
+/// The rules of a [`LogTail`] hold on etcd too.
+#[test]
+fn etcd_log_tail() {
+    let Some(cfg) = etcd() else { return };
+    let dir = fresh_dir("tail");
+    let raw = EtcdCasLog::new(cfg.clone(), &dir);
+    let tail = |entries| {
+        let keep = Retention {
+            entries,
+            age: Duration::from_millis(400),
+        };
+        LogTail::new(Box::new(EtcdCasLog::new(cfg.clone(), &dir)), keep)
+    };
+    let fill = |gens: std::ops::RangeInclusive<u64>| {
+        for g in gens {
+            raw.append(g, format!("e{g}").as_bytes()).unwrap();
+        }
+    };
+    let head = |t: &LogTail| t.head().unwrap().map(|(g, _)| g);
+
+    let (a, b, first) = (tail(100), tail(100), tail(100));
+    assert_eq!(head(&first), None);
+    a.append(1, b"e1").unwrap();
+    assert_eq!((head(&a), head(&b)), (Some(1), Some(1)));
+    fill(2..=150);
+    assert_eq!(head(&a), Some(150));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(a.trim().unwrap(), 49);
+    let left = raw.generations(0).unwrap();
+    assert_eq!(left, (50..=150).collect::<Vec<_>>());
+
+    // Numbers that were used and trimmed: refused, and the real head is
+    // found again.
+    assert!(matches!(first.append(1, b"mine"), Err(CasError::Exists)));
+    assert!(matches!(b.append(2, b"mine"), Err(CasError::Exists)));
+    for t in [&a, &b, &first] {
+        assert_eq!(head(t), Some(150));
+    }
+    b.append(151, b"next").unwrap();
+    assert_eq!(head(&a), Some(151));
 }
 
 /// Logs under the default prefix from before the rename: a log is refused
