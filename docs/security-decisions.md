@@ -171,8 +171,8 @@ SETATTR and with `NFS4ERR_INVAL` when creating a file.
 caller's UID and GID. In a setgid directory it takes the directory's group,
 and new subdirectories are setgid too. A caller other than UID 0 cannot
 create for another UID, nor for a group that is neither its own nor the
-parent directory's (`NFS4ERR_PERM`). SETATTR is not checked yet, so any
-client can still change the owner afterwards.
+parent directory's (`NFS4ERR_PERM`). Only UID 0 can give a file to another
+user afterwards (see below).
 
 Owners and groups must be decimal ids; there is no mapping of names. Anything
 else fails with `NFS4ERR_BADOWNER`. Linux sends numbers by default. macOS
@@ -186,8 +186,9 @@ are complex and rarely used in practice outside Windows-interop scenarios.
 
 ### Permission checks
 
-The server checks the owner and mode bits of what a call wants to look at,
-for the UID, GID and groups in that call. The rules are those of Linux with ext4 behind knfsd:
+The server checks the owner and mode bits of what a call wants to look at or
+change, for the UID, GID and groups in that call. The rules are those of Linux
+with ext4 behind knfsd:
 
 - One class counts, the first that matches: owner, group, other. An owner
   with mode 0077 has no access.
@@ -221,16 +222,41 @@ groups than that may be refused. Clients cache ACCESS results for a while, so a
 new mode may take some seconds to show on other clients. All AUTH_NONE callers
 are the same user (UID 65534) and own each other's files.
 
-**Changes are not checked yet.** Any client can still create, remove, rename,
-link, write and change attributes everywhere, as before. These checks come
-next in M2 of [federation-readiness-plan.md](federation-readiness-plan.md).
+**Changes.** The check and the change are one step, so no other call can come
+in between. A directory right that is missing gives `NFS4ERR_ACCESS`; what only
+an owner may do gives `NFS4ERR_PERM`.
+
+- Creating, removing, renaming and linking need w and x on each directory
+  involved. CREATE of a name that exists says so (`NFS4ERR_EXIST`) if the
+  caller has x, because `mkdir -p` needs that.
+- In a directory with the sticky bit (mode 1777) only the owner of an entry,
+  the owner of the directory and UID 0 may remove it, rename it or rename
+  something over it.
+- Moving a directory to another parent also needs w on the directory itself.
+- WRITE, setting the size and pNFS layouts need w. The owner can always write
+  to a file by its handle, so a file created with mode 0444 can be filled.
+- Only the owner and UID 0 may change the mode or set times of their choice.
+  Whoever may write may set the times to the server's clock.
+- Only UID 0 may change the owner. The owner may change the group to one it is
+  in. Setting the value that is already there is allowed for the owner.
+- A SETATTR with one attribute that is refused changes nothing.
+- A write or a new size clears setuid and setgid, unless UID 0 does it. A new
+  owner or group clears them for UID 0 too, except on directories: run `chmod`
+  after `chown`. Setgid without x for the group stays for members of the group.
+  Only members of a group can make a file setgid for it.
+- LINK needs no right on the file that is linked, as in knfsd. Linux clients
+  refuse it for files of others (`fs.protected_hardlinks`), other clients may
+  not. The link gives no access to the data.
+- `/.xattrs`, the hidden file with the extended attributes, cannot be created,
+  replaced or removed by name, by UID 0 either.
 
 ### Volumes from before the checks
 
 Earlier versions gave new files to root. Such a file with mode 0644 can be
 read but not opened for writing by the user it is meant for; with mode 0600 it
-cannot be read either. Correct the owners before the upgrade, or afterwards
-from a Linux client whose root is not squashed:
+cannot be read either. In a directory of root's with mode 0755 users cannot
+create, rename or remove anything. Correct the owners before the upgrade, or
+afterwards from a Linux client whose root is not squashed:
 
 ```
 find /mnt/cow -xdev -uid 0                # what belongs to root
@@ -313,7 +339,7 @@ overwrite-heavy workloads on snapshotted files. Not a correctness issue.
 | Malicious client exceeding quota | Partial (quotas enforced, but UID is spoofable) |
 | Crash consistency | **Yes** (CoW, ping-pong superblock) |
 | Bit rot (bitmap) | **Yes** (CRC32C sidecars, generation fallback) |
-| Unauthorized file access via mode bits | Partial (reads only; changes are not checked yet, and the UID is spoofable) |
+| Unauthorized file access via mode bits | Partial (checked for reads and changes, but the UID is spoofable) |
 | Fine-grained ACL bypass | N/A (ACLs not implemented) |
 
 **Bottom line:** cownfs is a correct, crash-safe filesystem for trusted
