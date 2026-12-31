@@ -664,7 +664,8 @@ fn direct_commit_during_an_upload() {
 }
 
 /// Write file after file and COMMIT each one until `stop`, or until the
-/// server says no. Returns the acknowledged ones.
+/// server says no. It closes the connection for an OPEN that comes too late to
+/// move with the volume. Returns the acknowledged ones.
 fn write_until(addr: SocketAddr, uuid: [u8; 16], who: usize, stop: &AtomicBool) -> Vec<String> {
     let mut c = NfsClient::connect(&addr);
     let clientid = common::establish_client(&mut c, format!("w{who}").as_bytes());
@@ -680,10 +681,9 @@ fn write_until(addr: SocketAddr, uuid: [u8; 16], who: usize, stop: &AtomicBool) 
         ops.getfh();
         ops.write(0, UNSTABLE4, name.as_bytes());
         // Now and then remove an older file, so that blocks are freed.
-        let (status, res) = c.call(b"create", ops);
-        if status != 0 {
+        let Some((0, res)) = c.try_call(b"create", ops) else {
             break;
-        }
+        };
         let Reply::Fh(fh) = &res[2] else {
             panic!("{res:?}")
         };
