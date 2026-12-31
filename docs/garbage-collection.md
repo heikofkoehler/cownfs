@@ -347,10 +347,10 @@ and why nothing can need what they delete, are in the module text of
   the deletion list of a manifest after two generations and a delay, unless a
   reader's pin holds it. The delay is 60 s (`--gc-delay-secs`). It is deleted after
   that manifest is committed.
-- **Compaction** copies the live blocks of a segment when at most 25% of it is in use
-  and at least 64 blocks are saved, up to 8 segments in a round and one round at a
-  time. If the blocks found in the trees do not agree with the count in the manifest,
-  the segment is left alone.
+- **Compaction** copies the live blocks of a segment when at most 25% of the
+  blocks that its object holds are in use and at least 64 blocks are saved, up to 8
+  segments in a round and one round at a time. If the blocks found in the trees do not
+  agree with the count in the manifest, the segment is left alone.
 - **Old manifests** are deleted, lowest first: the newest 16 stay, and those younger
   than 10 minutes, and all that a pin needs.
 - A **pin** is an object that a read-only server writes; it names the lowest

@@ -55,10 +55,12 @@ The keys of all objects are listed in
 
 - Everything that holds filesystem state is **write-once**: manifests, segments,
   compacted copies, and the logs of the namespace and the controller.
-- The heartbeats, the pins and the table of nodes are the only objects that are
-  overwritten. They carry no filesystem state; losing one costs availability,
-  never correctness. (They can be made write-once too, as numbered objects, at
-  the cost of extra cleanup.)
+- Only four kinds of objects can be overwritten: the heartbeats, the pins, the table
+  of nodes, and the NFS state that is handed over in a planned move (`state/<gen>`,
+  when a failed move is tried again). They carry no filesystem state; losing one
+  costs availability, never correctness. Without the handed-over state, clients
+  reclaim their opens and locks in a grace period. (These objects can be made
+  write-once too, with a number in the name, at the cost of extra cleanup.)
 
 ## Volume format
 
@@ -145,15 +147,16 @@ sees a frozen, consistent tree. Reader/writer locking is not needed.
 The only hazard is GC deleting an object a reader still needs.
 
 - **Pins**: a read replica writes
-  `pins/<node-id>` with the generation it is using and refreshes it. A
-  pin carries the time when it ends, 5 minutes ahead. A reader renews it
-  long before; the pin of a crashed reader runs out. `churnfs-fsck` writes no
-  pin. Backup and replication tools for object volumes do not exist yet.
+  `pins/<node-id>` with the generation it is using. A pin carries the
+  time when it ends. A reader renews it long before; the pin of a crashed
+  reader runs out. `churnfs-fsck` writes no pin. Backup
+  and replication tools for object volumes do not exist yet.
 - **GC rule**: the owner deletes a segment only when all of these hold:
   it has no live blocks in a committed manifest; no snapshot references
   it (already covered by tree refcounts); no pin is at or below the
   generation where it died; and a minimum delay has passed. The
-  existing two-generation deferred-free window (R3) carries over.
+  existing two-generation deferred-free window (R3) carries over. The
+  values are in [garbage-collection.md](garbage-collection.md#7-object-volumes).
 - **Crash safety**: the owner records the deletion list in a manifest
   before deleting, then deletes; a restart resumes the list.
 - **Replaced owners**: a delete is not protected by a conditional
@@ -192,9 +195,9 @@ GC rule.
   Nodes poll it. It takes the place of the static `--referrals` file and the
   `churnfs-shard` map file, which remain for shards of image files.
 - **Routing**: every node serves the namespace root and all junctions.
-  A LOOKUP that crosses a junction returns `NFS4ERR_MOVED`, and
-  `fs_locations` names the owner — the existing `referrals.rs` path.
-  Clients can mount any node (DNS round-robin or a virtual IP).
+  A LOOKUP of a junction succeeds; the next operation on a volume that
+  another node owns returns `NFS4ERR_MOVED`, and `fs_locations` names the
+  owner. Clients can mount any node (DNS round-robin or a virtual IP).
 - **Owner lookup**: the volume's manifest head is authoritative. A node
   reads it when a client asks for the volume, remembers the owner for a
   few seconds as a hint, and refers clients to it if it is in the table of
@@ -290,7 +293,7 @@ changing, the id is in use and the new process does not start.
 - **Controller.** Volumes keep being served; the controller is not on
   the data path. Failover and rebalancing pause until another node
   wins the next entry in `cluster/ctl/`.
-- **Read replica.** Its pin runs out after 5 minutes, and GC proceeds.
+- **Read replica.** Its pin runs out, and GC proceeds.
 - **Node serving only referrals.** No state is lost; clients use
   another node.
 
@@ -314,8 +317,9 @@ margin entirely.
 
 - The Linux client is tested through crashes and planned moves in the
   nightly e2e suite, the macOS client is not (see Limits and risks).
-- Loss or corruption of objects by the store itself. Parent-stored
-  checksums detect it; recovery would come from replication or backup.
+- Loss or corruption of objects by the store itself.
+  [Checksums](storage-layout.md#checksums) detect corruption; recovery would
+  come from replication or backup.
 
 ## Fault model
 

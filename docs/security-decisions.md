@@ -317,7 +317,8 @@ subset is crash-safe without a log (uncommitted data is simply lost on
 crash, which is the defined semantics).
 
 **Impact of deferral:** Slightly higher write amplification for
-overwrite-heavy workloads on snapshotted files. Not a correctness issue.
+overwrite-heavy workloads on files whose blocks no snapshot shares. Not a
+correctness issue.
 
 ## Summary
 

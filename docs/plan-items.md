@@ -374,7 +374,7 @@ core/store.rs, object/{segment,volume}.rs, server/commit_loop.rs. One budget for
 
 Is V2.4. A dead node's volumes spread over the survivors, and the controller has no work per volume.
 
-object/namespace.rs, nfs/cluster.rs. The node that is asked for a free volume opens it, if it is below --max-volumes, which now counts open volumes. Otherwise it refers the client to the least loaded node of cluster/members. The conditional create of the takeover manifest decides between two nodes. The map from volume to node in the control log goes; only drains, moves and volumes tied to certain nodes are stored. Heartbeats stop listing volumes. The controller finds beats with one LIST per 1,000 nodes, by ETag, and reads address and load of each session every 30 s. No automatic rebalancing. The default stays 1 until 4.17 passes, then 64. All nodes must run the new version first.
+object/namespace.rs, nfs/cluster.rs. After V2.2. The node that is asked for a free volume opens it, if it is below --max-volumes, which now counts open volumes. Otherwise it refers the client to the least loaded node of cluster/members. The conditional create of the takeover manifest decides between two nodes. The map from volume to node in the control log goes; only drains, moves and volumes tied to certain nodes are stored. Heartbeats stop listing volumes. The controller finds beats with one LIST per 1,000 nodes, by ETag, and reads address and load of each session every 30 s. No automatic rebalancing. The default stays 1 until 4.17 passes, then 64. All nodes must run the new version first.
 
 ### 4.17 Scale test of the cluster (S)
 

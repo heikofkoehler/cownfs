@@ -261,11 +261,14 @@ a listing is in order:
 
 | Key below `<root>/vol/<volume>/` | Content | Written by | Written | Deleted |
 |---|---|---|---|---|
-| `manifest/<gen>` | one commit | `churnfs-mkfs` (the first), then the owner; a new owner starts with one of its own | once | by the owner, lowest first: 16 behind the newest stay, and those younger than 10 minutes, and all that a reader pin needs |
-| `seg/<epoch>/<segment>` | up to 512 blocks | the owner | once | by the owner, at least 60 s and 2 commits after its last block in use went or a compacted copy took its place, and when no reader pin needs it |
+| `manifest/<gen>` | one commit | `churnfs-mkfs` (the first), then the owner; a new owner starts with one of its own | once | by the owner, lowest first, once it is old and no reader pin needs it |
+| `seg/<epoch>/<segment>` | up to 512 blocks | the owner | once | by the owner, some time after its last block in use went or a compacted copy took its place, and when no reader pin needs it |
 | `copy/<epoch>/<gen>-<segment>-<n>` | the blocks of a segment that are still in use | the owner | once | by the owner, by the same rule |
-| `pins/<node>` | text: the generation a read-only server uses, and until when | read-only servers | again and again | by the server when it stops. One left by a crash is ignored after 5 minutes |
-| `state/<gen>` | opens and locks of NFS clients, for a planned move. Binary, big-endian: tag `CWST`, number of records (4), then length (4) and content of each record | the old owner | for each move | by the new owner after it has read them. One left by a failed move stays |
+| `pins/<node>` | text: the generation a read-only server uses, and until when | read-only servers | again and again | by the server when it stops. One left by a crash runs out and is then ignored |
+| `state/<gen>` | opens and locks of NFS clients, for a planned move. Binary, big-endian: tag `CWST`, number of records (4), then length (4) and content of each record | the old owner | for each move; one that is tried again may overwrite it | by the new owner after it has read them. One left by a failed move stays |
+
+How long the owner waits, and how much it keeps, is in
+[garbage-collection.md](garbage-collection.md#7-object-volumes).
 
 The names `page/…` and `pack/…` are reserved for later formats. Nothing writes
 them today.
@@ -277,9 +280,9 @@ a restart of the same node. So two owners never write the same key.
 
 | Key below `<root>/cluster/` | Content | Written by | Written | Deleted |
 |---|---|---|---|---|
-| `ns/<gen>` | text: all junctions, one line `j <name> <volume> <uuid>` each | `churnfs-mkfs --junction` | once | by the controller, once an hour: the newest 100 stay, and those it has known for less than a day |
+| `ns/<gen>` | text: all junctions, one line `j <name> <volume> <uuid>` each | `churnfs-mkfs --junction` | once | by the controller, once it is old ([rule](architecture.md#the-shared-logs)) |
 | `ctl/<gen>` | text: the controller, and one line `a <volume> <node>` per assignment | the controller, or a node that takes over that role; the node that gets `POST /move` | once | the same |
-| `nodes/<node>` | text: heartbeat with session, counter, and the volumes the node owns | each node, every 2 s | overwritten, if unchanged since the node's last write | never |
+| `nodes/<node>` | text: heartbeat with session, counter, and the volumes the node owns | each node, every [few seconds](architecture.md#timing) | overwritten, if unchanged since the node's last write | never |
 | `members` | text: live nodes with session and load | the controller | overwritten when it changes | never |
 
 With `CHURNFS_ETCD` set, the three logs (`manifest/`, `ns/`, `ctl/`) are kept in
@@ -304,13 +307,13 @@ if that holds only a few blocks; the next commit starts with the next segment
 number. The object ends at the last block written, so a small commit makes a
 small object. The number of blocks per segment is stored in the manifest.
 
-**Compacted copy.** When at most a quarter of a segment is still in use, and a
-copy saves at least 64 blocks, the owner writes the blocks still in use to a
+**Compacted copy.** When few of the blocks that a segment object holds are still in
+use ([limits](garbage-collection.md#7-object-volumes)), the owner writes those to a
 `copy/…` object. The blocks keep their numbers. The manifest says that this
 segment is now found under the new key. The copy holds the blocks, a bitmap of
 which positions they have, and a 40-byte trailer: tag `cowsps01`, segment number
 (8), epoch (8), checksum (4), number of blocks (4), length of the bitmap (4),
-highest position + 1 (4).
+number of positions that the bitmap covers (4).
 
 ### The manifest
 
@@ -389,7 +392,7 @@ other slot as it was.
 | 1 | changed tree nodes, into the open segment in memory, which is then closed | none |
 | 2 | the closed segments, up to 16 at a time | one create per segment |
 | 3 | `manifest/<gen + 1>`, only if it does not exist: **now the commit is durable** | one create |
-| 4 | later, in the background: delete what an earlier commit listed | as needed |
+| 4 | later, in the background: delete the keys that this manifest lists | as needed |
 
 If step 3 finds the manifest already there, another node has taken the volume
 over, and this one stops serving it. A crash between 2 and 3 leaves segments that
@@ -436,8 +439,10 @@ restored image has the same block numbers.
 | Volume, node name | 1 to 64 of `A–Z a–z 0–9 . _ -` | not `.` or `..` |
 | Data not yet committed | 256 MiB per volume | writers wait above it |
 
-These are the limits in the code. They were not all tried out. What was tested is
-in the [plan](plan.md#scale-targets).
+These are the limits in the code. They were not all tried out. What was measured so
+far is in [benchmark.md](benchmark.md). The plan lists the sizes that are still to be
+tested ([scale targets](plan.md#scale-targets)). Published limits, each marked as measured or
+not, come with item [7.10](plan-items.md#710-published-limits-and-architecture-update-s).
 
 ## What will change before the freeze
 

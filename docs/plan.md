@@ -376,6 +376,10 @@ Known and open, but in no item and no wave. Most of it was left over by
   ([security-decisions.md](security-decisions.md#5-deferred-a3-full-in-place-overwrite)).
 - Quotas count the file size, so holes count and blocks that only a snapshot keeps
   do not. This holds for object volumes too.
+- When a freed block is used again for a tree node, the old block is read to choose
+  the next generation. An error of that read is ignored, so a generation can repeat
+  and an outdated reference can pass for a valid one. Found by reading the code, not
+  reproduced.
 
 **Many clients**
 
@@ -398,7 +402,8 @@ Known and open, but in no item and no wave. Most of it was left over by
 
 - `scripts/perf-gate.sh` is run by hand only. The owner decided on 2026-10-05 not to
   raise its reference values, but `commit_p99` still has the value that was raised by
-  25% the day before.
+  25% the day before, when the bitmap got its checksums. The owner has to say which
+  one holds.
 - No clippy, Miri, ThreadSanitizer, `cargo-deny` or `cargo-audit` in CI, and no
   `fsx`, `fsstress` or xfstests through a kernel client.
 - The corpus of the present fuzz targets is not kept from night to night (item 5.15

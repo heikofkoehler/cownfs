@@ -9,7 +9,8 @@
 # Rationale: P0.1 bitmap CRC32C sidecars add ~0.5ms per commit for crash-
 # safety (detects bitmap corruption, enables generation fallback).
 # This is the cost of the correctness guarantee; the feature is not optional.
-# The 25% overhead is accepted as the new baseline.
+# The owner decided on 2026-10-05 not to raise the baseline. The raised value is
+# still here until that is settled: docs/plan.md#unplanned-work
 
 commit_p99_ns=2370000
 sync_write_iops=2014

@@ -8,15 +8,17 @@ magnitude.
 ## How to run
 
 ```
-cargo run --release -p churnfs-bench          # full run
-cargo run --release -p churnfs-bench -- --quick
+cargo run --release -p churnfs-bench --bin churnfs-bench          # full run
+cargo run --release -p churnfs-bench --bin churnfs-bench -- --quick
 CHURNFS_BENCH_DIR=/path/to/disk ./target/release/churnfs-bench
+CHURNFS_LOADGEN_DIR=/path/to/disk cargo run --release -p churnfs-bench --bin nfs_loadgen
 ```
 
 `CHURNFS_BENCH_DIR` selects where bench images live (default: temp dir).
-`cargo run --release -p churnfs-bench --bin nfs_loadgen` runs sequential and
-random jobs over NFS on loopback, with a 1 GiB file (`CHURNFS_LOADGEN_DIR`:
-where its image lives).
+`nfs_loadgen` runs sequential and random jobs over NFS on loopback, with a 1 GiB
+file. Always set `CHURNFS_LOADGEN_DIR` for it, to an existing directory with room for
+that file: the default is a path of the first development machine, and elsewhere the
+program stops with an error.
 `scripts/perf-gate.sh` compares a quick run with
 [perf-baseline.txt](perf-baseline.txt) and fails if a p99 is more than 20% higher or
 the IOPS of synchronous writes are more than 20% lower. Run it by hand: no CI

@@ -6,7 +6,8 @@
 //! `docs/benchmark.md` says how to measure through one.
 //!
 //! Usage: `nfs-loadgen` (all jobs, 1 GiB file in a 2 GiB image).
-//! `CHURNFS_LOADGEN_DIR` is the directory of the image.
+//! Set `CHURNFS_LOADGEN_DIR` to an existing directory with room for that file:
+//! the default path exists only on the first development machine.
 
 #[path = "../nfs_client.rs"]
 #[allow(dead_code)] // also part of churnfs-bench, which uses the rest

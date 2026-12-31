@@ -25,7 +25,7 @@ get from here to there.
 - Figures marked *est.* are arithmetic or judgement, not measurements. Nothing
   was run for this document.
 - "Plan" means [plan.md](plan.md), and numbers such as 3.8 are its items. How this
-  design changed the plan is told in git (section 10 of this file at `925a112`).
+  design changed the plan is told in git (section 10 of this file at `f11c9ce`).
 
 ## 1. Summary
 

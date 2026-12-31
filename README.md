@@ -142,8 +142,8 @@ object. What to know when running it:
   commits about once a second. A replica pins the generation it reads, and
   GC keeps every segment and manifest a live pin needs.
 - **Space** comes back by itself: the owner deletes segments without live blocks
-  60 s (`--gc-delay-secs`) and two commits later, and compacts those that are mostly
-  dead. See [garbage collection](docs/garbage-collection.md#7-object-volumes).
+  after a delay (`--gc-delay-secs`, 60 s) and compacts those that are mostly dead. The
+  rules are in [garbage collection](docs/garbage-collection.md#7-object-volumes).
 
 ```sh
 export AWS_ENDPOINT_URL=http://127.0.0.1:9000   # unset for AWS
@@ -412,9 +412,9 @@ churnfs-backup create /data/churn.img /backups/churn.bak
   cluster ([docs/architecture.md](docs/architecture.md#global-namespace)) or a
   static file ([docs/scaleout.md](docs/scaleout.md)); pNFS and NFSv4.1
   sessions are experimental.
-- **Performance gate**: `commit_p99` rose about 25% with the bitmap CRCs; the
-  baseline was updated to accept it on 2026-10-04
-  ([docs/perf-baseline.txt](docs/perf-baseline.txt)).
+- **Performance gate**: `commit_p99` rose about 25% with the bitmap checksums. The
+  baseline still has the raised value, against the owner's decision of 2026-10-05
+  ([unplanned work](docs/plan.md#unplanned-work)).
 - **Not tested**: a real AWS S3 bucket (the store tests run on RustFS), and macOS
   clients in automated tests.
 - **Unverified at scale**: 8× parallel read scaling (needs 16 cores) and
