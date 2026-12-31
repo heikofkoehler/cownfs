@@ -1,0 +1,179 @@
+//! The admin port: metrics, health, status and volume moves.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+
+use super::conn::accept_until;
+use super::{ServerError, Shared};
+
+/// Serve metrics/health HTTP endpoint on the given address.
+/// Runs in the calling thread (spawn it for background).
+pub fn serve_metrics(addr: &str, shared: &Shared) -> Result<(), ServerError> {
+    serve_metrics_until(addr, shared, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// [`serve_metrics`] that also returns once `stop` is set.
+pub fn serve_metrics_until(
+    addr: &str,
+    shared: &Shared,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), ServerError> {
+    let listener = std::net::TcpListener::bind(addr).map_err(ServerError::Io)?;
+    let local = listener.local_addr().map_err(ServerError::Io)?;
+    // Judged by the address the port is bound to, not by the caller's: a
+    // proxy or port forward makes a remote caller look local.
+    let loopback = local.ip().to_canonical().is_loopback();
+    eprintln!("metrics on http://{local}/metrics");
+    if !loopback && shared.admin_token.is_none() {
+        eprintln!(
+            "admin: POST is refused on {local}: not a loopback address and no --admin-token-file"
+        );
+    }
+    // Each connection has its own thread, so an idle one holds up nobody.
+    // The scope ends them all before this function returns.
+    let slots = Arc::new(());
+    std::thread::scope(|scope| {
+        accept_until(&listener, stop, |s| {
+            let slot = Arc::clone(&slots);
+            if Arc::strong_count(&slots) > ADMIN_MAX_CONNS + 1 {
+                return;
+            }
+            // If no thread can be started, the connection is closed.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _slot = slot;
+                handle_metrics_request(s, shared, loopback);
+            });
+        })
+    })
+}
+
+/// Admin port limits: connections at a time, request size, and the time a
+/// client has to send its request (and to take each part of the answer).
+const ADMIN_MAX_CONNS: usize = 64;
+const ADMIN_MAX_REQUEST: usize = 8192;
+const ADMIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Read a request up to the end of its headers or of the stream. None:
+/// too slow, too large or failed; the connection is closed unanswered.
+fn read_admin_request(s: &mut TcpStream) -> Option<String> {
+    let deadline = std::time::Instant::now() + ADMIN_TIMEOUT;
+    let mut req = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || req.len() >= ADMIN_MAX_REQUEST {
+            return None;
+        }
+        s.set_read_timeout(Some(left)).ok()?;
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => req.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&req).into_owned())
+}
+
+/// Whether the first Authorization header of `req` is `Bearer <token>`.
+fn has_token(req: &str, token: &str) -> bool {
+    let given = req
+        .split("\r\n")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, value)| value.trim().split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map_or("", |(_, given)| given.trim());
+    // Look at every byte, so the time taken does not tell how many match.
+    given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+/// Answer one metrics/health/admin HTTP request. A POST needs the admin
+/// token if there is one, and a loopback address otherwise.
+fn handle_metrics_request(mut s: TcpStream, shared: &Shared, loopback: bool) {
+    let _ = s.set_write_timeout(Some(ADMIN_TIMEOUT));
+    let Some(req) = read_admin_request(&mut s) else {
+        return;
+    };
+    let post = req.starts_with("POST ");
+    let token = shared.admin_token.as_deref();
+    let mut extra = "";
+    let (status, ctype, body) = if post && token.is_some_and(|t| !has_token(&req, t)) {
+        extra = "WWW-Authenticate: Bearer\r\n";
+        (
+            "401 Unauthorized",
+            "text/plain",
+            "admin token needed\n".to_string(),
+        )
+    } else if post && token.is_none() && !loopback {
+        let why = "POST needs a loopback address or --admin-token-file\n";
+        ("403 Forbidden", "text/plain", why.to_string())
+    } else if req.starts_with("GET /metrics") {
+        ("200 OK", "text/plain", shared.metrics.render())
+    } else if req.starts_with("GET /status") {
+        ("200 OK", "text/plain", render_status(shared))
+    } else if req.starts_with("GET /healthz") {
+        ("200 OK", "text/plain", "ok\n".to_string())
+    } else if let (Some(rest), Some(handoff)) =
+        (req.strip_prefix("POST /handoff?to="), &shared.admin_handoff)
+    {
+        let to = rest.split([' ', '&', '\r', '\n']).next().unwrap_or("");
+        match handoff(to) {
+            Ok(msg) => ("200 OK", "text/plain", format!("{msg}\n")),
+            Err(e) => ("409 Conflict", "text/plain", format!("{e}\n")),
+        }
+    } else if let (Some(rest), Some(mv)) = (req.strip_prefix("POST /move?"), &shared.admin_move) {
+        let query = rest.split([' ', '\r', '\n']).next().unwrap_or("");
+        let param = |k: &str| {
+            query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')))
+                .unwrap_or("")
+        };
+        match mv(param("volume"), param("to")) {
+            Ok(msg) => ("200 OK", "text/plain", format!("{msg}\n")),
+            Err(e) => ("409 Conflict", "text/plain", format!("{e}\n")),
+        }
+    } else {
+        ("404 Not Found", "text/plain", "not found\n".to_string())
+    };
+    let _ = s.write_all(
+        format!(
+            "HTTP/1.1 {status}\r\n{extra}Content-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    );
+}
+
+/// Render operational diagnostics (P7): filesystem generation, space,
+/// deferred-free queue depth, and commit counts. Plain `key value` text
+/// for curl/jq-friendly inspection; /metrics stays Prometheus-formatted.
+fn render_status(shared: &Shared) -> String {
+    let mut out = String::new();
+    match shared.fs.read() {
+        Ok(fs) => {
+            let (q0, q1) = fs.deferred_queue_depth();
+            out.push_str(&format!("churnfs_generation {}\n", fs.generation()));
+            out.push_str(&format!("churnfs_block_count {}\n", fs.block_count()));
+            out.push_str(&format!("churnfs_free_blocks {}\n", fs.free_block_count()));
+            out.push_str(&format!("churnfs_deferred_q0 {q0}\n"));
+            out.push_str(&format!("churnfs_deferred_q1 {q1}\n"));
+            out.push_str(&format!("churnfs_sync_count {}\n", fs.sync_count()));
+        }
+        Err(_) => out.push_str("churnfs_fs_lock_poisoned 1\n"),
+    }
+    out.push_str(&format!(
+        "churnfs_read_only {}\n",
+        shared.read_only.load(std::sync::atomic::Ordering::Relaxed) as u8
+    ));
+    out
+}

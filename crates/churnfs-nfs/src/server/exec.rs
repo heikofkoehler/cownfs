@@ -1,0 +1,564 @@
+//! Runs a COMPOUND: dispatch of its operations, sessions and client IDs.
+
+use churnfs_core::engine::ROOT_INO;
+
+use super::conn::op_name;
+use super::{lock_recover, Fh, Session};
+use crate::nfs4::{
+    Compound, FileHandle, Op, OpResult, SnapFileHandle, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT,
+    NFS4ERR_DELAY, NFS4ERR_EXPIRED, NFS4ERR_NOFILEHANDLE, NFS4ERR_OP_ILLEGAL, NFS4ERR_RESOURCE,
+    NFS4ERR_RESTOREFH, NFS4ERR_ROFS, NFS4ERR_SEQ_FALSE_RETRY, NFS4ERR_SEQ_MISORDERED,
+    NFS4ERR_STALE_CLIENTID, NFS4_OK, OPEN4_CREATE, OP_COMMIT, OP_CREATE, OP_CREATE_SESSION,
+    OP_DESTROY_CLIENTID, OP_DESTROY_SESSION, OP_EXCHANGE_ID, OP_GETFH, OP_ILLEGAL, OP_LINK,
+    OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_PUTROOTFH, OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH,
+    OP_SAVEFH, OP_SEQUENCE, OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE,
+};
+use crate::state::{OPEN4_SHARE_ACCESS_WRITE, OPEN4_SHARE_DENY_READ};
+use crate::xdr::Writer;
+
+impl Session {
+    pub(super) fn run(&mut self, compound: &Compound) -> Vec<OpResult> {
+        // Current and saved filehandles are per-COMPOUND (RFC 7530 §2.6):
+        // each COMPOUND starts with no cfh/sfh. Clients must PUTFH first.
+        self.cfh = None;
+        self.saved_fh = None;
+        self.ns_cfh = None;
+        self.ns_saved = None;
+        // NFSv4.1: if the first op is SEQUENCE, run with exactly-once
+        // semantics (replay detection via the session slot table).
+        if let Some(Op::Sequence {
+            sessionid,
+            sequenceid,
+            slotid,
+            cachethis,
+        }) = compound.ops.first()
+        {
+            return self.run_sessioned(compound, *sessionid, *sequenceid, *slotid, *cachethis);
+        }
+        if let Some(delay) = self.throttle_compound(compound) {
+            return vec![delay];
+        }
+        let mut out = Vec::new();
+        for op in &compound.ops {
+            let start = std::time::Instant::now();
+            let res = self.exec(op);
+            let failed = res.status != NFS4_OK;
+            self.shared
+                .metrics
+                .record(op_name(res.opnum), start.elapsed(), failed);
+            out.push(res);
+            if failed {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Per-client op rate limit, charged once per COMPOUND before any op
+    /// runs. When throttled, the reply is NFS4ERR_DELAY on the first op, so
+    /// nothing in the compound has taken effect and the client's retry is
+    /// safe (RFC 7530 §15.1.1.3).
+    /// Also DELAY while the volume's ownership is unconfirmed: nothing
+    /// may be answered from state that another owner may have replaced.
+    fn throttle_compound(&self, compound: &Compound) -> Option<OpResult> {
+        let n = compound.ops.len();
+        if n > 0 && self.shared.serving_gate.as_ref().is_some_and(|g| !g()) {
+            return Some(OpResult::err(compound.ops[0].number(), NFS4ERR_DELAY));
+        }
+        if n == 0 || self.shared.throttle.check_client_ops(&self.client_addr, n) {
+            return None;
+        }
+        Some(OpResult::err(compound.ops[0].number(), NFS4ERR_DELAY))
+    }
+
+    /// Execute a compound whose first op is SEQUENCE, with replay protection.
+    fn run_sessioned(
+        &mut self,
+        compound: &Compound,
+        sessionid: [u8; 16],
+        sequenceid: u32,
+        slotid: u32,
+        cachethis: bool,
+    ) -> Vec<OpResult> {
+        // Validate session and slot, check sequence.
+        let replay: Option<Vec<OpResult>> = {
+            let mut table = lock_recover(&self.shared.sessions);
+            let sess = match table.get_session_mut(&sessionid) {
+                Some(s) => s,
+                None => return vec![OpResult::err(OP_SEQUENCE, NFS4ERR_BADSESSION)],
+            };
+            if slotid > sess.highest_slot {
+                return vec![OpResult::err(OP_SEQUENCE, NFS4ERR_BADSLOT)];
+            }
+            let slot = &mut sess.slots[slotid as usize];
+            if sequenceid == slot.sequence {
+                // Replay: return the cached reply.
+                match &slot.cached {
+                    Some((cred, c)) if *cred == self.cred => Some(c.clone()),
+                    // The reply may hold what this caller may not see.
+                    Some(_) => {
+                        return vec![OpResult::err(OP_SEQUENCE, NFS4ERR_SEQ_FALSE_RETRY)];
+                    }
+                    None => {
+                        // Not cached (cachethis was false): the client must
+                        // retry as a new request; signal misordered.
+                        return vec![OpResult::err(OP_SEQUENCE, NFS4ERR_SEQ_MISORDERED)];
+                    }
+                }
+            } else if sequenceid != slot.sequence.wrapping_add(1) {
+                return vec![OpResult::err(OP_SEQUENCE, NFS4ERR_SEQ_MISORDERED)];
+            } else {
+                None
+            }
+        };
+        if let Some(cached) = replay {
+            return cached;
+        }
+        // Throttle only new requests (a replay is served from the cache).
+        // DELAY on SEQUENCE leaves the slot unused, so the retry is a new
+        // request with the same sequenceid.
+        if let Some(delay) = self.throttle_compound(compound) {
+            return vec![delay];
+        }
+
+        // New request: SEQUENCE result first, then the rest of the compound.
+        let seq_res = {
+            let table = lock_recover(&self.shared.sessions);
+            let sess = table.get_session(&sessionid).unwrap();
+            let mut w = Writer::new();
+            w.opaque_fixed(&sessionid);
+            w.u32(sequenceid);
+            w.u32(slotid);
+            w.u32(sess.highest_slot);
+            w.u32(sess.highest_slot); // target_highest_slotid
+            w.u32(0); // status_flags
+            OpResult::ok(OP_SEQUENCE, w.into_bytes())
+        };
+        // The rest of the compound runs under this v4.1 session.
+        self.session41 = Some(sessionid);
+        let mut out = vec![seq_res];
+        for op in &compound.ops[1..] {
+            let start = std::time::Instant::now();
+            let res = self.exec(op);
+            let failed = res.status != NFS4_OK;
+            self.shared
+                .metrics
+                .record(op_name(res.opnum), start.elapsed(), failed);
+            out.push(res);
+            if failed {
+                break;
+            }
+        }
+        self.session41 = None;
+
+        // Advance the slot and cache the reply.
+        {
+            let mut table = lock_recover(&self.shared.sessions);
+            if let Some(sess) = table.get_session_mut(&sessionid) {
+                if let Some(slot) = sess.slots.get_mut(slotid as usize) {
+                    slot.sequence = sequenceid;
+                    slot.cached = cachethis.then(|| (self.cred.clone(), out.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn exec(&mut self, op: &Op) -> OpResult {
+        if let Some(cl) = self.shared.cluster.clone() {
+            if let Some(r) = self.ns_exec(&cl, op) {
+                return r;
+            }
+        }
+        match op {
+            Op::PutFh(fh) => match self.check_fh(fh) {
+                Ok(fh) => {
+                    self.cfh = Some(fh);
+                    OpResult::ok(OP_PUTFH, Vec::new())
+                }
+                Err(st) => OpResult::err(OP_PUTFH, st),
+            },
+            Op::PutRootFh => {
+                self.cfh = Some(Fh::Live(ROOT_INO));
+                OpResult::ok(OP_PUTROOTFH, Vec::new())
+            }
+            Op::GetFh => match self.cfh {
+                Some(Fh::Live(ino)) => {
+                    let mut w = Writer::new();
+                    let gen = self.fs().getattr(ino).map(|a| a.gen as u32).unwrap_or(0);
+                    FileHandle {
+                        fs_uuid: self.fs().uuid(),
+                        inode: ino,
+                        gen,
+                    }
+                    .encode(&mut w);
+                    OpResult::ok(OP_GETFH, w.into_bytes())
+                }
+                Some(Fh::SnapshotsDir) => {
+                    let mut w = Writer::new();
+                    SnapFileHandle {
+                        fs_uuid: self.fs().uuid(),
+                        snap_id: 0,
+                        inode: 0,
+                    }
+                    .encode(&mut w);
+                    OpResult::ok(OP_GETFH, w.into_bytes())
+                }
+                Some(Fh::Snapshot { snap_id, ino }) => {
+                    let mut w = Writer::new();
+                    SnapFileHandle {
+                        fs_uuid: self.fs().uuid(),
+                        snap_id,
+                        inode: ino,
+                    }
+                    .encode(&mut w);
+                    OpResult::ok(OP_GETFH, w.into_bytes())
+                }
+                None => OpResult::err(OP_GETFH, NFS4ERR_NOFILEHANDLE),
+            },
+            Op::Lookup(name) => self.op_lookup(name, OP_LOOKUP),
+            Op::LookupP => self.op_lookupp(),
+            Op::GetAttr(mask) => self.op_getattr(mask),
+            Op::ReadDir {
+                cookie,
+                dircount,
+                maxcount,
+                mask,
+                ..
+            } => self.op_readdir(*cookie, *dircount, *maxcount, mask),
+            Op::Read { offset, count } => self.op_read(*offset, *count),
+            Op::ReadLink => self.op_readlink(),
+            Op::Access { access } => self.op_access(*access),
+            Op::Open {
+                seqid,
+                clientid,
+                owner,
+                share_access,
+                share_deny,
+                opentype,
+                createmode,
+                createattrs,
+                createverf,
+                claim_type,
+                filename,
+            } => {
+                // As knfsd, count denying others to read as writing.
+                let writes = *opentype == OPEN4_CREATE
+                    || share_access & OPEN4_SHARE_ACCESS_WRITE != 0
+                    || share_deny & OPEN4_SHARE_DENY_READ != 0;
+                if !self.writable() && writes {
+                    return OpResult::err(OP_OPEN, NFS4ERR_ROFS);
+                }
+                self.op_open(
+                    *seqid,
+                    *clientid,
+                    owner,
+                    *share_access,
+                    *share_deny,
+                    *opentype,
+                    *createmode,
+                    createattrs,
+                    createverf,
+                    *claim_type,
+                    filename,
+                )
+            }
+            Op::Create {
+                ftype,
+                linkdata,
+                name,
+                attrs,
+            } => {
+                if !self.writable() {
+                    return OpResult::err(OP_CREATE, NFS4ERR_ROFS);
+                }
+                let res = self.op_create(*ftype, linkdata, name, attrs);
+                if res.status == NFS4_OK {
+                    crate::log::audit(
+                        "CREATE",
+                        &self.client_addr,
+                        self.cred.uid,
+                        &String::from_utf8_lossy(name),
+                    );
+                }
+                res
+            }
+            Op::Remove(name) => {
+                if !self.writable() {
+                    return OpResult::err(OP_REMOVE, NFS4ERR_ROFS);
+                }
+                let res = self.op_remove(name);
+                if res.status == NFS4_OK {
+                    crate::log::audit(
+                        "REMOVE",
+                        &self.client_addr,
+                        self.cred.uid,
+                        &String::from_utf8_lossy(name),
+                    );
+                }
+                res
+            }
+            Op::Secinfo(name) => self.op_secinfo(name),
+            Op::Illegal => OpResult::err(OP_ILLEGAL, NFS4ERR_OP_ILLEGAL),
+            Op::Rename { old, new } => {
+                if !self.writable() {
+                    return OpResult::err(OP_RENAME, NFS4ERR_ROFS);
+                }
+                self.op_rename(old, new)
+            }
+            Op::Link(name) => {
+                if !self.writable() {
+                    return OpResult::err(OP_LINK, NFS4ERR_ROFS);
+                }
+                self.op_link(name)
+            }
+            Op::SaveFh => {
+                self.saved_fh = self.cfh;
+                OpResult::ok(OP_SAVEFH, Vec::new())
+            }
+            Op::RestoreFh => match self.saved_fh {
+                Some(ino) => {
+                    self.cfh = Some(ino);
+                    OpResult::ok(OP_RESTOREFH, Vec::new())
+                }
+                None => OpResult::err(OP_RESTOREFH, NFS4ERR_RESTOREFH),
+            },
+            Op::SetAttr { attrs } => {
+                if !self.writable() {
+                    return Self::setattr_err(NFS4ERR_ROFS);
+                }
+                self.op_setattr(attrs)
+            }
+            Op::Write {
+                offset,
+                stable,
+                data,
+            } => {
+                if !self.writable() {
+                    return OpResult::err(OP_WRITE, NFS4ERR_ROFS);
+                }
+                // Per-file throttling: limit bytes/sec and concurrent writers.
+                let ino = match self.current_live(OP_WRITE) {
+                    Ok(i) => i,
+                    Err(r) => return r,
+                };
+                if !self
+                    .shared
+                    .throttle
+                    .check_client_bytes(&self.client_addr, data.len() as u64)
+                {
+                    return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
+                }
+                if !self
+                    .shared
+                    .throttle
+                    .check_file_bytes(ino, data.len() as u64)
+                {
+                    return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
+                }
+                if !self.shared.throttle.acquire_writer(ino) {
+                    return OpResult::err(OP_WRITE, NFS4ERR_RESOURCE);
+                }
+                // P9: dirty-data backpressure — if uncommitted dirty bytes
+                // exceed the threshold, tell the client to retry later
+                // instead of growing memory without bound.
+                let over_pressure = {
+                    let fs = self.fs();
+                    fs.dirty_bytes() > fs.dirty_backpressure_threshold()
+                };
+                if over_pressure {
+                    self.shared.throttle.release_writer(ino);
+                    return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
+                }
+                let res = self.op_write(*offset, *stable, data);
+                self.shared.throttle.release_writer(ino);
+                res
+            }
+            Op::Commit { offset, count } => {
+                if !self.writable() {
+                    return OpResult::err(OP_COMMIT, NFS4ERR_ROFS);
+                }
+                self.op_commit(*offset, *count)
+            }
+            Op::SetClientId {
+                verifier,
+                client_name,
+                ..
+            } => self.op_setclientid(*verifier, client_name),
+            Op::SetClientIdConfirm { clientid, verifier } => {
+                self.op_setclientid_confirm(*clientid, *verifier)
+            }
+            Op::Close { seqid, stateid } => self.op_close(*seqid, stateid),
+            Op::OpenDowngrade {
+                stateid,
+                seqid,
+                share_access,
+                share_deny,
+            } => self.op_open_downgrade(stateid, *seqid, *share_access, *share_deny),
+            Op::Lock {
+                locktype,
+                reclaim,
+                offset,
+                length,
+                new_lock_owner,
+                open_seqid,
+                open_stateid,
+                lock_seqid,
+                lock_stateid,
+                lock_owner,
+            } => self.op_lock(
+                *locktype,
+                *reclaim,
+                *offset,
+                *length,
+                *new_lock_owner,
+                *open_seqid,
+                open_stateid,
+                *lock_seqid,
+                lock_stateid,
+                lock_owner,
+            ),
+            Op::LockU {
+                locktype,
+                seqid,
+                stateid,
+                offset,
+                length,
+            } => self.op_locku(*locktype, *seqid, stateid, *offset, *length),
+            Op::Renew { clientid } => self.op_renew(*clientid),
+            Op::ExchangeId {
+                verifier,
+                owner,
+                flags,
+            } => self.op_exchange_id(*verifier, owner, *flags),
+            Op::CreateSession {
+                clientid,
+                sequence,
+                max_slots,
+            } => self.op_create_session(*clientid, *sequence, *max_slots),
+            Op::DestroySession { sessionid } => self.op_destroy_session(*sessionid),
+            Op::Sequence { .. } => {
+                // SEQUENCE is handled in run(); reaching exec means it was
+                // not the first op, which is a protocol violation.
+                OpResult::err(OP_SEQUENCE, NFS4ERR_BADSESSION)
+            }
+            Op::DestroyClientid { clientid } => self.op_destroy_clientid(*clientid),
+            Op::LayoutGet {
+                offset,
+                length,
+                minlength,
+            } => self.op_layoutget(*offset, *length, *minlength),
+            Op::LayoutCommit {
+                offset,
+                length,
+                blocks,
+                new_size,
+            } => self.op_layoutcommit(*offset, *length, blocks, *new_size),
+            Op::LayoutReturn { offset, length } => self.op_layoutreturn(*offset, *length),
+        }
+    }
+
+    fn op_exchange_id(&mut self, verifier: [u8; 8], owner: &[u8], _flags: u32) -> OpResult {
+        let (clientid, seq) = self
+            .shared
+            .sessions
+            .lock()
+            .unwrap()
+            .exchange_id(verifier, owner.to_vec());
+        let mut w = Writer::new();
+        w.u64(clientid);
+        w.u32(seq); // sequenceid for CREATE_SESSION
+        w.u32(0); // flags
+                  // server_owner: verifier + owner
+                  // server verifier (zero)
+        w.opaque_fixed(&[0u8; 8]);
+        // The old project name stays in both: a client that sees another
+        // owner or scope after the upgrade takes this for another server
+        // and gives up its state instead of reclaiming it (RFC 8881
+        // §2.10.4).
+        w.string(b"cownfs");
+        // server_scope
+        w.string(b"cownfs");
+        OpResult::ok(OP_EXCHANGE_ID, w.into_bytes())
+    }
+
+    fn op_create_session(&mut self, clientid: u64, sequence: u32, max_slots: u32) -> OpResult {
+        let sid = match self
+            .shared
+            .sessions
+            .lock()
+            .unwrap()
+            .create_session(clientid, sequence, max_slots)
+        {
+            Some(id) => id,
+            None => return OpResult::err(OP_CREATE_SESSION, NFS4ERR_STALE_CLIENTID),
+        };
+        let mut w = Writer::new();
+        w.opaque_fixed(&sid);
+        w.u32(sequence);
+        w.u32(0); // flags
+                  // fore_chan_attrs (simplified)
+        w.u32(0); // headerpadsize
+        w.u32(1024 * 1024); // maxreq_sz
+        w.u32(1024 * 1024); // maxresp_sz
+        w.u32(64 * 1024); // maxresp_cached
+        w.u32(16); // maxops
+        w.u32(max_slots); // maxreqs
+        OpResult::ok(OP_CREATE_SESSION, w.into_bytes())
+    }
+
+    fn op_destroy_session(&mut self, sessionid: [u8; 16]) -> OpResult {
+        let ok = self
+            .shared
+            .sessions
+            .lock()
+            .unwrap()
+            .destroy_session(&sessionid);
+        if ok {
+            OpResult::ok(OP_DESTROY_SESSION, Vec::new())
+        } else {
+            OpResult::err(OP_DESTROY_SESSION, NFS4ERR_BADSESSION)
+        }
+    }
+
+    fn op_destroy_clientid(&mut self, clientid: u64) -> OpResult {
+        let ok = self
+            .shared
+            .sessions
+            .lock()
+            .unwrap()
+            .destroy_client(clientid);
+        if ok {
+            OpResult::ok(OP_DESTROY_CLIENTID, Vec::new())
+        } else {
+            OpResult::err(OP_DESTROY_CLIENTID, NFS4ERR_STALE_CLIENTID)
+        }
+    }
+
+    fn op_setclientid(&mut self, verifier: [u8; 8], name: &[u8]) -> OpResult {
+        let (clientid, _) = match self.shared.state.setclientid(verifier, name.to_vec()) {
+            Ok(v) => v,
+            Err(code) => return OpResult::err(OP_SETCLIENTID, code),
+        };
+        let mut w = Writer::new();
+        w.u64(clientid);
+        w.opaque_fixed(&verifier);
+        OpResult::ok(OP_SETCLIENTID, w.into_bytes())
+    }
+
+    fn op_setclientid_confirm(&mut self, clientid: u64, verifier: [u8; 8]) -> OpResult {
+        if self.shared.state.confirm(clientid, verifier) {
+            OpResult::ok(OP_SETCLIENTID_CONFIRM, Vec::new())
+        } else {
+            OpResult::err(OP_SETCLIENTID_CONFIRM, NFS4ERR_STALE_CLIENTID)
+        }
+    }
+
+    fn op_renew(&mut self, clientid: u64) -> OpResult {
+        if self.shared.state.renew(clientid) {
+            OpResult::ok(OP_RENEW, Vec::new())
+        } else {
+            OpResult::err(OP_RENEW, NFS4ERR_EXPIRED)
+        }
+    }
+}
