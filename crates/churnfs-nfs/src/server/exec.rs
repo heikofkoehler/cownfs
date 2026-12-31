@@ -39,7 +39,8 @@ impl Session {
         {
             return self.run_sessioned(compound, *sessionid, *sequenceid, *slotid, *cachethis);
         }
-        if let Some(delay) = self.throttle_compound(compound) {
+        let full = self.hold_back(compound);
+        if let Some(delay) = full.or_else(|| self.throttle_compound(compound)) {
             return vec![delay];
         }
         let mut out = Vec::new();
@@ -124,7 +125,8 @@ impl Session {
         // Throttle only new requests (a replay is served from the cache).
         // DELAY on SEQUENCE leaves the slot unused, so the retry is a new
         // request with the same sequenceid.
-        if let Some(delay) = self.throttle_compound(compound) {
+        let full = self.hold_back(compound);
+        if let Some(delay) = full.or_else(|| self.throttle_compound(compound)) {
             return vec![delay];
         }
 

@@ -218,11 +218,29 @@ impl Fs {
     // -- transactions ------------------------------------------------------
 
     fn flush_all(&self) -> Result<bool, FsError> {
-        let a = self.inodes.flush()?;
-        let b = self.dirs.flush()?;
-        let c = self.extents.flush()?;
-        let d = self.snaps.flush()?;
-        Ok(a || b || c || d)
+        let before = self.dirty_nodes();
+        let flush = || {
+            let a = self.inodes.flush()?;
+            let b = self.dirs.flush()?;
+            let c = self.extents.flush()?;
+            let d = self.snaps.flush()?;
+            Ok(a || b || c || d)
+        };
+        let flushed = flush();
+        // Their blocks wait for the upload now, like written data. Changes
+        // need `&mut Fs`, so no node became dirty meanwhile.
+        let clean = before - self.dirty_nodes();
+        self.dirty_bytes
+            .fetch_add(clean * BLOCK_SIZE as u64, SeqCst);
+        flushed
+    }
+
+    /// Tree nodes that were changed since they were last flushed.
+    fn dirty_nodes(&self) -> u64 {
+        self.inodes.store_handle().dirty_nodes()
+            + self.dirs.store_handle().dirty_nodes()
+            + self.extents.store_handle().dirty_nodes()
+            + self.snaps.store_handle().dirty_nodes()
     }
 
     /// Load the bitmap for the given superblock slot.
@@ -693,7 +711,7 @@ impl Fs {
         }
         // Exact: frees and writes need &mut Fs, so none can come in between.
         let freed = self.shared.lock().unwrap().pending_free[0].len();
-        let dirty_bytes = self.dirty_bytes();
+        let dirty_bytes = self.dirty_bytes.load(SeqCst);
         let mut new_sb = self.sb.clone();
         new_sb.generation += 1;
         self.fill_roots(&mut new_sb);
@@ -877,12 +895,13 @@ impl Fs {
         *self.last_bitmap_write_bytes.lock().unwrap()
     }
 
-    /// P9: uncommitted dirty data bytes.
+    /// P9: bytes in memory that wait for a commit: written data, and one
+    /// block for each changed tree node.
     pub fn dirty_bytes(&self) -> u64 {
-        self.dirty_bytes.load(std::sync::atomic::Ordering::Relaxed)
+        self.dirty_bytes.load(SeqCst) + self.dirty_nodes() * BLOCK_SIZE as u64
     }
 
-    /// P9: set the dirty-bytes backpressure threshold. WRITEs arriving when
+    /// P9: set the dirty-bytes backpressure threshold. Changes arriving when
     /// dirty_bytes exceeds the threshold get NFS4ERR_DELAY.
     pub fn set_dirty_backpressure_threshold(&self, bytes: u64) {
         self.dirty_backpressure_threshold

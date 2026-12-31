@@ -277,12 +277,17 @@ fn bytes_written_during_a_failed_commit_stay_counted() {
     let (store, mut fs, _sink) = volume();
     let ino = create(&mut fs, "b");
     fs.write(ino, 0, &[1; 10 * 4096]).unwrap();
+    let staged = fs.dirty_bytes();
+    assert!(staged > 10 * 4096);
     store.fail_creates_after(0);
     assert!(fs.sync_txg().is_err());
+    assert_eq!(fs.dirty_bytes(), staged);
     store.heal_creates();
     fs.write(ino, 0, &[2; 3 * 4096]).unwrap();
+    let later = fs.dirty_bytes() - staged;
+    assert!(later > 3 * 4096);
     assert!(fs.sync_txg().unwrap()); // the same commit
-    assert_eq!(fs.dirty_bytes(), 3 * 4096);
+    assert_eq!(fs.dirty_bytes(), later);
     fs.commit().unwrap();
     assert_eq!(fs.dirty_bytes(), 0);
 }

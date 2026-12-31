@@ -4,7 +4,7 @@
 //!
 //! "Crash" means: drop the Fs without another commit and reopen the image.
 
-use churnfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
+use churnfs_core::engine::{FaultPoint, Fs, FsError, SetAttrs, ROOT_INO};
 use std::path::{Path, PathBuf};
 
 /// A temp image path that cleans up after itself, also when a test fails.
@@ -289,13 +289,65 @@ fn bytes_written_after_staging_stay_counted() {
     fs.write(ino, 0, &[1; 10 * 4096]).unwrap();
     fs.commit_async().unwrap();
     let p = fs.prepare_sync().unwrap().unwrap();
+    let staged = fs.dirty_bytes();
+    assert!(staged >= 10 * 4096);
     fs.write(ino, 0, &[2; 3 * 4096]).unwrap();
-    assert_eq!(fs.dirty_bytes(), 13 * 4096);
+    let later = fs.dirty_bytes() - staged;
+    assert!(later >= 3 * 4096);
     fs.write_sync(&p).unwrap();
     fs.finish_sync(p).unwrap();
-    assert_eq!(fs.dirty_bytes(), 3 * 4096);
+    assert_eq!(fs.dirty_bytes(), later);
     fs.commit().unwrap();
     assert_eq!(fs.dirty_bytes(), 0);
+}
+
+/// A changed tree node counts as one block, once per commit, and not any
+/// more when it is freed.
+#[test]
+fn changed_metadata_is_counted() {
+    let img = Image::new("dirty-nodes");
+    let mut fs = img.open();
+    fs.commit().unwrap();
+    assert_eq!(fs.dirty_bytes(), 0);
+    let mut last = 0;
+    for i in 0..2000 {
+        fs.mkdir(ROOT_INO, format!("d{i}").as_bytes(), 0o755, 0, 0)
+            .unwrap();
+        let now = fs.dirty_bytes();
+        assert!(now >= last && now % 4096 == 0, "{last} {now}");
+        last = now;
+    }
+    // The nodes themselves are the least that is in memory.
+    let created = last / 4096;
+    assert!((100..2000).contains(&created), "{created} nodes");
+    // The same nodes are changed again.
+    fs.setattr(
+        ROOT_INO,
+        &SetAttrs {
+            mode: Some(0o700),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fs.dirty_bytes(), last);
+    for i in 0..2000 {
+        fs.rmdir(ROOT_INO, format!("d{i}").as_bytes()).unwrap();
+    }
+    let left = fs.dirty_bytes();
+    assert!(left < last / 10, "{left} of {last}");
+    fs.commit().unwrap();
+    assert_eq!(fs.dirty_bytes(), 0);
+
+    // Removing what is committed changes nodes too.
+    let ino = create(&mut fs, "f");
+    fs.commit().unwrap();
+    fs.getattr(ino).unwrap();
+    assert_eq!(fs.dirty_bytes(), 0);
+    fs.unlink(ROOT_INO, b"f").unwrap();
+    assert!(fs.dirty_bytes() >= 2 * 4096);
+    fs.commit().unwrap();
+    assert_eq!(fs.dirty_bytes(), 0);
+    fs.check().unwrap();
 }
 
 #[test]
@@ -305,15 +357,18 @@ fn bytes_written_during_a_failed_commit_stay_counted() {
     let ino = create(&mut fs, "b");
     fs.write(ino, 0, &[1; 10 * 4096]).unwrap();
     // A failed stage commits nothing, so it must not change the count.
+    let staged = fs.dirty_bytes();
+    assert!(staged >= 10 * 4096);
     fs.set_fault_point(FaultPoint::AfterBitmap);
     assert!(fs.commit_async().is_err());
-    assert_eq!(fs.dirty_bytes(), 10 * 4096);
+    assert_eq!(fs.dirty_bytes(), staged);
     fs.set_fault_point(FaultPoint::AfterSync);
     assert!(fs.sync_txg().is_err());
     fs.write(ino, 0, &[2; 3 * 4096]).unwrap();
-    assert_eq!(fs.dirty_bytes(), 13 * 4096);
+    let later = fs.dirty_bytes() - staged;
+    assert!(later >= 3 * 4096);
     assert!(fs.sync_txg().unwrap()); // the same commit
-    assert_eq!(fs.dirty_bytes(), 3 * 4096);
+    assert_eq!(fs.dirty_bytes(), later);
     fs.commit().unwrap();
     assert_eq!(fs.dirty_bytes(), 0);
 }

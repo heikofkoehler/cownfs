@@ -67,6 +67,12 @@ is stored. An upload that fails is repeated with the same content, and the
 changes made since stay behind it. On an image file, writes wait while a commit
 is written and synced.
 
+What waits for a commit is limited to 256 MiB for each volume: written data, and
+one block of 4 KiB for each changed tree node (which takes up to twice as much
+memory). Above that, a request that changes the volume gets `NFS4ERR_DELAY`
+until a commit is through, so a slow or hanging store stops the writers instead
+of filling the memory.
+
 The README compares the two under
 [Storage backends](../README.md#storage-backends).
 

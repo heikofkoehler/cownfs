@@ -7,7 +7,9 @@ use std::time::Duration;
 use churnfs_core::engine::FsError;
 
 use super::{fs_to_nfs, Session};
-use crate::nfs4::{OpResult, NFS4ERR_IO, OP_COMMIT};
+use crate::nfs4::{
+    AnyFileHandle, Compound, Op, OpResult, NFS4ERR_DELAY, NFS4ERR_IO, OPEN4_CREATE, OP_COMMIT,
+};
 use crate::slot::VolumeSlot;
 use crate::xdr::Writer;
 
@@ -81,6 +83,46 @@ fn background_commit(slot: &VolumeSlot) -> Result<(), FsError> {
 }
 
 impl Session {
+    /// NFS4ERR_DELAY for a compound with metadata changes, while its volume
+    /// has more uncommitted changes in memory than it may: the store is slow
+    /// or does not answer, and nothing else would stop the clients. Asked
+    /// before the first operation, because an OPEN that is refused later
+    /// still counts for its owner's sequence number. (A WRITE asks for
+    /// itself.)
+    pub(super) fn hold_back(&self, compound: &Compound) -> Option<OpResult> {
+        let first = compound.ops.first()?.number();
+        let changes = |op: &Op| match op {
+            Op::Open { opentype, .. } => *opentype == OPEN4_CREATE,
+            Op::Create { .. }
+            | Op::Remove(_)
+            | Op::Rename { .. }
+            | Op::Link(_)
+            | Op::SetAttr { .. }
+            | Op::LayoutCommit { .. } => true,
+            _ => false,
+        };
+        if !compound.ops.iter().any(changes) {
+            return None;
+        }
+        // From a root filehandle it can get into any volume.
+        let any = |op: &Op| matches!(op, Op::PutRootFh | Op::PutFh(AnyFileHandle::Ns(_)));
+        let any = compound.ops.iter().any(any);
+        let named = |slot: &VolumeSlot| {
+            compound.ops.iter().any(
+                |op| matches!(op, Op::PutFh(AnyFileHandle::Live(h)) if h.fs_uuid == slot.uuid()),
+            )
+        };
+        let full = |slot: &VolumeSlot| {
+            let fs = slot.fs.read().unwrap();
+            fs.dirty_bytes() > fs.dirty_backpressure_threshold()
+        };
+        let slots = self.shared.slots.all();
+        slots
+            .iter()
+            .any(|s| (any || named(s)) && full(s))
+            .then(|| OpResult::err(first, NFS4ERR_DELAY))
+    }
+
     /// Make everything written so far durable (FILE_SYNC WRITE, COMMIT).
     /// Client ops never stage a commit themselves. They mark the txg dirty
     /// and wait for the background thread, which coalesces many callers

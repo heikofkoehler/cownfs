@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use churnfs_core::block::FaultInjector;
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
-use churnfs_nfs::nfs4::{FATTR4_SIZE, UNSTABLE4};
+use churnfs_nfs::nfs4::{FATTR4_MODE, FATTR4_SIZE, NFS4ERR_DELAY, UNSTABLE4};
 use churnfs_nfs::server::Shared;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
@@ -285,6 +285,93 @@ fn requests_go_on_while_segments_are_uploaded() {
 #[test]
 fn requests_go_on_while_the_manifest_is_created() {
     requests_go_on(MANIFEST);
+}
+
+/// While the upload stands still, what clients change in the trees is limited
+/// like written data. A refused request has not run, and goes through later.
+#[test]
+fn metadata_changes_are_limited_during_an_upload() {
+    let r = Rig::new(2);
+    let (a, uuid) = (r.inos[0], r.srv.uuid);
+    r.staged(SEGMENT, |fs| {
+        fs.write(a, 0, b"staged").unwrap();
+    });
+    let limit = 64 * 4096;
+    let slot = r.srv.shared.slot();
+    let dirty = || slot.fs.read().unwrap().dirty_bytes();
+    let fs = slot.fs.read().unwrap();
+    fs.set_dirty_backpressure_threshold(limit);
+    drop(fs);
+
+    let mut c = r.client();
+    let id = common::establish_client(&mut c, b"full");
+    let mut made = 0;
+    let status = loop {
+        match mkdir_status(&mut c, &uuid, format!("d{made}").as_bytes()) {
+            0 => made += 1,
+            e => break e,
+        }
+        assert!(made < 100_000, "no limit: {} bytes", dirty());
+    };
+    assert_eq!(status, NFS4ERR_DELAY);
+    assert!(made > 0 && dirty() > limit && dirty() < 2 * limit);
+
+    let in_root = || {
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, ROOT_INO);
+        ops
+    };
+    let requests = || {
+        let mut all = [(); 7].map(|_| in_root());
+        all[0].open_create(id, b"o", 3, b"new", 0o644);
+        all[1].remove(b"d0");
+        all[2].savefh();
+        all[2].rename(b"d1", b"e1");
+        all[3].setattr(&[(FATTR4_MODE, common::av_u32(0o700))]);
+        all[4].create_symlink(b"link", b"d2");
+        // The volume is reached from the root.
+        all[5] = Ops::new();
+        all[5].putrootfh();
+        all[5].create_dir(b"by-root", 0o755);
+        all[6] = Ops::new();
+        all[6].putfh(&uuid, a);
+        all[6].savefh();
+        all[6].putfh(&uuid, ROOT_INO);
+        all[6].link(b"hard");
+        all
+    };
+    let before = dirty();
+    for (i, ops) in requests().into_iter().enumerate() {
+        let (status, replies) = c.call(b"refused", ops);
+        // One result: not even the filehandle was taken.
+        assert_eq!((status, replies.len()), (NFS4ERR_DELAY, 1), "{i}");
+    }
+    assert_eq!(write_status(&mut c, &uuid, a, b"no"), NFS4ERR_DELAY);
+    assert_eq!(dirty(), before);
+    // What changes nothing is answered.
+    let mut ops = in_root();
+    ops.open_nocreate(id, b"o", 1, b"f0");
+    c.check_ok(b"open", ops);
+    assert_eq!(c.read_all(&uuid, a, 6), b"staged");
+
+    r.store.open();
+    for (i, ops) in requests().into_iter().enumerate() {
+        let mut ops = Some(ops);
+        wait_until("room for changes", || {
+            let retry = requests().into_iter().nth(i).unwrap();
+            c.call(b"retry", ops.take().unwrap_or(retry)).0 == 0
+        });
+    }
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, a);
+    ops.commit();
+    c.check_ok(b"commit", ops);
+    let fs = r.stored(None);
+    for name in ["new", "e1", "link", "by-root", "hard"] {
+        assert!(exists(&fs, name), "{name}");
+    }
+    assert!(!exists(&fs, "d0") && !exists(&fs, "d1"));
+    assert!(exists(&fs, &format!("d{}", made - 1)));
 }
 
 /// A COMMIT that arrives during an upload is not answered by that commit,

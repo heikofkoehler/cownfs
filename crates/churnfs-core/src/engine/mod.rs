@@ -489,10 +489,11 @@ pub struct Fs {
     last_bitmap_write_bytes: std::sync::Mutex<u64>,
     /// The commit in flight, shared with its [`CommitHandle`].
     commit_parts: Arc<CommitParts>,
-    /// P9: uncommitted dirty data bytes (backpressure). Incremented on
-    /// write(); a finished commit subtracts what it staged.
+    /// P9: uncommitted dirty bytes (backpressure): data, added by write(),
+    /// and the tree nodes flushed for a commit. A finished commit subtracts
+    /// what it staged. [`Fs::dirty_bytes`] adds the nodes not flushed yet.
     dirty_bytes: std::sync::atomic::AtomicU64,
-    /// P9: dirty-bytes threshold above which WRITEs get NFS4ERR_DELAY.
+    /// P9: dirty-bytes threshold above which changes get NFS4ERR_DELAY.
     /// Default 256 MiB; tests lower it via set_dirty_backpressure_threshold.
     dirty_backpressure_threshold: std::sync::atomic::AtomicU64,
     /// Blocks allocated in the current txg (not yet committed).
@@ -582,7 +583,8 @@ pub struct PreparedCommit {
     /// Length of `pending_free[0]` when staged. Later frees belong to the
     /// next commit.
     freed: usize,
-    /// `Fs::dirty_bytes` when staged. Later writes are not in this commit.
+    /// The field `dirty_bytes` of `Fs` when staged. Later changes are not in
+    /// this commit.
     dirty_bytes: u64,
     /// Set once the commit is durable; only then may it be finished.
     written: std::sync::atomic::AtomicBool,
