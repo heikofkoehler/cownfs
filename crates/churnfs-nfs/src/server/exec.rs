@@ -15,6 +15,7 @@ use crate::nfs4::{
     OP_SETCLIENTID_CONFIRM, OP_WRITE,
 };
 use crate::state::{OPEN4_SHARE_ACCESS_WRITE, OPEN4_SHARE_DENY_READ};
+use crate::throttle::Limit;
 use crate::xdr::Writer;
 
 impl Session {
@@ -380,6 +381,7 @@ impl Session {
                     fs.dirty_bytes() > fs.dirty_backpressure_threshold()
                 };
                 if over_pressure {
+                    self.shared.throttle.refuse(Limit::Uncommitted);
                     return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
                 }
                 self.op_write(*offset, *stable, data)
