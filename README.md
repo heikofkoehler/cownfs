@@ -94,6 +94,8 @@ The filesystem lives in one image file or on a raw block device.
   image fences a stale primary when the image is on shared storage.
 - **Replicas**: `--read-only` servers serve the same image and pick up new
   generations; `churnfs-replicate` copies snapshot diffs to another image.
+  Automatic promotion of such a replica (`--promote-on-primary-loss`) is
+  [experimental](docs/v40-state-partitioning.md) and can lose data.
 
 ```sh
 churnfs-mkfs --size 1G /tmp/churn.img
@@ -291,6 +293,13 @@ host, takes one transfer and exits; start it again before the next `send`:
 ./target/release/churnfs-replicate receive /tmp/replica.img 127.0.0.1:2050 &
 ./target/release/churnfs-replicate send /tmp/churn.img 127.0.0.1:2050
 ```
+
+If a transfer breaks off, do not use the replica until a later `send` has
+finished. Delete `/tmp/churn.img.repl` first, which forces a full copy, if that
+`send` fails with `diff:` or if the replica was written to. If the primary is
+lost, the replica may be damaged: `churnfs-fsck` checks its structure, but not
+the contents of files.
+[More limits](docs/v40-state-partitioning.md).
 
 ### Upgrading from CowNFS
 
