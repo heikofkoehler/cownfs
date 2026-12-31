@@ -238,7 +238,7 @@ fn do_restore(backup: &Path, image: &Path) -> Result<(), String> {
 }
 
 /// B5: Create an incremental backup — only blocks changed since the named
-/// snapshot. Format v2: same as v1 plus base snapshot name.
+/// snapshot. Writes format v3 (see the top of this file).
 fn do_create_inc(image: &Path, snap_name: &str, backup: &Path) -> Result<(), String> {
     let mut fs = Fs::open(image).map_err(|e| format!("open image: {e:?}"))?;
 

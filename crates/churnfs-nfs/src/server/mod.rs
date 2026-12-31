@@ -1,4 +1,4 @@
-//! Minimal NFSv4.0 TCP server: COMPOUND execution against the engine.
+//! NFSv4 TCP server: COMPOUND execution against the engine.
 //! Single-connection (`serve_listener`) or thread-per-connection
 //! (`serve_concurrent`) serving; filesystem and NFSv4 state are shared.
 //!
@@ -658,9 +658,6 @@ impl Session {
         }
         Ok(())
     }
-
-    /// Check for '.'/'..' in mutating ops (CREATE/REMOVE/RENAME/LINK).
-    /// LOOKUP of '.'/'..' is legal; creating/removing them is not.
 
     /// The served volume with this uuid.
     fn find_slot(&self, uuid: &[u8; 16]) -> Result<Arc<VolumeSlot>, u32> {

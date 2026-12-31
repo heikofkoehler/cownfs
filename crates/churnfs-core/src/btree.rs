@@ -15,8 +15,8 @@ use crate::store::StoreError;
 ///
 /// For [`MemArena`], `idx` is a slot index; for `BlockArena`, `idx` is a
 /// block number. `gen` must match the slot/block generation: a stale id
-/// panics (debug) instead of silently corrupting — the in-memory equivalent
-/// of a checksum failure.
+/// is an error (`StoreError::Corrupt`) in `BlockArena` and panics in
+/// [`MemArena`] (debug), instead of silently corrupting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId {
     pub idx: u64,
@@ -35,7 +35,7 @@ pub struct NodeId {
 /// which provides exclusive access to the node's data.
 pub trait NodeStore<K, V> {
     /// Fetch a node for reading. Returns a shared `Arc`; cloning it is cheap.
-    /// Panics on a stale id (programmer error).
+    /// A stale id is an error of the caller: see [`NodeId`].
     fn get(&self, id: NodeId) -> Result<Arc<Node<K, V>>, StoreError>;
     /// Mutate a node in place via a closure. Marks it dirty in block-backed
     /// stores. The caller must ensure the node is uniquely owned and not

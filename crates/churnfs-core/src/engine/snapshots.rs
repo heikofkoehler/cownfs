@@ -9,8 +9,8 @@ use crate::btree::NodeId;
 use crate::superblock;
 
 impl Fs {
-    /// Rebuild the snapshot-pinned data-block set from the snapshot
-    /// records (used on open; the set is purely in-memory).
+    /// Build the snapshot-pinned data-block set from the snapshot records
+    /// (when it is first needed; the set is purely in-memory).
     /// P2: compact sorted Vec instead of HashSet.
     fn rebuild_pinned(&mut self) -> Result<(), FsError> {
         let mut pinned = Vec::new();
@@ -127,7 +127,7 @@ impl Fs {
     /// - the superblock advances one generation on the inactive slot.
     ///
     /// The caller must `drop` this Fs and reopen to use the new state;
-    /// in-memory caches (e.g. `snapshot_pinned`) are rebuilt on open.
+    /// in-memory caches (e.g. `snapshot_pinned`) are built again then.
     pub fn apply_incremental(
         &mut self,
         base: &FsRoots,
@@ -393,8 +393,6 @@ impl Fs {
             .collect())
     }
 
-    /// Open read-only views of a snapshot's trees. The handles borrow the
-    /// shared arenas and never take ownership, so dropping them releases
     /// Get the B-tree roots for a snapshot (for B5 incremental backup).
     pub fn snapshot_roots(&self, snap_id: u64) -> Result<FsRoots, FsError> {
         let rec = self.snaps.get(&snap_id)?.ok_or(FsError::NotFound)?;
@@ -413,6 +411,8 @@ impl Fs {
         })
     }
 
+    /// Open read-only views of a snapshot's trees. The handles borrow the
+    /// shared arenas and never take ownership, so dropping them releases
     /// nothing.
     pub(super) fn snap_trees(
         &self,

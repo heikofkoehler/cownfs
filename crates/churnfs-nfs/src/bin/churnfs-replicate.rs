@@ -3,6 +3,11 @@
 //! Usage:
 //!   churnfs-replicate send <primary-image> <replica-addr> [--state <file>]
 //!   churnfs-replicate receive <replica-image> [listen-addr]
+//!   churnfs-replicate drive <primary-image> <replica-addr> [--state <file>] [--interval <secs>]
+//!   churnfs-replicate status <primary-image> [--state <file>]
+//!
+//! `receive` takes one transfer and exits. `drive` repeats `send` and writes
+//! a status file, which `status` prints.
 //!
 //! The sender diffs the primary's current roots against the last-replicated
 //! roots (stored in the state file), reads the changed 4KiB blocks, and

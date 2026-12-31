@@ -30,10 +30,8 @@ goal, not a measurement:
 [Website](https://heikofkoehler.github.io/churnfs/) ·
 [Quick start](#quick-start) ·
 [Architecture](docs/architecture.md) ·
+[All documents](docs/README.md) ·
 [Known gaps](#known-gaps)
-
-Formerly CowNFS, renamed on 2026-12-30:
-[upgrading](#upgrading-from-cownfs).
 
 ---
 
@@ -45,7 +43,7 @@ of servers presents the volumes of one bucket as a single global namespace. Each
 node owns at most one volume, and every node reads the list of all volumes, so
 this does not reach millions.
 
-**Next.** The design for that is accepted, but none of it is built yet:
+**Next.** The design for that is accepted, but none of it works yet:
 
 - **Volumes open on demand.** A node serves thousands of volumes and closes the
   ones nobody uses. A closed volume is only objects in the bucket and causes no
@@ -58,7 +56,9 @@ this does not reach millions.
   a new volume that starts from a snapshot and shares its segments.
 
 How the parts work together today, with diagrams:
-[docs/architecture.md](docs/architecture.md). The design for millions of volumes:
+[docs/architecture.md](docs/architecture.md). How a file is stored, in an image
+and in a bucket: [docs/storage-layout.md](docs/storage-layout.md). The design for
+millions of volumes:
 [docs/volume-scale-design.md](docs/volume-scale-design.md). The order of work:
 [docs/federation-readiness-plan.md](docs/federation-readiness-plan.md).
 
@@ -71,7 +71,7 @@ an `s3://bucket/[root/]volume` URI.
 
 | | File | Object |
 |---|---|---|
-| Backing store | Image file or raw block device | S3-compatible bucket |
+| Backing store | Image file | S3-compatible bucket |
 | Blocks | Written in place at block × 4 KiB | Packed into write-once segments of up to 512 blocks (2 MiB) |
 | Allocator | Bitmap; freed blocks are reused | Append-only block numbers; per-segment live counts |
 | Commit point | Superblock written to the alternate of two slots | Manifest `gen+1` created with a conditional PUT |
@@ -79,11 +79,14 @@ an `s3://bucket/[root/]volume` URI.
 | Single writer | `<image>.lock` + leader lease | The manifest log: losing a create fences the writer |
 | Space reclamation | Deferred free back to the bitmap | Dead segments deleted by GC |
 | Capacity | Image size | Logical size set at mkfs |
-| Tools | mkfs, fsck, backup, replicate, snapshot | mkfs, fsck |
+| Tools | mkfs, fsck, backup, replicate, snapshot, xattr | mkfs, fsck |
+
+Which bytes are stored where is described in
+[docs/storage-layout.md](docs/storage-layout.md).
 
 ### File backend
 
-The filesystem lives in one image file or on a raw block device.
+The filesystem lives in one image file. Raw block devices are not supported.
 
 - **Commit**: data and tree blocks are written, synced, then the superblock
   slot is written and synced. A crash at any point leaves the previous
@@ -93,9 +96,10 @@ The filesystem lives in one image file or on a raw block device.
 - **Leader lease**: with `--node-id` and `--lease-ttl`, a lease block on the
   image fences a stale primary when the image is on shared storage.
 - **Replicas**: `--read-only` servers serve the same image and pick up new
-  generations; `churnfs-replicate` copies snapshot diffs to another image.
-  Automatic promotion of such a replica (`--promote-on-primary-loss`) is
-  [experimental](docs/v40-state-partitioning.md) and can lose data.
+  generations; `churnfs-replicate` copies what changed since its last transfer
+  to another image. Automatic promotion of such a replica
+  (`--promote-on-primary-loss`) is [experimental](docs/v40-state-partitioning.md)
+  and can lose data.
 
 ```sh
 churnfs-mkfs --size 1G /tmp/churn.img
@@ -112,6 +116,9 @@ filesystem state is write-once.
 <root>/vol/<volume>/seg/<epoch>/<segment>     up to 512 blocks of 4 KiB
 <root>/vol/<volume>/copy/<epoch>/<gen>-<segment>-<n>   compacted copy
 <root>/vol/<volume>/pins/<node>               lowest generation a reader uses
+<root>/vol/<volume>/state/<generation>        NFS opens and locks during a planned move
+<root>/cluster/ns/<n>                         names of the volumes in the namespace
+<root>/cluster/ctl/<n>                        which node serves which volume
 <root>/cluster/nodes/<node>                   heartbeat
 <root>/cluster/members                        live nodes
 ```
@@ -263,8 +270,8 @@ Not implemented yet:
   volume, so run one node per volume plus a spare.
 - **Failover without `--cluster`**: a standby has its own address, so clients
   must be pointed at the new owner after a takeover.
-- **Other tools**: backup, replicate and offline snapshot management are
-  file-only.
+- **Other tools**: backup, replicate, offline snapshot management and
+  `churnfs-xattr` work on image files only.
 
 The design is in [docs/shared-object-design.md](docs/shared-object-design.md)
 and the phase plan in [docs/shared-object-plan.md](docs/shared-object-plan.md).
@@ -324,25 +331,12 @@ lost, the replica may be damaged: `churnfs-fsck` checks its structure, but not
 the contents of files.
 [More limits](docs/v40-state-partitioning.md).
 
-### Upgrading from CowNFS
-
-Images, object volumes, backups and replicas need no conversion, and old and
-new programs refuse to write to one image at the same time. What changes for
-an operator:
-
-- The programs are called `churnfs-*` and the metrics `churnfs_*`.
-- `COWNFS_*` variables are called `CHURNFS_*`. A program that finds an old
-  one stops with status 2 and names both.
-- The default etcd prefix is `churnfs` instead of `cownfs`. If the logs are
-  in etcd under the old default, set `CHURNFS_ETCD_PREFIX=cownfs` on every
-  node and for the tools; without it they refuse to start. For a new cluster
-  on an etcd that still holds old logs, set `CHURNFS_ETCD_PREFIX=churnfs`.
-
 ---
 
 ## Testing
 
 ```sh
+cargo build --workspace --bins   # some tests start the programs of other crates
 cargo test --workspace
 ```
 
@@ -398,8 +392,8 @@ kernel NFS client container with the server mounted.
 Services, client modes and the step list are described in
 [e2e/README.md](e2e/README.md).
 
-Nightly CI also runs fuzzing, loom models, a kill-9 chaos test and the Compose
-e2e profiles.
+Nightly CI also runs fuzzing, loom models, a kill-9 chaos test, a check with
+random faults that no acknowledged change is lost, and the Compose e2e profiles.
 
 ---
 
@@ -467,9 +461,7 @@ churnfs-backup create /data/churn.img /backups/churn.bak
   WireGuard, IPsec or stunnel on untrusted networks. See
   [docs/security-decisions.md](docs/security-decisions.md).
 - **Permissions**: owners and mode bits are checked, but the server believes
-  the UID a client sends, so they do not stop a hostile client.
-  Files that earlier versions created belong to root until you `chown` them;
-  do that before users need them. See
+  the UID a client sends, so they do not stop a hostile client. See
   [docs/security-decisions.md](docs/security-decisions.md#permission-checks).
 - **Features**: no ACLs or delegations. Quotas are per-UID accounting keyed by
   the client-asserted UID, not a security boundary.
@@ -484,6 +476,8 @@ churnfs-backup create /data/churn.img /backups/churn.bak
 - **Performance gate**: `commit_p99` rose about 25% with the bitmap CRCs; the
   baseline was updated to accept it on 2026-10-04
   ([docs/perf-baseline.txt](docs/perf-baseline.txt)).
+- **Not tested**: a real AWS S3 bucket (the store tests run on RustFS), and macOS
+  clients in automated tests.
 - **Unverified at scale**: 8× parallel read scaling (needs 16 cores) and
   10M-inode mount time. The image-file engine passed a 2,000,000-operation
   soak on two machines (63.5 min on Linux, about 11 h on a Mac;
@@ -508,28 +502,73 @@ Release build on a virtual disk, file backend
 
 ## Repository layout
 
-- [`crates/churnfs-core/`](crates/churnfs-core/) — block device trait and file
-  backend, superblocks, bitmap, CoW B-tree, filesystem engine.
-- [`crates/churnfs-object/`](crates/churnfs-object/) — object backend: bucket
-  primitives, manifest log, segment device, volumes, GC, compaction, reader
-  pins, replicas, heartbeats.
-- [`crates/churnfs-nfs/`](crates/churnfs-nfs/) — RPC/XDR, NFSv4.0 server, and the
-  binaries `churnfs-server`, `churnfs-backup`, `churnfs-replicate`,
-  `churnfs-snapshot`, `churnfs-shard`, `churnfs-cluster`, `churnfs-ds`
-  (experimental pNFS data server).
-- [`crates/churnfs-mkfs/`](crates/churnfs-mkfs/), [`crates/churnfs-fsck/`](crates/churnfs-fsck/),
-  [`crates/churnfs-bench/`](crates/churnfs-bench/) — formatter, checker and
-  reclaimer, benchmarks.
-- [`e2e/`](e2e/) — Compose suite with kernel NFS clients.
-- [`docs/`](docs/) — design and operations notes. Start with
-  [architecture.md](docs/architecture.md), then
-  [architecture-plan.md](docs/architecture-plan.md) (original image-file design
-  and on-disk format),
-  [shared-object-design.md](docs/shared-object-design.md),
-  [garbage-collection.md](docs/garbage-collection.md),
-  [snapshot-schedules.md](docs/snapshot-schedules.md),
-  [metrics.md](docs/metrics.md) and
-  [federation-readiness-plan.md](docs/federation-readiness-plan.md).
+```text
+crates/
+  churnfs-core/     the filesystem, without network and object store
+  churnfs-object/   volumes in a bucket, and what the nodes of a cluster share there
+  churnfs-nfs/      the NFS server, and most of the programs
+  churnfs-mkfs/     program that creates an image or a volume
+  churnfs-fsck/     program that checks one, and frees leaked space
+  churnfs-bench/    benchmarks of the engine and over NFS
+e2e/                tests with kernel NFS clients in containers
+fuzz/               fuzz targets for the decoders (a workspace of its own)
+scripts/            perf-gate.sh: compares a benchmark run with docs/perf-baseline.txt
+site/               the website
+docs/               documents; docs/README.md lists them
+.github/workflows/  pull request checks, nightly tests, e2e tests, website
+test-macos-create.sh  by hand: serves a new image and mounts it on macOS
+```
+
+The tests of a crate are in its `tests/` directory.
+
+**[`churnfs-core`](crates/churnfs-core/src/)**
+
+| Module | What it does |
+|---|---|
+| `engine/` | The filesystem (`Fs`): files, directories, snapshots, commits, check |
+| `btree`, `store` | Copy-on-write B-tree, and its nodes as blocks with a cache |
+| `block` | Reads and writes 4 KiB blocks; the image file |
+| `superblock`, `bitmap`, `lease`, `checksum` | What an image stores beside trees and data |
+| `space` | Hands out block numbers: from the bitmap in an image, counting up in an object volume |
+| `txg` | Groups changes into commits |
+| `volume` | What the engine expects of an object volume |
+
+**[`churnfs-object`](crates/churnfs-object/src/)**
+
+| Module | What it does |
+|---|---|
+| `bucket`, `s3` | The operations a store must have, and S3 |
+| `uri`, `keys` | `s3://` addresses, and the names of all objects |
+| `volume`, `segment`, `manifest` | An object volume: open, commit, read; its segments and manifests |
+| `caslog`, `etcd` | Logs in which each entry is written once, in the bucket or in etcd |
+| `gc`, `pins`, `replica` | Deleting and compacting segments, what readers still need, read-only volumes |
+| `liveness`, `namespace` | Heartbeats and takeover; names of the volumes, placement on nodes |
+| `split` | Copies a directory into a new volume |
+| `segtable` | Paged segment table, not used yet |
+| `metered` | Counts requests to the store for `/metrics` |
+| `mem`, `sparse_mem`, `fault` | Stores for tests |
+
+**[`churnfs-nfs`](crates/churnfs-nfs/src/)**
+
+| Module | What it does |
+|---|---|
+| `rpc`, `xdr`, `nfs4` | The protocol: messages, encoding, constants |
+| `server/` | Connections, the NFS operations, the commit loop, the admin port |
+| `state`, `state_log`, `state_wal` | Opens, locks and leases of clients; how a standby or a restarted server gets them (experimental) |
+| `perm`, `exports`, `throttle` | Permission checks, `--export` rules, limits |
+| `slot`, `cluster`, `ns_exec`, `referrals` | A served volume; a node of a cluster; the shared root; referrals from a file |
+| `snapshot_sched`, `metrics`, `log` | Scheduled snapshots, `/metrics`, log lines |
+| `sessions`, `layouts` | NFSv4.1 and pNFS, experimental |
+
+| Program | What it does |
+|---|---|
+| `churnfs-mkfs`, `churnfs-fsck` | Create and check images and object volumes |
+| `churnfs-server` | The NFS server, alone or as a node of a cluster (`--cluster`) |
+| `churnfs-snapshot`, `churnfs-backup`, `churnfs-xattr` | Snapshots, backups and extended attributes of an image that is not being served |
+| `churnfs-replicate` | Copies the changes of an image to another image |
+| `churnfs-shard` | Images for a [static split of the namespace](docs/sharding.md) |
+| `churnfs-cluster` | Prepares shard images and a referral file for a static set of servers. Not used with `--cluster` |
+| `churnfs-ds` | pNFS data server, experimental |
 
 ---
 

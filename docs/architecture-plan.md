@@ -3,6 +3,23 @@
 **Status:** original image-file design, implemented; S3 volumes and clustering are in [shared-object-design.md](shared-object-design.md)  
 **Scope:** single-node, single-device, userspace copy-on-write filesystem exported only through NFSv4.0
 
+This is the plan the project started from. It was built with some differences, which are listed here and not repeated below. The system as it is today is described in [architecture.md](architecture.md), and the stored bytes in [storage-layout.md](storage-layout.md).
+
+| Topic | Planned below | Built |
+|---|---|---|
+| Checksum of a tree node (4.2) | In the pointer of the parent | In the node's own header; the parent's pointer holds block number and generation. The checksum of file data is in the extent entry |
+| Checksum type (4.4) | Chosen by an identifier in the superblock | Always CRC32C |
+| B-tree (4.3) | One B+tree with items of variable size, integers big-endian | B-trees with entries of a fixed size per tree, also in inner nodes, integers little-endian |
+| Backing store (1, 4.1) | Image file or block device | Image file only |
+| Free-space bitmap (4.5) | CoW, with a root in the superblock | Two bitmap areas at fixed places, used in turn |
+| Extents (4.4) | Runs of blocks later | One block each; runs are items 5.9 and 5.10 of the [readiness plan](federation-readiness-plan.md) |
+| Filehandle (5.1) | With file type and checksum | Magic number, filesystem uuid, inode, inode generation |
+| NFS operations (3.4) | With `RELEASE_LOCKOWNER` | Not built yet, nor `LOCKT` (item 4.8). Added: `OPEN_DOWNGRADE`, `SECINFO` |
+| State after a restart (5.3, 10) | Open question | Grace period of 90 s by default, with reclaim of opens and locks |
+| Connections (5.4) | Pool of workers | One thread per connection |
+| Source layout (5.5) | One `src/` tree | Crates `churnfs-core`, `-object`, `-nfs`, `-mkfs`, `-fsck`, `-bench` under `crates/`; tools `churnfs-server`, `churnfs-mkfs`, `churnfs-fsck`, no `churnfs-dump` |
+| pynfs (6, 7) | Gates of P4 to P6 | Not run yet (item 4.3) |
+
 ## 1. Design in one page
 
 `churnfs` is a storage engine and NFS server in one process. It never exposes a local mount API and has no FUSE, NFS-Ganesha, or FSAL dependency. The storage engine uses immutable 4 KiB blocks, copy-on-write B-trees, checksummed parent pointers, and two ping-pong superblocks. A transaction becomes visible only when a valid superblock with the next generation is durable. Snapshots are additional references to existing tree roots; subsequent writes copy only the diverging paths.
@@ -308,6 +325,8 @@ This keeps the disk correctness model independent from network concurrency. Opti
 
 ### 5.5 Suggested source layout
 
+This was the suggestion; the crates that exist are listed in the [README](../README.md).
+
 ```text
 src/
   block/        block_store, image/device backends, checksum
@@ -476,6 +495,8 @@ These invariants should appear as assertions in debug builds and checks in `fsck
 
 ## 10. Open questions
 
+These were the questions at the start. The answers: blocks of 4 KiB, CRC32C, one extent tree for all files, a lease of 90 seconds, a grace period after a restart, `u64` inode numbers, and an immediate conflict for a blocking lock, which the client then repeats.
+
 - **Block size:** fixed 4 KiB versus 16 KiB. Start with 4 KiB for common page/device alignment and lower small-write amplification; measure B-tree fanout and sequential metadata cost before freezing the format.
 - **Checksum:** CRC32C versus xxHash64. CRC32C has hardware acceleration and filesystem precedent; xxHash64 has a wider result. Benchmark both through the abstraction and persist the choice.
 - **Extent topology:** one global extent tree versus per-file extent trees. The global tree simplifies roots, snapshots, and fsck; per-file trees may improve locality for very large files but add root metadata.
@@ -487,6 +508,8 @@ These invariants should appear as assertions in debug builds and checks in `fsck
 ---
 
 ## 11. Immediate next steps
+
+These were the first steps of the project. All but the last are done; pynfs is item 4.3 of the [readiness plan](federation-readiness-plan.md).
 
 1. Freeze an on-disk format v0 header with explicit endian codecs and feature flags.
 2. Resolve and model-test the crash-consistent refcount representation before P1.

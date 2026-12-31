@@ -1,6 +1,21 @@
 # Performance, Resiliency & Scale Plan
 
 > **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [federation-readiness-plan.md](federation-readiness-plan.md). Direct successor: [prs-plan-v2.md](prs-plan-v2.md).
+>
+> The problems below are those of 2026-10-03, and most are solved; the status
+> table in [prs-plan-v2.md](prs-plan-v2.md#2-status-of-the-v1-plan) says which.
+> What differs from this text today:
+>
+> - A1: the bitmap that stored only changes was built and removed again, because
+>   it could lose allocations in a crash. Each commit writes the full bitmap.
+> - A6 and C4: see [a6-c4-deferred.md](a6-c4-deferred.md). C1: built, see
+>   [c1-paged-bitmap-deferred.md](c1-paged-bitmap-deferred.md).
+> - D4: `scripts/perf-gate.sh` exists, but no CI workflow runs it.
+> - D5: the tests are `p50_sigkill_chaos.rs` and `t7_chaos.rs` in
+>   `crates/churnfs-nfs/tests/`, not `p39_chaos.rs`.
+> - The connection limit is 4096 by default (`--max-connections`), not 1000.
+> - `docs/production-readiness.md` no longer exists;
+>   [production-readiness-plan.md](production-readiness-plan.md) replaced it.
 
 Date: 2026-10-03. Author: Neo (for Heiko Koehler).
 Basis: codebase analysis at `6919569` + `docs/benchmark.md` (2026-09-29)
@@ -213,10 +228,12 @@ Defer until a real multi-TB deployment needs it.
 ### D1. Close the known gaps (tactical)
 
 From `docs/test-gaps.md` backlog + new-feature gaps:
-- [ ] Audit-log format test (JSON schema assertion).
-- [ ] NFS `.xattrs` hiding: LOOKUP `.xattrs` → NOENT (wire test).
-- [ ] Quota edge cases: rename-over-existing, SETATTR uid change,
-      rmdir release, snapshot-pinned charging policy (decide + test).
+- [x] Audit-log format test (JSON schema assertion): `p45_audit`.
+- [x] NFS `.xattrs` hiding: LOOKUP `.xattrs` → NOENT (wire test):
+      `p43_xattr_hide`.
+- [x] Quota edge cases: rename-over-existing, SETATTR uid change,
+      rmdir release, snapshot-pinned charging policy (decide + test):
+      `p44_quota_edge`, without the snapshot policy.
 - [ ] Txg: `wait()` wakes on error (B1); interval=0 disables thread.
 - [ ] RwLock contention: N readers + 1 writer, assert reader p99
       doesn't regress vs no-writer baseline.
@@ -225,6 +242,7 @@ From `docs/test-gaps.md` backlog + new-feature gaps:
 
 - [ ] Multi-hour soak: `CHURNFS_SOAK_ITERS=100M` create/write/rename/
       delete/snapshot mix; record results in `docs/p7-soak-results.md`.
+      (Recorded there: 2M operations on two machines, not 100M.)
 - [ ] **fio over NFS**: randread/randwrite/seqread/seqwrite, 4K/64K/1M,
       iodepth 1/16 — the industry baseline. Publish numbers next to the
       engine benchmarks in `docs/benchmark.md`.

@@ -1,6 +1,40 @@
 # churnfs — Performance, Resiliency & Scale Plan v2
 
 > **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [federation-readiness-plan.md](federation-readiness-plan.md).
+>
+> Findings, evidence and "today" are those of 2026-10-04. `file.rs:line` means
+> the code at `2c5a9c3`; since then `engine.rs` and `server.rs` became the
+> directories `crates/churnfs-core/src/engine/` and
+> `crates/churnfs-nfs/src/server/`.
+>
+> **What became of the items:**
+>
+> | Item | State today |
+> |---|---|
+> | R1 | Done, more simply than planned: no delta, no four areas. Each superblock slot has one bitmap area, and every commit writes the full bitmap to the area of the other slot. P6 is dropped with it |
+> | R2, R3, R5, R7 | Done |
+> | R4 | A stale node is an error, not a panic. A poisoned lock is recovered and the server goes on, instead of exiting |
+> | R6 | Done: the lease has its own block (block 2) |
+> | R8 | Not done: quotas still count the file size. The usage is stored, so opening needs no scan |
+> | R9 | Refused connections are counted; the accept loop still polls |
+> | P1, P2, P3, P9 | Done |
+> | P4 | Built; the 8× scaling is not measured yet (it needs 16 cores) |
+> | S3, S4 | Done |
+> | S1, P5, S6 | Not built. For object volumes they are items 5.1-5.3, 5.9-5.10 and 5.7-5.8 of the current plan |
+> | S5 | Not built; in the backlog of the current plan |
+> | P7 | Not built |
+> | P8 | Not built: a READ still copies the data several times on its way into the reply |
+> | S7 | Still one thread per connection; an event loop is in the backlog |
+> | S8 | Not for image files. In a cluster a volume moves with `POST /move` |
+> | T0, T1, T2, T9 | Done: `t0_*`, `t1_crash_enum`, `t2_model`, `t9_nfs_faults` |
+> | T3, T4, T7 | Done and run every night: `fuzz/`, `t4_loom` (no ThreadSanitizer), `t7_chaos` |
+> | T5 | Linux kernel client: `e2e/`. pynfs is item 4.3 of the current plan |
+> | T6 | `scripts/perf-gate.sh`, run by hand; benchmark trends are item 7.7 |
+> | T8 | Done in part: see [ci-plan.md](ci-plan.md) |
+> | T10 | Done in part: the NFS tests share helpers in `tests/common/`. The files still have their `pNN_` names, and there is no list of flaky tests |
+>
+> `churnfs-migrate` was never written, and there is no migration: images of
+> older builds have to be created again.
 
 Basis: code at `2c5a9c3` (origin/main, 2026-10-04), plus `docs/performance-resiliency-scale-plan.md` (v1, 2026-10-03), `docs/test-gaps.md`, README status.
 Scope: `churnfs-core` engine, `churnfs-nfs` server, tooling, and test infrastructure.
@@ -60,28 +94,28 @@ Since v1, most Phase-1 items have landed: txg batching, delta bitmap, alloc curs
 
 | ID | Sev | Finding | Evidence |
 |---|---|---|---|
-| R1 | **Critical** | Delta and checkpoint writes overwrite the committed generation's bitmap delta in place before the superblock flip. `apply_delta` treats bad magic, gen mismatch, truncation and CRC mismatch as "no delta" and silently falls back to a stale base | [persist_bitmap_full](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1456-L1497), [persist_bitmap_delta](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1500-L1537), [apply_delta](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1364-L1419) |
-| R2 | **Critical** | WRITE and COMMIT verifier is a constant zero. `DATA_SYNC4` is acknowledged as stable without a sync | [op_write / op_commit](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L1994-L2040) |
-| R3 | High | Falling back to the older superblock slot isn't actually safe. Blocks freed in gen G become reusable in G+1, and the next commit overwrites the older slot's bitmap areas. Fallback can then read reallocated blocks | `pending_free` applied every commit ([persist_bitmap](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1424-L1431)), [open fallback](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L845-L894) |
-| R4 | High | A stale node generation **panics** (`assert_eq!`) on a read path. In the server that poisons `RwLock<Fs>`, then every `fs().unwrap()` panics and the txg thread silently skips (`if let Ok`). The process stays up but serves nothing | [store.rs load](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/store.rs#L428-L459), [fs()/fs_mut()](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L284-L290), [txg thread](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L141-L180) |
+| R1 | **Critical** | Delta and checkpoint writes overwrite the committed generation's bitmap delta in place before the superblock flip. `apply_delta` treats bad magic, gen mismatch, truncation and CRC mismatch as "no delta" and silently falls back to a stale base | persist_bitmap_full (`engine.rs:1456-1497`), persist_bitmap_delta (`engine.rs:1500-1537`), apply_delta (`engine.rs:1364-1419`) |
+| R2 | **Critical** | WRITE and COMMIT verifier is a constant zero. `DATA_SYNC4` is acknowledged as stable without a sync | op_write / op_commit (`server.rs:1994-2040`) |
+| R3 | High | Falling back to the older superblock slot isn't actually safe. Blocks freed in gen G become reusable in G+1, and the next commit overwrites the older slot's bitmap areas. Fallback can then read reallocated blocks | `pending_free` applied every commit (persist_bitmap (`engine.rs:1424-1431`)), open fallback (`engine.rs:845-894`) |
+| R4 | High | A stale node generation **panics** (`assert_eq!`) on a read path. In the server that poisons `RwLock<Fs>`, then every `fs().unwrap()` panics and the txg thread silently skips (`if let Ok`). The process stays up but serves nothing | load (`store.rs:428-459`), fs()/fs_mut() (`server.rs:284-290`), txg thread (`server.rs:141-180`) |
 | R5 | Med | No duplicate request cache for NFSv4.0. A retransmission after a TCP reconnect re-executes non-idempotent ops (CREATE, REMOVE, RENAME, LINK), causing spurious EEXIST or ENOENT | No DRC outside v4.1 sessions |
-| R6 | Med | Lease fencing: `flock` only works on one host, and superblock reads go through the page cache (no `O_DIRECT`). On a shared SAN device two hosts can both "win". `write_slots` rewrites both slots, which destroys the fallback generation | [lease_acquire](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L2911-L2940) |
-| R7 | Med | The on-disk version check is strict equality (`version != VERSION`). There are no compat / ro-compat / incompat feature flags, so there is no upgrade or downgrade path | [superblock.rs](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/superblock.rs#L130-L136) |
-| R8 | Med | Quotas are counted from `inode.size`. That over-counts sparse files, ignores snapshot-pinned blocks, and is rebuilt by a full inode scan at mount | [rebuild_quota_usage](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1726-L1733) |
-| R9 | Low | Node `alloc()` does a best-effort read of the old block to pick the next generation, and ignores read errors. A read error can reuse gen 1 and alias a stale `NodeId` | [store.rs alloc](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/store.rs#L530-L551) |
-| R10 | Low | At the connection limit, sockets are dropped silently (no RPC-level reject or metric). The accept loop busy-polls with a 10 ms sleep | [serve loop](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L2457-L2490) |
+| R6 | Med | Lease fencing: `flock` only works on one host, and superblock reads go through the page cache (no `O_DIRECT`). On a shared SAN device two hosts can both "win". `write_slots` rewrites both slots, which destroys the fallback generation | lease_acquire (`engine.rs:2911-2940`) |
+| R7 | Med | The on-disk version check is strict equality (`version != VERSION`). There are no compat / ro-compat / incompat feature flags, so there is no upgrade or downgrade path | `superblock.rs:130-136` |
+| R8 | Med | Quotas are counted from `inode.size`. That over-counts sparse files, ignores snapshot-pinned blocks, and is rebuilt by a full inode scan at mount | rebuild_quota_usage (`engine.rs:1726-1733`) |
+| R9 | Low | Node `alloc()` does a best-effort read of the old block to pick the next generation, and ignores read errors. A read error can reuse gen 1 and alias a stale `NodeId` | alloc (`store.rs:530-551`) |
+| R10 | Low | At the connection limit, sockets are dropped silently (no RPC-level reject or metric). The accept loop busy-polls with a 10 ms sleep | serve loop (`server.rs:2457-2490`) |
 
 ### 3.2 Performance
 
 | ID | Sev | Finding | Evidence |
 |---|---|---|---|
-| P1 | High | The txg sync holds the `Fs` write lock across `dev.sync()` and the superblock write. Readers stall for about one commit's latency every interval | [txg thread](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L141-L180), [sync_txg](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1623-L1654) |
-| P2 | High | `op_commit` runs a synchronous `commit()`, so it gets no group commit. Each FILE_SYNC write calls `commit_async()`, which flushes **all** dirty nodes and rewrites the bitmap delta per request | [op_write / op_commit](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L1994-L2040) |
-| P3 | High | Read concurrency serializes on the per-tree `Mutex<BlockArena>` (`get(&mut self)`) and the global `Mutex<Shared>` around the device. `pread` is thread-safe but sits behind that mutex | [Shared](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/store.rs#L108-L118), [BlockArena](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/store.rs#L301-L313) |
-| P4 | High | `free_block_count()` is an O(volume) bit scan per GETATTR space attribute | [engine.rs](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1039-L1045), [server.rs:1242](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L1242) |
-| P5 | Med | One extent per block means per-block `extents.get` + `alloc` + `insert` on writes, and per-block lookups on reads. No run allocation | [write()](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L2540-L2600) |
-| P6 | Med | The cumulative delta re-writes every word dirtied since the checkpoint on every commit. Then a full bitmap rewrite every 100 commits (32 MiB at 1 TiB) | [persist_bitmap](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1438-L1451) |
-| P7 | Med | Steady-state overwrites are always CoW (2× write, plus free churn) even when nothing is shared. A3 only covers txg-local blocks | [in-place check](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L2561-L2570) |
+| P1 | High | The txg sync holds the `Fs` write lock across `dev.sync()` and the superblock write. Readers stall for about one commit's latency every interval | txg thread (`server.rs:141-180`), sync_txg (`engine.rs:1623-1654`) |
+| P2 | High | `op_commit` runs a synchronous `commit()`, so it gets no group commit. Each FILE_SYNC write calls `commit_async()`, which flushes **all** dirty nodes and rewrites the bitmap delta per request | op_write / op_commit (`server.rs:1994-2040`) |
+| P3 | High | Read concurrency serializes on the per-tree `Mutex<BlockArena>` (`get(&mut self)`) and the global `Mutex<Shared>` around the device. `pread` is thread-safe but sits behind that mutex | Shared (`store.rs:108-118`), BlockArena (`store.rs:301-313`) |
+| P4 | High | `free_block_count()` is an O(volume) bit scan per GETATTR space attribute | `engine.rs:1039-1045`, `server.rs:1242` |
+| P5 | Med | One extent per block means per-block `extents.get` + `alloc` + `insert` on writes, and per-block lookups on reads. No run allocation | write() (`engine.rs:2540-2600`) |
+| P6 | Med | The cumulative delta re-writes every word dirtied since the checkpoint on every commit. Then a full bitmap rewrite every 100 commits (32 MiB at 1 TiB) | persist_bitmap (`engine.rs:1438-1451`) |
+| P7 | Med | Steady-state overwrites are always CoW (2× write, plus free churn) even when nothing is shared. A3 only covers txg-local blocks | in-place check (`engine.rs:2561-2570`) |
 | P8 | Low | Fixed 264-byte directory keys (255-byte names). Fanout is about 13 entries per node, so a 1M-entry directory is roughly 6 levels and 77k leaves | `T_DIR = 7` |
 | P9 | Low | Per-request allocations: `read()` returns a `Vec`, the reply is copied into `Writer`, then framed again | rpc/server encode path |
 
@@ -89,13 +123,13 @@ Since v1, most Phase-1 items have landed: txg batching, delta bitmap, alloc curs
 
 | ID | Sev | Finding | Evidence |
 |---|---|---|---|
-| S1 | **High** | Snapshot accounting is O(data) in time and memory: `snapshot_pinned` HashSet, full extent walk on create, all-snapshot rebuild on delete | [rebuild_pinned](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1016-L1028), [snapshot_create pin loop](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L2730-L2745), [reclaim_pinned](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L2785-L2800) |
+| S1 | **High** | Snapshot accounting is O(data) in time and memory: `snapshot_pinned` HashSet, full extent walk on create, all-snapshot rebuild on delete | rebuild_pinned (`engine.rs:1016-1028`), snapshot_create pin loop (`engine.rs:2730-2745`), reclaim_pinned (`engine.rs:2785-2800`) |
 | S2 | High | Extent metadata is linear in data (one record per 4 KiB). Max file size is advertised as 1 TiB | `len: 1`, `FATTR4_MAXFILESIZE` |
-| S3 | High | Mount is O(everything): `reachable_multi` over all live and snapshot trees, plus `rebuild_pinned`, `rebuild_quota_usage` and `load_xattrs` | [open_with_sb](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L955-L1011) |
+| S3 | High | Mount is O(everything): `reachable_multi` over all live and snapshot trees, plus `rebuild_pinned`, `rebuild_quota_usage` and `load_xattrs` | open_with_sb (`engine.rs:955-1011`) |
 | S4 | Med | The bitmap is fully resident (32 MiB per TiB). Paged bitmap isn't integrated | C1 |
-| S5 | Med | Xattrs live in one hidden `.xattrs` file that is loaded fully into a `HashMap` and rewritten on every change, so `setxattr` is O(total xattrs) | [load_xattrs](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1797-L1820) |
-| S6 | Med | Dirty nodes can't be evicted, so a large UNSTABLE burst inside one txg grows the cache without bound. There's no back-pressure on dirty bytes | [MAX_CACHE_NODES](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/store.rs#L315-L316) |
-| S7 | Med | Thread-per-connection with a hard cap of 1000. Lease expiry scans all clients (O(n)) | [state.rs](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/state.rs#L100-L120) |
+| S5 | Med | Xattrs live in one hidden `.xattrs` file that is loaded fully into a `HashMap` and rewritten on every change, so `setxattr` is O(total xattrs) | load_xattrs (`engine.rs:1797-1820`) |
+| S6 | Med | Dirty nodes can't be evicted, so a large UNSTABLE burst inside one txg grows the cache without bound. There's no back-pressure on dirty bytes | MAX_CACHE_NODES (`store.rs:315-316`) |
+| S7 | Med | Thread-per-connection with a hard cap of 1000. Lease expiry scans all clients (O(n)) | `state.rs:100-120` |
 | S8 | Low | Full replication and backup scan the whole bitmap (`allocated_blocks()`). Acceptable for full sends, but there's no throttling | `churnfs-replicate`, `churnfs-backup` |
 
 ---
@@ -245,6 +279,7 @@ flowchart LR
    - **DECIDED 2026-10-05:** Pure CoW is NOT desired. P7 (in-place overwrite for unshared blocks) is approved. The A3 txg-local in-place overwrite stays; extend to ≥2-gen-old unshared blocks per P7 spec.
 3. **Perf gate.** Rebaseline the +25% `commit_p99` now (it buys bitmap CRCs), or hold the gate red until P1/P2 recover it?
    - **DECIDED 2026-10-05:** Hold the gate red. Any perf regression keeps the gate red; do NOT rebaseline. P1/P2 must recover the performance.
+   - Today: [perf-baseline.txt](perf-baseline.txt) still holds the value raised on 2026-10-04 (+25%).
 4. **CI substrate.** GitHub Actions hosted runners (no NFS mounts, so T5 needs a self-hosted or privileged runner or VM), or a self-hosted Linux box from day one?
 5. **Execution mode.** Phase 0 is small and urgent. I can start with T0 (repro tests that should fail on `main`) and then R1/R2/R3, one commit each.
    - **DECIDED 2026-10-05:** Approved. For each work item: write the repro/failing test first, then the fix, one commit per item. (Phase 0 executed this way.)

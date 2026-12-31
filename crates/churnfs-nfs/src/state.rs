@@ -1,4 +1,4 @@
-//! NFSv4 state management for P6: clients, opens, locks, leases.
+//! NFSv4 state management: clients, opens, locks, leases.
 //!
 //! - SETCLIENTID/SETCLIENTID_CONFIRM establishes a client with a lease.
 //! - OPEN creates open state with a real stateid; share reservations are enforced.
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Lease duration. Short for testability; RFC 7530 suggests 90s.
+/// Lease duration. Tests set a shorter one with `with_lease`.
 pub const LEASE_DURATION: Duration = Duration::from_secs(90);
 
 /// Share access bits.
@@ -459,7 +459,7 @@ pub struct StateManager {
     server_id: AtomicU32,
     /// Random per process boot; embedded in every stateid's `other` field
     /// so a stateid minted before a restart can never alias one minted
-    /// after (defense for the future state-log/WAL replay path).
+    /// after, unless the state came back by a log (`state_log`, `state_wal`).
     /// A standby adopts the primary's (server_id, boot_gen) when tailing
     /// (§4.3 step 4) so it owns the primary's stateids on failover.
     boot_gen: AtomicU32,
@@ -820,9 +820,8 @@ impl StateManager {
     }
 
     /// True if this stateid was minted by this server in this boot.
-    /// Used by the future standby/failover path to tell locally-minted
-    /// state from a previous incarnation's (which must fail clean with
-    /// STALE_STATEID, never alias).
+    /// (For tests.) A stateid of an earlier boot must fail clean with
+    /// STALE_STATEID, never alias one of this boot.
     pub fn owns_stateid(&self, stateid: &StateId) -> bool {
         Self::stateid_server_id(stateid) == self.server_id()
             && Self::stateid_boot_gen(stateid) == self.boot_gen.load(Ordering::Relaxed)
@@ -1467,8 +1466,6 @@ impl StateManager {
         max > 0 && self.client_count() >= max
     }
 
-    /// Attach a persistent state WAL (§4.4 step 6). From this point, every
-    /// log_append is also fsynced to the WAL.
     /// All current state as records that rebuild it (plan phase 5b):
     /// confirmed clients first, then their opens and locks. A planned
     /// move stores these in the volume for the successor.
@@ -1544,6 +1541,8 @@ impl StateManager {
         records.len()
     }
 
+    /// Attach a persistent state WAL (§4.4 step 6). From this point, every
+    /// log_append is also fsynced to the WAL.
     pub fn set_wal(&self, wal: crate::state_wal::StateWal) {
         *self.wal.lock().unwrap() = Some(wal);
     }

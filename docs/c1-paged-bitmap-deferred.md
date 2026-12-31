@@ -1,4 +1,20 @@
-# C1: Paged Bitmap — Deferred
+# C1: Paged Bitmap — Deferred, Then Built
+
+> **Record** of a decision from 2026-10-03 that no longer holds: the paged
+> bitmap was built soon after, much like option B below. This is how it is
+> today:
+>
+> - Image files use `PagedBitmap`
+>   ([bitmap.rs](../crates/churnfs-core/src/bitmap.rs)). It loads 4 KiB pages
+>   when they are needed and keeps at most 64 of them (256 KiB) in memory.
+>   Changed pages are not dropped before the next commit has written them.
+> - The delta bitmap (A1) named below is gone. It could lose allocations in a
+>   crash (R1 in [prs-plan-v2.md](prs-plan-v2.md)). Every commit now writes the
+>   full bitmap to the area of the superblock slot that is not in use.
+> - Object volumes have no bitmap: block numbers are never used twice.
+>
+> Test: `crates/churnfs-core/tests/s4_paged_bitmap.rs`. The rest of this page is
+> the text of that time.
 
 ## Problem
 The bitmap is fully in-memory: 100 TiB → 3.35 GiB RAM. This limits

@@ -1,13 +1,19 @@
 # Shared object storage — implementation phases
 
-Date: 2026-12-05. Status: agreed. All phases (1a–5c) merged.
+Date: 2026-12-05. Status: done. All phases (1a–5c) are merged.
 
-Plan for [shared-object-design.md](shared-object-design.md). Each item below is
-one reviewable PR. Design phase 1 ("volume format") is too large for one
-PR, so it is split into 1a–1e. Design phases 2–5 are listed at the
-granularity expected now, to be refined when we get there.
+Plan for [shared-object-design.md](shared-object-design.md). Each item below
+was one reviewable PR. Design phase 1 ("volume format") was too large for one
+PR, so it is split into 1a–1e.
 
-## What the code looks like today (relevant facts)
+This is a record of the work. The items say what was planned, and "done as"
+says what was built then. Where a later change made that text wrong, a note
+starting with "Since then" says so. The current state is in the design, in
+[architecture.md](architecture.md) and in
+[garbage-collection.md](garbage-collection.md). The work that follows is in
+[federation-readiness-plan.md](federation-readiness-plan.md).
+
+## What the code looked like before phase 1
 
 - Data blocks are written to the device at `write()` time and may be
   rewritten **in place** while they are in `txg_allocated` (same txg).
@@ -56,7 +62,7 @@ granularity expected now, to be refined when we get there.
   `MemObjectStore` and on RustFS (skips without a store, like
   conformance). `e2e/run.sh --object` runs them.
 
-**1b. Segment device**
+**1b. Segment device** — done
 - `SegmentDevice: BlockDevice` over the store + an epoch:
   block n → segment n/512; writes buffer in memory; `seal(below)` +
   `sync()` upload sealed segments with create-if-absent and bounded
@@ -66,14 +72,19 @@ granularity expected now, to be refined when we get there.
 - Same fault injection / recorder hooks as the other devices.
 - Tests at device level (mem + RustFS): roundtrip, seal/upload,
   rewrite-after-upload rejected, retry idempotency, cache.
+- Built differently: a cache miss fetches the whole segment, not a range.
+  Range reads are item 5.4 of the
+  [work items](federation-work-items.md).
 
-**1c. Allocator abstraction (refactor, no behavior change)**
+**1c. Allocator abstraction (refactor, no behavior change)** — done
 - Pull the bitmap allocator behind an `Allocator` trait in
   `churnfs-core` (alloc, alloc_hint, deferred free, rotate on commit,
   free count, check support). File images keep today's format and pass
   the whole existing suite unchanged.
+- Done as `churnfs_core::space`: `SpaceMap` is the bitmap of an image or
+  the bump allocator of an object volume.
 
-**1d. Object volumes in the engine**
+**1d. Object volumes in the engine** — done
 - Bump allocator (separate metadata and data segment streams, per-
   segment live counts, logical-size `ENOSPC`, synthesized `statvfs`).
 - `Fs::format_volume` / `Fs::open_volume(store, vol_id, node_id)`:
@@ -87,8 +98,11 @@ granularity expected now, to be refined when we get there.
   enumeration over PUT boundaries (generalize `crash_enum` to object
   ops); two `Fs` racing on one volume — exactly one wins each gen, the
   loser is fenced; restart takes a new epoch and never reuses keys.
+- Built differently: there is one stream of segments, which metadata and
+  data share. Separate ones are item 5.6 of the
+  [work items](federation-work-items.md).
 
-**1e. Binaries + e2e on a bucket**
+**1e. Binaries + e2e on a bucket** — done
 - `s3://bucket/root/vol-id` URIs in churnfs-server, mkfs, fsck (creds
   from env); server option to serve an object volume.
 - e2e: "single node on a bucket" (smoke, concurrent writers, fio,
@@ -103,7 +117,7 @@ granularity expected now, to be refined when we get there.
   mounts; `e2e/run.sh --object` runs the kernel-client suites against a
   server on a bucket and the takeover race.
 
-## Later design phases (refined when reached)
+## Later design phases
 
 - **2 GC and pins**: 2a deletion list in manifest + segment GC + orphan
   cleanup; 2b pins + read replicas following the log; 2c compaction
@@ -120,9 +134,10 @@ granularity expected now, to be refined when we get there.
     committed for half that age verifies its previous generation still
     exists after each create, so a stalled owner cannot reuse a trimmed
     generation. An idle volume commits (rate-limited) while GC work is
-    due. (Since item 3.14 the orphan search lists only the end of each
-    older epoch, twice after it ended; see `churnfs_object::gc`.) fsck audits segment objects against the manifest. The server
+    due. fsck audits segment objects against the manifest. The server
     runs the sweeps in a background thread (`--gc-delay-secs` for tests).
+    Since then (item 3.14): the orphan search lists only the end of each
+    older epoch, twice after it ended; see `churnfs_object::gc`.
   - 2b done as `churnfs_object::pins` and `churnfs_object::replica`. A
     reader writes `pins/<node>` (`Bucket::put`, the one overwritten
     object kind) naming the lowest generation it reads, with an expiry
@@ -132,9 +147,10 @@ granularity expected now, to be refined when we get there.
     pins, opens the head read-only, and on refresh opens the newer
     generation, swaps it in, then moves its pin. `churnfs-server
     --read-only s3://…` is a replica that follows the log every second.
-    Expiry by node heartbeat comes with phase 3.
+    Pins still expire by time, not by heartbeat.
   - 2c done as `ObjectVolume::compact`. A sealed segment with at most
-    `compact_live_percent` (default 25) of its blocks live is rewritten
+    `compact_live_percent` (default 25) of its blocks live, and with at
+    least 64 blocks to win, is rewritten
     as a sparse copy `copy/<epoch>/<gen>-<segno>-<n>` (`cowsps01` trailer,
     presence bitmap, crc over body and trailer) holding the blocks
     reachable at the last generation; block numbers do not change. The
@@ -154,24 +170,27 @@ granularity expected now, to be refined when we get there.
   planned moves; 3c `--cluster` e2e (3 nodes, kill/pause/partition,
   ledger check).
   - 3a done as `churnfs_object::liveness`. Each node overwrites
-    `cluster/nodes/<node>` every interval (`cowhb1 <node> <incarnation>
-    <seq> live|stopped`). A liveness round starts at `t0`, checks that
-    no newer generation of each owned volume exists (and that its own
-    still does, so trimming cannot hide one), then beats; only if the
-    beat succeeds do those volumes count as confirmed at `t0`. An owner
+    `cluster/nodes/<node>` every interval (`cowhb1 <node> <session>
+    <seq> live|stopped`). A liveness round starts at `t0`, beats, and then
+    checks that no newer generation of each owned volume exists (and that
+    its own still does, so trimming cannot hide one); only if the beat
+    succeeded do those volumes count as confirmed at `t0`. An owner
     answers only within `T` of its last confirmation (`NFS4ERR_DELAY`
     otherwise) and exits 3 once a round or commit finds it was replaced.
     A taker waits until the owner's heartbeat has not changed for
     `T + margin` on its own clock, then takes over from exactly the
     generation it examined (`open_volume_at`), so losing a race means
-    waiting for the winner. No wait for a restart of the owner itself
-    (since item 3.11 of [federation-work-items.md](federation-work-items.md)
-    a restart after a crash does wait: `liveness` says why),
+    waiting for the winner. No wait for
     an owner that stopped cleanly (final `stopped` beat), or one that
     never beat (mkfs). `churnfs-server` on an owned volume is therefore
     a standby until the volume is free; `--force-takeover` skips the
     wait for its owner; `--heartbeat-ms`, `--stale-ms`, `--stale-margin-ms` (defaults
-    2 s, 10 s, 5 s). Reader pins still expire by time.
+    2 s, 10 s, 5 s). Since then: the round first checked and then beat;
+    item 3.6 turned that around, and a taker reads the heartbeat again after
+    its takeover. Since item 3.11 of the
+    [work items](federation-work-items.md) a heartbeat replaces only the one
+    the process wrote before (`If-Match`), so a node ID has one process, and
+    a restart after a crash waits like any other taker.
   - 3b done as `ObjectVolume::begin_handoff`. `POST /handoff?to=<node>`
     on the admin port (`--admin-addr`, default 127.0.0.1 and the NFS
     port + 1000) stops
@@ -215,7 +234,7 @@ granularity expected now, to be refined when we get there.
   - 4b as `churnfs_object::namespace` and `churnfs_nfs::cluster`.
     `cluster/ns/<gen>` holds the junction table (`churnfs-mkfs
     --junction NAME`), `cluster/ctl/<gen>` the controller's decisions.
-    Every node runs the controller step each heartbeat; only the
+    Every node runs a round each heartbeat; only the
     controller (or a node replacing a dead one) appends. Placement:
     at most one volume per node; keep assignments to live nodes, else
     prefer the volume's current owner, else the first free live node.
@@ -224,8 +243,13 @@ granularity expected now, to be refined when we get there.
     a placeholder, and hands it off when it is assigned elsewhere
     (`POST /move?volume=V&to=N` on any node's admin port). A node that
     handed off or was fenced exits and restarts fresh. Referrals name
-    the manifest's owner (or successor) if its heartbeat is live,
+    the manifest's owner (or successor) if it is a live node,
     resolved to an address; otherwise clients get `NFS4ERR_DELAY`.
+    Since then: only the controller reads all heartbeats, and it writes the
+    live nodes to the table `cluster/members`, which the others read. A
+    manifest is read for a referral only when a client asks, and by the
+    controller only for a volume to be placed. A served volume sits in a slot
+    of its own, and a takeover runs in its own thread.
   - 4c: the grace period starts when a node takes a volume over, and
     the stale-read bound applies to the volume only (the root is
     always served). Whole-cluster restart needs nothing extra: the
@@ -284,4 +308,5 @@ granularity expected now, to be refined when we get there.
     removing it is the operator's step. Writes after the source's last
     commit are not in the copy. Tests: `tests/split.rs` and the
     namespace e2e (split `/a/proj` to `/c`, read through a referral,
-    fsck).
+    fsck). It stays until item V4.10 replaces it: volumes will be divided
+    by branching, which copies nothing.

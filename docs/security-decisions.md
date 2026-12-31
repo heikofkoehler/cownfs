@@ -138,10 +138,6 @@ churnfs-server --export 10.0.0.5/32:rw,no_root_squash \
     --export 10.0.0.0/24:rw,root_squash /data/churn.img 0.0.0.0:2049
 ```
 
-First correct the owners of old files from the admin host (see
-[Volumes from before the checks](#volumes-from-before-the-checks)): files that
-belong to root are not nobody's.
-
 - Give every node of a cluster, every replica and every standby the same
   rules: clients follow referrals from one node to another.
 - An address is not proof of identity. Hosts behind NAT, a proxy or a
@@ -250,28 +246,23 @@ an owner may do gives `NFS4ERR_PERM`.
 - `/.xattrs`, the hidden file with the extended attributes, cannot be created,
   replaced or removed by name, by UID 0 either.
 
-### Volumes from before the checks
+### Setting up a new volume
 
-Earlier versions gave new files to root. Such a file with mode 0644 can be
-read but not opened for writing by the user it is meant for; with mode 0600 it
-cannot be read either. In a directory of root's with mode 0755 users cannot
-create, rename or remove anything. Correct the owners before the upgrade, or
-afterwards from a Linux client whose root is not squashed:
+The root of a new volume belongs to UID 0 and has mode 0777 without the sticky
+bit: every user may create, rename and remove entries there. To change that, use
+a Linux client whose root is not squashed:
 
 ```
-find /mnt/churn -xdev -uid 0                # what belongs to root
-chown -hR alice:staff /mnt/churn/home/alice # per tree
 chmod 1777 /mnt/churn                       # or tighter
+chown -hR alice:staff /mnt/churn/home/alice # what root has copied there
 ```
 
 - In cluster mode do this for every junction: each one is a file system of
-  its own, and `-xdev` does not cross into it.
+  its own.
 - `chown` moves the quota charge to the new owner and fails with
   `NFS4ERR_DQUOT` if that quota is too small.
 - macOS sends names instead of numbers, so `chown` does not work from there.
-- Snapshots cannot be changed. Files in old snapshots stay root's.
-- The root of a new volume has mode 0777 without the sticky bit: every user
-  may create, rename and remove entries there. Hence the `chmod`.
+- Snapshots cannot be changed. Files in them keep their old owners.
 
 ### Delegations (RFC 7530 §9)
 
@@ -304,13 +295,11 @@ where delegations provide less benefit.
 ## 4. Quotas
 
 Per-UID block quotas are enforced (`NFS4ERR_DQUOT` on exceed). Quotas
-are accounting-based, not reservations — a UID can exceed its quota
-only if the check races, which the engine prevents via the txg.
+are accounting-based, not reservations. The check and the change happen
+under one lock, so two writes at the same time cannot exceed a quota together.
 
 **Caveat:** Quotas are keyed by the file owner's UID, which for AUTH_SYS
-is client-asserted (see §1). New files are charged to the caller. Files
-created by earlier versions without an explicit owner belong to UID 0 and
-count against root until an operator changes their owner. Quotas are a
+is client-asserted (see §1). New files are charged to the caller. Quotas are a
 resource-management feature, not a security boundary.
 
 ## 5. Deferred: A3 Full In-Place Overwrite
@@ -318,7 +307,7 @@ resource-management feature, not a security boundary.
 **Context:** The CoW engine currently does in-place overwrites only for
 blocks allocated in the current (open) transaction group. Blocks from
 prior generations with refcount 1 that are not pinned by snapshots
-* could* be safely overwritten in place, but the current code CoW-clones
+*could* be safely overwritten in place, but the current code CoW-clones
 them instead.
 
 **Why deferred:** The full optimization requires a write-ahead log to
@@ -337,8 +326,9 @@ overwrite-heavy workloads on snapshotted files. Not a correctness issue.
 | UID spoofing by network client | **No** (AUTH_SYS) |
 | Eavesdropping on LAN | **No** (no encryption) |
 | Malicious client exceeding quota | Partial (quotas enforced, but UID is spoofable) |
-| Crash consistency | **Yes** (CoW, ping-pong superblock) |
-| Bit rot (bitmap) | **Yes** (CRC32C sidecars, generation fallback) |
+| Crash consistency | **Yes** (CoW; ping-pong superblock or manifest log) |
+| Bit rot (file data, tree nodes) | Detected (CRC32C on every read from storage), not repaired |
+| Bit rot (bitmap of an image) | **Yes** (CRC32C sidecars, generation fallback) |
 | Unauthorized file access via mode bits | Partial (checked for reads and changes, but the UID is spoofable) |
 | Fine-grained ACL bypass | N/A (ACLs not implemented) |
 

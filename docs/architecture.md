@@ -12,7 +12,7 @@ flowchart TD
     Clients["NFS clients<br/>Linux and macOS kernel clients"]
     NFS["churnfs-nfs<br/>RPC/XDR, NFSv4.0 COMPOUND, opens, locks, leases, referrals"]
     Engine["churnfs-core<br/>transactions, CoW B-trees, snapshots, allocator, checksums"]
-    File[("File backend<br/>image file or raw block device<br/>superblock commit")]
+    File[("File backend<br/>image file<br/>superblock commit")]
     Object[("Object backend<br/>S3-compatible bucket<br/>2 MiB segments + manifest log")]
 
     Clients -->|"TCP :2049"| NFS
@@ -76,8 +76,8 @@ READ is run again.
 The trees are the same on both backends. What differs is where blocks go, how
 space is allocated, and what makes a commit durable.
 
-- **File**: an image file or raw block device. The commit point is a superblock
-  written to the alternate of two slots.
+- **File**: an image file. The commit point is a superblock written to the
+  alternate of two slots.
 - **Object** (`churnfs-object`): an S3-compatible bucket. Blocks are packed
   into write-once segments of up to 2 MiB. The commit point is the next entry
   of the volume's manifest log, created only if it does not exist yet.
@@ -97,7 +97,9 @@ until a commit is through, so a slow or hanging store stops the writers instead
 of filling the memory.
 
 The README compares the two under
-[Storage backends](../README.md#storage-backends).
+[Storage backends](../README.md#storage-backends). How a file, its tree nodes and
+a commit are stored in each is described in
+[storage-layout.md](storage-layout.md).
 
 ## Global namespace
 
@@ -275,6 +277,9 @@ waits a minute and the others go on.
 <root>/vol/<volume>/state/<gen>  opens, locks in a move   deleted after import
 ```
 
+What each object contains is in
+[storage-layout.md](storage-layout.md#the-object-volume).
+
 The three logs need a store that can create an object only if it does not
 exist, and heartbeats one that replaces an object only if it is still the
 expected version. For stores that cannot, the logs can live in etcd; everything
@@ -312,10 +317,14 @@ never trims; the logs then grow until one runs longer.
 
 ### Planned: millions of volumes
 
-Nothing in this section is built yet. The goal is millions, later billions, of
-volumes in one namespace, each snapshotted or branched in under a second. The
-present cluster cannot reach that: a node owns one volume, every node reads the
-whole junction table, and the controller assigns every volume.
+Nothing in this section works yet. Only the code of the paged segment table
+exists, which will keep small commits small on large volumes, and nothing uses
+it.
+
+The goal is millions, later billions, of volumes in one namespace, each
+snapshotted or branched in under a second. The present cluster cannot reach
+that: a node owns one volume, every node reads the whole junction table, and the
+controller assigns every volume.
 The accepted design changes this:
 
 | | Today | Planned |
@@ -339,6 +348,8 @@ that maps directories to servers. Nothing moves by itself there. See
 
 ## Further reading
 
+- [storage-layout.md](storage-layout.md): what is stored for a file, in an image
+  and in a bucket
 - [shared-object-design.md](shared-object-design.md): design of the object
   backend and the cluster, with its fault model
 - [shared-object-plan.md](shared-object-plan.md): how it was built, by phase
@@ -348,4 +359,5 @@ that maps directories to servers. Nothing moves by itself there. See
 - [security-decisions.md](security-decisions.md): permissions, export rules,
   admin port
 - [architecture-plan.md](architecture-plan.md): the original design of the
-  image file backend and its on-disk format
+  image file backend
+- [README.md](README.md): all documents

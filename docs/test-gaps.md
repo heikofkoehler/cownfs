@@ -6,7 +6,7 @@ Date: 2026-10-02
 
 ## Critical gaps (would have caught the Mac mount bug)
 
-### 1. Non-blocking socket race — FIXED, needs regression test
+### 1. Non-blocking socket race — FIXED, TESTED
 
 **Bug:** `serve_concurrent` set listener to non-blocking; accepted sockets
 inherited non-blocking mode; `serve_connection` failed on first read with
@@ -18,8 +18,8 @@ Race condition only manifests with timing delays.
 
 **Fix:** Set accepted sockets back to blocking.
 
-**Gap:** No test for slow/lazy clients. Need a test that connects,
-waits, then sends (forcing the server to block on read).
+**Test:** `p30_slow_client` connects, waits, then sends, which forces the
+server to block on read.
 
 ### 2. Throttling integration — TESTED
 
@@ -36,29 +36,21 @@ program over RustFS. Not tested: a real Prometheus server.
 
 ## Medium gaps
 
-### 4. Graceful shutdown — NOT TESTED
+### 4. Graceful shutdown — TESTED
 
-**Status:** SIGTERM handler stops accepting, drains connections, commits.
-No automated test (requires sending signals to a subprocess).
+**Status:** `p32_shutdown` sends SIGTERM to a server process and checks that
+the data is committed. Not tested: the 30 s limit for connections that do not
+end.
 
-**Gap:** The drain logic, commit-on-shutdown, and 30s timeout are
-untested. A bug here means data loss on deploy.
+### 5. Lease background renewal — TESTED
 
-### 5. Lease background renewal — NOT TESTED
+**Status:** `p27_lease` tests acquire/renew/release/check, `p33_lease_renewal`
+that a running server keeps its lease.
 
-**Status:** `p27_lease` tests acquire/renew/release/check. The server's
-background renewal thread (spawns on `--node-id`, renews every ttl/3,
-exits on loss) is not tested.
+### 6. Audit log format — TESTED
 
-**Gap:** If the renewal thread panics or the interval is wrong, the
-lease expires and a second primary starts (split-brain).
-
-### 6. Audit log format — NOT TESTED
-
-**Status:** CREATE/REMOVE log JSON with client_addr. No test verifies
-the output format or that it goes to stderr.
-
-**Gap:** A format change could break SIEM ingestion.
+**Status:** `p45_audit` checks the JSON of a line. Not tested: that the server
+writes it to stderr.
 
 ## Low gaps (nice to have)
 
@@ -72,7 +64,7 @@ Some `FsError` variants may not have NFS mapping tests:
 ### 8. Large file edge cases
 
 - Files > 1MB (multi-block reads with checksums)
-- Sparse files with holes at block boundaries
+- Sparse files with holes at block boundaries ✓ (`sparse_files`, against a model)
 - Concurrent reads/writes to same file
 
 ### 9. Snapshot edge cases
@@ -92,7 +84,7 @@ Some `FsError` variants may not have NFS mapping tests:
 4. ✅ Graceful shutdown test (subprocess + SIGTERM)
 5. ✅ Lease renewal thread test
 
-**P2 (backlog):**
-6. Audit log format test
+**P2:**
+6. ✅ Audit log format test
 7. Large file stress tests
 8. Snapshot edge cases

@@ -1,5 +1,10 @@
 # A4 Readahead: Implementation and strace Analysis
 
+> **Record** of a measurement from 2026-10-03. The implementation it describes is
+> still the one in use. It helps image files, through the page cache of the
+> operating system. An object volume keeps whole segments in a cache of its own
+> instead ([segment.rs](../crates/churnfs-object/src/segment.rs)).
+
 ## Implementation
 
 `Fs::read()` now implements sequential readahead (crates/churnfs-core/src/engine/files.rs):

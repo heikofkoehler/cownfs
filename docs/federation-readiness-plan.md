@@ -65,6 +65,8 @@ further down give the order of work; item numbers are only labels.
 
 ### M0. Stop the known data loss, make CI honest
 
+All items are merged. Of the gate, the three green nights are open.
+
 | Item | Size |
 |---|---|
 | **COMMIT must not stage a commit itself.** It can overlap the background commit, and the client then gets OK for data in no manifest (*reproduced at engine level*). Mark the transaction dirty and wait, as FILE_SYNC writes do (`server.rs` `op_commit`) | S |
@@ -86,6 +88,8 @@ overlaps: 13 small tests written during planning all fail on `408ec9b`. They
 cover lost data, spurious errors, a healthy owner fencing itself and, on image
 files, corruption after a crash.
 
+All items are merged. Of the gate, the seven nights are open.
+
 | Item | Size |
 |---|---|
 | Move the transaction state into its own file and point the loom models at it | S |
@@ -102,6 +106,8 @@ runs seven nights with random faults and loses nothing; a rename with every
 possible single read failure leaves the old or the new state, never a mix.
 
 ### M2. Users are separated
+
+All items are merged.
 
 | Item | Size |
 |---|---|
@@ -125,27 +131,29 @@ clients, run nightly (modes `users` and `exports` in [e2e](../e2e/README.md)).
 
 ### M3. Correct on S3, with bounded cost
 
+Merged items are marked; the others are open.
+
 | Item | Size |
 |---|---|
-| 3.1 Split engine.rs and server.rs by topic, no behaviour change | M |
-| 3.2 Store interface: credentials, HEAD, conditional GET, conditional replace, batch delete (with V1.2) | M |
-| 3.3 Test rig: slow store in Compose, an in-process cluster simulator, request counts (with V1.1) | M |
-| 3.4 Find the newest log entry without listing; trim the namespace and control logs | S |
-| 3.5 Delete and truncate by existing extents; maximum file size; bounded maps | M |
-| 3.6 Ownership check: small, with its own time limits, and safe against late heartbeats | M |
-| 3.7 Configurable limits and a bounded reply cache | S |
-| 3.8 Table of nodes, owner looked up when needed: idle cost per node stays constant (is V1.5) | M |
-| 3.9 Metrics for S3, commits, ownership and garbage collection | M |
-| 3.10 Do not hold the filesystem lock during an upload | S |
-| 3.11 Node identity: one process per ID, its session in the manifest, a name that resolves **F** (is V1.3) | M |
+| 3.1 Split engine.rs and server.rs by topic, no behaviour change (merged) | M |
+| 3.2 Store interface: credentials, HEAD, conditional GET, conditional replace, batch delete (with V1.2) (merged) | M |
+| 3.3 Test rig: slow store in Compose, an in-process cluster simulator, request counts (with V1.1) (merged) | M |
+| 3.4 Find the newest log entry without listing; trim the namespace and control logs (merged) | S |
+| 3.5 Delete and truncate by existing extents; maximum file size; bounded maps (merged) | M |
+| 3.6 Ownership check: small, with its own time limits, and safe against late heartbeats (merged) | M |
+| 3.7 Configurable limits and a bounded reply cache (merged) | S |
+| 3.8 Table of nodes, owner looked up when needed: idle cost per node stays constant (is V1.5) (merged) | M |
+| 3.9 Metrics for S3, commits, ownership and garbage collection (merged) | M |
+| 3.10 Do not hold the filesystem lock during an upload (merged) | S |
+| 3.11 Node identity: one process per ID, its session in the manifest, a name that resolves **F** (is V1.3) (merged) | M |
 | 3.12 Segment cache limited by bytes and shared by the process | M |
 | 3.13 One outage rule | M |
-| 3.14 Housekeeping cost follows the work, not the stored bytes | S |
+| 3.14 Housekeeping cost follows the work, not the stored bytes (merged) | S |
 | 3.15 Junction table: read on change, indexed, stable cookie, extensible format | S |
-| 3.16 Paged segment table (1 of 3): format, model and pure table code | M |
+| 3.16 Paged segment table (1 of 3): format, model and pure table code (merged) | M |
 | 3.17 Paged segment table (2 of 3): use it in commits, open and replicas | M |
 | 3.18 Paged segment table (3 of 3): dead segments, freed blocks and batch deletes | M |
-| 3.19 Change attribute that moves on every change; flags word in the inode | M |
+| 3.19 Change attribute that moves on every change; flags word in the inode (merged) | M |
 | 3.20 Clean stop without the 30 s wait | S |
 | 3.21 No store reads under the filesystem lock (1 of 2): reads | M |
 | 3.22 No store reads under the filesystem lock (2 of 2): changes | M |
@@ -155,7 +163,7 @@ clients, run nightly (modes `users` and `exports` in [e2e](../e2e/README.md)).
 | 3.26 Takeover through one lease per node: check the volume first, wait once (is V1.4) | L |
 | 3.27 Metadata changes are durable before the reply | M |
 | 3.28 M3 measurement on RustFS | S |
-| 3.29 Test store for very large volumes | M |
+| 3.29 Test store for very large volumes (merged) | M |
 | 3.30 Commit state carries a delta | M |
 | 3.31 Deletes and renames on a full disk change everything or nothing | M |
 
@@ -186,7 +194,7 @@ one-file commit uploads under 200 KB. Open needs the same number of requests at
 | 4.9 Reads and writes renew the lease | M |
 | 4.10 Grace period, write verifier and moved state per volume | M |
 | 4.11 Kernel-client lock tests | S |
-| 4.12 Volume slots (1 of 2): one slot type for all modes. Runs in wave 2 | M |
+| 4.12 Volume slots (1 of 2): one slot type for all modes. Runs in wave 2 (merged) | M |
 | 4.13 Volume slots (2 of 2): serve several | M |
 | 4.14 Losing or moving one volume does not end the process | M |
 | 4.15 Process-wide budgets for cache, dirty data, uploads and background work | M |
@@ -321,14 +329,14 @@ from the runbook (needs the owner).
 ## Order of work
 
 One wave is two to five pull requests that touch different files. The next wave
-starts when the one before it is merged.
+starts when the one before it is merged. Waves 1 to 4 are merged, wave 5 is next.
 
 | Wave | Pull requests |
 |---|---|
-| 1 | 3.1 Split engine.rs and server.rs; 3.2 Store interface; 3.3 Test rig and simulator; 3.4 Newest log entry, trimming |
-| 2 | 4.12 Volume slots 1 of 2; 3.5 Delete by extents, bounded maps; 3.6 Ownership check and late heartbeats; 3.29 Test store for very large volumes |
-| 3 | 3.7 Limits and reply cache; 3.8 Table of nodes, owner on demand; 3.10 No lock during upload; 3.14 Housekeeping cost and key layout |
-| 4 | 3.9 Metrics; 3.11 Node identity, session in the manifest **F**; 3.16 Segment table 1 of 3; 3.19 Change attribute and flags |
+| 1 (merged) | 3.1 Split engine.rs and server.rs; 3.2 Store interface; 3.3 Test rig and simulator; 3.4 Newest log entry, trimming |
+| 2 (merged) | 4.12 Volume slots 1 of 2; 3.5 Delete by extents, bounded maps; 3.6 Ownership check and late heartbeats; 3.29 Test store for very large volumes |
+| 3 (merged) | 3.7 Limits and reply cache; 3.8 Table of nodes, owner on demand; 3.10 No lock during upload; 3.14 Housekeeping cost and key layout |
+| 4 (merged) | 3.9 Metrics; 3.11 Node identity, session in the manifest **F**; 3.16 Segment table 1 of 3; 3.19 Change attribute and flags |
 | 5 | 3.12 Segment cache; 3.13 Outage rule; 3.15 Junction table; 3.30 Commit state as a delta; 3.31 Deletes and renames on a full disk |
 | 6 | 3.17 Segment table 2 of 3; 3.20 Clean stop; 4.1 Unknown operations; 4.3 pynfs and pjdfstest baselines |
 | 7 | 3.18 Segment table 3 of 3; 3.21 Reads without the lock; 3.23 Shared reply cache; 3.24 Commit when a client waits |
@@ -484,7 +492,7 @@ AWS run.
 
 ### Process risks
 
-- Parallel waves depend on the file split in 3.1 and the slot type in 4.12. If either slips, the waves after it conflict.
+- Parallel waves depend on the file split in 3.1 and the slot type in 4.12. Both are merged.
 - The server binary and the p71 test helpers are shared spots; rebase those pull requests one after another.
 - One Colima VM with 16 GiB serves all agents. Run kernel suites one at a time, or their timings mislead.
 - A 72-hour soak on a laptop fails if it sleeps. It may need another machine.
@@ -494,7 +502,11 @@ AWS run.
 ### Not verified
 
 - Survey figures were spot-checked in the code, not measured. Its prices and latencies are assumptions.
-- That nconnect may have no effect on NFSv4.0 is from memory; 3.3 checks it.
-- Whether RustFS supports HEAD with a stable ETag, conditional GET, conditional replace of a missing object, batch delete and versioning as needed; 3.2 checks it.
-- Whether a volume with 100 million extents can be built in reasonable time; 3.29 checks it.
+- Whether RustFS supports versioning as needed. The write-once audit of 3.28 needs it, or the request log instead.
 - How the Linux client treats a plain stat of a junction, and nested referrals; V2.5 and V5.5 check it.
+
+Checked since then:
+
+- `nconnect` works with NFSv4.0: Linux 6.8.0 opened four connections with `nconnect=4` and used all of them (3.3).
+- RustFS has the store calls the plan needs: HEAD with a stable ETag, conditional GET, conditional replace, also of a missing object, and batch delete (3.2).
+- A volume with 100 million extents was built in the test store in 19 minutes with 5.3 GB of memory (3.29).

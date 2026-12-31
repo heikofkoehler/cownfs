@@ -1,5 +1,6 @@
-//! NFSv4.0 (RFC 7530) types and XDR codecs: filehandles, COMPOUND,
-//! the read-only operation subset (P4), and attribute encoding.
+//! NFSv4.0 (RFC 7530) types and XDR codecs: filehandles, COMPOUND and its
+//! operations, and attribute encoding. Also the operations of NFSv4.1 that
+//! `sessions` and `layouts` need.
 
 use crate::xdr::{Reader, Writer, XdrError};
 
@@ -253,7 +254,8 @@ impl From<XdrError> for NfsError {
 
 /// Opaque filehandle layout (32 bytes):
 /// `[magic:4][fs_uuid:16][inode:8][gen:4]`.
-/// The generation lets future invalidation work; v1 always writes 0.
+/// `gen` is the inode's generation: a handle of a deleted file is
+/// NFS4ERR_STALE. With 0 the server does not compare it.
 pub const FH_MAGIC: u32 = 0x434f5746; // "COWF"
 pub const FH_LEN: usize = 32;
 

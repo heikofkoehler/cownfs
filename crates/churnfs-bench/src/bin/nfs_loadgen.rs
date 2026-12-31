@@ -1,11 +1,12 @@
 //! nfs-loadgen: fio-like sustained load generator over NFSv4.
 //!
 //! Drives the userspace NFSv4 server (spawned in-process) with sequential
-//! and random read/write jobs and reports throughput/IOPS. This is the
-//! "fio over NFS" context for P7: real NFS COMPOUND round trips over
-//! loopback TCP, since this environment has no kernel NFS client.
+//! and random read/write jobs and reports throughput/IOPS: real NFS
+//! COMPOUND round trips over loopback TCP, without a kernel NFS client.
+//! `docs/fio-guide.md` measures through one.
 //!
-//! Usage: `nfs-loadgen` (all jobs, ~1 GiB file, 64 MiB image for metadata).
+//! Usage: `nfs-loadgen` (all jobs, 1 GiB file in a 2 GiB image).
+//! `CHURNFS_LOADGEN_DIR` is the directory of the image.
 
 #[path = "../nfs_client.rs"]
 #[allow(dead_code)] // also part of churnfs-bench, which uses the rest

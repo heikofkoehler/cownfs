@@ -12,6 +12,9 @@ CHURNFS_BENCH_DIR=/path/to/disk ./target/release/churnfs-bench
 ```
 
 `CHURNFS_BENCH_DIR` selects where bench images live (default: temp dir).
+`cargo run --release -p churnfs-bench --bin nfs_loadgen` runs sequential and
+random jobs over NFS on loopback, with a 1 GiB file (`CHURNFS_LOADGEN_DIR`:
+where its image lives).
 The stress test: `cargo test -p churnfs-core --test stress`
 (`CHURNFS_STRESS_ITERS`, default 20000).
 
@@ -78,7 +81,7 @@ pre-snapshot bytes. Final gate: every surviving file verified
 byte-for-byte (lookup → size → full read) and `check()` clean. Passes.
 
 **The stress test caught a real bug on its first full run** (fixed in
-`store.rs`/`engine.rs`): after reopening an image that contains
+`store.rs` and the engine): after reopening an image that contains
 snapshots, the arena live-node seed counted only blocks reachable from
 the *live* tree roots. Blocks referenced exclusively by a snapshot
 (a root the live tree CoW-cloned away from after the snapshot) are

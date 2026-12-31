@@ -1,8 +1,11 @@
 # Volumes by the million: scale, snapshots and branches
 
 Date: 2026-12-30. Status: accepted into the
-[readiness plan](federation-readiness-plan.md), nothing here is implemented. The
-owner confirmed all decisions of section 11 on the same day.
+[readiness plan](federation-readiness-plan.md). The
+owner confirmed all decisions of section 11 on the same day. Of the steps in
+[section 9](#9-phased-plan), V1.1, V1.2, V1.3 and V1.5 are merged. Everything
+else is planned: closed volumes, snapshots in cluster mode, branches and
+namespace volumes do not exist yet.
 
 The core idea of ChurnFS is one global namespace holding millions, later
 billions, of NFS volumes, where taking a snapshot of a volume or branching it
@@ -12,16 +15,16 @@ get from here to there.
 
 **How to read it.**
 
-- Code references are to commit `794dc33`. The docs use the new crate names; the
-  directories are still called `crates/cownfs-*` until the rename lands.
+- The parts called "Today" describe commit `794dc33`, and so do all file and line
+  numbers. Later the large files were split (`engine.rs` into `engine/`,
+  `server.rs` into `server/`). A paragraph that starts with **Since then** says
+  what has changed.
 - Figures marked *est.* are arithmetic or judgement, not measurements. Nothing
   was run for this document.
-- "Plan" means [federation-readiness-plan.md](federation-readiness-plan.md). Item
-  numbers such as 3.8 are those of the reworked plan proposed in
-  [heikofkoehler/churnfs#57](https://github.com/heikofkoehler/churnfs/pull/57),
-  which was open when this was written.
-  [Section 10](#10-changes-to-the-readiness-plan) also gives the names used in the
-  version on `main`.
+- "Plan" means [federation-readiness-plan.md](federation-readiness-plan.md), and
+  numbers such as 3.8 are its items.
+  [Section 10](#10-changes-to-the-readiness-plan) also gives the names that the
+  plan used before it was reworked.
 
 ## 1. Summary
 
@@ -33,7 +36,7 @@ get from here to there.
 | Placement | A controller assigns every volume, one log for all | A volume is opened by the node that is asked for it. The controller watches nodes, not volumes |
 | Snapshots | Refused in cluster mode; cost grows with the volume | One commit, whatever the size; managed per volume through the cluster |
 | Branches | None; a split copies the data | A new volume that starts from a snapshot and shares its segments. Only the volume that wrote a segment may delete it |
-| Idle cost | Grows with nodes × volumes | Fixed per node, zero per closed volume |
+| Idle cost | Grew with nodes × volumes; now fixed per node, plus 2 requests per open volume | Fixed per node, zero per closed volume |
 
 Three rules carry the design:
 
@@ -84,6 +87,11 @@ Goals to test for, not results.
     10,000 nodes for each of four trees (`churnfs-core/src/store.rs:371`).
 - A volume never closes. There is no state between "owned" and "gone".
 
+**Since then:** opens, locks and throttles are keyed by volume uuid and inode,
+and a served volume sits in a slot of its own (`slot.rs`, item 4.12). The
+ownership check is two HEAD requests, without the manifest (3.6). An idle volume
+lists nothing (3.14). A node still owns at most one volume.
+
 ### States of a volume
 
 ```
@@ -112,9 +120,8 @@ is, at no cost, until someone asks for it.
   `cluster/session/<node>/<session>`. It replaces the heartbeat object. It no
   longer lists volumes (`liveness.rs:88`).
 - The owner rewrites it every 2 s with a **conditional PUT** (`If-Match` on the
-  version it wrote before). The store already has to pass a test for this
-  (`crates/churnfs-object/tests/conformance.rs:256`), but the `Bucket` trait has
-  no such call yet. Stores without it use etcd.
+  version it wrote before). The `Bucket` trait has this call since item 3.2, and
+  the heartbeats use it since 3.11. Stores without it use etcd.
 - A beat that started at `t0` and succeeded confirms **all** volumes of the node
   as of `t0`. They may serve reads until `t0 + T`, as today.
 - To take volumes from a node, someone must first **break** its session: watch
@@ -136,18 +143,17 @@ is, at no cost, until someone asks for it.
 commit after a takeover loses the conditional create, whatever the session says.
 The session only bounds stale *reads*.
 
-> **Found while reading: a short window for stale reads exists today.** An owner
-> that was paused longer than `T + margin` resumes. It checks the manifest head
-> (`liveness.rs:278`), and the head is still its own. A taker has just read the
-> heartbeat for the last time (`wait_free`, `:340`) and now creates the takeover
-> manifest. Then the owner's heartbeat PUT succeeds, and the owner counts itself
-> confirmed from before the takeover. It can serve old data until its next round,
-> about 2 s, while the new owner accepts writes. Writes are not at risk. It was
-> found by reading and not reproduced. The session lease closes it. If the lease
-> comes later than items 3.6 and 3.26, two changes there also close it: the owner
-> checks the head *after* its beat succeeded, and the taker reads the heartbeat
-> once more *after* its takeover manifest and, if it changed, waits a full
-> `T + margin` before serving.
+> **Found while reading, and closed by item 3.6: a short window for stale
+> reads.** An owner that was paused longer than `T + margin` resumes. It checks
+> the manifest head, and the head is still its own. A taker has just read the
+> heartbeat for the last time and now creates the takeover manifest. Then the
+> owner's heartbeat PUT succeeds, and the owner counts itself confirmed from
+> before the takeover. It could serve old data until its next round, about 2 s,
+> while the new owner accepted writes. Writes were not at risk. Two changes closed
+> it: the owner checks the head *after* its beat succeeded, and the taker reads
+> the heartbeat once more *after* its takeover manifest and, if it changed, waits
+> a full `T + margin` before serving. The session lease will do the same with
+> less.
 
 ### Opening and closing
 
@@ -237,6 +243,11 @@ uploads of a crashed owner.
   each call, and a cookie is a position in the list (`ns_exec.rs:470`), so an
   added name shifts the listing.
 
+**Since then:** the controller trims both logs to the newest 100 entries and at
+least one day, and a node asks for the next entry by name and lists only at the
+start (item 3.4). The table itself, its scan and its cookies are unchanged until
+item 3.15.
+
 ### Options
 
 | Option | For | Against |
@@ -254,8 +265,8 @@ the filesystem.
 ### Design
 
 - **Junction**: a new inode type that holds the uuid of the target volume. An
-  inode record is 128 bytes, of which 57-63 and 72-127 are unused
-  (`churnfs-core/src/engine.rs:180`), so the uuid fits inside.
+  inode record is 128 bytes, of which 57-63 and 84-127 are unused; 88-103 are
+  meant for the uuid (`churnfs-core/src/engine/mod.rs`).
 - **The root is a volume.** Directories in it are ordinary directories. A
   junction may lead to a data volume or to another **namespace volume**, so
   `/org/team/project/branch` can cross as many as needed.
@@ -318,6 +329,11 @@ doing; the format in 3.15 need not be extended for growth.
 - Every node reads every heartbeat (`:363`), and `publish_owners`
   (`cluster.rs:276`) reads the head and the owner's heartbeat of every volume
   twice per round (`:271`, `:273`).
+
+**Since then** (item 3.8): only the controller reads all heartbeats, and it writes
+the table `cluster/members`. `publish_owners` is gone: a node reads the manifest
+of a volume when a client asks for it. The controller reads a manifest only for a
+volume it has to place. It still places one volume per node.
 
 ### Options
 
@@ -420,8 +436,8 @@ today's method.
 
 A snapshot is then one record and one commit. The commit first has to upload what
 clients have written and not yet committed. That upload must not hold the
-filesystem lock (item 3.10), and the amount of dirty data must be bounded (4.15),
-or the snapshot is not under a second on a busy volume.
+filesystem lock (item 3.10, merged), and the amount of dirty data must be bounded
+(4.15), or the snapshot is not under a second on a busy volume.
 
 ### Snapshots through the cluster
 
@@ -611,7 +627,8 @@ junction is written while the volume opens. The size of the volume plays no part
 A volume must open and commit at a cost that does not follow its size, or opening
 on demand fails for exactly the volumes that matter. Today every manifest carries
 12 bytes per live segment, est. 6 MB at 1 TiB, in every commit. Items 3.16-3.18
-and 3.30 (paged segment table) solve this. This design adds one requirement: a
+and 3.30 (paged segment table) solve this; 3.16, the format and its code, is
+merged but not in use. This design adds one requirement: a
 location in the table must be able to name another volume, or the lineage of
 section 6 must sit beside the table. Item 3.16 settled it: the lineage sits beside
 the table. A branch starts with an empty table; numbers below its first own
@@ -642,6 +659,10 @@ the design, not measured. A month has 30 days.
 
 The first two rows are what grows as nodes × volumes: each node reads the head
 and the heartbeat of each volume twice per round (section 4).
+
+**Since then** this growth is gone. `scale_cluster.rs` counts 30 requests per
+round for 3 idle volumes on 4 nodes: 5 per node, 2 per owned volume and one per
+node for the controller. The prices above were not worked out again.
 
 ### Proposed
 
@@ -678,7 +699,8 @@ should hold the sessions and the control log only.
 > The readiness plan has taken these steps over and gives their order. Twelve
 > are part of an older item there: V1.1 in 3.3, V1.2 in 3.2, V1.3 in 3.11, V1.4 in
 > 3.26, V1.5 in 3.8, V2.4 in 4.16, V3.1 and V4.1 in 5.1, V3.2 in 5.2, V3.3 in 5.3,
-> V3.5 in 5.20 and V5.3 in 7.3. Notes are in
+> V3.5 in 5.20 and V5.3 in 7.3. Merged so far: V1.1, V1.2, V1.3 and V1.5. The
+> list of volumes in the heartbeat, a part of V1.3, stays until 4.16. Notes are in
 > [federation-work-items.md](federation-work-items.md). The exit conditions below
 > hold. Where order or grouping differs, the plan is right.
 
@@ -695,11 +717,11 @@ wrapper, not timed.
 
 | Step | Size | Uses | Done when |
 |---|---|---|---|
-| V1.1 Count requests per node and per volume in tests | S | 3.3 | A test asserts today's counts for 3 and 6 volumes on 4 nodes. Later steps lower these numbers in the same test |
-| V1.2 Conditional replace in the store interface | S | 3.2 | Conformance on RustFS: a stale version is refused, a missing object is refused, of two writers one wins; a lost answer is resolved by reading back |
-| V1.3 Session in the takeover manifest; heartbeats without a list of volumes **F** | M | 3.11 | The heartbeat has the same size with 1 and 1,000 volumes. A volume of an earlier process of the same node is not taken before that session stopped or stood still for `T + margin` |
+| V1.1 (merged) Count requests per node and per volume in tests | S | 3.3 | A test asserts today's counts for 3 and 6 volumes on 4 nodes. Later steps lower these numbers in the same test |
+| V1.2 (merged) Conditional replace in the store interface | S | 3.2 | Conformance on RustFS: a stale version is refused, a missing object is refused, of two writers one wins; a lost answer is resolved by reading back |
+| V1.3 (merged) Session in the takeover manifest; heartbeats without a list of volumes **F** | M | 3.11 | The heartbeat has the same size with 1 and 1,000 volumes. A volume of an earlier process of the same node is not taken before that session stopped or stood still for `T + margin` |
 | V1.4 Session lease: conditional beat, break, no check per volume | M | V1.2, V1.3 | A test runs all orders of beat, break, takeover, read and write for one owner and one taker: no read is older than an acknowledged write of the new owner. The order described in section 2 fails on the old code. A round makes the same number of requests with 1 and 1,000 open volumes |
-| V1.5 Members table, owner looked up when needed; `publish_owners` and the owner map go | M | V1.4 | Counted requests per round of a node that is not the controller are equal for 3 and 100,000 volumes and for 3 and 50 nodes. The controller still reads per volume to place them, until V2.4 |
+| V1.5 (merged) Members table, owner looked up when needed; `publish_owners` and the owner map go | M | V1.4 | Counted requests per round of a node that is not the controller are equal for 3 and 100,000 volumes and for 3 and 50 nodes. The controller still reads per volume to place them, until V2.4 |
 
 ### Phase 2. Open when used, close when not
 
@@ -781,10 +803,10 @@ already has (`manifest.rs:43-45`).
 
 These changes have been made. The table shows what they were when proposed.
 
-First column: item in the reworked plan (churnfs#57). Second: the matching entry
-in the version on `main`.
+First column: item in the plan. Second: the matching entry in the plan as it was
+before it was reworked on 2026-12-30.
 
-| Item | On `main` | Change |
+| Item | Before | Change |
 |---|---|---|
 | Decision 9, "up to 64, default 1" | Decision 9, "Decide after the trial" | **Changed.** Yes, without a fixed set: a node opens what it is asked for. 64 can stay as the first limit of open volumes |
 | Decision 8 and 6.5, address per volume | Decision 8; M6, address per volume | **Extended.** The new plan already keeps this optional and uses node addresses in large clusters. Missing is that a survivor takes over the address of a dead node |
@@ -812,7 +834,7 @@ in the version on `main`.
 | Backlog, one-PUT commits | – | **Moved up** after phase 4, for cost |
 | Backlog, parallel requests on one connection | Backlog, the same | More important: one host reaches all its volumes on a node through one connection. 3.25 covers the worst case |
 
-Other documents that must change when the steps land:
+Other documents that must change when the remaining steps land:
 [shared-object-design.md](shared-object-design.md) ("volumes never share
 segments", heartbeats, assignment),
 [garbage-collection.md](garbage-collection.md) (refcounts and pinned sets, for
@@ -850,8 +872,8 @@ not been tested.
 
 **Not verified:**
 
-- Whether RustFS supports a conditional replace the way S3 does. The existing
-  conformance test checks a stale version; the case of a missing object is new.
+- Conditional replace on AWS S3. RustFS passes the tests: a stale version and a
+  missing object are refused, and of several writers one wins.
 - The behaviour of the Linux client for `stat` on a junction and for nested
   referrals. Both are from memory.
 - All times and costs marked est., and the prices.

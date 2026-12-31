@@ -1,8 +1,12 @@
 # fio over NFS — churnfs performance baseline
 
 This documents how to run fio against a churnfs NFS mount for the D2
-performance workstream. Run on a machine with the NFS mount (e.g., Heiko's
-Mac with /Volumes/churn mounted).
+performance workstream. Run it on a machine that has the volume mounted; the
+examples use a Mac with `/Volumes/churn`.
+
+Two related programs: `cargo run --release -p churnfs-bench --bin nfs_loadgen`
+generates a similar load without a kernel mount, and the `fio` mode of the
+[e2e suite](../e2e/README.md) checks data, not speed.
 
 ## Prerequisites
 
@@ -55,12 +59,12 @@ runtime=60
 
 ```sh
 mkdir -p /Volumes/churn/fio-test
-fio churnfs-fio.job --output=churnfs-fio-results.json
+fio churnfs-fio.job --output-format=json --output=churnfs-fio-results.json
 ```
 
 ## Recording results
 
-Append the summary to `docs/p7-soak-results.md` with:
+Append the summary to [p7-soak-results.md](p7-soak-results.md) with:
 - Date and churnfs commit hash.
 - fio version and job file.
 - IOPS and bandwidth for each job.

@@ -11,6 +11,7 @@
 //! <root>/vol/<vol-id>/pack/<epoch:08x>/<gen:016x>-<n:08x>
 //!                                                    reserved: several segments in one object
 //! <root>/vol/<vol-id>/pins/<node-id>                 reader pin
+//! <root>/vol/<vol-id>/state/<gen:020>                NFS state for a planned move
 //! <root>/cluster/ns/<gen:020>                        write-once; namespace map
 //! <root>/cluster/ctl/<gen:020>                       write-once; controller log
 //! <root>/cluster/nodes/<node-id>                     heartbeat

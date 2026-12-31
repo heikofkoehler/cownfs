@@ -1,11 +1,35 @@
 # Production Readiness Plan
 
 > **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [federation-readiness-plan.md](federation-readiness-plan.md).
+>
+> The marks ✅ ❌ ⚠️ are those of 2026-10-03. Today:
+>
+> | Item | State |
+> |---|---|
+> | 1 Bitmap CRCs and fallback | Done: `p53_bitmap_crc` |
+> | 2 Fault-injection assertions | Done: `p48_fault_inject`, `t1_crash_enum` |
+> | 3 SIGKILL chaos | Done: `p50_sigkill_chaos`, and `t7_chaos` for an hour every night |
+> | 4 `p38_stress` defects | Done |
+> | 5 Incremental restore | Done: `churnfs-backup restore-inc <image> <backup-file>`, which changes the base image itself |
+> | 6 Paged READDIR | Done: `p55_readdir_paged` |
+> | 7 Audit UID | Done: the UID comes from the RPC credential |
+> | 8 Perf gate | The script compares and fails; no CI workflow runs it |
+> | 9 Soak and fio | 2M operations passed; fio not run. See [p7-soak-results.md](p7-soak-results.md) |
+> | 10 Readahead | Done: [readahead-strace.md](readahead-strace.md) |
+> | 11 Paged bitmap | Done: [c1-paged-bitmap-deferred.md](c1-paged-bitmap-deferred.md) |
+> | 12 LRU | Done: `p56_lru_eviction` |
+> | 13-15 Kerberos, TLS, ACLs, delegations | Still missing; see [security-decisions.md](security-decisions.md) |
+> | 16 Quota over NFS | Done: `p57_quota_wire` |
+>
+> The leader lease moved from the superblock to a block of its own (block 2).
+> `server.rs` and `engine.rs` became the directories
+> `crates/churnfs-nfs/src/server/` and `crates/churnfs-core/src/engine/`, so
+> the line numbers below no longer match.
 
 Date: 2026-10-03. Every item below was verified against the code at
 `main` (b84b582). Status marks: ✅ verified present, ❌ verified
 missing, ⚠️ partial. Supersedes `docs/production-readiness.md`
-(2026-10-02), which contained stale claims — see "Corrections" at the
+(2026-10-02, since deleted), which contained stale claims — see "Corrections" at the
 end.
 
 ## Verified solid (no work needed)

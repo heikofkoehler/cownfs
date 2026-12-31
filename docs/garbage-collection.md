@@ -1,26 +1,27 @@
 # Garbage Collection and Space Reclamation in churnfs
 
-**Status:** Design and Implementation Complete (P0–P7, P25)  
-**Modules:** `crates/churnfs-core/src/engine/`, `crates/churnfs-core/src/store.rs`, `crates/churnfs-core/src/bitmap.rs`
+**Status:** implemented. Sections 1 to 6 describe image files, [section 7](#7-object-volumes) object volumes.  
+**Modules:** `crates/churnfs-core/src/engine/`, `crates/churnfs-core/src/store.rs`, `crates/churnfs-core/src/bitmap.rs`; for object volumes `crates/churnfs-object/src/gc.rs`  
+**Where the bitmaps are on disk:** [storage-layout.md](storage-layout.md#the-image-file)
 
 ---
 
 ## 1. Overview
 
-In an in-place filesystem (e.g., ext4, XFS), modifying an existing file overwrites blocks at fixed logical addresses. In a pure copy-on-write (CoW) filesystem like `churnfs`, live blocks are never overwritten. Every metadata update or file write allocates newly assigned 4 KiB physical blocks.
+In an in-place filesystem (e.g., ext4, XFS), modifying an existing file overwrites blocks at fixed logical addresses. In a pure copy-on-write (CoW) filesystem like `churnfs`, committed blocks are never overwritten. A metadata update or file write goes to newly allocated 4 KiB blocks. Only a block that was itself allocated since the last commit is written again in place.
 
 As new versions of tree nodes and file extents are written, old blocks become obsolete. Space reclamation in `churnfs` addresses three distinct challenges:
 
-1. **Transactional Safety:** An obsolete block cannot be reallocated within the same uncommitted transaction, because a mid-transaction crash would corrupt the previously committed generation.
+1. **Transactional Safety:** An obsolete block cannot be reallocated within the same uncommitted transaction, because a mid-transaction crash would corrupt the previously committed generation. Nor in the next one: the generation before the last must stay readable too, because opening an image falls back to it if the newest is damaged.
 2. **Snapshot Retention:** Blocks shared between the live filesystem and historical snapshots must remain preserved until the last referencing snapshot is deleted.
-3. **Leak Recovery:** Blocks allocated by transactions that crashed prior to committing their superblock must be identified and returned to the allocator.
+3. **Leak Recovery:** Blocks that are marked as used although nothing refers to them, after a bug or damage, must be found and returned to the allocator. A crash alone leaves none (see [4.1](#41-where-leaks-come-from)).
 
 To solve these challenges, `churnfs` uses a **three-tier space reclamation system**:
 
 ```
 +-------------------------------------------------------------------------+
 | Tier 1: Online Transactional Deferred Frees                             |
-| (Queue blocks in pending_free; clear bitmap bits during atomic commit)  |
+| (Queue blocks in pending_free; clear their bitmap bits two commits on)  |
 +-------------------------------------------------------------------------+
                                     |
                                     v
@@ -56,23 +57,32 @@ HAZARD (If freed immediately):
 6. Reboot to Tx N: Inode A reads Block 42 -> CORRUPTED DATA!
 ```
 
-### 2.2 The Solution: `pending_free` Queue
+### 2.2 The Solution: `pending_free` Queues
 
-`churnfs` resolves this by keeping freed blocks allocated until the transaction is durable:
+A freed block stays allocated until neither of the two superblock slots can need it:
 
-1. When an extent or metadata node is freed, it is appended to `Shared::pending_free`:
+1. When an extent or metadata node is freed, its number is appended to the first of two queues, `Shared::pending_free[0]`:
    ```rust
    // crates/churnfs-core/src/engine/mod.rs
-   fn free_block(&mut self, blk: u64) {
-       if self.snapshot_pinned.contains(&blk) {
-           // Guarded by snapshot (Tier 2)
+   fn free_block(&mut self, blk: u64) -> Result<(), FsError> {
+       if self.is_pinned(blk)? {
+           // Kept for a snapshot (Tier 2)
        } else {
-           self.shared.lock().unwrap().pending_free.push(blk);
+           self.changes += 1;
+           self.shared.lock().unwrap().pending_free[0].push(blk);
        }
+       Ok(())
    }
    ```
-2. The block's bit in the allocator's in-memory `Bitmap` **remains 1 (allocated)**. The allocator will not hand it out.
-3. During `commit()`, blocks are drained and freed only when switching to the new generation.
+2. The block's bit in the bitmap **remains 1 (allocated)**. The allocator will not hand it out.
+3. Once a commit is on disk, the blocks of the second queue are released: their bits become 0 and they can be allocated again. Then the first queue becomes the second.
+
+| Queue | Holds blocks freed | `/status` |
+|---|---|---|
+| `pending_free[0]` | since the last commit | `churnfs_deferred_q0` |
+| `pending_free[1]` | one commit earlier | `churnfs_deferred_q1` |
+
+So a freed block can be used again after **two** commits. What is freed while a commit is being written stays in the first queue for the next one.
 
 ### 2.3 The Commit Pipeline
 
@@ -83,26 +93,28 @@ sequenceDiagram
     participant Mem as Memory (Cache & State)
     participant Disk as Physical Storage
 
-    App->>Mem: Modify / Truncate Files (queue into pending_free)
+    App->>Mem: Modify / truncate files (freed blocks go into pending_free[0])
     App->>Mem: commit() initiated
-    Mem->>Disk: 1. flush_all(): write dirty B-tree nodes to new blocks
-    Mem->>Mem: 2. Drain pending_free -> clear bits in Bitmap
-    Mem->>Disk: 3. persist_bitmap(): write bitmap to INACTIVE area
-    Mem->>Disk: 4. dev.sync(): fsync all data & bitmap blocks
-    Note over Disk: All new blocks & updated bitmap are durable
-    Mem->>Disk: 5. commit_generation(): write INACTIVE superblock slot
-    Mem->>Disk: 6. dev.sync(): fsync superblock
-    Note over Disk: Active superblock flipped! Freed blocks now safe to reallocate.
+    Mem->>Disk: Write changed B-tree nodes to new blocks
+    Mem->>Disk: Write the whole bitmap, the queues and the checksums<br/>to the area of the INACTIVE slot
+    Mem->>Disk: fsync
+    Note over Disk: All new blocks and the new bitmap are durable
+    Mem->>Disk: Write the INACTIVE superblock slot and the quota usage
+    Mem->>Disk: fsync
+    Note over Disk: The new generation counts
+    Mem->>Mem: Release pending_free[1] in the bitmap,<br/>then move pending_free[0] to pending_free[1]
 ```
+
+The bitmap on disk still marks the queued blocks as allocated, and the queues are saved in the unused end of its last block. When the image is opened, the saved blocks are freed at once. Entries for which there is no room there are marked free in the bitmap on disk instead, while in memory they stay allocated until their turn.
 
 ### 2.4 Ping-Pong Bitmap Areas
 
-To avoid corrupting the bitmap across crashes, `churnfs` allocates **two alternating bitmap areas** on disk (`area 0` and `area 1`). 
+To avoid corrupting the bitmap across crashes, an image has **two bitmap areas**, one for each superblock slot: slot 0 uses area 0, slot 1 uses area 1.
 
-* The current active superblock points to the currently active bitmap area.
-* During commit, the new bitmap is written to the *inactive* area.
-* Once synced, the superblock flips `sb.bitmap_area = 1 - sb.bitmap_area` along with the generation increment.
-* If a crash occurs before the superblock write, the prior superblock still points to the prior intact bitmap area.
+* A commit writes the whole bitmap to the area of the *inactive* slot, never only the changes.
+* Once it is synced, the inactive superblock slot is written with the next generation and becomes the active one.
+* If a crash occurs before that, the other slot and its own bitmap area are as they were.
+* Each area has CRC32C checksums. If they, or the trees, turn out to be damaged when the image is opened, the older slot is used.
 
 ---
 
@@ -112,16 +124,18 @@ Snapshots in `churnfs` share all existing tree nodes and data blocks without cop
 
 ### 3.1 Metadata Nodes: Tree Refcounting
 
-Each B-tree node (`Node<K, V>`) includes an on-disk `refcount`:
+Each B-tree node (`Node<K, V>`) includes a `refcount`:
 
 ```rust
 pub struct Node<K, V> {
     pub keys: Vec<K>,
-    pub values: Vec<V>,
+    pub vals: Vec<V>,
     pub children: Vec<NodeId>,
     pub refcount: u32,
 }
 ```
+
+The count is also written to disk, but a committed block is never written again, so the value there can be out of date. It is not relied on: if an image has snapshots, all counts are worked out again from the trees when it is opened. Without snapshots every node has one owner.
 
 * **Snapshot Creation (`share`)**: Increments the root node's `refcount` for each tree (inodes, dirs, extents):
   ```rust
@@ -130,62 +144,60 @@ pub struct Node<K, V> {
 * **CoW Mutation**: When a shared node (`refcount > 1`) is modified, CoW splits it: a new node with `refcount = 1` is allocated, and the old shared node's reference count is decremented.
 * **Snapshot Deletion (`release`)**: Iteratively decrements reference counts in post-order:
   ```rust
-  // crates/churnfs-core/src/store.rs
-  fn dec_ref(&mut self, id: NodeId) -> Result<(), StoreError> {
+  // crates/churnfs-core/src/store.rs (shortened)
+  fn dec_ref(&self, id: NodeId) -> Result<(), StoreError> {
       let mut stack = vec![id];
       while let Some(nid) = stack.pop() {
-          let rc = {
-              let e = self.load_mut(nid)?;
-              e.node.refcount -= 1;
-              e.node.refcount
+          let children = {
+              let mut cache = self.lock_loaded(nid)?;
+              let node = Arc::make_mut(&mut cache.get_mut(&nid.idx).unwrap().node);
+              node.refcount -= 1;
+              (node.refcount == 0).then(|| node.children.clone())
           };
-          if rc == 0 {
-              let entry = self.cache.remove(&nid.idx).expect("just loaded");
-              stack.extend(entry.node.children.iter().copied());
-              self.free_block(nid.idx); // Enqueued to pending_free
+          if let Some(children) = children {
+              stack.extend(children);
+              self.free_block(nid.idx); // Appended to pending_free[0]
           }
       }
       Ok(())
   }
   ```
-  Only nodes with `refcount == 0` are pushed to `pending_free`. Nodes still shared with the live filesystem or other snapshots remain allocated.
+  Only nodes with `refcount == 0` are appended to `pending_free[0]`. Nodes still shared with the live filesystem or other snapshots remain allocated.
 
-### 3.2 File Data Blocks: `snapshot_pinned` Set
+### 3.2 File Data Blocks: the `snapshot_pinned` List
 
-Because file data extents do not store per-block reverse reference counts on disk, `churnfs` maintains an in-memory pinning set:
+Because file data extents do not store per-block reference counts on disk, the engine keeps a sorted list in memory, `snapshot_pinned: Option<Vec<u64>>`, with every data block that any snapshot refers to:
 
-1. **Building the Set**: At mount time (`Fs::open`), `rebuild_pinned()` scans all snapshot extent trees and populates `self.snapshot_pinned: HashSet<u64>` with every data block referenced by any snapshot.
-2. **Write Protection**: When `free_block(blk)` is called during an overwrite or truncation:
-   - If `blk ∈ snapshot_pinned`, the block is **not** pushed to `pending_free`. Its bitmap bit remains `1`.
-   - If `blk ∉ snapshot_pinned`, it is queued to `pending_free`.
-3. **Reclamation on Snapshot Delete**:
-   When `snapshot_delete(snap_id)` is invoked:
-   - The deleted snapshot's extent ranges are collected into `deleted_blocks`.
-   - The snapshot record is removed from `snaps`.
-   - `rebuild_pinned()` recomputes the pinned set for all *remaining* snapshots.
-   - `reclaim_pinned()` checks which blocks in `deleted_blocks` are no longer in `snapshot_pinned` AND no longer in the live extent tree:
+1. **Building the list**: opening an image does not build it. The first operation that needs it (freeing a data block, creating a snapshot) calls `rebuild_pinned()`, which reads the extent trees of all snapshots.
+2. **Snapshot creation**: `snapshot_create` reads the whole live extent tree and adds every data block. That is why it takes longer the more data the volume holds.
+3. **Write protection**: when `free_block(blk)` is called during an overwrite or truncation, a block in the list is **not** queued. Its bitmap bit remains `1`.
+4. **Reclamation on snapshot delete**: `snapshot_delete(snap_id)`
+   - collects the data blocks of the snapshot into `deleted_blocks`,
+   - removes the snapshot record and releases its tree nodes,
+   - calls `rebuild_pinned()` for the *remaining* snapshots,
+   - and queues the blocks that neither a remaining snapshot nor the live extent tree refers to (`reclaim_pinned()`):
      ```rust
      // crates/churnfs-core/src/engine/snapshots.rs
      for blk in deleted_blocks {
-         if !self.snapshot_pinned.contains(&blk) && !live.contains(&blk) {
-             self.shared.lock().unwrap().pending_free.push(blk);
+         if pinned.binary_search(&blk).is_err() && !live.contains(&blk) {
+             self.changes += 1;
+             self.shared.lock().unwrap().pending_free[0].push(blk);
          }
      }
      ```
-   - These orphan blocks are enqueued to `pending_free` and reclaimed during the next transaction `commit()`.
+   - Like all freed blocks they can be used again after two commits.
 
 ---
 
 ## 4. Tier 3: Mark-and-Sweep Offline GC (`fsck --reclaim`)
 
-### 4.1 The Uncommitted Allocation Leak
+### 4.1 Where Leaks Come From
 
-If an uncommitted transaction allocates new blocks from the bitmap and writes data, but the server experiences a sudden power loss before `commit()` completes:
+A leaked block is marked as allocated, but neither the live trees nor a snapshot refer to it. The normal allocator never uses it again, and `churnfs-fsck` reports it as an error.
 
-* The superblock remains pointing to generation $N$.
-* The bitmap in area $N$ does not contain the allocations made by transaction $N+1$.
-* However, if the bitmap was partially written or if a crash interrupted block metadata syncing, blocks may remain marked as allocated in the bitmap even though no committed tree references them.
-* These orphaned blocks are never reused by the normal allocator.
+A crash alone does not leak anything. Blocks that an uncommitted transaction allocated are marked only in memory and in the bitmap area of the inactive slot. The active slot and its own bitmap area know nothing of them, so after the restart they are free. The blocks that were waiting in `pending_free` are saved with the bitmap (see [2.3](#23-the-commit-pipeline)).
+
+What is left are errors: a bug in the engine, or damage to the image. `--reclaim` repairs the bitmap in that case.
 
 ### 4.2 Mark-and-Sweep Algorithm
 
@@ -205,22 +217,22 @@ flowchart TD
 
     subgraph Sweep["Sweep Phase (Bitmap Validation)"]
         ReachableSet --> ScanBitmap["Iterate b from (reserved_blocks..total_blocks)"]
-        ScanBitmap --> Condition{"bitmap.test(b) == true\nAND\nb NOT in reachable?"}
+        ScanBitmap --> Condition{"bitmap.test(b) == true\nAND b NOT in reachable\nAND b NOT in pending_free?"}
         Condition -- Yes --> ClearBit["bitmap.clear(b)\nreclaimed_count += 1"]
         Condition -- No --> KeepBit["Retain Bit (Allocated or Free)"]
     end
 
     subgraph CommitPhase["Commit Phase"]
-        ClearBit --> SyncNewBitmap["persist_bitmap()\ndev.sync()\ncommit_generation()"]
-        KeepBit --> SyncNewBitmap
+        ClearBit --> SyncNewBitmap["churnfs-fsck calls commit()\nif it reclaimed anything"]
     end
 ```
 
 ### 4.3 Code Implementation
 
 ```rust
-// crates/churnfs-core/src/engine/check.rs
+// crates/churnfs-core/src/engine/check.rs (shortened)
 pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
+    self.not_volume("reclaim_unreachable")?; // refused on object volumes
     let mut reachable: HashSet<u64> = HashSet::new();
 
     // 1. Mark live metadata trees
@@ -253,19 +265,22 @@ pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
         }
     }
 
-    // 4. Sweep bitmap
-    let reserved = 2 + 2 * self.sb.bitmap_blocks;
+    // 4. Sweep bitmap. In front are superblocks, lease, bitmaps, checksums.
+    let cb = superblock::bitmap_crc_blocks(self.sb.bitmap_blocks);
+    let reserved = self.sb.bitmap_start + 2 * self.sb.bitmap_blocks + 2 * cb;
     let mut reclaimed = 0u64;
     {
         let mut sh = self.shared.lock().unwrap();
+        // Queued blocks are unreachable on purpose.
+        let deferred: HashSet<u64> = sh.pending_free.iter().flatten().copied().collect();
         for b in reserved..self.sb.block_count {
-            if sh.bitmap.test(b) && !reachable.contains(&b) {
-                sh.bitmap.clear(b);
+            if sh.bitmap().test(b)? && !reachable.contains(&b) && !deferred.contains(&b) {
+                sh.bitmap().clear(b)?;
                 reclaimed += 1;
             }
         }
     }
-    Ok(reclaimed)
+    Ok(reclaimed) // the caller commits
 }
 ```
 
@@ -275,18 +290,20 @@ pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
 
 | Invariant | Enforcement Mechanism |
 |---|---|
-| **No Overwrite of Committed Data** | All writes allocate fresh blocks. Old blocks remain unchanged on disk. |
-| **No Premature Reallocation** | Freed blocks are held in `pending_free` until the new generation is synced and committed. |
-| **Atomic Bitmap Updates** | Ping-pong alternating bitmap areas ensure the active generation always references its matching bitmap. |
-| **Snapshot Independence** | Overwriting a file in the live filesystem preserves data blocks tracked in `snapshot_pinned`. |
+| **No Overwrite of Committed Data** | Writes go to fresh blocks. Only blocks allocated since the last commit are written again in place. |
+| **No Premature Reallocation** | Freed blocks wait in `pending_free` for two commits, until no superblock slot refers to them. |
+| **Atomic Bitmap Updates** | Each superblock slot has its own bitmap area, so the active generation always has its matching bitmap. |
+| **Snapshot Independence** | Overwriting a file in the live filesystem keeps the data blocks listed in `snapshot_pinned`. |
 | **Safe Snapshot Pruning** | Deleting a snapshot only frees blocks that have reference count 0 and are absent from all other snapshots and the live tree. |
-| **Leak Self-Healing** | `churnfs-fsck --reclaim` rebuilds the active bitmap from ground truth (reachability of all live and snapshot trees). |
+| **Leak Repair** | `churnfs-fsck --reclaim` corrects the bitmap from ground truth (reachability of all live and snapshot trees). |
 
 ---
 
 ## 6. Operational Usage
 
 ### Checking and Reclaiming Blocks
+
+Stop the server first: `churnfs-fsck` refuses an image that is open for writing.
 
 Check filesystem health without modifying the image:
 ```sh
@@ -297,20 +314,24 @@ Perform an offline mark-and-sweep garbage collection:
 ```sh
 ./target/release/churnfs-fsck --reclaim /data/churn.img
 ```
-*Output:*
+*Output for a small image with nothing to reclaim:*
 ```
-checked 65536 blocks: 4120 used, 61416 free, 0 errors
-reclaimed 184 unreachable blocks
+slot 0: OK generation=1 bitmap_area=0 blocks=16384 uuid=…
+slot 1: OK generation=2 bitmap_area=0 blocks=16384 uuid=…
+active slot: 1, generation 2
+reclaimed 0 unreachable blocks
+trees OK: meta_blocks=4 data_blocks=0 allocated_blocks=11
 ```
+If blocks were reclaimed, the line `reclaim committed` follows their number. `bitmap_area` is a field that is no longer used and always 0.
 
 ### Inspecting Free Space Online
 
-Free block counts can be inspected via NFS `statvfs` or directly via the status page:
+Free block counts can be seen with `df` on a client or on the status page:
 ```sh
 curl http://localhost:3049/status | grep _blocks
 ```
 * `churnfs_block_count` — Total capacity of the filesystem, in 4 KiB blocks.
-* `churnfs_free_blocks` — Free 4 KiB blocks.
+* `churnfs_free_blocks` — Free 4 KiB blocks. Blocks that wait in `pending_free` are not counted.
 
 ---
 

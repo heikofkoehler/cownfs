@@ -3,7 +3,11 @@
 Notes for whoever implements an item of the
 [readiness plan](federation-readiness-plan.md), milestones M3 to M7. They come
 from a reading of the code at `f390419` on 2026-12-30; check them against
-current code first. Names in the code were still `cownfs` then.
+current code first.
+
+"Merged" below a heading means that the item is in `main`. Its text stays as it
+was written before the work, so "today" there is the code before the item. Where
+an item that is not merged says "today", check whether a merged one changed it.
 
 Items named V come from the [volume scale design](volume-scale-design.md), called
 "the design" here. Its section 9 says when each one is done; the notes here add
@@ -15,11 +19,15 @@ well, except where a note says otherwise.
 
 ### 3.1 Split engine.rs and server.rs by topic, no behaviour change (M)
 
+*Merged.*
+
 Most later items touch these two files (5,703 and 3,514 lines). Without the split, waves cannot run side by side.
 
-core/engine/{mod,commit,files,dirs,snapshots,check}.rs; nfs/server/{mod,conn,exec,commit_loop,ops_read,ops_write,ops_open,ops_names,readdir,admin}.rs. Moves only. Starts after the rename is merged. All other file names in this plan assume this split.
+core/engine/{mod,commit,files,dirs,snapshots,check}.rs; nfs/server/{mod,conn,exec,commit_loop,ops_read,ops_write,ops_open,ops_names,readdir,admin}.rs. Moves only. All other file names in this plan assume this split.
 
 ### 3.2 Store interface: credentials, HEAD, conditional GET, conditional replace, batch delete (M)
+
+*Merged.*
 
 Cheap ownership checks, the lease per node and mass deletes need these calls.
 
@@ -27,11 +35,15 @@ object/{bucket,s3,mem,fault,uri}.rs, tests/conformance.rs. Design storage-ops 2 
 
 ### 3.3 Test rig: slow store in Compose and an in-process cluster simulator (M)
 
+*Merged.*
+
 Replaces the AWS runs. Every scale target needs counted requests and injected delay.
 
 e2e/compose.yaml, e2e/run.sh, new object/tests/scale_common and nfs/tests/scale_cluster.rs. Pinned Toxiproxy in front of RustFS (testing 12). The simulator runs many ClusterAgents on MemObjectStore behind FaultBucket. First step: check whether nconnect opens more than one connection on 4.0 (the Colima kernel mounts NFSv4.0; the e2e suite runs there). Compose sets a memory limit per container, and a run fails if any container was killed for memory. With V1.1: a test asserts the requests per node and per volume of today's code. Later items lower the numbers in the same test.
 
 ### 3.4 Find the newest log entry without listing; trim the namespace and control logs (S)
+
+*Merged.*
 
 Both logs grow forever and every node lists them each round.
 
@@ -39,11 +51,15 @@ object/{caslog,etcd,namespace}.rs. Remember the last generation and GET the next
 
 ### 3.5 Delete and truncate by existing extents; maximum file size; bounded maps (M)
 
+*Merged.*
+
 A sparse 1 PiB file can block a volume for days. Two maps grow for the life of the server.
 
 core/engine/{files,dirs}.rs, core/store.rs, object/manifest.rs. Iterate extents by range, set a maximum file size, section() returns an error above u32. rmdir reads at most a few entries. binary_search in is_pinned as a stop-gap until 5.1. Skip last_gen on object volumes; limit the readahead map to 10,000 inodes.
 
 ### 3.6 Ownership check: small, with its own time limits, and safe against late heartbeats (M)
+
+*Merged.*
 
 An idle 1 TiB volume downloads about 3 MB/s by the survey's estimate. Short limits also make late heartbeats more likely, so the protection must land here.
 
@@ -57,11 +73,15 @@ From 3.2: open the liveness handle with `uri::connect_with` and set `call_timeou
 
 ### 3.7 Configurable limits and a bounded reply cache (S)
 
+*Merged.*
+
 Fixed limits would be what every test measures. 1,000 streaming connections can pin 32 GiB.
 
 nfs/throttle.rs, server/conn.rs, binary flags. Charge per compound, key by client IP, 0 means unlimited, per-file limits off by default. The connection limit is a flag that also works with --cluster, with a metric and a log line. Do not cache replies of read-only compounds. Drop buckets when a connection closes. Keep the state log only when a standby address is set.
 
 ### 3.8 Table of nodes, owner looked up when needed: idle cost per node stays constant (M)
+
+*Merged.*
 
 Is V1.5. Background traffic is nodes times volumes today, the first limit a growing cluster hits.
 
@@ -71,6 +91,8 @@ Also here: errors handled per volume, no referral to a node that is not in the t
 
 ### 3.9 Metrics for S3, commits, ownership and garbage collection (M)
 
+*Merged.*
+
 Every later gate reads these numbers.
 
 nfs/metrics.rs, new object/metered.rs, object/{uri,volume}.rs. Storage-ops 7. Add requests per round, manifest and table bytes, commits per second, changes per commit, connections, throttled replies. Labels stay bounded; per-volume series only for owned volumes.
@@ -79,11 +101,15 @@ From 3.7: `/metrics` already shows connections, refused connections and throttle
 
 ### 3.10 Do not hold the filesystem lock during an upload (S)
 
+*Merged.*
+
 Group commit cannot form batches while the lock is held.
 
 core/engine/commit.rs, server/commit_loop.rs. Durability 3; storage-ops 15 stays dropped. Test: with 100 ms per PUT and 64 connections, the commit rate stays flat while changes per commit grow.
 
 ### 3.11 Node identity: one process per ID, its session in the manifest, a name that resolves **F** (M)
+
+*Merged.*
 
 Correctness. A duplicate node can break the stale-read bound.
 
@@ -103,6 +129,8 @@ server/{commit_loop,ops_read,ops_write}.rs, core/txg.rs, object/s3.rs, state.rs 
 
 ### 3.14 Housekeeping cost follows the work, not the stored bytes (S)
 
+*Merged.*
+
 Every segment object is listed each minute, even when idle.
 
 object/{volume,gc,keys}.rs. Fixes the key layout that 3.17 and 5.4 use: segments, compacted copies, table pages and packs each have their own prefix per epoch, and all but segments sort by generation. After a takeover, and again after the settling time, list only the part of each older epoch above its last committed segment or generation; the manifest records both. A living owner deletes its own abandoned uploads. fsck offers a full orphan scan on demand for leftovers of a crash in between. No trim, pin or compaction pass without a commit or waiting work. Random spread on timers. Includes 'stop compacting small segments for no gain'. Test: crash after each kind of upload and before the manifest, take over, object gone after the settling time; 3.17, 5.4 and 5.5 extend it.
@@ -118,6 +146,8 @@ nfs/ns_exec.rs, nfs/cluster.rs, object/namespace.rs. Maps by name and uuid, a st
 From 3.8: address look-ups are no longer part of a round. Every node still parses all junctions in every round, which was not measured at 100,000.
 
 ### 3.16 Paged segment table (1 of 3): format, model and pure table code (M)
+
+*Merged.*
 
 Every commit rewrites about 6.3 MB at 1 TiB today. This format decides the limit of a volume.
 
@@ -142,6 +172,8 @@ object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, 
 From 3.16: the retired list spills into pages of the table itself, so a manifest need not be kept until its own list is worked off. The merge puts a moved segment's old object on that list. Hold a deletion back while `TableRoot::load` is high. A busy volume needs no extra merges for changes on old pages: a quarter of each merge goes to the pages in turn. Until such a page is merged, a wrong release there is not found.
 
 ### 3.19 Change attribute that moves on every change; flags word in the inode (M)
+
+*Merged.*
 
 Correctness. Clients keep stale data when two changes fall in one second.
 
@@ -185,6 +217,8 @@ If a Linux host uses one connection, one wait for S3 stops the whole host, lease
 
 server/{conn,commit_loop}.rs. Execution stays in order. The finished reply is queued with its commit ticket and the reader takes the next request. At most 64 waiting replies per connection. If the commit fails for good, send no reply and close the connection. 3.3 checks whether nconnect would be a substitute.
 
+From 3.3: Linux 6.8.0 opens four connections with `vers=4.0,nconnect=4` and sends requests on all of them ([e2e](../e2e/README.md#observations)). Clients that mount without it still use one.
+
 ### 3.26 Takeover through one lease per node: check the volume first, wait once (L)
 
 Is V1.4. Correctness, and removes the second full wait from crash failover. Removes the ownership check per volume, which would cost 2 requests per open volume and round.
@@ -212,6 +246,8 @@ Replaces the AWS gate and gives the baseline for 5.22.
 e2e only, docs/benchmark.md. 80,000 small files at 0 and 80 ms per request; two-minute outage; suites three times in a row; write-once audit through bucket versioning if RustFS supports it, else its request log.
 
 ### 3.29 Test store for very large volumes (M)
+
+*Merged.*
 
 The in-memory store keeps every byte and the block size is fixed at 4 KiB, so a 100 GiB volume does not fit in memory.
 
@@ -306,6 +342,8 @@ The project's own client shares the server's assumptions.
 e2e/client. Two files, two ranges, F_GETLK, SQLite from two clients, a stream longer than the lease.
 
 ### 4.12 Volume slots (1 of 2): one slot type for all modes. Runs in wave 2 (M)
+
+*Merged.*
 
 About 20 later items would otherwise be written against one global filesystem, gate and verifier, and then reworked.
 

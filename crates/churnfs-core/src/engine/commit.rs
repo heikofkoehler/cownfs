@@ -248,8 +248,7 @@ impl Fs {
     /// R1 fix: each superblock slot owns its bitmap area
     /// (`bitmap_start + slot*bitmap_blocks`). The area is written before the
     /// slot flip, so the committed slot's bitmap is always intact. There are
-    /// no deltas (always full checkpoints); `bitmap_delta_gen` equals
-    /// `bitmap_full_gen`.
+    /// no deltas (always full checkpoints).
     pub(super) fn load_bitmap(
         dev: &dyn BlockDevice,
         sb: &superblock::Superblock,
@@ -343,7 +342,6 @@ impl Fs {
         self.persist_bitmap_full(target_slot)
     }
 
-    /// Write the full bitmap to area 0 and reset delta state.
     /// Write the full bitmap to the target slot's area, streaming page by
     /// page (N11). Returns `(dropped, written_free)`:
     /// - `dropped`: deferred-free entries that did not fit in the area's
@@ -546,11 +544,14 @@ impl Fs {
     /// Atomically commit the current transaction.
     ///
     /// Ordering: flush dirty nodes (freezing them against in-place
-    /// rewrites) -> apply deferred frees and write the bitmap to the
-    /// *inactive* area -> fsync -> flip `bitmap_area`, write the inactive
-    /// superblock slot, fsync. A crash at any point before the slot write
-    /// leaves the previous slot pointing at the previous bitmap area: the
-    /// previous generation stays fully consistent.
+    /// rewrites) -> write the bitmap to the area of the *inactive* slot ->
+    /// fsync -> write the inactive superblock slot, fsync -> release the
+    /// blocks that no slot uses any more. A crash at any point before the
+    /// slot write leaves the previous slot and its own bitmap area as they
+    /// were: the previous generation stays fully consistent.
+    ///
+    /// An object volume uploads its segments and then creates the next
+    /// manifest instead; it has no bitmap and no superblock.
     pub fn commit(&mut self) -> Result<(), FsError> {
         // An earlier commit may still be in flight (staged, or its upload
         // failed). Complete it first; this one needs its own generation.
@@ -994,8 +995,8 @@ impl Fs {
     /// lease protocol's unique epoch + confirm-re-read still fences a
     /// stale holder on device-backed images, but two processes racing
     /// an acquire on the same device are NOT serialized — single-writer
-    /// discipline is the caller's job there until conditional-write
-    /// fencing lands.
+    /// discipline is the caller's job there. (Object volumes do not use
+    /// this lease: their manifest log fences a former owner.)
     fn lease_flock(has_path: bool, sh: &Shared) -> Result<(), FsError> {
         if has_path {
             sh.dev

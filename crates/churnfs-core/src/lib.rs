@@ -1,7 +1,10 @@
-//! churnfs-core: on-disk primitives for the churnfs copy-on-write filesystem.
+//! churnfs-core: the churnfs copy-on-write filesystem without network code.
 //!
-//! P0 scope: block device abstraction, CRC32C checksums, the free-space
-//! bitmap, and the ping-pong superblock (format / open / generation commit).
+//! [`engine`] is the filesystem. It keeps its metadata in B-trees
+//! ([`btree`], stored by [`store`]) on a [`block`] device. An image file has
+//! a [`superblock`], a [`lease`] block and a free-space [`bitmap`]. An object
+//! volume has none of them: [`volume`] is the interface through which it
+//! commits a manifest instead, and [`space`] holds the allocators of both.
 
 pub const BLOCK_SIZE: usize = 4096;
 

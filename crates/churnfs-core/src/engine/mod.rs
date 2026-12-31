@@ -1,11 +1,12 @@
 //! The churnfs filesystem engine: inodes, directories, and extents on top of
 //! four copy-on-write B-trees, with transactional commit via the ping-pong
-//! superblock.
+//! superblock of an image file, or the manifest of an object volume.
 //!
-//! Data blocks are *never* overwritten in place: every write allocates fresh
-//! blocks, updates the extent tree, and frees the old blocks. A crash before
-//! [`Fs::commit`] can therefore only leak blocks, never expose torn data —
-//! the previous superblock generation is always intact.
+//! *Committed* data blocks are never overwritten in place: a write allocates
+//! fresh blocks, updates the extent tree, and frees the old blocks. Only a
+//! block that was allocated since the last commit, and that no snapshot uses,
+//! is written again in its place. A crash before [`Fs::commit`] can therefore
+//! never expose torn data: the previous generation is always intact.
 
 use std::io;
 use std::path::Path;
@@ -376,7 +377,7 @@ impl BlockCodec for ExtentKey {
 }
 
 /// Extent value: one file block, 16 bytes. (`len` is reserved for future
-/// multi-block extents; always 1 in P2.)
+/// multi-block extents; always 1 today.)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Extent {
     pub blk: u64,
@@ -489,8 +490,8 @@ pub struct Fs {
     /// Data blocks referenced by at least one snapshot's extent tree.
     /// Pinned blocks keep their bitmap bit set even when the live tree
     /// frees them; they return to `pending_free` once no snapshot (and
-    /// not the live tree) references them. Rebuilt from the snapshot
-    /// records on open; purely in-memory.
+    /// not the live tree) references them. Built from the snapshot records
+    /// when it is first needed (None until then); purely in-memory.
     /// P2: compact sorted Vec (8 bytes/entry) instead of HashSet (~24 bytes).
     /// Lookups via binary_search.
     snapshot_pinned: Option<Vec<u64>>,
@@ -500,8 +501,9 @@ pub struct Fs {
     /// Per-UID block quotas (uid -> max blocks). Empty = no limits.
     /// Configured at startup; in-memory only (not stored on disk).
     quotas: std::collections::HashMap<u32, u64>,
-    /// Per-UID block usage (uid -> blocks used). Rebuilt on open by
-    /// scanning inodes; updated on write/create/remove/truncate.
+    /// Per-UID block usage (uid -> blocks used). Read from the stored table
+    /// on open, or counted by a scan of the inodes if there is no usable
+    /// one; updated on write/create/remove/truncate.
     quota_usage: std::collections::HashMap<u32, u64>,
     /// Extended attributes: (ino, name) -> value. Backed by the hidden
     /// `.xattrs` file in the root directory; S3: loaded lazily on first
@@ -509,7 +511,7 @@ pub struct Fs {
     xattrs: std::collections::HashMap<(u64, Vec<u8>), Vec<u8>>,
     /// S3: whether `xattrs` has been loaded from the backing file.
     xattrs_loaded: bool,
-    /// Commits since the last full bitmap checkpoint (for delta bitmap).
+    /// Always 0: every commit writes the full bitmap.
     /// P1: Mutex for commit_async(&self).
     commits_since_checkpoint: std::sync::Mutex<u64>,
     /// Bytes written by the last persist_bitmap (for benchmarking).
@@ -665,8 +667,8 @@ impl Fs {
         Ok(Some(file))
     }
 
-    /// Format a fresh filesystem image with an empty root directory.
-    /// Format a fresh filesystem in the image file at `path`.
+    /// Format a fresh filesystem with an empty root directory in the image
+    /// file at `path`.
     /// Takes the exclusive-open lock; fails if another writer holds it.
     pub fn format(path: &Path, blocks: u64) -> Result<Self, FsError> {
         // P0: exclusive-open lock (fails if another writer holds it).
@@ -789,7 +791,7 @@ impl Fs {
         fs.insert_root_dir()?;
 
         fs.sb.generation = 1;
-        // Delta bitmap: area 0 holds the full bitmap at gen 1, no delta pending.
+        // Left from an earlier bitmap scheme: only tests read these fields.
         fs.sb.bitmap_full_gen = 1;
         fs.sb.bitmap_delta_gen = 1;
         fs.sb.bitmap_base_area = 0;
@@ -1212,7 +1214,7 @@ impl Fs {
         self.sb.block_count
     }
 
-    /// Number of free (unallocated) 4 KiB blocks. Scans the in-memory bitmap.
+    /// Number of free (unallocated) 4 KiB blocks.
     pub fn free_block_count(&self) -> u64 {
         // P3: O(1) via the bitmap's maintained free counter.
         self.shared.lock().unwrap().space.free_count()

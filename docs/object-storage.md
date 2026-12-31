@@ -1,13 +1,17 @@
 # Object Storage Backend (Prototype)
 
+> **History.** This describes the first prototype, with one object per 4 KiB
+> block. No program uses it; it remains in `churnfs-object` for tests. What
+> `s3://` volumes store today is in [storage-layout.md](storage-layout.md#the-object-volume),
+> the design in [shared-object-design.md](shared-object-design.md).
+
 Date: 2026-11-11. Status: prototype — the engine runs over object
 storage end-to-end (format, write, commit, reopen, snapshot, delete)
-against a fake in-memory store and real MinIO. Not production-ready:
-see Limitations.
+against a fake in-memory store and real MinIO.
 
 ## What exists
 
-- `BlockDevice` is now a real trait object boundary. `Fs`,
+- `BlockDevice` is a real trait object boundary. `Fs`,
   `NodeStore`/`BlockArena`, `Shared`, and `PagedBitmap` hold
   `Arc<dyn BlockDevice>` instead of `Arc<FileDevice>`. The trait keeps
   its four core methods (`block_count`, `read_block`, `write_block`,
@@ -55,8 +59,8 @@ created image file.
   `write_block` awaits its PUT before returning.
 - The deferred-free queue's two-generation safety maps directly to
   object GC: a freed block's object must not be deleted until two
-  generations past the flip. (GC itself is not implemented; orphaned
-  objects from crashed commits are harmless garbage for now.)
+  generations past the flip. (The prototype has no GC; orphaned
+  objects from crashed commits stay as harmless garbage.)
 
 ## Lease / fencing status
 
@@ -68,11 +72,14 @@ created image file.
   device-based opens (no file to flock). The unique-epoch +
   confirm-re-read protocol still fences stale holders, but two
   processes racing an acquire on the same device-backed image are NOT
-  serialized. Single-writer discipline is the caller's job until
-  conditional-write fencing lands (S3 `If-Match` / GCS generation
-  preconditions on a lease object).
+  serialized. Single-writer discipline is the caller's job. (Object
+  volumes solve this with conditional creates of the next manifest.)
 
 ## Running the MinIO e2e
+
+CI runs this test on RustFS; the `object` job in
+[pr.yml](../.github/workflows/pr.yml) shows how to start it and create the
+bucket, and `e2e/run.sh --object` does both in containers. With MinIO:
 
 MinIO's open-source server is archived: dl.min.io returns 410 for all
 community releases. The last GitHub-published binary still works:
@@ -96,29 +103,19 @@ when MinIO is unreachable. `CHURNFS_MINIO_ENDPOINT` (default
 `churnfs-test`) override the target. Each run uses a unique prefix, so
 reruns never collide.
 
-## Limitations / follow-ups
+## Limitations
 
-1. **Object-per-block doesn't scale.** A 1 TiB filesystem is 268M
-   objects; every cache miss is a 20–50 ms GET. Production needs
-   segment packing (1–4 MiB objects, range GETs, segment cache). The
-   write path already batches (`flush_io` → `write_many`), so packing
-   hooks in at the device layer.
-2. **No object GC.** Freed blocks' objects are never deleted. The
-   deferred-free queue gives the two-generation safety window; a
-   background pass comparing the live set (bitmap) against listed
-   objects is the straightforward design.
-3. **Bitmap write amplification.** `persist_bitmap_full` writes the
-   whole bitmap area every commit — 8,192 PUTs per commit for a 1 TiB
-   image at object-per-block. Storing the bitmap as one object per
-   slot (1 PUT per commit) is the pragmatic fix; page-granular reads
-   stay for very large images.
-4. **No conditional-write fencing** (see Lease status above).
-5. **The NFS server, mkfs, fsck, backup, and replicate binaries are
-   still path-only.** Wiring them to URIs (`s3://bucket/prefix`) is a
-   follow-up; the engine pieces are in place.
-6. **Cold-read latency.** The existing LRU node cache, paged bitmap,
-   and readahead blunt this, but a cold btree lookup is 3–4 GETs
-   (~100–200 ms). Prefetch + segment cache belong with (1).
+These are the limits of the prototype. The right column says what `s3://`
+volumes do instead.
+
+| Prototype | Object volumes today |
+|---|---|
+| **Object per block doesn't scale.** A 1 TiB filesystem is 268M objects; every cache miss is a GET | Blocks are packed into segments of up to 2 MiB, with a segment cache |
+| **No object GC.** Objects of freed blocks are never deleted | Dead segments are deleted, sparse ones compacted ([garbage-collection.md](garbage-collection.md#7-object-volumes)) |
+| **Bitmap write amplification.** The whole bitmap area is written at every commit: 8,192 PUTs per commit for a 1 TiB image | No bitmap: block numbers count up and are never used again |
+| **No conditional-write fencing** (see Lease status above) | The next manifest is created only if it does not exist |
+| **No program can use it** | mkfs, server and fsck take `s3://` URIs; backup, replicate, snapshot and xattr do not |
+| **Cold-read latency.** A cold B-tree lookup is 3–4 GETs | Whole segments are read and cached |
 
 ## Engine issue found by the e2e (fixed)
 
@@ -126,6 +123,4 @@ GitHub issue #7: `check()` failed after `snapshot_delete` + reopen on
 every backend. Refcount changes on committed nodes exist only in memory,
 so the counts encoded in node blocks can be stale. They are no longer
 used: shared nodes are counted when an image with snapshots is opened,
-and every other node has one owner. Image files that leaked blocks before
-the fix can be cleaned with `churnfs-fsck --reclaim`; object volumes have
-no equivalent yet.
+and every other node has one owner.

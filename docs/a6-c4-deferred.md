@@ -1,5 +1,11 @@
 # A6/C4: Async I/O and Shard Rebalance — Deferred
 
+> **Record** of two decisions from 2026-10-03. A6 still holds: the server uses
+> one thread per connection. C4 is out of date, see the note there. Current
+> plan: [federation-readiness-plan.md](federation-readiness-plan.md); its
+> backlog names what brings an event-loop server back (a node needs more than
+> about 2,000 connections).
+
 ## A6: Async I/O — Not Warranted
 
 **Measurement (C3):** 100 concurrent clients × 10 getattrs completed in
@@ -14,8 +20,16 @@ correct, and fast enough.
 
 ## C4: Shard Rebalance — Deferred (Design Notes)
 
+> The notes below are about image files behind a static referral table, where
+> nothing has changed. In a cluster on a bucket (`--cluster`) a volume moves
+> between nodes without a copy, with `POST /move` on the admin port; see
+> [architecture.md](architecture.md#placement-and-failover). There will be no
+> online split: a volume is to be divided by making a branch of it
+> ([volume-scale-design.md](volume-scale-design.md#6-branches), not built yet).
+
 **Goal:** Online shard split/move for the referral-based sharding
-(Phases 1-3 complete per docs/horizontal-scaling-plan.md).
+(Phases 1-3 complete per
+[horizontal-scaling-plan.md](horizontal-scaling-plan.md)).
 
 **Design sketch:**
 1. Snapshot the shard to move.

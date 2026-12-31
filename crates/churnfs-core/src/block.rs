@@ -119,7 +119,8 @@ impl<D: BlockDevice> BlockDevice for std::sync::Arc<D> {
     }
 }
 
-/// A [`BlockDevice`] backed by a regular file (or a block device node).
+/// A [`BlockDevice`] backed by a regular file. Not by a block device node:
+/// the size is taken from the length of the file.
 pub struct FileDevice {
     file: File,
     blocks: u64,
@@ -390,21 +391,23 @@ impl BlockDevice for FileDevice {
     }
 }
 
-/// T1: Recording device for crash-state enumeration.
-///
-/// Logs every `write_block` and `sync` operation. A crash state is defined
-/// as: the full prefix of operations up to some sync, plus any subset (in
-/// any order) of the writes after that sync (bounded by `max_post_sync`).
-///
-/// To generate a crash state: call `crash_prefix(sync_idx)` to get the
-/// operations up to the `sync_idx`-th sync, then apply a chosen subset of
-/// subsequent writes to a fresh device.
+/// One operation in the log of a recording device.
 #[derive(Debug, Clone)]
 pub enum RecordedOp {
     Write { block: u64, data: Block },
     Sync,
 }
 
+/// T1: Recording device for crash-state enumeration.
+///
+/// Logs every `write_block` and `sync` operation. A crash state is defined
+/// as: the full prefix of operations up to some sync, plus any subset (in
+/// any order) of the writes after that sync. [`crate::crash_enum`] chooses
+/// the subsets.
+///
+/// To generate a crash state: call `crash_prefix(sync_idx)` to get the
+/// operations up to the `sync_idx`-th sync, then apply a chosen subset of
+/// subsequent writes to a fresh device.
 pub struct RecordingDevice<D: BlockDevice> {
     inner: D,
     log: std::sync::Mutex<Vec<RecordedOp>>,

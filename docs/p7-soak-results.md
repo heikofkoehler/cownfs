@@ -1,5 +1,11 @@
 # churnfs #3 — P7 Hardening: Benchmark & Soak Results
 
+> **Record** of runs from 2026-10-02 to 2026-10-12, all on image files. The
+> numbers belong to the code of that time. Another set, from 2026-09-29, is in
+> [benchmark.md](benchmark.md). Not done yet: a long soak on object volumes, and
+> one of a cluster (item 7.9 of
+> [federation-readiness-plan.md](federation-readiness-plan.md)).
+
 Date: 2026-10-02
 Build: release
 
@@ -26,7 +32,7 @@ nfs_commit_rt mean  182.7µs  p50  158.1µs  p99  875.0µs   (200 COMMIT round t
 nfs_write_bw    8.7 MiB/s   (8.0 MiB in 923.59ms, 32 KiB FILE_SYNC WRITEs)
 ```
 
-Note: fio over NFS requires a kernel NFS mount, which is unavailable on the
+Note: fio over NFS requires a kernel NFS mount, which was unavailable on the
 dev host. The nfs_* loopback numbers above are the userspace-client
 equivalent for context.
 
@@ -45,7 +51,7 @@ long soak that did finish, see
 - **Iters:** 10,000 (CHURNFS_SOAK_ITERS=10000)
 - **Duration:** 11.29s
 - **Result:** PASS — 96 files, 1692 snapshots, check clean.
-- **Notes:** Validates delta bitmap, allocation cursor, in-place
+- **Notes:** Validates delta bitmap (removed since), allocation cursor, in-place
   overwrite, vectored reads, txg error propagation, and fault
   injection harness. The longer run is in the next section.
 
@@ -64,5 +70,7 @@ bucket, and drove the engine directly, not through an NFS mount.
 
 ## fio over NFS
 
-See `docs/fio-guide.md` for the job file and procedure. Requires a
-mounted NFS filesystem (e.g., Heiko's Mac). Not yet run.
+See [fio-guide.md](fio-guide.md) for the job file and procedure. Requires a
+mounted NFS filesystem. The benchmark has not been run yet. The end-to-end
+tests (`e2e/run.sh`) run `fio` over a kernel mount only to verify data, not to
+measure.

@@ -227,8 +227,9 @@ Default steps, against the server on an image file:
 Additional steps with `--object`:
 
 1. **Store tests**: `object-tests` runs the `conformance`, `manifest_log`,
-   `segment_device`, `volume` and `e2e` tests of `churnfs-object` with
-   `CHURNFS_MINIO_REQUIRED=1`.
+   `segment_device`, `volume`, `e2e`, `ownership`, `sparse_files` and `etcd`
+   tests of `churnfs-object` with `CHURNFS_MINIO_REQUIRED=1` and
+   `CHURNFS_ETCD_REQUIRED=1`.
 2. **Single node on a bucket**: `smoke`, concurrent `write`, cross-verify,
    `fio` and `users` against `churnfs-obj`; then a restart (the node takes its own volume
    over with a new epoch) and a verify.

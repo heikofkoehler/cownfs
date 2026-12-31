@@ -2,28 +2,27 @@
 
 > **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [federation-readiness-plan.md](federation-readiness-plan.md). What CI runs is defined in [.github/workflows/](../.github/workflows/).
 
-## Substrate Decision (needed from Heiko)
+## Where CI Runs
 
-Choose where CI runs:
-- **Option A: GitHub Actions** (ubuntu-latest runners)
-  - Pros: Zero setup, free for public repos
-  - Cons: 6-hour job limit (fuzz needs 6×1h = 6h, fits barely); no 16-core runners for P4 gate
-- **Option B: Self-hosted runner** (your Mac mini or Linux box)
-  - Pros: No time limits, can use 16-core for P4, persistent fuzz corpus
-  - Cons: You maintain it
-
-**Blocker**: GitHub OAuth on this box lacks `workflow` scope, so I cannot push `.github/workflows/` files. You'll need to add them manually or grant the scope.
+On GitHub Actions (ubuntu runners). A job there may take 6 hours at most, which
+is why the fuzz targets run as separate jobs. There are no 16-core runners for
+the P4 gate, so CI skips it.
 
 ## PR Checks (fast, every PR)
 
 Already in `.github/workflows/pr.yml`:
 - `cargo fmt --check`
 - `cargo build --workspace --all-targets` (warning-free)
-- `cargo test --workspace` (excludes `p4_parallel_reads_scale` which needs 16 cores; excludes `--ignored` nightly tests)
+- `cargo test --workspace --exclude churnfs-bench` (skips `p4_parallel_reads_scale`, which needs 16 cores, and the `--ignored` nightly tests)
+- The object store tests on RustFS and etcd
 
 **To add**: clippy with `-D warnings` for new code.
 
 ## Nightly Jobs (slow, 1-hour runs)
+
+Defined in `.github/workflows/nightly.yml`. Not described below: the check with
+random faults that no acknowledged change is lost, and the Compose tests with
+kernel NFS clients (`e2e.yml`, see [e2e](../e2e/README.md)).
 
 ### 1. Fuzz (6 targets × 1 hour each)
 
@@ -39,9 +38,9 @@ Already in `.github/workflows/pr.yml`:
 - Nightly Rust toolchain (`rustup toolchain install nightly`)
 - `cargo fuzz` (`cargo install cargo-fuzz`)
 - Each target: `cargo fuzz run <target> -- -max_total_time=3600`
-- Corpus persists in `fuzz/corpus/<target>/` (commit the corpus)
+- The corpus is in `fuzz/corpus/<target>/`, which git ignores, so each night starts without one
 
-**Resources**: 1 CPU per target; can run in parallel (6 CPUs) or serial (6 hours).
+**Resources**: 1 CPU per target; each target is a job of its own.
 
 ### 2. Loom (concurrency model checking)
 
@@ -67,65 +66,11 @@ Already in `.github/workflows/pr.yml`:
 
 **Requirement**: 16-core machine to verify 8× scaling. Fails RED by design on smaller hosts.
 
-## Workflow Files to Create
-
-`.github/workflows/nightly.yml`:
-```yaml
-name: Nightly (fuzz + loom + chaos)
-on:
-  schedule:
-    - cron: '0 2 * * *'  # 2am UTC
-  workflow_dispatch:      # manual trigger
-
-jobs:
-  fuzz:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        target: [fuzz_rpc_frame, fuzz_xdr_compound, fuzz_decode_node, fuzz_superblock, fuzz_referral, fuzz_backup]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/rustup@v1
-        with:
-          toolchain: nightly
-      - run: cargo install cargo-fuzz
-      - run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=3600
-        working-directory: fuzz
-
-  loom:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/rustup@v1
-        with:
-          toolchain: stable
-      - run: cargo test --release -p churnfs-core --test t4_loom
-        env:
-          RUSTFLAGS: --cfg loom
-
-  chaos:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/rustup@v1
-        with:
-          toolchain: stable
-      - run: cargo test --release --test t7_chaos t7_chaos_nightly -- --ignored --nocapture
-```
-
-## Steps to Enable
-
-1. **You decide**: GitHub Actions vs self-hosted (see above).
-2. **If GitHub Actions**: You manually add `.github/workflows/nightly.yml` (I can't push workflow files due to OAuth scope). Or grant `workflow` scope and I'll push it.
-3. **Commit fuzz corpus**: `git add fuzz/corpus/` (seeds the fuzzers).
-4. **16-core for P4**: Either a self-hosted 16-core runner, or accept P4 as manual-only.
-
 ## Current Status
 
-- ✅ PR workflow exists (fmt, build, test)
-- ✅ Fuzz targets written (6/7, delta N/A)
-- ✅ Loom tests written (TxgCoord only)
-- ✅ T7 chaos harness built (short + nightly)
-- ❌ Nightly workflow file not created (blocked on substrate + OAuth scope)
-- ❌ Fuzz corpus not committed
-- ❌ 16-core runner not available
+- Done: PR workflow (fmt, build, test, object store)
+- Done: nightly workflow (fuzz, loom, acknowledgement check, chaos)
+- Done: nightly Compose e2e workflow
+- Open: clippy in the PR checks
+- Open: a fuzz corpus that is kept from night to night
+- Open: a 16-core runner for the P4 gate
