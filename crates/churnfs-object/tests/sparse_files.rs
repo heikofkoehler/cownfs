@@ -49,7 +49,7 @@ fn snapshot_keeps_the_blocks() {
 fn random_steps_match_a_model() {
     common::on_each_store("sparse-model", |bucket, root| {
         let (fs, reopen) = volume(bucket(), root);
-        sparse::random_steps_match_a_model(fs, reopen, 1500);
+        sparse::in_time(|| sparse::random_steps_match_a_model(fs, reopen, 1500));
     });
 }
 

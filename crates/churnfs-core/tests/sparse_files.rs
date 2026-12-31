@@ -75,7 +75,7 @@ fn snapshot_keeps_the_blocks() {
 #[test]
 fn random_steps_match_a_model() {
     let (_, fs, reopen) = image(32768);
-    common::random_steps_match_a_model(fs, reopen, 5000);
+    in_time(|| common::random_steps_match_a_model(fs, reopen, 5000));
 }
 
 #[test]

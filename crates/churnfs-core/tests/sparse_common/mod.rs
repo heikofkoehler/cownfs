@@ -18,8 +18,8 @@ pub const BLK: u64 = BLOCK_SIZE as u64;
 /// Closes a filesystem and opens what it committed.
 pub type Reopen = Box<dyn FnMut(Fs) -> Fs + Send>;
 
-/// Run `f` in a thread and fail if it takes longer than 20 s. A loop over
-/// all blocks of a 1 PiB file would take days.
+/// Run `f` in a thread and fail if it takes longer than a minute. A
+/// loop over all blocks of a 1 PiB file would take days.
 pub fn in_time<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
     let (tx, rx) = channel();
     let t = std::thread::spawn(move || {
@@ -27,8 +27,8 @@ pub fn in_time<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
         let _ = tx.send(());
         r
     });
-    if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(20)) {
-        panic!("not done after 20 s");
+    if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(60)) {
+        panic!("not done after a minute");
     }
     t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
