@@ -74,8 +74,7 @@ impl Fs {
         }
         // Quota: a new inode charges 1 block.
         self.check_quota(uid, 1)?;
-        let entries = if ftype == FTYPE_DIR { 3 } else { 1 };
-        self.check_space(|dirs, inodes| entries * (2 * dirs + 1) + 3 * inodes + 1)?;
+        self.check_space(Self::names_need)?;
         let ino = self.next_inode;
         self.next_inode += 1;
         let now = self.now();
@@ -240,7 +239,7 @@ impl Fs {
             return Err(FsError::AlreadyExists);
         }
         let mut p = self.getattr_mut(parent)?;
-        self.check_space(|dirs, inodes| 2 * dirs + 1 + 2 * inodes)?;
+        self.check_space(Self::names_need)?;
         let now = self.now();
         self.touch(target, &mut inode, now)?;
         self.touch_dir(parent, &mut p, now)?;
@@ -746,7 +745,7 @@ mod tests {
     fn without_space_no_change_goes_unseen() {
         for case in 0..8 {
             let (volume, snapshot, committed) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
-            sweep_free_blocks(volume, snapshot, committed, 3 * T_INODE, 36);
+            sweep_free_blocks(volume, snapshot, committed, 3 * T_INODE, 64);
         }
     }
 
@@ -757,8 +756,8 @@ mod tests {
         }
     }
 
-    /// Data stops early enough that names can still change, not only until
-    /// the next commit.
+    /// Data stops early enough that names can still change, without waiting
+    /// for a commit.
     #[test]
     fn a_disk_full_of_data_still_takes_names() {
         // The target of a symlink is data. An operation that replaces
@@ -784,15 +783,88 @@ mod tests {
                         end += 4096;
                     }
                 }
-                let mut tries = 0;
-                while let Err(e) = op(&mut fs, &n) {
-                    tries += 1;
-                    let ctx = format!("{name}, volume {volume}, {files} files");
-                    assert!(matches!(e, FsError::NoSpace) && tries < 3, "{ctx}: {e}");
-                    fs.commit().unwrap();
-                }
+                op(&mut fs, &n)
+                    .unwrap_or_else(|e| panic!("{name}, volume {volume}, {files} files: {e}"));
                 fs.check().unwrap();
             }
+        }
+    }
+
+    /// Do `op` for 0, 1, 2, ... until there is no space for it, also not
+    /// after commits: what is freed comes back with the second one.
+    fn until_full(fs: &mut Fs, mut op: impl FnMut(&mut Fs, u64) -> Result<(), FsError>) {
+        let (mut n, mut refused) = (0, 0);
+        while refused < 3 {
+            match op(fs, n) {
+                Ok(()) => (n, refused) = (n + 1, 0),
+                Err(FsError::NoSpace) => {
+                    refused += 1;
+                    fs.commit().unwrap();
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    /// Remove all names in the root, or all but directories, with as many
+    /// commits as it takes. Returns how many directories are left.
+    fn empty_root(fs: &mut Fs, dirs_too: bool) -> u64 {
+        until_full(fs, |fs, _| {
+            let mut done = Err(FsError::NoSpace);
+            for (name, _, typ) in fs.readdir(ROOT_INO).unwrap() {
+                let r = match typ {
+                    FTYPE_DIR if dirs_too => fs.rmdir(ROOT_INO, &name),
+                    FTYPE_DIR => continue,
+                    _ => fs.unlink(ROOT_INO, &name),
+                };
+                match r {
+                    Err(FsError::NoSpace) => {}
+                    r => done = Ok(r.unwrap()),
+                }
+            }
+            done
+        });
+        fs.readdir(ROOT_INO).unwrap().len() as u64
+    }
+
+    /// Fill a disk with names in several ways, then remove them all. Returns
+    /// how many directories cannot be removed.
+    fn fill_with_names_and_empty(volume: bool, blocks: u64) -> u64 {
+        // The names of each round have another order.
+        let name = |round: u64, n: u64| {
+            let order = n * [7919, 6007, 1, 4001, 3, 777][round as usize % 6] % 9973;
+            format!("{order:04}-{round}").into_bytes()
+        };
+        let mut fs = in_memory(volume, blocks);
+        let f = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        until_full(&mut fs, |fs, n| {
+            fs.mkdir(ROOT_INO, &name(0, n), 0o755, 0, 0).map(drop)
+        });
+        until_full(&mut fs, |fs, n| fs.link(f, ROOT_INO, &name(99, n)));
+        // This leaves tree nodes that are half empty.
+        let dirs = empty_root(&mut fs, false);
+        until_full(&mut fs, |fs, n| {
+            let (round, n) = (n / dirs, n % dirs);
+            if round == 24 {
+                return Err(FsError::NoSpace);
+            }
+            fs.rename(ROOT_INO, &name(round, n), ROOT_INO, &name(round + 1, n))
+        });
+        let left = empty_root(&mut fs, true);
+        fs.check().unwrap();
+        left
+    }
+
+    /// Whatever adds a name to a full disk leaves enough space to remove a
+    /// directory. Otherwise a disk with nothing but empty directories could
+    /// stay full for good.
+    #[test]
+    fn a_disk_full_of_names_can_be_emptied() {
+        // Sizes that fail if a rename (the first two) or a link (the others)
+        // asks for just what it needs.
+        for (volume, blocks) in [(true, 169), (false, 176), (true, 172), (false, 180)] {
+            let left = fill_with_names_and_empty(volume, blocks);
+            assert_eq!(left, 0, "volume {volume}, {blocks} blocks");
         }
     }
 }

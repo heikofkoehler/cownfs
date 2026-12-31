@@ -467,7 +467,9 @@ or removes.
    as short as asked for. Each commit gives back what is gone, so a
    client that tries again gets further.
    Create, link, rmdir and a rename that replaces no file need all their
-   tree nodes up front: `ENOSPC` means that nothing changed. A delete of
+   tree nodes up front: `ENOSPC` means that nothing changed. All but
+   rmdir ask for more than they need, so that an rmdir still fits after
+   them and a volume full of names can be emptied. A delete of
    a file, or a rename over one, can still stop halfway (item 3.31 of
    the [work items](federation-work-items.md)).
 
