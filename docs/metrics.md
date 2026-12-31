@@ -51,7 +51,7 @@ none.
 
 | Name | Type | For |
 |---|---|---|
-| `churnfs_segment_cache_hits_total` | counter | reads of a block in a cached segment |
+| `churnfs_segment_cache_hits_total` | counter | reads from a cached segment. A read of several blocks counts once for each segment it touches |
 | `churnfs_segment_cache_misses_total` | counter | downloads started, also those that failed |
 | `churnfs_segment_cache_joined_total` | counter | misses that waited for the download of another read |
 | `churnfs_segment_cache_evictions_total` | counter | segments removed to stay in the budget. If it rises as fast as the misses, the budget (`--segment-cache-mib`) is too small for what is read |

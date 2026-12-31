@@ -529,6 +529,24 @@ impl SegmentDevice {
         Ok(None)
     }
 
+    /// Read from byte `off` of segment `segno` on. What was never written is
+    /// zero.
+    fn read_in_segment(&self, segno: u64, off: usize, buf: &mut [u8]) -> io::Result<()> {
+        {
+            let w = self.writes.lock().unwrap();
+            if let Some(sb) = w.open.get(&segno).or_else(|| w.sealed.get(&segno)) {
+                buf.copy_from_slice(&sb.data[off..off + buf.len()]);
+                return Ok(());
+            }
+        }
+        let data = self.fetch(segno)?;
+        let there = data.as_deref().and_then(|d| d.get(off..)).unwrap_or(&[]);
+        let len = there.len().min(buf.len());
+        buf[..len].copy_from_slice(&there[..len]);
+        buf[len..].fill(0);
+        Ok(())
+    }
+
     fn check_range(&self, n: u64) -> io::Result<()> {
         if n >= self.block_limit {
             return Err(io::Error::new(
@@ -552,30 +570,29 @@ impl BlockDevice for SegmentDevice {
     }
 
     fn read_block(&self, n: u64, buf: &mut Block) -> io::Result<()> {
-        if self
-            .faults
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|f| f.fail_reads)
-        {
+        self.read_blocks(n, buf)
+    }
+
+    /// Asks the write buffer and the cache once for each segment, not for each
+    /// block: the lock of the cache is shared by all volumes.
+    fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
+        assert!(buf.len() % BLOCK_SIZE == 0);
+        let faults = self.faults.lock().unwrap();
+        if faults.as_ref().is_some_and(|f| f.fail_reads) {
             return Err(io::Error::other("injected EIO on read"));
         }
-        self.check_range(n)?;
-        let segno = n / self.segment_blocks;
-        let off = (n % self.segment_blocks) as usize * BLOCK_SIZE;
-        {
-            let w = self.writes.lock().unwrap();
-            if let Some(sb) = w.open.get(&segno).or_else(|| w.sealed.get(&segno)) {
-                buf.copy_from_slice(&sb.data[off..off + BLOCK_SIZE]);
-                return Ok(());
-            }
+        drop(faults);
+        let (mut n, mut rest) = (start, buf);
+        if let Some(more) = (rest.len() / BLOCK_SIZE).checked_sub(1) {
+            self.check_range(n.saturating_add(more as u64))?;
         }
-        buf.fill(0);
-        if let Some(data) = self.fetch(segno)? {
-            if off + BLOCK_SIZE <= data.len() {
-                buf.copy_from_slice(&data[off..off + BLOCK_SIZE]);
-            }
+        while !rest.is_empty() {
+            let segno = n / self.segment_blocks;
+            let first = n % self.segment_blocks;
+            let blocks = (self.segment_blocks - first).min((rest.len() / BLOCK_SIZE) as u64);
+            let (part, later) = rest.split_at_mut(blocks as usize * BLOCK_SIZE);
+            self.read_in_segment(segno, first as usize * BLOCK_SIZE, part)?;
+            (n, rest) = (n + blocks, later);
         }
         Ok(())
     }
@@ -960,6 +977,62 @@ mod tests {
         read(&nocache, 0);
         read(&nocache, 1);
         assert_eq!(store.read_count() - before, 2);
+    }
+
+    /// Runs of blocks read as single blocks do, whatever they touch: segments
+    /// in the store, one with fewer blocks, a missing one and buffered ones.
+    #[test]
+    fn a_run_of_blocks_is_one_read_of_each_segment() {
+        let (_, _, dev) = setup();
+        // Segment 1 ends after 3 blocks, 2 has none, 3 waits for its upload.
+        let written = (0..11).chain(24..30).chain(33..36);
+        for n in written {
+            dev.write_block(n, &blk(n as u8 + 1)).unwrap();
+        }
+        dev.seal_below(16).unwrap();
+        dev.sync().unwrap();
+        dev.seal_below(32).unwrap();
+        let single: Vec<Block> = (0..48).map(|n| read(&dev, n)).collect();
+        assert_eq!(single[10], blk(11));
+        assert_eq!(single[11], [0; BLOCK_SIZE]);
+        assert_eq!(single[29], blk(30));
+        for start in 0..48 {
+            for end in start..=48 {
+                let mut run = vec![0xAA; (end - start) * BLOCK_SIZE];
+                dev.read_blocks(start as u64, &mut run).unwrap();
+                assert!(run == single[start..end].concat(), "{start}..{end}");
+            }
+        }
+
+        let hits = || dev.cache().stats().hits;
+        let before = hits();
+        dev.read_blocks(0, &mut [0; 8 * BLOCK_SIZE]).unwrap();
+        assert_eq!(hits() - before, 1);
+        dev.read_blocks(6, &mut [0; 4 * BLOCK_SIZE]).unwrap();
+        assert_eq!(hits() - before, 3);
+
+        let mut two = [0; 2 * BLOCK_SIZE];
+        dev.read_blocks((1 << 40) - 2, &mut two).unwrap();
+        dev.read_blocks((1 << 40) - 1, &mut two).unwrap_err();
+        dev.read_blocks(u64::MAX, &mut two).unwrap_err();
+    }
+
+    /// The same through the filesystem, as a READ of 1 MiB does it.
+    #[test]
+    fn a_large_read_asks_the_cache_rarely() {
+        let store = Arc::new(MemObjectStore::new());
+        let (mut fs, sink) = crate::create_volume(store, "r", "v", "n", 1 << 16).unwrap();
+        let root = churnfs_core::engine::ROOT_INO;
+        let ino = fs.create(root, b"f", 0o644, 0, 0).unwrap();
+        let data = vec![7; 1 << 20];
+        fs.write(ino, 0, &data).unwrap();
+        fs.commit().unwrap();
+        let hits = || sink.device().cache().stats().hits;
+        let before = hits();
+        assert!(fs.read(ino, 0, data.len()).unwrap() == data);
+        let n = hits() - before;
+        // One for the data, and a few for tree nodes.
+        assert!((1..16).contains(&n), "{n} for 256 blocks");
     }
 
     #[test]
