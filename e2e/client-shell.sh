@@ -4,18 +4,23 @@
 #   e2e/client-shell.sh [server] [subdir] [-- cmd...]
 #   e2e/client-shell.sh --down          stop everything this script started
 #
-# server: cownfs (default, image file), cownfs-obj, cownfs-ro (object
+# server: churnfs (default, image file), churnfs-obj, churnfs-ro (object
 # volume on RustFS and its read replica), node-1..3 (three nodes on one
 # volume), ns-1..3 (cluster namespace with /a and /b). The server's stack
 # is started if it is not running. <server>:/ is mounted (NFSv4.0, hard)
-# at /mnt/cownfs and the shell starts in it, or in <subdir> of it.
+# at /mnt/churnfs and the shell starts in it, or in <subdir> of it.
 # With "-- cmd...", runs cmd there instead of a shell.
 #
-# Env: COWNFS_CLIENT (client-a or client-b), MOUNT_OPTS (extra mount
-# options, e.g. soft), COWNFS_RUN (volume prefix for a new stack; default
-# dev), COWNFS_ETCD + COWNFS_S3_CONDITIONAL=0 (namespace logs in etcd).
+# Env: CHURNFS_CLIENT (client-a or client-b), MOUNT_OPTS (extra mount
+# options, e.g. soft), CHURNFS_RUN (volume prefix for a new stack; default
+# dev), CHURNFS_ETCD + CHURNFS_S3_CONDITIONAL=0 (namespace logs in etcd).
 set -euo pipefail
 cd "$(dirname "$0")"
+
+# The names from before the rename are not read any more.
+old=$(compgen -e COWNFS_ || true)
+[[ -z $old ]] || { echo "error: set CHURNFS_* instead of:" $old >&2; exit 2; }
+
 DC=(docker compose -f compose.yaml)
 ALL=(--profile client --profile object --profile cluster --profile ns)
 
@@ -23,22 +28,22 @@ if [[ "${1:-}" == --down ]]; then
   exec "${DC[@]}" "${ALL[@]}" down -v --remove-orphans
 fi
 
-SRV=cownfs
+SRV=churnfs
 if [[ $# -gt 0 && "$1" != -- ]]; then SRV=$1; shift; fi
 SUB=""
 if [[ $# -gt 0 && "$1" != -- ]]; then SUB=$1; shift; fi
 [[ "${1:-}" == -- ]] && shift
-export COWNFS_RUN=${COWNFS_RUN:-dev}
-CLIENT=${COWNFS_CLIENT:-client-a}
+export CHURNFS_RUN=${CHURNFS_RUN:-dev}
+CLIENT=${CHURNFS_CLIENT:-client-a}
 
 case "$SRV" in
-  # cownfs has no profile; --profile client keeps the list non-empty
+  # churnfs has no profile; --profile client keeps the list non-empty
   # (bash 3.2 treats an empty array as unset under set -u).
-  cownfs)                prof=(--profile client)
-                         start() { "${DC[@]}" up -d --wait cownfs; } ;;
-  cownfs-obj|cownfs-ro)  prof=(--profile object)
-                         start() { "${DC[@]}" "${prof[@]}" up -d --wait cownfs-obj
-                                   [[ $SRV == cownfs-ro ]] && "${DC[@]}" "${prof[@]}" up -d --wait --no-deps cownfs-ro
+  churnfs)               prof=(--profile client)
+                         start() { "${DC[@]}" up -d --wait churnfs; } ;;
+  churnfs-obj|churnfs-ro) prof=(--profile object)
+                         start() { "${DC[@]}" "${prof[@]}" up -d --wait churnfs-obj
+                                   [[ $SRV == churnfs-ro ]] && "${DC[@]}" "${prof[@]}" up -d --wait --no-deps churnfs-ro
                                    true; } ;;
   node-[123])            prof=(--profile cluster)
                          # Only the owner is healthy: wait for node-1, then
@@ -47,11 +52,11 @@ case "$SRV" in
                                    "${DC[@]}" "${prof[@]}" up -d node-2 node-3; } ;;
   ns-[123])              prof=(--profile ns)
                          start() { "${DC[@]}" "${prof[@]}" up -d --wait ns-1 ns-2 ns-3; } ;;
-  *) echo "unknown server '$SRV' (cownfs, cownfs-obj, cownfs-ro, node-1..3, ns-1..3)" >&2; exit 2 ;;
+  *) echo "unknown server '$SRV' (churnfs, churnfs-obj, churnfs-ro, node-1..3, ns-1..3)" >&2; exit 2 ;;
 esac
 
 if ! "${DC[@]}" "${prof[@]}" ps --status running --services 2>/dev/null | grep -qx "$SRV"; then
-  echo "starting $SRV (COWNFS_RUN=$COWNFS_RUN)..." >&2
+  echo "starting $SRV (CHURNFS_RUN=$CHURNFS_RUN)..." >&2
   start
 fi
 # On one cluster volume only the owner serves (and is healthy); a
@@ -69,8 +74,8 @@ fi
 "${DC[@]}" --profile client build -q "$CLIENT" >/dev/null 2>&1 \
   || "${DC[@]}" --profile client build "$CLIENT"
 
-args=(--profile client run --rm --no-deps -e COWNFS_SERVER="$SRV")
-[[ -n "$SUB" ]] && args+=(-e COWNFS_SUBDIR="$SUB")
+args=(--profile client run --rm --no-deps -e CHURNFS_SERVER="$SRV")
+[[ -n "$SUB" ]] && args+=(-e CHURNFS_SUBDIR="$SUB")
 [[ -n "${MOUNT_OPTS:-}" ]] && args+=(-e MOUNT_OPTS="$MOUNT_OPTS")
 [[ -t 0 ]] || args+=(-T)
 exec "${DC[@]}" "${args[@]}" "$CLIENT" shell "$@"

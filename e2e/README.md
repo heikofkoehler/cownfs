@@ -1,6 +1,6 @@
 # Compose e2e suite
 
-This suite runs `cownfs-server` in a container and tests it with the Linux
+This suite runs `churnfs-server` in a container and tests it with the Linux
 kernel NFSv4.0 client from other containers. With `--object` it also runs a
 server on an S3 bucket (RustFS) and tests takeover, fencing, garbage
 collection and a read replica. With `--cluster` it runs three nodes on one
@@ -40,7 +40,7 @@ covers the object tests without kernel mounts.
 | `client/Dockerfile` | Debian with `nfs-common` and `fio` |
 | `client/run-client.sh` | Mounts the server and runs one test mode |
 | `client/users-matrix.sh` | The operations of the `users` mode, for any filesystem |
-| `client/users-differences.txt` | Where cownfs may differ from ext4 in the `users` mode, each with its reason |
+| `client/users-differences.txt` | Where churnfs may differ from ext4 in the `users` mode, each with its reason |
 | `client-shell.sh` | Starts a server if needed and opens a shell in a client with it mounted |
 | `ns-init.sh` | Makes the namespace volumes `vol1` at `/a` and `vol2` at `/b` |
 
@@ -52,10 +52,10 @@ flowchart LR
         A["client-a"]
         B["client-b"]
     end
-    S["cownfs<br/>image on a Docker volume"]
+    S["churnfs<br/>image on a Docker volume"]
     subgraph object["profile: object"]
-        O["cownfs-obj, cownfs-obj2<br/>owner and forced taker"]
-        RO["cownfs-ro<br/>read replica"]
+        O["churnfs-obj, churnfs-obj2<br/>owner and forced taker"]
+        RO["churnfs-ro<br/>read replica"]
         T["object-tests<br/>cargo test"]
     end
     subgraph cluster["profile: cluster"]
@@ -64,7 +64,7 @@ flowchart LR
     subgraph ns["profile: ns"]
         NS["ns-1, ns-2, ns-3<br/>shared root, volumes /a /b /c"]
     end
-    R[("rustfs<br/>bucket cownfs-test")]
+    R[("rustfs<br/>bucket churnfs-test")]
     E[("etcd<br/>logs with --etcd")]
 
     A -->|NFSv4.0| S
@@ -83,23 +83,23 @@ flowchart LR
 
 | Service | Profile | Image | Role |
 |---|---|---|---|
-| `cownfs` | default | `cownfs-e2e-server` | Server on `/data/cownfs.img` (volume `cownfs-data`) |
-| `cownfs-grace` | `client` | `cownfs-e2e-server` | Server on a fresh image with `--grace-period-secs 20`, for the grace step |
-| `cownfs-export` | `client` | `cownfs-e2e-server` | Server with `--export` rules for three client addresses, on the network `exportnet` |
-| `client-x` | `client` | `cownfs-e2e-client` | Client on `exportnet`; `COWNFS_CLIENT_ADDR` is the last byte of its address |
-| `client-a`, `client-b` | `client` | `cownfs-e2e-client` | Privileged kernel NFS clients, started with `compose run` |
+| `churnfs` | default | `churnfs-e2e-server` | Server on `/data/churnfs.img` (volume `churnfs-data`) |
+| `churnfs-grace` | `client` | `churnfs-e2e-server` | Server on a fresh image with `--grace-period-secs 20`, for the grace step |
+| `churnfs-export` | `client` | `churnfs-e2e-server` | Server with `--export` rules for three client addresses, on the network `exportnet` |
+| `client-x` | `client` | `churnfs-e2e-client` | Client on `exportnet`; `CHURNFS_CLIENT_ADDR` is the last byte of its address |
+| `client-a`, `client-b` | `client` | `churnfs-e2e-client` | Privileged kernel NFS clients, started with `compose run` |
 | `rustfs` | `object`, `cluster` | `rustfs/rustfs:1.0.7` | S3-compatible store |
-| `rustfs-init` | `object`, `cluster` | `curlimages/curl:8.24.0` | Creates the bucket `cownfs-test`, then exits |
-| `cownfs-obj` | `object` | `cownfs-e2e-server` | Server on `s3://cownfs-test/e2e-<run>/vol1` |
-| `cownfs-obj2` | `object` | `cownfs-e2e-server` | Second node on the same volume, started with `--force-takeover` for the fencing step |
-| `cownfs-ro` | `object` | `cownfs-e2e-server` | `--read-only` replica of the same volume |
-| `obj-tools` | `object` | `cownfs-e2e-server` | Runs `cownfs-fsck` on the object volume; never a server |
-| `object-tests` | `object` | `cownfs-e2e-builder` | Runs the `cownfs-object` store tests against RustFS |
-| `node-1`, `node-2`, `node-3` | `cluster` | `cownfs-e2e-server` | Three servers on `s3://cownfs-test/cluster-<run>/vol1` |
-| `cluster-tools` | `cluster` | `cownfs-e2e-server` | Runs `cownfs-fsck` on the cluster volume; never a server |
+| `rustfs-init` | `object`, `cluster` | `curlimages/curl:8.24.0` | Creates the bucket `churnfs-test`, then exits |
+| `churnfs-obj` | `object` | `churnfs-e2e-server` | Server on `s3://churnfs-test/e2e-<run>/vol1` |
+| `churnfs-obj2` | `object` | `churnfs-e2e-server` | Second node on the same volume, started with `--force-takeover` for the fencing step |
+| `churnfs-ro` | `object` | `churnfs-e2e-server` | `--read-only` replica of the same volume |
+| `obj-tools` | `object` | `churnfs-e2e-server` | Runs `churnfs-fsck` on the object volume; never a server |
+| `object-tests` | `object` | `churnfs-e2e-builder` | Runs the `churnfs-object` store tests against RustFS |
+| `node-1`, `node-2`, `node-3` | `cluster` | `churnfs-e2e-server` | Three servers on `s3://churnfs-test/cluster-<run>/vol1` |
+| `cluster-tools` | `cluster` | `churnfs-e2e-server` | Runs `churnfs-fsck` on the cluster volume; never a server |
 | `etcd` | `object`, `ns` | `quay.io/coreos/etcd:v3.5.17` | Log store for the etcd tests and `--etcd` |
-| `ns-init` | `ns` | `cownfs-e2e-server` | Runs `ns-init.sh` before the nodes start; keeps volumes that exist. Also runs the one-off tools |
-| `ns-1`, `ns-2`, `ns-3` | `ns` | `cownfs-e2e-server` | `--cluster` nodes on `s3://cownfs-test/ns-<run>` |
+| `ns-init` | `ns` | `churnfs-e2e-server` | Runs `ns-init.sh` before the nodes start; keeps volumes that exist. Also runs the one-off tools |
+| `ns-1`, `ns-2`, `ns-3` | `ns` | `churnfs-e2e-server` | `--cluster` nodes on `s3://churnfs-test/ns-<run>` |
 
 How the pieces fit:
 
@@ -107,19 +107,19 @@ How the pieces fit:
   the object services start only when `run.sh` asks for them.
 - **Health checks** poll `/healthz` on the metrics port. `run.sh` uses
   `up --wait`, so a step starts only once the server is serving. The port
-  listens on loopback inside each container, except on `cownfs`, where it is
+  listens on loopback inside each container, except on `churnfs`, where it is
   mapped to the host.
-- **The server entrypoint** runs `cownfs-mkfs` if the image file does not
-  exist, or if `COWNFS_IMAGE` is an `s3://` URI and the volume does not exist.
-  Arguments from `command:` are passed to `cownfs-server`.
+- **The server entrypoint** runs `churnfs-mkfs` if the image file does not
+  exist, or if `CHURNFS_IMAGE` is an `s3://` URI and the volume does not exist.
+  Arguments from `command:` are passed to `churnfs-server`.
 - **Servers run with `--grace-period-secs 0`** so clients do not wait out the
-  NFS grace period after each restart. The exception is `cownfs-grace`, which
+  NFS grace period after each restart. The exception is `churnfs-grace`, which
   has a 20 s grace period. The object servers also run with
   `--gc-delay-secs 2` so deletions happen within the test.
-- **Clients choose a server by name.** `COWNFS_SERVER` defaults to `cownfs`;
-  the object steps pass `-e COWNFS_SERVER=cownfs-obj` or `cownfs-obj2`.
-- **Each run uses a new volume prefix.** `run.sh` exports `COWNFS_RUN` (a
-  timestamp), and the object volume lives under `e2e-$COWNFS_RUN` in the
+- **Clients choose a server by name.** `CHURNFS_SERVER` defaults to `churnfs`;
+  the object steps pass `-e CHURNFS_SERVER=churnfs-obj` or `churnfs-obj2`.
+- **Each run uses a new volume prefix.** `run.sh` exports `CHURNFS_RUN` (a
+  timestamp), and the object volume lives under `e2e-$CHURNFS_RUN` in the
   bucket.
 - **Cluster nodes are healthy only while they own the volume.** A standby
   runs but fails its health check, so `run.sh` finds the owner by looking for
@@ -130,17 +130,17 @@ How the pieces fit:
   `store`) and clients on `default`. `run.sh` disconnects a node from one
   network to partition it from the store or from its clients.
 - **`exportnet` has fixed addresses** (`10.213.77.0/24`), because export rules
-  go by address. If the range is taken, set `COWNFS_EXPORT_NET` to another
+  go by address. If the range is taken, set `CHURNFS_EXPORT_NET` to another
   prefix, for example `10.99.1`.
 - **The `ledger` volume** is mounted in the clients at `/ledger`. It keeps the
   list of acknowledged writes outside the filesystem under test.
 - **Namespace nodes are healthy as soon as they serve the root**, whether or
   not they own a volume. `run.sh` finds a volume's owner from the manifest
-  (`cownfs-fsck`) and the node's `serving volume` log line. Namespace nodes
+  (`churnfs-fsck`) and the node's `serving volume` log line. Namespace nodes
   restart on exit (`restart: unless-stopped`), so a node that handed a
   volume off comes back as a fresh node.
-- **`--etcd`** sets `COWNFS_ETCD=http://etcd:2379` and
-  `COWNFS_S3_CONDITIONAL=0` for `ns-init` and the namespace nodes.
+- **`--etcd`** sets `CHURNFS_ETCD=http://etcd:2379` and
+  `CHURNFS_S3_CONDITIONAL=0` for `ns-init` and the namespace nodes.
 - **One-off tools never run as a server's service.** A `compose run`
   container answers to its service's DNS name, so `run ... node-1` would
   make `node-1` resolve to two containers, and a client or a node building
@@ -151,7 +151,7 @@ How the pieces fit:
 
 ## Client modes
 
-`client/run-client.sh <mode>` mounts `<server>:/` at `/mnt/cownfs` with
+`client/run-client.sh <mode>` mounts `<server>:/` at `/mnt/churnfs` with
 `vers=4.0,proto=tcp,hard`, runs the mode and unmounts. `poke`, `ledger` and
 `probe-stale` mount `soft`, because their server may exit mid-request and a
 hard mount would hang the container.
@@ -166,7 +166,7 @@ hard mount would hang the container.
 | `remove <tag>` | Removes what `write` or `fill` created |
 | `poke <tag>` | Writes and fsyncs one file, giving up after 30 s |
 | `grace <tag>` | Opens a new file right after the mount: it must succeed, take at least 3 s (the server is in its grace period) and read back after a remount |
-| `users` | Runs about 1700 operations and checks as owner, group member, other user and root, once on an ext4 image mounted in the container and once on cownfs, with an unmount before each phase so that the server answers. Any difference that is not in `users-differences.txt` fails, and so does an entry there that no longer occurs |
+| `users` | Runs about 1700 operations and checks as owner, group member, other user and root, once on an ext4 image mounted in the container and once on churnfs, with an unmount before each phase so that the server answers. Any difference that is not in `users-differences.txt` fails, and so does an entry there that no longer occurs |
 | `exports <role>` | What a client may do under the `--export` rule for its address: `admin` (makes the files, so it runs first), `denied` (no rule: disconnected, no mount), `squash`, `ro` |
 | `ledger <tag> <secs>` | Writes numbered records, each fsynced, and appends a record's number and SHA-256 to `/ledger/<tag>` only after its fsync returned |
 | `ledger-verify <tag>` | Checks that every record in the ledger is present with the right content |
@@ -174,7 +174,7 @@ hard mount would hang the container.
 | `shell [cmd...]` | Manual testing: an interactive bash in the mount, or one command; unmounts on exit |
 | `probe-stale <tag>` | Fails if the server answers and `/xclient/<tag>` is missing; an error or a refused mount passes |
 
-`COWNFS_SUBDIR=<dir>` makes a mode work under that directory of the mount,
+`CHURNFS_SUBDIR=<dir>` makes a mode work under that directory of the mount,
 for example `b` to write into the volume at `/b`, through a referral if
 another node owns it.
 
@@ -190,38 +190,38 @@ from the server.
 
 Default steps, against the server on an image file:
 
-1. Build the images, remove volumes from earlier runs, start `cownfs`.
+1. Build the images, remove volumes from earlier runs, start `churnfs`.
 2. `smoke` from client-a.
 3. `write` from both clients at the same time, then each client verifies the
    other's tree.
 4. `fio` from client-a, then `users`.
 5. Restart the server; both trees are verified again.
-6. Start `cownfs-grace` and run `grace` from client-a: the kernel client must
+6. Start `churnfs-grace` and run `grace` from client-a: the kernel client must
    wait out the grace period.
-7. Start `cownfs-export` and run the four `exports` roles.
-8. Stop the server and run `cownfs-fsck` on the image.
+7. Start `churnfs-export` and run the four `exports` roles.
+8. Stop the server and run `churnfs-fsck` on the image.
 
 Additional steps with `--object`:
 
 1. **Store tests**: `object-tests` runs the `conformance`, `manifest_log`,
-   `segment_device`, `volume` and `e2e` tests of `cownfs-object` with
-   `COWNFS_MINIO_REQUIRED=1`.
+   `segment_device`, `volume` and `e2e` tests of `churnfs-object` with
+   `CHURNFS_MINIO_REQUIRED=1`.
 2. **Single node on a bucket**: `smoke`, concurrent `write`, cross-verify,
-   `fio` and `users` against `cownfs-obj`; then a restart (the node takes its own volume
+   `fio` and `users` against `churnfs-obj`; then a restart (the node takes its own volume
    over with a new epoch) and a verify.
 3. **Space reclamation**: wait until no segment is pending or unreferenced,
    then `fill` 96 MiB, check that the segment count grew by
    at least 40, `remove` the file, and wait for the count to return to within
    8 of the start with nothing pending or unreferenced. Counts come from the
-   `segments:` line of `cownfs-fsck s3://...`.
+   `segments:` line of `churnfs-fsck s3://...`.
 4. **Crash**: `kill -9` the owner 4 s into a `write`, start it again, verify
    the tree, and wait until no unreferenced segments are left.
-5. **Read replica**: start `cownfs-ro`, write a tree on the owner, and verify
+5. **Read replica**: start `churnfs-ro`, write a tree on the owner, and verify
    it through the replica (retried for up to 20 s).
-6. **Takeover and fencing**: start `cownfs-obj2` on the same volume with
+6. **Takeover and fencing**: start `churnfs-obj2` on the same volume with
    `--force-takeover`. `poke` the old owner so it attempts a commit; it must
    exit with status 3. Both trees are then verified through the new owner.
-7. Stop the new owner and run `cownfs-fsck` on the volume.
+7. Stop the new owner and run `churnfs-fsck` on the volume.
 
 Steps with `--cluster`:
 
@@ -244,7 +244,7 @@ Steps with `--cluster`:
    from inside its container (the port is on loopback).
    The standby must serve in under 6 s, the old owner must exit 0, and the
    trees and the ledger are verified on the new owner. `users` runs there too.
-7. **Invariants**: `cownfs-fsck` must pass and report the manifest log as OK,
+7. **Invariants**: `churnfs-fsck` must pass and report the manifest log as OK,
    and no segment may be left pending or unreferenced.
 
 Steps with `--namespace`:
@@ -262,11 +262,11 @@ Steps with `--namespace`:
 4. **Whole-cluster restart**: all nodes stop and start in reverse order. Both
    volumes come back with their trees.
 5. **Split**: a tree is written under `/a/proj`, then
-   `cownfs-mkfs ... vol3 --split-from vol1 --path /proj --junction c`. The
+   `churnfs-mkfs ... vol3 --split-from vol1 --path /proj --junction c`. The
    controller places `vol3` and `/c` holds the tree; `/a/proj` is unchanged.
 6. **etcd** (with `--etcd`): the manifests are in etcd and the bucket holds no
    manifest, namespace or controller objects.
-7. **Invariants**: `cownfs-fsck` passes on all three volumes with the log OK.
+7. **Invariants**: `churnfs-fsck` passes on all three volumes with the log OK.
 
 ## Running it locally
 
@@ -293,36 +293,36 @@ e2e/run.sh --namespace-only --etcd  # the same with the logs in etcd
 
 Flags combine: `e2e/run.sh --object --cluster --namespace --etcd` runs
 everything. Only one `run.sh` may run at a time, because they share the
-Compose project name `cownfs-e2e`. Each run starts with `down -v`, so a
+Compose project name `churnfs-e2e`. Each run starts with `down -v`, so a
 failed earlier run leaves nothing behind that matters.
 
 ### Manual testing in a client shell
 
 `e2e/client-shell.sh` opens a bash in a Linux kernel NFS client container
-with a server mounted at `/mnt/cownfs` (NFSv4.0, hard mount), the same way
+with a server mounted at `/mnt/churnfs` (NFSv4.0, hard mount), the same way
 the tests mount it. It starts the server's stack first if it is not
 running. Exiting the shell unmounts and removes the client container; the
 servers keep running.
 
 ```sh
-e2e/client-shell.sh                  # image-file server (cownfs)
-e2e/client-shell.sh cownfs-obj       # object volume on RustFS
-e2e/client-shell.sh cownfs-ro        # its read-only replica
+e2e/client-shell.sh                  # image-file server (churnfs)
+e2e/client-shell.sh churnfs-obj       # object volume on RustFS
+e2e/client-shell.sh churnfs-ro        # its read-only replica
 e2e/client-shell.sh node-1           # cluster volume: name the owner
 e2e/client-shell.sh ns-2 b           # namespace, starting in /b (a referral if ns-2 does not own it)
 e2e/client-shell.sh ns-1 -- ls -l a b   # run one command instead of a shell
 e2e/client-shell.sh --down           # stop everything and remove the volumes
 ```
 
-- **Two clients**: `COWNFS_CLIENT=client-b e2e/client-shell.sh ...` in a
+- **Two clients**: `CHURNFS_CLIENT=client-b e2e/client-shell.sh ...` in a
   second terminal, for cross-client checks.
 - **Mount options**: `MOUNT_OPTS=soft,timeo=20,retrans=1` makes calls fail
   instead of hang while you kill or partition a server.
 - **Cluster volume**: only the owner serves. The script says which node owns
   the volume if you name a standby.
-- **Namespace with etcd**: export `COWNFS_ETCD=http://etcd:2379
-  COWNFS_S3_CONDITIONAL=0` before the first call that starts `ns-*`.
-- **A new stack** uses the volume prefix `COWNFS_RUN=dev`; `--down` removes
+- **Namespace with etcd**: export `CHURNFS_ETCD=http://etcd:2379
+  CHURNFS_S3_CONDITIONAL=0` before the first call that starts `ns-*`.
+- **A new stack** uses the volume prefix `CHURNFS_RUN=dev`; `--down` removes
   it. A stack left by `run.sh --keep` is used as it is.
 - The client has `less`, `vi`, `strace` and `fio`. Server logs:
   `docker compose -f e2e/compose.yaml --profile ns logs -f ns-1`.
@@ -330,13 +330,13 @@ e2e/client-shell.sh --down           # stop everything and remove the volumes
 ### Keep a stack up and use it
 
 `--keep` leaves the containers running after the steps. The run prints its
-id (`run id: ...`); Compose needs the same `COWNFS_RUN` (and with `--etcd` the same
-`COWNFS_ETCD` and `COWNFS_S3_CONDITIONAL`) in later commands, or an `up`
+id (`run id: ...`); Compose needs the same `CHURNFS_RUN` (and with `--etcd` the same
+`CHURNFS_ETCD` and `CHURNFS_S3_CONDITIONAL`) in later commands, or an `up`
 recreates the nodes on a different prefix. Or read it back from a namespace node:
 
 ```sh
 cd e2e
-export COWNFS_RUN=$(docker compose --profile ns exec ns-1 sh -c 'echo ${COWNFS_CLUSTER##*-}')
+export CHURNFS_RUN=$(docker compose --profile ns exec ns-1 sh -c 'echo ${CHURNFS_CLUSTER##*-}')
 ```
 
 Ports on the host (image-file and RustFS only; the object, cluster and
@@ -344,38 +344,38 @@ namespace nodes are reached from the client containers):
 
 | Port | Service |
 |---|---|
-| 22049 | NFS on `cownfs` (`COWNFS_HOST_PORT`) |
-| 23049 | Metrics and `/healthz` on `cownfs` (`COWNFS_METRICS_PORT`); POST is refused. The other servers keep this port on loopback |
+| 22049 | NFS on `churnfs` (`CHURNFS_HOST_PORT`) |
+| 23049 | Metrics and `/healthz` on `churnfs` (`CHURNFS_METRICS_PORT`); POST is refused. The other servers keep this port on loopback |
 | 19000 | RustFS S3 API (`RUSTFS_HOST_PORT`), keys `minioadmin` / `minioadmin` |
 
-`COWNFS_SIZE` (default `1G`) sets the image size or the volume's logical size.
+`CHURNFS_SIZE` (default `1G`) sets the image size or the volume's logical size.
 
 Run a client mode against any server:
 
 ```sh
 docker compose --profile client run --rm client-a smoke
-docker compose --profile client run --rm --no-deps -e COWNFS_SERVER=ns-2 \
-    -e COWNFS_SUBDIR=b client-a write mytree
+docker compose --profile client run --rm --no-deps -e CHURNFS_SERVER=ns-2 \
+    -e CHURNFS_SUBDIR=b client-a write mytree
 ```
 
 Get a shell in a client with the namespace mounted (see also
 `client-shell.sh` above):
 
 ```sh
-docker compose --profile client run --rm --no-deps -e COWNFS_SERVER=ns-1 client-a shell
+docker compose --profile client run --rm --no-deps -e CHURNFS_SERVER=ns-1 client-a shell
 ```
 
 Start a namespace by hand, without `run.sh`:
 
 ```sh
 cd e2e
-export COWNFS_RUN=dev
+export CHURNFS_RUN=dev
 docker compose --profile client build
 docker compose --profile ns up -d --wait ns-1 ns-2 ns-3
 docker compose --profile ns logs -f ns-1 ns-2 ns-3     # "serving volume vol1 ..."
 ```
 
-Add `COWNFS_ETCD=http://etcd:2379 COWNFS_S3_CONDITIONAL=0` to the
+Add `CHURNFS_ETCD=http://etcd:2379 CHURNFS_S3_CONDITIONAL=0` to the
 environment before `up` for the etcd variant.
 
 Move a volume, see who owns it, split a directory off. Run one-off tools as
@@ -385,16 +385,16 @@ DNS name, so other nodes could refer clients to it instead of the node.
 ```sh
 docker compose --profile ns exec ns-1 curl -fsS -X POST \
     'http://127.0.0.1:3049/move?volume=vol2&to=ns-3'
-docker compose --profile ns run --rm --no-deps --entrypoint cownfs-fsck ns-init \
-    s3://cownfs-test/ns-$COWNFS_RUN/vol2                 # "manifest: ... owner=ns-3"
-docker compose --profile ns run --rm --no-deps --entrypoint cownfs-mkfs ns-init \
-    s3://cownfs-test/ns-$COWNFS_RUN/vol3 --split-from vol1 --path /proj --junction c
+docker compose --profile ns run --rm --no-deps --entrypoint churnfs-fsck ns-init \
+    s3://churnfs-test/ns-$CHURNFS_RUN/vol2                 # "manifest: ... owner=ns-3"
+docker compose --profile ns run --rm --no-deps --entrypoint churnfs-mkfs ns-init \
+    s3://churnfs-test/ns-$CHURNFS_RUN/vol3 --split-from vol1 --path /proj --junction c
 ```
 
 With etcd, list the logs:
 
 ```sh
-docker compose --profile ns exec etcd etcdctl get --prefix --keys-only cownfs/
+docker compose --profile ns exec etcd etcdctl get --prefix --keys-only churnfs/
 ```
 
 Planned move of a single cluster volume (profile `cluster`), on the owner:
@@ -411,8 +411,8 @@ docker compose --profile client --profile object --profile cluster --profile ns 
 ```
 
 This removes the containers and volumes, including the cached Cargo build
-used by `object-tests`. `docker image rm cownfs-e2e-server cownfs-e2e-client
-cownfs-e2e-builder` removes the images.
+used by `object-tests`. `docker image rm churnfs-e2e-server churnfs-e2e-client
+churnfs-e2e-builder` removes the images.
 
 ### When a step fails
 

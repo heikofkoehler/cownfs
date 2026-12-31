@@ -1,0 +1,1327 @@
+//! Block-backed node storage for the CoW B-tree.
+//!
+//! [`BlockArena`] implements [`NodeStore`] on top of 4 KiB disk blocks:
+//! nodes serialize to individual blocks with a self-checksummed header
+//! carrying the refcount and a generation counter, child links are
+//! `(block, generation)` [`NodeId`]s, and a write-back cache batches dirty
+//! nodes for the transaction commit.
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
+
+use crate::bitmap::Bitmap;
+use crate::block::BlockDevice;
+use crate::btree::{Node, NodeId, NodeStore};
+use crate::checksum::checksum;
+use crate::BLOCK_SIZE;
+
+/// Errors from the storage layer.
+#[derive(Debug)]
+pub enum StoreError {
+    Io(io::Error),
+    /// The device/bitmap has no free block.
+    NoSpace,
+    /// Checksum or format validation failed on `block`.
+    Corrupt {
+        block: u64,
+        what: &'static str,
+    },
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Io(e) => write!(f, "I/O error: {e}"),
+            StoreError::NoSpace => write!(f, "no space left on device"),
+            StoreError::Corrupt { block, what } => {
+                write!(f, "corrupt block {block}: {what}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StoreError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for StoreError {
+    fn from(e: io::Error) -> Self {
+        StoreError::Io(e)
+    }
+}
+
+/// Fixed-size value codec for B-tree keys and values stored in node blocks.
+pub trait BlockCodec: Sized {
+    const SIZE: usize;
+    fn encode(&self, out: &mut [u8]);
+    fn decode(raw: &[u8]) -> Self;
+}
+
+impl BlockCodec for u64 {
+    const SIZE: usize = 8;
+    fn encode(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_le_bytes());
+    }
+    fn decode(raw: &[u8]) -> Self {
+        u64::from_le_bytes(raw[..8].try_into().unwrap())
+    }
+}
+
+impl BlockCodec for u32 {
+    const SIZE: usize = 4;
+    fn encode(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_le_bytes());
+    }
+    fn decode(raw: &[u8]) -> Self {
+        u32::from_le_bytes(raw[..4].try_into().unwrap())
+    }
+}
+
+impl BlockCodec for u8 {
+    const SIZE: usize = 1;
+    fn encode(&self, out: &mut [u8]) {
+        out[0] = *self;
+    }
+    fn decode(raw: &[u8]) -> Self {
+        raw[0]
+    }
+}
+
+impl<const N: usize> BlockCodec for [u8; N] {
+    const SIZE: usize = N;
+    fn encode(&self, out: &mut [u8]) {
+        out.copy_from_slice(self);
+    }
+    fn decode(raw: &[u8]) -> Self {
+        raw[..N].try_into().unwrap()
+    }
+}
+
+/// Device + free-space bitmap shared by every tree of a filesystem.
+/// Each tree owns a [`BlockArena`] over the same `Shared`.
+pub struct Shared {
+    /// P4: the device behind an Arc so readers can do I/O without taking
+    /// the Shared mutex (positional pread/pwrite need no file-level lock).
+    /// Writers still take the Shared lock for bitmap/device atomicity.
+    /// A trait object: the same engine runs over a file, a fake object
+    /// store, or a real object store.
+    pub dev: Arc<dyn BlockDevice>,
+    /// S4: paged bitmap (bounded memory). Pages load on demand from the
+    /// active bitmap area; dirty pages flush on commit.
+    /// Allocator: the paged bitmap for file images, or the bump
+    /// allocator of an object volume.
+    pub space: crate::space::SpaceMap,
+    /// Blocks freed in the current (uncommitted) transaction ([0]) and the
+    /// previous transaction ([1]). R3 fix: two-generation deferred free.
+    ///
+    /// A block freed in generation N may still be referenced by generation
+    /// N-1 (the fallback after N commits). It is only marked free in the
+    /// bitmap when committing generation N+1, at which point N-1 is no longer
+    /// reachable as a fallback. This prevents premature reuse corrupting the
+    /// fallback generation.
+    ///
+    /// On `persist_bitmap` (for gen N+1): mark [1] (freed in N-1) as free,
+    /// move [0] (freed in N) to [1], clear [0].
+    pub pending_free: [Vec<u64>; 2],
+    /// Last generation used for each block (in-memory). When a block is
+    /// reallocated, the generation is bumped from this map (not just from
+    /// disk, which may have unflushed stale data). Prevents stale NodeId
+    /// aliasing across free/reallocate cycles.
+    pub last_gen: HashMap<u64, u32>,
+    /// Armed deterministic crash point (P7). Checked at commit boundaries.
+    pub fault_point: Option<crate::engine::FaultPoint>,
+}
+
+impl Shared {
+    /// The free-space bitmap. Only file images have one; the callers
+    /// are the bitmap persistence, open and check paths, which object
+    /// volumes do not take.
+    pub fn bitmap(&mut self) -> &mut crate::bitmap::PagedBitmap {
+        self.space
+            .bitmap_mut()
+            .expect("bitmap path taken on a volume without a bitmap")
+    }
+}
+
+/// Number of blocks needed to persist a bitmap of `nbits` bits starting at
+/// `start` — i.e. the bitmap occupies `[start, start + blocks)`.
+pub fn bitmap_blocks_for(nbits: u64) -> u64 {
+    crate::bitmap::blocks_needed(nbits)
+}
+
+/// Persist the bitmap to `[start, start + blocks)`.
+pub fn write_bitmap(
+    dev: &dyn BlockDevice,
+    bitmap: &Bitmap,
+    start: u64,
+    blocks: u64,
+) -> io::Result<()> {
+    let bytes = bitmap.to_bytes();
+    let mut blk = [0u8; BLOCK_SIZE];
+    for i in 0..blocks {
+        blk.fill(0);
+        let off = i as usize * BLOCK_SIZE;
+        let end = ((i + 1) as usize * BLOCK_SIZE).min(bytes.len());
+        if off < bytes.len() {
+            blk[..end - off].copy_from_slice(&bytes[off..end]);
+        }
+        dev.write_block(start + i, &blk)?;
+    }
+    Ok(())
+}
+
+/// Load the bitmap from `[start, start + blocks)`.
+pub fn read_bitmap(
+    dev: &dyn BlockDevice,
+    nbits: u64,
+    start: u64,
+    blocks: u64,
+) -> io::Result<Bitmap> {
+    let mut bytes = Vec::with_capacity(blocks as usize * BLOCK_SIZE);
+    let mut blk = [0u8; BLOCK_SIZE];
+    for i in 0..blocks {
+        dev.read_block(start + i, &mut blk)?;
+        bytes.extend_from_slice(&blk);
+    }
+    Ok(Bitmap::from_bytes(nbits, &bytes))
+}
+
+// ---------------------------------------------------------------------------
+// Node block format (4096 bytes):
+//   [0..2]   magic u16 = 0xB72E
+//   [2]      flags: bit 0 = leaf
+//   [3]      reserved
+//   [4..8]   refcount u32
+//   [8..12]  generation u32 (bumped every time the block is reused)
+//   [12..16] key count u32
+//   [16..24] checksum u64 (CRC32C over the block with this field zeroed)
+//   [24..32] reserved
+//   [32..]   entries:
+//     leaf:     [key][val] * count
+//     internal: ([child blk u64][child gen u32][pad u32][key][val]) * count
+//               + [child blk u64][child gen u32][pad u32]
+// ---------------------------------------------------------------------------
+
+const NODE_MAGIC: u16 = 0xB72E;
+const NODE_HDR: usize = 32;
+const CHILD_SIZE: usize = 16; // blk u64 + gen u32 + pad u32
+
+/// Maximum keys per node for the given key/value sizes.
+pub fn max_keys_per_node(ksize: usize, vsize: usize) -> usize {
+    (BLOCK_SIZE - NODE_HDR - CHILD_SIZE) / (ksize + vsize + CHILD_SIZE)
+}
+
+fn encode_node<K: BlockCodec, V: BlockCodec>(node: &Node<K, V>, gen: u32) -> [u8; BLOCK_SIZE] {
+    let mut buf = [0u8; BLOCK_SIZE];
+    buf[0..2].copy_from_slice(&NODE_MAGIC.to_le_bytes());
+    buf[2] = if node.is_leaf() { 1 } else { 0 };
+    buf[4..8].copy_from_slice(&node.refcount.to_le_bytes());
+    buf[8..12].copy_from_slice(&gen.to_le_bytes());
+    buf[12..16].copy_from_slice(&(node.keys.len() as u32).to_le_bytes());
+    let mut pos = NODE_HDR;
+    let put_child = |buf: &mut [u8; BLOCK_SIZE], pos: &mut usize, c: NodeId| {
+        buf[*pos..*pos + 8].copy_from_slice(&c.idx.to_le_bytes());
+        *pos += 8;
+        buf[*pos..*pos + 4].copy_from_slice(&c.gen.to_le_bytes());
+        *pos += 8; // gen + pad
+    };
+    if node.is_leaf() {
+        for (k, v) in node.keys.iter().zip(node.vals.iter()) {
+            k.encode(&mut buf[pos..pos + K::SIZE]);
+            pos += K::SIZE;
+            v.encode(&mut buf[pos..pos + V::SIZE]);
+            pos += V::SIZE;
+        }
+    } else {
+        for (i, (k, v)) in node.keys.iter().zip(node.vals.iter()).enumerate() {
+            put_child(&mut buf, &mut pos, node.children[i]);
+            k.encode(&mut buf[pos..pos + K::SIZE]);
+            pos += K::SIZE;
+            v.encode(&mut buf[pos..pos + V::SIZE]);
+            pos += V::SIZE;
+        }
+        put_child(&mut buf, &mut pos, *node.children.last().unwrap());
+    }
+    debug_assert!(pos <= BLOCK_SIZE, "node overflows block");
+    let sum = checksum(&buf);
+    buf[16..24].copy_from_slice(&sum.to_le_bytes());
+    buf
+}
+
+fn decode_node<K: BlockCodec, V: BlockCodec>(
+    block: u64,
+    buf: &[u8; BLOCK_SIZE],
+) -> Result<(Node<K, V>, u32), StoreError> {
+    let corrupt = |what: &'static str| StoreError::Corrupt { block, what };
+    if u16::from_le_bytes([buf[0], buf[1]]) != NODE_MAGIC {
+        return Err(corrupt("bad node magic"));
+    }
+    let stored = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+    let mut tmp = *buf;
+    tmp[16..24].fill(0);
+    if checksum(&tmp) != stored {
+        return Err(corrupt("node checksum mismatch"));
+    }
+    let leaf = buf[2] == 1;
+    let refcount = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+    let gen = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+    let count = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
+    let mut pos = NODE_HDR;
+    let mut keys = Vec::with_capacity(count);
+    let mut vals = Vec::with_capacity(count);
+    let mut children = Vec::new();
+    let get_child = |buf: &[u8; BLOCK_SIZE], pos: &mut usize| {
+        let blk = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+        let gen = u32::from_le_bytes(buf[*pos + 8..*pos + 12].try_into().unwrap());
+        *pos += CHILD_SIZE;
+        NodeId { idx: blk, gen }
+    };
+    // Bound the entry region to detect truncated garbage.
+    let end_limit = BLOCK_SIZE;
+    for _ in 0..count {
+        if !leaf {
+            if pos + CHILD_SIZE > end_limit {
+                return Err(corrupt("child pointer past end of block"));
+            }
+            children.push(get_child(buf, &mut pos));
+        }
+        if pos + K::SIZE + V::SIZE > end_limit {
+            return Err(corrupt("entry past end of block"));
+        }
+        keys.push(K::decode(&buf[pos..pos + K::SIZE]));
+        pos += K::SIZE;
+        vals.push(V::decode(&buf[pos..pos + V::SIZE]));
+        pos += V::SIZE;
+    }
+    if !leaf {
+        if pos + CHILD_SIZE > end_limit {
+            return Err(corrupt("final child past end of block"));
+        }
+        children.push(get_child(buf, &mut pos));
+    }
+    Ok((
+        Node {
+            keys,
+            vals,
+            children,
+            refcount,
+        },
+        gen,
+    ))
+}
+
+struct CacheEntry<K, V> {
+    node: Arc<Node<K, V>>,
+    gen: u32,
+    dirty: bool,
+    /// True once the entry's block belongs to the last committed
+    /// generation. Frozen blocks are never rewritten in place (their
+    /// keys/children are still reachable from the committed roots);
+    /// mutation goes through copy-on-write. Set on disk load and by
+    /// `flush` (which runs at commit).
+    frozen: bool,
+    /// Time of the last use ([`BlockArena::tick`]).
+    used: AtomicU64,
+}
+
+/// Cached nodes by block index.
+type Cache<K, V> = HashMap<u64, CacheEntry<K, V>>;
+
+/// Block-backed [`NodeStore`]: nodes live in 4 KiB blocks, cached in memory
+/// and written back on [`flush`](NodeStore::flush).
+pub struct BlockArena<K, V> {
+    shared: Arc<Mutex<Shared>>,
+    /// P4: direct device handle for cache-miss reads, bypassing the
+    /// Shared mutex. Cloned from `shared` at construction.
+    dev: Arc<dyn BlockDevice>,
+    /// Node cache with interior mutability: `get(&self)` takes a read lock
+    /// (parallel readers), `with_mut` takes a write lock. Cache-miss I/O
+    /// is done without holding the lock.
+    cache: RwLock<Cache<K, V>>,
+    /// Counts uses of cached nodes; the node with the lowest stamp is the
+    /// least recently used one.
+    clock: AtomicU64,
+    /// Blocks currently allocated to this arena's nodes (leak-check aid).
+    alloc_count: AtomicU64,
+    /// Authoritative refcounts, keyed by block index; a node without an
+    /// entry has refcount 1. The value encoded in a node's block is only
+    /// the count at flush time and is not used on load. Committed (frozen)
+    /// nodes are never rewritten, so a refcount change on one (a snapshot
+    /// pin, or a CoW copy sharing it) exists only in memory. Keeping it here
+    /// rather than only in the cache entry means eviction cannot lose it;
+    /// `lock_loaded` re-applies it on every load. Rebuilt on open by
+    /// [`BlockArena::rebuild_refcounts`] (on-disk values are stale).
+    rc_override: Mutex<HashMap<u64, u32>>,
+    /// Counts changes to the nodes and their refcounts, so that the
+    /// engine can tell whether a failed operation changed anything.
+    /// Loading, evicting and flushing nodes are not changes.
+    changes: AtomicU64,
+    /// Cached nodes to aim for ([`MAX_CACHE_NODES`]; tests lower it).
+    cache_cap: AtomicUsize,
+}
+
+/// Maximum cached nodes per arena (A5: bounds memory; ~40 MiB for 10k nodes).
+const MAX_CACHE_NODES: usize = 10_000;
+
+impl<K, V> BlockArena<K, V> {
+    /// Create an arena over `shared`. `t` is the tree's minimum degree;
+    /// panics in debug builds when `2t-1` keys cannot fit in a block.
+    pub fn new(shared: Arc<Mutex<Shared>>, t: usize) -> Self
+    where
+        K: BlockCodec,
+        V: BlockCodec,
+    {
+        debug_assert!(
+            2 * t - 1 <= max_keys_per_node(K::SIZE, V::SIZE),
+            "degree {t} does not fit: max {}",
+            max_keys_per_node(K::SIZE, V::SIZE)
+        );
+        let dev = shared.lock().unwrap().dev.clone();
+        BlockArena {
+            shared,
+            dev,
+            cache: RwLock::new(HashMap::new()),
+            clock: AtomicU64::new(0),
+            alloc_count: AtomicU64::new(0),
+            rc_override: Mutex::new(HashMap::new()),
+            changes: AtomicU64::new(0),
+            cache_cap: AtomicUsize::new(MAX_CACHE_NODES),
+        }
+    }
+
+    /// See the field.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
+    }
+
+    fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_cache_cap(&self, n: usize) {
+        self.cache_cap.store(n, Ordering::Relaxed);
+        self.evict_to_cap(&mut self.cache.write().unwrap());
+    }
+
+    /// Make room for one more node by evicting the least recently used clean
+    /// ones. If all nodes are dirty the cache grows; the next flush cleans
+    /// them.
+    fn evict_to_cap(&self, cache: &mut Cache<K, V>) {
+        let cap = self.cache_cap.load(Ordering::Relaxed);
+        if cache.len() < cap {
+            return;
+        }
+        // Evict a few more than needed, so that not every miss has to scan
+        // the cache.
+        let want = cache.len() - cap + 1 + cap / 16;
+        let mut clean: Vec<(u64, u64)> = cache
+            .iter()
+            .filter(|(_, e)| !e.dirty)
+            .map(|(idx, e)| (e.used.load(Ordering::Relaxed), *idx))
+            .collect();
+        if want < clean.len() {
+            clean.select_nth_unstable(want - 1);
+            clean.truncate(want);
+        }
+        for (_, idx) in clean {
+            cache.remove(&idx);
+        }
+    }
+
+    /// The stamp for a use of a cached node.
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Record `rc` as the authoritative refcount of `block` (0 = freed).
+    fn set_rc_override(&self, block: u64, rc: u32) {
+        let mut ov = self.rc_override.lock().unwrap();
+        if rc == 0 {
+            ov.remove(&block);
+        } else {
+            ov.insert(block, rc);
+        }
+    }
+
+    /// Allocate a fresh empty root and return the arena in an `Arc`.
+    pub fn new_tree(shared: Arc<Mutex<Shared>>, t: usize) -> Result<(Arc<Self>, NodeId), StoreError>
+    where
+        K: BlockCodec + Ord + Clone,
+        V: BlockCodec + Clone,
+    {
+        let arena = Self::new(shared, t);
+        let root = arena.alloc(Node::leaf())?;
+        Ok((Arc::new(arena), root))
+    }
+
+    /// Check that the cached node `e` is the one `id` names, and record a use.
+    /// The generation matters on cache hits too: the block may have been
+    /// freed and reallocated since `id` was issued, in which case the cached
+    /// entry belongs to a different node generation.
+    fn use_entry(&self, id: NodeId, e: &CacheEntry<K, V>) -> Result<(), StoreError> {
+        if e.gen != id.gen {
+            return Err(StoreError::Corrupt {
+                block: id.idx,
+                what: "stale NodeId generation",
+            });
+        }
+        e.used.store(self.tick(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Read a node from disk (verifying magic/checksum/generation).
+    fn read_node(&self, id: NodeId) -> Result<Node<K, V>, StoreError>
+    where
+        K: BlockCodec,
+        V: BlockCodec,
+    {
+        // P4: cache-miss I/O goes straight to the device, bypassing the
+        // Shared mutex.
+        let mut buf = [0u8; BLOCK_SIZE];
+        self.dev.read_block(id.idx, &mut buf)?;
+        let (node, gen) = decode_node::<K, V>(id.idx, &buf)?;
+        // A stale id (wrong generation) means a use-after-free bug: the
+        // block was recycled for another node. R4: return Corrupt instead
+        // of panicking (like a checksum failure).
+        if gen != id.gen {
+            return Err(StoreError::Corrupt {
+                block: id.idx,
+                what: "stale NodeId generation",
+            });
+        }
+        Ok(node)
+    }
+
+    /// The write-locked cache with node `id` in it, loaded from disk on a
+    /// miss. The caller must use the node under this same guard: once the
+    /// lock is released, another reader's miss may evict it.
+    /// Cache-miss I/O is done without holding the cache lock, so parallel
+    /// readers are not blocked by a miss.
+    fn lock_loaded(&self, id: NodeId) -> Result<RwLockWriteGuard<'_, Cache<K, V>>, StoreError>
+    where
+        K: BlockCodec,
+        V: BlockCodec,
+    {
+        let mut cache = self.cache.write().unwrap();
+        if !cache.contains_key(&id.idx) {
+            drop(cache);
+            let mut node = self.read_node(id)?;
+            cache = self.cache.write().unwrap();
+            // Re-check for a racing loader.
+            if !cache.contains_key(&id.idx) {
+                // Ignore the on-disk refcount: it is whatever the count was
+                // when the block was flushed. In particular a node flushed
+                // while shared with a snapshot says 2 even after the snapshot
+                // is gone, and trusting that after a reopen leaks the node on
+                // its next CoW. Every shared node has an entry in
+                // `rc_override`; the rest have exactly one owner.
+                // Lock order: cache, then rc_override (as in dec_ref).
+                node.refcount = self
+                    .rc_override
+                    .lock()
+                    .unwrap()
+                    .get(&id.idx)
+                    .copied()
+                    .unwrap_or(1);
+                // A5: LRU eviction if cache is full. Before the insert, so
+                // the new node is not evicted itself.
+                self.evict_to_cap(&mut cache);
+                cache.insert(
+                    id.idx,
+                    CacheEntry {
+                        node: Arc::new(node),
+                        gen: id.gen,
+                        dirty: false,
+                        frozen: true,
+                        used: AtomicU64::new(0), // set below
+                    },
+                );
+            }
+        }
+        self.use_entry(id, &cache[&id.idx])?;
+        Ok(cache)
+    }
+
+    /// The node `id` and whether it is frozen. A hit takes only the cache
+    /// read lock. The node is cloned out before the lock is released, so
+    /// the reader keeps it even if it is evicted right after.
+    fn load(&self, id: NodeId) -> Result<(Arc<Node<K, V>>, bool), StoreError>
+    where
+        K: BlockCodec,
+        V: BlockCodec,
+    {
+        {
+            let cache = self.cache.read().unwrap();
+            if let Some(e) = cache.get(&id.idx) {
+                self.use_entry(id, e)?;
+                return Ok((Arc::clone(&e.node), e.frozen));
+            }
+        }
+        let cache = self.lock_loaded(id)?;
+        let e = &cache[&id.idx];
+        Ok((Arc::clone(&e.node), e.frozen))
+    }
+
+    fn free_block(&self, block: u64) {
+        self.cache.write().unwrap().remove(&block);
+        self.set_rc_override(block, 0);
+        // Deferred: the bit is cleared at commit, after the new bitmap
+        // area is written. See `Shared::pending_free`.
+        self.shared.lock().unwrap().pending_free[0].push(block);
+        self.alloc_count.fetch_sub(1, Ordering::Relaxed);
+    }
+    /// Seed the live-node count after opening an existing image. The arena
+    /// starts empty; the nodes already on disk must be counted (via a
+    /// reachability walk) or the first `take`/`free_block` after reopen
+    /// underflows the counter and panics.
+    pub fn set_live(&self, n: usize) {
+        self.alloc_count.store(n as u64, Ordering::Relaxed);
+    }
+
+    /// Recompute every refcount from the graph reachable from `roots` and
+    /// return the number of distinct nodes (as [`Self::reachable_multi`]).
+    ///
+    /// Each entry of `roots` is one owning reference (the live tree's root,
+    /// each snapshot record's pinned root; list a node once per holder).
+    /// A node's refcount is the number of such holders plus the number of
+    /// reachable parent nodes linking to it. Values encoded on disk can be
+    /// stale for committed nodes (see `rc_override`), so this must run on
+    /// open whenever nodes may be shared, i.e. whenever snapshots exist.
+    pub fn rebuild_refcounts(&self, roots: &[NodeId]) -> Result<usize, StoreError>
+    where
+        K: BlockCodec + Clone,
+        V: BlockCodec + Clone,
+    {
+        let mut counts: HashMap<u64, u32> = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = Vec::new();
+        for r in roots {
+            *counts.entry(r.idx).or_insert(0) += 1;
+            stack.push(*r);
+        }
+        while let Some(id) = stack.pop() {
+            if !seen.insert((id.idx, id.gen)) {
+                continue;
+            }
+            let children = self.get(id)?.children.clone();
+            for c in children {
+                *counts.entry(c.idx).or_insert(0) += 1;
+                stack.push(c);
+            }
+        }
+        // Keep only counts that differ from what each node carries now, and
+        // fix up cached copies so `get` reports the corrected value.
+        // Lock order: cache, then rc_override (as in dec_ref).
+        let mut cache = self.cache.write().unwrap();
+        let mut ov = self.rc_override.lock().unwrap();
+        ov.clear();
+        for (idx, rc) in counts {
+            match cache.get_mut(&idx) {
+                Some(e) if e.node.refcount == rc => {}
+                Some(e) => {
+                    Arc::make_mut(&mut e.node).refcount = rc;
+                    ov.insert(idx, rc);
+                }
+                // Evicted during the walk: record it; applied on reload.
+                None => {
+                    ov.insert(idx, rc);
+                }
+            }
+        }
+        Ok(seen.len())
+    }
+
+    /// Refcount overrides currently held (tests / diagnostics).
+    pub fn rc_override_len(&self) -> usize {
+        self.rc_override.lock().unwrap().len()
+    }
+
+    /// Nodes reachable from any of `roots`, counted once (union).
+    /// Snapshot records pin tree roots that are no longer reachable from
+    /// the live trees (e.g. a root the live tree CoW-cloned away from
+    /// after the snapshot was taken); those blocks are allocated and must
+    /// be seeded, or releasing the snapshot later underflows the counter.
+    pub fn reachable_multi(&self, roots: &[NodeId]) -> Result<usize, StoreError>
+    where
+        K: BlockCodec + Clone,
+        V: BlockCodec + Clone,
+    {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack: Vec<NodeId> = roots.to_vec();
+        while let Some(id) = stack.pop() {
+            if !seen.insert((id.idx, id.gen)) {
+                continue;
+            }
+            // Clone child ids (Arc derefs to Node).
+            let children = self.get(id)?.children.clone();
+            stack.extend(children);
+        }
+        Ok(seen.len())
+    }
+
+    /// T1/deadlock fix: Two-phase flush to avoid AB-BA deadlock.
+    ///
+    /// Phase 1 (prepare): Encodes dirty nodes and returns (block, data)
+    /// pairs. Does NOT do I/O. Takes a read lock on the cache.
+    pub fn prepare_flush(&self) -> Vec<(u64, crate::Block)>
+    where
+        K: BlockCodec,
+        V: BlockCodec,
+    {
+        let cache = self.cache.read().unwrap();
+        let dirty: Vec<u64> = cache
+            .iter()
+            .filter(|(_, e)| e.dirty)
+            .map(|(b, _)| *b)
+            .collect();
+        let mut out = Vec::with_capacity(dirty.len());
+        for block in dirty {
+            if let Some(e) = cache.get(&block) {
+                let buf = encode_node(&e.node, e.gen);
+                out.push((block, buf));
+            }
+        }
+        out
+    }
+
+    /// Phase 2 (I/O): Write prepared blocks to device.
+    /// Called WITHOUT the arena lock held (to avoid deadlock).
+    /// Takes &self (shared is interior-mutable via Mutex).
+    pub fn flush_io(&self, blocks: &[(u64, crate::Block)]) -> Result<(), StoreError>
+    where
+        K: BlockCodec,
+        V: BlockCodec,
+    {
+        // Batch through write_many so devices that can parallelize
+        // (object stores) do; FileDevice's default loops write_block.
+        self.shared
+            .lock()
+            .unwrap()
+            .dev
+            .write_many(blocks)
+            .map_err(StoreError::Io)?;
+        Ok(())
+    }
+
+    /// Phase 3 (finish): Mark blocks clean and freeze cache.
+    /// Takes a write lock on the cache.
+    pub fn finish_flush(&self, blocks: &[u64]) {
+        let mut cache = self.cache.write().unwrap();
+        for block in blocks {
+            if let Some(e) = cache.get_mut(block) {
+                e.dirty = false;
+            }
+        }
+        for e in cache.values_mut() {
+            e.frozen = true;
+        }
+    }
+
+    /// Clone the shared Arc (for two-phase flush without holding arena lock).
+    pub fn shared_clone(&self) -> std::sync::Arc<std::sync::Mutex<Shared>> {
+        self.shared.clone()
+    }
+}
+
+impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockArena<K, V> {
+    fn get(&self, id: NodeId) -> Result<Arc<Node<K, V>>, StoreError> {
+        Ok(self.load(id)?.0)
+    }
+
+    fn with_mut<R>(
+        &self,
+        id: NodeId,
+        f: impl FnOnce(&mut Node<K, V>) -> R,
+    ) -> Result<R, StoreError> {
+        let mut cache = self.lock_loaded(id)?;
+        let e = cache.get_mut(&id.idx).expect("loaded above");
+        if e.frozen {
+            // Committed nodes must never be rewritten in place: the caller
+            // (ensure_unique) must copy-on-write instead. This is a
+            // programmer error, like a stale id.
+            return Err(StoreError::Corrupt {
+                block: id.idx,
+                what: "mutation of frozen (committed) node",
+            });
+        }
+        // Arc::make_mut clones if the node is shared (e.g. a reader holds
+        // an Arc from get); the clone goes into the slot, the reader's
+        // Arc is unaffected. ensure_unique guarantees the common case
+        // (unshared) mutates in place.
+        let node = Arc::make_mut(&mut e.node);
+        self.changed();
+        let result = f(node);
+        e.dirty = true;
+        Ok(result)
+    }
+
+    fn is_committed(&self, id: NodeId) -> Result<bool, StoreError> {
+        Ok(self.load(id)?.1)
+    }
+
+    fn alloc(&self, node: Node<K, V>) -> Result<NodeId, StoreError> {
+        debug_assert_eq!(node.refcount, 1);
+        let (block, gen) = {
+            let mut shared = self.shared.lock().unwrap();
+            let block = shared
+                .space
+                .alloc()
+                .map_err(StoreError::Io)?
+                .ok_or(StoreError::NoSpace)?;
+            self.changed();
+            // Generation: bump from the in-memory last_gen (authoritative for
+            // unflushed blocks) or from disk (for blocks not in memory).
+            // This prevents stale NodeId aliasing when a block is freed and
+            // reallocated before the free is flushed to disk.
+            // Object volumes never reuse a block number, so there is no
+            // older node on disk to outrun (and reading would cost a GET).
+            let disk_gen = if shared.space.bump().is_some() {
+                0
+            } else {
+                let mut buf = [0u8; BLOCK_SIZE];
+                let _ = self.dev.read_block(block, &mut buf);
+                if u16::from_le_bytes([buf[0], buf[1]]) == NODE_MAGIC {
+                    u32::from_le_bytes(buf[8..12].try_into().unwrap())
+                } else {
+                    0
+                }
+            };
+            let mem_gen = shared.last_gen.get(&block).copied().unwrap_or(0);
+            let gen = disk_gen.max(mem_gen).wrapping_add(1);
+            shared.last_gen.insert(block, gen);
+            (block, gen)
+        };
+        // A reused block starts with the new node's refcount (1).
+        self.set_rc_override(block, 0);
+        {
+            let mut cache = self.cache.write().unwrap();
+            // Evict if full (same policy as lock_loaded).
+            self.evict_to_cap(&mut cache);
+            cache.insert(
+                block,
+                CacheEntry {
+                    node: Arc::new(node),
+                    gen,
+                    dirty: true, // so eviction skips it until flushed
+                    frozen: false,
+                    used: AtomicU64::new(self.tick()),
+                },
+            );
+        }
+        self.alloc_count.fetch_add(1, Ordering::Relaxed);
+        Ok(NodeId { idx: block, gen })
+    }
+
+    fn take(&self, id: NodeId) -> Result<Node<K, V>, StoreError> {
+        let mut cache = self.lock_loaded(id)?;
+        debug_assert_eq!(cache[&id.idx].node.refcount, 1, "take of shared node");
+        let entry = cache.remove(&id.idx).expect("loaded above");
+        self.changed();
+        drop(cache);
+        self.set_rc_override(id.idx, 0);
+        self.shared.lock().unwrap().pending_free[0].push(id.idx);
+        self.alloc_count.fetch_sub(1, Ordering::Relaxed);
+        // Caller owns the only reference (debug_asserted above).
+        Ok(Arc::try_unwrap(entry.node).unwrap_or_else(|a| (*a).clone()))
+    }
+
+    fn inc_ref(&self, id: NodeId) -> Result<(), StoreError> {
+        let mut cache = self.lock_loaded(id)?;
+        let e = cache.get_mut(&id.idx).expect("loaded above");
+        // Frozen nodes can have their refcount adjusted without a rewrite
+        // (CoW forbids rewriting committed blocks); `rc_override` keeps the
+        // new value authoritative across cache eviction.
+        let node = Arc::make_mut(&mut e.node);
+        node.refcount += 1;
+        self.changed();
+        // Before the cache is unlocked: a reload must see the new value.
+        self.set_rc_override(id.idx, node.refcount);
+        Ok(())
+    }
+
+    fn dec_ref(&self, id: NodeId) -> Result<(), StoreError> {
+        // Iterative post-order release.
+        let mut stack = vec![id];
+        while let Some(nid) = stack.pop() {
+            // Decrement; if it hits zero, extract children (without holding
+            // the lock across the recursive frees below).
+            let children = {
+                let mut cache = self.lock_loaded(nid)?;
+                let e = cache.get_mut(&nid.idx).expect("loaded above");
+                let node = Arc::make_mut(&mut e.node);
+                node.refcount -= 1;
+                self.changed();
+                if node.refcount == 0 {
+                    Some(node.children.clone())
+                } else {
+                    // Freed nodes drop their override in free_block.
+                    self.set_rc_override(nid.idx, node.refcount);
+                    None
+                }
+            };
+            if let Some(children) = children {
+                // Queue children before freeing (their blocks are untouched).
+                stack.extend(children.iter().copied());
+                self.free_block(nid.idx);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<bool, StoreError> {
+        // T1/deadlock fix: Do NOT hold the cache lock while doing I/O.
+        // Collect dirty data first, then do I/O without the lock,
+        // then re-acquire to mark clean.
+        let prepared = self.prepare_flush();
+        if prepared.is_empty() {
+            return Ok(false);
+        }
+        // Do the I/O without holding the cache lock. The device handle
+        // (self.dev) does not require the cache lock.
+        for (block, buf) in &prepared {
+            self.dev.write_block(*block, buf)?;
+        }
+        self.finish_flush(&prepared.iter().map(|(b, _)| *b).collect::<Vec<_>>());
+        Ok(true)
+    }
+
+    /// Prepare flush: encode dirty nodes, return (block, data) pairs.
+    /// Caller must NOT hold the cache lock during the subsequent I/O.
+    fn prepare_flush(&self) -> Vec<(u64, [u8; BLOCK_SIZE])> {
+        let cache = self.cache.read().unwrap();
+        let dirty: Vec<u64> = cache
+            .iter()
+            .filter(|(_, e)| e.dirty)
+            .map(|(b, _)| *b)
+            .collect();
+        let mut out = Vec::with_capacity(dirty.len());
+        for block in dirty {
+            let e = &cache[&block];
+            let buf = encode_node(&e.node, e.gen);
+            out.push((block, buf));
+        }
+        out
+    }
+
+    /// Finish flush: mark blocks clean and freeze the cache.
+    fn finish_flush(&self, blocks: &[u64]) {
+        let mut cache = self.cache.write().unwrap();
+        for block in blocks {
+            if let Some(e) = cache.get_mut(block) {
+                e.dirty = false;
+            }
+        }
+        for e in cache.values_mut() {
+            e.frozen = true;
+        }
+    }
+
+    fn shared_arc(&self) -> Option<std::sync::Arc<std::sync::Mutex<Shared>>> {
+        Some(self.shared.clone())
+    }
+
+    fn live(&self) -> usize {
+        self.alloc_count.load(Ordering::Relaxed) as usize
+    }
+
+    fn reachable(&self, root: NodeId) -> Result<usize, StoreError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !seen.insert((id.idx, id.gen)) {
+                continue;
+            }
+            // Clone child ids (Arc derefs to Node).
+            let children = self.get(id)?.children.clone();
+            stack.extend(children);
+        }
+        Ok(seen.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::FileDevice;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Throwaway device + bitmap for store tests. File is removed on drop.
+    pub struct TestDevice {
+        pub shared: Arc<Mutex<Shared>>,
+        path: std::path::PathBuf,
+    }
+
+    impl TestDevice {
+        pub fn new(blocks: u64) -> Self {
+            let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "churnfs-store-test-{}-{}.img",
+                std::process::id(),
+                n
+            ));
+            let dev = FileDevice::create(&path, blocks).unwrap();
+            let dev: Arc<dyn BlockDevice> = Arc::new(dev);
+            let bblocks = bitmap_blocks_for(blocks);
+            let mut bitmap =
+                crate::bitmap::PagedBitmap::new(blocks, bblocks).with_device(Arc::clone(&dev), 1);
+            bitmap.set(0).unwrap(); // reserved
+                                    // Reserve the bitmap blocks themselves.
+            for b in 1..1 + bblocks {
+                bitmap.set(b).unwrap();
+            }
+            bitmap.flush_dirty().unwrap();
+            bitmap.mark_all_clean();
+            TestDevice {
+                shared: Arc::new(Mutex::new(Shared {
+                    dev: Arc::clone(&dev),
+                    space: crate::space::SpaceMap::Bitmap(bitmap),
+                    pending_free: [Vec::new(), Vec::new()],
+                    last_gen: HashMap::new(),
+                    fault_point: None,
+                })),
+                path,
+            }
+        }
+
+        pub fn arena<K: BlockCodec + Ord + Clone, V: BlockCodec + Clone>(
+            &self,
+            t: usize,
+        ) -> Arc<BlockArena<K, V>> {
+            Arc::new(BlockArena::new(Arc::clone(&self.shared), t))
+        }
+    }
+
+    impl Drop for TestDevice {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn node_roundtrip() {
+        let node = Node {
+            keys: vec![7u64, 42u64],
+            vals: vec![70u64, 420u64],
+            children: vec![
+                NodeId { idx: 11, gen: 3 },
+                NodeId { idx: 12, gen: 1 },
+                NodeId { idx: 13, gen: 9 },
+            ],
+            refcount: 2,
+        };
+        let buf = encode_node(&node, 5);
+        let (back, gen) = decode_node::<u64, u64>(99, &buf).unwrap();
+        assert_eq!(gen, 5);
+        assert_eq!(back.keys, node.keys);
+        assert_eq!(back.vals, node.vals);
+        assert_eq!(back.children, node.children);
+        assert_eq!(back.refcount, 2);
+
+        // Corruption is detected.
+        let mut bad = buf;
+        bad[100] ^= 0xff;
+        assert!(matches!(
+            decode_node::<u64, u64>(99, &bad),
+            Err(StoreError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn arena_alloc_get_persists() {
+        let td = TestDevice::new(256);
+        let arena = td.arena::<u64, u64>(4);
+        let a = Arc::clone(&arena);
+        let id = a.alloc(Node::leaf()).unwrap();
+        a.with_mut(id, |n| n.keys.push(1)).unwrap();
+        a.with_mut(id, |n| n.vals.push(2)).unwrap();
+        a.flush().unwrap();
+        drop(a);
+
+        // Re-read through a fresh arena over the same device: the node must
+        // come back from disk with its refcount.
+        let arena2 = td.arena::<u64, u64>(4);
+        let b = Arc::clone(&arena2);
+        let n = b.get(id).unwrap();
+        assert_eq!(n.keys, vec![1u64]);
+        assert_eq!(n.refcount, 1);
+    }
+
+    /// A node split that finds no space must not lose the entries it was
+    /// about to move.
+    #[test]
+    fn no_space_in_a_split_loses_nothing() {
+        for blocks in 4..24 {
+            let td = TestDevice::new(blocks);
+            let arena = td.arena::<u64, u64>(2);
+            let root = arena.alloc(Node::leaf()).unwrap();
+            let mut t = crate::btree::BTree::<u64, u64, _, 2>::open(arena, root, 0);
+            let mut n = 0u64;
+            let e = loop {
+                match t.insert(n, n * 10) {
+                    Ok(_) => n += 1,
+                    Err(e) => break e,
+                }
+            };
+            assert!(matches!(e, StoreError::NoSpace), "{e:?}");
+            t.verify().unwrap();
+            let want: Vec<_> = (0..n).map(|k| (k, k * 10)).collect();
+            assert_eq!(t.to_sorted_vec().unwrap(), want, "{blocks} blocks");
+        }
+    }
+
+    /// A refcount bump on a committed node (a snapshot pin) is never
+    /// written to its block; it must survive cache eviction.
+    #[test]
+    fn rc_on_frozen_node_survives_eviction() {
+        let td = TestDevice::new(256);
+        let a = td.arena::<u64, u64>(4);
+        let id = a.alloc(Node::leaf()).unwrap();
+        a.flush().unwrap(); // commit: node is frozen, rc 1 on disk
+        a.inc_ref(id).unwrap();
+        assert_eq!(a.get(id).unwrap().refcount, 2);
+        a.cache.write().unwrap().clear(); // as LRU eviction would
+        assert_eq!(a.get(id).unwrap().refcount, 2, "override lost on reload");
+        // Back to one owner, then free: the override is dropped with it.
+        a.dec_ref(id).unwrap();
+        assert_eq!(a.get(id).unwrap().refcount, 1);
+        a.dec_ref(id).unwrap();
+        assert_eq!(a.rc_override_len(), 0);
+    }
+
+    /// After reopen, `rebuild_refcounts` restores counts the disk lost:
+    /// a child shared by two committed parents, one root pinned twice.
+    #[test]
+    fn rebuild_refcounts_restores_sharing() {
+        let td = TestDevice::new(256);
+        let (child, p1, p2) = {
+            let a = td.arena::<u64, u64>(4);
+            let child = a.alloc(Node::leaf()).unwrap();
+            let parent = |a: &BlockArena<u64, u64>| {
+                a.alloc(Node {
+                    keys: vec![],
+                    vals: vec![],
+                    children: vec![child],
+                    refcount: 1,
+                })
+                .unwrap()
+            };
+            let p1 = parent(&a);
+            a.flush().unwrap();
+            // Share child with a second parent after it was committed: its
+            // on-disk refcount stays 1.
+            a.inc_ref(child).unwrap();
+            let p2 = parent(&a);
+            a.flush().unwrap();
+            (child, p1, p2)
+        };
+        // Fresh arena = reopen. The disk says rc 1 everywhere.
+        let b = td.arena::<u64, u64>(4);
+        assert_eq!(b.get(child).unwrap().refcount, 1);
+        // p1 is held twice (live root + snapshot pin), p2 once.
+        let n = b.rebuild_refcounts(&[p1, p1, p2]).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(b.get(child).unwrap().refcount, 2);
+        assert_eq!(b.get(p1).unwrap().refcount, 2);
+        assert_eq!(b.get(p2).unwrap().refcount, 1);
+        // Dropping p2 must not free the child p1 still references.
+        b.dec_ref(p2).unwrap();
+        assert_eq!(b.get(child).unwrap().refcount, 1);
+    }
+
+    /// `n` committed leaves in the cache of a new arena; leaf i holds key i.
+    fn leaves(td: &TestDevice, n: u64) -> (Arc<BlockArena<u64, u64>>, Vec<NodeId>) {
+        let a = td.arena::<u64, u64>(4);
+        let ids = (0..n)
+            .map(|k| {
+                a.alloc(Node {
+                    keys: vec![k],
+                    vals: vec![k * 10],
+                    children: vec![],
+                    refcount: 1,
+                })
+                .unwrap()
+            })
+            .collect();
+        a.flush().unwrap();
+        (a, ids)
+    }
+
+    /// Between loading a node and using it, a reader must not lose it to
+    /// the eviction done for another reader's miss.
+    #[test]
+    fn eviction_never_takes_a_node_from_its_reader() {
+        let td = TestDevice::new(256);
+        let (a, ids) = leaves(&td, 64);
+        a.set_cache_cap(2);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let (a, ids, start) = (&a, &ids, &start);
+                s.spawn(move || {
+                    let mut x = t + 1;
+                    start.wait();
+                    for _ in 0..3000 {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let k = (x >> 33) % 64;
+                        assert_eq!(a.get(ids[k as usize]).unwrap().keys, [k]);
+                    }
+                });
+            }
+        });
+        assert!(a.cache.read().unwrap().len() <= 2);
+    }
+
+    #[test]
+    fn evicts_the_least_recently_used() {
+        let td = TestDevice::new(256);
+        let (a, ids) = leaves(&td, 5);
+        a.cache.write().unwrap().clear();
+        a.set_cache_cap(4);
+        // The use of 0 makes 1 the oldest when 4 needs room.
+        for i in [0, 1, 2, 0, 3, 4] {
+            a.get(ids[i]).unwrap();
+        }
+        let cache = a.cache.read().unwrap();
+        let cached: Vec<usize> = (0..5)
+            .filter(|&i| cache.contains_key(&ids[i].idx))
+            .collect();
+        assert_eq!(cached, [0, 2, 3, 4]);
+    }
+
+    /// A dirty node may exist nowhere but in the cache.
+    #[test]
+    fn dirty_nodes_are_never_evicted() {
+        let td = TestDevice::new(256);
+        let (a, clean) = leaves(&td, 10);
+        a.set_cache_cap(2);
+        let dirty: Vec<NodeId> = (0..10u64)
+            .map(|k| {
+                let id = a.alloc(Node::leaf()).unwrap();
+                a.get(clean[k as usize]).unwrap();
+                a.with_mut(id, |n| {
+                    n.keys.push(100 + k);
+                    n.vals.push(k);
+                })
+                .unwrap();
+                id
+            })
+            .collect();
+        for id in &clean {
+            a.get(*id).unwrap();
+        }
+        {
+            let cache = a.cache.read().unwrap();
+            for (k, id) in dirty.iter().enumerate() {
+                assert!(cache[&id.idx].dirty);
+                assert_eq!(cache[&id.idx].node.keys, [100 + k as u64]);
+            }
+        }
+        a.flush().unwrap();
+        // The next load brings the cache back to its limit.
+        a.get(clean[0]).unwrap();
+        assert!(a.cache.read().unwrap().len() <= 2);
+        a.cache.write().unwrap().clear();
+        for (k, id) in dirty.iter().enumerate() {
+            assert_eq!(a.get(*id).unwrap().keys, [100 + k as u64]);
+        }
+    }
+
+    #[test]
+    fn max_keys_sanity() {
+        // (key size, value size, min-degree) for each engine tree.
+        assert!(2 * 13 - 1 <= max_keys_per_node(8, 128)); // inodes
+        assert!(2 * 7 - 1 <= max_keys_per_node(264, 16)); // dirs
+        assert!(2 * 42 - 1 <= max_keys_per_node(16, 16)); // extents
+        assert!(2 * 14 - 1 <= max_keys_per_node(8, 124)); // snapshots
+    }
+
+    #[test]
+    fn r4_stale_nodeid_returns_corrupt() {
+        // R4: a stale NodeId (wrong generation) must return
+        // StoreError::Corrupt, not panic. This simulates use-after-free:
+        // allocate a node, free it, reallocate the same block (bumping
+        // the generation), then try to load via the old NodeId.
+        let td = TestDevice::new(64);
+        let arena = td.arena::<u64, u64>(4);
+        let a = Arc::clone(&arena);
+
+        // Allocate a node.
+        let node = Node {
+            keys: vec![1u64],
+            vals: vec![10u64],
+            children: vec![],
+            refcount: 1,
+        };
+        let id1 = a.alloc(node).unwrap();
+        let gen1 = id1.gen;
+
+        // Free it (take with refcount 1).
+        let _ = a.take(id1).unwrap();
+        // Flush to disk so the generation is persisted.
+        a.flush().unwrap();
+
+        // Reallocate: should reuse the same block with bumped generation.
+        let node2 = Node {
+            keys: vec![2u64],
+            vals: vec![20u64],
+            children: vec![],
+            refcount: 1,
+        };
+        let id2 = a.alloc(node2).unwrap();
+        // The block may or may not be reused; if reused, gen must bump.
+        if id2.idx == id1.idx {
+            assert!(id2.gen > gen1, "reused block must bump generation");
+        }
+        a.flush().unwrap();
+        drop(a);
+
+        // Try to load via the stale id1 (wrong generation).
+        // If the block was reused, this must return Corrupt, not panic.
+        // If not reused, the block is free and load will fail differently
+        // (but still not panic).
+        let arena2 = td.arena::<u64, u64>(4);
+        let b = Arc::clone(&arena2);
+        // Evict from cache to force disk read.
+        b.cache.write().unwrap().clear();
+        let stale_id = NodeId {
+            idx: id1.idx,
+            gen: gen1,
+        };
+        // Only assert Corrupt if the block was actually reused with a new gen.
+        if id2.idx == id1.idx {
+            match b.get(stale_id) {
+                Err(StoreError::Corrupt { block, .. }) => {
+                    assert_eq!(block, id1.idx);
+                }
+                Ok(_) => panic!("stale NodeId should not load successfully"),
+                Err(e) => panic!("expected Corrupt, got {e:?}"),
+            }
+        }
+    }
+}
+
+/// T3: fuzz helpers (public for cargo-fuzz).
+pub mod fuzz {
+    use super::*;
+    use crate::BLOCK_SIZE;
+
+    /// Fuzz `decode_node` with arbitrary bytes. Must not panic.
+    pub fn decode_node_bytes(buf: &[u8]) {
+        if buf.len() != BLOCK_SIZE {
+            return;
+        }
+        let mut arr = [0u8; BLOCK_SIZE];
+        arr.copy_from_slice(buf);
+        // Use u64/u64 as representative K/V.
+        let _ = decode_node::<u64, u64>(0, &arr);
+    }
+}

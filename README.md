@@ -221,8 +221,30 @@ Check and maintain an image (server stopped):
 ```sh
 ./target/release/churnfs-fsck /tmp/churn.img             # verify consistency
 ./target/release/churnfs-fsck --reclaim /tmp/churn.img   # also reclaim leaked blocks
-./target/release/churnfs-replicate /tmp/churn.img /tmp/replica.img
 ```
+
+Copy it to a replica image of the same size. `receive` runs on the replica's
+host, takes one transfer and exits; start it again before the next `send`:
+
+```sh
+./target/release/churnfs-mkfs --size 1G /tmp/replica.img
+./target/release/churnfs-replicate receive /tmp/replica.img 127.0.0.1:2050 &
+./target/release/churnfs-replicate send /tmp/churn.img 127.0.0.1:2050
+```
+
+### Upgrading from CowNFS
+
+Images, object volumes, backups and replicas need no conversion, and old and
+new programs refuse to write to one image at the same time. What changes for
+an operator:
+
+- The programs are called `churnfs-*` and the metrics `churnfs_*`.
+- `COWNFS_*` variables are called `CHURNFS_*`. A program that finds an old
+  one stops with status 2 and names both.
+- The default etcd prefix is `churnfs` instead of `cownfs`. If the logs are
+  in etcd under the old default, set `CHURNFS_ETCD_PREFIX=cownfs` on every
+  node and for the tools; without it they refuse to start. For a new cluster
+  on an etcd that still holds old logs, set `CHURNFS_ETCD_PREFIX=churnfs`.
 
 ---
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kernel NFSv4.0 client tests against a cownfs server.
+# Kernel NFSv4.0 client tests against a churnfs server.
 #
 #   run-client.sh smoke            single-client POSIX + data-integrity checks
 #   run-client.sh write  <tag>     write a tree under /xclient/<tag> + manifest
@@ -21,7 +21,7 @@
 #                                  on the new owner): errors are fine
 #
 #   run-client.sh users            the same operations by several users on ext4
-#                                  and on cownfs give the same results
+#                                  and on churnfs give the same results
 #                                  (users-matrix.sh, users-differences.txt)
 #   run-client.sh exports <admin|denied|squash|ro>  what a client may do under
 #                                  the --export rule for its address; admin
@@ -34,13 +34,13 @@
 #                                  the mount (or run cmd there), unmount
 #                                  on exit. See e2e/client-shell.sh.
 #
-# Env: COWNFS_SERVER (default cownfs), COWNFS_PORT (2049), MOUNT_OPTS (extra),
-# COWNFS_SUBDIR: work under this directory of the mount (a junction of a
+# Env: CHURNFS_SERVER (default churnfs), CHURNFS_PORT (2049), MOUNT_OPTS (extra),
+# CHURNFS_SUBDIR: work under this directory of the mount (a junction of a
 # cluster namespace, possibly served by another node: a referral).
 set -uo pipefail
 
-SERVER=${COWNFS_SERVER:-cownfs}
-PORT=${COWNFS_PORT:-2049}
+SERVER=${CHURNFS_SERVER:-churnfs}
+PORT=${CHURNFS_PORT:-2049}
 OPTS="vers=4.0,proto=tcp,port=${PORT},hard,timeo=50,retrans=3${MOUNT_OPTS:+,$MOUNT_OPTS}"
 # poke talks to a server that may die mid-request: a hard mount would
 # hang the client (and its container) forever.
@@ -48,8 +48,8 @@ case "${1:-}" in
   poke|ledger|probe-stale) OPTS="${OPTS/hard/soft}"; OPTS="${OPTS/timeo=50/timeo=20}"
                            OPTS="${OPTS/retrans=3/retrans=1}" ;;
 esac
-MNT=/mnt/cownfs
-BASE="$MNT${COWNFS_SUBDIR:+/$COWNFS_SUBDIR}"
+MNT=/mnt/churnfs
+BASE="$MNT${CHURNFS_SUBDIR:+/$CHURNFS_SUBDIR}"
 NAME=${CLIENT_NAME:-$(hostname)}
 PASS=0; FAIL=0
 
@@ -80,7 +80,7 @@ finish() {
 smoke() {
   local R="$BASE/smoke-$NAME-$$"
   check "mkdir -p nested" mkdir -p "$R/a/b/c"
-  check "small file write/read" bash -c "echo hello-cownfs > '$R/a/hello' && [[ \$(cat '$R/a/hello') == hello-cownfs ]]"
+  check "small file write/read" bash -c "echo hello-churnfs > '$R/a/hello' && [[ \$(cat '$R/a/hello') == hello-churnfs ]]"
   check "append" bash -c "echo more >> '$R/a/hello' && [[ \$(wc -l < '$R/a/hello') -eq 2 ]]"
   check "truncate shrink" bash -c "truncate -s 5 '$R/a/hello' && [[ \$(stat -c %s '$R/a/hello') -eq 5 ]]"
   check "truncate grow (sparse)" bash -c "truncate -s 10M '$R/a/sparse' && [[ \$(stat -c %s '$R/a/sparse') -eq 10485760 ]]"
@@ -137,7 +137,7 @@ run_fio() {
   # Fixed block size and one pass: with variable sizes and time_based
   # looping, later passes overwrite blocks at different sizes and fio's
   # verify reports false header mismatches.
-  check "fio randwrite + crc32c verify" fio --name=cownfs-verify --directory="$D" --size=64M --bs=16k \
+  check "fio randwrite + crc32c verify" fio --name=churnfs-verify --directory="$D" --size=64M --bs=16k \
     --rw=randwrite --ioengine=psync --numjobs=2 \
     --verify=crc32c --verify_fatal=1 --do_verify=1 --group_reporting --output=/tmp/fio.out
   tail -n 15 /tmp/fio.out
@@ -260,13 +260,13 @@ fresh_ext4() {
   umount "$EXT4" && mount_ext4 || { fail "remount of $EXT4"; finish; }
 }
 
-# Compare the results on ext4 ($1) and cownfs ($2), line by line, with the
+# Compare the results on ext4 ($1) and churnfs ($2), line by line, with the
 # list of known differences. A line is a key (every field but the last) and a
 # result.
 users_compare() {
   awk -F ' [|] ' '
     function bad(what, key, a, b) {
-      printf "%s: %s | ext4: %s | cownfs: %s\n", what, key, a, b; errors++
+      printf "%s: %s | ext4: %s | churnfs: %s\n", what, key, a, b; errors++
     }
     function split_line(from, to,   i) {
       key = $1; for (i = 2; i <= to; i++) key = key " | " $i
@@ -286,7 +286,7 @@ users_compare() {
         if (key in a) { print "twice on ext4: " key; errors++ }
         a[key] = value; order[++count] = key
       } else {
-        if (key in b) { print "twice on cownfs: " key; errors++ }
+        if (key in b) { print "twice on churnfs: " key; errors++ }
         b[key] = value; if (!(key in a)) order[++count] = key
       }
     }
@@ -327,8 +327,8 @@ users() {
 
   check "matrix on ext4" users_side "$EXT4/$W" fresh_ext4 /tmp/users.ext4
   local t1=$SECONDS
-  check "matrix on cownfs" users_side "$BASE/$W" fresh_mount /tmp/users.cownfs
-  log "matrix took $((t1 - t0))s on ext4, $((SECONDS - t1))s on cownfs"
+  check "matrix on churnfs" users_side "$BASE/$W" fresh_mount /tmp/users.churnfs
+  log "matrix took $((t1 - t0))s on ext4, $((SECONDS - t1))s on churnfs"
   # A side that stopped early would only add a "(missing)" line per result.
   [[ $FAIL -eq 0 ]] || finish
 
@@ -346,12 +346,12 @@ file 0111 | other | run | ok
 directory 1777 | member | unlink | Operation not permitted
 observe | new/plain-owner/d/file | f 644 1001:1001
 LINES
-  check "cownfs gives the same results as ext4" users_compare /tmp/users.ext4 /tmp/users.cownfs
+  check "churnfs gives the same results as ext4" users_compare /tmp/users.ext4 /tmp/users.churnfs
 }
 
 # ---------------------------------------------------------------------------
 # Export rules. compose.yaml gives each role an address with a rule of its
-# own on cownfs-export; .13 has none.
+# own on churnfs-export; .13 has none.
 refused() {  # refused <what> <error> <cmd...>
   local what=$1 want=$2 out; shift 2
   if out=$("$@" 2>&1); then fail "$what: it worked"; return; fi

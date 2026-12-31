@@ -1,6 +1,6 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use cownfs_nfs::referrals::ReferralTable;
+use churnfs_nfs::referrals::ReferralTable;
 
 fuzz_target!(|data: &[u8]| {
     // Referral config is UTF-8 text; skip non-UTF8 inputs.

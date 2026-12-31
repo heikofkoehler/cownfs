@@ -1,0 +1,72 @@
+//! Block devices backed by object storage.
+//!
+//! Two implementations of [`churnfs_core::block::BlockDevice`]:
+//!
+//! - [`MemObjectDevice`]: a fake in-memory object store with the same
+//!   layout and durability semantics as the real thing (atomic PUT,
+//!   strong read-after-write, missing object reads as zeros). For tests
+//!   and for validating the engine over a non-file device without a
+//!   network.
+//! - [`S3ObjectDevice`] (feature `s3`, on by default): a real S3/GCS
+//!   backend via the `object_store` crate, with a blocking bridge for
+//!   the engine's synchronous API.
+//!
+//! The shared, write-once design (`docs/shared-object-design.md`) is
+//! being built alongside, starting with its store primitives:
+//! [`Bucket`] (conditional create, ordered listing, range GET),
+//! [`CasLog`] (write-once numbered logs), the [`keys`] layout and the
+//! volume [`Manifest`] with its [`ManifestLog`], and the
+//! [`SegmentDevice`] that packs blocks into write-once segments, and
+//! object volumes on top of them ([`create_volume`], [`open_volume`]).
+//!
+//! Prototype object layout (shared by both devices): one object per 4 KiB block at
+//! `<prefix>/blocks/<n:020>` — zero-padded so lexicographic order
+//! matches numeric order. Superblock slots, the lease block, and bitmap
+//! areas are ordinary blocks at their block numbers. This is the
+//! prototype layout; segment packing is follow-up work (see
+//! `docs/object-storage.md`).
+
+pub mod bucket;
+pub mod caslog;
+pub mod etcd;
+pub mod fault;
+pub mod gc;
+pub mod keys;
+pub mod liveness;
+pub mod manifest;
+pub mod mem;
+pub mod namespace;
+pub mod pins;
+pub mod replica;
+#[cfg(feature = "s3")]
+pub mod s3;
+pub mod segment;
+pub mod split;
+pub mod uri;
+pub mod volume;
+
+pub use bucket::{Bucket, CreateError};
+pub use caslog::{CasError, CasLog, ObjectCasLog};
+pub use etcd::{open_log, set_log_backend, EtcdCasLog, EtcdConfig};
+pub use fault::{BucketOp, Fault, FaultBucket};
+pub use gc::GcPolicy;
+pub use keys::{ClusterKeys, VolumeKeys};
+pub use liveness::{acquire_volume, acquire_volume_unless, LivenessPolicy, NodeLease};
+pub use manifest::{CommitError, Manifest, ManifestLog};
+pub use mem::{MemObjectDevice, MemObjectStore};
+pub use replica::{open_replica, ReadReplica};
+#[cfg(feature = "s3")]
+pub use s3::{S3Bucket, S3ObjectDevice};
+pub use segment::{SegmentDevice, SegmentMap};
+pub use uri::VolumeUri;
+pub use volume::{create_volume, open_volume, open_volume_at, open_volume_read_only, ObjectVolume};
+
+/// Object key for block `n` under `prefix`. Zero-padded so
+/// lexicographic order matches numeric order (matters for listing/GC).
+pub fn block_key(prefix: &str, n: u64) -> String {
+    if prefix.is_empty() {
+        format!("blocks/{n:020}")
+    } else {
+        format!("{prefix}/blocks/{n:020}")
+    }
+}

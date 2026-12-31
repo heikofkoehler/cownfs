@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# test-macos-create.sh — end-to-end macOS CREATE smoke test for cownfs
+# test-macos-create.sh — end-to-end macOS CREATE smoke test for churnfs
 # Usage: sudo bash test-macos-create.sh
 # Requires: root (for mount/umount), Rust release build already done.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BINDIR="$SCRIPT_DIR/target/release"
-IMG=/tmp/cownfs-test-$$.img
-MNT=/tmp/cownfs-mnt-$$
+IMG=/tmp/churnfs-test-$$.img
+MNT=/tmp/churnfs-mnt-$$
 SERVER_PID=""
 PASS=0
 FAIL=0
@@ -39,7 +39,7 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-echo "=== cownfs macOS CREATE smoke test ==="
+echo "=== churnfs macOS CREATE smoke test ==="
 echo "bindir:  $BINDIR"
 echo "image:   $IMG"
 echo "mount:   $MNT"
@@ -47,11 +47,11 @@ echo ""
 
 # ---- format ---------------------------------------------------------------
 echo "--- format 64 MiB image ---"
-"$BINDIR/cownfs-mkfs" --size 64M "$IMG"
+"$BINDIR/churnfs-mkfs" --size 64M "$IMG"
 
 # ---- start server ---------------------------------------------------------
 echo "--- start server (port 2049, debug RPC off) ---"
-COWNFS_DEBUG_RPC="" "$BINDIR/cownfs-server" "$IMG" 127.0.0.1:2049 &
+CHURNFS_DEBUG_RPC="" "$BINDIR/churnfs-server" "$IMG" 127.0.0.1:2049 &
 SERVER_PID=$!
 sleep 0.4   # let the socket bind
 
@@ -98,18 +98,18 @@ fi
 # ---- write + read-back ----------------------------------------------------
 echo ""
 echo "--- write 1 MiB and read back ---"
-dd if=/dev/urandom bs=1024 count=1024 2>/dev/null > /tmp/cownfs-ref-$$.bin
-if cp /tmp/cownfs-ref-$$.bin "$MNT/bigfile"; then
+dd if=/dev/urandom bs=1024 count=1024 2>/dev/null > /tmp/churnfs-ref-$$.bin
+if cp /tmp/churnfs-ref-$$.bin "$MNT/bigfile"; then
   pass "write 1 MiB"
 else
   fail "write 1 MiB"
 fi
-if cmp /tmp/cownfs-ref-$$.bin "$MNT/bigfile"; then
+if cmp /tmp/churnfs-ref-$$.bin "$MNT/bigfile"; then
   pass "read-back matches"
 else
   fail "read-back mismatch"
 fi
-rm -f /tmp/cownfs-ref-$$.bin
+rm -f /tmp/churnfs-ref-$$.bin
 
 # ---- mkdir ----------------------------------------------------------------
 echo ""
@@ -123,12 +123,12 @@ fi
 # ---- CREATE file in subdir ------------------------------------------------
 echo ""
 echo "--- CREATE file inside subdir ---"
-if echo "hello cownfs" > "$MNT/subdir/hello.txt"; then
+if echo "hello churnfs" > "$MNT/subdir/hello.txt"; then
   pass "write subdir/hello.txt"
 else
   fail "write subdir/hello.txt"
 fi
-if [[ "$(cat "$MNT/subdir/hello.txt")" == "hello cownfs" ]]; then
+if [[ "$(cat "$MNT/subdir/hello.txt")" == "hello churnfs" ]]; then
   pass "read subdir/hello.txt"
 else
   fail "read subdir/hello.txt"

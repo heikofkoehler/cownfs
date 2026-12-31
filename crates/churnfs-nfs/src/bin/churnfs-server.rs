@@ -1,0 +1,1089 @@
+//! churnfs NFSv4.0 server: serves an image file over TCP (default 127.0.0.1:2049).
+//!
+//! The image may instead be an object volume, `s3://bucket/[root/]volume`
+//! (credentials from the AWS_* environment variables). The server takes
+//! the volume over as `--node-id` (default: the hostname) once it is
+//! free (its owner stopped, or its heartbeat stayed still for the
+//! stale-read bound plus a margin; `--force-takeover` skips the wait),
+//! answers only while it can confirm it still owns the volume, and
+//! exits 3 once another node took it over (it is fenced).
+use std::env;
+
+use churnfs_core::engine::Fs;
+use churnfs_nfs::exports::ExportRule;
+use churnfs_nfs::server;
+
+/// The flags --cluster mode uses. Every other flag is refused there, so a
+/// flag added later stays refused until it is wired into `run_cluster` and
+/// listed here.
+const CLUSTER_FLAGS: &[&str] = &[
+    "--cluster",
+    "--node-id",
+    "--server-id",
+    "--log-level",
+    "--heartbeat-ms",
+    "--stale-ms",
+    "--stale-margin-ms",
+    "--gc-delay-secs",
+    "--grace-period-secs",
+    "--txg-interval-ms",
+    "--admin-addr",
+    "--admin-token-file",
+    "--export",
+];
+
+fn main() {
+    churnfs_core::env::refuse_old_names();
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
+        std::process::exit(1);
+    }
+    let read_only = args.iter().any(|a| a == "--read-only");
+    let ds_addr = args
+        .iter()
+        .position(|a| a == "--ds-addr")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let referrals_file = args
+        .iter()
+        .position(|a| a == "--referrals")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let node_id = args
+        .iter()
+        .position(|a| a == "--node-id")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    // Server id qualifying issued clientids/stateids
+    // (docs/v40-state-partitioning.md §4.2). Explicit --server-id wins;
+    // otherwise derive one from --node-id (FNV-1a hash, folded to 32 bits);
+    // otherwise 0 (single-server default). Primary/standby pairs in an HA
+    // setup must use distinct ids — prefer explicit --server-id there.
+    fn fnv1a_64(s: &str) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in s.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+    let server_id_arg = args
+        .iter()
+        .position(|a| a == "--server-id")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let server_id: u32 = server_id_arg
+        .as_deref()
+        .and_then(|s| s.parse().ok())
+        .or_else(|| {
+            node_id
+                .as_ref()
+                .map(|n| ((fnv1a_64(n) ^ (fnv1a_64(n) >> 32)) as u32).max(1))
+        })
+        .unwrap_or(0);
+    let log_level_arg = args
+        .iter()
+        .position(|a| a == "--log-level")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    churnfs_nfs::log::set_level(log_level_arg.as_deref().unwrap_or("info"));
+    let lease_ttl: u64 = args
+        .iter()
+        .position(|a| a == "--lease-ttl")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    let snapshot_policy = args
+        .iter()
+        .position(|a| a == "--snapshot-policy")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let txg_interval_ms: u64 = args
+        .iter()
+        .position(|a| a == "--txg-interval-ms")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100);
+    let txg_interval_arg = args
+        .iter()
+        .position(|a| a == "--txg-interval-ms")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    // Grace period after (re)start (RFC 7530 §8.4): reclaim accepted, new
+    // state establishment gets NFS4ERR_GRACE. Default 90s (the NFS lease
+    // duration). 0 disables it (reclaim impossible; clients re-establish
+    // fresh) — only for single-writer dev/test setups.
+    let grace_period_secs: u64 = args
+        .iter()
+        .position(|a| a == "--grace-period-secs")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(90);
+    let grace_period_arg = args
+        .iter()
+        .position(|a| a == "--grace-period-secs")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    // --state-log-addr <addr>: serve the state mutation log for standby
+    // tailing (§4.3 step 4). Primary side.
+    let state_log_addr = args
+        .iter()
+        .position(|a| a == "--state-log-addr")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    // --tail-state <addr>: tail the primary's state log (standby side).
+    let tail_state = args
+        .iter()
+        .position(|a| a == "--tail-state")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    // --promote-on-primary-loss: standby auto-promotes when the primary
+    // is lost (tail connection breaks repeatedly).
+    let promote_on_loss = args.iter().any(|a| a == "--promote-on-primary-loss");
+    // --max-clients <n>: admission control (§4.1 step 5). At the cap, new
+    // SETCLIENTID gets NFS4ERR_DELAY. 0 (default) = unlimited.
+    let max_clients_arg: Option<String> = args
+        .iter()
+        .position(|a| a == "--max-clients")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let max_clients: usize = max_clients_arg
+        .as_deref()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    // --overflow-addr <addr>: when at the client cap, redirect fresh mounts
+    // (LOOKUP on root) to this server via NFS4ERR_MOVED.
+    let overflow_addr: Option<String> = args
+        .iter()
+        .position(|a| a == "--overflow-addr")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    // --state-wal <path>: persistent state WAL (§4.4 step 6). Mutations are
+    // fsynced to the WAL; on restart the WAL is replayed instead of
+    // forcing clients through reclaim.
+    let state_wal_path: Option<String> = args
+        .iter()
+        .position(|a| a == "--state-wal")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    // --quota uid:blocks (repeatable).
+    let quota_args: Vec<String> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--quota")
+        .filter_map(|(i, _)| args.get(i + 1).cloned())
+        .collect();
+    let quota_specs: Vec<(u32, u64)> = quota_args
+        .iter()
+        .filter_map(|s| {
+            let (u, b) = s.split_once(':')?;
+            Some((u.parse().ok()?, b.parse().ok()?))
+        })
+        .collect();
+    // --gc-delay-secs <s>: object volumes only; GC delays (default 60s
+    // for segments, 600s for manifests). For tests.
+    let gc_delay_arg = args
+        .iter()
+        .position(|a| a == "--gc-delay-secs")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let gc_delay_secs: Option<u64> = gc_delay_arg.as_deref().and_then(|s| s.parse().ok());
+    // Object volumes: heartbeat interval, stale-read bound T and the
+    // takeover margin (defaults 2000 / 10000 / 5000 ms), and
+    // --force-takeover to skip waiting for the current owner's
+    // heartbeat to stop (operators, fencing tests).
+    let ms_arg = |name: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let heartbeat_arg = ms_arg("--heartbeat-ms");
+    let stale_arg = ms_arg("--stale-ms");
+    let margin_arg = ms_arg("--stale-margin-ms");
+    let liveness = {
+        let mut p = churnfs_object::LivenessPolicy::default();
+        let ms = |a: &Option<String>| {
+            a.as_deref()
+                .and_then(|s| s.parse().ok())
+                .map(std::time::Duration::from_millis)
+        };
+        if let Some(d) = ms(&heartbeat_arg) {
+            p.interval = d;
+        }
+        if let Some(d) = ms(&stale_arg) {
+            p.stale_after = d;
+        }
+        if let Some(d) = ms(&margin_arg) {
+            p.margin = d;
+        }
+        p
+    };
+    let force_takeover = args.iter().any(|a| a == "--force-takeover");
+    // --admin-addr <addr>: metrics/health/admin HTTP (default: the NFS
+    // port + 1000 on 127.0.0.1).
+    let admin_arg = ms_arg("--admin-addr");
+    // --admin-token-file <path>: every POST on the admin port needs the
+    // bearer token in this file.
+    let admin_token_file = ms_arg("--admin-token-file");
+    // --export <rule> (repeatable, in order).
+    let exports = parse_exports(&args).unwrap_or_else(|e| {
+        eprintln!("error: --export: {e}");
+        std::process::exit(2);
+    });
+    let positional: Vec<&String> = args[1..]
+        .iter()
+        .filter(|a| {
+            *a != "--read-only"
+                && *a != "--ds-addr"
+                && *a != "--referrals"
+                && *a != "--node-id"
+                && *a != "--server-id"
+                && *a != "--lease-ttl"
+                && *a != "--log-level"
+                && *a != "--snapshot-policy"
+                && *a != "--txg-interval-ms"
+                && *a != "--grace-period-secs"
+                && *a != "--state-log-addr"
+                && *a != "--tail-state"
+                && *a != "--promote-on-primary-loss"
+                && *a != "--max-clients"
+                && *a != "--overflow-addr"
+                && *a != "--state-wal"
+                && *a != "--quota"
+                && *a != "--gc-delay-secs"
+                && *a != "--heartbeat-ms"
+                && *a != "--stale-ms"
+                && *a != "--stale-margin-ms"
+                && *a != "--force-takeover"
+                && *a != "--admin-addr"
+                && *a != "--admin-token-file"
+                && *a != "--export"
+                && *a != "--cluster"
+        })
+        .collect();
+    // Remove the option values from positionals.
+    let positional: Vec<&String> = positional
+        .into_iter()
+        .filter(|a| {
+            Some(*a) != ds_addr.as_ref()
+                && Some(*a) != referrals_file.as_ref()
+                && Some(*a) != node_id.as_ref()
+                && Some(*a) != log_level_arg.as_ref()
+                && Some(*a)
+                    != args
+                        .iter()
+                        .position(|a| a == "--lease-ttl")
+                        .and_then(|i| args.get(i + 1))
+                && Some(*a) != snapshot_policy.as_ref()
+                && Some(*a) != txg_interval_arg.as_ref()
+                && Some(*a) != server_id_arg.as_ref()
+                && Some(*a) != grace_period_arg.as_ref()
+                && Some(*a) != state_log_addr.as_ref()
+                && Some(*a) != tail_state.as_ref()
+                && Some(*a) != max_clients_arg.as_ref()
+                && Some(*a) != overflow_addr.as_ref()
+                && Some(*a) != state_wal_path.as_ref()
+                && Some(*a) != gc_delay_arg.as_ref()
+                && Some(*a) != heartbeat_arg.as_ref()
+                && Some(*a) != stale_arg.as_ref()
+                && Some(*a) != margin_arg.as_ref()
+                && Some(*a) != admin_arg.as_ref()
+                && Some(*a) != admin_token_file.as_ref()
+                && !quota_args.iter().any(|q| *a == q)
+                && !export_args(&args).any(|e| Some(*a) == e)
+        })
+        .collect();
+    let cluster = args.iter().any(|a| a == "--cluster");
+    // An unknown flag must not be taken for the image path, and cluster
+    // mode must not ignore a flag it does not use.
+    let mut bad_flags: Vec<String> = positional
+        .iter()
+        .filter(|a| a.starts_with("--"))
+        .map(|a| format!("unknown flag {a}"))
+        .collect();
+    if bad_flags.is_empty() && cluster {
+        bad_flags = args[1..]
+            .iter()
+            .filter(|a| a.starts_with("--") && !CLUSTER_FLAGS.contains(&a.as_str()))
+            .map(|a| format!("{a} is not supported with --cluster"))
+            .collect();
+    }
+    if !bad_flags.is_empty() {
+        for e in &bad_flags {
+            eprintln!("error: {e}");
+        }
+        std::process::exit(2);
+    }
+    let admin_token = args.iter().any(|a| a == "--admin-token-file").then(|| {
+        read_admin_token(admin_token_file.as_deref()).unwrap_or_else(|e| {
+            eprintln!("error: --admin-token-file: {e}");
+            std::process::exit(2);
+        })
+    });
+    let addr = positional
+        .get(1)
+        .cloned()
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1:2049".into());
+    if cluster {
+        // Plan phase 4: a node of the cluster at s3://bucket/root.
+        run_cluster(&ClusterArgs {
+            uri: positional[0].clone(),
+            addr,
+            node_id,
+            liveness,
+            gc_delay_secs,
+            grace_period_secs,
+            txg_interval_ms,
+            admin_addr: admin_arg,
+            admin_token,
+            exports,
+            // Only an explicit --server-id: see run_cluster.
+            server_id: if server_id_arg.is_some() {
+                server_id
+            } else {
+                0
+            },
+        });
+    }
+    let image = std::path::Path::new(positional[0]);
+    let volume_uri = if churnfs_object::VolumeUri::is_volume_uri(positional[0]) {
+        Some(
+            churnfs_object::VolumeUri::parse(positional[0]).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }),
+        )
+    } else {
+        None
+    };
+    // A read-only server takes no exclusive lock, so it can serve an image
+    // that a primary or replication receiver holds open for writing.
+    let mut replica = None;
+    let mut owned = None;
+    let mut fs = match &volume_uri {
+        Some(uri) => {
+            let (fs, r, o) = open_object_volume(
+                uri,
+                read_only,
+                node_id.as_deref(),
+                gc_delay_secs,
+                &liveness,
+                force_takeover,
+            );
+            replica = r;
+            owned = o;
+            fs
+        }
+        None => if read_only {
+            Fs::open_read_only(image)
+        } else {
+            Fs::open(image)
+        }
+        .expect("open image"),
+    };
+
+    // Per-UID block quotas (write limits; meaningless when read-only).
+    if read_only && !quota_specs.is_empty() {
+        eprintln!("warning: --quota ignored in read-only mode");
+    }
+    for (uid, blocks) in quota_specs.iter().filter(|_| !read_only) {
+        fs.set_quota(*uid, *blocks).unwrap();
+        eprintln!("quota: uid {uid} limited to {blocks} blocks");
+    }
+
+    // Leader lease: acquire on startup if --node-id is given (and not read-only).
+    // The lease prevents split-brain: two primaries cannot both hold it.
+    // Object volumes need no lease: the manifest log fences a replaced
+    // owner (its next commit fails, and the watchdog below exits).
+    let lease_node = node_id.clone().filter(|_| volume_uri.is_none());
+    if let Some(ref nid) = lease_node {
+        if read_only {
+            eprintln!("warning: --node-id ignored in read-only mode");
+        } else {
+            match fs.lease_acquire(nid, lease_ttl) {
+                Ok(true) => eprintln!("acquired write lease as '{nid}' (ttl {lease_ttl}s)"),
+                Ok(false) => {
+                    eprintln!("error: write lease held by another node; refusing to start");
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("error acquiring lease: {e:?}");
+                    std::process::exit(1);
+                }
+            }
+            // Background renewal. If we lose the lease, fence ourselves.
+            let image_path = positional[0].clone();
+            let nid_clone = nid.clone();
+            std::thread::spawn(move || {
+                let renew_interval = std::time::Duration::from_secs((lease_ttl / 3).max(1));
+                loop {
+                    std::thread::sleep(renew_interval);
+                    // Read-only: the serving Fs holds the exclusive-open
+                    // lock, so a plain Fs::open would collide with it.
+                    // Lease renewal works on a read-only handle.
+                    let mut fs = match Fs::open_read_only(std::path::Path::new(&image_path)) {
+                        Ok(fs) => fs,
+                        Err(e) => {
+                            eprintln!("lease renew: failed to open image: {e:?}; fencing");
+                            std::process::exit(1);
+                        }
+                    };
+                    match fs.lease_renew(&nid_clone, lease_ttl) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            eprintln!("lease lost to another node; fencing (exiting)");
+                            std::process::exit(1);
+                        }
+                        Err(e) => {
+                            eprintln!("lease renew failed: {e:?}; fencing");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    eprintln!(
+        "serving {} on {addr}{}{}",
+        positional[0],
+        if read_only { " (read-only)" } else { "" },
+        ds_addr
+            .as_ref()
+            .map(|a| format!(" (ds: {a})"))
+            .unwrap_or_default(),
+    );
+    exit_on_half_applied(&mut fs);
+    let shared = if read_only {
+        // Reload-on-change watches an image file; a read-only object
+        // volume serves the generation it opened.
+        let path = volume_uri
+            .is_none()
+            .then(|| std::path::PathBuf::from(&positional[0]));
+        server::Shared::new_read_only(fs, path)
+    } else {
+        server::Shared::new(fs)
+    };
+    if let Some(replica) = replica {
+        // A read replica follows the manifest log: it swaps in each new
+        // generation the owner commits, then moves its pin.
+        let follow_shared = shared.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let swap = |new_fs| follow_shared.fs.write().unwrap().replace_with(new_fs);
+            match replica.refresh(swap) {
+                Ok(Some(g)) => eprintln!("replica: now at generation {g}"),
+                Ok(None) => {}
+                Err(e) => eprintln!("replica: refresh failed: {e}"),
+            }
+        });
+    }
+    if volume_uri.is_some() && !read_only {
+        // A fenced owner must stop serving: another node owns the volume
+        // and anything this one still answered from memory may be stale.
+        // One that handed the volume off is done, whether the request or a
+        // retry in the background made the last commit.
+        let fenced_shared = shared.clone();
+        let watched = owned.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if let Some((sink, lease)) = &watched {
+                if sink.handed_off() {
+                    eprintln!("the volume was handed off; exiting");
+                    // Let the reply to the handoff request go out first.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    let _ = lease.stop();
+                    std::process::exit(0);
+                }
+            }
+            let fenced = watched.as_ref().is_some_and(|(s, _)| s.is_fenced())
+                || fenced_shared
+                    .fs
+                    .read()
+                    .map(|f| f.is_fenced())
+                    .unwrap_or(true);
+            if fenced {
+                eprintln!("fenced: another node took the volume over; exiting");
+                std::process::exit(3);
+            }
+        });
+    }
+    shared.set_server_id(server_id);
+    eprintln!("server-id {server_id} (qualifies clientids/stateids)");
+    if max_clients > 0 {
+        shared.state.set_max_clients(max_clients);
+        eprintln!("admission control: max {max_clients} clients");
+    }
+    let mut shared = shared;
+    if let Some((sink, _)) = &owned {
+        // Stale-read bound: DELAY everything while ownership is
+        // unconfirmed.
+        let gate = sink.clone();
+        shared.set_serving_gate(std::sync::Arc::new(move || gate.serving()));
+        // Planned move: commit, stop serving, commit a last manifest
+        // naming the successor (writers excluded), then stop cleanly. The
+        // first commit completes one left by a failed upload, which must
+        // not name the successor: nothing can follow the one that does.
+        // The watchdog above exits once the last commit is made.
+        let sink = sink.clone();
+        let fs = shared.fs.clone();
+        shared.admin_handoff = Some(std::sync::Arc::new(move |to: &str| {
+            let mut fs = fs
+                .write()
+                .map_err(|_| "filesystem lock poisoned".to_string())?;
+            let committed = fs.commit();
+            if sink.handed_off() {
+                // It was the last commit of an earlier request.
+                let to = sink.last_manifest().successor.unwrap_or_default();
+                return Ok(format!("already handed off to {to}"));
+            }
+            committed.map_err(|e| format!("commit before the handoff failed: {e:?}"))?;
+            sink.begin_handoff(to).map_err(|e| e.to_string())?;
+            if let Err(e) = fs.commit() {
+                return Err(if sink.cancel_handoff() {
+                    format!("handoff commit failed: {e:?}")
+                } else {
+                    format!(
+                        "handoff commit failed: {e:?}; its outcome is unknown: \
+                         no longer serving the volume, retrying the commit"
+                    )
+                });
+            }
+            let gen = sink.last_manifest().generation;
+            eprintln!("handed the volume off to '{to}' at generation {gen}");
+            Ok(format!("handed off to {to} at generation {gen}"))
+        }));
+    }
+    if let Some(addr) = overflow_addr {
+        shared.set_overflow_addr(addr.clone());
+        eprintln!("admission control overflow -> {addr}");
+    }
+    // Persistent state WAL (§4.4 step 6). If the WAL exists, adopt its
+    // identity and replay it; otherwise write a fresh header.
+    if let Some(wal_path) = state_wal_path {
+        let wal_path = std::path::PathBuf::from(wal_path);
+        let (mut wal, existing) =
+            churnfs_nfs::state_wal::StateWal::open(&wal_path).expect("open state WAL");
+        match existing {
+            Some((wal_server_id, wal_boot_gen)) => {
+                // Adopt the WAL's identity so replayed stateids stay valid.
+                shared.set_server_id(wal_server_id);
+                shared.state.set_boot_gen(wal_boot_gen);
+                let n = churnfs_nfs::state_wal::StateWal::replay(&wal_path, &shared.state)
+                    .expect("replay state WAL");
+                eprintln!(
+                    "state WAL replayed: {n} records (server-id {wal_server_id}, boot_gen {wal_boot_gen})"
+                );
+            }
+            None => {
+                wal.write_header(shared.state.server_id(), shared.state.boot_gen())
+                    .expect("write WAL header");
+                eprintln!("state WAL initialized at {}", wal_path.display());
+            }
+        }
+        shared.state.set_wal(wal);
+    }
+    // RFC 7530 §8.4: every (re)start enters the grace period so clients can
+    // reclaim pre-restart state. 0 disables it (tests/development).
+    if grace_period_secs == 0 {
+        eprintln!("grace period disabled");
+    } else {
+        shared.enter_grace_period_for(std::time::Duration::from_secs(grace_period_secs));
+        eprintln!("grace period {grace_period_secs}s");
+    }
+    let shared = match ds_addr {
+        Some(a) => shared.with_ds_addr(a),
+        None => shared,
+    };
+    let mut shared = match referrals_file {
+        Some(f) => {
+            let table = churnfs_nfs::referrals::ReferralTable::load(std::path::Path::new(&f))
+                .expect("load referrals");
+            eprintln!("loaded referrals from {f}");
+            shared.with_referrals(table)
+        }
+        None => shared,
+    };
+
+    shared.exports = std::sync::Arc::new(exports);
+
+    // Metrics/health/admin HTTP endpoint.
+    shared.admin_token = admin_token;
+    if let Some(m) = admin_addr(admin_arg.as_deref(), &addr) {
+        spawn_admin(m, shared.clone());
+    }
+
+    // State mutation log tail server (primary side, §4.3 step 4).
+    if let Some(log_addr) = state_log_addr {
+        let log_state = shared.state.clone();
+        eprintln!("state log tail server on {log_addr}");
+        std::thread::spawn(move || {
+            if let Err(e) = churnfs_nfs::state_log::serve_tail(&log_addr, log_state) {
+                eprintln!("state log server error: {e}");
+            }
+        });
+    }
+
+    // State log tail client (standby side, §4.3 step 4).
+    if let Some(primary) = tail_state {
+        let tail_state = shared.state.clone();
+        let promote_shared = shared.clone();
+        eprintln!("tailing state log from {primary}");
+        std::thread::spawn(move || {
+            churnfs_nfs::state_log::tail_forever(&primary, tail_state, 1, move || {
+                if promote_on_loss {
+                    eprintln!("promoting to primary!");
+                    if let Err(e) = promote_shared.promote() {
+                        eprintln!("promotion failed: {e}");
+                    } else {
+                        eprintln!("promoted: now serving as primary");
+                    }
+                } else {
+                    eprintln!("primary lost; not promoting (--promote-on-primary-loss not set)");
+                }
+            });
+        });
+    }
+
+    // Transaction group sync interval. Shared::new already started the
+    // background sync thread; just tune its interval.
+    if !read_only {
+        shared.set_txg_interval_ms(txg_interval_ms);
+        eprintln!("txg sync every {txg_interval_ms}ms");
+    }
+
+    // Telescoping snapshot scheduler (NetApp-style). Ticks once a minute;
+    // creates timestamped snapshots per tier and prunes beyond keep counts.
+    if let Some(spec) = snapshot_policy {
+        if read_only {
+            eprintln!("warning: --snapshot-policy ignored in read-only mode");
+        } else {
+            match churnfs_nfs::snapshot_sched::SnapshotPolicy::parse(&spec) {
+                Ok(policy) => {
+                    eprintln!("snapshot scheduler: {spec}");
+                    let sched_shared = shared.clone();
+                    std::thread::spawn(move || {
+                        let tick = std::time::Duration::from_secs(60);
+                        loop {
+                            std::thread::sleep(tick);
+                            let now = std::time::SystemTime::now();
+                            // Hold the fs lock across schedule + commit so no
+                            // NFS op interleaves between them.
+                            let mut fs = sched_shared.fs.write().unwrap();
+                            let events = match policy.run_once(&mut fs, now) {
+                                Ok(ev) => ev,
+                                Err(e) => {
+                                    eprintln!("snapshot scheduler: error: {e:?}");
+                                    continue;
+                                }
+                            };
+                            if events.is_empty() {
+                                continue;
+                            }
+                            if let Err(e) = fs.commit() {
+                                eprintln!("snapshot scheduler: commit failed: {e:?}");
+                                continue;
+                            }
+                            drop(fs);
+                            for ev in &events {
+                                match ev {
+                                    churnfs_nfs::snapshot_sched::SchedEvent::Created {
+                                        name,
+                                        id,
+                                        ..
+                                    } => {
+                                        eprintln!("snapshot scheduler: created {name} (id {id})")
+                                    }
+                                    churnfs_nfs::snapshot_sched::SchedEvent::Pruned {
+                                        name,
+                                        id,
+                                        ..
+                                    } => {
+                                        eprintln!("snapshot scheduler: pruned {name} (id {id})")
+                                    }
+                                    churnfs_nfs::snapshot_sched::SchedEvent::SkippedCollision {
+                                        name,
+                                        ..
+                                    } => {
+                                        eprintln!(
+                                            "snapshot scheduler: name collision, skipped {name}"
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    eprintln!("error: bad --snapshot-policy: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
+    if let Err(e) = server::serve(&addr, shared) {
+        eprintln!("server error: {e:?}");
+        std::process::exit(1);
+    }
+    // Stopped serving and committed: takers need not wait for us.
+    if let Some((_, lease)) = owned {
+        match lease.stop() {
+            Ok(()) => eprintln!("heartbeat: stopped"),
+            Err(e) => eprintln!("heartbeat: final beat failed: {e}"),
+        }
+    }
+}
+
+type Owned = (
+    std::sync::Arc<churnfs_object::ObjectVolume>,
+    std::sync::Arc<churnfs_object::NodeLease>,
+);
+
+/// Open an object volume: take it over as `node_id` (default: the
+/// hostname), or open its newest generation read-only.
+fn open_object_volume(
+    uri: &churnfs_object::VolumeUri,
+    read_only: bool,
+    node_id: Option<&str>,
+    gc_delay_secs: Option<u64>,
+    liveness: &churnfs_object::LivenessPolicy,
+    force_takeover: bool,
+) -> (
+    Fs,
+    Option<std::sync::Arc<churnfs_object::ReadReplica>>,
+    Option<Owned>,
+) {
+    let bucket = churnfs_object::uri::connect(uri).unwrap_or_else(|e| {
+        eprintln!("error: connect {uri}: {e}");
+        std::process::exit(1);
+    });
+    let node = node_id.map(str::to_string).unwrap_or_else(default_node);
+    if read_only {
+        // A read replica: pins what it serves, follows the log.
+        return match churnfs_object::open_replica(bucket, &uri.root, &uri.volume, &node) {
+            Ok((fs, r)) => {
+                eprintln!("replica '{node}' of {uri} at generation {}", r.generation());
+                (fs, Some(r), None)
+            }
+            Err(e) => {
+                eprintln!("error: open {uri}: {e}");
+                std::process::exit(1);
+            }
+        };
+    }
+    // Announce this node, then wait until the volume is free: its owner
+    // stopped, its heartbeat went still, or it names us.
+    let lease =
+        churnfs_object::NodeLease::start(bucket.clone(), &uri.root, &node, liveness.clone())
+            .unwrap_or_else(|e| {
+                eprintln!("error: heartbeat for '{node}' in {uri}: {e}");
+                std::process::exit(1);
+            });
+    let acquired = if force_takeover {
+        churnfs_object::open_volume(bucket, &uri.root, &uri.volume, &node).map(|(fs, sink)| {
+            lease.add_volume(&sink);
+            (fs, sink, "forced")
+        })
+    } else {
+        churnfs_object::acquire_volume(&bucket, &uri.root, &uri.volume, &lease, |m| {
+            eprintln!("{m}")
+        })
+        .map(|(fs, sink, why)| {
+            let why = match why {
+                churnfs_object::liveness::Free::Ours => "restart",
+                churnfs_object::liveness::Free::Successor => "planned move",
+                churnfs_object::liveness::Free::NoHeartbeat => "owner never beat",
+                churnfs_object::liveness::Free::Stopped => "owner stopped",
+                churnfs_object::liveness::Free::Stale => "owner's heartbeat went still",
+                churnfs_object::liveness::Free::NotHeld => "owner restarted without it",
+            };
+            (fs, sink, why)
+        })
+    };
+    match acquired {
+        Ok((fs, sink, why)) => {
+            let m = sink.last_manifest();
+            eprintln!(
+                "took over {uri} as '{node}' ({why}): generation {} epoch {}",
+                m.generation, m.epoch
+            );
+            if let Some(secs) = gc_delay_secs {
+                // Tests: one knob for every GC delay and interval.
+                let d = std::time::Duration::from_secs(secs);
+                sink.set_gc_policy(churnfs_object::GcPolicy {
+                    min_delay: d,
+                    orphan_scan_interval: d,
+                    manifest_min_age: d,
+                    ..churnfs_object::GcPolicy::default()
+                });
+                eprintln!("gc delay {secs}s");
+            }
+            sink.start_gc_thread();
+            (fs, None, Some((sink, lease)))
+        }
+        Err(e) => {
+            eprintln!("error: take over {uri}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Exit when a change fails halfway, before anyone reads the half-applied
+/// state: the next start reopens the last committed state. This is a crash,
+/// not a clean stop, so the heartbeat is not stopped either. A volume or
+/// generation swapped in later keeps this ([`Fs::replace_with`]).
+fn exit_on_half_applied(fs: &mut Fs) {
+    fs.set_on_failed(std::sync::Arc::new(|e: &str| {
+        // Not eprintln!, which panics if stderr is closed.
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "fatal: a change failed halfway ({e}); exiting to reopen the last committed state. \
+             If this repeats or a block is corrupt, restarting does not help: \
+             run churnfs-fsck and restore, or serve with --read-only"
+        );
+        std::process::exit(4);
+    }));
+}
+
+/// The node id of a host without a name. The old project name stays: node
+/// ids are in manifests and heartbeats, and under another id the node would
+/// not know its own volume after the upgrade.
+const NAMELESS_NODE: &str = "cownfs";
+
+/// This node's id when `--node-id` is not given: the hostname.
+fn default_node() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| NAMELESS_NODE.to_string())
+}
+
+/// Where the metrics/health/admin endpoint listens: `explicit`
+/// (--admin-addr), else the port of the NFS address `nfs` + 1000, on
+/// loopback whatever the NFS host is. None above port 64535 (ephemeral test
+/// ports): no endpoint then.
+fn admin_addr(explicit: Option<&str>, nfs: &str) -> Option<String> {
+    if let Some(a) = explicit {
+        return Some(a.to_string());
+    }
+    let port: u16 = nfs.rsplit(':').next()?.parse().unwrap_or(2049);
+    port.checked_add(1000).map(|p| format!("127.0.0.1:{p}"))
+}
+
+/// Serve the metrics/health/admin endpoint in a thread. NFS is served even
+/// if it fails.
+fn spawn_admin(addr: String, shared: server::Shared) {
+    std::thread::spawn(move || {
+        if let Err(e) = server::serve_metrics(&addr, &shared) {
+            eprintln!("admin port {addr}: {e:?}");
+        }
+    });
+}
+
+/// The admin token in the file at `path` (None: the flag has no value).
+/// Errors never show the token.
+fn read_admin_token(path: Option<&str>) -> Result<String, String> {
+    let path = path.ok_or("needs a path")?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let token = text.trim();
+    if token.is_empty() {
+        return Err(format!("{path} holds no token"));
+    }
+    if !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "the token in {path} may hold only printable ASCII characters and no spaces"
+        ));
+    }
+    Ok(token.to_string())
+}
+
+/// The value after each `--export`, in order (None: there is none).
+fn export_args(args: &[String]) -> impl Iterator<Item = Option<&String>> {
+    args.iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--export")
+        .map(|(i, _)| args.get(i + 1))
+}
+
+/// The `--export` rules in order. A bad one is an error, never skipped: it
+/// would let in the wrong clients.
+fn parse_exports(args: &[String]) -> Result<Vec<ExportRule>, String> {
+    export_args(args)
+        .map(|a| ExportRule::parse(a.ok_or("needs a rule, e.g. 10.0.0.0/24:rw,root_squash")?))
+        .collect()
+}
+
+struct ClusterArgs {
+    uri: String,
+    addr: String,
+    node_id: Option<String>,
+    liveness: churnfs_object::LivenessPolicy,
+    gc_delay_secs: Option<u64>,
+    grace_period_secs: u64,
+    txg_interval_ms: u64,
+    admin_addr: Option<String>,
+    admin_token: Option<String>,
+    exports: Vec<ExportRule>,
+    server_id: u32,
+}
+
+/// Serve as a node of the cluster at `s3://bucket/root` (plan phase 4):
+/// the namespace root, plus the volume the controller assigns to this
+/// node. Exits 0 after handing its volume off (planned move) and 3 when
+/// fenced; a supervisor restarts it as a fresh node.
+fn run_cluster(a: &ClusterArgs) -> ! {
+    use std::sync::{Arc, OnceLock};
+    let parsed = churnfs_object::VolumeUri::parse(&format!("{}/_", a.uri.trim_end_matches('/')))
+        .unwrap_or_else(|e| {
+            eprintln!("error: --cluster {}: {e}", a.uri);
+            std::process::exit(2);
+        });
+    let bucket = churnfs_object::uri::connect(&parsed).unwrap_or_else(|e| {
+        eprintln!("error: connect {}: {e}", a.uri);
+        std::process::exit(1);
+    });
+    churnfs_object::ClusterKeys::new(&parsed.root)
+        .and_then(|k| churnfs_object::etcd::refuse_old_logs(&[&k.ns_dir(), &k.ctl_dir()]))
+        .unwrap_or_else(|e| {
+            eprintln!("error: --cluster {}: {e}", a.uri);
+            std::process::exit(1);
+        });
+    let node = a.node_id.clone().unwrap_or_else(default_node);
+    let gc = a.gc_delay_secs.map(|secs| {
+        let d = std::time::Duration::from_secs(secs);
+        churnfs_object::GcPolicy {
+            min_delay: d,
+            orphan_scan_interval: d,
+            manifest_min_age: d,
+            ..churnfs_object::GcPolicy::default()
+        }
+    });
+    // Clients reach a node by its address on the clients' network; the
+    // node id resolves to it here (fs_locations carries no port: 2049).
+    let address_of = Arc::new(|n: &str| {
+        use std::net::ToSocketAddrs;
+        (n, 2049)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.find(|s| s.is_ipv4()))
+            .map(|s| s.ip().to_string())
+            .unwrap_or_else(|| n.to_string())
+    });
+    let cfg = churnfs_nfs::cluster::ClusterConfig {
+        bucket,
+        root: parsed.root.clone(),
+        node: node.clone(),
+        liveness: a.liveness.clone(),
+        gc,
+        grace: std::time::Duration::from_secs(a.grace_period_secs),
+        address_of,
+    };
+    let mut fs = churnfs_nfs::cluster::placeholder_fs();
+    exit_on_half_applied(&mut fs);
+    let mut shared = server::Shared::new(fs);
+    shared.exports = Arc::new(a.exports.clone());
+    // 0: ClusterAgent picks a random one (see there).
+    shared.set_server_id(a.server_id);
+    let agent_cell: Arc<OnceLock<Arc<churnfs_nfs::cluster::ClusterAgent>>> =
+        Arc::new(OnceLock::new());
+    let cell = Arc::clone(&agent_cell);
+    let agent = churnfs_nfs::cluster::ClusterAgent::new(cfg, &mut shared, move |ev| {
+        use churnfs_nfs::cluster::AgentEvent;
+        match ev {
+            AgentEvent::Acquired { volume, name, why } => {
+                eprintln!("serving volume {volume} at /{name} ({why})")
+            }
+            AgentEvent::Note(m) => eprintln!("{m}"),
+            AgentEvent::Released { volume, to } => {
+                eprintln!("handed volume {volume} off to '{to}'; exiting");
+                let cell = Arc::clone(&cell);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    if let Some(agent) = cell.get() {
+                        let _ = agent.lease().stop();
+                    }
+                    std::process::exit(0);
+                });
+            }
+            AgentEvent::Fenced { volume } => {
+                eprintln!("fenced: another node took volume {volume} over; exiting");
+                std::process::exit(3);
+            }
+        }
+    })
+    .unwrap_or_else(|e| {
+        eprintln!("error: join cluster {} as '{node}': {e}", a.uri);
+        std::process::exit(1);
+    });
+    let _ = agent_cell.set(Arc::clone(&agent));
+    eprintln!(
+        "cluster {} node '{node}': serving the namespace on {}",
+        a.uri, a.addr
+    );
+    shared.set_txg_interval_ms(a.txg_interval_ms);
+    shared.admin_token = a.admin_token.clone();
+    if let Some(m) = admin_addr(a.admin_addr.as_deref(), &a.addr) {
+        spawn_admin(m, shared.clone());
+    }
+    agent.spawn();
+    if let Err(e) = server::serve(&a.addr, shared) {
+        eprintln!("server error: {e:?}");
+        std::process::exit(1);
+    }
+    let _ = agent.lease().stop();
+    std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{admin_addr, parse_exports, NAMELESS_NODE};
+
+    /// Stored in manifests and heartbeats (see tests/p81_rename.rs).
+    #[test]
+    fn nameless_node_keeps_its_id() {
+        assert_eq!(NAMELESS_NODE, "cownfs");
+    }
+
+    #[test]
+    fn admin_addr_is_loopback_unless_given() {
+        let explicit = Some("0.0.0.0:9000");
+        assert_eq!(
+            admin_addr(explicit, "127.0.0.1:2049").as_deref(),
+            Some("0.0.0.0:9000")
+        );
+        for nfs in ["0.0.0.0:2049", "[::]:2049", "192.0.2.1:2049"] {
+            assert_eq!(admin_addr(None, nfs).as_deref(), Some("127.0.0.1:3049"));
+        }
+        assert_eq!(admin_addr(None, "0.0.0.0:65000"), None);
+    }
+
+    #[test]
+    fn exports_keep_their_order_and_never_skip_a_bad_rule() {
+        let parse = |args: &str| {
+            let args: Vec<String> = args.split(' ').map(String::from).collect();
+            parse_exports(&args).map(|r| r.iter().map(|r| r.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(parse("churnfs-server img"), Ok(vec![]));
+        assert_eq!(
+            parse("churnfs-server --export 10.0.0.5/32 img --export 10.0.0.0/24:ro,root_squash"),
+            Ok(vec![
+                "10.0.0.5/32:rw,no_root_squash".into(),
+                "10.0.0.0/24:ro,root_squash".into()
+            ])
+        );
+        for bad in [
+            "churnfs-server img --export",
+            "churnfs-server --export --read-only img",
+            "churnfs-server --export 10.0.0.0/24 --export 10.0.0.5 img",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+}

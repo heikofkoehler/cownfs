@@ -1,0 +1,8 @@
+[package]
+name = "churnfs-fsck"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+churnfs-core = { path = "../churnfs-core" }
+churnfs-object = { path = "../churnfs-object" }

@@ -1,0 +1,12 @@
+[package]
+name = "churnfs-bench"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "churnfs-bench"
+path = "src/main.rs"
+
+[dependencies]
+churnfs-core = { path = "../churnfs-core" }
+churnfs-nfs = { path = "../churnfs-nfs" }

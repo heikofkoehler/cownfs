@@ -43,12 +43,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
-      # Some tests spawn other packages' binaries (cownfs-mkfs, ...);
+      # Some tests spawn other packages' binaries (churnfs-mkfs, ...);
       # cargo test only builds a package's binaries for its own tests.
-      - run: cargo build --workspace --exclude cownfs-bench --bins
+      - run: cargo build --workspace --exclude churnfs-bench --bins
       # P4 scaling gate requires 16 cores (GitHub runners have 4).
       # The test is RED by design on smaller machines; do not weaken.
-      - run: cargo test --workspace --exclude cownfs-bench -- --skip p4_parallel_reads_scale
+      - run: cargo test --workspace --exclude churnfs-bench -- --skip p4_parallel_reads_scale
 
   object:
     name: Object store (RustFS)
@@ -67,10 +67,10 @@ jobs:
           ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
         ports: ["2379:2379"]
     env:
-      COWNFS_MINIO_ENDPOINT: http://127.0.0.1:9000
-      COWNFS_MINIO_REQUIRED: "1"
-      COWNFS_ETCD_TEST: http://127.0.0.1:2379
-      COWNFS_ETCD_REQUIRED: "1"
+      CHURNFS_MINIO_ENDPOINT: http://127.0.0.1:9000
+      CHURNFS_MINIO_REQUIRED: "1"
+      CHURNFS_ETCD_TEST: http://127.0.0.1:2379
+      CHURNFS_ETCD_REQUIRED: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -80,18 +80,18 @@ jobs:
         run: |
           for i in $(seq 1 60); do curl -fsS http://127.0.0.1:9000/health && break; sleep 1; done
           curl -fsS --aws-sigv4 aws:amz:us-east-1:s3 --user minioadmin:minioadmin \
-            -X PUT http://127.0.0.1:9000/cownfs-test
+            -X PUT http://127.0.0.1:9000/churnfs-test
       - name: Wait for etcd
         run: |
           for i in $(seq 1 60); do curl -fsS http://127.0.0.1:2379/health && exit 0; sleep 1; done
           echo "::error::etcd did not become healthy"
           exit 1
-      - run: cargo build --workspace --exclude cownfs-bench --bins
+      - run: cargo build --workspace --exclude churnfs-bench --bins
       # Store conformance, manifest log, segments and volumes on RustFS;
       # the etcd log on etcd.
       - run: >
-          cargo test -p cownfs-object --test conformance --test manifest_log
+          cargo test -p churnfs-object --test conformance --test manifest_log
           --test segment_device --test volume --test e2e
           --test gc --test replica --test compaction --test etcd
       # Single node on a bucket + commit race, through the binaries.
-      - run: cargo test -p cownfs-nfs --test p70_object_volume_server
+      - run: cargo test -p churnfs-nfs --test p70_object_volume_server
