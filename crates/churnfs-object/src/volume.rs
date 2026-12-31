@@ -1581,7 +1581,11 @@ mod tests {
                 for i in 1..8 {
                     change(&mut fs2, i).unwrap();
                 }
-                assert!(q.trim_manifests().unwrap() > 0);
+                // Or a pass in the background did it.
+                q.wait_gc();
+                q.trim_manifests().unwrap();
+                let taken = p.last_manifest().generation + 1;
+                assert_eq!(q.log.get(taken).unwrap(), None);
             }
             for s in [&p.gc.last_commit, &p.checked] {
                 let mut s = s.lock().unwrap();
