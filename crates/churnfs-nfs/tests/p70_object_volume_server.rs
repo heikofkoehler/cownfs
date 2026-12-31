@@ -424,10 +424,16 @@ fn standby_takes_over_after_the_owner_dies() {
 
 /// POST to the admin endpoint; (status line, body).
 fn admin_post(addr: &str, path: &str) -> String {
+    admin_request(addr, "POST", path)
+}
+
+fn admin_request(addr: &str, method: &str, path: &str) -> String {
     use std::io::{Read, Write};
     let mut s = TcpStream::connect(addr).expect("admin endpoint");
-    s.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n").as_bytes())
-        .unwrap();
+    s.write_all(
+        format!("{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+    )
+    .unwrap();
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);
     out
@@ -462,7 +468,39 @@ fn planned_move_to_a_standby() {
     let mut ca = NfsClient::connect(&a.addr);
     let uuid = root_uuid(&mut ca);
     let data = pattern(6, 90_000);
-    write_file(&mut ca, &uuid, b"moved", &data);
+    let ino = write_file(&mut ca, &uuid, b"moved", &data);
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ino);
+    ops.commit();
+    ca.check_ok(b"commit", ops);
+
+    // The binary counts the requests of both its connections to the store.
+    let text = admin_request(&admin, "GET", "/metrics");
+    let sum = |series: &str, label: &str| -> f64 {
+        let lines = text.lines();
+        let found = lines.filter(|l| l.starts_with(&format!("{series}{{")) && l.contains(label));
+        found
+            .map(|l| l.rsplit_once(' ').unwrap().1.parse::<f64>().unwrap())
+            .sum()
+    };
+    assert!(
+        sum("churnfs_volume_commits_total", "volume=\"vol1\"") >= 1.0,
+        "{text}"
+    );
+    for (series, label) in [
+        ("churnfs_volume_serving", "volume=\"vol1\""),
+        ("churnfs_volume_seconds_since_confirmed", "volume=\"vol1\""),
+        ("churnfs_s3_calls_total", "kind=\"manifest\""),
+        ("churnfs_s3_calls_total", "kind=\"heartbeat\""),
+        ("churnfs_s3_calls_total", "handle=\"liveness\""),
+        ("churnfs_s3_calls_total", "handle=\"data\""),
+        (
+            "churnfs_s3_bytes_total",
+            "direction=\"up\",kind=\"segment\"",
+        ),
+    ] {
+        assert!(sum(series, label) > 0.0, "{series} {label}\n{text}");
+    }
 
     let mut b = Server::spawn(&uri, "node-b", &slow);
     assert!(!b.wait_listening(2), "b took over from a live owner");

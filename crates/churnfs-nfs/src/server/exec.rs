@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use churnfs_core::engine::ROOT_INO;
 
-use super::conn::op_name;
 use super::{lock_recover, Fh, Session};
 use crate::nfs4::{
     Compound, FileHandle, Op, OpResult, SnapFileHandle, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT,
@@ -16,6 +15,7 @@ use crate::nfs4::{
     OP_SETCLIENTID_CONFIRM, OP_WRITE,
 };
 use crate::state::{OPEN4_SHARE_ACCESS_WRITE, OPEN4_SHARE_DENY_READ};
+use crate::throttle::Limit;
 use crate::xdr::Writer;
 
 impl Session {
@@ -53,7 +53,7 @@ impl Session {
             let failed = res.status != NFS4_OK;
             self.shared
                 .metrics
-                .record(op_name(res.opnum), start.elapsed(), failed);
+                .record(res.opnum, start.elapsed(), failed);
             out.push(res);
             if failed {
                 break;
@@ -166,7 +166,7 @@ impl Session {
             let failed = res.status != NFS4_OK;
             self.shared
                 .metrics
-                .record(op_name(res.opnum), start.elapsed(), failed);
+                .record(res.opnum, start.elapsed(), failed);
             out.push(res);
             if failed {
                 break;
@@ -381,6 +381,7 @@ impl Session {
                     fs.dirty_bytes() > fs.dirty_backpressure_threshold()
                 };
                 if over_pressure {
+                    self.shared.throttle.refuse(Limit::Uncommitted);
                     return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
                 }
                 self.op_write(*offset, *stable, data)

@@ -515,7 +515,8 @@ Release build on a virtual disk, file backend
   and on-disk format),
   [shared-object-design.md](docs/shared-object-design.md),
   [garbage-collection.md](docs/garbage-collection.md),
-  [snapshot-schedules.md](docs/snapshot-schedules.md) and
+  [snapshot-schedules.md](docs/snapshot-schedules.md),
+  [metrics.md](docs/metrics.md) and
   [federation-readiness-plan.md](docs/federation-readiness-plan.md).
 
 ---

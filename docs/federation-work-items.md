@@ -75,7 +75,7 @@ Every later gate reads these numbers.
 
 nfs/metrics.rs, new object/metered.rs, object/{uri,volume}.rs. Storage-ops 7. Add requests per round, manifest and table bytes, commits per second, changes per commit, connections, throttled replies. Labels stay bounded; per-volume series only for owned volumes.
 
-From 3.7: `/metrics` already shows connections, refused connections and throttled requests per limit. From 3.10: requests held back because too many changes wait for a commit (`Session::hold_back`) are not counted yet.
+From 3.7: `/metrics` already shows connections, refused connections and throttled requests per limit.
 
 ### 3.10 Do not hold the filesystem lock during an upload (S)
 
