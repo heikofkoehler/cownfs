@@ -4,10 +4,12 @@
 //! (credentials from the AWS_* environment variables). The server takes
 //! the volume over as `--node-id` (default: the hostname) once it is
 //! free (its owner stopped, or its heartbeat stayed still for the
-//! stale-read bound plus a margin; `--force-takeover` skips the wait),
-//! answers only while it can confirm it still owns the volume, and
-//! exits 3 once another node took it over (it is fenced). Two processes
-//! must not run under one node id on one root: the second does not start.
+//! stale-read bound plus a margin), answers only while it can confirm it
+//! still owns the volume, and exits 3 once another node took it over (it
+//! is fenced). Two processes must not run under one node id on one root:
+//! the second does not start, and after a crash the next one waits as long
+//! as for another owner. `--force-takeover` skips the wait for the owner
+//! of the volume, but not that one.
 use std::env;
 
 use churnfs_core::engine::Fs;
