@@ -104,22 +104,21 @@ impl Session {
         if !compound.ops.iter().any(changes) {
             return None;
         }
-        // From a root filehandle it can get into any volume.
-        let any = |op: &Op| matches!(op, Op::PutRootFh | Op::PutFh(AnyFileHandle::Ns(_)));
-        let any = compound.ops.iter().any(any);
-        let named = |slot: &VolumeSlot| {
-            compound.ops.iter().any(
-                |op| matches!(op, Op::PutFh(AnyFileHandle::Live(h)) if h.fs_uuid == slot.uuid()),
-            )
-        };
-        let full = |slot: &VolumeSlot| {
+        let full = |slot: &Arc<VolumeSlot>| {
             let fs = slot.fs.read().unwrap();
             fs.dirty_bytes() > fs.dirty_backpressure_threshold()
         };
-        let slots = self.shared.slots.all();
-        slots
+        let slots = &self.shared.slots;
+        let over = |op: &Op| match op {
+            Op::PutFh(AnyFileHandle::Live(h)) => slots.get(&h.fs_uuid).is_some_and(|s| full(&s)),
+            // From a root filehandle it can get into any volume.
+            Op::PutRootFh | Op::PutFh(AnyFileHandle::Ns(_)) => slots.all().iter().any(full),
+            _ => false,
+        };
+        compound
+            .ops
             .iter()
-            .any(|s| (any || named(s)) && full(s))
+            .any(over)
             .then(|| OpResult::err(first, NFS4ERR_DELAY))
     }
 
