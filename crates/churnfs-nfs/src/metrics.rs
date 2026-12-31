@@ -1,89 +1,270 @@
-//! Metrics: operation counters and latency histograms.
+//! Metrics: operation counters, and the numbers of the served volumes.
 //!
-//! Exposed via a Prometheus-compatible text endpoint.
+//! Exposed via a Prometheus-compatible text endpoint. `docs/metrics.md` says
+//! what each number is for. The calls to the object store are counted in
+//! [`churnfs_object::metered`].
 
-use crate::server::ConnStats;
+use crate::server::{op_name, ConnStats};
+use crate::slot::VolumeSlot;
 use crate::throttle::Throttle;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use churnfs_object::{gc, VolumeStats};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Operation numbers below this have a slot of their own; the others, such
+/// as ILLEGAL, share the last one.
+const OP_SLOTS: usize = 64;
 
 /// Per-operation metrics.
 #[derive(Default)]
 struct OpMetrics {
-    count: u64,
-    errors: u64,
-    total_micros: u64,
+    count: AtomicU64,
+    errors: AtomicU64,
+    total_micros: AtomicU64,
 }
 
 /// Global metrics registry.
-#[derive(Default)]
 pub struct Metrics {
-    ops: Mutex<HashMap<String, OpMetrics>>,
-    start: Option<Instant>,
+    /// By operation number, so that counting takes no lock.
+    ops: [OpMetrics; OP_SLOTS + 1],
+    start: Instant,
 }
 
 impl Metrics {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            ops: Mutex::new(HashMap::new()),
-            start: Some(Instant::now()),
+            ops: std::array::from_fn(|_| OpMetrics::default()),
+            start: Instant::now(),
         })
     }
 
     /// Record an operation completion.
-    pub fn record(&self, op: &str, duration: std::time::Duration, is_error: bool) {
-        let mut ops = self.ops.lock().unwrap();
-        let m = ops.entry(op.to_string()).or_default();
-        m.count += 1;
+    pub fn record(&self, opnum: u32, duration: Duration, is_error: bool) {
+        let m = &self.ops[(opnum as usize).min(OP_SLOTS)];
+        m.count.fetch_add(1, Relaxed);
         if is_error {
-            m.errors += 1;
+            m.errors.fetch_add(1, Relaxed);
         }
-        m.total_micros += duration.as_micros() as u64;
+        m.total_micros
+            .fetch_add(duration.as_micros() as u64, Relaxed);
+    }
+
+    /// Count, errors and microseconds of each operation seen, by name:
+    /// several numbers have no name of their own.
+    fn by_name(&self) -> Vec<(&'static str, [u64; 3])> {
+        let mut ops: Vec<(&str, [u64; 3])> = Vec::new();
+        for (i, m) in self.ops.iter().enumerate() {
+            let seen = [&m.count, &m.errors, &m.total_micros].map(|n| n.load(Relaxed));
+            if seen[0] == 0 {
+                continue;
+            }
+            let name = match i {
+                OP_SLOTS => op_name(crate::nfs4::OP_ILLEGAL),
+                _ => op_name(i as u32),
+            };
+            match ops.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, sum)) => sum.iter_mut().zip(seen).for_each(|(s, n)| *s += n),
+                None => ops.push((name, seen)),
+            }
+        }
+        ops
     }
 
     /// Render as Prometheus text format.
     pub fn render(&self, connections: &ConnStats, throttle: &Throttle) -> String {
-        let ops = self.ops.lock().unwrap();
         let mut out = String::new();
-        out.push_str("# HELP churnfs_op_total Total NFS operations\n");
-        out.push_str("# TYPE churnfs_op_total counter\n");
-        out.push_str("# HELP churnfs_op_errors Total failed operations\n");
-        out.push_str("# TYPE churnfs_op_errors counter\n");
-        out.push_str("# HELP churnfs_op_latency_us Total latency microseconds\n");
-        out.push_str("# TYPE churnfs_op_latency_us counter\n");
-        for (op, m) in ops.iter() {
-            out.push_str(&format!("churnfs_op_total{{op=\"{op}\"}} {}\n", m.count));
-            out.push_str(&format!("churnfs_op_errors{{op=\"{op}\"}} {}\n", m.errors));
-            out.push_str(&format!(
-                "churnfs_op_latency_us{{op=\"{op}\"}} {}\n",
-                m.total_micros
-            ));
+        let ops = self.by_name();
+        for (i, (name, help)) in [
+            ("churnfs_op_total", "Total NFS operations"),
+            ("churnfs_op_errors", "Total failed operations"),
+            ("churnfs_op_latency_us", "Total latency microseconds"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            head(&mut out, name, "counter", help);
+            for (op, seen) in &ops {
+                out.push_str(&format!("{name}{{op=\"{op}\"}} {}\n", seen[i]));
+            }
         }
-        if let Some(start) = self.start {
-            out.push_str("# HELP churnfs_uptime_seconds Server uptime\n");
-            out.push_str("# TYPE churnfs_uptime_seconds gauge\n");
-            out.push_str(&format!(
-                "churnfs_uptime_seconds {}\n",
-                start.elapsed().as_secs()
-            ));
-        }
-        out.push_str("# HELP churnfs_connections Open NFS connections\n");
-        out.push_str("# TYPE churnfs_connections gauge\n");
+        head(&mut out, "churnfs_uptime_seconds", "gauge", "Server uptime");
+        out.push_str(&format!(
+            "churnfs_uptime_seconds {}\n",
+            self.start.elapsed().as_secs()
+        ));
+        head(
+            &mut out,
+            "churnfs_connections",
+            "gauge",
+            "Open NFS connections",
+        );
         out.push_str(&format!("churnfs_connections {}\n", connections.active()));
-        out.push_str("# HELP churnfs_connections_refused_total NFS connections closed at once, over the limit or without a thread\n");
-        out.push_str("# TYPE churnfs_connections_refused_total counter\n");
+        head(
+            &mut out,
+            "churnfs_connections_refused_total",
+            "counter",
+            "NFS connections closed at once, over the limit or without a thread",
+        );
         out.push_str(&format!(
             "churnfs_connections_refused_total {}\n",
             connections.refused()
         ));
-        out.push_str("# HELP churnfs_throttled_total Requests a rate or writer limit refused\n");
-        out.push_str("# TYPE churnfs_throttled_total counter\n");
+        head(
+            &mut out,
+            "churnfs_throttled_total",
+            "counter",
+            "Requests a rate or writer limit refused",
+        );
         for (limit, n) in throttle.throttled() {
             out.push_str(&format!(
                 "churnfs_throttled_total{{limit=\"{limit}\"}} {n}\n"
             ));
         }
         out
+    }
+}
+
+fn head(out: &mut String, name: &str, kind: &str, help: &str) {
+    out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
+}
+
+/// A metric with one value per volume: name, type, help and value (None: the
+/// volume has no such number).
+type PerVolume = (
+    &'static str,
+    &'static str,
+    &'static str,
+    fn(&VolumeStats) -> Option<f64>,
+);
+
+const PER_VOLUME: [PerVolume; 15] = [
+    (
+        "churnfs_volume_generation",
+        "gauge",
+        "Last generation this node committed",
+        |s| Some(s.generation as f64),
+    ),
+    (
+        "churnfs_volume_commits_total",
+        "counter",
+        "Commits since this node took the volume over",
+        |s| Some(s.commits as f64),
+    ),
+    (
+        "churnfs_volume_commit_errors_total",
+        "counter",
+        "Attempts to commit that failed",
+        |s| Some(s.commit_errors as f64),
+    ),
+    (
+        "churnfs_volume_manifest_bytes",
+        "gauge",
+        "Size of the last manifest",
+        |s| Some(s.manifest_bytes as f64),
+    ),
+    (
+        "churnfs_volume_live_segments",
+        "gauge",
+        "Segments with live blocks",
+        |s| Some(s.live_segments as f64),
+    ),
+    (
+        "churnfs_volume_overrides",
+        "gauge",
+        "Segments replaced by a compacted copy",
+        |s| Some(s.overrides as f64),
+    ),
+    (
+        "churnfs_volume_dead_segments",
+        "gauge",
+        "Segments without live blocks that wait for the delay or a reader",
+        |s| Some(s.dead_segments as f64),
+    ),
+    (
+        "churnfs_volume_deletes_pending",
+        "gauge",
+        "Objects on the deletion list and not yet deleted",
+        |s| Some(s.deletes_pending as f64),
+    ),
+    (
+        "churnfs_volume_uploads_pending",
+        "gauge",
+        "Closed segments not yet uploaded",
+        |s| Some(s.uploads_pending as f64),
+    ),
+    (
+        "churnfs_volume_buffered_bytes",
+        "gauge",
+        "Memory of the segments not yet uploaded",
+        |s| Some(s.buffered_bytes as f64),
+    ),
+    (
+        "churnfs_volume_seconds_since_commit",
+        "gauge",
+        "Age of the last commit",
+        |s| Some(s.since_commit.as_secs_f64()),
+    ),
+    (
+        "churnfs_volume_seconds_since_confirmed",
+        "gauge",
+        "Time since this node last confirmed that it owns the volume",
+        |s| s.since_confirmed.map(|d| d.as_secs_f64()),
+    ),
+    (
+        "churnfs_volume_serving",
+        "gauge",
+        "1 while requests for the volume are answered",
+        |s| Some(s.serving as u8 as f64),
+    ),
+    (
+        "churnfs_gc_runs_total",
+        "counter",
+        "Housekeeping passes",
+        |s| Some(s.gc_runs as f64),
+    ),
+    // One value per step, see below.
+    (
+        "churnfs_gc_errors_total",
+        "counter",
+        "Failed steps of the garbage collection",
+        |_| None,
+    ),
+];
+
+/// Append the numbers of the owned object volumes among `slots`. Takes no
+/// lock of a filesystem and sends no request, so it answers during an outage
+/// of the store.
+pub fn render_volumes(slots: &[Arc<VolumeSlot>], out: &mut String) {
+    let mut volumes: Vec<(&str, VolumeStats)> = slots
+        .iter()
+        .filter_map(|slot| {
+            let v = slot.volume()?;
+            let stats = VolumeStats {
+                serving: slot.serving(),
+                ..v.stats()
+            };
+            Some((v.vol_id(), stats))
+        })
+        .collect();
+    if volumes.is_empty() {
+        return;
+    }
+    volumes.sort_by_key(|(id, _)| *id);
+    // An id needs no escaping: see `churnfs_object::keys::validate_id`.
+    for (name, kind, help, value) in PER_VOLUME {
+        head(out, name, kind, help);
+        for (id, s) in &volumes {
+            if let Some(v) = value(s) {
+                out.push_str(&format!("{name}{{volume=\"{id}\"}} {v}\n"));
+            }
+        }
+    }
+    for (id, s) in &volumes {
+        for (step, n) in gc::STEPS.iter().zip(s.gc_errors) {
+            out.push_str(&format!(
+                "churnfs_gc_errors_total{{volume=\"{id}\",step=\"{step}\"}} {n}\n"
+            ));
+        }
     }
 }

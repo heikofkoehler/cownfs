@@ -117,7 +117,9 @@ fn handle_metrics_request(mut s: TcpStream, shared: &Shared, loopback: bool) {
         let why = "POST needs a loopback address or --admin-token-file\n";
         ("403 Forbidden", "text/plain", why.to_string())
     } else if req.starts_with("GET /metrics") {
-        let text = shared.metrics.render(&shared.connections, &shared.throttle);
+        let mut text = shared.metrics.render(&shared.connections, &shared.throttle);
+        churnfs_object::StoreStats::global().render(&mut text);
+        crate::metrics::render_volumes(&shared.slots.all(), &mut text);
         ("200 OK", "text/plain", text)
     } else if req.starts_with("GET /status") {
         ("200 OK", "text/plain", render_status(shared))

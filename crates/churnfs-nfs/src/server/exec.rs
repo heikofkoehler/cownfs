@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use churnfs_core::engine::ROOT_INO;
 
-use super::conn::op_name;
 use super::{lock_recover, Fh, Session};
 use crate::nfs4::{
     Compound, FileHandle, Op, OpResult, SnapFileHandle, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT,
@@ -53,7 +52,7 @@ impl Session {
             let failed = res.status != NFS4_OK;
             self.shared
                 .metrics
-                .record(op_name(res.opnum), start.elapsed(), failed);
+                .record(res.opnum, start.elapsed(), failed);
             out.push(res);
             if failed {
                 break;
@@ -166,7 +165,7 @@ impl Session {
             let failed = res.status != NFS4_OK;
             self.shared
                 .metrics
-                .record(op_name(res.opnum), start.elapsed(), failed);
+                .record(res.opnum, start.elapsed(), failed);
             out.push(res);
             if failed {
                 break;
