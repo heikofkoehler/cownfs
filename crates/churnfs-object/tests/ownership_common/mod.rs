@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -272,6 +273,11 @@ impl Bucket for Gate {
     }
 }
 
+/// The operations a heartbeat can be, with and without `If-Match`.
+pub fn is_write(op: BucketOp) -> bool {
+    matches!(op, BucketOp::Put | BucketOp::PutIfMatch)
+}
+
 pub const HOUR: Duration = Duration::from_secs(3600);
 
 /// Short, but long enough for a real store and many tests at once.
@@ -315,6 +321,12 @@ pub fn all_orders() -> Vec<String> {
 ///   last that the round learns the last answer.
 /// - Q's steps are the last read of P's heartbeat before the takeover, the
 ///   takeover manifest, and the read of the heartbeat after it, if any.
+/// - If Q is the next process of the same node (`q_node` is "p"), its steps
+///   are the last read of the heartbeat before it replaces that, the write
+///   that replaces it, and the takeover manifest.
+///
+/// Without `If-Match` a process can find that another one wrote over its
+/// heartbeat although that one had ended, and give up. With it, never.
 ///
 /// Returns what happened if both served at some moment. `setup` may change
 /// both leases.
@@ -322,6 +334,7 @@ pub fn run_order(
     store: &Arc<dyn Bucket>,
     root: &str,
     order: &str,
+    q_node: &str,
     setup: &(dyn Fn(&NodeLease) + Sync),
 ) -> Option<String> {
     let (p_gate, q_gate) = (Gate::new(store.clone()), Gate::new(store.clone()));
@@ -340,17 +353,40 @@ pub fn run_order(
     // Q starts to wait. Its second read of P's heartbeat is held until the
     // wait is over but for one more look.
     let is_beat = |key: &str| key.ends_with("cluster/nodes/p");
+    let same_node = q_node == "p";
+    let no_tag = ETag::new("x".into());
+    let if_match = !matches!(
+        store.put_if_match(&format!("{root}/probe"), Vec::new(), &no_tag),
+        Err(ReplaceError::Io(_))
+    );
+    let beaten = AtomicBool::new(false);
     q_gate.hold(move |op, key| {
-        (op == BucketOp::Get && is_beat(key))
-            || (op == BucketOp::PutCreate && key.contains("/manifest/"))
+        if op == BucketOp::PutCreate {
+            return key.contains("/manifest/");
+        }
+        // Once Q has the node's heartbeat, it reads its own.
+        is_beat(key)
+            && match op {
+                BucketOp::Get => !beaten.load(SeqCst),
+                op => same_node && is_write(op) && !beaten.swap(true, SeqCst),
+            }
     });
     let (tx, taken) = mpsc::channel();
     std::thread::scope(|s| {
         s.spawn(|| {
-            let lease = NodeLease::start(q_store.clone(), root, "q", policy()).unwrap();
+            let tx = tx;
+            let gave_up = |e: &dyn std::fmt::Display| {
+                assert!(same_node && !if_match, "{order}: Q gave up: {e}");
+            };
+            let lease = match NodeLease::start(q_store.clone(), root, q_node, policy()) {
+                Ok(lease) => lease,
+                Err(e) => return gave_up(&e),
+            };
             setup(&lease);
-            let (fs, sink, _) = acquire_volume(&q_store, root, "v", &lease, |_| {}).unwrap();
-            tx.send((fs, sink, lease)).unwrap();
+            match acquire_volume(&q_store, root, "v", &lease, |_| {}) {
+                Ok((fs, sink, _)) => tx.send((fs, sink, lease)).unwrap(),
+                Err(e) => gave_up(&e),
+            }
         });
         let long = Duration::from_secs(20);
         q_gate.pass(&q_gate.next(long).expect("first look"));
@@ -365,9 +401,12 @@ pub fn run_order(
         let mut answered = None;
         let mut taker: Option<Taker> = None;
         let mut seen = None;
+        let gone = std::cell::Cell::new(false);
         let mut look = |taker: &mut Option<Taker>| {
             if taker.is_none() {
-                *taker = taken.try_recv().ok();
+                let got = taken.try_recv();
+                gone.set(matches!(got, Err(mpsc::TryRecvError::Disconnected)));
+                *taker = got.ok();
                 if taker.is_some() {
                     q_gate.open();
                 }
@@ -406,7 +445,7 @@ pub fn run_order(
                         }
                     }
                     if let Some(call) = p_call.take() {
-                        p_beat |= call.op == BucketOp::Put;
+                        p_beat |= is_write(call.op);
                         p_gate.serve(&call);
                         answered = Some(call);
                     }
@@ -422,7 +461,7 @@ pub fn run_order(
                     q_gate.open();
                 } else {
                     // The next step comes, or Q has the volume.
-                    while q_call.is_none() && taker.is_none() {
+                    while q_call.is_none() && taker.is_none() && !gone.get() {
                         q_call = q_gate.next(Duration::from_millis(1));
                         look(&mut taker);
                         // Not the last read yet: it was sent too early.
@@ -448,12 +487,15 @@ pub fn run_order(
         let end = Instant::now() + long;
         while taker.is_none() || p.serving() {
             look(&mut taker);
+            if gone.get() {
+                return seen;
+            }
             assert!(Instant::now() < end, "{order}: Q never took over");
             std::thread::sleep(Duration::from_millis(1));
         }
         round.join().unwrap();
         let (_, q, lease) = taker.as_ref().unwrap();
-        while !q.serving() {
+        while !q.serving() && (if_match || !lease.is_replaced()) {
             assert!(Instant::now() < end, "{order}: Q never served");
             lease.round();
         }
@@ -467,13 +509,14 @@ pub fn run_order(
 pub fn overlaps(
     store: &Arc<dyn Bucket>,
     root: &str,
+    q_node: &str,
     setup: &(dyn Fn(&NodeLease) + Sync),
 ) -> Vec<String> {
     std::thread::scope(|s| {
         let runs: Vec<_> = all_orders()
             .into_iter()
             .map(|order| {
-                s.spawn(move || run_order(store, &format!("{root}/{order}"), &order, setup))
+                s.spawn(move || run_order(store, &format!("{root}/{order}"), &order, q_node, setup))
             })
             .collect();
         runs.into_iter().filter_map(|r| r.join().unwrap()).collect()

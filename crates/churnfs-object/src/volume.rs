@@ -1394,13 +1394,16 @@ pub fn create_volume(
 /// Take volume `vol_id` over as `node_id` and open it writable.
 /// Fails with [`FsError::Fenced`] if another node took the same
 /// generation first, [`FsError::NotFound`] if the volume does not exist.
+///
+/// For tools and tests: the manifest names no session, so nobody waits for
+/// this process to stop serving. A server uses [`open_volume_as`].
 pub fn open_volume(
     bucket: Arc<dyn Bucket>,
     root: &str,
     vol_id: &str,
     node_id: &str,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
-    open_volume_from(bucket, root, vol_id, node_id, None)
+    open_volume_as(bucket, root, vol_id, node_id, 0, None)
 }
 
 /// Take volume `vol_id` over from generation `gen` exactly (the head
@@ -1413,14 +1416,17 @@ pub fn open_volume_at(
     node_id: &str,
     gen: u64,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
-    open_volume_from(bucket, root, vol_id, node_id, Some(gen))
+    open_volume_as(bucket, root, vol_id, node_id, 0, Some(gen))
 }
 
-fn open_volume_from(
+/// [`open_volume`], or [`open_volume_at`] with a generation, for the process
+/// `session` of the node ([`crate::NodeLease::session`]).
+pub fn open_volume_as(
     bucket: Arc<dyn Bucket>,
     root: &str,
     vol_id: &str,
     node_id: &str,
+    session: u64,
     gen: Option<u64>,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
     // Before the look at the head: once this is long ago, the generation
@@ -1435,8 +1441,8 @@ fn open_volume_from(
     }
     // With the ETag the first check of the log need not read the manifest.
     let (m, etag) = match gen {
-        None => log.take_over_tagged(node_id),
-        Some(g) => log.take_over_at(node_id, g),
+        None => log.take_over_tagged(node_id, session),
+        Some(g) => log.take_over_at(node_id, session, g),
     }
     .map_err(commit_err)?;
     let dev = Arc::new(

@@ -432,10 +432,11 @@ fn waiting_controller(stale_after: Duration) -> (Arc<MemObjectStore>, Node, Node
     drop(open_volume(Arc::clone(&bucket), ROOT, "vb", "n9").unwrap());
     let last = Heartbeat {
         node: "n9".into(),
-        incarnation: 1,
+        session: 1,
         seq: 1,
         stopped: false,
         volumes: Some(vec!["vb".into()]),
+        guarded: false,
     };
     store.put("c/cluster/nodes/n9", last.encode()).unwrap();
     let n1 = Node::start(&store, "n1", stale_after);

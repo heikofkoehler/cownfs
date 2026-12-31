@@ -198,17 +198,30 @@ fn server_on_object_volume_is_fenced_by_takeover() {
     );
 
     // Node a serves the volume and commits a file.
-    let mut a = Server::start(&uri, "node-a");
+    let mut a = Server::start_with(&uri, "node-a", FAST);
     let mut ca = NfsClient::connect(&a.addr);
     let uuid = root_uuid(&mut ca);
     let data_a = pattern(1, 300_000);
     let ino_a = write_file(&mut ca, &uuid, b"from-a", &data_a);
     assert_eq!(ca.read_all(&uuid, ino_a, data_a.len() as u64), data_a);
 
-    // Restart of a: a takeover by the same node keeps the data.
+    // A second process as node-a: it is refused, and also one that is stopped
+    // while it still waits leaves the first one alone.
+    let mut second = Server::spawn(&uri, "node-a", FAST);
+    assert_eq!(second.wait_exit(20), Some(1), "two processes run as node-a");
+    let mut second = Server::spawn(&uri, "node-a", FAST);
+    std::thread::sleep(Duration::from_millis(300));
+    second.terminate();
+    second.child.wait().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(matches!(a.child.try_wait(), Ok(None)), "node-a has stopped");
+    assert_eq!(ca.read_all(&uuid, ino_a, data_a.len() as u64), data_a);
+
+    // Restart of a after a crash: once the first process has surely ended, the
+    // next one takes the volume over and keeps the data.
     drop(ca);
     drop(a);
-    a = Server::start(&uri, "node-a");
+    a = Server::start_with(&uri, "node-a", FAST);
     let mut ca = NfsClient::connect(&a.addr);
     assert_eq!(root_uuid(&mut ca), uuid, "uuid is the volume's");
     let ino = lookup_ino(&mut ca, &uuid, b"from-a");

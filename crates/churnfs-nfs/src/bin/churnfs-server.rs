@@ -6,7 +6,8 @@
 //! free (its owner stopped, or its heartbeat stayed still for the
 //! stale-read bound plus a margin; `--force-takeover` skips the wait),
 //! answers only while it can confirm it still owns the volume, and
-//! exits 3 once another node took it over (it is fenced).
+//! exits 3 once another node took it over (it is fenced). Two processes
+//! must not run under one node id on one root: the second does not start.
 use std::env;
 
 use churnfs_core::engine::Fs;
@@ -338,6 +339,10 @@ fn main() {
             .map(|a| format!("{a} is not supported with --cluster"))
             .collect();
     }
+    // Other nodes send clients to the address the id resolves to.
+    if bad_flags.is_empty() && cluster && node_id.is_none() {
+        bad_flags.push("--cluster needs --node-id".into());
+    }
     if !bad_flags.is_empty() {
         for e in &bad_flags {
             eprintln!("error: {e}");
@@ -361,12 +366,12 @@ fn main() {
         .cloned()
         .cloned()
         .unwrap_or_else(|| "127.0.0.1:2049".into());
-    if cluster {
+    if let (true, Some(node_id)) = (cluster, &node_id) {
         // Plan phase 4: a node of the cluster at s3://bucket/root.
         run_cluster(&ClusterArgs {
             uri: positional[0].clone(),
             addr,
-            node_id,
+            node: node_id.clone(),
             liveness,
             gc_delay_secs,
             grace_period_secs,
@@ -821,25 +826,18 @@ fn open_object_volume(
             std::process::exit(1);
         });
     let acquired = if force_takeover {
-        churnfs_object::open_volume(bucket, &uri.root, &uri.volume, &node).map(|(fs, sink)| {
-            lease.add_volume(&sink);
-            (fs, sink, "forced")
-        })
+        let session = lease.session();
+        churnfs_object::open_volume_as(bucket, &uri.root, &uri.volume, &node, session, None).map(
+            |(fs, sink)| {
+                lease.add_volume(&sink);
+                (fs, sink, "forced")
+            },
+        )
     } else {
         churnfs_object::acquire_volume(&bucket, &uri.root, &uri.volume, &lease, |m| {
             eprintln!("{m}")
         })
-        .map(|(fs, sink, why)| {
-            let why = match why {
-                churnfs_object::liveness::Free::Ours => "restart",
-                churnfs_object::liveness::Free::Successor => "planned move",
-                churnfs_object::liveness::Free::NoHeartbeat => "owner never beat",
-                churnfs_object::liveness::Free::Stopped => "owner stopped",
-                churnfs_object::liveness::Free::Stale => "owner's heartbeat went still",
-                churnfs_object::liveness::Free::NotHeld => "owner restarted without it",
-            };
-            (fs, sink, why)
-        })
+        .map(|(fs, sink, why)| (fs, sink, why.reason()))
     };
     match acquired {
         Ok((fs, sink, why)) => {
@@ -1046,7 +1044,7 @@ fn parse_limits(args: &[String]) -> Result<Limits, String> {
 struct ClusterArgs {
     uri: String,
     addr: String,
-    node_id: Option<String>,
+    node: String,
     liveness: churnfs_object::LivenessPolicy,
     gc_delay_secs: Option<u64>,
     grace_period_secs: u64,
@@ -1083,7 +1081,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
             eprintln!("error: --cluster {}: {e}", a.uri);
             std::process::exit(1);
         });
-    let node = a.node_id.clone().unwrap_or_else(default_node);
+    let node = a.node.clone();
     let gc = a.gc_delay_secs.map(|secs| {
         let d = std::time::Duration::from_secs(secs);
         churnfs_object::GcPolicy {
@@ -1112,6 +1110,22 @@ fn run_cluster(a: &ClusterArgs) -> ! {
             .map(|s| s.ip().to_string())
             .unwrap_or_default()
     });
+    let ours = address_of(&node);
+    if ours.is_empty() {
+        eprintln!("error: node id {node} does not resolve to an address");
+        std::process::exit(1);
+    }
+    let is_loopback = |ip: &str| {
+        ip.parse()
+            .is_ok_and(|ip: std::net::IpAddr| ip.is_loopback())
+    };
+    let listens_on = a.addr.rsplit_once(':').map_or("", |(host, _)| host);
+    if is_loopback(&ours) && !is_loopback(listens_on.trim_matches(['[', ']'])) {
+        eprintln!(
+            "warning: node id {node} resolves to {ours}, a loopback address: if other hosts \
+             resolve it like that too, clients they refer to this node do not get here"
+        );
+    }
     let cfg = churnfs_nfs::cluster::ClusterConfig {
         bucket,
         liveness_bucket,
@@ -1131,6 +1145,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     let agent_cell: Arc<OnceLock<Arc<churnfs_nfs::cluster::ClusterAgent>>> =
         Arc::new(OnceLock::new());
     let cell = Arc::clone(&agent_cell);
+    let id = node.clone();
     let agent = churnfs_nfs::cluster::ClusterAgent::new(cfg, &mut shared, move |ev| {
         use churnfs_nfs::cluster::AgentEvent;
         match ev {
@@ -1151,6 +1166,10 @@ fn run_cluster(a: &ClusterArgs) -> ! {
             }
             AgentEvent::Fenced { volume } => {
                 eprintln!("fenced: another node took volume {volume} over; exiting");
+                std::process::exit(3);
+            }
+            AgentEvent::Replaced => {
+                eprintln!("another process runs as node {id}; exiting");
                 std::process::exit(3);
             }
         }
