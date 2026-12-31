@@ -626,7 +626,14 @@ mod tests {
         shared.slots.remove(&first.uuid());
         agent.round().unwrap();
         assert_eq!(agent.owned_volume().as_deref(), Some("va"));
-        assert!(shared.slot().uuid() == uuid && shared.slot().serving());
+        let slot = shared.slot();
+        assert!(slot.uuid() == uuid && slot.serving());
+        // `finish` shuts the gate itself, for whoever still holds the slot,
+        // even while the object volume would let requests through.
+        let volume = "va".to_string();
+        agent.finish(&slot, AgentEvent::Fenced { volume });
+        assert!(slot.volume().is_some_and(|v| v.serving()) && !slot.serving());
+        assert!(shared.slots.all().is_empty());
         let _ = agent.lease().stop();
     }
 
