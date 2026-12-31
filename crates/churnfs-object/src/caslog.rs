@@ -359,12 +359,21 @@ impl LogTail {
                         s.bytes = bytes;
                     }
                     // Asked after the reply, which may have taken long.
-                    None if self.is_recent(&s) && self.is_still_there(&s)? => {
+                    None if !self.is_recent(&s) => break,
+                    None if self.is_still_there(&s)? => {
                         (s.at, s.wall) = (at, wall);
                         self.remember(&s);
                         return Ok(Some(s));
                     }
-                    None => break,
+                    // Trimmed, or the log was restored from a backup and
+                    // now ends earlier: what the listing finds counts,
+                    // whatever its number.
+                    None => {
+                        self.forget();
+                        self.first_seen.lock().unwrap().clear();
+                        *self.trimmed.lock().unwrap() = 0;
+                        break;
+                    }
                 }
             }
         }
@@ -679,6 +688,20 @@ mod tests {
         for _ in 0..looks {
             t.head().unwrap();
         }
+        head_is(&t, 20);
+
+        // Restored from a backup: the log ends earlier than remembered.
+        s.raw().trim_below(21).unwrap();
+        s.fill(3..=5);
+        for _ in 0..looks {
+            t.head().unwrap();
+        }
+        head_is(&t, 5);
+        head_is(&t, 5);
+        t.append(6, &entry(6)).unwrap();
+        s.raw().trim_below(7).unwrap();
+        s.fill(20..=20);
+        t.forget();
         head_is(&t, 20);
 
         // A check that fails is repeated by the next look.
