@@ -75,7 +75,7 @@ Every later gate reads these numbers.
 
 nfs/metrics.rs, new object/metered.rs, object/{uri,volume}.rs. Storage-ops 7. Add requests per round, manifest and table bytes, commits per second, changes per commit, connections, throttled replies. Labels stay bounded; per-volume series only for owned volumes.
 
-From 3.7: `/metrics` already shows connections, refused connections and throttled requests per limit.
+From 3.7: `/metrics` already shows connections, refused connections and throttled requests per limit. From 3.10: requests held back because too many changes wait for a commit (`Session::hold_back`) are not counted yet.
 
 ### 3.10 Do not hold the filesystem lock during an upload (S)
 
@@ -115,7 +115,7 @@ Linear scans and a DNS lookup per volume hurt from several hundred volumes. A li
 
 nfs/ns_exec.rs, nfs/cluster.rs, object/namespace.rs. Maps by name and uuid, one address lookup per node and round, a stored number of 3 or more per junction as cookie. Decoders of the junction table, control log and heartbeat skip unknown optional fields. Do not extend this format for growth: V5.4 and V5.6 replace the table.
 
-From 3.8: the controller looks up all node addresses inside its round. A name service that hangs holds up placement and failover; take the look-ups out of the round. The controller also parses all junctions in every round, which was not measured at 100,000.
+From 3.8: the controller looks up the addresses of new nodes, and of the others every 60 s, inside its round. A name service that hangs holds up placement and failover; take the look-ups out of the round. Every node also parses all junctions in every round, which was not measured at 100,000.
 
 ### 3.16 Paged segment table (1 of 3): format, model and pure table code (M)
 
