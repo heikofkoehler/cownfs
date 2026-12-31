@@ -1202,6 +1202,11 @@ impl Session {
         if !self.writable() {
             return OpResult::err(OP_LAYOUTGET, NFS4ERR_ROFS);
         }
+        // Every layout is for writing.
+        let allowed = self.check_write(&self.fs(), ino);
+        if let Err(st) = allowed {
+            return OpResult::err(OP_LAYOUTGET, st);
+        }
         // Cap the layout length at 1 MiB per LAYOUTGET in v1.
         let length = length.min(1024 * 1024).max(minlength.min(1024 * 1024));
         let layout = self
@@ -1280,6 +1285,10 @@ impl Session {
         // Verify each block from the DS and write it into the CoW file.
         // Blocks are in offset order, 4KiB each.
         let mut fs = self.shared.fs.write().unwrap();
+        let inode = match self.check_write(&fs, ino) {
+            Ok(i) => i,
+            Err(st) => return OpResult::err(OP_LAYOUTCOMMIT, st),
+        };
         for (i, (block_id, expect_sum)) in blocks.iter().enumerate() {
             let (data, ds_sum) = match Self::ds_read_block(&ds_addr, *block_id) {
                 Ok(x) => x,
@@ -1295,12 +1304,18 @@ impl Session {
             if off + 4096 > offset + length {
                 chunk = &chunk[..(offset + length - off) as usize];
             }
+            if i == 0 && self.drop_setid(&mut fs, ino, &inode).is_err() {
+                return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_SERVERFAULT);
+            }
             if let Err(_) = fs.write(ino, off, chunk) {
                 return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_SERVERFAULT);
             }
         }
         if let Some(sz) = new_size {
             use cownfs_core::engine::SetAttrs;
+            if blocks.is_empty() && self.drop_setid(&mut fs, ino, &inode).is_err() {
+                return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_SERVERFAULT);
+            }
             if fs
                 .setattr(
                     ino,
@@ -1525,6 +1540,52 @@ impl Session {
             return Err(NFS4ERR_ACCESS);
         }
         Ok(inode)
+    }
+
+    /// The caller must be allowed to change the data of `ino`.
+    fn check_write(&self, fs: &Fs, ino: u64) -> Result<Inode, u32> {
+        let inode = Self::inode_of(fs, Fh::Live(ino))?;
+        if !perm::may_write(&self.cred, &inode) {
+            return Err(NFS4ERR_ACCESS);
+        }
+        Ok(inode)
+    }
+
+    /// Before the data of a program changes, take away the rights of its
+    /// owner and group. Root may change it and keep them.
+    fn drop_setid(&self, fs: &mut Fs, ino: u64, inode: &Inode) -> Result<(), u32> {
+        let mode = perm::strip_setid(inode.mode, &self.cred, inode.gid);
+        if self.cred.uid == 0 || inode.ftype != FTYPE_FILE || mode == inode.mode {
+            return Ok(());
+        }
+        let attrs = SetAttrs {
+            mode: Some(mode),
+            ..Default::default()
+        };
+        fs.setattr(ino, &attrs).map_err(fs_to_nfs)
+    }
+
+    /// The caller must be allowed to take the entry `name` out of `dir_ino`.
+    /// Returns the entry's inode number and type, or None if there is no such
+    /// name.
+    fn check_delete(
+        &self,
+        fs: &Fs,
+        dir_ino: u64,
+        dir: &Inode,
+        name: &[u8],
+    ) -> Result<Option<(u64, u8)>, u32> {
+        let Some((ino, ftype)) = fs.lookup(dir_ino, name).map_err(fs_to_nfs)? else {
+            return Ok(None);
+        };
+        // Whose the entry is matters only under the sticky bit.
+        if dir.mode & perm::S_ISVTX != 0 {
+            let entry = Self::inode_of(fs, Fh::Live(ino))?;
+            if !perm::may_delete(&self.cred, dir, &entry) {
+                return Err(crate::nfs4::NFS4ERR_PERM);
+            }
+        }
+        Ok(Some((ino, ftype)))
     }
 
     /// The file that holds the xattrs is not visible to NFS clients.
@@ -1975,9 +2036,14 @@ impl Session {
                 .transpose()
         };
         let (uid, gid) = perm::new_owner(&self.cred, &parent, id(&ca.owner)?, id(&ca.group)?)?;
+        // Only members of a group (and root) may make a setgid file for it.
+        let mut mode = ca.mode;
+        if self.cred.uid != 0 && !self.cred.in_group(gid) {
+            mode &= !S_ISGID;
+        }
         // A directory in a setgid directory is setgid too.
         let inherit = if is_dir { parent.mode & S_ISGID } else { 0 };
-        Ok((uid, gid, ca.mode | inherit))
+        Ok((uid, gid, mode | inherit))
     }
 
     fn op_open(
@@ -2123,6 +2189,7 @@ impl Session {
                     let Fh::Live(dir_ino) = dir else {
                         return Err(NFS4ERR_ROFS);
                     };
+                    self.check_dir(&fs, dir, perm::W)?;
                     let (uid, gid, mode) = self.new_object(&fs, dir_ino, &ca, false)?;
                     let ino = fs
                         .create(dir_ino, filename, mode, uid, gid)
@@ -2141,6 +2208,8 @@ impl Session {
                     Ok(OpenPlan::Open(Fh::Live(ino)))
                 }
                 OpenPlan::Truncate(ino, size) => {
+                    let inode = Self::inode_of(&fs, Fh::Live(ino))?;
+                    self.drop_setid(&mut fs, ino, &inode)?;
                     fs.truncate(ino, size).map_err(fs_to_nfs)?;
                     attrset.words[0] |= 1 << FATTR4_SIZE;
                     Ok(OpenPlan::Open(Fh::Live(ino)))
@@ -2281,18 +2350,27 @@ impl Session {
             _ => return OpResult::err(OP_CREATE, NFS4ERR_NOTSUPP),
         }
         let is_dir = ftype == NF4DIR;
-        let mut fs = self.fs_mut();
-        let created = self
-            .new_object(&fs, dir_ino, &ca, is_dir)
-            .and_then(|(uid, gid, mode)| {
-                if is_dir {
-                    fs.mkdir(dir_ino, name, mode, uid, gid)
-                } else {
-                    fs.symlink(dir_ino, name, linkdata, uid, gid)
-                }
-                .map_err(fs_to_nfs)
-            });
-        drop(fs);
+        let dir = Fh::Live(dir_ino);
+        if Self::is_hidden(dir, name) {
+            return OpResult::err(OP_CREATE, NFS4ERR_ACCESS);
+        }
+        let create = |fs: &mut Fs| {
+            self.check_dir(fs, dir, perm::X)?;
+            // An existing name is EXIST even where the caller may not
+            // create: `mkdir -p` counts on it.
+            if fs.lookup(dir_ino, name).map_err(fs_to_nfs)?.is_some() {
+                return Err(NFS4ERR_EXIST);
+            }
+            self.check_dir(fs, dir, perm::W)?;
+            let (uid, gid, mode) = self.new_object(fs, dir_ino, &ca, is_dir)?;
+            if is_dir {
+                fs.mkdir(dir_ino, name, mode, uid, gid)
+            } else {
+                fs.symlink(dir_ino, name, linkdata, uid, gid)
+            }
+            .map_err(fs_to_nfs)
+        };
+        let created = create(&mut self.fs_mut());
         match created {
             Ok(new_ino) => {
                 // RFC 7530 §16.4.4: on success the current filehandle is
@@ -2322,24 +2400,31 @@ impl Session {
             Ok(i) => i,
             Err(r) => return r,
         };
-        // Try unlink first; if it's a dir, use rmdir.
-        let (ino, ent) = match self.fs().lookup(dir_ino, name) {
-            Ok(Some((i, typ))) => (i, typ),
-            Ok(None) => return OpResult::err(OP_REMOVE, NFS4ERR_NOENT),
-            Err(e) => return OpResult::err(OP_REMOVE, fs_to_nfs(e)),
-        };
-        // Recall any outstanding pNFS layouts before freeing the blocks.
-        // (Backchannel CB_LAYOUTRECALL delivery is future work; the recall
-        // marks the layouts so commits are rejected with RECALLCONFLICT.)
-        let recalled = self.shared.layouts.lock().unwrap().recall(ino);
-        if recalled > 0 {
-            eprintln!("recalled {recalled} layouts for ino {ino} (REMOVE)");
+        let dir = Fh::Live(dir_ino);
+        if Self::is_hidden(dir, name) {
+            return OpResult::err(OP_REMOVE, NFS4ERR_NOENT);
         }
-        let result = if ent == FTYPE_DIR {
-            self.fs_mut().rmdir(dir_ino, name)
-        } else {
-            self.fs_mut().unlink(dir_ino, name)
+        let remove = |fs: &mut Fs| {
+            let parent = self.check_dir(fs, dir, perm::W | perm::X)?;
+            let (ino, ftype) = self
+                .check_delete(fs, dir_ino, &parent, name)?
+                .ok_or(NFS4ERR_NOENT)?;
+            // Recall any outstanding pNFS layouts before freeing the blocks.
+            // (Backchannel CB_LAYOUTRECALL delivery is future work; the recall
+            // marks the layouts so commits are rejected with RECALLCONFLICT.)
+            // Lock order: Fs, then layouts.
+            let recalled = self.shared.layouts.lock().unwrap().recall(ino);
+            if recalled > 0 {
+                eprintln!("recalled {recalled} layouts for ino {ino} (REMOVE)");
+            }
+            if ftype == FTYPE_DIR {
+                fs.rmdir(dir_ino, name)
+            } else {
+                fs.unlink(dir_ino, name)
+            }
+            .map_err(fs_to_nfs)
         };
+        let result = remove(&mut self.fs_mut());
         match result {
             Ok(()) => {
                 let mut w = Writer::new();
@@ -2349,7 +2434,7 @@ impl Session {
                 w.u64(0); // after changeid
                 OpResult::ok(OP_REMOVE, w.into_bytes())
             }
-            Err(e) => OpResult::err(OP_REMOVE, fs_to_nfs(e)),
+            Err(s) => OpResult::err(OP_REMOVE, s),
         }
     }
 
@@ -2395,7 +2480,32 @@ impl Session {
             Some(_) => return OpResult::err(OP_RENAME, NFS4ERR_ROFS),
             None => return OpResult::err(OP_RENAME, NFS4ERR_NOFILEHANDLE),
         };
-        match self.fs_mut().rename(src_dir, old, dst_dir, new) {
+        let (src, dst) = (Fh::Live(src_dir), Fh::Live(dst_dir));
+        if Self::is_hidden(src, old) {
+            return OpResult::err(OP_RENAME, NFS4ERR_NOENT);
+        }
+        if Self::is_hidden(dst, new) {
+            return OpResult::err(OP_RENAME, NFS4ERR_ACCESS);
+        }
+        let rename = |fs: &mut Fs| {
+            let from = self.check_dir(fs, src, perm::W | perm::X)?;
+            let to = self.check_dir(fs, dst, perm::W | perm::X)?;
+            // Renaming something to itself does nothing, so it needs no
+            // right on the entry.
+            if src_dir != dst_dir || old != new {
+                let (ino, ftype) = self
+                    .check_delete(fs, src_dir, &from, old)?
+                    .ok_or(NFS4ERR_NOENT)?;
+                self.check_delete(fs, dst_dir, &to, new)?;
+                // Moving a directory rewrites its "..".
+                if ftype == FTYPE_DIR && src_dir != dst_dir {
+                    self.check_dir(fs, Fh::Live(ino), perm::W)?;
+                }
+            }
+            fs.rename(src_dir, old, dst_dir, new).map_err(fs_to_nfs)
+        };
+        let result = rename(&mut self.fs_mut());
+        match result {
             Ok(()) => {
                 let mut w = Writer::new();
                 // change_info4 x2: bool(atomic) + u64(before) + u64(after) [RFC 7530 §16.15]
@@ -2407,7 +2517,7 @@ impl Session {
                 w.u64(0);
                 OpResult::ok(OP_RENAME, w.into_bytes())
             }
-            Err(e) => OpResult::err(OP_RENAME, fs_to_nfs(e)),
+            Err(s) => OpResult::err(OP_RENAME, s),
         }
     }
 
@@ -2429,7 +2539,18 @@ impl Session {
             Some(_) => return OpResult::err(OP_LINK, NFS4ERR_ROFS),
             None => return OpResult::err(OP_LINK, NFS4ERR_NOFILEHANDLE),
         };
-        match self.fs_mut().link(file_ino, dir_ino, name) {
+        let dir = Fh::Live(dir_ino);
+        if Self::is_hidden(dir, name) {
+            return OpResult::err(OP_LINK, NFS4ERR_ACCESS);
+        }
+        // The linked file itself needs no right: Linux leaves that rule
+        // (protected_hardlinks) to the client.
+        let link = |fs: &mut Fs| {
+            self.check_dir(fs, dir, perm::W | perm::X)?;
+            fs.link(file_ino, dir_ino, name).map_err(fs_to_nfs)
+        };
+        let result = link(&mut self.fs_mut());
+        match result {
             Ok(()) => {
                 let mut w = Writer::new();
                 // change_info4: bool(atomic) + u64(before) + u64(after) [RFC 7530 §16.11]
@@ -2438,7 +2559,7 @@ impl Session {
                 w.u64(0);
                 OpResult::ok(OP_LINK, w.into_bytes())
             }
-            Err(e) => OpResult::err(OP_LINK, fs_to_nfs(e)),
+            Err(s) => OpResult::err(OP_LINK, s),
         }
     }
 
@@ -2466,6 +2587,8 @@ impl Session {
             atime: None,
             mtime: None,
         };
+        // Whose clock the times come from decides who may set them.
+        let (mut client_time, mut server_time) = (false, false);
         for (attr, val) in attrs {
             match *attr {
                 FATTR4_MODE => {
@@ -2492,6 +2615,8 @@ impl Session {
                     let how = val
                         .get(..4)
                         .map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+                    client_time |= how == Some(SET_TO_CLIENT_TIME4);
+                    server_time |= how == Some(SET_TO_SERVER_TIME4);
                     let t = match how {
                         Some(SET_TO_SERVER_TIME4) => Some(
                             std::time::SystemTime::now()
@@ -2503,7 +2628,7 @@ impl Session {
                             let secs = i64::from_be_bytes(val[4..12].try_into().unwrap());
                             (secs >= 0).then_some(secs as u64)
                         }
-                        _ => return OpResult::err(OP_SETATTR, NFS4ERR_INVAL),
+                        _ => return Self::setattr_err(NFS4ERR_INVAL),
                     };
                     if *attr == FATTR4_TIME_ACCESS_SET {
                         sa.atime = t;
@@ -2513,6 +2638,7 @@ impl Session {
                 }
                 47 | 53 => {
                     // time_access/time_modify: (seconds, nseconds)
+                    client_time = true;
                     if val.len() >= 12 {
                         let secs = i64::from_be_bytes(val[..8].try_into().unwrap());
                         if secs >= 0 {
@@ -2525,10 +2651,20 @@ impl Session {
                         }
                     }
                 }
-                _ => return OpResult::err(OP_SETATTR, NFS4ERR_NOTSUPP),
+                _ => return Self::setattr_err(NFS4ERR_NOTSUPP),
             }
         }
-        match self.fs_mut().setattr(ino, &sa) {
+        let mut set = |fs: &mut Fs| {
+            // The engine would set mtime and ctime.
+            if attrs.is_empty() {
+                return Ok(());
+            }
+            let inode = Self::inode_of(fs, Fh::Live(ino))?;
+            perm::check_setattr(&self.cred, &inode, &mut sa, client_time, server_time)?;
+            fs.setattr(ino, &sa).map_err(fs_to_nfs)
+        };
+        let result = set(&mut self.fs_mut());
+        match result {
             Ok(()) => {
                 let mut w = Writer::new();
                 // attrset: which attrs were set
@@ -2543,7 +2679,7 @@ impl Session {
                 mask.encode(&mut w);
                 OpResult::ok(OP_SETATTR, w.into_bytes())
             }
-            Err(e) => OpResult::err(OP_SETATTR, fs_to_nfs(e)),
+            Err(s) => Self::setattr_err(s),
         }
     }
 
@@ -2556,13 +2692,22 @@ impl Session {
         // (and dirs) explicitly with INVAL rather than letting the engine
         // error mapping decide: writing a symlink's bytes would corrupt
         // its target, which POSIX makes unrepresentable.
-        match self.fs().getattr(ino) {
-            Ok(attr) if attr.ftype != FTYPE_FILE => return OpResult::err(OP_WRITE, NFS4ERR_INVAL),
-            Err(e) => return OpResult::err(OP_WRITE, fs_to_nfs(e)),
-            _ => {}
-        }
-        if let Err(e) = self.fs_mut().write(ino, offset, data) {
-            return OpResult::err(OP_WRITE, fs_to_nfs(e));
+        let write = |fs: &mut Fs| {
+            let inode = Self::inode_of(fs, Fh::Live(ino))?;
+            if inode.ftype != FTYPE_FILE {
+                return Err(NFS4ERR_INVAL);
+            }
+            if !perm::may_write(&self.cred, &inode) {
+                return Err(NFS4ERR_ACCESS);
+            }
+            if !data.is_empty() {
+                self.drop_setid(fs, ino, &inode)?;
+            }
+            fs.write(ino, offset, data).map_err(fs_to_nfs)
+        };
+        let result = write(&mut self.fs_mut());
+        if let Err(s) = result {
+            return OpResult::err(OP_WRITE, s);
         }
         // Transaction groups: stage the write, then handle stability.
         // FILE_SYNC4 waits for the open txg to sync (coalescing many

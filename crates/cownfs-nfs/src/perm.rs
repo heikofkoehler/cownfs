@@ -1,11 +1,11 @@
-//! Who a caller is, who owns what it creates, and what it may read. The
-//! rules are those of Linux with ext4 behind knfsd.
+//! Who a caller is, who owns what it creates, and what it may read and
+//! change. The rules are those of Linux with ext4 behind knfsd.
 
-use cownfs_core::engine::{Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK};
+use cownfs_core::engine::{Inode, SetAttrs, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK};
 
 use crate::nfs4::{
     ACCESS4_DELETE, ACCESS4_EXECUTE, ACCESS4_EXTEND, ACCESS4_LOOKUP, ACCESS4_MODIFY, ACCESS4_READ,
-    NFS4ERR_BADOWNER, NFS4ERR_PERM,
+    NFS4ERR_ACCESS, NFS4ERR_BADOWNER, NFS4ERR_PERM,
 };
 use crate::state::{OPEN4_SHARE_ACCESS_READ, OPEN4_SHARE_ACCESS_WRITE, OPEN4_SHARE_DENY_READ};
 
@@ -14,6 +14,12 @@ pub const NOBODY: u32 = 65534;
 
 /// Setgid bit: on a directory, new entries take the directory's group.
 pub const S_ISGID: u32 = 0o2000;
+
+/// Setuid bit: a program runs as its owner.
+pub const S_ISUID: u32 = 0o4000;
+
+/// Sticky bit: only owners may remove entries from the directory.
+pub const S_ISVTX: u32 = 0o1000;
 
 /// Rights, as one octal digit of a mode has them.
 pub const R: u32 = 4;
@@ -147,6 +153,69 @@ pub fn access_bits(cred: &Cred, inode: &Inode, writable: bool) -> (u32, u32) {
         granted |= change;
     }
     (ACCESS4_READ | exec | change, granted)
+}
+
+/// WRITE and SETATTR of the size. The owner always may, as in `may_read`.
+pub fn may_write(cred: &Cred, inode: &Inode) -> bool {
+    cred.uid == inode.uid || may(cred, inode, W)
+}
+
+/// The sticky bit: whether the caller may remove or rename `entry` in `dir`,
+/// or rename over it. The rights on `dir` itself are checked elsewhere.
+pub fn may_delete(cred: &Cred, dir: &Inode, entry: &Inode) -> bool {
+    dir.mode & S_ISVTX == 0 || cred.uid == 0 || cred.uid == entry.uid || cred.uid == dir.uid
+}
+
+/// `mode` without the bits that must not survive a write or a change of
+/// owner. Setgid without x for the group does not make a program setgid; it
+/// stays if the caller could set it.
+pub fn strip_setid(mode: u32, cred: &Cred, gid: u32) -> u32 {
+    let mut mode = mode & !S_ISUID;
+    if mode & 0o010 != 0 || !(cred.uid == 0 || cred.in_group(gid)) {
+        mode &= !S_ISGID;
+    }
+    mode
+}
+
+/// SETATTR: whether the caller may set all of `sa`. Adjusts the mode in `sa`
+/// where the change takes away setuid or setgid. The flags tell where the
+/// times come from: anyone who may write may set them to the server's clock.
+pub fn check_setattr(
+    cred: &Cred,
+    inode: &Inode,
+    sa: &mut SetAttrs,
+    client_time: bool,
+    server_time: bool,
+) -> Result<(), u32> {
+    let root = cred.uid == 0;
+    let owner = cred.uid == inode.uid;
+    if (sa.size.is_some() || (server_time && !client_time)) && !may_write(cred, inode) {
+        return Err(NFS4ERR_ACCESS);
+    }
+    // Clients send the owner along when only the group changes.
+    let uid_ok = |uid| root || (owner && uid == inode.uid);
+    let gid_ok = |gid| root || (owner && (gid == inode.gid || cred.in_group(gid)));
+    if !sa.uid.is_none_or(uid_ok)
+        || !sa.gid.is_none_or(gid_ok)
+        || ((sa.mode.is_some() || client_time) && !(root || owner))
+    {
+        return Err(NFS4ERR_PERM);
+    }
+    let gid = sa.gid.unwrap_or(inode.gid);
+    if let Some(mode) = &mut sa.mode {
+        if !root && !cred.in_group(gid) {
+            *mode &= !S_ISGID;
+        }
+    }
+    // A change of owner or group clears the bits for root too, even if the
+    // value stays the same.
+    if (sa.uid.is_some() || sa.gid.is_some()) && inode.ftype != FTYPE_DIR {
+        sa.mode = Some(strip_setid(sa.mode.unwrap_or(inode.mode), cred, gid));
+    }
+    if sa.size.is_some() && sa.mode.is_none() && !root && inode.ftype == FTYPE_FILE {
+        sa.mode = Some(strip_setid(inode.mode, cred, inode.gid));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -357,5 +426,120 @@ mod tests {
             assert_eq!(access_bits(who, &i, true), (supported, rw), "{what}");
             assert_eq!(access_bits(who, &i, false), (supported, ro), "{what}");
         }
+    }
+
+    #[test]
+    fn sticky_directories_protect_entries() {
+        let dir = |mode| Inode {
+            uid: 1001,
+            ..inode(FTYPE_DIR, mode)
+        };
+        let entry = inode(FTYPE_FILE, 0o666);
+        for (uid, sticky, plain) in [
+            (1000, true, true), // owns the entry
+            (1001, true, true), // owns the directory
+            (1002, false, true),
+            (0, true, true),
+        ] {
+            let who = cred(uid, 3000, &[]);
+            assert_eq!(may_delete(&who, &dir(0o1777), &entry), sticky, "{uid}");
+            assert_eq!(may_delete(&who, &dir(0o777), &entry), plain, "{uid}");
+        }
+    }
+
+    #[test]
+    fn strip_setid_rules() {
+        let member = cred(1001, 1001, &[3000]);
+        let other = cred(1002, 1002, &[]);
+        let root = cred(0, 0, &[]);
+        for (who, mode, want) in [
+            (&member, 0o4755, 0o755),
+            (&member, 0o2755, 0o755),
+            (&member, 0o6777, 0o777),
+            (&member, 0o2745, 0o2745),
+            (&member, 0o1644, 0o1644),
+            (&other, 0o2745, 0o745),
+            (&other, 0o4755, 0o755),
+            (&root, 0o6755, 0o755),
+            (&root, 0o2745, 0o2745),
+        ] {
+            assert_eq!(strip_setid(mode, who, 3000), want, "{who:?} {mode:o}");
+        }
+    }
+
+    #[test]
+    fn setattr_rules() {
+        let owner = cred(1000, 1000, &[2000]);
+        let member = cred(1001, 1001, &[3000]);
+        let other = cred(1002, 1002, &[]);
+        let root = cred(0, 0, &[]);
+        let none = SetAttrs::default;
+        let mode = |m| SetAttrs {
+            mode: Some(m),
+            ..none()
+        };
+        let own = |uid, gid| SetAttrs { uid, gid, ..none() };
+        let size = || SetAttrs {
+            size: Some(0),
+            ..none()
+        };
+        let time = || SetAttrs {
+            mtime: Some(1),
+            ..none()
+        };
+        // Attributes and the clock ("c" client, "s" server), then the result
+        // for owner, member, other and root on a 0664 file of 1000:3000.
+        const A: u32 = 13;
+        const P: u32 = 1;
+        #[rustfmt::skip]
+        let table: [(&str, &dyn Fn() -> SetAttrs, &str, [u32; 4]); 14] = [
+            ("nothing", &none, "", [0, 0, 0, 0]),
+            ("mode", &|| mode(0o600), "", [0, P, P, 0]),
+            ("size", &size, "", [0, 0, A, 0]),
+            ("size and mode", &|| SetAttrs { size: Some(0), ..mode(0o600) }, "", [0, P, A, 0]),
+            ("server time", &time, "s", [0, 0, A, 0]),
+            ("client time", &time, "c", [0, P, P, 0]),
+            ("one time of each", &time, "cs", [0, P, P, 0]),
+            ("same uid", &|| own(Some(1000), None), "", [0, P, P, 0]),
+            ("other uid", &|| own(Some(1002), None), "", [P, P, P, 0]),
+            ("same gid", &|| own(None, Some(3000)), "", [0, P, P, 0]),
+            ("own group", &|| own(None, Some(2000)), "", [0, P, P, 0]),
+            ("same uid, own group", &|| own(Some(1000), Some(2000)), "", [0, P, P, 0]),
+            ("foreign group", &|| own(None, Some(4000)), "", [P, P, P, 0]),
+            ("same uid, foreign group", &|| own(Some(1000), Some(4000)), "", [P, P, P, 0]),
+        ];
+        for (what, sa, clock, want) in table {
+            let got = [&owner, &member, &other, &root].map(|who| {
+                let i = inode(FTYPE_FILE, 0o664);
+                let (c, s) = (clock.contains('c'), clock.contains('s'));
+                check_setattr(who, &i, &mut sa(), c, s).err().unwrap_or(0)
+            });
+            assert_eq!(got, want, "{what}");
+        }
+
+        // The mode that is set in the end; the file is 06775.
+        for (who, ftype, mut sa, want) in [
+            (&owner, FTYPE_FILE, mode(0o2755), Some(0o755)), // not in 3000
+            (&owner, FTYPE_DIR, mode(0o2755), Some(0o755)),
+            (&owner, FTYPE_FILE, mode(0o4755), Some(0o4755)),
+            (&root, FTYPE_FILE, mode(0o6755), Some(0o6755)),
+            (&owner, FTYPE_FILE, own(None, Some(2000)), Some(0o775)),
+            (&root, FTYPE_FILE, own(Some(1000), None), Some(0o775)),
+            (&root, FTYPE_DIR, own(Some(1), Some(1)), None),
+            (&member, FTYPE_FILE, size(), Some(0o775)),
+            (&owner, FTYPE_FILE, size(), Some(0o775)),
+            (&root, FTYPE_FILE, size(), None),
+            (&member, FTYPE_FILE, time(), None),
+        ] {
+            check_setattr(who, &inode(ftype, 0o6775), &mut sa, false, false).unwrap();
+            assert_eq!(sa.mode, want, "{who:?} {ftype}");
+        }
+        // Setgid goes with the new group, not the old one.
+        let mut sa = SetAttrs {
+            gid: Some(2000),
+            ..mode(0o2744)
+        };
+        check_setattr(&owner, &inode(FTYPE_FILE, 0o644), &mut sa, false, false).unwrap();
+        assert_eq!(sa.mode, Some(0o2744));
     }
 }
