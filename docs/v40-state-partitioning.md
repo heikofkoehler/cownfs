@@ -121,6 +121,24 @@ serves immediately. Only the unreplicated tail (sub-second) falls back to
 client reclaim — and reclaim remains implemented anyway because the spec
 requires it.
 
+**Automatic promotion is experimental; do not use it for data you need.**
+Found by test on 2026-12-31, all with `--promote-on-primary-loss`:
+
+- With no client on the primary, the standby takes it for lost after about
+  150 s and promotes itself. With its own image copy, both then accept
+  writes. On a shared image the lock prevents that, but the standby stops
+  watching.
+- With clients on the primary, the thread that watches it dies after about
+  60 s, and the standby never takes over.
+- `churnfs-replicate` overwrites a promoted standby without a warning.
+- If the primary's host dies during a `churnfs-replicate send`, the copy can
+  open cleanly although its free-block map is from the newer generation. New
+  writes then damage old files.
+- Promotion is tried once.
+
+Failover for real data is the cluster on object volumes
+([architecture.md](architecture.md)).
+
 Cost: one small sequential append per state mutation. State mutations are
 orders of magnitude rarer than data I/O, so this is noise.
 

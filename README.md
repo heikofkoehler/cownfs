@@ -94,6 +94,8 @@ The filesystem lives in one image file or on a raw block device.
   image fences a stale primary when the image is on shared storage.
 - **Replicas**: `--read-only` servers serve the same image and pick up new
   generations; `churnfs-replicate` copies snapshot diffs to another image.
+  Automatic promotion of such a replica (`--promote-on-primary-loss`) is
+  [experimental](docs/v40-state-partitioning.md) and can lose data.
 
 ```sh
 churnfs-mkfs --size 1G /tmp/churn.img
@@ -284,7 +286,8 @@ Check and maintain an image (server stopped):
 ```
 
 Copy it to a replica image of the same size. `receive` runs on the replica's
-host, takes one transfer and exits; start it again before the next `send`:
+host, takes one transfer and exits; start it again before the next `send`. If a
+transfer breaks off, run a complete one before using the replica:
 
 ```sh
 ./target/release/churnfs-mkfs --size 1G /tmp/replica.img
