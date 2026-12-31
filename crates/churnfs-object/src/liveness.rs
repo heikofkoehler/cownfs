@@ -303,6 +303,11 @@ impl NodeLease {
         &self.policy
     }
 
+    /// Has [`NodeLease::stop`] been called?
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
     fn first_beat(&self) -> io::Result<()> {
         let start = Instant::now();
         let pause = (self.policy.interval / 2).min(Duration::from_secs(1));

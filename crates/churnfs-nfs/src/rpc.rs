@@ -148,6 +148,9 @@ pub fn encode_reject(xid: u32, accept_stat: u32) -> Vec<u8> {
     w.into_bytes()
 }
 
+/// Largest record accepted, all its fragments together.
+const MAX_RECORD: usize = 8 * 1024 * 1024;
+
 /// Split a byte stream into TCP records (RFC 5531 §5): 4-byte header
 /// with the high bit marking the last fragment.
 #[derive(Default)]
@@ -174,7 +177,7 @@ impl RecordReader {
             let hdr = u32::from_be_bytes(self.buf[..4].try_into().unwrap());
             let last = hdr & 0x8000_0000 != 0;
             let len = (hdr & 0x7fff_ffff) as usize;
-            if len > 8 * 1024 * 1024 {
+            if self.partial.len() + len > MAX_RECORD {
                 return Err(RpcError::RecordTooLarge);
             }
             if self.buf.len() < 4 + len {
@@ -224,5 +227,29 @@ mod tests {
         assert!(rr.next_record().unwrap().is_none());
         rr.feed(&frag2);
         assert_eq!(rr.next_record().unwrap().unwrap(), payload);
+    }
+
+    /// The limit is on the record, not on each fragment: a record that never
+    /// ends would grow without bound.
+    #[test]
+    fn fragments_count_together() {
+        let fragment = |len: usize, last: bool| {
+            let mut f = (len as u32 | (last as u32) << 31).to_be_bytes().to_vec();
+            f.resize(4 + len, 7);
+            f
+        };
+        let half = MAX_RECORD / 2;
+        let mut rr = RecordReader::new();
+        rr.feed(&fragment(half, false));
+        assert_eq!(rr.next_record(), Ok(None));
+        rr.feed(&fragment(half, true));
+        assert_eq!(rr.next_record().unwrap().unwrap().len(), MAX_RECORD);
+
+        for _ in 0..2 {
+            rr.feed(&fragment(half, false));
+            assert_eq!(rr.next_record(), Ok(None));
+        }
+        rr.feed(&fragment(1, false));
+        assert_eq!(rr.next_record(), Err(RpcError::RecordTooLarge));
     }
 }

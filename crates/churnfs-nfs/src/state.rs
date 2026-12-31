@@ -379,8 +379,11 @@ impl StateLogRecord {
 /// In-memory state mutation log.
 struct StateLog {
     /// (sequence number, record), in order. Sequence numbers start at 1.
+    /// Without gaps, and empty until `keep`.
     records: std::collections::VecDeque<(u64, StateLogRecord)>,
     next_seq: u64,
+    /// See [`StateManager::keep_log`].
+    keep: bool,
 }
 
 impl StateLog {
@@ -388,14 +391,18 @@ impl StateLog {
         StateLog {
             records: std::collections::VecDeque::new(),
             next_seq: 1,
+            keep: false,
         }
     }
 
     /// Append a record, returning its sequence number.
-    fn append(&mut self, record: StateLogRecord) -> u64 {
+    fn append(&mut self, record: &StateLogRecord) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
-        self.records.push_back((seq, record));
+        if !self.keep {
+            return seq;
+        }
+        self.records.push_back((seq, record.clone()));
         while self.records.len() > MAX_LOG_RECORDS {
             self.records.pop_front();
         }
@@ -460,8 +467,8 @@ pub struct StateManager {
     next_client_seq: AtomicU32,
     next_stateid_seq: AtomicU32,
     lease_duration: Duration,
-    /// State mutation log (§4.3 step 4). Appended on every mutation;
-    /// tailed by the standby. Locked alone, never nested.
+    /// State mutation log (§4.3 step 4). Counts every mutation, and keeps
+    /// them if a standby may tail it. Locked alone, never nested.
     log: Mutex<StateLog>,
     /// Admission control (§4.1 step 5): max registered clients. 0 = unlimited.
     /// At the cap, new SETCLIENTID gets NFS4ERR_DELAY; re-establishment of
@@ -555,13 +562,20 @@ impl StateManager {
     /// If a persistent WAL is attached (§4.4 step 6), the record is also
     /// fsynced to the WAL before returning.
     fn log_append(&self, record: StateLogRecord) -> u64 {
-        let seq = self.log.lock().unwrap().append(record.clone());
+        let seq = self.log.lock().unwrap().append(&record);
         if let Some(wal) = self.wal.lock().unwrap().as_mut() {
             if let Err(e) = wal.append(seq, &record) {
                 eprintln!("state WAL append failed: {e}");
             }
         }
         seq
+    }
+
+    /// Keep the records of the state log from now on, for a standby to tail.
+    /// Without this they are only counted. A standby that asks for an older
+    /// one is told that it is too far behind.
+    pub fn keep_log(&self) {
+        self.log.lock().unwrap().keep = true;
     }
 
     /// Read log records with seq >= `from_seq`. Returns (records, oldest_seq).
@@ -573,12 +587,9 @@ impl StateManager {
         if from_seq < oldest {
             return Err(NfsError::Status(NFS4ERR_INVAL));
         }
-        let out: Vec<_> = log
-            .records
-            .iter()
-            .filter(|(s, _)| *s >= from_seq)
-            .cloned()
-            .collect();
+        // A tail server asks every few milliseconds: do not look at them all.
+        let start = (from_seq - oldest).min(log.records.len() as u64) as usize;
+        let out: Vec<_> = log.records.range(start..).cloned().collect();
         Ok((out, oldest))
     }
 
@@ -1582,6 +1593,41 @@ mod tests {
         assert!(sm
             .open(1, cid, b"owner2".to_vec(), key(1), 3, 0, false)
             .is_err());
+    }
+
+    /// Records are counted always, and kept only for a standby.
+    #[test]
+    fn the_log_is_kept_on_request() {
+        for keep in [false, true] {
+            let sm = StateManager::new();
+            if keep {
+                sm.keep_log();
+            }
+            let (cid, _) = sm.setclientid([1u8; 8], b"c".to_vec()).unwrap();
+            assert!(sm.confirm(cid, [1u8; 8]));
+            for i in 0..10_000u64 {
+                let owner = i.to_be_bytes().to_vec();
+                sm.open(1, cid, owner, key(i), 3, 0, false).unwrap();
+            }
+            assert_eq!(sm.log_next_seq(), 10_002);
+            assert_eq!(
+                sm.log.lock().unwrap().records.len(),
+                if keep { 10_001 } else { 0 }
+            );
+            if keep {
+                let (tail, oldest) = sm.log_since(10_000).unwrap();
+                let seqs: Vec<_> = tail.iter().map(|(seq, _)| *seq).collect();
+                assert_eq!((seqs, oldest), (vec![10_000, 10_001], 1));
+                assert!(sm.log_since(10_002).unwrap().0.is_empty());
+                assert!(sm.log_since(u64::MAX).unwrap().0.is_empty());
+            } else {
+                // From here on there is no gap, and what is lost is refused.
+                sm.keep_log();
+                sm.open(1, cid, b"o".to_vec(), key(1), 3, 0, false).unwrap();
+                assert!(sm.log_since(10_001).is_err());
+                assert_eq!(sm.log_since(10_002).unwrap().0.len(), 1);
+            }
+        }
     }
 
     #[test]

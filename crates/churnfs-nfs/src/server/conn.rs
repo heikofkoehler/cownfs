@@ -1,21 +1,218 @@
 //! Connections: listeners, admission by export rule, the duplicate request
 //! cache and the RPC framing around each COMPOUND.
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::{ServerError, Session, Shared};
 use crate::exports::{self, ExportRule};
 use crate::nfs4::{
-    encode_compound, Compound, NfsError, NFS4ERR_BADXDR, NFS4ERR_NOTSUPP, NFS4ERR_SERVERFAULT,
+    encode_compound, Compound, NfsError, Op, NFS4ERR_BADXDR, NFS4ERR_NOTSUPP, NFS4ERR_SERVERFAULT,
     NFS4_OK,
 };
 use crate::perm::Cred;
 use crate::rpc::{self, Call, RecordReader, RpcError};
 
-/// Maximum entries in the per-connection duplicate request cache.
-const DRC_CAPACITY: usize = 32;
+/// Limits of the duplicate request cache of one connection: replies, their
+/// bytes, and for how many later COMPOUNDs a reply is kept. The last one is
+/// there because xids wrap around: on a connection that hardly changes
+/// anything, a reply must not wait for a new request with its xid.
+const DRC_ENTRIES: usize = 32;
+const DRC_BYTES: usize = 256 * 1024;
+const DRC_AGE: u64 = 1 << 16;
+
+/// The duplicate request cache of one connection: the replies to its last
+/// COMPOUNDs that [`must_cache`].
+#[derive(Default)]
+pub(super) struct ReplyCache {
+    /// Oldest first.
+    entries: VecDeque<CachedReply>,
+    /// Bytes of all replies.
+    bytes: usize,
+    /// COMPOUNDs so far.
+    calls: u64,
+}
+
+struct CachedReply {
+    xid: u32,
+    cred: Cred,
+    /// With the record mark.
+    reply: Vec<u8>,
+    /// `calls` when it was put here.
+    at: u64,
+}
+
+impl ReplyCache {
+    /// The reply to an earlier COMPOUND with this xid. The same xid from
+    /// another caller is another call.
+    fn get(&mut self, xid: u32, cred: &Cred) -> Option<Vec<u8>> {
+        self.calls += 1;
+        while self
+            .entries
+            .front()
+            .is_some_and(|e| self.calls - e.at > DRC_AGE)
+        {
+            self.evict();
+        }
+        self.entries
+            .iter()
+            .find(|e| e.xid == xid && e.cred == *cred)
+            .map(|e| e.reply.clone())
+    }
+
+    /// The newest reply always stays, however large: it is the one a client
+    /// is most likely to ask for again.
+    fn put(&mut self, xid: u32, cred: Cred, reply: Vec<u8>) {
+        self.bytes += reply.len();
+        self.entries.push_back(CachedReply {
+            xid,
+            cred,
+            reply,
+            at: self.calls,
+        });
+        while self.entries.len() > 1 && (self.entries.len() > DRC_ENTRIES || self.bytes > DRC_BYTES)
+        {
+            self.evict();
+        }
+    }
+
+    fn evict(&mut self) {
+        if let Some(e) = self.entries.pop_front() {
+            self.bytes -= e.reply.len();
+        }
+    }
+}
+
+/// Whether a repeated `c` must get the first reply again. Not if it changes
+/// nothing: running it once more gives what a new request would get. (RENEW
+/// only extends the lease again.) An operation that is not listed is cached.
+fn must_cache(c: &Compound) -> bool {
+    !c.ops.iter().all(|op| {
+        matches!(
+            op,
+            Op::PutFh(_)
+                | Op::PutRootFh
+                | Op::GetFh
+                | Op::GetAttr(_)
+                | Op::Access { .. }
+                | Op::Lookup(_)
+                | Op::LookupP
+                | Op::Read { .. }
+                | Op::ReadDir { .. }
+                | Op::ReadLink
+                | Op::SaveFh
+                | Op::RestoreFh
+                | Op::Secinfo(_)
+                | Op::Renew { .. }
+        )
+    })
+}
+
+/// Default of [`Shared::max_connections`].
+pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
+
+/// Open files kept back for the store, the admin port and local files.
+const RESERVED_FILES: u64 = 256;
+
+/// Raise this process's limit on open files as far as it is allowed to.
+/// Returns the limit then, None if there is none or it is unknown.
+pub fn raise_open_files() -> Option<u64> {
+    let read = || {
+        let mut l = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `l` outlives the call, which only writes to it.
+        (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) } == 0).then_some(l)
+    };
+    let mut l = read()?;
+    if l.rlim_cur < l.rlim_max {
+        l.rlim_cur = l.rlim_max;
+        // Refused by some systems if the hard limit is "none": then the soft
+        // one stays.
+        // SAFETY: the call only reads `l`.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) };
+        l = read()?;
+    }
+    (l.rlim_cur != libc::RLIM_INFINITY).then_some(l.rlim_cur)
+}
+
+/// How many connections to serve if `wanted` are asked for (0: any number)
+/// and the process may have `files` open. Each connection takes one. If they
+/// ran out, the server could not reach its store any more, or answer
+/// `/healthz`.
+pub fn connections_that_fit(wanted: usize, files: u64) -> usize {
+    let room = files - RESERVED_FILES.min(files / 2);
+    let room = usize::try_from(room).unwrap_or(usize::MAX).max(1);
+    match wanted {
+        0 => room,
+        n => n.min(room),
+    }
+}
+
+/// The connections of a server, for its limit and the metrics.
+#[derive(Default)]
+pub struct ConnStats {
+    active: AtomicUsize,
+    refused: AtomicU64,
+}
+
+impl ConnStats {
+    /// Open connections.
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    /// Connections closed at once because of the limit, or because no thread
+    /// could be started.
+    pub fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Count one more connection, unless there are `max` (0: no limit).
+    fn enter(self: &Arc<Self>, max: usize) -> Option<ConnPlace> {
+        let before = self.active.fetch_add(1, Ordering::Relaxed);
+        let place = ConnPlace(Arc::clone(self));
+        (max == 0 || before < max).then_some(place)
+    }
+}
+
+/// A connection's place. Dropping it frees the place, also when the thread
+/// of the connection panics.
+struct ConnPlace(Arc<ConnStats>);
+
+impl Drop for ConnPlace {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Lets one line a minute into the log.
+#[derive(Default)]
+struct LogRate {
+    last: Option<Instant>,
+    /// Events since the last line.
+    since: u64,
+}
+
+impl LogRate {
+    /// Count an event. Some(events since the last line): log one now.
+    fn event(&mut self, now: Instant) -> Option<u64> {
+        self.since += 1;
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(60))
+        {
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.since))
+    }
+}
 
 /// The export rule for a new connection. None: the client may not connect.
 fn admit(stream: &TcpStream, shared: &Shared) -> Option<ExportRule> {
@@ -38,12 +235,12 @@ fn serve_connection(
     export: ExportRule,
 ) -> Result<(), ServerError> {
     let mut stream = stream;
-    let client_addr = stream
-        .peer_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
+    let (client_addr, client_ip) = match stream.peer_addr() {
+        Ok(a) => (a.to_string(), a.ip()),
+        Err(_) => ("unknown".to_string(), IpAddr::from(Ipv4Addr::UNSPECIFIED)),
+    };
     let mut rr = RecordReader::new();
-    let mut session = Session::new(shared, client_addr, export);
+    let mut session = Session::new(shared, client_addr, client_ip, export);
     let mut buf = [0u8; 64 * 1024];
     let debug_rpc = std::env::var("CHURNFS_DEBUG_RPC").is_ok();
     loop {
@@ -139,21 +336,21 @@ fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u
     };
     session.export.squash(&mut session.cred);
     let mut params = call.params;
+    let mut cache = false;
     let results = match call.proc {
         crate::rpc::PROC_NULL => rpc::encode_reply(call.xid, &[]),
         crate::rpc::PROC_COMPOUND => {
             // R5: duplicate request cache. A retransmitted RPC carries the
             // same xid; return the cached reply instead of re-executing
             // (non-idempotent ops like CREATE/REMOVE must not run twice).
-            // The same xid from another caller is another call.
-            let same =
-                |(xid, cred, _): &&(u32, Cred, Vec<u8>)| *xid == call.xid && *cred == session.cred;
-            if let Some((_, _, cached)) = session.drc.iter().find(same) {
-                return cached.clone();
+            if let Some(cached) = session.drc.get(call.xid, &session.cred) {
+                return cached;
             }
             let (overall, payload) = match Compound::decode(&mut params) {
                 Ok(c) => {
                     let res = session.run(&c);
+                    // If nothing ran, the reply would only push out others.
+                    cache = !session.refused && must_cache(&c);
                     let overall = res
                         .iter()
                         .find(|r| r.status != NFS4_OK)
@@ -207,14 +404,25 @@ fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u
     };
     let framed = rpc::frame_record(&results);
     // R5: cache the framed COMPOUND reply for duplicate detection.
-    if call.proc == crate::rpc::PROC_COMPOUND {
-        if session.drc.len() >= DRC_CAPACITY {
-            session.drc.pop_front();
-        }
+    if cache {
         let cred = session.cred.clone();
-        session.drc.push_back((call.xid, cred, framed.clone()));
+        session.drc.put(call.xid, cred, framed.clone());
     }
     framed
+}
+
+/// Whether accepting works again after this error: the client was gone
+/// already, or the process or the system is short of descriptors or memory
+/// for the moment.
+fn accept_again(e: &std::io::Error) -> bool {
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    const ENOMEM: i32 = 12;
+    const ENOBUFS: i32 = if cfg!(target_os = "linux") { 105 } else { 55 };
+    matches!(
+        e.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::Interrupted
+    ) || matches!(e.raw_os_error(), Some(ENFILE | EMFILE | ENOMEM | ENOBUFS))
 }
 
 /// Accept connections on `listener` until `stop` is set, passing each
@@ -225,8 +433,8 @@ pub(super) fn accept_until(
     stop: &std::sync::atomic::AtomicBool,
     mut handle: impl FnMut(TcpStream),
 ) -> Result<(), ServerError> {
-    use std::sync::atomic::Ordering;
     listener.set_nonblocking(true).map_err(ServerError::Io)?;
+    let mut errors = LogRate::default();
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((s, _)) => {
@@ -234,8 +442,16 @@ pub(super) fn accept_until(
                 let _ = s.set_nonblocking(false);
                 handle(s);
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(ref e) if accept_again(e) => {
+                if let Some(n) = errors.event(Instant::now()) {
+                    let (error, n) = (e.to_string(), n.to_string());
+                    let fields = [("error", &*error), ("since_last_line", &*n)];
+                    crate::log::warn("cannot accept a connection, trying again", &fields);
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
             Err(e) => return Err(ServerError::Io(e)),
         }
@@ -260,6 +476,7 @@ pub fn serve_listener_until(
     accept_until(&listener, stop, |s| {
         if let Some(export) = admit(&s, shared) {
             let _ = serve_connection(s, shared, export);
+            shared.throttle.sweep();
         }
     })
 }
@@ -282,9 +499,6 @@ pub fn serve_concurrent_until(
     shared: Shared,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), ServerError> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let active = std::sync::Arc::new(AtomicUsize::new(0));
     let shutdown = stop;
 
     // Signal handler.
@@ -308,36 +522,51 @@ pub fn serve_concurrent_until(
         eprintln!("{line}");
     }
 
+    let mut refusals = LogRate::default();
     accept_until(&listener, &shutdown, |s| {
         // A refused client gets no thread and does not count.
         let Some(export) = admit(&s, &shared) else {
             return;
         };
-        // Connection limit: refuse if too many active.
-        if active.load(Ordering::Relaxed) >= 1000 {
-            eprintln!("connection limit reached, refusing");
-            return;
+        let max = shared.max_connections;
+        let why = match shared.connections.enter(max) {
+            None => format!("the limit is {max}"),
+            Some(place) => {
+                let shared = shared.clone();
+                let serve = move || {
+                    // Dropped in reverse: a free place means that this
+                    // thread is done with `shared`.
+                    let _place = place;
+                    let shared = shared;
+                    // Set read timeout: idle connections are closed.
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
+                    let _ = serve_connection(s, &shared, export);
+                    shared.throttle.sweep();
+                };
+                match std::thread::Builder::new().spawn(serve) {
+                    Ok(_) => return,
+                    Err(e) => format!("no thread: {e}"),
+                }
+            }
+        };
+        // The stream is dropped, which closes the connection.
+        shared.connections.refused.fetch_add(1, Ordering::Relaxed);
+        if let Some(n) = refusals.event(Instant::now()) {
+            let n = n.to_string();
+            let fields = [("why", &*why), ("since_last_line", &*n)];
+            crate::log::warn("connection refused", &fields);
         }
-        let shared = shared.clone();
-        let active = active.clone();
-        active.fetch_add(1, Ordering::Relaxed);
-        std::thread::spawn(move || {
-            // Set read timeout: idle connections are closed.
-            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(300)));
-            let _ = serve_connection(s, &shared, export);
-            active.fetch_sub(1, Ordering::Relaxed);
-        });
     })?;
     eprintln!("shutdown requested, draining...");
 
     // Drain active connections (30s timeout).
     let start = std::time::Instant::now();
-    while active.load(Ordering::Relaxed) > 0 {
+    while shared.connections.active() > 0 {
         if start.elapsed().as_secs() > 30 {
             eprintln!("shutdown: timeout waiting for connections");
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(100));
     }
 
     // Commit before exiting (a read-only server has nothing to commit).
@@ -360,4 +589,133 @@ pub fn serve_concurrent_until(
 /// connection. Returns when the listener errors.
 pub fn serve(addr: &str, shared: Shared) -> Result<(), ServerError> {
     serve_concurrent(TcpListener::bind(addr)?, shared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Error;
+
+    fn put(cache: &mut ReplyCache, xid: u32, len: usize) {
+        assert_eq!(cache.get(xid, &Cred::nobody()), None);
+        cache.put(xid, Cred::nobody(), vec![xid as u8; len]);
+    }
+
+    fn has(cache: &ReplyCache) -> Vec<u32> {
+        let bytes: usize = cache.entries.iter().map(|e| e.reply.len()).sum();
+        assert_eq!(bytes, cache.bytes);
+        cache.entries.iter().map(|e| e.xid).collect()
+    }
+
+    #[test]
+    fn the_reply_cache_is_bounded() {
+        let mut c = ReplyCache::default();
+        for xid in 0..40 {
+            put(&mut c, xid, 100);
+        }
+        assert_eq!(has(&c), (8..40).collect::<Vec<_>>());
+
+        // Three of 100 KiB are too much.
+        for xid in 40..43 {
+            put(&mut c, xid, 100 * 1024);
+        }
+        assert_eq!(has(&c), [41, 42]);
+        // The newest stays, even if it is too large by itself.
+        put(&mut c, 43, 2 * DRC_BYTES);
+        assert_eq!(has(&c), [43]);
+        let reply = c.get(43, &Cred::nobody());
+        assert_eq!(reply.map(|r| r.len()), Some(2 * DRC_BYTES));
+        put(&mut c, 44, 1);
+        assert_eq!(has(&c), [44]);
+    }
+
+    /// Another caller, and a request so much later that the xids may have
+    /// started again, are other requests.
+    #[test]
+    fn a_reply_is_for_the_same_request() {
+        let mut c = ReplyCache::default();
+        put(&mut c, 1, 10);
+        let root = Cred {
+            uid: 0,
+            gid: 0,
+            groups: Vec::new(),
+        };
+        assert_eq!(c.get(1, &root), None);
+        for _ in 0..DRC_AGE - 1 {
+            c.get(2, &root);
+        }
+        assert_eq!(has(&c), [1]);
+        assert_eq!(c.get(1, &Cred::nobody()), None);
+        assert!(has(&c).is_empty());
+    }
+
+    #[test]
+    fn what_changes_something_is_cached() {
+        let fh = || Op::PutRootFh;
+        let compound = |ops| Compound { tag: b"", ops };
+        let read = Op::Read {
+            offset: 0,
+            count: 1,
+        };
+        assert!(!must_cache(&compound(vec![fh(), read, Op::GetFh])));
+        assert!(!must_cache(&compound(vec![Op::Renew { clientid: 1 }])));
+        assert!(must_cache(&compound(vec![fh(), Op::Remove(vec![b'x'])])));
+        let commit = Op::Commit {
+            offset: 0,
+            count: 0,
+        };
+        assert!(must_cache(&compound(vec![fh(), commit])));
+    }
+
+    #[test]
+    fn a_panic_gives_the_place_back() {
+        let stats = Arc::new(ConnStats::default());
+        let place = stats.enter(1).unwrap();
+        assert!(stats.enter(1).is_none());
+        assert_eq!(stats.active(), 1);
+        let thread = std::thread::spawn(move || {
+            let _place = place;
+            panic!("on purpose");
+        });
+        assert!(thread.join().is_err());
+        assert_eq!(stats.active(), 0);
+        assert!(stats.enter(1).is_some());
+
+        let many: Vec<_> = (0..100).map(|_| stats.enter(0).unwrap()).collect();
+        assert_eq!(stats.active(), 100);
+        drop(many);
+        assert_eq!(stats.active(), 0);
+    }
+
+    #[test]
+    fn a_shortage_does_not_end_the_server() {
+        let os = Error::from_raw_os_error;
+        for code in [23, 24, 12] {
+            assert!(accept_again(&os(code)), "{}", os(code));
+        }
+        // ENOBUFS and ECONNABORTED have other numbers on each system.
+        let (nobufs, aborted) = if cfg!(target_os = "linux") {
+            (105, 103)
+        } else {
+            (55, 53)
+        };
+        assert!(accept_again(&os(nobufs)), "{}", os(nobufs));
+        assert!(accept_again(&os(aborted)), "{}", os(aborted));
+        assert!(accept_again(&ErrorKind::Interrupted.into()));
+        // EBADF and EINVAL: the listener itself is broken.
+        assert!(!accept_again(&os(9)));
+        assert!(!accept_again(&os(22)));
+    }
+
+    #[test]
+    fn one_line_a_minute() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut rate = LogRate::default();
+        assert_eq!(rate.event(at(0)), Some(1));
+        assert_eq!(rate.event(at(1)), None);
+        assert_eq!(rate.event(at(59)), None);
+        assert_eq!(rate.event(at(60)), Some(3));
+        assert_eq!(rate.event(at(61)), None);
+    }
 }

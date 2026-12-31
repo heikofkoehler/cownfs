@@ -17,7 +17,9 @@
 //! `None` and the operation is answered here.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::io;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
 
@@ -29,6 +31,7 @@ use crate::xdr::Writer;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NsJunction {
     pub name: String,
+    pub volume: String,
     pub uuid: [u8; 16],
 }
 
@@ -39,13 +42,197 @@ pub struct ClusterView {
     /// Identifies the namespace root handle (the same on every node).
     pub ns_uuid: [u8; 16],
     junctions: RwLock<Vec<NsJunction>>,
-    /// Where each volume is served: owner address (as clients reach
-    /// it), by volume uuid. A hint; the referred node refers again if
-    /// it is stale.
-    owners: RwLock<HashMap<[u8; 16], String>>,
+    /// None: other nodes' volumes are never referred (tests).
+    owners: Option<Arc<Owners>>,
     /// Change attribute of the root: bumped with the junction table.
     change: std::sync::atomic::AtomicU64,
     started_secs: u64,
+}
+
+/// `(volume, from)` to the newest manifest's generation and the node it says
+/// serves the volume, looking at generations from `from` on. None: there is no
+/// manifest there.
+type Find = dyn Fn(&str, u64) -> io::Result<Option<(u64, String)>> + Send + Sync;
+
+/// The address of a node, or None if clients must not be sent there.
+type Address = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+/// Finds out where a volume is served, when a client asks, and remembers it
+/// for a short time.
+///
+/// Every answer is a hint. The node a client is sent to refers it on if it
+/// does not serve the volume, and whether a node may serve is decided by its
+/// own checks of the manifest log, which never look here. So an old answer
+/// costs a client one more referral or a delay.
+///
+/// The request to the store is made by a thread, and the caller waits for it
+/// only briefly: all requests of a client share a connection and are answered
+/// in order, those for a volume served here included.
+pub struct Owners {
+    find: Box<Find>,
+    address: Box<Address>,
+    /// How long an answer is used.
+    fresh: Duration,
+    /// The same for an answer that names nobody clients can be sent to.
+    retry: Duration,
+    state: Mutex<Remembered>,
+    /// A look-up has ended.
+    arrived: Condvar,
+}
+
+#[derive(Default)]
+struct Remembered {
+    volumes: HashMap<[u8; 16], Known>,
+    /// Look-ups under way.
+    running: usize,
+}
+
+/// What is known about one volume.
+#[derive(Default)]
+struct Known {
+    /// Where the next look-up starts to list. Not a proof of anything: the
+    /// log is trimmed from the lowest entry on and never loses the newest,
+    /// so a listing from any older generation finds it.
+    generation: u64,
+    node: Option<String>,
+    /// When the request that found `node` was sent.
+    asked: Option<Instant>,
+    /// Since when a look-up is under way.
+    running: Option<Instant>,
+}
+
+/// How long a request waits for a look-up that has just been started.
+const LOOKUP_WAIT: Duration = Duration::from_secs(1);
+
+/// Look-ups under way at once, in all.
+const MAX_LOOKUPS: usize = 32;
+
+/// Volumes remembered at once.
+const MAX_REMEMBERED: usize = 10_000;
+
+impl Owners {
+    pub fn new(
+        find: impl Fn(&str, u64) -> io::Result<Option<(u64, String)>> + Send + Sync + 'static,
+        address: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+        fresh: Duration,
+        retry: Duration,
+    ) -> Self {
+        Self {
+            find: Box::new(find),
+            address: Box::new(address),
+            fresh,
+            retry,
+            state: Mutex::default(),
+            arrived: Condvar::new(),
+        }
+    }
+
+    /// What is remembered about a volume, not older than `max_age`. None: it
+    /// has to be looked up. Some(None): nobody to send clients to for now.
+    fn recall(&self, known: Option<&Known>, max_age: Duration) -> Option<Option<String>> {
+        let known = known?;
+        let age = known.asked?.elapsed();
+        // Asked every time: the node may have left the table meanwhile.
+        let address = known.node.as_deref().and_then(|n| (self.address)(n));
+        let keep = match address {
+            Some(_) => max_age,
+            None => self.retry,
+        };
+        (age < keep).then_some(address)
+    }
+
+    /// The address remembered for `j`, without a request.
+    fn remembered(&self, j: &NsJunction) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        self.recall(state.volumes.get(&j.uuid), self.fresh * 2)?
+    }
+
+    /// The address where `j` is served, by an answer not older than
+    /// `max_age`. None: nobody serves it, or the store did not answer in time.
+    fn locate(self: &Arc<Self>, j: &NsJunction, max_age: Duration) -> Option<String> {
+        let mut state = self.state.lock().unwrap();
+        let known = state.volumes.get(&j.uuid);
+        if let Some(address) = self.recall(known, max_age) {
+            return address;
+        }
+        let since = match known.and_then(|k| k.running) {
+            Some(since) => since,
+            None => self.start(&mut state, j)?,
+        };
+        // Counted from its start: a store that hangs holds up a connection
+        // once, not at every retry of the client.
+        let left = LOOKUP_WAIT.saturating_sub(since.elapsed());
+        let (state, _) = self
+            .arrived
+            .wait_timeout_while(state, left, |s| {
+                s.volumes.get(&j.uuid).is_some_and(|k| k.running.is_some())
+            })
+            .unwrap();
+        self.recall(state.volumes.get(&j.uuid), max_age)?
+    }
+
+    /// Start a look-up. None if there are too many.
+    fn start(self: &Arc<Self>, state: &mut Remembered, j: &NsJunction) -> Option<Instant> {
+        if state.running >= MAX_LOOKUPS {
+            return None;
+        }
+        if state.volumes.len() >= MAX_REMEMBERED && !state.volumes.contains_key(&j.uuid) {
+            let recent = |k: &Known| k.asked.is_some_and(|t| t.elapsed() < self.fresh * 2);
+            state
+                .volumes
+                .retain(|_, k| k.running.is_some() || recent(k));
+            if state.volumes.len() >= MAX_REMEMBERED {
+                state.volumes.retain(|_, k| k.running.is_some());
+            }
+        }
+        let known = state.volumes.entry(j.uuid).or_default();
+        let (since, from) = (Instant::now(), known.generation);
+        let (me, volume, uuid) = (Arc::clone(self), j.volume.clone(), j.uuid);
+        std::thread::Builder::new()
+            .name("find-owner".into())
+            .spawn(move || {
+                let mut lookup = Lookup {
+                    owners: &me,
+                    uuid,
+                    found: None,
+                };
+                let asked = Instant::now();
+                let found = match (me.find)(&volume, from) {
+                    // Another volume of that name, or a log that was restored.
+                    Ok(None) if from > 0 => (me.find)(&volume, 0),
+                    r => r,
+                };
+                lookup.found = found.ok().map(|f| (asked, f));
+            })
+            .ok()?;
+        known.running = Some(since);
+        state.running += 1;
+        Some(since)
+    }
+}
+
+/// A look-up under way. Dropping it ends it, also after a panic.
+struct Lookup<'a> {
+    owners: &'a Owners,
+    uuid: [u8; 16],
+    /// When it was asked and the answer. None: no answer.
+    found: Option<(Instant, Option<(u64, String)>)>,
+}
+
+impl Drop for Lookup<'_> {
+    fn drop(&mut self) {
+        let mut state = self.owners.state.lock().unwrap();
+        state.running -= 1;
+        let known = state.volumes.entry(self.uuid).or_default();
+        known.running = None;
+        if let Some((asked, found)) = self.found.take() {
+            let (generation, node) = found.map_or((0, None), |(g, n)| (g, Some(n)));
+            known.generation = generation;
+            known.node = node;
+            known.asked = Some(asked);
+        }
+        self.owners.arrived.notify_all();
+    }
 }
 
 /// The namespace state of a session's current or saved filehandle.
@@ -57,6 +244,14 @@ pub(super) enum NsFh {
 }
 
 impl ClusterView {
+    /// A view that also refers clients to other nodes.
+    pub fn with_owners(ns_uuid: [u8; 16], owners: Owners) -> Self {
+        Self {
+            owners: Some(Arc::new(owners)),
+            ..Self::new(ns_uuid)
+        }
+    }
+
     pub fn new(ns_uuid: [u8; 16]) -> Self {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -65,7 +260,7 @@ impl ClusterView {
         Self {
             ns_uuid,
             junctions: RwLock::new(Vec::new()),
-            owners: RwLock::new(HashMap::new()),
+            owners: None,
             change: std::sync::atomic::AtomicU64::new(now),
             started_secs: now,
         }
@@ -86,10 +281,6 @@ impl ClusterView {
         self.junctions.read().unwrap().clone()
     }
 
-    pub fn set_owners(&self, owners: HashMap<[u8; 16], String>) {
-        *self.owners.write().unwrap() = owners;
-    }
-
     fn by_name(&self, name: &[u8]) -> Option<NsJunction> {
         self.junctions
             .read()
@@ -108,11 +299,23 @@ impl ClusterView {
             .cloned()
     }
 
-    /// (server, path) for an absent volume; None while nobody serves it.
-    fn location(&self, uuid: &[u8; 16]) -> Option<(String, String)> {
-        let j = self.by_uuid(uuid)?;
-        let owner = self.owners.read().unwrap().get(uuid).cloned()?;
-        Some((owner, format!("/{}", j.name)))
+    /// The address of the node that serves an absent volume, looked up if
+    /// need be. None while nobody serves it.
+    fn locate(&self, j: &NsJunction) -> Option<String> {
+        let owners = self.owners.as_ref()?;
+        owners.locate(j, owners.fresh)
+    }
+
+    /// The same for the request that follows a referral. It also takes an
+    /// answer that was fresh a moment ago, for the LOOKUP before it.
+    fn locate_again(&self, j: &NsJunction) -> Option<String> {
+        let owners = self.owners.as_ref()?;
+        owners.locate(j, owners.fresh * 2)
+    }
+
+    /// The same for a listing: only what is remembered.
+    fn remembered(&self, j: &NsJunction) -> Option<String> {
+        self.owners.as_ref()?.remembered(j)
     }
 }
 
@@ -325,9 +528,10 @@ impl Session {
                     self.set_fh(slot, super::Fh::Live(ROOT_INO));
                 } else {
                     // Nobody to refer to yet (placement or a takeover under
-                    // way): the client retries a LOOKUP that is delayed,
-                    // but not the fs_locations GETATTR of a referral.
-                    if cl.location(&j.uuid).is_none() {
+                    // way). Say so now and not only at the fs_locations
+                    // GETATTR of the referral: every client retries a LOOKUP
+                    // that is delayed, not every one that GETATTR.
+                    if cl.locate(&j).is_none() {
                         return OpResult::err(OP_LOOKUP, NFS4ERR_DELAY);
                     }
                     self.ns_cfh = Some(NsFh::Absent(j.uuid));
@@ -385,8 +589,13 @@ impl Session {
 
     /// Attributes of a junction as the root directory lists it: the
     /// root of another filesystem (its own fsid), mounted on the
-    /// junction's fileid.
-    fn junction_attrs(&self, cl: &ClusterView, j: &NsJunction) -> FileAttrs {
+    /// junction's fileid. `server` is where the volume is served.
+    fn junction_attrs(
+        &self,
+        cl: &ClusterView,
+        j: &NsJunction,
+        server: Option<String>,
+    ) -> FileAttrs {
         let (fsid_major, fsid_minor) = fsid_of(&j.uuid);
         let change = cl.change.load(std::sync::atomic::Ordering::Relaxed);
         FileAttrs {
@@ -414,9 +623,10 @@ impl Session {
             space_free: 0,
             files_total: 0,
             files_free: 0,
-            fs_locations: cl
-                .location(&j.uuid)
-                .map(|l| (format!("/{}", j.name), vec![l])),
+            fs_locations: server.map(|s| {
+                let path = format!("/{}", j.name);
+                (path.clone(), vec![(s, path)])
+            }),
         }
     }
 
@@ -432,7 +642,11 @@ impl Session {
         let Some(j) = cl.by_uuid(uuid) else {
             return OpResult::err(OP_GETATTR, NFS4ERR_STALE);
         };
-        let attrs = self.junction_attrs(cl, &j);
+        let server = mask
+            .wants(FATTR4_FS_LOCATIONS)
+            .then(|| cl.locate_again(&j))
+            .flatten();
+        let attrs = self.junction_attrs(cl, &j, server);
         if mask.wants(FATTR4_FS_LOCATIONS) && attrs.fs_locations.is_none() {
             // Nobody serves it right now (a takeover is under way).
             return OpResult::err(OP_GETATTR, NFS4ERR_DELAY);
@@ -471,7 +685,7 @@ impl Session {
             let mut ew = Writer::new();
             ew.u64((idx + 3) as u64);
             ew.opaque(j.name.as_bytes());
-            let attrs = self.junction_attrs(cl, j);
+            let attrs = self.junction_attrs(cl, j, cl.remembered(j));
             if self.shared.slots.get(&j.uuid).is_some() {
                 AttrValues::encode(mask, &attrs).encode_result(&mut ew);
             } else {

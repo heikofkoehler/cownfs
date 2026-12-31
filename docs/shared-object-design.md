@@ -47,9 +47,11 @@ same bucket, using the same primitive. etcd is optional.
 <root>/cluster/ns/<gen:020>                     write-once; namespace map
 <root>/cluster/ctl/<gen:020>                    write-once; controller election + placement
 <root>/cluster/nodes/<node-id>                  heartbeat
+<root>/cluster/members                          live nodes and addresses, written by the controller
 ```
 
-The heartbeat and pin objects are the only ones that are overwritten.
+The heartbeats, the pins and the table of nodes are the only objects that are
+overwritten.
 They carry no filesystem state; losing one costs availability, never
 correctness. (They can be made write-once too, as numbered objects, at
 the cost of extra cleanup.)
@@ -181,17 +183,19 @@ GC rule.
   A LOOKUP that crosses a junction returns `NFS4ERR_MOVED`, and
   `fs_locations` names the owner — the existing `referrals.rs` path.
   Clients can mount any node (DNS round-robin or a virtual IP).
-- **Owner lookup**: the volume's manifest head is authoritative. Nodes
-  cache volume → owner as a hint. A stale hint sends the client to a
-  node that knows it is not the owner and refers again, so routing
-  corrects itself.
+- **Owner lookup**: the volume's manifest head is authoritative. A node
+  reads it when a client asks for the volume, remembers the owner for a
+  few seconds as a hint, and takes its address from `cluster/members`.
+  A stale hint sends the client to a node that knows it is not the owner
+  and refers again, so routing corrects itself.
 - **Filehandles** must carry the volume id, so any node can recognize
   a handle for a volume it does not own and answer `NFS4ERR_MOVED`.
   The handle already carries it: `[magic][volume uuid][inode][gen]`;
   the namespace root has a handle of its own (see the plan, phase 4).
 - **Controller**: one node holds the controller role, elected through
   `cluster/ctl/` with the same create-if-absent rule. It watches node
-  heartbeats, assigns volumes to nodes and triggers takeovers. The
+  heartbeats, writes the table of live nodes, assigns volumes to nodes
+  and triggers takeovers. The other nodes watch only its heartbeat. The
   controller only decides placement; a wrong or duplicated decision
   cannot break safety, because the manifest log arbitrates.
 - **Failover and NFS state**: NFSv4.0 opens and locks are lost when an

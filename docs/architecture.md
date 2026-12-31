@@ -48,6 +48,27 @@ may connect. A file can be up to 1 PiB; requests for more get `NFS4ERR_FBIG`.
 Metrics, `/healthz` and the admin calls that move volumes are on a
 separate port, 127.0.0.1 by default.
 
+Limits protect the server from its clients. All but the number of connections
+are off unless a flag sets them, and all work with `--cluster`:
+
+| Limit | Default | A request over it |
+|---|---|---|
+| COMPOUNDs per second per client address | off | `NFS4ERR_DELAY` before its first operation, so nothing of it ran; the client sends it again |
+| Written MiB per second per client address | off | the same |
+| Written MiB per second per file | off | `NFS4ERR_DELAY` for the WRITE |
+| WRITEs at a time per file | off | `NFS4ERR_DELAY` for the WRITE |
+| Connections | 4096, or fewer if the process may not open that many files | The connection is closed at once |
+| Size of one RPC record | 8 MiB | The connection is closed |
+
+All connections and mounts of a host share the limits of its address. A lone
+RENEW is never delayed, because the Linux client takes any error on it for a
+lost lease. `/metrics` counts what each limit refuses.
+
+Each connection remembers its last replies (up to 32, and 256 KiB unless the
+newest alone is larger), so that a request sent twice does not run twice.
+Replies to requests that change nothing, such as READ, are not kept: a repeated
+READ is run again.
+
 ### Storage backends
 
 The trees are the same on both backends. What differs is where blocks go, how
@@ -90,7 +111,7 @@ flowchart TD
         N3["node 3<br/>spare"]
     end
     subgraph Bucket["One bucket"]
-        Meta[("cluster/<br/>ns: junction table<br/>ctl: assignments<br/>nodes: heartbeats")]
+        Meta[("cluster/<br/>ns: junction table<br/>ctl: assignments<br/>nodes: heartbeats<br/>members: table of nodes")]
         VA[("vol/a<br/>manifests + segments")]
         VB[("vol/b<br/>manifests + segments")]
     end
@@ -119,12 +140,25 @@ A node serves the volume it owns directly. For any other volume it answers
 `NFS4ERR_MOVED`, and `fs_locations` names the owner's address. The Linux client
 follows this by itself. Data never passes through a second node.
 
+A node finds the owner when a client asks for the volume: it reads the volume's
+newest manifest, which names the owner, and takes that node's address from the
+**table of nodes** (`cluster/members`). It remembers the owner for 5 s. The
+controller writes the table, only when it changes; every node asks once per
+heartbeat interval whether it did.
+
 Every filehandle carries the id of its volume, so any running node can refer a
 client that still holds handles of a volume that has moved. What a node knows
 about other owners is only a hint: if it is out of date, the node it names
-refers the client again. If the owner has never started or has stopped cleanly,
-clients are told to try again (`NFS4ERR_DELAY`). After a crash, the other nodes
-keep naming the crashed node until a new owner has taken over.
+refers the client again. The rules for ownership below never look at it.
+
+A client is told to try again (`NFS4ERR_DELAY`) if the owner is not in the
+table, because it never started, stopped or is dead, or if the store does not
+answer within a second. A node whose name does not resolve is not in the table
+either; an address once found stays in use while the name service fails. A
+crashed node stays in the table until the controller declares it dead, 15 s
+after its last heartbeat; until then clients are still sent to it. Time in
+which the controller could not reach the store does not count, so an outage of
+the store moves no volume.
 
 ### Who owns a volume
 
@@ -169,11 +203,18 @@ them in both cases; the node then rejoins as a spare.
 
 ### Placement and failover
 
-One node at a time is the **controller**. It watches the heartbeats and assigns
-each volume to a live node. The role is won the same way as a volume, by
-creating the next entry of a log. The controller is not on the data path, and a
-wrong assignment can delay a volume but not damage it, because the manifest log
-still decides who owns it.
+One node at a time is the **controller**. It watches the heartbeats, keeps the
+table of nodes and assigns each volume to a live node. The other nodes watch
+only the controller's heartbeat, to replace it. The role is won the same way as
+a volume, by creating the next entry of a log. The controller is not on the data
+path, and a wrong assignment can delay a volume but not damage it, because the
+manifest log still decides who owns it.
+
+At rest a node makes 5 small requests per heartbeat interval, and 2 more if it
+owns a volume, however many nodes and volumes there are. The controller also
+lists the heartbeats and reads each of them. It reads a volume's manifest only
+to place the volume, and only while a node is free. If that fails, the volume
+waits a minute and the others go on.
 
 | Event | What happens | NFS opens and locks |
 |---|---|---|
@@ -188,6 +229,7 @@ still decides who owns it.
 <root>/cluster/ns/<gen>          junction table           write-once log
 <root>/cluster/ctl/<gen>         controller, assignments  write-once log
 <root>/cluster/nodes/<node>      heartbeat                overwritten
+<root>/cluster/members           live nodes, addresses    overwritten by the controller
 <root>/vol/<volume>/manifest/…   commits and ownership    write-once log
 <root>/vol/<volume>/seg/…        data                     write-once
 <root>/vol/<volume>/pins/<node>  generation a reader uses overwritten
@@ -196,7 +238,8 @@ still decides who owns it.
 
 The three logs need a store that can create an object only if it does not
 exist. For stores that cannot, the logs can live in etcd; everything else
-(segments, heartbeats, pins, handed-over NFS state) stays in the bucket.
+(segments, heartbeats, the table of nodes, pins, handed-over NFS state) stays in
+the bucket.
 
 Nodes poll the `ns` and `ctl` logs. A node remembers the newest entry and asks
 only for the next number; it lists the log at start, and if it could not look
@@ -232,7 +275,7 @@ never trims; the logs then grow until one runs longer.
 Nothing in this section is built yet. The goal is millions, later billions, of
 volumes in one namespace, each snapshotted or branched in under a second. The
 present cluster cannot reach that: a node owns one volume, every node reads the
-whole junction table, and the controller looks at every volume in every round.
+whole junction table, and the controller assigns every volume.
 The accepted design changes this:
 
 | | Today | Planned |

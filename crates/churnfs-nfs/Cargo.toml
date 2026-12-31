@@ -7,3 +7,5 @@ edition = "2021"
 churnfs-core = { path = "../churnfs-core" }
 churnfs-object = { path = "../churnfs-object" }
 signal-hook = "0.3"
+# getrlimit and setrlimit: std cannot read or raise the limit on open files.
+libc = "0.2"
