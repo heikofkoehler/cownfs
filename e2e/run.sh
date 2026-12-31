@@ -7,7 +7,8 @@
 #                           object volume, plus a takeover/fencing race
 #   e2e/run.sh --cluster    three nodes on one bucket: owner crash under load
 #                           (ledger check), stalled owner, partitions from the
-#                           store and from clients, planned move (plan 3c)
+#                           store and from clients, a slow store, planned
+#                           move (plan 3c)
 #   e2e/run.sh --cluster-only   the cluster tests alone
 #   e2e/run.sh --namespace  three nodes serving a namespace of two volumes:
 #                           referrals, a planned move under I/O, a
@@ -16,6 +17,8 @@
 #   e2e/run.sh --etcd       with --namespace: every log in etcd and segments
 #                           written without conditional PUTs (plan phase 5a)
 #   e2e/run.sh --keep       leave the stack up afterwards (mount from host on :22049)
+#
+# Every mode also fails if a container was killed for memory.
 #
 # Needs Docker with privileged containers and an NFS-capable kernel
 # (OrbStack / Docker Desktop on macOS, or native Linux).
@@ -41,6 +44,7 @@ for a in "$@"; do
 done
 
 DC=(docker compose -f compose.yaml)
+PROJECT=${COMPOSE_PROJECT_NAME:-churnfs-e2e}
 RESULTS=()
 FAILED=0
 
@@ -51,7 +55,46 @@ step() {  # step <name> <cmd...>
 }
 client() { "${DC[@]}" --profile client run --rm "$@"; }
 
+# Containers killed for memory. Docker's events also show the ones that were
+# removed or restarted since. Printed at once as well: a hard mount hangs when
+# its server is killed, and then this is the last line of the log.
+OOM_PROBE=$PROJECT-oom-probe
+OOM_PID=""
+oom_watch() {
+  OOM_DIR=$(mktemp -d); OOM_LOG=$OOM_DIR/oom.log
+  docker events --filter event=oom --filter "label=com.docker.compose.project=$PROJECT" \
+    --format 'killed for memory: {{.Actor.Attributes.name}}' > >(tee "$OOM_LOG" >&2) & OOM_PID=$!
+  sleep 1
+}
+oom_seen() {  # the watch works: a container over its limit is reported
+  local i
+  client --name "$OOM_PROBE" oom-probe
+  for i in $(seq 1 20); do
+    grep -qx "killed for memory: $OOM_PROBE" "$OOM_LOG" && return 0
+    sleep 0.5
+  done; echo "no event for $OOM_PROBE"; return 1
+}
+no_oom() {
+  kill -0 "$OOM_PID" || { echo "the watch ended"; return 1; }
+  sleep 1
+  ! grep -vx "killed for memory: $OOM_PROBE" "$OOM_LOG"
+}
+
+SLOW=0
+slow_store() {  # slow_store on|off: 80 ms on every answer of the store
+  local toxic=("${DC[@]}" --profile cluster exec -T toxiproxy /toxiproxy-cli toxic)
+  if [[ $1 == on ]]; then
+    SLOW=1; "${toxic[@]}" add -t latency -n slow -a latency=80 store
+  else
+    "${toxic[@]}" remove -n slow store && SLOW=0
+  fi
+}
+
 cleanup() {
+  if [[ -n $OOM_PID ]]; then
+    kill "$OOM_PID" 2>/dev/null; rm -f "$OOM_LOG"; rmdir "$OOM_DIR"
+  fi
+  if [[ $SLOW -eq 1 ]]; then slow_store off >/dev/null 2>&1 || true; fi
   if [[ $FAILED -ne 0 ]]; then
     echo; echo "=== churnfs server log (tail) ==="
     "${DC[@]}" --profile client logs --tail 80 churnfs churnfs-grace || true
@@ -79,11 +122,14 @@ echo "=== build ==="
 
 # Fresh volume every run.
 "${DC[@]}" --profile client --profile object --profile cluster --profile ns down -v --remove-orphans >/dev/null 2>&1
+oom_watch
 "${DC[@]}" up -d --wait churnfs || { FAILED=1; exit 1; }
 
 RUN=$(date +%s)
 export CHURNFS_RUN=$RUN   # object volumes live under e2e-$RUN in the bucket
 echo "run id: $RUN (export CHURNFS_RUN=$RUN to use a --keep stack by hand)"
+
+step "memory: a container over its limit is noticed" oom_seen
 
 if [[ $BASE -eq 1 ]]; then
 step "smoke (client-a)"                    client client-a smoke
@@ -95,6 +141,8 @@ step "cross-verify: b reads a's tree"      client client-b verify a-$RUN
 step "cross-verify: a reads b's tree"      client client-a verify b-$RUN
 step "fio randwrite verify (client-a)"        client client-a fio
 step "users: same results as on ext4"      client client-a users
+# How many connections nconnect=4 opens is printed, not required.
+step "nconnect: four writers and readers"  client client-a nconnect
 
 step "server restart" "${DC[@]}" restart churnfs
 step "server healthy after restart" "${DC[@]}" up -d --wait churnfs
@@ -124,6 +172,7 @@ step "exports: stop server" "${DC[@]}" --profile client stop churnfs-export
 step "stop server" "${DC[@]}" stop churnfs
 step "offline fsck" "${DC[@]}" run --rm --no-deps --entrypoint churnfs-fsck churnfs /data/churnfs.img
 [[ $KEEP -eq 1 ]] && "${DC[@]}" up -d --wait churnfs
+step "memory: nothing was killed" no_oom
 fi
 
 if [[ $OBJECT -eq 1 ]]; then
@@ -220,6 +269,7 @@ if [[ $OBJECT -eq 1 ]]; then
   step "obj: stop new owner" "${DC[@]}" --profile object stop churnfs-obj2
   step "obj: fsck via s3 URI" "${DC[@]}" --profile object run --rm --no-deps \
     --entrypoint churnfs-fsck obj-tools "s3://churnfs-test/e2e-$RUN/vol1"
+  step "obj: memory: nothing was killed" no_oom
 fi
 
 
@@ -228,8 +278,8 @@ if [[ $CLUSTER -eq 1 ]]; then
   # Timings from compose.yaml: T = 4 s, margin 2 s, heartbeat 0.5 s.
   CDC=("${DC[@]}" --profile cluster)
   NODES=(node-1 node-2 node-3)
-  NET_STORE=churnfs-e2e_storenet
-  NET_CLIENTS=churnfs-e2e_default
+  NET_STORE=${PROJECT}_storenet
+  NET_CLIENTS=${PROJECT}_default
   cclient() { local srv=$1; shift; "${DC[@]}" --profile client run --rm --no-deps -e CHURNFS_SERVER="$srv" "$@"; }
   health() { "${CDC[@]}" ps -a --format '{{.Health}}' "$1" 2>/dev/null; }
   nstate() { "${CDC[@]}" ps -a --format '{{.State}} {{.ExitCode}}' "$1" 2>/dev/null; }
@@ -320,6 +370,28 @@ if [[ $CLUSTER -eq 1 ]]; then
   step "client partition: reconnect"         docker network connect "$NET_CLIENTS" "$(cid "$OWNER")"
   step "client partition: owner serves again" cclient "$OWNER" client-b verify p-$RUN
 
+  # Slow store: commits and heartbeats take longer, well below T. Nobody
+  # may take over. A delay that does nothing would prove nothing, so it is
+  # measured: the best of five requests.
+  store_ms() {
+    "${CDC[@]}" exec -T "$OWNER" bash -c '
+      for i in 1 2 3 4 5; do curl -fsS -o /dev/null -w "%{time_total}\n" http://store:9000/health || exit 1; done' \
+      | sort -n | awk 'NR == 1 { printf "%d", $1 * 1000 }'
+  }
+  E0=$(manifest_epoch)
+  M0=$(store_ms)
+  step "slow store: delay every answer by 80 ms" slow_store on
+  M1=$(store_ms)
+  echo "one request from $OWNER: $M0 ms -> $M1 ms"
+  step "slow store: the delay is there"      test -n "$M0" -a "${M1:-0}" -ge $(( ${M0:-0} + 60 ))
+  step "slow store: ledger"                  cclient "$OWNER" client-a ledger slow-$RUN 30
+  step "slow store: owner still serves"      bash -c "[[ \$(${CDC[*]} ps -a --format '{{.Health}}' $OWNER) == healthy ]]"
+  step "slow store: remove the delay"        slow_store off
+  E1=$(manifest_epoch); O1=$(manifest_owner)
+  echo "epoch $E0 -> $E1, owner $O1"
+  step "slow store: same owner and epoch" test -n "$E0" -a "$O1" == "$OWNER" -a "$E0" == "$E1"
+  step "slow store: every acknowledged write is there" cclient "$OWNER" client-b ledger-verify slow-$RUN
+
   # Planned move: the owner hands off to a standby, which takes over
   # without waiting T + margin.
   OLD=$OWNER
@@ -346,6 +418,7 @@ if [[ $CLUSTER -eq 1 ]]; then
       [[ "$st" == *"pending_gc=0 unreferenced=0" ]] && exit 0
       sleep 3
     done; exit 1'
+  step "cluster: memory: nothing was killed" no_oom
 fi
 
 if [[ $NS -eq 1 ]]; then
@@ -460,6 +533,7 @@ if [[ $NS -eq 1 ]]; then
       out=\$(${NDC[*]} run --rm --no-deps --entrypoint churnfs-fsck ns-init s3://churnfs-test/ns-$RUN/$v)
       rc=\$?; echo \"\$out\"; [[ \$rc -eq 0 ]] && grep -q '^log: .* OK' <<<\"\$out\""
   done
+  step "ns: memory: nothing was killed" no_oom
 fi
 
 echo; echo "=== results ==="

@@ -4,10 +4,10 @@ This suite runs `churnfs-server` in a container and tests it with the Linux
 kernel NFSv4.0 client from other containers. With `--object` it also runs a
 server on an S3 bucket (RustFS) and tests takeover, fencing, garbage
 collection and a read replica. With `--cluster` it runs three nodes on one
-volume and tests crashes, partitions and a planned move. With `--namespace`
-it runs three nodes serving a namespace of two volumes and tests referrals,
-a planned move with NFS state, a whole-cluster restart and a split; add
-`--etcd` to keep every log in etcd.
+volume and tests crashes, partitions, a slow store and a planned move. With
+`--namespace` it runs three nodes serving a namespace of two volumes and tests
+referrals, a planned move with NFS state, a whole-cluster restart and a split;
+add `--etcd` to keep every log in etcd.
 
 It needs Docker Compose with privileged containers and a kernel that has the
 NFS client: native Linux, or OrbStack / Docker Desktop on macOS. Nothing is
@@ -33,7 +33,7 @@ covers the object tests without kernel mounts.
 
 | File | Purpose |
 |---|---|
-| `compose.yaml` | Services, profiles, volumes and ports |
+| `compose.yaml` | Services, profiles, volumes, ports and memory limits |
 | `run.sh` | The runner: builds, starts services, runs the steps in order |
 | `Dockerfile` | `builder` stage (workspace build) and `server` stage (slim runtime) |
 | `server-entrypoint.sh` | Formats the image or volume on first start, then runs the server |
@@ -64,6 +64,7 @@ flowchart LR
     subgraph ns["profile: ns"]
         NS["ns-1, ns-2, ns-3<br/>shared root, volumes /a /b /c"]
     end
+    P["toxiproxy<br/>delays on request"]
     R[("rustfs<br/>bucket churnfs-test")]
     E[("etcd<br/>logs with --etcd")]
 
@@ -75,9 +76,10 @@ flowchart LR
     O --> R
     RO --> R
     T --> R
-    N -->|"network storenet"| R
+    N -->|"store on storenet"| P
     clients -.->|"NFSv4.0, referrals"| NS
-    NS --> R
+    NS -->|"store on storenet"| P
+    P --> R
     NS -.-> E
 ```
 
@@ -88,8 +90,9 @@ flowchart LR
 | `churnfs-export` | `client` | `churnfs-e2e-server` | Server with `--export` rules for three client addresses, on the network `exportnet` |
 | `client-x` | `client` | `churnfs-e2e-client` | Client on `exportnet`; `CHURNFS_CLIENT_ADDR` is the last byte of its address |
 | `client-a`, `client-b` | `client` | `churnfs-e2e-client` | Privileged kernel NFS clients, started with `compose run` |
-| `rustfs` | `object`, `cluster` | `rustfs/rustfs:1.0.7` | S3-compatible store |
-| `rustfs-init` | `object`, `cluster` | `curlimages/curl:8.24.0` | Creates the bucket `churnfs-test`, then exits |
+| `rustfs` | `object`, `cluster`, `ns` | `rustfs/rustfs:1.0.7` | S3-compatible store |
+| `rustfs-init` | `object`, `cluster`, `ns` | `curlimages/curl:8.24.0` | Creates the bucket `churnfs-test`, then exits |
+| `toxiproxy` | `cluster`, `ns` | `ghcr.io/shopify/toxiproxy:2.12.0` | Between the cluster and namespace nodes and RustFS; slows the store down when told to |
 | `churnfs-obj` | `object` | `churnfs-e2e-server` | Server on `s3://churnfs-test/e2e-<run>/vol1` |
 | `churnfs-obj2` | `object` | `churnfs-e2e-server` | Second node on the same volume, started with `--force-takeover` for the fencing step |
 | `churnfs-ro` | `object` | `churnfs-e2e-server` | `--read-only` replica of the same volume |
@@ -100,6 +103,7 @@ flowchart LR
 | `etcd` | `object`, `ns` | `quay.io/coreos/etcd:v3.5.17` | Log store for the etcd tests and `--etcd` |
 | `ns-init` | `ns` | `churnfs-e2e-server` | Runs `ns-init.sh` before the nodes start; keeps volumes that exist. Also runs the one-off tools |
 | `ns-1`, `ns-2`, `ns-3` | `ns` | `churnfs-e2e-server` | `--cluster` nodes on `s3://churnfs-test/ns-<run>` |
+| `oom-probe` | `client` | `debian:bookworm-slim` | Uses more memory than its limit, once per run |
 
 How the pieces fit:
 
@@ -126,9 +130,19 @@ How the pieces fit:
   the healthy node.
 - **Cluster timings are short**: heartbeat 0.5 s, `T` = 4 s, margin 2 s, so a
   takeover after a crash takes about 6 s.
-- **Two networks.** Cluster nodes reach RustFS only on `storenet` (as
-  `store`) and clients on `default`. `run.sh` disconnects a node from one
-  network to partition it from the store or from its clients.
+- **Two networks.** Cluster and namespace nodes reach the store only on
+  `storenet` (as `store`) and clients on `default`. `run.sh` disconnects a
+  cluster node from one network to partition it from the store or from its
+  clients.
+- **`store` is Toxiproxy**, which passes everything on to RustFS until a toxic
+  is added. Its admin port listens on loopback inside the container only:
+  `docker compose --profile cluster exec toxiproxy /toxiproxy-cli toxic add
+  -t latency -n slow -a latency=80 store`, and `toxic remove -n slow store`.
+  The delay applies to every chunk of an answer, not to every request, so
+  measure what you get. The servers with the profile `object` and the store
+  tests go to RustFS directly.
+- **Memory limits.** Every service has one (`mem_limit`), with no swap on top,
+  see [below](#memory-limits).
 - **`exportnet` has fixed addresses** (`10.213.77.0/24`), because export rules
   go by address. If the range is taken, set `CHURNFS_EXPORT_NET` to another
   prefix, for example `10.99.1`.
@@ -166,6 +180,7 @@ hard mount would hang the container.
 | `remove <tag>` | Removes what `write` or `fill` created |
 | `poke <tag>` | Writes and fsyncs one file, giving up after 30 s |
 | `grace <tag>` | Opens a new file right after the mount: it must succeed, take at least 3 s (the server is in its grace period) and read back after a remount |
+| `nconnect` | Mounts with `nconnect=4`, writes four files at the same time and compares them after a remount, reading them at the same time. Prints the kernel version and how many connections it opened; only an I/O error or wrong data fails |
 | `users` | Runs about 1700 operations and checks as owner, group member, other user and root, once on an ext4 image mounted in the container and once on churnfs, with an unmount before each phase so that the server answers. Any difference that is not in `users-differences.txt` fails, and so does an entry there that no longer occurs |
 | `exports <role>` | What a client may do under the `--export` rule for its address: `admin` (makes the files, so it runs first), `denied` (no rule: disconnected, no mount), `squash`, `ro` |
 | `ledger <tag> <secs>` | Writes numbered records, each fsynced, and appends a record's number and SHA-256 to `/ledger/<tag>` only after its fsync returned |
@@ -188,13 +203,16 @@ from the server.
 
 ## What a run does
 
+First `oom-probe` runs once, to see that a container killed for memory is
+noticed. At the end of each part a step fails if any other container was.
+
 Default steps, against the server on an image file:
 
 1. Build the images, remove volumes from earlier runs, start `churnfs`.
 2. `smoke` from client-a.
 3. `write` from both clients at the same time, then each client verifies the
    other's tree.
-4. `fio` from client-a, then `users`.
+4. `fio` from client-a, then `users` and `nconnect`.
 5. Restart the server; both trees are verified again.
 6. Start `churnfs-grace` and run `grace` from client-a: the kernel client must
    wait out the grace period.
@@ -240,11 +258,15 @@ Steps with `--cluster`:
 5. **Partition from the clients**: the owner is disconnected from `default`
    for 15 s. It must stay healthy, and owner and epoch in the manifest must
    not change.
-6. **Planned move**: `POST /handoff?to=<standby>` on the owner's admin port,
+6. **Slow store**: Toxiproxy delays every answer of the store by 80 ms. A
+   request from the owner must take at least 60 ms longer than before, or the
+   step would prove nothing. A `ledger` writer runs for 30 s; owner and epoch
+   must not change. The delay is removed and `ledger-verify` must pass.
+7. **Planned move**: `POST /handoff?to=<standby>` on the owner's admin port,
    from inside its container (the port is on loopback).
    The standby must serve in under 6 s, the old owner must exit 0, and the
    trees and the ledger are verified on the new owner. `users` runs there too.
-7. **Invariants**: `churnfs-fsck` must pass and report the manifest log as OK,
+8. **Invariants**: `churnfs-fsck` must pass and report the manifest log as OK,
    and no segment may be left pending or unreferenced.
 
 Steps with `--namespace`:
@@ -268,13 +290,40 @@ Steps with `--namespace`:
    manifest, namespace or controller objects.
 7. **Invariants**: `churnfs-fsck` passes on all three volumes with the log OK.
 
+## Memory limits
+
+A container that reaches its limit is killed, and the run fails: `run.sh`
+follows Docker's `oom` events, which also show containers that were removed or
+restarted since. It prints `killed for memory: <container>` at once, because a
+client with a hard mount hangs when its server is gone.
+
+The peaks are from two runs that cover every mode (`docker stats`,
+sampled every few seconds, without the file cache that can be given back), so
+short peaks may be missing:
+
+| Service | Peak | Limit |
+|---|---|---|
+| `object-tests` | 1105 MiB | 4 GiB |
+| `churnfs-obj` | 734 MiB | 1.5 GiB |
+| `rustfs` | 571 MiB | 1.5 GiB |
+| `node-1..3`, `ns-1..3`, `churnfs-obj2` | 205 MiB | 1.5 GiB |
+| other servers, `etcd` | 93 MiB | 1.5 GiB |
+| clients, `toxiproxy` | 13 MiB | 512 MiB |
+
+## Observations
+
+- **`nconnect` with NFSv4.0**: the kernel opens as many connections as
+  asked for. Linux 6.8.0 mounted with `vers=4.0,nconnect=4` had 4
+  connections to the server under parallel reads and writes, and sent requests
+  on all of them.
+
 ## Running it locally
 
 ### Prerequisites
 
-- Docker with Compose v2 and privileged containers. On macOS use OrbStack or
-  Docker Desktop; their Linux VM has the NFS client. On Linux the host kernel
-  needs `nfs` and `nfsv4` (`modprobe nfs`).
+- Docker with Compose 2.23.1 or newer and privileged containers. On macOS use
+  OrbStack, Docker Desktop or Colima; their Linux VM has the NFS client. On
+  Linux the host kernel needs `nfs` and `nfsv4` (`modprobe nfs`).
 - A few GB of disk for the images and the Cargo build. The first build
   takes several minutes; later builds reuse the Docker layer cache.
 - No NFS client or Rust toolchain on the host is needed.
@@ -293,8 +342,10 @@ e2e/run.sh --namespace-only --etcd  # the same with the logs in etcd
 
 Flags combine: `e2e/run.sh --object --cluster --namespace --etcd` runs
 everything. Only one `run.sh` may run at a time, because they share the
-Compose project name `churnfs-e2e`. Each run starts with `down -v`, so a
-failed earlier run leaves nothing behind that matters.
+Compose project name `churnfs-e2e` and the host ports (another
+`COMPOSE_PROJECT_NAME` gives a run its own containers, volumes and images).
+Each run starts with `down -v`, so a failed earlier run leaves nothing behind
+that matters.
 
 ### Manual testing in a client shell
 
