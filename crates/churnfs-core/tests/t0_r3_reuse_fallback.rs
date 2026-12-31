@@ -9,9 +9,7 @@
 //!
 //! This test MUST FAIL on unfixed main.
 
-use churnfs_core::block::{BlockDevice, FileDevice};
 use churnfs_core::engine::{Fs, ROOT_INO};
-use churnfs_core::{superblock, BLOCK_SIZE};
 
 #[test]
 fn r3_fallback_after_reuse_is_consistent() {

@@ -640,7 +640,7 @@ mod tests {
     fn quota_blocks_over_limit_writes() {
         let (mut fs, path) = test_fs(512);
         // uid 1000 gets 10 blocks.
-        fs.set_quota(1000, 10);
+        fs.set_quota(1000, 10).unwrap();
         assert_eq!(fs.get_quota(1000), Some(10));
         assert_eq!(fs.get_quota(1001), None);
 
@@ -669,7 +669,7 @@ mod tests {
     #[test]
     fn quota_usage_tracks_truncate_and_remove() {
         let (mut fs, path) = test_fs(512);
-        fs.set_quota(1000, 100);
+        fs.set_quota(1000, 100).unwrap();
         let ino = fs.create(ROOT_INO, b"q", 0o644, 1000, 1000).unwrap();
         fs.write(ino, 0, &vec![1u8; 12288]).unwrap(); // 3 data + 1 inode
         assert_eq!(fs.quota_usage(1000), 4);
@@ -697,7 +697,7 @@ mod tests {
         // 1 inode + 2 data blocks.
         assert_eq!(fs2.quota_usage(1000), 3);
         // Quotas are in-memory only; re-set and enforce.
-        fs2.set_quota(1000, 3);
+        fs2.set_quota(1000, 3).unwrap();
         let err = fs2.write(ino, 8192, &vec![2u8; 4096]).unwrap_err();
         assert!(matches!(err, FsError::QuotaExceeded));
 

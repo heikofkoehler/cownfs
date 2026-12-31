@@ -8,7 +8,6 @@
 //! Spawns the real `churnfs-server` binary as a subprocess so SIGKILL is
 //! genuine (not just dropping an in-process Fs).
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
