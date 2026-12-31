@@ -7,11 +7,12 @@
 
 #![cfg(loom)]
 
-use churnfs_core::txg::TxgCoord;
+use churnfs_core::txg::{Synced, TxgCoord};
 use loom::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use loom::sync::RwLock;
 use loom::thread;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// T4.1: waiter wakes when sync completes.
 #[test]
@@ -67,7 +68,11 @@ fn loom_txg_multiple_waiters() {
         let mut handles = vec![];
         for _ in 0..2 {
             let txg = Arc::clone(&txg);
-            handles.push(thread::spawn(move || txg.wait(id).unwrap()));
+            // Without its time-out (see `TxgCoord::sleep`), so this also shows
+            // that no wake-up is missed.
+            handles.push(thread::spawn(move || {
+                assert_eq!(txg.wait_for(id, Duration::from_secs(1)), Synced::Yes)
+            }));
         }
         let txg2 = Arc::clone(&txg);
         let syncer = thread::spawn(move || {

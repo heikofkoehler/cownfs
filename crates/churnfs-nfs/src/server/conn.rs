@@ -4,9 +4,13 @@
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+use churnfs_core::engine::FsError;
+use churnfs_core::health::Pauses;
 
 use super::{ServerError, Session, Shared};
 use crate::exports::{self, ExportRule};
@@ -16,6 +20,7 @@ use crate::nfs4::{
 };
 use crate::perm::Cred;
 use crate::rpc::{self, Call, RecordReader, RpcError};
+use crate::slot::VolumeSlot;
 
 /// Limits of the duplicate request cache of one connection: replies, their
 /// bytes, and for how many later COMPOUNDs a reply is kept. The last one is
@@ -88,28 +93,31 @@ impl ReplyCache {
 }
 
 /// Whether a repeated `c` must get the first reply again. Not if it changes
-/// nothing: running it once more gives what a new request would get. (RENEW
-/// only extends the lease again.) An operation that is not listed is cached.
+/// nothing: running it once more gives what a new request would get.
 fn must_cache(c: &Compound) -> bool {
-    !c.ops.iter().all(|op| {
-        matches!(
-            op,
-            Op::PutFh(_)
-                | Op::PutRootFh
-                | Op::GetFh
-                | Op::GetAttr(_)
-                | Op::Access { .. }
-                | Op::Lookup(_)
-                | Op::LookupP
-                | Op::Read { .. }
-                | Op::ReadDir { .. }
-                | Op::ReadLink
-                | Op::SaveFh
-                | Op::RestoreFh
-                | Op::Secinfo(_)
-                | Op::Renew { .. }
-        )
-    })
+    !c.ops.iter().all(only_reads)
+}
+
+/// Does `op` change nothing, so that it may run again? (RENEW only extends
+/// the lease again.) An operation that is not listed may.
+pub(super) fn only_reads(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::PutFh(_)
+            | Op::PutRootFh
+            | Op::GetFh
+            | Op::GetAttr(_)
+            | Op::Access { .. }
+            | Op::Lookup(_)
+            | Op::LookupP
+            | Op::Read { .. }
+            | Op::ReadDir { .. }
+            | Op::ReadLink
+            | Op::SaveFh
+            | Op::RestoreFh
+            | Op::Secinfo(_)
+            | Op::Renew { .. }
+    )
 }
 
 /// Default of [`Shared::max_connections`].
@@ -241,6 +249,7 @@ fn serve_connection(
     };
     let mut rr = RecordReader::new();
     let mut session = Session::new(shared, client_addr, client_ip, export);
+    session.peer = Some(stream.as_raw_fd());
     let mut buf = [0u8; 64 * 1024];
     let debug_rpc = std::env::var("CHURNFS_DEBUG_RPC").is_ok();
     loop {
@@ -260,9 +269,37 @@ fn serve_connection(
             if debug_rpc {
                 eprintln!("RPC< {} bytes: {}", reply.len(), hex(&reply));
             }
+            if session.close {
+                return Ok(());
+            }
             stream.write_all(&reply)?;
         }
     }
+}
+
+/// Has the client closed the connection `fd`, or is it broken? Does not wait.
+pub(super) fn peer_gone(fd: RawFd) -> bool {
+    #[cfg(target_os = "linux")]
+    const CLOSED: libc::c_short = libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP;
+    #[cfg(not(target_os = "linux"))]
+    const CLOSED: libc::c_short = libc::POLLHUP | libc::POLLERR;
+    let mut p = libc::pollfd {
+        fd,
+        events: CLOSED,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, and a time-out of zero.
+    if unsafe { libc::poll(&mut p, 1, 0) } > 0 && p.revents & CLOSED != 0 {
+        return true;
+    }
+    if cfg!(target_os = "linux") {
+        return false;
+    }
+    // Others do not report the end of the stream like that.
+    let mut byte = 0u8;
+    let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+    // SAFETY: the buffer has the length given.
+    unsafe { libc::recv(fd, (&mut byte as *mut u8).cast(), 1, flags) == 0 }
 }
 
 fn hex(b: &[u8]) -> String {
@@ -350,7 +387,7 @@ fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u
                 Ok(c) => {
                     let res = session.run(&c);
                     // If nothing ran, the reply would only push out others.
-                    cache = !session.refused && must_cache(&c);
+                    cache = !session.refused && !session.close && must_cache(&c);
                     let overall = res
                         .iter()
                         .find(|r| r.status != NFS4_OK)
@@ -484,7 +521,8 @@ pub fn serve_listener_until(
 /// Run the server on an already-bound `listener`, spawning one thread per
 /// connection. Filesystem and NFSv4 state are shared across connections.
 /// Handles SIGTERM/SIGINT gracefully: stops accepting, drains connections
-/// (30s timeout), commits, then returns.
+/// (30s timeout), commits (30s timeout), then returns. An error says that
+/// changes were lost.
 pub fn serve_concurrent(listener: TcpListener, shared: Shared) -> Result<(), ServerError> {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     serve_concurrent_until(listener, shared, stop)
@@ -569,20 +607,61 @@ pub fn serve_concurrent_until(
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    // What still waits for the store gives up, and lets go of its locks.
+    shared.state.health().stop();
     // Commit before exiting (a read-only server has nothing to commit).
     if !shared.read_only.load(Ordering::Relaxed) {
+        let end = Instant::now() + shared.last_commit_limit;
+        let mut result = Ok(());
         for slot in shared.slots.all() {
-            if let Ok(mut fs) = slot.fs.write() {
-                if let Err(e) = fs.commit() {
-                    eprintln!("shutdown: commit failed: {e:?}");
-                } else {
-                    eprintln!("shutdown: committed");
-                }
-            }
+            result = result.and(last_commit(slot, end));
         }
+        result?;
     }
     eprintln!("shutdown complete");
     Ok(())
+}
+
+/// The last commit of a volume. If the store does not answer until `end`,
+/// what is not committed is lost.
+fn last_commit(slot: Arc<VolumeSlot>, end: Instant) -> Result<(), ServerError> {
+    let (done, committed) = mpsc::channel();
+    // A call to the store can take longer than there is time.
+    std::thread::spawn(move || {
+        let mut pauses = Pauses::default();
+        let result = loop {
+            let Ok(mut fs) = slot.fs.write() else {
+                break Err(std::io::Error::other("a request crashed in a change").into());
+            };
+            let result = fs.commit();
+            drop(fs);
+            match &result {
+                Err(e) if e.is_outage() && Instant::now() < end => {
+                    pauses.sleep(|| Instant::now() >= end)
+                }
+                _ => break result,
+            }
+        };
+        // The caller may count the users of the slot.
+        drop(slot);
+        let _ = done.send(result);
+    });
+    let left = end.saturating_duration_since(Instant::now());
+    let why = match committed.recv_timeout(left) {
+        Ok(Ok(())) => {
+            eprintln!("shutdown: committed");
+            return Ok(());
+        }
+        // Another node has the volume: nothing is left to do here.
+        Ok(Err(FsError::Fenced)) => {
+            eprintln!("shutdown: commit failed: another node has the volume");
+            return Ok(());
+        }
+        Ok(Err(e)) => format!("{e}"),
+        Err(_) => "the store does not answer".to_string(),
+    };
+    eprintln!("shutdown: commit failed: {why}; what was not committed is lost");
+    Err(ServerError::Io(std::io::Error::other(why)))
 }
 
 /// Run the server on `addr` (e.g. "127.0.0.1:2049"), one thread per

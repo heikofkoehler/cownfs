@@ -117,4 +117,11 @@ pub trait VolumeSink: Send + Sync {
         let _ = deferred_pending;
         false
     }
+
+    /// Will no commit of this owner succeed any more, because another node
+    /// has the volume or it was handed off? Waiting for the store is
+    /// pointless then. Must not do I/O or wait.
+    fn gone(&self) -> bool {
+        false
+    }
 }

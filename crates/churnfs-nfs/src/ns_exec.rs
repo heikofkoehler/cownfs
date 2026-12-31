@@ -571,8 +571,8 @@ impl Session {
                     AnyFileHandle::Snap(f) => f.fs_uuid,
                 };
                 if let Some(slot) = self.shared.slots.get(&uuid) {
-                    if !slot.serving() {
-                        return Some(OpResult::err(OP_PUTFH, NFS4ERR_DELAY));
+                    if !self.changed && !slot.serving() {
+                        return Some(self.keep_out_of_volume(OP_PUTFH));
                     }
                     return None;
                 }
@@ -629,12 +629,20 @@ impl Session {
                     self.enter_ns(NsFh::Root);
                     return Some(OpResult::ok(OP_LOOKUPP, Vec::new()));
                 }
-                if self.slot.as_ref().is_some_and(|s| !s.serving()) {
-                    return Some(OpResult::err(opnum, NFS4ERR_DELAY));
+                if !self.changed && self.slot.as_ref().is_some_and(|s| !s.serving()) {
+                    return Some(self.keep_out_of_volume(opnum));
                 }
                 None
             }
         }
+    }
+
+    /// The gate of the volume is closed. Asked only before the compound
+    /// changes anything; after that `check_owner` decides.
+    fn keep_out_of_volume(&mut self, opnum: u32) -> OpResult {
+        self.shared.state.health().touch();
+        self.kept_out = true;
+        OpResult::err(opnum, NFS4ERR_DELAY)
     }
 
     fn enter_ns(&mut self, ns: NsFh) {
@@ -676,8 +684,8 @@ impl Session {
                     return OpResult::err(OP_LOOKUP, NFS4ERR_NOENT);
                 };
                 if let Some(slot) = self.shared.slots.get(&j.uuid) {
-                    if !slot.serving() {
-                        return OpResult::err(OP_LOOKUP, NFS4ERR_DELAY);
+                    if !self.changed && !slot.serving() {
+                        return self.keep_out_of_volume(OP_LOOKUP);
                     }
                     self.set_fh(slot, super::Fh::Live(ROOT_INO));
                 } else {

@@ -7,9 +7,9 @@ use churnfs_core::engine::{Fs, FTYPE_DIR, ROOT_INO};
 use super::{fattr_str, fs_to_nfs, ChangeInfo, CreateAttrs, Fh, Session};
 use crate::nfs4::{
     AttrMask, OpResult, FATTR4_MODE, FATTR4_OWNER, FATTR4_OWNER_GROUP, FATTR4_SIZE, NF4DIR, NF4LNK,
-    NF4REG, NFS4ERR_ACCESS, NFS4ERR_BADTYPE, NFS4ERR_EXIST, NFS4ERR_INVAL, NFS4ERR_IO,
-    NFS4ERR_MOVED, NFS4ERR_NOENT, NFS4ERR_NOFILEHANDLE, NFS4ERR_NOTDIR, NFS4ERR_NOTSUPP,
-    NFS4ERR_ROFS, NFS4ERR_XDEV, OP_CREATE, OP_LINK, OP_LOOKUPP, OP_REMOVE, OP_RENAME, OP_SECINFO,
+    NF4REG, NFS4ERR_ACCESS, NFS4ERR_BADTYPE, NFS4ERR_EXIST, NFS4ERR_INVAL, NFS4ERR_MOVED,
+    NFS4ERR_NOENT, NFS4ERR_NOFILEHANDLE, NFS4ERR_NOTDIR, NFS4ERR_NOTSUPP, NFS4ERR_ROFS,
+    NFS4ERR_XDEV, OP_CREATE, OP_LINK, OP_LOOKUPP, OP_REMOVE, OP_RENAME, OP_SECINFO,
 };
 use crate::perm::{self, S_ISGID};
 use crate::xdr::Writer;
@@ -78,7 +78,7 @@ impl Session {
                 Ok(found.map(|(child, _)| Fh::Live(child)))
             }
             Fh::SnapshotsDir => {
-                let snaps = fs.snapshot_list().map_err(|_| NFS4ERR_IO)?;
+                let snaps = fs.snapshot_list().map_err(fs_to_nfs)?;
                 Ok(snaps
                     .into_iter()
                     .find(|(_, snap_name)| snap_name == name)

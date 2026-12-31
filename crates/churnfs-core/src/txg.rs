@@ -3,9 +3,11 @@
 //! (tests/t4_loom.rs) run this type and not a copy of it.
 
 #[cfg(loom)]
-use loom::sync::{Condvar, Mutex};
+use loom::sync::{Condvar, Mutex, MutexGuard};
 #[cfg(not(loom))]
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
+
+use std::time::{Duration, Instant};
 
 /// Transaction group coordination (ZFS-style txg).
 ///
@@ -45,7 +47,32 @@ struct TxgInner {
     failed: bool,
 }
 
+/// What [`TxgCoord::wait_for`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Synced {
+    /// The txg is durable.
+    Yes,
+    /// The time is over and nothing is decided.
+    NotYet,
+    /// A sync failed; a later one may work.
+    Failed(String),
+    /// It never becomes durable (see [`TxgCoord::fail`]).
+    Closed(String),
+}
+
 impl TxgInner {
+    /// What is known about txg `id` now.
+    fn outcome(&self, id: u64) -> Synced {
+        if self.synced >= id {
+            return Synced::Yes;
+        }
+        match self.error.clone() {
+            None => Synced::NotYet,
+            Some(e) if self.failed => Synced::Closed(e),
+            Some(e) => Synced::Failed(e),
+        }
+    }
+
     fn clear_error(&mut self) {
         if !self.failed {
             self.error = None;
@@ -79,6 +106,33 @@ impl TxgCoord {
             s = self.cv.wait(s).unwrap();
         }
         Ok(())
+    }
+
+    /// Wait until txg `id` is durable or a sync failed, but at most `slice`,
+    /// so that the caller can look whether its wait still has a purpose.
+    pub fn wait_for(&self, id: u64, slice: Duration) -> Synced {
+        let end = Instant::now() + slice;
+        let mut s = self.state.lock().unwrap();
+        loop {
+            let now = s.outcome(id);
+            let left = end.saturating_duration_since(Instant::now());
+            if now != Synced::NotYet || left.is_zero() {
+                return now;
+            }
+            s = self.sleep(s, left);
+        }
+    }
+
+    #[cfg(not(loom))]
+    fn sleep<'a>(&self, s: MutexGuard<'a, TxgInner>, left: Duration) -> MutexGuard<'a, TxgInner> {
+        self.cv.wait_timeout(s, left).unwrap().0
+    }
+
+    /// loom has no time: its models show that no wake-up is missed, so the
+    /// time-out is never needed for that.
+    #[cfg(loom)]
+    fn sleep<'a>(&self, s: MutexGuard<'a, TxgInner>, _: Duration) -> MutexGuard<'a, TxgInner> {
+        self.cv.wait(s).unwrap()
     }
 
     /// The open txg's id. It rises whenever a commit is staged or a waiter
@@ -192,5 +246,41 @@ impl TxgCoord {
     #[doc(hidden)]
     pub fn synced(&self) -> u64 {
         self.state.lock().unwrap().synced
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_ends_with_its_slice() {
+        let txg = TxgCoord::new();
+        let short = Duration::from_millis(5);
+        let id = txg.mark_dirty();
+        assert_eq!(txg.wait_for(id, short), Synced::NotYet);
+        txg.set_error("io".into());
+        assert_eq!(txg.wait_for(id, short), Synced::Failed("io".into()));
+
+        // A later commit clears the error.
+        let t = txg.close();
+        txg.finish(t);
+        assert_eq!(txg.wait_for(id, short), Synced::Yes);
+
+        // Nothing clears this one, but what is durable stays so.
+        let id2 = txg.mark_dirty();
+        txg.fail("gone".into());
+        assert_eq!(txg.wait_for(id2, short), Synced::Closed("gone".into()));
+        assert_eq!(txg.wait_for(id, short), Synced::Yes);
+
+        // It wakes up at once.
+        let txg = TxgCoord::new();
+        let id = txg.mark_dirty();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| txg.wait_for(id, Duration::from_secs(60)));
+            let t = txg.close();
+            txg.finish(t);
+            assert_eq!(waiter.join().unwrap(), Synced::Yes);
+        });
     }
 }

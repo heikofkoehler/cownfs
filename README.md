@@ -173,6 +173,18 @@ before they expire. If the role service fails during these 5 minutes, requests
 to the store fail too, although the old keys are still valid. A cluster node
 may then lose its volume to another node.
 
+If the bucket does not answer, clients wait and get no errors; the rules are in
+[architecture.md](docs/architecture.md#when-the-store-does-not-answer). Mount
+with `hard`, the default: a `soft` mount gives up by itself. These limits, in
+seconds, decide when a request for data has failed and is made anew. Heartbeats
+and ownership checks have shorter ones of their own:
+
+| Variable | Default | Limit for |
+|---|---|---|
+| `CHURNFS_S3_ATTEMPT_SECS` | 30 | one try of a request (1 to 600) |
+| `CHURNFS_S3_RETRY_SECS` | 60 | all tries of a request (1 to 600) |
+| `CHURNFS_S3_READ_SECS` | 30 | a read with its tries (1 to 60): how long an NFS client waits for `NFS4ERR_DELAY` |
+
 ### Cluster namespace
 
 `--cluster` serves many object volumes as one namespace from a set of

@@ -256,7 +256,8 @@ fn a_closed_gate() {
     slot.close_gate();
     assert_ne!(run(&shared, renew()), [NFS4ERR_DELAY]);
     let lookup = || ops(vec![Op::PutRootFh, Op::Lookup(b"a".to_vec())]);
-    assert_eq!(run(&shared, lookup()), [NFS4_OK, NFS4ERR_DELAY]);
+    // The answer is for the first operation, whichever it was.
+    assert_eq!(run(&shared, lookup()), [NFS4ERR_DELAY]);
     let putfh = ops(vec![put(uuid, ROOT_INO)]);
     assert_eq!(run(&shared, putfh), [NFS4ERR_DELAY]);
     slot.open_gate();

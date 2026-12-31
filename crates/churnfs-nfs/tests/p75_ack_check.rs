@@ -91,10 +91,16 @@ fn start(ctx: &Arc<Ctx>, world: &Arc<World>, n: u64, owner: Owner, eager: bool) 
         .collect();
     let (l, slot) = (Arc::clone(&life), srv.shared.slot());
     let faulty = Arc::clone(&net);
+    let generation = move || sink.last_manifest().generation;
     threads.push(std::thread::spawn(move || {
         let mut rng = Rng::new(l.ctx.seed, n, 100);
+        // The server repeats a commit until the store takes it, so there
+        // must be one between two faults.
+        let mut last = None;
         while l.left.load(SeqCst) > 0 && !l.ctx.failed() {
-            {
+            let now = Some(generation());
+            if now != last {
+                last = now;
                 let _faults = l.faults.lock().unwrap();
                 if let Some(point) = arm(&l, &faulty, &mut rng) {
                     slot.fs.write().unwrap().set_fault_point(point);
@@ -164,7 +170,7 @@ fn arm(life: &Life, net: &FaultBucket, rng: &mut Rng) -> Option<FaultPoint> {
         3 => fail(PutCreate, "/seg/", 1, Before),
         4 => fail(PutCreate, "/seg/", 1, After),
         5 => {
-            // As often as the server tries: it reports an error then.
+            // An outage of three tries.
             for n in 1..=3 {
                 fail(PutCreate, "/manifest/", n, Before);
             }
@@ -311,7 +317,14 @@ impl<'a> Client<'a> {
             }
             Op::Truncate(..) => unreachable!(),
         }
-        let (status, replies) = self.nfs.call(b"change", ops);
+        let Some((status, replies)) = self.nfs.try_call(b"change", ops) else {
+            // The new owner may not have the change.
+            if !life.replaced.load(SeqCst) {
+                life.ctx.fail(life.n, &self.who, "connection closed");
+            }
+            count(&life.ctx.counters.fenced);
+            return false;
+        };
         life.ops.fetch_add(1, SeqCst);
         if sync {
             return self.settle(k, status);

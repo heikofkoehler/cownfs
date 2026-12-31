@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::{now_secs, CommitParts, FaultPoint, Fs, FsError, OnFailed, PreparedCommit};
 use crate::block::BlockDevice;
 use crate::btree::{NodeId, NodeStore};
+use crate::health::patiently;
 use crate::store::{Shared, StoreError};
 use crate::superblock::{self, Superblock};
 use crate::txg::TxgCoord;
@@ -588,6 +589,10 @@ impl Fs {
     /// error before the first change is harmless, and so are errors like
     /// NotFound or NoSpace; the caller may go on.
     ///
+    /// If the store does not answer, the operation waits for it with the
+    /// caller's lock held, so that it is never left half done while this
+    /// node owns the volume.
+    ///
     /// A commit staged before the change is good. If its write has begun it
     /// may complete and be finished; if not, it is not written any more.
     pub(super) fn change<R>(
@@ -597,7 +602,7 @@ impl Fs {
         self.check_writable()?;
         self.check_change_values()?;
         let before = self.change_count();
-        let r = op(self);
+        let r = patiently(|| op(self));
         if let Err(e) = &r {
             let storage = matches!(
                 e,
@@ -649,6 +654,11 @@ impl Fs {
         }
         self.failed = Some(reason.clone());
         self.txg.fail(reason.clone());
+        // Another node has the volume, or the server stops: nobody is served
+        // from this state, and other volumes need the process.
+        if self.patient.as_ref().is_some_and(|p| p.given_up()) {
+            return;
+        }
         if let Some(f) = &self.on_failed {
             f(&reason);
         }

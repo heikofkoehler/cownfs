@@ -1,10 +1,12 @@
 //! Durability: the background sync cycle and COMMIT.
 
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use churnfs_core::engine::FsError;
+use churnfs_core::health::{Pauses, StoreHealth};
+use churnfs_core::txg::Synced;
 
 use super::{fs_to_nfs, Session};
 use crate::nfs4::{
@@ -17,42 +19,70 @@ use crate::xdr::Writer;
 /// The background sync thread of `slot`. It holds a Weak, so it exits when
 /// the slot is dropped. Required: FILE_SYNC4 waits on the txg condvar, which
 /// never fires without this thread.
-pub(super) fn start_sync_thread(slot: &Arc<VolumeSlot>) {
+pub(super) fn start_sync_thread(slot: &Arc<VolumeSlot>, health: &Arc<StoreHealth>) {
     let interval = Arc::clone(&slot.txg_interval_ms);
     let weak = Arc::downgrade(slot);
+    let health = Arc::clone(health);
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(interval.load(Ordering::Relaxed)));
-        let Some(slot) = weak.upgrade() else {
+        if !sync_cycle(&weak, &health) {
             break;
-        };
-        // Retry up to 3 times.
-        let mut last_err = None;
-        for _ in 0..3 {
-            match background_commit(&slot) {
-                Ok(()) => {
-                    last_err = None;
-                    break;
-                }
-                Err(e) => {
-                    // T9: deterministic injected faults are not retried:
-                    // retrying a one-shot fault would silently succeed and
-                    // defeat the test's error-mapping check. Real transient
-                    // errors (EIO) still retry.
-                    let injected = matches!(e, FsError::InjectedFault(_));
-                    last_err = Some(format!("{e:?}"));
-                    if injected {
-                        break;
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if let Some(e) = last_err {
-            if let Ok(f) = slot.fs.read() {
-                f.txg().set_error(e);
-            }
         }
     });
+}
+
+/// Commit, or report why that is not possible. While the store does not
+/// answer, the commit is repeated without limit and nobody gets an error.
+/// Returns false if there is nothing left to commit for.
+fn sync_cycle(weak: &Weak<VolumeSlot>, health: &Arc<StoreHealth>) -> bool {
+    let mut tries = 0;
+    let mut pauses = Pauses::default();
+    let mut hold = None;
+    loop {
+        let Some(slot) = weak.upgrade() else {
+            return false;
+        };
+        let e = match background_commit(&slot) {
+            Ok(()) => return true,
+            Err(e) => e,
+        };
+        let outage = e.is_outage();
+        if matches!(e, FsError::Fenced) || (outage && slot.gone()) {
+            // Another node has the volume: no later commit can succeed.
+            if let Ok(f) = slot.fs.read() {
+                f.txg().fail(format!("{e:?}"));
+            }
+            return false;
+        }
+        if outage {
+            hold.get_or_insert_with(|| health.hold());
+            let volume = slot.volume().cloned();
+            drop(slot);
+            pauses.sleep(|| {
+                health.stopping()
+                    || weak.strong_count() == 0
+                    || volume.as_ref().is_some_and(|v| v.is_fenced())
+            });
+            if health.stopping() {
+                return false;
+            }
+            continue;
+        }
+        // T9: deterministic injected faults are not retried: retrying a
+        // one-shot fault would silently succeed and defeat the test's
+        // error-mapping check. Real errors (EIO) still retry, up to 3 times.
+        tries += 1;
+        let injected = matches!(e, FsError::InjectedFault(_));
+        if !injected {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if injected || tries == 3 {
+            if let Ok(f) = slot.fs.read() {
+                f.txg().set_error(format!("{e:?}"));
+            }
+            return true;
+        }
+    }
 }
 
 /// One cycle of the background sync thread. Staging holds the read lock, so
@@ -133,7 +163,11 @@ impl Session {
     /// closes the open txg, so a ticket is acknowledged only by a commit
     /// that was staged after it was taken. One taken during an upload waits
     /// for the next commit, even if this one holds its data.
-    pub(super) fn sync_open_txg(&self) -> Result<(), u32> {
+    ///
+    /// While the store does not answer, this waits: the commit goes on, so
+    /// the answer comes with the end of the outage. The client keeps its
+    /// lease meanwhile. If the wait has no purpose any more, `close` is set.
+    pub(super) fn sync_open_txg(&mut self) -> Result<(), u32> {
         // Ticket and coordinator from the same Fs; never wait holding the Fs
         // lock.
         let (txg, coord) = {
@@ -142,13 +176,48 @@ impl Session {
             fs.check_writable().map_err(fs_to_nfs)?;
             (fs.mark_txg_dirty(), fs.txg())
         };
-        if self.slot().txg_interval_ms.load(Ordering::Relaxed) == u64::MAX {
-            // Background sync disabled (tests): flush and commit directly.
-            return self.fs_mut().commit().map_err(fs_to_nfs);
+        // Background sync disabled (tests): flush and commit directly.
+        let direct = self.slot().txg_interval_ms.load(Ordering::Relaxed) == u64::MAX;
+        let slice = Duration::from_secs(1);
+        let mut hold = None;
+        loop {
+            let synced = if direct {
+                let done = self.fs_mut().commit();
+                match done {
+                    Ok(()) => Synced::Yes,
+                    Err(e) if e.is_outage() => {
+                        std::thread::sleep(slice.min(Duration::from_millis(100)));
+                        Synced::NotYet
+                    }
+                    Err(e) => return Err(fs_to_nfs(e)),
+                }
+            } else {
+                coord.wait_for(txg, slice)
+            };
+            match synced {
+                Synced::Yes => {
+                    self.settled = true;
+                    return Ok(());
+                }
+                // Another node has the volume, or will soon: it has another
+                // write verifier, so the client sends its data again.
+                _ if self.slot().gone() => {
+                    self.kept_out = true;
+                    return Err(NFS4ERR_DELAY);
+                }
+                Synced::NotYet => {
+                    let health = self.shared.state.health();
+                    hold.get_or_insert_with(|| health.hold());
+                    if self.nobody_waits() {
+                        self.close = true;
+                        return Err(NFS4ERR_DELAY);
+                    }
+                }
+                // The background thread hit a persistent error (disk
+                // failure): report it, don't hang.
+                Synced::Failed(_) | Synced::Closed(_) => return Err(NFS4ERR_IO),
+            }
         }
-        // Fails if the background thread hit a persistent error (disk
-        // failure): report it, don't hang.
-        coord.wait(txg).map_err(|_| NFS4ERR_IO)
     }
 
     pub(super) fn op_commit(&mut self, _offset: u64, _count: u32) -> OpResult {

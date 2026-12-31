@@ -90,6 +90,18 @@ impl VolumeSlot {
         !self.closed.load(Ordering::SeqCst) && self.volume.as_ref().is_none_or(|v| v.serving())
     }
 
+    /// See [`ObjectVolume::unconfirmed`].
+    pub(crate) fn unconfirmed(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst) && self.volume.as_ref().is_some_and(|v| v.unconfirmed())
+    }
+
+    /// Will nothing be committed here any more, because another node has the
+    /// volume or gets it?
+    pub(crate) fn gone(&self) -> bool {
+        let gone = |v: &Arc<ObjectVolume>| v.is_fenced() || v.handed_off();
+        self.volume.as_ref().is_some_and(gone)
+    }
+
     pub fn close_gate(&self) {
         self.closed.store(true, Ordering::SeqCst);
     }

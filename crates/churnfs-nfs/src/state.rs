@@ -13,9 +13,11 @@ use crate::nfs4::{
 };
 use crate::slot::FileKey;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use churnfs_core::health::StoreHealth;
 
 /// Lease duration. Tests set a shorter one with `with_lease`.
 pub const LEASE_DURATION: Duration = Duration::from_secs(90);
@@ -466,7 +468,10 @@ pub struct StateManager {
     /// Low 32 bits of issued clientids. Never 0 (0 clientid = invalid).
     next_client_seq: AtomicU32,
     next_stateid_seq: AtomicU32,
-    lease_duration: Duration,
+    /// Milliseconds.
+    lease_duration: AtomicU64,
+    /// Waits for the store: no lease ends during an outage.
+    health: Arc<StoreHealth>,
     /// State mutation log (§4.3 step 4). Counts every mutation, and keeps
     /// them if a standby may tail it. Locked alone, never nested.
     log: Mutex<StateLog>,
@@ -525,7 +530,8 @@ impl StateManager {
             boot_gen: AtomicU32::new(random_boot_gen()),
             next_client_seq: AtomicU32::new(1),
             next_stateid_seq: AtomicU32::new(1),
-            lease_duration,
+            lease_duration: AtomicU64::new(lease_duration.as_millis() as u64),
+            health: Arc::default(),
             log: Mutex::new(StateLog::new()),
             max_clients: std::sync::atomic::AtomicUsize::new(0),
             wal: Mutex::new(None),
@@ -536,7 +542,7 @@ impl StateManager {
     /// duration elapses, reclaim is accepted and new state establishment
     /// fails with NFS4ERR_GRACE. Called once at server startup.
     pub fn enter_grace_period(&self) {
-        self.enter_grace_period_for(self.lease_duration);
+        self.enter_grace_period_for(self.lease());
     }
 
     /// Enter a grace period of custom length (for tests).
@@ -619,10 +625,10 @@ impl StateManager {
                     verifier: *verifier,
                     name: name.clone(),
                     confirmed: false,
-                    lease_expiry: Instant::now() + self.lease_duration,
+                    lease_expiry: Instant::now() + self.lease(),
                 });
                 c.confirmed = true;
-                c.lease_expiry = Instant::now() + self.lease_duration;
+                c.lease_expiry = Instant::now() + self.lease();
                 self.names.lock().unwrap().insert(name.clone(), *clientid);
             }
             StateLogRecord::ClientExpired { clientid } => {
@@ -827,6 +833,23 @@ impl StateManager {
             && Self::stateid_boot_gen(stateid) == self.boot_gen.load(Ordering::Relaxed)
     }
 
+    fn lease(&self) -> Duration {
+        Duration::from_millis(self.lease_duration.load(Ordering::Relaxed))
+    }
+
+    /// For tests: the lease of all clients from now on.
+    #[doc(hidden)]
+    pub fn set_lease(&self, lease: Duration) {
+        let ms = lease.as_millis() as u64;
+        self.lease_duration.store(ms, Ordering::Relaxed);
+    }
+
+    /// The waits for the store of this server process, on which the leases
+    /// depend.
+    pub fn health(&self) -> &Arc<StoreHealth> {
+        &self.health
+    }
+
     /// For tests: use a short lease.
     pub fn with_lease(lease: Duration) -> Self {
         Self::with_server_id_and_lease(0, lease)
@@ -856,7 +879,10 @@ impl StateManager {
         let expired: Vec<u64> = b
             .clients
             .iter()
-            .filter(|(_, c)| c.lease_expiry < now)
+            .filter(|(_, c)| {
+                c.lease_expiry < now
+                    && self.health.lease_end(c.lease_expiry, now, self.lease()) < now
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in &expired {
@@ -896,7 +922,7 @@ impl StateManager {
 
     fn renew_lease_in(&self, bucket: &mut Bucket, clientid: u64) {
         if let Some(c) = bucket.clients.get_mut(&clientid) {
-            c.lease_expiry = Instant::now() + self.lease_duration;
+            c.lease_expiry = Instant::now() + self.lease();
         }
     }
 
@@ -919,7 +945,7 @@ impl StateManager {
                 // Same client, restart. Keep id, mark unconfirmed.
                 let c = b.clients.get_mut(&id).unwrap();
                 c.confirmed = false;
-                c.lease_expiry = Instant::now() + self.lease_duration;
+                c.lease_expiry = Instant::now() + self.lease();
                 Ok((id, false))
             } else {
                 // Different verifier: new incarnation, drop old state.
@@ -931,7 +957,7 @@ impl StateManager {
                     .expect("name index and client map disagree");
                 c.verifier = verifier;
                 c.confirmed = false;
-                c.lease_expiry = Instant::now() + self.lease_duration;
+                c.lease_expiry = Instant::now() + self.lease();
                 Ok((id, false))
             }
         } else {
@@ -960,7 +986,7 @@ impl StateManager {
                     verifier,
                     name: name.clone(),
                     confirmed: false,
-                    lease_expiry: Instant::now() + self.lease_duration,
+                    lease_expiry: Instant::now() + self.lease(),
                 },
             );
             names.insert(name, id);
@@ -975,7 +1001,7 @@ impl StateManager {
             match b.clients.get_mut(&clientid) {
                 Some(c) if c.verifier == verifier => {
                     c.confirmed = true;
-                    c.lease_expiry = Instant::now() + self.lease_duration;
+                    c.lease_expiry = Instant::now() + self.lease();
                     (true, c.name.clone())
                 }
                 _ => (false, Vec::new()),
@@ -998,7 +1024,7 @@ impl StateManager {
         let mut b = self.buckets[idx].lock().unwrap();
         match b.clients.get_mut(&clientid) {
             Some(c) => {
-                c.lease_expiry = Instant::now() + self.lease_duration;
+                c.lease_expiry = Instant::now() + self.lease();
                 true
             }
             None => false,
@@ -1531,7 +1557,7 @@ impl StateManager {
                             verifier: *verifier,
                             name: name.clone(),
                             confirmed: true,
-                            lease_expiry: Instant::now() + self.lease_duration,
+                            lease_expiry: Instant::now() + self.lease(),
                         },
                     );
                 }

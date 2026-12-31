@@ -5,7 +5,7 @@ use churnfs_core::engine::ROOT_INO;
 use super::{fs_to_nfs, Fh, Session};
 use crate::nfs4::{
     AttrMask, AttrValues, OpResult, FATTR4_RDATTR_ERROR, NFS4ERR_ACCESS, NFS4ERR_BAD_COOKIE,
-    NFS4ERR_IO, NFS4ERR_TOOSMALL, OP_READDIR,
+    NFS4ERR_TOOSMALL, OP_READDIR,
 };
 use crate::perm;
 use crate::xdr::Writer;
@@ -65,7 +65,7 @@ impl Session {
             Fh::SnapshotsDir => {
                 let snaps = match self.fs().snapshot_list() {
                     Ok(s) => s,
-                    Err(_) => return OpResult::err(OP_READDIR, NFS4ERR_IO),
+                    Err(e) => return OpResult::err(OP_READDIR, fs_to_nfs(e)),
                 };
                 snaps
                     .into_iter()
@@ -111,6 +111,9 @@ impl Session {
                     EntryFh::Snap(snap_id, child_ino) => {
                         let inode = match self.fs().snapshot_getattr(*snap_id as u64, *child_ino) {
                             Ok(i) => i,
+                            Err(e) if e.is_outage() => {
+                                return OpResult::err(OP_READDIR, fs_to_nfs(e))
+                            }
                             Err(_) => continue,
                         };
                         // Use a synthetic ino for attrs (snap_id in high bits).
@@ -203,6 +206,8 @@ impl Session {
                 let vals = if search {
                     let inode = match self.fs().getattr(*child_ino) {
                         Ok(i) => i,
+                        // Not an entry less because the store is slow.
+                        Err(e) if e.is_outage() => return OpResult::err(OP_READDIR, fs_to_nfs(e)),
                         Err(_) => {
                             idx += 1;
                             continue;

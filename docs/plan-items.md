@@ -124,9 +124,13 @@ object/segment.rs. One budget and one flag per process from the start, so severa
 
 ### 3.13 One outage rule (M)
 
+*Merged.*
+
 Correctness. An S3 outage must not cause application errors or lost locks.
 
 server/{commit_loop,ops_read,ops_write}.rs, core/txg.rs, object/s3.rs, state.rs (lease extension). Reads answer DELAY; writes, commits and metadata changes wait until committed or fenced; leases do not expire meanwhile. Corrupt data stays an I/O error. Set the data request limits here (storage-ops 10).
+
+The rule as built is in [architecture.md](architecture.md#when-the-store-does-not-answer). A reply to CREATE, REMOVE, RENAME, LINK or SETATTR is still sent before the change is stored, until 3.27.
 
 ### 3.14 Housekeeping cost follows the work, not the stored bytes (S)
 
@@ -206,17 +210,21 @@ Correctness. A resent rename must not fail falsely once replies wait for S3.
 
 New nfs/drc.rs, server/conn.rs. Key: client address without port, xid, and a checksum over the whole RPC call including its credentials, so no user can get another user's reply. In-progress state. Limits in bytes per client and in total. Not carried to another node; document that. Repeat the existing two-user test across two connections.
 
+From 3.13: a request that ended with `Session::close` or `refused` must not be remembered.
+
 ### 3.24 Commit as soon as a client waits (S)
 
 Removes up to 100 ms per durable operation.
 
 core/txg.rs, server/commit_loop.rs. Durability 5. Only after 3.10, otherwise batches shrink to one change.
 
+From 3.13: the pauses of `sync_cycle` during an outage stay as they are; only the sleep before it becomes a wait for work.
+
 ### 3.25 A waiting request does not block its connection (M)
 
 If a Linux host uses one connection, one wait for S3 stops the whole host, lease renewal included.
 
-server/{conn,commit_loop}.rs. Execution stays in order. The finished reply is queued with its commit ticket and the reader takes the next request. At most 64 waiting replies per connection. If the commit fails for good, send no reply and close the connection. 3.3 checks whether nconnect would be a substitute.
+server/{conn,commit_loop}.rs. Execution stays in order. The finished reply is queued with its commit ticket and the reader takes the next request. At most 64 waiting replies per connection. If the commit fails for good, send no reply and close the connection. From 3.13: `TxgCoord::wait_for` with no time is one look at a ticket, `Session::close` ends a request without a reply, and a waiting reply needs a `Hold` so that leases last. 3.3 checks whether nconnect would be a substitute.
 
 From 3.3: Linux 6.8.0 opens four connections with `vers=4.0,nconnect=4` and sends requests on all of them ([e2e](../e2e/README.md#observations)). Clients that mount without it still use one.
 

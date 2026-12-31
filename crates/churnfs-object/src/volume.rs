@@ -528,6 +528,15 @@ impl ObjectVolume {
         }
     }
 
+    /// Is the node that owned the volume not sure of it, because the last
+    /// round that confirmed it is too old? The next one will tell.
+    pub fn unconfirmed(&self) -> bool {
+        !self.serving()
+            && !self.is_fenced()
+            && !self.handed_off()
+            && self.own.handoff.lock().unwrap().is_none()
+    }
+
     /// A liveness round that started at `t0` confirmed ownership.
     pub(crate) fn confirm(&self, t0: Stamp) {
         let mut c = self.own.confirmed.lock().unwrap();
@@ -1270,6 +1279,10 @@ impl VolumeSink for Sink {
         let min_pin = *me.gc.min_pin.lock().unwrap();
         me.has_ripe_work(min_pin)
     }
+
+    fn gone(&self) -> bool {
+        self.0.is_fenced() || self.0.handed_off()
+    }
 }
 
 impl Sink {
@@ -1672,6 +1685,58 @@ mod tests {
             wall: s.wall - d,
             ..s
         }
+    }
+
+    /// A change waits for the store, before or after its first step. When
+    /// the node learns that it lost the volume, the change ends, is never
+    /// committed, and does not end the process, which has to tell its
+    /// clients.
+    #[test]
+    fn a_change_stops_waiting_for_a_lost_volume() {
+        use crate::{BucketOp, Fault, FaultBucket};
+        let mut halves = 0;
+        for first in (1..).step_by(9) {
+            let store = Arc::new(MemObjectStore::new());
+            let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 16).unwrap();
+            for i in 0..200 {
+                let name = format!("f{i}");
+                let f = fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
+                fs.write(f, 0, &[1; 100]).unwrap();
+            }
+            fs.commit().unwrap();
+            sink.wait_gc();
+            drop((fs, sink));
+            let net = Arc::new(FaultBucket::new(store));
+            let (mut fs, sink) = open_volume(net.clone(), "r", "v", "n1").unwrap();
+            sink.wait_gc();
+            sink.device().set_cache_segments(0);
+            fs.set_node_cache_cap(1);
+            let failed = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&failed);
+            fs.set_on_failed(Arc::new(move |_: &str| seen.store(true, Ordering::SeqCst)));
+
+            for n in first..first + 100 {
+                net.fail_nth(BucketOp::Get, "/seg/", n, Fault::Before);
+            }
+            let gets = net.calls(BucketOp::Get);
+            let change = std::thread::spawn(move || (fs.unlink(ROOT_INO, b"f7").is_err(), fs));
+            while net.calls(BucketOp::Get) < gets + first as u64 + 1 && !change.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if change.is_finished() {
+                assert!(!change.join().unwrap().0);
+                break;
+            }
+            let start = Instant::now();
+            sink.mark_fenced();
+            let (stopped, mut fs) = change.join().unwrap();
+            assert!(stopped);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert!(!failed.load(Ordering::SeqCst));
+            net.heal();
+            halves += matches!(fs.commit(), Err(FsError::HalfApplied(_))) as usize;
+        }
+        assert!(halves > 0, "no change had begun");
     }
 
     #[test]
