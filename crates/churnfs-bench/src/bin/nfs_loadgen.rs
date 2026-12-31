@@ -124,7 +124,12 @@ fn rand_plan(blocks: u64, n: u64, writes: bool, seed: u64) -> Vec<(bool, u64)> {
         .collect()
 }
 
+const USAGE: &str = "usage: nfs_loadgen (it takes no arguments; CHURNFS_LOADGEN_DIR is the directory for its image)";
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    churnfs_nfs::cli::help(&args, USAGE);
+    churnfs_nfs::cli::no_flags(&args, USAGE);
     // 1 GiB file in a 2 GiB image (sparse). Lives in the current directory
     // by default, not in /tmp, because the pre-sized file occupies real
     // blocks.

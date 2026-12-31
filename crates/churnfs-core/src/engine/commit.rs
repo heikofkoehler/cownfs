@@ -15,26 +15,6 @@ use crate::volume::{SinkError, VolumeSink, CHANGE_STEP};
 use crate::BLOCK_SIZE;
 
 impl Fs {
-    /// Write the CRC sidecar magic to the given area (cb blocks).
-    pub(super) fn write_crc_magic(
-        dev: &dyn BlockDevice,
-        sidecar_start: u64,
-        cb: u64,
-    ) -> Result<(), FsError> {
-        if cb == 0 {
-            return Ok(());
-        }
-        let mut blk = [0u8; crate::BLOCK_SIZE];
-        blk[0..8].copy_from_slice(&superblock::BITMAP_CRC_MAGIC.to_le_bytes());
-        dev.write_block(sidecar_start, &blk)?;
-        // Zero the remaining sidecar blocks.
-        let zero = [0u8; crate::BLOCK_SIZE];
-        for i in 1..cb {
-            dev.write_block(sidecar_start + i, &zero)?;
-        }
-        Ok(())
-    }
-
     /// Compute and write CRC32C for each bitmap block.
     /// Sidecar layout: [8-byte magic][4-byte CRC per block][padding].
     /// Public for use by churnfs-backup restore-inc.
@@ -63,24 +43,8 @@ impl Fs {
         Ok(())
     }
 
-    /// Check if the CRC sidecar at the given location has the magic.
-    /// Returns false without the magic or if cb is 0.
-    pub(super) fn has_crc_magic(dev: &dyn BlockDevice, sidecar_start: u64, cb: u64) -> bool {
-        use crate::BLOCK_SIZE;
-        if cb == 0 {
-            return false;
-        }
-        let mut blk = [0u8; BLOCK_SIZE];
-        if dev.read_block(sidecar_start, &mut blk).is_err() {
-            return false;
-        }
-        let magic = u64::from_le_bytes(blk[0..8].try_into().unwrap_or([0u8; 8]));
-        magic == superblock::BITMAP_CRC_MAGIC
-    }
-
-    /// Verify bitmap CRCs against the sidecar. Returns Ok(()) if valid or
-    /// if the image lacks CRC sidecars (no magic). Returns
-    /// Err(FsError::BitmapCorrupt) on mismatch.
+    /// Verify bitmap CRCs against the sidecar. Returns
+    /// Err(FsError::BitmapCorrupt) on a mismatch or without the magic.
     pub(super) fn verify_bitmap_crcs(
         dev: &dyn BlockDevice,
         bitmap_start: u64,
@@ -97,8 +61,7 @@ impl Fs {
         dev.read_block(sidecar_start, &mut blk)?;
         let magic = u64::from_le_bytes(blk[0..8].try_into().unwrap());
         if magic != superblock::BITMAP_CRC_MAGIC {
-            // No magic: skip verification.
-            return Ok(());
+            return Err(FsError::BitmapCorrupt);
         }
         // Read full sidecar.
         let mut sidecar = vec![0u8; (cb as usize) * BLOCK_SIZE];
@@ -512,8 +475,8 @@ impl Fs {
         sb.next_snap = self.next_snap;
     }
 
-    /// Write both superblock slots as-is (mkfs path). The bitmap goes to
-    /// the current area; no flip (generation 1 lives with area 0).
+    /// Write both superblock slots as-is (mkfs path), and the bitmap to the
+    /// areas of both, so that either slot can be opened alone; no flip.
     pub(super) fn commit_to_slots(&mut self) -> Result<(), FsError> {
         self.flush_all()?;
         {
@@ -527,9 +490,10 @@ impl Fs {
                     .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
             }
         }
-        // mkfs path: write bitmap to the *active* slot's area (no flip).
         // Queues were drained above, so nothing is dropped; written_free
-        // is the exact free count for the fresh image.
+        // is the exact free count for the fresh image. The active slot's area
+        // comes last: the bitmap goes on with the one written last.
+        self.persist_bitmap_full(1 - self.active_slot)?;
         let (_, written_free) = self.persist_bitmap_full(self.active_slot)?;
         let mut sb = self.sb.clone();
         sb.free_blocks = written_free;

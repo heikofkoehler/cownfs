@@ -520,11 +520,19 @@ fn b_alloc_latency(quick: bool) {
     let _ = std::fs::remove_file(&img);
 }
 
+const USAGE: &str = "usage: churnfs-bench [--quick]";
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    churnfs_nfs::cli::help(&args, USAGE);
+    if let Some(a) = args.iter().find(|a| *a != "--quick") {
+        eprintln!("unknown argument: {a}\n{USAGE}");
+        std::process::exit(1);
+    }
     if cfg!(debug_assertions) {
         eprintln!("WARNING: debug build — numbers are not representative. Use --release.");
     }
-    let quick = std::env::args().any(|a| a == "--quick");
+    let quick = !args.is_empty();
     println!("churnfs-bench ({})", if quick { "quick" } else { "full" });
     println!("--- engine ---");
     b_seq_write(quick);

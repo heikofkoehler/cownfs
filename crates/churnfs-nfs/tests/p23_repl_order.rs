@@ -56,10 +56,10 @@ fn superblock_transmitted_last() {
         // HELLO
         assert_eq!(read_u32(&mut s), 0x434F_5752);
         assert_eq!(read_u32(&mut s), 1);
-        // SNAPSHOT
+        // FULL
         let mut tag = [0u8; 1];
         s.read_exact(&mut tag).unwrap();
-        assert_eq!(tag[0], 1);
+        assert_eq!(tag[0], 6);
         // roots (4x u64+u32) + generation (u64) + uuid (16)
         let mut skip = [0u8; 4 * 12 + 8 + 16];
         s.read_exact(&mut skip).unwrap();

@@ -43,7 +43,7 @@ format.
 | 2 | merged | M3, M4 | 4.12 Volume slots 1 of 2; 3.5 Delete by extents, bounded maps; 3.6 Ownership check and late heartbeats; 3.29 Test store for very large volumes |
 | 3 | merged | M3 | 3.7 Limits and reply cache; 3.8 Table of nodes, owner on demand; 3.10 No lock during upload; 3.14 Housekeeping cost and key layout |
 | 4 | merged | M3 | 3.9 Metrics; 3.11 Node identity, session in the manifest **F**; 3.16 Segment table 1 of 3; 3.19 Change attribute and flags |
-| 5 | **next** | M3 | 3.12 Segment cache; 3.13 Outage rule; 3.15 Junction table; 3.30 Commit state as a delta; 3.31 Deletes and renames on a full disk |
+| 5 | **next** | M3 | 3.12 Segment cache; 3.13 Outage rule; 3.15 Junction table; 3.30 Commit state as a delta; 3.31 Deletes and renames on a full disk; 3.32 Image tools and checks |
 | 6 | open | M3, M4 | 3.17 Segment table 2 of 3; 3.20 Clean stop; 4.1 Unknown operations; 4.3 pynfs and pjdfstest baselines |
 | 7 | open | M3 | 3.18 Segment table 3 of 3; 3.21 Reads without the lock; 3.23 Shared reply cache; 3.24 Commit when a client waits |
 | 8 | open | M3, M4 | 3.22 Changes without store reads under the lock; 3.25 Waiting request frees its connection; 3.26 One lease per node, takeover checks; 4.2 Stale client IDs |
@@ -198,7 +198,7 @@ clients, run nightly (modes `users` and `exports` in [e2e](../e2e/README.md)).
 
 ### M3. Correct on S3, with bounded cost
 
-Items: 3.1 to 3.31.
+Items: 3.1 to 3.32.
 
 **Gate (wave 10).** On RustFS with 80 ms injected delay, the store and
 single-node suites pass three times in a row and no segment, page or manifest
@@ -368,17 +368,6 @@ Known and open, but in no item and no wave. Most of it was left over by
 
 **Image files**
 
-- `churnfs-replicate receive` overwrites a file that is no image without a warning
-  (reproduced). It should refuse, as the other programs do.
-- If the first superblock slot of a new image is damaged before the first commit,
-  the image opens through the second slot, whose bitmap lacks the first tree
-  blocks. The next change then destroys the image (reproduced). After the first
-  commits both slots are good.
-- An image with the right tag but another format version is reported as damaged.
-  A missing tag in the bitmap checksums turns that check off instead of trying the
-  other slot.
-- The programs have no `--help`: `churnfs-mkfs --help` creates a 1 GiB image with
-  that name.
 - Creating a snapshot reads the whole extent tree. Items 5.1 to 5.3 change that for
   object volumes only.
 - Overwriting blocks in place that no snapshot shares. The owner approved it on

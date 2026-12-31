@@ -12,7 +12,9 @@
 //! The sender diffs the primary's current roots against the last-replicated
 //! roots (stored in the state file), reads the changed 4KiB blocks, and
 //! streams them to the receiver. The receiver writes blocks to its image,
-//! verifies node-block checksums, and fsyncs on COMMIT. The superblock
+//! verifies node-block checksums, and fsyncs on COMMIT. It refuses a file
+//! that is no image, and changes for an image that is not a copy of the
+//! primary; a full transfer replaces any image. The superblock
 //! slots and active bitmap area are always sent, so the replica's roots,
 //! generation, and allocator state advance atomically with the data.
 
@@ -20,20 +22,25 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use churnfs_core::block::{BlockDevice, FileDevice};
 use churnfs_core::engine::{Fs, FsRoots};
 use churnfs_core::superblock::{self, SLOT_BLOCKS};
 use churnfs_core::{Block, BLOCK_SIZE};
+use churnfs_nfs::cli;
 
 const MAGIC: u32 = 0x434F_5752; // "COWR"
 const VERSION: u32 = 1;
 
+/// First message of an incremental transfer.
 const MSG_SNAPSHOT: u8 = 1;
 const MSG_BLOCK: u8 = 2;
 const MSG_COMMIT: u8 = 3;
 const MSG_ACK: u8 = 4;
 const MSG_ERROR: u8 = 5;
+/// First message of a full transfer; the content is that of a SNAPSHOT.
+const MSG_FULL: u8 = 6;
 
 /// Node block magic (from store.rs): used to detect node blocks for
 /// checksum verification on receipt.
@@ -167,6 +174,7 @@ fn save_state(
     std::fs::write(path, data)
 }
 
+/// Tell the sender why the transfer ends here.
 fn send_error(s: &mut TcpStream, msg: &str) {
     let _ = write_u32(s, MAGIC);
     let _ = write_u32(s, VERSION);
@@ -174,6 +182,13 @@ fn send_error(s: &mut TcpStream, msg: &str) {
     let b = msg.as_bytes();
     let _ = write_u32(s, b.len() as u32);
     let _ = s.write_all(b);
+    // Closing a connection with unread data can destroy the message, so read
+    // on for a while.
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut buf = vec![0u8; 1 << 16];
+    while Instant::now() < end && matches!(s.read(&mut buf), Ok(1..)) {}
 }
 
 fn do_send(
@@ -182,7 +197,7 @@ fn do_send(
     state_file: Option<&str>,
 ) -> Result<(usize, u64), String> {
     let spath = state_path(primary, state_file);
-    let mut fs = Fs::open(primary).map_err(|e| format!("open primary: {e:?}"))?;
+    let mut fs = Fs::open(primary).map_err(|e| format!("open primary: {e}"))?;
     let dev = FileDevice::open(primary).map_err(|e| format!("open device: {e}"))?;
 
     let cur_roots = fs.roots();
@@ -198,7 +213,7 @@ fn do_send(
         Some((old_roots, old_gen, old_uuid)) if old_uuid == cur_uuid && old_gen <= cur_gen => {
             let diff = fs
                 .diff_roots(&old_roots)
-                .map_err(|e| format!("diff: {e:?}"))?;
+                .map_err(|e| format!("diff: {e}"))?;
             blocks.extend(diff);
             true
         }
@@ -206,14 +221,14 @@ fn do_send(
             eprintln!("stale or divergent state: falling back to full send");
             blocks.extend(
                 fs.allocated_blocks()
-                    .map_err(|e| format!("allocated_blocks: {e:?}"))?,
+                    .map_err(|e| format!("allocated_blocks: {e}"))?,
             );
             false
         }
         None => {
             blocks.extend(
                 fs.allocated_blocks()
-                    .map_err(|e| format!("allocated_blocks: {e:?}"))?,
+                    .map_err(|e| format!("allocated_blocks: {e}"))?,
             );
             false
         }
@@ -223,7 +238,7 @@ fn do_send(
     // replica's roots, generation, and allocator advance with the data.
     // P0: use the active slot (not sb.bitmap_area, which is legacy).
     // With S4 per-slot areas, active area = bitmap_start + slot*blocks.
-    let (sb, active_slot) = superblock::open(&dev).map_err(|e| format!("read sb: {e:?}"))?;
+    let (sb, active_slot) = superblock::open(&dev).map_err(|e| format!("read sb: {e}"))?;
     let bitmap_start = sb.bitmap_start;
     let bitmap_blocks = sb.bitmap_blocks;
     for slot in SLOT_BLOCKS {
@@ -259,60 +274,51 @@ fn do_send(
 
     let mut stream = TcpStream::connect(replica_addr).map_err(|e| format!("connect: {e}"))?;
 
-    // HELLO
-    write_u32(&mut stream, MAGIC).map_err(|e| e.to_string())?;
-    write_u32(&mut stream, VERSION).map_err(|e| e.to_string())?;
-
-    // SNAPSHOT
-    stream
-        .write_all(&[MSG_SNAPSHOT])
-        .map_err(|e| e.to_string())?;
-    write_roots(&mut stream, &cur_roots, cur_gen, &fs.uuid()).map_err(|e| e.to_string())?;
-    write_u64(&mut stream, fs.block_count()).map_err(|e| e.to_string())?;
-
     // BLOCKs: data and bitmap blocks first, superblock slots (0, 1) LAST.
     // Crash safety: the receiver fsyncs data before publishing the new
     // superblock, so a crash never exposes a generation whose blocks
     // aren't durable.
-    let mut blk = [0u8; BLOCK_SIZE];
     let mut sorted: Vec<u64> = blocks.into_iter().collect();
     sorted.sort_unstable();
     let (sb_slots, data_blocks): (Vec<u64>, Vec<u64>) = sorted.into_iter().partition(|id| *id < 2);
-    for id in data_blocks.iter().chain(sb_slots.iter()) {
-        dev.read_block(*id, &mut blk)
-            .map_err(|e| format!("read block {id}: {e}"))?;
-        stream.write_all(&[MSG_BLOCK]).map_err(|e| e.to_string())?;
-        write_u64(&mut stream, *id).map_err(|e| e.to_string())?;
-        stream.write_all(&blk).map_err(|e| e.to_string())?;
-    }
-
-    // COMMIT
-    stream.write_all(&[MSG_COMMIT]).map_err(|e| e.to_string())?;
-    write_u64(&mut stream, cur_gen).map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
-
-    // ACK
-    let magic = read_u32(&mut stream).map_err(|e| e.to_string())?;
-    let _ver = read_u32(&mut stream).map_err(|e| e.to_string())?;
-    if magic != MAGIC {
-        return Err("bad magic in reply".into());
-    }
-    let mut tag = [0u8; 1];
-    stream.read_exact(&mut tag).map_err(|e| e.to_string())?;
-    match tag[0] {
-        MSG_ACK => {
-            let status = read_u32(&mut stream).map_err(|e| e.to_string())?;
-            if status != 0 {
-                return Err(format!("replica reported error status {status}"));
+    let first = if is_incremental {
+        MSG_SNAPSHOT
+    } else {
+        MSG_FULL
+    };
+    let block_count = fs.block_count();
+    let mut unread = None;
+    let sent = (|| {
+        // HELLO
+        write_u32(&mut stream, MAGIC)?;
+        write_u32(&mut stream, VERSION)?;
+        // FULL or SNAPSHOT
+        stream.write_all(&[first])?;
+        write_roots(&mut stream, &cur_roots, cur_gen, &cur_uuid)?;
+        write_u64(&mut stream, block_count)?;
+        let mut blk = [0u8; BLOCK_SIZE];
+        for id in data_blocks.iter().chain(sb_slots.iter()) {
+            if let Err(e) = dev.read_block(*id, &mut blk) {
+                unread = Some(format!("read block {id}: {e}"));
+                return Err(e);
             }
+            stream.write_all(&[MSG_BLOCK])?;
+            write_u64(&mut stream, *id)?;
+            stream.write_all(&blk)?;
         }
-        MSG_ERROR => {
-            let len = read_u32(&mut stream).map_err(|e| e.to_string())? as usize;
-            let mut buf = vec![0u8; len];
-            stream.read_exact(&mut buf).map_err(|e| e.to_string())?;
-            return Err(format!("replica error: {}", String::from_utf8_lossy(&buf)));
-        }
-        t => return Err(format!("unexpected reply tag {t}")),
+        // COMMIT
+        stream.write_all(&[MSG_COMMIT])?;
+        write_u64(&mut stream, cur_gen)?;
+        stream.flush()
+    })();
+    if let Some(e) = unread {
+        return Err(e);
+    }
+    match (sent, read_reply(&mut stream)) {
+        // A receiver that refuses the transfer says why, and hangs up.
+        (_, Err(ReplyError::Refused(e))) => return Err(e),
+        (Err(e), _) | (Ok(()), Err(ReplyError::Io(e))) => return Err(e.to_string()),
+        (Ok(()), Ok(())) => {}
     }
 
     save_state(&spath, &cur_roots, cur_gen, &cur_uuid).map_err(|e| e.to_string())?;
@@ -321,6 +327,43 @@ fn do_send(
         data_blocks.len() + sb_slots.len()
     );
     Ok((data_blocks.len() + sb_slots.len(), cur_gen))
+}
+
+enum ReplyError {
+    /// The receiver's own words.
+    Refused(String),
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for ReplyError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Read the receiver's ACK.
+fn read_reply(stream: &mut TcpStream) -> Result<(), ReplyError> {
+    let refused = |m: String| Err(ReplyError::Refused(m));
+    let magic = read_u32(stream)?;
+    let _ver = read_u32(stream)?;
+    if magic != MAGIC {
+        return refused("bad magic in reply".into());
+    }
+    let mut tag = [0u8; 1];
+    stream.read_exact(&mut tag)?;
+    match tag[0] {
+        MSG_ACK => match read_u32(stream)? {
+            0 => Ok(()),
+            status => refused(format!("replica reported error status {status}")),
+        },
+        MSG_ERROR => {
+            let len = read_u32(stream)? as usize;
+            let mut buf = vec![0u8; len];
+            stream.read_exact(&mut buf)?;
+            refused(format!("replica error: {}", String::from_utf8_lossy(&buf)))
+        }
+        t => refused(format!("unexpected reply tag {t}")),
+    }
 }
 
 fn verify_node_checksum(blk: &Block) -> bool {
@@ -337,6 +380,13 @@ fn verify_node_checksum(blk: &Block) -> bool {
 }
 
 fn do_receive(image: &Path, listen_addr: &str) -> Result<(), String> {
+    let dev = FileDevice::open(image).map_err(|e| format!("open image: {e}"))?;
+    let (own, _) = superblock::open(&dev).map_err(|e| {
+        format!(
+            "{}: not a churnfs image; make one with churnfs-mkfs ({e})",
+            image.display()
+        )
+    })?;
     let listener = TcpListener::bind(listen_addr).map_err(|e| format!("bind: {e}"))?;
     eprintln!("replica listening on {listen_addr} for {image:?}");
     let (mut stream, peer) = listener.accept().map_err(|e| format!("accept: {e}"))?;
@@ -349,8 +399,8 @@ fn do_receive(image: &Path, listen_addr: &str) -> Result<(), String> {
         return Err("bad hello".into());
     }
 
-    let dev = FileDevice::open(image).map_err(|e| format!("open image: {e}"))?;
     let mut blocks_received = 0u64;
+    let mut begun = false;
     // Superblock slots are buffered, not written immediately. On COMMIT
     // we fsync data blocks first, then publish the superblock, then fsync
     // again. A crash before the second fsync leaves the old superblock
@@ -364,8 +414,8 @@ fn do_receive(image: &Path, listen_addr: &str) -> Result<(), String> {
             return Err("unexpected EOF".into());
         }
         match tag[0] {
-            MSG_SNAPSHOT => {
-                let (_roots, _gen, _uuid) = read_roots(&mut stream).map_err(|e| e.to_string())?;
+            t @ (MSG_FULL | MSG_SNAPSHOT) if !begun => {
+                let (_roots, _gen, uuid) = read_roots(&mut stream).map_err(|e| e.to_string())?;
                 let block_count = read_u64(&mut stream).map_err(|e| e.to_string())?;
                 if block_count != dev.block_count() {
                     send_error(&mut stream, "block count mismatch");
@@ -374,14 +424,28 @@ fn do_receive(image: &Path, listen_addr: &str) -> Result<(), String> {
                         dev.block_count()
                     ));
                 }
-                // TODO: validate _uuid against the replica's superblock UUID
-                // to reject divergent primaries. Needs a light superblock
-                // UUID read (Fs::open is too heavy here).
+                // Changes only fit the image they were computed for. A full
+                // transfer brings everything, the uuid included.
+                if t == MSG_SNAPSHOT && uuid != own.uuid {
+                    let e = "this replica is a copy of another image; delete <image>.repl on \
+                             the primary for a full transfer";
+                    send_error(&mut stream, e);
+                    return Err(e.into());
+                }
+                begun = true;
+            }
+            MSG_BLOCK | MSG_COMMIT if !begun => {
+                send_error(&mut stream, "the transfer has no beginning");
+                return Err(format!("message tag {} before the first", tag[0]));
             }
             MSG_BLOCK => {
                 let id = read_u64(&mut stream).map_err(|e| e.to_string())?;
                 let mut blk = [0u8; BLOCK_SIZE];
                 stream.read_exact(&mut blk).map_err(|e| e.to_string())?;
+                if id >= dev.block_count() {
+                    send_error(&mut stream, "block past the end of the image");
+                    return Err(format!("block {id} is past the end of the image"));
+                }
                 if !verify_node_checksum(&blk) {
                     send_error(&mut stream, "node checksum mismatch");
                     return Err(format!("node checksum mismatch on block {id}"));
@@ -556,93 +620,52 @@ fn do_status(state_file: Option<&str>, primary: &Path) -> Result<(), String> {
     Ok(())
 }
 
+const USAGE: &str = "usage:
+  churnfs-replicate send <primary-image> <replica-addr> [--state <file>]
+  churnfs-replicate receive <replica-image> [listen-addr]
+  churnfs-replicate drive <primary-image> <replica-addr> [--state <file>] [--interval <secs>]
+  churnfs-replicate status <primary-image> [--state <file>]";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
+    std::process::exit(1);
+}
+
+/// The value of `flag`, taken out of `args`.
+fn take(args: &mut Vec<String>, flag: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == flag)?;
+    if i + 1 == args.len() {
+        eprintln!("{flag} needs a value");
+        usage();
+    }
+    args.remove(i);
+    Some(args.remove(i))
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let result = match args.get(1).map(|s| s.as_str()) {
-        Some("send") => {
-            let primary = args.get(2).cloned().unwrap_or_default();
-            let addr = args.get(3).cloned().unwrap_or_default();
-            let mut state: Option<String> = None;
-            let mut i = 4;
-            while i < args.len() {
-                if args[i] == "--state" && i + 1 < args.len() {
-                    state = Some(args[i + 1].clone());
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if primary.is_empty() || addr.is_empty() {
-                eprintln!(
-                    "usage: churnfs-replicate send <primary-image> <replica-addr> [--state <file>]"
-                );
-                std::process::exit(1);
-            }
-            do_send(Path::new(&primary), &addr, state.as_deref()).map(|_| ())
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    cli::help(&args, USAGE);
+    let command = args.first().cloned().unwrap_or_default();
+    let mut state = None;
+    if ["send", "drive", "status"].contains(&command.as_str()) {
+        state = take(&mut args, "--state");
+    }
+    let mut interval = 60;
+    if command == "drive" {
+        if let Some(v) = take(&mut args, "--interval") {
+            interval = v.parse().unwrap_or(60);
         }
-        Some("receive") => {
-            let image = args.get(2).cloned().unwrap_or_default();
-            let addr = args
-                .get(3)
-                .cloned()
-                .unwrap_or_else(|| "127.0.0.1:2050".into());
-            if image.is_empty() {
-                eprintln!("usage: churnfs-replicate receive <replica-image> [listen-addr]");
-                std::process::exit(1);
-            }
-            do_receive(Path::new(&image), &addr)
-        }
-        Some("drive") => {
-            let primary = args.get(2).cloned().unwrap_or_default();
-            let addr = args.get(3).cloned().unwrap_or_default();
-            let mut state: Option<String> = None;
-            let mut interval: u64 = 60;
-            let mut i = 4;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--state" if i + 1 < args.len() => {
-                        state = Some(args[i + 1].clone());
-                        i += 2;
-                    }
-                    "--interval" if i + 1 < args.len() => {
-                        interval = args[i + 1].parse().unwrap_or(60);
-                        i += 2;
-                    }
-                    _ => i += 1,
-                }
-            }
-            if primary.is_empty() || addr.is_empty() {
-                eprintln!("usage: churnfs-replicate drive <primary-image> <replica-addr> [--state <file>] [--interval <secs>]");
-                std::process::exit(1);
-            }
-            do_drive(Path::new(&primary), &addr, state.as_deref(), interval)
-        }
-        Some("status") => {
-            let primary = args.get(2).cloned().unwrap_or_default();
-            let mut state: Option<String> = None;
-            let mut i = 3;
-            while i < args.len() {
-                if args[i] == "--state" && i + 1 < args.len() {
-                    state = Some(args[i + 1].clone());
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if primary.is_empty() {
-                eprintln!("usage: churnfs-replicate status <primary-image> [--state <file>]");
-                std::process::exit(1);
-            }
-            do_status(state.as_deref(), Path::new(&primary))
-        }
-        _ => {
-            eprintln!("usage:");
-            eprintln!("  churnfs-replicate send <primary-image> <replica-addr> [--state <file>]");
-            eprintln!("  churnfs-replicate receive <replica-image> [listen-addr]");
-            eprintln!("  churnfs-replicate drive <primary-image> <replica-addr> [--state <file>] [--interval <secs>]");
-            eprintln!("  churnfs-replicate status <primary-image> [--state <file>]");
-            std::process::exit(1);
-        }
+    }
+    cli::no_flags(&args, USAGE);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let state = state.as_deref();
+    let result = match args[..] {
+        ["send", image, addr, ..] => do_send(Path::new(image), addr, state).map(|_| ()),
+        ["receive", image] => do_receive(Path::new(image), "127.0.0.1:2050"),
+        ["receive", image, addr, ..] => do_receive(Path::new(image), addr),
+        ["drive", image, addr, ..] => do_drive(Path::new(image), addr, state, interval),
+        ["status", image, ..] => do_status(state, Path::new(image)),
+        _ => usage(),
     };
     if let Err(e) = result {
         eprintln!("replicate error: {e}");

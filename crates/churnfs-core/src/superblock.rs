@@ -23,8 +23,8 @@ use crate::{Block, BLOCK_SIZE};
 pub const MAGIC: u64 = u64::from_le_bytes(*b"churnfs1");
 pub const VERSION: u32 = 4;
 
-/// Magic identifying a bitmap CRC sidecar area. Without it CRC verification
-/// is skipped.
+/// Magic identifying a bitmap CRC sidecar area. Without it the slot's bitmap
+/// counts as damaged.
 pub const BITMAP_CRC_MAGIC: u64 = u64::from_le_bytes(*b"cowbmcrc");
 
 /// Block numbers of the two superblock slots.
@@ -350,22 +350,28 @@ pub fn read_slot(dev: &dyn BlockDevice, slot: usize) -> Option<Superblock> {
 }
 
 /// The error for a device on which no slot is valid. It tells a file with
-/// another tag (not an image, or one of another version) from a damaged or
-/// empty image.
+/// another tag or format version from a damaged or empty image.
 pub(crate) fn no_valid_slot(dev: &dyn BlockDevice) -> io::Error {
-    let mut other = None;
+    let (mut ours, mut other) = (false, None);
     for (i, block) in SLOT_BLOCKS.into_iter().enumerate() {
         let mut blk: Block = [0; BLOCK_SIZE];
         if dev.read_block(block, &mut blk).is_err() || blk[..8] == [0; 8] {
             continue;
         }
         if blk[..8] == MAGIC.to_le_bytes() {
-            other = None;
-            break;
+            let version = u32::from_le_bytes(blk[8..12].try_into().unwrap());
+            if version != VERSION {
+                return io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("image format version {version}; this program reads version {VERSION}"),
+                );
+            }
+            ours = true;
+            continue;
         }
         other = other.or(Some((i, blk[..8].escape_ascii().to_string())));
     }
-    let text = match other {
+    let text = match other.filter(|_| !ours) {
         None => "no valid superblock slot".to_string(),
         Some((slot, tag)) => format!(
             "not a ChurnFS image of this version: superblock slot {slot} starts with \

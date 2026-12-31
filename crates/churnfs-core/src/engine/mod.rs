@@ -709,44 +709,12 @@ impl Fs {
         }
         // S4: persist the total free count in the superblock (P3 counter).
         bitmap.set_total_free(blocks - reserved);
-        // R1 fix: each slot owns its bitmap area (slot s → area s).
-        // Initialize both areas so either slot is readable.
+        // Both areas and their checksums are written in full at the end, by
+        // commit_to_slots.
         bitmap
             .flush_dirty()
             .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
-        // Copy the flushed area to the second area.
-        {
-            let mut buf = [0u8; crate::BLOCK_SIZE];
-            for p in 0..bblocks {
-                dev.read_block(bitmap_start + p, &mut buf)
-                    .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
-                dev.write_block(bitmap_start + bblocks + p, &buf)
-                    .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
-            }
-        }
         bitmap.mark_all_clean();
-        // Mark the CRC sidecar areas with magic so open() knows this image
-        // has bitmap CRCs (without the magic it skips verification).
-        Self::write_crc_magic(dev.as_ref(), bitmap_start + 2 * bblocks, cb)?;
-        Self::write_crc_magic(dev.as_ref(), bitmap_start + 2 * bblocks + cb, cb)?;
-        // Write initial CRCs for both bitmap areas.
-        // (Format has no fault injection; reading back is fine.)
-        {
-            let mut blk = [0u8; crate::BLOCK_SIZE];
-            let mut crcs = Vec::with_capacity(bblocks as usize);
-            for p in 0..bblocks {
-                dev.read_block(bitmap_start + p, &mut blk)
-                    .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
-                crcs.push(crate::checksum::checksum32(&blk));
-            }
-            Self::write_bitmap_crcs(dev.as_ref(), bblocks, bitmap_start + 2 * bblocks, &crcs)?;
-            Self::write_bitmap_crcs(
-                dev.as_ref(),
-                bblocks,
-                bitmap_start + 2 * bblocks + cb,
-                &crcs,
-            )?;
-        }
         // R6: initialize the lease block (empty holder, epoch 0).
         // Written through the device so device-based formats carry the
         // same lease block as path-based ones.
@@ -947,7 +915,6 @@ impl Fs {
             // R1 fix: each slot owns its bitmap area (slot s → area s).
             let bitmap_start = sb.bitmap_start + slot as u64 * bblocks;
             let sidecar_start = sb.bitmap_start + 2 * bblocks + slot as u64 * cb;
-            let has_crcs = Self::has_crc_magic(dev.as_ref(), sidecar_start, cb);
             match Self::verify_bitmap_crcs(dev.as_ref(), bitmap_start, bblocks, sidecar_start) {
                 Ok(()) => {}
                 Err(FsError::BitmapCorrupt) => {
@@ -963,7 +930,7 @@ impl Fs {
             // Bitmap CRCs pass; try to open the trees. If the tree blocks
             // are corrupt (torn write), fall back to the older generation.
             let gen = sb.generation;
-            match Self::open_with_sb(Arc::clone(&dev), path, sb, slot, has_crcs, read_only) {
+            match Self::open_with_sb(Arc::clone(&dev), path, sb, slot, cb > 0, read_only) {
                 Ok(mut fs) => {
                     fs._lock_file = lock_file;
                     return Ok(fs);
