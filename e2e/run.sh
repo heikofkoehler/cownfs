@@ -88,6 +88,7 @@ step "concurrent writers (a, b)" bash -c "
 step "cross-verify: b reads a's tree"      client client-b verify a-$RUN
 step "cross-verify: a reads b's tree"      client client-a verify b-$RUN
 step "fio randwrite verify (client-a)"        client client-a fio
+step "users: same results as on ext4"      client client-a users
 
 step "server restart" "${DC[@]}" restart cownfs
 step "server healthy after restart" "${DC[@]}" up -d --wait cownfs
@@ -121,6 +122,7 @@ if [[ $OBJECT -eq 1 ]]; then
     wait \$pa && wait \$pb"
   step "obj: cross-verify b reads a's tree"  oclient client-b verify oa-$RUN
   step "obj: fio randwrite verify"           oclient client-a fio
+  step "obj: users"                          oclient client-a users
   step "obj: server restart (takeover by itself)" "${DC[@]}" --profile object restart cownfs-obj
   step "obj: healthy after restart"          "${DC[@]}" --profile object up -d --wait cownfs-obj
   step "obj: data survives restart"          oclient client-a verify ob-$RUN
@@ -312,6 +314,7 @@ if [[ $CLUSTER -eq 1 ]]; then
   step "move: old owner exits 0"             wait_exit "$OLD" 0 30
   step "move: trees moved along"             cclient "$TO" client-a verify c1-$RUN
   step "move: ledger moved along"            cclient "$TO" client-a ledger-verify crash-$RUN
+  step "cluster: users"                      cclient "$TO" client-a users
 
   # Invariants: fsck (trees, segments, manifest log) and no garbage.
   step "cluster: fsck clean, log contiguous, epochs never decrease" bash -c "
@@ -376,6 +379,8 @@ if [[ $NS -eq 1 ]]; then
     nsclient "$FREE" -e COWNFS_SUBDIR=a client-a write ra-$RUN
   step "ns: read /a through $B_OWNER (referral)" \
     nsclient "$B_OWNER" -e COWNFS_SUBDIR=a client-b verify ra-$RUN
+  step "ns: users on /b through $A_OWNER (referral)" \
+    nsclient "$A_OWNER" -e COWNFS_SUBDIR=b client-a users
 
   # Planned move during I/O: /b from its owner to the free node. What a
   # Linux 4.0 client does with the volume it has mounted is recorded,

@@ -39,6 +39,8 @@ covers the object tests without kernel mounts.
 | `server-entrypoint.sh` | Formats the image or volume on first start, then runs the server |
 | `client/Dockerfile` | Debian with `nfs-common` and `fio` |
 | `client/run-client.sh` | Mounts the server and runs one test mode |
+| `client/users-matrix.sh` | The operations of the `users` mode, for any filesystem |
+| `client/users-differences.txt` | Where cownfs may differ from ext4 in the `users` mode, each with its reason |
 | `client-shell.sh` | Starts a server if needed and opens a shell in a client with it mounted |
 | `ns-init.sh` | Makes the namespace volumes `vol1` at `/a` and `vol2` at `/b` |
 
@@ -159,6 +161,7 @@ hard mount would hang the container.
 | `remove <tag>` | Removes what `write` or `fill` created |
 | `poke <tag>` | Writes and fsyncs one file, giving up after 30 s |
 | `grace <tag>` | Opens a new file right after the mount: it must succeed, take at least 3 s (the server is in its grace period) and read back after a remount |
+| `users` | Runs about 1700 operations and checks as owner, group member, other user and root, once on an ext4 image mounted in the container and once on cownfs, with an unmount before each phase so that the server answers. Any difference that is not in `users-differences.txt` fails, and so does an entry there that no longer occurs |
 | `ledger <tag> <secs>` | Writes numbered records, each fsynced, and appends a record's number and SHA-256 to `/ledger/<tag>` only after its fsync returned |
 | `ledger-verify <tag>` | Checks that every record in the ledger is present with the right content |
 | `ns-list <name>...` | The mounted root lists exactly these names, each on its own filesystem |
@@ -168,6 +171,8 @@ hard mount would hang the container.
 `COWNFS_SUBDIR=<dir>` makes a mode work under that directory of the mount,
 for example `b` to write into the volume at `/b`, through a referral if
 another node owns it.
+
+The `users` mode covers tar but not git, which is not in the client image.
 
 Remounting before a read-back drops the client's page cache, so the data comes
 from the server.
@@ -180,7 +185,7 @@ Default steps, against the server on an image file:
 2. `smoke` from client-a.
 3. `write` from both clients at the same time, then each client verifies the
    other's tree.
-4. `fio` from client-a.
+4. `fio` from client-a, then `users`.
 5. Restart the server; both trees are verified again.
 6. Start `cownfs-grace` and run `grace` from client-a: the kernel client must
    wait out the grace period.
@@ -191,8 +196,8 @@ Additional steps with `--object`:
 1. **Store tests**: `object-tests` runs the `conformance`, `manifest_log`,
    `segment_device`, `volume` and `e2e` tests of `cownfs-object` with
    `COWNFS_MINIO_REQUIRED=1`.
-2. **Single node on a bucket**: `smoke`, concurrent `write`, cross-verify and
-   `fio` against `cownfs-obj`; then a restart (the node takes its own volume
+2. **Single node on a bucket**: `smoke`, concurrent `write`, cross-verify,
+   `fio` and `users` against `cownfs-obj`; then a restart (the node takes its own volume
    over with a new epoch) and a verify.
 3. **Space reclamation**: wait until no segment is pending or unreferenced,
    then `fill` 96 MiB, check that the segment count grew by
@@ -228,7 +233,7 @@ Steps with `--cluster`:
 6. **Planned move**: `POST /handoff?to=<standby>` on the owner's admin port,
    from inside its container (the port is on loopback).
    The standby must serve in under 6 s, the old owner must exit 0, and the
-   trees and the ledger are verified on the new owner.
+   trees and the ledger are verified on the new owner. `users` runs there too.
 7. **Invariants**: `cownfs-fsck` must pass and report the manifest log as OK,
    and no segment may be left pending or unreferenced.
 
@@ -238,7 +243,7 @@ Steps with `--namespace`:
    start and the controller places both volumes on different nodes.
 2. **Referrals**: the free node's root lists `a` and `b`, each on its own
    filesystem. Trees are written and read through nodes that do not own the
-   volume, so the kernel follows referrals.
+   volume, so the kernel follows referrals. `users` runs on `/b` that way.
 3. **Planned move under I/O**: a `ledger` writer runs on `/b` while
    `POST /move?volume=vol2&to=<free node>`, sent inside the free node's
    container (the port is on loopback), moves it. The new owner must serve

@@ -1,0 +1,20 @@
+# Results that differ between ext4 and cownfs, and why that is right. Read by
+# `run-client.sh users`: any other difference fails, and so does an entry that
+# no longer occurs.
+#
+# <key> | <result on ext4> | <result on cownfs> | <reason>
+# The key is the printed line without its result, exactly: no patterns.
+
+# access(2) with W_OK on a directory with w but without x.
+directory 0666 | owner | rights | ok rw- | ok r-- | ACCESS grants changes in a directory only with w and x, as knfsd does; without x no change is possible, and none is on ext4 either
+directory 0666 | group | rights | ok rw- | ok r-- | ACCESS grants changes in a directory only with w and x, as knfsd does; without x no change is possible, and none is on ext4 either
+directory 0666 | member | rights | ok rw- | ok r-- | ACCESS grants changes in a directory only with w and x, as knfsd does; without x no change is possible, and none is on ext4 either
+directory 0666 | other | rights | ok rw- | ok r-- | ACCESS grants changes in a directory only with w and x, as knfsd does; without x no change is possible, and none is on ext4 either
+
+# The server checks the mode at every READ and WRITE, not only at OPEN. Only
+# the owner of the file is exempt.
+open | other | read from the open file | ok data | Permission denied | the owner shut the caller out after its open; READ is checked again, as in knfsd
+open | other | write to the open file | ok | Permission denied | the owner shut the caller out after its open; WRITE is checked again, as in knfsd
+observe | open/held-write | f 600 1001:1001 nlink=1 size=6 mtime=now 2ce26741adf5 | f 600 1001:1001 nlink=1 size=5 mtime=now 6667b2d1aab6 | the refused write above is not in the file
+
+groups | many | read, 17th group | ok | Permission denied | AUTH_SYS carries 16 supplementary groups, so the server does not learn of the 17th

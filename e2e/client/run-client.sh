@@ -20,6 +20,10 @@
 #                                  not answer without xclient/<tag> (written
 #                                  on the new owner): errors are fine
 #
+#   run-client.sh users            the same operations by several users on ext4
+#                                  and on cownfs give the same results
+#                                  (users-matrix.sh, users-differences.txt)
+#
 #   run-client.sh ns-list <name>...  the mounted root lists exactly these
 #                                  names, each a filesystem of its own
 #
@@ -231,6 +235,115 @@ shell_mode() {
   exit 0
 }
 
+# ---------------------------------------------------------------------------
+# A real unmount, not the lazy one of do_umount: that can leave the old mount
+# and its cache alive, and the client would answer instead of the server.
+fresh_mount() {
+  sync
+  umount "$MNT" || { fail "plain unmount of $MNT"; finish; }
+  do_mount
+}
+
+# ext4 in an image file: a real one whatever the container's own disk is.
+EXT4=/mnt/ext4
+mount_ext4() {
+  local dev; dev=$(losetup -f) || return 1
+  # A device made after the container started has no node in its /dev.
+  [[ -b "$dev" ]] || mknod "$dev" b 7 "${dev#/dev/loop}" || return 1
+  mount -t ext4 -o "loop=$dev" /tmp/ext4.img "$EXT4"
+}
+fresh_ext4() {
+  sync
+  umount "$EXT4" && mount_ext4 || { fail "remount of $EXT4"; finish; }
+}
+
+# Compare the results on ext4 ($1) and cownfs ($2), line by line, with the
+# list of known differences. A line is a key (every field but the last) and a
+# result.
+users_compare() {
+  awk -F ' [|] ' '
+    function bad(what, key, a, b) {
+      printf "%s: %s | ext4: %s | cownfs: %s\n", what, key, a, b; errors++
+    }
+    function split_line(from, to,   i) {
+      key = $1; for (i = 2; i <= to; i++) key = key " | " $i
+      value = $from
+    }
+    FILENAME == ARGV[1] {
+      if ($0 ~ /^#/ || $0 == "") next
+      n = ($1 == "observe") ? 2 : 3
+      if (NF != n + 3 || $NF !~ /[^ ]/) { print "malformed or without a reason: " $0; errors++; next }
+      split_line(n + 1, n)
+      if (key in want_a) { print "listed twice: " key; errors++ }
+      want_a[key] = value; want_b[key] = $(n + 2); next
+    }
+    {
+      split_line(NF, NF - 1)
+      if (FILENAME == ARGV[2]) {
+        if (key in a) { print "twice on ext4: " key; errors++ }
+        a[key] = value; order[++count] = key
+      } else {
+        if (key in b) { print "twice on cownfs: " key; errors++ }
+        b[key] = value; if (!(key in a)) order[++count] = key
+      }
+    }
+    END {
+      for (i = 1; i <= count; i++) {
+        key = order[i]
+        va = (key in a) ? a[key] : "(missing)"; vb = (key in b) ? b[key] : "(missing)"
+        if (key in want_a) {
+          seen[key] = 1
+          if (va != want_a[key] || vb != want_b[key]) bad((va == vb) ? "stale entry" : "not as listed", key, va, vb)
+          else known++
+        } else if (va != vb) bad("unlisted", key, va, vb)
+      }
+      for (key in want_a) if (!(key in seen)) { print "stale entry, no such line: " key; errors++ }
+      printf "users: %d results, %d known differences, %d errors\n", count, known, errors
+      exit errors > 0
+    }' /e2e/users-differences.txt "$1" "$2"
+}
+
+# The matrix on one side: every phase starts without anything cached.
+users_side() {  # users_side <tree> <fresh mount function> <result file>
+  local m=/e2e/users-matrix.sh
+  $m setup "$1" || return 1
+  $2; $m act "$1" > "$3" || return 1
+  $2; $m observe "$1" >> "$3" || return 1
+  rm -rf "$1"
+}
+
+users() {
+  local W="users-$NAME-$$" t0=$SECONDS l
+  export USERS_START; USERS_START=$(date +%s)
+  mkdir -p "$EXT4"
+  truncate -s 64M /tmp/ext4.img
+  mkfs.ext4 -q -F /tmp/ext4.img && mount_ext4 || { fail "ext4 in an image file"; finish; }
+  trap 'umount "$EXT4" 2>/dev/null; do_umount' EXIT
+  check "the reference is ext4" test "$(awk -v m="$EXT4" '$2 == m {print $3}' /proc/mounts)" == ext4
+  log "kernel $(uname -r), ext4 on $(awk -v m="$EXT4" '$2 == m {print $1}' /proc/mounts)"
+
+  check "matrix on ext4" users_side "$EXT4/$W" fresh_ext4 /tmp/users.ext4
+  local t1=$SECONDS
+  check "matrix on cownfs" users_side "$BASE/$W" fresh_mount /tmp/users.cownfs
+  log "matrix took $((t1 - t0))s on ext4, $((SECONDS - t1))s on cownfs"
+
+  # The reference itself, so that equal nonsense on both sides fails.
+  check "at least 500 results" test "$(wc -l < /tmp/users.ext4)" -ge 500
+  while read -r l; do
+    check "ext4: $l" grep -qF -- "$l" /tmp/users.ext4
+  done <<'LINES'
+file 0600 | other | read | Permission denied
+file 0640 | other | read | Permission denied
+file 0640 | member | read | ok
+file 0077 | owner | read | Permission denied
+file 0644 | root | run | Permission denied
+file 0111 | other | run | ok
+directory 1777 | member | unlink | Operation not permitted
+observe | new/plain-owner/d/file | f 644 1001:1001
+LINES
+  check "cownfs gives the same results as ext4" users_compare /tmp/users.ext4 /tmp/users.cownfs
+}
+
 probe_stale() {
   local out
   out=$(timeout -k 5 30 stat "$BASE/xclient/$1/MANIFEST.sha256" 2>&1); local rc=$?
@@ -265,6 +378,7 @@ case "${1:-smoke}" in
   grace)  grace "${2:?tag}" ;;
   ledger) ledger "${2:?tag}" "${3:?secs}" ;;
   ledger-verify) ledger_verify "${2:?tag}" ;;
+  users)  users ;;
   shell)  shift; shell_mode "$@" ;;
   *) log "unknown mode $1"; exit 2 ;;
 esac
