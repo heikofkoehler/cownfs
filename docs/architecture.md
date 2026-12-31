@@ -62,7 +62,8 @@ are off unless a flag sets them, and all work with `--cluster`:
 
 All connections and mounts of a host share the limits of its address. A lone
 RENEW is never delayed, because the Linux client takes any error on it for a
-lost lease. `/metrics` counts what each limit refuses.
+lost lease. `/metrics` counts what each limit refuses, except records that are
+too large.
 
 Each connection remembers its last replies (up to 32, and 256 KiB unless the
 newest alone is larger), so that a request sent twice does not run twice.
