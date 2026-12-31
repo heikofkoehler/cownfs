@@ -50,28 +50,31 @@ fn acquire(store: &Arc<dyn Bucket>, root: &str, lease: &NodeLease) -> Owner {
     acquire_volume(store, root, "v", lease, |_| {}).unwrap()
 }
 
-/// `node` takes the volume over in a thread and keeps it until the handle is
-/// dropped.
+/// `node` takes the volume over from `old` in a thread and keeps it until the
+/// handle is dropped.
 struct Taker {
-    taken: mpsc::Receiver<(Owner, Arc<NodeLease>)>,
+    /// Last: did `old` still serve at that moment?
+    taken: mpsc::Receiver<(Owner, Arc<NodeLease>, bool)>,
 }
 
-fn taker(store: &Arc<dyn Bucket>, root: &str, node: &str) -> Taker {
+fn taker(store: &Arc<dyn Bucket>, root: &str, node: &str, old: &Arc<ObjectVolume>) -> Taker {
     let (tx, taken) = mpsc::channel();
     let (store, root, node) = (store.clone(), root.to_string(), node.to_string());
+    let old = old.clone();
     std::thread::spawn(move || {
         let lease = NodeLease::start(store.clone(), &root, &node, policy()).unwrap();
-        let _ = tx.send((acquire(&store, &root, &lease), lease));
+        let got = acquire(&store, &root, &lease);
+        let _ = tx.send((got, lease, old.serving()));
     });
     Taker { taken }
 }
 
 impl Taker {
-    /// Wait for the takeover; `old` must have stopped serving by then.
-    fn after(&self, old: &ObjectVolume) -> (Owner, Arc<NodeLease>) {
-        let got = self.taken.recv_timeout(LONG).expect("nobody took over");
-        assert!(!old.serving(), "two owners serve; taken as {:?}", got.0 .2);
-        got
+    /// Wait for the takeover; the old owner must have stopped serving by then.
+    fn wait(&self) -> (Owner, Arc<NodeLease>) {
+        let (got, lease, both) = self.taken.recv_timeout(LONG).expect("nobody took over");
+        assert!(!both, "two owners serve; taken as {:?}", got.2);
+        (got, lease)
     }
 }
 
@@ -89,6 +92,34 @@ fn is_confirmed(v: &ObjectVolume) -> bool {
         std::thread::sleep(Duration::from_millis(5));
     }
     v.serving()
+}
+
+/// The same for a lease whose rounds the test runs. Another round is allowed
+/// only after one that took so long that its answer did not count any more.
+fn confirms(lease: &NodeLease, v: &ObjectVolume) -> bool {
+    for _ in 0..5 {
+        let start = Instant::now();
+        lease.round();
+        if v.serving() {
+            return true;
+        }
+        if v.is_fenced() || start.elapsed() < policy().stale_after {
+            return false;
+        }
+    }
+    false
+}
+
+/// An owner rightly stopped serving, because the store took longer than the
+/// short times of these tests allow. The attempt shows nothing.
+struct TooSlow;
+
+/// Repeat `attempt`, each time on a root of its own, until the store is quick
+/// enough. What must never happen, however slow the store is, panics in
+/// `attempt`.
+fn unless_slow(root: &str, attempt: impl Fn(&str) -> Result<(), TooSlow>) {
+    let done = (1..=5).any(|n| attempt(&format!("{root}/try{n}")).is_ok());
+    assert!(done, "too slow in every attempt");
 }
 
 /// The window the design describes. The taker has read the heartbeat of a
@@ -148,27 +179,47 @@ fn beat_of(store: &Arc<dyn Bucket>, root: &str, node: &str) -> Heartbeat {
 /// ran out of time then and reaches the store only now.
 #[test]
 fn late_heartbeat_without_the_volume_frees_nothing() {
-    with_and_without_if_match("latebeat", |connect, root| {
-        let store = connect();
+    let attempt = |store: Arc<dyn Bucket>, root: &str| {
         new_volume(&store, root);
         let gate = Gate::new(store.clone());
         let lease = NodeLease::start(gate.clone(), root, "p", by_hand()).unwrap();
         let late = hold_beats(&gate, || lease.round());
+        // When the last round of p ended, and whether one ever took too long.
+        let mut last = Instant::now();
+        let mut slow = false;
         let (_fs, p, _) = acquire(&store, root, &lease);
 
-        let q = taker(&store, root, "q");
+        let q = taker(&store, root, "q", &p);
         std::thread::sleep(policy().interval * 3);
         late.iter().for_each(|call| gate.deliver(call));
         let end = Instant::now() + policy().takeover_wait() * 2;
         while Instant::now() < end {
-            if let Ok(((_, _, why), _)) = q.taken.recv_timeout(policy().interval * 2) {
-                panic!("taken as {why:?}; the owner still serves: {}", p.serving());
+            let taken = q.taken.recv_timeout(policy().interval * 2);
+            slow |= last.elapsed() >= policy().stale_after;
+            if let Ok(((_, _, why), _, both)) = taken {
+                assert!(
+                    slow && why == Free::Stale && !both,
+                    "taken as {why:?}; the owner still serves: {both}"
+                );
+                return Err(TooSlow);
             }
             lease.round();
+            slow |= last.elapsed() >= policy().stale_after;
+            last = Instant::now();
         }
-        assert!(p.serving());
+        let serving = p.serving();
+        assert!(serving || slow);
         drop(lease);
-        q.after(&p);
+        let ((_, _, why), _) = q.wait();
+        assert_eq!(why, Free::Stale);
+        if serving {
+            Ok(())
+        } else {
+            Err(TooSlow)
+        }
+    };
+    with_and_without_if_match("latebeat", |connect, root| {
+        unless_slow(root, |root| attempt(connect(), root));
     });
 }
 
@@ -193,9 +244,9 @@ fn late_stop_does_not_stop_the_next_process() {
         for call in &late {
             gate.deliver(call);
         }
-        lease.round();
+        let confirmed = confirms(&lease, &p);
         if has_if_match {
-            assert!(p.serving());
+            assert!(confirmed);
         } else {
             // The late write is there: the new process cannot tell who runs.
             assert!(beat_of(&store, root, "p").stopped);
@@ -205,7 +256,7 @@ fn late_stop_does_not_stop_the_next_process() {
         let _ = old.stop();
         drop(lease);
         let start = Instant::now();
-        let ((_, _, why), _) = taker(&store, root, "q").after(&p);
+        let ((_, _, why), _) = taker(&store, root, "q", &p).wait();
         let want = [Free::Replaced, Free::Stale][usize::from(has_if_match)];
         assert_eq!(why, want);
         assert!(has_if_match || start.elapsed() >= policy().takeover_wait());
@@ -230,7 +281,7 @@ fn late_stop_of_an_earlier_session_frees_nothing() {
         change(&mut fs, 0);
         let start = Instant::now();
         store.put(&key, stopped).unwrap();
-        let ((_, _, why), _) = taker(&store, root, "q").after(&p);
+        let ((_, _, why), _) = taker(&store, root, "q", &p).wait();
         assert_eq!(why, Free::Replaced);
         assert!(start.elapsed() >= policy().takeover_wait());
     });
@@ -268,7 +319,7 @@ fn late_beat_after_a_restart() {
         old.round();
         assert!(!p0.serving());
         drop(lease);
-        let ((_, _, why), _) = taker(&store, root, "q").after(&p);
+        let ((_, _, why), _) = taker(&store, root, "q", &p).wait();
         let want = [Free::Replaced, Free::Stale][usize::from(has_if_match)];
         assert_eq!(why, want);
     });
@@ -295,8 +346,7 @@ fn lost_reply_of_a_beat() {
         assert!(landed > before);
         assert!(!p.serving() && !lease.is_replaced());
         net.heal();
-        lease.round();
-        assert!(!lease.is_replaced() && p.serving());
+        assert!(confirms(&lease, &p) && !lease.is_replaced());
         assert!(beat_of(&store, root, "p").seq > landed);
         // The reply of the last beat may be lost as well.
         for op in [BucketOp::Put, BucketOp::PutIfMatch] {
@@ -333,14 +383,13 @@ fn found_beat_confirms_nothing() {
         let q_gate = Gate::new(store.clone());
         q_gate.hold(|op, key| op == BucketOp::PutCreate && key.contains("/manifest/"));
         let q_store: Arc<dyn Bucket> = q_gate.clone();
-        let q = taker(&q_store, root, "q");
+        let q = taker(&q_store, root, "q", &p);
         let create = q_gate.next(LONG).unwrap();
         assert!(!p.serving());
-        lease.round();
-        assert!(p.serving(), "nobody has taken it yet");
+        assert!(confirms(&lease, &p), "nobody has taken it yet");
         q_gate.pass(&create);
         q_gate.open();
-        q.after(&p);
+        q.wait();
     });
 }
 
@@ -355,18 +404,18 @@ fn paused_process() {
         let old = NodeLease::start(gate.clone(), root, "p", by_hand()).unwrap();
         let (mut fs0, p0, _) = acquire(&store, root, &old);
         change(&mut fs0, 0);
-        assert!(p0.serving());
+        assert!(confirms(&old, &p0));
         gate.hold(|_, key| key.contains("/nodes/"));
         let (got, serving) = std::thread::scope(|s| {
             s.spawn(|| old.round());
             gate.next(LONG).unwrap();
-            let q = taker(&store, root, "p");
+            let q = taker(&store, root, "p", &p0);
             let got = q.taken.recv_timeout(LONG);
             let serving = p0.serving();
             gate.open();
             (got, serving)
         });
-        let ((mut fs, p, why), lease) = got.expect("nobody took over");
+        let ((mut fs, p, why), lease, _) = got.expect("nobody took over");
         assert!(!serving, "two owners serve");
         assert_eq!(why, Free::Replaced);
         assert!(!p0.serving(), "serves after it was replaced");
@@ -390,7 +439,7 @@ fn restart_during_a_look() {
         let store = connect();
         new_volume(&store, root);
         let old = NodeLease::start(store.clone(), root, "p", policy()).unwrap();
-        let (mut fs, _, _) = acquire(&store, root, &old);
+        let (mut fs, p0, _) = acquire(&store, root, &old);
         change(&mut fs, 0);
         drop(fs);
         let end = Instant::now() + LONG;
@@ -401,7 +450,7 @@ fn restart_during_a_look() {
         let gate = Gate::new(store.clone());
         gate.hold(|op, key| op == BucketOp::Get && key.ends_with("/nodes/p"));
         let q_store: Arc<dyn Bucket> = gate.clone();
-        let q = taker(&q_store, root, "q");
+        let q = taker(&q_store, root, "q", &p0);
         let read = gate.next(LONG).unwrap();
         gate.serve(&read);
         old.stop().unwrap();
@@ -414,7 +463,8 @@ fn restart_during_a_look() {
         assert!(early.is_err(), "taken from a running owner");
         assert!(is_confirmed(&p));
         drop(lease);
-        q.after(&p);
+        q.wait();
+        assert!(!p.serving(), "two owners serve");
     });
 }
 
@@ -432,12 +482,12 @@ fn paused_process_commits_first() {
         let gate = Gate::new(store.clone());
         gate.hold(|op, key| op == BucketOp::PutCreate && key.contains("/manifest/"));
         let q_store: Arc<dyn Bucket> = gate.clone();
-        let q = taker(&q_store, root, "p");
+        let q = taker(&q_store, root, "p", &p0);
         let create = gate.next(LONG).unwrap();
         change(&mut fs, 1);
         gate.pass(&create);
         gate.open();
-        let ((fs2, p, _), _lease) = q.after(&p0);
+        let ((fs2, p, _), _lease) = q.wait();
         assert!(
             fs2.lookup(ROOT_INO, b"f1").unwrap().is_some(),
             "lost a commit"
@@ -637,8 +687,13 @@ fn outage_of_the_liveness_handle_only() {
                 net.set_down(true);
             }
             let cut = Instant::now();
-            lease.round();
-            assert!(cut.elapsed() < limit * 10, "{:?}", cut.elapsed());
+            // Again, if a call that still reached the store held one up.
+            let is_quick = |_| {
+                let start = Instant::now();
+                lease.round();
+                start.elapsed() < limit * 10
+            };
+            assert!((0..5).any(is_quick), "{:?}", cut.elapsed());
             while p.serving() {
                 assert!(cut.elapsed() < policy().stale_after * 2);
                 std::thread::sleep(Duration::from_millis(5));
@@ -669,8 +724,7 @@ fn round_without_a_heartbeat_confirms_nothing() {
         net.fail_nth(BucketOp::PutIfMatch, "", 1, Fault::Before);
         lease.round();
         assert!(!p.serving(), "confirmed without a heartbeat");
-        lease.round();
-        assert!(p.serving());
+        assert!(confirms(&lease, &p));
     });
 }
 
@@ -800,6 +854,54 @@ fn taker_dies_before_it_serves() {
         AfterCrash,
     }
     use Next::*;
+    let attempt = |store: &Arc<dyn Bucket>, root: &str, next: Next| {
+        new_volume(store, root);
+        let lease = NodeLease::start(store.clone(), root, "p", by_hand()).unwrap();
+        let (mut fs, p, _) = acquire(store, root, &lease);
+        change(&mut fs, 0);
+        let gen = p.last_manifest().generation;
+        let q = NodeLease::start(store.clone(), root, "q", by_hand()).unwrap();
+        if matches!(next, SameNodeAfterStop) {
+            // Its last heartbeat then says `guarded`.
+            std::thread::sleep(policy().takeover_wait());
+        }
+        let start = Instant::now();
+        lease.round();
+        drop(open_volume_as(store.clone(), root, "v", "q", q.session(), Some(gen)).unwrap());
+        if !p.serving() {
+            assert!(start.elapsed() >= policy().stale_after, "{next:?}");
+            return Err(TooSlow);
+        }
+        let mut again = None;
+        let node = match next {
+            SameNode => "q",
+            SameNodeAfterStop => {
+                q.stop().unwrap();
+                "q"
+            }
+            AfterStop => {
+                q.stop().unwrap();
+                "r"
+            }
+            AfterRestart => {
+                let l = NodeLease::start(store.clone(), root, "q", policy());
+                again = Some(l.unwrap());
+                "r"
+            }
+            AfterCrash => "r",
+        };
+        let ((fs, sink, why), _lease) = taker(store, root, node, &p).wait();
+        let want = match next {
+            SameNode | SameNodeAfterStop | AfterRestart => Free::Replaced,
+            AfterStop => Free::Stopped,
+            AfterCrash => Free::Stale,
+        };
+        assert_eq!(why, want, "{next:?}");
+        assert!(is_confirmed(&sink));
+        assert!(fs.lookup(ROOT_INO, b"f0").unwrap().is_some());
+        drop(again);
+        Ok(())
+    };
     on_each_store("died", |connect, root| {
         let store = connect();
         std::thread::scope(|s| {
@@ -811,51 +913,7 @@ fn taker_dies_before_it_serves() {
                 AfterCrash,
             ] {
                 let (store, root) = (&store, format!("{root}/{next:?}"));
-                s.spawn(move || {
-                    new_volume(store, &root);
-                    let lease = NodeLease::start(store.clone(), &root, "p", by_hand()).unwrap();
-                    let (mut fs, p, _) = acquire(store, &root, &lease);
-                    change(&mut fs, 0);
-                    let gen = p.last_manifest().generation;
-                    let q = NodeLease::start(store.clone(), &root, "q", by_hand()).unwrap();
-                    if matches!(next, SameNodeAfterStop) {
-                        // Its last heartbeat then says `guarded`.
-                        std::thread::sleep(policy().takeover_wait());
-                    }
-                    lease.round();
-                    let open =
-                        open_volume_as(store.clone(), &root, "v", "q", q.session(), Some(gen));
-                    drop(open.unwrap());
-                    assert!(p.serving());
-                    let mut again = None;
-                    let node = match next {
-                        SameNode => "q",
-                        SameNodeAfterStop => {
-                            q.stop().unwrap();
-                            "q"
-                        }
-                        AfterStop => {
-                            q.stop().unwrap();
-                            "r"
-                        }
-                        AfterRestart => {
-                            let l = NodeLease::start(store.clone(), &root, "q", policy());
-                            again = Some(l.unwrap());
-                            "r"
-                        }
-                        AfterCrash => "r",
-                    };
-                    let ((fs, sink, why), _lease) = taker(store, &root, node).after(&p);
-                    let want = match next {
-                        SameNode | SameNodeAfterStop | AfterRestart => Free::Replaced,
-                        AfterStop => Free::Stopped,
-                        AfterCrash => Free::Stale,
-                    };
-                    assert_eq!(why, want, "{next:?}");
-                    assert!(sink.serving());
-                    assert!(fs.lookup(ROOT_INO, b"f0").unwrap().is_some());
-                    drop(again);
-                });
+                s.spawn(move || unless_slow(&root, |root| attempt(store, root, next)));
             }
         });
     });
@@ -873,10 +931,9 @@ fn an_earlier_owner_is_known_by_its_session() {
         let (mut fs, p, _) = acquire(&store, root, &lease);
         change(&mut fs, 0);
         std::thread::sleep(policy().takeover_wait());
-        lease.round();
-        assert!(p.serving() && beat_of(&store, root, "p").guarded);
+        assert!(confirms(&lease, &p) && beat_of(&store, root, "p").guarded);
         drop(open_volume_as(store.clone(), root, "v", "p", 1, None).unwrap());
-        taker(&store, root, "q").after(&p);
+        taker(&store, root, "q", &p).wait();
     });
 }
 

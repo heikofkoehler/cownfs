@@ -113,7 +113,7 @@ filesystem state is write-once.
 <root>/vol/<volume>/copy/<epoch>/<gen>-<segment>-<n>   compacted copy
 <root>/vol/<volume>/pins/<node>               lowest generation a reader uses
 <root>/cluster/nodes/<node>                   heartbeat
-<root>/cluster/members                        live nodes and their addresses
+<root>/cluster/members                        live nodes
 ```
 
 Only pins, heartbeats and the table of nodes are overwritten; they hold no
@@ -226,6 +226,9 @@ at `/NAME` in the shared root.
 - **Flags**: a cluster node refuses flags it does not support, such as
   `--snapshot-policy`, `--quota` and `--max-clients`, and exits with status 2.
   Give every node the same `--export` rules and limits.
+- **Names**: a referral names the owner by the address that its node id
+  resolves to on the node that refers the client. So every node id must resolve
+  on every other node, to an address that clients can reach.
 
 ```sh
 churnfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a
@@ -525,7 +528,8 @@ Release build on a virtual disk, file backend
   and on-disk format),
   [shared-object-design.md](docs/shared-object-design.md),
   [garbage-collection.md](docs/garbage-collection.md),
-  [snapshot-schedules.md](docs/snapshot-schedules.md) and
+  [snapshot-schedules.md](docs/snapshot-schedules.md),
+  [metrics.md](docs/metrics.md) and
   [federation-readiness-plan.md](docs/federation-readiness-plan.md).
 
 ---

@@ -46,7 +46,8 @@ byte-range locks and leases. The server checks the owner, group and mode bits
 of each file for the calling user, and `--export` rules decide which clients
 may connect. A file can be up to 1 PiB; requests for more get `NFS4ERR_FBIG`.
 Metrics, `/healthz` and the admin calls that move volumes are on a
-separate port, 127.0.0.1 by default.
+separate port, 127.0.0.1 by default. [metrics.md](metrics.md) lists the metrics
+and what to watch.
 
 Limits protect the server from its clients. All but the number of connections
 are off unless a flag sets them, and all work with `--cluster`:
@@ -62,7 +63,8 @@ are off unless a flag sets them, and all work with `--cluster`:
 
 All connections and mounts of a host share the limits of its address. A lone
 RENEW is never delayed, because the Linux client takes any error on it for a
-lost lease. `/metrics` counts what each limit refuses.
+lost lease. `/metrics` counts what each limit refuses, except records that are
+too large.
 
 Each connection remembers its last replies (up to 32, and 256 KiB unless the
 newest alone is larger), so that a request sent twice does not run twice.
@@ -141,10 +143,18 @@ A node serves the volume it owns directly. For any other volume it answers
 follows this by itself. Data never passes through a second node.
 
 A node finds the owner when a client asks for the volume: it reads the volume's
-newest manifest, which names the owner, and takes that node's address from the
+newest manifest, which names the owner, and checks that this node is in the
 **table of nodes** (`cluster/members`). It remembers the owner for 5 s. The
 controller writes the table, only when it changes; every node asks once per
 heartbeat interval whether it did.
+
+The table names nodes, not addresses. The node that refers a client looks up
+the owner's name itself and never its own, because a machine's own name often
+leads to an address that only it can reach, such as 127.0.1.1. So the name of
+every node must resolve on every other node to an address that clients reach.
+A node looks an address up again when it is asked for and older than 60 s, and
+uses the old one until the answer is there. It looks it up at once when the
+owner has started again.
 
 Every filehandle carries the id of its volume, so any running node can refer a
 client that still holds handles of a volume that has moved. What a node knows
@@ -152,13 +162,14 @@ about other owners is only a hint: if it is out of date, the node it names
 refers the client again. The rules for ownership below never look at it.
 
 A client is told to try again (`NFS4ERR_DELAY`) if the owner is not in the
-table, because it never started, stopped or is dead, or if the store does not
-answer within a second. A node whose name does not resolve is not in the table
-either; an address once found stays in use while the name service fails. A
-crashed node stays in the table until the controller declares it dead, 15 s
-after its last heartbeat; until then clients are still sent to it. Time in
-which the controller could not reach the store does not count, so an outage of
-the store moves no volume.
+table, because it never started, stopped or is dead, if its name does not
+resolve, or if the store and the name service do not answer within a second. An
+address once found stays in use while the name service fails or hangs, until
+the owner starts again. (A node with only IPv6 addresses must listen on IPv6,
+for example on `[::]:2049`.) A crashed node stays in the table until the
+controller declares it dead, 15 s after its last heartbeat; until then clients
+are still sent to it. Time in which the controller could not reach the store
+does not count, so an outage of the store moves no volume.
 
 ### Who a node is
 
@@ -256,7 +267,7 @@ waits a minute and the others go on.
 <root>/cluster/ns/<gen>          junction table           write-once log
 <root>/cluster/ctl/<gen>         controller, assignments  write-once log
 <root>/cluster/nodes/<node>      heartbeat                overwritten
-<root>/cluster/members           live nodes, addresses    overwritten by the controller
+<root>/cluster/members           live nodes               overwritten by the controller
 <root>/vol/<volume>/manifest/…   commits and ownership    write-once log
 <root>/vol/<volume>/seg/…        data                     write-once
 <root>/vol/<volume>/copy/…       compacted data           write-once

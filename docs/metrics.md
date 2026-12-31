@@ -1,0 +1,124 @@
+# Metrics
+
+`GET /metrics` on the admin port (127.0.0.1, NFS port + 1000, or
+`--admin-addr`) returns the numbers of one server process in the Prometheus
+text format. Reading them sends no request to the object store and does not
+wait for a filesystem, so it also works during an outage. Series that are still
+zero are left out for NFS operations and store calls. All counters start at
+zero with the process, those of a volume when the node takes the volume over.
+
+## Object store
+
+`uri.rs` wraps every connection to the bucket in a counter
+(`crates/churnfs-object/src/metered.rs`).
+
+| Name | Type | Labels | For |
+|---|---|---|---|
+| `churnfs_s3_calls_total` | counter | `handle`, `op`, `kind`, `result` | requests per round, requests for manifests and table pages; readiness plan 3.28, 4.17, 5.22 |
+| `churnfs_s3_bytes_total` | counter | `direction`, `kind` | manifest and table bytes per commit; 3.17, 5.13, 5.22 |
+| `churnfs_s3_call_seconds` | histogram | `handle`, `op`, `le` | a slow store; 3.28 |
+
+- `handle`: `liveness` is the connection for heartbeats and ownership checks,
+  which never repeats a request; `data` is everything else.
+- `op`: `put_create`, `put`, `put_if_match`, `get`, `get_range`, `head`,
+  `list`, `delete`, `delete_many`.
+- `kind`: what the key names: `manifest`, `segment`, `copy`, `page`, `pack`,
+  `pin`, `state`, `heartbeat`, `members`, `namespace`, `control`, `other`.
+  `page` and `pack` stay at zero until volumes have a paged segment table and
+  packs.
+- `result`: `refused` is a conditional write that found another object. That is
+  a normal answer. A read of a missing object is `ok`.
+- `direction`: `up` is object content sent, also by calls that were refused or
+  failed; `down` is object content received. Keys, headers and listings are not
+  in it.
+
+What is not in these numbers:
+
+- One call can be more than one request: a listing takes one per 1,000 keys, a
+  `delete_many` one per 1,000 keys, and with `CHURNFS_S3_CONDITIONAL=0` a
+  `put_create` is a HEAD and a PUT. Requests that the S3 client repeats, for
+  example after `503 SlowDown`, show only as a longer call or, in the end, as an
+  error.
+- With `CHURNFS_ETCD` the manifests, the namespace and the controller log do
+  not go to the bucket. Their requests and bytes are not counted.
+  `churnfs_volume_manifest_bytes` is right there too.
+
+## Volumes
+
+One series per object volume this node owns. They end when the volume is moved
+away. Image files and read replicas have none.
+
+| Name | Type | For |
+|---|---|---|
+| `churnfs_volume_generation` | gauge | progress of a volume |
+| `churnfs_volume_commits_total` | counter | commits per second; 3.28 |
+| `churnfs_volume_commit_errors_total` | counter | attempts that failed at the upload or at the manifest: alert |
+| `churnfs_volume_manifest_bytes` | gauge | the manifest must stay small; 3.18 |
+| `churnfs_volume_live_segments`, `churnfs_volume_overrides` | gauge | size of the volume, effect of compaction; 5.5 |
+| `churnfs_volume_dead_segments` | gauge | segments without live blocks that wait for the GC delay or a reader's pin; 3.18 |
+| `churnfs_volume_deletes_pending` | gauge | objects on the deletion list and not yet deleted: space that does not come back; 3.18 |
+| `churnfs_volume_uploads_pending`, `churnfs_volume_buffered_bytes` | gauge | what waits in memory during an outage; 3.28 |
+| `churnfs_volume_seconds_since_commit` | gauge | an idle volume, or one that cannot commit (compare the errors) |
+| `churnfs_volume_seconds_since_confirmed` | gauge | time since the node last confirmed that it owns the volume. At `--stale-ms` (default 10 s) it stops serving; 4.17. Missing without that limit |
+| `churnfs_volume_serving` | gauge | 1 while requests are answered, 0 while clients are told to wait |
+| `churnfs_gc_runs_total` | counter | housekeeping passes |
+| `churnfs_gc_errors_total` | counter | failed steps, by `step`: `orphans`, `trim`, `pins`, `compact`, `delete` (one per object). Each is tried again, and printed at most once a minute |
+
+## Server
+
+| Name | Type | Labels | For |
+|---|---|---|---|
+| `churnfs_op_total`, `churnfs_op_errors`, `churnfs_op_latency_us` | counter | `op` | NFS operations, failed ones, and their time in microseconds. Requests that a limit refused are not in them |
+| `churnfs_connections` | gauge | | open NFS connections |
+| `churnfs_connections_refused_total` | counter | | connections over the limit |
+| `churnfs_throttled_total` | counter | `limit` | requests that a limit refused |
+| `churnfs_uptime_seconds` | gauge | | restarts |
+
+Labels never hold a key, a client, a node or the text of an error, so the number
+of series is bounded: at most 648 for `churnfs_s3_calls_total` (about 40 in
+practice), 234 for the histogram and 19 per volume.
+
+## Formulas
+
+Requests per round of an idle node, without the uploads of commits. A node
+writes one heartbeat per round:
+
+```promql
+sum by (instance) (
+  increase(churnfs_s3_calls_total{kind!~"manifest|segment|copy|page|pack"}[10m])
+  or increase(churnfs_s3_calls_total{kind="manifest",op!="put_create"}[10m]) )
+/ sum by (instance) (
+  increase(churnfs_s3_calls_total{kind="heartbeat",op=~"put|put_if_match",result="ok"}[10m]) )
+```
+
+On a node in use the reading and trimming of manifests and the pins of readers
+are in it too.
+
+Commits per second, and manifest bytes per commit:
+
+```promql
+rate(churnfs_volume_commits_total[5m])
+sum by (instance) (increase(churnfs_s3_bytes_total{direction="up",kind="manifest"}[1h]))
+/ sum by (instance) (increase(churnfs_volume_commits_total[1h]))
+```
+
+Changes per commit, over all volumes of a node. OPEN counts whether or not it
+creates a file, and snapshots made by the scheduler are not in it:
+
+```promql
+( sum by (instance) (increase(churnfs_op_total{op=~"WRITE|CREATE|OPEN|REMOVE|RENAME|LINK|SETATTR"}[1h]))
+  - sum by (instance) (increase(churnfs_op_errors{op=~"WRITE|CREATE|OPEN|REMOVE|RENAME|LINK|SETATTR"}[1h])) )
+/ sum by (instance) (increase(churnfs_volume_commits_total[1h]))
+```
+
+## Alerts
+
+1. `churnfs_volume_seconds_since_confirmed` is above half of `--stale-ms`: soon
+   the volume is not served any more.
+2. `churnfs_volume_commit_errors_total` keeps rising for a minute: clients get
+   no confirmation of their writes.
+3. More than 5% of `churnfs_s3_calls_total` have `result="error"` for 5 minutes.
+4. `churnfs_volume_dead_segments` or `churnfs_volume_deletes_pending` grows for
+   an hour while `churnfs_gc_errors_total` rises: space does not come back.
+5. `churnfs_connections_refused_total` or `churnfs_throttled_total` rises: a
+   limit is too low, or a client does too much.

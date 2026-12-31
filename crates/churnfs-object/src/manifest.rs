@@ -27,6 +27,7 @@
 //! Other unknown sections are skipped.
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
@@ -935,11 +936,21 @@ impl From<io::Error> for CommitError {
 /// The manifest log of one volume: typed access over a [`CasLog`].
 pub struct ManifestLog {
     log: Box<dyn CasLog>,
+    /// Size of the last manifest appended here, for the metrics.
+    appended: AtomicU64,
 }
 
 impl ManifestLog {
     pub fn new(log: Box<dyn CasLog>) -> Self {
-        Self { log }
+        Self {
+            log,
+            appended: AtomicU64::new(0),
+        }
+    }
+
+    /// Size in bytes of the last manifest this node put in the log.
+    pub(crate) fn appended_bytes(&self) -> u64 {
+        self.appended.load(Relaxed)
     }
 
     /// [`ManifestLog::in_bucket`] for checks that need an answer in time:
@@ -1094,7 +1105,10 @@ impl ManifestLog {
         m.validate().map_err(|e| CommitError::Io(bad(&e)))?;
         let bytes = m.try_encode()?;
         match self.log.append_tagged(m.generation, &bytes) {
-            Ok(tag) => Ok(tag),
+            Ok(tag) => {
+                self.appended.store(bytes.len() as u64, Relaxed);
+                Ok(tag)
+            }
             Err(CasError::Exists) => Err(CommitError::Fenced),
             Err(CasError::Io(e)) => Err(CommitError::Io(e)),
         }
