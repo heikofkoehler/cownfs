@@ -33,6 +33,7 @@ const DQUOT: u32 = 69;
 const NOBODY: u32 = 65534;
 
 /// A second NFS port of `srv`, under export rules. Drop its clients first.
+/// The first `concurrent` one that is dropped stops `srv` and all its ports.
 struct Port {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -136,15 +137,17 @@ fn call(c: &mut NfsClient, srv: &TestServer, ino: u64, op: impl FnOnce(&mut Ops)
 
 #[test]
 fn only_listed_addresses_may_connect() {
-    let srv = spawn_concurrent_server(1024);
     for concurrent in [true, false] {
+        let srv = spawn_concurrent_server(1024);
         let port = |rules: &[&str]| Port::on(listen("127.0.0.1").unwrap(), &srv, rules, concurrent);
         let others = port(&["10.0.0.0/8", "::/0"]);
         for _ in 0..3 {
             assert!(!answers(others.addr), "concurrent: {concurrent}");
         }
-        assert!(answers(port(&["10.0.0.0/8", "127.0.0.1/32"]).addr));
-        assert!(answers(port(&[]).addr));
+        let listed = port(&["10.0.0.0/8", "127.0.0.1/32"]);
+        assert!(answers(listed.addr));
+        let all = port(&[]);
+        assert!(answers(all.addr));
     }
 }
 
@@ -276,19 +279,19 @@ fn a_read_only_client_reads_and_changes_nothing() {
 
 #[test]
 fn squashed_root_is_nobody() {
-    let srv = spawn_concurrent_server(1024);
-    srv.shared
-        .slot()
-        .fs
-        .write()
-        .unwrap()
-        .set_quota(NOBODY, 10)
-        .unwrap();
-    let secret = file(&srv, "secret", 0o600, 0, 0);
-    let group = file(&srv, "group", 0o640, 0, 0);
-    let user = file(&srv, "user", 0o640, 1000, 3000);
-
     for (n, squash) in [(0, true), (1, false)] {
+        let srv = spawn_concurrent_server(1024);
+        srv.shared
+            .slot()
+            .fs
+            .write()
+            .unwrap()
+            .set_quota(NOBODY, 10)
+            .unwrap();
+        let secret = file(&srv, "secret", 0o600, 0, 0);
+        let group = file(&srv, "group", 0o640, 0, 0);
+        let user = file(&srv, "user", 0o640, 1000, 3000);
+
         let rule = ["127.0.0.1/32,no_root_squash", "127.0.0.1/32,root_squash"][squash as usize];
         let port = Port::new(&srv, &[rule]);
         let mut c = NfsClient::connect(&port.addr);

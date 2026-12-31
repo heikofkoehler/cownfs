@@ -3,9 +3,10 @@
 
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -162,11 +163,26 @@ pub fn connections_that_fit(wanted: usize, files: u64) -> usize {
     }
 }
 
-/// The connections of a server, for its limit and the metrics.
-#[derive(Default)]
+/// The connections of a server, for its limit, the metrics and the stop.
 pub struct ConnStats {
     active: AtomicUsize,
     refused: AtomicU64,
+    /// See [`Self::drain`].
+    draining: AtomicBool,
+    /// [`Self::drain`] shuts down the first end. Every connection that waits
+    /// for a request also waits for the second one.
+    wake: (UnixStream, UnixStream),
+}
+
+impl Default for ConnStats {
+    fn default() -> Self {
+        ConnStats {
+            active: AtomicUsize::new(0),
+            refused: AtomicU64::new(0),
+            draining: AtomicBool::new(false),
+            wake: UnixStream::pair().expect("two descriptors"),
+        }
+    }
 }
 
 impl ConnStats {
@@ -186,6 +202,44 @@ impl ConnStats {
         let before = self.active.fetch_add(1, Ordering::Relaxed);
         let place = ConnPlace(Arc::clone(self));
         (max == 0 || before < max).then_some(place)
+    }
+
+    /// End all connections, for good: those that wait for a request at once,
+    /// the others when they have sent the reply to the one they run. The
+    /// sockets are left alone here: a shut down one would look to
+    /// [`peer_gone`] as if the client had closed it.
+    fn drain(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+        let _ = self.wake.0.shutdown(Shutdown::Both);
+    }
+
+    fn draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Wait until `stream` has something to read, or its end. False: the
+    /// server stops, and what comes now is not run any more.
+    fn wait(&self, stream: &TcpStream, limit: Option<Duration>) -> std::io::Result<bool> {
+        let limit = limit.map_or(-1, |d| d.as_millis().try_into().unwrap_or(libc::c_int::MAX));
+        let fd = |fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let mut fds = [fd(stream.as_raw_fd()), fd(self.wake.1.as_raw_fd())];
+            // SAFETY: two valid pollfds.
+            match unsafe { libc::poll(fds.as_mut_ptr(), 2, limit) } {
+                0 => return Err(ErrorKind::TimedOut.into()),
+                n if n > 0 => return Ok(!self.draining()),
+                _ => {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() != ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -252,7 +306,12 @@ fn serve_connection(
     session.peer = Some(stream.as_raw_fd());
     let mut buf = [0u8; 64 * 1024];
     let debug_rpc = std::env::var("CHURNFS_DEBUG_RPC").is_ok();
+    let idle_limit = stream.read_timeout()?;
     loop {
+        if !shared.connections.wait(&stream, idle_limit)? {
+            hang_up(&mut stream);
+            return Ok(());
+        }
         let n = stream.read(&mut buf)?;
         if n == 0 {
             return Ok(());
@@ -273,6 +332,30 @@ fn serve_connection(
                 return Ok(());
             }
             stream.write_all(&reply)?;
+            if shared.connections.draining() {
+                hang_up(&mut stream);
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// End a connection that may have requests under way, which are not run. They
+/// are read all the same: closing a socket with unread data resets the
+/// connection, and that can destroy the last reply on its way.
+fn hang_up(stream: &mut TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let end = Instant::now() + Duration::from_secs(1);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
+        match stream.read(&mut buf) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
         }
     }
 }
@@ -520,9 +603,9 @@ pub fn serve_listener_until(
 
 /// Run the server on an already-bound `listener`, spawning one thread per
 /// connection. Filesystem and NFSv4 state are shared across connections.
-/// Handles SIGTERM/SIGINT gracefully: stops accepting, drains connections
-/// (30s timeout), commits (30s timeout), then returns. An error says that
-/// changes were lost.
+/// Handles SIGTERM/SIGINT gracefully: stops accepting, ends the connections,
+/// commits, then returns ([`Shared::drain_limit`],
+/// [`Shared::last_commit_limit`]). After an error, changes may be lost.
 pub fn serve_concurrent(listener: TcpListener, shared: Shared) -> Result<(), ServerError> {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     serve_concurrent_until(listener, shared, stop)
@@ -531,7 +614,8 @@ pub fn serve_concurrent(listener: TcpListener, shared: Shared) -> Result<(), Ser
 /// [`serve_concurrent`] that also shuts down (drain, commit, return) once
 /// `stop` is set, e.g. by an embedding application or a test harness.
 /// On return, this function and its connection threads hold no `Shared`
-/// clone.
+/// clone. The stop is one of `shared` and all its clones, for good: another
+/// server on one of them serves no volume any more.
 pub fn serve_concurrent_until(
     listener: TcpListener,
     shared: Shared,
@@ -561,7 +645,7 @@ pub fn serve_concurrent_until(
     }
 
     let mut refusals = LogRate::default();
-    accept_until(&listener, &shutdown, |s| {
+    let accepted = accept_until(&listener, &shutdown, |s| {
         // A refused client gets no thread and does not count.
         let Some(export) = admit(&s, &shared) else {
             return;
@@ -594,30 +678,43 @@ pub fn serve_concurrent_until(
             let fields = [("why", &*why), ("since_last_line", &*n)];
             crate::log::warn("connection refused", &fields);
         }
-    })?;
-    eprintln!("shutdown requested, draining...");
+    });
+    match &accepted {
+        Ok(()) => eprintln!("shutdown requested, draining..."),
+        // What was confirmed must be stored all the same.
+        Err(e) => eprintln!("cannot accept connections any more: {e:?}; draining..."),
+    }
+    if let Some(f) = &shared.on_stop {
+        f();
+    }
 
-    // Drain active connections (30s timeout).
-    let start = std::time::Instant::now();
+    shared.connections.drain();
+    let start = Instant::now();
     while shared.connections.active() > 0 {
-        if start.elapsed().as_secs() > 30 {
+        if start.elapsed() > shared.drain_limit {
             eprintln!("shutdown: timeout waiting for connections");
             break;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(10));
     }
 
+    // Before the last commit: a request that still runs may change something
+    // after it, and must not confirm that (`Session::check_owner`).
+    let slots = shared.slots.stop();
     // What still waits for the store gives up, and lets go of its locks.
     shared.state.health().stop();
     // Commit before exiting (a read-only server has nothing to commit).
     if !shared.read_only.load(Ordering::Relaxed) {
         let end = Instant::now() + shared.last_commit_limit;
         // All at once: a volume that hangs must not take the time of others.
-        let slots = shared.slots.all().into_iter();
-        let commits: Vec<_> = slots.map(|slot| start_last_commit(slot, end)).collect();
+        let commits: Vec<_> = slots
+            .into_iter()
+            .map(|slot| start_last_commit(slot, end))
+            .collect();
         let ends = commits.iter().map(|c| end_last_commit(c, end));
         ends.fold(Ok(()), Result::and)?;
     }
+    accepted?;
     eprintln!("shutdown complete");
     Ok(())
 }

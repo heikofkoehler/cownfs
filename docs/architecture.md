@@ -162,9 +162,7 @@ A wait has no time limit of its own. It ends without the change when
 - the client closes the connection: the thread of a waiting WRITE or COMMIT ends
   within about a second. One that waits inside another change, or for the lock,
   goes on until the store answers;
-- the server stops. Requests have 30 s to end, the last commit another 30 s. If
-  the store does not answer by then, the server logs that uncommitted changes
-  are lost and exits with status 1.
+- the server stops, see [below](#stopping-a-server).
 
 A waiting request occupies the thread of its connection, so at most as many wait
 as there may be connections.
@@ -188,6 +186,28 @@ knows. A WRITE or COMMIT that is stored is always confirmed.
 `NFS4ERR_DELAY` and the client repeats it at the new owner. An open or a lock
 that was made too late to be handed over is not confirmed: the connection is
 closed.
+
+### Stopping a server
+
+On SIGTERM or SIGINT, or if it cannot accept connections any more, a server
+
+1. accepts no more connections; a cluster node takes no more part in moves and
+   takeovers;
+2. closes every connection that waits for a request, and each of the others after
+   the reply to the request it runs. Requests that have arrived but not begun are
+   not run. This may take 30 s, but only a request that hangs needs that long;
+3. stops confirming changes, except those that are durable already;
+4. makes the last commit, for which it has another 30 s;
+5. writes a last heartbeat that says `stopped`, so that the next owner need not
+   wait, and exits with status 0.
+
+So every change that a client was told of is in the last commit. If that commit
+fails, the server logs that what was not committed is lost and exits with status 1,
+without the last heartbeat: a taker then waits as after a crash. A listener that
+broke also gives status 1 and no last heartbeat, after a last commit. A
+client that got no reply sends its request again to the next server, which may
+answer a repeated CREATE or REMOVE with an error, because it does not know the
+first one.
 
 ## Global namespace
 

@@ -146,7 +146,9 @@ impl Session {
             // or `Fs::check_writable` refused it. Opens and locks are copied
             // for the new owner once the gate is closed: what came later is
             // not in there.
-            self.close |= fenced || slot.unconfirmed() || (locks && !slot.serving());
+            // Nor is what came after the last commit of a server that stops.
+            self.close |=
+                fenced || slot.unconfirmed() || slot.stopping() || (locks && !slot.serving());
         }
     }
 

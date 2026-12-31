@@ -40,6 +40,8 @@ pub struct VolumeSlot {
     volume: Option<Arc<ObjectVolume>>,
     /// The gate was closed by hand (a move, or the volume is gone).
     closed: AtomicBool,
+    /// See [`Self::begin_stop`].
+    stopping: AtomicBool,
     /// Txg sync interval, shared by all slots of the process.
     pub(crate) txg_interval_ms: Arc<AtomicU64>,
     /// The commit that the background thread tries now.
@@ -76,6 +78,7 @@ impl VolumeSlot {
             verifier,
             volume,
             closed: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             txg_interval_ms,
             commit: Mutex::default(),
         }
@@ -103,9 +106,24 @@ impl VolumeSlot {
 
     /// May requests for this volume be answered now? False while an object
     /// volume cannot confirm that it is still owned here (stale-read bound).
-    /// Clients get NFS4ERR_DELAY meanwhile.
+    /// Clients get NFS4ERR_DELAY meanwhile. False too once the server stops.
     pub fn serving(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst) && self.volume.as_ref().is_none_or(|v| v.serving())
+        !self.closed.load(Ordering::SeqCst)
+            && !self.stopping()
+            && self.volume.as_ref().is_none_or(|v| v.serving())
+    }
+
+    /// The last commit comes next, so no change may be confirmed any more
+    /// unless it is durable. Unlike [`Self::close_gate`], this is never taken
+    /// back. A request changes the volume under the lock of `fs` and looks at
+    /// this afterwards. If it is not set by then, the last commit, which takes
+    /// the lock later, contains the change.
+    fn begin_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
     }
 
     /// See [`ObjectVolume::unconfirmed`].
@@ -160,46 +178,64 @@ impl VolumeSlot {
 /// The volumes this process serves, by uuid.
 #[derive(Default)]
 pub struct Slots {
-    by_uuid: RwLock<HashMap<[u8; 16], Arc<VolumeSlot>>>,
+    table: RwLock<Table>,
+}
+
+#[derive(Default)]
+struct Table {
+    by_uuid: HashMap<[u8; 16], Arc<VolumeSlot>>,
+    /// See [`Slots::stop`].
+    stopped: bool,
 }
 
 impl Slots {
     pub fn get(&self, uuid: &[u8; 16]) -> Option<Arc<VolumeSlot>> {
-        self.by_uuid.read().unwrap().get(uuid).cloned()
+        self.table.read().unwrap().by_uuid.get(uuid).cloned()
     }
 
     /// The single slot; None if there is none (or more than one).
     pub fn only(&self) -> Option<Arc<VolumeSlot>> {
-        let map = self.by_uuid.read().unwrap();
-        let mut slots = map.values();
+        let table = self.table.read().unwrap();
+        let mut slots = table.by_uuid.values();
         slots.next().filter(|_| slots.next().is_none()).cloned()
     }
 
     pub fn all(&self) -> Vec<Arc<VolumeSlot>> {
-        self.by_uuid.read().unwrap().values().cloned().collect()
+        let table = self.table.read().unwrap();
+        table.by_uuid.values().cloned().collect()
+    }
+
+    /// The server stops: begin that in every slot, and take no new one.
+    /// Returns the slots, which stay in the table.
+    pub fn stop(&self) -> Vec<Arc<VolumeSlot>> {
+        let mut table = self.table.write().unwrap();
+        table.stopped = true;
+        table.by_uuid.values().for_each(|s| s.begin_stop());
+        table.by_uuid.values().cloned().collect()
     }
 
     /// Serve `slot`. Gives it back if another one is there: a process
-    /// serves one volume for now.
+    /// serves one volume for now. Also after [`Self::stop`].
     pub fn insert(&self, slot: Arc<VolumeSlot>) -> Result<(), Arc<VolumeSlot>> {
-        let mut map = self.by_uuid.write().unwrap();
-        if !map.is_empty() {
+        let mut table = self.table.write().unwrap();
+        if table.stopped || !table.by_uuid.is_empty() {
             return Err(slot);
         }
-        map.insert(slot.uuid, slot);
+        table.by_uuid.insert(slot.uuid, slot);
         Ok(())
     }
 
     /// No new request reaches the slot after this. Those that hold it
     /// finish; close its gate first to stop them at their next operation.
     pub fn remove(&self, uuid: &[u8; 16]) -> Option<Arc<VolumeSlot>> {
-        self.by_uuid.write().unwrap().remove(uuid)
+        self.table.write().unwrap().by_uuid.remove(uuid)
     }
 
     /// [`Self::insert`] without the limit.
     #[cfg(test)]
     pub(crate) fn insert_another(&self, slot: Arc<VolumeSlot>) {
-        self.by_uuid.write().unwrap().insert(slot.uuid, slot);
+        let mut table = self.table.write().unwrap();
+        table.by_uuid.insert(slot.uuid, slot);
     }
 }
 
@@ -252,6 +288,24 @@ mod tests {
         assert_ne!(a.verifier(), [0; 8]);
         assert_ne!(a.key(7), b.key(7));
         assert_eq!(a.key(7), a.key(7));
+    }
+
+    #[test]
+    fn a_stop_is_never_taken_back() {
+        let slots = Slots::default();
+        let (a, b) = (slot(), slot());
+        assert!(slots.insert(Arc::clone(&a)).is_ok());
+        let stopped = slots.stop();
+        assert!(stopped.len() == 1 && Arc::ptr_eq(&stopped[0], &a));
+        assert!(!a.serving());
+        // As after a move that failed.
+        a.close_gate();
+        a.open_gate();
+        assert!(!a.serving());
+        // Nor does a takeover that ends late put a volume in.
+        slots.remove(&a.uuid());
+        let back = slots.insert(Arc::clone(&b)).err().expect("no slot");
+        assert!(Arc::ptr_eq(&back, &b) && slots.all().is_empty());
     }
 
     /// Neither a slow commit nor a pause between two is an outage.
