@@ -23,6 +23,9 @@
 #   run-client.sh users            the same operations by several users on ext4
 #                                  and on churnfs give the same results
 #                                  (users-matrix.sh, users-differences.txt)
+#   run-client.sh nconnect         mount with nconnect=4, write and read four
+#                                  files at the same time, print how many
+#                                  connections the kernel opened
 #   run-client.sh exports <admin|denied|squash|ro>  what a client may do under
 #                                  the --export rule for its address; admin
 #                                  first, the others use its files
@@ -47,6 +50,7 @@ OPTS="vers=4.0,proto=tcp,port=${PORT},hard,timeo=50,retrans=3${MOUNT_OPTS:+,$MOU
 case "${1:-}" in
   poke|ledger|probe-stale) OPTS="${OPTS/hard/soft}"; OPTS="${OPTS/timeo=50/timeo=20}"
                            OPTS="${OPTS/retrans=3/retrans=1}" ;;
+  nconnect) OPTS="$OPTS,nconnect=4" ;;
 esac
 MNT=/mnt/churnfs
 BASE="$MNT${CHURNFS_SUBDIR:+/$CHURNFS_SUBDIR}"
@@ -141,6 +145,41 @@ run_fio() {
     --rw=randwrite --ioengine=psync --numjobs=2 \
     --verify=crc32c --verify_fatal=1 --do_verify=1 --group_reporting --output=/tmp/fio.out
   tail -n 15 /tmp/fio.out
+  rm -rf "$D"
+}
+
+# Connections of this container to an NFS port (2049 is 0801).
+connections() {
+  awk '$4 == "01" && $3 ~ /:0801$/' /proc/net/tcp /proc/net/tcp6 | wc -l
+}
+# Wait for the given processes; MOST is the largest number of connections
+# seen meanwhile.
+wait_and_count() {
+  local rc=0 n p
+  for p in "$@"; do
+    while kill -0 "$p" 2>/dev/null; do
+      n=$(connections); (( n > MOST )) && MOST=$n
+      sleep 0.05
+    done
+    wait "$p" || rc=1
+  done
+  return $rc
+}
+# The number of connections is an observation; only an I/O error or wrong
+# data fails.
+nconnect() {
+  local D="$BASE/nconnect-$NAME" i pids=()
+  MOST=0
+  mkdir -p "$D"
+  for i in 1 2 3 4; do dd if=/dev/urandom of=/tmp/nc$i bs=1M count=32 status=none; done
+  for i in 1 2 3 4; do dd if=/tmp/nc$i of="$D/f$i" bs=1M conv=fsync status=none & pids+=($!); done
+  check "four writers" wait_and_count "${pids[@]}"
+  remount
+  pids=()
+  for i in 1 2 3 4; do dd if="$D/f$i" bs=1M status=none | cmp - /tmp/nc$i & pids+=($!); done
+  check "four readers get what was written" wait_and_count "${pids[@]}"
+  log "kernel $(uname -r): nconnect=4 opened $MOST connection(s)"
+  log "mount options: $(awk -v m="$MNT" '$2 == m {print $4}' /proc/mounts)"
   rm -rf "$D"
 }
 
@@ -456,6 +495,7 @@ case "${1:-smoke}" in
   ledger) ledger "${2:?tag}" "${3:?secs}" ;;
   ledger-verify) ledger_verify "${2:?tag}" ;;
   users)  users ;;
+  nconnect) nconnect ;;
   exports) case "${2:-}" in
       admin|squash|ro) "exports_$2" ;;
       *) log "unknown role ${2:-}"; exit 2 ;;

@@ -1,12 +1,19 @@
 # Compose-based e2e suite: churnfs server + Linux kernel NFS clients
 # (+ RustFS for the object-storage tests). Driven by e2e/run.sh.
+# COMPOSE_PROJECT_NAME gives a second stack its own names and images.
 name: churnfs-e2e
 
+# Every service has a memory limit, without swap: a leak must fail the run
+# (run.sh watches for kills), not make it slow. README.md has the peaks.
+x-server-memory: &server-memory { mem_limit: 1536m, memswap_limit: 1536m }
+x-small-memory: &small-memory { mem_limit: 512m, memswap_limit: 512m }
+
 x-client: &client
+  <<: *small-memory
   build:
     context: ..
     dockerfile: e2e/client/Dockerfile
-  image: churnfs-e2e-client
+  image: ${COMPOSE_PROJECT_NAME}-client
   privileged: true            # kernel mount(2)
   depends_on:
     churnfs:
@@ -19,11 +26,12 @@ x-client: &client
 
 services:
   churnfs:
+    <<: *server-memory
     build:
       context: ..
       dockerfile: e2e/Dockerfile
       target: server
-    image: churnfs-e2e-server
+    image: ${COMPOSE_PROJECT_NAME}-server
     # The metrics port is mapped to the host below, which does not reach the
     # default address (loopback). Without a token it answers only GET there.
     command: ["--grace-period-secs", "0", "--admin-addr", "0.0.0.0:3049"]
@@ -43,7 +51,8 @@ services:
   # its own keeps every other step at grace 0 and the logs of churnfs whole.
   # No named volume: each new container formats a fresh image.
   churnfs-grace:
-    image: churnfs-e2e-server
+    <<: *server-memory
+    image: ${COMPOSE_PROJECT_NAME}-server
     command: ["--grace-period-secs", "20"]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
@@ -56,7 +65,8 @@ services:
   # own; .13 has no rule. CHURNFS_EXPORT_NET is the way out if the range is
   # taken. run.sh picks the client's address with CHURNFS_CLIENT_ADDR.
   churnfs-export:
-    image: churnfs-e2e-server
+    <<: *server-memory
+    image: ${COMPOSE_PROJECT_NAME}-server
     command: ["--grace-period-secs", "0",
               "--export", "${CHURNFS_EXPORT_NET:-10.213.77}.10/32:rw,no_root_squash",
               "--export", "${CHURNFS_EXPORT_NET:-10.213.77}.11/32:rw,root_squash",
@@ -88,6 +98,7 @@ services:
 
   # --- object storage: RustFS, S3-compatible (profile: object) -------------
   rustfs:
+    <<: *server-memory
     image: rustfs/rustfs:1.0.7       # pinned: conditional-create semantics are what we test
     environment:
       RUSTFS_ACCESS_KEY: minioadmin      # matches the creds e2e.rs uses
@@ -98,16 +109,35 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health || wget -qO- http://127.0.0.1:9000/health"]
       interval: 1s
       retries: 60
-    # Cluster nodes reach the store only as `store` on storenet, so the
-    # runner can cut a node off from the store and not from clients.
+    networks:
+      default: {}
+      storenet: {}
+    profiles: [object, cluster, ns]
+
+  # The way to the store for the cluster and namespace nodes: passes on what
+  # it gets, and slows it down when run.sh adds a toxic. They reach it only
+  # as `store` on storenet, so the runner can cut a node off from the store
+  # and not from clients. The admin port listens on loopback in here: use
+  # `exec toxiproxy /toxiproxy-cli`.
+  toxiproxy:
+    <<: *small-memory
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=127.0.0.1", "-config=/toxiproxy.json"]
+    configs: [{ source: toxiproxy, target: /toxiproxy.json }]
+    depends_on: { rustfs: { condition: service_healthy } }
+    healthcheck:
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 1s
+      retries: 60
     networks:
       default: {}
       storenet: { aliases: [store] }
-    profiles: [object, cluster, ns]
+    profiles: [cluster, ns]
 
   # etcd for the logs (plan phase 5a): the namespace e2e with --etcd
   # keeps every log here and writes segments without conditional PUTs.
   etcd:
+    <<: *server-memory
     image: quay.io/coreos/etcd:v3.5.17
     command: ["etcd", "--listen-client-urls", "http://0.0.0.0:2379",
               "--advertise-client-urls", "http://etcd:2379"]
@@ -121,6 +151,7 @@ services:
     profiles: [object, ns]
 
   rustfs-init:               # create the test bucket (SigV4 via curl, no mc needed)
+    <<: *small-memory
     image: curlimages/curl:8.24.0
     depends_on: { rustfs: { condition: service_healthy } }
     command: ["-fsS", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "minioadmin:minioadmin",
@@ -132,7 +163,8 @@ services:
   # churnfs-obj2 is a second node used only to take the volume over
   # (commit race / fencing step).
   churnfs-obj: &objserver
-    image: churnfs-e2e-server
+    <<: *server-memory
+    image: ${COMPOSE_PROJECT_NAME}-server
     hostname: obj-node-1
     # Short GC delays so the space-reclamation step sees deletions.
     command: ["--grace-period-secs", "0", "--gc-delay-secs", "2"]
@@ -172,11 +204,13 @@ services:
     restart: "no"
 
   object-tests:
+    mem_limit: 4g                # rustc and the linker
+    memswap_limit: 4g
     build:
       context: ..
       dockerfile: e2e/Dockerfile
       target: builder
-    image: churnfs-e2e-builder
+    image: ${COMPOSE_PROJECT_NAME}-builder
     depends_on:
       rustfs-init: { condition: service_completed_successfully }
       etcd: { condition: service_healthy }
@@ -201,11 +235,14 @@ services:
   # wait as standbys until its heartbeat stops (or it hands off).
   # Short timings: heartbeat 0.5 s, T 4 s, margin 2 s.
   node-1: &clusternode
-    image: churnfs-e2e-server
+    <<: *server-memory
+    image: ${COMPOSE_PROJECT_NAME}-server
     hostname: node-1
     command: ["--grace-period-secs", "0", "--gc-delay-secs", "2",
               "--heartbeat-ms", "500", "--stale-ms", "4000", "--stale-margin-ms", "2000"]
-    depends_on: { rustfs-init: { condition: service_completed_successfully } }
+    depends_on:
+      rustfs-init: { condition: service_completed_successfully }
+      toxiproxy: { condition: service_healthy }
     environment:
       CHURNFS_IMAGE: s3://churnfs-test/cluster-${CHURNFS_RUN:-0}/vol1
       CHURNFS_SIZE: ${CHURNFS_SIZE:-1G}
@@ -246,9 +283,11 @@ services:
   # ns-init also runs the one-off tools (fsck, mkfs --split-from): a
   # `compose run` of a node's service would share the node's DNS name.
   ns-init:
-    image: churnfs-e2e-server
+    <<: *server-memory
+    image: ${COMPOSE_PROJECT_NAME}-server
     depends_on:
       rustfs-init: { condition: service_completed_successfully }
+      toxiproxy: { condition: service_healthy }
       etcd: { condition: service_healthy }
     entrypoint: ["/usr/local/bin/ns-init.sh"]
     environment: &nsenv
@@ -256,19 +295,24 @@ services:
       # --etcd: logs in etcd, segments without conditional writes.
       CHURNFS_ETCD: ${CHURNFS_ETCD:-}
       CHURNFS_S3_CONDITIONAL: ${CHURNFS_S3_CONDITIONAL:-1}
-      AWS_ENDPOINT_URL: http://rustfs:9000
+      AWS_ENDPOINT_URL: http://store:9000
       AWS_ACCESS_KEY_ID: minioadmin
       AWS_SECRET_ACCESS_KEY: minioadmin
       AWS_REGION: us-east-1
+    networks: [default, storenet]
     profiles: [ns]
 
   ns-1: &nsnode
-    image: churnfs-e2e-server
+    <<: *server-memory
+    image: ${COMPOSE_PROJECT_NAME}-server
     hostname: ns-1
     command: ["--grace-period-secs", "0", "--gc-delay-secs", "2",
               "--heartbeat-ms", "500", "--stale-ms", "4000", "--stale-margin-ms", "2000"]
     depends_on: { ns-init: { condition: service_completed_successfully } }
     environment: *nsenv
+    # A referral names a node by the address its name has here, which must be
+    # the one on default, where the clients are. The referral steps check it.
+    networks: [default, storenet]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
       interval: 1s
@@ -283,6 +327,22 @@ services:
   ns-3:
     <<: *nsnode
     hostname: ns-3
+
+  # Takes more memory than it may. run.sh starts it once to see that a kill
+  # is noticed.
+  oom-probe:
+    image: debian:bookworm-slim
+    mem_limit: 32m
+    memswap_limit: 32m
+    command: ["bash", "-c", "head -c 256M /dev/zero | tail > /dev/null"]
+    profiles: [client]
+
+# In here and not in a file: a bind mount fails if the VM that runs Docker
+# does not share the checkout's directory.
+configs:
+  toxiproxy:
+    content: |
+      [{"name": "store", "listen": "0.0.0.0:9000", "upstream": "rustfs:9000", "enabled": true}]
 
 networks:
   default: {}
