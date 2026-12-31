@@ -53,6 +53,8 @@ Close the window for stale reads that section 2 of the design describes, with bo
 
 Tests: the order of events in the design, shown to fail on the old code; replay an older heartbeat after a takeover; our generation trimmed and then recreated by a stalled node; 503 on the liveness handle only. Do not make the check per volume parallel: 3.26 removes it before a node owns more than one volume.
 
+From 3.2: open the liveness handle with `uri::connect_with` and set `call_timeout`, the only limit that covers a whole call with its repeats. A write that ran out of time can still arrive later.
+
 ### 3.7 Configurable limits and a bounded reply cache (S)
 
 Fixed limits would be what every test measures. 1,000 streaming connections can pin 32 GiB.
@@ -102,6 +104,8 @@ server/{commit_loop,ops_read,ops_write}.rs, core/txg.rs, object/s3.rs, state.rs 
 Every segment object is listed each minute, even when idle.
 
 object/{volume,gc,keys}.rs. Fixes the key layout that 3.17 and 5.4 use: segments, compacted copies, table pages and packs each have their own prefix per epoch, and all but segments sort by generation. After a takeover, and again after the settling time, list only the part of each older epoch above its last committed segment or generation; the manifest records both. A living owner deletes its own abandoned uploads. fsck offers a full orphan scan on demand for leftovers of a crash in between. No trim, pin or compaction pass without a commit or waiting work. Random spread on timers. Includes 'stop compacting small segments for no gain'. Test: crash after each kind of upload and before the manifest, take over, object gone after the settling time; 3.17, 5.4 and 5.5 extend it.
+
+From 3.2: a key that the reply to a batch delete leaves out is returned as deleted. Only the orphan scan finds it again.
 
 ### 3.15 Junction table: read on change, indexed, stable cookie, extensible format (S)
 
@@ -178,6 +182,8 @@ object/{liveness,volume}.rs, nfs/cluster.rs. Each process writes its own object 
 Every node reads the controller's session once per round and takes over the control log if it stands still. Validate the volume on first sight of its head and again if it changes. Per-volume retry with back-off.
 
 Test: all orders of beat, break, takeover, read and write for one owner and one taker. Move and restart tests rerun. Alone in its wave on these files.
+
+From 3.2: read all beats with one `list_meta`, which returns the ETags. With role credentials a second store handle fetches its own keys; if the role service fails in the last 5 minutes before they expire, beats stop although the old keys still work.
 
 ### 3.27 Metadata changes are durable before the reply (M)
 
