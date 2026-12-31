@@ -107,22 +107,6 @@ jobs:
             ack.log
             ack-server.log
 
-  scale:
-    name: Cluster simulator (50 nodes)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-      - name: Requests of 50 nodes with 50 volumes
-        shell: bash   # sets pipefail: tee must not hide a test failure
-        run: |
-          cargo test -p churnfs-nfs --test scale_cluster idle_requests_50_nodes_50_volumes \
-            -- --ignored --nocapture 2>&1 | tee scale.log
-          grep -q '^running 1 test$' scale.log
-
   chaos:
     name: T7 chaos (1h SIGKILL loop)
     runs-on: ubuntu-latest

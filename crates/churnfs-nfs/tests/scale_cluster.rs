@@ -346,13 +346,10 @@ fn idle_requests_per_node_and_volume() {
     assert_eq!(six - three, 6 * 3);
 }
 
-/// For the nightly run.
+/// Takes about a second in a debug build.
 #[test]
-#[ignore = "50 nodes and 50 volumes"]
 fn idle_requests_50_nodes_50_volumes() {
-    let t0 = Instant::now();
     check_idle_cost(50, 50);
-    println!("took {:?}", t0.elapsed());
 }
 
 /// The target. False today: item 3.26 (one lease per node) makes it true and
