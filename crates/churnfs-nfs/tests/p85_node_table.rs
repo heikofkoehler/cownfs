@@ -1,6 +1,6 @@
 //! The table of nodes and the look-up of an owner when a client asks: what
 //! clients see while the table or a remembered owner is out of date, while
-//! the store hangs, and that a takeover does not hold up a node's rounds.
+//! the store or the name service hangs, which address they get, and that a takeover does not hold up a node's rounds.
 //!
 //! In-process nodes on one memory store; the test drives their rounds. Every
 //! node has its own way to the store ([`Gate`]).
@@ -106,6 +106,11 @@ impl Bucket for Gate {
     }
 }
 
+/// How the name of a node resolves, unless a test says otherwise.
+fn address(node: &str) -> String {
+    format!("addr-{node}")
+}
+
 struct Node {
     gate: Arc<Gate>,
     addr: SocketAddr,
@@ -126,7 +131,18 @@ fn policy(stale_after: Duration) -> LivenessPolicy {
 impl Node {
     fn start(store: &Arc<MemObjectStore>, name: &str, stale_after: Duration) -> Node {
         let gate = Gate::new(store);
-        Self::start_on(gate.clone(), gate, name, stale_after)
+        Self::start_on(gate.clone(), gate, name, stale_after, address)
+    }
+
+    /// `address_of` is how names resolve on this node.
+    fn start_with(
+        store: &Arc<MemObjectStore>,
+        name: &str,
+        address_of: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> Node {
+        let gate = Gate::new(store);
+        let stale_after = Duration::from_secs(20);
+        Self::start_on(gate.clone(), gate, name, stale_after, address_of)
     }
 
     /// `bucket` is the node's store and leads through `gate`.
@@ -135,6 +151,7 @@ impl Node {
         gate: Arc<Gate>,
         name: &str,
         stale_after: Duration,
+        address_of: impl Fn(&str) -> String + Send + Sync + 'static,
     ) -> Node {
         let events = Arc::new(Mutex::new(Vec::new()));
         let ev = Arc::clone(&events);
@@ -146,7 +163,7 @@ impl Node {
             liveness: policy(stale_after),
             gc: None,
             grace: Duration::ZERO,
-            address_of: Arc::new(|n: &str| format!("addr-{n}")),
+            address_of: Arc::new(address_of),
         };
         let mut shared = Shared::new(placeholder_fs());
         let agent = ClusterAgent::new(cfg, &mut shared, move |e| ev.lock().unwrap().push(e))
@@ -213,10 +230,16 @@ fn add_volume(store: &Arc<MemObjectStore>, name: &str) -> [u8; 16] {
 
 /// n1 owns va and is the controller, n2 owns vb, n3 is a spare.
 fn three_nodes(stale_after: Duration) -> (Arc<MemObjectStore>, [Node; 3], [u8; 16]) {
+    three_nodes_with(|store, n| Node::start(store, n, stale_after))
+}
+
+fn three_nodes_with(
+    start: impl Fn(&Arc<MemObjectStore>, &str) -> Node,
+) -> (Arc<MemObjectStore>, [Node; 3], [u8; 16]) {
     let store = Arc::new(MemObjectStore::new());
     let va = add_volume(&store, "a");
     add_volume(&store, "b");
-    let nodes = ["n1", "n2", "n3"].map(|n| Node::start(&store, n, stale_after));
+    let nodes = ["n1", "n2", "n3"].map(|n| start(&store, n));
     let [n1, n2, n3] = &nodes;
     rounds(&[n1, n2, n3], "volumes placed", || {
         n1.owns("va") && n2.owns("vb")
@@ -252,7 +275,84 @@ fn referral(c: &mut NfsClient, name: &str) -> Result<String, u32> {
 const DELAY: Result<String, u32> = Err(nfs4::NFS4ERR_DELAY);
 
 fn at(node: &str) -> Result<String, u32> {
-    Ok(format!("addr-{node}"))
+    Ok(address(node))
+}
+
+/// A machine's own name often leads to an address that only it can reach, such
+/// as 127.0.1.1. Clients get the one that the node they ask sees, also for the
+/// volume of the controller, and no node looks up its own name.
+#[test]
+fn clients_get_the_address_that_the_referring_node_sees() {
+    let own = Arc::new(Mutex::new(Vec::new()));
+    let (_store, [n1, n2, n3], _) = three_nodes_with(|store, me| {
+        let (me, own) = (me.to_string(), Arc::clone(&own));
+        let name = me.clone();
+        Node::start_with(store, &name, move |n| {
+            if n == me {
+                own.lock().unwrap().push(me.clone());
+                return "127.0.1.1".into();
+            }
+            format!("{n}-from-{me}")
+        })
+    });
+    for (asked, volume, want) in [
+        (&n2, "a", "n1-from-n2"),
+        (&n3, "a", "n1-from-n3"),
+        (&n1, "b", "n2-from-n1"),
+        (&n3, "b", "n2-from-n3"),
+    ] {
+        let mut c = NfsClient::connect(&asked.addr);
+        assert_eq!(referral(&mut c, volume), Ok(want.to_string()));
+    }
+    assert!(own.lock().unwrap().is_empty(), "looked up {own:?}");
+    stop_all([n1, n2, n3]);
+}
+
+/// The name service hangs on every node. Volumes are placed all the same, a
+/// connection waits for a second once, and a dead controller is replaced.
+#[test]
+fn a_hanging_name_service_stops_only_referrals() {
+    let hangs = Arc::new((Mutex::new(true), Condvar::new()));
+    let (store, [n1, n2, n3], va) = three_nodes_with(|store, me| {
+        let hangs = Arc::clone(&hangs);
+        Node::start_with(store, me, move |n| {
+            let hung = hangs.0.lock().unwrap();
+            drop(hangs.1.wait_while(hung, |h| *h).unwrap());
+            address(n)
+        })
+    });
+    let mut c = NfsClient::connect(&n1.addr);
+    let second = Duration::from_secs(1);
+    let t0 = Instant::now();
+    assert_eq!(referral(&mut c, "b"), DELAY);
+    let first = t0.elapsed();
+    assert!(first >= second / 2 && first < second * 3, "{first:?}");
+    let t0 = Instant::now();
+    let mut ops = Ops::new();
+    ops.putfh(&va, ROOT_INO);
+    ops.getattr(&[nfs4::FATTR4_TYPE]);
+    c.check_ok(b"own volume", ops);
+    assert_eq!(referral(&mut c, "b"), DELAY);
+    assert!(t0.elapsed() < second / 2, "{:?}", t0.elapsed());
+
+    drop(c);
+    n1.stop();
+    rounds(&[&n3, &n2], "va moved", || n3.owns("va"));
+    add_volume(&store, "c");
+    let n4 = Node::start(&store, "n4", Duration::from_secs(20));
+    rounds(&[&n3, &n2, &n4], "vc placed", || n4.owns("vc"));
+
+    let mut c = NfsClient::connect(&n3.addr);
+    assert_eq!(referral(&mut c, "b"), DELAY);
+    *hangs.0.lock().unwrap() = false;
+    hangs.1.notify_all();
+    let healed = Instant::now();
+    while referral(&mut c, "b") != at("n2") {
+        assert!(healed.elapsed() < second * 5);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(c);
+    stop_all([n2, n3, n4]);
 }
 
 /// Clients are not sent to a node that is not in the table.
@@ -538,7 +638,13 @@ fn an_outage_moves_no_volume() {
     for name in ["n1", "n2", "n3"] {
         let gate = Gate::new(&store);
         let faults = Arc::new(FaultBucket::new(gate.clone()));
-        nodes.push(Node::start_on(faults.clone(), gate, name, stale_after));
+        nodes.push(Node::start_on(
+            faults.clone(),
+            gate,
+            name,
+            stale_after,
+            address,
+        ));
         stores.push(faults);
     }
     let owners = || {

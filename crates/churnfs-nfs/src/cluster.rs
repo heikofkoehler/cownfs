@@ -16,7 +16,7 @@
 //!
 //! A round makes no request for a volume this node does not own. Who
 //! serves such a volume is looked up when a client asks
-//! ([`Owners`]).
+//! ([`Owners`]), and so is the address of the node that serves it.
 //!
 //! A node that hands its volume off or finds it fenced is done
 //! ([`AgentEvent::Released`], [`AgentEvent::Fenced`]); the server
@@ -28,9 +28,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
-use churnfs_object::namespace::{
-    AddressOf, Control, ControlLog, Controller, MembersTable, NamespaceLog,
-};
+use churnfs_object::namespace::{Control, ControlLog, Controller, MembersTable, NamespaceLog};
 use churnfs_object::{
     Bucket, GcPolicy, LivenessPolicy, ManifestLog, NodeLease, ObjectVolume, VolumeKeys,
 };
@@ -53,9 +51,11 @@ pub struct ClusterConfig {
     pub gc: Option<GcPolicy>,
     /// Grace period after taking a volume over (RFC 7530 §8.4).
     pub grace: Duration,
-    /// How clients reach a node, by node id (for `fs_locations`), empty if
-    /// that is not known now. Only the controller asks.
-    pub address_of: AddressOf,
+    /// How clients reach another node, by node id (for `fs_locations`). Empty
+    /// if that is not known now: never the bare node id then, which clients
+    /// may not resolve either. May block. Never asked for this node: a
+    /// machine's own name often leads to an address only it can reach.
+    pub address_of: Arc<dyn Fn(&str) -> String + Send + Sync>,
 }
 
 /// What the agent reports to its host.
@@ -170,7 +170,7 @@ fn trim_logs(
         })
 }
 
-/// How this node finds out who serves a volume.
+/// How this node finds out who serves a volume, and where.
 fn owners(
     cfg: &ClusterConfig,
     members: &Arc<MembersTable>,
@@ -178,6 +178,8 @@ fn owners(
 ) -> Owners {
     let (bucket, root) = (Arc::clone(&cfg.bucket), cfg.root.clone());
     let events = Arc::clone(events);
+    let note = move |m: String| events(AgentEvent::Note(m));
+    let find_note = note.clone();
     let noted = Mutex::new(None::<Instant>);
     let find = move |vol: &str, from: u64| {
         let found = VolumeKeys::new(&root, vol)
@@ -187,25 +189,26 @@ fn owners(
             let mut noted = noted.lock().unwrap();
             if noted.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
                 *noted = Some(Instant::now());
-                events(AgentEvent::Note(format!(
-                    "volume {vol}: cannot find out who serves it: {e}"
-                )));
+                find_note(format!("volume {vol}: cannot find out who serves it: {e}"));
             }
         }
         Ok(found?.map(|m| (m.generation, m.successor.unwrap_or(m.owner))))
     };
     let (members, me) = (Arc::clone(members), cfg.node.clone());
-    let address = move |node: &str| {
+    let session = move |node: &str| {
         // Never refer clients to ourselves: what is ours is in the slots, or
         // about to be.
         if node == me {
             return None;
         }
-        Some(members.get()?.get(node)?.address.clone())
+        Some(members.get()?.get(node)?.session)
     };
+    let address_of = Arc::clone(&cfg.address_of);
     Owners::new(
         find,
-        address,
+        session,
+        move |node| address_of(node),
+        note,
         cfg.liveness.stale_after / 2,
         cfg.liveness.interval,
     )
@@ -258,7 +261,6 @@ impl ClusterAgent {
             &cfg.root,
             &cfg.node,
             cfg.liveness.clone(),
-            Arc::clone(&cfg.address_of),
         );
         shared.cluster = Some(Arc::clone(&view));
         // The placeholder. From now on the node serves what it acquires.

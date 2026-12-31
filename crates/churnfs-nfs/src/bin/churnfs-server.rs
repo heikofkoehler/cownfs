@@ -1101,7 +1101,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
             ..churnfs_object::GcPolicy::default()
         }
     });
-    // Clients reach a node by its address on the clients' network; the
+    // Clients reach another node by its address on the clients' network; its
     // node id resolves to it here (fs_locations carries no port: 2049).
     // Empty if it does not resolve now. IPv6 only if this node listens on
     // it: the nodes of a cluster are set up alike.

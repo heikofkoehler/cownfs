@@ -243,7 +243,7 @@ impl ClusterKeys {
         Ok(format!("{}/nodes/{node_id}", self.base))
     }
 
-    /// The table of live nodes and their addresses. Not below `nodes/`, so a
+    /// The table of live nodes. Not below `nodes/`, so a
     /// listing of the heartbeats does not return it.
     pub fn members(&self) -> String {
         format!("{}/members", self.base)
