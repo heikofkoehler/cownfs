@@ -85,6 +85,8 @@ flowchart LR
 |---|---|---|---|
 | `cownfs` | default | `cownfs-e2e-server` | Server on `/data/cownfs.img` (volume `cownfs-data`) |
 | `cownfs-grace` | `client` | `cownfs-e2e-server` | Server on a fresh image with `--grace-period-secs 20`, for the grace step |
+| `cownfs-export` | `client` | `cownfs-e2e-server` | Server with `--export` rules for three client addresses, on the network `exportnet` |
+| `client-x` | `client` | `cownfs-e2e-client` | Client on `exportnet`; `COWNFS_CLIENT_ADDR` is the last byte of its address |
 | `client-a`, `client-b` | `client` | `cownfs-e2e-client` | Privileged kernel NFS clients, started with `compose run` |
 | `rustfs` | `object`, `cluster` | `rustfs/rustfs:1.0.7` | S3-compatible store |
 | `rustfs-init` | `object`, `cluster` | `curlimages/curl:8.24.0` | Creates the bucket `cownfs-test`, then exits |
@@ -127,6 +129,9 @@ How the pieces fit:
 - **Two networks.** Cluster nodes reach RustFS only on `storenet` (as
   `store`) and clients on `default`. `run.sh` disconnects a node from one
   network to partition it from the store or from its clients.
+- **`exportnet` has fixed addresses** (`10.213.77.0/24`), because export rules
+  go by address. If the range is taken, set `COWNFS_EXPORT_NET` to another
+  prefix, for example `10.99.1`.
 - **The `ledger` volume** is mounted in the clients at `/ledger`. It keeps the
   list of acknowledged writes outside the filesystem under test.
 - **Namespace nodes are healthy as soon as they serve the root**, whether or
@@ -162,6 +167,7 @@ hard mount would hang the container.
 | `poke <tag>` | Writes and fsyncs one file, giving up after 30 s |
 | `grace <tag>` | Opens a new file right after the mount: it must succeed, take at least 3 s (the server is in its grace period) and read back after a remount |
 | `users` | Runs about 1700 operations and checks as owner, group member, other user and root, once on an ext4 image mounted in the container and once on cownfs, with an unmount before each phase so that the server answers. Any difference that is not in `users-differences.txt` fails, and so does an entry there that no longer occurs |
+| `exports <role>` | What a client may do under the `--export` rule for its address: `admin` (makes the files, so it runs first), `denied` (no rule: disconnected, no mount), `squash`, `ro` |
 | `ledger <tag> <secs>` | Writes numbered records, each fsynced, and appends a record's number and SHA-256 to `/ledger/<tag>` only after its fsync returned |
 | `ledger-verify <tag>` | Checks that every record in the ledger is present with the right content |
 | `ns-list <name>...` | The mounted root lists exactly these names, each on its own filesystem |
@@ -189,7 +195,8 @@ Default steps, against the server on an image file:
 5. Restart the server; both trees are verified again.
 6. Start `cownfs-grace` and run `grace` from client-a: the kernel client must
    wait out the grace period.
-7. Stop the server and run `cownfs-fsck` on the image.
+7. Start `cownfs-export` and run the four `exports` roles.
+8. Stop the server and run `cownfs-fsck` on the image.
 
 Additional steps with `--object`:
 

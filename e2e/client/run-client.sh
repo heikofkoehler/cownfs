@@ -23,6 +23,9 @@
 #   run-client.sh users            the same operations by several users on ext4
 #                                  and on cownfs give the same results
 #                                  (users-matrix.sh, users-differences.txt)
+#   run-client.sh exports <admin|denied|squash|ro>  what a client may do under
+#                                  the --export rule for its address; admin
+#                                  first, the others use its files
 #
 #   run-client.sh ns-list <name>...  the mounted root lists exactly these
 #                                  names, each a filesystem of its own
@@ -344,6 +347,73 @@ LINES
   check "cownfs gives the same results as ext4" users_compare /tmp/users.ext4 /tmp/users.cownfs
 }
 
+# ---------------------------------------------------------------------------
+# Export rules. compose.yaml gives each role an address with a rule of its
+# own on cownfs-export; .13 has none.
+refused() {  # refused <what> <error> <cmd...>
+  local what=$1 want=$2 out; shift 2
+  if out=$("$@" 2>&1); then fail "$what: it worked"; return; fi
+  if [[ "$out" == *": $want" ]]; then pass "$what: $want"; else fail "$what: $out"; fi
+}
+owner_is() { check "$1 belongs to $2" test "$(stat -c %u:%g "$BASE/$1")" == "$2"; }
+as_1001() { setpriv --reuid 1001 --regid 1001 --clear-groups "$@"; }
+address_is() { check "this client is $(hostname -i)" test "$(hostname -i | awk -F. '{print $4}')" == "$1"; }
+
+exports_admin() {
+  address_is 10
+  check "root creates files" bash -c "umask 077 && echo secret > '$BASE/secret'"
+  check "root creates directories" bash -c "mkdir -m 0777 '$BASE/pub' && mkdir -m 0755 '$BASE/rootdir'"
+  check "1001 creates a file" as_1001 bash -c "echo mine > '$BASE/pub/mine'"
+  check "root gives a file away" bash -c "echo x > '$BASE/pub/given' && chown 1002:2000 '$BASE/pub/given'"
+  fresh_mount
+  owner_is secret 0:0; owner_is pub 0:0
+  owner_is pub/mine 1001:1001; owner_is pub/given 1002:2000
+}
+
+# Runs without a mount.
+exports_denied() {
+  address_is 13
+  timeout 10 bash -c "cat < /dev/tcp/$SERVER/$PORT" > /dev/null 2>/tmp/tcp.err; local rc=$?
+  check "the server hangs up (rc $rc)" test $rc -ne 124
+  check "the server was reached" bash -c "! grep -q 'refused\|resolve\|unreachable\|not known' /tmp/tcp.err"
+  mkdir -p "$MNT"
+  timeout -k 5 60 mount -t nfs -o "$OPTS" "${SERVER}:/" "$MNT" 2>/tmp/mount.err; rc=$?
+  log "mount: rc $rc $(tr '\n' ' ' < /tmp/mount.err)"
+  check "the mount fails" test $rc -ne 0
+  check "nothing is mounted" bash -c "! grep -q ' $MNT ' /proc/mounts"
+}
+
+exports_squash() {
+  address_is 11
+  check "the caller is root" test "$(id -u)" -eq 0
+  check "create in pub" bash -c "echo x > '$BASE/pub/squashed'"
+  refused "read a 0600 file of root" "Permission denied" cat "$BASE/secret"
+  refused "create in a 0755 directory of root" "Permission denied" touch "$BASE/rootdir/x"
+  refused "chown its own file" "Operation not permitted" chown 1001 "$BASE/pub/squashed"
+  refused "chmod a file of 1001" "Operation not permitted" chmod 0666 "$BASE/pub/mine"
+  check "1001 is not squashed" as_1001 bash -c "echo more >> '$BASE/pub/mine'"
+  fresh_mount
+  owner_is pub/squashed 65534:65534
+  check "1001 wrote its file" test "$(tail -n 1 "$BASE/pub/mine")" == more
+}
+
+exports_ro() {
+  address_is 12
+  check "the client mounted read-write" bash -c "grep ' $MNT ' /proc/mounts | grep -q ' rw,'"
+  local P="$BASE/pub" before e="Read-only file system"
+  before=$(cd "$BASE" && find . -printf '%P %m %U:%G %s %T@\n' | sort)
+  check "root reads a 0600 file of root" test "$(cat "$BASE/secret")" == secret
+  refused "create" "$e" bash -c "echo x > '$P/new'"
+  refused "append" "$e" bash -c "echo x >> '$P/mine'"
+  refused "mkdir" "$e" mkdir "$P/dir"
+  refused "chmod" "$e" chmod 0600 "$P/mine"
+  refused "rename" "$e" mv -fT "$P/mine" "$P/moved"
+  refused "unlink" "$e" unlink "$P/mine"
+  fresh_mount
+  check "the tree is unchanged" test \
+    "$(cd "$BASE" && find . -printf '%P %m %U:%G %s %T@\n' | sort)" == "$before"
+}
+
 probe_stale() {
   local out
   out=$(timeout -k 5 30 stat "$BASE/xclient/$1/MANIFEST.sha256" 2>&1); local rc=$?
@@ -364,6 +434,11 @@ if [[ "${1:-}" == probe-stale ]]; then
   fi
   probe_stale "${2:?tag}"
 fi
+if [[ "${1:-} ${2:-}" == "exports denied" ]]; then
+  OPTS="${OPTS/hard/soft}"; OPTS="${OPTS/timeo=50/timeo=20}"; OPTS="${OPTS/retrans=3/retrans=1}"
+  exports_denied
+  finish
+fi
 do_mount
 log "mounted ${SERVER}:/ (${OPTS})"
 case "${1:-smoke}" in
@@ -379,6 +454,10 @@ case "${1:-smoke}" in
   ledger) ledger "${2:?tag}" "${3:?secs}" ;;
   ledger-verify) ledger_verify "${2:?tag}" ;;
   users)  users ;;
+  exports) case "${2:-}" in
+      admin|squash|ro) "exports_$2" ;;
+      *) log "unknown role ${2:-}"; exit 2 ;;
+    esac ;;
   shell)  shift; shell_mode "$@" ;;
   *) log "unknown mode $1"; exit 2 ;;
 esac

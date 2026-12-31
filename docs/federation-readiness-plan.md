@@ -98,8 +98,8 @@ owner may "change" a file's owner to the value it already has.
 matches ext4, and a client outside the allow-list is disconnected.
 
 The matrix (p76, p78, p79, p80) runs in the Test job of the PR checks. The
-comparison with ext4 through the Linux client runs nightly (mode `users` in
-[e2e](../e2e/README.md)).
+comparison with ext4 through the Linux client, and the export rules with real
+clients, run nightly (modes `users` and `exports` in [e2e](../e2e/README.md)).
 
 ### M3. Correct and usable on real S3
 
