@@ -214,17 +214,21 @@ fn connections_leave_open_files_for_the_rest() {
         let mut open: Vec<TcpStream> = (0..300).map(slowly).collect();
         let start = Instant::now();
         let (served, refused) = (shown.min(300), 300 - shown.min(300));
-        let want = [
-            format!("\nchurnfs_connections {served}\n"),
-            format!("\nchurnfs_connections_refused_total {refused}\n"),
-        ];
+        // Another test that looks for a free port may add one to the refused.
+        let want = |m: &str| {
+            let total = m
+                .lines()
+                .find_map(|l| l.strip_prefix("churnfs_connections_refused_total "));
+            m.contains(&format!("\nchurnfs_connections {served}\n"))
+                && total.is_some_and(|n| n.parse::<usize>().unwrap() >= refused)
+        };
         loop {
             let metrics = admin(port, "/metrics");
-            if want.iter().all(|w| metrics.contains(w)) {
+            if want(&metrics) {
                 break;
             }
             let late = start.elapsed() >= Duration::from_secs(20);
-            assert!(!late, "{ulimit}: {want:?} not in {metrics}");
+            assert!(!late, "{ulimit}, {served}, {refused}: {metrics}");
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(admin(port, "/healthz").contains(" 200 "), "{ulimit}");

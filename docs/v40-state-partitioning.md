@@ -128,7 +128,7 @@ Found on 2026-12-31 by test and by reading the code. With
 - If the primary has no client in the first 90 s or so after the standby
   starts, the standby promotes itself after about 150 s, even if clients have
   mounted since. If it has clients earlier, the thread that watches the
-  primary dies 30 to 60 s after it first sees one, and the standby never
+  primary dies soon after it first sees one, and the standby never
   takes over.
 - It also promotes after about 4 s if the primary is stopped or restarted
   (`churnfs-replicate send` needs it stopped), or if the primary logged more
