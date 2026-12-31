@@ -157,6 +157,22 @@ churnfs-server --read-only s3://my-bucket/prod/vol1 0.0.0.0:2050       # replica
 churnfs-fsck s3://my-bucket/prod/vol1
 ```
 
+The tools take the first credentials they find, and log which kind:
+
+1. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. For temporary keys also
+   set `AWS_SESSION_TOKEN`. These are not refreshed: before they expire,
+   restart the server with new ones.
+2. A web identity: `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`.
+3. A container role: `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, or
+   `AWS_CONTAINER_CREDENTIALS_FULL_URI` with
+   `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`.
+4. The role of the EC2 instance, only with `CHURNFS_S3_INSTANCE_ROLE=1`.
+
+The keys of a role are refreshed while the server runs, starting 5 minutes
+before they expire. If the role service fails during these 5 minutes, requests
+to the store fail too, although the old keys are still valid. A cluster node
+may then lose its volume to another node.
+
 ### Cluster namespace
 
 `--cluster` serves many object volumes as one namespace from a set of
@@ -210,8 +226,9 @@ Design and phases: [docs/shared-object-design.md](docs/shared-object-design.md),
 [docs/shared-object-plan.md](docs/shared-object-plan.md).
 
 The store must support conditional create, read-after-write listing and range
-GET. `crates/churnfs-object/tests/conformance.rs` checks these; RustFS 1.0.7
-passes.
+GET. `crates/churnfs-object/tests/conformance.rs` checks these, and also HEAD,
+conditional GET and replace, and batch delete, which the server does not use
+yet. RustFS 1.0.7 passes.
 
 Not implemented yet:
 
