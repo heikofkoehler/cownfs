@@ -58,7 +58,7 @@ impl ETag {
     }
 }
 
-/// What [`Bucket::head`] tells about an object.
+/// What [`Bucket::head`] and [`Bucket::list_meta`] tell about an object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectMeta {
     pub etag: ETag,
@@ -149,6 +149,13 @@ pub trait Bucket: Send + Sync {
     /// ETag and size of `key`, or `None` if it does not exist.
     fn head(&self, _key: &str) -> io::Result<Option<ObjectMeta>> {
         Err(unsupported("head"))
+    }
+
+    /// [`Bucket::list_after`] with the ETag and size of every object: the
+    /// same ETag that the other calls return. One changed object among
+    /// many shows without a request per object.
+    fn list_meta(&self, _dir: &str, _after: Option<&str>) -> io::Result<Vec<(String, ObjectMeta)>> {
+        Err(unsupported("list_meta"))
     }
 
     /// The whole object with its ETag, unless its ETag is still `known`.
@@ -251,6 +258,7 @@ mod tests {
         let etag = b.0.head("a").unwrap().unwrap().etag;
         let kinds = [
             b.head("a").unwrap_err().kind(),
+            b.list_meta("", None).unwrap_err().kind(),
             b.get_if_changed("a", None).unwrap_err().kind(),
             b.put_etag("a", vec![2]).unwrap_err().kind(),
             match b.put_create_etag("b", vec![2]) {
@@ -262,7 +270,7 @@ mod tests {
                 other => panic!("{other:?}"),
             },
         ];
-        assert_eq!(kinds, [io::ErrorKind::Unsupported; 5]);
+        assert_eq!(kinds, [io::ErrorKind::Unsupported; 6]);
         assert_eq!(b.0.object_keys(), ["a"]);
         assert_eq!(b.get("a").unwrap(), Some(vec![1]));
     }

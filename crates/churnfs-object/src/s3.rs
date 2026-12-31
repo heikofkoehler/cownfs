@@ -600,6 +600,17 @@ impl crate::Bucket for S3Bucket {
         }
     }
 
+    fn list_meta(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<(String, ObjectMeta)>> {
+        self.list(dir, after)?
+            .into_iter()
+            .map(|o| {
+                let key = o.location.to_string();
+                let etag = etag(o.e_tag, &key)?;
+                Ok((key, ObjectMeta { etag, size: o.size }))
+            })
+            .collect()
+    }
+
     fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
         let opts = GetOptions {
             if_none_match: known.map(|t| t.as_str().to_string()),
@@ -1105,7 +1116,7 @@ mod tests {
         fn why<T, E: ToString>(r: Result<T, E>) -> Option<String> {
             r.err().map(|e| e.to_string())
         }
-        let calls: [Call; 12] = [
+        let calls: [Call; 13] = [
             ("get", Box::new(|| why(b.get("k")))),
             ("get segment", Box::new(|| why(b.get(SEGMENT)))),
             ("get_range", Box::new(|| why(b.get_range(SEGMENT, 1, 3)))),
@@ -1115,6 +1126,7 @@ mod tests {
             ),
             ("head", Box::new(|| why(b.head("k")))),
             ("list_after", Box::new(|| why(b.list_after("d", None)))),
+            ("list_meta", Box::new(|| why(b.list_meta("d", None)))),
             ("put", Box::new(|| why(b.put("k", vec![1])))),
             ("put_etag", Box::new(|| why(b.put_etag("k", vec![1])))),
             (

@@ -9,8 +9,8 @@
 //!   and keys come back in order.
 //! - Range GET returns exactly the requested bytes.
 //! - Conditional update (compare-and-swap on the ETag).
-//! - HEAD, conditional GET, conditional replace and batch delete, through
-//!   [`churnfs_object::Bucket`] and also on the in-memory store.
+//! - HEAD, listing with ETags, conditional GET, conditional replace and
+//!   batch delete, through [`churnfs_object::Bucket`] and also on the in-memory store.
 //!
 //! Runs against the S3-compatible store at `CHURNFS_MINIO_ENDPOINT`
 //! (default `http://127.0.0.1:9000`), bucket `CHURNFS_MINIO_BUCKET`
@@ -344,6 +344,63 @@ fn etags_agree_between_calls() {
         b.delete(&key).unwrap();
         assert_eq!(b.head(&key).unwrap(), None);
         assert_eq!(b.get_if_changed(&key, Some(&v2)).unwrap(), Fetched::Missing);
+    });
+}
+
+/// A listing names the same version of each object as the other calls, so
+/// one LIST shows which of many objects changed.
+#[test]
+fn listed_etags_agree_with_other_calls() {
+    on_each_store("list-meta", |bucket, root| {
+        let b = bucket();
+        let dir = format!("{root}/dir");
+        let key_of = |i: usize| format!("{dir}/{i:05}");
+        assert!(b.list_meta(&dir, None).unwrap().is_empty());
+        let mut want: Vec<_> = (0..3)
+            .map(|i| {
+                let etag = b.put_etag(&key_of(i), vec![b'a'; i + 1]).unwrap();
+                (key_of(i), etag, i as u64 + 1)
+            })
+            .collect();
+        b.put(&format!("{root}/dir-other"), vec![1]).unwrap();
+        let listed = |after: Option<&str>| -> Vec<_> {
+            let list = b.list_meta(&dir, after).unwrap();
+            list.into_iter().map(|(k, m)| (k, m.etag, m.size)).collect()
+        };
+        assert_eq!(listed(None), want);
+        assert_eq!(listed(Some(&key_of(0))), want[1..]);
+        for (key, etag, size) in &want {
+            let meta = b.head(key).unwrap().unwrap();
+            assert_eq!((&meta.etag, meta.size), (etag, *size));
+        }
+
+        // Only the replaced object changes, and its listed ETag can be used.
+        let old = listed(None)[1].1.clone();
+        want[1].1 = b.put_if_match(&key_of(1), b"bb".to_vec(), &old).unwrap();
+        assert_ne!(want[1].1, old);
+        assert_eq!(listed(None), want);
+    });
+}
+
+/// More objects than one page of a listing holds.
+#[test]
+fn list_meta_reads_every_page() {
+    on_each_store("list-meta-pages", |bucket, root| {
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                s.spawn(move || {
+                    let b = bucket();
+                    for i in (t..1100).step_by(8) {
+                        b.put(&format!("{root}/{i:05}"), vec![1]).unwrap();
+                    }
+                });
+            }
+        });
+        let b = bucket();
+        let keys: Vec<_> = b.list_meta(root, None).unwrap();
+        let keys: Vec<_> = keys.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys.len(), 1100);
+        assert_eq!(keys, b.list_after(root, None).unwrap());
     });
 }
 

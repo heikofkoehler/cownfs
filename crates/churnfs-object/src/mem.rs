@@ -30,6 +30,13 @@ fn etag_of(data: &[u8]) -> ETag {
     ETag::new(format!("\"{:x}-{:016x}\"", data.len(), h.finish()))
 }
 
+fn meta_of(data: &[u8]) -> ObjectMeta {
+    ObjectMeta {
+        etag: etag_of(data),
+        size: data.len() as u64,
+    }
+}
+
 /// Shared in-memory object storage: key -> object bytes.
 ///
 /// Also a [`Bucket`]: conditional create is atomic under the map's
@@ -61,6 +68,26 @@ impl MemObjectStore {
 
     fn raw_put(&self, key: &str, data: Vec<u8>) {
         self.objects.write().unwrap().insert(key.to_string(), data);
+    }
+
+    /// `f` of every object under `dir` after `after`, in key order.
+    fn list_with<T>(
+        &self,
+        dir: &str,
+        after: Option<&str>,
+        f: impl Fn(&String, &[u8]) -> T,
+    ) -> Vec<T> {
+        use std::ops::Bound;
+        let objects = self.objects.read().unwrap();
+        let lower = match after {
+            Some(a) => Bound::Excluded(a.to_string()),
+            None => Bound::Unbounded,
+        };
+        objects
+            .range((lower, Bound::Unbounded))
+            .filter(|(k, _)| under_dir(k, dir))
+            .map(|(k, data)| f(k, data))
+            .collect()
     }
 
     /// Number of objects currently stored.
@@ -160,18 +187,7 @@ impl Bucket for MemObjectStore {
     }
 
     fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-        use std::ops::Bound;
-        let objects = self.objects.read().unwrap();
-        let lower = match after {
-            Some(a) => Bound::Excluded(a.to_string()),
-            None => Bound::Unbounded,
-        };
-        Ok(objects
-            .range((lower, Bound::Unbounded))
-            .map(|(k, _)| k)
-            .filter(|k| under_dir(k, dir))
-            .cloned()
-            .collect())
+        Ok(self.list_with(dir, after, |k, _| k.clone()))
     }
 
     fn delete(&self, key: &str) -> io::Result<()> {
@@ -186,10 +202,11 @@ impl Bucket for MemObjectStore {
 
     fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
         let objects = self.objects.read().unwrap();
-        Ok(objects.get(key).map(|data| ObjectMeta {
-            etag: etag_of(data),
-            size: data.len() as u64,
-        }))
+        Ok(objects.get(key).map(|data| meta_of(data)))
+    }
+
+    fn list_meta(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<(String, ObjectMeta)>> {
+        Ok(self.list_with(dir, after, |k, data| (k.clone(), meta_of(data))))
     }
 
     fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {

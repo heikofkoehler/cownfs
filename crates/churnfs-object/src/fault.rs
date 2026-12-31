@@ -13,7 +13,7 @@ use crate::bucket::{Bucket, CreateError, ETag, Fetched, ObjectMeta, ReplaceError
 
 /// The operations of a [`Bucket`]. The calls that also return an ETag
 /// count as the plain ones: `put_create_etag` is a `PutCreate`,
-/// `put_etag` a `Put` and `get_if_changed` a `Get`.
+/// `put_etag` a `Put`, `get_if_changed` a `Get` and `list_meta` a `List`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BucketOp {
     PutCreate,
@@ -217,6 +217,13 @@ impl Bucket for FaultBucket {
         Ok(meta)
     }
 
+    fn list_meta(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<(String, ObjectMeta)>> {
+        let fault = self.begin(BucketOp::List, dir)?;
+        let list = self.inner.list_meta(dir, after)?;
+        lose_reply(fault)?;
+        Ok(list)
+    }
+
     fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
         let fault = self.begin(BucketOp::Get, key)?;
         let mut got = self.inner.get_if_changed(key, known)?;
@@ -320,6 +327,8 @@ mod tests {
         assert!(b.get("a").is_err());
         assert!(b.get_range("a", 0, 1).is_err());
         assert!(b.list_after("", None).is_err());
+        b.fail_nth(BucketOp::List, "", 1, Fault::After);
+        assert!(b.list_meta("", None).is_err());
 
         // The store's own error wins over the injected one.
         b.fail_nth(BucketOp::PutCreate, "", 1, Fault::After);
@@ -487,19 +496,20 @@ mod tests {
                 b.get("a").is_ok(),
                 b.get_range("a", 0, 1).is_ok(),
                 b.list_after("", None).is_ok(),
+                b.list_meta("", None).is_ok(),
                 b.delete("a").is_ok(),
             ]
         };
         b.set_down(true);
-        assert_eq!(ok(), [false; 12]);
+        assert_eq!(ok(), [false; 13]);
         assert_eq!(store.object_keys(), ["a"]);
         b.set_down(false);
-        assert_eq!(ok(), [true; 12]);
+        assert_eq!(ok(), [true; 13]);
         assert_eq!(store.object_keys(), ["b"]);
-        for op in [GetRange, List, Delete, Head, PutIfMatch, DeleteMany] {
+        for op in [GetRange, Delete, Head, PutIfMatch, DeleteMany] {
             assert_eq!(b.calls(op), 2, "{op:?}: failed calls count");
         }
-        for op in [PutCreate, Put, Get] {
+        for op in [PutCreate, Put, Get, List] {
             assert_eq!(b.calls(op), 4, "{op:?}: with and without ETag");
         }
     }

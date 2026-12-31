@@ -561,6 +561,8 @@ in-memory store and on S3:
 | Test | What it checks |
 |---|---|
 | `etags_agree_between_calls` | Create, overwrite, HEAD and GET return the same ETag; a GET with the known ETag returns "unchanged" |
+| `listed_etags_agree_with_other_calls` | A listing returns the same ETags and sizes as PUT and HEAD, and only a replaced object's ETag changes |
+| `list_meta_reads_every_page` | A listing with ETags of 1,100 objects is complete |
 | `replace_requires_the_current_version` | A replace (`If-Match`) with an old ETag or on a missing object is refused and changes nothing |
 | `concurrent_replace_has_exactly_one_winner` | 8 writers replace one version at once: one success, the stored body is the winner's |
 | `equal_content_brings_an_old_etag_back` | Equal bytes have equal ETags, so every replace must write different content |
