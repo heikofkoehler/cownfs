@@ -305,12 +305,12 @@ reclaimed 184 unreachable blocks
 
 ### Inspecting Free Space Online
 
-Free block counts can be inspected via NFS `statvfs` or directly via Prometheus metrics:
+Free block counts can be inspected via NFS `statvfs` or directly via the status page:
 ```sh
-curl http://localhost:3049/metrics | grep churnfs_space
+curl http://localhost:3049/status | grep _blocks
 ```
-* `churnfs_space_total_bytes` — Total capacity of the underlying image.
-* `churnfs_space_free_bytes` — Available unallocated space in the active bitmap.
+* `churnfs_block_count` — Total capacity of the filesystem, in 4 KiB blocks.
+* `churnfs_free_blocks` — Free 4 KiB blocks.
 
 ---
 
@@ -329,6 +329,8 @@ and why nothing can need what they delete, are in the module text of
   that its commits did not reach. Whoever owns the volume then does it. The
   manifest lists at most 64 older epochs; the rest is left to `churnfs-fsck`.
 - A volume without work sends no requests for housekeeping, however large it is.
+- A step that fails is tried again in the next pass. `/metrics` counts it, and
+  shows how many segments and objects wait to be deleted ([metrics.md](metrics.md)).
 
 `churnfs-fsck s3://...` counts the objects that the newest manifest does not
 name, `--orphans` prints them (on a volume in use they may be new uploads), and

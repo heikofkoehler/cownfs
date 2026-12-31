@@ -26,11 +26,15 @@
 //! The keys of a role are fetched and refreshed by the S3 client.
 
 use std::io;
+#[cfg(feature = "s3")]
+use std::sync::Arc;
 
 #[cfg(feature = "s3")]
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 
 use crate::keys::{validate_id, validate_root, VolumeKeys};
+#[cfg(feature = "s3")]
+use crate::metered::{Handle, MeteredBucket, StoreStats};
 
 /// A parsed volume URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,7 +188,7 @@ fn with_credentials(
 
 /// Connect to the URI's bucket with settings from the environment.
 #[cfg(feature = "s3")]
-pub fn connect(uri: &VolumeUri) -> io::Result<std::sync::Arc<dyn crate::Bucket>> {
+pub fn connect(uri: &VolumeUri) -> io::Result<Arc<dyn crate::Bucket>> {
     connect_with(uri, &crate::Limits::default())
 }
 
@@ -192,10 +196,7 @@ pub fn connect(uri: &VolumeUri) -> io::Result<std::sync::Arc<dyn crate::Bucket>>
 /// heartbeats. Each handle has its own connections and fetches the keys of
 /// a role itself.
 #[cfg(feature = "s3")]
-pub fn connect_with(
-    uri: &VolumeUri,
-    limits: &crate::Limits,
-) -> io::Result<std::sync::Arc<dyn crate::Bucket>> {
+pub fn connect_with(uri: &VolumeUri, limits: &crate::Limits) -> io::Result<Arc<dyn crate::Bucket>> {
     connect_from(uri, limits, |k| std::env::var(k).ok())
 }
 
@@ -205,7 +206,7 @@ fn connect_from(
     uri: &VolumeUri,
     limits: &crate::Limits,
     var: impl Fn(&str) -> Option<String>,
-) -> io::Result<std::sync::Arc<dyn crate::Bucket>> {
+) -> io::Result<Arc<dyn crate::Bucket>> {
     static LOG_KIND: std::sync::Once = std::sync::Once::new();
     let env = |k: &str| var(k).filter(|v| !v.is_empty());
     let endpoint = env("AWS_ENDPOINT_URL").or_else(|| env("CHURNFS_S3_ENDPOINT"));
@@ -225,6 +226,15 @@ fn connect_from(
             .with_region(region),
         limits,
     )?;
+    // The handle for heartbeats is the one that does not repeat a request.
+    let handle = match limits.max_retries {
+        0 => Handle::Liveness,
+        _ => Handle::Data,
+    };
+    let metered = |bucket| {
+        let stats = Arc::clone(StoreStats::global());
+        Ok(Arc::new(MeteredBucket::new(Arc::new(bucket), stats, handle)) as Arc<dyn crate::Bucket>)
+    };
     // A store without conditional writes: only with the logs in etcd.
     if env("CHURNFS_S3_CONDITIONAL").as_deref() == Some("0") {
         if crate::etcd::log_backend().is_none() {
@@ -234,9 +244,9 @@ fn connect_from(
                     .into(),
             ));
         }
-        return Ok(std::sync::Arc::new(bucket.without_conditional_create()));
+        return metered(bucket.without_conditional_create());
     }
-    Ok(std::sync::Arc::new(bucket))
+    metered(bucket)
 }
 
 #[cfg(test)]

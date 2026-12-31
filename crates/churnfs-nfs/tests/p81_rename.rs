@@ -131,12 +131,20 @@ fn object_volume_tags() {
 fn text_record_tags() {
     let beat = Heartbeat {
         node: "n".into(),
-        incarnation: 1,
+        session: 1,
         seq: 2,
         stopped: false,
         volumes: None,
+        guarded: false,
     };
     assert_eq!(beat.encode(), b"cowhb1 n 0000000000000001 2 live\n");
+    let beat = Heartbeat {
+        volumes: Some(vec!["v".into(), "w".into()]),
+        guarded: true,
+        ..beat
+    };
+    let guarded = b"cowhb1 n 0000000000000001 2 live vols=v,w guarded\n";
+    assert_eq!(beat.encode(), guarded);
     let pin = Pin {
         node: "n".into(),
         generation: 7,
@@ -377,7 +385,7 @@ fn old_etcd_prefix_is_refused() {
     let server = env!("CARGO_BIN_EXE_churnfs-server");
     for (bin, args) in [
         (server, vec!["s3://b/r/v"]),
-        (server, vec!["--cluster", "s3://b/r"]),
+        (server, vec!["--cluster", "--node-id", "n1", "s3://b/r"]),
         (&workspace_bin("churnfs-mkfs"), vec!["s3://b/r/v"]),
         (&workspace_bin("churnfs-fsck"), vec!["s3://b/r/v"]),
     ] {
@@ -405,7 +413,8 @@ fn old_logs_beside_new_ones_are_refused() {
     assert_refused(&etcd, &mkfs, &["s3://b/v"], dir);
     assert_refused(&etcd, &fsck, &["s3://b/v"], dir);
     let dir = "cownfs/cluster/ns/";
-    assert_refused(&etcd, server, &["--cluster", "s3://b"], dir);
+    let cluster = |root| ["--cluster", "--node-id", "n1", root];
+    assert_refused(&etcd, server, &cluster("s3://b"), dir);
     assert_refused(&etcd, &mkfs, &["s3://b/w", "--junction", "w"], dir);
 
     // A sibling volume was made under the new prefix.
@@ -422,7 +431,7 @@ fn old_logs_beside_new_ones_are_refused() {
     let split = ["s3://b/r/v3", "--split-from", "v1", "--path", "/d"];
     assert_refused(&etcd, &mkfs, &split, dir);
     let dir = "cownfs/r/cluster/ctl/";
-    assert_refused(&etcd, server, &["--cluster", "s3://b/r"], dir);
+    assert_refused(&etcd, server, &cluster("s3://b/r"), dir);
     // The sibling itself, and a volume that never was, get past the check.
     for vol in ["s3://b/r/v2", "s3://b/r/v3"] {
         let text = run_with_etcd(&etcd, &fsck, &[vol]);

@@ -275,7 +275,7 @@ fn hex(b: &[u8]) -> String {
     s
 }
 
-pub(super) fn op_name(op: u32) -> &'static str {
+pub(crate) fn op_name(op: u32) -> &'static str {
     use crate::nfs4::*;
     match op {
         OP_ACCESS => "ACCESS",

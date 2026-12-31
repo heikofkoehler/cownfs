@@ -9,10 +9,11 @@
 //!   Whoever creates the next entry decides; the manifest log still
 //!   arbitrates ownership, so a stale or duplicated decision cannot
 //!   break safety, only delay placement.
-//! - `cluster/members`: the live nodes and how clients reach them, one
-//!   object that only the controller writes, and only when it changes.
-//!   Which node serves a volume is not in it: a node that is asked reads
-//!   the volume's newest manifest.
+//! - `cluster/members`: the live nodes, one object that only the controller
+//!   writes, and only when it changes. Which node serves a volume is not in
+//!   it: a node that is asked reads the volume's newest manifest. Nor are
+//!   addresses: a name can lead to another address on another machine, above
+//!   all on the node's own, so the node that refers a client looks it up.
 //!
 //! Both logs change rarely; nodes poll them every heartbeat interval.
 //! The controller trims them ([`Retention`]).
@@ -373,9 +374,7 @@ impl ControlLog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     pub node: String,
-    /// How clients reach it (for `fs_locations`).
-    pub address: String,
-    /// The incarnation in its heartbeat: a restarted node is a new one.
+    /// The session in its heartbeat: a restarted node has a new one.
     pub session: u64,
     /// How many volumes its heartbeat lists.
     pub load: u32,
@@ -392,19 +391,11 @@ pub struct Members {
     pub nodes: Vec<Member>,
 }
 
-/// Can `address` stand in the table?
-fn is_address(address: &str) -> bool {
-    !address.is_empty() && !address.contains(char::is_whitespace)
-}
-
 impl Members {
     pub fn encode(&self) -> Vec<u8> {
         let mut s = format!("{MEMBERS_MAGIC} {}\n", self.controller);
         for m in &self.nodes {
-            s.push_str(&format!(
-                "n {} {} {:016x} {}\n",
-                m.node, m.address, m.session, m.load
-            ));
+            s.push_str(&format!("n {} {:016x} {}\n", m.node, m.session, m.load));
         }
         s.into_bytes()
     }
@@ -425,9 +416,8 @@ impl Members {
             let wrong = || bad(format!("bad line in the table of nodes {line:?}"));
             let f: Vec<&str> = line.split_whitespace().collect();
             match f.as_slice() {
-                ["n", node, address, session, load, ..] => out.nodes.push(Member {
+                ["n", node, session, load, ..] => out.nodes.push(Member {
                     node: node.to_string(),
-                    address: address.to_string(),
                     session: u64::from_str_radix(session, 16).map_err(|_| wrong())?,
                     load: load.parse().map_err(|_| wrong())?,
                 }),
@@ -724,31 +714,14 @@ struct LiveNode {
     volumes: Vec<String>,
 }
 
-/// Requests, or address look-ups, a controller has under way at once.
+/// Requests a controller has under way at once.
 const WIDTH: usize = 16;
 
-/// How long an address is used before it is looked up again, and how long a
-/// volume is left alone after its manifest could not be read.
+/// How long a volume is left alone after its manifest could not be read.
 const RETRY: Duration = Duration::from_secs(60);
 
 /// After this many manifests that could not be read, a round looks at no more.
 const MAX_FAILURES: usize = 16;
-
-/// How clients reach a node, by node id. Empty if that is not known at the
-/// moment: never the bare node id then, which clients may not resolve either.
-pub type AddressOf = Arc<dyn Fn(&str) -> String + Send + Sync>;
-
-/// What the controller knows about the address of a live node.
-struct Address {
-    /// The session of the node it was looked up for.
-    session: u64,
-    /// The last usable one that was found for this session.
-    address: Option<String>,
-    /// When to look it up again.
-    due: Instant,
-    /// When a failed look-up was last reported.
-    noted: Option<Instant>,
-}
 
 /// A node's part in choosing and being the controller. Every node runs
 /// [`Controller::round`]; only the controller, or a node replacing one that
@@ -758,34 +731,24 @@ pub struct Controller {
     root: String,
     me: String,
     policy: LivenessPolicy,
-    address_of: AddressOf,
     /// While another node is the controller: that node, by its heartbeat.
     boss: Option<(String, Beat)>,
     /// While this node is the controller: every node, by its heartbeat.
     /// None: it has not looked yet.
     nodes: Option<HashMap<String, Beat>>,
-    addresses: HashMap<String, Address>,
     /// Volumes whose manifest could not be read, and when that was.
     skip: HashMap<String, Instant>,
 }
 
 impl Controller {
-    pub fn new(
-        bucket: Arc<dyn Bucket>,
-        root: &str,
-        me: &str,
-        policy: LivenessPolicy,
-        address_of: AddressOf,
-    ) -> Self {
+    pub fn new(bucket: Arc<dyn Bucket>, root: &str, me: &str, policy: LivenessPolicy) -> Self {
         Self {
             bucket,
             root: root.to_string(),
             me: me.to_string(),
             policy,
-            address_of,
             boss: None,
             nodes: None,
-            addresses: HashMap::new(),
             skip: HashMap::new(),
         }
     }
@@ -827,7 +790,7 @@ impl Controller {
             }
         };
         let live = self.scan(members.get().as_deref(), &head, note)?;
-        let table = self.table(&live, note);
+        let table = self.table(&live);
         if let Err(e) = members.publish(&table) {
             note(format!("writing the table of nodes failed: {e}"));
         }
@@ -922,7 +885,7 @@ impl Controller {
                 live.push(LiveNode {
                     node: node.to_string(),
                     session: match &hb {
-                        Some(h) => h.incarnation,
+                        Some(h) => h.session,
                         None => before.and_then(|t| t.get(node)).map_or(0, |m| m.session),
                     },
                     volumes: hb.and_then(|h| h.volumes).unwrap_or_default(),
@@ -938,73 +901,16 @@ impl Controller {
         Ok(live)
     }
 
-    /// The table of nodes for `live`. Looks up the addresses of new nodes
-    /// and those that are due again. A node without a usable address is left
-    /// out, so that clients wait: a referral that leads nowhere would be an
-    /// error for the application.
-    ///
-    /// The round waits for the answers. Item 3.15 may take the look-ups out
-    /// of it.
-    fn table(&mut self, live: &[LiveNode], note: &mut dyn FnMut(String)) -> Members {
-        let due: Vec<&LiveNode> = live
-            .iter()
-            .filter(|n| {
-                self.addresses
-                    .get(&n.node)
-                    .is_none_or(|a| a.session != n.session || a.due <= Instant::now())
-            })
-            .collect();
-        // Side by side: a name that does not resolve can take seconds.
-        let found = in_parallel(&due, WIDTH, |n| {
-            let start = Instant::now();
-            ((self.address_of)(&n.node), start.elapsed())
-        });
-        for (n, (address, took)) in due.into_iter().zip(found) {
-            let last = self.addresses.remove(&n.node);
-            let mut entry = last.filter(|a| a.session == n.session).unwrap_or(Address {
-                session: n.session,
-                address: None,
-                due: Instant::now(),
-                noted: None,
-            });
-            let usable = is_address(&address);
-            if usable {
-                entry.address = Some(address);
-                entry.noted = None;
-            } else if entry.noted.is_none_or(|t| t.elapsed() >= RETRY) {
-                entry.noted = Some(Instant::now());
-                let then = match &entry.address {
-                    Some(last) => format!("{last} stays in use"),
-                    None => "no client is sent there".to_string(),
-                };
-                note(format!(
-                    "node {}: no usable address found: {address:?}; {then}",
-                    n.node
-                ));
-            }
-            // A new node's name may resolve a moment later, so ask again in
-            // the next round; but a name service that takes long to fail must
-            // not take up most of the time.
-            let wait = match &entry.address {
-                Some(_) => RETRY,
-                None => (took * 10).min(RETRY),
-            };
-            entry.due = Instant::now() + wait;
-            self.addresses.insert(n.node.clone(), entry);
-        }
-        self.addresses
-            .retain(|n, _| live.binary_search_by(|l| l.node.cmp(n)).is_ok());
-        let member = |n: &LiveNode| {
-            Some(Member {
-                node: n.node.clone(),
-                address: self.addresses[&n.node].address.clone()?,
-                session: n.session,
-                load: n.volumes.len() as u32,
-            })
+    /// The table of nodes for `live`.
+    fn table(&self, live: &[LiveNode]) -> Members {
+        let member = |n: &LiveNode| Member {
+            node: n.node.clone(),
+            session: n.session,
+            load: n.volumes.len() as u32,
         };
         Members {
             controller: self.me.clone(),
-            nodes: live.iter().filter_map(member).collect(),
+            nodes: live.iter().map(member).collect(),
         }
     }
 
@@ -1165,13 +1071,11 @@ mod tests {
             nodes: vec![
                 Member {
                     node: "n1".into(),
-                    address: "10.0.0.1".into(),
                     session: 0xab,
                     load: 0,
                 },
                 Member {
                     node: "n2".into(),
-                    address: "fd00::2".into(),
                     session: u64::MAX,
                     load: 3,
                 },
@@ -1189,13 +1093,12 @@ mod tests {
         for bad in [
             "",
             "cowctl1 1 n1\n",
-            "cowmem1 n1\nn n1 a 0\n",
-            "cowmem1 n1\nn n1 a x 0\n",
-            "cowmem1 n1\nn n2 a 0 0\nn n1 a 0 0\n",
+            "cowmem1 n1\nn n1 0\n",
+            "cowmem1 n1\nn n1 x 0\n",
+            "cowmem1 n1\nn n2 0 0\nn n1 0 0\n",
         ] {
             assert!(Members::decode(bad.as_bytes()).is_err(), "{bad:?}");
         }
-        assert!(is_address("n1.example") && !is_address("") && !is_address("a b"));
     }
 
     fn table_of(controller: &str) -> Members {
@@ -1227,7 +1130,6 @@ mod tests {
         let mut late = table_of("a");
         late.nodes.push(Member {
             node: "old".into(),
-            address: "x".into(),
             session: 1,
             load: 1,
         });
@@ -1323,10 +1225,11 @@ mod tests {
         fn write(&self, node: &str, stopped: bool, volumes: &[&str]) {
             let hb = Heartbeat {
                 node: node.into(),
-                incarnation: 7,
+                session: 7,
                 seq: self.seq.fetch_add(1, Ordering::SeqCst) as u64,
                 stopped,
                 volumes: Some(volumes.iter().map(|v| v.to_string()).collect()),
+                guarded: false,
             };
             let key = ClusterKeys::new("r").unwrap().node(node).unwrap();
             self.bucket.put(&key, hb.encode()).unwrap();
@@ -1337,13 +1240,9 @@ mod tests {
         }
 
         fn side(&self, me: &str) -> Side {
-            self.side_with(me, Arc::new(|n: &str| format!("addr-{n}")))
-        }
-
-        fn side_with(&self, me: &str, address: AddressOf) -> Side {
             let bucket = || Arc::clone(&self.bucket);
             Side {
-                c: Controller::new(bucket(), "r", me, self.policy.clone(), address),
+                c: Controller::new(bucket(), "r", me, self.policy.clone()),
                 ctl: ControlLog::new(bucket(), "r").unwrap(),
                 members: MembersTable::new(bucket(), "r").unwrap(),
                 notes: Vec::new(),
@@ -1406,7 +1305,7 @@ mod tests {
         n1.round(&ns);
         assert_eq!(n1.table(), ["n1", "n2", "n3"]);
         let m = n1.members.get().unwrap().get("n2").unwrap().clone();
-        assert_eq!((m.address.as_str(), m.session, m.load), ("addr-n2", 7, 0));
+        assert_eq!((m.session, m.load), (7, 0));
 
         // The heartbeats of n2 cannot be read for longer than a node may be
         // silent. That is no reason to think it dead.
@@ -1495,88 +1394,6 @@ mod tests {
         assert!(!beat.is_gone(&policy));
     }
 
-    type Names = Arc<Mutex<HashMap<String, String>>>;
-
-    /// The controller n1, and the names that resolve.
-    fn resolver(w: &World) -> (Side, Names, Arc<AtomicUsize>) {
-        let names = Names::default();
-        let asked = Arc::new(AtomicUsize::new(0));
-        names.lock().unwrap().insert("n1".into(), "10.0.0.1".into());
-        let (n, a) = (Arc::clone(&names), Arc::clone(&asked));
-        let find = move |node: &str| {
-            a.fetch_add(1, Ordering::SeqCst);
-            n.lock().unwrap().get(node).cloned().unwrap_or_default()
-        };
-        (w.side_with("n1", Arc::new(find)), names, asked)
-    }
-
-    #[test]
-    fn a_name_that_resolves_later() {
-        let w = World::new();
-        let ns = Namespace::default();
-        w.beat(&["n1", "n2"]);
-        let (mut n1, names, asked) = resolver(&w);
-        for _ in 0..3 {
-            n1.round(&ns);
-            assert_eq!(n1.table(), ["n1"], "clients wait for n2");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(n1.notes.len(), 1, "{:?}", n1.notes);
-        assert!(n1.notes[0].starts_with("node n2: no usable address"));
-        names.lock().unwrap().insert("n2".into(), "10.0.0.2".into());
-        n1.round(&ns);
-        assert_eq!(n1.table(), ["n1", "n2"]);
-        // Found, it is not looked up in every round.
-        let before = asked.load(Ordering::SeqCst);
-        n1.round(&ns);
-        assert_eq!(asked.load(Ordering::SeqCst), before);
-    }
-
-    /// The name service fails for a while. An address stays in use for the
-    /// session it was found for, and for no other.
-    #[test]
-    fn an_address_outlives_a_failed_look_up() {
-        let w = World::new();
-        let ns = Namespace::default();
-        w.beat(&["n1", "n2"]);
-        let (mut n1, names, _) = resolver(&w);
-        names.lock().unwrap().insert("n2".into(), "10.0.0.2".into());
-        n1.round(&ns);
-        let expire = |n1: &mut Side| {
-            for a in n1.c.addresses.values_mut() {
-                a.due = Instant::now();
-            }
-        };
-        let gone = names.lock().unwrap().remove("n2").unwrap();
-        for _ in 0..2 {
-            expire(&mut n1);
-            n1.round(&ns);
-            assert_eq!(n1.members.get().unwrap().get("n2").unwrap().address, gone);
-        }
-        assert_eq!(n1.notes.len(), 1, "{:?}", n1.notes);
-        assert!(n1.notes[0].contains("10.0.0.2 stays in use"));
-        // It has moved, and the name works again.
-        names.lock().unwrap().insert("n2".into(), "10.0.0.3".into());
-        expire(&mut n1);
-        n1.round(&ns);
-        let address = |n1: &Side| n1.members.get()?.get("n2").map(|m| m.address.clone());
-        assert_eq!(address(&n1).as_deref(), Some("10.0.0.3"));
-
-        // The node starts again, perhaps elsewhere.
-        names.lock().unwrap().remove("n2");
-        let hb = Heartbeat {
-            node: "n2".into(),
-            incarnation: 8,
-            seq: 1,
-            stopped: false,
-            volumes: Some(Vec::new()),
-        };
-        let key = ClusterKeys::new("r").unwrap().node("n2").unwrap();
-        w.bucket.put(&key, hb.encode()).unwrap();
-        n1.round(&ns);
-        assert_eq!(address(&n1), None);
-    }
-
     /// A node that is not the controller reads one heartbeat, and a read
     /// that fails does not make it take the role.
     #[test]
@@ -1629,7 +1446,6 @@ mod tests {
         assert!(ctl.append(&first).unwrap());
         let member = |n: &str| Member {
             node: n.into(),
-            address: "a".into(),
             session: 7,
             load: 0,
         };

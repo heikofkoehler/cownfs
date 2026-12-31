@@ -19,9 +19,10 @@ use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4;
 use churnfs_nfs::server::Shared;
+use churnfs_object::liveness::Heartbeat;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
-    create_volume, Bucket, CreateError, LivenessPolicy, MemObjectStore, VolumeKeys,
+    create_volume, Bucket, ClusterKeys, CreateError, LivenessPolicy, MemObjectStore, VolumeKeys,
 };
 use common::{establish_client, NfsClient, Ops, Reply};
 
@@ -44,6 +45,19 @@ struct Node {
     stop: Arc<AtomicBool>,
 }
 
+fn config(bucket: &Arc<dyn Bucket>, name: &str) -> ClusterConfig {
+    ClusterConfig {
+        bucket: Arc::clone(bucket),
+        liveness_bucket: None,
+        root: ROOT.into(),
+        node: name.into(),
+        liveness: policy(),
+        gc: Some(churnfs_object::GcPolicy::eager()),
+        grace: Duration::ZERO,
+        address_of: Arc::new(|n: &str| format!("addr-{n}")),
+    }
+}
+
 impl Node {
     fn start(bucket: &Arc<dyn Bucket>, name: &str) -> Node {
         Node::start_with(bucket, name, |_| {})
@@ -54,16 +68,7 @@ impl Node {
         setup(&mut shared);
         let events = Arc::new(Mutex::new(Vec::new()));
         let ev = Arc::clone(&events);
-        let cfg = ClusterConfig {
-            bucket: Arc::clone(bucket),
-            liveness_bucket: None,
-            root: ROOT.into(),
-            node: name.into(),
-            liveness: policy(),
-            gc: Some(churnfs_object::GcPolicy::eager()),
-            grace: Duration::ZERO,
-            address_of: Arc::new(|n: &str| format!("addr-{n}")),
-        };
+        let cfg = config(bucket, name);
         let agent = ClusterAgent::new(cfg, &mut shared, move |e| ev.lock().unwrap().push(e))
             .expect("start node");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -98,6 +103,12 @@ impl Node {
             .unwrap()
             .iter()
             .any(|e| matches!(e, AgentEvent::Fenced { .. }))
+    }
+
+    fn replaced(&self) -> usize {
+        let events = self.events.lock().unwrap();
+        let replaced = |e: &&AgentEvent| matches!(e, AgentEvent::Replaced);
+        events.iter().filter(replaced).count()
     }
 
     fn noted(&self, text: &str) -> bool {
@@ -408,6 +419,50 @@ fn namespace_root_referrals_move_and_restart() {
 
 /// RENAME and LINK whose saved and current handles are in different
 /// filesystems are refused, and nothing changes in the owned volume.
+/// A second process with the ID of a node of the cluster does not join. If the
+/// store lets another process take the ID all the same, the node says so and
+/// is done, whether it owns a volume or not.
+#[test]
+fn a_node_id_belongs_to_one_process() {
+    let (bucket, _, _) = setup();
+    let n1 = Node::start(&bucket, "n1");
+    let n2 = Node::start(&bucket, "n2");
+    rounds(&[&n1, &n2], "both volumes placed", || {
+        n1.agent.owned_volume().is_some() && n2.agent.owned_volume().is_some()
+    });
+    // A spare one.
+    let n3 = Node::start(&bucket, "n3");
+    n3.agent.round().unwrap();
+    let mut shared = Shared::new(placeholder_fs());
+    let second = ClusterAgent::new(config(&bucket, "n1"), &mut shared, |_| {});
+    let e = second.err().expect("two processes run as n1");
+    assert!(e.to_string().contains("in use by another process"), "{e}");
+    n1.agent.round().unwrap();
+    assert_eq!(n1.replaced(), 0);
+    assert!(n1.agent.owned_volume().is_some());
+
+    for n in [&n2, &n3] {
+        let key = ClusterKeys::new(ROOT).unwrap().node(&n.name).unwrap();
+        let other = Heartbeat {
+            node: n.name.clone(),
+            session: 1,
+            seq: 1,
+            stopped: false,
+            volumes: Some(vec![]),
+            guarded: false,
+        };
+        bucket.put(&key, other.encode()).unwrap();
+        rounds(&[n], "to notice", || n.replaced() > 0);
+        n.agent.round().unwrap();
+        assert_eq!((n.replaced(), n.fenced()), (1, false), "{}", n.name);
+        assert!(n.agent.lease().is_replaced());
+        assert!(n.shared.slots.only().is_none(), "{} serves", n.name);
+    }
+    for n in [n1, n2, n3] {
+        n.stop();
+    }
+}
+
 #[test]
 fn rename_and_link_across_volumes_are_refused() {
     let (bucket, ua, ub) = setup();

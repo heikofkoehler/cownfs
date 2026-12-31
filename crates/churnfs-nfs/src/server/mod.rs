@@ -48,6 +48,8 @@ pub use conn::{
     serve_listener, serve_listener_until, ConnStats, DEFAULT_MAX_CONNECTIONS,
 };
 
+pub(crate) use conn::op_name;
+
 use commit_loop::start_sync_thread;
 use conn::ReplyCache;
 

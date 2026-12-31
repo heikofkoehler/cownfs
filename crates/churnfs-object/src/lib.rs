@@ -41,12 +41,14 @@ pub mod keys;
 pub mod liveness;
 pub mod manifest;
 pub mod mem;
+pub mod metered;
 pub mod namespace;
 pub mod pins;
 pub mod replica;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod segment;
+pub mod segtable;
 #[cfg(feature = "sparse-mem")]
 pub mod sparse_mem;
 pub mod split;
@@ -62,12 +64,16 @@ pub use keys::{ClusterKeys, VolumeKeys};
 pub use liveness::{acquire_volume, acquire_volume_unless, LivenessPolicy, NodeLease};
 pub use manifest::{CommitError, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};
+pub use metered::{MeteredBucket, StoreStats};
 pub use replica::{open_replica, ReadReplica};
 #[cfg(feature = "s3")]
 pub use s3::{Limits, S3Bucket, S3ObjectDevice};
 pub use segment::{SegmentDevice, SegmentMap};
 pub use uri::VolumeUri;
-pub use volume::{create_volume, open_volume, open_volume_at, open_volume_read_only, ObjectVolume};
+pub use volume::{
+    create_volume, open_volume, open_volume_as, open_volume_at, open_volume_read_only,
+    ObjectVolume, VolumeStats,
+};
 
 /// Object key for block `n` under `prefix`. Zero-padded so
 /// lexicographic order matches numeric order (matters for listing/GC).
