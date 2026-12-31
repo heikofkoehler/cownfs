@@ -736,6 +736,7 @@ Can run beside phases 1 and 2; it touches the engine.
 | V4.7 Command and admin call; branch of a live volume | S | V4.5, V3.4, V5.4 | On RustFS with 20 ms added delay, 100 branches of a mounted 50 GB volume under write load: each appears as a directory in under 1 s, measured from call to reply |
 | V4.8 Check with lineage, and kill tests | M | V4.6 | `churnfs-fsck` finds a removed inherited segment, a missing child record and an abandoned one. 20 seeded kill runs with branches, compaction and snapshot deletion lose nothing |
 | V4.9 Detach | M | V4.6 | After a detach the parent can be deleted and the branch still passes a full read, also for a reader pinned before the detach. A crash at every PUT leaves it attached or detached |
+| V4.10 Divide a volume: freeze a directory, branch, name the branch, remove the other half on each side | M | V4.7, V4.9, V5.4, 3.19 | Under a constant writer, with a crash and a move at every step, every acknowledged write is in exactly one of the two volumes. Without a crash, writes to the directory pause for under 5 s |
 
 ### Phase 5. The namespace
 
@@ -805,7 +806,7 @@ in the version on `main`.
 | 5.20, scheduled snapshots | M5, "Scheduled snapshots in cluster mode" | **Replaced** by steps V3.4 and V3.5. The plan has no way to make or delete a snapshot by hand; V3.4 adds it |
 | 7.2, namespace admin tool | M7, the same | **Moved up** in part: steps V5.4 and V4.7 |
 | 7.3, replicas keep caches | – | **Moved up**: step V5.3 needs it |
-| 7.4, 7.5, 7.11, volume split | – | **Reconsider.** A branch of the volume plus removing the other half on each side is a split without a long copy. Do not start 7.5 and 7.11 before phase 4 is decided |
+| 7.4, 7.5, 7.11, volume split | – | **Dropped** (owner, 2026-12-30). A branch of the volume plus removing the other half on each side is a split without a long copy. Step V4.10 adds the short write stop at the switch |
 | Backlog, one-PUT commits | – | **Moved up** after phase 4, for cost |
 | Backlog, parallel requests on one connection | Backlog, the same | More important: one host reaches all its volumes on a node through one connection. 3.25 covers the worst case |
 
