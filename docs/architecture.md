@@ -46,7 +46,8 @@ byte-range locks and leases. The server checks the owner, group and mode bits
 of each file for the calling user, and `--export` rules decide which clients
 may connect. A file can be up to 1 PiB; requests for more get `NFS4ERR_FBIG`.
 Metrics, `/healthz` and the admin calls that move volumes are on a
-separate port, 127.0.0.1 by default.
+separate port, 127.0.0.1 by default. [metrics.md](metrics.md) lists the metrics
+and what to watch.
 
 Limits protect the server from its clients. All but the number of connections
 are off unless a flag sets them, and all work with `--cluster`:
