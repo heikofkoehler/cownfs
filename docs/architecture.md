@@ -160,6 +160,21 @@ The three logs need a store that can create an object only if it does not
 exist. For stores that cannot, the logs can live in etcd; everything else
 (segments, heartbeats, pins, handed-over NFS state) stays in the bucket.
 
+Nodes poll the `ns` and `ctl` logs. A node remembers the newest entry and asks
+only for the next number; it lists the log at start, and if it could not look
+for 12 hours. About once an hour it also checks that the remembered entry still
+exists, and lists the log if not: this helps when the clocks stood still, as in
+a paused virtual machine.
+
+Before restoring these logs from a backup, stop all nodes, and start them
+afterwards. A running node may still append after the entries it remembers, and
+then its state wins over the restored one.
+
+Once an hour the controller deletes old entries of these two logs. The newest
+100 always stay, and so does every entry until the controller process has known
+it for a day. A controller that restarts more often than once a day therefore
+never trims; the logs then grow until one runs longer.
+
 ### Limits today
 
 - A node owns at most one volume. Run one node per volume, plus a spare.
