@@ -568,6 +568,11 @@ impl Session {
         self.shared.fs.write().unwrap()
     }
 
+    /// Whether this session may change the filesystem.
+    fn writable(&self) -> bool {
+        !self.shared.is_read_only()
+    }
+
     /// Validate a filename: must be valid UTF-8 (pynfs expects NFS4ERR_INVAL
     /// for invalid UTF-8 in LOOKUP, OPEN, REMOVE, RENAME, LINK, SECINFO).
     /// The engine's DirKey already rejects empty/overslong/slashed names.
@@ -863,12 +868,7 @@ impl Session {
                 filename,
             } => {
                 // OPEN with CREATE mutates the namespace.
-                if self
-                    .shared
-                    .read_only
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    && *opentype == OPEN4_CREATE
-                {
+                if !self.writable() && *opentype == OPEN4_CREATE {
                     return OpResult::err(OP_OPEN, NFS4ERR_ROFS);
                 }
                 self.op_open(
@@ -891,11 +891,7 @@ impl Session {
                 name,
                 attrs,
             } => {
-                if self
-                    .shared
-                    .read_only
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
+                if !self.writable() {
                     return OpResult::err(OP_CREATE, NFS4ERR_ROFS);
                 }
                 let res = self.op_create(*ftype, linkdata, name, attrs);
@@ -910,11 +906,7 @@ impl Session {
                 res
             }
             Op::Remove(name) => {
-                if self
-                    .shared
-                    .read_only
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
+                if !self.writable() {
                     return OpResult::err(OP_REMOVE, NFS4ERR_ROFS);
                 }
                 let res = self.op_remove(name);
@@ -931,21 +923,13 @@ impl Session {
             Op::Secinfo(name) => self.op_secinfo(name),
             Op::Illegal => OpResult::err(OP_ILLEGAL, NFS4ERR_OP_ILLEGAL),
             Op::Rename { old, new } => {
-                if self
-                    .shared
-                    .read_only
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
+                if !self.writable() {
                     return OpResult::err(OP_RENAME, NFS4ERR_ROFS);
                 }
                 self.op_rename(old, new)
             }
             Op::Link(name) => {
-                if self
-                    .shared
-                    .read_only
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
+                if !self.writable() {
                     return OpResult::err(OP_LINK, NFS4ERR_ROFS);
                 }
                 self.op_link(name)
@@ -962,12 +946,8 @@ impl Session {
                 None => OpResult::err(OP_RESTOREFH, NFS4ERR_RESTOREFH),
             },
             Op::SetAttr { attrs } => {
-                if self
-                    .shared
-                    .read_only
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    return OpResult::err(OP_SETATTR, NFS4ERR_ROFS);
+                if !self.writable() {
+                    return Self::setattr_err(NFS4ERR_ROFS);
                 }
                 self.op_setattr(attrs)
             }
@@ -976,11 +956,7 @@ impl Session {
                 stable,
                 data,
             } => {
-                if self
-                    .shared
-                    .read_only
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
+                if !self.writable() {
                     return OpResult::err(OP_WRITE, NFS4ERR_ROFS);
                 }
                 // Per-file throttling: limit bytes/sec and concurrent writers.
@@ -1208,11 +1184,7 @@ impl Session {
             Ok(i) => i,
             Err(r) => return r,
         };
-        if self
-            .shared
-            .read_only
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if !self.writable() {
             return OpResult::err(OP_LAYOUTGET, NFS4ERR_ROFS);
         }
         // Cap the layout length at 1 MiB per LAYOUTGET in v1.
@@ -1276,11 +1248,7 @@ impl Session {
             Ok(i) => i,
             Err(r) => return r,
         };
-        if self
-            .shared
-            .read_only
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if !self.writable() {
             return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_ROFS);
         }
         // The commit must fall inside an outstanding, non-recalled layout.
@@ -2452,21 +2420,21 @@ impl Session {
         }
     }
 
+    /// RFC 7530 §16.34: SETATTR4res always includes attrsset, even on error.
+    fn setattr_err(status: u32) -> OpResult {
+        let mut w = Writer::new();
+        w.u32(0); // empty bitmap
+        OpResult {
+            opnum: OP_SETATTR,
+            status,
+            body: w.into_bytes(),
+        }
+    }
+
     fn op_setattr(&mut self, attrs: &[(u32, Vec<u8>)]) -> OpResult {
-        // RFC 7530 §16.34: SETATTR4res always includes attrsset, even on
-        // error.
-        let setattr_err = |status| {
-            let mut w = Writer::new();
-            w.u32(0); // empty bitmap
-            OpResult {
-                opnum: OP_SETATTR,
-                status,
-                body: w.into_bytes(),
-            }
-        };
         let ino = match self.current_live(OP_SETATTR) {
             Ok(i) => i,
-            Err(_) => return setattr_err(NFS4ERR_NOFILEHANDLE),
+            Err(_) => return Self::setattr_err(NFS4ERR_NOFILEHANDLE),
         };
         let mut sa = SetAttrs {
             mode: None,
@@ -2490,11 +2458,11 @@ impl Session {
                 }
                 FATTR4_OWNER => match perm::parse_id(fattr_str(val)) {
                     Ok(uid) => sa.uid = Some(uid),
-                    Err(s) => return setattr_err(s),
+                    Err(s) => return Self::setattr_err(s),
                 },
                 FATTR4_OWNER_GROUP => match perm::parse_id(fattr_str(val)) {
                     Ok(gid) => sa.gid = Some(gid),
-                    Err(s) => return setattr_err(s),
+                    Err(s) => return Self::setattr_err(s),
                 },
                 FATTR4_TIME_ACCESS_SET | FATTR4_TIME_MODIFY_SET => {
                     // settime4: SET_TO_SERVER_TIME4, or SET_TO_CLIENT_TIME4
