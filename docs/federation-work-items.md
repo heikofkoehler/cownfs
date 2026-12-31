@@ -113,9 +113,9 @@ From 3.2: a key that the reply to a batch delete leaves out is returned as delet
 
 Linear scans and a DNS lookup per volume hurt from several hundred volumes. A listing can skip names.
 
-nfs/ns_exec.rs, nfs/cluster.rs, object/namespace.rs. Maps by name and uuid, one address lookup per node and round, a stored number of 3 or more per junction as cookie. Decoders of the junction table, control log and heartbeat skip unknown optional fields. Do not extend this format for growth: V5.4 and V5.6 replace the table.
+nfs/ns_exec.rs, nfs/cluster.rs, object/namespace.rs. Maps by name and uuid, a stored number of 3 or more per junction as cookie. Decoders of the junction table, control log and heartbeat skip unknown optional fields. Do not extend this format for growth: V5.4 and V5.6 replace the table.
 
-From 3.8: the controller looks up the addresses of new nodes, and of the others every 60 s, inside its round. A name service that hangs holds up placement and failover; take the look-ups out of the round. Every node also parses all junctions in every round, which was not measured at 100,000.
+From 3.8: address look-ups are no longer part of a round. Every node still parses all junctions in every round, which was not measured at 100,000.
 
 ### 3.16 Paged segment table (1 of 3): format, model and pure table code (M)
 
