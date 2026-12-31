@@ -32,7 +32,7 @@ cost — no disk in the path) and on a btrfs virtual disk (realistic).
 | readdir, 20k entries | ~2.1M entries/s | ~1.1M entries/s |
 | commit latency, 128 B dirty (mean / p50 / p99) | 105µs / 42µs / 385µs | 24ms / 23ms / 70ms |
 | sync_write, 4 KiB write + commit each | ~3.4k IOPS (3.0k–6.2k) | 40 IOPS |
-| snapshot create+delete | 3.7µs/op | 7µs/op |
+| snapshot create+delete, five 4 KiB files | 3.7µs/op | 7µs/op |
 
 ### NFS (real server, loopback TCP)
 
@@ -58,8 +58,10 @@ cost — no disk in the path) and on a btrfs virtual disk (realistic).
 - **tmpfs variance is high** (e.g. rand_write 28k–119k IOPS across
   runs): this VM's storage and scheduling are noisy. Treat all figures
   as order-of-magnitude, not datasheet values.
-- **Snapshots are nearly free** (~4µs): create+delete is refcount bumps
-  plus one snap-record insert.
+- **The snapshot number holds only for a tiny volume.** It was measured with
+  five 4 KiB files. `snapshot_create` reads the whole extent tree and marks
+  every data block as pinned, so the time grows with the amount of data. It has
+  not been measured on a large volume.
 - **NFS transport overhead is small** relative to commit cost: a clean
   COMMIT round trip is ~25µs on tmpfs; on disk the 24ms is the commit
   itself, not the wire.
