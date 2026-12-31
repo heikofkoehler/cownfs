@@ -140,7 +140,8 @@ refers the client again. The rules for ownership below never look at it.
 A client is told to try again (`NFS4ERR_DELAY`) if the owner is not in the
 table, because it never started, stopped or is dead, or if the store does not
 answer within a second. A node whose name does not resolve is not in the table
-either; an address once found stays in use while the name service fails. A
+either; an address once found stays in use while the name service fails. (A node
+with only IPv6 addresses must listen on IPv6, for example on `[::]:2049`.) A
 crashed node stays in the table until the controller declares it dead, 15 s
 after its last heartbeat; until then clients are still sent to it. Time in
 which the controller could not reach the store does not count, so an outage of
