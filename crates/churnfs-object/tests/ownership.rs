@@ -415,8 +415,8 @@ fn paused_process() {
             gate.open();
             (got, serving)
         });
-        let ((mut fs, p, why), lease, _) = got.expect("nobody took over");
-        assert!(!serving, "two owners serve");
+        let ((mut fs, p, why), lease, both) = got.expect("nobody took over");
+        assert!(!both && !serving, "two owners serve");
         assert_eq!(why, Free::Replaced);
         assert!(!p0.serving(), "serves after it was replaced");
         change(&mut fs, 1);
@@ -934,6 +934,39 @@ fn an_earlier_owner_is_known_by_its_session() {
         assert!(confirms(&lease, &p) && beat_of(&store, root, "p").guarded);
         drop(open_volume_as(store.clone(), root, "v", "p", 1, None).unwrap());
         taker(&store, root, "q", &p).wait();
+    });
+}
+
+/// The same, and its heartbeat says that a process before the earlier owner
+/// has stopped. That says nothing about the earlier owner.
+#[test]
+fn an_earlier_owner_is_not_settled_by_the_stop_of_another_session() {
+    let attempt = |store: Arc<dyn Bucket>, root: &str| {
+        new_volume(&store, root);
+        let first = NodeLease::start(store.clone(), root, "p", by_hand()).unwrap();
+        first.stop().unwrap();
+        let key = ClusterKeys::new(root).unwrap().node("p").unwrap();
+        let stopped = store.get(&key).unwrap().unwrap();
+        let lease = NodeLease::start(store.clone(), root, "p", by_hand()).unwrap();
+        let (mut fs, p, _) = acquire(&store, root, &lease);
+        change(&mut fs, 0);
+        // Q takes it and is gone before it serves.
+        let q = NodeLease::start(store.clone(), root, "q", by_hand()).unwrap();
+        lease.round();
+        drop(open_volume_as(store.clone(), root, "v", "q", q.session(), None).unwrap());
+        q.stop().unwrap();
+        store.put(&key, stopped.clone()).unwrap();
+        let start = Instant::now();
+        if !p.serving() {
+            return Err(TooSlow);
+        }
+        let ((_, _, why), _) = taker(&store, root, "r", &p).wait();
+        assert_eq!(why, Free::Stopped);
+        assert!(start.elapsed() >= policy().takeover_wait());
+        Ok(())
+    };
+    on_each_store("notsettled", |connect, root| {
+        unless_slow(root, |root| attempt(connect(), root));
     });
 }
 

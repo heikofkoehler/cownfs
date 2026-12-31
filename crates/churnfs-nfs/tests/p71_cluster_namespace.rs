@@ -417,8 +417,6 @@ fn namespace_root_referrals_move_and_restart() {
     m3.stop();
 }
 
-/// RENAME and LINK whose saved and current handles are in different
-/// filesystems are refused, and nothing changes in the owned volume.
 /// A second process with the ID of a node of the cluster does not join. If the
 /// store lets another process take the ID all the same, the node says so and
 /// is done, whether it owns a volume or not.
@@ -463,6 +461,8 @@ fn a_node_id_belongs_to_one_process() {
     }
 }
 
+/// RENAME and LINK whose saved and current handles are in different
+/// filesystems are refused, and nothing changes in the owned volume.
 #[test]
 fn rename_and_link_across_volumes_are_refused() {
     let (bucket, ua, ub) = setup();

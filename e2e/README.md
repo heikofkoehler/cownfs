@@ -157,8 +157,9 @@ How the pieces fit:
   volume off comes back as a fresh node.
 - **`--etcd`** sets `CHURNFS_ETCD=http://etcd:2379` and
   `CHURNFS_S3_CONDITIONAL=0` for `ns-init` and the namespace nodes.
-- **The node ID of a cluster or namespace node** is its hostname, unless
-  `CHURNFS_NODE_ID` is set. The other containers must find it under that name.
+- **The node ID** of a container is its hostname. A namespace node can get
+  another one with `CHURNFS_NODE_ID`; the other containers must find it under
+  that name.
 - **One-off tools never run as a server's service.** A `compose run`
   container answers to its service's DNS name, so `run ... node-1` would
   make `node-1` resolve to two containers, and a client or a node building
