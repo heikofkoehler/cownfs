@@ -185,22 +185,45 @@ fn with_credentials(
 /// Connect to the URI's bucket with settings from the environment.
 #[cfg(feature = "s3")]
 pub fn connect(uri: &VolumeUri) -> io::Result<std::sync::Arc<dyn crate::Bucket>> {
-    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    connect_with(uri, &crate::Limits::default())
+}
+
+/// [`connect`] with other time limits, for example a second handle for
+/// heartbeats. Each handle has its own connections and fetches the keys of
+/// a role itself.
+#[cfg(feature = "s3")]
+pub fn connect_with(
+    uri: &VolumeUri,
+    limits: &crate::Limits,
+) -> io::Result<std::sync::Arc<dyn crate::Bucket>> {
+    connect_from(uri, limits, |k| std::env::var(k).ok())
+}
+
+/// [`connect_with`] with settings from `var` instead of the environment.
+#[cfg(feature = "s3")]
+fn connect_from(
+    uri: &VolumeUri,
+    limits: &crate::Limits,
+    var: impl Fn(&str) -> Option<String>,
+) -> io::Result<std::sync::Arc<dyn crate::Bucket>> {
+    static LOG_KIND: std::sync::Once = std::sync::Once::new();
+    let env = |k: &str| var(k).filter(|v| !v.is_empty());
     let endpoint = env("AWS_ENDPOINT_URL").or_else(|| env("CHURNFS_S3_ENDPOINT"));
     let region = env("AWS_REGION").unwrap_or_else(|| "us-east-1".into());
-    let (builder, kind) = with_credentials(AmazonS3Builder::new(), |k| std::env::var(k).ok())?;
+    let (builder, kind) = with_credentials(AmazonS3Builder::new(), &var)?;
     let endpoint = endpoint.unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
     // The volume's own log as well: other clusters, or other volumes under
     // this root, may already have logs under the new prefix.
     let volume = VolumeKeys::new(&uri.root, &uri.volume)?.manifest_dir();
     crate::etcd::refuse_old_logs(&["", &uri.root, &volume])?;
-    eprintln!("s3: credentials: {kind}");
-    let bucket = crate::s3::S3Bucket::from_builder(
+    // Once, not again for a second handle.
+    LOG_KIND.call_once(|| eprintln!("s3: credentials: {kind}"));
+    let bucket = crate::s3::S3Bucket::with_limits(
         builder
             .with_endpoint(endpoint)
             .with_bucket_name(&uri.bucket)
-            .with_region(region)
-            .with_allow_http(true),
+            .with_region(region),
+        limits,
     )?;
     // A store without conditional writes: only with the logs in etcd.
     if env("CHURNFS_S3_CONDITIONAL").as_deref() == Some("0") {
@@ -325,6 +348,41 @@ mod tests {
             ("AWS_SESSION_TOKEN", ""),
         ];
         assert_eq!(found(&vars).unwrap().1, "access key");
+    }
+
+    /// A second handle to the same bucket gives up in its own time, and
+    /// keeps the settings of the environment.
+    #[test]
+    #[cfg(feature = "s3")]
+    fn a_handle_has_its_own_limits() {
+        use std::time::{Duration, Instant};
+        // Takes connections, but never answers.
+        let store = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", store.local_addr().unwrap());
+        let uri = VolumeUri::parse("s3://b/r/v").unwrap();
+        let limits = crate::Limits {
+            call_timeout: Some(Duration::from_millis(300)),
+            ..Default::default()
+        };
+        let connect = |conditional: &str| {
+            connect_from(&uri, &limits, |k| {
+                let v = match k {
+                    "AWS_ENDPOINT_URL" => &url,
+                    "AWS_ACCESS_KEY_ID" | "AWS_SECRET_ACCESS_KEY" => "test",
+                    "CHURNFS_S3_CONDITIONAL" => conditional,
+                    _ => return None,
+                };
+                Some(v.to_string())
+            })
+        };
+        let b = connect("").unwrap();
+        let start = Instant::now();
+        let e = b.put("r/hb", vec![1]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // Without conditional writes the logs must be in etcd.
+        let e = connect("0").err().expect("refused").to_string();
+        assert!(e.contains("CHURNFS_ETCD"), "{e}");
     }
 
     #[test]

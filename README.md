@@ -127,7 +127,10 @@ The tools take the first credentials they find, and log which kind:
    `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`.
 4. The role of the EC2 instance, only with `CHURNFS_S3_INSTANCE_ROLE=1`.
 
-The keys of a role are refreshed while the server runs.
+The keys of a role are refreshed while the server runs, starting 5 minutes
+before they expire. If the role service fails during these 5 minutes, requests
+to the store fail too, although the old keys are still valid. A cluster node
+may then lose its volume to another node.
 
 ### Cluster namespace
 

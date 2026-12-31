@@ -12,6 +12,7 @@
 //! [`FileDevice`] / [`MemObjectDevice`].
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +24,8 @@ use futures::{stream, StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use object_store::path::Path as ObjPath;
 use object_store::{
-    GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, PutResult, UpdateVersion,
+    ClientOptions, GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, PutResult,
+    RetryConfig, UpdateVersion,
 };
 use tokio::runtime::Runtime;
 
@@ -279,6 +281,45 @@ pub struct S3Bucket {
     conditional: bool,
     /// How long to repeat a failed segment read (see [`S3Bucket::read`]).
     segment_wait: Duration,
+    /// See [`Limits::call_timeout`].
+    call_timeout: Option<Duration>,
+}
+
+/// How long an [`S3Bucket`] tries. The defaults suit data. Heartbeats and
+/// leases need an answer within their own timing: give them a handle of
+/// their own with a `call_timeout`.
+///
+/// A write that ran out of time may still take effect, even later.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// To open a connection.
+    pub connect_timeout: Duration,
+    /// For one request, from connecting to the last byte of the reply. A
+    /// read is then repeated; so is a write that is safe to send twice.
+    pub attempt_timeout: Duration,
+    /// No repeat of a request starts later than this.
+    pub retry_timeout: Duration,
+    /// Repeats of one request.
+    pub max_retries: usize,
+    /// For a whole call with all repeats, pauses, pages of a listing and the
+    /// fetching of role credentials. After it the call fails with
+    /// `TimedOut`. For `delete_many` it holds per 1,000 keys. With a limit,
+    /// segment reads are not repeated beyond what the client does.
+    pub call_timeout: Option<Duration>,
+}
+
+impl Default for Limits {
+    /// The S3 client's own defaults.
+    fn default() -> Self {
+        let retry = RetryConfig::default();
+        Self {
+            connect_timeout: Duration::from_secs(5),
+            attempt_timeout: Duration::from_secs(30),
+            retry_timeout: retry.retry_timeout,
+            max_retries: retry.max_retries,
+            call_timeout: None,
+        }
+    }
 }
 
 /// The default of `S3Bucket::segment_wait`.
@@ -349,6 +390,26 @@ impl S3Bucket {
         Ok(Self::from_store(Arc::new(store)))
     }
 
+    /// [`S3Bucket::from_builder`] with `limits` instead of the client and
+    /// retry options of `builder`. Allows plain HTTP.
+    pub fn with_limits(builder: AmazonS3Builder, limits: &Limits) -> io::Result<Self> {
+        let client = ClientOptions::new()
+            .with_allow_http(true)
+            .with_connect_timeout(limits.connect_timeout)
+            .with_timeout(limits.attempt_timeout);
+        let retry = RetryConfig {
+            max_retries: limits.max_retries,
+            retry_timeout: limits.retry_timeout,
+            ..Default::default()
+        };
+        let mut b = Self::from_builder(builder.with_client_options(client).with_retry(retry))?;
+        if limits.call_timeout.is_some() {
+            b.call_timeout = limits.call_timeout;
+            b.segment_wait = Duration::ZERO;
+        }
+        Ok(b)
+    }
+
     /// Wrap an already-built S3 client. It must support `PutMode::Create`
     /// and `PutMode::Update`. Not for the other stores of `object_store`:
     /// their "already exists" would be taken for a 409.
@@ -358,7 +419,22 @@ impl S3Bucket {
             rt: Runtime::new().expect("tokio runtime for object store"),
             conditional: true,
             segment_wait: SEGMENT_WAIT,
+            call_timeout: None,
         }
+    }
+
+    /// Wait for `call`, at most for `call_timeout`. The error is that the
+    /// time ran out; what the call was doing may still take effect.
+    fn run<T>(&self, call: impl Future<Output = T>) -> io::Result<T> {
+        let Some(limit) = self.call_timeout else {
+            return Ok(self.rt.block_on(call));
+        };
+        self.rt
+            .block_on(async { tokio::time::timeout(limit, call).await })
+            .map_err(|_| {
+                let why = format!("s3: no result within {limit:?}");
+                io::Error::new(io::ErrorKind::TimedOut, why)
+            })
     }
 
     /// Run one GET; a missing object is `None`.
@@ -373,12 +449,12 @@ impl S3Bucket {
     fn read<T>(
         &self,
         key: &str,
-        get: impl Fn() -> object_store::Result<T>,
+        get: impl Fn() -> io::Result<object_store::Result<T>>,
     ) -> io::Result<Option<T>> {
         let start = Instant::now();
         let mut pause = Duration::from_secs(1);
         loop {
-            match get() {
+            match get()? {
                 Ok(v) => return Ok(Some(v)),
                 Err(object_store::Error::NotFound { .. }) => return Ok(None),
                 // Generic: no connection, a timeout, or a 5xx reply.
@@ -396,14 +472,19 @@ impl S3Bucket {
 
     /// The PUT behind `put_create` and `put_create_etag`.
     fn create(&self, key: &str, data: Vec<u8>) -> Result<PutResult, CreateError> {
+        self.run(self.create_async(key, data))?
+    }
+
+    async fn create_async(&self, key: &str, data: Vec<u8>) -> Result<PutResult, CreateError> {
         let path = ObjPath::from(key);
         let payload = PutPayload::from(data);
         if !self.conditional {
-            return match self.rt.block_on(self.store.head(&path)) {
+            return match self.store.head(&path).await {
                 Ok(_) => Err(CreateError::Exists),
                 Err(object_store::Error::NotFound { .. }) => self
-                    .rt
-                    .block_on(self.store.put(&path, payload))
+                    .store
+                    .put(&path, payload)
+                    .await
                     .map_err(|e| CreateError::Io(io::Error::other(e))),
                 Err(e) => Err(CreateError::Io(io::Error::other(e))),
             };
@@ -414,12 +495,11 @@ impl S3Bucket {
                 mode: PutMode::Create,
                 ..Default::default()
             };
-            let put = self.store.put_opts(&path, payload.clone(), opts);
-            match self.rt.block_on(put) {
+            match self.store.put_opts(&path, payload.clone(), opts).await {
                 Ok(r) => return Ok(r),
                 // Says nothing about whether the object exists.
                 Err(e) if is_conflict(&e) => match pauses.next() {
-                    Some(&ms) => std::thread::sleep(Duration::from_millis(ms)),
+                    Some(&ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
                     None => {
                         return Err(CreateError::Io(io::Error::other(format!(
                             "create of {key} kept getting 409 Conflict: {e}"
@@ -431,6 +511,23 @@ impl S3Bucket {
                 Err(e) => return Err(CreateError::Io(io::Error::other(e))),
             }
         }
+    }
+
+    /// The objects of a listing in key order.
+    fn list(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<object_store::ObjectMeta>> {
+        let prefix = ObjPath::from(dir);
+        let prefix = if dir.is_empty() { None } else { Some(&prefix) };
+        let stream = match after {
+            Some(a) => self.store.list_with_offset(prefix, &ObjPath::from(a)),
+            None => self.store.list(prefix),
+        };
+        let mut objects = self
+            .run(stream.try_collect::<Vec<_>>())?
+            .map_err(io::Error::other)?;
+        // S3 lists in key order already; sorting keeps the contract
+        // independent of the store.
+        objects.sort_by(|a, b| a.location.as_ref().cmp(b.location.as_ref()));
+        Ok(objects)
     }
 
     /// For stores without conditional writes: `put_create` checks for the
@@ -451,8 +548,7 @@ impl crate::Bucket for S3Bucket {
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
         let path = ObjPath::from(key);
         let bytes = self.read(key, || {
-            self.rt
-                .block_on(async { self.store.get(&path).await?.bytes().await })
+            self.run(async { self.store.get(&path).await?.bytes().await })
         })?;
         Ok(bytes.map(|b| b.to_vec()))
     }
@@ -462,9 +558,7 @@ impl crate::Bucket for S3Bucket {
             .checked_add(len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range overflows"))?;
         let path = ObjPath::from(key);
-        match self.read(key, || {
-            self.rt.block_on(self.store.get_range(&path, start..end))
-        })? {
+        match self.read(key, || self.run(self.store.get_range(&path, start..end)))? {
             Some(bytes) if bytes.len() as u64 != len => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!("range {start}+{len} of {key}: got {} bytes", bytes.len()),
@@ -474,44 +568,28 @@ impl crate::Bucket for S3Bucket {
     }
 
     fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-        let prefix = ObjPath::from(dir);
-        let prefix = if dir.is_empty() { None } else { Some(&prefix) };
-        let fut = async {
-            let stream = match after {
-                Some(a) => self.store.list_with_offset(prefix, &ObjPath::from(a)),
-                None => self.store.list(prefix),
-            };
-            stream
-                .map_ok(|meta| meta.location.to_string())
-                .try_collect::<Vec<_>>()
-                .await
-        };
-        let mut keys = self.rt.block_on(fut).map_err(io::Error::other)?;
-        // S3 lists in key order already; sorting keeps the contract
-        // independent of the store.
-        keys.sort();
-        Ok(keys)
+        let objects = self.list(dir, after)?;
+        Ok(objects.iter().map(|o| o.location.to_string()).collect())
     }
 
     fn delete(&self, key: &str) -> io::Result<()> {
         if trace_deletes() {
             eprintln!("trace: delete {key}");
         }
-        match self.rt.block_on(self.store.delete(&ObjPath::from(key))) {
+        match self.run(self.store.delete(&ObjPath::from(key)))? {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(io::Error::other(e)),
         }
     }
 
     fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-        self.rt
-            .block_on(self.store.put(&ObjPath::from(key), PutPayload::from(data)))
+        self.run(self.store.put(&ObjPath::from(key), PutPayload::from(data)))?
             .map(|_| ())
             .map_err(io::Error::other)
     }
 
     fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
-        match self.rt.block_on(self.store.head(&ObjPath::from(key))) {
+        match self.run(self.store.head(&ObjPath::from(key)))? {
             Ok(meta) => Ok(Some(ObjectMeta {
                 etag: etag(meta.e_tag, key)?,
                 size: meta.size,
@@ -526,11 +604,11 @@ impl crate::Bucket for S3Bucket {
             if_none_match: known.map(|t| t.as_str().to_string()),
             ..Default::default()
         };
-        let got = self.rt.block_on(async {
+        let got = self.run(async {
             let r = self.store.get_opts(&ObjPath::from(key), opts).await?;
             let tag = r.meta.e_tag.clone();
             Ok((r.bytes().await?, tag))
-        });
+        })?;
         match got {
             Ok((data, tag)) => Ok(Fetched::Object {
                 data: data.to_vec(),
@@ -550,8 +628,7 @@ impl crate::Bucket for S3Bucket {
 
     fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
         let put = self
-            .rt
-            .block_on(self.store.put(&ObjPath::from(key), PutPayload::from(data)))
+            .run(self.store.put(&ObjPath::from(key), PutPayload::from(data)))?
             .map_err(io::Error::other)?;
         etag(put.e_tag, key)
     }
@@ -572,11 +649,10 @@ impl crate::Bucket for S3Bucket {
             }),
             ..Default::default()
         };
-        match self.rt.block_on(self.store.put_opts(
-            &ObjPath::from(key),
-            PutPayload::from(data),
-            opts,
-        )) {
+        match self.run(
+            self.store
+                .put_opts(&ObjPath::from(key), PutPayload::from(data), opts),
+        )? {
             Ok(r) => Ok(etag(r.e_tag, key)?),
             Err(object_store::Error::Precondition { .. })
             | Err(object_store::Error::NotFound { .. }) => Err(ReplaceError::Stale),
@@ -604,20 +680,24 @@ impl crate::Bucket for S3Bucket {
                 .iter()
                 .map(|key| Ok(ObjPath::from(key.as_str())))
                 .collect();
-            let answers: Vec<object_store::Result<ObjPath>> = self.rt.block_on(
+            let sent = self.run(
                 self.store
                     .delete_stream(stream::iter(paths).boxed())
-                    .collect(),
+                    .collect::<Vec<_>>(),
             );
-            if answers.len() != batch.len() {
-                // The request as a whole failed, which is one single error.
-                let why = match answers.into_iter().find_map(Result::err) {
-                    Some(e) => e.to_string(),
-                    None => "batch delete: answers are missing".to_string(),
-                };
-                results.extend(batch.iter().map(|_| Err(io::Error::other(why.clone()))));
-                continue;
-            }
+            let answers = match sent {
+                Ok(answers) if answers.len() == batch.len() => answers,
+                failed => {
+                    // The request as a whole failed, which is one single error.
+                    let why = match failed.map(|a| a.into_iter().find_map(Result::err)) {
+                        Ok(Some(e)) => e.to_string(),
+                        Ok(None) => "batch delete: answers are missing".to_string(),
+                        Err(e) => e.to_string(),
+                    };
+                    results.extend(batch.iter().map(|_| Err(io::Error::other(why.clone()))));
+                    continue;
+                }
+            };
             // By key: for a key given twice only one answer has the error.
             let failed: HashMap<&String, String> = batch
                 .iter()
@@ -963,6 +1043,135 @@ mod tests {
         for (i, r) in r.iter().enumerate() {
             assert_eq!(r.is_err(), (1000..2000).contains(&i), "{i}: {r:?}");
         }
+    }
+
+    const CALL_TIMEOUT: Duration = Duration::from_millis(500);
+
+    fn call_timeout() -> Limits {
+        Limits {
+            call_timeout: Some(CALL_TIMEOUT),
+            ..Limits::default()
+        }
+    }
+
+    fn connect_limited(url: &str, limits: Limits) -> S3Bucket {
+        let builder = AmazonS3Builder::new()
+            .with_endpoint(url)
+            .with_bucket_name("b")
+            .with_access_key_id("test")
+            .with_secret_access_key("test");
+        S3Bucket::with_limits(builder, &limits).unwrap()
+    }
+
+    /// Every call against the store at `url` with a `call_timeout` fails
+    /// soon after it.
+    fn assert_gives_up(url: &str) {
+        let b = connect_limited(url, call_timeout());
+        let v1 = ETag::new("\"v1\"".into());
+        type Call<'a> = (&'static str, Box<dyn Fn() -> Option<String> + 'a>);
+        fn why<T, E: ToString>(r: Result<T, E>) -> Option<String> {
+            r.err().map(|e| e.to_string())
+        }
+        let calls: [Call; 12] = [
+            ("get", Box::new(|| why(b.get("k")))),
+            ("get segment", Box::new(|| why(b.get(SEGMENT)))),
+            ("get_range", Box::new(|| why(b.get_range(SEGMENT, 1, 3)))),
+            (
+                "get_if_changed",
+                Box::new(|| why(b.get_if_changed("k", None))),
+            ),
+            ("head", Box::new(|| why(b.head("k")))),
+            ("list_after", Box::new(|| why(b.list_after("d", None)))),
+            ("put", Box::new(|| why(b.put("k", vec![1])))),
+            ("put_etag", Box::new(|| why(b.put_etag("k", vec![1])))),
+            (
+                "put_create",
+                Box::new(|| match b.put_create("k", vec![1]) {
+                    Err(CreateError::Io(e)) => Some(e.to_string()),
+                    other => panic!("{other:?}"),
+                }),
+            ),
+            (
+                "put_if_match",
+                Box::new(|| match b.put_if_match("k", vec![1], &v1) {
+                    Err(ReplaceError::Io(e)) => Some(e.to_string()),
+                    other => panic!("{other:?}"),
+                }),
+            ),
+            ("delete", Box::new(|| why(b.delete("k")))),
+            (
+                "delete_many",
+                Box::new(|| why(b.delete_many(&keys(2)).remove(1))),
+            ),
+        ];
+        for (name, call) in &calls {
+            let start = Instant::now();
+            let e = call().unwrap_or_else(|| panic!("{name} succeeded"));
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(5), "{name} took {took:?}: {e}");
+        }
+        let e = b.get("k").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+    }
+
+    #[test]
+    fn short_limits_give_up_on_a_hanging_store() {
+        // Takes connections, but never answers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_gives_up(&format!("http://{}", listener.local_addr().unwrap()));
+    }
+
+    #[test]
+    fn short_limits_give_up_on_a_busy_store() {
+        assert_gives_up(&scripted(&[SLOW_DOWN]).0);
+    }
+
+    #[test]
+    fn short_limits_give_up_on_a_409() {
+        let (url, _) = scripted(&[CONFLICT]);
+        let b = connect_limited(&url, call_timeout());
+        let start = Instant::now();
+        // Never "exists" or "stale".
+        let late = |e: &io::Error| e.kind() == io::ErrorKind::TimedOut;
+        let r = b.put_create("k", vec![1]);
+        assert!(matches!(&r, Err(CreateError::Io(e)) if late(e)), "{r:?}");
+        let r = b.put_if_match("k", vec![1], &ETag::new("\"v1\"".into()));
+        assert!(matches!(&r, Err(ReplaceError::Io(e)) if late(e)), "{r:?}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn default_limits_are_those_of_the_client() {
+        use object_store::{aws::AmazonS3ConfigKey, ClientConfigKey};
+        let theirs = AmazonS3Builder::new();
+        let ours = Limits::default();
+        for (key, limit) in [
+            (ClientConfigKey::Timeout, ours.attempt_timeout),
+            (ClientConfigKey::ConnectTimeout, ours.connect_timeout),
+        ] {
+            let default = theirs.get_config_value(&AmazonS3ConfigKey::Client(key));
+            assert_eq!(default.unwrap(), format!("{limit:?}"));
+        }
+    }
+
+    /// `max_retries` and `attempt_timeout` reach the client.
+    #[test]
+    fn limits_of_a_single_request() {
+        let one_try = Limits {
+            max_retries: 0,
+            attempt_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        };
+        let b = |url: &str| connect_limited(url, one_try.clone());
+        let (url, seen) = scripted(&[SLOW_DOWN]);
+        b(&url).put("k", vec![1]).unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let hanging = TcpListener::bind("127.0.0.1:0").unwrap();
+        let start = Instant::now();
+        b(&format!("http://{}", hanging.local_addr().unwrap()))
+            .get("k")
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

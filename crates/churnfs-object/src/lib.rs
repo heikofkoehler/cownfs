@@ -56,7 +56,7 @@ pub use manifest::{CommitError, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};
 pub use replica::{open_replica, ReadReplica};
 #[cfg(feature = "s3")]
-pub use s3::{S3Bucket, S3ObjectDevice};
+pub use s3::{Limits, S3Bucket, S3ObjectDevice};
 pub use segment::{SegmentDevice, SegmentMap};
 pub use uri::VolumeUri;
 pub use volume::{create_volume, open_volume, open_volume_at, open_volume_read_only, ObjectVolume};
