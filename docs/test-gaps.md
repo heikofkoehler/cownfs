@@ -1,6 +1,6 @@
 # Test Gap Analysis
 
-> **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [federation-readiness-plan.md](federation-readiness-plan.md).
+> **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [plan.md](plan.md).
 
 Date: 2026-10-02
 

@@ -14,7 +14,7 @@
 > - The pNFS data path is deprecated. `churnfs-ds`, the layouts and the NFSv4.1
 >   sessions are experiments.
 >
-> Current plan: [federation-readiness-plan.md](federation-readiness-plan.md).
+> Current plan: [plan.md](plan.md).
 
 Per the horizontal scaling plan, Phase 4 (clustered metadata server
 with Raft/Paxos consensus on the metadata path) is **not planned**.

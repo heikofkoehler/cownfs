@@ -34,8 +34,8 @@ The tests with kernel NFS clients are described in [e2e](../e2e/README.md).
 
 | Document | What is in it |
 |---|---|
-| [federation-readiness-plan.md](federation-readiness-plan.md) | **The current plan**: milestones M0 to M7, order of work, scale targets, risks |
-| [federation-work-items.md](federation-work-items.md) | Notes for whoever implements an item of that plan |
+| [plan.md](plan.md) | **The plan**: milestones M0 to M7, all waves, owner decisions, scale targets, unplanned work, risks |
+| [plan-items.md](plan-items.md) | Notes for whoever implements an item of that plan |
 | [volume-scale-design.md](volume-scale-design.md) | Accepted design for millions of volumes, with snapshots and branches in under a second |
 
 ## Records of past work

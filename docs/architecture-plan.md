@@ -12,7 +12,7 @@ This is the plan the project started from. It was built with some differences, w
 | B-tree (4.3) | One B+tree with items of variable size, integers big-endian | B-trees with entries of a fixed size per tree, also in inner nodes, integers little-endian |
 | Backing store (1, 4.1) | Image file or block device | Image file only |
 | Free-space bitmap (4.5) | CoW, with a root in the superblock | Two bitmap areas at fixed places, used in turn |
-| Extents (4.4) | Runs of blocks later | One block each; runs are items 5.9 and 5.10 of the [readiness plan](federation-readiness-plan.md) |
+| Extents (4.4) | Runs of blocks later | One block each; runs are items 5.9 and 5.10 of the [plan](plan.md) |
 | Filehandle (5.1) | With file type and checksum | Magic number, filesystem uuid, inode, inode generation |
 | NFS operations (3.4) | With `RELEASE_LOCKOWNER` | Not built yet, nor `LOCKT` (item 4.8). Added: `OPEN_DOWNGRADE`, `SECINFO` |
 | State after a restart (5.3, 10) | Open question | Grace period of 90 s by default, with reclaim of opens and locks |
@@ -509,7 +509,7 @@ These were the questions at the start. The answers: blocks of 4 KiB, CRC32C, one
 
 ## 11. Immediate next steps
 
-These were the first steps of the project. All but the last are done; pynfs is item 4.3 of the [readiness plan](federation-readiness-plan.md).
+These were the first steps of the project. All but the last are done; pynfs is item 4.3 of the [plan](plan.md).
 
 1. Freeze an on-disk format v0 header with explicit endian codecs and feature flags.
 2. Resolve and model-test the crash-consistent refcount representation before P1.

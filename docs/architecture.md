@@ -338,7 +338,7 @@ The accepted design changes this:
 
 The reasons, targets and risks are in
 [volume-scale-design.md](volume-scale-design.md), the order of work in the
-[federation readiness plan](federation-readiness-plan.md).
+[plan](plan.md).
 
 ### Static referrals
 

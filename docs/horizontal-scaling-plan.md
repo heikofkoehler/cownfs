@@ -1,6 +1,6 @@
 # churnfs Horizontal Scaling Plan
 
-> **Superseded** (2026-12-28). Kept for history. It scales out **image files**: Phases 1-3 are built and still in the code, Phase 4 (pNFS) is deprecated. Volumes on object storage scale out differently, see [architecture.md](architecture.md). Current plan: [federation-readiness-plan.md](federation-readiness-plan.md).
+> **Superseded** (2026-12-28). Kept for history. It scales out **image files**: Phases 1-3 are built and still in the code, Phase 4 (pNFS) is deprecated. Volumes on object storage scale out differently, see [architecture.md](architecture.md). Current plan: [plan.md](plan.md).
 
 **Status:** Finished: Phases 1-3 complete (v4.0 only), Phase 4 (pNFS) DEPRECATED.
 **Author:** Neo (for Heiko Koehler)

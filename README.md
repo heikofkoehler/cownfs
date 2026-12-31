@@ -59,8 +59,8 @@ How the parts work together today, with diagrams:
 [docs/architecture.md](docs/architecture.md). How a file is stored, in an image
 and in a bucket: [docs/storage-layout.md](docs/storage-layout.md). The design for
 millions of volumes:
-[docs/volume-scale-design.md](docs/volume-scale-design.md). The order of work:
-[docs/federation-readiness-plan.md](docs/federation-readiness-plan.md).
+[docs/volume-scale-design.md](docs/volume-scale-design.md). **The plan**, with all
+milestones and waves and what is done: [docs/plan.md](docs/plan.md).
 
 ---
 

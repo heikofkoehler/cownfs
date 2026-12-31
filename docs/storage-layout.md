@@ -151,7 +151,7 @@ data and no nodes.
 Blocks a snapshot needs are kept when the live files let go
 of them. Which blocks those are is **not stored**: it is worked out in memory by
 walking the extent trees of the snapshots, so creating one takes longer the more
-blocks the volume holds. Item [5.1](federation-work-items.md#51-snapshots-1-of-3-decide-by-block-number-whether-a-block-is-pinned-f-m) changes this. Schedules and
+blocks the volume holds. Item [5.1](plan-items.md#51-snapshots-1-of-3-decide-by-block-number-whether-a-block-is-pinned-f-m) changes this. Schedules and
 `.snapshots` are described in [snapshot-schedules.md](snapshot-schedules.md).
 
 ### Quota
@@ -410,7 +410,7 @@ each level of its tree.
 ## Backup files
 
 `churnfs-backup` copies **images** only, not object volumes. There is no backup
-of an object volume yet (items [5.13](federation-work-items.md#513-backup-and-verify-m) and [5.14](federation-work-items.md#514-restore-m)).
+of an object volume yet (items [5.13](plan-items.md#513-backup-and-verify-m) and [5.14](plan-items.md#514-restore-m)).
 
 | Part | Content |
 |---|---|
@@ -437,29 +437,29 @@ restored image has the same block numbers.
 | Data not yet committed | 256 MiB per volume | writers wait above it |
 
 These are the limits in the code. They were not all tried out. What was tested is
-in the [readiness plan](federation-readiness-plan.md#scale-targets).
+in the [plan](plan.md#scale-targets).
 
 ## What will change before the freeze
 
-The formats are frozen by item [5.19](federation-work-items.md#519-format-freeze-upgrade-rule-and-stored-test-volumes-s). Until then only test data may be
+The formats are frozen by item [5.19](plan-items.md#519-format-freeze-upgrade-rule-and-stored-test-volumes-s). Until then only test data may be
 stored. These steps change what this document describes:
 
 | Item | What changes |
 |---|---|
-| [3.17](federation-work-items.md#317-paged-segment-table-2-of-3-use-it-in-commits-open-and-replicas-m), [3.18](federation-work-items.md#318-paged-segment-table-3-of-3-dead-segments-freed-blocks-and-batch-deletes-m) | The lists per segment move from the manifest into a table in pages (`page/…`), so a commit writes only what changed |
-| [V2.1](federation-work-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
-| [5.1](federation-work-items.md#51-snapshots-1-of-3-decide-by-block-number-whether-a-block-is-pinned-f-m), [5.2](federation-work-items.md#52-snapshots-2-of-3-dead-lists-and-deletion-f-m) | A snapshot records the next free block number, and what it alone keeps is stored in lists |
-| [5.4](federation-work-items.md#54-packed-segments-1-of-2-read-path-and-small-commits-m) | Short segments of one commit go into one object (`pack/…`) |
-| [5.6](federation-work-items.md#56-separate-segments-for-metadata-and-data-m) | Tree nodes and file data go into separate segments |
-| [5.7](federation-work-items.md#57-directory-records-with-a-name-hash-m) | Directory entries with a hash of the name, 72 bytes instead of 280 |
-| [5.9](federation-work-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](federation-work-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | One extent for up to 16 blocks |
-| [5.20](federation-work-items.md#520-snapshot-policy-per-volume-catch-up-at-open-f-s) | The snapshot schedule is stored in the volume |
-| [V4.3](federation-work-items.md#v43-branches-lineage-in-the-manifest-f-m), [V4.6](federation-work-items.md#v46-branches-closing-child-records-settling-removing-volumes-f-m) | A branch names the volume it was made from, and reads its segments |
-| [V5.1](federation-work-items.md#v51-the-volume-id-is-the-uuid-f-s) | The name of a volume in the keys becomes its uuid |
-| [V5.2](federation-work-items.md#v52-junction-as-an-inode-type-home-in-the-manifest-f-s) | A junction becomes an inode type: a directory entry that leads to another volume |
+| [3.17](plan-items.md#317-paged-segment-table-2-of-3-use-it-in-commits-open-and-replicas-m), [3.18](plan-items.md#318-paged-segment-table-3-of-3-dead-segments-freed-blocks-and-batch-deletes-m) | The lists per segment move from the manifest into a table in pages (`page/…`), so a commit writes only what changed |
+| [V2.1](plan-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
+| [5.1](plan-items.md#51-snapshots-1-of-3-decide-by-block-number-whether-a-block-is-pinned-f-m), [5.2](plan-items.md#52-snapshots-2-of-3-dead-lists-and-deletion-f-m) | A snapshot records the next free block number, and what it alone keeps is stored in lists |
+| [5.4](plan-items.md#54-packed-segments-1-of-2-read-path-and-small-commits-m) | Short segments of one commit go into one object (`pack/…`) |
+| [5.6](plan-items.md#56-separate-segments-for-metadata-and-data-m) | Tree nodes and file data go into separate segments |
+| [5.7](plan-items.md#57-directory-records-with-a-name-hash-m) | Directory entries with a hash of the name, 72 bytes instead of 280 |
+| [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | One extent for up to 16 blocks |
+| [5.20](plan-items.md#520-snapshot-policy-per-volume-catch-up-at-open-f-s) | The snapshot schedule is stored in the volume |
+| [V4.3](plan-items.md#v43-branches-lineage-in-the-manifest-f-m), [V4.6](plan-items.md#v46-branches-closing-child-records-settling-removing-volumes-f-m) | A branch names the volume it was made from, and reads its segments |
+| [V5.1](plan-items.md#v51-the-volume-id-is-the-uuid-f-s) | The name of a volume in the keys becomes its uuid |
+| [V5.2](plan-items.md#v52-junction-as-an-inode-type-home-in-the-manifest-f-s) | A junction becomes an inode type: a directory entry that leads to another volume |
 
 The order of these steps is in the
-[readiness plan](federation-readiness-plan.md#order-of-work).
+[plan](plan.md#all-waves).
 
 ## Where each format is defined
 

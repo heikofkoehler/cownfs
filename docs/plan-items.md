@@ -1,19 +1,20 @@
-# Federation plan: work items
+# Notes on the items of the plan
 
-Notes for whoever implements an item of the
-[readiness plan](federation-readiness-plan.md), milestones M3 to M7. They come
+Notes for whoever implements an item of the [plan](plan.md), milestones M3 to M7:
+why it is needed, which files it touches, what the reviews corrected. The order,
+the state and the gates are in the plan and not repeated here. The notes come
 from a reading of the code at `f390419` on 2026-12-30; check them against
-current code first.
+current code first. S, M and L are relative sizes.
 
 "Merged" below a heading means that the item is in `main`. Its text stays as it
 was written before the work, so "today" there is the code before the item. Where
 an item that is not merged says "today", check whether a merged one changed it.
 
 Items named V come from the [volume scale design](volume-scale-design.md), called
-"the design" here. Its section 9 says when each one is done; the notes here add
-files and order, and are not repeated there. **F** marks steps of that design that
-change a stored format. Items that include a V step must meet its exit condition as
-well, except where a note says otherwise.
+"the design" here. Its [section 9](volume-scale-design.md#9-what-each-step-proves)
+says when each one is done. **F** marks steps of that design that change a stored
+format. Items that include a V step must meet its exit condition as well, except
+where a note says otherwise.
 
 ## M3. Correct on S3, with bounded cost
 
@@ -271,7 +272,7 @@ Examine first: a range delete in the B-tree. It drops whole inner nodes and copi
 
 Also here, all on a full volume: setxattr empties the file of stored attributes before it writes the new content, and loses them all if that does not fit. A symlink whose target does not fit leaves an empty symlink. Creates use up the reserve that is kept for truncates and deletes, so an rmdir can be refused until something else is deleted. Tests: each operation with 0 to 30 free blocks and with files of 1 to 100,000 extents, on an image and on a volume, with and without a snapshot; check() learns to find inodes without a name.
 
-## M4. Client state is right, and one node serves many volumes
+## M4. Client state is right, and a volume is open only while it is used
 
 ### 4.1 Correct errors for unknown operations (S)
 
@@ -385,7 +386,7 @@ nfs/tests/scale_cluster.rs, e2e. 50 simulated nodes with 1,000 volumes, all open
 
 The next owner need not wait or look at a session.
 
-object/{manifest,volume,liveness}.rs. Stop serving the volume first, then commit the manifest. After a lost answer the volume stays stopped and the identical manifest is sent again until the result is known, as cancel_handoff does. A clean stop (3.20) uses it too. Test lost answers as well as crashes.
+object/{manifest,volume,liveness}.rs. After 3.11. Stop serving the volume first, then commit the manifest. After a lost answer the volume stays stopped and the identical manifest is sent again until the result is known, as cancel_handoff does. A clean stop (3.20) uses it too. Test lost answers as well as crashes.
 
 ### V2.2 Open on demand (M)
 
@@ -403,7 +404,7 @@ nfs/{slot,cluster}.rs, object/volume.rs. After V2.1, V2.2 and 4.15. Idle for 5 m
 
 `ls` on a directory with a million volumes may not open them.
 
-nfs/ns_exec.rs, e2e. Mostly a kernel-client test: it settles whether Linux follows a junction for a plain stat.
+nfs/ns_exec.rs, e2e. After V2.2. Mostly a kernel-client test: it settles whether Linux follows a junction for a plain stat.
 
 ### V2.6 Due markers and cleaning of closed volumes (M)
 
@@ -411,7 +412,7 @@ A closed volume can leave garbage behind.
 
 object/{gc,volume,keys}.rs, nfs/cluster.rs. After V2.3; extends 3.14. On close, an owner with unfinished work writes cluster/due/<day>/<volume>. The controller hands out due volumes once a day.
 
-## M5. Format measured and frozen, then the trial
+## M5. Snapshots and branches, format measured and frozen, then the trial
 
 ### 5.1 Snapshots (1 of 3): decide by block number whether a block is pinned **F** (M)
 
@@ -555,7 +556,7 @@ object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' targ
 
 On an object volume a snapshot cannot be made or deleted by hand today: churnfs-snapshot opens a path only.
 
-nfs/server/admin.rs, nfs/slot.rs, core/engine/snapshots.rs, snapshot binary. Any node accepts the call, with the token of /move, and forwards it to the owner. The caller chooses an ID, so a retry makes no second snapshot.
+nfs/server/admin.rs, nfs/slot.rs, core/engine/snapshots.rs, snapshot binary. After 5.1 and 5.2. Any node accepts the call, with the token of /move, and forwards it to the owner. The caller chooses an ID, so a retry makes no second snapshot.
 
 ### V4.2 A missing segment is an error that names the object (S)
 
@@ -597,7 +598,7 @@ object/{keys,namespace,uri}.rs, mkfs. Names live in the junction table only, so 
 
 ### V5.2 Junction as an inode type, home in the manifest **F** (S)
 
-core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. Only the format and the engine; V5.4 uses it.
+core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. After 3.19. The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. Only the format and the engine; V5.4 uses it.
 
 ## M6. Rely on failover
 
@@ -655,7 +656,7 @@ No long-running test reuses one volume.
 
 object and nfs tests, nightly.yml. Testing 13 with compaction, packs, snapshots, large deletes and two or more volumes per process. Compares the live map with full reachability before each compaction round.
 
-## M7. Production
+## M7. Millions of volumes, production
 
 ### 7.1 Opens and locks kept across a clean restart (M)
 
@@ -737,11 +738,11 @@ nfs/server/admin.rs, object/namespace.rs, core/engine/dirs.rs, mkfs. After V5.2 
 
 ### V5.5 Nested namespace volumes and referral paths (M)
 
-nfs/ns_exec.rs, e2e. The path in fs_locations comes from the home of V5.2. The kernel client decides whether the paths are right.
+nfs/ns_exec.rs, e2e. After V5.4. The path in fs_locations comes from the home of V5.2. The kernel client decides whether the paths are right.
 
 ### V5.6 Move from the old junction table, then remove it (S)
 
-object/namespace.rs, admin tool. This is the one migration the trial cluster needs. It writes names only, no volume data. Keep the last old table until the operator removes it.
+object/namespace.rs, admin tool. After V5.5. This is the one migration the trial cluster needs. It writes names only, no volume data. Keep the last old table until the operator removes it.
 
 ### V5.7 A directory of a million junctions (S)
 
@@ -749,7 +750,7 @@ server/readdir.rs, tests. After 7.3 and 5.8.
 
 ### V6.1 Cluster simulation: 50 nodes, 1 million volumes, 1% open (M)
 
-nfs/tests/scale_cluster.rs. Extends 4.17.
+nfs/tests/scale_cluster.rs. After 4.16 and V5.5. Extends 4.17.
 
 ### V6.2 One million real volumes on RustFS (M)
 
@@ -757,8 +758,8 @@ e2e. After V4.7 and V5.7. All are branches of one image, so the disk holds littl
 
 ### V6.3 A billion names in a generated store (S)
 
-object tests. Tree nodes are generated from their block number, as in 3.29.
+object tests. After V5.7. Tree nodes are generated from their block number, as in 3.29.
 
 ### V6.4 Counted requests against the cost table (S)
 
-Tests, volume-scale-design.md. Corrects section 8 of the design where a count differs by more than 20%.
+Tests, volume-scale-design.md. After V6.1 and V6.2. Corrects section 8 of the design where a count differs by more than 20%.

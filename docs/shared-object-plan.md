@@ -11,7 +11,7 @@ says what was built then. Where a later change made that text wrong, a note
 starting with "Since then" says so. The current state is in the design, in
 [architecture.md](architecture.md) and in
 [garbage-collection.md](garbage-collection.md). The work that follows is in
-[federation-readiness-plan.md](federation-readiness-plan.md).
+[plan.md](plan.md).
 
 ## What the code looked like before phase 1
 
@@ -74,7 +74,7 @@ starting with "Since then" says so. The current state is in the design, in
   rewrite-after-upload rejected, retry idempotency, cache.
 - Built differently: a cache miss fetches the whole segment, not a range.
   Range reads are item 5.4 of the
-  [work items](federation-work-items.md).
+  [work items](plan-items.md).
 
 **1c. Allocator abstraction (refactor, no behavior change)** — done
 - Pull the bitmap allocator behind an `Allocator` trait in
@@ -100,7 +100,7 @@ starting with "Since then" says so. The current state is in the design, in
   loser is fenced; restart takes a new epoch and never reuses keys.
 - Built differently: there is one stream of segments, which metadata and
   data share. Separate ones are item 5.6 of the
-  [work items](federation-work-items.md).
+  [work items](plan-items.md).
 
 **1e. Binaries + e2e on a bucket** — done
 - `s3://bucket/root/vol-id` URIs in churnfs-server, mkfs, fsck (creds
@@ -188,7 +188,7 @@ starting with "Since then" says so. The current state is in the design, in
     2 s, 10 s, 5 s). Since then: the round first checked and then beat;
     item 3.6 turned that around, and a taker reads the heartbeat again after
     its takeover. Since item 3.11 of the
-    [work items](federation-work-items.md) a heartbeat replaces only the one
+    [work items](plan-items.md) a heartbeat replaces only the one
     the process wrote before (`If-Match`), so a node ID has one process, and
     a restart after a crash waits like any other taker.
   - 3b done as `ObjectVolume::begin_handoff`. `POST /handoff?to=<node>`

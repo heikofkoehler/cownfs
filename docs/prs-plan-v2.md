@@ -1,6 +1,6 @@
 # churnfs — Performance, Resiliency & Scale Plan v2
 
-> **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [federation-readiness-plan.md](federation-readiness-plan.md).
+> **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [plan.md](plan.md).
 >
 > Findings, evidence and "today" are those of 2026-10-04. `file.rs:line` means
 > the code at `2c5a9c3`; since then `engine.rs` and `server.rs` became the

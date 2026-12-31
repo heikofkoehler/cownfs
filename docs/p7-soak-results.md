@@ -4,7 +4,7 @@
 > numbers belong to the code of that time. Another set, from 2026-09-29, is in
 > [benchmark.md](benchmark.md). Not done yet: a long soak on object volumes, and
 > one of a cluster (item 7.9 of
-> [federation-readiness-plan.md](federation-readiness-plan.md)).
+> [plan.md](plan.md)).
 
 Date: 2026-10-02
 Build: release

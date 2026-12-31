@@ -1,6 +1,6 @@
 # Performance, Resiliency & Scale Plan
 
-> **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [federation-readiness-plan.md](federation-readiness-plan.md). Direct successor: [prs-plan-v2.md](prs-plan-v2.md).
+> **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [plan.md](plan.md). Direct successor: [prs-plan-v2.md](prs-plan-v2.md).
 >
 > The problems below are those of 2026-10-03, and most are solved; the status
 > table in [prs-plan-v2.md](prs-plan-v2.md#2-status-of-the-v1-plan) says which.

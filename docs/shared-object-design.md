@@ -5,7 +5,7 @@ Date: 2026-12-05. Status: all phases merged, see
 "not built" where a part is missing: split credentials, a check of the
 volume at takeover, a cache on disk, reads of parts of a segment, and some
 test suites. What comes next is in
-[federation-readiness-plan.md](federation-readiness-plan.md) and
+[plan.md](plan.md) and
 [volume-scale-design.md](volume-scale-design.md).
 How to use object volumes: [README](../README.md#object-backend). It follows a
 prototype with one object per block, [object-storage.md](object-storage.md).
@@ -87,7 +87,7 @@ The exact bytes of every object are in [storage-layout.md](storage-layout.md).
 - A read that misses the cache fetches the whole segment. The cache is in
   memory and holds 256 segments. Metadata and file data share segments.
 - Planned: reads of parts of a segment with range GETs (item 5.4 of the
-  [work items](federation-work-items.md)), and separate segments for
+  [work items](plan-items.md)), and separate segments for
   metadata and file data, because their lifetimes differ and metadata is
   read far more often (item 5.6).
 
@@ -400,7 +400,7 @@ Optional, for deployments that want more:
 3. **Versioning or Object Lock** on the manifest prefix, so a bad
    commit or a wrongful delete can be rolled back.
 4. **Validation on takeover** (planned, item 3.26 of the
-   [work items](federation-work-items.md)). A new owner runs a bounded
+   [work items](plan-items.md)). A new owner runs a bounded
    check of the manifest it inherits (roots readable, checksums match, epoch
    and generation consistent) before serving. Today it only checks that the
    manifest itself can be decoded.
@@ -494,7 +494,7 @@ or removes.
    Create, link, rmdir and a rename that replaces no file need all their
    tree nodes up front: `ENOSPC` means that nothing changed. A delete of
    a file, or a rename over one, can still stop halfway (item 3.31 of
-   the [work items](federation-work-items.md)).
+   the [work items](plan-items.md)).
 
 5. **Whoever introduces an inode flag also keeps old builds from
    writing.** The commit that first sets a new flag also writes a
@@ -510,7 +510,7 @@ The `users` mode of the e2e suite runs the same operations on ext4 and on
 churnfs through a kernel client, on an image file and on object volumes, and
 compares the results. The test `p87_change_attr.rs` checks the change
 attribute. A complete POSIX test suite such as pjdfstest is planned (item 4.3
-of the [work items](federation-work-items.md)).
+of the [work items](plan-items.md)).
 
 ## Where metadata lives
 
@@ -559,7 +559,7 @@ Other stores, AWS S3 among them, are not tested yet.
   [volume-scale-design.md](volume-scale-design.md)).
 - **One volume per node.** A cluster node serves at most one volume today.
   Many volumes per node are planned
-  ([federation-readiness-plan.md](federation-readiness-plan.md)).
+  ([plan.md](plan.md)).
 - **Client migration.** The NFSv4.0 client's handling of
   `NFS4ERR_MOVED` on an already-mounted filesystem has historically
   been fragile. The e2e suite moves a mounted volume under write load with
@@ -568,7 +568,7 @@ Other stores, AWS S3 among them, are not tested yet.
 - **Cost of idle volumes.** The owner confirms that it still holds the head
   of the log with two HEAD requests per volume and heartbeat interval. So the
   cost of a node grows with its volumes. Item 3.26 of the
-  [work items](federation-work-items.md) removes these requests.
+  [work items](plan-items.md) removes these requests.
 - **Two formats.** Object volumes have no bitmap and no superblock slots.
   Image files keep both; the two formats differ below the tree layer.
 
@@ -717,7 +717,7 @@ All other suites exist.
 - **No leftover garbage**: no unreferenced segment older than the GC
   delay (the object and cluster runs).
 - **Write-once audit** (planned, item 3.28 of the
-  [work items](federation-work-items.md)): no key was written twice. With
+  [work items](plan-items.md)): no key was written twice. With
   bucket versioning on, every key has exactly one version; if RustFS
   versioning is not usable, the audit reads the store's request log
   instead.

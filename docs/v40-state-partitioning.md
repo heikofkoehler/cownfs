@@ -271,7 +271,7 @@ promotion of §4.3, and the drain in the third is not built.
    test.
 
 The state of the server is reworked again in M4 of the
-[readiness plan](federation-readiness-plan.md) (items 4.2 and 4.4 to 4.10).
+[plan](plan.md) (items 4.2 and 4.4 to 4.10).
 
 ## 8. Open questions
 

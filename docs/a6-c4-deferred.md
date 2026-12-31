@@ -2,7 +2,7 @@
 
 > **Record** of two decisions from 2026-10-03. A6 still holds: the server uses
 > one thread per connection. C4 is out of date, see the note there. Current
-> plan: [federation-readiness-plan.md](federation-readiness-plan.md); its
+> plan: [plan.md](plan.md); its
 > backlog names what brings an event-loop server back (a node needs more than
 > about 2,000 connections).
 
