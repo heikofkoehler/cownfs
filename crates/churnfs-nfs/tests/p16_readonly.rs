@@ -1,4 +1,4 @@
-//! P16 gate: read-only server mode (Phase 1a of horizontal scaling).
+//! P16 gate: read-only server mode (docs/scaleout.md).
 //!
 //! A read-only server rejects every mutating op with NFS4ERR_ROFS while
 //! serving reads normally. This is the foundation for read replicas.

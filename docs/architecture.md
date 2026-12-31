@@ -282,28 +282,32 @@ waits a minute and the others go on.
 | Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first row | Not affected, except on a volume it owned |
 | Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear. After a crash every node first waits 15 s | Lost; clients reclaim them |
 
-### Where the shared state lives
+### Timing
 
-```text
-<root>/cluster/ns/<gen>          junction table           write-once log
-<root>/cluster/ctl/<gen>         controller, assignments  write-once log
-<root>/cluster/nodes/<node>      heartbeat                overwritten
-<root>/cluster/members           live nodes               overwritten by the controller
-<root>/vol/<volume>/manifest/…   commits and ownership    write-once log
-<root>/vol/<volume>/seg/…        data                     write-once
-<root>/vol/<volume>/copy/…       compacted data           write-once
-<root>/vol/<volume>/pins/<node>  generation a reader uses overwritten
-<root>/vol/<volume>/state/<gen>  opens, locks in a move   deleted after import
-```
+| What | Default | Flag |
+|---|---|---|
+| Heartbeat, ownership check, reading the cluster logs | 2 s | `--heartbeat-ms` |
+| `T`: how long an owner serves after its last successful check | 10 s | `--stale-ms` |
+| Margin that a taker waits on top of `T`, for clocks that run at different speeds and slow requests | 5 s | `--stale-margin-ms` |
+| Takeover itself: a few requests to the store | about 1 s expected | |
+| Grace period in which clients reclaim opens and locks | 90 s | `--grace-period-secs` |
 
-What each object contains is in
-[storage-layout.md](storage-layout.md#the-object-volume).
+So "15 s" in this document is `T` plus the margin. Give all nodes the same
+values. They are starting values, not the result of measurements.
+
+### The shared logs
+
+All shared state is in the bucket, below `<root>/cluster/`; the keys are in
+[storage-layout.md](storage-layout.md#keys-of-the-cluster). The junction table
+(`ns`), the decisions of the controller (`ctl`) and the manifests of each volume are
+logs whose entries are written once.
 
 The three logs need a store that can create an object only if it does not
 exist, and heartbeats one that replaces an object only if it is still the
 expected version. For stores that cannot, the logs can live in etcd; everything
 else (segments, heartbeats, the table of nodes, pins, handed-over NFS state)
-stays in the bucket.
+stays in the bucket. A volume that was made with its logs in etcd can only be opened
+with etcd.
 
 Nodes poll the `ns` and `ctl` logs. A node remembers the newest entry and asks
 only for the next number; it lists the log at start, and if it could not look
@@ -331,7 +335,8 @@ never trims; the logs then grow until one runs longer.
   Only clients that reach the new owner within its grace period can reclaim
   their opens and locks.
 - A planned move hands over opens and locks, but whether a mounted Linux client
-  follows it without an error is not guaranteed yet.
+  follows it without an error is not guaranteed yet. A CLOSE or LOCK that is
+  already running when the move starts may be missing from what is handed over.
 - The cluster has not been tested on AWS S3 yet, nor with the macOS client.
 
 ### Planned: millions of volumes

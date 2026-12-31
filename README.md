@@ -108,34 +108,17 @@ churnfs-server /tmp/churn.img 127.0.0.1:2049
 
 ### Object backend
 
-A volume is a set of objects under one prefix. Everything that holds
-filesystem state is write-once.
+A volume is a set of objects under one prefix. Objects that hold filesystem state
+are written once and never changed: segments of up to 512 blocks, and one manifest
+per commit. The [architecture](docs/architecture.md) explains how servers share a
+bucket, [storage-layout.md](docs/storage-layout.md#the-object-volume) lists every
+object. What to know when running it:
 
-```text
-<root>/vol/<volume>/manifest/<generation>     one per commit
-<root>/vol/<volume>/seg/<epoch>/<segment>     up to 512 blocks of 4 KiB
-<root>/vol/<volume>/copy/<epoch>/<gen>-<segment>-<n>   compacted copy
-<root>/vol/<volume>/pins/<node>               lowest generation a reader uses
-<root>/vol/<volume>/state/<generation>        NFS opens and locks during a planned move
-<root>/cluster/ns/<n>                         names of the volumes in the namespace
-<root>/cluster/ctl/<n>                        which node serves which volume
-<root>/cluster/nodes/<node>                   heartbeat
-<root>/cluster/members                        live nodes
-```
-
-Only pins, heartbeats and the table of nodes are overwritten; they hold no
-filesystem state.
-
-- **Segments**: block `n` lives in segment `n / 512`. Writes are buffered in
-  memory; a commit seals the open segments and uploads them, 16 at a time.
-  Reads fetch whole segments into an LRU cache (256 segments by default).
-- **Commit**: after the segments are uploaded, the server creates the next
-  manifest with `If-None-Match: *`. The manifest holds the tree roots, the
-  allocator state and the GC lists, so it is the whole commit.
-- **Ownership and fencing**: opening a volume for writing commits a manifest
-  with a new epoch. If another server created the generation first, the
-  writer is fenced: every later operation fails and `churnfs-server` exits
-  with status 3. The manifest names the owner's node ID and its process.
+- **Memory**: written data waits in memory for the next commit, at most 256 MiB per
+  volume. Reads fetch whole segments into a cache of 256 segments (up to 512 MiB).
+- **Ownership and fencing**: one server at a time may write a volume. If another
+  one takes it over, the first is fenced: every later operation fails and
+  `churnfs-server` exits with status 3.
 - **One process per node ID**: `--node-id` is the hostname by default. A second
   process with the ID of a running one, on the same bucket and root, exits with
   status 1. So give each server its own ID if several run on one host. After a
@@ -158,18 +141,9 @@ filesystem state.
 - **Read replicas**: `--read-only` on an `s3://` volume follows the owner's
   commits about once a second. A replica pins the generation it reads, and
   GC keeps every segment and manifest a live pin needs.
-- **Garbage collection**: a segment with no live blocks is recorded in the
-  manifest, then deleted after two more generations and a delay (60 s by
-  default). The deletion list survives a change of owner. Objects that a killed
-  commit left are looked for twice, that delay and 30 minutes after the
-  takeover, by whoever owns the volume then. Old manifests are trimmed in the background. An
-  idle volume sends no requests for any of this.
-- **Compaction**: a sealed segment with at most 25% of its blocks live is
-  rewritten as a sparse copy, if that saves at least 256 KiB. Block numbers do not change; the manifest's
-  override table points at the copy and GC deletes the original.
-- **Timestamps**: a high-water mark in the manifest keeps `mtime` and `ctime`
-  from going backwards across owners. The NFS change attribute comes from a
-  counter in the manifest and never takes a value twice.
+- **Space** comes back by itself: the owner deletes segments without live blocks
+  60 s (`--gc-delay-secs`) and two commits later, and compacts those that are mostly
+  dead. See [garbage collection](docs/garbage-collection.md#7-object-volumes).
 
 ```sh
 export AWS_ENDPOINT_URL=http://127.0.0.1:9000   # unset for AWS
@@ -205,15 +179,11 @@ may then lose its volume to another node.
 nodes. Each volume is made with `churnfs-mkfs --junction NAME`, which puts it
 at `/NAME` in the shared root.
 
-- **Shared root**: every node serves the root. A volume the node does not
-  own is a referral (`NFS4ERR_MOVED` with `fs_locations`), which the Linux
-  client follows to the owner. While a volume has no owner, LOOKUP answers
-  `NFS4ERR_DELAY`.
-- **Placement**: one node at a time acts as controller, fenced
-  through the controller log, and assigns each volume to a live node. Heartbeats list the volumes a node holds, so
-  a whole-cluster restart in any order comes back. The requests of an idle node
-  do not grow with the number of nodes or volumes; only the controller reads
-  every heartbeat.
+- **Shared root**: mount any node. It refers the client to the node that owns a
+  volume, and the Linux client follows by itself.
+- **Placement**: one node at a time acts as controller and assigns each volume to a
+  live node. How this works, and what happens when a node crashes, is in
+  [docs/architecture.md](docs/architecture.md#global-namespace).
 - **Planned move**: `POST /move?volume=<v>&to=<node>` on any node's admin
   port, from the node itself or with a token. The old owner hands the volume
   and its NFS opens and locks to the new one, which serves without a grace
@@ -224,9 +194,12 @@ at `/NAME` in the shared root.
   without conditional PUTs, for stores that lack `If-None-Match` or `If-Match`;
   it needs `CHURNFS_ETCD`. Two processes with one node ID are then found less
   reliably, and a node that restarts waits longer, also after a clean stop.
+  A volume made with its logs in etcd is not found without etcd.
 - **Split**: `churnfs-mkfs NEWVOL --split-from VOL --path DIR --junction NAME`
   copies `DIR` of a volume into a new volume at `/NAME`. It is a copy, so
-  the two volumes share no segments.
+  the two volumes share no segments. `DIR` stays where it is, and what is written
+  there after the last commit before the copy is not in the new volume. Stop
+  writing first, and remove `DIR` yourself afterwards.
 - **Node IDs**: `--node-id` is required, and must be a name. It has to resolve
   on every other node to an address that clients can reach, because the node
   that refers a client looks it up. A node whose own ID does not resolve on
@@ -257,9 +230,6 @@ curl -X POST -H "Authorization: Bearer $(cat /etc/churnfs/admin.token)" \
     'http://n1:3049/move?volume=vol2&to=n2'
 ```
 
-Design and phases: [docs/shared-object-design.md](docs/shared-object-design.md),
-[docs/shared-object-plan.md](docs/shared-object-plan.md).
-
 The store must support conditional create and replace, read-after-write listing
 and range GET. `crates/churnfs-object/tests/conformance.rs` checks these, and
 also HEAD, conditional GET and batch delete. RustFS 1.0.7 passes.
@@ -273,11 +243,8 @@ Not implemented yet:
 - **Other tools**: backup, replicate, offline snapshot management and
   `churnfs-xattr` work on image files only.
 
-The design is in [docs/shared-object-design.md](docs/shared-object-design.md)
-and the phase plan in [docs/shared-object-plan.md](docs/shared-object-plan.md).
-The earlier prototype that stored one object per block
-([docs/object-storage.md](docs/object-storage.md)) remains in the crate as
-`S3ObjectDevice` for tests; no binary uses it.
+The reasons behind the design are in
+[docs/shared-object-design.md](docs/shared-object-design.md).
 
 ---
 
@@ -324,12 +291,10 @@ host, takes one transfer and exits; start it again before the next `send`:
 ./target/release/churnfs-replicate send /tmp/churn.img 127.0.0.1:2050
 ```
 
-If a transfer breaks off, do not use the replica until a later `send` has
-finished. Delete `/tmp/churn.img.repl` first, which forces a full copy, if that
-`send` fails with `diff:` or if the replica was written to. If the primary is
-lost, the replica may be damaged: `churnfs-fsck` checks its structure, but not
-the contents of files.
-[More limits](docs/v40-state-partitioning.md).
+Stop the server on the source image before `send`. **If a transfer breaks off, do
+not use the replica until a later `send` has finished**: it may be damaged without
+a sign. Read the [known faults](docs/scaleout.md#known-faults) before you rely on a
+replica.
 
 ---
 
@@ -341,17 +306,16 @@ cargo test --workspace
 ```
 
 `p4_parallel_reads_scale` needs 16 cores and fails on smaller hosts by design.
-The object backend's store tests skip when no S3-compatible store is reachable
-at `CHURNFS_MINIO_ENDPOINT`; set `CHURNFS_MINIO_REQUIRED=1` to make them
-mandatory. The etcd tests likewise skip without `CHURNFS_ETCD_TEST`
-(`http://host:2379`), and `CHURNFS_ETCD_REQUIRED=1` makes them mandatory. CI
-runs both against RustFS and etcd on every pull request.
+Tests that need an S3-compatible store or etcd are skipped when none is reachable;
+CI runs them on every pull request. How to run them, and the nightly tests (fuzzing,
+loom, kill -9, random faults), is in
+[e2e/README.md](e2e/README.md#tests-without-the-compose-suite).
 
 ### Compose e2e suite (real kernel NFS clients)
 
-`e2e/` runs churnfs in a container and mounts it from privileged Linux
-containers using the kernel NFSv4.0 client. This works on macOS too
-(OrbStack / Docker Desktop), with no host mount privileges needed.
+`e2e/` runs ChurnFS in containers and mounts it with the kernel NFSv4.0 client of
+privileged Linux containers. This works on macOS too (OrbStack, Docker Desktop or
+Colima), with no host mount privileges needed.
 
 ```sh
 e2e/run.sh            # server on an image file + two kernel clients
@@ -364,36 +328,11 @@ e2e/run.sh --keep     # leave the stack up; server on localhost:22049
 
 `--cluster-only` and `--namespace-only` skip the image-file steps.
 
-It covers POSIX smoke tests (rename, links, truncate, 2000-entry readdir,
-64 MiB read-back after remount), two concurrent writers with cross-client
-verification, `fio` with crc32c verification, data surviving a server
-restart, and an offline `churnfs-fsck` at the end.
-
-With `--object` the same suites run against a server on a bucket, followed by
-space reclamation (segments are deleted after a 96 MiB file is removed),
-`kill -9` of the owner mid-write, and a takeover in which the old owner is
-fenced and the new one serves all committed data. A read replica is checked
-against a tree written on the owner.
-
-`e2e/run.sh --cluster` runs three nodes on one volume: `kill -9` of the owner
-under a write ledger (every acknowledged fsync survives), a paused owner, a
-partition from the store, a partition from the clients only (no takeover) and
-a planned move.
-
-`e2e/run.sh --namespace` runs three nodes serving two volumes at `/a` and
-`/b`: referrals followed by the kernel client, a planned move under a write
-ledger with the NFS state handed over, a whole-cluster restart in reverse
-order, and a split of `/a/proj` into a third volume at `/c`. With `--etcd`
-the logs live in etcd and the bucket holds only segments.
-
-For manual testing, `e2e/client-shell.sh [server]` opens a shell in a
-kernel NFS client container with the server mounted.
-
-Services, client modes and the step list are described in
-[e2e/README.md](e2e/README.md).
-
-Nightly CI also runs fuzzing, loom models, a kill-9 chaos test, a check with
-random faults that no acknowledged change is lost, and the Compose e2e profiles.
+The steps cover smoke tests, writers on two clients, `fio` with checked data,
+restarts, crashes with `kill -9`, partitions, takeover, planned moves and a check of
+the volume at the end. Services, client modes and every step are in
+[e2e/README.md](e2e/README.md). For manual testing, `e2e/client-shell.sh [server]`
+opens a shell in a client container with the server mounted.
 
 ---
 
@@ -471,7 +410,7 @@ churnfs-backup create /data/churn.img /backups/churn.bak
   text; keep the admin port on a private network.
 - **Scale-out**: NFSv4.0 referrals are the supported path, either through a
   cluster ([docs/architecture.md](docs/architecture.md#global-namespace)) or a
-  static file ([docs/v40-scaleout.md](docs/v40-scaleout.md)); pNFS and NFSv4.1
+  static file ([docs/scaleout.md](docs/scaleout.md)); pNFS and NFSv4.1
   sessions are experimental.
 - **Performance gate**: `commit_p99` rose about 25% with the bitmap CRCs; the
   baseline was updated to accept it on 2026-10-04
@@ -480,9 +419,8 @@ churnfs-backup create /data/churn.img /backups/churn.bak
   clients in automated tests.
 - **Unverified at scale**: 8× parallel read scaling (needs 16 cores) and
   10M-inode mount time. The image-file engine passed a 2,000,000-operation
-  soak on two machines (63.5 min on Linux, about 11 h on a Mac;
-  [issue #3](https://github.com/heikofkoehler/churnfs/issues/3)). No long soak
-  has run on object volumes or through mounted clients.
+  [soak](docs/benchmark.md#long-runs) on two machines. No long soak has run on
+  object volumes or through mounted clients.
 
 ---
 
@@ -566,7 +504,7 @@ The tests of a crate are in its `tests/` directory.
 | `churnfs-server` | The NFS server, alone or as a node of a cluster (`--cluster`) |
 | `churnfs-snapshot`, `churnfs-backup`, `churnfs-xattr` | Snapshots, backups and extended attributes of an image that is not being served |
 | `churnfs-replicate` | Copies the changes of an image to another image |
-| `churnfs-shard` | Images for a [static split of the namespace](docs/sharding.md) |
+| `churnfs-shard` | Images for a [static split of the namespace](docs/scaleout.md#shards) |
 | `churnfs-cluster` | Prepares shard images and a referral file for a static set of servers. Not used with `--cluster` |
 | `churnfs-ds` | pNFS data server, experimental |
 
