@@ -3,7 +3,10 @@
 //! Primary -> replica via cownfs-replicate send/receive. Verifies that
 //! incremental replication advances the replica to the primary's state.
 
-use std::net::TcpListener;
+#[path = "common/port.rs"]
+mod port;
+
+use port::free_port;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -14,14 +17,6 @@ fn test_dir(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("cownfs-repl-test-{}-{}", name, std::process::id()));
     std::fs::create_dir_all(&p).unwrap();
     p
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn bin() -> PathBuf {

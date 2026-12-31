@@ -5,13 +5,13 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{NfsClient, Ops};
+use common::{free_port, NfsClient, Ops};
 use cownfs_core::engine::{Fs, ROOT_INO};
 
 const BLOCK: usize = 4096;
@@ -50,10 +50,7 @@ fn inode_leaf(block: &[u8]) -> Option<BTreeSet<u64>> {
 }
 
 fn start(img: &Path, args: &[&str]) -> (Server, SocketAddr) {
-    let port = {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let port = free_port();
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let server = Server(
         Command::new(env!("CARGO_BIN_EXE_cownfs-server"))

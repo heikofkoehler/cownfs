@@ -3,8 +3,8 @@
 
 mod common;
 
-use common::{create_file, establish_client, NfsClient, Ops, Reply};
-use std::net::{SocketAddr, TcpListener};
+use common::{create_file, establish_client, free_port, NfsClient, Ops, Reply};
+use std::net::SocketAddr;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,13 +22,6 @@ fn mkfs_bin() -> String {
 fn fsck_bin() -> String {
     // cownfs-fsck is in a separate package; locate via target dir.
     workspace_bin("cownfs-fsck").to_string_lossy().to_string()
-}
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    let p = l.local_addr().expect("local addr").port();
-    drop(l);
-    p
 }
 
 fn spawn(img: &std::path::Path, port: u16, log_suffix: &str) -> Child {

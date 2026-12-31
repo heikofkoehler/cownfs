@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{establish_client, NfsClient, Ops, Reply};
+use common::{establish_client, free_port, NfsClient, Ops, Reply};
 use cownfs_core::engine::{Fs, ROOT_INO};
 
 /// A durable write recorded in the ledger.
@@ -136,10 +136,9 @@ fn chaos_loop(cycles: usize, writes_per_cycle: usize) {
     };
 
     let mut ledger: Vec<LedgerEntry> = Vec::new();
-    let mut port: u16 = 25000 + (std::process::id() % 5000) as u16;
 
     for cycle in 0..cycles {
-        port += 1;
+        let port = free_port();
         let mut server = spawn_server_proc(&img, port);
         let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
 
@@ -156,7 +155,7 @@ fn chaos_loop(cycles: usize, writes_per_cycle: usize) {
         }
 
         // Restart and verify the full ledger.
-        port += 1;
+        let port = free_port();
         let mut server2 = spawn_server_proc(&img, port);
         let addr2: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         verify_ledger(&addr2, &uuid, &ledger);
@@ -208,7 +207,7 @@ fn t7_chaos_8gib() {
         fs.uuid()
     };
 
-    let port = 20500;
+    let port = free_port();
     let mut server = spawn_server_proc(&img, port);
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
 
@@ -269,7 +268,7 @@ fn t7_chaos_8gib() {
     }
 
     // Restart and verify ledger (only entries that were acknowledged).
-    let port2 = 20501;
+    let port2 = free_port();
     let mut server2 = spawn_server_proc(&img, port2);
     let addr2: std::net::SocketAddr = format!("127.0.0.1:{port2}").parse().unwrap();
     let ledger = ledger.lock().unwrap();
