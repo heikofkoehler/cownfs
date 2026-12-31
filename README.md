@@ -1,6 +1,10 @@
-# ChurnFS
+<p align="center">
+  <a href="https://heikofkoehler.github.io/churnfs/"><img src="site/churny.svg" width="200" height="200" alt="Churny, the ChurnFS mascot: a smiling butter churn"></a>
+</p>
 
-*Freshly churned snapshots.*
+<h1 align="center">ChurnFS</h1>
+
+<p align="center"><em>Freshly churned snapshots.</em></p>
 
 A from-scratch userspace copy-on-write filesystem in the spirit of ZFS and Btrfs,
 written in Rust and exported directly over NFSv4.0. One self-contained server
