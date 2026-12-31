@@ -11,10 +11,10 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 
 [dependencies.cownfs-core]
-path = "../crates/cownfs-core"
+path = "../crates/churnfs-core"
 
 [dependencies.cownfs-nfs]
-path = "../crates/cownfs-nfs"
+path = "../crates/churnfs-nfs"
 
 [[bin]]
 name = "fuzz_rpc_frame"

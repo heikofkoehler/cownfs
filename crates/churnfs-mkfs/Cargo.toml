@@ -1,0 +1,8 @@
+[package]
+name = "cownfs-mkfs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cownfs-core = { path = "../churnfs-core" }
+cownfs-object = { path = "../churnfs-object" }

@@ -1,0 +1,9 @@
+[package]
+name = "cownfs-nfs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cownfs-core = { path = "../churnfs-core" }
+cownfs-object = { path = "../churnfs-object" }
+signal-hook = "0.3"
