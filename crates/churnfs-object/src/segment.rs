@@ -60,9 +60,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};
 
-use cownfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
-use cownfs_core::checksum::checksum32;
-use cownfs_core::{Block, BLOCK_SIZE};
+use churnfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
+use churnfs_core::checksum::checksum32;
+use churnfs_core::{Block, BLOCK_SIZE};
 
 use crate::bucket::{Bucket, CreateError};
 use crate::keys::VolumeKeys;

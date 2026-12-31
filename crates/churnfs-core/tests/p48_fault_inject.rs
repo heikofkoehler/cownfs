@@ -1,14 +1,14 @@
 //! B3/D3: fault-injection harness — torn writes, bit flips, reordering.
 
-use cownfs_core::block::FaultInjector;
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::block::FaultInjector;
+use churnfs_core::engine::{Fs, ROOT_INO};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static CTR: AtomicU64 = AtomicU64::new(0);
 
 fn test_image() -> std::path::PathBuf {
     let n = CTR.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-fault-{n}.img"));
+    let img = std::env::temp_dir().join(format!("churnfs-fault-{n}.img"));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 4096).unwrap();
     fs.commit().unwrap();
@@ -38,7 +38,7 @@ fn torn_write_detected_by_checksum() {
     // deterministically.
     let fs = Fs::open(&img).unwrap();
     match fs.read(ino, 0, 8192) {
-        Err(cownfs_core::engine::FsError::Corrupt(_)) => {}
+        Err(churnfs_core::engine::FsError::Corrupt(_)) => {}
         Err(e) => panic!("expected Corrupt from torn write, got {e}"),
         Ok(_) => panic!("expected Corrupt from torn write, read succeeded"),
     }
@@ -68,7 +68,7 @@ fn bit_flip_detected() {
     // Reopen and read: checksum MUST fail deterministically.
     let fs = Fs::open(&img).unwrap();
     match fs.read(ino, 0, 8192) {
-        Err(cownfs_core::engine::FsError::Corrupt(_)) => {}
+        Err(churnfs_core::engine::FsError::Corrupt(_)) => {}
         Err(e) => panic!("expected Corrupt from bit flip, got {e}"),
         Ok(_) => panic!("expected Corrupt from bit flip, read succeeded"),
     }

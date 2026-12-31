@@ -9,14 +9,14 @@ mod common;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use churnfs_core::engine::{Fs, Inode, FTYPE_DIR, ROOT_INO};
+use churnfs_nfs::nfs4::*;
+use churnfs_nfs::rpc;
+use churnfs_nfs::xdr::{Reader, Writer};
 use common::{
     av_string, av_time, av_u32, av_u64, establish_client, free_port, spawn_concurrent_server,
     spawn_layout_server, NfsClient, Ops, Reply, TestServer,
 };
-use cownfs_core::engine::{Fs, Inode, FTYPE_DIR, ROOT_INO};
-use cownfs_nfs::nfs4::*;
-use cownfs_nfs::rpc;
-use cownfs_nfs::xdr::{Reader, Writer};
 
 const OK: u32 = 0;
 const PERM: u32 = 1;
@@ -665,7 +665,7 @@ struct Ds(std::process::Child, std::path::PathBuf, String);
 
 impl Ds {
     fn start() -> Ds {
-        let dir = std::env::temp_dir().join(format!("cownfs-p79-ds-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("churnfs-p79-ds-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let addr = format!("127.0.0.1:{}", free_port());
         let child = std::process::Command::new(env!("CARGO_BIN_EXE_churnfs-ds"))

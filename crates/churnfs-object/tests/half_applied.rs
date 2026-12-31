@@ -6,12 +6,12 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{Rig, Seen};
-use cownfs_core::engine::Fs;
-use cownfs_object::{
+use churnfs_core::engine::Fs;
+use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, Fault, FaultBucket,
     MemObjectStore,
 };
+use common::{Rig, Seen};
 
 struct Volume {
     base: Arc<MemObjectStore>,

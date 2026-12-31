@@ -7,9 +7,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::Fs;
+use churnfs_nfs::nfs4;
 use common::{establish_client, free_port, NfsClient, Ops, Reply};
-use cownfs_core::engine::Fs;
-use cownfs_nfs::nfs4;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -47,7 +47,7 @@ fn expect_ok(res: &[Reply], idx: usize, what: &str) {
 fn admission_control_and_overflow() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
-    let img = dir.join(format!("cownfs-admission-{pid}.img"));
+    let img = dir.join(format!("churnfs-admission-{pid}.img"));
     let _ = std::fs::remove_file(&img);
     {
         let mut fs = Fs::format(&img, 8192).expect("format");

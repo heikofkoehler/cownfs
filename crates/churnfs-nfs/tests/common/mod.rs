@@ -1,4 +1,4 @@
-//! Shared userspace NFSv4 test client for the cownfs integration tests.
+//! Shared userspace NFSv4 test client for the churnfs integration tests.
 //!
 //! Each test binary includes this module with:
 //!
@@ -31,11 +31,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use cownfs_core::engine::Fs;
-use cownfs_nfs::nfs4::{self, AttrMask, FileHandle};
-use cownfs_nfs::rpc::{self, RecordReader};
-use cownfs_nfs::server::Shared;
-use cownfs_nfs::xdr::{Reader, Writer};
+use churnfs_core::engine::Fs;
+use churnfs_nfs::nfs4::{self, AttrMask, FileHandle};
+use churnfs_nfs::rpc::{self, RecordReader};
+use churnfs_nfs::server::Shared;
+use churnfs_nfs::xdr::{Reader, Writer};
 
 // -- test server -----------------------------------------------------------
 
@@ -65,7 +65,7 @@ pub struct TestServer {
 impl TestServer {
     /// Arm a deterministic fault point on the running server (T9/P7).
     /// The fault fires once on the next commit_async, then disarms.
-    pub fn arm_fault(&self, point: cownfs_core::engine::FaultPoint) {
+    pub fn arm_fault(&self, point: churnfs_core::engine::FaultPoint) {
         self.shared
             .fs
             .write()
@@ -92,7 +92,7 @@ impl TestServer {
         };
         let (shared, stop) = (Shared::clone(&srv.shared), Arc::clone(&srv.stop));
         srv.spawn(move || {
-            let _ = cownfs_nfs::server::serve_concurrent_until(listener, shared, stop);
+            let _ = churnfs_nfs::server::serve_concurrent_until(listener, shared, stop);
         });
         srv
     }
@@ -141,7 +141,7 @@ impl Drop for TestServer {
 /// uuid. The image is closed on return.
 fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
     let n = IMG_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-it-{}-{n}.img", std::process::id()));
+    let img = std::env::temp_dir().join(format!("churnfs-it-{}-{n}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, blocks).expect("format test image");
     fs.commit().expect("commit fresh image");
@@ -157,7 +157,7 @@ fn open_image(img: &std::path::Path) -> Fs {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match Fs::open(img) {
-            Err(cownfs_core::engine::FsError::Locked(_))
+            Err(churnfs_core::engine::FsError::Locked(_))
                 if std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -192,7 +192,7 @@ pub fn spawn_server(blocks: u64) -> TestServer {
 /// Note: Shared::new auto-starts the txg sync thread (FILE_SYNC4 needs it).
 pub fn spawn_server_with_referrals(blocks: u64, conf: &std::path::Path) -> TestServer {
     let (img, uuid) = fresh_image(blocks);
-    let table = cownfs_nfs::referrals::ReferralTable::load(conf).unwrap_or_default();
+    let table = churnfs_nfs::referrals::ReferralTable::load(conf).unwrap_or_default();
 
     let listener = bind_free();
     let addr = listener.local_addr().expect("listener local addr");
@@ -211,11 +211,11 @@ pub fn spawn_server_with_referrals(blocks: u64, conf: &std::path::Path) -> TestS
     };
     let (shared, stop) = (Shared::clone(&srv.shared), Arc::clone(&srv.stop));
     srv.spawn(move || {
-        let _ = cownfs_nfs::server::serve_metrics_until(&metrics_addr, &shared, &stop);
+        let _ = churnfs_nfs::server::serve_metrics_until(&metrics_addr, &shared, &stop);
     });
     let (shared, stop) = (Shared::clone(&srv.shared), Arc::clone(&srv.stop));
     srv.spawn(move || {
-        let _ = cownfs_nfs::server::serve_listener_until(listener, &shared, &stop);
+        let _ = churnfs_nfs::server::serve_listener_until(listener, &shared, &stop);
     });
     srv
 }
@@ -812,7 +812,7 @@ impl Ops {
         }
         // layoutupdate: layouttype + opaque body.
         self.w.u32(nfs4::LAYOUT4_NFSV4_1_FILES);
-        let mut body = cownfs_nfs::xdr::Writer::new();
+        let mut body = churnfs_nfs::xdr::Writer::new();
         body.u32(blocks.len() as u32);
         for (bid, sum) in blocks {
             body.u64(*bid);

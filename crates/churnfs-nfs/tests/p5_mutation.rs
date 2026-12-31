@@ -9,15 +9,15 @@ use port::free_port;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_nfs::nfs4::{
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::nfs4::{
     AttrMask, FileHandle, FATTR4_MODE, FATTR4_SIZE, FATTR4_TYPE, FILE_SYNC4, NF4DIR, NF4LNK,
     NF4REG, NFS4_OK, OPEN4_CREATE, OP_COMMIT, OP_CREATE, OP_GETATTR, OP_GETFH, OP_LINK, OP_LOOKUP,
     OP_OPEN, OP_PUTFH, OP_READ, OP_REMOVE, OP_RENAME, OP_RESTOREFH, OP_SAVEFH, OP_SETATTR,
     OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE, UNCHECKED4,
 };
-use cownfs_nfs::rpc::{self, RecordReader};
-use cownfs_nfs::xdr::{Reader, Writer};
+use churnfs_nfs::rpc::{self, RecordReader};
+use churnfs_nfs::xdr::{Reader, Writer};
 
 // Reuse the Ops builder pattern from p4_client with P5 ops.
 struct Ops {
@@ -392,7 +392,7 @@ impl Client {
 #[test]
 fn p5_mutation_gate() {
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-p5-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-p5-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 4096).unwrap();
     fs.commit().unwrap();
@@ -406,7 +406,7 @@ fn p5_mutation_gate() {
     std::thread::spawn(move || {
         let fs = Fs::open(&img2).unwrap();
         tx.send(()).unwrap();
-        let _ = cownfs_nfs::server::serve(&addr2, cownfs_nfs::server::Shared::new(fs));
+        let _ = churnfs_nfs::server::serve(&addr2, churnfs_nfs::server::Shared::new(fs));
     });
     rx.recv().unwrap();
     let mut c = Client::connect(&addr);

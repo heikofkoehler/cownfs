@@ -3,11 +3,11 @@
 //! bitmap area of that slot must be current: with an older generation's
 //! bitmap, a reopen sees live blocks as free and reuses them.
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 
 #[test]
 fn empty_commit_writes_the_bitmap() {
-    let img = std::env::temp_dir().join(format!("cownfs-empty-commit-{}.img", std::process::id()));
+    let img = std::env::temp_dir().join(format!("churnfs-empty-commit-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
 
     // Straight after format, before any other commit.
@@ -49,7 +49,7 @@ fn empty_commit_writes_the_bitmap() {
 /// blocks are then committed and must not be overwritten in place.
 #[test]
 fn write_after_empty_stage_is_committed_once() {
-    let img = std::env::temp_dir().join(format!("cownfs-empty-stage-{}.img", std::process::id()));
+    let img = std::env::temp_dir().join(format!("churnfs-empty-stage-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 4096).unwrap();
     let a = fs.create(ROOT_INO, b"a", 0o644, 0, 0).unwrap();

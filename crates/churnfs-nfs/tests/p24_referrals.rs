@@ -4,21 +4,21 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_nfs::nfs4::*;
 use common::{NfsClient, Ops};
-use cownfs_nfs::nfs4::*;
 use std::io::Write;
 use std::net::TcpListener;
 
 #[test]
 fn referral_lookup_returns_moved() {
-    let dir = std::env::temp_dir().join(format!("cownfs-referral-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("churnfs-referral-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let img = dir.join("test.img");
     let conf = dir.join("referrals.conf");
 
     // Format an image and create a dir, get its inode.
-    let mut fs = cownfs_core::engine::Fs::format(&img, 4096).unwrap();
-    let root = cownfs_core::engine::ROOT_INO;
+    let mut fs = churnfs_core::engine::Fs::format(&img, 4096).unwrap();
+    let root = churnfs_core::engine::ROOT_INO;
     let shard_ino = fs.mkdir(root, b"shard0", 0o755, 1000, 1000).unwrap();
     let uuid = fs.uuid();
     fs.commit().unwrap();
@@ -30,14 +30,14 @@ fn referral_lookup_returns_moved() {
     drop(f);
 
     // Start server with referrals.
-    let table = cownfs_nfs::referrals::ReferralTable::load(&conf).unwrap();
+    let table = churnfs_nfs::referrals::ReferralTable::load(&conf).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let img2 = img.clone();
     std::thread::spawn(move || {
-        let fs = cownfs_core::engine::Fs::open(&img2).unwrap();
-        let shared = cownfs_nfs::server::Shared::new(fs).with_referrals(table);
-        let _ = cownfs_nfs::server::serve_listener(listener, &shared);
+        let fs = churnfs_core::engine::Fs::open(&img2).unwrap();
+        let shared = churnfs_nfs::server::Shared::new(fs).with_referrals(table);
+        let _ = churnfs_nfs::server::serve_listener(listener, &shared);
     });
     std::thread::sleep(std::time::Duration::from_millis(200));
 
@@ -70,7 +70,7 @@ fn referral_lookup_returns_moved() {
 
 #[test]
 fn referral_config_parsing() {
-    let dir = std::env::temp_dir().join(format!("cownfs-refparse-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("churnfs-refparse-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let conf = dir.join("r.conf");
     let mut f = std::fs::File::create(&conf).unwrap();
@@ -78,7 +78,7 @@ fn referral_config_parsing() {
     writeln!(f, "43 server2:12049 /b").unwrap();
     drop(f);
 
-    let t = cownfs_nfs::referrals::ReferralTable::load(&conf).unwrap();
+    let t = churnfs_nfs::referrals::ReferralTable::load(&conf).unwrap();
     assert!(t.lookup(42).is_some());
     assert!(t.lookup(43).is_some());
     assert!(t.lookup(44).is_none());

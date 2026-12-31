@@ -7,12 +7,12 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use common::on_each_store;
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_object::pins::Pin;
-use cownfs_object::{
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_object::pins::Pin;
+use churnfs_object::{
     create_volume, open_replica, Bucket, GcPolicy, MemObjectStore, ObjectVolume, VolumeKeys,
 };
+use common::on_each_store;
 
 const SIZE: u64 = 1 << 20;
 const SEG: usize = 512 * 4096;
@@ -92,7 +92,7 @@ fn pinned_reader_keeps_its_segments_on_each_store() {
         assert!(sink.last_manifest().dead_segments.is_empty());
         assert_eq!(rfs.lock().unwrap().lookup(ROOT_INO, b"f").unwrap(), None);
         let keys = VolumeKeys::new(root, "v").unwrap();
-        let a = cownfs_object::gc::audit_segments(bucket().as_ref(), &keys, &sink.last_manifest())
+        let a = churnfs_object::gc::audit_segments(bucket().as_ref(), &keys, &sink.last_manifest())
             .unwrap();
         assert!(a.missing.is_empty() && a.unreferenced.is_empty(), "{a:?}");
 

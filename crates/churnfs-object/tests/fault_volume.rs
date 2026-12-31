@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use cownfs_core::engine::{Fs, FsError, ROOT_INO};
-use cownfs_object::{
+use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::{
     create_volume, open_volume_read_only, Bucket, BucketOp, Fault, FaultBucket, MemObjectStore,
     ObjectVolume,
 };

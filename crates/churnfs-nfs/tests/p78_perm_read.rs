@@ -8,14 +8,14 @@ mod common;
 
 use std::io::{Read, Write};
 
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::nfs4::*;
+use churnfs_nfs::rpc;
+use churnfs_nfs::xdr::{Reader, Writer};
 use common::{
     av_u32, av_u64, establish_client, has_attr, spawn_concurrent_server, spawn_read_only_server,
     NfsClient, Ops, Reply, TestServer,
 };
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_nfs::nfs4::*;
-use cownfs_nfs::rpc;
-use cownfs_nfs::xdr::{Reader, Writer};
 
 const OK: u32 = 0;
 const NOENT: u32 = 2;
@@ -416,7 +416,7 @@ fn snapshots_follow_the_mode_they_saved() {
     // The live objects may be opened up later; the snapshot keeps its modes.
     t.setup(|fs| {
         for ino in [dir, secret] {
-            let open = cownfs_core::engine::SetAttrs {
+            let open = churnfs_core::engine::SetAttrs {
                 mode: Some(0o777),
                 ..Default::default()
             };

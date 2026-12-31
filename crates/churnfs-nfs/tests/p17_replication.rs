@@ -1,6 +1,6 @@
 //! Phase 1c: end-to-end replication test.
 //!
-//! Primary -> replica via cownfs-replicate send/receive. Verifies that
+//! Primary -> replica via churnfs-replicate send/receive. Verifies that
 //! incremental replication advances the replica to the primary's state.
 
 #[path = "common/port.rs"]
@@ -11,10 +11,10 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::Duration;
 
-use cownfs_core::engine::Fs;
+use churnfs_core::engine::Fs;
 
 fn test_dir(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("cownfs-repl-test-{}-{}", name, std::process::id()));
+    let p = std::env::temp_dir().join(format!("churnfs-repl-test-{}-{}", name, std::process::id()));
     std::fs::create_dir_all(&p).unwrap();
     p
 }

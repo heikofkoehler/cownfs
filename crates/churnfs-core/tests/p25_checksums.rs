@@ -1,12 +1,12 @@
 //! Data block checksums: parent-stored CRC32C in extents,
 //! verified on read.
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 
 #[test]
 fn data_checksum_verified_on_read() {
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-cksum-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-cksum-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
 
     let mut fs = Fs::format(&img, 256).unwrap();
@@ -26,7 +26,7 @@ fn data_checksum_verified_on_read() {
 #[test]
 fn data_checksum_detects_corruption() {
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-cksum-corrupt-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-cksum-corrupt-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
 
     let mut fs = Fs::format(&img, 256).unwrap();
@@ -54,7 +54,7 @@ fn data_checksum_detects_corruption() {
     let fs = Fs::open(&img).unwrap();
     let result = fs.read(ino, 0, data.len());
     match result {
-        Err(cownfs_core::engine::FsError::Corrupt(_)) => {} // expected
+        Err(churnfs_core::engine::FsError::Corrupt(_)) => {} // expected
         Ok(_) => panic!("should have detected corruption"),
         Err(e) => panic!("wrong error: {e}"),
     }

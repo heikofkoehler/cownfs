@@ -1,5 +1,5 @@
 [package]
-name = "cownfs-fuzz"
+name = "churnfs-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
@@ -10,10 +10,10 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 
-[dependencies.cownfs-core]
+[dependencies.churnfs-core]
 path = "../crates/churnfs-core"
 
-[dependencies.cownfs-nfs]
+[dependencies.churnfs-nfs]
 path = "../crates/churnfs-nfs"
 
 [[bin]]

@@ -44,25 +44,25 @@ impl Metrics {
     pub fn render(&self) -> String {
         let ops = self.ops.lock().unwrap();
         let mut out = String::new();
-        out.push_str("# HELP cownfs_op_total Total NFS operations\n");
-        out.push_str("# TYPE cownfs_op_total counter\n");
-        out.push_str("# HELP cownfs_op_errors Total failed operations\n");
-        out.push_str("# TYPE cownfs_op_errors counter\n");
-        out.push_str("# HELP cownfs_op_latency_us Total latency microseconds\n");
-        out.push_str("# TYPE cownfs_op_latency_us counter\n");
+        out.push_str("# HELP churnfs_op_total Total NFS operations\n");
+        out.push_str("# TYPE churnfs_op_total counter\n");
+        out.push_str("# HELP churnfs_op_errors Total failed operations\n");
+        out.push_str("# TYPE churnfs_op_errors counter\n");
+        out.push_str("# HELP churnfs_op_latency_us Total latency microseconds\n");
+        out.push_str("# TYPE churnfs_op_latency_us counter\n");
         for (op, m) in ops.iter() {
-            out.push_str(&format!("cownfs_op_total{{op=\"{op}\"}} {}\n", m.count));
-            out.push_str(&format!("cownfs_op_errors{{op=\"{op}\"}} {}\n", m.errors));
+            out.push_str(&format!("churnfs_op_total{{op=\"{op}\"}} {}\n", m.count));
+            out.push_str(&format!("churnfs_op_errors{{op=\"{op}\"}} {}\n", m.errors));
             out.push_str(&format!(
-                "cownfs_op_latency_us{{op=\"{op}\"}} {}\n",
+                "churnfs_op_latency_us{{op=\"{op}\"}} {}\n",
                 m.total_micros
             ));
         }
         if let Some(start) = self.start {
-            out.push_str("# HELP cownfs_uptime_seconds Server uptime\n");
-            out.push_str("# TYPE cownfs_uptime_seconds gauge\n");
+            out.push_str("# HELP churnfs_uptime_seconds Server uptime\n");
+            out.push_str("# TYPE churnfs_uptime_seconds gauge\n");
             out.push_str(&format!(
-                "cownfs_uptime_seconds {}\n",
+                "churnfs_uptime_seconds {}\n",
                 start.elapsed().as_secs()
             ));
         }

@@ -4,17 +4,17 @@
 //! Each thread runs a loop of: create file, unstable writes, reads,
 //! readdir, commit, unlink.
 //!
-//! Iteration count per thread is controlled by `COWNFS_STRESS_ITERS`
-//! (default 50). Thread count by `COWNFS_STRESS_THREADS` (default 8).
+//! Iteration count per thread is controlled by `CHURNFS_STRESS_ITERS`
+//! (default 50). Thread count by `CHURNFS_STRESS_THREADS` (default 8).
 //! At the end, a final verification pass checks every surviving file's
 //! content.
 
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::nfs4::*;
 use common::{create_file, establish_client, spawn_server_with_quotas, NfsClient, Ops, Reply};
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_nfs::nfs4::*;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
@@ -22,14 +22,14 @@ use std::sync::{Arc, Barrier};
 static IMG_CTR: AtomicU64 = AtomicU64::new(0);
 
 fn iters() -> usize {
-    std::env::var("COWNFS_STRESS_ITERS")
+    std::env::var("CHURNFS_STRESS_ITERS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(50)
 }
 
 fn nthreads() -> usize {
-    std::env::var("COWNFS_STRESS_THREADS")
+    std::env::var("CHURNFS_STRESS_THREADS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8)
@@ -37,7 +37,7 @@ fn nthreads() -> usize {
 
 fn test_image() -> std::path::PathBuf {
     let n = IMG_CTR.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-stress-{n}.img"));
+    let img = std::env::temp_dir().join(format!("churnfs-stress-{n}.img"));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 8192).unwrap();
     fs.commit().unwrap();

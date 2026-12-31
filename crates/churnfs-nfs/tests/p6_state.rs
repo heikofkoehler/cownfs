@@ -8,14 +8,14 @@ use port::free_port;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_nfs::nfs4::{
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::nfs4::{
     AttrMask, FileHandle, NF4DIR, NFS4ERR_DENIED, NFS4_OK, OPEN4_CREATE, OP_CLOSE, OP_CREATE,
     OP_GETFH, OP_LOCK, OP_LOCKU, OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_SETCLIENTID,
     OP_SETCLIENTID_CONFIRM, UNCHECKED4, WRITE_LT,
 };
-use cownfs_nfs::rpc::{self, RecordReader};
-use cownfs_nfs::xdr::{Reader, Writer};
+use churnfs_nfs::rpc::{self, RecordReader};
+use churnfs_nfs::xdr::{Reader, Writer};
 
 struct Ops {
     w: Writer,
@@ -294,7 +294,7 @@ impl Client {
 #[test]
 fn p6_state_gate() {
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-p6-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-p6-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 4096).unwrap();
     fs.commit().unwrap();
@@ -308,7 +308,7 @@ fn p6_state_gate() {
     std::thread::spawn(move || {
         let fs = Fs::open(&img2).unwrap();
         tx.send(()).unwrap();
-        let _ = cownfs_nfs::server::serve(&addr2, cownfs_nfs::server::Shared::new(fs));
+        let _ = churnfs_nfs::server::serve(&addr2, churnfs_nfs::server::Shared::new(fs));
     });
     rx.recv().unwrap();
 

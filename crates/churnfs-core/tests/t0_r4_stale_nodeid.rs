@@ -7,7 +7,7 @@
 //! This test verifies the error is returned (not a panic) by simulating
 //! a use-after-free scenario.
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 
 #[test]
 fn r4_stale_nodeid_returns_corrupt_not_panic() {

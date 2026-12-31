@@ -1,4 +1,4 @@
-//! cownfs-mkfs: format a cownfs image (root directory only), or create
+//! churnfs-mkfs: format a churnfs image (root directory only), or create
 //! an object volume when given `s3://bucket/[root/]volume` (`--size` is
 //! then the volume's logical size; credentials come from the AWS_*
 //! environment variables). `--junction NAME` also adds the volume to the
@@ -8,8 +8,8 @@
 
 use std::path::PathBuf;
 
-use cownfs_core::engine::Fs;
-use cownfs_object::VolumeUri;
+use churnfs_core::engine::Fs;
+use churnfs_object::VolumeUri;
 
 fn parse_size(s: &str) -> Result<u64, String> {
     let (num, mult) = match s.chars().last() {
@@ -29,6 +29,7 @@ fn hex_uuid(uuid: &[u8; 16]) -> String {
 }
 
 fn main() {
+    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = std::env::args().collect();
     let mut size = 1024u64.pow(3); // default 1 GiB
     let mut image: Option<String> = None;
@@ -81,7 +82,7 @@ fn main() {
     }
     let image = image.unwrap_or_else(|| {
         eprintln!(
-            "usage: cownfs-mkfs [--size 1G] IMAGE|s3://BUCKET/[ROOT/]VOLUME [--junction NAME] \\
+            "usage: churnfs-mkfs [--size 1G] IMAGE|s3://BUCKET/[ROOT/]VOLUME [--junction NAME] \\
              [--split-from VOLUME --path DIR]"
         );
         std::process::exit(2);
@@ -145,7 +146,7 @@ fn make_volume(
             return 2;
         }
     };
-    let bucket = match cownfs_object::uri::connect(&parsed) {
+    let bucket = match churnfs_object::uri::connect(&parsed) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("connect {uri}: {e}");
@@ -153,14 +154,14 @@ fn make_volume(
         }
     };
     let created = match &split {
-        None => cownfs_object::create_volume(
+        None => churnfs_object::create_volume(
             bucket.clone(),
             &parsed.root,
             &parsed.volume,
             "mkfs",
             blocks,
         ),
-        Some((src, path)) => cownfs_object::split::split_volume(
+        Some((src, path)) => churnfs_object::split::split_volume(
             bucket.clone(),
             &parsed.root,
             src,
@@ -182,7 +183,7 @@ fn make_volume(
         return code;
     }
     if let Some(name) = junction {
-        let added = cownfs_object::namespace::NamespaceLog::new(bucket.clone(), &parsed.root)
+        let added = churnfs_object::namespace::NamespaceLog::new(bucket.clone(), &parsed.root)
             .and_then(|ns| ns.add(&bucket, &parsed.root, name, &parsed.volume));
         match added {
             Ok(ns) => println!(
@@ -202,8 +203,8 @@ fn report_created(
     parsed: &VolumeUri,
     blocks: u64,
     created: Result<
-        (Fs, std::sync::Arc<cownfs_object::ObjectVolume>),
-        cownfs_core::engine::FsError,
+        (Fs, std::sync::Arc<churnfs_object::ObjectVolume>),
+        churnfs_core::engine::FsError,
     >,
 ) -> i32 {
     match created {
@@ -219,7 +220,7 @@ fn report_created(
             );
             0
         }
-        Err(cownfs_core::engine::FsError::AlreadyExists) => {
+        Err(churnfs_core::engine::FsError::AlreadyExists) => {
             eprintln!("{parsed}: volume already exists");
             1
         }

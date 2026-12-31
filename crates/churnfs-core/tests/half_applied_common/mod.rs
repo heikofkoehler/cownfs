@@ -1,10 +1,10 @@
-//! Shared by the half_applied tests of cownfs-core (images) and
-//! cownfs-object (volumes): run a change with every single storage call
+//! Shared by the half_applied tests of churnfs-core (images) and
+//! churnfs-object (volumes): run a change with every single storage call
 //! failing in turn. Whatever happens, a commit must leave the old or the
 //! new state, never a mix.
 #![allow(dead_code)]
 
-use cownfs_core::engine::{Fs, FsError, SetAttrs, ROOT_INO};
+use churnfs_core::engine::{Fs, FsError, SetAttrs, ROOT_INO};
 
 /// A stored filesystem made by [`populate`], and the faults of its store.
 pub trait Rig {
@@ -101,7 +101,7 @@ pub fn walk(fs: &mut Fs) -> Vec<String> {
             };
             let path = format!("{path}/{}", String::from_utf8_lossy(&name));
             let data = match (typ, snap) {
-                (cownfs_core::engine::FTYPE_DIR, _) => Vec::new(),
+                (churnfs_core::engine::FTYPE_DIR, _) => Vec::new(),
                 (_, Some(s)) => fs.snapshot_read(s, ino, 0, i.size as usize)?,
                 (_, None) => fs.read(ino, 0, i.size as usize)?,
             };
@@ -113,7 +113,7 @@ pub fn walk(fs: &mut Fs) -> Vec<String> {
                 }
                 xattrs.sort();
             }
-            let sum = cownfs_core::checksum::checksum32(&data);
+            let sum = churnfs_core::checksum::checksum32(&data);
             out.push(format!(
                 "{snap:?} {path} {typ} {}/{} {:o} {}:{} n{} s{} {sum:08x} {}",
                 i.ftype,
@@ -123,9 +123,9 @@ pub fn walk(fs: &mut Fs) -> Vec<String> {
                 i.gid,
                 i.nlink,
                 i.size,
-                cownfs_core::checksum::checksum32(format!("{xattrs:?}").as_bytes()),
+                churnfs_core::checksum::checksum32(format!("{xattrs:?}").as_bytes()),
             ));
-            if typ == cownfs_core::engine::FTYPE_DIR {
+            if typ == churnfs_core::engine::FTYPE_DIR {
                 files(fs, snap, ino, &path, out)?;
             }
         }

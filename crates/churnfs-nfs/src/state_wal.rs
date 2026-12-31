@@ -145,7 +145,7 @@ mod tests {
     #[test]
     fn wal_roundtrip() {
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("cownfs-wal-test-{}.wal", std::process::id()));
+        let path = dir.join(format!("churnfs-wal-test-{}.wal", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
         // Write.

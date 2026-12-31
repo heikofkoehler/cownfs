@@ -11,23 +11,23 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ack_common::{count, gc_policy, Counters, Ctx, Kind, Op, Owner, Rng, Store, World, WORKERS};
-use cownfs_core::engine::{FaultPoint, Fs, FsError};
-use cownfs_core::store::StoreError;
-use cownfs_core::txg::TxgCoord;
-use cownfs_object::{BucketOp, Fault, FaultBucket, MemObjectDevice};
+use churnfs_core::engine::{FaultPoint, Fs, FsError};
+use churnfs_core::store::StoreError;
+use churnfs_core::txg::TxgCoord;
+use churnfs_object::{BucketOp, Fault, FaultBucket, MemObjectDevice};
 
 /// Changes per worker and owner.
 const OPS: u64 = 25;
 
 const VOLUME: Kind = Kind {
     name: "volume",
-    test: "-p cownfs-object --test ack_check ack_check_volume",
+    test: "-p churnfs-object --test ack_check ack_check_volume",
     run: volume_scenario,
     min_acks: 30,
 };
 const IMAGE: Kind = Kind {
     name: "image",
-    test: "-p cownfs-object --test ack_check ack_check_image",
+    test: "-p churnfs-object --test ack_check ack_check_image",
     run: image_scenario,
     min_acks: 40,
 };
@@ -634,7 +634,7 @@ fn ack_check_image() {
     }
 }
 
-/// Random seeds for COWNFS_ACK_SECS seconds.
+/// Random seeds for CHURNFS_ACK_SECS seconds.
 #[test]
 #[ignore = "nightly"]
 fn ack_check_nightly() {

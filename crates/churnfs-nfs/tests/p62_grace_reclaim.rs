@@ -13,9 +13,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::nfs4::{NFS4ERR_GRACE, NFS4ERR_NO_GRACE, NFS4ERR_STALE_CLIENTID, NFS4_OK};
 use common::{establish_client, free_port, NfsClient, Ops, Reply};
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_nfs::nfs4::{NFS4ERR_GRACE, NFS4ERR_NO_GRACE, NFS4ERR_STALE_CLIENTID, NFS4_OK};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ fn server_bin() -> std::path::PathBuf {
 }
 
 fn tmp_img(tag: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("cownfs-grace-{}-{tag}.img", std::process::id()))
+    std::env::temp_dir().join(format!("churnfs-grace-{}-{tag}.img", std::process::id()))
 }
 
 /// Format the image, returning its uuid (like t7_chaos does).
@@ -47,7 +47,7 @@ fn start_server(img: &std::path::Path, port: u16, grace_secs: u64) -> Child {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn cownfs-server");
+        .expect("spawn churnfs-server");
     let addr = format!("127.0.0.1:{port}");
     let start = std::time::Instant::now();
     loop {

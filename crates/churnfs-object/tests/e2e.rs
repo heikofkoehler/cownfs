@@ -4,19 +4,19 @@
 //!
 //! - `MemObjectDevice` (always runs, no network).
 //! - `S3ObjectDevice` against MinIO (feature `s3`): skipped unless
-//!   MinIO answers at `COWNFS_MINIO_ENDPOINT` (default
-//!   `http://127.0.0.1:9000`); set `COWNFS_MINIO_REQUIRED=1` to fail
-//!   instead of skipping. The bucket (`COWNFS_MINIO_BUCKET`, default
-//!   `cownfs-test`) must already exist — create it once with
-//!   `mc mb local/cownfs-test` (see `docs/object-storage.md`).
+//!   MinIO answers at `CHURNFS_MINIO_ENDPOINT` (default
+//!   `http://127.0.0.1:9000`); set `CHURNFS_MINIO_REQUIRED=1` to fail
+//!   instead of skipping. The bucket (`CHURNFS_MINIO_BUCKET`, default
+//!   `churnfs-test`) must already exist — create it once with
+//!   `mc mb local/churnfs-test` (see `docs/object-storage.md`).
 //!   Each run uses a unique prefix, so reruns never collide.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cownfs_core::block::BlockDevice;
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_object::MemObjectDevice;
+use churnfs_core::block::BlockDevice;
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_object::MemObjectDevice;
 
 const BLOCKS: u64 = 8192; // 32 MiB image
 
@@ -93,7 +93,7 @@ fn run_scenario(open: impl Fn() -> Arc<dyn BlockDevice>) {
 
 #[test]
 fn e2e_fake_object_store() {
-    let store = Arc::new(cownfs_object::MemObjectStore::new());
+    let store = Arc::new(churnfs_object::MemObjectStore::new());
     let store2 = Arc::clone(&store);
     run_scenario(move || Arc::new(MemObjectDevice::with_store(Arc::clone(&store2), "", BLOCKS)));
     // Layout check: slot objects exist, keys zero-padded.
@@ -117,9 +117,9 @@ fn e2e_file_device_via_format_on() {
     // Same scenario over a plain file, through the new device-based
     // constructors: proves format_on/open_on behave identically to the
     // path-based API, and isolates device bugs from engine bugs.
-    use cownfs_core::block::FileDevice;
+    use churnfs_core::block::FileDevice;
     let path = std::env::temp_dir().join(format!(
-        "cownfs-e2e-file-{}-{}.img",
+        "churnfs-e2e-file-{}-{}.img",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -142,11 +142,11 @@ fn e2e_file_device_via_format_on() {
 #[cfg(feature = "s3")]
 #[test]
 fn e2e_minio() {
-    use cownfs_object::S3ObjectDevice;
+    use churnfs_object::S3ObjectDevice;
 
     let endpoint =
-        std::env::var("COWNFS_MINIO_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".into());
-    let bucket = std::env::var("COWNFS_MINIO_BUCKET").unwrap_or_else(|_| "cownfs-test".into());
+        std::env::var("CHURNFS_MINIO_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".into());
+    let bucket = std::env::var("CHURNFS_MINIO_BUCKET").unwrap_or_else(|_| "churnfs-test".into());
     let prefix = format!(
         "e2e-{}-{}",
         std::process::id(),
@@ -169,11 +169,11 @@ fn e2e_minio() {
     // Probe: a GET against the bucket. Missing object reads as zeros
     // (Ok); connection/bucket errors surface here.
     let probe = connect().and_then(|dev| {
-        let mut buf = [0u8; cownfs_core::BLOCK_SIZE];
+        let mut buf = [0u8; churnfs_core::BLOCK_SIZE];
         dev.read_block(0, &mut buf).map(|_| ())
     });
     if let Err(e) = probe {
-        if std::env::var("COWNFS_MINIO_REQUIRED").is_ok() {
+        if std::env::var("CHURNFS_MINIO_REQUIRED").is_ok() {
             panic!("MinIO required but unreachable at {endpoint} bucket {bucket}: {e}");
         }
         eprintln!("SKIP e2e_minio: MinIO unreachable at {endpoint} bucket {bucket}: {e}");

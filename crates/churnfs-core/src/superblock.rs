@@ -17,6 +17,9 @@ use crate::block::BlockDevice;
 use crate::checksum::checksum;
 use crate::{Block, BLOCK_SIZE};
 
+// The project was once called cownfs. The name stays in every format tag,
+// here and in the other crates: existing volumes must open. The test
+// churnfs-nfs/tests/p81_rename.rs holds the list.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"cownfs01");
 pub const VERSION: u32 = 4;
 

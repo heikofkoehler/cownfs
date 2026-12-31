@@ -15,8 +15,8 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cownfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
-use cownfs_core::{Block, BLOCK_SIZE};
+use churnfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
+use churnfs_core::{Block, BLOCK_SIZE};
 use futures::future::join_all;
 use futures::TryStreamExt;
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
@@ -455,10 +455,10 @@ impl crate::Bucket for S3Bucket {
     }
 }
 
-/// `COWNFS_TRACE_DELETES=1` logs every object deleted (debugging GC).
+/// `CHURNFS_TRACE_DELETES=1` logs every object deleted (debugging GC).
 fn trace_deletes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("COWNFS_TRACE_DELETES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("CHURNFS_TRACE_DELETES").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]

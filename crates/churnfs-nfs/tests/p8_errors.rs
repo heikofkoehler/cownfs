@@ -7,9 +7,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4::*;
 use common::{attr_u32, establish_client, spawn_server, NfsClient, Ops, Reply};
-use cownfs_core::engine::ROOT_INO;
-use cownfs_nfs::nfs4::*;
 
 #[test]
 fn getfh_without_cfh_is_nofilehandle() {
@@ -65,7 +65,7 @@ fn bad_filehandle_fails_boundedly() {
 
     // Garbage magic: the whole COMPOUND fails to decode -> BADXDR,
     // zero op results.
-    let mut w = cownfs_nfs::xdr::Writer::new();
+    let mut w = churnfs_nfs::xdr::Writer::new();
     w.opaque(&[0xFFu8; 32]);
     let mut ops = Ops::new();
     ops.putfh_raw(&w.into_bytes());

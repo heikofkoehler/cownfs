@@ -964,7 +964,7 @@ mod tests {
         pub fn new(blocks: u64) -> Self {
             let n = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
             let path = std::env::temp_dir().join(format!(
-                "cownfs-store-test-{}-{}.img",
+                "churnfs-store-test-{}-{}.img",
                 std::process::id(),
                 n
             ));

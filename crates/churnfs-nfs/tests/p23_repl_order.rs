@@ -11,10 +11,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 
 fn test_dir(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("cownfs-repl-order-{name}-{}", std::process::id()));
+    let p = std::env::temp_dir().join(format!("churnfs-repl-order-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&p).unwrap();
     p
 }

@@ -1,11 +1,11 @@
 //! P7 gate: fsck --reclaim reclaims unreachable allocated blocks.
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 
 #[test]
 fn p7_reclaim() {
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-p7-reclaim-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-p7-reclaim-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
 
     let mut fs = Fs::format(&img, 8192).unwrap();

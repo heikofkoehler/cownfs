@@ -1,13 +1,13 @@
 //! Plan step 1e: the binaries on an object volume (`s3://` URI).
 //!
-//! mkfs creates the volume, cownfs-server takes it over and serves it,
+//! mkfs creates the volume, churnfs-server takes it over and serves it,
 //! a second server taking the same volume over fences the first (its
 //! next commit fails and the process exits 3), the new owner serves
 //! everything the old one committed, and fsck checks the volume.
 //!
-//! Needs an S3-compatible store: `COWNFS_MINIO_ENDPOINT` (default
-//! `http://127.0.0.1:9000`, bucket `cownfs-test`, minioadmin creds).
-//! Skipped when none answers, unless `COWNFS_MINIO_REQUIRED` is set.
+//! Needs an S3-compatible store: `CHURNFS_MINIO_ENDPOINT` (default
+//! `http://127.0.0.1:9000`, bucket `churnfs-test`, minioadmin creds).
+//! Skipped when none answers, unless `CHURNFS_MINIO_REQUIRED` is set.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -18,17 +18,17 @@ use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use churnfs_core::engine::ROOT_INO;
 use common::{create_file, establish_client, NfsClient, Ops, Reply};
-use cownfs_core::engine::ROOT_INO;
 
 const FILE_SYNC4: u32 = 2;
 
 fn endpoint() -> String {
-    std::env::var("COWNFS_MINIO_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".into())
+    std::env::var("CHURNFS_MINIO_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".into())
 }
 
 fn bucket() -> String {
-    std::env::var("COWNFS_MINIO_BUCKET").unwrap_or_else(|_| "cownfs-test".into())
+    std::env::var("CHURNFS_MINIO_BUCKET").unwrap_or_else(|_| "churnfs-test".into())
 }
 
 fn workspace_bin(name: &str) -> std::path::PathBuf {
@@ -56,12 +56,12 @@ fn run(bin: &str, args: &[&str]) -> Output {
 
 /// Is there a store to test against? Probes with mkfs itself.
 fn store_available(uri: &str) -> bool {
-    let out = run("cownfs-mkfs", &["--size", "256M", uri]);
+    let out = run("churnfs-mkfs", &["--size", "256M", uri]);
     if out.status.success() {
         return true;
     }
     let why = String::from_utf8_lossy(&out.stderr).to_string();
-    if std::env::var("COWNFS_MINIO_REQUIRED").is_ok() {
+    if std::env::var("CHURNFS_MINIO_REQUIRED").is_ok() {
         panic!("object store required but mkfs failed: {why}");
     }
     eprintln!("skipping: no object store at {} ({why})", endpoint());
@@ -97,7 +97,7 @@ impl Server {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
-            .expect("spawn cownfs-server");
+            .expect("spawn churnfs-server");
         Server { child, addr }
     }
 
@@ -190,7 +190,7 @@ fn server_on_object_volume_is_fenced_by_takeover() {
     if !store_available(&uri) {
         return;
     }
-    let again = run("cownfs-mkfs", &[&uri]);
+    let again = run("churnfs-mkfs", &[&uri]);
     assert!(
         !again.status.success(),
         "mkfs must refuse an existing volume"
@@ -244,7 +244,7 @@ fn server_on_object_volume_is_fenced_by_takeover() {
     drop(b);
 
     // fsck reads the newest generation without taking ownership.
-    let out = run("cownfs-fsck", &[&uri]);
+    let out = run("churnfs-fsck", &[&uri]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "fsck failed:\n{text}");
     assert!(text.contains("owner=node-b"), "{text}");

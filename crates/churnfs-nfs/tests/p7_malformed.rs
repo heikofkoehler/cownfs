@@ -5,9 +5,9 @@
 //! RPC, XDR, and NFSv4 decoders. Every case must return an Err
 //! (never panic, never hang, never touch the filesystem).
 
-use cownfs_nfs::nfs4::{Compound, Op};
-use cownfs_nfs::rpc;
-use cownfs_nfs::xdr::{Reader, Writer};
+use churnfs_nfs::nfs4::{Compound, Op};
+use churnfs_nfs::rpc;
+use churnfs_nfs::xdr::{Reader, Writer};
 
 #[test]
 fn p7_malformed_xdr() {

@@ -8,12 +8,12 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use common::on_each_store;
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_object::{
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_object::{
     create_volume, open_replica, open_volume, Bucket, GcPolicy, MemObjectStore, ObjectVolume,
     VolumeKeys,
 };
+use common::on_each_store;
 
 const SIZE: u64 = 1 << 20;
 const SEG: usize = 512 * 4096;
@@ -60,7 +60,7 @@ fn interleaved(fs: &mut Fs, names: &[&[u8]], len: usize) -> Vec<(u64, Vec<u8>)> 
 
 fn assert_clean(bucket: &dyn Bucket, root: &str, vol: &str, sink: &ObjectVolume) {
     let keys = VolumeKeys::new(root, vol).unwrap();
-    let a = cownfs_object::gc::audit_segments(bucket, &keys, &sink.last_manifest()).unwrap();
+    let a = churnfs_object::gc::audit_segments(bucket, &keys, &sink.last_manifest()).unwrap();
     assert!(
         a.missing.is_empty(),
         "missing live segments {:?}",

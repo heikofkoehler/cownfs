@@ -23,9 +23,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cownfs_core::engine::Fs;
-use cownfs_object::namespace::{controller_step, Control, ControlLog, NamespaceLog, NodeWatch};
-use cownfs_object::{Bucket, GcPolicy, LivenessPolicy, NodeLease, ObjectVolume, VolumeKeys};
+use churnfs_core::engine::Fs;
+use churnfs_object::namespace::{controller_step, Control, ControlLog, NamespaceLog, NodeWatch};
+use churnfs_object::{Bucket, GcPolicy, LivenessPolicy, NodeLease, ObjectVolume, VolumeKeys};
 
 use crate::server::{ClusterView, NsJunction, Shared};
 use crate::state::StateLogRecord;
@@ -127,7 +127,7 @@ pub struct ClusterAgent {
 /// A plain in-memory device, not a volume: a volume's manifest log
 /// would go wherever this process keeps logs (etcd, plan 5a).
 pub fn placeholder_fs() -> Fs {
-    let dev = Arc::new(cownfs_object::MemObjectDevice::new(1024));
+    let dev = Arc::new(churnfs_object::MemObjectDevice::new(1024));
     Fs::format_on(dev, 1024).expect("in-memory filesystem")
 }
 
@@ -273,11 +273,11 @@ impl ClusterAgent {
         self.publish_owners(&ns.junctions)
     }
 
-    fn publish_owners(&self, js: &[cownfs_object::namespace::Junction]) -> std::io::Result<()> {
+    fn publish_owners(&self, js: &[churnfs_object::namespace::Junction]) -> std::io::Result<()> {
         let mut owners = HashMap::new();
         for j in js {
             let keys = VolumeKeys::new(&self.cfg.root, &j.volume)?;
-            let log = cownfs_object::ManifestLog::in_bucket(Arc::clone(&self.cfg.bucket), &keys);
+            let log = churnfs_object::ManifestLog::in_bucket(Arc::clone(&self.cfg.bucket), &keys);
             let Some(m) = log.head(0)? else { continue };
             let serves = m.successor.clone().unwrap_or(m.owner);
             if serves == self.cfg.node {
@@ -286,13 +286,13 @@ impl ClusterAgent {
             }
             // Nobody serves a volume whose owner never beat (mkfs) or
             // stopped: clients get NFS4ERR_DELAY until a node takes it.
-            let beat = cownfs_object::liveness::read_heartbeat(
+            let beat = churnfs_object::liveness::read_heartbeat(
                 self.cfg.bucket.as_ref(),
                 &self.cfg.root,
                 &serves,
             )?;
             let alive = beat.is_some_and(|b| {
-                cownfs_object::liveness::Heartbeat::decode(&b).is_ok_and(|h| !h.stopped)
+                churnfs_object::liveness::Heartbeat::decode(&b).is_ok_and(|h| !h.stopped)
             });
             if !alive {
                 continue;
@@ -305,7 +305,7 @@ impl ClusterAgent {
 
     fn act(
         &self,
-        js: &[cownfs_object::namespace::Junction],
+        js: &[churnfs_object::namespace::Junction],
         control: Option<&Control>,
     ) -> std::io::Result<()> {
         let assigned = control.and_then(|c| c.volume_of(&self.cfg.node).map(str::to_string));
@@ -338,7 +338,7 @@ impl ClusterAgent {
                 .is_some_and(|c| c.volume_of(&self.cfg.node) == Some(vol))
         };
         let mut last_check = std::time::Instant::now();
-        let got = cownfs_object::acquire_volume_unless(
+        let got = churnfs_object::acquire_volume_unless(
             &self.cfg.bucket,
             &self.cfg.root,
             vol,
@@ -373,7 +373,7 @@ impl ClusterAgent {
         // A planned move hands its NFS state over: clients keep their
         // opens and locks, and nobody needs a grace period to reclaim.
         let mut handed_over = None;
-        if why == cownfs_object::liveness::Free::Successor {
+        if why == churnfs_object::liveness::Free::Successor {
             match self.take_state(vol, sink.last_manifest().generation - 1) {
                 Ok(n) => handed_over = n,
                 Err(e) => (self.events)(AgentEvent::Note(format!(
@@ -398,12 +398,12 @@ impl ClusterAgent {
             sink,
         });
         let why = match why {
-            cownfs_object::liveness::Free::Ours => "restart",
-            cownfs_object::liveness::Free::Successor => "planned move",
-            cownfs_object::liveness::Free::NoHeartbeat => "owner never beat",
-            cownfs_object::liveness::Free::Stopped => "owner stopped",
-            cownfs_object::liveness::Free::Stale => "owner's heartbeat went still",
-            cownfs_object::liveness::Free::NotHeld => "owner restarted without it",
+            churnfs_object::liveness::Free::Ours => "restart",
+            churnfs_object::liveness::Free::Successor => "planned move",
+            churnfs_object::liveness::Free::NoHeartbeat => "owner never beat",
+            churnfs_object::liveness::Free::Stopped => "owner stopped",
+            churnfs_object::liveness::Free::Stale => "owner's heartbeat went still",
+            churnfs_object::liveness::Free::NotHeld => "owner restarted without it",
         };
         (self.events)(AgentEvent::Acquired {
             volume: vol.to_string(),

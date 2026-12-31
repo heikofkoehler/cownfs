@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use cownfs_core::engine::Fs;
+use churnfs_core::engine::Fs;
 
 /// Current RSS in bytes (Linux /proc).
 #[cfg(target_os = "linux")]
@@ -30,7 +30,7 @@ fn tmp_path(tag: &str) -> PathBuf {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
     let _ = std::fs::create_dir_all(&dir);
     dir.join(format!(
-        "cownfs-s4-{tag}-{}-{}.img",
+        "churnfs-s4-{tag}-{}-{}.img",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -45,8 +45,8 @@ fn tmp_path(tag: &str) -> PathBuf {
 /// to exactly 16 TiB. Returns the filesystem and the block count used.
 #[cfg(target_os = "linux")]
 fn format_16tib(img: &std::path::Path) -> (Fs, u64) {
-    use cownfs_core::engine::FsError;
-    use cownfs_core::store::StoreError;
+    use churnfs_core::engine::FsError;
+    use churnfs_core::store::StoreError;
 
     // 16 TiB in 4 KiB blocks.
     let full: u64 = 16 * 1024 * 1024 * 1024 * 1024 / 4096;
@@ -80,7 +80,7 @@ fn s4_rss_bound_16tib() {
         println!("S4: formatted {blocks} blocks");
         // Do a little work so pages get touched.
         let ino = fs
-            .create(cownfs_core::engine::ROOT_INO, b"f", 0o644, 0, 0)
+            .create(churnfs_core::engine::ROOT_INO, b"f", 0o644, 0, 0)
             .expect("create");
         fs.write(ino, 0, b"hello").expect("write");
         fs.commit().expect("commit");
@@ -121,7 +121,7 @@ fn s4_paged_alloc_free() {
     for i in 0..100 {
         let name = format!("f{i:03}");
         let ino = fs
-            .create(cownfs_core::engine::ROOT_INO, name.as_bytes(), 0o644, 0, 0)
+            .create(churnfs_core::engine::ROOT_INO, name.as_bytes(), 0o644, 0, 0)
             .expect("create");
         // 2 blocks each (8 KiB) to spread allocations.
         fs.write(ino, 0, &vec![0xABu8; 8192]).expect("write");
@@ -157,9 +157,9 @@ fn s4_paged_alloc_free() {
 /// area, causing a torn bitmap after crash.
 #[test]
 fn s4_many_dirty_pages_no_corruption() {
-    use cownfs_core::engine::{Fs, ROOT_INO};
+    use churnfs_core::engine::{Fs, ROOT_INO};
     let img = std::env::temp_dir().join(format!(
-        "cownfs-s4-n5-{}-{}.img",
+        "churnfs-s4-n5-{}-{}.img",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

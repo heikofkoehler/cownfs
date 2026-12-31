@@ -6,9 +6,9 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use cownfs_nfs::nfs4::{FileHandle, FILE_SYNC4, NFS4_OK, OP_COMMIT, OP_PUTFH, OP_READ, OP_WRITE};
-use cownfs_nfs::rpc::{self, RecordReader};
-use cownfs_nfs::xdr::{Reader, Writer};
+use churnfs_nfs::nfs4::{FileHandle, FILE_SYNC4, NFS4_OK, OP_COMMIT, OP_PUTFH, OP_READ, OP_WRITE};
+use churnfs_nfs::rpc::{self, RecordReader};
+use churnfs_nfs::xdr::{Reader, Writer};
 
 pub struct Ops {
     w: Writer,

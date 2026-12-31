@@ -7,12 +7,12 @@
 //! the block was reused and reading the snapshot failed with
 //! `Corrupt { what: "stale NodeId generation" }` (or returned wrong data).
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 use std::path::PathBuf;
 
 fn tmp_img(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "cownfs-snap-reopen-{tag}-{}-{}.img",
+        "churnfs-snap-reopen-{tag}-{}-{}.img",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -2,7 +2,7 @@
 //! numbers from RFC 7530 (NFSv4.0) and RFC 5661 (NFSv4.1), never another
 //! constant.
 
-use cownfs_nfs::nfs4::*;
+use churnfs_nfs::nfs4::*;
 
 /// Every NFSv4.0 error constant (RFC 7530 §13.1).
 #[test]

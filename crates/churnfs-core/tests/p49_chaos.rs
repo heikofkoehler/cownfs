@@ -1,13 +1,13 @@
 //! D5: chaos — drop without commit (simulated kill -9), verify recovery.
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static CTR: AtomicU64 = AtomicU64::new(0);
 
 fn test_image() -> std::path::PathBuf {
     let n = CTR.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-chaos-{n}.img"));
+    let img = std::env::temp_dir().join(format!("churnfs-chaos-{n}.img"));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 8192).unwrap();
     fs.commit().unwrap();
@@ -51,7 +51,7 @@ fn kill9_during_commit_recovers_cleanly() {
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs.write(ino, 0, &vec![0xabu8; 16384]).unwrap();
     // Start commit but simulate crash via fault point.
-    fs.set_fault_point(cownfs_core::engine::FaultPoint::AfterBitmap);
+    fs.set_fault_point(churnfs_core::engine::FaultPoint::AfterBitmap);
     let _ = fs.commit(); // Will fail with InjectedFault.
     drop(fs);
 

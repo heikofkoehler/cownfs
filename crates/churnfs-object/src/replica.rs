@@ -10,8 +10,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cownfs_core::engine::{Fs, FsError};
-use cownfs_core::store::StoreError;
+use churnfs_core::engine::{Fs, FsError};
+use churnfs_core::store::StoreError;
 
 use crate::keys::VolumeKeys;
 use crate::manifest::ManifestLog;

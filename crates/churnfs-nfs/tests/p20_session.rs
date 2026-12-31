@@ -4,8 +4,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_nfs::nfs4::*;
 use common::{establish_client, spawn_server, NfsClient, Ops, Reply};
-use cownfs_nfs::nfs4::*;
 
 fn setup() -> (common::TestServer, NfsClient, u64, [u8; 16]) {
     let srv = spawn_server(4096);

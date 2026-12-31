@@ -3,11 +3,11 @@
 //! These run the real `TxgCoord` (src/txg.rs), built on loom's primitives.
 //! They cover the coordinator only, not `Fs`: its lock and I/O are outside
 //! loom, so do not construct an `Fs` here.
-//! Run with: `RUSTFLAGS="--cfg loom" cargo test --release -p cownfs-core --test t4_loom`
+//! Run with: `RUSTFLAGS="--cfg loom" cargo test --release -p churnfs-core --test t4_loom`
 
 #![cfg(loom)]
 
-use cownfs_core::txg::TxgCoord;
+use churnfs_core::txg::TxgCoord;
 use loom::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use loom::sync::RwLock;
 use loom::thread;

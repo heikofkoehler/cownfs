@@ -1,16 +1,16 @@
 //! Store helpers shared by the integration tests: run a test body
 //! against the in-memory store and, when reachable, against the
-//! S3-compatible store at `COWNFS_MINIO_ENDPOINT` (default
-//! `http://127.0.0.1:9000`), bucket `COWNFS_MINIO_BUCKET` (default
-//! `cownfs-test`). The S3 half skips when no store answers unless
-//! `COWNFS_MINIO_REQUIRED=1`.
+//! S3-compatible store at `CHURNFS_MINIO_ENDPOINT` (default
+//! `http://127.0.0.1:9000`), bucket `CHURNFS_MINIO_BUCKET` (default
+//! `churnfs-test`). The S3 half skips when no store answers unless
+//! `CHURNFS_MINIO_REQUIRED=1`.
 
 #![allow(dead_code)]
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cownfs_object::{Bucket, MemObjectStore};
+use churnfs_object::{Bucket, MemObjectStore};
 
 /// A unique key root for this test run.
 pub fn unique_root(test: &str) -> String {
@@ -29,9 +29,9 @@ pub fn unique_root(test: &str) -> String {
 #[cfg(feature = "s3")]
 pub fn s3_bucket(test: &str) -> Option<Arc<dyn Bucket>> {
     let endpoint =
-        std::env::var("COWNFS_MINIO_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".into());
-    let bucket = std::env::var("COWNFS_MINIO_BUCKET").unwrap_or_else(|_| "cownfs-test".into());
-    let b = cownfs_object::S3Bucket::connect(
+        std::env::var("CHURNFS_MINIO_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".into());
+    let bucket = std::env::var("CHURNFS_MINIO_BUCKET").unwrap_or_else(|_| "churnfs-test".into());
+    let b = churnfs_object::S3Bucket::connect(
         &endpoint,
         &bucket,
         "us-east-1",
@@ -49,7 +49,7 @@ pub fn s3_bucket(test: &str) -> Option<Arc<dyn Bucket>> {
                 Err(e) => e.to_string(),
                 Ok(None) => unreachable!(),
             };
-            if std::env::var("COWNFS_MINIO_REQUIRED").is_ok() {
+            if std::env::var("CHURNFS_MINIO_REQUIRED").is_ok() {
                 panic!("object store required but unusable at {endpoint} bucket {bucket}: {why}");
             }
             eprintln!(

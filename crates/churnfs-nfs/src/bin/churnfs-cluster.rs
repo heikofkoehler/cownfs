@@ -1,7 +1,7 @@
-//! cownfs-cluster: one-command scale-out topology setup.
+//! churnfs-cluster: one-command scale-out topology setup.
 //!
-//! Sets up a sharded + replicated cownfs cluster:
-//!   cownfs-cluster init --shards 3 --replicas 2 --base-dir /data
+//! Sets up a sharded + replicated churnfs cluster:
+//!   churnfs-cluster init --shards 3 --replicas 2 --base-dir /data
 //!
 //! Creates:
 //!   /data/shard0.img, /data/shard1.img, ... (shard primaries)
@@ -13,14 +13,15 @@
 use std::env;
 use std::path::Path;
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 
 fn usage() -> ! {
-    eprintln!("usage: cownfs-cluster init --shards N --replicas M --base-dir DIR [--ports BASE]");
+    eprintln!("usage: churnfs-cluster init --shards N --replicas M --base-dir DIR [--ports BASE]");
     std::process::exit(1);
 }
 
 fn main() {
+    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 || args[1] != "init" {
         usage();
@@ -72,7 +73,7 @@ fn main() {
         } else {
             println!("  exists {}", img.display());
         }
-        // Replica images (empty, will be filled by cownfs-replicate).
+        // Replica images (empty, will be filled by churnfs-replicate).
         for r in 0..replicas {
             let rimg = base.join(format!("shard{s}-replica{r}.img"));
             if !rimg.exists() {
@@ -121,7 +122,7 @@ fn main() {
     println!("\nStart servers:");
     println!("  # Referral server (port {port_base}):");
     println!(
-        "  cownfs-server --referrals {} {} 127.0.0.1:{port_base}",
+        "  churnfs-server --referrals {} {} 127.0.0.1:{port_base}",
         conf_path.display(),
         base.join("referral.img").display()
     );
@@ -129,18 +130,18 @@ fn main() {
         let port = port_base + 1 + s as u16;
         println!("  # Shard {s} (port {port}):");
         println!(
-            "  cownfs-server {} 127.0.0.1:{port}",
+            "  churnfs-server {} 127.0.0.1:{port}",
             base.join(format!("shard{s}.img")).display()
         );
         for r in 0..replicas {
             let rport = port_base + 100 + (s * 10 + r) as u16;
             println!("  # Shard {s} replica {r} (port {rport}):");
             println!(
-                "  cownfs-replicate receive {} 127.0.0.1:{rport} &",
+                "  churnfs-replicate receive {} 127.0.0.1:{rport} &",
                 base.join(format!("shard{s}-replica{r}.img")).display()
             );
             println!(
-                "  cownfs-server --read-only {} 127.0.0.1:{}",
+                "  churnfs-server --read-only {} 127.0.0.1:{}",
                 base.join(format!("shard{s}-replica{r}.img")).display(),
                 rport + 1000
             );

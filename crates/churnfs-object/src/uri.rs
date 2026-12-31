@@ -5,7 +5,7 @@
 //! bucket and it is the key root (may be empty). Connection settings
 //! come from the environment, as with other S3 tools:
 //!
-//! - `AWS_ENDPOINT_URL` (or `COWNFS_S3_ENDPOINT`): endpoint, e.g.
+//! - `AWS_ENDPOINT_URL` (or `CHURNFS_S3_ENDPOINT`): endpoint, e.g.
 //!   `http://rustfs:9000`; unset means AWS.
 //! - `AWS_REGION` (default `us-east-1`).
 //! - `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`.
@@ -71,19 +71,26 @@ impl std::fmt::Display for VolumeUri {
 #[cfg(feature = "s3")]
 pub fn connect(uri: &VolumeUri) -> io::Result<std::sync::Arc<dyn crate::Bucket>> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let endpoint = env("AWS_ENDPOINT_URL").or_else(|| env("COWNFS_S3_ENDPOINT"));
+    let endpoint = env("AWS_ENDPOINT_URL").or_else(|| env("CHURNFS_S3_ENDPOINT"));
     let region = env("AWS_REGION").unwrap_or_else(|| "us-east-1".into());
     let ak =
         env("AWS_ACCESS_KEY_ID").ok_or_else(|| invalid("AWS_ACCESS_KEY_ID is not set".into()))?;
     let sk = env("AWS_SECRET_ACCESS_KEY")
         .ok_or_else(|| invalid("AWS_SECRET_ACCESS_KEY is not set".into()))?;
     let endpoint = endpoint.unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
+    if let Some(etcd) = crate::etcd::log_backend() {
+        if std::env::var_os("CHURNFS_ETCD_PREFIX").is_none()
+            && etcd.prefix == crate::etcd::DEFAULT_PREFIX
+        {
+            etcd.refuse_old_prefix(crate::etcd::OLD_DEFAULT_PREFIX, &uri.root)?;
+        }
+    }
     let bucket = crate::s3::S3Bucket::connect(&endpoint, &uri.bucket, &region, &ak, &sk)?;
     // A store without conditional writes: only with the logs in etcd.
-    if env("COWNFS_S3_CONDITIONAL").as_deref() == Some("0") {
+    if env("CHURNFS_S3_CONDITIONAL").as_deref() == Some("0") {
         if crate::etcd::log_backend().is_none() {
             return Err(invalid(
-                "COWNFS_S3_CONDITIONAL=0 needs COWNFS_ETCD: without conditional \
+                "CHURNFS_S3_CONDITIONAL=0 needs CHURNFS_ETCD: without conditional \
                  writes the logs must be in etcd"
                     .into(),
             ));

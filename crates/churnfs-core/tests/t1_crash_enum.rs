@@ -14,9 +14,9 @@
 //! Tiers: PR (200 random states, small + large images), nightly-style
 //! exhaustive for a small workload.
 
-use cownfs_core::block::{replay_ops, BlockDevice, FileDevice, RecordedOp};
-use cownfs_core::crash_enum::{self, Tier};
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::block::{replay_ops, BlockDevice, FileDevice, RecordedOp};
+use churnfs_core::crash_enum::{self, Tier};
+use churnfs_core::engine::{Fs, ROOT_INO};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 

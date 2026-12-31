@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use cownfs_core::engine::{Fs, FsError};
+use churnfs_core::engine::{Fs, FsError};
 
 use crate::keys::{ClusterKeys, VolumeKeys};
 use crate::manifest::{Manifest, ManifestLog};
@@ -346,7 +346,7 @@ fn wait_free(
     mut note: impl FnMut(&str),
     mut cancel: impl FnMut() -> bool,
 ) -> Result<Option<(Manifest, Free)>, FsError> {
-    let io_err = |e: io::Error| FsError::Store(cownfs_core::store::StoreError::Io(e));
+    let io_err = |e: io::Error| FsError::Store(churnfs_core::store::StoreError::Io(e));
     let keys = VolumeKeys::new(root, vol).map_err(io_err)?;
     let log = ManifestLog::in_bucket(Arc::clone(bucket), &keys);
     // (owner, heartbeat bytes, when they last changed)
@@ -436,7 +436,7 @@ pub fn acquire_volume_unless(
         // Announce the takeover before committing it (see `acquiring`).
         lease
             .set_acquiring(vol, true)
-            .map_err(|e| FsError::Store(cownfs_core::store::StoreError::Io(e)))?;
+            .map_err(|e| FsError::Store(churnfs_core::store::StoreError::Io(e)))?;
         let opened = open_volume_at(Arc::clone(bucket), root, vol, lease.node(), head.generation);
         if let Ok((_, sink)) = &opened {
             lease.add_volume(sink);

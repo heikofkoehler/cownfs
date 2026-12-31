@@ -1,8 +1,8 @@
-# Results that differ between ext4 and cownfs, and why that is right. Read by
+# Results that differ between ext4 and churnfs, and why that is right. Read by
 # `run-client.sh users`: any other difference fails, and so does an entry that
 # no longer occurs.
 #
-# <key> | <result on ext4> | <result on cownfs> | <reason>
+# <key> | <result on ext4> | <result on churnfs> | <reason>
 # The key is the printed line without its result, exactly: no patterns.
 
 # access(2) with W_OK on a directory with w but without x.

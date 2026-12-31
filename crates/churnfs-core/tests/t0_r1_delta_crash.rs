@@ -10,7 +10,7 @@
 //! It uses a 1GB image so bitmap deltas actually fit (on small images every
 //! commit is forced to be a full checkpoint, hiding the bug).
 
-use cownfs_core::engine::{FaultPoint, Fs, ROOT_INO};
+use churnfs_core::engine::{FaultPoint, Fs, ROOT_INO};
 
 /// 1GB image → bitmap_blocks=8, so deltas fit (delta_blocks <= bitmap_blocks).
 const BLOCKS: u64 = 262144;

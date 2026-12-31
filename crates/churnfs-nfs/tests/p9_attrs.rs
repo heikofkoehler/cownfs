@@ -7,12 +7,12 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4::*;
 use common::{
     attr_raw, attr_string, attr_time, attr_u32, attr_u64, av_string, av_time, av_u32, av_u64,
     establish_client, has_attr, spawn_server, NfsClient, Ops, Reply,
 };
-use cownfs_core::engine::ROOT_INO;
-use cownfs_nfs::nfs4::*;
 
 const ALL_ATTRS: &[u32] = &[
     FATTR4_TYPE,
@@ -101,7 +101,7 @@ fn getattr_every_supported_attr() {
     );
 
     // FILEHANDLE decodes to this object's handle.
-    let mut r = cownfs_nfs::xdr::Reader::new(attr_raw(&attrs, FATTR4_FILEHANDLE));
+    let mut r = churnfs_nfs::xdr::Reader::new(attr_raw(&attrs, FATTR4_FILEHANDLE));
     let fh = FileHandle::decode(&mut r).unwrap();
     assert_eq!(fh.inode, f);
     assert_eq!(fh.fs_uuid, srv.uuid);

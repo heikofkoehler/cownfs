@@ -7,8 +7,8 @@
 //!
 //! This test MUST FAIL on unfixed main (verifiers are equal).
 
-use cownfs_core::engine::Fs;
-use cownfs_nfs::server::Shared;
+use churnfs_core::engine::Fs;
+use churnfs_nfs::server::Shared;
 
 #[test]
 fn r2_boot_verifier_changes_on_restart() {

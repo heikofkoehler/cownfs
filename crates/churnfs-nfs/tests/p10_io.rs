@@ -7,9 +7,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4::*;
 use common::{attr_u32, attr_u64, establish_client, spawn_server, NfsClient, Ops, Reply};
-use cownfs_core::engine::ROOT_INO;
-use cownfs_nfs::nfs4::*;
 
 #[test]
 fn sparse_write_reads_back_zeros() {

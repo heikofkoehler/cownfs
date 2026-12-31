@@ -7,9 +7,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::nfs4::*;
 use common::{spawn_server_on, NfsClient, Ops, Reply};
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_nfs::nfs4::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static CTR: AtomicU64 = AtomicU64::new(0);
@@ -17,7 +17,7 @@ static CTR: AtomicU64 = AtomicU64::new(0);
 /// Format an image, write version1, snapshot it, then overwrite with version2.
 fn setup_image() -> std::path::PathBuf {
     let n = CTR.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-snap-it-{}-{n}.img", std::process::id()));
+    let img = std::env::temp_dir().join(format!("churnfs-snap-it-{}-{n}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 512).unwrap();
     let ino = fs.create(ROOT_INO, b"data.txt", 0o644, 1000, 1000).unwrap();

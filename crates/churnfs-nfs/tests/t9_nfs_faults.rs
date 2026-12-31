@@ -8,9 +8,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::{FaultPoint, ROOT_INO};
+use churnfs_nfs::nfs4::{self, FILE_SYNC4, NFS4ERR_IO};
 use common::{NfsClient, Ops};
-use cownfs_core::engine::{FaultPoint, ROOT_INO};
-use cownfs_nfs::nfs4::{self, FILE_SYNC4, NFS4ERR_IO};
 
 /// Create file `name` in root via OPEN_CREATE + GETFH and FILE_SYNC-write `data`.
 /// Returns the overall compound status of the WRITE.

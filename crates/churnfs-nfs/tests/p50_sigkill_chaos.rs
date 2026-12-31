@@ -1,4 +1,4 @@
-//! D5: real SIGKILL chaos — spawn cownfs-server as a subprocess, drive NFS
+//! D5: real SIGKILL chaos — spawn churnfs-server as a subprocess, drive NFS
 //! traffic concurrently, kill -9 it mid-flight, restart, verify recovery.
 
 mod common;
@@ -15,13 +15,13 @@ fn server_bin() -> String {
 }
 
 fn mkfs_bin() -> String {
-    // cownfs-mkfs is in a separate package; locate via target dir.
-    workspace_bin("cownfs-mkfs").to_string_lossy().to_string()
+    // churnfs-mkfs is in a separate package; locate via target dir.
+    workspace_bin("churnfs-mkfs").to_string_lossy().to_string()
 }
 
 fn fsck_bin() -> String {
-    // cownfs-fsck is in a separate package; locate via target dir.
-    workspace_bin("cownfs-fsck").to_string_lossy().to_string()
+    // churnfs-fsck is in a separate package; locate via target dir.
+    workspace_bin("churnfs-fsck").to_string_lossy().to_string()
 }
 
 fn spawn(img: &std::path::Path, port: u16, log_suffix: &str) -> Child {
@@ -37,7 +37,7 @@ fn spawn(img: &std::path::Path, port: u16, log_suffix: &str) -> Child {
         .stdout(std::process::Stdio::null())
         .stderr(logf)
         .spawn()
-        .expect("spawn cownfs-server")
+        .expect("spawn churnfs-server")
 }
 
 fn wait_ready(addr: &SocketAddr, child: &mut Child, port: u16, log_suffix: &str) {
@@ -84,16 +84,16 @@ fn get_uuid(c: &mut NfsClient) -> [u8; 16] {
 
 #[test]
 fn sigkill_mid_traffic_recovers() {
-    // Ensure the helper binaries are fresh (cargo test -p cownfs-nfs does not
-    // build cownfs-mkfs/cownfs-fsck; a stale mkfs writes an old format that
+    // Ensure the helper binaries are fresh (cargo test -p churnfs-nfs does not
+    // build churnfs-mkfs/churnfs-fsck; a stale mkfs writes an old format that
     // the server rejects with "no valid superblock slot").
     let build = std::process::Command::new("cargo")
-        .args(["build", "-p", "cownfs-mkfs", "-p", "cownfs-fsck"])
+        .args(["build", "-p", "churnfs-mkfs", "-p", "churnfs-fsck"])
         .status()
         .expect("cargo build helpers");
     assert!(
         build.success(),
-        "cargo build -p cownfs-mkfs -p cownfs-fsck failed"
+        "cargo build -p churnfs-mkfs -p churnfs-fsck failed"
     );
 
     // Simple unique name (distinct from p50_minimal test).
@@ -107,7 +107,7 @@ fn sigkill_mid_traffic_recovers() {
         .arg("16M")
         .arg(&img)
         .status()
-        .expect("run cownfs-mkfs");
+        .expect("run churnfs-mkfs");
     assert!(st.success(), "mkfs failed");
     // Give the OS a moment to flush; also explicitly sync the file.
     std::thread::sleep(Duration::from_millis(100));
@@ -198,7 +198,7 @@ fn sigkill_mid_traffic_recovers() {
         .arg("--reclaim")
         .arg(&img)
         .output()
-        .expect("run cownfs-fsck --reclaim");
+        .expect("run churnfs-fsck --reclaim");
     assert!(
         out.status.success(),
         "fsck --reclaim failed after SIGKILL:\nstdout: {}\nstderr: {}",
@@ -208,7 +208,7 @@ fn sigkill_mid_traffic_recovers() {
     let out = Command::new(fsck_bin())
         .arg(&img)
         .output()
-        .expect("run cownfs-fsck");
+        .expect("run churnfs-fsck");
     assert!(
         out.status.success(),
         "fsck failed after reclaim:\nstdout: {}\nstderr: {}",

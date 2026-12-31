@@ -525,7 +525,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("cownfs-rec-{}.img", name))
+        std::env::temp_dir().join(format!("churnfs-rec-{}.img", name))
     }
 
     #[test]

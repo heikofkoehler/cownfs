@@ -6,13 +6,13 @@
 //! 1. UNSTABLE WRITE without COMMIT is lost if the server restarts.
 //! 2. DATA_SYNC4 WRITE is durable across a server restart.
 //!
-//! Uses the real cownfs-server binary (kill + restart).
+//! Uses the real churnfs-server binary (kill + restart).
 
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_nfs::nfs4::{DATA_SYNC4, UNSTABLE4};
 use common::{establish_client, free_port, NfsClient, Ops, Reply};
-use cownfs_nfs::nfs4::{DATA_SYNC4, UNSTABLE4};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ fn server_bin() -> std::path::PathBuf {
 }
 
 fn mkfs_bin() -> std::path::PathBuf {
-    workspace_bin("cownfs-mkfs")
+    workspace_bin("churnfs-mkfs")
 }
 
 fn start_server(img: &std::path::Path, port: u16) -> Child {
@@ -33,7 +33,7 @@ fn start_server(img: &std::path::Path, port: u16) -> Child {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn cownfs-server")
+        .expect("spawn churnfs-server")
 }
 
 fn wait_ready(port: u16) {
@@ -59,7 +59,7 @@ fn kill_server(mut child: Child) {
 
 fn setup_image(img: &std::path::Path) {
     let build = Command::new("cargo")
-        .args(["build", "-p", "cownfs-mkfs"])
+        .args(["build", "-p", "churnfs-mkfs"])
         .status()
         .expect("cargo build");
     assert!(build.success());

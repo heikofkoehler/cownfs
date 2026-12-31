@@ -1,13 +1,13 @@
 //! A1: delta bitmap tests — only dirty words are written per txg.
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static CTR: AtomicU64 = AtomicU64::new(0);
 
 fn test_image(blocks: u64) -> std::path::PathBuf {
     let n = CTR.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-delta-{n}.img"));
+    let img = std::env::temp_dir().join(format!("churnfs-delta-{n}.img"));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, blocks).unwrap();
     fs.commit().unwrap();

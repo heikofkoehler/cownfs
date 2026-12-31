@@ -11,9 +11,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4::*;
 use common::{spawn_server_on, NfsClient, Ops, Reply};
-use cownfs_core::engine::ROOT_INO;
-use cownfs_nfs::nfs4::*;
 
 const NFILES: usize = 10_000;
 const MAXCOUNT: u32 = 4096;
@@ -49,14 +49,14 @@ fn readdir_paged_large_dir() {
     // CREATEs would be slow and hit an unrelated OPEN-state issue).
     // The READDIR paging itself is exercised over the NFS wire below.
     let img = std::env::temp_dir().join(format!(
-        "cownfs-p55-{}.img",
+        "churnfs-p55-{}.img",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
     {
-        let mut fs = cownfs_core::engine::Fs::format(&img, 65536).unwrap();
+        let mut fs = churnfs_core::engine::Fs::format(&img, 65536).unwrap();
         for i in 0..NFILES {
             let name = format!("f{i:05}");
             fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();

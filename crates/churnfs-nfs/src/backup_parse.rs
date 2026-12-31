@@ -1,6 +1,6 @@
 //! Backup stream parser (T3 fuzz target).
 //!
-//! Parses the cownfs backup stream format without performing I/O.
+//! Parses the churnfs backup stream format without performing I/O.
 //! Exposed for fuzzing to ensure malformed inputs don't cause panics.
 
 const MAGIC: u64 = 0x434f574e42554b50; // "COWNBUKP"

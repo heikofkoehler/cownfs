@@ -1,16 +1,16 @@
 //! Hermetic multi-server NFS cluster tests.
 //!
-//! Uses `common::cluster::Cluster`: real `cownfs-server` processes forming
+//! Uses `common::cluster::Cluster`: real `churnfs-server` processes forming
 //! one namespace via referrals. The frontend refers /shard{i} to shard i;
 //! a client traverses the cluster by following NFS4ERR_MOVED + fs_locations.
 
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4;
 use common::cluster::{decode_fs_locations, Cluster};
 use common::{establish_client, NfsClient, Ops, Reply};
-use cownfs_core::engine::ROOT_INO;
-use cownfs_nfs::nfs4;
 
 fn expect_moved(res: &[Reply], idx: usize, what: &str) {
     match &res[idx] {

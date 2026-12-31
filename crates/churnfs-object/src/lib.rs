@@ -1,6 +1,6 @@
 //! Block devices backed by object storage.
 //!
-//! Two implementations of [`cownfs_core::block::BlockDevice`]:
+//! Two implementations of [`churnfs_core::block::BlockDevice`]:
 //!
 //! - [`MemObjectDevice`]: a fake in-memory object store with the same
 //!   layout and durability semantics as the real thing (atomic PUT,

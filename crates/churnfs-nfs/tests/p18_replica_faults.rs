@@ -8,9 +8,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::nfs4::*;
 use common::{establish_client, free_port, spawn_read_only_server_on, NfsClient, Ops, Reply};
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_nfs::nfs4::*;
 use std::io::Write;
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -18,7 +18,11 @@ use std::process::Command;
 use std::time::Duration;
 
 fn test_dir(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("cownfs-repl-fault-{}-{}", name, std::process::id()));
+    let p = std::env::temp_dir().join(format!(
+        "churnfs-repl-fault-{}-{}",
+        name,
+        std::process::id()
+    ));
     std::fs::create_dir_all(&p).unwrap();
     p
 }

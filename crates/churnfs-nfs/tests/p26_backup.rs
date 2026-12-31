@@ -1,6 +1,6 @@
 //! Backup/restore roundtrip.
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 use std::path::PathBuf;
 use std::process::Command;
 

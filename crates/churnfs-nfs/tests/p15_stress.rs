@@ -10,11 +10,11 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4::*;
 use common::{
     attr_u64, create_file, establish_client, spawn_concurrent_server, NfsClient, Ops, Reply,
 };
-use cownfs_core::engine::ROOT_INO;
-use cownfs_nfs::nfs4::*;
 use std::net::SocketAddr;
 use std::sync::{Arc, Barrier};
 

@@ -14,16 +14,16 @@ use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::exports::ExportRule;
+use churnfs_nfs::nfs4::*;
+use churnfs_nfs::rpc;
+use churnfs_nfs::server::{serve_concurrent_until, serve_listener_until, Shared};
+use churnfs_nfs::xdr::Writer;
 use common::{
     av_string, av_u32, establish_client, free_port, spawn_concurrent_server, NfsClient, Ops, Reply,
     TestServer,
 };
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_nfs::exports::ExportRule;
-use cownfs_nfs::nfs4::*;
-use cownfs_nfs::rpc;
-use cownfs_nfs::server::{serve_concurrent_until, serve_listener_until, Shared};
-use cownfs_nfs::xdr::Writer;
 
 const OK: u32 = 0;
 const PERM: u32 = 1;
@@ -335,7 +335,7 @@ fn squashed_root_is_nobody() {
 
 // -- the server program ----------------------------------------------------
 
-/// cownfs-server on a fresh image.
+/// churnfs-server on a fresh image.
 struct Server {
     addr: SocketAddr,
     uuid: [u8; 16],
@@ -359,7 +359,7 @@ impl Server {
             .args([img.to_str().unwrap(), &format!("{host}:{port}")])
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn cownfs-server");
+            .expect("spawn churnfs-server");
         let lines = BufReader::new(child.stderr.take().unwrap()).lines();
         let (tx, stderr) = mpsc::channel();
         std::thread::spawn(move || lines.map_while(Result::ok).for_each(|l| drop(tx.send(l))));
@@ -408,7 +408,7 @@ fn a_bad_rule_stops_the_start() {
         let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
             .args(&args)
             .output()
-            .expect("spawn cownfs-server");
+            .expect("spawn churnfs-server");
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
         assert!(err.contains("error: --export: "), "{args:?}: {err}");

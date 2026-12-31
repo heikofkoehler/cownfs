@@ -1,49 +1,49 @@
-# Compose-based e2e suite: cownfs server + Linux kernel NFS clients
+# Compose-based e2e suite: churnfs server + Linux kernel NFS clients
 # (+ RustFS for the object-storage tests). Driven by e2e/run.sh.
-name: cownfs-e2e
+name: churnfs-e2e
 
 x-client: &client
   build:
     context: ..
     dockerfile: e2e/client/Dockerfile
-  image: cownfs-e2e-client
+  image: churnfs-e2e-client
   privileged: true            # kernel mount(2)
   depends_on:
-    cownfs:
+    churnfs:
       condition: service_healthy
   environment:
-    COWNFS_SERVER: cownfs
+    CHURNFS_SERVER: churnfs
   volumes:
     - ledger:/ledger
   profiles: [client]          # only started via `compose run`
 
 services:
-  cownfs:
+  churnfs:
     build:
       context: ..
       dockerfile: e2e/Dockerfile
       target: server
-    image: cownfs-e2e-server
+    image: churnfs-e2e-server
     # The metrics port is mapped to the host below, which does not reach the
     # default address (loopback). Without a token it answers only GET there.
     command: ["--grace-period-secs", "0", "--admin-addr", "0.0.0.0:3049"]
     environment:
-      COWNFS_SIZE: ${COWNFS_SIZE:-1G}
+      CHURNFS_SIZE: ${CHURNFS_SIZE:-1G}
     volumes:
-      - cownfs-data:/data
+      - churnfs-data:/data
     ports:
-      - "${COWNFS_HOST_PORT:-22049}:2049"   # mount from the host for manual poking
-      - "${COWNFS_METRICS_PORT:-23049}:3049"
+      - "${CHURNFS_HOST_PORT:-22049}:2049"   # mount from the host for manual poking
+      - "${CHURNFS_METRICS_PORT:-23049}:3049"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
       interval: 1s
       retries: 60
 
   # The only server with a grace period, for the grace step. A service of
-  # its own keeps every other step at grace 0 and the logs of cownfs whole.
+  # its own keeps every other step at grace 0 and the logs of churnfs whole.
   # No named volume: each new container formats a fresh image.
-  cownfs-grace:
-    image: cownfs-e2e-server
+  churnfs-grace:
+    image: churnfs-e2e-server
     command: ["--grace-period-secs", "20"]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
@@ -53,38 +53,38 @@ services:
 
   # A server with export rules, and a client with an address to match them.
   # The rules go by address, so both have fixed ones on a network of their
-  # own; .13 has no rule. COWNFS_EXPORT_NET is the way out if the range is
-  # taken. run.sh picks the client's address with COWNFS_CLIENT_ADDR.
-  cownfs-export:
-    image: cownfs-e2e-server
+  # own; .13 has no rule. CHURNFS_EXPORT_NET is the way out if the range is
+  # taken. run.sh picks the client's address with CHURNFS_CLIENT_ADDR.
+  churnfs-export:
+    image: churnfs-e2e-server
     command: ["--grace-period-secs", "0",
-              "--export", "${COWNFS_EXPORT_NET:-10.213.77}.10/32:rw,no_root_squash",
-              "--export", "${COWNFS_EXPORT_NET:-10.213.77}.11/32:rw,root_squash",
-              "--export", "${COWNFS_EXPORT_NET:-10.213.77}.12/32:ro,no_root_squash"]
+              "--export", "${CHURNFS_EXPORT_NET:-10.213.77}.10/32:rw,no_root_squash",
+              "--export", "${CHURNFS_EXPORT_NET:-10.213.77}.11/32:rw,root_squash",
+              "--export", "${CHURNFS_EXPORT_NET:-10.213.77}.12/32:ro,no_root_squash"]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
       interval: 1s
       retries: 60
     networks:
-      exportnet: { ipv4_address: "${COWNFS_EXPORT_NET:-10.213.77}.2" }
+      exportnet: { ipv4_address: "${CHURNFS_EXPORT_NET:-10.213.77}.2" }
     profiles: [client]
 
   client-x:
     <<: *client
     hostname: client-x
-    environment: { COWNFS_SERVER: cownfs-export, CLIENT_NAME: client-x }
+    environment: { CHURNFS_SERVER: churnfs-export, CLIENT_NAME: client-x }
     networks:
-      exportnet: { ipv4_address: "${COWNFS_EXPORT_NET:-10.213.77}.${COWNFS_CLIENT_ADDR:-10}" }
+      exportnet: { ipv4_address: "${CHURNFS_EXPORT_NET:-10.213.77}.${CHURNFS_CLIENT_ADDR:-10}" }
 
   client-a:
     <<: *client
     hostname: client-a
-    environment: { COWNFS_SERVER: cownfs, CLIENT_NAME: client-a }
+    environment: { CHURNFS_SERVER: churnfs, CLIENT_NAME: client-a }
 
   client-b:
     <<: *client
     hostname: client-b
-    environment: { COWNFS_SERVER: cownfs, CLIENT_NAME: client-b }
+    environment: { CHURNFS_SERVER: churnfs, CLIENT_NAME: client-b }
 
   # --- object storage: RustFS, S3-compatible (profile: object) -------------
   rustfs:
@@ -124,22 +124,22 @@ services:
     image: curlimages/curl:8.24.0
     depends_on: { rustfs: { condition: service_healthy } }
     command: ["-fsS", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "minioadmin:minioadmin",
-              "-X", "PUT", "http://rustfs:9000/cownfs-test"]
+              "-X", "PUT", "http://rustfs:9000/churnfs-test"]
     profiles: [object, cluster, ns]
 
-  # cownfs serving an object volume on RustFS (plan step 1e). The image
+  # churnfs serving an object volume on RustFS (plan step 1e). The image
   # path is an s3:// URI; the entrypoint creates the volume if needed.
-  # cownfs-obj2 is a second node used only to take the volume over
+  # churnfs-obj2 is a second node used only to take the volume over
   # (commit race / fencing step).
-  cownfs-obj: &objserver
-    image: cownfs-e2e-server
+  churnfs-obj: &objserver
+    image: churnfs-e2e-server
     hostname: obj-node-1
     # Short GC delays so the space-reclamation step sees deletions.
     command: ["--grace-period-secs", "0", "--gc-delay-secs", "2"]
     depends_on: { rustfs-init: { condition: service_completed_successfully } }
     environment: &objenv
-      COWNFS_IMAGE: s3://cownfs-test/e2e-${COWNFS_RUN:-0}/vol1
-      COWNFS_SIZE: ${COWNFS_SIZE:-1G}
+      CHURNFS_IMAGE: s3://churnfs-test/e2e-${CHURNFS_RUN:-0}/vol1
+      CHURNFS_SIZE: ${CHURNFS_SIZE:-1G}
       AWS_ENDPOINT_URL: http://rustfs:9000
       AWS_ACCESS_KEY_ID: minioadmin
       AWS_SECRET_ACCESS_KEY: minioadmin
@@ -151,19 +151,19 @@ services:
     restart: "no"
     profiles: [object]
 
-  cownfs-ro:                  # read replica: follows the owner's commits
+  churnfs-ro:                  # read replica: follows the owner's commits
     <<: *objserver
     hostname: obj-replica
     command: ["--read-only", "--grace-period-secs", "0"]
 
-  cownfs-obj2:                # started only by the commit-race step
+  churnfs-obj2:                # started only by the commit-race step
     <<: *objserver
     hostname: obj-node-2
     # Forced in while obj-node-1 still beats: the race is the point.
     command: ["--grace-period-secs", "0", "--gc-delay-secs", "2", "--force-takeover"]
 
   # One-off tools (fsck) for the object volume. `compose run` of
-  # cownfs-obj would answer to the name cownfs-obj, which clients mount.
+  # churnfs-obj would answer to the name churnfs-obj, which clients mount.
   obj-tools:
     <<: *objserver
     hostname: obj-tools
@@ -176,18 +176,18 @@ services:
       context: ..
       dockerfile: e2e/Dockerfile
       target: builder
-    image: cownfs-e2e-builder
+    image: churnfs-e2e-builder
     depends_on:
       rustfs-init: { condition: service_completed_successfully }
       etcd: { condition: service_healthy }
     environment:
-      COWNFS_MINIO_ENDPOINT: http://rustfs:9000
-      COWNFS_MINIO_REQUIRED: "1"
-      COWNFS_ETCD_TEST: http://etcd:2379
-      COWNFS_ETCD_REQUIRED: "1"
+      CHURNFS_MINIO_ENDPOINT: http://rustfs:9000
+      CHURNFS_MINIO_REQUIRED: "1"
+      CHURNFS_ETCD_TEST: http://etcd:2379
+      CHURNFS_ETCD_REQUIRED: "1"
     # conformance: the store behaviors the shared design depends on
     # (conditional create, listing, range GET); e2e: the engine on the store.
-    command: ["cargo", "test", "--release", "-p", "cownfs-object",
+    command: ["cargo", "test", "--release", "-p", "churnfs-object",
               "--test", "conformance", "--test", "manifest_log", "--test", "segment_device",
               "--test", "volume", "--test", "e2e", "--test", "etcd",
               "--", "--nocapture"]
@@ -201,14 +201,14 @@ services:
   # wait as standbys until its heartbeat stops (or it hands off).
   # Short timings: heartbeat 0.5 s, T 4 s, margin 2 s.
   node-1: &clusternode
-    image: cownfs-e2e-server
+    image: churnfs-e2e-server
     hostname: node-1
     command: ["--grace-period-secs", "0", "--gc-delay-secs", "2",
               "--heartbeat-ms", "500", "--stale-ms", "4000", "--stale-margin-ms", "2000"]
     depends_on: { rustfs-init: { condition: service_completed_successfully } }
     environment:
-      COWNFS_IMAGE: s3://cownfs-test/cluster-${COWNFS_RUN:-0}/vol1
-      COWNFS_SIZE: ${COWNFS_SIZE:-1G}
+      CHURNFS_IMAGE: s3://churnfs-test/cluster-${CHURNFS_RUN:-0}/vol1
+      CHURNFS_SIZE: ${CHURNFS_SIZE:-1G}
       AWS_ENDPOINT_URL: http://store:9000
       AWS_ACCESS_KEY_ID: minioadmin
       AWS_SECRET_ACCESS_KEY: minioadmin
@@ -246,16 +246,16 @@ services:
   # ns-init also runs the one-off tools (fsck, mkfs --split-from): a
   # `compose run` of a node's service would share the node's DNS name.
   ns-init:
-    image: cownfs-e2e-server
+    image: churnfs-e2e-server
     depends_on:
       rustfs-init: { condition: service_completed_successfully }
       etcd: { condition: service_healthy }
     entrypoint: ["/usr/local/bin/ns-init.sh"]
     environment: &nsenv
-      COWNFS_CLUSTER: s3://cownfs-test/ns-${COWNFS_RUN:-0}
+      CHURNFS_CLUSTER: s3://churnfs-test/ns-${CHURNFS_RUN:-0}
       # --etcd: logs in etcd, segments without conditional writes.
-      COWNFS_ETCD: ${COWNFS_ETCD:-}
-      COWNFS_S3_CONDITIONAL: ${COWNFS_S3_CONDITIONAL:-1}
+      CHURNFS_ETCD: ${CHURNFS_ETCD:-}
+      CHURNFS_S3_CONDITIONAL: ${CHURNFS_S3_CONDITIONAL:-1}
       AWS_ENDPOINT_URL: http://rustfs:9000
       AWS_ACCESS_KEY_ID: minioadmin
       AWS_SECRET_ACCESS_KEY: minioadmin
@@ -263,7 +263,7 @@ services:
     profiles: [ns]
 
   ns-1: &nsnode
-    image: cownfs-e2e-server
+    image: churnfs-e2e-server
     hostname: ns-1
     command: ["--grace-period-secs", "0", "--gc-delay-secs", "2",
               "--heartbeat-ms", "500", "--stale-ms", "4000", "--stale-margin-ms", "2000"]
@@ -290,10 +290,10 @@ networks:
   exportnet:                  # only the export-rule steps
     ipam:
       config:
-        - subnet: "${COWNFS_EXPORT_NET:-10.213.77}.0/24"
+        - subnet: "${CHURNFS_EXPORT_NET:-10.213.77}.0/24"
 
 volumes:
   ledger:                     # client-side record of acknowledged writes
-  cownfs-data:
+  churnfs-data:
   cargo-target:
   cargo-registry:

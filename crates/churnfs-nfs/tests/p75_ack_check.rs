@@ -1,7 +1,7 @@
 //! P75: check acknowledgements under real concurrency, through the server:
 //! NFS clients change files on an object volume while store calls fail and
 //! other nodes take the volume over. See ack_common for the rule and for
-//! how to replay a seed; ack_check.rs of cownfs-object is the same check
+//! how to replay a seed; ack_check.rs of churnfs-object is the same check
 //! at the engine.
 //!
 //! Only COMMIT and FILE_SYNC WRITE acknowledge. In this server either
@@ -23,10 +23,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use ack_common::{count, gc_policy, Ctx, Kind, Op, Owner, Rng, Store, World, WORKERS};
+use churnfs_core::engine::FaultPoint;
+use churnfs_nfs::nfs4::{FILE_SYNC4, NFS4ERR_IO, NFS4_OK, UNSTABLE4};
+use churnfs_object::{BucketOp, Fault, FaultBucket};
 use common::{establish_client, NfsClient, Ops, Reply, TestServer};
-use cownfs_core::engine::FaultPoint;
-use cownfs_nfs::nfs4::{FILE_SYNC4, NFS4ERR_IO, NFS4_OK, UNSTABLE4};
-use cownfs_object::{BucketOp, Fault, FaultBucket};
 
 /// Changes per client and owner.
 const OPS: u64 = 25;
@@ -34,7 +34,7 @@ const LIVES: u64 = 2;
 
 const SERVER: Kind = Kind {
     name: "server",
-    test: "-p cownfs-nfs --test p75_ack_check ack_check_server",
+    test: "-p churnfs-nfs --test p75_ack_check ack_check_server",
     run: server_scenario,
     min_acks: 15,
 };
@@ -399,7 +399,7 @@ fn ack_check_server() {
     }
 }
 
-/// Random seeds for COWNFS_ACK_SECS seconds.
+/// Random seeds for CHURNFS_ACK_SECS seconds.
 #[test]
 #[ignore = "nightly"]
 fn ack_check_server_nightly() {

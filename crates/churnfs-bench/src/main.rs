@@ -1,17 +1,17 @@
-//! cownfs-bench: throughput and latency benchmarks for the cownfs engine
+//! churnfs-bench: throughput and latency benchmarks for the churnfs engine
 //! and the userspace NFSv4 server.
 //!
-//! Engine benches drive `cownfs_core::engine::Fs` directly. NFS benches run
+//! Engine benches drive `churnfs_core::engine::Fs` directly. NFS benches run
 //! the real server on 127.0.0.1 and speak NFSv4 COMPOUND over TCP with a
 //! minimal client (see nfs_client.rs), measuring true round-trip cost.
 //!
-//! Usage: `cownfs-bench [--quick]` (quick reduces iteration counts).
-//! `COWNFS_BENCH_DIR` overrides the image directory (default: temp dir).
+//! Usage: `churnfs-bench [--quick]` (quick reduces iteration counts).
+//! `CHURNFS_BENCH_DIR` overrides the image directory (default: temp dir).
 //! Always run a release build; a debug build prints a warning.
 
 mod nfs_client;
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 use nfs_client::{Client, Ops, R};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -34,10 +34,10 @@ impl XorShift {
 }
 
 fn img_path(tag: &str) -> PathBuf {
-    let mut p = std::env::var_os("COWNFS_BENCH_DIR")
+    let mut p = std::env::var_os("CHURNFS_BENCH_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    p.push(format!("cownfs-bench-{}-{}.img", tag, std::process::id()));
+    p.push(format!("churnfs-bench-{}-{}.img", tag, std::process::id()));
     let _ = std::fs::remove_file(&p);
     p
 }
@@ -323,7 +323,7 @@ fn spawn_server(img: &std::path::Path, addr: &str) {
     let addr = addr.to_string();
     std::thread::spawn(move || {
         let fs = Fs::open(&img2).unwrap();
-        let _ = cownfs_nfs::server::serve(&addr, cownfs_nfs::server::Shared::new(fs));
+        let _ = churnfs_nfs::server::serve(&addr, churnfs_nfs::server::Shared::new(fs));
     });
 }
 
@@ -521,11 +521,12 @@ fn b_alloc_latency(quick: bool) {
 }
 
 fn main() {
+    churnfs_core::env::refuse_old_names();
     if cfg!(debug_assertions) {
         eprintln!("WARNING: debug build — numbers are not representative. Use --release.");
     }
     let quick = std::env::args().any(|a| a == "--quick");
-    println!("cownfs-bench ({})", if quick { "quick" } else { "full" });
+    println!("churnfs-bench ({})", if quick { "quick" } else { "full" });
     println!("--- engine ---");
     b_seq_write(quick);
     b_rand_write(quick);

@@ -1,4 +1,4 @@
-//! cownfs-ds: thin data-server daemon (Phase 3 prerequisite).
+//! churnfs-ds: thin data-server daemon (Phase 3 prerequisite).
 //!
 //! A dumb block store for the pNFS data path: `read_block`, `write_block`,
 //! checksum verify. No filesystem logic — the MDS (metadata server) owns
@@ -13,7 +13,7 @@
 //! Checksums are CRC32C over the block data, computed on write and
 //! returned on read. The MDS validates them at LAYOUTCOMMIT time.
 //!
-//! Usage: cownfs-ds <store-file> [listen-addr]
+//! Usage: churnfs-ds <store-file> [listen-addr]
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -21,7 +21,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
-use cownfs_core::BLOCK_SIZE;
+use churnfs_core::BLOCK_SIZE;
 
 const MAGIC: u32 = 0x4453_3031;
 const VERSION: u32 = 1;
@@ -33,9 +33,9 @@ const TAG_STATUS: u8 = 3;
 const STATUS_OK: u32 = 0;
 const STATUS_IO_ERROR: u32 = 1;
 
-/// CRC32C (Castagnoli) — matches cownfs_core::checksum.
+/// CRC32C (Castagnoli) — matches churnfs_core::checksum.
 fn crc32c(data: &[u8]) -> u64 {
-    // Software CRC32C; the MDS compares against cownfs_core::checksum.
+    // Software CRC32C; the MDS compares against churnfs_core::checksum.
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {
         crc ^= b as u32;
@@ -166,9 +166,10 @@ fn handle_client(mut s: TcpStream, store: Arc<Mutex<Store>>) -> std::io::Result<
 }
 
 fn main() {
+    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: cownfs-ds <store-file> [listen-addr]");
+        eprintln!("usage: churnfs-ds <store-file> [listen-addr]");
         std::process::exit(1);
     }
     let addr = args
@@ -177,7 +178,7 @@ fn main() {
         .unwrap_or_else(|| "127.0.0.1:2060".into());
     let store = Arc::new(Mutex::new(Store::open(&args[1]).expect("open store file")));
     let listener = TcpListener::bind(&addr).expect("bind");
-    eprintln!("cownfs-ds listening on {addr}, store {}", args[1]);
+    eprintln!("churnfs-ds listening on {addr}, store {}", args[1]);
     for conn in listener.incoming() {
         match conn {
             Ok(s) => {
@@ -202,7 +203,7 @@ mod tests {
         let data = b"hello data server";
         let mut full = [0u8; BLOCK_SIZE];
         full[..data.len()].copy_from_slice(data);
-        assert_eq!(crc32c(&full), cownfs_core::checksum::checksum(&full));
+        assert_eq!(crc32c(&full), churnfs_core::checksum::checksum(&full));
     }
 
     #[test]

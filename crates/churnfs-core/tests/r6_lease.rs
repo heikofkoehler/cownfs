@@ -9,7 +9,7 @@
 //! I/O uses O_DIRECT where supported, and every durable commit checks the
 //! fencing epoch.
 //!
-//! Process-based tests re-exec this test binary with `COWNFS_R6_HELPER`
+//! Process-based tests re-exec this test binary with `CHURNFS_R6_HELPER`
 //! set; the `r6_helper_entry` test (selected via a filter arg) runs the
 //! helper and exits.
 
@@ -17,11 +17,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use cownfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 
 fn tmp_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
-        "cownfs-r6-{tag}-{}-{}.img",
+        "churnfs-r6-{tag}-{}-{}.img",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -34,20 +34,20 @@ fn this_test_exe() -> PathBuf {
     std::env::current_exe().expect("test exe")
 }
 
-/// Run the helper named by `COWNFS_R6_HELPER`. Never returns.
+/// Run the helper named by `CHURNFS_R6_HELPER`. Never returns.
 fn run_helper() -> ! {
-    let mode = std::env::var("COWNFS_R6_HELPER").expect("helper mode");
-    let img = std::env::var("COWNFS_R6_IMG").expect("helper img");
-    let node = std::env::var("COWNFS_R6_NODE").expect("helper node");
-    let ttl: u64 = std::env::var("COWNFS_R6_TTL")
+    let mode = std::env::var("CHURNFS_R6_HELPER").expect("helper mode");
+    let img = std::env::var("CHURNFS_R6_IMG").expect("helper img");
+    let node = std::env::var("CHURNFS_R6_NODE").expect("helper node");
+    let ttl: u64 = std::env::var("CHURNFS_R6_TTL")
         .expect("helper ttl")
         .parse()
         .unwrap();
     let img = Path::new(&img);
     match mode.as_str() {
-        // Acquire once; write "true"/"false" to COWNFS_R6_RESULT.
+        // Acquire once; write "true"/"false" to CHURNFS_R6_RESULT.
         "acquire" => {
-            let result = std::env::var("COWNFS_R6_RESULT").expect("helper result");
+            let result = std::env::var("CHURNFS_R6_RESULT").expect("helper result");
             let mut fs = Fs::open(img).expect("helper open");
             let won = fs.lease_acquire(&node, ttl).expect("helper acquire");
             std::fs::write(result, if won { "true" } else { "false" }).unwrap();
@@ -60,11 +60,11 @@ fn run_helper() -> ! {
                 std::thread::sleep(Duration::from_secs(60));
             }
         }
-        // Poll acquire until success or COWNFS_R6_DEADLINE secs; write
+        // Poll acquire until success or CHURNFS_R6_DEADLINE secs; write
         // elapsed secs ("timeout" on failure).
         "acquire-loop" => {
-            let result = std::env::var("COWNFS_R6_RESULT").expect("helper result");
-            let deadline: u64 = std::env::var("COWNFS_R6_DEADLINE")
+            let result = std::env::var("CHURNFS_R6_RESULT").expect("helper result");
+            let deadline: u64 = std::env::var("CHURNFS_R6_DEADLINE")
                 .expect("helper deadline")
                 .parse()
                 .unwrap();
@@ -89,11 +89,11 @@ fn run_helper() -> ! {
 }
 
 /// This test is the helper entry point: when the binary is re-executed
-/// with COWNFS_R6_HELPER set (and this test selected via filter), run the
+/// with CHURNFS_R6_HELPER set (and this test selected via filter), run the
 /// helper instead of the test suite.
 #[test]
 fn r6_helper_entry() {
-    if std::env::var("COWNFS_R6_HELPER").is_ok() {
+    if std::env::var("CHURNFS_R6_HELPER").is_ok() {
         run_helper();
     }
     // Normal test run: no-op.
@@ -104,18 +104,18 @@ fn r6_helper_entry() {
 /// Process-wide and never unset: tests in this binary run concurrently, and
 /// every one that opens an image twice relies on it for its whole run.
 fn skip_lock() {
-    std::env::set_var("COWNFS_SKIP_LOCK", "1");
+    std::env::set_var("CHURNFS_SKIP_LOCK", "1");
 }
 
 fn spawn_helper(mode: &str, img: &str, node: &str, ttl: &str, extra: &[(&str, &str)]) -> Child {
     let mut cmd = Command::new(this_test_exe());
     cmd.arg("r6_helper_entry")
-        .env("COWNFS_R6_HELPER", mode)
-        .env("COWNFS_R6_IMG", img)
-        .env("COWNFS_R6_NODE", node)
-        .env("COWNFS_R6_TTL", ttl)
+        .env("CHURNFS_R6_HELPER", mode)
+        .env("CHURNFS_R6_IMG", img)
+        .env("CHURNFS_R6_NODE", node)
+        .env("CHURNFS_R6_TTL", ttl)
         // P0: bypass exclusive-open lock for cross-host simulation.
-        .env("COWNFS_SKIP_LOCK", "1");
+        .env("CHURNFS_SKIP_LOCK", "1");
     for (k, v) in extra {
         cmd.env(k, v);
     }
@@ -141,14 +141,14 @@ fn r6_race_only_one_wins() {
         &img_s,
         "node-A",
         "60",
-        &[("COWNFS_R6_RESULT", &r1)],
+        &[("CHURNFS_R6_RESULT", &r1)],
     );
     let mut c2 = spawn_helper(
         "acquire",
         &img_s,
         "node-B",
         "60",
-        &[("COWNFS_R6_RESULT", &r2)],
+        &[("CHURNFS_R6_RESULT", &r2)],
     );
     assert!(c1.wait().expect("wait c1").success());
     assert!(c2.wait().expect("wait c2").success());
@@ -212,8 +212,8 @@ fn r6_failover_within_two_ttl() {
         "standby",
         "3",
         &[
-            ("COWNFS_R6_RESULT", result.as_str()),
-            ("COWNFS_R6_DEADLINE", "20"),
+            ("CHURNFS_R6_RESULT", result.as_str()),
+            ("CHURNFS_R6_DEADLINE", "20"),
         ],
     );
     assert!(standby.wait().expect("wait standby").success());

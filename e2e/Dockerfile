@@ -1,14 +1,14 @@
 # Multi-stage image for the Compose e2e suite.
 #   builder : workspace build (also used to run cargo tests inside the network)
-#   server  : slim runtime with cownfs-server / mkfs / fsck
+#   server  : slim runtime with churnfs-server / mkfs / fsck
 FROM rust:1-bookworm AS builder
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release -p cownfs-nfs -p cownfs-mkfs -p cownfs-fsck \
+    cargo build --release -p churnfs-nfs -p churnfs-mkfs -p churnfs-fsck \
  && mkdir -p /out \
- && cp target/release/cownfs-server target/release/cownfs-mkfs target/release/cownfs-fsck /out/
+ && cp target/release/churnfs-server target/release/churnfs-mkfs target/release/churnfs-fsck /out/
 
 FROM debian:bookworm-slim AS server
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates \

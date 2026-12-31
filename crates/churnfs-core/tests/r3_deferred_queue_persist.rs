@@ -11,11 +11,11 @@
 //!   the old code persisted a truncated queue while the area kept every
 //!   bit set; on reopen the dropped entries were "allocated but
 //!   unreachable" and fsck failed.
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 
 fn unique_img(tag: &str) -> std::path::PathBuf {
     let img = std::env::temp_dir().join(format!(
-        "cownfs-r3-{tag}-{}-{}.img",
+        "churnfs-r3-{tag}-{}-{}.img",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -13,7 +13,7 @@
 //! Each iteration uses a deterministic PRNG seed so failures are reproducible.
 //! Run with many seeds to cover the state space.
 
-use cownfs_core::engine::{FaultPoint, Fs, ROOT_INO};
+use churnfs_core::engine::{FaultPoint, Fs, ROOT_INO};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static CTR: AtomicU64 = AtomicU64::new(0);
@@ -36,7 +36,7 @@ impl Rng {
 
 fn test_image() -> std::path::PathBuf {
     let n = CTR.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-crashfuzz-{n}.img"));
+    let img = std::env::temp_dir().join(format!("churnfs-crashfuzz-{n}.img"));
     let _ = std::fs::remove_file(&img);
     img
 }

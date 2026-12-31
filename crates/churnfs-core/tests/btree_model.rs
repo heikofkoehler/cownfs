@@ -9,10 +9,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cownfs_core::btree::{MemArena, NodeStore};
+use churnfs_core::btree::{MemArena, NodeStore};
 
 type Store = Arc<MemArena<u64, u64>>;
-type Tree<const T: usize> = cownfs_core::btree::BTree<u64, u64, MemArena<u64, u64>, T>;
+type Tree<const T: usize> = churnfs_core::btree::BTree<u64, u64, MemArena<u64, u64>, T>;
 
 /// xorshift64* — deterministic, no dependency.
 struct Rng(u64);

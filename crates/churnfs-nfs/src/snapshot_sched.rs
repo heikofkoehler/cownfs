@@ -1,7 +1,7 @@
 //! Telescoping snapshot scheduler, NetApp-style.
 //!
 //! A [`SnapshotPolicy`] is an ordered list of retention tiers (hourly,
-//! daily, weekly, ...). A background thread in `cownfs-server` ticks once
+//! daily, weekly, ...). A background thread in `churnfs-server` ticks once
 //! a minute and calls [`SnapshotPolicy::run_once`]: for each tier it
 //! creates a timestamped snapshot when the tier is due, then prunes the
 //! tier's oldest snapshots beyond its keep count.
@@ -9,9 +9,9 @@
 //! Snapshot names are `{tier}-YYYYMMDD-HHMMSS` (UTC), e.g.
 //! `hourly-20261003-230000`. Only snapshots carrying a tier prefix are
 //! ever created or deleted by the scheduler; user snapshots (created via
-//! `cownfs-snapshot` or a future NFS op) are left alone.
+//! `churnfs-snapshot` or a future NFS op) are left alone.
 
-use cownfs_core::engine::{Fs, FsError};
+use churnfs_core::engine::{Fs, FsError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// One retention tier: snapshots every `interval_secs`, keeping the newest `keep`.
@@ -342,7 +342,7 @@ mod tests {
     #[test]
     fn creates_when_due_and_prunes() {
         let dir = std::env::temp_dir();
-        let img = dir.join(format!("cownfs-sched-{}.img", std::process::id()));
+        let img = dir.join(format!("churnfs-sched-{}.img", std::process::id()));
         let _ = std::fs::remove_file(&img);
         let mut fs = Fs::format(&img, 256).unwrap();
 
@@ -401,7 +401,7 @@ mod tests {
     #[test]
     fn unparseable_tier_names_prune_first() {
         let dir = std::env::temp_dir();
-        let img = dir.join(format!("cownfs-sched2-{}.img", std::process::id()));
+        let img = dir.join(format!("churnfs-sched2-{}.img", std::process::id()));
         let _ = std::fs::remove_file(&img);
         let mut fs = Fs::format(&img, 256).unwrap();
         // Simulate a foreign snapshot under our prefix (e.g. hand-made).

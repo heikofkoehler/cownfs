@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compose e2e runner: cownfs server + Linux kernel NFSv4.0 clients.
+# Compose e2e runner: churnfs server + Linux kernel NFSv4.0 clients.
 #
 #   e2e/run.sh              server + kernel-client suites
 #   e2e/run.sh --object     also run the object-storage tests against RustFS (S3),
@@ -22,6 +22,10 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 
+# The names from before the rename are not read any more.
+old=$(compgen -e COWNFS_ || true)
+[[ -z $old ]] || { echo "error: set CHURNFS_* instead of:" $old >&2; exit 2; }
+
 OBJECT=0; KEEP=0; CLUSTER=0; NS=0; BASE=1
 for a in "$@"; do
   case "$a" in
@@ -30,7 +34,7 @@ for a in "$@"; do
     --cluster-only) CLUSTER=1; BASE=0 ;;
     --namespace) NS=1 ;;
     --namespace-only) NS=1; BASE=0 ;;
-    --etcd)   export COWNFS_ETCD=http://etcd:2379 COWNFS_S3_CONDITIONAL=0 ;;
+    --etcd)   export CHURNFS_ETCD=http://etcd:2379 CHURNFS_S3_CONDITIONAL=0 ;;
     --keep)   KEEP=1 ;;
     *) echo "unknown arg $a"; exit 2 ;;
   esac
@@ -49,10 +53,10 @@ client() { "${DC[@]}" --profile client run --rm "$@"; }
 
 cleanup() {
   if [[ $FAILED -ne 0 ]]; then
-    echo; echo "=== cownfs server log (tail) ==="
-    "${DC[@]}" --profile client logs --tail 80 cownfs cownfs-grace || true
+    echo; echo "=== churnfs server log (tail) ==="
+    "${DC[@]}" --profile client logs --tail 80 churnfs churnfs-grace || true
     # A refused client retries many times a second; keep its warnings out.
-    "${DC[@]}" --profile client logs cownfs-export | grep -v 'no export rule' | tail -n 80 || true
+    "${DC[@]}" --profile client logs churnfs-export | grep -v 'no export rule' | tail -n 80 || true
     if [[ $CLUSTER -eq 1 ]]; then
       echo; echo "=== cluster node logs (tail) ==="
       "${DC[@]}" --profile cluster logs --tail 40 node-1 node-2 node-3 || true
@@ -75,11 +79,11 @@ echo "=== build ==="
 
 # Fresh volume every run.
 "${DC[@]}" --profile client --profile object --profile cluster --profile ns down -v --remove-orphans >/dev/null 2>&1
-"${DC[@]}" up -d --wait cownfs || { FAILED=1; exit 1; }
+"${DC[@]}" up -d --wait churnfs || { FAILED=1; exit 1; }
 
 RUN=$(date +%s)
-export COWNFS_RUN=$RUN   # object volumes live under e2e-$RUN in the bucket
-echo "run id: $RUN (export COWNFS_RUN=$RUN to use a --keep stack by hand)"
+export CHURNFS_RUN=$RUN   # object volumes live under e2e-$RUN in the bucket
+echo "run id: $RUN (export CHURNFS_RUN=$RUN to use a --keep stack by hand)"
 
 if [[ $BASE -eq 1 ]]; then
 step "smoke (client-a)"                    client client-a smoke
@@ -92,44 +96,44 @@ step "cross-verify: a reads b's tree"      client client-a verify b-$RUN
 step "fio randwrite verify (client-a)"        client client-a fio
 step "users: same results as on ext4"      client client-a users
 
-step "server restart" "${DC[@]}" restart cownfs
-step "server healthy after restart" "${DC[@]}" up -d --wait cownfs
+step "server restart" "${DC[@]}" restart churnfs
+step "server healthy after restart" "${DC[@]}" up -d --wait churnfs
 step "data survives restart (a's tree)"    client client-b verify a-$RUN
 step "data survives restart (b's tree)"    client client-a verify b-$RUN
 
 # Every other server runs with grace 0. This needs NFS4ERR_GRACE = 10013
 # (PR #31): with 10032 the client does not recognize it and the open fails.
-step "grace: server with a 20 s grace period up" "${DC[@]}" --profile client up -d --wait cownfs-grace
+step "grace: server with a 20 s grace period up" "${DC[@]}" --profile client up -d --wait churnfs-grace
 step "grace: a new open waits it out" \
-  "${DC[@]}" --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-grace client-a grace $RUN
-step "grace: stop server" "${DC[@]}" --profile client stop cownfs-grace
+  "${DC[@]}" --profile client run --rm --no-deps -e CHURNFS_SERVER=churnfs-grace client-a grace $RUN
+step "grace: stop server" "${DC[@]}" --profile client stop churnfs-grace
 
 # Export rules go by the client's address; admin makes the files.
 xclient() {  # xclient <last byte of the address> <role>
-  COWNFS_CLIENT_ADDR=$1 "${DC[@]}" --profile client run --rm --no-deps client-x exports "$2"
+  CHURNFS_CLIENT_ADDR=$1 "${DC[@]}" --profile client run --rm --no-deps client-x exports "$2"
 }
-step "exports: server with export rules up" "${DC[@]}" --profile client up -d --wait cownfs-export
+step "exports: server with export rules up" "${DC[@]}" --profile client up -d --wait churnfs-export
 step "exports: read-write client, root is root" xclient 10 admin
 step "exports: a client without a rule cannot mount" xclient 13 denied
 step "exports: the server logged the refusal" bash -c "
-  ${DC[*]} --profile client logs --no-log-prefix cownfs-export | grep -m1 'no export rule for this client.*\\.13'"
+  ${DC[*]} --profile client logs --no-log-prefix churnfs-export | grep -m1 'no export rule for this client.*\\.13'"
 step "exports: root is squashed"           xclient 11 squash
 step "exports: read-only client"           xclient 12 ro
-step "exports: stop server" "${DC[@]}" --profile client stop cownfs-export
+step "exports: stop server" "${DC[@]}" --profile client stop churnfs-export
 
-step "stop server" "${DC[@]}" stop cownfs
-step "offline fsck" "${DC[@]}" run --rm --no-deps --entrypoint cownfs-fsck cownfs /data/cownfs.img
-[[ $KEEP -eq 1 ]] && "${DC[@]}" up -d --wait cownfs
+step "stop server" "${DC[@]}" stop churnfs
+step "offline fsck" "${DC[@]}" run --rm --no-deps --entrypoint churnfs-fsck churnfs /data/churnfs.img
+[[ $KEEP -eq 1 ]] && "${DC[@]}" up -d --wait churnfs
 fi
 
 if [[ $OBJECT -eq 1 ]]; then
   step "object store conformance + e2e vs RustFS" "${DC[@]}" --profile object run --rm object-tests
 
   # --- single node on a bucket (plan 1e) ---------------------------------
-  OBJ=(-e COWNFS_SERVER=cownfs-obj)
+  OBJ=(-e CHURNFS_SERVER=churnfs-obj)
   oclient() { "${DC[@]}" --profile client run --rm --no-deps "${OBJ[@]}" "$@"; }
-  ostate() { "${DC[@]}" --profile object ps -a --format '{{.State}} {{.ExitCode}}' cownfs-obj; }
-  step "object volume server up" "${DC[@]}" --profile object up -d --wait cownfs-obj
+  ostate() { "${DC[@]}" --profile object ps -a --format '{{.State}} {{.ExitCode}}' churnfs-obj; }
+  step "object volume server up" "${DC[@]}" --profile object up -d --wait churnfs-obj
   step "obj: smoke (client-a)"               oclient client-a smoke
   step "obj: concurrent writers (a, b)" bash -c "
     ${DC[*]} --profile client run --rm --no-deps ${OBJ[*]} client-a write oa-$RUN & pa=\$!
@@ -138,16 +142,16 @@ if [[ $OBJECT -eq 1 ]]; then
   step "obj: cross-verify b reads a's tree"  oclient client-b verify oa-$RUN
   step "obj: fio randwrite verify"           oclient client-a fio
   step "obj: users"                          oclient client-a users
-  step "obj: server restart (takeover by itself)" "${DC[@]}" --profile object restart cownfs-obj
-  step "obj: healthy after restart"          "${DC[@]}" --profile object up -d --wait cownfs-obj
+  step "obj: server restart (takeover by itself)" "${DC[@]}" --profile object restart churnfs-obj
+  step "obj: healthy after restart"          "${DC[@]}" --profile object up -d --wait churnfs-obj
   step "obj: data survives restart"          oclient client-a verify ob-$RUN
 
   # --- space reclamation (plan 2a) -------------------------------------
   # Segment objects come back to a bound after files are deleted, and the
   # orphans of a killed commit disappear after the GC delay.
   objstat() {  # prints "<objects> <live> <pending> <unreferenced>"
-    "${DC[@]}" --profile object run --rm --no-deps --entrypoint cownfs-fsck obj-tools \
-      "s3://cownfs-test/e2e-$RUN/vol1" 2>/dev/null \
+    "${DC[@]}" --profile object run --rm --no-deps --entrypoint churnfs-fsck obj-tools \
+      "s3://churnfs-test/e2e-$RUN/vol1" 2>/dev/null \
       | sed -n 's/^segments: objects=\([0-9]*\) live=\([0-9]*\) pending_gc=\([0-9]*\) unreferenced=\([0-9]*\)/\1 \2 \3 \4/p'
   }
   reclaimed() {  # reclaimed <max objects>: wait up to 90s for the bound
@@ -180,42 +184,42 @@ if [[ $OBJECT -eq 1 ]]; then
   step "obj: delete it"                      oclient client-a remove big-$RUN
   step "obj: segments reclaimed"             reclaimed $(( ${O0:-0} + 8 ))
   step "obj: kill -9 the owner mid-write" bash -c '
-    '"${DC[*]}"' --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-obj client-b write ok-'"$RUN"' & pw=$!
+    '"${DC[*]}"' --profile client run --rm --no-deps -e CHURNFS_SERVER=churnfs-obj client-b write ok-'"$RUN"' & pw=$!
     sleep 4
-    '"${DC[*]}"' --profile object kill -s KILL cownfs-obj
-    '"${DC[*]}"' --profile object up -d --wait cownfs-obj
+    '"${DC[*]}"' --profile object kill -s KILL churnfs-obj
+    '"${DC[*]}"' --profile object up -d --wait churnfs-obj
     wait $pw'
   step "obj: tree written across the crash is intact" oclient client-a verify ok-$RUN
   step "obj: no garbage left after the delay" reclaimed 100000
 
   # --- read replica (plan 2b) -------------------------------------------
-  step "obj: read replica up" "${DC[@]}" --profile object up -d --wait --no-deps cownfs-ro
+  step "obj: read replica up" "${DC[@]}" --profile object up -d --wait --no-deps churnfs-ro
   step "obj: write a tree on the owner"      oclient client-a write rp-$RUN
   step "obj: replica serves it" bash -c '
     for i in $(seq 1 10); do
-      '"${DC[*]}"' --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-ro client-b verify rp-'"$RUN"' && exit 0
+      '"${DC[*]}"' --profile client run --rm --no-deps -e CHURNFS_SERVER=churnfs-ro client-b verify rp-'"$RUN"' && exit 0
       sleep 2
     done; exit 1'
-  step "obj: stop replica" "${DC[@]}" --profile object stop cownfs-ro
+  step "obj: stop replica" "${DC[@]}" --profile object stop churnfs-ro
 
   # --- commit race: a second node takes the volume over -----------------
-  step "obj: second node takes over" "${DC[@]}" --profile object up -d --wait --no-deps cownfs-obj2
+  step "obj: second node takes over" "${DC[@]}" --profile object up -d --wait --no-deps churnfs-obj2
   step "obj: old owner commits and is fenced" bash -c '
-    '"${DC[*]}"' --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-obj client-a poke '"$RUN"'
+    '"${DC[*]}"' --profile client run --rm --no-deps -e CHURNFS_SERVER=churnfs-obj client-a poke '"$RUN"'
     for i in $(seq 1 60); do
-      st=$('"${DC[*]}"' --profile object ps -a --format "{{.State}} {{.ExitCode}}" cownfs-obj)
-      echo "cownfs-obj: $st"
+      st=$('"${DC[*]}"' --profile object ps -a --format "{{.State}} {{.ExitCode}}" churnfs-obj)
+      echo "churnfs-obj: $st"
       [[ "$st" == "exited 3" ]] && exit 0
       [[ "$st" == exited* ]] && exit 1
       sleep 1
     done; exit 1'
   step "obj: new owner serves committed data" \
-    "${DC[@]}" --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-obj2 client-b verify oa-$RUN
+    "${DC[@]}" --profile client run --rm --no-deps -e CHURNFS_SERVER=churnfs-obj2 client-b verify oa-$RUN
   step "obj: new owner serves committed data (b)" \
-    "${DC[@]}" --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-obj2 client-a verify ob-$RUN
-  step "obj: stop new owner" "${DC[@]}" --profile object stop cownfs-obj2
+    "${DC[@]}" --profile client run --rm --no-deps -e CHURNFS_SERVER=churnfs-obj2 client-a verify ob-$RUN
+  step "obj: stop new owner" "${DC[@]}" --profile object stop churnfs-obj2
   step "obj: fsck via s3 URI" "${DC[@]}" --profile object run --rm --no-deps \
-    --entrypoint cownfs-fsck obj-tools "s3://cownfs-test/e2e-$RUN/vol1"
+    --entrypoint churnfs-fsck obj-tools "s3://churnfs-test/e2e-$RUN/vol1"
 fi
 
 
@@ -224,9 +228,9 @@ if [[ $CLUSTER -eq 1 ]]; then
   # Timings from compose.yaml: T = 4 s, margin 2 s, heartbeat 0.5 s.
   CDC=("${DC[@]}" --profile cluster)
   NODES=(node-1 node-2 node-3)
-  NET_STORE=cownfs-e2e_storenet
-  NET_CLIENTS=cownfs-e2e_default
-  cclient() { local srv=$1; shift; "${DC[@]}" --profile client run --rm --no-deps -e COWNFS_SERVER="$srv" "$@"; }
+  NET_STORE=churnfs-e2e_storenet
+  NET_CLIENTS=churnfs-e2e_default
+  cclient() { local srv=$1; shift; "${DC[@]}" --profile client run --rm --no-deps -e CHURNFS_SERVER="$srv" "$@"; }
   health() { "${CDC[@]}" ps -a --format '{{.Health}}' "$1" 2>/dev/null; }
   nstate() { "${CDC[@]}" ps -a --format '{{.State}} {{.ExitCode}}' "$1" 2>/dev/null; }
   cid() { "${CDC[@]}" ps -aq "$1"; }
@@ -255,7 +259,7 @@ if [[ $CLUSTER -eq 1 ]]; then
     done
   }
   cfsck() {
-    "${CDC[@]}" run --rm --no-deps --entrypoint cownfs-fsck cluster-tools "s3://cownfs-test/cluster-$RUN/vol1" 2>/dev/null
+    "${CDC[@]}" run --rm --no-deps --entrypoint churnfs-fsck cluster-tools "s3://churnfs-test/cluster-$RUN/vol1" 2>/dev/null
   }
   manifest_owner() { cfsck | sed -n 's/^manifest: .* owner=\([^ ]*\) .*/\1/p'; }
   manifest_epoch() { cfsck | sed -n 's/^manifest: .* epoch=\([0-9]*\) .*/\1/p'; }
@@ -333,11 +337,11 @@ if [[ $CLUSTER -eq 1 ]]; then
 
   # Invariants: fsck (trees, segments, manifest log) and no garbage.
   step "cluster: fsck clean, log contiguous, epochs never decrease" bash -c "
-    out=\$(${CDC[*]} run --rm --no-deps --entrypoint cownfs-fsck cluster-tools s3://cownfs-test/cluster-$RUN/vol1)
+    out=\$(${CDC[*]} run --rm --no-deps --entrypoint churnfs-fsck cluster-tools s3://churnfs-test/cluster-$RUN/vol1)
     rc=\$?; echo \"\$out\"; [[ \$rc -eq 0 ]] && grep -q '^log: .* OK' <<<\"\$out\""
   step "cluster: no garbage left after the delay" bash -c '
     for i in $(seq 1 30); do
-      st=$('"${CDC[*]}"' run --rm --no-deps --entrypoint cownfs-fsck cluster-tools s3://cownfs-test/cluster-'"$RUN"'/vol1 2>/dev/null | grep ^segments:)
+      st=$('"${CDC[*]}"' run --rm --no-deps --entrypoint churnfs-fsck cluster-tools s3://churnfs-test/cluster-'"$RUN"'/vol1 2>/dev/null | grep ^segments:)
       echo "$st"
       [[ "$st" == *"pending_gc=0 unreferenced=0" ]] && exit 0
       sleep 3
@@ -356,8 +360,8 @@ if [[ $NS -eq 1 ]]; then
   # a `compose run` container answers to its service's DNS name, and a
   # node resolving ns-1 for a referral could then name the tool's
   # short-lived container (the client got "Connection refused").
-  nsclient() { local srv=$1; shift; "${DC[@]}" --profile client run --rm --no-deps -e COWNFS_SERVER="$srv" "$@"; }
-  nsfsck() { "${NDC[@]}" run --rm --no-deps --entrypoint cownfs-fsck ns-init "s3://cownfs-test/ns-$RUN/$1" 2>/dev/null; }
+  nsclient() { local srv=$1; shift; "${DC[@]}" --profile client run --rm --no-deps -e CHURNFS_SERVER="$srv" "$@"; }
+  nsfsck() { "${NDC[@]}" run --rm --no-deps --entrypoint churnfs-fsck ns-init "s3://churnfs-test/ns-$RUN/$1" 2>/dev/null; }
   # Who serves a volume: its manifest owner, once that node says so.
   ns_owner() {  # ns_owner <vol>: prints the node serving <vol>
     local o; o=$(nsfsck "$1" | sed -n 's/^manifest: .* owner=\([^ ]*\) .*/\1/p')
@@ -387,20 +391,20 @@ if [[ $NS -eq 1 ]]; then
   # another node serves follows the referral.
   step "ns: root on $FREE lists a and b, each its own fs" nsclient "$FREE" client-a ns-list a b
   step "ns: write /b through $A_OWNER (referral)" \
-    nsclient "$A_OWNER" -e COWNFS_SUBDIR=b client-a write rb-$RUN
+    nsclient "$A_OWNER" -e CHURNFS_SUBDIR=b client-a write rb-$RUN
   step "ns: read /b on its owner $B_OWNER" \
-    nsclient "$B_OWNER" -e COWNFS_SUBDIR=b client-b verify rb-$RUN
+    nsclient "$B_OWNER" -e CHURNFS_SUBDIR=b client-b verify rb-$RUN
   step "ns: write /a through $FREE (referral)" \
-    nsclient "$FREE" -e COWNFS_SUBDIR=a client-a write ra-$RUN
+    nsclient "$FREE" -e CHURNFS_SUBDIR=a client-a write ra-$RUN
   step "ns: read /a through $B_OWNER (referral)" \
-    nsclient "$B_OWNER" -e COWNFS_SUBDIR=a client-b verify ra-$RUN
+    nsclient "$B_OWNER" -e CHURNFS_SUBDIR=a client-b verify ra-$RUN
   step "ns: users on /b through $A_OWNER (referral)" \
-    nsclient "$A_OWNER" -e COWNFS_SUBDIR=b client-a users
+    nsclient "$A_OWNER" -e CHURNFS_SUBDIR=b client-a users
 
   # Planned move during I/O: /b from its owner to the free node. What a
   # Linux 4.0 client does with the volume it has mounted is recorded,
   # not required; every acknowledged write must be on the new owner.
-  nsclient "$B_OWNER" -e COWNFS_SUBDIR=b client-a ledger mv-$RUN 25 & LEDGER=$!
+  nsclient "$B_OWNER" -e CHURNFS_SUBDIR=b client-a ledger mv-$RUN 25 & LEDGER=$!
   sleep 5
   MOVED=$SECONDS
   step "ns: move vol2 $B_OWNER -> $FREE" \
@@ -412,9 +416,9 @@ if [[ $NS -eq 1 ]]; then
     "${NDC[*]} logs --no-log-prefix $FREE | grep 'state records, no grace period'"
   wait $LEDGER; echo "ledger writer exit: $? (Linux 4.0 client on a moved volume, recorded)"
   step "ns: acknowledged writes on the new owner" \
-    nsclient "$FREE" -e COWNFS_SUBDIR=b client-b ledger-verify mv-$RUN
+    nsclient "$FREE" -e CHURNFS_SUBDIR=b client-b ledger-verify mv-$RUN
   step "ns: /b tree moved along (through $A_OWNER)" \
-    nsclient "$A_OWNER" -e COWNFS_SUBDIR=b client-b verify rb-$RUN
+    nsclient "$A_OWNER" -e CHURNFS_SUBDIR=b client-b verify rb-$RUN
   B_OWNER=$FREE
 
   # Whole-cluster restart: stop every node, start them in another order;
@@ -425,35 +429,35 @@ if [[ $NS -eq 1 ]]; then
     ${NDC[*]} start ns-3 && sleep 2 && ${NDC[*]} start ns-2 && sleep 2 && ${NDC[*]} start ns-1"
   step "ns: vol1 back" wait_ns_owner vol1 60
   step "ns: vol2 back" wait_ns_owner vol2 60
-  step "ns: /a intact after restart" nsclient ns-1 -e COWNFS_SUBDIR=a client-a verify ra-$RUN
-  step "ns: /b intact after restart" nsclient ns-1 -e COWNFS_SUBDIR=b client-b verify rb-$RUN
+  step "ns: /a intact after restart" nsclient ns-1 -e CHURNFS_SUBDIR=a client-a verify ra-$RUN
+  step "ns: /b intact after restart" nsclient ns-1 -e CHURNFS_SUBDIR=b client-b verify rb-$RUN
 
   # Split (plan 5c): /a/proj becomes a volume of its own at /c, placed on
   # the node that is free, and reached through a referral.
-  step "ns: write /a/proj" nsclient ns-1 -e COWNFS_SUBDIR=a/proj client-a write sp-$RUN
+  step "ns: write /a/proj" nsclient ns-1 -e CHURNFS_SUBDIR=a/proj client-a write sp-$RUN
   sleep 3   # the owner's txg commits it; the split copies the newest commit
-  step "ns: split /a/proj into vol3 at /c" "${NDC[@]}" run --rm --no-deps --entrypoint cownfs-mkfs \
-    ns-init "s3://cownfs-test/ns-$RUN/vol3" --split-from vol1 --path /proj --junction c
+  step "ns: split /a/proj into vol3 at /c" "${NDC[@]}" run --rm --no-deps --entrypoint churnfs-mkfs \
+    ns-init "s3://churnfs-test/ns-$RUN/vol3" --split-from vol1 --path /proj --junction c
   step "ns: vol3 placed" wait_ns_owner vol3 60
   step "ns: /c holds the split tree (through ns-1)" \
-    nsclient ns-1 -e COWNFS_SUBDIR=c client-b verify sp-$RUN
-  step "ns: /a/proj still there" nsclient ns-1 -e COWNFS_SUBDIR=a/proj client-b verify sp-$RUN
+    nsclient ns-1 -e CHURNFS_SUBDIR=c client-b verify sp-$RUN
+  step "ns: /a/proj still there" nsclient ns-1 -e CHURNFS_SUBDIR=a/proj client-b verify sp-$RUN
 
-  if [[ -n "${COWNFS_ETCD:-}" ]]; then
+  if [[ -n "${CHURNFS_ETCD:-}" ]]; then
     # Logs in etcd, none in the bucket.
     step "ns(etcd): manifests in etcd" bash -c "
-      n=\$(${NDC[*]} exec -T etcd etcdctl get --prefix --keys-only cownfs/ns-$RUN/ | grep -c /manifest/)
+      n=\$(${NDC[*]} exec -T etcd etcdctl get --prefix --keys-only churnfs/ns-$RUN/ | grep -c /manifest/)
       echo \"\$n manifest keys\"; [[ \$n -ge 2 ]]"
     step "ns(etcd): no log objects in the bucket" bash -c "
       out=\$(${NDC[*]} run --rm --no-deps rustfs-init -fsS --aws-sigv4 aws:amz:us-east-1:s3 \
-        --user minioadmin:minioadmin 'http://rustfs:9000/cownfs-test?list-type=2&prefix=ns-$RUN/')
+        --user minioadmin:minioadmin 'http://rustfs:9000/churnfs-test?list-type=2&prefix=ns-$RUN/')
       keys=\$(grep -o '<Key>[^<]*' <<<\"\$out\" | sed 's/<Key>//')
       echo \"\$(wc -l <<<\"\$keys\") objects\"; ! grep -E '/(manifest|ns|ctl)/' <<<\"\$keys\""
   fi
 
   for v in vol1 vol2 vol3; do
     step "ns: fsck $v clean" bash -c "
-      out=\$(${NDC[*]} run --rm --no-deps --entrypoint cownfs-fsck ns-init s3://cownfs-test/ns-$RUN/$v)
+      out=\$(${NDC[*]} run --rm --no-deps --entrypoint churnfs-fsck ns-init s3://churnfs-test/ns-$RUN/$v)
       rc=\$?; echo \"\$out\"; [[ \$rc -eq 0 ]] && grep -q '^log: .* OK' <<<\"\$out\""
   done
 fi

@@ -1,11 +1,11 @@
-//! cownfs-backup: snapshot backup and restore to/from portable files.
+//! churnfs-backup: snapshot backup and restore to/from portable files.
 //!
-//!   cownfs-backup create <image> <backup-file>          - export full image to backup
-//!   cownfs-backup create-inc <image> <snap> <backup-file> - incremental since snapshot
-//!   cownfs-backup restore <backup-file> <image>           - import backup to new image
-//!   cownfs-backup restore-inc <image> <backup-file>        - apply incremental to image
-//!   cownfs-backup verify <backup-file>                    - check backup integrity
-//!   cownfs-backup list <backup-file>                      - show backup metadata
+//!   churnfs-backup create <image> <backup-file>          - export full image to backup
+//!   churnfs-backup create-inc <image> <snap> <backup-file> - incremental since snapshot
+//!   churnfs-backup restore <backup-file> <image>           - import backup to new image
+//!   churnfs-backup restore-inc <image> <backup-file>        - apply incremental to image
+//!   churnfs-backup verify <backup-file>                    - check backup integrity
+//!   churnfs-backup list <backup-file>                      - show backup metadata
 //!
 //! Format: file-based, portable, checksummed. v1=full, v3=incremental.
 //! (v2 was a pre-release incremental format without base roots; v3 adds
@@ -16,9 +16,9 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use cownfs_core::block::{BlockDevice, FileDevice};
-use cownfs_core::checksum::checksum32;
-use cownfs_core::engine::Fs;
+use churnfs_core::block::{BlockDevice, FileDevice};
+use churnfs_core::checksum::checksum32;
+use churnfs_core::engine::Fs;
 
 const MAGIC: u64 = 0x434f574e42554b50; // "COWNBUKP"
 const VERSION: u32 = 1;
@@ -27,12 +27,12 @@ const BLOCK_SIZE: usize = 4096;
 
 fn usage() -> ! {
     eprintln!("usage:");
-    eprintln!("  cownfs-backup create <image> <backup-file>");
-    eprintln!("  cownfs-backup create-inc <image> <snap> <backup-file>");
-    eprintln!("  cownfs-backup restore <backup-file> <image>");
-    eprintln!("  cownfs-backup restore-inc <image> <backup-file>");
-    eprintln!("  cownfs-backup verify <backup-file>");
-    eprintln!("  cownfs-backup list <backup-file>");
+    eprintln!("  churnfs-backup create <image> <backup-file>");
+    eprintln!("  churnfs-backup create-inc <image> <snap> <backup-file>");
+    eprintln!("  churnfs-backup restore <backup-file> <image>");
+    eprintln!("  churnfs-backup restore-inc <image> <backup-file>");
+    eprintln!("  churnfs-backup verify <backup-file>");
+    eprintln!("  churnfs-backup list <backup-file>");
     std::process::exit(1);
 }
 
@@ -110,7 +110,7 @@ fn read_header(f: &mut File) -> Result<([u8; 16], u64, u64), String> {
 fn read_header_full(f: &mut File) -> Result<([u8; 16], u64, u64, u32, Option<[u8; 64]>), String> {
     let magic = read_u64(f).map_err(|e| format!("read magic: {e}"))?;
     if magic != MAGIC {
-        return Err("not a cownfs backup file".into());
+        return Err("not a churnfs backup file".into());
     }
     let ver = read_u32(f).map_err(|e| format!("read version: {e}"))?;
     if ver != VERSION && ver != 2 && ver != INC_VERSION {
@@ -287,7 +287,7 @@ fn do_create_inc(image: &Path, snap_name: &str, backup: &Path) -> Result<(), Str
     // Read superblock for tree lengths and allocator state.
     let dev = FileDevice::open(image).map_err(|e| format!("open device: {e}"))?;
     let (sb, _) =
-        cownfs_core::superblock::open(&dev).map_err(|e| format!("read superblock: {e}"))?;
+        churnfs_core::superblock::open(&dev).map_err(|e| format!("read superblock: {e}"))?;
 
     let mut out = File::create(backup).map_err(|e| format!("create backup: {e}"))?;
 
@@ -378,7 +378,7 @@ fn do_restore_inc(image: &Path, backup: &Path) -> Result<(), String> {
 
     let magic = read_u64(&mut f).map_err(|e| format!("read magic: {e}"))?;
     if magic != MAGIC {
-        return Err("not a cownfs backup file".into());
+        return Err("not a churnfs backup file".into());
     }
     let ver = read_u32(&mut f).map_err(|e| format!("read version: {e}"))?;
     if ver != 3 {
@@ -503,20 +503,20 @@ fn do_restore_inc(image: &Path, backup: &Path) -> Result<(), String> {
     }
 
     // Build FsRoots from the backup header.
-    let mk_roots = |v: &[(u64, u32)]| cownfs_core::engine::FsRoots {
-        inode: cownfs_core::btree::NodeId {
+    let mk_roots = |v: &[(u64, u32)]| churnfs_core::engine::FsRoots {
+        inode: churnfs_core::btree::NodeId {
             idx: v[0].0,
             gen: v[0].1,
         },
-        dir: cownfs_core::btree::NodeId {
+        dir: churnfs_core::btree::NodeId {
             idx: v[1].0,
             gen: v[1].1,
         },
-        extent: cownfs_core::btree::NodeId {
+        extent: churnfs_core::btree::NodeId {
             idx: v[2].0,
             gen: v[2].1,
         },
-        snap: cownfs_core::btree::NodeId {
+        snap: churnfs_core::btree::NodeId {
             idx: v[3].0,
             gen: v[3].1,
         },
@@ -557,6 +557,7 @@ fn do_restore_inc(image: &Path, backup: &Path) -> Result<(), String> {
 }
 
 fn main() {
+    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         usage();

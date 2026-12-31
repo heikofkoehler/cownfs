@@ -15,15 +15,15 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{establish_client, NfsClient, Ops, Reply};
-use cownfs_core::engine::ROOT_INO;
-use cownfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
-use cownfs_nfs::nfs4;
-use cownfs_nfs::server::Shared;
-use cownfs_object::namespace::NamespaceLog;
-use cownfs_object::{
+use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
+use churnfs_nfs::nfs4;
+use churnfs_nfs::server::Shared;
+use churnfs_object::namespace::NamespaceLog;
+use churnfs_object::{
     create_volume, Bucket, CreateError, LivenessPolicy, MemObjectStore, VolumeKeys,
 };
+use common::{establish_client, NfsClient, Ops, Reply};
 
 const ROOT: &str = "c";
 
@@ -59,7 +59,7 @@ impl Node {
             root: ROOT.into(),
             node: name.into(),
             liveness: policy(),
-            gc: Some(cownfs_object::GcPolicy::eager()),
+            gc: Some(churnfs_object::GcPolicy::eager()),
             grace: Duration::ZERO,
             address_of: Arc::new(|n: &str| format!("addr-{n}")),
         };
@@ -71,7 +71,7 @@ impl Node {
         let s = Arc::clone(&stop);
         let served = shared.clone();
         std::thread::spawn(move || {
-            let _ = cownfs_nfs::server::serve_listener_until(listener, &served, &s);
+            let _ = churnfs_nfs::server::serve_listener_until(listener, &served, &s);
         });
         Node {
             name: name.into(),
@@ -191,7 +191,7 @@ fn half_applied_hook_survives_the_takeover() {
     // Have every tree cached, so that only file data is still read.
     assert_eq!(fs.read(ino, 0, 1).unwrap(), [1]);
     assert!(fs.snapshot_list().unwrap().is_empty());
-    let mut faults = cownfs_core::block::FaultInjector::new();
+    let mut faults = churnfs_core::block::FaultInjector::new();
     faults.fail_reads = true;
     fs.set_device_faults(faults);
     // Drops the third block, then fails to read the second.
@@ -475,7 +475,7 @@ fn rename_and_link_across_volumes_are_refused() {
 fn export_rules_apply_to_the_owned_volume() {
     let (bucket, ua, _) = setup();
     let node = |name, rule: &str| {
-        let rule = cownfs_nfs::exports::ExportRule::parse(rule).unwrap();
+        let rule = churnfs_nfs::exports::ExportRule::parse(rule).unwrap();
         Node::start_with(&bucket, name, |s| s.exports = Arc::new(vec![rule]))
     };
     let mkdir = |n: &Node, name: &[u8]| {
@@ -611,7 +611,7 @@ impl Bucket for LostHandoff {
     fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
         self.check(key)?;
         let lose = key.starts_with(&self.dir)
-            && cownfs_object::Manifest::decode(&data).is_ok_and(|m| m.successor.is_some())
+            && churnfs_object::Manifest::decode(&data).is_ok_and(|m| m.successor.is_some())
             && self.armed.swap(false, SeqCst);
         self.inner.put_create(key, data)?;
         if lose {

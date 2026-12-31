@@ -13,7 +13,7 @@
 //! Tiers: `T2_CASES` env var selects the case count (default 256 = PR tier;
 //! nightly uses 100000). `T2_MAX_OPS` caps ops per case (default 60).
 
-use cownfs_core::engine::{Fs, FsError, SetAttrs, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO};
+use churnfs_core::engine::{Fs, FsError, SetAttrs, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -1151,7 +1151,7 @@ fn t2_max_ops() -> usize {
 fn run_case(ops: Vec<Op>) -> Result<(), TestCaseError> {
     let seq = CASE_SEQ.fetch_add(1, Ordering::Relaxed);
     let img: PathBuf =
-        std::env::temp_dir().join(format!("cownfs-t2-{}-{}.img", std::process::id(), seq));
+        std::env::temp_dir().join(format!("churnfs-t2-{}-{}.img", std::process::id(), seq));
     let _ = std::fs::remove_file(&img);
     let fs = Fs::format(&img, 1024).map_err(|e| TestCaseError::fail(format!("format: {e:?}")))?;
     let root_mode = fs

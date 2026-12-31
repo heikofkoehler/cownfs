@@ -2,7 +2,7 @@ build/
 target/
 *.o
 *.a
-/cownfs
-/cownfs-mkfs
-/cownfs-fsck
+/churnfs
+/churnfs-mkfs
+/churnfs-fsck
 *.img

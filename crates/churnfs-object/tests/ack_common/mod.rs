@@ -1,5 +1,5 @@
-//! Shared by the acknowledgement checks of cownfs-object (ack_check.rs, the
-//! engine) and cownfs-nfs (p75_ack_check.rs, the server): several threads
+//! Shared by the acknowledgement checks of churnfs-object (ack_check.rs, the
+//! engine) and churnfs-nfs (p75_ack_check.rs, the server): several threads
 //! change files and wait for commits while random store calls fail and other
 //! nodes take the volume over. After every acknowledgement the newest
 //! committed generation must contain what was acknowledged.
@@ -11,7 +11,7 @@
 //!
 //! A seed fixes the operations and the faults drawn, NOT the timing of the
 //! threads. A failing seed may need several runs to fail again:
-//! `COWNFS_ACK_SEED=<n>` repeats it up to 100 times.
+//! `CHURNFS_ACK_SEED=<n>` repeats it up to 100 times.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, VecDeque};
@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
-use cownfs_core::engine::{Fs, FsError, ROOT_INO};
-use cownfs_object::{
+use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, FaultBucket, GcPolicy, ManifestLog,
     MemObjectDevice, MemObjectStore, ObjectVolume, VolumeKeys,
 };
@@ -261,7 +261,7 @@ fn describe(s: &State) -> String {
     let files: Vec<String> = s
         .iter()
         .map(|(n, d)| {
-            let sum = cownfs_core::checksum::checksum32(d);
+            let sum = churnfs_core::checksum::checksum32(d);
             format!("{n}:{}:{sum:08x}", d.len())
         })
         .collect();
@@ -406,7 +406,7 @@ impl Ctx {
         let events: Vec<String> = self.events.lock().unwrap().iter().cloned().collect();
         format!(
             "ack check failed: {} seed {}\n{what}\n\
-             replay: COWNFS_ACK_SEED={} cargo test {} -- --nocapture\n\
+             replay: CHURNFS_ACK_SEED={} cargo test {} -- --nocapture\n\
              last events:\n{}\n",
             kind.name,
             self.seed,
@@ -452,11 +452,11 @@ fn env(name: &str) -> Option<u64> {
     Some(v.parse().unwrap_or_else(|_| panic!("{name}={v}")))
 }
 
-/// Run the fixed seeds, or up to 100 times the one in COWNFS_ACK_SEED.
+/// Run the fixed seeds, or up to 100 times the one in CHURNFS_ACK_SEED.
 /// Returns None in that case: its coverage says nothing.
 pub fn run_fixed(kind: &'static Kind, seeds: &[u64]) -> Option<Counters> {
     let total = Counters::default();
-    if let Some(seed) = env("COWNFS_ACK_SEED") {
+    if let Some(seed) = env("CHURNFS_ACK_SEED") {
         for _ in 0..100 {
             run_seed(kind, seed, &total);
         }
@@ -470,9 +470,9 @@ pub fn run_fixed(kind: &'static Kind, seeds: &[u64]) -> Option<Counters> {
     Some(total)
 }
 
-/// Run new random seeds for COWNFS_ACK_SECS seconds (default 60).
+/// Run new random seeds for CHURNFS_ACK_SECS seconds (default 60).
 pub fn run_nightly(kinds: &[&'static Kind]) {
-    let limit = Duration::from_secs(env("COWNFS_ACK_SECS").unwrap_or(60));
+    let limit = Duration::from_secs(env("CHURNFS_ACK_SECS").unwrap_or(60));
     let start = Instant::now();
     // Each kind has its own, so that none can hide behind another.
     let totals: Vec<_> = kinds.iter().map(|_| Counters::default()).collect();

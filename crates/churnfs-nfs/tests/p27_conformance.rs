@@ -3,7 +3,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static IMG_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -11,7 +11,7 @@ static IMG_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn test_fs() -> (Fs, std::path::PathBuf) {
     let n = IMG_COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-conf-{}-{n}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-conf-{}-{n}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     (Fs::format(&img, 256).unwrap(), img)
 }
@@ -37,18 +37,18 @@ fn corrupt_data_maps_to_io_error() {
 
     let fs = Fs::open(&img_path).unwrap();
     match fs.read(ino, 0, 100) {
-        Err(cownfs_core::engine::FsError::Corrupt(_)) => {}
+        Err(churnfs_core::engine::FsError::Corrupt(_)) => {}
         _ => panic!("expected Corrupt"),
     }
     // NFS mapping is verified in server.rs: FsError::Corrupt => NFS4ERR_IO (5).
-    assert_eq!(cownfs_nfs::nfs4::NFS4ERR_IO, 5);
+    assert_eq!(churnfs_nfs::nfs4::NFS4ERR_IO, 5);
     let _ = std::fs::remove_file(&img_path);
 }
 
 #[test]
 fn nospc_maps_correctly() {
     // FsError::NoSpace -> NFS4ERR_NOSPC (not NOTSUPP).
-    assert_eq!(cownfs_nfs::nfs4::NFS4ERR_NOSPC, 28);
+    assert_eq!(churnfs_nfs::nfs4::NFS4ERR_NOSPC, 28);
 }
 
 #[test]

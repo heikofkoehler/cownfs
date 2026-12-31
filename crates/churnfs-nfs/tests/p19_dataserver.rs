@@ -1,4 +1,4 @@
-//! Phase 3: cownfs-ds data server TCP integration test.
+//! Phase 3: churnfs-ds data server TCP integration test.
 
 #[path = "common/port.rs"]
 mod port;
@@ -28,7 +28,7 @@ fn read_u64(s: &mut TcpStream) -> u64 {
 
 #[test]
 fn ds_write_read_checksum_over_tcp() {
-    let dir = std::env::temp_dir().join(format!("cownfs-ds-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("churnfs-ds-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = dir.join("store.bin");
     let port = free_port();
@@ -36,7 +36,7 @@ fn ds_write_read_checksum_over_tcp() {
     let mut ds = Command::new(bin())
         .args([store.to_str().unwrap(), &format!("127.0.0.1:{port}")])
         .spawn()
-        .expect("spawn cownfs-ds");
+        .expect("spawn churnfs-ds");
     std::thread::sleep(Duration::from_millis(300));
 
     let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();

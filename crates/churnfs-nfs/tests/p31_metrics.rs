@@ -53,7 +53,7 @@ fn metrics_returns_prometheus() {
     assert!(headers.contains("200 OK"), "headers: {headers}");
     // Should contain Prometheus-format metrics.
     assert!(
-        body.contains("cownfs_op_total") || body.contains("cownfs_uptime_seconds"),
+        body.contains("churnfs_op_total") || body.contains("churnfs_uptime_seconds"),
         "body: {body}"
     );
 }

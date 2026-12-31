@@ -19,10 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use cownfs_core::engine::{Fs, FsError};
-use cownfs_core::space::BumpSpace;
-use cownfs_core::store::StoreError;
-use cownfs_core::volume::{RootState, SinkError, VolumeSink, VolumeState};
+use churnfs_core::engine::{Fs, FsError};
+use churnfs_core::space::BumpSpace;
+use churnfs_core::store::StoreError;
+use churnfs_core::volume::{RootState, SinkError, VolumeSink, VolumeState};
 
 use crate::gc::{self, GcPolicy, OrphanClock};
 use crate::keys::VolumeKeys;
@@ -549,7 +549,7 @@ impl ObjectVolume {
                 .then(|| m.epoch_of_segment(segno))
                 .flatten();
             let payload = crate::segment::decode_any(&raw, segno, epoch).map_err(io_err)?;
-            let high = (payload.len() / cownfs_core::BLOCK_SIZE) as u64;
+            let high = (payload.len() / churnfs_core::BLOCK_SIZE) as u64;
             let present: Vec<u32> = (0..high)
                 .filter(|i| keep.contains(&(segno * sb + i)))
                 .map(|i| i as u32)

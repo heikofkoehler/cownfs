@@ -1,6 +1,6 @@
 //! Throttling: per-client and per-file rate limits.
 
-use cownfs_nfs::throttle::{Throttle, ThrottleConfig};
+use churnfs_nfs::throttle::{Throttle, ThrottleConfig};
 
 #[test]
 fn client_op_rate_limit() {

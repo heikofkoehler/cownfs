@@ -1,14 +1,14 @@
-//! cownfs-shard: static subtree sharding tooling (Phase 2).
+//! churnfs-shard: static subtree sharding tooling (Phase 2).
 //!
-//! Each shard is an independent cownfs image served by its own
-//! `cownfs-server`. This tool manages the shard map — a static config
+//! Each shard is an independent churnfs image served by its own
+//! `churnfs-server`. This tool manages the shard map — a static config
 //! mapping path prefixes to shards — and provisions shard images.
 //!
 //! Usage:
-//!   cownfs-shard route <map-file> <path>     # which shard serves <path>
-//!   cownfs-shard init <map-file>              # create missing shard images
-//!   cownfs-shard list <map-file>              # show the shard map
-//!   cownfs-shard check <map-file>             # verify shards are reachable
+//!   churnfs-shard route <map-file> <path>     # which shard serves <path>
+//!   churnfs-shard init <map-file>              # create missing shard images
+//!   churnfs-shard list <map-file>              # show the shard map
+//!   churnfs-shard check <map-file>             # verify shards are reachable
 //!
 //! Map file format (simple `key = value` per shard, blank line separated):
 //!
@@ -149,7 +149,7 @@ fn do_init(map: &Path) -> Result<(), String> {
             std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
         }
         // 1 GiB default per shard; caller can resize the image later.
-        cownfs_core::engine::Fs::format(img, 262144)
+        churnfs_core::engine::Fs::format(img, 262144)
             .map_err(|e| format!("format {}: {e:?}", s.image))?;
         println!("{}: formatted {}", s.name, s.image);
     }
@@ -181,42 +181,43 @@ fn do_check(map: &Path) -> Result<(), String> {
 }
 
 fn main() {
+    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(|s| s.as_str()) {
         Some("route") => {
             if args.len() < 4 {
-                eprintln!("usage: cownfs-shard route <map-file> <path>");
+                eprintln!("usage: churnfs-shard route <map-file> <path>");
                 std::process::exit(1);
             }
             do_route(Path::new(&args[2]), &args[3])
         }
         Some("list") => {
             if args.len() < 3 {
-                eprintln!("usage: cownfs-shard list <map-file>");
+                eprintln!("usage: churnfs-shard list <map-file>");
                 std::process::exit(1);
             }
             do_list(Path::new(&args[2]))
         }
         Some("init") => {
             if args.len() < 3 {
-                eprintln!("usage: cownfs-shard init <map-file>");
+                eprintln!("usage: churnfs-shard init <map-file>");
                 std::process::exit(1);
             }
             do_init(Path::new(&args[2]))
         }
         Some("check") => {
             if args.len() < 3 {
-                eprintln!("usage: cownfs-shard check <map-file>");
+                eprintln!("usage: churnfs-shard check <map-file>");
                 std::process::exit(1);
             }
             do_check(Path::new(&args[2]))
         }
         _ => {
             eprintln!("usage:");
-            eprintln!("  cownfs-shard route <map-file> <path>");
-            eprintln!("  cownfs-shard list <map-file>");
-            eprintln!("  cownfs-shard init <map-file>");
-            eprintln!("  cownfs-shard check <map-file>");
+            eprintln!("  churnfs-shard route <map-file> <path>");
+            eprintln!("  churnfs-shard list <map-file>");
+            eprintln!("  churnfs-shard init <map-file>");
+            eprintln!("  churnfs-shard check <map-file>");
             std::process::exit(1);
         }
     };

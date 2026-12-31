@@ -11,8 +11,8 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use churnfs_core::engine::{Fs, ROOT_INO};
 use common::{free_port, NfsClient, Ops};
-use cownfs_core::engine::{Fs, ROOT_INO};
 
 const BLOCK: usize = 4096;
 
@@ -88,7 +88,7 @@ fn rename(addr: SocketAddr, uuid: [u8; 16], to: &str) -> std::thread::Result<u32
 
 #[test]
 fn server_exits_when_a_rename_fails_halfway() {
-    let img = std::env::temp_dir().join(format!("cownfs-p74-{}.img", std::process::id()));
+    let img = std::env::temp_dir().join(format!("churnfs-p74-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 4096).unwrap();
     let mut inos = Vec::new();
@@ -135,7 +135,7 @@ fn server_exits_when_a_rename_fails_halfway() {
         std::io::Read::read_to_string(server.0.stderr.as_mut().unwrap(), &mut err).unwrap();
         assert_eq!(status.code(), Some(4), "{err}");
         assert!(err.contains("a change failed halfway"), "{err}");
-        assert!(err.contains("cownfs-fsck"), "{err}");
+        assert!(err.contains("churnfs-fsck"), "{err}");
     }
     let (mut server, addr) = start(&img, &["--read-only"]);
     let reply = rename(addr, uuid, &victim);

@@ -7,7 +7,7 @@
 //! 4. Reopen: must see either generation N or N+1, never torn state.
 //! 5. `check()` must pass on the reopened image.
 
-use cownfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
+use churnfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
 
 fn write_file(fs: &mut Fs, parent: u64, name: &[u8], data: &[u8]) -> u64 {
     let ino = fs.create(parent, name, 0o644, 0, 0).unwrap();
@@ -34,7 +34,7 @@ fn p7_crash_injection() {
     for point in points {
         let dir = std::env::temp_dir();
         let img = dir.join(format!(
-            "cownfs-p7-crash-{:?}-{}.img",
+            "churnfs-p7-crash-{:?}-{}.img",
             point,
             std::process::id()
         ));

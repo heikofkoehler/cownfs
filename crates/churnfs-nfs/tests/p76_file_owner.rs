@@ -6,14 +6,14 @@ mod common;
 
 use std::io::{Read, Write};
 
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::nfs4::*;
+use churnfs_nfs::rpc;
+use churnfs_nfs::xdr::{Reader, Writer};
 use common::{
     attr_string, attr_time, attr_u32, av_string, av_u32, create_file, establish_client,
     spawn_server, spawn_server_with_quotas, NfsClient, Ops, Reply, TestServer,
 };
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_nfs::nfs4::*;
-use cownfs_nfs::rpc;
-use cownfs_nfs::xdr::{Reader, Writer};
 
 const PERM: u32 = 1;
 const NOENT: u32 = 2;
@@ -339,7 +339,7 @@ fn each_call_has_its_own_caller() {
 
 #[test]
 fn quota_is_charged_to_the_caller() {
-    let img = std::env::temp_dir().join(format!("cownfs-p76-quota-{}.img", std::process::id()));
+    let img = std::env::temp_dir().join(format!("churnfs-p76-quota-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 2048).unwrap();
     fs.commit().unwrap();

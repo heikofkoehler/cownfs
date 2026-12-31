@@ -1,6 +1,6 @@
 //! Hermetic multi-server NFS cluster test harness.
 //!
-//! Spawns N real `cownfs-server` processes (separate address spaces, real
+//! Spawns N real `churnfs-server` processes (separate address spaces, real
 //! TCP) forming a single cluster. Each node gets a fresh temp image, an
 //! ephemeral port, and a unique server-id. The harness wires referrals so
 //! the nodes form one namespace.
@@ -49,7 +49,7 @@ impl ClusterNode {
         let img = dir.join(format!("{name}.img"));
         let _ = std::fs::remove_file(&img);
         let uuid = {
-            let mut fs = cownfs_core::engine::Fs::format(&img, 8192).expect("format");
+            let mut fs = churnfs_core::engine::Fs::format(&img, 8192).expect("format");
             fs.commit().expect("commit");
             fs.uuid()
         };
@@ -88,7 +88,7 @@ impl ClusterNode {
     }
 }
 
-/// A hermetic cluster of cownfs servers.
+/// A hermetic cluster of churnfs servers.
 pub struct Cluster {
     pub nodes: Vec<ClusterNode>,
     /// Inodes of the /shard{i} dirs on the frontend (for PUTFH).
@@ -102,7 +102,7 @@ impl Cluster {
     pub fn new_sharded(n_shards: usize) -> Self {
         assert!(n_shards >= 1, "need at least one shard");
         let dir = std::env::temp_dir().join(format!(
-            "cownfs-cluster-{}-{}",
+            "churnfs-cluster-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -122,12 +122,12 @@ impl Cluster {
         let _ = std::fs::remove_file(&frontend_img);
         let mut shard_inos = Vec::new();
         {
-            let mut fs = cownfs_core::engine::Fs::format(&frontend_img, 8192).expect("format");
+            let mut fs = churnfs_core::engine::Fs::format(&frontend_img, 8192).expect("format");
             for i in 0..n_shards {
                 let name = format!("shard{i}");
                 let ino = fs
                     .mkdir(
-                        cownfs_core::engine::ROOT_INO,
+                        churnfs_core::engine::ROOT_INO,
                         name.as_bytes(),
                         0o755,
                         1000,
@@ -151,7 +151,7 @@ impl Cluster {
         // Spawn frontend.
         let frontend_addr: SocketAddr = format!("127.0.0.1:{}", ports[0]).parse().unwrap();
         let frontend_uuid = {
-            let fs = cownfs_core::engine::Fs::open(&frontend_img).expect("open frontend");
+            let fs = churnfs_core::engine::Fs::open(&frontend_img).expect("open frontend");
             fs.uuid()
         };
         let mut frontend_cmd = Command::new(server_bin());
@@ -185,7 +185,7 @@ impl Cluster {
             let img = dir.join(format!("shard{i}.img"));
             let _ = std::fs::remove_file(&img);
             let uuid = {
-                let mut fs = cownfs_core::engine::Fs::format(&img, 8192).expect("format");
+                let mut fs = churnfs_core::engine::Fs::format(&img, 8192).expect("format");
                 fs.commit().expect("commit");
                 fs.uuid()
             };

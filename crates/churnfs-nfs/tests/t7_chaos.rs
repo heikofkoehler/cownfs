@@ -5,7 +5,7 @@
 //! - Loop: kill -9 server at random → restart → verify ledger, fsck clean.
 //! - Nightly 1h run with zero tolerance.
 //!
-//! Spawns the real `cownfs-server` binary as a subprocess so SIGKILL is
+//! Spawns the real `churnfs-server` binary as a subprocess so SIGKILL is
 //! genuine (not just dropping an in-process Fs).
 
 use std::collections::HashMap;
@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::{Fs, ROOT_INO};
 use common::{establish_client, free_port, NfsClient, Ops, Reply};
-use cownfs_core::engine::{Fs, ROOT_INO};
 
 /// A durable write recorded in the ledger.
 #[derive(Clone, Debug)]
@@ -28,7 +28,7 @@ struct LedgerEntry {
 
 fn tmp_img(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "cownfs-t7-{tag}-{}-{}.img",
+        "churnfs-t7-{tag}-{}-{}.img",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -39,7 +39,7 @@ fn tmp_img(tag: &str) -> PathBuf {
     p
 }
 
-/// Spawn cownfs-server on `port` serving `img`. Waits for accept.
+/// Spawn churnfs-server on `port` serving `img`. Waits for accept.
 fn spawn_server_proc(img: &Path, port: u16) -> Child {
     let bin = env!("CARGO_BIN_EXE_churnfs-server");
     let addr = format!("127.0.0.1:{port}");
@@ -51,7 +51,7 @@ fn spawn_server_proc(img: &Path, port: u16) -> Child {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn cownfs-server");
+        .expect("spawn churnfs-server");
     let start = Instant::now();
     loop {
         if start.elapsed() > Duration::from_secs(10) {

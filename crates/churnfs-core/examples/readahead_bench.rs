@@ -1,11 +1,12 @@
 //! Benchmark for readahead strace comparison.
 //! Reads a 10MB file sequentially in 4KB chunks via Fs::read.
 
-use cownfs_core::engine::Fs;
+use churnfs_core::engine::Fs;
 use std::path::PathBuf;
 
 fn main() {
-    let img = PathBuf::from("/tmp/cownfs-readahead-bench.img");
+    churnfs_core::env::refuse_old_names();
+    let img = PathBuf::from("/tmp/churnfs-readahead-bench.img");
     let _ = std::fs::remove_file(&img);
 
     // Create a 10MB file with patterned data.

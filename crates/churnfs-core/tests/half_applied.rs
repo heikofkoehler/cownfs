@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use churnfs_core::block::BlockDevice;
+use churnfs_core::engine::{Fs, FsError, SetAttrs, ROOT_INO};
+use churnfs_core::{Block, BLOCK_SIZE};
 use common::{is_half_applied, Op, Rig, Seen};
-use cownfs_core::block::BlockDevice;
-use cownfs_core::engine::{Fs, FsError, SetAttrs, ROOT_INO};
-use cownfs_core::{Block, BLOCK_SIZE};
 
 /// An in-memory disk that can fail its nth read or write.
 struct Disk {
@@ -263,7 +263,7 @@ fn ordinary_errors_do_not_trip() {
     assert!(
         matches!(
             e,
-            FsError::NoSpace | FsError::Store(cownfs_core::store::StoreError::NoSpace)
+            FsError::NoSpace | FsError::Store(churnfs_core::store::StoreError::NoSpace)
         ),
         "{e:?}"
     );

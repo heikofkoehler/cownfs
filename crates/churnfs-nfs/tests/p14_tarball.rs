@@ -10,8 +10,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use cownfs_core::engine::ROOT_INO;
-use cownfs_nfs::nfs4::{FATTR4_SIZE, FATTR4_TYPE, FILE_SYNC4, NF4DIR};
+use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4::{FATTR4_SIZE, FATTR4_TYPE, FILE_SYNC4, NF4DIR};
 
 /// Deterministic PRNG (xorshift64) so file contents are reproducible.
 struct Rng(u64);

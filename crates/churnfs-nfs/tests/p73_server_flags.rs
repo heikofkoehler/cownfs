@@ -1,4 +1,4 @@
-//! Flag checking in cownfs-server: --cluster refuses the flags it does not
+//! Flag checking in churnfs-server: --cluster refuses the flags it does not
 //! use instead of ignoring them, and no mode takes an unknown flag for the
 //! image path.
 //!
@@ -16,7 +16,7 @@ fn server(args: &[&str]) -> (Option<i32>, String) {
         .env_remove("AWS_ACCESS_KEY_ID")
         .env_remove("AWS_SECRET_ACCESS_KEY")
         .output()
-        .expect("spawn cownfs-server");
+        .expect("spawn churnfs-server");
     (
         out.status.code(),
         String::from_utf8_lossy(&out.stderr).into_owned(),

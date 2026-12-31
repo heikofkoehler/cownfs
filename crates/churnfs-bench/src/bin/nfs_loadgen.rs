@@ -10,8 +10,8 @@
 #[path = "../nfs_client.rs"]
 mod nfs_client;
 
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_nfs::nfs4::{DATA_SYNC4, FILE_SYNC4, UNSTABLE4};
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::nfs4::{DATA_SYNC4, FILE_SYNC4, UNSTABLE4};
 use nfs_client::{Client, Ops, R};
 use std::time::Instant;
 
@@ -33,7 +33,7 @@ fn spawn_server(img: &std::path::Path, addr: &str) {
     let addr2 = addr.clone();
     std::thread::spawn(move || {
         let fs = Fs::open(&img2).unwrap();
-        let _ = cownfs_nfs::server::serve(&addr, cownfs_nfs::server::Shared::new(fs));
+        let _ = churnfs_nfs::server::serve(&addr, churnfs_nfs::server::Shared::new(fs));
     });
     // Wait for the port.
     for _ in 0..100 {
@@ -122,12 +122,13 @@ fn rand_plan(blocks: u64, n: u64, writes: bool, seed: u64) -> Vec<(bool, u64)> {
 }
 
 fn main() {
+    churnfs_core::env::refuse_old_names();
     // 1 GiB file in a 2 GiB image (sparse). Lives in the workspace, not
     // /tmp, because the pre-sized file occupies real blocks.
-    let dir = std::env::var_os("COWNFS_LOADGEN_DIR")
+    let dir = std::env::var_os("CHURNFS_LOADGEN_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/home/hatch/workspace/cownfs"));
-    let img = dir.join(format!("cownfs-loadgen-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-loadgen-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     let file_bytes: u64 = 1 << 30;
     let mut fs = Fs::format(&img, 1 << 19).unwrap(); // 2 GiB

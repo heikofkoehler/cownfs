@@ -5,7 +5,7 @@
 //! commit point is a manifest created with create-if-absent; its blocks
 //! live in write-once segments; its allocator is a bump pointer
 //! ([`crate::space::BumpSpace`]). The engine does not know about object
-//! stores: it talks to a [`VolumeSink`], which `cownfs-object`
+//! stores: it talks to a [`VolumeSink`], which `churnfs-object`
 //! implements on top of its manifest log and segment device.
 //!
 //! Commit sequence for an object volume:

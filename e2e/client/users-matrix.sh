@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The permission matrix: the same operations by several users, on any
-# filesystem. `run-client.sh users` runs it on ext4 and on cownfs and compares
+# filesystem. `run-client.sh users` runs it on ext4 and on churnfs and compares
 # the lines it prints. It must not know which of the two it is on.
 #
 #   users-matrix.sh setup <dir>     as root, make the files and directories

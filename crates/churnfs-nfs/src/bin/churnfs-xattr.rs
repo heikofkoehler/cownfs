@@ -1,23 +1,23 @@
-//! cownfs-xattr: manage extended attributes.
+//! churnfs-xattr: manage extended attributes.
 //!
-//!   cownfs-xattr set <image> <path> <name> <value>  - set an xattr
-//!   cownfs-xattr get <image> <path> <name>           - get an xattr
-//!   cownfs-xattr list <image> <path>                - list xattr names
-//!   cownfs-xattr remove <image> <path> <name>        - remove an xattr
+//!   churnfs-xattr set <image> <path> <name> <value>  - set an xattr
+//!   churnfs-xattr get <image> <path> <name>           - get an xattr
+//!   churnfs-xattr list <image> <path>                - list xattr names
+//!   churnfs-xattr remove <image> <path> <name>        - remove an xattr
 //!
 //! Paths are absolute from the filesystem root (e.g. /dir/file).
 
 use std::env;
 use std::path::Path;
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 
 fn usage() -> ! {
     eprintln!("usage:");
-    eprintln!("  cownfs-xattr set <image> <path> <name> <value>");
-    eprintln!("  cownfs-xattr get <image> <path> <name>");
-    eprintln!("  cownfs-xattr list <image> <path>");
-    eprintln!("  cownfs-xattr remove <image> <path> <name>");
+    eprintln!("  churnfs-xattr set <image> <path> <name> <value>");
+    eprintln!("  churnfs-xattr get <image> <path> <name>");
+    eprintln!("  churnfs-xattr list <image> <path>");
+    eprintln!("  churnfs-xattr remove <image> <path> <name>");
     std::process::exit(1);
 }
 
@@ -87,6 +87,7 @@ fn do_remove(image: &Path, path: &str, name: &str) -> Result<(), String> {
 }
 
 fn main() {
+    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = env::args().collect();
     if args.len() < 4 {
         usage();
@@ -100,7 +101,7 @@ fn main() {
         _ => usage(),
     };
     if let Err(e) = result {
-        eprintln!("cownfs-xattr: {e}");
+        eprintln!("churnfs-xattr: {e}");
         std::process::exit(1);
     }
 }

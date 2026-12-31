@@ -1,4 +1,4 @@
-//! cownfs NFSv4.0 server: serves an image file over TCP (default 127.0.0.1:2049).
+//! churnfs NFSv4.0 server: serves an image file over TCP (default 127.0.0.1:2049).
 //!
 //! The image may instead be an object volume, `s3://bucket/[root/]volume`
 //! (credentials from the AWS_* environment variables). The server takes
@@ -9,9 +9,9 @@
 //! exits 3 once another node took it over (it is fenced).
 use std::env;
 
-use cownfs_core::engine::Fs;
-use cownfs_nfs::exports::ExportRule;
-use cownfs_nfs::server;
+use churnfs_core::engine::Fs;
+use churnfs_nfs::exports::ExportRule;
+use churnfs_nfs::server;
 
 /// The flags --cluster mode uses. Every other flag is refused there, so a
 /// flag added later stays refused until it is wired into `run_cluster` and
@@ -33,9 +33,10 @@ const CLUSTER_FLAGS: &[&str] = &[
 ];
 
 fn main() {
+    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: cownfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
+        eprintln!("usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
         std::process::exit(1);
     }
     let read_only = args.iter().any(|a| a == "--read-only");
@@ -86,7 +87,7 @@ fn main() {
         .position(|a| a == "--log-level")
         .and_then(|i| args.get(i + 1))
         .cloned();
-    cownfs_nfs::log::set_level(log_level_arg.as_deref().unwrap_or("info"));
+    churnfs_nfs::log::set_level(log_level_arg.as_deref().unwrap_or("info"));
     let lease_ttl: u64 = args
         .iter()
         .position(|a| a == "--lease-ttl")
@@ -202,7 +203,7 @@ fn main() {
     let stale_arg = ms_arg("--stale-ms");
     let margin_arg = ms_arg("--stale-margin-ms");
     let liveness = {
-        let mut p = cownfs_object::LivenessPolicy::default();
+        let mut p = churnfs_object::LivenessPolicy::default();
         let ms = |a: &Option<String>| {
             a.as_deref()
                 .and_then(|s| s.parse().ok())
@@ -348,9 +349,9 @@ fn main() {
         });
     }
     let image = std::path::Path::new(positional[0]);
-    let volume_uri = if cownfs_object::VolumeUri::is_volume_uri(positional[0]) {
+    let volume_uri = if churnfs_object::VolumeUri::is_volume_uri(positional[0]) {
         Some(
-            cownfs_object::VolumeUri::parse(positional[0]).unwrap_or_else(|e| {
+            churnfs_object::VolumeUri::parse(positional[0]).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(2);
             }),
@@ -565,13 +566,13 @@ fn main() {
     if let Some(wal_path) = state_wal_path {
         let wal_path = std::path::PathBuf::from(wal_path);
         let (mut wal, existing) =
-            cownfs_nfs::state_wal::StateWal::open(&wal_path).expect("open state WAL");
+            churnfs_nfs::state_wal::StateWal::open(&wal_path).expect("open state WAL");
         match existing {
             Some((wal_server_id, wal_boot_gen)) => {
                 // Adopt the WAL's identity so replayed stateids stay valid.
                 shared.set_server_id(wal_server_id);
                 shared.state.set_boot_gen(wal_boot_gen);
-                let n = cownfs_nfs::state_wal::StateWal::replay(&wal_path, &shared.state)
+                let n = churnfs_nfs::state_wal::StateWal::replay(&wal_path, &shared.state)
                     .expect("replay state WAL");
                 eprintln!(
                     "state WAL replayed: {n} records (server-id {wal_server_id}, boot_gen {wal_boot_gen})"
@@ -599,7 +600,7 @@ fn main() {
     };
     let mut shared = match referrals_file {
         Some(f) => {
-            let table = cownfs_nfs::referrals::ReferralTable::load(std::path::Path::new(&f))
+            let table = churnfs_nfs::referrals::ReferralTable::load(std::path::Path::new(&f))
                 .expect("load referrals");
             eprintln!("loaded referrals from {f}");
             shared.with_referrals(table)
@@ -620,7 +621,7 @@ fn main() {
         let log_state = shared.state.clone();
         eprintln!("state log tail server on {log_addr}");
         std::thread::spawn(move || {
-            if let Err(e) = cownfs_nfs::state_log::serve_tail(&log_addr, log_state) {
+            if let Err(e) = churnfs_nfs::state_log::serve_tail(&log_addr, log_state) {
                 eprintln!("state log server error: {e}");
             }
         });
@@ -632,7 +633,7 @@ fn main() {
         let promote_shared = shared.clone();
         eprintln!("tailing state log from {primary}");
         std::thread::spawn(move || {
-            cownfs_nfs::state_log::tail_forever(&primary, tail_state, 1, move || {
+            churnfs_nfs::state_log::tail_forever(&primary, tail_state, 1, move || {
                 if promote_on_loss {
                     eprintln!("promoting to primary!");
                     if let Err(e) = promote_shared.promote() {
@@ -660,7 +661,7 @@ fn main() {
         if read_only {
             eprintln!("warning: --snapshot-policy ignored in read-only mode");
         } else {
-            match cownfs_nfs::snapshot_sched::SnapshotPolicy::parse(&spec) {
+            match churnfs_nfs::snapshot_sched::SnapshotPolicy::parse(&spec) {
                 Ok(policy) => {
                     eprintln!("snapshot scheduler: {spec}");
                     let sched_shared = shared.clone();
@@ -689,21 +690,21 @@ fn main() {
                             drop(fs);
                             for ev in &events {
                                 match ev {
-                                    cownfs_nfs::snapshot_sched::SchedEvent::Created {
+                                    churnfs_nfs::snapshot_sched::SchedEvent::Created {
                                         name,
                                         id,
                                         ..
                                     } => {
                                         eprintln!("snapshot scheduler: created {name} (id {id})")
                                     }
-                                    cownfs_nfs::snapshot_sched::SchedEvent::Pruned {
+                                    churnfs_nfs::snapshot_sched::SchedEvent::Pruned {
                                         name,
                                         id,
                                         ..
                                     } => {
                                         eprintln!("snapshot scheduler: pruned {name} (id {id})")
                                     }
-                                    cownfs_nfs::snapshot_sched::SchedEvent::SkippedCollision {
+                                    churnfs_nfs::snapshot_sched::SchedEvent::SkippedCollision {
                                         name,
                                         ..
                                     } => {
@@ -738,32 +739,32 @@ fn main() {
 }
 
 type Owned = (
-    std::sync::Arc<cownfs_object::ObjectVolume>,
-    std::sync::Arc<cownfs_object::NodeLease>,
+    std::sync::Arc<churnfs_object::ObjectVolume>,
+    std::sync::Arc<churnfs_object::NodeLease>,
 );
 
 /// Open an object volume: take it over as `node_id` (default: the
 /// hostname), or open its newest generation read-only.
 fn open_object_volume(
-    uri: &cownfs_object::VolumeUri,
+    uri: &churnfs_object::VolumeUri,
     read_only: bool,
     node_id: Option<&str>,
     gc_delay_secs: Option<u64>,
-    liveness: &cownfs_object::LivenessPolicy,
+    liveness: &churnfs_object::LivenessPolicy,
     force_takeover: bool,
 ) -> (
     Fs,
-    Option<std::sync::Arc<cownfs_object::ReadReplica>>,
+    Option<std::sync::Arc<churnfs_object::ReadReplica>>,
     Option<Owned>,
 ) {
-    let bucket = cownfs_object::uri::connect(uri).unwrap_or_else(|e| {
+    let bucket = churnfs_object::uri::connect(uri).unwrap_or_else(|e| {
         eprintln!("error: connect {uri}: {e}");
         std::process::exit(1);
     });
     let node = node_id.map(str::to_string).unwrap_or_else(default_node);
     if read_only {
         // A read replica: pins what it serves, follows the log.
-        return match cownfs_object::open_replica(bucket, &uri.root, &uri.volume, &node) {
+        return match churnfs_object::open_replica(bucket, &uri.root, &uri.volume, &node) {
             Ok((fs, r)) => {
                 eprintln!("replica '{node}' of {uri} at generation {}", r.generation());
                 (fs, Some(r), None)
@@ -776,28 +777,29 @@ fn open_object_volume(
     }
     // Announce this node, then wait until the volume is free: its owner
     // stopped, its heartbeat went still, or it names us.
-    let lease = cownfs_object::NodeLease::start(bucket.clone(), &uri.root, &node, liveness.clone())
-        .unwrap_or_else(|e| {
-            eprintln!("error: heartbeat for '{node}' in {uri}: {e}");
-            std::process::exit(1);
-        });
+    let lease =
+        churnfs_object::NodeLease::start(bucket.clone(), &uri.root, &node, liveness.clone())
+            .unwrap_or_else(|e| {
+                eprintln!("error: heartbeat for '{node}' in {uri}: {e}");
+                std::process::exit(1);
+            });
     let acquired = if force_takeover {
-        cownfs_object::open_volume(bucket, &uri.root, &uri.volume, &node).map(|(fs, sink)| {
+        churnfs_object::open_volume(bucket, &uri.root, &uri.volume, &node).map(|(fs, sink)| {
             lease.add_volume(&sink);
             (fs, sink, "forced")
         })
     } else {
-        cownfs_object::acquire_volume(&bucket, &uri.root, &uri.volume, &lease, |m| {
+        churnfs_object::acquire_volume(&bucket, &uri.root, &uri.volume, &lease, |m| {
             eprintln!("{m}")
         })
         .map(|(fs, sink, why)| {
             let why = match why {
-                cownfs_object::liveness::Free::Ours => "restart",
-                cownfs_object::liveness::Free::Successor => "planned move",
-                cownfs_object::liveness::Free::NoHeartbeat => "owner never beat",
-                cownfs_object::liveness::Free::Stopped => "owner stopped",
-                cownfs_object::liveness::Free::Stale => "owner's heartbeat went still",
-                cownfs_object::liveness::Free::NotHeld => "owner restarted without it",
+                churnfs_object::liveness::Free::Ours => "restart",
+                churnfs_object::liveness::Free::Successor => "planned move",
+                churnfs_object::liveness::Free::NoHeartbeat => "owner never beat",
+                churnfs_object::liveness::Free::Stopped => "owner stopped",
+                churnfs_object::liveness::Free::Stale => "owner's heartbeat went still",
+                churnfs_object::liveness::Free::NotHeld => "owner restarted without it",
             };
             (fs, sink, why)
         })
@@ -812,11 +814,11 @@ fn open_object_volume(
             if let Some(secs) = gc_delay_secs {
                 // Tests: one knob for every GC delay and interval.
                 let d = std::time::Duration::from_secs(secs);
-                sink.set_gc_policy(cownfs_object::GcPolicy {
+                sink.set_gc_policy(churnfs_object::GcPolicy {
                     min_delay: d,
                     orphan_scan_interval: d,
                     manifest_min_age: d,
-                    ..cownfs_object::GcPolicy::default()
+                    ..churnfs_object::GcPolicy::default()
                 });
                 eprintln!("gc delay {secs}s");
             }
@@ -842,11 +844,16 @@ fn exit_on_half_applied(fs: &mut Fs) {
             std::io::stderr(),
             "fatal: a change failed halfway ({e}); exiting to reopen the last committed state. \
              If this repeats or a block is corrupt, restarting does not help: \
-             run cownfs-fsck and restore, or serve with --read-only"
+             run churnfs-fsck and restore, or serve with --read-only"
         );
         std::process::exit(4);
     }));
 }
+
+/// The node id of a host without a name. The old project name stays: node
+/// ids are in manifests and heartbeats, and under another id the node would
+/// not know its own volume after the upgrade.
+const NAMELESS_NODE: &str = "cownfs";
 
 /// This node's id when `--node-id` is not given: the hostname.
 fn default_node() -> String {
@@ -855,7 +862,7 @@ fn default_node() -> String {
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty())
         .or_else(|| std::env::var("HOSTNAME").ok())
-        .unwrap_or_else(|| "cownfs".to_string())
+        .unwrap_or_else(|| NAMELESS_NODE.to_string())
 }
 
 /// Where the metrics/health/admin endpoint listens: `explicit`
@@ -917,7 +924,7 @@ struct ClusterArgs {
     uri: String,
     addr: String,
     node_id: Option<String>,
-    liveness: cownfs_object::LivenessPolicy,
+    liveness: churnfs_object::LivenessPolicy,
     gc_delay_secs: Option<u64>,
     grace_period_secs: u64,
     txg_interval_ms: u64,
@@ -933,23 +940,23 @@ struct ClusterArgs {
 /// fenced; a supervisor restarts it as a fresh node.
 fn run_cluster(a: &ClusterArgs) -> ! {
     use std::sync::{Arc, OnceLock};
-    let parsed = cownfs_object::VolumeUri::parse(&format!("{}/_", a.uri.trim_end_matches('/')))
+    let parsed = churnfs_object::VolumeUri::parse(&format!("{}/_", a.uri.trim_end_matches('/')))
         .unwrap_or_else(|e| {
             eprintln!("error: --cluster {}: {e}", a.uri);
             std::process::exit(2);
         });
-    let bucket = cownfs_object::uri::connect(&parsed).unwrap_or_else(|e| {
+    let bucket = churnfs_object::uri::connect(&parsed).unwrap_or_else(|e| {
         eprintln!("error: connect {}: {e}", a.uri);
         std::process::exit(1);
     });
     let node = a.node_id.clone().unwrap_or_else(default_node);
     let gc = a.gc_delay_secs.map(|secs| {
         let d = std::time::Duration::from_secs(secs);
-        cownfs_object::GcPolicy {
+        churnfs_object::GcPolicy {
             min_delay: d,
             orphan_scan_interval: d,
             manifest_min_age: d,
-            ..cownfs_object::GcPolicy::default()
+            ..churnfs_object::GcPolicy::default()
         }
     });
     // Clients reach a node by its address on the clients' network; the
@@ -963,7 +970,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
             .map(|s| s.ip().to_string())
             .unwrap_or_else(|| n.to_string())
     });
-    let cfg = cownfs_nfs::cluster::ClusterConfig {
+    let cfg = churnfs_nfs::cluster::ClusterConfig {
         bucket,
         root: parsed.root.clone(),
         node: node.clone(),
@@ -972,17 +979,17 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         grace: std::time::Duration::from_secs(a.grace_period_secs),
         address_of,
     };
-    let mut fs = cownfs_nfs::cluster::placeholder_fs();
+    let mut fs = churnfs_nfs::cluster::placeholder_fs();
     exit_on_half_applied(&mut fs);
     let mut shared = server::Shared::new(fs);
     shared.exports = Arc::new(a.exports.clone());
     // 0: ClusterAgent picks a random one (see there).
     shared.set_server_id(a.server_id);
-    let agent_cell: Arc<OnceLock<Arc<cownfs_nfs::cluster::ClusterAgent>>> =
+    let agent_cell: Arc<OnceLock<Arc<churnfs_nfs::cluster::ClusterAgent>>> =
         Arc::new(OnceLock::new());
     let cell = Arc::clone(&agent_cell);
-    let agent = cownfs_nfs::cluster::ClusterAgent::new(cfg, &mut shared, move |ev| {
-        use cownfs_nfs::cluster::AgentEvent;
+    let agent = churnfs_nfs::cluster::ClusterAgent::new(cfg, &mut shared, move |ev| {
+        use churnfs_nfs::cluster::AgentEvent;
         match ev {
             AgentEvent::Acquired { volume, name, why } => {
                 eprintln!("serving volume {volume} at /{name} ({why})")
@@ -1030,7 +1037,13 @@ fn run_cluster(a: &ClusterArgs) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{admin_addr, parse_exports};
+    use super::{admin_addr, parse_exports, NAMELESS_NODE};
+
+    /// Stored in manifests and heartbeats (see tests/p81_rename.rs).
+    #[test]
+    fn nameless_node_keeps_its_id() {
+        assert_eq!(NAMELESS_NODE, "cownfs");
+    }
 
     #[test]
     fn admin_addr_is_loopback_unless_given() {
@@ -1051,18 +1064,18 @@ mod tests {
             let args: Vec<String> = args.split(' ').map(String::from).collect();
             parse_exports(&args).map(|r| r.iter().map(|r| r.to_string()).collect::<Vec<_>>())
         };
-        assert_eq!(parse("cownfs-server img"), Ok(vec![]));
+        assert_eq!(parse("churnfs-server img"), Ok(vec![]));
         assert_eq!(
-            parse("cownfs-server --export 10.0.0.5/32 img --export 10.0.0.0/24:ro,root_squash"),
+            parse("churnfs-server --export 10.0.0.5/32 img --export 10.0.0.0/24:ro,root_squash"),
             Ok(vec![
                 "10.0.0.5/32:rw,no_root_squash".into(),
                 "10.0.0.0/24:ro,root_squash".into()
             ])
         );
         for bad in [
-            "cownfs-server img --export",
-            "cownfs-server --export --read-only img",
-            "cownfs-server --export 10.0.0.0/24 --export 10.0.0.5 img",
+            "churnfs-server img --export",
+            "churnfs-server --export --read-only img",
+            "churnfs-server --export 10.0.0.0/24 --export 10.0.0.5 img",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

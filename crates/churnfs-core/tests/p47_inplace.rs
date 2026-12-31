@@ -1,13 +1,13 @@
 //! A3: in-place overwrite when block unshared.
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static CTR: AtomicU64 = AtomicU64::new(0);
 
 fn test_image() -> std::path::PathBuf {
     let n = CTR.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-inplace-{n}.img"));
+    let img = std::env::temp_dir().join(format!("churnfs-inplace-{n}.img"));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 4096).unwrap();
     fs.commit().unwrap();

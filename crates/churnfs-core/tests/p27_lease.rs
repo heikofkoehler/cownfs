@@ -1,11 +1,11 @@
 //! Leader lease: fencing prevents split-brain.
 
-use cownfs_core::engine::Fs;
+use churnfs_core::engine::Fs;
 
 #[test]
 fn lease_acquire_and_fence() {
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-lease-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-lease-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
 
     let mut fs = Fs::format(&img, 256).unwrap();
@@ -36,7 +36,7 @@ fn lease_acquire_and_fence() {
 #[test]
 fn lease_expires() {
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-lease-exp-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-lease-exp-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
 
     let mut fs = Fs::format(&img, 256).unwrap();
@@ -53,7 +53,7 @@ fn lease_expires() {
     // in-flight writes). From acquire time t0, now >= t0 + TTL + grace
     // gives now - expiry >= grace, so node2 may acquire.
     std::thread::sleep(std::time::Duration::from_secs(
-        TTL + cownfs_core::lease::LEASE_GRACE_SECS,
+        TTL + churnfs_core::lease::LEASE_GRACE_SECS,
     ));
     assert!(!fs.lease_check("node1").unwrap());
 
@@ -68,7 +68,7 @@ fn lease_expires() {
 #[test]
 fn p0_exclusive_open_lock() {
     let img = std::env::temp_dir().join(format!(
-        "cownfs-excl-{}-{}.img",
+        "churnfs-excl-{}-{}.img",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -83,18 +83,18 @@ fn p0_exclusive_open_lock() {
     };
     let _ = std::fs::remove_file(&lock_path);
 
-    let fs1 = cownfs_core::engine::Fs::format(&img, 1024).expect("first format");
+    let fs1 = churnfs_core::engine::Fs::format(&img, 1024).expect("first format");
 
     // Second writer open must fail.
-    match cownfs_core::engine::Fs::open(&img) {
+    match churnfs_core::engine::Fs::open(&img) {
         Ok(_) => panic!("second writer open should fail"),
-        Err(cownfs_core::engine::FsError::Locked(_)) => {} // expected
+        Err(churnfs_core::engine::FsError::Locked(_)) => {} // expected
         Err(e) => panic!("wrong error: {e:?}"),
     }
 
     drop(fs1);
     // After first writer drops, second writer can open.
-    let _fs2 = cownfs_core::engine::Fs::open(&img).expect("open after drop");
+    let _fs2 = churnfs_core::engine::Fs::open(&img).expect("open after drop");
 
     let _ = std::fs::remove_file(&img);
     let _ = std::fs::remove_file(&lock_path);

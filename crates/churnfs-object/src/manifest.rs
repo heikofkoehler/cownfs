@@ -29,7 +29,7 @@
 use std::io;
 use std::sync::Arc;
 
-use cownfs_core::checksum::checksum;
+use churnfs_core::checksum::checksum;
 
 use crate::caslog::{CasError, CasLog};
 use crate::keys::{validate_id, VolumeKeys};

@@ -4,9 +4,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4::{self, FILE_SYNC4, UNSTABLE4};
 use common::{NfsClient, Ops};
-use cownfs_core::engine::ROOT_INO;
-use cownfs_nfs::nfs4::{self, FILE_SYNC4, UNSTABLE4};
 
 #[test]
 fn dirty_backpressure_returns_delay_then_recovers() {

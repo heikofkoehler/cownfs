@@ -236,7 +236,7 @@ mod tests {
     #[test]
     fn lease_block_roundtrip() {
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("cownfs-lease-rt-{}.img", std::process::id()));
+        let path = dir.join(format!("churnfs-lease-rt-{}.img", std::process::id()));
         // 16 MiB image.
         let f = std::fs::OpenOptions::new()
             .create(true)

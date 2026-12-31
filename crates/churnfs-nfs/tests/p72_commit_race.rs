@@ -18,10 +18,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Barrier};
 use std::time::{Duration, Instant};
 
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::nfs4::{FILE_SYNC4, UNSTABLE4};
+use churnfs_object::{create_volume, open_volume_read_only, Bucket, GcPolicy, MemObjectStore};
 use common::{NfsClient, Ops, TestServer};
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_nfs::nfs4::{FILE_SYNC4, UNSTABLE4};
-use cownfs_object::{create_volume, open_volume_read_only, Bucket, GcPolicy, MemObjectStore};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -41,7 +41,7 @@ fn remove_image(path: &Path) {
 impl Storage {
     fn image() -> (Storage, Fs) {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("cownfs-p72-{}-{n}.img", std::process::id()));
+        let path = std::env::temp_dir().join(format!("churnfs-p72-{}-{n}.img", std::process::id()));
         remove_image(&path);
         let fs = Fs::format(&path, 4096).unwrap();
         (Storage::Image(path), fs)

@@ -9,14 +9,14 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use cownfs_core::engine::{Fs, FTYPE_DIR, ROOT_INO};
-use cownfs_nfs::nfs4::{
+use churnfs_core::engine::{Fs, FTYPE_DIR, ROOT_INO};
+use churnfs_nfs::nfs4::{
     AttrMask, FileHandle, FATTR4_MODE, FATTR4_SIZE, FATTR4_TYPE, NF4DIR, NFS4_OK, OP_GETATTR,
     OP_GETFH, OP_LOOKUP, OP_PUTFH, OP_READ, OP_READDIR,
 };
-use cownfs_nfs::nfs4::{NF4LNK, NF4REG};
-use cownfs_nfs::rpc::{self, RecordReader};
-use cownfs_nfs::xdr::{Reader, Writer};
+use churnfs_nfs::nfs4::{NF4LNK, NF4REG};
+use churnfs_nfs::rpc::{self, RecordReader};
+use churnfs_nfs::xdr::{Reader, Writer};
 
 // -- request builders ------------------------------------------------------
 
@@ -358,8 +358,8 @@ fn ls_r(
             .unwrap_or_else(|| panic!("{key} not in manifest"));
         let expect_ftype = if *m_ftype as u8 == FTYPE_DIR {
             NF4DIR
-        } else if *m_ftype as u8 == cownfs_core::engine::FTYPE_SYMLINK {
-            cownfs_nfs::nfs4::NF4LNK
+        } else if *m_ftype as u8 == churnfs_core::engine::FTYPE_SYMLINK {
+            churnfs_nfs::nfs4::NF4LNK
         } else {
             NF4REG
         };
@@ -390,7 +390,7 @@ fn ls_r(
 fn p4_readonly_gate() {
     // Build a populated image.
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-p4-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-p4-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 2048).unwrap();
     let mut manifest: BTreeMap<String, (u32, u64, Vec<u8>)> = BTreeMap::new();
@@ -422,14 +422,14 @@ fn p4_readonly_gate() {
         };
         manifest.insert(
             pname,
-            (cownfs_core::engine::FTYPE_FILE as u32, size as u64, data),
+            (churnfs_core::engine::FTYPE_FILE as u32, size as u64, data),
         );
     }
     // Empty file and a symlink.
     let e = fs.create(ROOT_INO, b"empty", 0o644, 1000, 1000).unwrap();
     manifest.insert(
         "/empty".into(),
-        (cownfs_core::engine::FTYPE_FILE as u32, 0, Vec::new()),
+        (churnfs_core::engine::FTYPE_FILE as u32, 0, Vec::new()),
     );
     let _ = e;
     fs.symlink(ROOT_INO, b"link", b"/sub/c.txt", 1000, 1000)
@@ -437,7 +437,7 @@ fn p4_readonly_gate() {
     manifest.insert(
         "/link".into(),
         (
-            cownfs_core::engine::FTYPE_SYMLINK as u32,
+            churnfs_core::engine::FTYPE_SYMLINK as u32,
             b"/sub/c.txt".len() as u64,
             b"/sub/c.txt".to_vec(),
         ),
@@ -454,7 +454,7 @@ fn p4_readonly_gate() {
     std::thread::spawn(move || {
         let fs = Fs::open(&img2).unwrap();
         tx.send(()).unwrap();
-        let _ = cownfs_nfs::server::serve(&addr2, cownfs_nfs::server::Shared::new(fs));
+        let _ = churnfs_nfs::server::serve(&addr2, churnfs_nfs::server::Shared::new(fs));
     });
     rx.recv().unwrap();
 
@@ -477,7 +477,7 @@ fn p4_readonly_gate() {
 
     // LOOKUP of a missing name -> NOENT.
     let (st, _) = client.lookup_fh(ROOT_INO, b"no-such-file");
-    assert_eq!(st, cownfs_nfs::nfs4::NFS4ERR_NOENT);
+    assert_eq!(st, churnfs_nfs::nfs4::NFS4ERR_NOENT);
 
     std::fs::remove_file(&img).unwrap();
 }

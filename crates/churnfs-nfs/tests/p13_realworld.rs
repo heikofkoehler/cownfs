@@ -8,8 +8,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_nfs::nfs4::*;
 use common::{establish_client, spawn_server, NfsClient, Ops, Reply};
-use cownfs_nfs::nfs4::*;
 
 /// macOS lookup path: PUTFH, LOOKUP, SECINFO on an existing name.
 /// This is the sequence that exposed the missing OP_SECINFO (2026-09-30):

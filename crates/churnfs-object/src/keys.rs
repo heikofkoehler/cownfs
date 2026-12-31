@@ -201,19 +201,19 @@ mod tests {
 
     #[test]
     fn volume_layout() {
-        let k = VolumeKeys::new("cownfs/prod", "vol-1").unwrap();
+        let k = VolumeKeys::new("churnfs/prod", "vol-1").unwrap();
         assert_eq!(
             k.manifest(7),
-            "cownfs/prod/vol/vol-1/manifest/00000000000000000007"
+            "churnfs/prod/vol/vol-1/manifest/00000000000000000007"
         );
-        assert_eq!(k.manifest_dir(), "cownfs/prod/vol/vol-1/manifest");
+        assert_eq!(k.manifest_dir(), "churnfs/prod/vol/vol-1/manifest");
         assert_eq!(
             k.segment(0x2a, 0x1234),
-            "cownfs/prod/vol/vol-1/seg/0000002a/0000000000001234"
+            "churnfs/prod/vol/vol-1/seg/0000002a/0000000000001234"
         );
         assert_eq!(
             k.pin("node-a").unwrap(),
-            "cownfs/prod/vol/vol-1/pins/node-a"
+            "churnfs/prod/vol/vol-1/pins/node-a"
         );
         let bare = VolumeKeys::new("", "v").unwrap();
         assert_eq!(bare.manifest(0), "vol/v/manifest/00000000000000000000");

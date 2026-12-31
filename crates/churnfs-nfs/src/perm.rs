@@ -1,7 +1,7 @@
 //! Who a caller is, who owns what it creates, and what it may read and
 //! change. The rules are those of Linux with ext4 behind knfsd.
 
-use cownfs_core::engine::{Inode, SetAttrs, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK};
+use churnfs_core::engine::{Inode, SetAttrs, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK};
 
 use crate::nfs4::{
     ACCESS4_DELETE, ACCESS4_EXECUTE, ACCESS4_EXTEND, ACCESS4_LOOKUP, ACCESS4_MODIFY, ACCESS4_READ,

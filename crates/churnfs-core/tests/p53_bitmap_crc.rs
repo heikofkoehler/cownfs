@@ -3,21 +3,21 @@
 //! Tests for the per-bitmap-block CRC32C sidecars and the newest-to-oldest
 //! superblock fallback on `BitmapCorrupt`.
 
-use cownfs_core::engine::{Fs, FsError};
+use churnfs_core::engine::{Fs, FsError};
 use std::path::PathBuf;
 
 /// Helper to create a test image path.
 fn test_img(name: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
-    p.push(format!("cownfs-p53-{name}-{}.img", std::process::id()));
+    p.push(format!("churnfs-p53-{name}-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&p);
     p
 }
 
 /// Corrupt a single bit in the bitmap area of the newest slot's active bitmap.
 fn corrupt_bitmap_bit(img: &PathBuf, bit_offset: u64) {
-    use cownfs_core::block::{BlockDevice, FileDevice};
-    use cownfs_core::superblock;
+    use churnfs_core::block::{BlockDevice, FileDevice};
+    use churnfs_core::superblock;
 
     let dev = FileDevice::open(img).unwrap();
     let (sb, _) = superblock::open(&dev).unwrap();
@@ -67,8 +67,8 @@ fn bitmap_corrupt_both_areas_fails() {
     }
     // Corrupt bits in both bitmap areas.
     // Area 0 starts at block 2, area 1 at block 2 + bblocks.
-    use cownfs_core::block::{BlockDevice, FileDevice};
-    use cownfs_core::superblock;
+    use churnfs_core::block::{BlockDevice, FileDevice};
+    use churnfs_core::superblock;
 
     let dev = FileDevice::open(&img).unwrap();
     let (sb, _) = superblock::open(&dev).unwrap();
@@ -115,8 +115,8 @@ fn legacy_v3_image_opens_and_writes() {
         let _fs = Fs::format(&img, 4096).unwrap();
     }
     // Zero the sidecar magic to simulate a v3 image.
-    use cownfs_core::block::{BlockDevice, FileDevice};
-    use cownfs_core::superblock;
+    use churnfs_core::block::{BlockDevice, FileDevice};
+    use churnfs_core::superblock;
 
     let dev = FileDevice::open(&img).unwrap();
     // Read superblock to find bitmap layout.

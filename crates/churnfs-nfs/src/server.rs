@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-use cownfs_core::engine::{
+use churnfs_core::engine::{
     Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO, XATTR_FILE,
 };
 
@@ -44,7 +44,7 @@ use crate::perm::{self, Cred, S_ISGID};
 use crate::rpc::{self, Call, RecordReader, RpcError};
 use crate::state::{OpenRecord, StateManager, OPEN4_SHARE_ACCESS_WRITE, OPEN4_SHARE_DENY_READ};
 use crate::xdr::{Writer, XdrError};
-use cownfs_core::engine::SetAttrs;
+use churnfs_core::engine::SetAttrs;
 
 /// R4: recover from a poisoned mutex instead of panicking.
 /// If a worker thread panicked while holding the lock, log a warning and
@@ -174,7 +174,7 @@ pub struct Shared {
     /// Transaction group coordinator of the Fs the server started with
     /// (FILE_SYNC4 and COMMIT wait on the current Fs's own, which differs
     /// once cluster mode swaps a volume in).
-    pub txg: Arc<cownfs_core::engine::TxgCoord>,
+    pub txg: Arc<churnfs_core::engine::TxgCoord>,
     /// txg sync interval in milliseconds (atomic so the sync thread sees updates).
     txg_interval_ms: Arc<std::sync::atomic::AtomicU64>,
     /// R2 fix: server boot verifier (RFC 7530 §16.8.3). Generated randomly
@@ -502,7 +502,7 @@ impl Shared {
         // Open a new Fs to check the on-disk generation. A read-only open
         // takes no exclusive lock, so this is safe on a live primary (a
         // plain Fs::open would collide with the lock and never reload).
-        match cownfs_core::engine::Fs::open_read_only(&path) {
+        match churnfs_core::engine::Fs::open_read_only(&path) {
             Ok(new_fs) => {
                 let new_gen = new_fs.generation();
                 if new_gen > current_gen {
@@ -1122,6 +1122,10 @@ impl Session {
         w.u32(0); // flags
                   // server_owner: verifier + owner
         w.opaque_fixed(&[0u8; 8]); // server verifier (zero)
+                                   // The old project name stays in both: a client that sees another
+                                   // owner or scope after the upgrade takes this for another server
+                                   // and gives up its state instead of reclaiming it (RFC 8881
+                                   // §2.10.4).
         w.string(b"cownfs");
         // server_scope
         w.string(b"cownfs");
@@ -1331,7 +1335,7 @@ impl Session {
             }
         }
         if let Some(sz) = new_size {
-            use cownfs_core::engine::SetAttrs;
+            use churnfs_core::engine::SetAttrs;
             if blocks.is_empty() && self.drop_setid(&mut fs, ino, &inode).is_err() {
                 return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_SERVERFAULT);
             }
@@ -3021,7 +3025,7 @@ fn serve_connection(
     let mut rr = RecordReader::new();
     let mut session = Session::new(shared, client_addr, export);
     let mut buf = [0u8; 64 * 1024];
-    let debug_rpc = std::env::var("COWNFS_DEBUG_RPC").is_ok();
+    let debug_rpc = std::env::var("CHURNFS_DEBUG_RPC").is_ok();
     loop {
         let n = stream.read(&mut buf)?;
         if n == 0 {
@@ -3395,17 +3399,17 @@ fn render_status(shared: &Shared) -> String {
     match shared.fs.read() {
         Ok(fs) => {
             let (q0, q1) = fs.deferred_queue_depth();
-            out.push_str(&format!("cownfs_generation {}\n", fs.generation()));
-            out.push_str(&format!("cownfs_block_count {}\n", fs.block_count()));
-            out.push_str(&format!("cownfs_free_blocks {}\n", fs.free_block_count()));
-            out.push_str(&format!("cownfs_deferred_q0 {q0}\n"));
-            out.push_str(&format!("cownfs_deferred_q1 {q1}\n"));
-            out.push_str(&format!("cownfs_sync_count {}\n", fs.sync_count()));
+            out.push_str(&format!("churnfs_generation {}\n", fs.generation()));
+            out.push_str(&format!("churnfs_block_count {}\n", fs.block_count()));
+            out.push_str(&format!("churnfs_free_blocks {}\n", fs.free_block_count()));
+            out.push_str(&format!("churnfs_deferred_q0 {q0}\n"));
+            out.push_str(&format!("churnfs_deferred_q1 {q1}\n"));
+            out.push_str(&format!("churnfs_sync_count {}\n", fs.sync_count()));
         }
-        Err(_) => out.push_str("cownfs_fs_lock_poisoned 1\n"),
+        Err(_) => out.push_str("churnfs_fs_lock_poisoned 1\n"),
     }
     out.push_str(&format!(
-        "cownfs_read_only {}\n",
+        "churnfs_read_only {}\n",
         shared.read_only.load(std::sync::atomic::Ordering::Relaxed) as u8
     ));
     out

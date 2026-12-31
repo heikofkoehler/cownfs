@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 
 /// 1 MiB read chunks; 16 files x 3 MiB; 64 MiB image.
 const CHUNK: usize = 1024 * 1024;
@@ -37,7 +37,7 @@ const IMAGE_BLOCKS: u64 = 16384;
 const PASSES: usize = 6;
 
 fn tmp_path(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("cownfs-p4-{tag}-{}.img", std::process::id()))
+    std::env::temp_dir().join(format!("churnfs-p4-{tag}-{}.img", std::process::id()))
 }
 
 /// Cheap rolling checksum (u64 lanes) for benchmark data verification.

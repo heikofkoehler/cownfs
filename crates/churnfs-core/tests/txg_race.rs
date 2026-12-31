@@ -1,10 +1,10 @@
 //! At most one commit is in flight between its phases (stage, write,
 //! finish), and it commits exactly what was staged. File images; the
-//! object-volume twin is cownfs-object/tests/txg_race.rs.
+//! object-volume twin is churnfs-object/tests/txg_race.rs.
 //!
 //! "Crash" means: drop the Fs without another commit and reopen the image.
 
-use cownfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
+use churnfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
 use std::path::{Path, PathBuf};
 
 /// A temp image path that cleans up after itself, also when a test fails.
@@ -14,7 +14,7 @@ impl Image {
     /// Formatted, with 200 committed files.
     fn new(name: &str) -> Image {
         let path =
-            std::env::temp_dir().join(format!("cownfs-txgrace-{name}-{}.img", std::process::id()));
+            std::env::temp_dir().join(format!("churnfs-txgrace-{name}-{}.img", std::process::id()));
         let img = Image(path);
         img.remove();
         let mut fs = Fs::format(&img.0, 4096).unwrap();
@@ -253,7 +253,7 @@ fn apply_incremental_is_refused_during_a_commit() {
 
 /// Create "b" with one committed data block and drain the deferred frees.
 /// Then stage a commit, and return it with the inode of "b".
-fn stage_after_drain(fs: &mut Fs) -> (u64, std::sync::Arc<cownfs_core::engine::PreparedCommit>) {
+fn stage_after_drain(fs: &mut Fs) -> (u64, std::sync::Arc<churnfs_core::engine::PreparedCommit>) {
     let ino = create(fs, "b");
     fs.write(ino, 0, &[7; 4096]).unwrap();
     fs.commit().unwrap();

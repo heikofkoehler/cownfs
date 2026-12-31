@@ -50,7 +50,7 @@ jobs:
         env:
           RUSTFLAGS: --cfg loom   # without it the test file is empty
         run: |
-          cargo test --release -p cownfs-core --test t4_loom 2>&1 | tee loom.log
+          cargo test --release -p churnfs-core --test t4_loom 2>&1 | tee loom.log
           if ! grep -qE '^running [1-9][0-9]* tests?' loom.log; then
             echo "::error::the loom job ran 0 tests"
             exit 1
@@ -67,21 +67,21 @@ jobs:
         with:
           toolchain: stable
       # New random seeds every night. The log names each seed; to replay
-      # one, see crates/cownfs-object/tests/ack_common/mod.rs.
+      # one, see crates/churnfs-object/tests/ack_common/mod.rs.
       - name: Engine, volumes and images (25 min)
         shell: bash   # sets pipefail: tee must not hide a test failure
         env:
-          COWNFS_ACK_SECS: 1500
+          CHURNFS_ACK_SECS: 1500
         run: |
-          cargo test --release -p cownfs-object --test ack_check ack_check_nightly \
+          cargo test --release -p churnfs-object --test ack_check ack_check_nightly \
             -- --ignored --nocapture 2>&1 | tee ack.log
       - name: Server (15 min)
         if: success() || failure()   # also when the engine check failed
         shell: bash
         env:
-          COWNFS_ACK_SECS: 900
+          CHURNFS_ACK_SECS: 900
         run: |
-          cargo test --release -p cownfs-nfs --test p75_ack_check ack_check_server_nightly \
+          cargo test --release -p churnfs-nfs --test p75_ack_check ack_check_server_nightly \
             -- --ignored --nocapture 2>&1 | tee ack-server.log
       - name: The checks were not empty
         shell: bash

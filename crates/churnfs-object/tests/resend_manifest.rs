@@ -8,8 +8,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cownfs_core::engine::{Fs, FsError, ROOT_INO};
-use cownfs_object::{
+use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::{
     create_volume, open_volume, open_volume_at, open_volume_read_only, Bucket, BucketOp, Fault,
     FaultBucket, GcPolicy, Manifest, ManifestLog, MemObjectStore, ObjectVolume, VolumeKeys,
 };
@@ -70,7 +70,7 @@ fn assert_sound(net: &Arc<FaultBucket>, sink: &ObjectVolume) {
     let (_, m) = stored(net);
     assert_eq!(m, sink.last_manifest());
     let keys = VolumeKeys::new("r", "v").unwrap();
-    let a = cownfs_object::gc::audit_segments(net.as_ref(), &keys, &m).unwrap();
+    let a = churnfs_object::gc::audit_segments(net.as_ref(), &keys, &m).unwrap();
     assert!(a.missing.is_empty(), "missing segments {:?}", a.missing);
 }
 

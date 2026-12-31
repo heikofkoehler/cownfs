@@ -8,9 +8,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4::*;
 use common::{establish_client, establish_client_verifier, spawn_server, NfsClient, Ops, Reply};
-use cownfs_core::engine::ROOT_INO;
-use cownfs_nfs::nfs4::*;
 
 fn open_stateid(r: &Reply) -> [u8; 16] {
     match r {

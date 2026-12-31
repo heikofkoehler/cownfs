@@ -4,9 +4,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4::{self, NFS4ERR_EXIST};
 use common::{NfsClient, Ops};
-use cownfs_core::engine::ROOT_INO;
-use cownfs_nfs::nfs4::{self, NFS4ERR_EXIST};
 
 #[test]
 fn duplicate_create_with_same_xid_returns_cached_ok() {

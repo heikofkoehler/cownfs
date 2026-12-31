@@ -5,9 +5,9 @@
 
 use std::sync::Arc;
 
-use cownfs_core::engine::{FsError, FTYPE_DIR, FTYPE_SYMLINK, ROOT_INO};
-use cownfs_object::split::{resolve_dir, split_volume};
-use cownfs_object::{create_volume, open_volume, Bucket, MemObjectStore};
+use churnfs_core::engine::{FsError, FTYPE_DIR, FTYPE_SYMLINK, ROOT_INO};
+use churnfs_object::split::{resolve_dir, split_volume};
+use churnfs_object::{create_volume, open_volume, Bucket, MemObjectStore};
 
 const SIZE: u64 = 1 << 16;
 

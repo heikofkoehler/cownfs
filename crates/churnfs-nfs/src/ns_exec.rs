@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use cownfs_core::engine::ROOT_INO;
+use churnfs_core::engine::ROOT_INO;
 
 use super::{OpResult, Session};
 use crate::nfs4::*;

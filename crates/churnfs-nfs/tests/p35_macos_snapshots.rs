@@ -1,7 +1,7 @@
 //! macOS xnu NFSv4.0 client session replay for .snapshots.
 //!
 //! Replays Heiko's exact 2026-10-03 terminal session against a mounted
-//! cownfs share, encoded as the compounds macOS actually sends:
+//! churnfs share, encoded as the compounds macOS actually sends:
 //!
 //!   cd .snapshots            -> PUTROOTFH, LOOKUP, GETATTR (broad mask)
 //!   ls                       -> ACCESS, READDIR (caches entry FHs)
@@ -21,9 +21,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_nfs::nfs4::*;
 use common::{establish_client, spawn_server_on, NfsClient, Ops, Reply};
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_nfs::nfs4::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static CTR: AtomicU64 = AtomicU64::new(0);
@@ -49,7 +49,7 @@ fn macos_mask() -> Vec<u32> {
 
 fn setup_image() -> std::path::PathBuf {
     let n = CTR.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-macos-{n}.img"));
+    let img = std::env::temp_dir().join(format!("churnfs-macos-{n}.img"));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 512).unwrap();
     let ino = fs.create(ROOT_INO, b"foo", 0o644, 1000, 1000).unwrap();

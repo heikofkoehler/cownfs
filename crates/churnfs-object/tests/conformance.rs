@@ -10,10 +10,10 @@
 //! - Range GET returns exactly the requested bytes.
 //! - Conditional update (compare-and-swap on the ETag).
 //!
-//! Runs against the S3-compatible store at `COWNFS_MINIO_ENDPOINT`
-//! (default `http://127.0.0.1:9000`), bucket `COWNFS_MINIO_BUCKET`
-//! (default `cownfs-test`; must exist). Skipped when the store is
-//! unreachable unless `COWNFS_MINIO_REQUIRED=1`. `e2e/run.sh --object`
+//! Runs against the S3-compatible store at `CHURNFS_MINIO_ENDPOINT`
+//! (default `http://127.0.0.1:9000`), bucket `CHURNFS_MINIO_BUCKET`
+//! (default `churnfs-test`; must exist). Skipped when the store is
+//! unreachable unless `CHURNFS_MINIO_REQUIRED=1`. `e2e/run.sh --object`
 //! runs it against RustFS. Each run uses a unique prefix.
 
 #![cfg(feature = "s3")]
@@ -32,8 +32,8 @@ use tokio::runtime::Runtime;
 /// `None` means the store is unreachable and the test should skip.
 fn setup(test: &str) -> Option<(Arc<dyn ObjectStore>, String, Runtime)> {
     let endpoint =
-        std::env::var("COWNFS_MINIO_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".into());
-    let bucket = std::env::var("COWNFS_MINIO_BUCKET").unwrap_or_else(|_| "cownfs-test".into());
+        std::env::var("CHURNFS_MINIO_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".into());
+    let bucket = std::env::var("CHURNFS_MINIO_BUCKET").unwrap_or_else(|_| "churnfs-test".into());
     let store: Arc<dyn ObjectStore> = Arc::new(
         AmazonS3Builder::new()
             .with_endpoint(&endpoint)
@@ -66,7 +66,7 @@ fn setup(test: &str) -> Option<(Arc<dyn ObjectStore>, String, Runtime)> {
                 Ok(_) => "probe key unexpectedly exists".to_string(),
                 Err(e) => e.to_string(),
             };
-            if std::env::var("COWNFS_MINIO_REQUIRED").is_ok() {
+            if std::env::var("CHURNFS_MINIO_REQUIRED").is_ok() {
                 panic!("object store required but unusable at {endpoint} bucket {bucket}: {why}");
             }
             eprintln!("SKIP {test}: object store unusable at {endpoint} bucket {bucket}: {why}");

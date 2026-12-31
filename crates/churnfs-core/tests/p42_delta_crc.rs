@@ -1,15 +1,15 @@
 //! B2: delta CRC — corrupt delta is ignored, base is used.
 
-use cownfs_core::block::{BlockDevice, FileDevice};
-use cownfs_core::engine::{Fs, ROOT_INO};
-use cownfs_core::{superblock, BLOCK_SIZE};
+use churnfs_core::block::{BlockDevice, FileDevice};
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::{superblock, BLOCK_SIZE};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static CTR: AtomicU64 = AtomicU64::new(0);
 
 fn test_image() -> std::path::PathBuf {
     let n = CTR.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-deltacrc-{n}.img"));
+    let img = std::env::temp_dir().join(format!("churnfs-deltacrc-{n}.img"));
     let _ = std::fs::remove_file(&img);
     // Larger image so the 10% dirty-word threshold doesn't trigger a checkpoint.
     let mut fs = Fs::format(&img, 16384).unwrap();

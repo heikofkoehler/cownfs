@@ -1,6 +1,6 @@
 //! T_POSIX: POSIX compliance suite, exercised over NFSv4.0.
 //!
-//! cownfs is exported only over NFS (no FUSE/local mount), so POSIX
+//! churnfs is exported only over NFS (no FUSE/local mount), so POSIX
 //! conformance is tested the way a POSIX client sees it: a client-side
 //! path resolver — mirroring the Linux kernel NFS client — turns POSIX
 //! paths into NFS compounds, and each test asserts POSIX-specified
@@ -15,9 +15,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4::*;
 use common::{establish_client, spawn_server, NfsClient, Ops, Reply};
-use cownfs_core::engine::ROOT_INO;
-use cownfs_nfs::nfs4::*;
 use std::collections::VecDeque;
 
 // ---------------------------------------------------------------------------

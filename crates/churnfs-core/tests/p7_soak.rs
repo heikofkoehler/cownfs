@@ -1,14 +1,14 @@
 //! P7 gate: soak test — long-running create/write/rename/delete/snapshot
 //! workload leaves a clean image.
 //!
-//! Iteration count is controlled by `COWNFS_SOAK_ITERS` (default 500).
+//! Iteration count is controlled by `CHURNFS_SOAK_ITERS` (default 500).
 //! The multi-hour gate is satisfied by running with a high count;
 //! CI uses the default for a bounded smoke.
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 
 fn iters() -> usize {
-    std::env::var("COWNFS_SOAK_ITERS")
+    std::env::var("CHURNFS_SOAK_ITERS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(500)
@@ -18,7 +18,7 @@ fn iters() -> usize {
 fn p7_soak() {
     let n = iters();
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-p7-soak-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-p7-soak-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
 
     let mut fs = Fs::format(&img, 65536).unwrap();

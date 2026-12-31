@@ -1,4 +1,4 @@
-//! cownfs-fsck: validate superblock slots, walk all four trees
+//! churnfs-fsck: validate superblock slots, walk all four trees
 //! (checksums, key order, link resolvability), and reconcile every
 //! reachable block against the active bitmap area (exit 1 on any error).
 //!
@@ -8,14 +8,15 @@
 
 use std::path::PathBuf;
 
-use cownfs_core::block::FileDevice;
-use cownfs_core::superblock;
+use churnfs_core::block::FileDevice;
+use churnfs_core::superblock;
 
 fn hex_uuid(uuid: &[u8; 16]) -> String {
     uuid.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn main() {
+    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = std::env::args().collect();
     let mut reclaim = false;
     let mut image = None;
@@ -38,10 +39,10 @@ fn main() {
         }
     }
     let image = image.unwrap_or_else(|| {
-        eprintln!("usage: cownfs-fsck [--reclaim] IMAGE | cownfs-fsck [--generation N] s3://BUCKET/[ROOT/]VOLUME");
+        eprintln!("usage: churnfs-fsck [--reclaim] IMAGE | churnfs-fsck [--generation N] s3://BUCKET/[ROOT/]VOLUME");
         std::process::exit(2);
     });
-    if cownfs_object::VolumeUri::is_volume_uri(&image) {
+    if churnfs_object::VolumeUri::is_volume_uri(&image) {
         if reclaim {
             eprintln!("--reclaim is not supported for object volumes");
             std::process::exit(2);
@@ -81,7 +82,7 @@ fn main() {
     println!("active slot: {slot}, generation {}", sb.generation);
 
     drop(dev);
-    match cownfs_core::engine::Fs::open(&path) {
+    match churnfs_core::engine::Fs::open(&path) {
         Ok(mut fs) => {
             if reclaim {
                 match fs.reclaim_unreachable() {
@@ -124,21 +125,21 @@ fn main() {
 
 /// Check an object volume; returns the exit code.
 fn check_volume(uri: &str, generation: Option<u64>) -> i32 {
-    let parsed = match cownfs_object::VolumeUri::parse(uri) {
+    let parsed = match churnfs_object::VolumeUri::parse(uri) {
         Ok(u) => u,
         Err(e) => {
             eprintln!("{e}");
             return 2;
         }
     };
-    let bucket = match cownfs_object::uri::connect(&parsed) {
+    let bucket = match churnfs_object::uri::connect(&parsed) {
         Ok(b) => b,
         Err(e) => {
             println!("CONNECT FAILED: {e}");
             return 1;
         }
     };
-    let (fs, m) = match cownfs_object::open_volume_read_only(
+    let (fs, m) = match churnfs_object::open_volume_read_only(
         bucket.clone(),
         &parsed.root,
         &parsed.volume,
@@ -166,7 +167,7 @@ fn check_volume(uri: &str, generation: Option<u64>) -> i32 {
         m.dead_segments.len(),
         m.gc_intent.keys.len(),
     );
-    let keys = cownfs_object::VolumeKeys::new(&parsed.root, &parsed.volume).expect("parsed");
+    let keys = churnfs_object::VolumeKeys::new(&parsed.root, &parsed.volume).expect("parsed");
     let mut healthy = true;
     // The log: retained generations are contiguous, each names its own
     // generation, epochs never decrease (one manifest per generation is
@@ -178,7 +179,7 @@ fn check_volume(uri: &str, generation: Option<u64>) -> i32 {
             healthy = false;
         }
     }
-    match cownfs_object::gc::audit_segments(bucket.as_ref(), &keys, &m) {
+    match churnfs_object::gc::audit_segments(bucket.as_ref(), &keys, &m) {
         Ok(a) => {
             println!(
                 "segments: objects={} live={} pending_gc={} unreferenced={}",
@@ -218,10 +219,10 @@ fn check_volume(uri: &str, generation: Option<u64>) -> i32 {
 
 /// Walk the retained manifests of a volume.
 fn check_log(
-    bucket: &std::sync::Arc<dyn cownfs_object::Bucket>,
-    keys: &cownfs_object::VolumeKeys,
+    bucket: &std::sync::Arc<dyn churnfs_object::Bucket>,
+    keys: &churnfs_object::VolumeKeys,
 ) -> Result<String, String> {
-    let log = cownfs_object::ManifestLog::in_bucket(bucket.clone(), keys);
+    let log = churnfs_object::ManifestLog::in_bucket(bucket.clone(), keys);
     let gens = log.generations(0).map_err(|e| e.to_string())?;
     let (Some(&first), Some(&last)) = (gens.first(), gens.last()) else {
         return Err("no manifests".into());

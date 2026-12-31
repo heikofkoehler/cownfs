@@ -1,18 +1,18 @@
 //! Stress test: large randomized create/write/truncate/rename/link/unlink/
 //! snapshot workload against a byte-exact in-memory shadow model.
 //!
-//! Iteration count is controlled by `COWNFS_STRESS_ITERS` (default 20000).
+//! Iteration count is controlled by `CHURNFS_STRESS_ITERS` (default 20000).
 //! Commits happen at random intervals; every 5000 ops the image is
 //! reopened and `check()` must pass. At the end every surviving file is
 //! verified byte-for-byte against the shadow model and `check()` must be
 //! clean. Snapshot isolation is verified: data read through a snapshot
 //! must equal the pre-snapshot shadow even after the live file changes.
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 use std::collections::HashMap;
 
 fn iters() -> usize {
-    std::env::var("COWNFS_STRESS_ITERS")
+    std::env::var("CHURNFS_STRESS_ITERS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(20_000)
@@ -50,7 +50,7 @@ fn stress_shadow_model() {
     let n = iters();
     println!("stress: {n} ops");
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-stress-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-stress-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
 
     let mut rng = Rng(0xfeedfacecafebeef);

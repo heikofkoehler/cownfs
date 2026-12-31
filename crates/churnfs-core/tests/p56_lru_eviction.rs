@@ -4,7 +4,7 @@
 //! eviction keeps the cache bounded, and that evicted nodes can be
 //! re-read from disk with intact data.
 
-use cownfs_core::engine::Fs;
+use churnfs_core::engine::Fs;
 use std::path::PathBuf;
 use std::sync::{Barrier, RwLock};
 
@@ -18,7 +18,7 @@ fn test_image(name: &str) -> PathBuf {
 /// the B-tree nodes become clean (flushable/evictable).
 #[test]
 fn lru_eviction_bounds_cache_and_reread_works() {
-    let img = test_image("cownfs-p56-lru.img");
+    let img = test_image("churnfs-p56-lru.img");
     // 20k blocks; each file is tiny (1 block data + inode + dirent).
     // 12k files => well over 10k nodes across the arenas.
     const NFILES: usize = 12_000;
@@ -80,7 +80,7 @@ fn lru_eviction_bounds_cache_and_reread_works() {
 /// node another one has just loaded. Every reader must still get its node.
 #[test]
 fn readers_keep_their_nodes_while_others_evict() {
-    let img = test_image(&format!("cownfs-p56-race-{}.img", std::process::id()));
+    let img = test_image(&format!("churnfs-p56-race-{}.img", std::process::id()));
     let mut fs = Fs::format(&img, 16384).unwrap();
     let name = |i: usize| format!("f{i:03}");
     // The uid tells the inodes apart.

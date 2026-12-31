@@ -6,9 +6,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::nfs4::*;
 use common::{establish_client, spawn_read_only_server, NfsClient, Ops};
-use cownfs_core::engine::ROOT_INO;
-use cownfs_nfs::nfs4::*;
 
 #[test]
 fn read_only_rejects_mutations() {

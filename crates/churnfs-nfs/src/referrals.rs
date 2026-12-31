@@ -91,7 +91,7 @@ mod tests {
     #[test]
     fn parse_referral_config() {
         let dir = std::env::temp_dir();
-        let p = dir.join(format!("cownfs-referral-{}.conf", std::process::id()));
+        let p = dir.join(format!("churnfs-referral-{}.conf", std::process::id()));
         let mut f = std::fs::File::create(&p).unwrap();
         writeln!(f, "# referral config").unwrap();
         writeln!(f, "100 shard0.example.com /data").unwrap();

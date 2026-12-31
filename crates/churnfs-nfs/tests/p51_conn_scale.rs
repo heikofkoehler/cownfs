@@ -3,8 +3,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_nfs::nfs4::*;
 use common::{establish_client, spawn_server, NfsClient, Ops};
-use cownfs_nfs::nfs4::*;
 use std::time::Instant;
 
 #[test]

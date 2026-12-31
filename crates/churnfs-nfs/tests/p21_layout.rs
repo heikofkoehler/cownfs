@@ -4,8 +4,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_nfs::nfs4::*;
 use common::{establish_client, free_port, spawn_layout_server, NfsClient, Ops, Reply};
-use cownfs_nfs::nfs4::*;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -48,7 +48,7 @@ fn establish_session(c: &mut NfsClient) -> [u8; 16] {
 #[test]
 fn layout_write_commit_read() {
     // Start the data server.
-    let dir = std::env::temp_dir().join(format!("cownfs-layout-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("churnfs-layout-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let ds_port = free_port();
     let ds_addr = format!("127.0.0.1:{ds_port}");
@@ -153,7 +153,7 @@ fn layout_write_commit_read() {
 
 #[test]
 fn layoutcommit_bad_checksum_rejected() {
-    let dir = std::env::temp_dir().join(format!("cownfs-layout2-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("churnfs-layout2-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let ds_port = free_port();
     let ds_addr = format!("127.0.0.1:{ds_port}");
@@ -215,7 +215,7 @@ fn layoutcommit_bad_checksum_rejected() {
 
 #[test]
 fn layout_recall_on_remove_rejects_commit() {
-    let dir = std::env::temp_dir().join(format!("cownfs-layout3-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("churnfs-layout3-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let ds_port = free_port();
     let ds_addr = format!("127.0.0.1:{ds_port}");

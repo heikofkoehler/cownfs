@@ -12,13 +12,13 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};
 
-use common::on_each_store;
-use cownfs_core::engine::{Fs, FsError, ROOT_INO};
-use cownfs_object::manifest::ManifestLog;
-use cownfs_object::{
+use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::manifest::ManifestLog;
+use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, CreateError, MemObjectStore,
     VolumeKeys,
 };
+use common::on_each_store;
 
 const SIZE: u64 = 1 << 20; // logical blocks (4 GiB)
 
@@ -93,7 +93,7 @@ fn volume_lifecycle_on_each_store() {
         // bucket has no overwrite; a collision would have failed).
         let keys = VolumeKeys::new(root, "vol-a").unwrap();
         let log = ManifestLog::in_bucket(bucket(), &keys);
-        let mut prev: Option<cownfs_object::Manifest> = None;
+        let mut prev: Option<churnfs_object::Manifest> = None;
         for g in 1..=m.generation {
             let cur = log.get(g).unwrap().expect("every generation present");
             if let Some(p) = &prev {

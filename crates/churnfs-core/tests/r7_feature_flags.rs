@@ -9,13 +9,13 @@
 
 use std::path::PathBuf;
 
-use cownfs_core::block::{BlockDevice, FileDevice};
-use cownfs_core::engine::{Fs, FsError, ROOT_INO};
-use cownfs_core::superblock;
+use churnfs_core::block::{BlockDevice, FileDevice};
+use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_core::superblock;
 
 fn tmp_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
-        "cownfs-r7-{tag}-{}-{}.img",
+        "churnfs-r7-{tag}-{}-{}.img",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -150,7 +150,7 @@ fn r7_flags_persist_across_commit() {
 /// R7.6: legacy 256-byte headers (pre-R7 images) still decode, flags=0.
 #[test]
 fn r7_legacy_header_still_opens() {
-    use cownfs_core::checksum::checksum;
+    use churnfs_core::checksum::checksum;
 
     let img = tmp_path("legacy");
     let _ = std::fs::remove_file(&img);

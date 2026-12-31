@@ -8,12 +8,12 @@
 //! and reallocated with a new generation, causing "stale NodeId generation"
 //! Corrupt errors.
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 use std::sync::{Arc, Barrier};
 
 fn test_fs(blocks: u64) -> (Fs, std::path::PathBuf) {
     let path = std::env::temp_dir().join(format!(
-        "cownfs-stale-{}-{}.img",
+        "churnfs-stale-{}-{}.img",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -51,7 +51,7 @@ fn stale_gen_concurrent_truncate() {
                     // Truncate via setattr (like the NFS test).
                     fs.setattr(
                         ino,
-                        &cownfs_core::engine::SetAttrs {
+                        &churnfs_core::engine::SetAttrs {
                             size: Some(512),
                             ..Default::default()
                         },

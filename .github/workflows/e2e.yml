@@ -1,6 +1,6 @@
 name: Compose e2e (kernel NFS clients)
 
-# Runs e2e/run.sh: cownfs servers in containers, mounted by the runner's
+# Runs e2e/run.sh: churnfs servers in containers, mounted by the runner's
 # kernel NFSv4.0 client. Nightly and by hand; not a required PR check yet.
 
 on:

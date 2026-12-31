@@ -1,13 +1,13 @@
 //! At most one commit is in flight between its phases (stage, write,
 //! finish), and it commits exactly what was staged. Object volumes; the
-//! image twin is cownfs-core/tests/txg_race.rs.
+//! image twin is churnfs-core/tests/txg_race.rs.
 //!
 //! What a crash would leave is checked with a read-only open of the store.
 
 use std::sync::{Arc, RwLock};
 
-use cownfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
-use cownfs_object::{
+use churnfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
+use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, GcPolicy, MemObjectStore,
     ObjectVolume,
 };

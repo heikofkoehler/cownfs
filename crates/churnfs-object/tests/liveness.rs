@@ -10,9 +10,9 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cownfs_core::engine::{FsError, ROOT_INO};
-use cownfs_object::liveness::{acquire_volume, Free, LivenessPolicy, NodeLease};
-use cownfs_object::{create_volume, open_volume, Bucket, FaultBucket, MemObjectStore};
+use churnfs_core::engine::{FsError, ROOT_INO};
+use churnfs_object::liveness::{acquire_volume, Free, LivenessPolicy, NodeLease};
+use churnfs_object::{create_volume, open_volume, Bucket, FaultBucket, MemObjectStore};
 
 const SIZE: u64 = 1 << 20;
 
@@ -208,9 +208,9 @@ fn two_takers_one_wins() {
         rx.recv_timeout(policy().takeover_wait() * 3).is_err(),
         "both took over"
     );
-    let head = cownfs_object::ManifestLog::in_bucket(
+    let head = churnfs_object::ManifestLog::in_bucket(
         store.clone(),
-        &cownfs_object::VolumeKeys::new("r", "v").unwrap(),
+        &churnfs_object::VolumeKeys::new("r", "v").unwrap(),
     )
     .head(0)
     .unwrap()

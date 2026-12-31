@@ -5,11 +5,11 @@
 //! - Random reads return correct data
 //! - Readahead state is tracked per-inode
 
-use cownfs_core::engine::Fs;
+use churnfs_core::engine::Fs;
 
 fn test_image(name: &str) -> std::path::PathBuf {
     let img = std::env::temp_dir().join(format!(
-        "cownfs-readahead-{name}-{}.img",
+        "churnfs-readahead-{name}-{}.img",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&img);

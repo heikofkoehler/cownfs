@@ -1,6 +1,6 @@
 //! D1: audit log format test.
 
-use cownfs_nfs::log::format_audit;
+use churnfs_nfs::log::format_audit;
 
 #[test]
 fn audit_log_is_valid_json() {

@@ -27,7 +27,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "cownfs-core"
+name = "churnfs-core"
 version = "0.1.0"
 dependencies = [
  "crc",
@@ -36,19 +36,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "cownfs-fuzz"
+name = "churnfs-fuzz"
 version = "0.0.0"
 dependencies = [
- "cownfs-core",
- "cownfs-nfs",
+ "churnfs-core",
+ "churnfs-nfs",
  "libfuzzer-sys",
 ]
 
 [[package]]
-name = "cownfs-nfs"
+name = "churnfs-nfs"
 version = "0.1.0"
 dependencies = [
- "cownfs-core",
+ "churnfs-core",
  "signal-hook",
 ]
 

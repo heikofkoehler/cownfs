@@ -1,23 +1,23 @@
-//! cownfs-snapshot: manage filesystem snapshots.
+//! churnfs-snapshot: manage filesystem snapshots.
 //!
-//!   cownfs-snapshot create <image> <name>   - create a snapshot
-//!   cownfs-snapshot list <image>            - list snapshots
-//!   cownfs-snapshot delete <image> <id>     - delete a snapshot
-//!   cownfs-snapshot info <image> <id>       - show snapshot details
+//!   churnfs-snapshot create <image> <name>   - create a snapshot
+//!   churnfs-snapshot list <image>            - list snapshots
+//!   churnfs-snapshot delete <image> <id>     - delete a snapshot
+//!   churnfs-snapshot info <image> <id>       - show snapshot details
 //!
 //! Snapshots are cheap CoW root copies. They pin data blocks until deleted.
 
 use std::env;
 use std::path::Path;
 
-use cownfs_core::engine::Fs;
+use churnfs_core::engine::Fs;
 
 fn usage() -> ! {
     eprintln!("usage:");
-    eprintln!("  cownfs-snapshot create <image> <name>");
-    eprintln!("  cownfs-snapshot list <image>");
-    eprintln!("  cownfs-snapshot delete <image> <id>");
-    eprintln!("  cownfs-snapshot info <image> <id>");
+    eprintln!("  churnfs-snapshot create <image> <name>");
+    eprintln!("  churnfs-snapshot list <image>");
+    eprintln!("  churnfs-snapshot delete <image> <id>");
+    eprintln!("  churnfs-snapshot info <image> <id>");
     std::process::exit(1);
 }
 
@@ -71,6 +71,7 @@ fn do_info(image: &Path, id: u64) -> Result<(), String> {
 }
 
 fn main() {
+    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         usage();

@@ -3,7 +3,7 @@
 #[path = "common/port.rs"]
 mod port;
 
-use cownfs_core::engine::Fs;
+use churnfs_core::engine::Fs;
 use port::free_port;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -13,13 +13,13 @@ fn server_bin() -> std::path::PathBuf {
 }
 
 fn mkfs_bin() -> std::path::PathBuf {
-    workspace_bin("cownfs-mkfs")
+    workspace_bin("churnfs-mkfs")
 }
 
 #[test]
 fn lease_renewal_keeps_lease_alive() {
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-lease-renew-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-lease-renew-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
 
     // Format.
@@ -80,7 +80,7 @@ fn lease_renewal_keeps_lease_alive() {
     // must then wait out the post-expiry grace (LEASE_GRACE_SECS). Wait
     // for both, then verify another node can acquire.
     std::thread::sleep(Duration::from_secs(
-        5 + cownfs_core::lease::LEASE_GRACE_SECS + 1,
+        5 + churnfs_core::lease::LEASE_GRACE_SECS + 1,
     ));
     let mut fs = Fs::open(&img).unwrap();
     assert!(

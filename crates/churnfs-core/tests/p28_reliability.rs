@@ -1,6 +1,6 @@
 //! Reliability: lease races, checksum on snapshots, backup corruption.
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -8,7 +8,7 @@ use std::thread;
 fn lease_concurrent_acquire() {
     // Two threads racing to acquire: exactly one wins.
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-lease-race-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-lease-race-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     Fs::format(&img, 256).unwrap();
 
@@ -22,7 +22,7 @@ fn lease_concurrent_acquire() {
             // FsError::Locked, which counts as "did not win" (not a failure).
             let mut fs = match Fs::open(&img) {
                 Ok(fs) => fs,
-                Err(cownfs_core::engine::FsError::Locked(_)) => return,
+                Err(churnfs_core::engine::FsError::Locked(_)) => return,
                 Err(e) => panic!("unexpected open error: {e:?}"),
             };
             let won = fs.lease_acquire(&format!("node{i}"), 60).unwrap();
@@ -43,7 +43,7 @@ fn lease_concurrent_acquire() {
 fn checksum_verified_on_snapshot_read() {
     // Checksums are verified even when reading from snapshots.
     let dir = std::env::temp_dir();
-    let img = dir.join(format!("cownfs-cksum-snap-{}.img", std::process::id()));
+    let img = dir.join(format!("churnfs-cksum-snap-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
 
     let mut fs = Fs::format(&img, 256).unwrap();
@@ -91,7 +91,7 @@ fn backup_verify_detects_corruption() {
     fs.commit().unwrap();
     drop(fs);
 
-    // cownfs-backup is built by the cownfs-nfs package.
+    // churnfs-backup is built by the churnfs-nfs package.
     let bin = workspace_bin("churnfs-backup");
 
     let out = Command::new(&bin)

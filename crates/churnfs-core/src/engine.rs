@@ -1,4 +1,4 @@
-//! The cownfs filesystem engine: inodes, directories, and extents on top of
+//! The churnfs filesystem engine: inodes, directories, and extents on top of
 //! four copy-on-write B-trees, with transactional commit via the ping-pong
 //! superblock.
 //!
@@ -694,9 +694,9 @@ impl Fs {
         if read_only {
             return Ok(None);
         }
-        // Test escape hatch: COWNFS_SKIP_LOCK=1 bypasses the exclusive lock.
+        // Test escape hatch: CHURNFS_SKIP_LOCK=1 bypasses the exclusive lock.
         // Used by r6_lease tests that simulate cross-host races with threads.
-        if std::env::var("COWNFS_SKIP_LOCK").is_ok() {
+        if std::env::var("CHURNFS_SKIP_LOCK").is_ok() {
             return Ok(None);
         }
         let lock_path = {
@@ -737,7 +737,7 @@ impl Fs {
 
     /// Compute and write CRC32C for each bitmap block.
     /// Sidecar layout: [8-byte magic][4-byte CRC per block][padding].
-    /// Public for use by cownfs-backup restore-inc.
+    /// Public for use by churnfs-backup restore-inc.
     pub fn write_bitmap_crcs(
         dev: &dyn BlockDevice,
         bblocks: u64,
@@ -1773,7 +1773,7 @@ impl Fs {
     // -- object volumes (plan step 1d) ---------------------------------------
 
     /// Format a new object volume on `dev`, a device whose first block
-    /// is 0 (see `cownfs_object::SegmentDevice`). Commits generation 1
+    /// is 0 (see `churnfs_object::SegmentDevice`). Commits generation 1
     /// through `sink`, which creates the volume.
     pub fn format_volume(
         dev: Arc<dyn BlockDevice>,
@@ -2483,7 +2483,7 @@ impl Fs {
     /// Promote a read-only Fs to writable (standby failover, §4.3 step 4).
     /// Acquires the exclusive open lock (fails if the primary still holds
     /// it) and clears the read-only flag. The caller must ensure the
-    /// underlying image is up to date (via cownfs-replicate).
+    /// underlying image is up to date (via churnfs-replicate).
     pub fn promote(&mut self) -> Result<(), FsError> {
         self.not_volume("promote")?;
         if !self.read_only {
@@ -4529,7 +4529,7 @@ mod tests {
         // microseconds, so parallel tests could pick the same name.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "cownfs-engine-test-{}-{}-{}.img",
+            "churnfs-engine-test-{}-{}-{}.img",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

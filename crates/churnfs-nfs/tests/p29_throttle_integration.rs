@@ -3,7 +3,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use cownfs_nfs::throttle::{Throttle, ThrottleConfig};
+use churnfs_nfs::throttle::{Throttle, ThrottleConfig};
 
 #[test]
 fn throttled_client_gets_delay() {
@@ -14,8 +14,8 @@ fn throttled_client_gets_delay() {
         ..Default::default()
     });
     // Instead, verify the error code mapping exists.
-    assert_eq!(cownfs_nfs::nfs4::NFS4ERR_DELAY, 10008);
-    assert_eq!(cownfs_nfs::nfs4::NFS4ERR_RESOURCE, 10018);
+    assert_eq!(churnfs_nfs::nfs4::NFS4ERR_DELAY, 10008);
+    assert_eq!(churnfs_nfs::nfs4::NFS4ERR_RESOURCE, 10018);
 }
 
 #[test]

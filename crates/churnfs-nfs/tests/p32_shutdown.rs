@@ -14,11 +14,11 @@ fn server_bin() -> std::path::PathBuf {
 }
 
 fn mkfs_bin() -> std::path::PathBuf {
-    workspace_bin("cownfs-mkfs")
+    workspace_bin("churnfs-mkfs")
 }
 
 fn fsck_bin() -> std::path::PathBuf {
-    workspace_bin("cownfs-fsck")
+    workspace_bin("churnfs-fsck")
 }
 
 struct TestServer {
@@ -32,7 +32,7 @@ struct TestServer {
 impl TestServer {
     fn start() -> Self {
         let dir = std::env::temp_dir();
-        let img = dir.join(format!("cownfs-shutdown-{}.img", std::process::id()));
+        let img = dir.join(format!("churnfs-shutdown-{}.img", std::process::id()));
         let _ = std::fs::remove_file(&img);
 
         // Format.

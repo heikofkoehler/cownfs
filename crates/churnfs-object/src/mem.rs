@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};
 
-use cownfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
-use cownfs_core::{Block, BLOCK_SIZE};
+use churnfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
+use churnfs_core::{Block, BLOCK_SIZE};
 
 use crate::block_key;
 use crate::bucket::{under_dir, Bucket, CreateError};

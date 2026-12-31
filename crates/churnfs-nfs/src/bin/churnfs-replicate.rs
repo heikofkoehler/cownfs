@@ -1,8 +1,8 @@
-//! cownfs-replicate: ship snapshots from a primary to a read replica.
+//! churnfs-replicate: ship snapshots from a primary to a read replica.
 //!
 //! Usage:
-//!   cownfs-replicate send <primary-image> <replica-addr> [--state <file>]
-//!   cownfs-replicate receive <replica-image> [listen-addr]
+//!   churnfs-replicate send <primary-image> <replica-addr> [--state <file>]
+//!   churnfs-replicate receive <replica-image> [listen-addr]
 //!
 //! The sender diffs the primary's current roots against the last-replicated
 //! roots (stored in the state file), reads the changed 4KiB blocks, and
@@ -16,10 +16,10 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 
-use cownfs_core::block::{BlockDevice, FileDevice};
-use cownfs_core::engine::{Fs, FsRoots};
-use cownfs_core::superblock::{self, SLOT_BLOCKS};
-use cownfs_core::{Block, BLOCK_SIZE};
+use churnfs_core::block::{BlockDevice, FileDevice};
+use churnfs_core::engine::{Fs, FsRoots};
+use churnfs_core::superblock::{self, SLOT_BLOCKS};
+use churnfs_core::{Block, BLOCK_SIZE};
 
 const MAGIC: u32 = 0x434F_5752; // "COWR"
 const VERSION: u32 = 1;
@@ -69,10 +69,10 @@ fn read_roots(r: &mut TcpStream) -> std::io::Result<(FsRoots, u64, [u8; 16])> {
     r.read_exact(&mut uuid)?;
     Ok((
         FsRoots {
-            inode: cownfs_core::btree::NodeId { idx: ib, gen: ig },
-            dir: cownfs_core::btree::NodeId { idx: db, gen: dg },
-            extent: cownfs_core::btree::NodeId { idx: eb, gen: eg },
-            snap: cownfs_core::btree::NodeId { idx: sb, gen: sg },
+            inode: churnfs_core::btree::NodeId { idx: ib, gen: ig },
+            dir: churnfs_core::btree::NodeId { idx: db, gen: dg },
+            extent: churnfs_core::btree::NodeId { idx: eb, gen: eg },
+            snap: churnfs_core::btree::NodeId { idx: sb, gen: sg },
         },
         generation,
         uuid,
@@ -131,10 +131,10 @@ fn load_state(path: &Path) -> Option<(FsRoots, u64, [u8; 16])> {
     uuid.copy_from_slice(&data[off..off + 16]);
     Some((
         FsRoots {
-            inode: cownfs_core::btree::NodeId { idx: ib, gen: ig },
-            dir: cownfs_core::btree::NodeId { idx: db, gen: dg },
-            extent: cownfs_core::btree::NodeId { idx: eb, gen: eg },
-            snap: cownfs_core::btree::NodeId { idx: sb, gen: sg },
+            inode: churnfs_core::btree::NodeId { idx: ib, gen: ig },
+            dir: churnfs_core::btree::NodeId { idx: db, gen: dg },
+            extent: churnfs_core::btree::NodeId { idx: eb, gen: eg },
+            snap: churnfs_core::btree::NodeId { idx: sb, gen: sg },
         },
         generation,
         uuid,
@@ -232,7 +232,7 @@ fn do_send(
     // must get the updated CRCs, otherwise the replica's bitmap verification
     // fails with "bitmap CRC mismatch" (p53 feature).
     {
-        use cownfs_core::superblock::bitmap_crc_blocks;
+        use churnfs_core::superblock::bitmap_crc_blocks;
         let cb = bitmap_crc_blocks(bitmap_blocks);
         // Sidecar layout (engine.rs): sidecar_start = bitmap_start +
         // 2*bblocks + slot*cb, where slot == active_slot for the active area.
@@ -328,7 +328,7 @@ fn verify_node_checksum(blk: &Block) -> bool {
     let stored = u64::from_le_bytes(blk[16..24].try_into().unwrap_or([0; 8]));
     let mut tmp = *blk;
     tmp[16..24].copy_from_slice(&[0u8; 8]);
-    cownfs_core::checksum::checksum(&tmp) == stored
+    churnfs_core::checksum::checksum(&tmp) == stored
 }
 
 fn do_receive(image: &Path, listen_addr: &str) -> Result<(), String> {
@@ -552,6 +552,7 @@ fn do_status(state_file: Option<&str>, primary: &Path) -> Result<(), String> {
 }
 
 fn main() {
+    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(|s| s.as_str()) {
         Some("send") => {
@@ -569,7 +570,7 @@ fn main() {
             }
             if primary.is_empty() || addr.is_empty() {
                 eprintln!(
-                    "usage: cownfs-replicate send <primary-image> <replica-addr> [--state <file>]"
+                    "usage: churnfs-replicate send <primary-image> <replica-addr> [--state <file>]"
                 );
                 std::process::exit(1);
             }
@@ -582,7 +583,7 @@ fn main() {
                 .cloned()
                 .unwrap_or_else(|| "127.0.0.1:2050".into());
             if image.is_empty() {
-                eprintln!("usage: cownfs-replicate receive <replica-image> [listen-addr]");
+                eprintln!("usage: churnfs-replicate receive <replica-image> [listen-addr]");
                 std::process::exit(1);
             }
             do_receive(Path::new(&image), &addr)
@@ -607,7 +608,7 @@ fn main() {
                 }
             }
             if primary.is_empty() || addr.is_empty() {
-                eprintln!("usage: cownfs-replicate drive <primary-image> <replica-addr> [--state <file>] [--interval <secs>]");
+                eprintln!("usage: churnfs-replicate drive <primary-image> <replica-addr> [--state <file>] [--interval <secs>]");
                 std::process::exit(1);
             }
             do_drive(Path::new(&primary), &addr, state.as_deref(), interval)
@@ -625,17 +626,17 @@ fn main() {
                 }
             }
             if primary.is_empty() {
-                eprintln!("usage: cownfs-replicate status <primary-image> [--state <file>]");
+                eprintln!("usage: churnfs-replicate status <primary-image> [--state <file>]");
                 std::process::exit(1);
             }
             do_status(state.as_deref(), Path::new(&primary))
         }
         _ => {
             eprintln!("usage:");
-            eprintln!("  cownfs-replicate send <primary-image> <replica-addr> [--state <file>]");
-            eprintln!("  cownfs-replicate receive <replica-image> [listen-addr]");
-            eprintln!("  cownfs-replicate drive <primary-image> <replica-addr> [--state <file>] [--interval <secs>]");
-            eprintln!("  cownfs-replicate status <primary-image> [--state <file>]");
+            eprintln!("  churnfs-replicate send <primary-image> <replica-addr> [--state <file>]");
+            eprintln!("  churnfs-replicate receive <replica-image> [listen-addr]");
+            eprintln!("  churnfs-replicate drive <primary-image> <replica-addr> [--state <file>] [--interval <secs>]");
+            eprintln!("  churnfs-replicate status <primary-image> [--state <file>]");
             std::process::exit(1);
         }
     };

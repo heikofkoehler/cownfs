@@ -4,16 +4,16 @@ use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
-use cownfs_core::bitmap::Bitmap;
-use cownfs_core::block::{BlockDevice, FileDevice};
-use cownfs_core::superblock;
-use cownfs_core::BLOCK_SIZE;
+use churnfs_core::bitmap::Bitmap;
+use churnfs_core::block::{BlockDevice, FileDevice};
+use churnfs_core::superblock;
+use churnfs_core::BLOCK_SIZE;
 
 static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn tmp_image(blocks: u64) -> (PathBuf, FileDevice) {
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let path = std::env::temp_dir().join(format!("cownfs-p0-{}-{}.img", std::process::id(), n));
+    let path = std::env::temp_dir().join(format!("churnfs-p0-{}-{}.img", std::process::id(), n));
     let dev = FileDevice::create(&path, blocks).expect("create image");
     (path, dev)
 }
@@ -159,11 +159,11 @@ fn format_reserves_dual_bitmap_areas() {
     assert_eq!(sb.bitmap_area, 0);
     assert_eq!(sb.bitmap_area_start(), sb.bitmap_start);
     // Both bitmap areas sit inside the reserved region: slots + 2 areas.
-    let bblocks = cownfs_core::bitmap::blocks_needed(1024);
+    let bblocks = churnfs_core::bitmap::blocks_needed(1024);
     assert_eq!(sb.bitmap_blocks, bblocks);
     assert_eq!(sb.bitmap_start, 2);
     // Area 0's bitmap marks slots and both areas allocated.
-    let map0 = cownfs_core::store::read_bitmap(&dev, 1024, 2, bblocks).unwrap();
+    let map0 = churnfs_core::store::read_bitmap(&dev, 1024, 2, bblocks).unwrap();
     for b in 0..2 + 2 * bblocks {
         assert!(map0.test(b), "reserved bit {b} not set in area 0");
     }

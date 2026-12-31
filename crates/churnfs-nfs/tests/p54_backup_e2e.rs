@@ -1,9 +1,9 @@
 //! P0.5 / B5: End-to-end backup/restore test.
 //!
 //! Full backup + three incrementals, with content comparison after every
-//! restore stage and an external `cownfs-fsck` run (checked exit status).
+//! restore stage and an external `churnfs-fsck` run (checked exit status).
 
-use cownfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, ROOT_INO};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -12,18 +12,18 @@ fn backup_bin() -> String {
     env!("CARGO_BIN_EXE_churnfs-backup").to_string()
 }
 fn fsck_bin() -> String {
-    // cownfs-fsck lives in a separate package.
-    workspace_bin("cownfs-fsck").to_string_lossy().to_string()
+    // churnfs-fsck lives in a separate package.
+    workspace_bin("churnfs-fsck").to_string_lossy().to_string()
 }
 
 fn run_backup(args: &[&str]) {
     let out = Command::new(backup_bin())
         .args(args)
         .output()
-        .expect("spawn cownfs-backup");
+        .expect("spawn churnfs-backup");
     assert!(
         out.status.success(),
-        "cownfs-backup {args:?} failed: {}",
+        "churnfs-backup {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -32,10 +32,10 @@ fn run_fsck(image: &Path) {
     let out = Command::new(fsck_bin())
         .arg(image)
         .output()
-        .expect("spawn cownfs-fsck");
+        .expect("spawn churnfs-fsck");
     assert!(
         out.status.success(),
-        "cownfs-fsck {} failed: {}",
+        "churnfs-fsck {} failed: {}",
         image.display(),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -66,21 +66,21 @@ fn write_file(fs: &mut Fs, name: &[u8], data: &[u8]) {
 #[test]
 fn backup_e2e_full_plus_three_incrementals() {
     // Ensure the fsck binary is fresh (separate package; cargo test -p
-    // cownfs-nfs does not build it; a stale fsck fails on new formats).
+    // churnfs-nfs does not build it; a stale fsck fails on new formats).
     let build = std::process::Command::new("cargo")
-        .args(["build", "-p", "cownfs-fsck"])
+        .args(["build", "-p", "churnfs-fsck"])
         .status()
-        .expect("cargo build cownfs-fsck");
-    assert!(build.success(), "cargo build -p cownfs-fsck failed");
+        .expect("cargo build churnfs-fsck");
+    assert!(build.success(), "cargo build -p churnfs-fsck failed");
 
     let dir = std::env::temp_dir();
     let pid = std::process::id();
-    let img1 = dir.join(format!("cownfs-bak-e2e-{pid}-src.img"));
-    let img2 = dir.join(format!("cownfs-bak-e2e-{pid}-dst.img"));
-    let full_bak = dir.join(format!("cownfs-bak-e2e-{pid}-full.bak"));
-    let inc1_bak = dir.join(format!("cownfs-bak-e2e-{pid}-inc1.bak"));
-    let inc2_bak = dir.join(format!("cownfs-bak-e2e-{pid}-inc2.bak"));
-    let inc3_bak = dir.join(format!("cownfs-bak-e2e-{pid}-inc3.bak"));
+    let img1 = dir.join(format!("churnfs-bak-e2e-{pid}-src.img"));
+    let img2 = dir.join(format!("churnfs-bak-e2e-{pid}-dst.img"));
+    let full_bak = dir.join(format!("churnfs-bak-e2e-{pid}-full.bak"));
+    let inc1_bak = dir.join(format!("churnfs-bak-e2e-{pid}-inc1.bak"));
+    let inc2_bak = dir.join(format!("churnfs-bak-e2e-{pid}-inc2.bak"));
+    let inc3_bak = dir.join(format!("churnfs-bak-e2e-{pid}-inc3.bak"));
     for p in [&img1, &img2, &full_bak, &inc1_bak, &inc2_bak, &inc3_bak] {
         let _ = std::fs::remove_file(p);
     }
@@ -213,7 +213,7 @@ fn backup_e2e_full_plus_three_incrementals() {
 
     // --- Negative tests: exact-base enforcement. ---
     // 1. Wrong image (different UUID).
-    let img3 = dir.join(format!("cownfs-bak-e2e-{pid}-other.img"));
+    let img3 = dir.join(format!("churnfs-bak-e2e-{pid}-other.img"));
     let _ = std::fs::remove_file(&img3);
     {
         let mut fs = Fs::format(&img3, 4096).expect("format");
@@ -235,7 +235,7 @@ fn backup_e2e_full_plus_three_incrementals() {
     );
 
     // 2. Corrupt backup (flip a byte in the data section).
-    let corrupt_bak = dir.join(format!("cownfs-bak-e2e-{pid}-corrupt.bak"));
+    let corrupt_bak = dir.join(format!("churnfs-bak-e2e-{pid}-corrupt.bak"));
     std::fs::copy(&inc1_bak, &corrupt_bak).expect("copy");
     {
         let mut data = std::fs::read(&corrupt_bak).expect("read");

@@ -14,7 +14,7 @@ use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use cownfs_nfs::server::{serve_metrics_until, Shared};
+use churnfs_nfs::server::{serve_metrics_until, Shared};
 
 /// An admin port served in this process, with a /move handler that counts
 /// its calls.
@@ -264,7 +264,7 @@ impl Drop for Temp {
     }
 }
 
-/// cownfs-server on a fresh image, serving NFS on 0.0.0.0:`port`.
+/// churnfs-server on a fresh image, serving NFS on 0.0.0.0:`port`.
 struct Server {
     port: u16,
     child: Child,
@@ -276,7 +276,7 @@ impl Server {
     fn start(name: &str, args: &[&str]) -> Server {
         let img = Temp::new(name);
         let _ = std::fs::remove_file(&img.0);
-        let mut fs = cownfs_core::engine::Fs::format(&img.0, 1024).expect("format");
+        let mut fs = churnfs_core::engine::Fs::format(&img.0, 1024).expect("format");
         fs.commit().expect("commit");
         drop(fs);
         let port = free_port();
@@ -285,7 +285,7 @@ impl Server {
             .args([img.path(), &format!("0.0.0.0:{port}")])
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn cownfs-server");
+            .expect("spawn churnfs-server");
         let lines = BufReader::new(child.stderr.take().unwrap()).lines();
         let (tx, stderr) = mpsc::channel();
         std::thread::spawn(move || lines.map_while(Result::ok).for_each(|l| drop(tx.send(l))));
@@ -367,7 +367,7 @@ fn bad_token_file_stops_the_start() {
         let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
             .args(args)
             .output()
-            .expect("spawn cownfs-server");
+            .expect("spawn churnfs-server");
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
         assert!(

@@ -8,8 +8,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::{Fs, ROOT_INO};
 use common::{establish_client, free_port, NfsClient, Ops, Reply};
-use cownfs_core::engine::{Fs, ROOT_INO};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -39,8 +39,8 @@ fn kill9(child: &mut Child) {
 fn failover_with_warm_state() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
-    let img = dir.join(format!("cownfs-failover-{pid}.img"));
-    let img_standby = dir.join(format!("cownfs-failover-{pid}-standby.img"));
+    let img = dir.join(format!("churnfs-failover-{pid}.img"));
+    let img_standby = dir.join(format!("churnfs-failover-{pid}-standby.img"));
     let _ = std::fs::remove_file(&img);
     let _ = std::fs::remove_file(&img_standby);
 

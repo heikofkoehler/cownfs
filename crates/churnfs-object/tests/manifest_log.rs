@@ -3,10 +3,10 @@
 //! "Ownership and fencing").
 //!
 //! Every test runs against the in-memory store and, when reachable,
-//! against the S3-compatible store at `COWNFS_MINIO_ENDPOINT` (default
-//! `http://127.0.0.1:9000`), bucket `COWNFS_MINIO_BUCKET` (default
-//! `cownfs-test`). The S3 half skips when no store answers unless
-//! `COWNFS_MINIO_REQUIRED=1`. `e2e/run.sh --object` runs it against
+//! against the S3-compatible store at `CHURNFS_MINIO_ENDPOINT` (default
+//! `http://127.0.0.1:9000`), bucket `CHURNFS_MINIO_BUCKET` (default
+//! `churnfs-test`). The S3 half skips when no store answers unless
+//! `CHURNFS_MINIO_REQUIRED=1`. `e2e/run.sh --object` runs it against
 //! RustFS. Each run uses a unique key root.
 
 mod common;
@@ -14,9 +14,9 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::{Barrier, Mutex};
 
+use churnfs_object::manifest::Manifest;
+use churnfs_object::{CommitError, CreateError, ManifestLog, VolumeKeys};
 use common::on_each_store;
-use cownfs_object::manifest::Manifest;
-use cownfs_object::{CommitError, CreateError, ManifestLog, VolumeKeys};
 
 #[test]
 fn bucket_contract() {

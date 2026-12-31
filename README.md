@@ -226,6 +226,19 @@ Check and maintain an image (server stopped):
 
 ---
 
+### Upgrading from CowNFS
+
+Images, object volumes, backups and replicas need no conversion, and old and
+new programs refuse to write to one image at the same time. What changes for
+an operator:
+
+- The programs are called `churnfs-*` and the metrics `churnfs_*`.
+- `COWNFS_*` variables are called `CHURNFS_*`. A program that finds an old
+  one stops with status 2 and names both.
+- The default etcd prefix is `churnfs` instead of `cownfs`. If the logs are
+  in etcd under the old default, set `CHURNFS_ETCD_PREFIX=cownfs` on every
+  node and for the tools; without it they refuse to start.
+
 ## Testing
 
 ```sh

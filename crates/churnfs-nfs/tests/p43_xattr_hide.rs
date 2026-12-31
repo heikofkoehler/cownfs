@@ -3,16 +3,16 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::Fs;
+use churnfs_nfs::nfs4::*;
 use common::{establish_client, spawn_server_with_quotas, NfsClient, Ops};
-use cownfs_core::engine::Fs;
-use cownfs_nfs::nfs4::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static CTR: AtomicU64 = AtomicU64::new(0);
 
 fn test_image() -> std::path::PathBuf {
     let n = CTR.fetch_add(1, Ordering::SeqCst);
-    let img = std::env::temp_dir().join(format!("cownfs-hide-{n}.img"));
+    let img = std::env::temp_dir().join(format!("churnfs-hide-{n}.img"));
     let _ = std::fs::remove_file(&img);
     let mut fs = Fs::format(&img, 1024).unwrap();
     // Create a file and set an xattr (creates the .xattrs file).

@@ -14,12 +14,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::on_each_store;
-use cownfs_core::engine::{Fs, FsError, ROOT_INO};
-use cownfs_object::{
+use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, CreateError, GcPolicy,
     MemObjectStore, ObjectVolume, VolumeKeys,
 };
+use common::on_each_store;
 
 const SIZE: u64 = 1 << 20;
 const SEG: usize = 512 * 4096;
@@ -41,7 +41,7 @@ fn manifests(bucket: &dyn Bucket, root: &str, vol: &str) -> usize {
 /// No live segment is missing and nothing is unaccounted for.
 fn assert_clean(bucket: &dyn Bucket, root: &str, vol: &str, sink: &ObjectVolume) {
     let keys = VolumeKeys::new(root, vol).unwrap();
-    let a = cownfs_object::gc::audit_segments(bucket, &keys, &sink.last_manifest()).unwrap();
+    let a = churnfs_object::gc::audit_segments(bucket, &keys, &sink.last_manifest()).unwrap();
     assert!(
         a.missing.is_empty(),
         "missing live segments {:?}",

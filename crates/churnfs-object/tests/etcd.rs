@@ -3,30 +3,30 @@
 //! one's own success, trimming leaves a suffix), and a volume whose
 //! manifest log lives in etcd while its segments stay in the store.
 //!
-//! Needs an etcd: `COWNFS_ETCD_TEST=http://host:2379`. Skipped without
-//! one unless `COWNFS_ETCD_REQUIRED=1` (the PR object job and the compose
+//! Needs an etcd: `CHURNFS_ETCD_TEST=http://host:2379`. Skipped without
+//! one unless `CHURNFS_ETCD_REQUIRED=1` (the PR object job and the compose
 //! e2e set both).
 
 use std::sync::{Arc, Barrier};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cownfs_core::engine::ROOT_INO;
-use cownfs_object::{
+use churnfs_core::engine::ROOT_INO;
+use churnfs_object::{
     create_volume, open_volume, set_log_backend, Bucket, CasError, CasLog, EtcdCasLog, EtcdConfig,
     MemObjectStore, VolumeKeys,
 };
 
 fn etcd() -> Option<EtcdConfig> {
-    let required = std::env::var("COWNFS_ETCD_REQUIRED").as_deref() == Ok("1");
-    let Ok(ep) = std::env::var("COWNFS_ETCD_TEST") else {
+    let required = std::env::var("CHURNFS_ETCD_REQUIRED").as_deref() == Ok("1");
+    let Ok(ep) = std::env::var("CHURNFS_ETCD_TEST") else {
         assert!(
             !required,
-            "COWNFS_ETCD_REQUIRED=1 but COWNFS_ETCD_TEST is not set"
+            "CHURNFS_ETCD_REQUIRED=1 but CHURNFS_ETCD_TEST is not set"
         );
-        eprintln!("COWNFS_ETCD_TEST not set: skipping");
+        eprintln!("CHURNFS_ETCD_TEST not set: skipping");
         return None;
     };
-    let cfg = EtcdConfig::from_endpoint(&ep, "cownfs-test").unwrap();
+    let cfg = EtcdConfig::from_endpoint(&ep, "churnfs-test").unwrap();
     // Reachable?
     let probe = EtcdCasLog::new(cfg.clone(), "probe");
     if let Err(e) = probe.get(1) {
@@ -120,7 +120,35 @@ fn etcd_volume_lifecycle() {
         in_bucket.is_empty(),
         "manifest objects in the bucket: {in_bucket:?}"
     );
-    let log = cownfs_object::ManifestLog::in_bucket(bucket, &keys);
+    let log = churnfs_object::ManifestLog::in_bucket(bucket, &keys);
     assert!(log.generations(0).unwrap().len() >= 2);
     set_log_backend(None);
+}
+
+/// Logs under the default prefix from before the rename: refused until one
+/// is under the new prefix too, for the whole etcd and per cluster.
+#[test]
+fn etcd_refuses_logs_under_the_old_prefix() {
+    let Some(mut cfg) = etcd() else { return };
+    let (old, new) = (fresh_dir("old"), fresh_dir("new"));
+    let log = |prefix: &str, dir: &str| {
+        let mut c = cfg.clone();
+        c.prefix = prefix.to_string();
+        EtcdCasLog::new(c, dir)
+    };
+    let (old_a, new_a, new_b) = (log(&old, "a/m"), log(&new, "a/m"), log(&new, "b/m"));
+    cfg.prefix = new.clone();
+
+    cfg.refuse_old_prefix(&old, "a").unwrap();
+    old_a.append(1, b"x").unwrap();
+    let e = cfg.refuse_old_prefix(&old, "a").unwrap_err().to_string();
+    assert!(e.contains(&format!("CHURNFS_ETCD_PREFIX={old} ")), "{e}");
+    assert!(cfg.refuse_old_prefix(&old, "").is_err());
+
+    // Another cluster has moved on; this one's logs are still the old ones.
+    new_b.append(1, b"x").unwrap();
+    assert!(cfg.refuse_old_prefix(&old, "a").is_err());
+    cfg.refuse_old_prefix(&old, "b").unwrap();
+    new_a.append(1, b"x").unwrap();
+    cfg.refuse_old_prefix(&old, "a").unwrap();
 }

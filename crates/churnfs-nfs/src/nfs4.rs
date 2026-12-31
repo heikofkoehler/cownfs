@@ -1375,7 +1375,7 @@ impl AttrValues {
         if requested.wants(FATTR4_CANSETTIME) {
             set(FATTR4_CANSETTIME, &mut |w| w.bool(true));
         }
-        // 16 — CASE_INSENSITIVE: false (cownfs is case-sensitive)
+        // 16 — CASE_INSENSITIVE: false (churnfs is case-sensitive)
         if requested.wants(FATTR4_CASE_INSENSITIVE) {
             set(FATTR4_CASE_INSENSITIVE, &mut |w| w.bool(false));
         }

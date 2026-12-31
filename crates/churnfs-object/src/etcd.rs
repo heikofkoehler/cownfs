@@ -9,7 +9,7 @@
 //!
 //! The client speaks etcd's JSON gateway (`POST /v3/kv/...`) over plain
 //! HTTP/1.1, so it needs no gRPC stack. Which logs use etcd is a process
-//! setting: [`open_log`] returns an etcd log when `COWNFS_ETCD` names an
+//! setting: [`open_log`] returns an etcd log when `CHURNFS_ETCD` names an
 //! endpoint (`http://host:2379`), else an [`ObjectCasLog`].
 
 use std::io::{self, Read, Write};
@@ -28,13 +28,20 @@ use crate::keys::gen_name;
 /// etcd's default request size limit is 1.5 MiB; stay well below it.
 pub const MAX_ENTRY: usize = 1024 * 1024;
 
+/// The key prefix without `CHURNFS_ETCD_PREFIX`.
+pub const DEFAULT_PREFIX: &str = "churnfs";
+
+/// The default prefix when the project was called cownfs. Logs written
+/// then are still there.
+pub const OLD_DEFAULT_PREFIX: &str = "cownfs";
+
 /// Connection settings for an etcd cluster (one endpoint is enough:
 /// any member forwards to the leader).
 #[derive(Clone, Debug)]
 pub struct EtcdConfig {
     /// `host:port` of an etcd member.
     pub addr: String,
-    /// Key prefix for every log (default `cownfs`), so several clusters
+    /// Key prefix for every log (default `churnfs`), so several clusters
     /// can share one etcd.
     pub prefix: String,
     pub timeout: Duration,
@@ -60,16 +67,55 @@ impl EtcdConfig {
         })
     }
 
-    /// `COWNFS_ETCD` (and `COWNFS_ETCD_PREFIX`), if set.
+    /// `CHURNFS_ETCD` (and `CHURNFS_ETCD_PREFIX`), if set.
     pub fn from_env() -> io::Result<Option<Self>> {
-        match std::env::var("COWNFS_ETCD") {
+        match std::env::var("CHURNFS_ETCD") {
             Ok(e) if !e.is_empty() => {
                 let prefix =
-                    std::env::var("COWNFS_ETCD_PREFIX").unwrap_or_else(|_| "cownfs".into());
+                    std::env::var("CHURNFS_ETCD_PREFIX").unwrap_or_else(|_| DEFAULT_PREFIX.into());
                 Self::from_endpoint(&e, &prefix).map(Some)
             }
             _ => Ok(None),
         }
+    }
+
+    /// Refuse (an error) if the logs lie under the prefix `old` and not
+    /// under this one: starting with empty logs would look like an empty
+    /// cluster, and a new volume could overwrite the old one's segments.
+    /// Checked for the whole prefix and for the logs of the cluster `root`
+    /// alone, because several clusters can share an etcd.
+    pub fn refuse_old_prefix(&self, old: &str, root: &str) -> io::Result<()> {
+        for dir in ["", root] {
+            let under = |prefix: &str| match dir {
+                "" => format!("{prefix}/"),
+                _ => format!("{prefix}/{dir}/"),
+            };
+            let (old_dir, new_dir) = (under(old), under(&self.prefix));
+            if self.holds_keys(&old_dir)? && !self.holds_keys(&new_dir)? {
+                return Err(io::Error::other(format!(
+                    "etcd {} holds logs under {old_dir} and none under {new_dir}: the \
+                     default prefix was {old} before the project was renamed. Set \
+                     CHURNFS_ETCD_PREFIX={old} to use these logs, or \
+                     CHURNFS_ETCD_PREFIX={} if this is a new cluster",
+                    self.addr, self.prefix
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// True if any key starts with `start`.
+    fn holds_keys(&self, start: &str) -> io::Result<bool> {
+        let v = self.call(
+            "/v3/kv/range",
+            &json!({
+                "key": b64(start.as_bytes()),
+                "range_end": b64(&prefix_end(start.as_bytes())),
+                "limit": "1",
+                "keys_only": true,
+            }),
+        )?;
+        Ok(v["kvs"].as_array().is_some_and(|a| !a.is_empty()))
     }
 
     /// POST a JSON body to `path` of the gateway; the reply's JSON.
@@ -324,7 +370,7 @@ static OVERRIDE: RwLock<Option<Option<EtcdConfig>>> = RwLock::new(None);
 static FROM_ENV: OnceLock<Option<EtcdConfig>> = OnceLock::new();
 
 /// Make [`open_log`] use etcd (`Some`) or the object store (`None`) in
-/// this process, whatever `COWNFS_ETCD` says.
+/// this process, whatever `CHURNFS_ETCD` says.
 pub fn set_log_backend(cfg: Option<EtcdConfig>) {
     *OVERRIDE.write().unwrap() = Some(cfg);
 }
@@ -338,7 +384,7 @@ pub fn log_backend() -> Option<EtcdConfig> {
         .get_or_init(|| match EtcdConfig::from_env() {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("COWNFS_ETCD ignored: {e}");
+                eprintln!("CHURNFS_ETCD ignored: {e}");
                 None
             }
         })
@@ -368,13 +414,13 @@ mod tests {
 
     #[test]
     fn keys_and_ranges() {
-        let cfg = EtcdConfig::from_endpoint("http://etcd:2379", "/cownfs/").unwrap();
+        let cfg = EtcdConfig::from_endpoint("http://etcd:2379", "/churnfs/").unwrap();
         assert_eq!(cfg.addr, "etcd:2379");
         let log = EtcdCasLog::new(cfg, "r/vol/v/manifest");
         let k = log.key(7);
-        assert!(k.starts_with("cownfs/r/vol/v/manifest/"));
+        assert!(k.starts_with("churnfs/r/vol/v/manifest/"));
         assert_eq!(log.gen_of(k.as_bytes()), Some(7));
-        assert_eq!(log.gen_of(b"cownfs/r/other/00000000000000000007"), None);
+        assert_eq!(log.gen_of(b"churnfs/r/other/00000000000000000007"), None);
         assert_eq!(prefix_end(b"a/"), b"a0".to_vec());
         assert!(EtcdConfig::from_endpoint("https://x:1", "p").is_err());
     }

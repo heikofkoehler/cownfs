@@ -1,6 +1,6 @@
 #!/bin/bash
 # D4: Performance regression gate.
-# Runs cownfs-bench --quick, compares metrics against baselines.
+# Runs churnfs-bench --quick, compares metrics against baselines.
 # Fails if any metric regresses >20%.
 # Baselines are in docs/perf-baseline.txt (update after intentional changes).
 
@@ -14,10 +14,10 @@ if [ ! -f "$BASELINE" ]; then
 fi
 
 # Build release bench.
-cargo build --release -p cownfs-bench 2>&1 | tail -1
+cargo build --release -p churnfs-bench 2>&1 | tail -1
 
 # Run quick bench, capture output.
-OUT=$(./target/release/cownfs-bench --quick 2>&1)
+OUT=$(./target/release/churnfs-bench --quick 2>&1)
 
 # Extract p99 in nanoseconds from bench output.
 # Format: "commit       mean ...  p50 ...  p99 <val><unit>"
