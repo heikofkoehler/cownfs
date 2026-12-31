@@ -253,7 +253,7 @@ impl Session {
             Ok(r) => r,
             Err(st) => return OpResult::err(OP_READ, st),
         };
-        let eof = offset + data.len() as u64 >= size;
+        let eof = offset.saturating_add(data.len() as u64) >= size;
         let mut w = Writer::new();
         w.bool(eof);
         w.opaque(&data);

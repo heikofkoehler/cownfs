@@ -2,13 +2,48 @@
 //! and extended attributes.
 
 use super::{
-    Extent, ExtentKey, ExtentTree, Fs, FsError, Inode, SetAttrs, FTYPE_FILE, FTYPE_SYMLINK,
-    ROOT_INO, XATTR_FILE,
+    check_new_size, write_end, Extent, ExtentKey, ExtentTree, Fs, FsError, Inode, SetAttrs,
+    FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO, XATTR_FILE,
 };
 use crate::block::BlockDevice;
 use crate::checksum::checksum32;
 use crate::store::StoreError;
 use crate::BLOCK_SIZE;
+use std::collections::HashMap;
+
+/// Extents removed per step of a delete or truncate.
+const EXTENT_BATCH: usize = 1024;
+
+/// Files with readahead state, at most.
+const READAHEAD_INODES: usize = 10_000;
+
+/// Sequential readahead state of the files read last:
+/// ino -> (end of the last read, readahead size). When `young` is full it
+/// becomes `old`, and what was in `old` and not used since is forgotten.
+#[derive(Default)]
+pub(super) struct ReadAhead {
+    young: HashMap<u64, (u64, u64)>,
+    old: HashMap<u64, (u64, u64)>,
+}
+
+impl ReadAhead {
+    fn get(&self, ino: u64) -> Option<(u64, u64)> {
+        self.young.get(&ino).or_else(|| self.old.get(&ino)).copied()
+    }
+
+    fn insert(&mut self, ino: u64, state: (u64, u64)) {
+        if self.young.len() >= READAHEAD_INODES / 2 && !self.young.contains_key(&ino) {
+            self.old = std::mem::take(&mut self.young);
+        }
+        self.old.remove(&ino);
+        self.young.insert(ino, state);
+    }
+
+    pub(super) fn remove(&mut self, ino: u64) {
+        self.young.remove(&ino);
+        self.old.remove(&ino);
+    }
+}
 
 /// Shared read path for the live trees and snapshot views.
 pub(super) fn read_from(
@@ -22,7 +57,7 @@ pub(super) fn read_from(
     if inode.ftype != FTYPE_FILE && inode.ftype != FTYPE_SYMLINK {
         return Err(FsError::NotFile);
     }
-    let end = (offset + len as u64).min(inode.size);
+    let end = offset.saturating_add(len as u64).min(inode.size);
     if offset >= end {
         return Ok(Vec::new());
     }
@@ -379,7 +414,7 @@ impl Fs {
 
         let fetch_len = {
             let mut ra = self.readahead.lock().unwrap();
-            let (last_end, last_ra) = ra.get(&ino).copied().unwrap_or((u64::MAX, 0));
+            let (last_end, last_ra) = ra.get(ino).unwrap_or((u64::MAX, 0));
             let new_ra = if offset == last_end {
                 // Sequential: double (or start at initial).
                 if last_ra == 0 {
@@ -420,15 +455,10 @@ impl Fs {
     /// Get the physical block numbers for a file's extents, in file order.
     /// For testing fragmentation.
     pub fn debug_extent_blocks(&self, ino: u64) -> Result<Vec<u64>, FsError> {
-        let inode = self.getattr(ino)?;
-        let nblocks = inode.size.div_ceil(BLOCK_SIZE as u64);
-        let mut out = Vec::new();
-        for off in 0..nblocks {
-            if let Some(ext) = self.extents.get(&ExtentKey { ino, off })? {
-                out.push(ext.blk);
-            }
-        }
-        Ok(out)
+        self.getattr(ino)?;
+        let (lo, hi) = (ExtentKey { ino, off: 0 }, ExtentKey { ino, off: u64::MAX });
+        let extents = self.extents.range(&lo, &hi)?;
+        Ok(extents.into_iter().map(|(_, ext)| ext.blk).collect())
     }
 
     /// Copy-on-write write: touched blocks are always freshly allocated;
@@ -457,10 +487,11 @@ impl Fs {
         if data.is_empty() {
             return Ok(());
         }
+        let end = write_end(offset, data.len())?;
         let mut inode = self.getattr(ino)?;
         // Quota: check the growth (extension) before allocating.
         let old_blocks = Self::blocks_for_size(inode.size);
-        let new_size = (offset + data.len() as u64).max(inode.size);
+        let new_size = end.max(inode.size);
         let new_blocks = Self::blocks_for_size(new_size);
         if new_blocks > old_blocks {
             self.check_quota(inode.uid, new_blocks - old_blocks)?;
@@ -534,7 +565,6 @@ impl Fs {
                 }
             };
         }
-        let end = offset + data.len() as u64;
         let old_size = inode.size;
         if end > inode.size {
             inode.size = end;
@@ -569,20 +599,37 @@ impl Fs {
         self.truncate_raw(ino, size)
     }
 
+    /// Free every block of `ino` from file block `first` on. Takes time for
+    /// the blocks that exist, not for the size of the file. Call
+    /// `ensure_pinned` before the first change of the operation.
+    pub(super) fn remove_extents_from(&mut self, ino: u64, first: u64) -> Result<(), FsError> {
+        let (lo, hi) = (
+            ExtentKey { ino, off: first },
+            ExtentKey { ino, off: u64::MAX },
+        );
+        loop {
+            // What an earlier step found is gone, so start at `lo` again.
+            let batch = self.extents.range_limit(&lo, &hi, EXTENT_BATCH)?;
+            for (key, _) in &batch {
+                if let Some(ext) = self.extents.remove(key)? {
+                    self.free_block(ext.blk)?;
+                }
+            }
+            if batch.len() < EXTENT_BATCH {
+                return Ok(());
+            }
+        }
+    }
+
     fn truncate_raw(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
         let mut inode = self.getattr(ino)?;
         let old_size = inode.size;
+        check_new_size(old_size, size)?;
         let uid = inode.uid;
         if size < old_size {
             self.ensure_pinned()?;
             let first_gone = size.div_ceil(BLOCK_SIZE as u64);
-            let last = old_size.div_ceil(BLOCK_SIZE as u64);
-            for blk_off in first_gone..last {
-                let k = ExtentKey { ino, off: blk_off };
-                if let Some(ext) = self.extents.remove(&k)? {
-                    self.free_block(ext.blk)?;
-                }
-            }
+            self.remove_extents_from(ino, first_gone)?;
             if size % BLOCK_SIZE as u64 != 0 && first_gone > 0 {
                 // Zero the tail of the new last block (CoW: never modify a
                 // live data block in place).
@@ -635,12 +682,134 @@ impl Fs {
 mod tests {
     use super::*;
     use crate::engine::tests::test_fs;
+    use crate::engine::MAX_FILE_SIZE;
+
+    #[test]
+    fn readahead_state_is_bounded() {
+        let mut ra = ReadAhead::default();
+        let stream = 1_000_000;
+        ra.insert(stream, (0, 7));
+        for ino in 0..50_000 {
+            ra.insert(ino, (ino, 0));
+            assert!(ra.young.len() + ra.old.len() <= READAHEAD_INODES);
+            assert_eq!(ra.get(ino), Some((ino, 0)));
+            // A file that is read all the time is never forgotten.
+            if ino % 1000 == 0 {
+                let (_, window) = ra.get(stream).expect("the stream was forgotten");
+                assert_eq!(window, 7);
+                ra.insert(stream, (ino, 7));
+            }
+        }
+        assert_eq!(ra.get(0), None, "the oldest are forgotten");
+        // One entry per file, wherever it was.
+        ra.remove(49_999);
+        ra.remove(stream);
+        assert_eq!((ra.get(49_999), ra.get(stream)), (None, None));
+    }
+
+    #[test]
+    fn readahead_state_goes_with_the_file() {
+        let (mut fs, path) = test_fs(512);
+        let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        fs.link(ino, ROOT_INO, b"g").unwrap();
+        fs.write(ino, 0, &[1; 9000]).unwrap();
+        fs.read(ino, 0, 4096).unwrap();
+        fs.unlink(ROOT_INO, b"f").unwrap();
+        assert!(fs.readahead.lock().unwrap().get(ino).is_some());
+        fs.unlink(ROOT_INO, b"g").unwrap();
+        assert!(fs.readahead.lock().unwrap().get(ino).is_none());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// What a refused write or truncate must leave as it was.
+    fn state(fs: &Fs, ino: u64) -> (Inode, u64, u64, usize, u64) {
+        (
+            fs.getattr(ino).unwrap(),
+            fs.quota_usage(1000),
+            fs.free_block_count(),
+            fs.debug_extent_blocks(ino).unwrap().len(),
+            fs.changes,
+        )
+    }
+
+    #[test]
+    fn writes_and_truncates_stop_at_the_maximum_size() {
+        let (mut fs, path) = test_fs(512);
+        let ino = fs.create(ROOT_INO, b"f", 0o644, 1000, 0).unwrap();
+        fs.write(ino, 0, b"data").unwrap();
+        let before = state(&fs, ino);
+        for (offset, len) in [
+            (u64::MAX - 10, 100),
+            (u64::MAX, 1),
+            (MAX_FILE_SIZE - 1, 2),
+            (MAX_FILE_SIZE, 1),
+        ] {
+            let e = fs.write(ino, offset, &vec![1; len]).unwrap_err();
+            assert!(matches!(e, FsError::FileTooBig), "{offset}: {e:?}");
+        }
+        for size in [MAX_FILE_SIZE + 1, u64::MAX] {
+            let e = fs.truncate(ino, size).unwrap_err();
+            assert!(matches!(e, FsError::FileTooBig), "{size}: {e:?}");
+            let attrs = SetAttrs {
+                size: Some(size),
+                mode: Some(0),
+                ..Default::default()
+            };
+            assert!(fs.setattr(ino, &attrs).is_err());
+        }
+        fs.write(ino, u64::MAX, b"").unwrap();
+        assert_eq!(state(&fs, ino), before);
+
+        fs.write(ino, MAX_FILE_SIZE - 2, b"ab").unwrap();
+        assert_eq!(fs.getattr(ino).unwrap().size, MAX_FILE_SIZE);
+        assert_eq!(fs.read(ino, MAX_FILE_SIZE - 2, 9).unwrap(), b"ab");
+        fs.truncate(ino, 2).unwrap();
+        fs.truncate(ino, MAX_FILE_SIZE).unwrap();
+        assert_eq!(fs.read(ino, 0, 4).unwrap(), b"da\0\0");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Before there was a limit a client could make such a file. It must
+    /// not become a trap.
+    #[test]
+    fn a_file_above_the_maximum_can_be_read_shrunk_and_deleted() {
+        let (mut fs, path) = test_fs(512);
+        let mut inos = Vec::new();
+        for (name, size) in [(b"a", u64::MAX), (b"b", MAX_FILE_SIZE + 5000)] {
+            let ino = fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
+            fs.write(ino, 0, b"data").unwrap();
+            let mut inode = fs.getattr(ino).unwrap();
+            inode.size = size;
+            fs.inodes.insert(ino, inode).unwrap();
+            inos.push(ino);
+        }
+        fs.rebuild_quota_usage().unwrap();
+        for ino in inos.clone() {
+            assert_eq!(fs.read(ino, 0, 5).unwrap(), b"data\0");
+            assert_eq!(fs.read(ino, u64::MAX - 1, 5).unwrap().len() as u64, {
+                let size = fs.getattr(ino).unwrap().size;
+                size.saturating_sub(u64::MAX - 1)
+            });
+            // Smaller, though still above the limit.
+            fs.truncate(ino, MAX_FILE_SIZE + 1).unwrap();
+            assert!(fs.truncate(ino, MAX_FILE_SIZE + 2).is_err());
+        }
+        fs.truncate(inos[0], 3).unwrap();
+        assert_eq!(fs.read(inos[0], 0, 9).unwrap(), b"dat");
+        fs.unlink(ROOT_INO, b"a").unwrap();
+        fs.unlink(ROOT_INO, b"b").unwrap();
+        fs.commit().unwrap();
+        fs.check().unwrap();
+        // The root directory and nothing else.
+        assert_eq!(fs.quota_usage(0), 1);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn quota_blocks_over_limit_writes() {
         let (mut fs, path) = test_fs(512);
         // uid 1000 gets 10 blocks.
-        fs.set_quota(1000, 10);
+        fs.set_quota(1000, 10).unwrap();
         assert_eq!(fs.get_quota(1000), Some(10));
         assert_eq!(fs.get_quota(1001), None);
 
@@ -669,7 +838,7 @@ mod tests {
     #[test]
     fn quota_usage_tracks_truncate_and_remove() {
         let (mut fs, path) = test_fs(512);
-        fs.set_quota(1000, 100);
+        fs.set_quota(1000, 100).unwrap();
         let ino = fs.create(ROOT_INO, b"q", 0o644, 1000, 1000).unwrap();
         fs.write(ino, 0, &vec![1u8; 12288]).unwrap(); // 3 data + 1 inode
         assert_eq!(fs.quota_usage(1000), 4);
@@ -697,7 +866,7 @@ mod tests {
         // 1 inode + 2 data blocks.
         assert_eq!(fs2.quota_usage(1000), 3);
         // Quotas are in-memory only; re-set and enforce.
-        fs2.set_quota(1000, 3);
+        fs2.set_quota(1000, 3).unwrap();
         let err = fs2.write(ino, 8192, &vec![2u8; 4096]).unwrap_err();
         assert!(matches!(err, FsError::QuotaExceeded));
 

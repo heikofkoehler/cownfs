@@ -1,5 +1,5 @@
 //! Store helpers shared by the integration tests: run a test body
-//! against the in-memory store and, when reachable, against the
+//! against the in-memory stores and, when reachable, against the
 //! S3-compatible store at `CHURNFS_MINIO_ENDPOINT` (default
 //! `http://127.0.0.1:9000`), bucket `CHURNFS_MINIO_BUCKET` (default
 //! `churnfs-test`). The S3 half skips when no store answers unless
@@ -10,6 +10,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use churnfs_object::sparse_mem::SparseMemStore;
 use churnfs_object::{Bucket, MemObjectStore};
 
 /// A unique key root for this test run.
@@ -65,11 +66,13 @@ pub fn s3_bucket(_test: &str) -> Option<Arc<dyn Bucket>> {
     None
 }
 
-/// Run `f` with a bucket factory: in memory (every "node" shares one
-/// store), then S3 (every node gets its own connection).
+/// Run `f` with a bucket factory: on both in-memory stores (every "node"
+/// shares one store), then S3 (every node gets its own connection).
 pub fn on_each_store(test: &str, f: impl Fn(&(dyn Fn() -> Arc<dyn Bucket> + Sync), &str)) {
     let mem: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     f(&|| mem.clone(), &unique_root(test));
+    let sparse: Arc<dyn Bucket> = Arc::new(SparseMemStore::new());
+    f(&|| sparse.clone(), &unique_root(test));
     if s3_bucket(test).is_some() {
         f(&|| s3_bucket(test).unwrap(), &unique_root(test));
     }

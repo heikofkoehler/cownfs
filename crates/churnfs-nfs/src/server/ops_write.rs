@@ -1,6 +1,6 @@
 //! Operations that change a file: SETATTR, WRITE and LAYOUTCOMMIT.
 
-use churnfs_core::engine::{Fs, SetAttrs, FTYPE_FILE};
+use churnfs_core::engine::{check_new_size, write_end, Fs, SetAttrs, FTYPE_FILE};
 
 use super::{fattr_str, fs_to_nfs, Fh, Session};
 use crate::nfs4::{
@@ -36,6 +36,9 @@ impl Session {
         if !self.writable() {
             return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_ROFS);
         }
+        if let Err(e) = write_end(offset, length as usize) {
+            return OpResult::err(OP_LAYOUTCOMMIT, fs_to_nfs(e));
+        }
         // The commit must fall inside an outstanding, non-recalled layout.
         {
             let layouts = self.shared.layouts.lock().unwrap();
@@ -54,6 +57,9 @@ impl Session {
             Ok(i) => i,
             Err(st) => return OpResult::err(OP_LAYOUTCOMMIT, st),
         };
+        if let Err(e) = check_new_size(inode.size, new_size.unwrap_or(0)) {
+            return OpResult::err(OP_LAYOUTCOMMIT, fs_to_nfs(e));
+        }
         for (i, (block_id, expect_sum)) in blocks.iter().enumerate() {
             let (data, ds_sum) = match Self::ds_read_block(&ds_addr, *block_id) {
                 Ok(x) => x,
@@ -241,6 +247,8 @@ impl Session {
                 return Err(NFS4ERR_ACCESS);
             }
             if !data.is_empty() {
+                // A refused write must leave the mode alone.
+                write_end(offset, data.len()).map_err(fs_to_nfs)?;
                 self.drop_setid(fs, ino, &inode)?;
             }
             fs.write(ino, offset, data).map_err(fs_to_nfs)

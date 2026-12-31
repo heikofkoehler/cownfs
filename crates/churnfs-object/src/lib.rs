@@ -18,6 +18,8 @@
 //! volume [`Manifest`] with its [`ManifestLog`], and the
 //! [`SegmentDevice`] that packs blocks into write-once segments, and
 //! object volumes on top of them ([`create_volume`], [`open_volume`]).
+//! Tests of very large volumes use the store in `sparse_mem` (feature
+//! `sparse-mem`, never in release programs).
 //!
 //! Prototype object layout (shared by both devices): one object per 4 KiB block at
 //! `<prefix>/blocks/<n:020>` — zero-padded so lexicographic order
@@ -25,6 +27,10 @@
 //! areas are ordinary blocks at their block numbers. This is the
 //! prototype layout; segment packing is follow-up work (see
 //! `docs/object-storage.md`).
+
+// So that unit tests can share code with the integration tests.
+#[cfg(test)]
+extern crate self as churnfs_object;
 
 pub mod bucket;
 pub mod caslog;
@@ -41,6 +47,8 @@ pub mod replica;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod segment;
+#[cfg(feature = "sparse-mem")]
+pub mod sparse_mem;
 pub mod split;
 pub mod uri;
 pub mod volume;

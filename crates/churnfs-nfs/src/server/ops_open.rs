@@ -1,6 +1,6 @@
 //! Open state and locks: OPEN, CLOSE, OPEN_DOWNGRADE, LOCK and LOCKU.
 
-use churnfs_core::engine::{Fs, SetAttrs, FTYPE_DIR, FTYPE_FILE};
+use churnfs_core::engine::{check_new_size, Fs, SetAttrs, FTYPE_DIR, FTYPE_FILE};
 
 use super::{fs_to_nfs, CreateAttrs, Fh, Session};
 use crate::nfs4::{
@@ -112,7 +112,9 @@ impl Session {
                         attrset: AttrMask { words: vec![0, 0] },
                     }));
                 }
-                return Self::parse_createattrs(createattrs, true).map(OpenPlan::Create);
+                let ca = Self::parse_createattrs(createattrs, true)?;
+                check_new_size(0, ca.size.unwrap_or(0)).map_err(fs_to_nfs)?;
+                return Ok(OpenPlan::Create(ca));
             };
             if create && createmode == GUARDED4 {
                 return Err(NFS4ERR_EXIST);
@@ -149,7 +151,10 @@ impl Session {
                 return Err(NFS4ERR_ACCESS);
             }
             Ok(match truncate {
-                Some(size) => OpenPlan::Truncate(ino, size),
+                Some(size) => {
+                    check_new_size(inode.size, size).map_err(fs_to_nfs)?;
+                    OpenPlan::Truncate(ino, size)
+                }
                 None => OpenPlan::Open(file),
             })
         };

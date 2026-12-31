@@ -128,6 +128,7 @@ fn node(bucket: &Arc<dyn Bucket>, placeholder: churnfs_core::engine::Fs) -> Node
     let mut shared = Shared::new(placeholder);
     let cfg = ClusterConfig {
         bucket: Arc::clone(bucket),
+        liveness_bucket: None,
         root: "c".into(),
         node: "n1".into(),
         liveness: LivenessPolicy::default(),

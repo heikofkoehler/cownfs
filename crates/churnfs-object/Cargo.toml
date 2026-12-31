@@ -14,6 +14,11 @@ base64 = "0.22"
 [features]
 default = ["s3"]
 s3 = ["object_store", "tokio", "futures"]
+# The test store for very large volumes (src/sparse_mem.rs). Only
+# dev-dependencies turn it on, so that release programs do not contain it.
+sparse-mem = []
 
 [dev-dependencies]
 churnfs-core = { path = "../churnfs-core" }
+# This crate again, only to turn the feature on for its own tests.
+churnfs-object = { path = ".", default-features = false, features = ["sparse-mem"] }

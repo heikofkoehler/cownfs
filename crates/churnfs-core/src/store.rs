@@ -133,7 +133,8 @@ pub struct Shared {
     /// Last generation used for each block (in-memory). When a block is
     /// reallocated, the generation is bumped from this map (not just from
     /// disk, which may have unflushed stale data). Prevents stale NodeId
-    /// aliasing across free/reallocate cycles.
+    /// aliasing across free/reallocate cycles. Stays empty on an object
+    /// volume, which never reuses a block number.
     pub last_gen: HashMap<u64, u32>,
     /// Armed deterministic crash point (P7). Checked at commit boundaries.
     pub fault_point: Option<crate::engine::FaultPoint>,
@@ -781,21 +782,22 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
             // This prevents stale NodeId aliasing when a block is freed and
             // reallocated before the free is flushed to disk.
             // Object volumes never reuse a block number, so there is no
-            // older node on disk to outrun (and reading would cost a GET).
-            let disk_gen = if shared.space.bump().is_some() {
-                0
+            // older node to outrun (and reading would cost a GET).
+            let gen = if shared.space.bump().is_some() {
+                1
             } else {
                 let mut buf = [0u8; BLOCK_SIZE];
                 let _ = self.dev.read_block(block, &mut buf);
-                if u16::from_le_bytes([buf[0], buf[1]]) == NODE_MAGIC {
+                let disk_gen = if u16::from_le_bytes([buf[0], buf[1]]) == NODE_MAGIC {
                     u32::from_le_bytes(buf[8..12].try_into().unwrap())
                 } else {
                     0
-                }
+                };
+                let mem_gen = shared.last_gen.get(&block).copied().unwrap_or(0);
+                let gen = disk_gen.max(mem_gen).wrapping_add(1);
+                shared.last_gen.insert(block, gen);
+                gen
             };
-            let mem_gen = shared.last_gen.get(&block).copied().unwrap_or(0);
-            let gen = disk_gen.max(mem_gen).wrapping_add(1);
-            shared.last_gen.insert(block, gen);
             (block, gen)
         };
         // A reused block starts with the new node's refcount (1).

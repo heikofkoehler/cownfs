@@ -1,10 +1,8 @@
 //! Names: lookup, create, link, unlink, rename and readdir.
 
 use super::{
-    DirEnt, DirKey, ExtentKey, Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO,
-    XATTR_FILE,
+    DirEnt, DirKey, Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO, XATTR_FILE,
 };
-use crate::BLOCK_SIZE;
 
 impl Fs {
     /// Create the root directory (inode, `.` and `..`) of a fresh
@@ -258,8 +256,8 @@ impl Fs {
             return Err(FsError::Invalid("cannot remove root".into()));
         }
         let (lo, hi) = DirKey::range_for(ent.ino);
-        // Only "." and ".." may remain.
-        if self.dirs.range(&lo, &hi)?.len() != 2 {
+        // Only "." and ".." may remain. A third entry is enough to know.
+        if self.dirs.range_limit(&lo, &hi, 3)?.len() != 2 {
             return Err(FsError::NotEmpty);
         }
         let victim = self.inodes.get(&ent.ino)?;
@@ -292,14 +290,9 @@ impl Fs {
         }
         let uid = inode.uid;
         let blocks = Self::blocks_for_size(inode.size);
-        let nblocks = inode.size.div_ceil(BLOCK_SIZE as u64);
-        for blk_off in 0..nblocks {
-            let k = ExtentKey { ino, off: blk_off };
-            if let Some(ext) = self.extents.remove(&k)? {
-                self.free_block(ext.blk)?;
-            }
-        }
+        self.remove_extents_from(ino, 0)?;
         self.inodes.remove(&ino)?;
+        self.readahead.lock().unwrap().remove(ino);
         self.sub_usage(uid, blocks);
         // Drop xattrs.
         let names: Vec<Vec<u8>> = self
@@ -349,7 +342,7 @@ impl Fs {
         if let Some(existing) = self.dirs.get(&dkey)? {
             if existing.typ == FTYPE_DIR {
                 let (lo, hi) = DirKey::range_for(existing.ino);
-                if self.dirs.range(&lo, &hi)?.len() != 2 {
+                if self.dirs.range_limit(&lo, &hi, 3)?.len() != 2 {
                     return Err(FsError::NotEmpty);
                 }
                 let victim = self.inodes.get(&existing.ino)?;

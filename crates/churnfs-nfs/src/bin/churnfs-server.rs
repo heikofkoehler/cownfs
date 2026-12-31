@@ -775,12 +775,12 @@ fn open_object_volume(
     }
     // Announce this node, then wait until the volume is free: its owner
     // stopped, its heartbeat went still, or it names us.
-    let lease =
-        churnfs_object::NodeLease::start(bucket.clone(), &uri.root, &node, liveness.clone())
-            .unwrap_or_else(|e| {
-                eprintln!("error: heartbeat for '{node}' in {uri}: {e}");
-                std::process::exit(1);
-            });
+    let lease = churnfs_object::uri::connect_with(uri, &liveness.limits())
+        .and_then(|b| churnfs_object::NodeLease::start(b, &uri.root, &node, liveness.clone()))
+        .unwrap_or_else(|e| {
+            eprintln!("error: heartbeat for '{node}' in {uri}: {e}");
+            std::process::exit(1);
+        });
     let acquired = if force_takeover {
         churnfs_object::open_volume(bucket, &uri.root, &uri.volume, &node).map(|(fs, sink)| {
             lease.add_volume(&sink);
@@ -943,10 +943,14 @@ fn run_cluster(a: &ClusterArgs) -> ! {
             eprintln!("error: --cluster {}: {e}", a.uri);
             std::process::exit(2);
         });
-    let bucket = churnfs_object::uri::connect(&parsed).unwrap_or_else(|e| {
-        eprintln!("error: connect {}: {e}", a.uri);
-        std::process::exit(1);
-    });
+    let connect = |limits: &churnfs_object::Limits| {
+        churnfs_object::uri::connect_with(&parsed, limits).unwrap_or_else(|e| {
+            eprintln!("error: connect {}: {e}", a.uri);
+            std::process::exit(1);
+        })
+    };
+    let bucket = connect(&churnfs_object::Limits::default());
+    let liveness_bucket = Some(connect(&a.liveness.limits()));
     churnfs_object::ClusterKeys::new(&parsed.root)
         .and_then(|k| churnfs_object::etcd::refuse_old_logs(&[&k.ns_dir(), &k.ctl_dir()]))
         .unwrap_or_else(|e| {
@@ -976,6 +980,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     });
     let cfg = churnfs_nfs::cluster::ClusterConfig {
         bucket,
+        liveness_bucket,
         root: parsed.root.clone(),
         node: node.clone(),
         liveness: a.liveness.clone(),

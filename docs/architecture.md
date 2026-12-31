@@ -44,7 +44,8 @@ so it takes longer the more data the volume holds.
 Hand-written ONC RPC/XDR and NFSv4.0, including client ids, open owners,
 byte-range locks and leases. The server checks the owner, group and mode bits
 of each file for the calling user, and `--export` rules decide which clients
-may connect. Metrics, `/healthz` and the admin calls that move volumes are on a
+may connect. A file can be up to 1 PiB; requests for more get `NFS4ERR_FBIG`.
+Metrics, `/healthz` and the admin calls that move volumes are on a
 separate port, 127.0.0.1 by default.
 
 ### Storage backends
@@ -116,13 +117,36 @@ keep naming the crashed node until a new owner has taken over.
 Ownership is decided by the volume's own manifest log, not by a lock service. A
 node takes a volume over by creating the next manifest with its name and a new
 **epoch**. Only one node can create that entry. The old owner's next commit or
-ownership check (every 2 s) then fails: it is **fenced**.
+ownership check (every 2 s) then fails: it is **fenced**. The check is small:
+it asks whether there is a next manifest and whether its own still has the same
+ETag, and downloads neither. (With the logs in etcd, which has no ETags, it
+reads its own manifest.)
 
 An old owner could still answer reads from memory before it notices. So an
 owner serves only within 10 s of its last successful check, and a new owner
 first watches the old one's heartbeat until it has been still for 15 s. A node
 that stopped cleanly or named its successor is not waited for. Both sides use
 their own clocks for elapsed time; the clocks need not agree.
+
+An old owner may also wake up from a long pause at the very moment of a
+takeover. Two rules keep both from serving:
+
+- The owner writes its heartbeat first and checks the manifest log after that.
+  What it confirms counts from before the heartbeat.
+- The new owner reads the old one's heartbeat once more after its takeover
+  manifest. If it changed, it waits another 15 s before it serves.
+
+If a new owner dies before it did this, the next one cannot know whether the
+owner before it has stopped. A takeover manifest that no commit followed
+therefore makes the next takeover wait 15 s, also for a node that restarts,
+unless the earlier owner stopped cleanly or was never started. This also happens
+when a volume was taken over after a crash and nothing was written since.
+
+Heartbeats and checks have their own connection to the store, on which a request
+may take a fifth of the 10 s and is not repeated. A slow upload does not hold
+them up, and an owner cut off from the store stops serving after 10 s. The rare
+check that must read a whole manifest (a commit's reply was lost) does so on the
+other connection, because a large one can take longer.
 
 A node that is fenced or has handed its volume over does not keep running: the
 server process exits, with status 3 when fenced and 0 after a move, so no state
@@ -139,7 +163,7 @@ still decides who owns it.
 
 | Event | What happens | NFS opens and locks |
 |---|---|---|
-| Owner crashes | If it restarts within 15 s, it takes its volume back at once. Otherwise the controller declares it dead after 15 s and assigns the volume to a free node, which waits another 15 s and continues from the last commit: about 30 s in all | Lost; clients that reach the new owner reclaim them in a grace period |
+| Owner crashes | If it restarts within 15 s, it takes its volume back at once (after 15 s if it had not committed since it took the volume over from a crashed owner). Otherwise the controller declares it dead after 15 s and assigns the volume to a free node, which waits another 15 s and continues from the last commit: about 30 s in all | Lost; clients that reach the new owner reclaim them in a grace period |
 | Planned move (`POST /move`) | The old owner commits, stores its NFS state in the volume and names its successor, which takes over without waiting | Kept |
 | Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first row | Not affected, except on a volume it owned |
 | Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear | Lost; clients reclaim them |
@@ -164,8 +188,11 @@ Nodes poll the `ns` and `ctl` logs. A node remembers the newest entry and asks
 only for the next number; it lists the log at start, and if it could not look
 for 12 hours. About once an hour it also checks that the remembered entry still
 exists, and lists the log if not: this helps when the clocks stood still, as in
-a paused virtual machine. After restoring these logs from a backup, restart all
-nodes: a running node notices only at that check that a log now ends earlier.
+a paused virtual machine.
+
+Before restoring these logs from a backup, stop all nodes, and start them
+afterwards. A running node may still append after the entries it remembers, and
+then its state wins over the restored one.
 
 Once an hour the controller deletes old entries of these two logs. The newest
 100 always stay, and so does every entry until the controller process has known

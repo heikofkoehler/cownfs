@@ -14,7 +14,7 @@ use churnfs_core::engine::ROOT_INO;
 use churnfs_object::caslog::{LogTail, Retention};
 use churnfs_object::{
     create_volume, open_volume, set_log_backend, Bucket, CasError, CasLog, EtcdCasLog, EtcdConfig,
-    MemObjectStore, VolumeKeys,
+    LivenessPolicy, MemObjectStore, NodeLease, VolumeKeys,
 };
 
 fn etcd() -> Option<EtcdConfig> {
@@ -121,8 +121,25 @@ fn etcd_volume_lifecycle() {
         in_bucket.is_empty(),
         "manifest objects in the bucket: {in_bucket:?}"
     );
-    let log = churnfs_object::ManifestLog::in_bucket(bucket, &keys);
+    let log = churnfs_object::ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
     assert!(log.generations(0).unwrap().len() >= 2);
+
+    // The ownership check works without ETags.
+    let policy = LivenessPolicy {
+        interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let lease = NodeLease::start(Arc::clone(&bucket), &root, "node-2", policy).unwrap();
+    lease.add_volume(&sink);
+    assert!(sink.serving());
+    let mut fs = fs;
+    fs.create(ROOT_INO, b"g", 0o644, 0, 0).unwrap();
+    fs.commit().unwrap();
+    assert!(sink.check_head().unwrap());
+    let (_fs3, sink3) = open_volume(bucket, &root, "v", "node-3").unwrap();
+    lease.round();
+    assert!(sink.is_fenced() && !sink.serving());
+    assert!(sink3.check_head().unwrap());
     set_log_backend(None);
 }
 

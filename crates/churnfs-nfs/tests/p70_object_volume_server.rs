@@ -344,6 +344,9 @@ fn standby_takes_over_after_the_owner_dies() {
     let mut cb = NfsClient::connect(&b.addr);
     let ino = lookup_ino(&mut cb, &uuid, b"before");
     assert_eq!(cb.read_all(&uuid, ino, data.len() as u64), data);
+    // The commit shows that b served. Without one c could not tell whether
+    // b had waited for a, and would wait itself.
+    write_file(&mut cb, &uuid, b"after", &data);
     drop(cb);
 
     // A clean stop: b's final heartbeat lets c in at once.

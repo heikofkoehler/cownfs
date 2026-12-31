@@ -5,7 +5,7 @@
 mod common;
 
 use churnfs_core::engine::ROOT_INO;
-use churnfs_nfs::nfs4::{self, FILE_SYNC4, UNSTABLE4};
+use churnfs_nfs::nfs4::{self, UNSTABLE4};
 use common::{NfsClient, Ops};
 
 #[test]

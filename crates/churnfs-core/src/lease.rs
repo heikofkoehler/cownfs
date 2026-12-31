@@ -19,6 +19,7 @@
 //! at most the current lease holder's commits succeed.
 
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 

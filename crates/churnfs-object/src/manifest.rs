@@ -31,7 +31,8 @@ use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
 
-use crate::caslog::{CasError, CasLog};
+use crate::bucket::ETag;
+use crate::caslog::{CasError, CasLog, EntryTag};
 use crate::keys::{validate_id, VolumeKeys};
 use crate::Bucket;
 
@@ -381,7 +382,13 @@ impl Manifest {
 
     // --- encoding
 
+    /// For tests and small manifests; panics if a section is too long.
     pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().expect("manifest section too long")
+    }
+
+    /// Fails if a section is longer than its length field can say.
+    pub fn try_encode(&self) -> io::Result<Vec<u8>> {
         let mut body = Vec::new();
 
         let mut s = W::default();
@@ -396,12 +403,12 @@ impl Manifest {
         s.u64(self.change_counter);
         s.u64(self.logical_size_blocks);
         s.u64(self.blocks_in_use);
-        section(&mut body, TAG_CORE, s);
+        section(&mut body, TAG_CORE, s)?;
 
         let mut s = W::default();
         s.str(&self.owner);
         s.str(&self.volume_id);
-        section(&mut body, TAG_OWNER, s);
+        section(&mut body, TAG_OWNER, s)?;
 
         let mut s = W::default();
         for r in [
@@ -415,7 +422,7 @@ impl Manifest {
             s.u64(r.len);
             s.u64(r.live_nodes);
         }
-        section(&mut body, TAG_ROOTS, s);
+        section(&mut body, TAG_ROOTS, s)?;
 
         let mut s = W::default();
         s.u32(self.epoch_ranges.len() as u32);
@@ -423,7 +430,7 @@ impl Manifest {
             s.u64(r.first_segno);
             s.u64(r.epoch);
         }
-        section(&mut body, TAG_EPOCHS, s);
+        section(&mut body, TAG_EPOCHS, s)?;
 
         if !self.overrides.is_empty() {
             let mut s = W::default();
@@ -432,7 +439,7 @@ impl Manifest {
                 s.u64(o.segno);
                 s.str(&o.key);
             }
-            section(&mut body, TAG_OVERRIDES, s);
+            section(&mut body, TAG_OVERRIDES, s)?;
         }
 
         let mut s = W::default();
@@ -441,13 +448,13 @@ impl Manifest {
             s.u64(segno);
             s.u32(live);
         }
-        section(&mut body, TAG_SEG_LIVE, s);
+        section(&mut body, TAG_SEG_LIVE, s)?;
 
         let mut s = W::default();
         for q in &self.deferred_free {
             s.u64s(q);
         }
-        section(&mut body, TAG_DEFERRED_FREE, s);
+        section(&mut body, TAG_DEFERRED_FREE, s)?;
 
         if !self.gc_intent.keys.is_empty() {
             let mut s = W::default();
@@ -456,7 +463,7 @@ impl Manifest {
             for k in &self.gc_intent.keys {
                 s.str(k);
             }
-            section(&mut body, TAG_GC_INTENT, s);
+            section(&mut body, TAG_GC_INTENT, s)?;
         }
 
         if !self.dead_segments.is_empty() {
@@ -467,7 +474,7 @@ impl Manifest {
                 s.u64(d.died_gen);
                 s.u64(d.died_secs);
             }
-            section(&mut body, TAG_DEAD_SEGMENTS, s);
+            section(&mut body, TAG_DEAD_SEGMENTS, s)?;
         }
 
         if !self.retired.is_empty() {
@@ -478,7 +485,7 @@ impl Manifest {
                 s.u64(r.retired_gen);
                 s.u64(r.retired_secs);
             }
-            section(&mut body, TAG_RETIRED, s);
+            section(&mut body, TAG_RETIRED, s)?;
         }
 
         if !self.compacted.is_empty() {
@@ -488,7 +495,7 @@ impl Manifest {
                 s.u64(segno);
                 s.u32(blocks);
             }
-            section(&mut body, TAG_COMPACTED, s);
+            section(&mut body, TAG_COMPACTED, s)?;
         }
 
         if !self.quota_usage.is_empty() {
@@ -498,13 +505,13 @@ impl Manifest {
                 s.u32(uid);
                 s.u64(blocks);
             }
-            section(&mut body, TAG_QUOTA, s);
+            section(&mut body, TAG_QUOTA, s)?;
         }
 
         if let Some(succ) = &self.successor {
             let mut s = W::default();
             s.str(succ);
-            section(&mut body, TAG_SUCCESSOR, s);
+            section(&mut body, TAG_SUCCESSOR, s)?;
         }
 
         let mut out = Vec::with_capacity(HEADER_LEN + body.len());
@@ -514,7 +521,7 @@ impl Manifest {
         out.extend_from_slice(&(body.len() as u64).to_le_bytes());
         out.extend_from_slice(&checksum(&body).to_le_bytes());
         out.extend_from_slice(&body);
-        out
+        Ok(out)
     }
 
     pub fn decode(raw: &[u8]) -> io::Result<Self> {
@@ -689,10 +696,31 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
-fn section(body: &mut Vec<u8>, tag: u16, w: W) {
+/// The length field of a section. One that does not fit must stop the
+/// commit: cut to 32 bits it would make a manifest nobody can read.
+fn section_len(tag: u16, len: usize) -> io::Result<u32> {
+    if len > max_section() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("manifest section {tag:#06x} has {len} bytes, more than a section can hold"),
+        ));
+    }
+    Ok(len as u32)
+}
+
+#[cfg(not(test))]
+fn max_section() -> usize {
+    u32::MAX as usize
+}
+#[cfg(test)]
+use tests::max_section;
+
+fn section(body: &mut Vec<u8>, tag: u16, w: W) -> io::Result<()> {
+    let len = section_len(tag, w.0.len())?;
     body.extend_from_slice(&tag.to_le_bytes());
-    body.extend_from_slice(&(w.0.len() as u32).to_le_bytes());
+    body.extend_from_slice(&len.to_le_bytes());
     body.extend_from_slice(&w.0);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -801,6 +829,21 @@ impl ManifestLog {
         Self { log }
     }
 
+    /// [`ManifestLog::in_bucket`] for checks that need an answer in time:
+    /// with the logs in etcd each step of a call takes at most `limit`. In
+    /// the bucket the limits of `bucket` hold.
+    pub(crate) fn in_bucket_within(
+        bucket: Arc<dyn Bucket>,
+        keys: &VolumeKeys,
+        limit: std::time::Duration,
+    ) -> Self {
+        Self::new(crate::etcd::open_log_within(
+            bucket,
+            &keys.manifest_dir(),
+            Some(limit),
+        ))
+    }
+
     /// The manifest log of `keys`' volume, as objects in `bucket`.
     pub fn in_bucket(bucket: Arc<dyn Bucket>, keys: &VolumeKeys) -> Self {
         Self::new(crate::etcd::open_log(bucket, &keys.manifest_dir()))
@@ -832,9 +875,27 @@ impl ManifestLog {
         self.log.get(gen)?.map(|b| Manifest::decode(&b)).transpose()
     }
 
+    /// The ETag of generation `gen`, without reading it.
+    pub(crate) fn tag(&self, gen: u64) -> io::Result<EntryTag> {
+        self.log.tag(gen)
+    }
+
+    /// [`ManifestLog::get`] with the ETag, if the log has them.
+    pub(crate) fn get_tagged(&self, gen: u64) -> io::Result<Option<(Manifest, Option<ETag>)>> {
+        self.log
+            .get_tagged(gen)?
+            .map(|(b, tag)| Ok((Manifest::decode(&b)?, tag)))
+            .transpose()
+    }
+
     /// Create the volume: commit generation 1. Fails with `Fenced` if
     /// the volume already exists.
     pub fn create(&self, genesis: &Manifest) -> Result<(), CommitError> {
+        self.create_tagged(genesis).map(drop)
+    }
+
+    /// [`ManifestLog::create`] that returns the ETag, if the log has them.
+    pub(crate) fn create_tagged(&self, genesis: &Manifest) -> Result<Option<ETag>, CommitError> {
         if genesis.generation != 1 {
             return Err(CommitError::Io(bad("a new volume starts at generation 1")));
         }
@@ -844,6 +905,16 @@ impl ManifestLog {
     /// Commit `next`, which must follow `prev` (the caller's last
     /// committed manifest). `Fenced` means another node won.
     pub fn commit(&self, prev: &Manifest, next: &Manifest) -> Result<(), CommitError> {
+        self.commit_tagged(prev, next).map(drop)
+    }
+
+    /// [`ManifestLog::commit`] that returns the ETag of `next`, if the log
+    /// has them.
+    pub(crate) fn commit_tagged(
+        &self,
+        prev: &Manifest,
+        next: &Manifest,
+    ) -> Result<Option<ETag>, CommitError> {
         if !prev.writable {
             return Err(CommitError::Io(bad(
                 "manifest has sections this build cannot carry forward",
@@ -859,22 +930,42 @@ impl ManifestLog {
     /// is the same operation. `Fenced` means another taker (or the old
     /// owner) won the generation; the caller backs off.
     pub fn take_over(&self, owner: &str) -> Result<Manifest, CommitError> {
+        self.take_over_tagged(owner).map(|(m, _)| m)
+    }
+
+    /// [`ManifestLog::take_over`] that also returns the ETag of the new
+    /// manifest, if the log has them.
+    pub(crate) fn take_over_tagged(
+        &self,
+        owner: &str,
+    ) -> Result<(Manifest, Option<ETag>), CommitError> {
         let head = self.head(0)?.ok_or_else(|| {
             CommitError::Io(io::Error::new(io::ErrorKind::NotFound, "no such volume"))
         })?;
-        let next = head.takeover(owner);
-        self.commit(&head, &next)?;
-        Ok(next)
+        self.follow(&head, owner)
     }
 
     /// Take ownership from generation `gen` exactly: commit `gen + 1`
     /// naming `owner`. Fails with [`CommitError::Fenced`] if `gen` is no
     /// longer the head (someone else moved on since the caller looked).
-    pub fn take_over_at(&self, owner: &str, gen: u64) -> Result<Manifest, CommitError> {
+    /// Returns the new manifest and its ETag, if the log has them.
+    pub(crate) fn take_over_at(
+        &self,
+        owner: &str,
+        gen: u64,
+    ) -> Result<(Manifest, Option<ETag>), CommitError> {
         let head = self.get(gen)?.ok_or(CommitError::Fenced)?;
+        self.follow(&head, owner)
+    }
+
+    fn follow(
+        &self,
+        head: &Manifest,
+        owner: &str,
+    ) -> Result<(Manifest, Option<ETag>), CommitError> {
         let next = head.takeover(owner);
-        self.commit(&head, &next)?;
-        Ok(next)
+        let etag = self.commit_tagged(head, &next)?;
+        Ok((next, etag))
     }
 
     /// Delete manifests below generation `gen`, lowest first.
@@ -882,10 +973,11 @@ impl ManifestLog {
         self.log.trim_below(gen)
     }
 
-    fn append(&self, m: &Manifest) -> Result<(), CommitError> {
+    fn append(&self, m: &Manifest) -> Result<Option<ETag>, CommitError> {
         m.validate().map_err(|e| CommitError::Io(bad(&e)))?;
-        match self.log.append(m.generation, &m.encode()) {
-            Ok(()) => Ok(()),
+        let bytes = m.try_encode()?;
+        match self.log.append_tagged(m.generation, &bytes) {
+            Ok(tag) => Ok(tag),
             Err(CasError::Exists) => Err(CommitError::Fenced),
             Err(CasError::Io(e)) => Err(CommitError::Io(e)),
         }
@@ -896,6 +988,50 @@ impl ManifestLog {
 mod tests {
     use super::*;
     use crate::MemObjectStore;
+
+    thread_local! {
+        /// Lowered by tests, which cannot fill a section of 4 GiB.
+        static MAX_SECTION: std::cell::Cell<usize> = const { std::cell::Cell::new(u32::MAX as usize) };
+    }
+
+    pub(super) fn max_section() -> usize {
+        MAX_SECTION.get()
+    }
+
+    #[test]
+    fn a_section_that_does_not_fit_is_an_error() {
+        assert_eq!(section_len(TAG_CORE, 0).unwrap(), 0);
+        let most = u32::MAX as usize;
+        assert_eq!(section_len(TAG_CORE, most).unwrap(), u32::MAX);
+        let e = section_len(TAG_DEFERRED_FREE, most + 1).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("4294967296 bytes"), "{e}");
+    }
+
+    /// Such a manifest must not reach the store: it would be the head, and
+    /// nobody could read it.
+    #[test]
+    fn an_oversized_manifest_is_not_committed() {
+        let store = Arc::new(MemObjectStore::new());
+        let keys = VolumeKeys::new("r", "vol-7").unwrap();
+        let log = ManifestLog::in_bucket(store.clone(), &keys);
+        let first = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);
+        log.create(&first).unwrap();
+        let before = store.object_keys();
+        let mut next = first.next();
+        next.deferred_free[0] = (0..200).collect();
+        MAX_SECTION.set(1000);
+        let r = log.commit(&first, &next);
+        assert!(
+            matches!(&r, Err(CommitError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput),
+            "{r:?}"
+        );
+        assert_eq!(store.object_keys(), before);
+        assert_eq!(log.head(0).unwrap().unwrap(), first);
+        MAX_SECTION.set(u32::MAX as usize);
+        log.commit(&first, &next).unwrap();
+        assert_eq!(log.head(0).unwrap().unwrap(), next);
+    }
 
     fn full() -> Manifest {
         let mut m = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);
