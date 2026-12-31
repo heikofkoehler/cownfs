@@ -1018,9 +1018,12 @@ impl StateManager {
     }
 
     /// RENEW: renew the lease. Returns true if client exists.
+    ///
+    /// Also when the lease is over: as long as the client is known, nobody
+    /// else got its locks. Its RENEW may have waited behind slow commits on
+    /// the same connection.
     pub fn renew(&self, clientid: u64) -> bool {
         let idx = Self::bucket_idx(clientid);
-        self.reap_bucket(idx);
         let mut b = self.buckets[idx].lock().unwrap();
         match b.clients.get_mut(&clientid) {
             Some(c) => {
@@ -1618,6 +1621,23 @@ mod tests {
         assert!(sm
             .open(1, cid, b"owner2".to_vec(), key(1), 3, 0, false)
             .is_err());
+    }
+
+    /// A late RENEW keeps the state, until somebody else has asked for it.
+    #[test]
+    fn a_late_renew_counts_until_the_state_is_reaped() {
+        let sm = StateManager::with_lease(Duration::from_millis(100));
+        let (cid, _) = sm.setclientid([1u8; 8], b"test".to_vec()).unwrap();
+        assert!(sm.confirm(cid, [1u8; 8]));
+        sm.open(1, cid, b"owner".to_vec(), key(1), 3, 0, false)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(sm.renew(cid));
+        sm.reap_expired();
+        assert!(sm.client_has_state(cid));
+        std::thread::sleep(Duration::from_millis(150));
+        sm.reap_expired();
+        assert!(!sm.renew(cid));
     }
 
     /// Records are counted always, and kept only for a standby.

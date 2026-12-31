@@ -118,6 +118,8 @@ object/{liveness,manifest}.rs, binary. The incarnation check sits inside beat(),
 
 ### 3.12 Segment cache limited by bytes and shared by the process (M)
 
+*Merged.*
+
 Ten small commits per second replace the whole read cache in 26 seconds by the survey's estimate.
 
 object/segment.rs. One budget and one flag per process from the start, so several volumes share it. One download for concurrent misses. Evict only changed segments in set_map. Replace the full-map LRU scan.
@@ -143,6 +145,8 @@ object/{volume,gc,keys}.rs. Fixes the key layout that 3.17 and 5.4 use: segments
 From 3.2: a key that the reply to a batch delete leaves out is returned as deleted. Only the orphan scan finds it again.
 
 ### 3.15 Junction table: read on change, indexed, stable cookie, extensible format (S)
+
+*Merged.*
 
 Linear scans hurt from several hundred volumes. A listing can skip names.
 
@@ -228,6 +232,8 @@ If a Linux host uses one connection, one wait for S3 stops the whole host, lease
 
 server/{conn,commit_loop}.rs. Execution stays in order. The finished reply is queued with its commit ticket and the reader takes the next request. At most 64 waiting replies per connection. If the commit fails for good, send no reply and close the connection. From 3.13: `TxgCoord::wait_for` with no time is one look at a ticket, `Session::close` ends a request without a reply, and a waiting reply needs a `Hold` so that leases last. 3.3 checks whether nconnect would be a substitute.
 
+From wave 5: a RENEW behind several waiting writes on one connection waits for one commit each. It still counts if it comes after the end of the lease, but not if another client's request has removed the state meanwhile. The same goes for requests that wait for the filesystem lock during a long commit of the snapshot scheduler or of a move that failed: they take no `Hold`. Test: 5 synced writes, then RENEW, commits of 9 s, a lease of 30 s, and a second client that sends SETCLIENTID and asks for the lock.
+
 From 3.3: Linux 6.8.0 opens four connections with `vers=4.0,nconnect=4` and sends requests on all of them ([e2e](../e2e/README.md#observations)). Clients that mount without it still use one.
 
 ### 3.26 Takeover through one lease per node: check the volume first, wait once (L)
@@ -268,6 +274,8 @@ Measured in a release build: a volume with 100 million extents takes 19 minutes 
 
 ### 3.30 Commit state carries a delta (M)
 
+*Merged.*
+
 Each commit copies the live counts of the whole volume, so paging only the upload would leave CPU and memory growing with it.
 
 core/{space,volume}.rs, core/engine/commit.rs, and the conversion in object/volume.rs. The engine hands over segments added and blocks freed, not a copy of the space map. A retry compares deltas. Totals are kept apart. The fixed list of four tree roots becomes a versioned list with a reserved entry for the dead-list tree of 5.2. Behaviour stays the same; the old manifest is still written from a full map inside the object crate until 3.17.
@@ -285,6 +293,8 @@ Examine first: a range delete in the B-tree. It drops whole inner nodes and copi
 Also here, all on a full volume: setxattr empties the file of stored attributes before it writes the new content, and loses them all if that does not fit. A symlink whose target does not fit leaves an empty symlink. Creates use up the reserve that is kept for truncates and deletes. They leave enough for an rmdir, so a disk full of names can be emptied, but a truncate or the delete of a large file can need more. With snapshots a full disk can still get stuck for good: unlink and setattr go down to a single free block, and from 28 snapshots on, deleting one needs more (reproduced with 41 snapshots on an image, and with 61 also on a volume). With fewer, by reading the code: one more snapshot and a chmod take the last block too. So unlink, setattr and creating a snapshot must refuse before they take what a snapshot delete needs, about two nodes per level of the snapshot tree. churnfs-mkfs accepts volumes from 64 KiB, but below 148 KiB they take no data; raise the smallest size. Tests: each operation with 0 to 30 free blocks and with files of 1 to 100,000 extents, on an image and on a volume, without a snapshot, with one, with a few and with 40 or more; check() learns to find inodes without a name.
 
 ### 3.32 Image tools refuse what they cannot use (S)
+
+*Merged.*
 
 Correctness. `churnfs-replicate receive` overwrites any file of the right size, and a new image is lost if its first superblock slot is damaged before the first commit.
 

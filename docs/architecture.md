@@ -132,6 +132,11 @@ segment that moves is read under its new key, and a volume that is closed and
 opened again finds its segments. Reads that miss the same segment at the same time
 share one download, also when it fails; the next read tries again.
 
+The README compares the two under
+[Storage backends](../README.md#storage-backends). How a file, its tree nodes and
+a commit are stored in each is described in
+[storage-layout.md](storage-layout.md).
+
 #### When the store does not answer
 
 An outage of the bucket is a delay for clients, not an error, and costs nobody a
@@ -140,6 +145,8 @@ connection, a time limit, a broken reply, any refusal by the server (5xx, 429,
 400, also 401 and 403) and a missing bucket. Every error of etcd counts too.
 Damaged data is no outage: it gives `NFS4ERR_IO` at once, as does any error of an
 image file. While the store fails, a line about it is logged once a minute.
+One exception: on a full disk a change can still get `NFS4ERR_NOSPC`, because
+deleted blocks come back only with the commits after the outage.
 
 | Request | During an outage |
 |---|---|
@@ -166,7 +173,9 @@ as there may be connections.
 ownership is not confirmed, no lease of the node ends, and all last at least one
 full lease after that. So the locks of a client that died are freed later: one
 lease after the end of the outage. A commit that is only slow does not count, but
-one that takes longer than 10 s does, before any request has failed.
+one that takes longer than 10 s does, before any request has failed. While
+commits take longer than that one after another, the locks of dead clients are
+not freed.
 
 **Ownership** goes first. An owner that cannot confirm that it still has the
 volume stops answering in time, outage or not (see
@@ -178,11 +187,6 @@ knows. A WRITE or COMMIT that is stored is always confirmed.
 `NFS4ERR_DELAY` and the client repeats it at the new owner. An open or a lock
 that was made too late to be handed over is not confirmed: the connection is
 closed.
-
-The README compares the two under
-[Storage backends](../README.md#storage-backends). How a file, its tree nodes and
-a commit are stored in each is described in
-[storage-layout.md](storage-layout.md).
 
 ## Global namespace
 
