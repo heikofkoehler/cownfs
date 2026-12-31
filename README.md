@@ -14,31 +14,12 @@ copy-on-write block churn meets the butter churn.)
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    Clients["NFS clients<br/>Linux and macOS kernel clients"]
-    NFS["churnfs-nfs<br/>RPC/XDR, NFSv4.0 COMPOUND, opens, locks, leases, referrals"]
-    Engine["churnfs-core<br/>transactions, CoW B-trees, snapshots, allocator, checksums"]
-    File[("File backend<br/>image file or raw block device<br/>superblock commit")]
-    Object[("Object backend<br/>S3-compatible bucket<br/>2 MiB segments + manifest log")]
+One server binary holds an NFSv4.0 server on top of a copy-on-write engine. A
+volume lives in an image file or in an S3-compatible bucket. A cluster of
+servers can present many volumes in one bucket as a single global namespace.
 
-    Clients -->|"TCP :2049"| NFS
-    NFS --> Engine
-    Engine -->|"image path"| File
-    Engine -->|"s3:// URI"| Object
-```
-
-- **Engine (`churnfs-core`)**: every write allocates new 4 KiB blocks and copies
-  the tree path up to the root. There is no journal. CRC32C checksums are
-  stored in parent pointers and verified on every read. A snapshot is a copy
-  of the tree roots.
-- **Server (`churnfs-nfs`)**: hand-written ONC RPC/XDR and NFSv4.0, including
-  client ids, open owners, byte-range locks and leases. Referrals
-  (`NFS4ERR_MOVED` + `fs_locations`) shard a namespace across servers.
-  Prometheus metrics and `/healthz` are served on 127.0.0.1, on the NFS
-  port + 1000 (`--admin-addr` changes it).
-- **Storage**: the trees are the same on both backends. What differs is where
-  blocks go, how space is allocated, and what makes a commit durable.
+How the parts work together, with diagrams:
+[docs/architecture.md](docs/architecture.md).
 
 ---
 
@@ -372,9 +353,10 @@ churnfs-backup create /data/churn.img /backups/churn.bak
   cluster mode but not a crash takeover. The `/move` and `/handoff` admin endpoints work
   on loopback, or with a token (`--admin-token-file`) that travels in clear
   text; keep the admin port on a private network.
-- **Scale-out**: referrals are the supported path
-  ([docs/v40-scaleout.md](docs/v40-scaleout.md)); pNFS and NFSv4.1 sessions
-  are experimental.
+- **Scale-out**: NFSv4.0 referrals are the supported path, either through a
+  cluster ([docs/architecture.md](docs/architecture.md#global-namespace)) or a
+  static file ([docs/v40-scaleout.md](docs/v40-scaleout.md)); pNFS and NFSv4.1
+  sessions are experimental.
 - **Performance gate**: `commit_p99` rose about 25% with the bitmap CRCs; the
   baseline was updated to accept it on 2026-10-04
   ([docs/perf-baseline.txt](docs/perf-baseline.txt)).
@@ -414,6 +396,7 @@ Release build on a virtual disk, file backend
   reclaimer, benchmarks.
 - [`e2e/`](e2e/) — Compose suite with kernel NFS clients.
 - [`docs/`](docs/) — design and operations notes. Start with
+  [architecture.md](docs/architecture.md), then
   [architecture-plan.md](docs/architecture-plan.md) (original image-file design
   and on-disk format),
   [shared-object-design.md](docs/shared-object-design.md),
