@@ -371,6 +371,7 @@ impl Session {
                 OpResult::err(opnum, NFS4ERR_ISDIR)
             }
             Op::Open { .. } => OpResult::err(opnum, NFS4ERR_ISDIR),
+            Op::ReadLink => OpResult::err(opnum, NFS4ERR_INVAL),
             // The namespace changes only through the namespace log.
             Op::Create { .. }
             | Op::Remove(_)

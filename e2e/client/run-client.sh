@@ -90,6 +90,7 @@ smoke() {
   local want; want=$(sha256sum < /tmp/big)
   check "64MiB write" cp /tmp/big "$R/big"
   remount
+  check "symlink read-back after remount" bash -c "[[ \$(readlink '$R/a/link') == b/renamed ]]"
   check "64MiB read-back after remount" bash -c "[[ \"\$(sha256sum < '$R/big')\" == '$want' ]]"
 
   # Large directory: create 2000 entries, list them, remove them.

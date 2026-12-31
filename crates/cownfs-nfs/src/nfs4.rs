@@ -62,6 +62,7 @@ pub const OP_PUTFH: u32 = 22;
 pub const OP_PUTROOTFH: u32 = 24;
 pub const OP_READ: u32 = 25;
 pub const OP_READDIR: u32 = 26;
+pub const OP_READLINK: u32 = 27;
 pub const OP_REMOVE: u32 = 28;
 pub const OP_RENAME: u32 = 29;
 pub const OP_LINK: u32 = 11;
@@ -418,6 +419,7 @@ pub enum Op {
         offset: u64,
         count: u32,
     },
+    ReadLink,
     Access {
         access: u32,
     },
@@ -753,6 +755,7 @@ impl Op {
                     count: r.u32()?,
                 }
             }
+            OP_READLINK => Op::ReadLink,
             OP_ACCESS => Op::Access { access: r.u32()? },
             OP_OPEN => {
                 // RFC 7530 §16.16 / RFC 7531 OPEN4args:
@@ -1114,6 +1117,7 @@ impl Op {
             Op::GetAttr(_) => OP_GETATTR,
             Op::ReadDir { .. } => OP_READDIR,
             Op::Read { .. } => OP_READ,
+            Op::ReadLink => OP_READLINK,
             Op::Access { .. } => OP_ACCESS,
             Op::Open { .. } => OP_OPEN,
             Op::Create { .. } => OP_CREATE,

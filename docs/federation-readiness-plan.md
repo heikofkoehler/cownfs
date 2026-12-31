@@ -127,7 +127,7 @@ measured. If the manifest passes 1 MB there, do "smaller manifests" (M7) before 
 | Item | Size |
 |---|---|
 | Correct errors for unknown operations (today the whole request fails) | S |
-| READLINK | S |
+| READLINK. Done early: the M2 client suite needs it. READ of a symlink must still become an error | S |
 | After a restart, tell clients their state is stale; never reuse client IDs; keep a live client valid until its new ID is confirmed | S |
 | Open state: one record per file, sequence number per owner | L |
 | Lock state: several ranges per owner; reclaim works for each of them | L |

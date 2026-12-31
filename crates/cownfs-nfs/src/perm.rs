@@ -100,7 +100,7 @@ pub fn may(cred: &Cred, inode: &Inode, want: u32) -> bool {
 
 /// READ. The owner always may: the mode was checked at OPEN, and it may be
 /// 0000 by now. Executing a program reads it, so X will do. READ of a
-/// symlink is this server's READLINK, which needs no right.
+/// symlink gives its target, as READLINK does, and needs no right.
 pub fn may_read(cred: &Cred, inode: &Inode) -> bool {
     inode.ftype == FTYPE_SYMLINK
         || cred.uid == inode.uid
