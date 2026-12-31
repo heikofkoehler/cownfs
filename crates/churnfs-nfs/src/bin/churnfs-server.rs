@@ -949,6 +949,12 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         eprintln!("error: connect {}: {e}", a.uri);
         std::process::exit(1);
     });
+    churnfs_object::ClusterKeys::new(&parsed.root)
+        .and_then(|k| churnfs_object::etcd::refuse_old_logs(&[&k.ns_dir(), &k.ctl_dir()]))
+        .unwrap_or_else(|e| {
+            eprintln!("error: --cluster {}: {e}", a.uri);
+            std::process::exit(1);
+        });
     let node = a.node_id.clone().unwrap_or_else(default_node);
     let gc = a.gc_delay_secs.map(|secs| {
         let d = std::time::Duration::from_secs(secs);

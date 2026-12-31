@@ -1121,11 +1121,12 @@ impl Session {
         w.u32(seq); // sequenceid for CREATE_SESSION
         w.u32(0); // flags
                   // server_owner: verifier + owner
-        w.opaque_fixed(&[0u8; 8]); // server verifier (zero)
-                                   // The old project name stays in both: a client that sees another
-                                   // owner or scope after the upgrade takes this for another server
-                                   // and gives up its state instead of reclaiming it (RFC 8881
-                                   // §2.10.4).
+                  // server verifier (zero)
+        w.opaque_fixed(&[0u8; 8]);
+        // The old project name stays in both: a client that sees another
+        // owner or scope after the upgrade takes this for another server
+        // and gives up its state instead of reclaiming it (RFC 8881
+        // §2.10.4).
         w.string(b"cownfs");
         // server_scope
         w.string(b"cownfs");

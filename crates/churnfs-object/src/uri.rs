@@ -12,7 +12,7 @@
 
 use std::io;
 
-use crate::keys::{validate_id, validate_root};
+use crate::keys::{validate_id, validate_root, VolumeKeys};
 
 /// A parsed volume URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,13 +78,10 @@ pub fn connect(uri: &VolumeUri) -> io::Result<std::sync::Arc<dyn crate::Bucket>>
     let sk = env("AWS_SECRET_ACCESS_KEY")
         .ok_or_else(|| invalid("AWS_SECRET_ACCESS_KEY is not set".into()))?;
     let endpoint = endpoint.unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
-    if let Some(etcd) = crate::etcd::log_backend() {
-        if std::env::var_os("CHURNFS_ETCD_PREFIX").is_none()
-            && etcd.prefix == crate::etcd::DEFAULT_PREFIX
-        {
-            etcd.refuse_old_prefix(crate::etcd::OLD_DEFAULT_PREFIX, &uri.root)?;
-        }
-    }
+    // The volume's own log as well: other clusters, or other volumes under
+    // this root, may already have logs under the new prefix.
+    let volume = VolumeKeys::new(&uri.root, &uri.volume)?.manifest_dir();
+    crate::etcd::refuse_old_logs(&["", &uri.root, &volume])?;
     let bucket = crate::s3::S3Bucket::connect(&endpoint, &uri.bucket, &region, &ak, &sk)?;
     // A store without conditional writes: only with the logs in etcd.
     if env("CHURNFS_S3_CONDITIONAL").as_deref() == Some("0") {
