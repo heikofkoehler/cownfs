@@ -143,4 +143,4 @@ Options (the first was chosen):
 
 The v4.0 implementation is the priority: it is what clients mount. The
 v4.1/pNFS work stays experimental, and scaling out does not need it
-([v40-scaleout.md](v40-scaleout.md), [shared-object-design.md](shared-object-design.md)).
+([scaleout.md](scaleout.md), [shared-object-design.md](shared-object-design.md)).

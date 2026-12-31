@@ -39,6 +39,20 @@ A snapshot keeps the tree roots and shares all blocks with the live volume.
 Creating one reads the whole extent tree and marks every data block as pinned,
 so it takes longer the more data the volume holds.
 
+These rules hold on both backends, and every change to the engine has to keep them:
+
+1. A block that a commit refers to is never changed in place. (Superblock slots,
+   bitmap areas and the lease of an image have fixed places; they are written in
+   turn, or have a checksum of their own.)
+2. An operation is committed as a whole or not at all, also if a read fails halfway.
+3. A change is acknowledged as stable only when the generation that holds it is
+   durable.
+4. A block is used again only when neither the last two generations nor a snapshot
+   refer to it; in an object volume a block number is never used again.
+5. A damaged block is an error for the reader, never wrong data.
+6. Lengths and counts from the network and from storage are checked against a limit
+   before memory is taken for them.
+
 ### Server (`churnfs-nfs`)
 
 Hand-written ONC RPC/XDR and NFSv4.0, including client ids, open owners,
@@ -70,6 +84,11 @@ Each connection remembers its last replies (up to 32, and 256 KiB unless the
 newest alone is larger), so that a request sent twice does not run twice.
 Replies to requests that change nothing, such as READ, are not kept: a repeated
 READ is run again.
+
+An `UNSTABLE` write that no COMMIT followed can be lost in a crash, as in any NFS
+server. Replies to WRITE and COMMIT carry a **write verifier**, a random number that
+is new for each start of the server and each time it takes a volume over. A client
+that sees another number sends its uncommitted writes again.
 
 ### Storage backends
 
@@ -344,7 +363,7 @@ The reasons, targets and risks are in
 
 The older way to split a namespace, without a cluster, is a `--referrals` file
 that maps directories to servers. Nothing moves by itself there. See
-[v40-scaleout.md](v40-scaleout.md).
+[scaleout.md](scaleout.md).
 
 ## Further reading
 
@@ -352,12 +371,17 @@ that maps directories to servers. Nothing moves by itself there. See
   and in a bucket
 - [shared-object-design.md](shared-object-design.md): design of the object
   backend and the cluster, with its fault model
-- [shared-object-plan.md](shared-object-plan.md): how it was built, by phase
 - [volume-scale-design.md](volume-scale-design.md): the accepted design for
   millions of volumes, constant-time snapshots and branches, not built yet
 - [garbage-collection.md](garbage-collection.md): how space is freed
 - [security-decisions.md](security-decisions.md): permissions, export rules,
   admin port
-- [architecture-plan.md](architecture-plan.md): the original design of the
-  image file backend
+- [history.md](history.md): earlier plans, what came of them, and why some things
+  are not done
 - [README.md](README.md): all documents
+
+From outside: the copy-on-write B-trees with counted references follow O. Rodeh,
+*B-trees, Shadowing, and Clones* (ACM Transactions on Storage, 2008) and the
+[Btrfs design](https://btrfs.readthedocs.io/en/latest/dev/dev-btrfs-design.html);
+the protocol is NFSv4.0 in [RFC 7530](https://www.rfc-editor.org/rfc/rfc7530) and
+[RFC 7531](https://www.rfc-editor.org/rfc/rfc7531).

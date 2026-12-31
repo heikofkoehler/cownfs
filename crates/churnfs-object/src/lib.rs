@@ -27,8 +27,7 @@
 //! Its object layout (shared by both devices): one object per 4 KiB block at
 //! `<prefix>/blocks/<n:020>` — zero-padded so lexicographic order
 //! matches numeric order. Superblock slots, the lease block, and bitmap
-//! areas are ordinary blocks at their block numbers. `docs/object-storage.md`
-//! describes it.
+//! areas are ordinary blocks at their block numbers.
 
 // So that unit tests can share code with the integration tests.
 #[cfg(test)]

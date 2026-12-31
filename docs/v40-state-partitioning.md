@@ -6,7 +6,7 @@ Not built: drain for rolling upgrades, ordering and jitter during reclaim.
 **Date:** 2026-10-06, last checked against the code on 2026-12-31.
 **Scope:** How `churnfs-server`'s NFSv4.0 client/open/lock state scales from
 ~1K clients per server to a 100M-client fleet. Companion to
-`docs/horizontal-scaling-plan.md` (data path) — this doc is the state path.
+[scaleout.md](scaleout.md) (data path) — this doc is the state path.
 
 ## 1. The state model before this work
 

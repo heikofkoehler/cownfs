@@ -3,7 +3,7 @@
 //! Drives the userspace NFSv4 server (spawned in-process) with sequential
 //! and random read/write jobs and reports throughput/IOPS: real NFS
 //! COMPOUND round trips over loopback TCP, without a kernel NFS client.
-//! `docs/fio-guide.md` measures through one.
+//! `docs/benchmark.md` says how to measure through one.
 //!
 //! Usage: `nfs-loadgen` (all jobs, 1 GiB file in a 2 GiB image).
 //! `CHURNFS_LOADGEN_DIR` is the directory of the image.

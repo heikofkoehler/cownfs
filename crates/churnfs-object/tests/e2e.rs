@@ -8,7 +8,7 @@
 //!   `http://127.0.0.1:9000`); set `CHURNFS_MINIO_REQUIRED=1` to fail
 //!   instead of skipping. The bucket (`CHURNFS_MINIO_BUCKET`, default
 //!   `churnfs-test`) must already exist — create it once with
-//!   `mc mb local/churnfs-test` (see `docs/object-storage.md`).
+//!   `mc mb local/churnfs-test` (see `e2e/README.md`).
 //!   Each run uses a unique prefix, so reruns never collide.
 
 use std::sync::Arc;

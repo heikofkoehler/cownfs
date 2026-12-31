@@ -114,6 +114,7 @@ To avoid corrupting the bitmap across crashes, an image has **two bitmap areas**
 * A commit writes the whole bitmap to the area of the *inactive* slot, never only the changes.
 * Once it is synced, the inactive superblock slot is written with the next generation and becomes the active one.
 * If a crash occurs before that, the other slot and its own bitmap area are as they were.
+* In memory at most 64 pages of 4 KiB of the bitmap are kept (256 KiB), whatever the size of the image; the others are read when needed.
 * Each area has CRC32C checksums. If they, or the trees, turn out to be damaged when the image is opened, the older slot is used.
 
 ---
@@ -344,7 +345,17 @@ and why nothing can need what they delete, are in the module text of
 
 - A segment without live blocks, and an object replaced by compaction, goes on
   the deletion list of a manifest after two generations and a delay, unless a
-  reader's pin holds it. It is deleted after that manifest is committed.
+  reader's pin holds it. The delay is 60 s (`--gc-delay-secs`). It is deleted after
+  that manifest is committed.
+- **Compaction** copies the live blocks of a segment when at most 25% of it is in use
+  and at least 64 blocks are saved, up to 8 segments in a round and one round at a
+  time. If the blocks found in the trees do not agree with the count in the manifest,
+  the segment is left alone.
+- **Old manifests** are deleted, lowest first: the newest 16 stay, and those younger
+  than 10 minutes, and all that a pin needs.
+- A **pin** is an object that a read-only server writes; it names the lowest
+  generation it still reads. It counts for 5 minutes and is renewed long before. One
+  that cannot be read protects everything, so that a damaged pin never costs data.
 - What a crashed owner uploaded without a commit is searched for twice, one
   and 30 minutes after its ownership ended, in the part of each older epoch
   that its commits did not reach. Whoever owns the volume then does it. The
@@ -352,6 +363,7 @@ and why nothing can need what they delete, are in the module text of
 - A volume without work sends no requests for housekeeping, however large it is.
 - A step that fails is tried again in the next pass. `/metrics` counts it, and
   shows how many segments and objects wait to be deleted ([metrics.md](metrics.md)).
+- With `CHURNFS_TRACE_DELETES=1` the server logs every object it deletes.
 
 `churnfs-fsck s3://...` counts the objects that the newest manifest does not
 name, `--orphans` prints them (on a volume in use they may be new uploads), and
