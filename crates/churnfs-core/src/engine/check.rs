@@ -380,7 +380,7 @@ impl Fs {
             allocated_blocks: 0,
             foreign_inodes,
         };
-        // Object volume: reconcile per-segment live counts instead.
+        // Object volume: compare the live blocks that it has recorded instead.
         if self.volume_kind() {
             return self.check_volume_space(&reachable, report);
         }

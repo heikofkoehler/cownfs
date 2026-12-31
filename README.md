@@ -73,7 +73,7 @@ an `s3://bucket/[root/]volume` URI.
 |---|---|---|
 | Backing store | Image file | S3-compatible bucket |
 | Blocks | Written in place at block × 4 KiB | Packed into write-once segments of up to 512 blocks (2 MiB) |
-| Allocator | Bitmap; freed blocks are reused | Append-only block numbers; per-segment live counts |
+| Allocator | Bitmap; freed blocks are reused | Append-only block numbers; the live blocks of each segment in a paged table |
 | Commit point | Superblock written to the alternate of two slots | Manifest `gen+1` created with a conditional PUT |
 | Durability | `fsync` before the superblock write | Segment uploads acknowledged before the manifest |
 | Single writer | `<image>.lock` + leader lease | The manifest log: losing a create fences the writer |
@@ -499,7 +499,7 @@ The tests of a crate are in its `tests/` directory.
 | `gc`, `pins`, `replica` | Deleting and compacting segments, what readers still need, read-only volumes |
 | `liveness`, `namespace` | Heartbeats and takeover; names of the volumes, placement on nodes |
 | `split` | Copies a directory into a new volume |
-| `segtable` | Paged segment table, not used yet |
+| `segtable` | Table of the segments in pages: where they are, what is live, what may be deleted |
 | `metered` | Counts requests to the store for `/metrics` |
 | `mem`, `sparse_mem`, `fault` | Stores for tests |
 

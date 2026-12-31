@@ -255,8 +255,10 @@ a listing is in order:
 | `manifest/`, `state/`, `ns/`, `ctl/` | `<gen>`: 20, decimal | `manifest/00000000000000000009` |
 | `seg/` | `<epoch>`: 8, `<segment>`: 16, both hexadecimal | `seg/00000002/0000000000000003` |
 | `copy/` | `<epoch>`: 8, `<gen>`: 16, `<segment>`: 16, `<n>`: 8, all hexadecimal | `copy/00000002/0000000000000009-0000000000000003-00000000` |
+| `page/` | `<epoch>`: 8, `<gen>`: 16, `<n>`: 8, all hexadecimal | `page/00000002/0000000000000009-00000000` |
 
-`<n>` counts the copies that were made since the volume was opened.
+`<n>` counts the copies, or the pages, that were made since the volume was
+opened.
 
 ### Keys of a volume
 
@@ -265,14 +267,14 @@ a listing is in order:
 | `manifest/<gen>` | one commit | `churnfs-mkfs` (the first), then the owner; a new owner starts with one of its own | once | by the owner, lowest first, once it is old and no reader pin needs it |
 | `seg/<epoch>/<segment>` | up to 512 blocks | the owner | once | by the owner, some time after its last block in use went or a compacted copy took its place, and when no reader pin needs it |
 | `copy/<epoch>/<gen>-<segment>-<n>` | the blocks of a segment that are still in use | the owner | once | by the owner, by the same rule |
+| `page/<epoch>/<gen>-<n>` | one page of the [segment table](#the-segment-table), for the manifest of generation `<gen>` | the owner | once | by the owner, by the same rule once a newer page took its place |
 | `pins/<node>` | text: the generation a read-only server uses, and until when | read-only servers | again and again | by the server when it stops. One left by a crash runs out and is then ignored |
 | `state/<gen>` | opens and locks of NFS clients, for a planned move. Binary, big-endian: tag `CWST`, number of records (4), then length (4) and content of each record | the old owner | for each move; one that is tried again may overwrite it | by the new owner after it has read them. One left by a failed move stays |
 
 How long the owner waits, and how much it keeps, is in
 [garbage-collection.md](garbage-collection.md#7-object-volumes).
 
-The names `page/…` and `pack/…` are reserved for later formats. Nothing writes
-them today.
+The name `pack/…` is reserved for a later format. Nothing writes it today.
 
 Each time the volume is opened for writing, `<epoch>` goes up by one, also after
 a restart of the same node. So two owners never write the same key.
@@ -331,7 +333,7 @@ small object. The number of blocks per segment is stored in the manifest.
 
 **Compacted copy.** When few of the blocks that a segment object holds are still in
 use ([limits](garbage-collection.md#7-object-volumes)), the owner writes those to a
-`copy/…` object. The blocks keep their numbers. The manifest says that this
+`copy/…` object. The blocks keep their numbers. The segment table says that this
 segment is now found under the new key. The copy holds the blocks, a bitmap of
 which positions they have, and a 40-byte trailer: tag `cowsps01`, segment number
 (8), epoch (8), checksum (4), number of blocks (4), length of the bitmap (4),
@@ -339,8 +341,8 @@ number of positions that the bitmap covers (4).
 
 ### The manifest
 
-A manifest describes the volume completely, so only the newest is needed to open
-it. It starts with 32 bytes: tag `cowmfst1`, version (4), zero (4), length of the
+A manifest describes the volume completely, with the pages of the segment table
+that it names, so only the newest is needed to open it. It starts with 32 bytes: tag `cowmfst1`, version (4), zero (4), length of the
 body (8), checksum of the body (8). The body is a list of sections, each with a
 number (2), a length (4) and its content.
 
@@ -349,22 +351,18 @@ number (2), a length (4) and its content.
 | 1 | core | generation, epoch, uuid, next inode, snapshot and block number, blocks per segment, latest time stamp, change counter, size of the volume, blocks in use | does not open |
 | 2 | owner | node, volume name, session of the process | does not open |
 | 3 | roots | the four trees: block, generation, entries, nodes | does not open |
-| 4 | epochs | from which segment on which epoch wrote them | does not open |
-| 5 | overrides | segments that are now in a compacted copy, and its key | does not open |
-| 6 | live blocks | per segment, how many blocks are in use | read-only |
 | 7 | freed blocks | two lists: freed by this commit, and by the one before | read-only |
-| 8 | to delete | keys that are deleted after this commit | read-only |
 | 9 | quota | usage per user | read-only |
 | 10 | successor | the next owner in a planned move | read-only |
-| 11 | dead segments | segments without a block in use, since when | read-only |
-| 12 | retired | objects that a compacted copy replaced, since when | read-only |
-| 13 | compacted | size of each compacted copy | read-only |
 | 14 | housekeeping | earlier epochs that may have left uploads behind | read-only |
 | 15 | more roots | trees beyond the first four: version of the section (2) = 1, count (4), then for each, ascending by number, the number of the tree (2) and its root as in section 3: block (8), generation (4), entries (8), nodes (8) | read-only |
+| 16 | segment table | its root pages, and the changes that are in no page yet | does not open |
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
-Sections 5, 8 to 13 and 15 are left out while they are empty.
+Sections 9, 10 and 15 are left out while they are empty. Numbers 4, 5, 6, 8 and 11
+to 13 were lists per segment of earlier builds and are not used again. A manifest
+with one of them, or without section 16, is refused: there is no conversion.
 
 Trees 1 to 4 are the inodes, directories, extents and snapshots, and always in
 section 3. Number 5 is reserved for the blocks that only snapshots use
@@ -372,10 +370,32 @@ section 3. Number 5 is reserved for the blocks that only snapshots use
 that a build does not know, or with another version of this section, opens
 read-only.
 
-Sections 5, 6 and 11 to 13 get longer with the number of segments, and every
-commit writes them all again. The paged segment table
-([segtable.rs](../crates/churnfs-object/src/segtable.rs)) is to replace this. Its
-code exists, but **nothing uses it yet**.
+### The segment table
+
+The table says of each segment where it is stored, how many blocks its object
+holds, and which of them are in use. It also lists what may be deleted. It is
+three trees of pages, and each page is an object that is never changed:
+
+| Tree | One entry for each | Entries per page |
+|---|---|---|
+| segments | segment with a block in use, and dead segment that is not deleted yet | 64 |
+| packs | object with several segments. Always empty today | 64 |
+| retired | object that another one replaced: a page of this table, or what a compacted copy took the place of; since which generation and when | 256 |
+
+An index page above them names up to 64 pages and says of each how much is in use
+or dead below it, so that a search reads only pages that have what it looks for.
+Two levels of index pages are enough for 512 GiB, three for 32 TiB.
+
+A page has its tag `cowtbl01`, its place in the tree, its entries and a checksum. The
+page above, or the manifest, has the length and the checksum too. A page that
+is missing or does not match is an error that names the key. It is never read as
+zeros.
+
+A commit does not write a page for each change. Section 16 has up to about 4,096
+changes that wait (32,768 while a deletion frees a lot), and a commit moves them
+to pages when there are more, or when the last time is 30 seconds ago. The exact
+encoding, the rules and measured sizes are in the module text of
+[segtable.rs](../crates/churnfs-object/src/segtable.rs).
 
 ## What a write and a commit store
 
@@ -420,21 +440,22 @@ other slot as it was.
 |---|---|---|
 | 1 | changed tree nodes, into the open segment in memory, which is then closed | none |
 | 2 | the closed segments, up to 16 at a time | one create per segment |
-| 3 | `manifest/<gen + 1>`, only if it does not exist: **now the commit is durable** | one create |
-| 4 | later, in the background: delete the keys that this manifest lists | as needed |
+| 3 | new pages of the segment table, if changes are moved to pages | one create per page, mostly none |
+| 4 | `manifest/<gen + 1>`, only if it does not exist: **now the commit is durable** | one create |
+| 5 | later, in the background: delete what the segment table has as dead or retired, once it is old enough | one delete per object |
 
-If step 3 finds the manifest already there, another node has taken the volume
-over, and this one stops serving it. A crash between 2 and 3 leaves segments that
-no manifest names; the next owner looks for them and deletes them.
+If step 4 finds the manifest already there, another node has taken the volume
+over, and this one stops serving it. A crash between 2 and 4 leaves segments and
+pages that no manifest names; the next owner looks for them and deletes them.
 
 Example, in a new volume (sizes measured with the store used in the tests):
 
 | Action | Segment object | Manifest object |
 |---|---|---|
-| `churnfs-mkfs` | 4 blocks (the four trees), 16,416 bytes | generation 1, 356 bytes |
-| a server opens the volume | none | generation 2 with its name, 414 bytes |
-| create a file, write one byte, commit | 4 blocks (data, inode, directory, extent), 16,416 bytes | generation 3, 472 bytes |
-| write that byte again, commit | 3 blocks (data, inode, extent), 12,320 bytes | generation 4, 508 bytes |
+| `churnfs-mkfs` | 4 blocks (the four trees), 16,416 bytes | generation 1, 348 bytes |
+| a server opens the volume | none | generation 2 with its name, 390 bytes |
+| create a file, write one byte, commit | 4 blocks (data, inode, directory, extent), 16,416 bytes | generation 3, 441 bytes |
+| write that byte again, commit | 3 blocks (data, inode, extent), 12,320 bytes | generation 4, 470 bytes |
 
 In a larger volume the trees are deeper: a changed entry then costs one block for
 each level of its tree.
@@ -480,7 +501,7 @@ stored. These steps change what this document describes:
 
 | Item | What changes |
 |---|---|
-| [3.17](plan-items.md#317-paged-segment-table-2-of-3-use-it-in-commits-open-and-replicas-m), [3.18](plan-items.md#318-paged-segment-table-3-of-3-dead-segments-freed-blocks-and-batch-deletes-m) | The lists per segment move from the manifest into a table in pages (`page/…`), so a commit writes only what changed |
+| [3.18](plan-items.md#318-paged-segment-table-3-of-3-dead-segments-freed-blocks-and-batch-deletes-m) | Freed blocks as ranges in the manifest |
 | [V2.1](plan-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
 | [5.1](plan-items.md#51-snapshots-1-of-3-decide-by-block-number-whether-a-block-is-pinned-f-m), [5.2](plan-items.md#52-snapshots-2-of-3-dead-lists-and-deletion-f-m) | A snapshot records the next free block number, and what it alone keeps is stored in lists |
 | [5.4](plan-items.md#54-packed-segments-1-of-2-read-path-and-small-commits-m) | Short segments of one commit go into one object (`pack/…`) |
@@ -518,7 +539,7 @@ The order of these steps is in the
 | NFS state in a planned move | [nfs/cluster.rs](../crates/churnfs-nfs/src/cluster.rs) |
 | Log of `--state-wal` | [nfs/state_wal.rs](../crates/churnfs-nfs/src/state_wal.rs) |
 | State and status of a replication | [nfs/bin/churnfs-replicate.rs](../crates/churnfs-nfs/src/bin/churnfs-replicate.rs) |
-| Paged segment table (not used yet) | [object/segtable.rs](../crates/churnfs-object/src/segtable.rs) |
+| Segment table | [object/segtable.rs](../crates/churnfs-object/src/segtable.rs) |
 | Backup file | [nfs/bin/churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs), [nfs/backup_parse.rs](../crates/churnfs-nfs/src/backup_parse.rs) |
 
 `core`, `object` and `nfs` stand for the crates `churnfs-core`, `churnfs-object`

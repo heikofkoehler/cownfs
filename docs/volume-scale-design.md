@@ -624,10 +624,9 @@ junction is written while the volume opens. The size of the volume plays no part
 ## 7. Large volumes
 
 A volume must open and commit at a cost that does not follow its size, or opening
-on demand fails for exactly the volumes that matter. Today every manifest carries
-12 bytes per live segment, est. 6 MB at 1 TiB, in every commit. Items 3.16-3.18
-and 3.30 (paged segment table) solve this; 3.16, the format and its code, is
-merged but not in use. This design adds one requirement: a
+on demand fails for exactly the volumes that matter. The paged segment table (items
+3.16, 3.17 and 3.30) does this; 3.18, deletes in batches, is left. This design adds
+one requirement: a
 location in the table must be able to name another volume, or the lineage of
 section 6 must sit beside the table. Item 3.16 settled it: the lineage sits beside
 the table. A branch starts with an empty table; numbers below its first own

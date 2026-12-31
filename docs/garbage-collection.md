@@ -343,14 +343,21 @@ never used again; space comes back when whole objects are deleted. The rules,
 and why nothing can need what they delete, are in the module text of
 `crates/churnfs-object/src/gc.rs`. In short:
 
-- A segment without live blocks, and an object replaced by compaction, goes on
-  the deletion list of a manifest after two generations and a delay, unless a
-  reader's pin holds it. The delay is 60 s (`--gc-delay-secs`). It is deleted after
-  that manifest is committed.
+- The [segment table](storage-layout.md#the-segment-table) of a committed manifest
+  says which segments are dead and which objects were replaced, and since when. A
+  segment is dead only once the change is in a page of the table, which takes up to
+  about 30 s. The owner deletes these objects after two generations and a delay,
+  unless a reader's pin holds them. The delay is 60 s (`--gc-delay-secs`), by the time
+  in the table and also since this owner has the volume. The next commit takes what
+  is deleted out of the table. A new owner finds the same garbage there.
+- One pass deletes at most 1,024 dead segments and 1,024 replaced objects.
 - **Compaction** copies the live blocks of a segment when at most 25% of the
   blocks that its object holds are in use and at least 64 blocks are saved, up to 8
-  segments in a round and one round at a time. If the blocks found in the trees do not
-  agree with the count in the manifest, the segment is left alone.
+  segments in a round and one round at a time. If the blocks found in the trees are not
+  exactly those that the segment table has as live, the segment is left alone.
+- If a commit frees a block that is free already, the table contradicts the volume,
+  and it could not say any more what may be deleted. So no commit goes through from then
+  on and nothing more is deleted. Reads go on.
 - **Old manifests** are deleted, lowest first: the newest 16 stay, and those younger
   than 10 minutes, and all that a pin needs.
 - A **pin** is an object that a read-only server writes; it names the lowest
@@ -358,14 +365,17 @@ and why nothing can need what they delete, are in the module text of
   that cannot be read protects everything, so that a damaged pin never costs data.
 - What a crashed owner uploaded without a commit is searched for twice, one
   and 30 minutes after its ownership ended, in the part of each older epoch
-  that its commits did not reach. Whoever owns the volume then does it. The
+  that its commits did not reach. Whoever owns the volume then does it. Segments and
+  pages of the table are deleted then; compacted copies are listed as replaced
+  objects, since a reader may still need one. The
   manifest lists at most 64 older epochs; the rest is left to `churnfs-fsck`.
 - A volume without work sends no requests for housekeeping, however large it is.
 - A step that fails is tried again in the next pass. `/metrics` counts it, and
   shows how many segments and objects wait to be deleted ([metrics.md](metrics.md)).
 - With `CHURNFS_TRACE_DELETES=1` the server logs every object it deletes.
 
-`churnfs-fsck s3://...` counts the objects that the newest manifest does not
+`churnfs-fsck s3://...` compares the live blocks in the table with all trees, block by
+block, and counts the objects that the newest manifest and its table do not
 name, `--orphans` prints them (on a volume in use they may be new uploads), and
 `--delete-orphans` deletes those that an earlier owner left. It lists all
 objects twice, `--delay-secs` apart (default 60), and may run on a volume in use.
