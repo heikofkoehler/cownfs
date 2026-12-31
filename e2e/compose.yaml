@@ -311,8 +311,10 @@ services:
               "--heartbeat-ms", "500", "--stale-ms", "4000", "--stale-margin-ms", "2000"]
     depends_on: { ns-init: { condition: service_completed_successfully } }
     environment: *nsenv
-    # A referral names a node by the address its name has here, which must be
-    # the one on default, where the clients are. The referral steps check it.
+    # A referral names a node by the address its name has on the other nodes,
+    # which must be the one on default, where the clients are. (On the node
+    # itself the name has the addresses of both networks.) The referral steps
+    # check it.
     networks: [default, storenet]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]

@@ -215,7 +215,7 @@ pub type MoveFn = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync
 
 #[path = "../ns_exec.rs"]
 mod ns_exec;
-pub use ns_exec::{ns_uuid_for, ClusterView, NsJunction};
+pub use ns_exec::{ns_uuid_for, ClusterView, NsJunction, Owners};
 
 /// See [`Shared::admin_handoff`].
 pub type HandoffFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;

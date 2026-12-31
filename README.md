@@ -112,9 +112,11 @@ filesystem state is write-once.
 <root>/vol/<volume>/seg/<epoch>/<segment>     up to 512 blocks of 4 KiB
 <root>/vol/<volume>/pins/<node>               lowest generation a reader uses
 <root>/cluster/nodes/<node>                   heartbeat
+<root>/cluster/members                        live nodes
 ```
 
-Only pins and heartbeats are overwritten; they hold no filesystem state.
+Only pins, heartbeats and the table of nodes are overwritten; they hold no
+filesystem state.
 
 - **Segments**: block `n` lives in segment `n / 512`. Writes are buffered in
   memory; a commit seals the open segments and uploads them, 16 at a time.
@@ -189,7 +191,9 @@ at `/NAME` in the shared root.
   `NFS4ERR_DELAY`.
 - **Placement**: one node at a time acts as controller, fenced
   through the controller log, and assigns each volume to a live node. Heartbeats list the volumes a node holds, so
-  a whole-cluster restart in any order comes back.
+  a whole-cluster restart in any order comes back. The requests of an idle node
+  do not grow with the number of nodes or volumes; only the controller reads
+  every heartbeat.
 - **Planned move**: `POST /move?volume=<v>&to=<node>` on any node's admin
   port, from the node itself or with a token. The old owner hands the volume
   and its NFS opens and locks to the new one, which serves without a grace
@@ -205,6 +209,9 @@ at `/NAME` in the shared root.
 - **Flags**: a cluster node refuses flags it does not support, such as
   `--snapshot-policy`, `--quota` and `--max-clients`, and exits with status 2.
   Give every node the same `--export` rules and limits.
+- **Names**: a referral names the owner by the address that its node id
+  resolves to on the node that refers the client. So every node id must resolve
+  on every other node, to an address that clients can reach.
 
 ```sh
 churnfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a
