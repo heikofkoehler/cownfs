@@ -2,7 +2,7 @@
 
 use churnfs_core::engine::{check_new_size, Fs, SetAttrs, FTYPE_DIR, FTYPE_FILE};
 
-use super::{fs_to_nfs, CreateAttrs, Fh, Session};
+use super::{fs_to_nfs, ChangeInfo, CreateAttrs, Fh, Session};
 use crate::nfs4::{
     base_lock_type, AttrMask, NfsError, OpResult, StateId, EXCLUSIVE4, FATTR4_SIZE,
     FATTR4_TIME_ACCESS, FATTR4_TIME_MODIFY, GUARDED4, NFS4ERR_ACCESS, NFS4ERR_DENIED,
@@ -90,9 +90,10 @@ impl Session {
         let exclusive = create && createmode == EXCLUSIVE4;
         let verf_attrs = (1 << (FATTR4_TIME_ACCESS - 32)) | (1 << (FATTR4_TIME_MODIFY - 32));
 
-        // Decide what this OPEN does. Every check is in here.
-        let plan = |fs: &Fs| -> Result<OpenPlan, u32> {
-            self.check_dir(fs, dir, perm::X)?;
+        // Decide what this OPEN does. Every check is in here. Also returns
+        // the change attribute of the directory.
+        let plan = |fs: &Fs| -> Result<(OpenPlan, u64), u32> {
+            let dir_change = self.check_dir(fs, dir, perm::X)?.change;
             let found = match dir {
                 Fh::Snapshot { snap_id, ino } => fs.snapshot_lookup(snap_id as u64, ino, filename),
                 Fh::Live(ino) => fs.lookup(ino, filename),
@@ -104,17 +105,18 @@ impl Session {
                     return Err(NFS4ERR_NOENT);
                 }
                 if exclusive {
-                    return Ok(OpenPlan::Create(CreateAttrs {
+                    let ca = CreateAttrs {
                         mode: 0o600,
                         owner: None,
                         group: None,
                         size: None,
                         attrset: AttrMask { words: vec![0, 0] },
-                    }));
+                    };
+                    return Ok((OpenPlan::Create(ca), dir_change));
                 }
                 let ca = Self::parse_createattrs(createattrs, true)?;
                 check_new_size(0, ca.size.unwrap_or(0)).map_err(fs_to_nfs)?;
-                return Ok(OpenPlan::Create(ca));
+                return Ok((OpenPlan::Create(ca), dir_change));
             };
             if create && createmode == GUARDED4 {
                 return Err(NFS4ERR_EXIST);
@@ -150,13 +152,14 @@ impl Session {
             if !perm::may_open(&self.cred, &inode, share_access, share_deny, exclusive) {
                 return Err(NFS4ERR_ACCESS);
             }
-            Ok(match truncate {
+            let plan = match truncate {
                 Some(size) => {
                     check_new_size(inode.size, size).map_err(fs_to_nfs)?;
                     OpenPlan::Truncate(ino, size)
                 }
                 None => OpenPlan::Open(file),
-            })
+            };
+            Ok((plan, dir_change))
         };
 
         // A read guard is enough to open a file as it is. To create or
@@ -164,11 +167,17 @@ impl Session {
         // things may have moved in between. Not every OPEN takes the write
         // guard, because a commit holds a read guard while it uploads.
         let mut attrset = AttrMask { words: vec![0, 0] };
-        let mut created = exclusive;
-        let mut planned = plan(&self.fs());
-        if let Ok(OpenPlan::Create(_) | OpenPlan::Truncate(..)) = planned {
+        // Only a new file changes the directory. Linux takes different values
+        // to mean that this OPEN made the file, and then skips its own check
+        // of the mode, so that O_CREAT with mode 0444 can write.
+        let unchanged = |change| ChangeInfo {
+            before: change,
+            after: change,
+        };
+        let first = plan(&self.fs());
+        let planned = if let Ok((OpenPlan::Create(_) | OpenPlan::Truncate(..), _)) = first {
             let mut fs = self.fs_mut();
-            planned = plan(&fs).and_then(|p| match p {
+            plan(&fs).and_then(|(p, dir_change)| match p {
                 OpenPlan::Create(ca) => {
                     let Fh::Live(dir_ino) = dir else {
                         return Err(NFS4ERR_ROFS);
@@ -188,22 +197,26 @@ impl Session {
                         fs.setattr(ino, &post).map_err(fs_to_nfs)?;
                     }
                     attrset = ca.attrset;
-                    created = true;
-                    Ok(OpenPlan::Open(Fh::Live(ino)))
+                    let cinfo = ChangeInfo::since(dir_change, &fs, dir_ino)?;
+                    Ok((Fh::Live(ino), cinfo))
                 }
                 OpenPlan::Truncate(ino, size) => {
                     let inode = Self::inode_of(&fs, Fh::Live(ino))?;
                     self.drop_setid(&mut fs, ino, &inode)?;
                     fs.truncate(ino, size).map_err(fs_to_nfs)?;
                     attrset.words[0] |= 1 << FATTR4_SIZE;
-                    Ok(OpenPlan::Open(Fh::Live(ino)))
+                    Ok((Fh::Live(ino), unchanged(dir_change)))
                 }
-                open => Ok(open),
-            });
-        }
-        let file = match planned {
-            Ok(OpenPlan::Open(fh)) => fh,
-            Ok(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
+                OpenPlan::Open(file) => Ok((file, unchanged(dir_change))),
+            })
+        } else {
+            first.and_then(|(p, dir_change)| match p {
+                OpenPlan::Open(file) => Ok((file, unchanged(dir_change))),
+                _ => Err(NFS4ERR_SERVERFAULT),
+            })
+        };
+        let (file, cinfo) = match planned {
+            Ok(done) => done,
             Err(st) => return OpResult::err(OP_OPEN, st),
         };
         if exclusive {
@@ -233,7 +246,7 @@ impl Session {
             Err(NfsError::Status(s)) => return OpResult::err(OP_OPEN, s),
             Err(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
         };
-        Self::encode_open_response(&open_rec, &attrset, created)
+        Self::encode_open_response(&open_rec, &attrset, Some(cinfo))
     }
 
     /// Encode the OPEN response for an open record (shared by the
@@ -241,18 +254,23 @@ impl Session {
     /// createattrs the server applied (for EXCLUSIVE4: the attrs that hold
     /// the verifier, which the client must overwrite with a SETATTR).
     ///
-    /// `created`: this OPEN made the file. Linux learns that only from
-    /// `before` and `after` being different, and then skips its own check
-    /// of the mode, so that O_CREAT with mode 0444 can write. PS-08 will put
-    /// the real change values here.
-    fn encode_open_response(open_rec: &OpenRecord, attrset: &AttrMask, created: bool) -> OpResult {
+    /// `cinfo` is None if the OPEN did not name a directory.
+    fn encode_open_response(
+        open_rec: &OpenRecord,
+        attrset: &AttrMask,
+        cinfo: Option<ChangeInfo>,
+    ) -> OpResult {
         let mut w = Writer::new();
         open_rec.stateid.encode(&mut w);
-        // change_info4: atomic(bool) + before(u64) + after(u64)  [RFC 7530 §16.16]
-        w.bool(true); // atomic
-        w.u64(created as u64); // before changeid
-        w.u64(0); // after changeid
-                  // rflags (OPEN4_RESULT_* bits; 0 = nothing special)
+        match cinfo {
+            Some(cinfo) => cinfo.encode(&mut w),
+            None => {
+                w.bool(false); // not atomic, so the values say nothing
+                w.u64(0);
+                w.u64(0);
+            }
+        }
+        // rflags (OPEN4_RESULT_* bits; 0 = nothing special)
         w.u32(0);
         // attrset: bitmap4 of attributes set during create
         attrset.encode(&mut w);
@@ -299,7 +317,7 @@ impl Session {
             Err(NfsError::Status(s)) => return OpResult::err(OP_OPEN, s),
             Err(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
         };
-        Self::encode_open_response(&open_rec, &AttrMask { words: vec![0, 0] }, false)
+        Self::encode_open_response(&open_rec, &AttrMask { words: vec![0, 0] }, None)
     }
 
     pub(super) fn op_close(&mut self, seqid: u32, stateid: &StateId) -> OpResult {

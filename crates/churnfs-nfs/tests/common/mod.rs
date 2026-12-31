@@ -1023,6 +1023,26 @@ pub struct NfsClient {
     xid: u32,
     /// AUTH_SYS uid, gid and supplementary groups; None sends AUTH_NONE.
     cred: Option<(u32, u32, Vec<u32>)>,
+    /// Every change_info4 of the last compound, in order.
+    pub changes: Vec<ChangeInfo>,
+}
+
+/// A change_info4: the directory's change value before and after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeInfo {
+    pub atomic: bool,
+    pub before: u64,
+    pub after: u64,
+}
+
+impl ChangeInfo {
+    fn read(r: &mut Reader) -> Self {
+        ChangeInfo {
+            atomic: r.bool().expect("atomic"),
+            before: r.u64().expect("before"),
+            after: r.u64().expect("after"),
+        }
+    }
 }
 
 impl NfsClient {
@@ -1036,6 +1056,7 @@ impl NfsClient {
             rr: RecordReader::new(),
             xid: 0x4000,
             cred: Some((0, 0, vec![])),
+            changes: Vec::new(),
         }
     }
 
@@ -1087,7 +1108,8 @@ impl NfsClient {
             .write_all(&rpc::frame_record(&w.into_bytes()))
             .expect("write compound");
         let record = self.read_record();
-        Self::decode(&record, xid)
+        self.changes.clear();
+        Self::decode(&record, xid, &mut self.changes)
     }
 
     /// Send a COMPOUND with an explicit minor version. Returns the overall
@@ -1114,7 +1136,8 @@ impl NfsClient {
             .expect("write compound");
 
         let record = self.read_record();
-        Self::decode(&record, xid)
+        self.changes.clear();
+        Self::decode(&record, xid, &mut self.changes)
     }
 
     /// Read one full RPC record, tolerating TCP fragmentation.
@@ -1178,7 +1201,7 @@ impl NfsClient {
         assert_eq!(r.u32().expect("accept_stat"), 0);
     }
 
-    fn decode(record: &[u8], xid: u32) -> (u32, Vec<Reply>) {
+    fn decode(record: &[u8], xid: u32, changes: &mut Vec<ChangeInfo>) -> (u32, Vec<Reply>) {
         let mut r = Reader::new(record);
         assert_eq!(r.u32().expect("xid"), xid);
         assert_eq!(r.u32().expect("REPLY"), 1);
@@ -1256,9 +1279,7 @@ impl NfsClient {
                     stateid.copy_from_slice(sid);
                     // OPEN4resok: change_info4(bool + u64 + u64), rflags,
                     // attrset bitmap, delegation type.
-                    let _ = r.bool().expect("atomic");
-                    let _ = r.u64().expect("before");
-                    let _ = r.u64().expect("after");
+                    changes.push(ChangeInfo::read(&mut r));
                     let _ = r.u32().expect("rflags");
                     let nattr = r.u32().expect("attrset len") as usize;
                     for _ in 0..nattr {
@@ -1340,9 +1361,7 @@ impl NfsClient {
                 nfs4::OP_LAYOUTRETURN => Reply::Ok,
                 nfs4::OP_CREATE => {
                     // change_info4: atomic + before + after + attrset.
-                    let _ = r.bool().expect("atomic");
-                    let _ = r.u64().expect("before");
-                    let _ = r.u64().expect("after");
+                    changes.push(ChangeInfo::read(&mut r));
                     let nattr = r.u32().expect("attrset len") as usize;
                     for _ in 0..nattr {
                         let _ = r.u32().expect("attrset word");
@@ -1375,24 +1394,18 @@ impl NfsClient {
                 // RENAME4resok: two change_info4 (bool + u64 + u64 each).
                 nfs4::OP_RENAME => {
                     for _ in 0..2 {
-                        let _ = r.bool().expect("rename atomic");
-                        let _ = r.u64().expect("rename before");
-                        let _ = r.u64().expect("rename after");
+                        changes.push(ChangeInfo::read(&mut r));
                     }
                     Reply::Ok
                 }
                 // REMOVE4resok: one change_info4.
                 nfs4::OP_REMOVE => {
-                    let _ = r.bool().expect("remove atomic");
-                    let _ = r.u64().expect("remove before");
-                    let _ = r.u64().expect("remove after");
+                    changes.push(ChangeInfo::read(&mut r));
                     Reply::Ok
                 }
                 // LINK4resok: one change_info4.
                 nfs4::OP_LINK => {
-                    let _ = r.bool().expect("link atomic");
-                    let _ = r.u64().expect("link before");
-                    let _ = r.u64().expect("link after");
+                    changes.push(ChangeInfo::read(&mut r));
                     Reply::Ok
                 }
                 _ => Reply::Ok,

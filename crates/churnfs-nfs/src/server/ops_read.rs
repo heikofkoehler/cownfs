@@ -177,10 +177,7 @@ impl Session {
             atime: inode.atime,
             mtime: inode.mtime,
             ctime: inode.ctime,
-            // CHANGE: use ctime as a monotonically increasing change counter.
-            // ctime is updated on every metadata/data change, so it works as
-            // a per-object change indicator (RFC 7530 §5.8.1.4).
-            change: inode.ctime,
+            change: inode.change,
             space_total: total_blocks * block_size,
             space_free: free_blocks * block_size,
             // Rough inode estimates: 1 inode per 16 KiB (4 blocks) used.

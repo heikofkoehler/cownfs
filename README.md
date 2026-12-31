@@ -160,8 +160,9 @@ filesystem state.
 - **Compaction**: a sealed segment with at most 25% of its blocks live is
   rewritten as a sparse copy, if that saves at least 256 KiB. Block numbers do not change; the manifest's
   override table points at the copy and GC deletes the original.
-- **Timestamps**: a high-water mark in the manifest keeps `mtime`, `ctime`
-  and the NFS change attribute from going backwards across owners.
+- **Timestamps**: a high-water mark in the manifest keeps `mtime` and `ctime`
+  from going backwards across owners. The NFS change attribute comes from a
+  counter in the manifest and never takes a value twice.
 
 ```sh
 export AWS_ENDPOINT_URL=http://127.0.0.1:9000   # unset for AWS

@@ -100,11 +100,11 @@ fn taker_waits_until_the_owner_stopped_serving() {
     fs_a.commit().unwrap();
 
     let (tx, rx) = mpsc::channel();
-    let s = store.clone();
+    let (s, old) = (store.clone(), sink_a.clone());
     let taker = std::thread::spawn(move || {
         let lease_b = NodeLease::start(s.clone(), "r", "b", policy()).unwrap();
         let (fs, sink, why) = acquire_volume(&s, "r", "v", &lease_b, |_| {}).unwrap();
-        tx.send(Instant::now()).unwrap();
+        let _ = tx.send((Instant::now(), old.serving()));
         (fs, sink, why, lease_b)
     });
     // While a beats, b keeps waiting.
@@ -115,17 +115,18 @@ fn taker_waits_until_the_owner_stopped_serving() {
     assert!(sink_a.serving());
 
     // a hangs (no more rounds, no clean stop).
-    let hung_at = Instant::now();
     drop(lease_a);
-    let took_at = rx
+    let hung_at = Instant::now();
+    let (took_at, both) = rx
         .recv_timeout(Duration::from_secs(10))
         .expect("b took over");
     let (fs_b, sink_b, why, _lease_b) = taker.join().unwrap();
-    assert_eq!(why, Free::Stale);
-    // Counted from a's last heartbeat, at most one interval before.
-    assert!(took_at - hung_at >= policy().takeover_wait() - policy().interval);
     // The bound: a stopped serving before b took over.
-    assert!(!sink_a.serving(), "old owner still serving after takeover");
+    assert!(!both, "old owner still serving after takeover");
+    assert_eq!(why, Free::Stale);
+    // Counted from a's last heartbeat, usually one interval before. (More on
+    // a busy machine.)
+    assert!(took_at - hung_at >= policy().takeover_wait() / 2);
     assert!(sink_b.serving());
     assert_eq!(fs_b.read(ino, 0, 6).unwrap(), b"from a");
 

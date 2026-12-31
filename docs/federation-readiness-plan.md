@@ -3,7 +3,7 @@
 Date: 2026-12-28; M3 to M7 reworked on 2026-12-30, and again that day for the
 [volume scale design](volume-scale-design.md). Status: the code of M0, M1
 and M2 is merged; M0 and M1 still need their green nights. Waves 1
-to 3 of M3 are merged; next is wave 4.
+to 4 of M3 are merged; next is wave 5.
 Code state audited: `408ec9b`.
 
 The shared-object phases ([shared-object-plan.md](shared-object-plan.md)) are
@@ -157,6 +157,7 @@ clients, run nightly (modes `users` and `exports` in [e2e](../e2e/README.md)).
 | 3.28 M3 measurement on RustFS | S |
 | 3.29 Test store for very large volumes | M |
 | 3.30 Commit state carries a delta | M |
+| 3.31 Deletes and renames on a full disk change everything or nothing | M |
 
 **Gate (wave 10).** On RustFS with 80 ms injected delay, the store and
 single-node suites pass three times in a row and no segment, page or manifest
@@ -319,7 +320,7 @@ from the runbook (needs the owner).
 
 ## Order of work
 
-One wave is two to four pull requests that touch different files. The next wave
+One wave is two to five pull requests that touch different files. The next wave
 starts when the one before it is merged.
 
 | Wave | Pull requests |
@@ -328,7 +329,7 @@ starts when the one before it is merged.
 | 2 | 4.12 Volume slots 1 of 2; 3.5 Delete by extents, bounded maps; 3.6 Ownership check and late heartbeats; 3.29 Test store for very large volumes |
 | 3 | 3.7 Limits and reply cache; 3.8 Table of nodes, owner on demand; 3.10 No lock during upload; 3.14 Housekeeping cost and key layout |
 | 4 | 3.9 Metrics; 3.11 Node identity, session in the manifest **F**; 3.16 Segment table 1 of 3; 3.19 Change attribute and flags |
-| 5 | 3.12 Segment cache; 3.13 Outage rule; 3.15 Junction table; 3.30 Commit state as a delta |
+| 5 | 3.12 Segment cache; 3.13 Outage rule; 3.15 Junction table; 3.30 Commit state as a delta; 3.31 Deletes and renames on a full disk |
 | 6 | 3.17 Segment table 2 of 3; 3.20 Clean stop; 4.1 Unknown operations; 4.3 pynfs and pjdfstest baselines |
 | 7 | 3.18 Segment table 3 of 3; 3.21 Reads without the lock; 3.23 Shared reply cache; 3.24 Commit when a client waits |
 | 8 | 3.22 Changes without store reads under the lock; 3.25 Waiting request frees its connection; 3.26 One lease per node, takeover checks; 4.2 Stale client IDs |

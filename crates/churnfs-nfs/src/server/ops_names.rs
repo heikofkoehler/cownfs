@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use churnfs_core::engine::{Fs, FTYPE_DIR, ROOT_INO};
 
-use super::{fattr_str, fs_to_nfs, CreateAttrs, Fh, Session};
+use super::{fattr_str, fs_to_nfs, ChangeInfo, CreateAttrs, Fh, Session};
 use crate::nfs4::{
     AttrMask, OpResult, FATTR4_MODE, FATTR4_OWNER, FATTR4_OWNER_GROUP, FATTR4_SIZE, NF4DIR, NF4LNK,
     NF4REG, NFS4ERR_ACCESS, NFS4ERR_BADTYPE, NFS4ERR_EXIST, NFS4ERR_INVAL, NFS4ERR_IO,
@@ -241,7 +241,7 @@ impl Session {
             return OpResult::err(OP_CREATE, NFS4ERR_ACCESS);
         }
         let create = |fs: &mut Fs| {
-            self.check_dir(fs, dir, perm::X)?;
+            let before = self.check_dir(fs, dir, perm::X)?.change;
             // An existing name is EXIST even where the caller may not
             // create: `mkdir -p` counts on it.
             if fs.lookup(dir_ino, name).map_err(fs_to_nfs)?.is_some() {
@@ -249,25 +249,24 @@ impl Session {
             }
             self.check_dir(fs, dir, perm::W)?;
             let (uid, gid, mode) = self.new_object(fs, dir_ino, &ca, is_dir)?;
-            if is_dir {
+            let ino = if is_dir {
                 fs.mkdir(dir_ino, name, mode, uid, gid)
             } else {
                 fs.symlink(dir_ino, name, linkdata, uid, gid)
             }
-            .map_err(fs_to_nfs)
+            .map_err(fs_to_nfs)?;
+            Ok((ino, ChangeInfo::since(before, fs, dir_ino)?))
         };
         let created = create(&mut self.fs_mut());
         match created {
-            Ok(new_ino) => {
+            Ok((new_ino, cinfo)) => {
                 // RFC 7530 §16.4.4: on success the current filehandle is
                 // the new object. Clients follow CREATE with GETFH/GETATTR
                 // and would otherwise alias the new entry to its parent
                 // (Linux: mkdir fails with ELOOP).
                 self.move_fh(Fh::Live(new_ino));
                 let mut w = Writer::new();
-                w.bool(true); // atomic
-                w.u64(0); // before changeid
-                w.u64(0); // after changeid
+                cinfo.encode(&mut w);
                 ca.attrset.encode(&mut w);
                 OpResult::ok(OP_CREATE, w.into_bytes())
             }
@@ -308,16 +307,14 @@ impl Session {
             } else {
                 fs.unlink(dir_ino, name)
             }
-            .map_err(fs_to_nfs)
+            .map_err(fs_to_nfs)?;
+            ChangeInfo::since(parent.change, fs, dir_ino)
         };
         let result = remove(&mut self.fs_mut());
         match result {
-            Ok(()) => {
+            Ok(cinfo) => {
                 let mut w = Writer::new();
-                // change_info4: bool(atomic) + u64(before) + u64(after)
-                w.bool(true);
-                w.u64(0); // before changeid
-                w.u64(0); // after changeid
+                cinfo.encode(&mut w);
                 OpResult::ok(OP_REMOVE, w.into_bytes())
             }
             Err(s) => OpResult::err(OP_REMOVE, s),
@@ -399,19 +396,18 @@ impl Session {
                     self.check_dir(fs, Fh::Live(ino), perm::W)?;
                 }
             }
-            fs.rename(src_dir, old, dst_dir, new).map_err(fs_to_nfs)
+            fs.rename(src_dir, old, dst_dir, new).map_err(fs_to_nfs)?;
+            Ok((
+                ChangeInfo::since(from.change, fs, src_dir)?,
+                ChangeInfo::since(to.change, fs, dst_dir)?,
+            ))
         };
         let result = rename(&mut self.fs_mut());
         match result {
-            Ok(()) => {
+            Ok((source, target)) => {
                 let mut w = Writer::new();
-                // change_info4 x2: bool(atomic) + u64(before) + u64(after) [RFC 7530 §16.15]
-                w.bool(true);
-                w.u64(0);
-                w.u64(0);
-                w.bool(true);
-                w.u64(0);
-                w.u64(0);
+                source.encode(&mut w);
+                target.encode(&mut w);
                 OpResult::ok(OP_RENAME, w.into_bytes())
             }
             Err(s) => OpResult::err(OP_RENAME, s),
@@ -446,17 +442,15 @@ impl Session {
         // The linked file itself needs no right: Linux leaves that rule
         // (protected_hardlinks) to the client.
         let link = |fs: &mut Fs| {
-            self.check_dir(fs, dir, perm::W | perm::X)?;
-            fs.link(file_ino, dir_ino, name).map_err(fs_to_nfs)
+            let before = self.check_dir(fs, dir, perm::W | perm::X)?.change;
+            fs.link(file_ino, dir_ino, name).map_err(fs_to_nfs)?;
+            ChangeInfo::since(before, fs, dir_ino)
         };
         let result = link(&mut self.fs_mut());
         match result {
-            Ok(()) => {
+            Ok(cinfo) => {
                 let mut w = Writer::new();
-                // change_info4: bool(atomic) + u64(before) + u64(after) [RFC 7530 §16.11]
-                w.bool(true);
-                w.u64(0);
-                w.u64(0);
+                cinfo.encode(&mut w);
                 OpResult::ok(OP_LINK, w.into_bytes())
             }
             Err(s) => OpResult::err(OP_LINK, s),

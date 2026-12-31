@@ -644,7 +644,8 @@ fn open_tells_whether_it_created_the_file() {
     assert!(!changed(UNCHECKED4, b"u", b"2"));
     assert!(changed(GUARDED4, b"g", b"3"));
     assert!(changed(EXCLUSIVE4, b"e", b"4"));
-    assert!(changed(EXCLUSIVE4, b"e", b"5"), "replay");
+    // Linux does not look at the values for O_EXCL.
+    assert!(!changed(EXCLUSIVE4, b"e", b"5"), "replay");
 }
 
 /// A client sends the calls of all its users over one connection.

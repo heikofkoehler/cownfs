@@ -1,8 +1,12 @@
 //! Consistency check and the set of reachable blocks.
 
-use super::{DirTree, ExtentTree, Fs, FsError, FsRoots, InodeTree, SnapTree};
+use super::{
+    DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree, SnapTree,
+    KNOWN_INODE_FLAGS,
+};
 use crate::btree::NodeId;
 use crate::superblock;
+use crate::BLOCK_SIZE;
 
 /// Summary of a consistency check.
 #[derive(Debug)]
@@ -13,6 +17,9 @@ pub struct CheckReport {
     pub data_blocks: u64,
     /// Bits set in the active bitmap area.
     pub allocated_blocks: u64,
+    /// Inodes, live or in a snapshot, with flags this build does not know.
+    /// Not damage, but this build cannot write such a filesystem.
+    pub foreign_inodes: std::collections::BTreeSet<u64>,
 }
 
 impl Fs {
@@ -127,8 +134,7 @@ impl Fs {
     fn check_volume_space(
         &self,
         reachable: &std::collections::HashSet<u64>,
-        meta_blocks: u64,
-        data_blocks: u64,
+        mut report: CheckReport,
     ) -> Result<CheckReport, FsError> {
         let sh = self.shared.lock().unwrap();
         let bump = sh.space.bump().expect("object volume");
@@ -163,11 +169,43 @@ impl Fs {
                 counts.get(&seg).copied().unwrap_or(0)
             )));
         }
-        Ok(CheckReport {
-            meta_blocks,
-            data_blocks,
-            allocated_blocks: bump.in_use(),
-        })
+        report.allocated_blocks = bump.in_use();
+        Ok(report)
+    }
+
+    /// Check the inodes of one tree against their `extents` (sorted): no
+    /// block may lie beyond the size, where it would become visible when the
+    /// file grows, and no change value may be one that the volume could issue
+    /// again. Adds inodes with unknown flags to `foreign`.
+    fn check_inodes(
+        &self,
+        inodes: &InodeTree,
+        extents: &[(ExtentKey, Extent)],
+        snapshot: Option<u64>,
+        foreign: &mut std::collections::BTreeSet<u64>,
+    ) -> Result<(), FsError> {
+        let bad = |ino: u64, what: String| {
+            let place = snapshot.map_or(String::new(), |s| format!("snapshot {s}: "));
+            Err(FsError::Invalid(format!("{place}inode {ino}: {what}")))
+        };
+        let next_change = self.volume_kind().then(|| self.change_counter());
+        for (ino, inode) in inodes.to_sorted_vec()? {
+            if inode.flags & !KNOWN_INODE_FLAGS != 0 {
+                foreign.insert(ino);
+            }
+            if let Some(next) = next_change.filter(|&next| inode.change >= next) {
+                let what = format!("change value {} is not below {next}", inode.change);
+                return bad(ino, what);
+            }
+            let end = extents.partition_point(|(k, _)| k.ino <= ino);
+            if let Some((last, _)) = extents[..end].last().filter(|(k, _)| k.ino == ino) {
+                if last.off >= inode.size.div_ceil(BLOCK_SIZE as u64) {
+                    let what = format!("block at {} beyond its size {}", last.off, inode.size);
+                    return bad(ino, what);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Forcibly set a bitmap bit (P7 fault injection).
@@ -205,12 +243,15 @@ impl Fs {
         // Snapshot trees: each snapshot's roots must verify, and their
         // blocks join the reachable set.
         let mut snap_data: Vec<u64> = Vec::new();
+        let mut foreign_inodes = Default::default();
         for (snap_id, _) in self.snapshot_list()? {
             let (inodes, dirs, extents) = self.snap_trees(snap_id)?;
             for ids in [inodes.verify()?, dirs.verify()?, extents.verify()?] {
                 reachable.extend(ids.iter().map(|id| id.idx));
             }
-            for (_, ext) in extents.to_sorted_vec()? {
+            let extents = extents.to_sorted_vec()?;
+            self.check_inodes(&inodes, &extents, Some(snap_id), &mut foreign_inodes)?;
+            for (_, ext) in extents {
                 // Shared with the live tree or other snapshots is normal.
                 for b in ext.blk..ext.blk + ext.len as u64 {
                     snap_data.push(b);
@@ -220,7 +261,9 @@ impl Fs {
         let meta_blocks = reachable.len() as u64;
 
         let mut data_blocks = 0u64;
-        for (_, ext) in self.extents.to_sorted_vec()? {
+        let extents = self.extents.to_sorted_vec()?;
+        self.check_inodes(&self.inodes, &extents, None, &mut foreign_inodes)?;
+        for (_, ext) in extents {
             for b in ext.blk..ext.blk + ext.len as u64 {
                 if !reachable.insert(b) {
                     return Err(FsError::Invalid(format!("data block {b} referenced twice")));
@@ -234,9 +277,15 @@ impl Fs {
             reachable.insert(b);
         }
 
+        let mut report = CheckReport {
+            meta_blocks,
+            data_blocks,
+            allocated_blocks: 0,
+            foreign_inodes,
+        };
         // Object volume: reconcile per-segment live counts instead.
         if self.volume_kind() {
-            return self.check_volume_space(&reachable, meta_blocks, data_blocks);
+            return self.check_volume_space(&reachable, report);
         }
 
         // Reconcile against the active bitmap area.
@@ -282,11 +331,8 @@ impl Fs {
             }
         }
 
-        Ok(CheckReport {
-            meta_blocks,
-            data_blocks,
-            allocated_blocks,
-        })
+        report.allocated_blocks = allocated_blocks;
+        Ok(report)
     }
 
     /// Reclaim unreachable allocated blocks (P7 `fsck --reclaim`).

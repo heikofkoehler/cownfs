@@ -29,7 +29,7 @@ use crate::perm::{self, Cred};
 use crate::rpc::RpcError;
 use crate::slot::{FileKey, Slots, VolumeSlot};
 use crate::state::StateManager;
-use crate::xdr::XdrError;
+use crate::xdr::{Writer, XdrError};
 use churnfs_core::engine::SetAttrs;
 
 mod admin;
@@ -138,8 +138,8 @@ fn fs_to_nfs(e: FsError) -> u32 {
         FsError::Fenced => NFS4ERR_SERVERFAULT,
         // The server binary exits before anyone sees this one.
         FsError::HalfApplied(_) => NFS4ERR_SERVERFAULT,
-        // R7: refusing to open (incompat) or mutating a read-only FS.
-        FsError::IncompatibleFeature(_) => NFS4ERR_SERVERFAULT,
+        // A flag this version does not know: it may read, not write.
+        FsError::IncompatibleFeature(_) => NFS4ERR_ROFS,
         FsError::ReadOnly => NFS4ERR_ROFS,
         // P0: image locked by another writer.
         FsError::Locked(_) => NFS4ERR_SERVERFAULT,
@@ -512,6 +512,32 @@ struct Session {
     drc: ReplyCache,
 }
 
+/// What a change did to the change attribute of its directory. Both values
+/// are read under the write guard that made the change, so the reply may call
+/// them atomic. A Linux client keeps what it knows of the directory if
+/// `before` is the value it has, and takes `after` as the new one.
+#[derive(Clone, Copy)]
+struct ChangeInfo {
+    before: u64,
+    after: u64,
+}
+
+impl ChangeInfo {
+    /// `before` was read under the caller's guard, which made the change to
+    /// `dir` since then.
+    fn since(before: u64, fs: &Fs, dir: u64) -> Result<Self, u32> {
+        let after = fs.getattr(dir).map_err(fs_to_nfs)?.change;
+        Ok(ChangeInfo { before, after })
+    }
+
+    /// change_info4 (RFC 7530 §2.2.10)
+    fn encode(&self, w: &mut Writer) {
+        w.bool(true); // atomic
+        w.u64(self.before);
+        w.u64(self.after);
+    }
+}
+
 /// A filehandle: either a live filesystem inode, or a snapshot view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fh {
@@ -723,6 +749,8 @@ impl Session {
                 ctime: 0,
                 gen: 0,
                 parent: ROOT_INO,
+                change: fs.snapshots_change(),
+                flags: 0,
             }),
         }
     }

@@ -595,7 +595,8 @@ fn half_applied_change_during_an_upload() {
     let slot = r.srv.shared.slot();
     {
         let mut fs = slot.fs.write().unwrap();
-        fs.write(b, 0, &[1; 3 * 4096]).unwrap();
+        fs.truncate(b, 0).unwrap();
+        fs.write(b, 4096, &[1; 4096]).unwrap();
         fs.commit().unwrap();
         // Have every tree cached, so that only file data is still read.
         assert!(fs.snapshot_list().unwrap().is_empty());
@@ -611,8 +612,8 @@ fn half_applied_change_during_an_upload() {
         let mut faults = FaultInjector::new();
         faults.fail_reads = true;
         fs.set_device_faults(faults);
-        // Drops the third block, then fails to read the second.
-        let failed = fs.truncate(b, 4096 + 5).is_err();
+        // Writes the first block, then fails to read the second.
+        let failed = fs.write(b, 0, &[2; 4096 + 5]).is_err();
         fs.clear_device_faults();
         failed
     });
@@ -627,7 +628,8 @@ fn half_applied_change_during_an_upload() {
     assert_eq!(r.sink.last_manifest().generation, gen);
     let stored = r.stored(None);
     assert_eq!(stored.read(a, 0, 6).unwrap(), b"staged");
-    assert_eq!(stored.read(b, 0, 3 * 4096 + 1).unwrap(), [1; 3 * 4096]);
+    let old = [[0; 4096], [1; 4096]].concat();
+    assert_eq!(stored.read(b, 0, 3 * 4096).unwrap(), old);
 }
 
 // -- together with commits under the write lock -----------------------------

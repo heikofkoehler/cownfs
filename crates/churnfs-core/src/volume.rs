@@ -26,8 +26,22 @@
 
 use std::fmt;
 use std::io;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::space::BumpSpace;
+
+/// How far the owner's change values may run ahead of the newest manifest.
+/// A new owner starts this much above that manifest, so it never issues a
+/// value again that a lost owner gave to a client for a change that is gone.
+pub const CHANGE_STEP: u64 = 1 << 30;
+
+/// The clock in nanoseconds since the epoch, as change values start at it.
+pub fn now_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
 
 /// One B-tree root as committed: root block, its generation, the
 /// tree's entry count and live node count.
@@ -52,10 +66,12 @@ pub struct VolumeState {
     /// `[0]` freed in this generation, `[1]` in the previous one.
     pub deferred_free: [Vec<u64>; 2],
     /// Highest timestamp (seconds) the volume has issued. Owners never
-    /// issue an older one, so mtime, ctime and the NFS change attribute
-    /// (which is ctime) never go backwards across a takeover.
+    /// issue an older one, so mtime and ctime never go backwards across a
+    /// takeover.
     pub ts_high_water_secs: u64,
-    /// Commits made so far; never decreases.
+    /// The next NFS change value: all that this generation holds, and all
+    /// that were issued before it was staged, are below. The owner may issue
+    /// [`CHANGE_STEP`] more before its next commit is in the log.
     pub change_counter: u64,
     pub quota_usage: Vec<(u32, u64)>,
 }

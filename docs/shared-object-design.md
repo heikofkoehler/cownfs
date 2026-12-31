@@ -437,9 +437,21 @@ or removes.
    `max(clock, high-water mark)`. Without this, a new owner with a
    slower clock would issue `mtime`/`ctime` values in the past, which
    breaks tools such as `make`.
-2. **The NFS change attribute never decreases across owners.** It
-   comes from a counter persisted in the manifest, not from the clock.
-   Otherwise clients keep stale caches after a takeover.
+2. **The NFS change attribute never takes a value twice.** Otherwise
+   clients keep stale caches. The volume has one counter, and every
+   inode that a change touches gets the next number. Each manifest
+   carries the next number to give out. An operation stores the new
+   numbers before its first other change: if it stops halfway because the
+   volume is full, clients still see that something changed.
+   An owner can crash after it gave out numbers that no manifest knows,
+   so its successor starts at `max(counter + 2^30, clock in
+   nanoseconds)`, and no owner gives out more than 2^30 numbers beyond
+   its last commit: then changes fail until one lands.
+   The clock per change does not work: two changes can fall in one tick,
+   and it can be set back. A counter that continues from the last
+   manifest does not either: it repeats the numbers lost in a crash. The
+   step alone covers any number of crashes. The clock on top covers a
+   volume that was rolled back to an older manifest.
 3. **Read replicas serve only read-only mounts and snapshots.** They
    lag the owner, so they would break read-after-write between
    clients. They never appear in `fs_locations` for a writable volume.
@@ -450,6 +462,24 @@ or removes.
    as today. Space held only by snapshots or by garbage awaiting
    collection counts against the bucket, not against the volume's
    free space as clients see it.
+   Making a file smaller takes new tree nodes first. On a full volume it
+   can end with `ENOSPC` after a part: the file is then shorter, but not
+   as short as asked for. Each commit gives back what is gone, so a
+   client that tries again gets further.
+   Create, link, rmdir and a rename that replaces no file need all their
+   tree nodes up front: `ENOSPC` means that nothing changed. All but
+   rmdir ask for more than they need, so that an rmdir still fits after
+   them and a volume full of names can be emptied. A delete of
+   a file, or a rename over one, can still stop halfway (item 3.31 of
+   the [work items](federation-work-items.md)).
+
+5. **Whoever introduces an inode flag also keeps old builds from
+   writing.** The commit that first sets a new flag also writes a
+   write-critical manifest section (tag bit `0x4000`), or an `ro_compat`
+   bit for an image. An old build then opens the volume read-only. The
+   check of the flags in each inode is only the second line of defence: a
+   build that is about to change an inode with a flag it does not know
+   refuses that change and every later change and commit.
 
 ### Verification
 

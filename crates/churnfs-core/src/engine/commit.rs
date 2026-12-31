@@ -11,7 +11,7 @@ use crate::btree::{NodeId, NodeStore};
 use crate::store::{Shared, StoreError};
 use crate::superblock::{self, Superblock};
 use crate::txg::TxgCoord;
-use crate::volume::{SinkError, VolumeSink};
+use crate::volume::{SinkError, VolumeSink, CHANGE_STEP};
 use crate::BLOCK_SIZE;
 
 impl Fs {
@@ -210,7 +210,7 @@ impl Fs {
             space,
             deferred_free: deferred,
             ts_high_water_secs: self.timestamp_high_water(),
-            change_counter: self.change_counter() + 1,
+            change_counter: self.change_counter(),
             quota_usage,
         })
     }
@@ -438,7 +438,8 @@ impl Fs {
                 if gi < valid_words {
                     let mut word = *w;
                     if gi + 1 == valid_words && valid_bits_in_last != 0 {
-                        word &= (1u64 << valid_bits_in_last) - 1;
+                        // Bits past the last block are not free either.
+                        word |= u64::MAX << valid_bits_in_last;
                     }
                     written_free += word.count_zeros() as u64;
                 }
@@ -573,6 +574,9 @@ impl Fs {
         if let Some(e) = &self.failed {
             return Err(FsError::HalfApplied(e.clone()));
         }
+        if self.foreign_flags.load(SeqCst) {
+            return Err(FsError::ReadOnly);
+        }
         Ok(())
     }
 
@@ -590,6 +594,7 @@ impl Fs {
         op: impl FnOnce(&mut Self) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
         self.check_writable()?;
+        self.check_change_values()?;
         let before = self.change_count();
         let r = op(self);
         if let Err(e) = &r {
@@ -598,12 +603,34 @@ impl Fs {
                 FsError::Store(StoreError::Io(_) | StoreError::Corrupt { .. })
                     | FsError::Corrupt(_)
                     | FsError::BitmapCorrupt
+                    // An inode it may not change, found too late.
+                    | FsError::IncompatibleFeature(_)
             );
             if storage && self.change_count() != before {
                 self.fail(e.to_string());
             }
+            if matches!(e, FsError::NoSpace) {
+                // Freed blocks come back with the next commits. Ask for one,
+                // or trying again would find a full disk for ever.
+                let sh = self.shared.lock().unwrap();
+                if sh.pending_free.iter().any(|q| !q.is_empty()) {
+                    self.txg.mark_dirty();
+                }
+            }
         }
         r
+    }
+
+    /// The next owner of a volume starts [`CHANGE_STEP`] above the newest
+    /// manifest. Stay below that, also with the change that begins now.
+    fn check_change_values(&self) -> Result<(), FsError> {
+        let end = self.change_landed.saturating_add(CHANGE_STEP - (1 << 20));
+        if self.volume.is_some() && self.change_counter() >= end {
+            return Err(FsError::Store(StoreError::Io(std::io::Error::other(
+                "too many changes without a commit",
+            ))));
+        }
+        Ok(())
     }
 
     /// Changes made in memory so far. Only useful to compare.
@@ -615,7 +642,7 @@ impl Fs {
             + self.snaps.store_handle().changes()
     }
 
-    fn fail(&mut self, reason: String) {
+    pub(super) fn fail(&mut self, reason: String) {
         if self.failed.is_some() {
             return; // an operation inside this one failed
         }
@@ -854,8 +881,8 @@ impl Fs {
             sh.pending_free[1] = std::mem::replace(&mut sh.pending_free[0], later);
         }
         if let Some(st) = &prepared.volume_state {
-            self.change_counter
-                .store(st.change_counter, std::sync::atomic::Ordering::Relaxed);
+            // More values may have been issued since it was staged.
+            self.change_landed = st.change_counter;
         }
         self.active_slot = prepared.slot;
         self.sb = prepared.new_sb.clone();

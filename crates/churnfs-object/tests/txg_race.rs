@@ -344,7 +344,7 @@ fn handle_refuses_what_the_fs_refuses() {
     // A change failed halfway before the write began.
     let (store, mut fs, sink) = volume();
     let ino = create(&mut fs, "b");
-    fs.write(ino, 0, &[1; 3 * 4096]).unwrap();
+    fs.write(ino, 4096, &[1; 4096]).unwrap();
     fs.commit().unwrap();
     create(&mut fs, "c");
     let p = fs.prepare_sync().unwrap().unwrap();
@@ -352,7 +352,8 @@ fn handle_refuses_what_the_fs_refuses() {
     let mut faults = FaultInjector::new();
     faults.fail_reads = true;
     fs.set_device_faults(faults);
-    assert!(fs.truncate(ino, 4096 + 5).is_err());
+    // Writes the first block, then fails to read the second.
+    assert!(fs.write(ino, 0, &[2; 4096 + 5]).is_err());
     fs.clear_device_faults();
     let gen = sink.last_manifest().generation;
     assert!(matches!(handle.write(), Err(FsError::HalfApplied(_))));

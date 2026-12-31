@@ -83,10 +83,9 @@ fn limit() {
     common::limit(image(4096).1);
 }
 
-/// A write that runs out of space leaves blocks beyond the end of the file:
-/// the size is set last. They must go with the file.
+/// A write that runs out of space must not keep the blocks it had taken.
 #[test]
-fn blocks_beyond_the_size_are_freed_too() {
+fn a_failed_write_gives_its_blocks_back() {
     let (_, mut fs, mut reopen) = image(1024);
     fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs.commit().unwrap();

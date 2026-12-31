@@ -133,10 +133,7 @@ fn main() {
                 }
             }
             match fs.check() {
-                Ok(rep) => println!(
-                    "trees OK: meta_blocks={} data_blocks={} allocated_blocks={}",
-                    rep.meta_blocks, rep.data_blocks, rep.allocated_blocks,
-                ),
+                Ok(rep) => print_trees(&rep),
                 Err(e) => {
                     println!("CHECK FAILED: {e}");
                     healthy = false;
@@ -150,6 +147,20 @@ fn main() {
     }
 
     std::process::exit(if healthy { 0 } else { 1 });
+}
+
+fn print_trees(rep: &churnfs_core::engine::CheckReport) {
+    println!(
+        "trees OK: meta_blocks={} data_blocks={} allocated_blocks={}",
+        rep.meta_blocks, rep.data_blocks, rep.allocated_blocks,
+    );
+    if let Some(ino) = rep.foreign_inodes.first() {
+        println!(
+            "WARNING: {} inodes (the first is {ino}) have flags this version does not know; \
+             a newer version made them, and this one cannot write here",
+            rep.foreign_inodes.len()
+        );
+    }
 }
 
 /// What to do with objects that the manifest does not name.
@@ -241,10 +252,7 @@ fn check_volume(uri: &str, generation: Option<u64>, orphans: Orphans, delay: Dur
         }
     }
     match fs.check() {
-        Ok(rep) => println!(
-            "trees OK: meta_blocks={} data_blocks={} allocated_blocks={}",
-            rep.meta_blocks, rep.data_blocks, rep.allocated_blocks,
-        ),
+        Ok(rep) => print_trees(&rep),
         Err(e) => {
             println!("CHECK FAILED: {e}");
             healthy = false;

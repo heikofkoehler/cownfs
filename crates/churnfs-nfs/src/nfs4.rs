@@ -1223,7 +1223,7 @@ pub struct FileAttrs {
     pub atime: u64,
     pub mtime: u64,
     pub ctime: u64,
-    /// CHANGE (attr 3): monotonically increasing change counter (use ctime).
+    /// CHANGE (attr 3): another value after every change of the file.
     pub change: u64,
     /// Filesystem-level space counters (bytes).
     pub space_total: u64,
@@ -1333,7 +1333,7 @@ impl AttrValues {
         if requested.wants(FATTR4_FH_EXPIRE_TYPE) {
             set(FATTR4_FH_EXPIRE_TYPE, &mut |w| w.u32(0));
         }
-        // 3 — CHANGE (REQUIRED): use ctime as a surrogate change counter
+        // 3 — CHANGE (REQUIRED)
         if requested.wants(FATTR4_CHANGE) {
             set(FATTR4_CHANGE, &mut |w| w.u64(a.change));
         }
@@ -1650,7 +1650,7 @@ mod tests {
             atime: 111,
             mtime: 222,
             ctime: 333,
-            change: 333, // same as ctime
+            change: 333,
             space_total: 64 * 1024 * 1024,
             space_free: 32 * 1024 * 1024,
             files_total: 4096,
