@@ -108,8 +108,8 @@ fn session_token_is_sent() {
         ("AWS_SESSION_TOKEN", "statictoken"),
     ];
     let out = mkfs(&keys);
-    assert!(out.contains("access key with session token"), "{out}");
     assert_signed(&seen, "STATICKEY", Some("statictoken"));
+    assert!(out.contains("access key with session token"), "{out}");
 
     seen.lock().unwrap().clear();
     mkfs(&keys[..3]);
