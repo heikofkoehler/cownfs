@@ -40,7 +40,7 @@ fn corrupt_data_maps_to_io_error() {
         Err(churnfs_core::engine::FsError::Corrupt(_)) => {}
         _ => panic!("expected Corrupt"),
     }
-    // NFS mapping is verified in server.rs: FsError::Corrupt => NFS4ERR_IO (5).
+    // NFS mapping is verified in server/mod.rs: FsError::Corrupt => NFS4ERR_IO (5).
     assert_eq!(churnfs_nfs::nfs4::NFS4ERR_IO, 5);
     let _ = std::fs::remove_file(&img_path);
 }

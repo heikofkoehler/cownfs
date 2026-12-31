@@ -7,7 +7,7 @@
 //! NFS4ERR_SEQ_MISORDERED.
 //!
 //! This module owns the client/session/slot tables. The per-compound
-//! execution logic lives in `server.rs`.
+//! execution logic lives in `server/exec.rs`.
 
 use std::collections::HashMap;
 

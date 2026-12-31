@@ -52,7 +52,7 @@ It's like an HTTP 302 redirect, but for NFS. The client handles it.
 - **FATTR4_FS_LOCATIONS** (attr 32): `fs_location4` list — hostname,
   port, and path for each replica/shard. (`crates/churnfs-nfs/src/nfs4.rs`)
 - **NFS4ERR_MOVED** (error 87): Returned from LOOKUP when the
-  directory is a referral. (`crates/churnfs-nfs/src/server.rs`)
+  directory is a referral. (`crates/churnfs-nfs/src/server/ops_names.rs`)
 - **Referral config**: `crates/churnfs-nfs/src/referrals.rs`. Text file
   format: `<inode> <server>[:port] <path>` per line.
 - **Server flag**: `churnfs-server --referrals <file>`.
