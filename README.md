@@ -355,9 +355,9 @@ cownfs-backup create /data/cow.img /backups/cow.bak
 
 - **Authentication**: `AUTH_SYS` only; no Kerberos. `--export` limits clients
   by address, which is no proof of identity; without it every host may connect
-  and its root is root. Traffic is cleartext; use WireGuard, IPsec or stunnel
-  on untrusted networks. See
-  [docs/security-decisions.md](docs/security-decisions.md#export-rules).
+  and its root is root. Traffic is cleartext; use
+  WireGuard, IPsec or stunnel on untrusted networks. See
+  [docs/security-decisions.md](docs/security-decisions.md).
 - **Permissions**: mode bits are checked for reads only. Any client that can
   connect can still change every file, and any client can claim to be root.
   Files that earlier versions created belong to root until you `chown` them;
