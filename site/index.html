@@ -86,7 +86,7 @@
   <div class="wrap stack">
     <div class="intro">
       <h2 class="h2">Freshly churned snapshots and branches</h2>
-      <p class="body">Every volume is a copy-on-write tree of 4 KiB blocks. To snapshot or branch it, you copy the root and share the rest, so the size of the volume doesn’t matter.</p>
+      <p class="body">Every volume is a copy-on-write tree of 4 KiB blocks. A snapshot or a branch shares them all with the original and stores only what changes later. The goal is to create either in under a second, whatever the size of the volume.</p>
     </div>
     <ol class="steps">
       <li class="step">
@@ -112,7 +112,7 @@
         <text x="162" y="26" text-anchor="middle" font-family="'Red Hat Text', sans-serif" font-size="14" font-weight="600" fill="#FFFDF8">volume</text>
         </svg>
         <div class="stephead"><h3 class="h3">Snapshot</h3><span class="pill">Works today</span></div>
-        <p class="small">A read-only copy of the tree roots. Browse it under <code class="code">.snapshots/</code>.</p>
+        <p class="small">Read-only, and it shares every block with the volume. Browse it under <code class="code">.snapshots/</code>. For now, creating one takes longer the more data the volume holds.</p>
       </li>
       <li class="step">
         <svg class="tree" viewBox="17 0 290 214" role="img" aria-label="A volume and its branch both point to the same tree root.">
@@ -213,7 +213,7 @@
       <tbody>
         <tr><th class="rowh" scope="row">Volumes</th><td class="td">Millions, then billions, in one namespace</td><td class="td">One volume per node</td></tr>
         <tr><th class="rowh" scope="row">Namespace</th><td class="td">Every volume reachable from any node</td><td class="td">Works, with one level of names under the root</td></tr>
-        <tr><th class="rowh" scope="row">Snapshots</th><td class="td">Under a second for any volume</td><td class="td">About 7 µs in the engine on an image file, plus a commit. Not available in a cluster yet</td></tr>
+        <tr><th class="rowh" scope="row">Snapshots</th><td class="td">Under a second for any volume</td><td class="td">They work, but creating one takes longer the more data the volume holds. Not available in a cluster yet</td></tr>
         <tr><th class="rowh" scope="row">Branches</th><td class="td">Under a second, sharing unchanged blocks</td><td class="td">Not built. You can split a directory into a new volume, which copies its data</td></tr>
       </tbody>
     </table>
@@ -312,7 +312,6 @@ sudo mount -t nfs -o vers=4.0,tcp,port=2049,resvport \
           <tr><th class="th" scope="col" style="width: 60%">Operation</th><th class="thnum" scope="col" style="width: 40%">Measured</th></tr>
         </thead>
         <tbody>
-          <tr><th class="rowh" scope="row">Create and delete a snapshot</th><td class="num">7 µs</td></tr>
           <tr><th class="rowh" scope="row">Create files</th><td class="num">24,000 per second</td></tr>
           <tr><th class="rowh" scope="row">Write sequentially</th><td class="num">80 MiB/s</td></tr>
           <tr><th class="rowh" scope="row">Commit to disk</th><td class="num">24 ms</td></tr>

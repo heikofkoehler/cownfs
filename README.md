@@ -375,7 +375,9 @@ Release build on a virtual disk, file backend
 
 - Sequential write: about 80 MiB/s
 - File creation: about 24,000 files/s
-- Snapshot create or delete: about 7 µs
+- Snapshot create and delete: about 7 µs on a volume with five 4 KiB files.
+  The time grows with the amount of data, because creating a snapshot walks all
+  extents and marks their blocks; it has not been measured on a large volume
 - Commit: about 24 ms, so 4 KiB `FILE_SYNC` writes run at about 40 IOPS
 
 ---
