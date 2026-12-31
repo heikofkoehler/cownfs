@@ -382,7 +382,13 @@ impl Manifest {
 
     // --- encoding
 
+    /// For tests and small manifests; panics if a section is too long.
     pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().expect("manifest section too long")
+    }
+
+    /// Fails if a section is longer than its length field can say.
+    pub fn try_encode(&self) -> io::Result<Vec<u8>> {
         let mut body = Vec::new();
 
         let mut s = W::default();
@@ -397,12 +403,12 @@ impl Manifest {
         s.u64(self.change_counter);
         s.u64(self.logical_size_blocks);
         s.u64(self.blocks_in_use);
-        section(&mut body, TAG_CORE, s);
+        section(&mut body, TAG_CORE, s)?;
 
         let mut s = W::default();
         s.str(&self.owner);
         s.str(&self.volume_id);
-        section(&mut body, TAG_OWNER, s);
+        section(&mut body, TAG_OWNER, s)?;
 
         let mut s = W::default();
         for r in [
@@ -416,7 +422,7 @@ impl Manifest {
             s.u64(r.len);
             s.u64(r.live_nodes);
         }
-        section(&mut body, TAG_ROOTS, s);
+        section(&mut body, TAG_ROOTS, s)?;
 
         let mut s = W::default();
         s.u32(self.epoch_ranges.len() as u32);
@@ -424,7 +430,7 @@ impl Manifest {
             s.u64(r.first_segno);
             s.u64(r.epoch);
         }
-        section(&mut body, TAG_EPOCHS, s);
+        section(&mut body, TAG_EPOCHS, s)?;
 
         if !self.overrides.is_empty() {
             let mut s = W::default();
@@ -433,7 +439,7 @@ impl Manifest {
                 s.u64(o.segno);
                 s.str(&o.key);
             }
-            section(&mut body, TAG_OVERRIDES, s);
+            section(&mut body, TAG_OVERRIDES, s)?;
         }
 
         let mut s = W::default();
@@ -442,13 +448,13 @@ impl Manifest {
             s.u64(segno);
             s.u32(live);
         }
-        section(&mut body, TAG_SEG_LIVE, s);
+        section(&mut body, TAG_SEG_LIVE, s)?;
 
         let mut s = W::default();
         for q in &self.deferred_free {
             s.u64s(q);
         }
-        section(&mut body, TAG_DEFERRED_FREE, s);
+        section(&mut body, TAG_DEFERRED_FREE, s)?;
 
         if !self.gc_intent.keys.is_empty() {
             let mut s = W::default();
@@ -457,7 +463,7 @@ impl Manifest {
             for k in &self.gc_intent.keys {
                 s.str(k);
             }
-            section(&mut body, TAG_GC_INTENT, s);
+            section(&mut body, TAG_GC_INTENT, s)?;
         }
 
         if !self.dead_segments.is_empty() {
@@ -468,7 +474,7 @@ impl Manifest {
                 s.u64(d.died_gen);
                 s.u64(d.died_secs);
             }
-            section(&mut body, TAG_DEAD_SEGMENTS, s);
+            section(&mut body, TAG_DEAD_SEGMENTS, s)?;
         }
 
         if !self.retired.is_empty() {
@@ -479,7 +485,7 @@ impl Manifest {
                 s.u64(r.retired_gen);
                 s.u64(r.retired_secs);
             }
-            section(&mut body, TAG_RETIRED, s);
+            section(&mut body, TAG_RETIRED, s)?;
         }
 
         if !self.compacted.is_empty() {
@@ -489,7 +495,7 @@ impl Manifest {
                 s.u64(segno);
                 s.u32(blocks);
             }
-            section(&mut body, TAG_COMPACTED, s);
+            section(&mut body, TAG_COMPACTED, s)?;
         }
 
         if !self.quota_usage.is_empty() {
@@ -499,13 +505,13 @@ impl Manifest {
                 s.u32(uid);
                 s.u64(blocks);
             }
-            section(&mut body, TAG_QUOTA, s);
+            section(&mut body, TAG_QUOTA, s)?;
         }
 
         if let Some(succ) = &self.successor {
             let mut s = W::default();
             s.str(succ);
-            section(&mut body, TAG_SUCCESSOR, s);
+            section(&mut body, TAG_SUCCESSOR, s)?;
         }
 
         let mut out = Vec::with_capacity(HEADER_LEN + body.len());
@@ -515,7 +521,7 @@ impl Manifest {
         out.extend_from_slice(&(body.len() as u64).to_le_bytes());
         out.extend_from_slice(&checksum(&body).to_le_bytes());
         out.extend_from_slice(&body);
-        out
+        Ok(out)
     }
 
     pub fn decode(raw: &[u8]) -> io::Result<Self> {
@@ -690,10 +696,31 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
-fn section(body: &mut Vec<u8>, tag: u16, w: W) {
+/// The length field of a section. One that does not fit must stop the
+/// commit: cut to 32 bits it would make a manifest nobody can read.
+fn section_len(tag: u16, len: usize) -> io::Result<u32> {
+    if len > max_section() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("manifest section {tag:#06x} has {len} bytes, more than a section can hold"),
+        ));
+    }
+    Ok(len as u32)
+}
+
+#[cfg(not(test))]
+fn max_section() -> usize {
+    u32::MAX as usize
+}
+#[cfg(test)]
+use tests::max_section;
+
+fn section(body: &mut Vec<u8>, tag: u16, w: W) -> io::Result<()> {
+    let len = section_len(tag, w.0.len())?;
     body.extend_from_slice(&tag.to_le_bytes());
-    body.extend_from_slice(&(w.0.len() as u32).to_le_bytes());
+    body.extend_from_slice(&len.to_le_bytes());
     body.extend_from_slice(&w.0);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -948,7 +975,8 @@ impl ManifestLog {
 
     fn append(&self, m: &Manifest) -> Result<Option<ETag>, CommitError> {
         m.validate().map_err(|e| CommitError::Io(bad(&e)))?;
-        match self.log.append_tagged(m.generation, &m.encode()) {
+        let bytes = m.try_encode()?;
+        match self.log.append_tagged(m.generation, &bytes) {
             Ok(tag) => Ok(tag),
             Err(CasError::Exists) => Err(CommitError::Fenced),
             Err(CasError::Io(e)) => Err(CommitError::Io(e)),
@@ -960,6 +988,50 @@ impl ManifestLog {
 mod tests {
     use super::*;
     use crate::MemObjectStore;
+
+    thread_local! {
+        /// Lowered by tests, which cannot fill a section of 4 GiB.
+        static MAX_SECTION: std::cell::Cell<usize> = const { std::cell::Cell::new(u32::MAX as usize) };
+    }
+
+    pub(super) fn max_section() -> usize {
+        MAX_SECTION.get()
+    }
+
+    #[test]
+    fn a_section_that_does_not_fit_is_an_error() {
+        assert_eq!(section_len(TAG_CORE, 0).unwrap(), 0);
+        let most = u32::MAX as usize;
+        assert_eq!(section_len(TAG_CORE, most).unwrap(), u32::MAX);
+        let e = section_len(TAG_DEFERRED_FREE, most + 1).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("4294967296 bytes"), "{e}");
+    }
+
+    /// Such a manifest must not reach the store: it would be the head, and
+    /// nobody could read it.
+    #[test]
+    fn an_oversized_manifest_is_not_committed() {
+        let store = Arc::new(MemObjectStore::new());
+        let keys = VolumeKeys::new("r", "vol-7").unwrap();
+        let log = ManifestLog::in_bucket(store.clone(), &keys);
+        let first = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);
+        log.create(&first).unwrap();
+        let before = store.object_keys();
+        let mut next = first.next();
+        next.deferred_free[0] = (0..200).collect();
+        MAX_SECTION.set(1000);
+        let r = log.commit(&first, &next);
+        assert!(
+            matches!(&r, Err(CommitError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput),
+            "{r:?}"
+        );
+        assert_eq!(store.object_keys(), before);
+        assert_eq!(log.head(0).unwrap().unwrap(), first);
+        MAX_SECTION.set(u32::MAX as usize);
+        log.commit(&first, &next).unwrap();
+        assert_eq!(log.head(0).unwrap().unwrap(), next);
+    }
 
     fn full() -> Manifest {
         let mut m = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);

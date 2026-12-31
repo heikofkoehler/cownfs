@@ -44,7 +44,8 @@ so it takes longer the more data the volume holds.
 Hand-written ONC RPC/XDR and NFSv4.0, including client ids, open owners,
 byte-range locks and leases. The server checks the owner, group and mode bits
 of each file for the calling user, and `--export` rules decide which clients
-may connect. Metrics, `/healthz` and the admin calls that move volumes are on a
+may connect. A file can be up to 1 PiB; requests for more get `NFS4ERR_FBIG`.
+Metrics, `/healthz` and the admin calls that move volumes are on a
 separate port, 127.0.0.1 by default.
 
 ### Storage backends
@@ -187,8 +188,11 @@ Nodes poll the `ns` and `ctl` logs. A node remembers the newest entry and asks
 only for the next number; it lists the log at start, and if it could not look
 for 12 hours. About once an hour it also checks that the remembered entry still
 exists, and lists the log if not: this helps when the clocks stood still, as in
-a paused virtual machine. After restoring these logs from a backup, restart all
-nodes: a running node notices only at that check that a log now ends earlier.
+a paused virtual machine.
+
+Before restoring these logs from a backup, stop all nodes, and start them
+afterwards. A running node may still append after the entries it remembers, and
+then its state wins over the restored one.
 
 Once an hour the controller deletes old entries of these two logs. The newest
 100 always stay, and so does every entry until the controller process has known

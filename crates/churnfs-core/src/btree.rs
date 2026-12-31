@@ -9,7 +9,6 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use crate::block::BlockDevice;
 use crate::store::StoreError;
 
 /// Generational node reference.

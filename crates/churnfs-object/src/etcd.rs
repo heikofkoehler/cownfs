@@ -128,11 +128,16 @@ impl EtcdConfig {
 
     /// POST a JSON body to `path` of the gateway; the reply's JSON.
     fn call(&self, path: &str, body: &Value) -> io::Result<Value> {
+        self.call_unnamed(path, body)
+            .map_err(|e| io::Error::new(e.kind(), format!("etcd {}: {e}", self.addr)))
+    }
+
+    fn call_unnamed(&self, path: &str, body: &Value) -> io::Result<Value> {
         let addr = self
             .addr
             .to_socket_addrs()?
             .next()
-            .ok_or_else(|| io::Error::other(format!("etcd {}: no address", self.addr)))?;
+            .ok_or_else(|| io::Error::other("no address"))?;
         let mut s = TcpStream::connect_timeout(&addr, self.timeout)?;
         s.set_read_timeout(Some(self.timeout))?;
         s.set_write_timeout(Some(self.timeout))?;
@@ -148,9 +153,9 @@ impl EtcdConfig {
         s.read_to_end(&mut raw)?;
         let (status, payload) = parse_http(&raw)?;
         let v: Value = serde_json::from_slice(&payload)
-            .map_err(|e| io::Error::other(format!("etcd {path}: bad reply: {e}")))?;
+            .map_err(|e| io::Error::other(format!("{path}: bad reply: {e}")))?;
         if status != 200 {
-            return Err(io::Error::other(format!("etcd {path}: HTTP {status}: {v}")));
+            return Err(io::Error::other(format!("{path}: HTTP {status}: {v}")));
         }
         Ok(v)
     }

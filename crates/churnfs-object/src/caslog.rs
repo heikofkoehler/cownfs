@@ -407,6 +407,14 @@ impl LogTail {
         if bound <= 1 || bound <= *self.trimmed.lock().unwrap() {
             return Ok(0);
         }
+        // The bound follows from an entry that may only be remembered. If
+        // the log was restored from a backup, all of it may lie below.
+        if self.log.get(head.gen)?.as_deref() != Some(&head.bytes[..]) {
+            // If the listing fails, the next look asks again.
+            self.unchecked.store(CHECK_EVERY, Ordering::Relaxed);
+            self.list(Some(&head))?;
+            return Ok(0);
+        }
         let n = self.log.trim_below(bound)?;
         let mut trimmed = self.trimmed.lock().unwrap();
         *trimmed = bound.max(*trimmed);
@@ -420,7 +428,7 @@ impl LogTail {
 
     fn newest(&self) -> io::Result<Option<Seen>> {
         let remembered = self.last.lock().unwrap().clone();
-        if let Some(mut s) = remembered.filter(|s| self.is_recent(s)) {
+        if let Some(mut s) = remembered.clone().filter(|s| self.is_recent(s)) {
             for _ in 0..TAIL_STEPS {
                 let (at, wall) = (Instant::now(), SystemTime::now());
                 match self.log.get(s.gen + 1)? {
@@ -438,20 +446,44 @@ impl LogTail {
                         self.remember(&s);
                         return Ok(Some(s));
                     }
-                    // Trimmed, or the log was restored from a backup and
-                    // now ends earlier: what the listing finds counts,
-                    // whatever its number.
-                    None => {
-                        self.forget();
-                        self.first_seen.lock().unwrap().clear();
-                        *self.trimmed.lock().unwrap() = 0;
-                        break;
-                    }
+                    None => break,
                 }
             }
         }
+        self.list(remembered.as_ref())
+    }
+
+    /// The newest entry by listing. `before` is what was remembered when
+    /// this look began.
+    fn list(&self, before: Option<&Seen>) -> io::Result<Option<Seen>> {
         let (at, wall) = (Instant::now(), SystemTime::now());
-        let Some((gen, bytes)) = self.log.head(0)? else {
+        let found = self.log.head(0)?;
+        let end = found.as_ref().map_or(0, |(gen, _)| *gen);
+        // A log only grows, and trimming keeps the newest entry. If it
+        // ends earlier or otherwise than before, it was restored from a
+        // backup: then what is known about later entries is void.
+        if let Some(b) = before {
+            let same = found.as_ref().is_some_and(|(_, bytes)| *bytes == b.bytes);
+            if end < b.gen || (end == b.gen && !same) {
+                let mut last = self.last.lock().unwrap();
+                if last
+                    .as_ref()
+                    .is_some_and(|l| l.gen == b.gen && l.bytes == b.bytes)
+                {
+                    *last = None;
+                }
+            }
+        }
+        // Another thread may just have seen a newer entry. Forgetting its
+        // time only delays trimming.
+        self.first_seen.lock().unwrap().retain(|&(g, _)| g <= end);
+        {
+            let mut trimmed = self.trimmed.lock().unwrap();
+            if *trimmed > end {
+                *trimmed = 0;
+            }
+        }
+        let Some((gen, bytes)) = found else {
             self.forget();
             return Ok(None);
         };
@@ -479,9 +511,12 @@ impl LogTail {
         if self.unchecked.fetch_add(1, Ordering::Relaxed) + 1 < CHECK_EVERY {
             return Ok(true);
         }
-        let found = self.log.get(s.gen)?;
-        self.unchecked.store(0, Ordering::Relaxed);
-        Ok(found.as_deref() == Some(&s.bytes[..]))
+        let there = self.log.get(s.gen)?.as_deref() == Some(&s.bytes[..]);
+        // If it is gone and the listing fails, the next look asks again.
+        if there {
+            self.unchecked.store(0, Ordering::Relaxed);
+        }
+        Ok(there)
     }
 
     fn remember(&self, s: &Seen) {
@@ -650,8 +685,10 @@ mod tests {
     /// A log that runs `then` right after the first reply to `get`.
     struct AfterGet {
         log: ObjectCasLog,
-        then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        then: Then,
     }
+
+    type Then = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
     impl CasLog for AfterGet {
         fn append(&self, gen: u64, bytes: &[u8]) -> Result<(), CasError> {
@@ -685,7 +722,7 @@ mod tests {
         let a = LogTail::new(
             Box::new(AfterGet {
                 log: s.raw(),
-                then: Mutex::new(None),
+                then: Then::default(),
             }),
             KEEP,
         );
@@ -696,9 +733,9 @@ mod tests {
         let hooked = LogTail::new(
             Box::new(AfterGet {
                 log: s.raw(),
-                then: Mutex::new(Some(Box::new(move || {
+                then: Arc::new(Mutex::new(Some(Box::new(move || {
                     trimmer.trim_below(7).unwrap();
-                }))),
+                })))),
             }),
             KEEP,
         );
@@ -783,6 +820,142 @@ mod tests {
         t.head().unwrap_err();
         assert_eq!(s.cost(|| head_is(&t, 20)), (0, 2));
         assert_eq!(s.cost(|| head_is(&t, 20)), (0, 1));
+    }
+
+    /// Restored from a backup while the node did not look for long.
+    #[test]
+    fn tail_follows_a_restored_log_after_a_pause() {
+        let s = Tails::new();
+        let pause = |t: &LogTail| {
+            t.last.lock().unwrap().as_mut().unwrap().wall -= Duration::from_secs(13 * 3600);
+        };
+        s.fill(20..=20);
+        let t = s.tail(Retention::default());
+        head_is(&t, 20);
+        s.raw().trim_below(21).unwrap();
+        s.fill(1..=5);
+        pause(&t);
+        head_is(&t, 5);
+        assert_eq!(s.cost(|| head_is(&t, 5)), (0, 1));
+        t.append(6, &entry(6)).unwrap();
+
+        // It ends with the same number, but another entry.
+        s.raw().trim_below(7).unwrap();
+        s.raw().append(6, b"restored").unwrap();
+        pause(&t);
+        for _ in 0..2 {
+            assert_eq!(t.head().unwrap(), Some((6, b"restored".to_vec())));
+        }
+
+        // Empty.
+        s.raw().trim_below(7).unwrap();
+        pause(&t);
+        assert_eq!(t.head().unwrap(), None);
+        t.append(1, &entry(1)).unwrap();
+        head_is(&t, 1);
+    }
+
+    /// The remembered head must not let the restored log be trimmed away.
+    #[test]
+    fn trim_spares_a_restored_log() {
+        let s = Tails::new();
+        let keep = Retention {
+            entries: 3,
+            age: Duration::from_secs(20),
+        };
+        let t = s.tail(keep);
+        s.fill(1..=20);
+        head_is(&t, 20);
+        let old = Instant::now().checked_sub(keep.age).unwrap();
+        *t.first_seen.lock().unwrap() = vec![(20, old)];
+        *t.trimmed.lock().unwrap() = 10;
+        s.raw().trim_below(21).unwrap();
+        s.fill(4..=8);
+        assert_eq!(t.trim().unwrap(), 0);
+        assert_eq!(s.raw().list_gens(0).unwrap(), [4, 5, 6, 7, 8]);
+        head_is(&t, 8);
+        assert_eq!(t.trim().unwrap(), 0);
+        // Known for long enough: trimmed as usual, whatever was trimmed
+        // before the restore.
+        *t.first_seen.lock().unwrap() = vec![(8, old)];
+        assert_eq!(t.trim().unwrap(), 1);
+        head_is(&t, 8);
+    }
+
+    /// A look that finds its entry gone must not undo what another thread
+    /// learned meanwhile.
+    #[test]
+    fn an_older_look_does_not_wipe_a_newer_one() {
+        let s = Tails::new();
+        s.fill(1..=1);
+        let then = Then::default();
+        let hook = AfterGet {
+            log: s.raw(),
+            then: then.clone(),
+        };
+        let t = Arc::new(LogTail::new(Box::new(hook), Retention::default()));
+        head_is(&t, 1);
+        s.fill(2..=10);
+        s.raw().trim_below(7).unwrap();
+        let newer = {
+            let other = s.tail(Retention::default());
+            head_is(&other, 10);
+            let seen = other.last.lock().unwrap().clone();
+            seen.unwrap()
+        };
+        let t2 = t.clone();
+        *then.lock().unwrap() = Some(Box::new(move || t2.remember(&newer)));
+        t.unchecked.store(CHECK_EVERY - 1, Ordering::Relaxed);
+        s.0.fail_nth(BucketOp::List, "", 1, Fault::Before);
+        t.head().unwrap_err();
+        assert_eq!(t.last.lock().unwrap().as_ref().map(|l| l.gen), Some(10));
+        assert_eq!(s.cost(|| head_is(&t, 10)).0, 0);
+
+        // The same when the log then ends earlier than this look knew.
+        let before = t.last.lock().unwrap().clone().unwrap();
+        s.fill(11..=11);
+        head_is(&t, 11);
+        s.raw().trim_below(12).unwrap();
+        s.fill(3..=5);
+        t.list(Some(&before)).unwrap();
+        assert_eq!(t.last.lock().unwrap().as_ref().map(|l| l.gen), Some(11));
+    }
+
+    /// The entry is gone and the listing fails: no look may return it
+    /// again.
+    #[test]
+    fn a_failed_listing_does_not_bring_the_old_entry_back() {
+        let s = Tails::new();
+        let fail = || s.0.fail_nth(BucketOp::List, "", 1, Fault::Before);
+        s.fill(1..=1);
+        let t = s.tail(Retention::default());
+        head_is(&t, 1);
+        s.fill(2..=10);
+        s.raw().trim_below(7).unwrap();
+        t.unchecked.store(CHECK_EVERY - 1, Ordering::Relaxed);
+        for _ in 0..3 {
+            fail();
+            t.head().unwrap_err();
+        }
+        head_is(&t, 10);
+        head_is(&t, 10);
+        assert_eq!(s.cost(|| head_is(&t, 10)), (0, 1));
+
+        // The same when trimming notices it.
+        let keep = Retention {
+            entries: 3,
+            age: Duration::from_secs(20),
+        };
+        let t = s.tail(keep);
+        head_is(&t, 10);
+        let old = Instant::now().checked_sub(keep.age).unwrap();
+        *t.first_seen.lock().unwrap() = vec![(10, old)];
+        s.raw().trim_below(11).unwrap();
+        s.fill(3..=5);
+        fail();
+        t.trim().unwrap_err();
+        head_is(&t, 5);
+        assert_eq!(s.raw().list_gens(0).unwrap(), [3, 4, 5]);
     }
 
     #[test]

@@ -30,6 +30,27 @@ pub use check::CheckReport;
 
 pub const ROOT_INO: u64 = 1;
 
+/// Largest size of a file (1 PiB). Offsets up to here cannot overflow
+/// anywhere in the engine.
+pub const MAX_FILE_SIZE: u64 = 1 << 50;
+
+/// End of a write of `len` bytes at `offset`, if a file may be that long.
+pub fn write_end(offset: u64, len: usize) -> Result<u64, FsError> {
+    match offset.checked_add(len as u64) {
+        Some(end) if end <= MAX_FILE_SIZE => Ok(end),
+        _ => Err(FsError::FileTooBig),
+    }
+}
+
+/// May a file of `old` bytes be resized to `new`? One that is above the
+/// limit already may still shrink.
+pub fn check_new_size(old: u64, new: u64) -> Result<(), FsError> {
+    if new > MAX_FILE_SIZE && new > old {
+        return Err(FsError::FileTooBig);
+    }
+    Ok(())
+}
+
 /// File types (also used as NFSv4 file type values).
 pub const FTYPE_FILE: u8 = 1;
 pub const FTYPE_DIR: u8 = 2;
@@ -101,6 +122,8 @@ pub enum FsError {
     InjectedFault(FaultPoint),
     /// Per-UID block quota exceeded.
     QuotaExceeded,
+    /// The file would be longer than [`MAX_FILE_SIZE`].
+    FileTooBig,
     /// Full bitmap block failed CRC32C verification (bit rot detected).
     /// `Fs::open` falls back to the older superblock generation.
     BitmapCorrupt,
@@ -135,6 +158,7 @@ impl std::fmt::Display for FsError {
             FsError::NotEmpty => write!(f, "directory not empty"),
             FsError::InjectedFault(p) => write!(f, "injected fault at {p:?}"),
             FsError::QuotaExceeded => write!(f, "disk quota exceeded"),
+            FsError::FileTooBig => write!(f, "file too large"),
             FsError::BitmapCorrupt => write!(f, "bitmap CRC mismatch"),
             FsError::Fenced => write!(f, "fenced: lease lost to another node"),
             FsError::HalfApplied(s) => {
@@ -480,11 +504,10 @@ pub struct Fs {
     /// True if the image has bitmap CRC sidecar areas (magic present).
     /// v3 images lack them → CRC verification skipped.
     has_bitmap_crcs: bool,
-    /// Sequential readahead state: ino -> (last_offset_end, readahead_size).
-    /// Tracks the end offset of the last read per inode; if the next read
-    /// starts where the last one ended, it's sequential and we prefetch.
+    /// Sequential readahead state. If a read starts where the last one of
+    /// that inode ended, it's sequential and we prefetch.
     /// Guarded by Mutex for interior mutability (Fs::read takes &self).
-    readahead: std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>,
+    readahead: std::sync::Mutex<files::ReadAhead>,
     /// P2: count of physical sync_txg() calls (for group-commit testing).
     /// Incremented when sync_txg() does actual work (returns Ok(true)).
     sync_count: std::sync::atomic::AtomicU64,
@@ -767,7 +790,7 @@ impl Fs {
             dirty_backpressure_threshold: std::sync::atomic::AtomicU64::new(256 * 1024 * 1024),
             txg_allocated: std::sync::Mutex::new(std::collections::HashSet::new()),
             has_bitmap_crcs: false,
-            readahead: std::sync::Mutex::new(std::collections::HashMap::new()),
+            readahead: Default::default(),
             sync_count: std::sync::atomic::AtomicU64::new(0),
             commit_mutex: std::sync::Mutex::new(()),
             volume: None,
@@ -1482,6 +1505,58 @@ mod tests {
         ));
         let fs = Fs::format(&path, blocks).unwrap();
         (fs, path)
+    }
+
+    /// An endless device for an object volume. It keeps no zero blocks.
+    #[derive(Default)]
+    struct MemDevice(Mutex<std::collections::HashMap<u64, crate::Block>>);
+
+    impl BlockDevice for MemDevice {
+        fn block_count(&self) -> u64 {
+            u64::MAX
+        }
+        fn read_block(&self, n: u64, buf: &mut crate::Block) -> io::Result<()> {
+            let blocks = self.0.lock().unwrap();
+            *buf = blocks.get(&n).copied().unwrap_or([0; BLOCK_SIZE]);
+            Ok(())
+        }
+        fn write_block(&self, n: u64, buf: &crate::Block) -> io::Result<()> {
+            if buf.iter().any(|&b| b != 0) {
+                self.0.lock().unwrap().insert(n, *buf);
+            }
+            Ok(())
+        }
+        fn sync(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct NoSink;
+
+    impl crate::volume::VolumeSink for NoSink {
+        fn seal_below(&self, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+        fn commit(&self, _: &crate::volume::VolumeState) -> Result<(), crate::volume::SinkError> {
+            Ok(())
+        }
+    }
+
+    /// Block numbers of a volume are never reused, so remembering their
+    /// generations would only grow for the life of the server.
+    #[test]
+    fn a_volume_keeps_no_block_generations() {
+        let dev = Arc::new(MemDevice::default());
+        let mut fs = Fs::format_volume(dev, Arc::new(NoSink), [1; 16], 512, 1 << 30).unwrap();
+        let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        for i in 0..400 {
+            fs.write(ino, i << 20, &vec![0; 1 << 20]).unwrap();
+            fs.commit().unwrap();
+        }
+        assert!(fs.volume_space().unwrap().next_block() > 100_000);
+        assert_eq!(fs.shared.lock().unwrap().last_gen.len(), 0);
+        assert_eq!(fs.roots().extent.gen, 1);
+        fs.check().unwrap();
     }
 
     /// Refcounts that a rebuild would change (0 = loaded values are right).

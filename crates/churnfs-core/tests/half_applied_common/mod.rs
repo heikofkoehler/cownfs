@@ -180,6 +180,12 @@ fn same(got: &[String], want: &[String], ctx: &str) {
 /// Run `op` with its 1st, 2nd, ... storage call failing, until one run
 /// makes fewer calls than that.
 pub fn sweep(rig: &mut dyn Rig, name: &str, op: Op) -> Seen {
+    sweep_some(rig, name, op, |n| n + 1)
+}
+
+/// The same for an operation of very many calls: after the call `n` the
+/// next one to fail is `next(n)`.
+fn sweep_some(rig: &mut dyn Rig, name: &str, op: Op, next: fn(usize) -> usize) -> Seen {
     drop(rig.open());
     let old = stored(rig, name);
     let mut fs = rig.open();
@@ -190,7 +196,7 @@ pub fn sweep(rig: &mut dyn Rig, name: &str, op: Op) -> Seen {
     assert_ne!(old, new, "{name} changes nothing");
 
     let mut seen = Seen::default();
-    for n in 1.. {
+    for n in std::iter::successors(Some(1), |n| Some(next(*n))) {
         let ctx = format!("{name}, call {n} failing");
         let mut fs = rig.open();
         rig.arm(n);
@@ -235,6 +241,33 @@ pub fn sweep(rig: &mut dyn Rig, name: &str, op: Op) -> Seen {
     eprintln!("{name}: {seen:?}");
     seen
 }
+
+/// A file of more extents than a delete or truncate removes in one step.
+pub fn populate_two_steps(fs: &mut Fs) {
+    let f = fs.create(ROOT_INO, b"steps", 0o644, 1000, 5).unwrap();
+    for i in 0..1100 {
+        fs.write(f, i * 2 * 4096, &[i as u8; 10]).unwrap();
+        if i % 100 == 99 {
+            // Small segments: a volume reads and checks whole ones.
+            fs.commit().unwrap();
+        }
+    }
+}
+
+/// Sweep one of [`TWO_STEPS`] on a filesystem of [`populate_two_steps`].
+/// These make many calls: from the 30th on, every fifth fails.
+pub fn sweep_two_steps(rig: &mut dyn Rig, i: usize) -> Seen {
+    let (name, op) = TWO_STEPS[i];
+    sweep_some(rig, name, op, |n| if n < 30 { n + 1 } else { n + 5 })
+}
+
+const TWO_STEPS: &[(&str, Op)] = &[
+    ("unlink in two steps", |fs| fs.unlink(ROOT_INO, b"steps")),
+    ("truncate in two steps", |fs| {
+        let f = dir(fs, b"steps")?;
+        fs.truncate(f, 5)
+    }),
+];
 
 pub fn rename_over_file(fs: &mut Fs) -> Result<(), FsError> {
     let (a, b) = (dir(fs, b"a")?, dir(fs, b"b")?);

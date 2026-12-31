@@ -17,9 +17,9 @@ use churnfs_core::engine::{Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, ROOT_INO, 
 use crate::exports::ExportRule;
 use crate::nfs4::{
     AnyFileHandle, AttrMask, NfsError, OpResult, FATTR4_MODE, NFS4ERR_ACCESS, NFS4ERR_BADNAME,
-    NFS4ERR_DQUOT, NFS4ERR_EXIST, NFS4ERR_INVAL, NFS4ERR_IO, NFS4ERR_ISDIR, NFS4ERR_NAMETOOLONG,
-    NFS4ERR_NOENT, NFS4ERR_NOFILEHANDLE, NFS4ERR_NOSPC, NFS4ERR_NOTDIR, NFS4ERR_NOTSUPP,
-    NFS4ERR_ROFS, NFS4ERR_SERVERFAULT, NFS4ERR_STALE,
+    NFS4ERR_DQUOT, NFS4ERR_EXIST, NFS4ERR_FBIG, NFS4ERR_INVAL, NFS4ERR_IO, NFS4ERR_ISDIR,
+    NFS4ERR_NAMETOOLONG, NFS4ERR_NOENT, NFS4ERR_NOFILEHANDLE, NFS4ERR_NOSPC, NFS4ERR_NOTDIR,
+    NFS4ERR_NOTSUPP, NFS4ERR_ROFS, NFS4ERR_SERVERFAULT, NFS4ERR_STALE,
 };
 use crate::perm::{self, Cred};
 use crate::rpc::RpcError;
@@ -122,6 +122,7 @@ fn fs_to_nfs(e: FsError) -> u32 {
         // so fault-injection tests observe the production error path.
         FsError::InjectedFault(_) => NFS4ERR_IO,
         FsError::QuotaExceeded => NFS4ERR_DQUOT,
+        FsError::FileTooBig => NFS4ERR_FBIG,
         // R6: fenced (lease lost) — the server is no longer the primary.
         // The renewal thread exits on lease loss; a commit hitting this
         // is a server fault from the client's perspective.
