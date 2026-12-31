@@ -16,9 +16,8 @@ CHURNFS_LOADGEN_DIR=/path/to/disk cargo run --release -p churnfs-bench --bin nfs
 
 `CHURNFS_BENCH_DIR` selects where bench images live (default: temp dir).
 `nfs_loadgen` runs sequential and random jobs over NFS on loopback, with a 1 GiB
-file. Always set `CHURNFS_LOADGEN_DIR` for it, to an existing directory with room for
-that file: the default is a path of the first development machine, and elsewhere the
-program stops with an error.
+file, in the current directory or in `CHURNFS_LOADGEN_DIR`. Use an existing directory
+with room for that file.
 `scripts/perf-gate.sh` compares a quick run with
 [perf-baseline.txt](perf-baseline.txt) and fails if a p99 is more than 20% higher or
 the IOPS of synchronous writes are more than 20% lower. Run it by hand: no CI

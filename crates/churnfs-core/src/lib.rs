@@ -17,7 +17,6 @@ pub mod btree;
 pub mod checksum;
 pub mod crash_enum;
 pub mod engine;
-pub mod env;
 pub mod lease;
 pub mod space;
 pub mod store;

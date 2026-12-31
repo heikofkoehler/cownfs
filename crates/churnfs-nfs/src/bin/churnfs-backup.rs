@@ -20,7 +20,7 @@ use churnfs_core::block::{BlockDevice, FileDevice};
 use churnfs_core::checksum::checksum32;
 use churnfs_core::engine::Fs;
 
-const MAGIC: u64 = 0x434f574e42554b50; // "COWNBUKP"
+const MAGIC: u64 = 0x434855524e424b50; // "CHURNBKP"
 const VERSION: u32 = 1;
 const INC_VERSION: u32 = 3;
 const BLOCK_SIZE: usize = 4096;
@@ -54,7 +54,7 @@ fn read_u32(f: &mut File) -> std::io::Result<u32> {
 }
 
 fn do_create(image: &Path, backup: &Path) -> Result<(), String> {
-    let fs = Fs::open(image).map_err(|e| format!("open image: {e:?}"))?;
+    let fs = Fs::open(image).map_err(|e| format!("open image: {e}"))?;
     let dev = FileDevice::open(image).map_err(|e| format!("open device: {e}"))?;
 
     let mut out = File::create(backup).map_err(|e| format!("create backup: {e}"))?;
@@ -100,6 +100,15 @@ fn do_create(image: &Path, backup: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The error for a file with another tag than [`MAGIC`].
+fn wrong_tag(tag: u64) -> String {
+    format!(
+        "not a ChurnFS backup of this version: its tag is \"{}\" instead of \"{}\"",
+        tag.to_be_bytes().escape_ascii(),
+        MAGIC.to_be_bytes().escape_ascii()
+    )
+}
+
 fn read_header(f: &mut File) -> Result<([u8; 16], u64, u64), String> {
     let (uuid, gen, ts, _ver, _snap) = read_header_full(f)?;
     Ok((uuid, gen, ts))
@@ -110,7 +119,7 @@ fn read_header(f: &mut File) -> Result<([u8; 16], u64, u64), String> {
 fn read_header_full(f: &mut File) -> Result<([u8; 16], u64, u64, u32, Option<[u8; 64]>), String> {
     let magic = read_u64(f).map_err(|e| format!("read magic: {e}"))?;
     if magic != MAGIC {
-        return Err("not a churnfs backup file".into());
+        return Err(wrong_tag(magic));
     }
     let ver = read_u32(f).map_err(|e| format!("read version: {e}"))?;
     if ver != VERSION && ver != 2 && ver != INC_VERSION {
@@ -240,7 +249,7 @@ fn do_restore(backup: &Path, image: &Path) -> Result<(), String> {
 /// B5: Create an incremental backup — only blocks changed since the named
 /// snapshot. Writes format v3 (see the top of this file).
 fn do_create_inc(image: &Path, snap_name: &str, backup: &Path) -> Result<(), String> {
-    let mut fs = Fs::open(image).map_err(|e| format!("open image: {e:?}"))?;
+    let mut fs = Fs::open(image).map_err(|e| format!("open image: {e}"))?;
 
     // Find the snapshot by name.
     let snaps = fs
@@ -378,7 +387,7 @@ fn do_restore_inc(image: &Path, backup: &Path) -> Result<(), String> {
 
     let magic = read_u64(&mut f).map_err(|e| format!("read magic: {e}"))?;
     if magic != MAGIC {
-        return Err("not a churnfs backup file".into());
+        return Err(wrong_tag(magic));
     }
     let ver = read_u32(&mut f).map_err(|e| format!("read version: {e}"))?;
     if ver != 3 {
@@ -443,7 +452,7 @@ fn do_restore_inc(image: &Path, backup: &Path) -> Result<(), String> {
     }
 
     // --- Verify target is the exact base. ---
-    let fs = Fs::open(image).map_err(|e| format!("open image: {e:?}"))?;
+    let fs = Fs::open(image).map_err(|e| format!("open image: {e}"))?;
     if fs.uuid() != uuid {
         return Err("UUID mismatch: backup is for a different image".into());
     }
@@ -557,7 +566,6 @@ fn do_restore_inc(image: &Path, backup: &Path) -> Result<(), String> {
 }
 
 fn main() {
-    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         usage();

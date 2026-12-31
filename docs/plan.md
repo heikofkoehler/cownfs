@@ -368,6 +368,17 @@ Known and open, but in no item and no wave. Most of it was left over by
 
 **Image files**
 
+- `churnfs-replicate receive` overwrites a file that is no image without a warning
+  (reproduced). It should refuse, as the other programs do.
+- If the first superblock slot of a new image is damaged before the first commit,
+  the image opens through the second slot, whose bitmap lacks the first tree
+  blocks. The next change then destroys the image (reproduced). After the first
+  commits both slots are good.
+- An image with the right tag but another format version is reported as damaged.
+  A missing tag in the bitmap checksums turns that check off instead of trying the
+  other slot.
+- The programs have no `--help`: `churnfs-mkfs --help` creates a 1 GiB image with
+  that name.
 - Creating a snapshot reads the whole extent tree. Items 5.1 to 5.3 change that for
   object volumes only.
 - Overwriting blocks in place that no snapshot shares. The owner approved it on

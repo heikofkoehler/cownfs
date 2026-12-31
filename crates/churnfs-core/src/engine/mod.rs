@@ -911,26 +911,11 @@ impl Fs {
                     slots.push((sb, i));
                 }
             }
-            // R1: detect v3 images and give a clear migration error.
-            if slots.is_empty() {
-                for i in 0..superblock::SLOT_BLOCKS.len() {
-                    if superblock::is_v3_slot(dev.as_ref(), i) {
-                        return Err(FsError::Store(crate::store::StoreError::Io(
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "v3 image detected (format version 3). v4 requires migration: \
-                                 back up data with a v3 build, reformat with v4 mkfs, and restore. \
-                                 See docs/history.md.",
-                            ),
-                        )));
-                    }
-                }
-            }
             slots
         };
         if slots.is_empty() {
             return Err(FsError::Store(crate::store::StoreError::Io(
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "no valid superblock slot"),
+                superblock::no_valid_slot(dev.as_ref()),
             )));
         }
         let mut slots = slots;
@@ -1556,21 +1541,26 @@ impl Fs {
     /// may allocate. Per level of the extent tree: 2 to insert the block, 2
     /// neighbours to remove what lies beyond the size, 1 to change the last
     /// block. Per level of the inode tree: 2 to insert. And 1 for each of
-    /// the inserts, for a new root. A disk full of data must also still take
-    /// a change of names, not least the removal of a directory.
+    /// the inserts, for a new root. After that there must still be space for
+    /// a change of names, without waiting for a commit.
     fn tree_reserve(&self) -> Result<u64, FsError> {
         let inodes = self.inodes.height()?;
         let write = 5 * self.extents.height()? + 2 * inodes + 3;
-        Ok(write.max(Self::names_need(self.dirs.height()?, inodes)))
+        Ok(write + Self::names_need(self.dirs.height()?, inodes))
     }
 
-    /// The most tree nodes that a create, mkdir, link, rmdir or rename may
-    /// allocate if it replaces nothing, in trees of these heights. An insert
-    /// takes 2 per level and 1 for a new root, a remove 2 per level less 1,
-    /// and storing an inode again 1 per level. A mkdir takes most, with three
-    /// entries, one new inode and one changed; a rename of a directory comes
-    /// next.
+    /// The free blocks that a create, mkdir, link or rename asks for if it
+    /// replaces nothing, in trees of these heights: the most tree nodes that
+    /// any of them may allocate. An insert takes 2 per level and 1 for a new
+    /// root, a remove 2 per level less 1, and storing an inode again 1 per
+    /// level. A mkdir takes most, with three entries, one new inode and one
+    /// changed; a rename of a directory comes next.
+    ///
+    /// Counted for trees one level higher than they are, and the same for
+    /// all: whoever adds a name must leave what an rmdir needs, also if a
+    /// tree has grown. Otherwise a disk full of names can stay full for good.
     fn names_need(dirs: u64, inodes: u64) -> u64 {
+        let (dirs, inodes) = (dirs + 1, inodes + 1);
         3 * (2 * dirs + 1) + (2 * inodes + 1) + inodes
     }
 

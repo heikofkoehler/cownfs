@@ -484,13 +484,12 @@ impl Session {
                   // server_owner: verifier + owner
                   // server verifier (zero)
         w.opaque_fixed(&[0u8; 8]);
-        // The old project name stays in both: a client that sees another
-        // owner or scope after the upgrade takes this for another server
-        // and gives up its state instead of reclaiming it (RFC 8881
-        // §2.10.4).
-        w.string(b"cownfs");
+        // Both are fixed: a client that sees another owner or scope after
+        // a restart takes this for another server and gives up its state
+        // instead of reclaiming it (RFC 8881 §2.10.4).
+        w.string(b"churnfs");
         // server_scope
-        w.string(b"cownfs");
+        w.string(b"churnfs");
         OpResult::ok(OP_EXCHANGE_ID, w.into_bytes())
     }
 

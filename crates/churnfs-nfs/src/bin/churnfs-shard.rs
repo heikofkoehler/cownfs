@@ -181,7 +181,6 @@ fn do_check(map: &Path) -> Result<(), String> {
 }
 
 fn main() {
-    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(|s| s.as_str()) {
         Some("route") => {

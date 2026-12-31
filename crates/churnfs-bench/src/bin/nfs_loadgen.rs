@@ -6,8 +6,8 @@
 //! `docs/benchmark.md` says how to measure through one.
 //!
 //! Usage: `nfs-loadgen` (all jobs, 1 GiB file in a 2 GiB image).
-//! Set `CHURNFS_LOADGEN_DIR` to an existing directory with room for that file:
-//! the default path exists only on the first development machine.
+//! `CHURNFS_LOADGEN_DIR` is an existing directory with room for that file;
+//! default: the current directory.
 
 #[path = "../nfs_client.rs"]
 #[allow(dead_code)] // also part of churnfs-bench, which uses the rest
@@ -125,12 +125,11 @@ fn rand_plan(blocks: u64, n: u64, writes: bool, seed: u64) -> Vec<(bool, u64)> {
 }
 
 fn main() {
-    churnfs_core::env::refuse_old_names();
-    // 1 GiB file in a 2 GiB image (sparse). Lives in the workspace, not
-    // /tmp, because the pre-sized file occupies real blocks.
+    // 1 GiB file in a 2 GiB image (sparse). Lives in the current directory
+    // by default, not in /tmp, because the pre-sized file occupies real
+    // blocks.
     let dir = std::env::var_os("CHURNFS_LOADGEN_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/home/hatch/workspace/cownfs"));
+        .map_or_else(|| ".".into(), std::path::PathBuf::from);
     let img = dir.join(format!("churnfs-loadgen-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     let file_bytes: u64 = 1 << 30;

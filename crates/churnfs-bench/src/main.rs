@@ -521,7 +521,6 @@ fn b_alloc_latency(quick: bool) {
 }
 
 fn main() {
-    churnfs_core::env::refuse_old_names();
     if cfg!(debug_assertions) {
         eprintln!("WARNING: debug build — numbers are not representative. Use --release.");
     }

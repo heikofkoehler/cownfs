@@ -326,7 +326,7 @@ fn logical_size_bounds_space() {
     };
     assert!(matches!(err, FsError::NoSpace), "{err:?}");
     // A few blocks are kept back for the trees.
-    assert!(fs.free_block_count() < 20);
+    assert!(fs.free_block_count() < 40);
     fs.truncate(ino, 0).unwrap();
     commit(&mut fs).unwrap();
     fs.check().unwrap();

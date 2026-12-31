@@ -36,7 +36,7 @@ the primary, which may be old. Changes get `NFS4ERR_ROFS`.
 | `churnfs-replicate send <image> <addr>` | One transfer. Opens the image itself, so **the primary server must be stopped** |
 | `churnfs-replicate drive <image> <addr>` | Repeats `send` every `--interval` seconds (default 60). Fails while the primary server runs, like `send` |
 | `churnfs-replicate status <image>` | Prints how far the replica is behind |
-| `churnfs-replicate receive <image> <addr>` | Takes **one** transfer and exits. Start it again before each `send` and each round of `drive` |
+| `churnfs-replicate receive <image> <addr>` | Takes **one** transfer and exits. Start it again before each `send` and each round of `drive`. **It overwrites any file of the right size**, also one that is no image, so check the path |
 
 What was sent last is remembered in a file beside the image, or in the one given with
 `--state` ([storage-layout.md](storage-layout.md#files-beside-an-image)).

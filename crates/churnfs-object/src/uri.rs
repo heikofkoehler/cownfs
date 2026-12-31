@@ -32,7 +32,7 @@ use std::sync::Arc;
 #[cfg(feature = "s3")]
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 
-use crate::keys::{validate_id, validate_root, VolumeKeys};
+use crate::keys::{validate_id, validate_root};
 #[cfg(feature = "s3")]
 use crate::metered::{Handle, MeteredBucket, StoreStats};
 
@@ -213,10 +213,6 @@ fn connect_from(
     let region = env("AWS_REGION").unwrap_or_else(|| "us-east-1".into());
     let (builder, kind) = with_credentials(AmazonS3Builder::new(), &var)?;
     let endpoint = endpoint.unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
-    // The volume's own log as well: other clusters, or other volumes under
-    // this root, may already have logs under the new prefix.
-    let volume = VolumeKeys::new(&uri.root, &uri.volume)?.manifest_dir();
-    crate::etcd::refuse_old_logs(&["", &uri.root, &volume])?;
     // Once, not again for a second handle.
     LOG_KIND.call_once(|| eprintln!("s3: credentials: {kind}"));
     let bucket = crate::s3::S3Bucket::with_limits(
