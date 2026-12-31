@@ -546,8 +546,9 @@ impl ObjectVolume {
     }
 
     /// Start a planned move to `successor` (plan step 3b): stop serving
-    /// and refuse changes now; the next commit names the successor in the manifest, which
-    /// lets it take over without waiting, and is this node's last.
+    /// and refuse changes now; the next commit names the successor in the
+    /// manifest, which lets it take over without waiting, and is this
+    /// node's last.
     /// Commit right before and right after, with the filesystem's writers
     /// excluded: a commit still in flight here would be the last one.
     pub fn begin_handoff(&self, successor: &str) -> io::Result<()> {

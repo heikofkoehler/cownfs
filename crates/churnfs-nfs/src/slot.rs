@@ -48,8 +48,9 @@ pub struct VolumeSlot {
 
 /// A commit that takes longer than this is taken for an outage, although no
 /// request has failed yet. Clients renew their lease of 90 s after 60 s. So
-/// the lease of one whose RENEW waits behind a commit has 30 s left.
-const OVERDUE: Duration = Duration::from_secs(20);
+/// the lease of one whose RENEW waits has 30 s left, and the wait can span two
+/// commits: the one that runs and the next.
+const OVERDUE: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct CommitTry {

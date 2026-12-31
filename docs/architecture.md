@@ -166,7 +166,7 @@ as there may be connections.
 ownership is not confirmed, no lease of the node ends, and all last at least one
 full lease after that. So the locks of a client that died are freed later: one
 lease after the end of the outage. A commit that is only slow does not count, but
-one that takes longer than 20 s does, before any request has failed.
+one that takes longer than 10 s does, before any request has failed.
 
 **Ownership** goes first. An owner that cannot confirm that it still has the
 volume stops answering in time, outage or not (see
