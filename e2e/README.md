@@ -102,7 +102,9 @@ How the pieces fit:
 - **Profiles** keep services out of a plain `docker compose up`. Clients and
   the object services start only when `run.sh` asks for them.
 - **Health checks** poll `/healthz` on the metrics port. `run.sh` uses
-  `up --wait`, so a step starts only once the server is serving.
+  `up --wait`, so a step starts only once the server is serving. The port
+  listens on loopback inside each container, except on `cownfs`, where it is
+  mapped to the host.
 - **The server entrypoint** runs `cownfs-mkfs` if the image file does not
   exist, or if `COWNFS_IMAGE` is an `s3://` URI and the volume does not exist.
   Arguments from `command:` are passed to `cownfs-server`.
@@ -223,7 +225,8 @@ Steps with `--cluster`:
 5. **Partition from the clients**: the owner is disconnected from `default`
    for 15 s. It must stay healthy, and owner and epoch in the manifest must
    not change.
-6. **Planned move**: `POST /handoff?to=<standby>` on the owner's admin port.
+6. **Planned move**: `POST /handoff?to=<standby>` on the owner's admin port,
+   from inside its container (the port is on loopback).
    The standby must serve in under 6 s, the old owner must exit 0, and the
    trees and the ledger are verified on the new owner.
 7. **Invariants**: `cownfs-fsck` must pass and report the manifest log as OK,
@@ -237,7 +240,8 @@ Steps with `--namespace`:
    filesystem. Trees are written and read through nodes that do not own the
    volume, so the kernel follows referrals.
 3. **Planned move under I/O**: a `ledger` writer runs on `/b` while
-   `POST /move?volume=vol2&to=<free node>` moves it. The new owner must serve
+   `POST /move?volume=vol2&to=<free node>`, sent inside the free node's
+   container (the port is on loopback), moves it. The new owner must serve
    in under 6 s, must log that it took over the NFS state with no grace
    period, and every acknowledged write must be there.
 4. **Whole-cluster restart**: all nodes stop and start in reverse order. Both
@@ -326,7 +330,7 @@ namespace nodes are reached from the client containers):
 | Port | Service |
 |---|---|
 | 22049 | NFS on `cownfs` (`COWNFS_HOST_PORT`) |
-| 23049 | Metrics and `/healthz` on `cownfs` (`COWNFS_METRICS_PORT`) |
+| 23049 | Metrics and `/healthz` on `cownfs` (`COWNFS_METRICS_PORT`); POST is refused. The other servers keep this port on loopback |
 | 19000 | RustFS S3 API (`RUSTFS_HOST_PORT`), keys `minioadmin` / `minioadmin` |
 
 `COWNFS_SIZE` (default `1G`) sets the image size or the volume's logical size.

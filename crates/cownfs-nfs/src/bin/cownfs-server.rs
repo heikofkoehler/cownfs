@@ -27,12 +27,13 @@ const CLUSTER_FLAGS: &[&str] = &[
     "--grace-period-secs",
     "--txg-interval-ms",
     "--admin-addr",
+    "--admin-token-file",
 ];
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: cownfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
+        eprintln!("usage: cownfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
         std::process::exit(1);
     }
     let read_only = args.iter().any(|a| a == "--read-only");
@@ -218,8 +219,11 @@ fn main() {
     };
     let force_takeover = args.iter().any(|a| a == "--force-takeover");
     // --admin-addr <addr>: metrics/health/admin HTTP (default: the NFS
-    // port + 1000 on the same host).
+    // port + 1000 on 127.0.0.1).
     let admin_arg = ms_arg("--admin-addr");
+    // --admin-token-file <path>: every POST on the admin port needs the
+    // bearer token in this file.
+    let admin_token_file = ms_arg("--admin-token-file");
     let positional: Vec<&String> = args[1..]
         .iter()
         .filter(|a| {
@@ -246,6 +250,7 @@ fn main() {
                 && *a != "--stale-margin-ms"
                 && *a != "--force-takeover"
                 && *a != "--admin-addr"
+                && *a != "--admin-token-file"
                 && *a != "--cluster"
         })
         .collect();
@@ -276,6 +281,7 @@ fn main() {
                 && Some(*a) != stale_arg.as_ref()
                 && Some(*a) != margin_arg.as_ref()
                 && Some(*a) != admin_arg.as_ref()
+                && Some(*a) != admin_token_file.as_ref()
                 && !quota_args.iter().any(|q| *a == q)
         })
         .collect();
@@ -300,6 +306,12 @@ fn main() {
         }
         std::process::exit(2);
     }
+    let admin_token = args.iter().any(|a| a == "--admin-token-file").then(|| {
+        read_admin_token(admin_token_file.as_deref()).unwrap_or_else(|e| {
+            eprintln!("error: --admin-token-file: {e}");
+            std::process::exit(2);
+        })
+    });
     let addr = positional
         .get(1)
         .cloned()
@@ -316,6 +328,7 @@ fn main() {
             grace_period_secs,
             txg_interval_ms,
             admin_addr: admin_arg,
+            admin_token,
             // Only an explicit --server-id: see run_cluster.
             server_id: if server_id_arg.is_some() {
                 server_id
@@ -574,7 +587,7 @@ fn main() {
         Some(a) => shared.with_ds_addr(a),
         None => shared,
     };
-    let shared = match referrals_file {
+    let mut shared = match referrals_file {
         Some(f) => {
             let table = cownfs_nfs::referrals::ReferralTable::load(std::path::Path::new(&f))
                 .expect("load referrals");
@@ -584,21 +597,10 @@ fn main() {
         None => shared,
     };
 
-    // Metrics/health HTTP endpoint (on addr port + 1000).
-    // None above port 64535 (ephemeral test ports): no metrics then.
-    let metrics_shared = shared.clone();
-    let metrics_addr = {
-        let mut parts = addr.rsplitn(2, ':');
-        let port: u16 = parts.next().unwrap().parse().unwrap_or(2049);
-        let host = parts.next().unwrap_or("127.0.0.1");
-        admin_arg
-            .clone()
-            .or_else(|| port.checked_add(1000).map(|p| format!("{host}:{p}")))
-    };
-    if let Some(metrics_addr) = metrics_addr {
-        std::thread::spawn(move || {
-            let _ = server::serve_metrics(&metrics_addr, &metrics_shared);
-        });
+    // Metrics/health/admin HTTP endpoint.
+    shared.admin_token = admin_token;
+    if let Some(m) = admin_addr(admin_arg.as_deref(), &addr) {
+        spawn_admin(m, shared.clone());
     }
 
     // State mutation log tail server (primary side, §4.3 step 4).
@@ -844,6 +846,45 @@ fn default_node() -> String {
         .unwrap_or_else(|| "cownfs".to_string())
 }
 
+/// Where the metrics/health/admin endpoint listens: `explicit`
+/// (--admin-addr), else the port of the NFS address `nfs` + 1000, on
+/// loopback whatever the NFS host is. None above port 64535 (ephemeral test
+/// ports): no endpoint then.
+fn admin_addr(explicit: Option<&str>, nfs: &str) -> Option<String> {
+    if let Some(a) = explicit {
+        return Some(a.to_string());
+    }
+    let port: u16 = nfs.rsplit(':').next()?.parse().unwrap_or(2049);
+    port.checked_add(1000).map(|p| format!("127.0.0.1:{p}"))
+}
+
+/// Serve the metrics/health/admin endpoint in a thread. NFS is served even
+/// if it fails.
+fn spawn_admin(addr: String, shared: server::Shared) {
+    std::thread::spawn(move || {
+        if let Err(e) = server::serve_metrics(&addr, &shared) {
+            eprintln!("admin port {addr}: {e:?}");
+        }
+    });
+}
+
+/// The admin token in the file at `path` (None: the flag has no value).
+/// Errors never show the token.
+fn read_admin_token(path: Option<&str>) -> Result<String, String> {
+    let path = path.ok_or("needs a path")?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let token = text.trim();
+    if token.is_empty() {
+        return Err(format!("{path} holds no token"));
+    }
+    if !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "the token in {path} may hold only printable ASCII characters and no spaces"
+        ));
+    }
+    Ok(token.to_string())
+}
+
 struct ClusterArgs {
     uri: String,
     addr: String,
@@ -853,6 +894,7 @@ struct ClusterArgs {
     grace_period_secs: u64,
     txg_interval_ms: u64,
     admin_addr: Option<String>,
+    admin_token: Option<String>,
     server_id: u32,
 }
 
@@ -943,17 +985,9 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         a.uri, a.addr
     );
     shared.set_txg_interval_ms(a.txg_interval_ms);
-    let metrics_addr = a.admin_addr.clone().or_else(|| {
-        let mut parts = a.addr.rsplitn(2, ':');
-        let port: u16 = parts.next().unwrap().parse().unwrap_or(2049);
-        let host = parts.next().unwrap_or("127.0.0.1");
-        port.checked_add(1000).map(|p| format!("{host}:{p}"))
-    });
-    if let Some(m) = metrics_addr {
-        let s = shared.clone();
-        std::thread::spawn(move || {
-            let _ = server::serve_metrics(&m, &s);
-        });
+    shared.admin_token = a.admin_token.clone();
+    if let Some(m) = admin_addr(a.admin_addr.as_deref(), &a.addr) {
+        spawn_admin(m, shared.clone());
     }
     agent.spawn();
     if let Err(e) = server::serve(&a.addr, shared) {
@@ -962,4 +996,22 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     }
     let _ = agent.lease().stop();
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::admin_addr;
+
+    #[test]
+    fn admin_addr_is_loopback_unless_given() {
+        let explicit = Some("0.0.0.0:9000");
+        assert_eq!(
+            admin_addr(explicit, "127.0.0.1:2049").as_deref(),
+            Some("0.0.0.0:9000")
+        );
+        for nfs in ["0.0.0.0:2049", "[::]:2049", "192.0.2.1:2049"] {
+            assert_eq!(admin_addr(None, nfs).as_deref(), Some("127.0.0.1:3049"));
+        }
+        assert_eq!(admin_addr(None, "0.0.0.0:65000"), None);
+    }
 }

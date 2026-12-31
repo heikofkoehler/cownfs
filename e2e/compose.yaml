@@ -24,7 +24,9 @@ services:
       dockerfile: e2e/Dockerfile
       target: server
     image: cownfs-e2e-server
-    command: ["--grace-period-secs", "0"]
+    # The metrics port is mapped to the host below, which does not reach the
+    # default address (loopback). Without a token it answers only GET there.
+    command: ["--grace-period-secs", "0", "--admin-addr", "0.0.0.0:3049"]
     environment:
       COWNFS_SIZE: ${COWNFS_SIZE:-1G}
     volumes:
@@ -177,8 +179,7 @@ services:
     image: cownfs-e2e-server
     hostname: node-1
     command: ["--grace-period-secs", "0", "--gc-delay-secs", "2",
-              "--heartbeat-ms", "500", "--stale-ms", "4000", "--stale-margin-ms", "2000",
-              "--admin-addr", "0.0.0.0:3049"]
+              "--heartbeat-ms", "500", "--stale-ms", "4000", "--stale-margin-ms", "2000"]
     depends_on: { rustfs-init: { condition: service_completed_successfully } }
     environment:
       COWNFS_IMAGE: s3://cownfs-test/cluster-${COWNFS_RUN:-0}/vol1
@@ -240,8 +241,7 @@ services:
     image: cownfs-e2e-server
     hostname: ns-1
     command: ["--grace-period-secs", "0", "--gc-delay-secs", "2",
-              "--heartbeat-ms", "500", "--stale-ms", "4000", "--stale-margin-ms", "2000",
-              "--admin-addr", "0.0.0.0:3049"]
+              "--heartbeat-ms", "500", "--stale-ms", "4000", "--stale-margin-ms", "2000"]
     depends_on: { ns-init: { condition: service_completed_successfully } }
     environment: *nsenv
     healthcheck:
