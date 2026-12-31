@@ -36,8 +36,8 @@ On 2026-12-28 the owner left the open questions to the implementer's judgement.
 Decisions 1 and 3-9 therefore follow the recommendations; the owner can change
 any of them. On 2026-12-30 the owner chose RustFS in place of AWS for all tests,
 so decision 2 no longer blocks anything, and asked for scalability first, which
-settles decision 9. The owner answered decision 10 on the same day. Decisions
-11-14 follow the recommendations of the volume scale design; the owner has not
+settles decision 9. The owner answered decisions 10 and 11 on the same day. Decisions
+12-14 follow the recommendations of the volume scale design; the owner has not
 confirmed them yet.
 
 | # | Question | Recommendation | Blocks |
@@ -52,7 +52,7 @@ confirmed them yet.
 | 8 | Must mounted clients survive a node crash? | Not promised in the trial. Later an address per node that a surviving node takes over; an address per volume does not work for millions of volumes | M6 |
 | 9 | Does one server need to serve several volumes? | Yes. A node opens the volumes it is asked for, up to a limit of open volumes. The default stays 1 until the scale test has passed, then 64 | M4 |
 | 10 | Do the format steps of the volume scale design land before the format freeze? | **Yes** (owner, 2026-12-30). The trial starts later, and its data never needs a migration for them | M5 |
-| 11 | Is the namespace made of volumes, or a separate table? | Volumes; a junction is a directory entry. V5.2 stores this, so it must be settled before wave 16 | M5 |
+| 11 | Is the namespace made of volumes, or a separate table? | **Volumes** (owner, 2026-12-30). A junction is a directory entry; V5.2 stores it | M5 |
 | 12 | May a snapshot schedule skip closed volumes and catch up when they open? | Yes. The contents are the same, only the time of creation differs | M5 |
 | 13 | What happens on deleting a volume that has branches? | It is hidden, and its space stays in use until the last branch is gone or detached | M5 |
 | 14 | Up to one second between commits when no client waits? | Yes. It lowers the cost of a volume under constant writing by a factor of ten | M7 |

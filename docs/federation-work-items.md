@@ -517,7 +517,7 @@ object/{keys,namespace,uri}.rs, mkfs. Names live in the junction table only, so 
 
 ### V5.2 Junction as an inode type, home in the manifest **F** (S)
 
-core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. Only the format and the engine; V5.4 uses it. Needs decision 11.
+core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. Only the format and the engine; V5.4 uses it.
 
 ## M6. Rely on failover
 
