@@ -171,8 +171,9 @@ as there may be connections.
 
 **Leases.** While somebody waits for the store, or a client is delayed because
 ownership is not confirmed, no lease of the node ends, and all last at least one
-full lease after that. So the locks of a client that died are freed later: one
-lease after the end of the outage. A commit that is only slow does not count, but
+full lease after that. So the locks of a client that died are freed later: when
+another client asks for them, but not before one lease after the end of the
+outage. A commit that is only slow does not count, but
 one that takes longer than 10 s does, before any request has failed. While
 commits take longer than that one after another, the locks of dead clients are
 not freed.
