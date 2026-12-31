@@ -280,7 +280,7 @@ a restart of the same node. So two owners never write the same key.
 
 | Key below `<root>/cluster/` | Content | Written by | Written | Deleted |
 |---|---|---|---|---|
-| `ns/<gen>` | text: all junctions, one line `j <name> <volume> <uuid>` each | `churnfs-mkfs --junction` | once | by the controller, once it is old ([rule](architecture.md#the-shared-logs)) |
+| `ns/<gen>` | text: [all junctions](#the-junction-table) | `churnfs-mkfs --junction` | once | by the controller, once it is old ([rule](architecture.md#the-shared-logs)) |
 | `ctl/<gen>` | text: the controller, and one line `a <volume> <node>` per assignment | the controller, or a node that takes over that role; the node that gets `POST /move` | once | the same |
 | `nodes/<node>` | text: heartbeat with session, counter, and the volumes the node owns | each node, every [few seconds](architecture.md#timing) | overwritten, if unchanged since the node's last write | never |
 | `members` | text: live nodes with session and load | the controller | overwritten when it changes | never |
@@ -288,6 +288,27 @@ a restart of the same node. So two owners never write the same key.
 With `CHURNFS_ETCD` set, the three logs (`manifest/`, `ns/`, `ctl/`) are kept in
 etcd as `<prefix>/<directory of the log>/<gen>`, where an entry can have at most
 1 MiB. All other objects stay in the bucket.
+
+#### The junction table
+
+```text
+cowns1 <gen> next=<number>
+j <name> <volume> <uuid> n=<number>
+```
+
+Sorted by name. The number of a junction is its cookie in a listing of the root, so
+it never changes and is not used again: `next`, 3 or more, is the one for the next
+new junction. A listing is in the order of the numbers, which is the order in which
+the junctions were made. A table without `next` never had a junction, or was
+written by an earlier version. The latter has no numbers either, and every node
+counts its lines from 3; the next change of the table writes the numbers down.
+
+In the table, in the entries of `ctl` and in a heartbeat, further fields
+`key=value` at the end of a line are skipped, so a later version can add some.
+They are lost when a program that does not know them writes the next entry.
+Versions before this one refuse a table with numbers: all nodes, and the
+`churnfs-mkfs` that adds junctions, have to be updated before the table is changed
+for the first time.
 
 ### Segments
 

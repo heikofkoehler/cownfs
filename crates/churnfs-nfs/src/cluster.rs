@@ -4,7 +4,7 @@
 //! and owns at most one volume. A [`ClusterAgent`] runs the node's
 //! rounds, one per heartbeat interval:
 //!
-//! 1. Read the namespace log and publish the junction table.
+//! 1. Look for a newer junction table and publish it.
 //! 2. Look for a newer table of nodes (`cluster/members`).
 //! 3. Run the [`Controller`]'s part: every node does, only the controller
 //!    (or a node replacing a dead one) writes `cluster/ctl/` and the table
@@ -28,12 +28,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
-use churnfs_object::namespace::{Control, ControlLog, Controller, MembersTable, NamespaceLog};
+use churnfs_object::namespace::{
+    Control, ControlLog, Controller, MembersTable, NamespaceLog, NsTable,
+};
 use churnfs_object::{
     Bucket, GcPolicy, LivenessPolicy, ManifestLog, NodeLease, ObjectVolume, VolumeKeys,
 };
 
-use crate::server::{ClusterView, NsJunction, Owners, Shared};
+use crate::server::{ClusterView, Owners, Shared};
 use crate::slot::VolumeSlot;
 use crate::state::StateLogRecord;
 
@@ -319,8 +321,8 @@ impl ClusterAgent {
     /// An operator's planned move: assign `vol` to `to`. The owner
     /// hands it off on its next round; `to` takes it without waiting.
     pub fn request_move(&self, vol: &str, to: &str) -> Result<String, String> {
-        let ns = self.ns.head().map_err(|e| e.to_string())?;
-        if !ns.junctions.iter().any(|j| j.volume == vol) {
+        let table = self.ns.table().map_err(|e| e.to_string())?;
+        if table.by_volume(vol).is_none() {
             return Err(format!("no volume {vol} in the namespace"));
         }
         let c = self.ctl.reassign(vol, to).map_err(|e| e.to_string())?;
@@ -376,17 +378,8 @@ impl ClusterAgent {
         // Before the namespace, see `Controller::round`; but a failure here
         // must not keep new junctions from being published.
         let head = self.ctl.head();
-        let ns = self.ns.head()?;
-        self.view.set_junctions(
-            ns.junctions
-                .iter()
-                .map(|j| NsJunction {
-                    name: j.name.clone(),
-                    volume: j.volume.clone(),
-                    uuid: j.uuid,
-                })
-                .collect(),
-        );
+        let table = self.ns.table()?;
+        self.view.set_table(Arc::clone(&table));
         if let Err(e) = self.members.refresh() {
             // The last table still serves.
             note(format!("reading the table of nodes failed: {e}"));
@@ -395,12 +388,12 @@ impl ClusterAgent {
             &self.ctl,
             &self.members,
             head?,
-            &ns,
+            &table,
             &mut |m| note(m),
         )?;
         // Before acting, which may fail every round.
         self.trim_if_due(control.as_ref());
-        self.act(&ns.junctions, control.as_ref())
+        self.act(&table, control.as_ref())
     }
 
     /// If this node is the controller, trim the logs about once an hour.
@@ -421,11 +414,7 @@ impl ClusterAgent {
         }
     }
 
-    fn act(
-        &self,
-        js: &[churnfs_object::namespace::Junction],
-        control: Option<&Control>,
-    ) -> std::io::Result<()> {
+    fn act(&self, table: &NsTable, control: Option<&Control>) -> std::io::Result<()> {
         let assigned = control.and_then(|c| c.volume_of(&self.cfg.node).map(str::to_string));
         // A takeover of another volume gives up when it sees this.
         *self.wanted.lock().unwrap() = assigned.clone();
@@ -445,7 +434,7 @@ impl ClusterAgent {
                 if !ended? {
                     return Ok(());
                 }
-                let Some(j) = js.iter().find(|j| j.volume == want) else {
+                let Some(j) = table.by_volume(&want) else {
                     return Ok(());
                 };
                 self.start_acquire(want, j.name.clone(), j.uuid)

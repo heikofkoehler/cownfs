@@ -10,7 +10,9 @@ use crate::nfs4::{
     Compound, FileHandle, Op, StateId, FATTR4_TYPE, NFS4ERR_BADSESSION, NFS4ERR_DENIED,
     NFS4ERR_MOVED, NFS4ERR_XDEV, NFS4_OK, UNSTABLE4,
 };
-use churnfs_object::{create_volume, namespace::NamespaceLog, Bucket, LivenessPolicy};
+use crate::xdr::Reader;
+use churnfs_object::namespace::{Junction, NamespaceLog};
+use churnfs_object::{create_volume, Bucket, LivenessPolicy, MemObjectStore};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -179,10 +181,147 @@ fn ops_use_the_volume_of_the_handle() {
     assert_eq!(open(x.uuid(), 3), NFS4ERR_DENIED);
 }
 
-fn view(shared: &mut Shared, junctions: Vec<NsJunction>) {
+fn junction(name: &str, uuid: [u8; 16]) -> Junction {
+    Junction {
+        name: name.into(),
+        volume: format!("v{name}"),
+        uuid,
+        number: 0,
+    }
+}
+
+/// A namespace log of its own, and a way to change its junctions.
+struct Names(NamespaceLog);
+
+impl Names {
+    fn new() -> Self {
+        churnfs_object::set_log_backend(None);
+        Self(NamespaceLog::new(Arc::new(MemObjectStore::new()), "r").unwrap())
+    }
+
+    fn add(&self, junctions: &[Junction]) {
+        self.0
+            .update(|js| {
+                js.extend_from_slice(junctions);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn remove(&self, name: &str) {
+        self.0
+            .update(|js| {
+                js.retain(|j| j.name != name);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// As the rounds of a node do.
+    fn show(&self, cl: &ClusterView) {
+        cl.set_table(self.0.table().unwrap());
+    }
+}
+
+fn view(shared: &mut Shared, junctions: Vec<Junction>) {
     let cl = ClusterView::new([1; 16]);
-    cl.set_junctions(junctions);
+    let names = Names::new();
+    names.add(&junctions);
+    names.show(&cl);
     shared.cluster = Some(Arc::new(cl));
+}
+
+/// A server that shows the namespace of `names`.
+fn root_of(names: &Names) -> (Shared, Arc<ClusterView>) {
+    let mut shared = Shared::new(placeholder_fs());
+    let cl = Arc::new(ClusterView::new([1; 16]));
+    names.show(&cl);
+    shared.cluster = Some(Arc::clone(&cl));
+    (shared, cl)
+}
+
+/// A page of the root's listing after `cookie`: the entries with their
+/// cookies, and whether it was the last page.
+fn page(shared: &Shared, cookie: u64, maxcount: u32) -> (Vec<(u64, String)>, bool) {
+    let mut s = session(shared);
+    ok(&mut s, &[Op::PutRootFh]);
+    let r = s.exec(&Op::ReadDir {
+        cookie,
+        cookieverf: [0; 8],
+        dircount: maxcount,
+        maxcount,
+        mask: AttrMask { words: vec![] },
+    });
+    assert_eq!(r.status, NFS4_OK);
+    let mut body = Reader::new(&r.body);
+    assert_eq!(body.u64().unwrap(), 0);
+    let mut entries = Vec::new();
+    while body.bool().unwrap() {
+        let cookie = body.u64().unwrap();
+        let name = String::from_utf8(body.opaque().unwrap().to_vec()).unwrap();
+        for _ in 0..body.u32().unwrap() {
+            body.u32().unwrap();
+        }
+        body.opaque().unwrap();
+        entries.push((cookie, name));
+    }
+    (entries, body.bool().unwrap())
+}
+
+/// What was there all the time is listed once, whatever else changes between
+/// the pages. Two nodes answer them in turn.
+#[test]
+fn a_listing_survives_changes_of_the_namespace() {
+    let names = Names::new();
+    let all: Vec<Junction> = (0..20u8)
+        .map(|i| junction(&format!("m{i:02}"), [i; 16]))
+        .collect();
+    names.add(&all);
+    let nodes = [root_of(&names), root_of(&names)];
+    let (mut cookie, mut listed) = (0, Vec::new());
+    for i in 0..40 {
+        let (entries, eof) = page(&nodes[i % 2].0, cookie, 100);
+        assert!(!entries.is_empty() && entries.len() < 5, "{entries:?}");
+        cookie = entries.last().unwrap().0;
+        listed.extend(entries.into_iter().map(|(_, n)| n));
+        if eof {
+            break;
+        }
+        if i == 0 {
+            names.remove(&listed[0]);
+        }
+        // Sorts before all that are left.
+        if i < 3 {
+            names.add(&[junction(&format!("a{i}"), [100 + i as u8; 16])]);
+        }
+        nodes.iter().for_each(|(_, cl)| names.show(cl));
+    }
+    let mut old: Vec<&String> = listed.iter().filter(|n| n.starts_with('m')).collect();
+    old.sort();
+    let want: Vec<&String> = all.iter().map(|j| &j.name).collect();
+    assert_eq!(old, want);
+    assert_eq!(listed[20..], ["a0", "a1", "a2"]);
+    // Cookies that NFS reserves, and one beyond the end.
+    let shared = &nodes[0].0;
+    assert_eq!(page(shared, u64::MAX, 100), (vec![], true));
+}
+
+#[test]
+fn the_root_changes_only_with_its_junctions() {
+    let names = Names::new();
+    names.add(&[junction("a", [1; 16])]);
+    let (_, cl) = root_of(&names);
+    let change = || cl.change();
+    let before = change();
+    names.show(&cl);
+    // A new entry of the log with the same junctions.
+    names.add(&[]);
+    names.show(&cl);
+    assert_eq!(cl.table().ns().generation, 2);
+    assert_eq!(change(), before);
+    names.add(&[junction("b", [2; 16])]);
+    names.show(&cl);
+    assert_eq!(change(), before + 1);
 }
 
 #[test]
@@ -190,14 +329,7 @@ fn the_namespace_root_has_no_volume() {
     let mut shared = Shared::new(placeholder_fs());
     let slot = shared.slot();
     let uuid = slot.uuid();
-    view(
-        &mut shared,
-        vec![NsJunction {
-            name: "a".into(),
-            volume: "va".into(),
-            uuid,
-        }],
-    );
+    view(&mut shared, vec![junction("a", uuid)]);
     let mut s = session(&shared);
     ok(&mut s, &[Op::PutRootFh, Op::SaveFh]);
     assert!(s.cfh.is_none() && s.slot.is_none() && s.saved_slot.is_none());
@@ -250,9 +382,7 @@ fn a_closed_gate() {
     slot.open_gate();
     assert_eq!(run(&shared, ops(vec![Op::PutRootFh])), [NFS4_OK]);
 
-    let name = "a".to_string();
-    let volume = "va".to_string();
-    view(&mut shared, vec![NsJunction { name, volume, uuid }]);
+    view(&mut shared, vec![junction("a", uuid)]);
     slot.close_gate();
     assert_ne!(run(&shared, renew()), [NFS4ERR_DELAY]);
     let lookup = || ops(vec![Op::PutRootFh, Op::Lookup(b"a".to_vec())]);

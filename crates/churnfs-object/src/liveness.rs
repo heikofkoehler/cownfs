@@ -255,21 +255,23 @@ impl Heartbeat {
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed heartbeat");
         let text = std::str::from_utf8(raw).map_err(|_| bad())?;
         let f: Vec<&str> = text.split_whitespace().collect();
-        if !(5..=7).contains(&f.len()) || f[0] != HB_MAGIC {
+        if f.len() < 5 || f[0] != HB_MAGIC {
             return Err(bad());
         }
-        let volumes = match f.get(5) {
-            None => None,
-            Some(v) => {
-                let list = v.strip_prefix("vols=").ok_or_else(bad)?;
-                Some(
-                    list.split(',')
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect(),
-                )
+        let (mut volumes, mut guarded) = (None, false);
+        for field in &f[5..] {
+            match field.split_once('=') {
+                Some(("vols", list)) if volumes.is_none() => {
+                    let list = list.split(',').filter(|s| !s.is_empty());
+                    volumes = Some(list.map(str::to_string).collect());
+                }
+                Some(("vols", _)) => return Err(bad()),
+                // A later version may say more.
+                Some(_) => {}
+                None if *field == "guarded" && volumes.is_some() => guarded = true,
+                None => return Err(bad()),
             }
-        };
+        }
         Ok(Self {
             node: f[1].to_string(),
             session: u64::from_str_radix(f[2], 16).map_err(|_| bad())?,
@@ -280,11 +282,7 @@ impl Heartbeat {
                 _ => return Err(bad()),
             },
             volumes,
-            guarded: match f.get(6) {
-                None => false,
-                Some(&"guarded") => true,
-                Some(_) => return Err(bad()),
-            },
+            guarded,
         })
     }
 }
@@ -1545,6 +1543,13 @@ mod tests {
         }
         let h = Heartbeat::decode(b"cowhb1 n 000000000000000a 2 live vols=v guarded\n").unwrap();
         assert!(h.guarded && h.session == 10);
+        // A later version may say more.
+        let h = Heartbeat::decode(b"cowhb1 n 1 2 live vols=v guarded load=3 x=\n").unwrap();
+        assert!(h.guarded && h.may_hold("v") && !h.may_hold("w"));
+        let h = Heartbeat::decode(b"cowhb1 n 1 2 stopped load=3\n").unwrap();
+        assert!(h.stopped && h.may_hold("any"));
+        assert!(Heartbeat::decode(b"cowhb1 n 1 2 live vols=v vols=w").is_err());
+        assert!(Heartbeat::decode(b"cowhb1 n 1 2 live guarded vols=v").is_err());
         assert!(Heartbeat::decode(b"cowhb1 n 1 2 live vols=v guard").is_err());
         assert!(Heartbeat::decode(b"cowhb1 n 1 2 live vols=v guarded x").is_err());
         assert!(Heartbeat::decode(b"cowhb1 n 1 2 live v1").is_err());

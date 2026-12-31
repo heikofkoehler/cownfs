@@ -49,6 +49,9 @@ const NS_MAGIC: &str = "cowns1";
 const CTL_MAGIC: &str = "cowctl1";
 const MEMBERS_MAGIC: &str = "cowmem1";
 
+/// The lowest number of a junction. NFS reserves the READDIR cookies 0 to 2.
+const FIRST_NUMBER: u64 = 3;
+
 fn bad(m: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m.into())
 }
@@ -68,54 +71,115 @@ fn unhex16(s: &str) -> io::Result<[u8; 16]> {
     Ok(out)
 }
 
+/// The fields `key=value` at the end of a line: the values of `key`. Other keys
+/// are skipped, for fields that later versions add. Anything else is an error.
+fn values<'a>(fields: &[&'a str], key: &str) -> io::Result<Vec<&'a str>> {
+    let mut found = Vec::new();
+    for f in fields {
+        match f.split_once('=') {
+            Some((k, v)) if k == key => found.push(v),
+            Some(_) => {}
+            None => return Err(bad(format!("unknown field {f:?}"))),
+        }
+    }
+    Ok(found)
+}
+
+/// The number in the field `key`, if there is one.
+fn number_in(fields: &[&str], key: &str) -> io::Result<Option<u64>> {
+    match values(fields, key)?.as_slice() {
+        [] => Ok(None),
+        [v] => Ok(Some(v.parse().map_err(|_| bad(format!("bad {key}={v}")))?)),
+        _ => Err(bad(format!("{key} is given twice"))),
+    }
+}
+
 /// One junction of the namespace root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Junction {
     pub name: String,
     pub volume: String,
     pub uuid: [u8; 16],
+    /// Its READDIR cookie: it never changes, and no later junction gets it
+    /// again. 0: not numbered yet, see [`Namespace::number`].
+    pub number: u64,
 }
 
 /// The junction table at one generation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Namespace {
     pub generation: u64,
-    /// Sorted by name, unique names and volumes.
+    /// The number for the next new junction. 0: there was none yet.
+    pub next: u64,
+    /// Sorted by name, unique names, volumes and numbers.
     pub junctions: Vec<Junction>,
 }
 
 impl Namespace {
     pub fn encode(&self) -> Vec<u8> {
-        let mut s = format!("{NS_MAGIC} {}\n", self.generation);
+        let mut s = format!("{NS_MAGIC} {}", self.generation);
+        if self.next > 0 {
+            s.push_str(&format!(" next={}", self.next));
+        }
+        s.push('\n');
         for j in &self.junctions {
-            s.push_str(&format!("j {} {} {}\n", j.name, j.volume, hex(&j.uuid)));
+            let (name, volume, uuid, n) = (&j.name, &j.volume, hex(&j.uuid), j.number);
+            s.push_str(&format!("j {name} {volume} {uuid} n={n}\n"));
         }
         s.into_bytes()
     }
 
+    /// Number the junctions that have no number, in the order of the table.
+    /// Every node does the same for a table of an earlier version, which has
+    /// no numbers.
+    pub fn number(&mut self) -> io::Result<()> {
+        let Some(highest) = self.junctions.iter().map(|j| j.number).max() else {
+            return Ok(());
+        };
+        let after = |n: u64| n.checked_add(1).ok_or_else(|| bad("out of numbers"));
+        self.next = self.next.max(after(highest)?).max(FIRST_NUMBER);
+        for j in self.junctions.iter_mut().filter(|j| j.number == 0) {
+            j.number = self.next;
+            self.next = after(self.next)?;
+        }
+        Ok(())
+    }
+
+    /// Fields `key=value` that this version does not know are skipped, and
+    /// lost when it writes the next table.
     pub fn decode(raw: &[u8]) -> io::Result<Self> {
         let text = std::str::from_utf8(raw).map_err(|_| bad("namespace not utf-8"))?;
         let mut lines = text.lines();
         let head: Vec<&str> = lines.next().unwrap_or("").split_whitespace().collect();
-        if head.len() != 2 || head[0] != NS_MAGIC {
+        let [NS_MAGIC, generation, more @ ..] = head.as_slice() else {
             return Err(bad("not a namespace entry"));
-        }
+        };
+        let next = number_in(more, "next")?;
         let mut ns = Namespace {
-            generation: head[1].parse().map_err(|_| bad("bad generation"))?,
+            generation: generation.parse().map_err(|_| bad("bad generation"))?,
+            next: next.unwrap_or(0),
             junctions: Vec::new(),
         };
         for line in lines {
             let f: Vec<&str> = line.split_whitespace().collect();
             match f.as_slice() {
-                ["j", name, vol, uuid] => ns.junctions.push(Junction {
-                    name: name.to_string(),
-                    volume: vol.to_string(),
-                    uuid: unhex16(uuid)?,
-                }),
+                ["j", name, vol, uuid, more @ ..] => {
+                    let number = number_in(more, "n")?;
+                    if number.is_some_and(|n| n < FIRST_NUMBER || next.is_some_and(|x| n >= x)) {
+                        return Err(bad(format!("bad number in {line:?}")));
+                    }
+                    ns.junctions.push(Junction {
+                        name: name.to_string(),
+                        volume: vol.to_string(),
+                        uuid: unhex16(uuid)?,
+                        number: number.unwrap_or(0),
+                    })
+                }
                 [] => {}
                 _ => return Err(bad(format!("bad namespace line {line:?}"))),
             }
         }
+        ns.number()?;
         ns.validate()?;
         Ok(ns)
     }
@@ -135,21 +199,102 @@ impl Namespace {
         if vols.windows(2).any(|w| w[0] == w[1]) {
             return Err(bad("a volume has two junctions"));
         }
+        let mut numbers: Vec<u64> = self.junctions.iter().map(|j| j.number).collect();
+        numbers.sort_unstable();
+        if numbers.windows(2).any(|w| w[0] == w[1]) {
+            return Err(bad("two junctions have one number"));
+        }
+        let (first, last) = (numbers.first(), numbers.last());
+        if first.is_some_and(|n| *n < FIRST_NUMBER) || last.is_some_and(|n| *n >= self.next) {
+            return Err(bad("a junction has a number out of range"));
+        }
         Ok(())
     }
+}
 
-    pub fn by_name(&self, name: &str) -> Option<&Junction> {
-        self.junctions.iter().find(|j| j.name == name)
+/// A [`Namespace`] that does not change any more, with indexes.
+#[derive(Debug, Default)]
+pub struct NsTable {
+    ns: Namespace,
+    // Positions in `ns.junctions`.
+    by_volume: HashMap<String, u32>,
+    by_uuid: HashMap<[u8; 16], u32>,
+    /// Sorted by number.
+    by_number: Vec<u32>,
+}
+
+impl NsTable {
+    pub fn new(ns: Namespace) -> io::Result<Self> {
+        ns.validate()?;
+        let mut t = Self {
+            by_volume: HashMap::with_capacity(ns.junctions.len()),
+            by_uuid: HashMap::with_capacity(ns.junctions.len()),
+            by_number: (0..ns.junctions.len() as u32).collect(),
+            ns,
+        };
+        for (i, j) in t.ns.junctions.iter().enumerate() {
+            t.by_volume.insert(j.volume.clone(), i as u32);
+            // If several have one uuid, the first by name.
+            t.by_uuid.entry(j.uuid).or_insert(i as u32);
+        }
+        let junctions = &t.ns.junctions;
+        t.by_number
+            .sort_unstable_by_key(|&i| junctions[i as usize].number);
+        Ok(t)
+    }
+
+    pub fn ns(&self) -> &Namespace {
+        &self.ns
+    }
+
+    pub fn len(&self) -> usize {
+        self.ns.junctions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ns.junctions.is_empty()
+    }
+
+    fn at(&self, i: u32) -> &Junction {
+        &self.ns.junctions[i as usize]
+    }
+
+    pub fn by_name(&self, name: &[u8]) -> Option<&Junction> {
+        let js = &self.ns.junctions;
+        let i = js.binary_search_by(|j| j.name.as_bytes().cmp(name)).ok()?;
+        Some(&js[i])
+    }
+
+    pub fn by_volume(&self, volume: &str) -> Option<&Junction> {
+        self.by_volume.get(volume).map(|&i| self.at(i))
     }
 
     pub fn by_uuid(&self, uuid: &[u8; 16]) -> Option<&Junction> {
-        self.junctions.iter().find(|j| &j.uuid == uuid)
+        self.by_uuid.get(uuid).map(|&i| self.at(i))
     }
+
+    /// The junctions with a number above `cookie`, by number: a listing goes
+    /// on there, whatever was added or removed since its last page.
+    pub fn after(&self, cookie: u64) -> impl Iterator<Item = &Junction> {
+        let start = self
+            .by_number
+            .partition_point(|&i| self.at(i).number <= cookie);
+        self.by_number[start..].iter().map(|&i| self.at(i))
+    }
+}
+
+/// The newest table a process has decoded.
+#[derive(Default)]
+struct Decoded {
+    /// The entry it came from. None: there was none, and the table is empty.
+    bytes: Option<Arc<Vec<u8>>>,
+    table: Arc<NsTable>,
 }
 
 /// Append-only log of [`Namespace`] generations.
 pub struct NamespaceLog {
     log: LogTail,
+    last: Mutex<Decoded>,
 }
 
 impl NamespaceLog {
@@ -166,6 +311,7 @@ impl NamespaceLog {
         let log = crate::etcd::open_log(bucket, &ClusterKeys::new(root)?.ns_dir());
         Ok(Self {
             log: LogTail::new(log, keep),
+            last: Mutex::default(),
         })
     }
 
@@ -176,10 +322,46 @@ impl NamespaceLog {
 
     /// The newest table (generation 0 and empty if none yet).
     pub fn head(&self) -> io::Result<Namespace> {
-        let Some((gen, bytes)) = self.log.head()? else {
-            return Ok(Namespace::default());
+        match self.log.head()? {
+            Some((gen, bytes)) => self.decode(gen, &bytes),
+            None => Ok(Namespace::default()),
+        }
+    }
+
+    /// [`Self::head`] with indexes, the same `Arc` until the table changes.
+    /// Without a change it costs the look at the log and nothing else.
+    pub fn table(&self) -> io::Result<Arc<NsTable>> {
+        let head = self.log.head()?;
+        {
+            let mut last = self.last.lock().unwrap();
+            let same = match (&head, &last.bytes) {
+                (Some((gen, now)), Some(then)) => {
+                    *gen == last.table.ns.generation && (Arc::ptr_eq(now, then) || now == then)
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                last.bytes = head.map(|(_, bytes)| bytes);
+                return Ok(Arc::clone(&last.table));
+            }
+        }
+        let (bytes, table) = match head {
+            Some((gen, bytes)) => {
+                let table = NsTable::new(self.decode(gen, &bytes)?)?;
+                (Some(bytes), Arc::new(table))
+            }
+            None => Default::default(),
         };
-        let ns = Namespace::decode(&bytes).and_then(|ns| {
+        *self.last.lock().unwrap() = Decoded {
+            bytes,
+            table: Arc::clone(&table),
+        };
+        Ok(table)
+    }
+
+    fn decode(&self, gen: u64, bytes: &[u8]) -> io::Result<Namespace> {
+        let ns = Namespace::decode(bytes).and_then(|ns| {
             if ns.generation != gen {
                 return Err(bad("namespace entry names another generation"));
             }
@@ -192,7 +374,8 @@ impl NamespaceLog {
         ns
     }
 
-    /// Change the table with `f` and append it; retries on races.
+    /// Change the table with `f` and append it; retries on races. A new
+    /// junction gets its number here.
     pub fn update(
         &self,
         mut f: impl FnMut(&mut Vec<Junction>) -> io::Result<()>,
@@ -203,6 +386,7 @@ impl NamespaceLog {
             next.generation += 1;
             f(&mut next.junctions)?;
             next.junctions.sort_by(|a, b| a.name.cmp(&b.name));
+            next.number()?;
             next.validate()?;
             match self.log.append(next.generation, &next.encode()) {
                 Ok(()) => return Ok(next),
@@ -229,6 +413,7 @@ impl NamespaceLog {
             name: name.to_string(),
             volume: vol.to_string(),
             uuid: m.uuid,
+            number: 0,
         };
         self.update(|js| {
             if js.iter().any(|x| x.name == j.name || x.volume == j.volume) {
@@ -261,22 +446,26 @@ impl Control {
         s.into_bytes()
     }
 
+    /// Fields `key=value` that this version does not know are skipped, and
+    /// lost when it writes the next decision.
     pub fn decode(raw: &[u8]) -> io::Result<Self> {
         let text = std::str::from_utf8(raw).map_err(|_| bad("control not utf-8"))?;
         let mut lines = text.lines();
         let head: Vec<&str> = lines.next().unwrap_or("").split_whitespace().collect();
-        if head.len() != 3 || head[0] != CTL_MAGIC {
+        let [CTL_MAGIC, generation, controller, more @ ..] = head.as_slice() else {
             return Err(bad("not a control entry"));
-        }
+        };
+        values(more, "")?;
         let mut c = Control {
-            generation: head[1].parse().map_err(|_| bad("bad generation"))?,
-            controller: head[2].to_string(),
+            generation: generation.parse().map_err(|_| bad("bad generation"))?,
+            controller: controller.to_string(),
             assignments: BTreeMap::new(),
         };
         for line in lines {
             let f: Vec<&str> = line.split_whitespace().collect();
             match f.as_slice() {
-                ["a", v, n] => {
+                ["a", v, n, more @ ..] => {
+                    values(more, "")?;
                     c.assignments.insert(v.to_string(), n.to_string());
                 }
                 [] => {}
@@ -738,6 +927,18 @@ pub struct Controller {
     nodes: Option<HashMap<String, Beat>>,
     /// Volumes whose manifest could not be read, and when that was.
     skip: HashMap<String, Instant>,
+    settled: Option<Settled>,
+    /// How often [`place`] ran, for tests.
+    passes: u64,
+}
+
+/// What [`place`] was given when it changed nothing and had nothing left to
+/// decide: every junction has its node, or every node its volume. It asks for
+/// no owner then, so with the same input it says the same again.
+struct Settled {
+    table: Arc<NsTable>,
+    assignments: BTreeMap<String, String>,
+    live: Vec<String>,
 }
 
 impl Controller {
@@ -750,10 +951,12 @@ impl Controller {
             boss: None,
             nodes: None,
             skip: HashMap::new(),
+            settled: None,
+            passes: 0,
         }
     }
 
-    /// One round. `head` is the newest decision and `ns` the junction table,
+    /// One round. `head` is the newest decision and `table` the junctions,
     /// read after it: a table older than the decision may lack a volume the
     /// decision places, and the next decision would drop it. `members` was
     /// refreshed just now. Returns the newest decision. `note` hears of
@@ -763,7 +966,7 @@ impl Controller {
         ctl: &ControlLog,
         members: &MembersTable,
         head: Option<Control>,
-        ns: &Namespace,
+        table: &Arc<NsTable>,
         note: &mut dyn FnMut(String),
     ) -> io::Result<Option<Control>> {
         let head = match head {
@@ -790,11 +993,10 @@ impl Controller {
             }
         };
         let live = self.scan(members.get().as_deref(), &head, note)?;
-        let table = self.table(&live);
-        if let Err(e) = members.publish(&table) {
+        if let Err(e) = members.publish(&self.members(&live)) {
             note(format!("writing the table of nodes failed: {e}"));
         }
-        let assignments = self.assign(ns, &head.assignments, &live, note);
+        let assignments = self.assign(table, &head.assignments, &live, note);
         if assignments == head.assignments {
             return Ok(Some(head));
         }
@@ -902,7 +1104,7 @@ impl Controller {
     }
 
     /// The table of nodes for `live`.
-    fn table(&self, live: &[LiveNode]) -> Members {
+    fn members(&self, live: &[LiveNode]) -> Members {
         let member = |n: &LiveNode| Member {
             node: n.node.clone(),
             session: n.session,
@@ -917,11 +1119,19 @@ impl Controller {
     /// [`place`] the volumes on `live`.
     fn assign(
         &mut self,
-        ns: &Namespace,
+        table: &Arc<NsTable>,
         prev: &BTreeMap<String, String>,
         live: &[LiveNode],
         note: &mut dyn FnMut(String),
     ) -> BTreeMap<String, String> {
+        let names: Vec<String> = live.iter().map(|n| n.node.clone()).collect();
+        if let Some(s) = &self.settled {
+            if Arc::ptr_eq(&s.table, table) && s.assignments == *prev && s.live == names {
+                return s.assignments.clone();
+            }
+        }
+        self.settled = None;
+        self.passes += 1;
         // None: several nodes list the volume.
         let mut holders: HashMap<&str, Option<&str>> = HashMap::new();
         for n in live {
@@ -932,11 +1142,10 @@ impl Controller {
                     .or_insert(Some(&n.node));
             }
         }
-        let names: Vec<String> = live.iter().map(|n| n.node.clone()).collect();
         let (bucket, root, skip) = (&self.bucket, &self.root, &mut self.skip);
         skip.retain(|_, at| at.elapsed() < RETRY);
         let mut failures = 0;
-        place(ns, prev, &names, |js| {
+        let placed = place(&table.ns, prev, &names, |js| {
             let holder = |j: &Junction| holders.get(j.volume.as_str()).copied().flatten();
             let ask: Vec<&Junction> = js
                 .iter()
@@ -970,7 +1179,15 @@ impl Controller {
                     (None, None) => Look::Skip,
                 })
                 .collect()
-        })
+        });
+        if placed == *prev && (placed.len() == names.len() || placed.len() == table.len()) {
+            self.settled = Some(Settled {
+                table: Arc::clone(table),
+                assignments: placed.clone(),
+                live: names,
+            });
+        }
+        placed
     }
 }
 
@@ -987,24 +1204,36 @@ fn read_owner(bucket: &Arc<dyn Bucket>, root: &str, vol: &str) -> io::Result<Str
 mod tests {
     use super::*;
 
+    /// A junction without a number.
+    fn junction(name: &str, volume: &str, uuid: u8) -> Junction {
+        Junction {
+            name: name.into(),
+            volume: volume.into(),
+            uuid: [uuid; 16],
+            number: 0,
+        }
+    }
+
+    fn namespace(junctions: Vec<Junction>) -> Namespace {
+        let mut ns = Namespace {
+            generation: 1,
+            next: 0,
+            junctions,
+        };
+        ns.number().unwrap();
+        ns
+    }
+
     #[test]
     fn namespace_and_control_roundtrip() {
-        let ns = Namespace {
-            generation: 3,
-            junctions: vec![
-                Junction {
-                    name: "a".into(),
-                    volume: "vol-a".into(),
-                    uuid: [1; 16],
-                },
-                Junction {
-                    name: "b".into(),
-                    volume: "vol-b".into(),
-                    uuid: [2; 16],
-                },
-            ],
-        };
+        let ns = namespace(vec![junction("a", "vol-a", 1), junction("b", "vol-b", 2)]);
         assert_eq!(Namespace::decode(&ns.encode()).unwrap(), ns);
+        let empty = Namespace {
+            generation: 3,
+            ..Namespace::default()
+        };
+        assert_eq!(empty.encode(), b"cowns1 3\n");
+        assert_eq!(Namespace::decode(&empty.encode()).unwrap(), empty);
         let mut c = Control {
             generation: 7,
             controller: "node-1".into(),
@@ -1018,18 +1247,164 @@ mod tests {
         assert!(Namespace::decode(&dup.encode()).is_err());
     }
 
+    const A: &str = "01010101010101010101010101010101";
+
+    /// Every node gives the junctions of an earlier version the same numbers.
+    #[test]
+    fn a_table_without_numbers_is_numbered_by_name() {
+        let old = format!("cowns1 5\nj a va {A}\nj b vb {A}\nj c vc {A}\n");
+        let ns = Namespace::decode(old.as_bytes()).unwrap();
+        let numbers: Vec<u64> = ns.junctions.iter().map(|j| j.number).collect();
+        assert_eq!((numbers.as_slice(), ns.next), ([3, 4, 5].as_slice(), 6));
+        // Beside numbers that are given, the free ones come after them.
+        let mixed = format!("cowns1 5 next=20\nj a va {A}\nj b vb {A} n=7\n");
+        let ns = Namespace::decode(mixed.as_bytes()).unwrap();
+        assert_eq!((ns.junctions[0].number, ns.next), (20, 21));
+    }
+
+    #[test]
+    fn a_number_is_never_used_again() {
+        let bucket: Arc<dyn Bucket> = Arc::new(crate::MemObjectStore::new());
+        let ns = NamespaceLog::new(Arc::clone(&bucket), "r").unwrap();
+        let old = format!("cowns1 1\nj b vb {A}\nj c vc {A}\n");
+        bucket
+            .put(
+                &format!("r/cluster/ns/{}", crate::keys::gen_name(1)),
+                old.into(),
+            )
+            .unwrap();
+        let numbers = |ns: Namespace| -> Vec<(String, u64)> {
+            ns.junctions
+                .into_iter()
+                .map(|j| (j.name, j.number))
+                .collect()
+        };
+        let set = |f: &dyn Fn(&mut Vec<Junction>)| {
+            numbers(
+                ns.update(|js| {
+                    f(js);
+                    Ok(())
+                })
+                .unwrap(),
+            )
+        };
+        let want = |v: &[(&str, u64)]| -> Vec<(String, u64)> {
+            v.iter().map(|(n, i)| (n.to_string(), *i)).collect()
+        };
+        assert_eq!(
+            set(&|js| js.push(junction("a", "va", 1))),
+            want(&[("a", 5), ("b", 3), ("c", 4)])
+        );
+        // The highest goes, and the next one gets a new number.
+        assert_eq!(
+            set(&|js| js.retain(|j| j.name != "a")),
+            want(&[("b", 3), ("c", 4)])
+        );
+        set(&|js| js.clear());
+        assert_eq!(
+            set(&|js| js.push(junction("d", "vd", 1))),
+            want(&[("d", 6)])
+        );
+        let other = NamespaceLog::new(Arc::clone(&bucket), "r").unwrap();
+        assert_eq!(numbers(other.head().unwrap()), want(&[("d", 6)]));
+    }
+
+    #[test]
+    fn unknown_fields_are_skipped() {
+        let text = format!("cowns1 5 color=red next=9 x=\nj a va {A} size=1 n=4 y=a=b\n");
+        let ns = Namespace::decode(text.as_bytes()).unwrap();
+        assert_eq!((ns.next, ns.junctions[0].number), (9, 4));
+        let c = Control::decode(b"cowctl1 7 n1 since=3\na v n2 why=moved\n").unwrap();
+        assert_eq!(c.volume_of("n2"), Some("v"));
+        for bad in [
+            "cowns1 5 red\n".to_string(),
+            "cowns1 5 next=x\n".into(),
+            "cowns1 5 next=4 next=5\n".into(),
+            "cowns1 5\nk a va\n".into(),
+            format!("cowns1 5\nj a va {A} new\n"),
+            format!("cowns1 5\nj a va {A} n=-1\n"),
+            format!("cowns1 5\nj a va {A} n=0\n"),
+            format!("cowns1 5\nj a va {A} n=2\n"),
+            format!("cowns1 5\nj a va {A} n=4\nj b vb {A} n=4\n"),
+            format!("cowns1 5 next=4\nj a va {A} n=4\n"),
+            format!("cowns1 5\nj a va {A} n={}\n", u64::MAX),
+        ] {
+            let e = Namespace::decode(bad.as_bytes()).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{bad}");
+        }
+        for bad in ["cowctl1 7 n1 x\n", "cowctl1 7 n1\na v n2 x\n"] {
+            assert!(Control::decode(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_table_finds_its_junctions() {
+        let (b, a) = (junction("b", "vb", 1), junction("a", "va", 1));
+        let mut ns = namespace(vec![b]);
+        // Added later, sorted before.
+        ns.junctions.insert(0, a);
+        ns.junctions.push(junction("c", "vc", 2));
+        ns.number().unwrap();
+        let t = NsTable::new(ns).unwrap();
+        let name = |j: Option<&Junction>| j.map(|j| j.name.clone());
+        assert_eq!(name(t.by_name(b"b")).as_deref(), Some("b"));
+        assert_eq!(name(t.by_name(b"bb")), None);
+        assert_eq!(name(t.by_volume("vc")).as_deref(), Some("c"));
+        assert_eq!(name(t.by_volume("c")), None);
+        // Two have it: the first by name.
+        assert_eq!(name(t.by_uuid(&[1; 16])).as_deref(), Some("a"));
+        assert_eq!(name(t.by_uuid(&[3; 16])), None);
+        let after = |cookie| -> Vec<&str> { t.after(cookie).map(|j| j.name.as_str()).collect() };
+        assert_eq!(after(0), ["b", "a", "c"]);
+        assert_eq!(after(3), ["a", "c"]);
+        assert_eq!(after(5), [""; 0]);
+        assert_eq!(after(u64::MAX), [""; 0]);
+    }
+
+    #[test]
+    fn the_table_stays_the_same_until_it_changes() {
+        let store = Arc::new(crate::MemObjectStore::new());
+        let bucket: Arc<dyn Bucket> = store.clone();
+        let open = || NamespaceLog::new(Arc::clone(&bucket), "r").unwrap();
+        let (log, writer) = (open(), open());
+        let add = |n: &str| {
+            let j = junction(n, n, 1);
+            writer.update(|js| {
+                js.push(j.clone());
+                Ok(())
+            })
+        };
+        let empty = log.table().unwrap();
+        assert!(empty.is_empty() && Arc::ptr_eq(&empty, &log.table().unwrap()));
+        add("a").unwrap();
+        let one = log.table().unwrap();
+        assert_eq!(one.len(), 1);
+        for _ in 0..3 {
+            assert!(Arc::ptr_eq(&one, &log.table().unwrap()));
+        }
+        // A new look at everything finds the same bytes.
+        log.log.forget();
+        assert!(Arc::ptr_eq(&one, &log.table().unwrap()));
+        add("b").unwrap();
+        // The entry is damaged on its way to this node.
+        let key = format!("r/cluster/ns/{}", crate::keys::gen_name(2));
+        let good = bucket.get(&key).unwrap().unwrap();
+        store.overwrite_for_test(&key, b"junk".to_vec());
+        assert!(log.table().is_err());
+        assert!(log.table().is_err());
+        store.overwrite_for_test(&key, good);
+        assert_eq!(log.table().unwrap().len(), 2);
+    }
+
     #[test]
     fn placement_keeps_live_moves_dead_one_per_node() {
         let ns = Namespace {
             generation: 1,
             junctions: ["a", "b", "c"]
                 .iter()
-                .map(|n| Junction {
-                    name: n.to_string(),
-                    volume: format!("vol-{n}"),
-                    uuid: [0; 16],
-                })
+                .map(|n| junction(n, &format!("vol-{n}"), 0))
                 .collect(),
+            ..Namespace::default()
         };
         let s = |v: &[(&str, &str)]| -> BTreeMap<String, String> {
             v.iter()
@@ -1266,11 +1641,17 @@ mod tests {
 
     impl Side {
         fn round(&mut self, ns: &Namespace) -> Control {
+            self.round_with(&Arc::new(NsTable::new(ns.clone()).unwrap()))
+        }
+
+        fn round_with(&mut self, table: &Arc<NsTable>) -> Control {
             self.members.refresh().unwrap();
             let head = self.ctl.head().unwrap();
             let notes = &mut self.notes;
             self.c
-                .round(&self.ctl, &self.members, head, ns, &mut |m| notes.push(m))
+                .round(&self.ctl, &self.members, head, table, &mut |m| {
+                    notes.push(m)
+                })
                 .unwrap()
                 .unwrap()
         }
@@ -1514,16 +1895,11 @@ mod tests {
     #[test]
     fn a_round_gives_up_after_many_failures() {
         let w = World::new();
-        let ns = Namespace {
-            generation: 1,
-            junctions: (0..100u8)
-                .map(|i| Junction {
-                    name: format!("j{i:02}"),
-                    volume: format!("missing{i:02}"),
-                    uuid: [i; 16],
-                })
+        let ns = namespace(
+            (0..100u8)
+                .map(|i| junction(&format!("j{i:02}"), &format!("missing{i:02}"), i))
                 .collect(),
-        };
+        );
         w.beat(&["n1"]);
         let mut n1 = w.side("n1");
         n1.settle();
@@ -1532,13 +1908,87 @@ mod tests {
         assert_eq!(w.lists() - lists, 1 + MAX_FAILURES as u64);
     }
 
+    /// Far more junctions than nodes, as always today: most have no node.
+    #[test]
+    fn a_round_without_a_change_places_nothing() {
+        let w = World::new();
+        let log = NamespaceLog::new(Arc::clone(&w.bucket), "r").unwrap();
+        log.update(|js| {
+            js.extend((0..100_000).map(|i| {
+                let name = format!("v{i:06}");
+                junction(&name, &name, 1)
+            }));
+            Ok(())
+        })
+        .unwrap();
+        let reader = NamespaceLog::new(Arc::clone(&w.bucket), "r").unwrap();
+        let first = reader.table().unwrap();
+        w.write("n1", false, &["v000000"]);
+        w.write("n2", false, &["v000001"]);
+        let mut n1 = w.side("n1");
+        n1.round_with(&first);
+        let placed = n1.round_with(&first);
+        assert_eq!(assigned(&placed), [("v000000", "n1"), ("v000001", "n2")]);
+        let passes = n1.c.passes;
+        for _ in 0..100 {
+            let table = reader.table().unwrap();
+            assert!(Arc::ptr_eq(&table, &first), "decoded again");
+            assert_eq!(n1.round_with(&table), placed);
+        }
+        assert_eq!(n1.c.passes, passes);
+
+        // A node goes.
+        w.write("n2", true, &[]);
+        assert_eq!(assigned(&n1.round_with(&first)), [("v000000", "n1")]);
+        assert_eq!(n1.c.passes, passes + 1);
+        // It comes back.
+        w.write("n2", false, &["v000001"]);
+        assert_eq!(n1.round_with(&first).assignments, placed.assignments);
+        // Another table.
+        n1.round_with(&first);
+        let passes = n1.c.passes;
+        log.update(|js| {
+            js.remove(0);
+            Ok(())
+        })
+        .unwrap();
+        w.write("n1", false, &["v000002"]);
+        let c = n1.round_with(&reader.table().unwrap());
+        assert_eq!(assigned(&c), [("v000001", "n2"), ("v000002", "n1")]);
+        assert_eq!(n1.c.passes, passes + 1);
+        // An operator moves a volume: the target gives its own up, and the
+        // node without one gets another.
+        n1.ctl.reassign("v000009", "n2").unwrap();
+        w.write("n1", false, &["v000002"]);
+        let c = n1.round_with(&reader.table().unwrap());
+        assert_eq!(assigned(&c), [("v000002", "n1"), ("v000009", "n2")]);
+    }
+
+    /// A volume that could not be placed is looked at again.
+    #[test]
+    fn a_volume_that_waits_for_a_node_is_not_forgotten() {
+        let w = World::new();
+        w.beat(&["n1"]);
+        let table = NsTable::new(namespace(vec![junction("a", "va", 1)])).unwrap();
+        let table = Arc::new(table);
+        let mut n1 = w.side("n1");
+        for _ in 0..3 {
+            assert!(n1.round_with(&table).assignments.is_empty());
+        }
+        crate::create_volume(Arc::clone(&w.bucket), "r", "va", "mkfs", 4096).unwrap();
+        // The time after which it is tried again.
+        n1.c.skip.clear();
+        assert_eq!(assigned(&n1.round_with(&table)), [("va", "n1")]);
+    }
+
     #[test]
     fn of_many_nodes_one_replaces_the_controller() {
         let w = World::new();
         let ns = w.volumes(&["va"]);
+        let ns = Arc::new(NsTable::new(ns).unwrap());
         let names: Vec<String> = (0..20).map(|i| format!("n{i:02}")).collect();
         w.beat(&["boss"]);
-        w.side("boss").round(&ns);
+        w.side("boss").round_with(&ns);
         let all: Vec<&str> = names.iter().map(String::as_str).collect();
         w.beat(&all);
         w.write("boss", true, &[]);
@@ -1600,11 +2050,7 @@ mod tests {
                                 if js.iter().any(|j| j.name == name) {
                                     return Err(io::ErrorKind::AlreadyExists.into());
                                 }
-                                js.push(Junction {
-                                    name: name.clone(),
-                                    volume: format!("v{w}-{i}"),
-                                    uuid: [w * 8 + i; 16],
-                                });
+                                js.push(junction(&name, &format!("v{w}-{i}"), w * 8 + i));
                                 Ok(())
                             });
                             assert!(
@@ -1624,7 +2070,8 @@ mod tests {
             stop.store(true, SeqCst);
         });
         assert_eq!(open().head().unwrap().junctions.len(), 40);
-        assert_eq!(shared.head().unwrap().junctions.len(), 40);
+        let ns = shared.head().unwrap();
+        assert_eq!((ns.junctions.len(), ns.next), (40, 43));
         assert!(trimmed.load(SeqCst) > 0);
     }
 }
