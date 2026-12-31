@@ -7,7 +7,7 @@
 
 ## 1. Overview
 
-`churnfs` provides automated, NetApp-style telescoping snapshot schedules directly within `churnfs-server`. Because snapshots in `churnfs` are O(1) root pointer copies with copy-on-write (CoW) block sharing, creating scheduled snapshots incurs virtually zero I/O overhead and consumes storage only as data blocks diverge.
+`churnfs` provides automated, NetApp-style telescoping snapshot schedules directly within `churnfs-server`. A snapshot shares its blocks with the live filesystem through copy-on-write (CoW), so it consumes storage only as data blocks diverge. Creating one is not free: the server reads the whole extent tree and marks every data block as pinned, so the time grows with the amount of data.
 
 A **telescoping schedule** (often referred to as Grandfather-Father-Son retention) provides fine-grained recovery for recent hours while maintaining coarse-grained history for days, weeks, or months without linearly growing storage consumption.
 
@@ -221,7 +221,7 @@ ID      Name
 
 ## 7. Operational Best Practices
 
-1. **Space Monitoring:** While snapshot creation is instantaneous and zero-cost initially, data blocks overwritten in the live filesystem are kept pinned by snapshots. Monitor free space using Prometheus metrics (`curl http://localhost:3049/metrics | grep churnfs_space`).
+1. **Space Monitoring:** A new snapshot takes almost no space, but data blocks overwritten in the live filesystem are kept pinned by snapshots. Monitor free space using Prometheus metrics (`curl http://localhost:3049/metrics | grep churnfs_space`).
 2. **Replication Integration:** Snapshot schedules work hand-in-hand with `churnfs-replicate`. `churnfs-replicate` uses snapshot diffs to send incremental block runs to off-site replicas.
 3. **Read-Only Server Replicas:** If running `churnfs-server --read-only`, the snapshot scheduler is automatically disabled (with a log warning). Only write primaries create scheduled snapshots.
 4. **Cluster Mode:** Scheduled snapshots are not available with `--cluster` yet; the server refuses `--snapshot-policy` there.

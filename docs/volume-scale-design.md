@@ -1,0 +1,847 @@
+# Volumes by the million: scale, snapshots and branches
+
+Date: 2026-12-30. Status: proposal, nothing here is implemented.
+
+The core idea of ChurnFS is one global namespace holding millions, later
+billions, of NFS volumes, where taking a snapshot of a volume or branching it
+takes less than a second. Today a node serves one volume, every node reads every
+junction, and snapshots are refused in cluster mode. This document says how to
+get from here to there.
+
+**How to read it.**
+
+- Code references are to commit `794dc33`. The docs use the new crate names; the
+  directories are still called `crates/cownfs-*` until the rename lands.
+- Figures marked *est.* are arithmetic or judgement, not measurements. Nothing
+  was run for this document.
+- "Plan" means [federation-readiness-plan.md](federation-readiness-plan.md). Item
+  numbers such as 3.8 are those of the reworked plan proposed in
+  [heikofkoehler/churnfs#57](https://github.com/heikofkoehler/churnfs/pull/57),
+  which was open when this was written.
+  [Section 10](#10-changes-to-the-readiness-plan) also gives the names used in the
+  version on `main`.
+
+## 1. Summary
+
+| Topic | Today | Recommendation |
+|---|---|---|
+| Volumes per node | One, always open, checked every 2 s | Thousands. A volume is open only while it is used. A closed volume is only objects in the bucket |
+| Ownership check | Per volume | Per node: one heartbeat, written with compare-and-swap, covers all open volumes |
+| Namespace | One flat text object read by every node | The namespace is made of ChurnFS volumes. A junction is a directory entry, at any depth |
+| Placement | A controller assigns every volume, one log for all | A volume is opened by the node that is asked for it. The controller watches nodes, not volumes |
+| Snapshots | Refused in cluster mode; cost grows with the volume | One commit, whatever the size; managed per volume through the cluster |
+| Branches | None; a split copies the data | A new volume that starts from a snapshot and shares its segments. Only the volume that wrote a segment may delete it |
+| Idle cost | Grows with nodes × volumes | Fixed per node, zero per closed volume |
+
+Three rules carry the design:
+
+1. **Nothing periodic may loop over volumes.** Work per volume happens because
+   someone uses that volume or because it left work behind.
+2. **No object lists all volumes.** What must be found by name is in the
+   namespace, what must be found by ID is under the volume's own key.
+3. **Only a volume's owner deletes the volume's segments.** Sharing never needs a
+   counter that two owners update.
+
+### Targets
+
+Goals to test for, not results.
+
+| Quantity | Target |
+|---|---|
+| Volumes in one namespace | 1 million on RustFS, 1 billion in a simulated store |
+| Requests per closed volume | 0 |
+| Background requests per node | The same for 0 and 10,000 open idle volumes, and for 1,000 and 1 million volumes in the cluster |
+| Open volumes per node | 10,000 idle in 4 GiB, of which 100 busy (est.) |
+| First access to a closed volume | At most 9 store requests, plus 2 for each volume a branch inherits from |
+| Snapshot of an open volume | One commit; same bytes and requests at 1 GiB and 1 TiB |
+| Branch from a snapshot | At most 8 store requests one after the other, same at any size; under 1 s at 20 ms per request |
+| Takeover after a node crash | Each volume when next asked for, no loop over all of them |
+
+## 2. Many volumes per node
+
+### Today
+
+- A node "owns at most one volume": `crates/churnfs-nfs/src/cluster.rs:4`, one
+  `owned` field (`:119`). Assigning a second volume frees the first
+  (`Control::reassign`, `crates/churnfs-object/src/namespace.rs:293-300`).
+- The server has one filesystem (`Shared.fs`,
+  `crates/churnfs-nfs/src/server.rs:146`), one write verifier (`:184`) and one
+  grace period (`state.rs:437`). Opens and locks are keyed by inode number alone
+  (`state.rs:45`, `:57`), and so are the throttles per file
+  (`throttle.rs:81-83`). Two volumes with the same inode number would share
+  locks.
+- Losing or handing over the volume ends the process
+  (`bin/churnfs-server.rs:991-1005`).
+- An open volume costs, even when idle:
+  - 2 GET per 2 s for the ownership check (`ObjectVolume::check_head`,
+    `crates/churnfs-object/src/volume.rs:356`, called from
+    `liveness.rs:265-291`); one of them downloads the whole manifest;
+  - a thread that lists every segment and every pin each minute (`volume.rs:624`,
+    `:439`, `:589`; interval in `gc.rs:71`);
+  - a segment cache of up to 512 MiB (`segment.rs:80`, 256 × 2 MiB) and up to
+    10,000 nodes for each of four trees (`churnfs-core/src/store.rs:371`).
+- A volume never closes. There is no state between "owned" and "gone".
+
+### States of a volume
+
+```
+          first access                      no use for 5 min
+ closed ───────────────▶ opening ──▶ open ───────────────────▶ closing ─┐
+   ▲                                  │ node dies                       │
+   │                                  ▼                                 │
+   │                        owned by a dead session                     │
+   └──────────── "released" manifest ◀──────────────────────────────────┘
+```
+
+A closed volume is not known to any node. A volume whose owner died stays as it
+is, at no cost, until someone asks for it.
+
+### Ownership check: options
+
+| Option | Requests per round | Judgement |
+|---|---|---|
+| A. Per volume, made cheaper (plan item 3.6) | 2 per open volume | 10,000 open volumes need 10,000 requests/s. Good up to a few hundred |
+| B. One ownership log per node, all its volumes in it | 1 | A volume then changes logs when it moves; two places say who owns it |
+| **C. One lease per node; the volume's manifest names the lease** | 1 per node | Constant. The manifest log stays the only truth on ownership |
+
+**Recommended: C.**
+
+- A process start creates a **session**: a random ID and its own object
+  `cluster/session/<node>/<session>`. It replaces the heartbeat object. It no
+  longer lists volumes (`liveness.rs:88`).
+- The owner rewrites it every 2 s with a **conditional PUT** (`If-Match` on the
+  version it wrote before). The store already has to pass a test for this
+  (`crates/churnfs-object/tests/conformance.rs:256`), but the `Bucket` trait has
+  no such call yet. Stores without it use etcd.
+- A beat that started at `t0` and succeeded confirms **all** volumes of the node
+  as of `t0`. They may serve reads until `t0 + T`, as today.
+- To take volumes from a node, someone must first **break** its session: watch
+  the object stand still for `T + margin`, then replace it with "broken" by
+  `If-Match` on exactly the version that was watched. Either the owner's next
+  beat or the break succeeds, never both. An owner whose beat is refused stops
+  serving everything and starts a new session.
+- The takeover manifest records the session. A volume is free if its newest
+  manifest says "released" or names this node as successor (a planned move), or
+  if the session it names is broken, stopped or missing. Nobody needs a list of
+  who holds what, and a node that restarted cannot be confused with its earlier
+  process. Session objects are deleted only after they are broken or stopped, and
+  `If-Match` on a missing object fails, so a paused owner cannot revive one.
+- If a beat's answer is lost, the owner reads the object back. It sends the next
+  beat only after it knows the result of this one. Every beat has a new sequence
+  number, so no two versions have equal contents and equal ETags.
+
+**What this does not change:** writes are fenced by the manifest log as today. A
+commit after a takeover loses the conditional create, whatever the session says.
+The session only bounds stale *reads*.
+
+> **Found while reading: a short window for stale reads exists today.** An owner
+> that was paused longer than `T + margin` resumes. It checks the manifest head
+> (`liveness.rs:278`), and the head is still its own. A taker has just read the
+> heartbeat for the last time (`wait_free`, `:340`) and now creates the takeover
+> manifest. Then the owner's heartbeat PUT succeeds, and the owner counts itself
+> confirmed from before the takeover. It can serve old data until its next round,
+> about 2 s, while the new owner accepts writes. Writes are not at risk. It was
+> found by reading and not reproduced. The session lease closes it. If the lease
+> comes later than items 3.6 and 3.26, two changes there also close it: the owner
+> checks the head *after* its beat succeeded, and the taker reads the heartbeat
+> once more *after* its takeover manifest and, if it changed, waits a full
+> `T + margin` before serving.
+
+### Opening and closing
+
+**Open on demand.** The first request for a closed volume answers `NFS4ERR_DELAY`
+and starts the open in the background, because requests on one connection run one
+after the other (`serve_connection`, `server.rs:3011`). The client retries by
+itself. Opening needs: find the head (LIST + GET), one PUT for the takeover, and
+the tree roots (up to 4 GET), est. 0.1-0.5 s. A volume last held by another
+session needs that session's object too, and the wait if it is not yet broken.
+
+**Close when idle.** A volume closes when it has had no request for 5 minutes,
+no client holds an open or a lock on it, and nothing is dirty. The owner first
+**stops serving** it, then commits a last manifest with the flag **released**.
+After that any node may take the volume at once, without looking at a session.
+
+If the answer to that PUT is lost, the owner does not know whether the volume is
+still its own, and its session would not tell it. So the volume stays stopped,
+and the owner sends the identical manifest again until the result is known, as
+`cancel_handoff` (`volume.rs:306`) does today. Only then may it serve again.
+
+When the node reaches its limit of open volumes, it closes the volume unused for
+longest that meets the same conditions. If there is none, it answers
+`NFS4ERR_DELAY` or refers the client elsewhere.
+
+Clients keep their filehandles across a close. A handle names the volume, inode
+and generation, and none of these change.
+
+**Listing must not open anything.** `ls` on a directory of a million volumes may
+not open a million volumes. READDIR answers a junction from the junction alone,
+with the volume's `fsid` and `NFS4ERR_MOVED` as `rdattr_error`, as it already
+does for volumes of other nodes (`ns_exec.rs:470`). From memory, Linux does not
+follow a junction for a plain `stat`, only when a path goes through it. A test
+with the kernel client has to confirm this (step V2.5). `find /` does open every
+volume it walks into; the limit and the idle close keep that bounded.
+
+### What the server has to change
+
+- A table from volume uuid to a **slot** (filesystem, gate, verifier, grace
+  period). Every request finds its slot by the uuid in the filehandle. These are
+  plan items 4.12 and 4.13.
+- NFS state, throttles, handover and grace keyed by (volume, inode): items 4.4,
+  4.10 and 4.12. The reworked `state.rs` must use this key from the start.
+- Losing one volume drops one slot, not the process: item 4.14.
+- One segment cache, one node cache, one upload pool and one background
+  scheduler per process, each with a budget: items 3.12 and 4.15. The segment
+  cache is keyed by the volume that *wrote* the segment, so that a thousand
+  branches of one image share one cached copy.
+
+What the plan does not have is the life cycle: open on demand, close, released.
+Without it "several volumes per node" means a fixed set of 64, and the cluster
+ends at 64 × nodes.
+
+### Garbage of closed volumes
+
+A closed volume can leave garbage: dead segments whose delay has not passed, or
+uploads of a crashed owner.
+
+- On close, an owner with unfinished work writes a small marker
+  `cluster/due/<day>/<volume>`. A volume without unfinished work writes none.
+- Once a day the controller lists the days that are due and hands the volumes to
+  nodes with room. They open the volume, clean up and close it.
+- The search for orphaned uploads runs after a takeover from a session that was
+  broken, never on a timer. Item 3.14 limits it to the keys above the last
+  committed segment.
+- Garbage of a volume whose owner crashed and which nobody opens again stays
+  until then. The controller writes no marker for it, because it does not know
+  which volumes the session held. A slow audit (one LIST page per second walks a
+  billion keys in 12 days) finds these. It costs money, not correctness.
+
+## 3. The namespace
+
+### Today
+
+- One object holds a line of text per volume (`Namespace`,
+  `crates/churnfs-object/src/namespace.rs:58`), about 60-100 bytes. Every change
+  rewrites it all (`update`, `:154`); every node reads all of it.
+- With the log in etcd, an entry is limited to 1 MiB
+  (`etcd.rs:29`), which is about 12,000 volumes. In the bucket there is no hard
+  limit, but a million volumes make an object of about 80 MB, rewritten per
+  change and read by every node.
+- The log is never trimmed: only `volume.rs:597` calls `trim_below`. Finding the
+  newest entry lists the whole log (`caslog.rs:135`). Every node does this in
+  every round, for the control log too, so an idle cluster pays more with every
+  change ever made.
+- One level of names: a junction is `/<name>` (`ns_exec.rs:136`).
+- Lookups scan the list (`ns_exec.rs:117`). READDIR copies the whole table for
+  each call, and a cookie is a position in the list (`ns_exec.rs:470`), so an
+  added name shifts the listing.
+
+### Options
+
+| Option | For | Against |
+|---|---|---|
+| A. Split the log by hash into N shards | Small step | Every node still holds every name; a listing merges N shards; one level |
+| B. One object per name (`cluster/ns/<dir>/<name>`) | Creating and finding a name costs one request at any size | A listing returns names only, so each entry needs a GET for its volume; no atomic rename; no owners or modes; no snapshot of the namespace |
+| **C. Namespace volumes: a junction is a directory entry in a ChurnFS volume** | Any depth, paged listing, atomic rename, owners and modes, snapshots, one format to check and back up | Readers on every node must follow the volume; new inode type |
+| D. External database | Known to scale | A second system to run, back up and keep consistent with the bucket |
+
+**Recommended: C.** AFS showed that mount points inside volumes scale to a
+global namespace. We already have the B-tree, the commit log, fencing and
+read-only replicas. Options A and B would rebuild parts of a filesystem beside
+the filesystem.
+
+### Design
+
+- **Junction**: a new inode type that holds the uuid of the target volume. An
+  inode record is 128 bytes, of which 57-63 and 72-127 are unused
+  (`churnfs-core/src/engine.rs:180`), so the uuid fits inside.
+- **The root is a volume.** Directories in it are ordinary directories. A
+  junction may lead to a data volume or to another **namespace volume**, so
+  `/org/team/project/branch` can cross as many as needed.
+- **Size.** With today's records a junction takes about 600 bytes of tree, with
+  the smaller directory records of item 5.7 about 300 (est.). One namespace
+  volume can hold a million junctions in 0.3-0.6 GB of tree, read by page. A
+  billion volumes are then about 1,000 namespace volumes. How to divide them is
+  the administrator's choice; nothing in the format fixes it.
+- **Changes go to the owner.** Over NFS, namespace volumes are read-only. Create,
+  branch, rename and remove are admin calls that any node accepts and forwards to
+  the owner of that namespace volume. Changes that arrive together share a
+  commit, so thousands of new volumes per second need about ten commits (est.).
+  Letting clients create volumes with `mkdir` can come later.
+- **Every node serves reads from a replica.** A node follows a namespace volume
+  only while its clients use it, with one GET per interval for the next
+  generation. Today `replica.rs:98` opens a new filesystem for each generation
+  and loses all caches; it must keep them (item 7.3). This is safe because block
+  numbers are never reused.
+- **Freshness.** A replica may be 2 s behind. Before it answers "no such name" it
+  checks for a newer generation once, so that a volume just created through node
+  A is found through node B. Many misses at once share one check.
+- **"Not found" must mean "no newer".** The next generation is also missing if it
+  was written and trimmed while the replica was cut off. Manifests are kept for
+  at least 10 minutes, so the answer counts only if the replica's last successful
+  check is less than 5 minutes old by its own clock. Otherwise it lists the log.
+  The same holds wherever a node remembers the newest manifest of a volume.
+- **No reader pins.** Pins from every node would be written all the time. A
+  namespace volume keeps replaced objects for 10 minutes instead, and a replica
+  that could not refresh for 5 minutes stops answering.
+- **Finding a volume from a filehandle.** The volume ID becomes the hex form of
+  its uuid, so the uuid in a handle leads to `vol/<uuid>/` without a table. IDs
+  chosen by hand (`keys.rs:20`) disappear; names live in the namespace. Random
+  IDs also spread the load over S3's key prefixes.
+- **The path in a referral.** `fs_locations` needs the path of the volume. The
+  manifest stores its *home*: the namespace volume and inode of its junction. The
+  path is found by walking up the parents. A rename keeps the inode and needs no
+  change to the volume. From memory, Linux checks that the path in the referral
+  is a prefix of its own; step V5.5 tests this with nested junctions.
+
+**Cycles and duplicates.** A volume has one home, so the namespace is a tree. The
+admin call refuses a second junction to the same volume. Creating a volume writes
+the volume first and the junction second. A crash in between leaves a volume
+without a name, which the audit lists; never a name without a volume.
+
+**Until then**, the plan's items 3.4 (trim, no LIST per round) and 3.15 (index,
+stable cookie) carry the present table to about 10,000 volumes. They are worth
+doing; the format in 3.15 need not be extended for growth.
+
+## 4. Controller and placement
+
+### Today
+
+- The controller's log holds one map from volume to node (`Control`,
+  `namespace.rs:206`), rewritten as a whole.
+- `place` (`namespace.rs:314`) gives each node one volume and searches lists, so
+  its work is volumes × nodes. Volumes beyond the number of nodes are not served.
+- `controller_step` (`:400`) reads the manifest head of every volume in every
+  round, one after the other. At 20 ms per request, 1,000 volumes take about 40 s
+  per round instead of 2 s (est.).
+- Every node reads every heartbeat (`:363`), and `publish_owners`
+  (`cluster.rs:276`) reads the head and the owner's heartbeat of every volume
+  twice per round (`:271`, `:273`).
+
+### Options
+
+| Option | State | Judgement |
+|---|---|---|
+| A. Split the assignment log by hash; one controller per shard | One entry per volume, also for closed ones | Large state for volumes nobody uses |
+| B. Compute the node from the uuid (consistent hashing) | None | A node joining or leaving moves many volumes; ignores load; still needs exceptions |
+| **C. The node that is asked opens the volume** | None per volume | Fits closed volumes; load follows the clients; needs a rule for full nodes |
+
+**Recommended: C.**
+
+1. A client reaches a volume through some node. That node reads the volume's
+   newest manifest, or uses what it remembers from a short time ago.
+2. The volume has a live owner: answer with a referral to it.
+3. It is free and this node is below its limits: open it here.
+4. It is free and this node is full: refer the client to the least loaded node,
+   which opens it.
+5. It belongs to a session that is not broken yet: `NFS4ERR_DELAY`.
+
+Two nodes may try to open the same volume. The conditional create of the takeover
+manifest picks one, as today; the other refers its client to the winner.
+
+**What is left for the controller** is all proportional to nodes:
+
+- One LIST of the sessions per round and 1,000 nodes. The listing returns ETags,
+  so a changed ETag is a beat. The contents (address, load) are read once every
+  30 s per session, not every round.
+- Breaking sessions that stand still.
+- One small object `cluster/members`: node, address, session, load, draining or
+  not. Nodes read it once per round with a conditional GET. It replaces the owner
+  map.
+- Operator wishes: drain a node, move a volume, keep a volume on certain nodes.
+  Only these exceptions are stored.
+- Handing out the due work of section 2.
+
+`cluster/members` names the controller, and every node also reads the
+controller's session once per round. If it stands still, another node takes over
+through the control log as today. Volumes stay served meanwhile; only breaking
+other dead sessions waits.
+
+**After a crash** nothing is reassigned. The dead node's session is broken after
+about 15 s, and each volume opens where it is next asked for. Clients that stay
+on one node will bring all their volumes there, up to its limit; the rest are
+referred on.
+
+**Addresses.** A mounted client calls the address it knows. An address per volume
+that moves with it (decision 8, item 6.5) means millions of addresses. An address
+**per node** that a surviving node takes over is enough here, because the
+survivor can open the volumes its new clients ask for, or refer them. The number
+of addresses is then the number of nodes. How the Linux 4.0 client behaves in
+that case is open and belongs into item 6.7.
+
+**Not included:** automatic balancing of busy volumes. Idle ones move by
+themselves, because they close. A planned move (`/move`) stays for the rest.
+
+## 5. Snapshots in constant time, in cluster mode
+
+### Today
+
+- The server refuses `--snapshot-policy` with `--cluster`
+  (`bin/churnfs-server.rs:19-33`, `:305-318`). `churnfs-snapshot` opens a path
+  only (`bin/churnfs-snapshot.rs:25`), so on an object volume a snapshot cannot
+  be made, listed or deleted by hand either.
+- [snapshot-schedules.md](snapshot-schedules.md) calls snapshots O(1). They are
+  not. `do_snapshot_create` (`churnfs-core/src/engine.rs:4046`) copies the whole
+  extent tree, one entry per 4 KiB block, into a sorted list, under the
+  filesystem lock. 1 TiB has 268 million entries. The 7 µs in the README were
+  measured on a small image.
+- Deleting walks everything again (`:4107`, `:4146`). Opening a volume with
+  snapshots walks all tree nodes (`:1374-1376`), which would make opening on
+  demand impossible.
+
+### Options
+
+| Option | Judgement |
+|---|---|
+| A. Keep the lists, build them in the background | Memory still grows with the volume; open stays slow |
+| B. Reference count per block, on disk | Every overwrite updates counts; a snapshot must touch all |
+| **C. Decide by block number, with dead lists** (as ZFS does by birth time) | Constant create; delete follows what changed |
+
+**Recommended: C, for object volumes only.** It is what items 5.1-5.3 propose. It
+works because object volumes hand out block numbers in rising order and never
+reuse one (`BumpSpace`, `space.rs:89`). Image files reuse numbers and keep
+today's method.
+
+- A snapshot records its **boundary**: the next free block number. The commit
+  already closes the open segment (`stage_volume`, `engine.rs:1955`), so the
+  boundary is the start of a segment.
+- When the live tree frees a block, it compares the number with the boundary of
+  the newest snapshot. Lower: the snapshot still needs it, so it goes on that
+  snapshot's dead list. Higher: it is free.
+- The same rule covers tree nodes, so no counters need rebuilding at open.
+- So the list of a snapshot holds the blocks it needs and its successor does not.
+  Deleting a snapshot goes through its own list only: blocks at or above the
+  boundary of the previous snapshot are free, the rest move to the **previous**
+  snapshot's list. This runs in steps of bounded size, each its own commit. (Item
+  5.2 hands the rest to the *next* snapshot. That is right only if freed blocks
+  are filed the way ZFS does it. The two choices must match, or a block that a
+  snapshot needs is freed.)
+
+A snapshot is then one record and one commit. The commit first has to upload what
+clients have written and not yet committed. That upload must not hold the
+filesystem lock (item 3.10), and the amount of dirty data must be bounded (4.15),
+or the snapshot is not under a second on a busy volume.
+
+### Snapshots through the cluster
+
+- **Calls**: create, list, delete on any node's admin port, with the token of
+  `/move`, forwarded to the owner. A free volume is opened for it. Each call
+  carries an ID chosen by the caller, so a retry does not make a second snapshot.
+- **Policy**: stored in the volume, with a default for the cluster. Not a server
+  flag, since a node holds volumes with different policies.
+- **Scheduler**: works on open volumes only and skips a volume that did not
+  change since its last snapshot. Today it does not (`snapshot_sched.rs`).
+- **Closed volumes are never opened for a schedule.** Nothing changes while a
+  volume is closed, so nothing is lost. When it is opened and a snapshot was due
+  meanwhile, that snapshot is made before the first write and carries the due
+  time in its name. Expired snapshots are deleted then as well.
+
+## 6. Branches
+
+A branch is a new volume with its own uuid, owner, epochs, log and junction. It
+starts with the contents of a snapshot of its parent and shares the parent's
+segments. It is writable, and can have snapshots and branches of its own.
+
+### Today
+
+`crates/churnfs-object/src/split.rs:7`: "Volumes never share segments". A split
+copies all data. The segment device derives the key of a segment from its own
+volume (`EpochRange`, `manifest.rs:86`). A missing object is not an error: the
+device returns zeros (`segment.rs:503`, `:540`). The block's checksum then fails,
+but the cause is hidden.
+
+### Who may delete a shared segment: options
+
+| Option | Judgement |
+|---|---|
+| A. A counter per segment, updated by all volumes that use it | A branch of 1 TiB updates 500,000 counters. Two owners write one record, so fencing one of them is not enough. A lost update deletes data |
+| B. Central garbage collection: mark all volumes, delete the rest | Correct only if no volume is missed; cost follows all volumes. Useful as an audit |
+| C. Copy the parent's segments into the branch | Not under a second; S3 has no cheap link |
+| **D. The branch holds a snapshot of the parent; the parent keeps every segment the snapshot needs** | One record per branch. All deleting stays with one owner |
+
+**Recommended: D**, as ZFS clones do. The rules:
+
+- **R1.** A segment under `vol/P/` is deleted by the owner of P and nobody else.
+- **R2.** A branch refers only to parent blocks that its origin snapshot holds.
+- **R3.** A snapshot that has a branch cannot be removed.
+- **R4.** A volume never puts a key outside its own prefix into a list of
+  deletions.
+
+The answer to "who may delete it" is therefore: the parent's owner, once no
+snapshot of the parent holds the segment, and a snapshot with a branch keeps
+holding it.
+
+### Shared segments
+
+Let S be a snapshot of P with boundary `B0`.
+
+- S refers only to blocks below `B0`. The branch keeps these numbers and starts
+  handing out its own at `B0`. No number means two things, no tree has to be
+  rewritten.
+- The branch's manifest gets a **lineage**: blocks below `B0` are in volume P,
+  the rest in the branch. A branch of a branch has two entries, and so on; each
+  range names its volume directly, so reading never goes through a chain. The
+  branch in the middle keeps its hold on P for as long as it has branches itself,
+  so its own branches need a hold only on it.
+- Blocks of S count as live in P. P's garbage collection needs no new rule and
+  does not have to know that branches exist, except when it removes a snapshot.
+- When the branch overwrites an inherited block, it only lowers its count of
+  inherited bytes. It never tells P.
+
+### Compaction
+
+P may compact a segment that branches read. The blocks of S are live in P, so
+they are in the new copy, at the same numbers. Only the object's key changes.
+
+- The branch does not store keys of inherited segments. It looks them up in the
+  segment table of P's newest manifest and remembers them.
+- P keeps a replaced object for the usual delay. If the branch later gets "not
+  found", it reads P's newest manifest again and retries. If the segment is still
+  missing, that is an **error that names the object**, never zeros.
+- This works with the paged table and the packs of items 3.16-3.18 and 5.4-5.5:
+  the lookup reads one page of P's table. A pack stays while one of its segments
+  is live.
+
+### Pins
+
+A pin of a reader holds back deletion in the volume it reads. Today one old pin
+holds back every segment that dies after it, even those written later
+(`plan_commit`, `gc.rs:158-162`). With the block number rule a pin needs to hold
+only segments below its boundary. A reader of a branch pins only the branch: S is
+held for as long as the branch exists.
+
+### Fencing
+
+Nothing is shared between two owners that both write it:
+
+- The branch has its own manifest log and epochs. A takeover of P does not affect
+  its branches, and the other way round.
+- P may be closed, or its node dead. Branches read its newest manifest and its
+  segments from the bucket and never need its owner.
+- The one step that involves both volumes is making and removing the hold:
+
+### Creating a branch
+
+The hold is an object `vol/P/children/<snapshot>/<branch>`. The branch writes
+it and deletes it; P's owner deletes only records that were abandoned. It is the
+only object that a volume writes outside its own prefix.
+
+1. Write the child record.
+2. **Then** read P's newest manifest. P must not be deleted, and the snapshot
+   must exist and must not be marked *closing*. Otherwise delete the child record
+   and fail.
+3. Create the branch's first manifest: S's tree roots, the lineage, an empty list
+   of snapshots, next block number `B0`.
+4. Read the child record again. If it is gone, the branch has no hold: remove the
+   branch and fail.
+5. Add the junction.
+
+Deleting snapshot S in P:
+
+1. Commit S as *closing*. It is no longer visible and takes no new branches.
+2. **Then** list its children (one LIST).
+3. None: remove S. Some: leave it closing until the last child is gone.
+
+Both sides write first and read second. If the branch read P's manifest before
+the *closing* commit, its child record is older than the listing, and the listing
+shows it. This needs a listing that shows every object written before it began.
+S3 promises that, and the store tests must check it.
+
+**A crash after step 1** leaves a child record without a branch. When the owner
+of P wants to remove the snapshot and the record is over an hour old, it settles
+the record:
+
+1. List the branch's log. If it has any entry, the branch exists: keep the
+   record.
+2. Otherwise create manifest 1 of that branch, marked *abandoned*. The create is
+   conditional, so either the mark is there and a slow creator fails in its step
+   3, or the branch is there and the record stays.
+3. **List the log again.** If it holds anything besides the mark, the branch was
+   made in between: delete the mark and keep the record. This matters because a
+   living branch trims its old manifests, so a missing manifest 1 alone proves
+   nothing.
+4. Delete the child record. The mark goes a day later. A creator that sleeps
+   longer than that is caught by its step 4.
+
+**No step needs P's owner.** A million branches of one golden image can be made
+in parallel, and P may be closed all the time. A branch of the *live* state of a
+volume is a snapshot, through the owner, and then a branch of it.
+
+| Case | Store requests, one after the other | Est. at 20-50 ms each |
+|---|---|---|
+| Branch from an existing snapshot | 1 child record, 3 to read manifest and snapshot record, 1 manifest, 1 to read the record again, 2 for the junction's commit = 8 | 0.15-0.4 s |
+| Branch of an open volume | + 2 for the snapshot's commit = 10, plus dirty data | 0.2-0.5 s |
+| Branch of a closed volume | + 4 to open it (tree roots in parallel) = 14 | 0.3-0.7 s |
+
+With the 80 ms of injected delay that the plan uses in its tests, the last case
+takes about 1.1 s. It meets "less than a second" only with less delay, or if the
+junction is written while the volume opens. The size of the volume plays no part.
+
+### Removing volumes and branches
+
+- **Removing a volume** takes its junction away first, then commits a "deleted"
+  manifest, and **then** lists the children of its snapshots, in the same order
+  as for one snapshot. Without branches, its segments are deleted once no reader
+  pin is left, then its child record in the parent, and the last manifest a day
+  later.
+- **A volume with branches** is hidden, not deleted: its segments stay until the
+  last branch is gone. The command says so and shows how much space is held. A
+  marker under `cluster/due/` triggers the rest when the last child record goes.
+- **Making a branch independent** ("detach") copies every inherited segment that
+  the branch or one of its snapshots still uses under its own prefix, in the
+  background, at the same block numbers, and commits the new locations. The child
+  record goes only when no reader pin from before that commit is left and the
+  usual delay has passed, since an older reader still reads from the parent.
+  Detaching is refused while the branch has branches of its own, because those
+  refer to the first parent as well, and it blocks new ones with the *closing*
+  mark.
+- **Swapping a branch with its parent** is one rename in the namespace.
+
+### Check and backup
+
+- `churnfs-fsck` must follow the lineage: each inherited block has to be live in
+  the parent's table. It must also report child records without a branch and
+  branches without a child record; the second is an error.
+- Backup (item 5.13) copies one volume. For a branch it must either copy the
+  inherited segments as well or refuse. Refuse first.
+
+## 7. Large volumes
+
+A volume must open and commit at a cost that does not follow its size, or opening
+on demand fails for exactly the volumes that matter. Today every manifest carries
+12 bytes per live segment, est. 6 MB at 1 TiB, in every commit. Items 3.16-3.18
+and 3.30 (paged segment table) solve this. This design adds one requirement: a
+location in the table must be able to name another volume, or the lineage of
+section 6 must sit beside the table. That has to be settled in item 3.16, before
+the format is written.
+
+Opening often adds a second one. Each opening that writes starts a new epoch and
+adds a range to the manifest (`takeover`, `manifest.rs:229`). A volume opened ten
+times a day collects thousands in a year. A range without live or dead segments
+must be dropped, or the epoch kept in the table entry as 3.16 plans.
+
+## 8. What it costs
+
+Prices are assumed list prices of S3 in us-east-1 and must be checked before
+anyone relies on them: $0.005 per 1,000 PUT or LIST, $0.0004 per 1,000 GET,
+DELETE free, $0.023 per GB and month. Everything here is counted from the code or
+the design, not measured. A month has 30 days.
+
+### Today
+
+| What | Requests | Cost |
+|---|---|---|
+| 3 idle volumes on 4 nodes | about 44 PUT/LIST and 75 GET per 2 s | about $325 a month |
+| 1,000 idle volumes, one per node | about 1 million LIST/s | not possible |
+| One heartbeat | 1 PUT per 2 s | $6.50 a month |
+| One more open idle volume, on its owner alone | 2 GET per 2 s, 2-3 LIST per minute | about $1.50-1.70 a month |
+| One volume under constant writing | 10 commits/s with 2 PUT each | about $260 a month |
+
+The first two rows are what grows as nodes × volumes: each node reads the head
+and the heartbeat of each volume twice per round (section 4).
+
+### Proposed
+
+| What | Requests | Cost |
+|---|---|---|
+| Closed volume | 0 | Storage only |
+| Open idle volume | 0 | Memory only |
+| Node | 1 PUT, 3 GET per 2 s (members, root namespace, controller's session) | about $8 a month |
+| Each further namespace volume a node follows | 1 GET per 2 s | about $0.50 a month |
+| Controller | 1 LIST per 2 s and 1,000 nodes, 1 GET per node and 30 s, 1 PUT when the members change | about $6.50 a month |
+| Open and close once | 3 PUT/LIST, about 6 GET | about $0.00002 |
+| 1 million volumes, each opened 10 times a day | | about $170 a day |
+| Snapshot | 2 PUT | $0.00001 |
+| Branch from a snapshot | 4 PUT, 1 LIST, 3 GET | $0.00003 |
+| Volume under constant writing, one commit per second | 2 PUT/s | about $26 a month |
+
+**Active volumes are then the larger part.** A commit costs at least one segment
+and one manifest. Recommendations:
+
+- Commit at once when a client waits for it (`FILE_SYNC`, COMMIT, metadata).
+  Otherwise once per second, not every 100 ms. The price is up to a second of
+  unstable writes that the client has to resend after a crash, which NFS allows.
+- Put small commits inside the manifest, one PUT instead of two. This is in the
+  plan's backlog, and here it halves the cost of small volumes.
+- **Do not** put the data of several volumes into one shared object. It would
+  save PUTs, but break R1.
+
+**etcd.** The manifest logs of all volumes can be kept in etcd today. That does
+not fit millions of volumes: etcd is made for a few GB. With many volumes, etcd
+should hold the sessions and the control log only.
+
+## 9. Phased plan
+
+Each step is one pull request. Steps are numbered V1.1, V1.2 and so on; numbers
+without the V are items of the plan. Sizes are relative, as there. **F** marks a
+step that changes a stored format. "Uses" names plan items that must be there
+first; where a plan item already does the work, the step only adds to it.
+
+Every exit condition is a test that runs in the PR checks unless it names RustFS
+or the kernel client; those run nightly. "Counted" means counted by a store
+wrapper, not timed.
+
+### Phase 1. An idle volume costs nothing
+
+| Step | Size | Uses | Done when |
+|---|---|---|---|
+| V1.1 Count requests per node and per volume in tests | S | 3.3 | A test asserts today's counts for 3 and 6 volumes on 4 nodes. Later steps lower these numbers in the same test |
+| V1.2 Conditional replace in the store interface | S | 3.2 | Conformance on RustFS: a stale version is refused, a missing object is refused, of two writers one wins; a lost answer is resolved by reading back |
+| V1.3 Session in the takeover manifest; heartbeats without a list of volumes **F** | M | 3.11 | The heartbeat has the same size with 1 and 1,000 volumes. A volume of an earlier process of the same node is not taken before that session stopped or stood still for `T + margin` |
+| V1.4 Session lease: conditional beat, break, no check per volume | M | V1.2, V1.3 | A test runs all orders of beat, break, takeover, read and write for one owner and one taker: no read is older than an acknowledged write of the new owner. The order described in section 2 fails on the old code. A round makes the same number of requests with 1 and 1,000 open volumes |
+| V1.5 Members table, owner looked up when needed; `publish_owners` and the owner map go | M | V1.4 | Counted requests per round of a node that is not the controller are equal for 3 and 100,000 volumes and for 3 and 50 nodes. The controller still reads per volume to place them, until V2.4 |
+
+### Phase 2. Open when used, close when not
+
+| Step | Size | Uses | Done when |
+|---|---|---|---|
+| V2.1 "Released" manifest on a clean close **F** | S | V1.3 | Another node opens the volume without waiting and without reading a session. A crash at every PUT of the close leaves a volume that can be opened, with all acknowledged data |
+| V2.2 Open on demand | M | 4.13, 4.14 | A node opens a volume assigned to it when it is first asked for, and none before. A first access makes at most 9 requests. A slow open does not delay another volume on the same connection |
+| V2.3 Close when idle, and at the limit | M | V2.1, V2.2, 4.15 | One node with a limit of 64 open volumes serves a file from each of 1,000 closed ones. After they closed, it makes no request for them and its memory is within 10% of the start. A volume with an open file or a lock stays open. A lost answer to the "released" PUT never leaves two nodes serving. A kernel client with an old handle continues without an error |
+| V2.4 Placement by request, limits, drain | M | V1.5, V2.2 | Simulator: 10,000 volumes asked for through one node end up spread over 10 nodes, none above its limit. After a node is killed only volumes that are asked for are opened. A drained node ends with none. The controller makes one LIST per round and no request per volume |
+| V2.5 Listing never opens a volume | S | V2.2 | `ls -l` with a kernel client on 1,000 junctions opens none; reading a file behind one opens one |
+| V2.6 Due markers and cleaning of closed volumes | M | V2.3, 3.14 | Garbage of a closed volume is gone after its due day. A volume without garbage gets no request in 30 simulated days. A crash in between leaves the marker |
+| V2.7 Commit interval per volume | S | 3.24 | A constant writer without COMMIT makes at most 2 PUT/s; a waiting client is not delayed by the interval |
+
+### Phase 3. Snapshots
+
+Can run beside phases 1 and 2; it touches the engine.
+
+| Step | Size | Uses | Done when |
+|---|---|---|---|
+| V3.1 Create by block number **F** | M | 5.1 is this step | Creating uploads the same bytes in the same number of requests with 1,000 and 10 million extents |
+| V3.2 Dead lists and deletion in steps **F** | M | 5.2 is this step | After 10,000 random operations with snapshots, the live map equals full reachability. Deletion resumes after a crash at every commit |
+| V3.3 Tree nodes by the same rule | M | 5.3 is this step | Opening makes the same number of requests with 0 and 100 snapshots, at 1 and 100 GiB |
+| V3.4 Create, list and delete through the cluster | M | V3.1, V3.2 | Called on a node that does not own the volume, a snapshot appears in `.snapshots` of a mounted client. A repeated call with the same ID makes no second one |
+| V3.5 Policy per volume, catch-up at open **F** | S | V3.4, V2.2; replaces 5.20 | Simulated clock: a volume closed for 30 days gets no request; when opened, the due snapshot exists before the first write; an unchanged volume gets no new snapshot |
+
+### Phase 4. Branches
+
+| Step | Size | Uses | Done when |
+|---|---|---|---|
+| V4.1 Snapshot record with boundary, counts, next inode, usage and closing mark **F** | S | V3.1 | A volume opened read-only at a snapshot reports the same counts and usage as when it was taken, without a walk |
+| V4.2 A missing segment is an error that names the object | S | | Reading a volume with one deleted segment gives an I/O error and logs the key; a hole still reads as zeros |
+| V4.3 Lineage in the manifest **F** | M | 3.17, V4.1, V4.2 | A manifest of a branch reads the parent's data and writes its own. A build without lineage refuses it. No write or delete goes to the parent's prefix (checked by the store wrapper) |
+| V4.4 Follow the parent's compaction | M | V4.3, 5.5 | The parent compacts every segment and deletes the old objects while a branch reads all files: no error, contents equal |
+| V4.5 Create a branch from a snapshot | M | V4.3 | At most 8 requests in sequence, equal at 1 GiB and 1 TiB (large-volume store). A crash at every request leaves a working branch, none, or one without a name that the audit reports. 1,000 branches of one snapshot made in parallel all work |
+| V4.6 Closing, child records, settling, removing volumes **F** | M | V4.5, V2.6 | All orders of "create branch" and "delete snapshot": the branch works or creation fails, and no segment that a branch uses is deleted. The same for "settle", with a branch whose log was trimmed and with a creator that slept for two days. After the last branch is gone, the hidden parent's prefix is empty but for the last manifest |
+| V4.7 Command and admin call; branch of a live volume | S | V4.5, V3.4, V5.4 | On RustFS with 20 ms added delay, 100 branches of a mounted 50 GB volume under write load: each appears as a directory in under 1 s, measured from call to reply |
+| V4.8 Check with lineage, and kill tests | M | V4.6 | `churnfs-fsck` finds a removed inherited segment, a missing child record and an abandoned one. 20 seeded kill runs with branches, compaction and snapshot deletion lose nothing |
+| V4.9 Detach | M | V4.6 | After a detach the parent can be deleted and the branch still passes a full read, also for a reader pinned before the detach. A crash at every PUT leaves it attached or detached |
+
+### Phase 5. The namespace
+
+| Step | Size | Uses | Done when |
+|---|---|---|---|
+| V5.1 Volume ID is the uuid **F** | S | | A filehandle of a volume that the node never saw leads to it, with one LIST and no table |
+| V5.2 Junction as an inode type, home in the manifest **F** | S | 3.19 | Create, rename and remove a junction in the engine; an old build refuses to write the volume; fsck knows the type |
+| V5.3 Every node follows namespace volumes and keeps its caches | M | 7.3 | A new generation that changes one name costs at most 3 requests on a replica of a million names. A name created through one node is found at once through another. A replica cut off for 5 minutes stops answering, and one cut off past the trimming finds the newest generation |
+| V5.4 Create, rename, remove as admin calls to the owner | M | V5.2, V5.3 | 1,000 volumes created at once through 4 nodes need fewer than 100 namespace commits. A crash leaves no name without a volume |
+| V5.5 Nested namespace volumes and referral paths | M | V5.4 | A kernel client reads `/a/b/c/file` through three volumes on three nodes, before and after a rename of `b` |
+| V5.6 Move from the old table, then remove it | S | V5.5 | A stored cluster in the old form opens in the new one with the same names and handles |
+| V5.7 A directory of a million junctions | S | V5.3, 5.8 | It is listed completely while names are added and removed. The work per entry is the same at 1,000 and 1 million |
+
+### Phase 6. Proof
+
+| Step | Size | Uses | Done when |
+|---|---|---|---|
+| V6.1 Cluster simulation: 50 nodes, 1 million volumes, 1% open | M | V2.4, V5.5 | Requests per node equal those with 1,000 volumes. A killed node's open volumes are served again within 30 s of being asked for |
+| V6.2 One million real volumes on RustFS | M | V4.7, V5.7 | Branched from one image; 1,000 chosen at random are opened, written, snapshotted and closed. A full check is clean |
+| V6.3 A billion names in a generated store | S | V5.7 | Finding a volume by path makes at most 2 more requests than with a million |
+| V6.4 Counted requests against section 8 | S | V6.1, V6.2 | Each row of "Proposed" is within 20% of the count, or the table is corrected |
+
+### Order
+
+```
+phase 1 ──▶ phase 2 ──▶ V6.1
+                 └──▶ V3.5
+phase 3 (V3.1–V3.4) ──▶ phase 4 ──▶ V6.2     (V4.6 needs V2.6, V4.7 needs V5.4)
+phase 5 (V5.1, V5.2 early; V5.3–V5.7 after V1.5) ──▶ V6.2, V6.3
+```
+
+**All F steps must merge before the format freeze** (item 5.19): V1.3, V2.1,
+V3.1, V3.2, V3.5, V4.1, V4.3, V4.6, V5.1 and V5.2. After it, real data exists,
+and each of them needs a migration. All but V3.1, V3.2 and V4.3 are small as
+formats go. If the trial cannot wait for the code, the fields should at least be
+reserved, with the "refuse to read" and "refuse to write" tags the manifest
+already has (`manifest.rs:43-45`).
+
+## 10. Changes to the readiness plan
+
+First column: item in the reworked plan (churnfs#57). Second: the matching entry
+in the version on `main`.
+
+| Item | On `main` | Change |
+|---|---|---|
+| Decision 9, "up to 64, default 1" | Decision 9, "Decide after the trial" | **Changed.** Yes, without a fixed set: a node opens what it is asked for. 64 can stay as the first limit of open volumes |
+| Decision 8 and 6.5, address per volume | Decision 8; M6, address per volume | **Extended.** The new plan already keeps this optional and uses node addresses in large clusters. Missing is that a survivor takes over the address of a dead node |
+| 4.12-4.16, volume slots | Backlog, "Several volumes per node" | **Moved up** from the backlog (already so in the new plan) and extended by phase 2: open on demand, close, released. 4.16's placement is replaced by step V2.4 |
+| 3.6 and 3.26, ownership check and takeover | M5, "Check that a volume opens before taking it over"; M6, late heartbeats, wait only once | **Changed.** Add the two reads of section 2 now; replaced by step V1.4 later. No more work on the check per volume than correctness needs |
+| Backlog, "One ownership check per node" | – | **Moved up** before the freeze as steps V1.2-V1.4. It is needed for closed volumes at all, not only above 500 |
+| 3.8, one cluster view | M7, less background S3 traffic | **Changed.** Build the part per node (members, beats). Leave out the map from volume to node, or keep it as a stage that step V1.5 removes |
+| 3.4, newest log entry, trimming | M3, newest log entry; trimming is not there | Unchanged, needed first |
+| 3.10, no lock during upload | M3, the same | Unchanged. Now also a condition for snapshots under a second |
+| 3.11, node identity | M5, refuse two processes with one node ID | Extended: the session in the manifest (step V1.3) is its base |
+| 3.14, housekeeping | M7, cheaper orphan scans | Extended to closed volumes (step V2.6) |
+| 3.15, junction table | – | Unchanged, but do not extend that format for growth. Replaced by phase 5 |
+| Backlog, "junctions inside a volume" | – | **Moved up**: phase 5. Its format steps V5.1 and V5.2 go before the freeze |
+| 3.16-3.18, paged segment table | Backlog, "paged segment table"; M7, smaller manifests | **Moved up** (already so). Must leave room for the lineage, see section 7 |
+| 4.4 and 4.10, state and grace per volume | M4, rewrite of `state.rs` | Unchanged. The key is (volume, inode) from the start |
+| 5.1-5.3, snapshots | – | Same design, now required: branches and quick opening depend on them. 5.1 also stores the fields of step V4.1 |
+| 5.4, packs with range reads | Backlog, "range reads" | **Moved up** (already so). With whole-segment reads an open downloads up to 8 MiB for four tree roots |
+| 5.13 and 5.14, backup and restore | M5, the same | Extended: refuse a branch, or copy its inherited segments |
+| 5.17 and 5.21, crash tests | M5, crash tests | Extended by closed volumes and branches |
+| 5.19, format freeze | M5, upgrade rule | **Later**: after all F steps |
+| 5.20, scheduled snapshots | M5, "Scheduled snapshots in cluster mode" | **Replaced** by steps V3.4 and V3.5. The plan has no way to make or delete a snapshot by hand; V3.4 adds it |
+| 7.2, namespace admin tool | M7, the same | **Moved up** in part: steps V5.4 and V4.7 |
+| 7.3, replicas keep caches | – | **Moved up**: step V5.3 needs it |
+| 7.4, 7.5, 7.11, volume split | – | **Reconsider.** A branch of the volume plus removing the other half on each side is a split without a long copy. Do not start 7.5 and 7.11 before phase 4 is decided |
+| Backlog, one-PUT commits | – | **Moved up** after phase 4, for cost |
+| Backlog, parallel requests on one connection | Backlog, the same | More important: one host reaches all its volumes on a node through one connection. 3.25 covers the worst case |
+
+Other documents that must change when the steps land:
+[shared-object-design.md](shared-object-design.md) ("volumes never share
+segments", heartbeats, assignment),
+[garbage-collection.md](garbage-collection.md) (refcounts and pinned sets, for
+object volumes), [snapshot-schedules.md](snapshot-schedules.md) (the O(1) claim
+is wrong today) and [architecture.md](architecture.md).
+
+## 11. Decisions for the owner
+
+| # | Question | Recommendation |
+|---|---|---|
+| 1 | Do the format steps go before the freeze, and so before the trial with real data? | Yes. The trial starts later, but the data in it never needs a migration to get branches |
+| 2 | Is the namespace made of volumes, or a separate table? | Volumes |
+| 3 | Is a schedule allowed to skip closed volumes and catch up when they open? | Yes. The contents are the same; only the time of creation differs |
+| 4 | What happens on deleting a volume that has branches? | It is hidden and its space stays in use until the last branch is gone or detached |
+| 5 | Up to one second between commits when no client waits? | Yes. It lowers the cost of a writing volume by a factor of ten |
+
+## 12. Risks and open points
+
+**Highest risk: a segment that a branch needs is deleted.** The protection is R1
+to R4, the order of writes in section 6, a missing segment being an error, and a
+check that follows the lineage. Step V4.6 enumerates all orders before branches
+can be used, and V4.8 kills nodes at random.
+
+**One node lease for all volumes.** A single failed beat affects all volumes of a
+node, where today each has its own check. With `T` of 10 s and a beat every 2 s,
+about four beats in a row have to fail. The lease needs its own store handle with
+short time limits, as item 3.6 plans.
+
+**Many clients after a crash.** A survivor that takes over an address gets all
+the dead node's clients at once. The limit and the referrals spread them, but
+whether a 4.0 client follows a referral for a volume it has already mounted has
+not been tested.
+
+**Not verified:**
+
+- Whether RustFS supports a conditional replace the way S3 does. The existing
+  conformance test checks a stale version; the case of a missing object is new.
+- The behaviour of the Linux client for `stat` on a junction and for nested
+  referrals. Both are from memory.
+- All times and costs marked est., and the prices.
+- That 10,000 idle volumes fit in 4 GiB. It assumes about 100 KB per open idle
+  volume beside the shared caches.
+
+**Left out on purpose:** merging a branch back into its parent, moving data
+between regions, quotas across volumes, creating volumes with `mkdir`, and
+balancing of busy volumes.
