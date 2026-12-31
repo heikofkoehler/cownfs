@@ -125,8 +125,8 @@ fn connections_of_one_address_share_a_budget() {
     assert_eq!(getattr(&mut c), NFS4ERR_DELAY);
 }
 
-/// A WRITE larger than one second's worth waits for a full bucket. It is not
-/// refused for ever.
+/// A WRITE larger than one second's worth passes and leaves a debt that the
+/// next one waits for. It is not refused for ever.
 #[test]
 fn a_large_write_passes_a_small_rate() {
     for per_file in [false, true] {

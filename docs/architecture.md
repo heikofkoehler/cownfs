@@ -57,7 +57,7 @@ are off unless a flag sets them, and all work with `--cluster`:
 | Written MiB per second per client address | off | the same |
 | Written MiB per second per file | off | `NFS4ERR_DELAY` for the WRITE |
 | WRITEs at a time per file | off | `NFS4ERR_DELAY` for the WRITE |
-| Connections | 4096 | The connection is closed at once |
+| Connections | 4096, or fewer if the process may not open that many files | The connection is closed at once |
 | Size of one RPC record | 8 MiB | The connection is closed |
 
 All connections and mounts of a host share the limits of its address. A lone

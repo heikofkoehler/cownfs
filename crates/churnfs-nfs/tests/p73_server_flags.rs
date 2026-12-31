@@ -144,15 +144,124 @@ fn a_bad_limit_is_refused() {
     }
 }
 
-/// The real server: the values of the flags are not taken for the image or
-/// the address, and the connection limit is the one that was given.
-#[test]
-fn the_connection_limit_is_a_flag() {
-    let img = std::env::temp_dir().join(format!("p73-{}.img", std::process::id()));
+/// Stops the server also when a test fails.
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn connect(addr: &str) -> TcpStream {
+    let start = Instant::now();
+    loop {
+        match TcpStream::connect(addr) {
+            Ok(s) => break s,
+            Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "{addr}: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The answer of the admin port that belongs to NFS port `port`.
+fn admin(port: u16, path: &str) -> String {
+    let mut s = connect(&format!("127.0.0.1:{}", port + 1000));
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\n\r\n").unwrap();
+    let mut text = String::new();
+    s.read_to_string(&mut text).unwrap();
+    text
+}
+
+fn image(name: &str) -> std::path::PathBuf {
+    let img = std::env::temp_dir().join(format!("p73-{}-{name}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     churnfs_core::engine::Fs::format(&img, 4096)
         .and_then(|mut fs| fs.commit())
         .expect("format");
+    img
+}
+
+/// A process that may open few files serves fewer connections and keeps
+/// answering. A soft limit is raised first.
+#[test]
+fn connections_leave_open_files_for_the_rest() {
+    let img = image("files");
+    for (ulimit, shown) in [("-n 256", 128), ("-Sn 256", 1000)] {
+        let port = port::free_port();
+        let nfs = format!("127.0.0.1:{port}");
+        let log = img.with_extension("log");
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(format!("ulimit {ulimit} && exec \"$0\" \"$@\""))
+            .arg(env!("CARGO_BIN_EXE_churnfs-server"))
+            .args(["--max-connections", "1000"])
+            .arg(&img)
+            .arg(&nfs)
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .expect("spawn churnfs-server");
+        let child = Server(child);
+        let slowly = |i| {
+            // The system keeps only so many that were not accepted yet.
+            if i % 20 == 0 {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            connect(&nfs)
+        };
+        let mut open: Vec<TcpStream> = (0..300).map(slowly).collect();
+        let start = Instant::now();
+        let (served, refused) = (shown.min(300), 300 - shown.min(300));
+        let want = [
+            format!("\nchurnfs_connections {served}\n"),
+            format!("\nchurnfs_connections_refused_total {refused}\n"),
+        ];
+        loop {
+            let metrics = admin(port, "/metrics");
+            if want.iter().all(|w| metrics.contains(w)) {
+                break;
+            }
+            let late = start.elapsed() >= Duration::from_secs(20);
+            assert!(!late, "{ulimit}: {want:?} not in {metrics}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(admin(port, "/healthz").contains(" 200 "), "{ulimit}");
+        // The first ones are served, the others were closed.
+        for (i, s) in open.iter_mut().enumerate() {
+            s.set_read_timeout(Some(Duration::from_millis(if i < served {
+                1
+            } else {
+                10_000
+            })))
+            .unwrap();
+            let got = s.read(&mut [0; 1]);
+            let closed = match &got {
+                Ok(n) => *n == 0,
+                Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+            };
+            assert_eq!(closed, i >= served, "{ulimit}, {i}: {got:?}");
+        }
+        drop(child);
+        let text = std::fs::read_to_string(&log).unwrap();
+        let line = format!("writers per file off, connections {shown}\n");
+        assert!(text.contains(&line), "{text}");
+        assert_eq!(
+            text.contains("warning: at most 128 connections"),
+            shown == 128
+        );
+        assert!(!text.contains("cannot accept"), "{text}");
+        let _ = std::fs::remove_file(&log);
+    }
+    let _ = std::fs::remove_file(&img);
+}
+
+/// The real server: the values of the flags are not taken for the image or
+/// the address, and the connection limit is the one that was given.
+#[test]
+fn the_connection_limit_is_a_flag() {
+    let img = image("conns");
     let port = port::free_port();
     let nfs = format!("127.0.0.1:{port}");
     #[rustfmt::skip]
@@ -165,23 +274,7 @@ fn the_connection_limit_is_a_flag() {
         .spawn()
         .expect("spawn churnfs-server");
 
-    let connect = |addr: &str| {
-        let start = Instant::now();
-        loop {
-            match TcpStream::connect(addr) {
-                Ok(s) => break s,
-                Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "{addr}: {e}"),
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    let metrics = || {
-        let mut s = connect(&format!("127.0.0.1:{}", port + 1000));
-        s.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
-        let mut text = String::new();
-        s.read_to_string(&mut text).unwrap();
-        text
-    };
+    let metrics = || admin(port, "/metrics");
     let wait_for = |line: &str| {
         let start = Instant::now();
         while !metrics().contains(line) {

@@ -115,6 +115,45 @@ fn must_cache(c: &Compound) -> bool {
 /// Default of [`Shared::max_connections`].
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
 
+/// Open files kept back for the store, the admin port and local files.
+const RESERVED_FILES: u64 = 256;
+
+/// Raise this process's limit on open files as far as it is allowed to.
+/// Returns the limit then, None if there is none or it is unknown.
+pub fn raise_open_files() -> Option<u64> {
+    let read = || {
+        let mut l = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `l` outlives the call, which only writes to it.
+        (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) } == 0).then_some(l)
+    };
+    let mut l = read()?;
+    if l.rlim_cur < l.rlim_max {
+        l.rlim_cur = l.rlim_max;
+        // Refused by some systems if the hard limit is "none": then the soft
+        // one stays.
+        // SAFETY: the call only reads `l`.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) };
+        l = read()?;
+    }
+    (l.rlim_cur != libc::RLIM_INFINITY).then_some(l.rlim_cur)
+}
+
+/// How many connections to serve if `wanted` are asked for (0: any number)
+/// and the process may have `files` open. Each connection takes one. If they
+/// ran out, the server could not reach its store any more, or answer
+/// `/healthz`.
+pub fn connections_that_fit(wanted: usize, files: u64) -> usize {
+    let room = files - RESERVED_FILES.min(files / 2);
+    let room = usize::try_from(room).unwrap_or(usize::MAX).max(1);
+    match wanted {
+        0 => room,
+        n => n.min(room),
+    }
+}
+
 /// The connections of a server, for its limit and the metrics.
 #[derive(Default)]
 pub struct ConnStats {

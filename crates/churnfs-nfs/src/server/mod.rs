@@ -44,8 +44,8 @@ mod readdir;
 
 pub use admin::{serve_metrics, serve_metrics_until};
 pub use conn::{
-    serve, serve_concurrent, serve_concurrent_until, serve_listener, serve_listener_until,
-    ConnStats, DEFAULT_MAX_CONNECTIONS,
+    connections_that_fit, raise_open_files, serve, serve_concurrent, serve_concurrent_until,
+    serve_listener, serve_listener_until, ConnStats, DEFAULT_MAX_CONNECTIONS,
 };
 
 use commit_loop::start_sync_thread;

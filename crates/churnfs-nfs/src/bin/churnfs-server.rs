@@ -248,7 +248,7 @@ fn main() {
         eprintln!("error: --export: {e}");
         std::process::exit(2);
     });
-    let limits = parse_limits(&args).unwrap_or_else(|e| {
+    let mut limits = parse_limits(&args).unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);
     });
@@ -344,6 +344,11 @@ fn main() {
             std::process::exit(2);
         })
     });
+    if let Some(files) = server::raise_open_files() {
+        if let Some(warning) = limits.fit(files) {
+            eprintln!("{warning}");
+        }
+    }
     eprintln!("{limits}");
     let addr = positional
         .get(1)
@@ -953,6 +958,20 @@ struct Limits {
 }
 
 impl Limits {
+    /// Lower the number of connections to what `files` open files allow.
+    /// Returns a warning if it is less than what was asked for.
+    fn fit(&mut self, files: u64) -> Option<String> {
+        let wanted = self.max_connections;
+        self.max_connections = server::connections_that_fit(wanted, files);
+        (self.max_connections < wanted).then(|| {
+            format!(
+                "warning: at most {} connections instead of {wanted}: this process may open only \
+                 {files} files (see ulimit -n, or LimitNOFILE in systemd)",
+                self.max_connections
+            )
+        })
+    }
+
     /// Use these in `shared`. Call it before serving.
     fn set(&self, shared: &mut server::Shared) {
         shared.throttle = std::sync::Arc::new(Throttle::new(self.throttle.clone()));
@@ -1186,6 +1205,25 @@ mod tests {
             "limits: client-ops/s 500, client-MiB/s 0.5, file-MiB/s 20, \
              writers per file 3, connections off"
         );
+    }
+
+    #[test]
+    fn connections_fit_into_the_open_files() {
+        let fit = |wanted: usize, files: u64| {
+            let args = ["x", "--max-connections", &wanted.to_string()].map(String::from);
+            let mut l = parse_limits(&args).unwrap();
+            let warned = l.fit(files).is_some();
+            (l.max_connections, warned)
+        };
+        assert_eq!(fit(4096, 1 << 20), (4096, false));
+        assert_eq!(fit(4096, 4096 + 256), (4096, false));
+        assert_eq!(fit(4096, 1024), (768, true));
+        assert_eq!(fit(4096, 256), (128, true));
+        assert_eq!(fit(100, 1024), (100, false));
+        // No limit was asked for: what there is room for.
+        assert_eq!(fit(0, 1024), (768, false));
+        // 0 would mean no limit.
+        assert_eq!(fit(4096, 0), (1, true));
     }
 
     #[test]
