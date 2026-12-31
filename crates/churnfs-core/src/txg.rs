@@ -106,6 +106,12 @@ impl TxgCoord {
         self.cv.notify_all();
     }
 
+    /// The error given to [`TxgCoord::fail`], if there was one.
+    pub(crate) fn failure(&self) -> Option<String> {
+        let s = self.state.lock().unwrap();
+        s.error.clone().filter(|_| s.failed)
+    }
+
     /// Clear a previous error (on successful sync).
     pub(crate) fn clear_error(&self) {
         self.state.lock().unwrap().clear_error();

@@ -52,22 +52,29 @@ pub(super) fn start_sync_thread(slot: &Arc<VolumeSlot>) {
     });
 }
 
-/// One cycle of the background sync thread. Staging and writing share one
-/// read guard, so readers proceed during the upload and no writer sees a
-/// staged commit that was not even tried. A commit left in flight by an
-/// error is written again, unchanged, by the next call.
+/// One cycle of the background sync thread. Staging holds the read lock, so
+/// it takes in whole operations only. The upload of an object volume holds
+/// no lock: requests go on, and what they change joins the next commit. An
+/// image needs its `Fs` for the write phase, so there writers wait. A commit
+/// left in flight by an error is written again, unchanged, by the next call.
 fn background_commit(slot: &VolumeSlot) -> Result<(), FsError> {
     let poisoned = || FsError::Invalid("lock poisoned".to_string());
-    let prepared = {
+    let (prepared, handle) = {
         let f = slot.fs.read().map_err(|_| poisoned())?;
         let Some(p) = f.prepare_sync()? else {
             return Ok(());
         };
-        f.write_sync(&p)?;
-        p
+        let handle = f.commit_handle(&p);
+        if handle.is_none() {
+            f.write_sync(&p)?;
+        }
+        (p, handle)
     };
-    // A direct commit() may have finished this commit; finish_sync then does
-    // nothing.
+    if let Some(h) = handle {
+        h.write()?;
+    }
+    // A direct commit() may have written and finished this commit meanwhile;
+    // write() and finish_sync then do nothing.
     let mut fs = slot.fs.write().map_err(|_| poisoned())?;
     fs.finish_sync(prepared)?;
     Ok(())
@@ -75,10 +82,14 @@ fn background_commit(slot: &VolumeSlot) -> Result<(), FsError> {
 
 impl Session {
     /// Make everything written so far durable (FILE_SYNC WRITE, COMMIT).
-    /// Client ops never stage a commit themselves: staging while the
-    /// background commit is between its phases loses the staged data. Mark
-    /// the txg dirty and wait for the background thread, which coalesces
-    /// many callers onto one physical commit.
+    /// Client ops never stage a commit themselves. They mark the txg dirty
+    /// and wait for the background thread, which coalesces many callers
+    /// onto one physical commit.
+    ///
+    /// The ticket is taken after the caller's data is in the `Fs`. Staging
+    /// closes the open txg, so a ticket is acknowledged only by a commit
+    /// that was staged after it was taken. One taken during an upload waits
+    /// for the next commit, even if this one holds its data.
     pub(super) fn sync_open_txg(&self) -> Result<(), u32> {
         // Ticket and coordinator from the same Fs; never wait holding the Fs
         // lock.

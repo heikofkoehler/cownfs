@@ -68,6 +68,7 @@ fn i1_commit_during_upload_is_not_lost() {
     create(&mut fs, "b");
     fs.commit_async().unwrap();
     let p = fs.prepare_sync().unwrap().unwrap();
+    assert!(fs.commit_handle(&p).is_none(), "the write needs the Fs");
     create(&mut fs, "c");
     let id = fs.commit_async().unwrap();
     fs.write_sync(&p).unwrap();
