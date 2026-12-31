@@ -613,8 +613,10 @@ on demand fails for exactly the volumes that matter. Today every manifest carrie
 12 bytes per live segment, est. 6 MB at 1 TiB, in every commit. Items 3.16-3.18
 and 3.30 (paged segment table) solve this. This design adds one requirement: a
 location in the table must be able to name another volume, or the lineage of
-section 6 must sit beside the table. That has to be settled in item 3.16, before
-the format is written.
+section 6 must sit beside the table. Item 3.16 settled it: the lineage sits beside
+the table. A branch starts with an empty table; numbers below its first own
+segment that have no entry are looked up through the lineage. An inherited
+segment that was copied gets an entry under its old number, and the entry wins.
 
 Opening often adds a second one. Each opening that writes starts a new epoch and
 adds a range to the manifest (`takeover`, `manifest.rs:229`). A volume opened ten

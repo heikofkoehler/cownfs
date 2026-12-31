@@ -409,7 +409,7 @@ All rows run again in 5.22 on the final format.
 |---|---|---|
 | One-file commit uploads under 200 KB with 500,000 live segments (1 TiB) and under 500 KB with 5 million (10 TiB) | synthetic segment table | 50-100 GB fill if disk allows; table and manifest bytes from metrics |
 | CPU and memory per commit equal at 1,000 and 5 million segments | synthetic segment table | no |
-| Table bytes per changed block when a commit overwrites 1,000 random blocks: value for 1 and 10 TiB set by the model in 3.16 | synthetic segment table | fio random write |
+| Table bytes per changed block when a commit overwrites 1,000 random blocks: at most 0.7 KB at 1 TiB and 3.2 KB at 10 TiB (model in 3.16; 2.0 and 4.3 KB on a volume that was overwritten at random many times) | synthetic segment table | fio random write |
 | Open and takeover: same number of requests at any size, with and without snapshots | large-volume store, 1 and 100 GiB; synthetic table, 1,000 and 5 million segments | time a takeover on the filled volume |
 | Manifest size stays flat over 10,000 commits with a reader pin | in-memory store | commit loop on RustFS |
 | 40,000 one-file commits end in under 1,000 objects | in-memory store | list the bucket after the 80,000-file unpack |
@@ -475,7 +475,7 @@ AWS run.
 4. One lease per node (3.26) covers all its volumes. It rests on the conditional replace of the store: either the owner's beat or the break of its session succeeds, never both. If that fails, two owners can serve reads for a short time. A test runs all orders. A failed beat now affects every volume of the node. Until 3.26, the two extra reads of 3.6 close the known gap.
 5. A moved client that the target already knows under another ID (4.10). How the Linux 4.0 client behaves is not known here. If it fails, such a move uses a grace period instead of handed-over state.
 6. The trial waits for about sixteen format pull requests, the work under them, and a scale gate. The freeze moved from wave 17 to 23 for branches and closed volumes (decision 10). The gain is that real data never needs a migration for them. If the trial becomes urgent, 5.6 and 5.9/5.10 could wait, at the price of a migration later.
-7. Random overwrites on volumes near 10 TiB write a few KB of table per changed block, by estimate. The model in 3.16 gives the real figure. This is accepted, since speed is second.
+7. Random overwrites on volumes near 10 TiB write 3 to 4 KB of table per changed block, in about 740 to 1,120 small objects per commit of 1,000 blocks, by the model in 3.16. This is accepted, since speed is second.
 8. The controller is the only watcher of all heartbeats. If it dies together with another node, detection of the second takes up to 15 s longer.
 9. Dividing a volume does not carry locks over, and clients must reopen files at the new path. Space is freed only once the branch is detached. Both are limits of the first version, not faults.
 10. Branches (V4.3-V4.6) let a volume read segments that another one owns. A wrong order between creating a branch and deleting its snapshot deletes data that a branch needs. The rules are in section 6 of the volume scale design; V4.6 tests all orders and V4.8 kills nodes at random, both before the freeze.

@@ -131,11 +131,15 @@ object/{manifest,volume,gc,segment,replica}.rs, core/{space,volume}.rs, core/eng
 
 From 3.14: the manifest records for each older epoch the last generation it committed (`last_gen`), so table pages above it belong to no commit.
 
+From 3.16: `Stamp::n` must go on after the pages of a failed try of the same generation, or two pages get one name. `PageSource::pages` should fetch side by side: a commit that merges reads about as many pages as it writes, 10 to 20 for a small one.
+
 ### 3.18 Paged segment table (3 of 3): dead segments, freed blocks and batch deletes (M)
 
 Deleting 1 TiB would otherwise upload hundreds of GB of manifests.
 
 object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, freed blocks as ranges. Each manifest lists only what its own commit retired. An object retired at generation R is deleted when all older manifests are gone and the delay and reader pins allow it, and manifest R is trimmed only after that; otherwise ten commits per second would grow the retired list without limit. At most 4,096 segments per deletion intent, stored by number. DeleteObjects with a few requests in parallel. When idle, merge waiting changes with at most one commit every 30 s. Test: 10,000 commits with a reader pin leave the manifest size flat.
+
+From 3.16: the retired list spills into pages of the table itself, so a manifest need not be kept until its own list is worked off. The merge puts a moved segment's old object on that list. Hold a deletion back while `TableRoot::load` is high.
 
 ### 3.19 Change attribute that moves on every change; flags word in the inode (M)
 
@@ -385,11 +389,15 @@ Each small commit leaves an object of its own today.
 
 object/{segment,volume,gc}.rs. Reads use range GET with the pack offset. All short segments of one commit go into one object. Deletion rule: a pack is retired only by the commit that brings its reference count (3.16) to zero, with that generation and time, and then follows the delay, minimum generations and reader pins. Dead-segment and compaction code never puts a pack key into a deletion intent. Until 5.5 the old compaction skips packed segments. fsck recomputes the counts. Tests: one of several packed segments dies; one is compacted; a reader pinned to an older generation still reads the pack; crash after a pack upload. A pack stays while one of its segments is live, so branches that read it are safe.
 
+From 3.16: a pack takes segments only until it is merged, so record it and all its segments in one commit. A copy that leaves out dead blocks must hold its own map of the blocks it has; the table has only their number.
+
 ### 5.5 Packed segments (2 of 2): compaction from the live map (M)
 
 Compaction needs several GB of memory at 1 TiB today and never merges segments.
 
 object/{volume,gc}.rs. Take live blocks from merged table pages; the index names the sparsest ones. Merge short and sparse segments into packs of up to 8 MiB. Budget in bytes that follows the garbage rate. Replaces the override table. The present check by tree walk goes away, so these replace it: the double-release error of 3.16; the replaced object is kept for its full delay; and in tests, nightly runs and the soak, the live map is compared with full reachability, snapshots and deferred frees included, before each round. Test: 40,000 one-file commits end in under 1,000 objects.
+
+From 3.16: compaction keeps segment numbers, so a volume that is overwritten at random for long ends with several times as many entries as it has full segments: about 7 per 2 MiB of live data by calculation, if all blocks are equally likely.
 
 ### 5.6 Separate segments for metadata and data (M)
 

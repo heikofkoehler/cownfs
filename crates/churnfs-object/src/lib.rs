@@ -47,6 +47,7 @@ pub mod replica;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod segment;
+pub mod segtable;
 #[cfg(feature = "sparse-mem")]
 pub mod sparse_mem;
 pub mod split;
