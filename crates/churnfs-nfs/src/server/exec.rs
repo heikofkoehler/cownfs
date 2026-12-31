@@ -21,6 +21,19 @@ use crate::state::{OPEN4_SHARE_ACCESS_WRITE, OPEN4_SHARE_DENY_READ};
 use crate::throttle::Limit;
 use crate::xdr::Writer;
 
+/// Does `op` change the opens or locks in a volume? They are not in its
+/// commits.
+fn changes_locks(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Open { .. }
+            | Op::OpenDowngrade { .. }
+            | Op::Close { .. }
+            | Op::Lock { .. }
+            | Op::LockU { .. }
+    )
+}
+
 impl Session {
     pub(super) fn run(&mut self, compound: &Compound) -> Vec<OpResult> {
         // Current and saved filehandles are per-COMPOUND (RFC 7530 §2.6):
@@ -60,7 +73,7 @@ impl Session {
     /// If the store does not answer or the volume may have a new owner, there
     /// are three ways:
     ///
-    /// - Nothing was changed yet: `refused` is set. The client gets
+    /// - Nothing was changed: `refused` is set. The client gets
     ///   NFS4ERR_DELAY for the first operation, not for the one that failed,
     ///   because a refused OPEN or LOCK would still count for the sequence
     ///   number of its owner.
@@ -69,6 +82,8 @@ impl Session {
     fn run_each(&mut self, ops: &[Op], out: &mut Vec<OpResult>) {
         self.changed = false;
         self.settled = false;
+        // What succeeded: a change, and one of opens or locks.
+        let (mut done, mut locks) = (false, false);
         for op in ops {
             let start = Instant::now();
             let reads = only_reads(op);
@@ -94,20 +109,24 @@ impl Session {
             if failed {
                 break;
             }
+            done |= !reads;
+            locks |= changes_locks(op);
         }
-        self.check_owner();
+        self.check_owner(done, locks);
     }
 
     /// The gate was open when the compound began. It may have closed since,
     /// for example while a read hung, and another node may have changed the
     /// volume. Decide as [`Self::run_each`] says. What is durable is so for
-    /// the new owner too.
-    fn check_owner(&mut self) {
-        if self.close || self.settled {
+    /// the new owner too. `done`: a change succeeded; `locks`: one of opens
+    /// or locks.
+    fn check_owner(&mut self, done: bool, locks: bool) {
+        if self.close || (self.settled && !locks) {
             return;
         }
         let used = std::mem::take(&mut self.used);
-        if !self.changed {
+        if !done {
+            // An error may come from an old state too.
             self.refused = used.iter().any(|slot| !slot.serving());
             return;
         }
@@ -122,9 +141,12 @@ impl Session {
                 }
                 std::thread::sleep(second / 10);
             }
-            // In a planned move the change is in the last commit.
             let fenced = slot.volume().is_some_and(|v| v.is_fenced());
-            self.close |= fenced || slot.unconfirmed();
+            // In a planned move a change of the volume is in the last commit,
+            // or `Fs::check_writable` refused it. Opens and locks are copied
+            // for the new owner once the gate is closed: what came later is
+            // not in there.
+            self.close |= fenced || slot.unconfirmed() || (locks && !slot.serving());
         }
     }
 

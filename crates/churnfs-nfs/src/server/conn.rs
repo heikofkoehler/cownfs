@@ -612,21 +612,20 @@ pub fn serve_concurrent_until(
     // Commit before exiting (a read-only server has nothing to commit).
     if !shared.read_only.load(Ordering::Relaxed) {
         let end = Instant::now() + shared.last_commit_limit;
-        let mut result = Ok(());
-        for slot in shared.slots.all() {
-            result = result.and(last_commit(slot, end));
-        }
-        result?;
+        // All at once: a volume that hangs must not take the time of others.
+        let slots = shared.slots.all().into_iter();
+        let commits: Vec<_> = slots.map(|slot| start_last_commit(slot, end)).collect();
+        let ends = commits.iter().map(|c| end_last_commit(c, end));
+        ends.fold(Ok(()), Result::and)?;
     }
     eprintln!("shutdown complete");
     Ok(())
 }
 
-/// The last commit of a volume. If the store does not answer until `end`,
-/// what is not committed is lost.
-fn last_commit(slot: Arc<VolumeSlot>, end: Instant) -> Result<(), ServerError> {
+/// Try the last commit of a volume until `end`, in a thread: a call to the
+/// store can take longer than there is time.
+fn start_last_commit(slot: Arc<VolumeSlot>, end: Instant) -> mpsc::Receiver<Result<(), FsError>> {
     let (done, committed) = mpsc::channel();
-    // A call to the store can take longer than there is time.
     std::thread::spawn(move || {
         let mut pauses = Pauses::default();
         let result = loop {
@@ -646,6 +645,15 @@ fn last_commit(slot: Arc<VolumeSlot>, end: Instant) -> Result<(), ServerError> {
         drop(slot);
         let _ = done.send(result);
     });
+    committed
+}
+
+/// The result of [`start_last_commit`]. If the store does not answer until
+/// `end`, what is not committed is lost.
+fn end_last_commit(
+    committed: &mpsc::Receiver<Result<(), FsError>>,
+    end: Instant,
+) -> Result<(), ServerError> {
     let left = end.saturating_duration_since(Instant::now());
     let why = match committed.recv_timeout(left) {
         Ok(Ok(())) => {

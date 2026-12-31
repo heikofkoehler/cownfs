@@ -565,8 +565,20 @@ impl Fs {
         Ok(())
     }
 
-    /// R7: refuse mutations on a read-only open.
+    /// May something be changed now? Not on a read-only open (R7), not after a
+    /// failure, and not in a volume that moves to another node.
     pub fn check_writable(&self) -> Result<(), FsError> {
+        self.check_may_commit()?;
+        // Asked under the caller's lock on this `Fs`, which a move holds from
+        // before its last commit. So a change is in that commit or refused.
+        if self.volume.as_ref().is_some_and(|v| v.moving()) {
+            return Err(FsError::Fenced);
+        }
+        Ok(())
+    }
+
+    /// As [`Self::check_writable`], but the last commit of a move may pass.
+    fn check_may_commit(&self) -> Result<(), FsError> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
@@ -683,7 +695,7 @@ impl Fs {
 
     /// Checks before any commit phase that may stage.
     fn check_commit(&self) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.check_may_commit()?;
         // N3: fencing — the server's txg thread does not go through
         // commit(). Check here so a fenced node stops immediately instead
         // of waiting for the renewal thread (up to ttl/3 s).
@@ -806,7 +818,7 @@ impl Fs {
     /// the commit stays in flight and can be written again. For an object
     /// volume, [`CommitHandle::write`] does the same without the `Fs`.
     pub fn write_sync(&self, prepared: &Arc<PreparedCommit>) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.check_may_commit()?;
         if let Some(h) = self.commit_handle(prepared) {
             return h.write();
         }

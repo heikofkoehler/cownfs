@@ -72,7 +72,7 @@ away. Image files and read replicas have none.
 | `churnfs_connections` | gauge | | open NFS connections |
 | `churnfs_connections_refused_total` | counter | | connections over the limit |
 | `churnfs_throttled_total` | counter | `limit` | requests that a limit refused. `uncommitted`: too many changes of the volume wait for a commit, because the store is slow or does not answer |
-| `churnfs_store_waiting` | gauge | | commits that are repeated because the store does not answer, and requests that have waited longer than a second. Above 0: [an outage](architecture.md#when-the-store-does-not-answer), and leases do not end |
+| `churnfs_store_waiting` | gauge | | commits that are repeated because the store does not answer, and requests that wait for it. Above 0: [an outage](architecture.md#when-the-store-does-not-answer), and leases do not end |
 | `churnfs_uptime_seconds` | gauge | | restarts |
 
 Labels never hold a key, a client, a node or the text of an error, so the number

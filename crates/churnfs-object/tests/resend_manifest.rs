@@ -237,11 +237,15 @@ fn handoff_with_unknown_outcome() {
     assert!(fs.commit().is_err());
     assert!(!sink.cancel_handoff());
     assert!(!sink.serving(), "n2 may be serving already");
+    // The commit on its way is the last one: it would not have the change.
+    let late = |fs: &mut Fs| fs.create(ROOT_INO, b"late", 0o644, 0, 0);
+    assert!(matches!(late(&mut fs), Err(FsError::Fenced)));
 
     next_second();
     let r = fs.sync_txg();
     assert!(r.is_ok(), "{r:?}, fenced: {}", sink.is_fenced());
     assert!(sink.handed_off() && !sink.is_fenced());
+    assert!(matches!(late(&mut fs), Err(FsError::Fenced)));
     let last = sink.last_manifest();
     assert_eq!(last.successor.as_deref(), Some("n2"));
     assert_eq!(stored(&net).1, last);
@@ -254,16 +258,18 @@ fn handoff_with_unknown_outcome() {
 #[test]
 fn handoff_that_failed_before_the_manifest() {
     let (net, mut fs, sink) = aged_volume();
-    sink.begin_handoff("n2").unwrap();
     create(&mut fs, "b");
+    sink.begin_handoff("n2").unwrap();
     net.fail_nth(BucketOp::PutCreate, "/seg/", 1, Fault::Before);
     assert!(fs.commit().is_err());
     assert!(sink.cancel_handoff());
     assert!(sink.serving());
 
+    create(&mut fs, "c");
     fs.commit().unwrap();
     assert_eq!(sink.last_manifest().successor, None);
-    assert!(exists(&stored(&net).0, "b"));
+    let (ro, _) = stored(&net);
+    assert!(exists(&ro, "b") && exists(&ro, "c"));
     sink.begin_handoff("n3").unwrap();
     fs.commit().unwrap();
     assert!(sink.handed_off());

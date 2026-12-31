@@ -12,7 +12,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
 use churnfs_object::ObjectVolume;
@@ -41,6 +42,20 @@ pub struct VolumeSlot {
     closed: AtomicBool,
     /// Txg sync interval, shared by all slots of the process.
     pub(crate) txg_interval_ms: Arc<AtomicU64>,
+    /// The commit that the background thread tries now.
+    commit: Mutex<CommitTry>,
+}
+
+/// A commit that takes longer than this is taken for an outage, although no
+/// request has failed yet. Clients renew their lease of 90 s after 60 s. So
+/// the lease of one whose RENEW waits behind a commit has 30 s left.
+const OVERDUE: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct CommitTry {
+    since: Option<Instant>,
+    /// The store did not answer the last time.
+    outage: bool,
 }
 
 impl VolumeSlot {
@@ -60,6 +75,7 @@ impl VolumeSlot {
             volume,
             closed: AtomicBool::new(false),
             txg_interval_ms,
+            commit: Mutex::default(),
         }
     }
 
@@ -100,6 +116,23 @@ impl VolumeSlot {
     pub(crate) fn gone(&self) -> bool {
         let gone = |v: &Arc<ObjectVolume>| v.is_fenced() || v.handed_off();
         self.volume.as_ref().is_some_and(gone)
+    }
+
+    pub(crate) fn commit_begins(&self) {
+        self.commit.lock().unwrap().since = Some(Instant::now());
+    }
+
+    pub(crate) fn commit_ended(&self, outage: bool) {
+        *self.commit.lock().unwrap() = CommitTry {
+            since: None,
+            outage,
+        };
+    }
+
+    /// Does the store not answer the commits of this volume?
+    pub(crate) fn store_is_away(&self) -> bool {
+        let c = self.commit.lock().unwrap();
+        c.outage || c.since.is_some_and(|t| t.elapsed() > OVERDUE)
     }
 
     pub fn close_gate(&self) {
@@ -217,6 +250,27 @@ mod tests {
         assert_ne!(a.verifier(), [0; 8]);
         assert_ne!(a.key(7), b.key(7));
         assert_eq!(a.key(7), a.key(7));
+    }
+
+    /// Neither a slow commit nor a pause between two is an outage.
+    #[test]
+    fn a_commit_that_hangs_is_an_outage() {
+        let s = slot();
+        assert!(!s.store_is_away());
+        s.commit_begins();
+        assert!(!s.store_is_away());
+        let begin = |ago| s.commit.lock().unwrap().since = Instant::now().checked_sub(ago);
+        begin(OVERDUE / 2);
+        assert!(!s.store_is_away());
+        begin(OVERDUE * 2);
+        assert!(s.store_is_away());
+        s.commit_ended(true);
+        assert!(s.store_is_away());
+        // Still so while the next try runs.
+        s.commit_begins();
+        assert!(s.store_is_away());
+        s.commit_ended(false);
+        assert!(!s.store_is_away());
     }
 
     /// An object volume closes the gate too, and opening it by hand does

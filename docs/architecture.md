@@ -147,14 +147,20 @@ as there may be connections.
 
 **Leases.** While somebody waits for the store, or a client is delayed because
 ownership is not confirmed, no lease of the node ends, and all last at least one
-full lease after that. Waits of less than a second do not count. So the locks
-of a client that died are freed later: one lease after the end of the outage.
+full lease after that. So the locks of a client that died are freed later: one
+lease after the end of the outage. A commit that is only slow does not count, but
+one that takes longer than 20 s does, before any request has failed.
 
 **Ownership** goes first. An owner that cannot confirm that it still has the
 volume stops answering in time, outage or not (see
 [Who owns a volume](#who-owns-a-volume)). This is checked again before each reply:
 what was read is then not sent, and the reply to a change waits until the node
 knows. A WRITE or COMMIT that is stored is always confirmed.
+
+**In a planned move** a change is in the last commit, or it is refused with
+`NFS4ERR_DELAY` and the client repeats it at the new owner. An open or a lock
+that was made too late to be handed over is not confirmed: the connection is
+closed.
 
 The README compares the two under
 [Storage backends](../README.md#storage-backends). How a file, its tree nodes and

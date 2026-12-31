@@ -5,13 +5,13 @@
 mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::nfs4::{
-    FATTR4_CHANGE, FATTR4_SIZE, FILE_SYNC4, NFS4ERR_DELAY, NFS4ERR_DENIED, NFS4ERR_IO,
-    NFS4ERR_NOENT, NFS4_OK, UNSTABLE4, WRITE_LT,
+    FATTR4_CHANGE, FATTR4_SIZE, FILE_SYNC4, NFS4ERR_DELAY, NFS4ERR_DENIED, NFS4ERR_EXIST,
+    NFS4ERR_IO, NFS4ERR_NOENT, NFS4_OK, UNSTABLE4, WRITE_LT,
 };
 use churnfs_nfs::server::{serve_concurrent_until, Shared};
 use churnfs_object::{
@@ -358,6 +358,69 @@ fn a_dead_client_loses_its_lock() {
     assert!(begin.elapsed() > lease / 2);
 }
 
+/// Commits that take longer than the lease are no outage. Others write all
+/// the time, and the lock of a dead client is still freed.
+fn slow_commits(interval_ms: u64, put: Duration) {
+    let r = Rig::with(5, false);
+    r.srv.shared.set_txg_interval_ms(interval_ms);
+    r.net.set_delay(BucketOp::PutCreate, put);
+    let (mut one, mut two) = (r.client(), r.client());
+    let id1 = establish_client(&mut one, b"one");
+    let id2 = establish_client(&mut two, b"two");
+    let open1 = lock(&mut one, &r, id1, 0);
+    let open2 = lock(&mut two, &r, id2, 0);
+    let end = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (2..5)
+        .map(|i| {
+            let (uuid, ino, end) = (r.srv.uuid, r.inos[i], end.clone());
+            r.start(move |c| {
+                let mut n = 0;
+                while !end.load(SeqCst) {
+                    let mut ops = at(&uuid, ino);
+                    ops.write(0, FILE_SYNC4, b"x");
+                    c.check_ok(b"write", ops);
+                    n += 1;
+                }
+                n
+            })
+        })
+        .collect();
+    // Now all of them wait for a commit.
+    std::thread::sleep(Duration::from_millis(2500));
+    r.srv.shared.state.set_lease(Duration::from_secs(1));
+    let mut renew = Ops::new();
+    renew.renew(id2);
+    two.check_ok(b"renew", renew);
+    assert_eq!(try_lock(&mut one, &r, id1, 0, &open1), NFS4_OK);
+    drop(one);
+    let mut other = r.client();
+    let begin = Instant::now();
+    while try_lock(&mut two, &r, id2, 0, &open2) != NFS4_OK {
+        establish_client(&mut other, b"other");
+        assert!(begin.elapsed() < TIMEOUT, "the lock is still held");
+        let mut renew = Ops::new();
+        renew.renew(id2);
+        two.check_ok(b"renew", renew);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let took = begin.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    end.store(true, SeqCst);
+    for w in writers {
+        assert!(get(&w, TIMEOUT, "WRITE") > 0);
+    }
+}
+
+#[test]
+fn rare_commits_keep_no_lease() {
+    slow_commits(2500, Duration::ZERO);
+}
+
+#[test]
+fn slow_commits_keep_no_lease() {
+    slow_commits(100, Duration::from_millis(700));
+}
+
 // -- commits -----------------------------------------------------------------
 
 #[test]
@@ -657,6 +720,172 @@ fn a_shutdown_in_an_outage_ends() {
     assert!(took < Duration::from_secs(5), "{took:?}");
     let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
     assert!(fs.lookup(ROOT_INO, b"lost").unwrap().is_none());
+}
+
+// -- planned moves -----------------------------------------------------------
+
+/// What `admin_handoff` of churnfs-server does under the write lock, and with
+/// `gate` what `ClusterAgent::hand_off` does. `before` runs under it first.
+fn move_to(srv: &TestServer, sink: &ObjectVolume, to: &str, gate: bool, before: impl FnOnce()) {
+    let slot = srv.shared.slot();
+    let mut fs = slot.fs.write().unwrap();
+    before();
+    fs.commit().unwrap();
+    if gate {
+        slot.close_gate();
+    }
+    sink.begin_handoff(to).unwrap();
+    fs.commit().unwrap();
+    assert!(sink.handed_off());
+}
+
+/// Changes that wait for the lock during the move run after its last commit.
+/// The new owner would not have them, so they are refused.
+#[test]
+fn a_change_that_waits_during_a_move_is_refused() {
+    for gate in [false, true] {
+        let r = Rig::with(3, false);
+        let root = || r.at(ROOT_INO);
+        let mut mkdir = root();
+        mkdir.create_dir(b"d", 0o755);
+        let mut remove = root();
+        remove.remove(b"f0");
+        let mut again = root();
+        again.create_dir(b"f0", 0o755);
+        let mut setattr = r.at(r.inos[1]);
+        setattr.setattr(&[(FATTR4_SIZE, common::av_u64(1))]);
+        let mut unstable = r.at(r.inos[2]);
+        unstable.write(0, UNSTABLE4, b"late");
+        let requests = [
+            ("CREATE", mkdir),
+            ("REMOVE", remove),
+            ("CREATE of what there is", again),
+            ("SETATTR", setattr),
+            ("WRITE", unstable),
+            ("WRITE with FILE_SYNC", r.write(2, b"late")),
+        ];
+        let mut waiting = Vec::new();
+        move_to(&r.srv, &r.sink, "n2", gate, || {
+            for (what, ops) in requests {
+                waiting.push((what, r.start(move |c| c.call(b"late", ops))));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        for (what, answer) in &waiting {
+            let (status, replies) = get(answer, TIMEOUT, what);
+            let got = (status, replies.len());
+            assert_eq!(got, (NFS4ERR_DELAY, 1), "{what}: {replies:?}");
+        }
+        let inos = r.inos.clone();
+        let fs = r.stop();
+        assert!(fs.lookup(ROOT_INO, b"d").unwrap().is_none());
+        assert!(fs.lookup(ROOT_INO, b"f0").unwrap().is_some());
+        assert_eq!(fs.getattr(inos[1]).unwrap().size, LEN as u64);
+        assert_eq!(fs.read(inos[2], 0, 4).unwrap(), [2; 4]);
+    }
+}
+
+/// Clients make directories while the volume moves from node to node. Each
+/// one that was confirmed is there, and none is reported as made before.
+#[test]
+fn busy_clients_lose_nothing_in_a_move() {
+    let store = Arc::new(MemObjectStore::new());
+    drop(create_volume(store.clone(), "r", "v", "n0", 1 << 18).unwrap());
+    let serve = |node: usize| {
+        let (fs, sink) = open_volume(store.clone(), "r", "v", &format!("n{node}")).unwrap();
+        let uuid = fs.uuid();
+        let shared = Shared::new_volume(fs, sink.clone());
+        shared.set_txg_interval_ms(10);
+        (common::spawn_shared(shared, uuid), sink)
+    };
+    let mut nodes = vec![serve(0)];
+    let uuid = nodes[0].0.uuid;
+    let owner = Mutex::new(nodes[0].0.addr);
+    let end = AtomicBool::new(false);
+    let made: Vec<String> = std::thread::scope(|s| {
+        let client = |id: usize| {
+            let (owner, end) = (&owner, &end);
+            move || {
+                let connect = || NfsClient::connect(&owner.lock().unwrap());
+                let (mut c, mut made, mut unknown) = (connect(), Vec::new(), false);
+                while !end.load(SeqCst) {
+                    let name = format!("{id}-{}", made.len());
+                    let mut ops = at(&uuid, ROOT_INO);
+                    ops.create_dir(name.as_bytes(), 0o755);
+                    match c.try_call(b"mkdir", ops).map(|r| r.0) {
+                        Some(NFS4_OK) => {}
+                        Some(NFS4ERR_EXIST) if unknown => {}
+                        Some(NFS4ERR_DELAY) => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            c = connect();
+                            continue;
+                        }
+                        None => {
+                            c = connect();
+                            unknown = true;
+                            continue;
+                        }
+                        status => panic!("{name}: {status:?}"),
+                    }
+                    made.push(name);
+                    unknown = false;
+                }
+                made
+            }
+        };
+        let clients: Vec<_> = (0..8).map(|id| s.spawn(client(id))).collect();
+        for n in 1..=5 {
+            std::thread::sleep(Duration::from_millis(200));
+            let (srv, sink) = &nodes[n - 1];
+            move_to(srv, sink, &format!("n{n}"), n % 2 == 0, || ());
+            nodes.push(serve(n));
+            *owner.lock().unwrap() = nodes[n].0.addr;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        end.store(true, SeqCst);
+        clients
+            .into_iter()
+            .flat_map(|c| c.join().unwrap())
+            .collect()
+    });
+    drop(nodes);
+    let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+    fs.check().unwrap();
+    assert!(made.len() > 100, "{}", made.len());
+    let there = |name: &&String| fs.lookup(ROOT_INO, name.as_bytes()).unwrap().is_none();
+    let lost: Vec<_> = made.iter().filter(there).collect();
+    assert!(
+        lost.is_empty(),
+        "{} of {} lost: {lost:?}",
+        lost.len(),
+        made.len()
+    );
+}
+
+/// Opens and locks are handed over as they are when the gate closes. One that
+/// was made later is not confirmed: the new owner may not know it.
+#[test]
+fn a_lock_after_the_gate_closed_is_not_confirmed() {
+    let r = Rig::new(2);
+    let mut c = r.client();
+    let id = establish_client(&mut c, b"c");
+    for close in [false, true] {
+        let i = close as usize;
+        let open = lock(&mut c, &r, id, i);
+        r.forget();
+        let mut ops = r.at(r.inos[i]);
+        ops.lock_new(id, WRITE_LT, 0, u64::MAX, &open, b"lock");
+        ops.read(0, LEN as u32);
+        r.net.set_delay(BucketOp::Get, Duration::from_millis(300));
+        c.send_raw(b"lock", 0, ops.finish());
+        std::thread::sleep(Duration::from_millis(150));
+        if close {
+            r.srv.shared.slot().close_gate();
+        }
+        let reply = c.receive();
+        assert_eq!(reply.is_none(), close, "{reply:?}");
+        r.net.heal();
+    }
 }
 
 /// What waits is counted for the operator.

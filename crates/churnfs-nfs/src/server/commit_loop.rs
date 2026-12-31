@@ -42,11 +42,13 @@ fn sync_cycle(weak: &Weak<VolumeSlot>, health: &Arc<StoreHealth>) -> bool {
         let Some(slot) = weak.upgrade() else {
             return false;
         };
-        let e = match background_commit(&slot) {
-            Ok(()) => return true,
-            Err(e) => e,
+        slot.commit_begins();
+        let result = background_commit(&slot);
+        let outage = matches!(&result, Err(e) if e.is_outage());
+        slot.commit_ended(outage);
+        let Err(e) = result else {
+            return true;
         };
-        let outage = e.is_outage();
         if matches!(e, FsError::Fenced) || (outage && slot.gone()) {
             // Another node has the volume: no later commit can succeed.
             if let Ok(f) = slot.fs.read() {
@@ -166,7 +168,9 @@ impl Session {
     ///
     /// While the store does not answer, this waits: the commit goes on, so
     /// the answer comes with the end of the outage. The client keeps its
-    /// lease meanwhile. If the wait has no purpose any more, `close` is set.
+    /// lease meanwhile; a commit that is only slow must not keep the leases
+    /// of clients that are gone. If the wait has no purpose any more, `close`
+    /// is set.
     pub(super) fn sync_open_txg(&mut self) -> Result<(), u32> {
         // Ticket and coordinator from the same Fs; never wait holding the Fs
         // lock.
@@ -206,8 +210,11 @@ impl Session {
                     return Err(NFS4ERR_DELAY);
                 }
                 Synced::NotYet => {
-                    let health = self.shared.state.health();
-                    hold.get_or_insert_with(|| health.hold());
+                    // A direct commit gets here only in an outage.
+                    if direct || self.slot().store_is_away() {
+                        let health = self.shared.state.health();
+                        hold.get_or_insert_with(|| health.hold());
+                    }
                     if self.nobody_waits() {
                         self.close = true;
                         return Err(NFS4ERR_DELAY);

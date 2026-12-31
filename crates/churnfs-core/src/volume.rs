@@ -124,4 +124,11 @@ pub trait VolumeSink: Send + Sync {
     fn gone(&self) -> bool {
         false
     }
+
+    /// Has a planned move begun, so that the next commit names a new owner, or
+    /// did the last one? The state it commits is final: a change made now
+    /// would be lost. Must not do I/O or wait.
+    fn moving(&self) -> bool {
+        false
+    }
 }

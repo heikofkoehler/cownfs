@@ -107,7 +107,6 @@ impl From<io::Error> for ReplaceError {
     }
 }
 
-/// The error of a call this store does not offer.
 /// `e` once more, for each key of a batch that failed as a whole.
 pub(crate) fn copy_error(e: &io::Error) -> io::Error {
     match is_outage(e) {
@@ -116,6 +115,7 @@ pub(crate) fn copy_error(e: &io::Error) -> io::Error {
     }
 }
 
+/// The error of a call this store does not offer.
 pub(crate) fn unsupported(method: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
