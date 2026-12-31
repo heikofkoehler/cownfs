@@ -70,6 +70,10 @@ pub type DirTree = BTree<DirKey, DirEnt, BlockArena<DirKey, DirEnt>, T_DIR>;
 pub type ExtentTree = BTree<ExtentKey, Extent, BlockArena<ExtentKey, Extent>, T_EXTENT>;
 pub type SnapTree = BTree<u64, SnapRecord, BlockArena<u64, SnapRecord>, T_SNAP>;
 
+/// Free blocks from which on space is short. More than one change of the trees
+/// can need, so that their height is looked up only below.
+const SHORT: u64 = 256;
+
 /// Tree roots captured at a commit point. Used as the base for
 /// incremental replication: `Fs::diff_roots` returns the blocks changed
 /// since these roots.
@@ -1531,9 +1535,6 @@ impl Fs {
     /// runs). The last free blocks are not for data: a write that runs out
     /// of space must still be able to change the trees, to clean up.
     fn alloc_data_block(&mut self, hint: Option<u64>) -> Result<u64, FsError> {
-        // More than the trees can need, so that their height is looked up
-        // only when space is short.
-        const SHORT: u64 = 256;
         let free = self.free_block_count();
         if free <= SHORT && free <= self.tree_reserve()? {
             return Err(FsError::NoSpace);
@@ -1553,9 +1554,33 @@ impl Fs {
     /// may allocate. Per level of the extent tree: 2 to insert the block, 2
     /// neighbours to remove what lies beyond the size, 1 to change the last
     /// block. Per level of the inode tree: 2 to insert. And 1 for each of
-    /// the inserts, for a new root.
+    /// the inserts, for a new root. A disk full of data must also still take
+    /// a change of names, not least the removal of a directory.
     fn tree_reserve(&self) -> Result<u64, FsError> {
-        Ok(5 * self.extents.height()? + 2 * self.inodes.height()? + 3)
+        let inodes = self.inodes.height()?;
+        let write = 5 * self.extents.height()? + 2 * inodes + 3;
+        Ok(write.max(Self::names_need(self.dirs.height()?, inodes)))
+    }
+
+    /// The most tree nodes that a create, mkdir, link, rmdir or rename may
+    /// allocate if it replaces nothing, in trees of these heights. An insert
+    /// takes 2 per level and 1 for a new root, a remove 2 per level less 1,
+    /// and storing an inode again 1 per level. A mkdir takes most, with three
+    /// entries, one new inode and one changed; a rename of a directory comes
+    /// next.
+    fn names_need(dirs: u64, inodes: u64) -> u64 {
+        3 * (2 * dirs + 1) + (2 * inodes + 1) + inodes
+    }
+
+    /// Refuse an operation on names before its first change if the space may
+    /// not last to its end. `need` gives the tree nodes it may allocate, from
+    /// the heights of the directory tree and of the inode tree.
+    fn check_space(&self, need: impl Fn(u64, u64) -> u64) -> Result<(), FsError> {
+        let free = self.free_block_count();
+        if free <= SHORT && free < need(self.dirs.height()?, self.inodes.height()?) {
+            return Err(FsError::NoSpace);
+        }
+        Ok(())
     }
 
     /// Free a data block. Deferred like metadata frees: the bitmap bit is
@@ -1707,9 +1732,9 @@ mod tests {
         remove_image(&path);
     }
 
-    /// An endless device for an object volume. It keeps no zero blocks.
+    /// An endless device. It keeps no zero blocks.
     #[derive(Default)]
-    struct MemDevice(Mutex<std::collections::HashMap<u64, crate::Block>>);
+    pub(super) struct MemDevice(Mutex<std::collections::HashMap<u64, crate::Block>>);
 
     impl BlockDevice for MemDevice {
         fn block_count(&self) -> u64 {
@@ -1721,9 +1746,11 @@ mod tests {
             Ok(())
         }
         fn write_block(&self, n: u64, buf: &crate::Block) -> io::Result<()> {
-            if buf.iter().any(|&b| b != 0) {
-                self.0.lock().unwrap().insert(n, *buf);
-            }
+            let mut blocks = self.0.lock().unwrap();
+            match buf.iter().any(|&b| b != 0) {
+                true => blocks.insert(n, *buf),
+                false => blocks.remove(&n),
+            };
             Ok(())
         }
         fn sync(&self) -> io::Result<()> {
@@ -1735,6 +1762,20 @@ mod tests {
     pub(super) fn test_volume(blocks: u64) -> Fs {
         let dev = Arc::new(MemDevice::default());
         Fs::format_volume(dev, Arc::new(NoSink), [1; 16], 512, blocks).unwrap()
+    }
+
+    /// Take free blocks until `free` are left.
+    pub(super) fn fill(fs: &Fs, free: u64) -> Vec<u64> {
+        let mut sh = fs.shared.lock().unwrap();
+        let n = sh.space.free_count() - free;
+        (0..n).map(|_| sh.space.alloc().unwrap().unwrap()).collect()
+    }
+
+    pub(super) fn give_back(fs: &Fs, blocks: Vec<u64>) {
+        let mut sh = fs.shared.lock().unwrap();
+        for b in blocks {
+            sh.space.release(b).unwrap();
+        }
     }
 
     struct NoSink;

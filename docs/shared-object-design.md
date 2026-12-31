@@ -432,11 +432,13 @@ or removes.
 2. **The NFS change attribute never takes a value twice.** Otherwise
    clients keep stale caches. The volume has one counter, and every
    inode that a change touches gets the next number. Each manifest
-   carries the next number to give out. An owner can crash after it gave
-   out numbers that no manifest knows, so its successor starts at
-   `max(counter + 2^30, clock in nanoseconds)`, and no owner gives out
-   more than 2^30 numbers beyond its last commit: then changes fail
-   until one lands.
+   carries the next number to give out. An operation stores the new
+   numbers before its first other change: if it stops halfway because the
+   volume is full, clients still see that something changed.
+   An owner can crash after it gave out numbers that no manifest knows,
+   so its successor starts at `max(counter + 2^30, clock in
+   nanoseconds)`, and no owner gives out more than 2^30 numbers beyond
+   its last commit: then changes fail until one lands.
    The clock per change does not work: two changes can fall in one tick,
    and it can be set back. A counter that continues from the last
    manifest does not either: it repeats the numbers lost in a crash. The
@@ -456,6 +458,10 @@ or removes.
    can end with `ENOSPC` after a part: the file is then shorter, but not
    as short as asked for. Each commit gives back what is gone, so a
    client that tries again gets further.
+   Create, link, rmdir and a rename that replaces no file need all their
+   tree nodes up front: `ENOSPC` means that nothing changed. A delete of
+   a file, or a rename over one, can still stop halfway (item 3.31 of
+   the [work items](federation-work-items.md)).
 
 5. **Whoever introduces an inode flag also keeps old builds from
    writing.** The commit that first sets a new flag also writes a

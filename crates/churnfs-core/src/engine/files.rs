@@ -821,7 +821,7 @@ impl Fs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::tests::test_fs;
+    use crate::engine::tests::{fill, give_back, test_fs};
     use crate::engine::MAX_FILE_SIZE;
 
     #[test]
@@ -943,20 +943,6 @@ mod tests {
         // The root directory and nothing else.
         assert_eq!(fs.quota_usage(0), 1);
         std::fs::remove_file(&path).unwrap();
-    }
-
-    /// Take free blocks until `free` are left.
-    fn fill(fs: &Fs, free: u64) -> Vec<u64> {
-        let mut sh = fs.shared.lock().unwrap();
-        let n = sh.space.free_count() - free;
-        (0..n).map(|_| sh.space.alloc().unwrap().unwrap()).collect()
-    }
-
-    fn give_back(fs: &Fs, blocks: Vec<u64>) {
-        let mut sh = fs.shared.lock().unwrap();
-        for b in blocks {
-            sh.space.release(b).unwrap();
-        }
     }
 
     /// A write that stops after `k` blocks because the disk is full: the
