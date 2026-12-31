@@ -219,16 +219,14 @@ at `/NAME` in the shared root.
 - **Split**: `churnfs-mkfs NEWVOL --split-from VOL --path DIR --junction NAME`
   copies `DIR` of a volume into a new volume at `/NAME`. It is a copy, so
   the two volumes share no segments.
-- **Node IDs**: `--node-id` is required, and must be a name that resolves to the
-  node's address, because the other nodes send clients there. A node whose own ID
-  does not resolve exits with status 1. If another process takes over its ID, a
-  node exits with status 3.
+- **Node IDs**: `--node-id` is required, and must be a name. It has to resolve
+  on every other node to an address that clients can reach, because the node
+  that refers a client looks it up. A node whose own ID does not resolve on
+  itself exits with status 1. If another process takes over its ID, a node exits
+  with status 3.
 - **Flags**: a cluster node refuses flags it does not support, such as
   `--snapshot-policy`, `--quota` and `--max-clients`, and exits with status 2.
   Give every node the same `--export` rules and limits.
-- **Names**: a referral names the owner by the address that its node id
-  resolves to on the node that refers the client. So every node id must resolve
-  on every other node, to an address that clients can reach.
 
 ```sh
 churnfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a

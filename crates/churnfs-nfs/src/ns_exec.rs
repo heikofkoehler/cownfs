@@ -876,7 +876,8 @@ mod tests {
         sessions: Mutex<HashMap<String, u64>>,
         /// The names that resolve.
         names: Mutex<HashMap<String, String>>,
-        /// The names at which the name service hangs.
+        /// The names at which the name service hangs. `n=a`: only look-ups
+        /// of `n` that will answer `a`.
         hung: Mutex<HashSet<String>>,
         freed: Condvar,
         /// Every name that was looked up.
@@ -920,9 +921,12 @@ mod tests {
             self.asked.lock().unwrap().push(node.into());
             // What the name service knew when it was asked.
             let found = self.names.lock().unwrap().get(node).cloned();
+            let found = found.unwrap_or_default();
             let hung = self.hung.lock().unwrap();
-            drop(self.freed.wait_while(hung, |h| h.contains(node)).unwrap());
-            found.unwrap_or_default()
+            let one = format!("{node}={found}");
+            let hangs = |h: &mut HashSet<String>| h.contains(node) || h.contains(&one);
+            drop(self.freed.wait_while(hung, hangs).unwrap());
+            found
         }
 
         fn asked(&self, node: &str) -> usize {
@@ -1011,6 +1015,10 @@ mod tests {
             settle(&owners);
             assert_eq!(w.asked("n2"), 1 + i);
         }
+        let start = Instant::now();
+        while w.notes.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let notes = w.notes.lock().unwrap().clone();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("10.0.0.2 stays in use"));
@@ -1081,6 +1089,9 @@ mod tests {
         assert_eq!(ask(&owners, "n2/a"), None);
         assert!(start.elapsed() < LOOKUP_WAIT / 2, "{:?}", start.elapsed());
         assert_eq!(w.asked("n2"), asked);
+        // The old one ends last.
+        w.hang(&["n2=10.0.0.2", "n3"]);
+        ask_until(&owners, "n2/a", "10.0.0.5");
         w.hang(&[]);
         settle(&owners);
         assert_eq!(ask(&owners, "n2/a").as_deref(), Some("10.0.0.5"));

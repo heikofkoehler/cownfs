@@ -111,7 +111,7 @@ From 3.2: a key that the reply to a batch delete leaves out is returned as delet
 
 ### 3.15 Junction table: read on change, indexed, stable cookie, extensible format (S)
 
-Linear scans and a DNS lookup per volume hurt from several hundred volumes. A listing can skip names.
+Linear scans hurt from several hundred volumes. A listing can skip names.
 
 nfs/ns_exec.rs, nfs/cluster.rs, object/namespace.rs. Maps by name and uuid, a stored number of 3 or more per junction as cookie. Decoders of the junction table, control log and heartbeat skip unknown optional fields. Do not extend this format for growth: V5.4 and V5.6 replace the table.
 
