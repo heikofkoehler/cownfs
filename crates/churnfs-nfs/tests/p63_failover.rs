@@ -161,6 +161,21 @@ fn failover_with_warm_state() {
     };
     assert!(promoted, "standby did not promote after primary loss");
 
+    // It commits like any primary: a FILE_SYNC write returns. Without the
+    // sync thread it waits without end.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut c = NfsClient::connect(&addr_s);
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, ino);
+        ops.write(0, 2, b"after-failover");
+        ops.commit();
+        c.check_ok(b"write", ops);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(20))
+        .expect("the promoted standby does not commit");
+
     // The client's pre-failover state should be warm: CLOSE the old open
     // with the primary-minted stateid. If the standby didn't have the
     // state, this would be NFS4ERR_EXPIRED.

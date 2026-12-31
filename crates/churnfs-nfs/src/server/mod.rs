@@ -391,14 +391,20 @@ impl Shared {
     /// it — split-brain protection), flips to writable, and enters a grace
     /// period so clients with unreplicated state can reclaim the tail.
     pub fn promote(&self) -> Result<(), String> {
+        let slot = self.slots.only().ok_or("promote: no volume is served")?;
+        slot.fs
+            .write()
+            .unwrap()
+            .promote()
+            .map_err(|e| format!("promote: image lock failed: {e:?}"))?;
+        // A read-only server has no sync thread, and without one a COMMIT
+        // waits without end and nothing written becomes durable.
+        if self
+            .read_only
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            let slot = self.slots.only().ok_or("promote: no volume is served")?;
-            let mut fs = slot.fs.write().unwrap();
-            fs.promote()
-                .map_err(|e| format!("promote: image lock failed: {e:?}"))?;
+            start_sync_thread(&slot);
         }
-        self.read_only
-            .store(false, std::sync::atomic::Ordering::Relaxed);
         // The unreplicated tail (if any) is reclaimed by clients.
         self.enter_grace_period();
         Ok(())
