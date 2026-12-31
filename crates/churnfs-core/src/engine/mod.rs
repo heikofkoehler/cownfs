@@ -27,6 +27,8 @@ mod check;
 mod commit;
 mod dirs;
 mod files;
+#[cfg(test)]
+mod full_disk;
 mod snapshots;
 
 pub use check::CheckReport;
@@ -74,7 +76,102 @@ pub type SnapTree = BTree<u64, SnapRecord, BlockArena<u64, SnapRecord>, T_SNAP>;
 
 /// Free blocks from which on space is short. More than one change of the trees
 /// can need, so that their height is looked up only below.
-const SHORT: u64 = 256;
+const SHORT: u64 = 1024;
+
+/// Levels of the four trees.
+#[derive(Clone, Copy)]
+struct Heights {
+    inodes: u64,
+    dirs: u64,
+    extents: u64,
+    snaps: u64,
+}
+
+/// A change that needs all its space before it begins, so that without space
+/// nothing changes (see [`Fs::check_space`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    /// Create, mkdir, link, or a rename that replaces nothing.
+    Names,
+    /// A symlink with a target of so many blocks.
+    Symlink(u64),
+    /// A rename that replaces a file or a directory.
+    RenameOver,
+    /// Write the file of all extended attributes again: its blocks now (None:
+    /// there is no such file) and then.
+    Xattrs(Option<u64>, u64),
+    SnapshotCreate,
+    // These only take away.
+    Unlink,
+    Rmdir,
+    /// Make a file smaller.
+    Truncate,
+    /// Any other change of an inode.
+    Setattr,
+    SnapshotDelete,
+}
+
+impl Change {
+    /// The most blocks it may allocate in trees of these heights. Per level,
+    /// an insert allocates 2 nodes, a removal of any size 2, and storing a
+    /// value again 1. An insert may need 1 for a new root; a removal copies
+    /// no neighbour of the root. What was stored once in this operation can
+    /// be stored again for nothing.
+    fn blocks(self, h: Heights) -> u64 {
+        let insert = |levels: u64| 2 * levels + 1;
+        let remove = |levels: u64| 2 * levels - 1;
+        // New blocks at one place of a file, which fill new nodes at least
+        // half.
+        let write = |blocks: u64| blocks + insert(h.extents) + 2 * blocks / T_EXTENT as u64;
+        match self {
+            // A mkdir takes most, with three entries, one new inode and one
+            // changed; a rename of a directory comes next.
+            Change::Names => 3 * insert(h.dirs) + insert(h.inodes) + h.inodes,
+            Change::Symlink(blocks) => Change::Names.blocks(h) + write(blocks),
+            // A directory goes with its two entries, a file with its extents.
+            Change::RenameOver => {
+                let more = (2 * remove(h.dirs)).max(remove(h.extents));
+                Change::Names.blocks(h) + more + 2 * h.inodes
+            }
+            Change::Xattrs(old, new) => {
+                let create = old.map_or(Change::Names.blocks(h), |_| 0);
+                create + h.inodes + remove(h.extents) + write(new)
+            }
+            Change::SnapshotCreate => insert(h.snaps),
+            // The directory's inode is stored, the other one removed.
+            Change::Unlink => remove(h.dirs) + remove(h.extents) + h.inodes + remove(h.inodes),
+            Change::Rmdir => 3 * remove(h.dirs) + h.inodes + remove(h.inodes),
+            // With a new last block.
+            Change::Truncate => h.inodes + remove(h.extents) + 1 + h.extents,
+            Change::Setattr => h.inodes,
+            Change::SnapshotDelete => remove(h.snaps),
+        }
+    }
+
+    /// The free blocks it must leave, so that a full disk can always be
+    /// emptied. Whatever adds something leaves enough to take something away;
+    /// that in turn leaves enough to delete a snapshot, the only way out once
+    /// snapshots hold everything. Counted for trees one level higher, since
+    /// this change may make them grow.
+    fn leaves(self, h: Heights) -> u64 {
+        let up = Heights {
+            inodes: h.inodes + 1,
+            dirs: h.dirs + 1,
+            extents: h.extents + 1,
+            snaps: h.snaps + 1,
+        };
+        let snapshot = Change::SnapshotDelete.blocks(up);
+        match self {
+            Change::SnapshotDelete => 0,
+            Change::Unlink | Change::Rmdir | Change::Truncate | Change::Setattr => snapshot,
+            Change::Xattrs(Some(old), new) if new <= old => snapshot,
+            _ => {
+                let most = [Change::Unlink, Change::Rmdir, Change::Truncate].map(|c| c.blocks(up));
+                snapshot + most.into_iter().max().unwrap_or(0)
+            }
+        }
+    }
+}
 
 /// Tree roots captured at a commit point. Used as the base for
 /// incremental replication: `Fs::diff_roots` returns the blocks changed
@@ -572,6 +669,9 @@ pub struct Fs {
     /// Counts changes to the state outside the trees (allocator, quota
     /// usage, xattrs). See [`Fs::change`].
     changes: u64,
+    /// Set once the change in progress has counted its space: `change_count`
+    /// at that time. See [`Fs::check_space`].
+    counted: Option<u64>,
     /// Set for good once a change failed halfway: the storage error.
     /// Nothing is staged or written after that.
     failed: Option<String>,
@@ -841,6 +941,7 @@ impl Fs {
             snaps_change,
             foreign_flags: std::sync::atomic::AtomicBool::new(false),
             changes: 0,
+            counted: None,
             failed: None,
             on_failed: None,
         }
@@ -1538,11 +1639,14 @@ impl Fs {
 
     /// Allocate a block for file data, preferring `hint` (for contiguous
     /// runs). The last free blocks are not for data: a write that runs out
-    /// of space must still be able to change the trees, to clean up.
+    /// of space must still be able to change the trees, to clean up. A change
+    /// that has counted its blocks may take them.
     fn alloc_data_block(&mut self, hint: Option<u64>) -> Result<u64, FsError> {
-        let free = self.free_block_count();
-        if free <= SHORT && free <= self.tree_reserve()? {
-            return Err(FsError::NoSpace);
+        if self.counted.is_none() {
+            let free = self.free_block_count();
+            if free <= SHORT && free <= self.tree_reserve()? {
+                return Err(FsError::NoSpace);
+            }
         }
         if let Some(hint) = hint {
             let taken = self.shared.lock().unwrap().space.alloc_at(hint);
@@ -1555,41 +1659,47 @@ impl Fs {
         self.alloc_block()
     }
 
+    fn heights(&self) -> Result<Heights, FsError> {
+        Ok(Heights {
+            inodes: self.inodes.height()?,
+            dirs: self.dirs.height()?,
+            extents: self.extents.height()?,
+            snaps: self.snaps.height()?,
+        })
+    }
+
     /// The tree nodes that one more data block and the clean-up of its write
     /// may allocate. Per level of the extent tree: 2 to insert the block, 2
-    /// neighbours to remove what lies beyond the size, 1 to change the last
-    /// block. Per level of the inode tree: 2 to insert. And 1 for each of
-    /// the inserts, for a new root. After that there must still be space for
+    /// to remove what lies beyond the size, 1 to change the last block. Per
+    /// level of the inode tree: 1 to store the inode. And 2 in case the
+    /// extent tree gets a new root. After that there must still be space for
     /// a change of names, without waiting for a commit.
     fn tree_reserve(&self) -> Result<u64, FsError> {
-        let inodes = self.inodes.height()?;
-        let write = 5 * self.extents.height()? + 2 * inodes + 3;
-        Ok(write + Self::names_need(self.dirs.height()?, inodes))
+        let h = self.heights()?;
+        let write = 5 * h.extents + h.inodes + 2;
+        Ok(write + Change::Names.blocks(h) + Change::Names.leaves(h))
     }
 
-    /// The free blocks that a create, mkdir, link or rename asks for if it
-    /// replaces nothing, in trees of these heights: the most tree nodes that
-    /// any of them may allocate. An insert takes 2 per level and 1 for a new
-    /// root, a remove 2 per level less 1, and storing an inode again 1 per
-    /// level. A mkdir takes most, with three entries, one new inode and one
-    /// changed; a rename of a directory comes next.
-    ///
-    /// Counted for trees one level higher than they are, and the same for
-    /// all: whoever adds a name must leave what an rmdir needs, also if a
-    /// tree has grown. Otherwise a disk full of names can stay full for good.
-    fn names_need(dirs: u64, inodes: u64) -> u64 {
-        let (dirs, inodes) = (dirs + 1, inodes + 1);
-        3 * (2 * dirs + 1) + (2 * inodes + 1) + inodes
-    }
-
-    /// Refuse an operation on names before its first change if the space may
-    /// not last to its end. `need` gives the tree nodes it may allocate, from
-    /// the heights of the directory tree and of the inode tree.
-    fn check_space(&self, need: impl Fn(u64, u64) -> u64) -> Result<(), FsError> {
-        let free = self.free_block_count();
-        if free <= SHORT && free < need(self.dirs.height()?, self.inodes.height()?) {
-            return Err(FsError::NoSpace);
+    /// Refuse a change before it begins if the space may not last to its
+    /// end. After this it cannot run out of space; if it still does, that is
+    /// a bug, and [`Fs::change`] treats it like a storage error. A step of a
+    /// change that was counted as a whole passes.
+    fn check_space(&mut self, change: Change) -> Result<(), FsError> {
+        if self.counted.is_some() {
+            return Ok(());
         }
+        let data = match change {
+            Change::Symlink(blocks) | Change::Xattrs(_, blocks) => blocks,
+            _ => 0,
+        };
+        let free = self.free_block_count();
+        if free <= SHORT + 2 * data {
+            let h = self.heights()?;
+            if free < change.blocks(h) + change.leaves(h) {
+                return Err(FsError::NoSpace);
+            }
+        }
+        self.counted = Some(self.change_count());
         Ok(())
     }
 

@@ -448,9 +448,9 @@ or removes.
 2. **The NFS change attribute never takes a value twice.** Otherwise
    clients keep stale caches. The volume has one counter, and every
    inode that a change touches gets the next number. Each manifest
-   carries the next number to give out. An operation stores the new
-   numbers before its first other change: if it stops halfway because the
-   volume is full, clients still see that something changed.
+   carries the next number to give out. A write that stops halfway
+   because the volume is full gives its file a new number too, if it
+   changed any of the old data.
    An owner can crash after it gave out numbers that no manifest knows,
    so its successor starts at `max(counter + 2^30, clock in
    nanoseconds)`, and no owner gives out more than 2^30 numbers beyond
@@ -470,16 +470,14 @@ or removes.
    as today. Space held only by snapshots or by garbage awaiting
    collection counts against the bucket, not against the volume's
    free space as clients see it.
-   Making a file smaller takes new tree nodes first. On a full volume it
-   can end with `ENOSPC` after a part: the file is then shorter, but not
-   as short as asked for. Each commit gives back what is gone, so a
-   client that tries again gets further.
-   Create, link, rmdir and a rename that replaces no file need all their
-   tree nodes up front: `ENOSPC` means that nothing changed. All but
-   rmdir ask for more than they need, so that an rmdir still fits after
-   them and a volume full of names can be emptied. A delete of
-   a file, or a rename over one, can still stop halfway (item 3.31 of
-   the [plan](plan-items.md)).
+   A delete takes space too, for new tree nodes: at most two per tree
+   level, however large the file is. Every change but a write of data
+   counts its blocks before it begins, so `ENOSPC` means that nothing
+   changed. (What a refused write put over old data stays.) A change must
+   also leave some blocks free: whatever adds something leaves enough for
+   a delete or truncate of any file, and those leave enough to delete a
+   snapshot. So a full volume can always be emptied. What a delete frees
+   comes back with the second commit after it.
 
 5. **Whoever introduces an inode flag also keeps old builds from
    writing.** The commit that first sets a new flag also writes a

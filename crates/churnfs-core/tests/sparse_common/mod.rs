@@ -86,9 +86,8 @@ pub fn huge_file_goes_quickly(mut fs: Fs, mut reopen: Reopen) {
     }
 }
 
-/// Extents are removed in steps of 1,024: files just around one and two
-/// steps, deleted and cut in the middle.
-pub fn steps_leave_nothing_behind(mut fs: Fs, mut reopen: Reopen) {
+/// Files of many extents, deleted and cut near the beginning.
+pub fn deletes_leave_nothing_behind(mut fs: Fs, mut reopen: Reopen) {
     let keep = fs.create(ROOT_INO, b"keep", 0o644, 0, 0).unwrap();
     for n in [1023, 1024, 1025, 2048, 2100] {
         let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();

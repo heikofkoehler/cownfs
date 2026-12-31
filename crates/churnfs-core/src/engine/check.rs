@@ -1,8 +1,8 @@
 //! Consistency check and the set of reachable blocks.
 
 use super::{
-    DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree, SnapTree,
-    KNOWN_INODE_FLAGS,
+    DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree, SnapTree, FTYPE_DIR,
+    KNOWN_INODE_FLAGS, ROOT_INO,
 };
 use crate::btree::NodeId;
 use crate::superblock;
@@ -176,10 +176,14 @@ impl Fs {
     /// Check the inodes of one tree against their `extents` (sorted): no
     /// block may lie beyond the size, where it would become visible when the
     /// file grows, and no change value may be one that the volume could issue
-    /// again. Adds inodes with unknown flags to `foreign`.
+    /// again. And against the names: an inode without one can never be
+    /// deleted, and a file must have as many as its `nlink` says. (That of a
+    /// directory is always 2.) Entries and extents must belong to an inode.
+    /// Adds inodes with unknown flags to `foreign`.
     fn check_inodes(
         &self,
         inodes: &InodeTree,
+        dirs: &DirTree,
         extents: &[(ExtentKey, Extent)],
         snapshot: Option<u64>,
         foreign: &mut std::collections::BTreeSet<u64>,
@@ -189,7 +193,39 @@ impl Fs {
             Err(FsError::Invalid(format!("{place}inode {ino}: {what}")))
         };
         let next_change = self.volume_kind().then(|| self.change_counter());
-        for (ino, inode) in inodes.to_sorted_vec()? {
+        let inodes = inodes.to_sorted_vec()?;
+        let exists = |ino| inodes.binary_search_by_key(&ino, |(i, _)| *i).is_ok();
+        let mut names: std::collections::HashMap<u64, u32> = Default::default();
+        for id in dirs.collect_blocks(dirs.root_id())? {
+            let node = dirs.get_node(id)?;
+            for (key, ent) in node.keys.iter().zip(&node.vals) {
+                for ino in [key.parent, ent.ino] {
+                    if !exists(ino) {
+                        let name = String::from_utf8_lossy(key.name_bytes());
+                        let what = format!("missing, but entry {name:?} of {}", key.parent);
+                        return bad(ino, format!("{what} needs it"));
+                    }
+                }
+                if !matches!(key.name_bytes(), b"." | b"..") {
+                    *names.entry(ent.ino).or_default() += 1;
+                }
+            }
+        }
+        for file in extents.chunk_by(|(a, _), (b, _)| a.ino == b.ino) {
+            let ino = file[0].0.ino;
+            if !exists(ino) {
+                return bad(ino, format!("missing, but has {} blocks", file.len()));
+            }
+        }
+        for (ino, inode) in inodes {
+            let named = names.get(&ino).copied().unwrap_or(0);
+            if named == 0 && ino != ROOT_INO {
+                return bad(ino, "has no name".into());
+            }
+            if inode.ftype != FTYPE_DIR && named != inode.nlink {
+                let what = format!("has {named} names, but its link count is {}", inode.nlink);
+                return bad(ino, what);
+            }
             if inode.flags & !KNOWN_INODE_FLAGS != 0 {
                 foreign.insert(ino);
             }
@@ -227,7 +263,8 @@ impl Fs {
     /// on load; key order and link resolvability are checked by the walk),
     /// then reconciles every reachable block against the active bitmap
     /// area: each reachable block must be marked allocated, and each
-    /// allocated non-reserved block must be reachable.
+    /// allocated non-reserved block must be reachable. See `check_inodes`
+    /// for the names and extents of the inodes.
     pub fn check(&self) -> Result<CheckReport, FsError> {
         use std::collections::HashSet;
 
@@ -250,7 +287,7 @@ impl Fs {
                 reachable.extend(ids.iter().map(|id| id.idx));
             }
             let extents = extents.to_sorted_vec()?;
-            self.check_inodes(&inodes, &extents, Some(snap_id), &mut foreign_inodes)?;
+            self.check_inodes(&inodes, &dirs, &extents, Some(snap_id), &mut foreign_inodes)?;
             for (_, ext) in extents {
                 // Shared with the live tree or other snapshots is normal.
                 for b in ext.blk..ext.blk + ext.len as u64 {
@@ -262,7 +299,13 @@ impl Fs {
 
         let mut data_blocks = 0u64;
         let extents = self.extents.to_sorted_vec()?;
-        self.check_inodes(&self.inodes, &extents, None, &mut foreign_inodes)?;
+        self.check_inodes(
+            &self.inodes,
+            &self.dirs,
+            &extents,
+            None,
+            &mut foreign_inodes,
+        )?;
         for (_, ext) in extents {
             for b in ext.blk..ext.blk + ext.len as u64 {
                 if !reachable.insert(b) {
@@ -302,6 +345,7 @@ impl Fs {
         // R3: blocks in the deferred-free queues are marked allocated but
         // intentionally unreachable (they'll be freed on the next commit).
         // Exclude them from the unreachable check.
+        let deferred: HashSet<u64> = sh.pending_free.iter().flatten().copied().collect();
         for b in 0..self.sb.block_count {
             if !sh
                 .bitmap()
@@ -311,9 +355,7 @@ impl Fs {
                 continue;
             }
             allocated_blocks += 1;
-            let in_q0 = sh.pending_free[0].contains(&b);
-            let in_q1 = sh.pending_free[1].contains(&b);
-            if b >= reserved && !reachable.contains(&b) && !in_q0 && !in_q1 {
+            if b >= reserved && !reachable.contains(&b) && !deferred.contains(&b) {
                 return Err(FsError::Invalid(format!(
                     "block {b} marked allocated but unreachable"
                 )));
@@ -411,8 +453,8 @@ impl Fs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::tests::test_fs;
-    use crate::engine::ROOT_INO;
+    use crate::engine::tests::{test_fs, test_volume};
+    use crate::engine::{DirEnt, DirKey, FTYPE_FILE};
     use crate::BLOCK_SIZE;
 
     /// The extent tree is a B-tree: internal nodes hold extents too, and
@@ -458,6 +500,61 @@ mod tests {
         // the T0-R3 test verifies no corruption.
         let _fs2 = Fs::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Inodes, names and extents that do not fit together.
+    #[test]
+    fn check_finds_what_has_no_inode_and_inodes_without_a_name() {
+        type Damage = fn(&mut Fs, u64);
+        let cases: [(&str, Damage); 6] = [
+            ("has no name", |fs, _| {
+                fs.dirs
+                    .remove(&DirKey::new(ROOT_INO, b"f").unwrap())
+                    .unwrap();
+            }),
+            ("has no name", |fs, _| {
+                fs.dirs
+                    .remove(&DirKey::new(ROOT_INO, b"d").unwrap())
+                    .unwrap();
+            }),
+            ("has 1 names, but its link count is 2", |fs, f| {
+                let mut inode = fs.getattr(f).unwrap();
+                inode.nlink = 2;
+                fs.inodes.replace(&f, inode).unwrap();
+            }),
+            ("missing, but entry \"f\" of 1 needs it", |fs, f| {
+                fs.inodes.remove(&f).unwrap();
+            }),
+            ("missing, but entry \"x\" of 99 needs it", |fs, f| {
+                let (ino, typ) = (f, FTYPE_FILE);
+                let key = DirKey::new(99, b"x").unwrap();
+                fs.dirs.insert(key, DirEnt { ino, typ }).unwrap();
+            }),
+            ("missing, but has 3 blocks", |fs, f| {
+                fs.dirs
+                    .remove(&DirKey::new(ROOT_INO, b"f").unwrap())
+                    .unwrap();
+                fs.inodes.remove(&f).unwrap();
+            }),
+        ];
+        for (what, damage) in cases {
+            for snapshot in [false, true] {
+                let mut fs = test_volume(1000);
+                let f = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+                fs.write(f, 0, &[1; 3 * BLOCK_SIZE]).unwrap();
+                fs.mkdir(ROOT_INO, b"d", 0o755, 0, 0).unwrap();
+                fs.setxattr(f, b"a", b"v").unwrap();
+                fs.check().unwrap();
+                damage(&mut fs, f);
+                if snapshot {
+                    // Snapshots are checked first.
+                    fs.snapshot_create(b"s").unwrap();
+                }
+                let e = fs.check().unwrap_err().to_string();
+                assert!(e.contains(what), "{what}: {e}");
+                assert_eq!(e.contains("snapshot 1: "), snapshot, "{e}");
+            }
+        }
     }
 
     #[test]

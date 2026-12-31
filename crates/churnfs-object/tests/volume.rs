@@ -325,8 +325,9 @@ fn logical_size_bounds_space() {
         assert!(written < 400 * 4096, "never ran out of space");
     };
     assert!(matches!(err, FsError::NoSpace), "{err:?}");
-    // A few blocks are kept back for the trees.
-    assert!(fs.free_block_count() < 40);
+    // A few blocks are kept back for the trees and for deletes.
+    let kept = fs.free_block_count();
+    assert!(kept < 50, "{kept}");
     fs.truncate(ino, 0).unwrap();
     commit(&mut fs).unwrap();
     fs.check().unwrap();

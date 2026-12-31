@@ -152,8 +152,8 @@ fn compaction_queued_between_attempts() {
     for off in (0..data.len()).step_by(CHUNK) {
         for ino in [a, b] {
             fs.write(ino, off as u64, &data[off..off + CHUNK]).unwrap();
-            fs.commit().unwrap();
         }
+        fs.commit().unwrap();
     }
     fs.unlink(ROOT_INO, b"a").unwrap();
     for _ in 0..12 {

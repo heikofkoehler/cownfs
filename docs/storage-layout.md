@@ -123,7 +123,7 @@ Inode 1 is the root directory. Inode numbers count up and are never used again.
 | Truncate to a shorter size | The extents behind the end go; the rest of the last block is filled with zeros in a new copy |
 | Symlink | An inode of type 3 whose file content is the target |
 | Hard links | Several directory entries with the same inode number, and the link count |
-| Extended attributes | One hidden file `.xattrs` in the root directory holds those of **all** files of the volume, and is rewritten whole at each change. Entry: inode number (8), name length (4), name, value length (4), value. Set with `churnfs-xattr`; it does not appear in listings |
+| Extended attributes | One hidden file `.xattrs` in the root directory holds those of **all** files of the volume, and is rewritten whole at each change. Those of a deleted file stay in it until then, and are skipped when it is read. Entry: inode number (8), name length (4), name, value length (4), value. Set with `churnfs-xattr`; it does not appear in listings |
 
 ### Checksums
 
@@ -463,7 +463,7 @@ restored image has the same block numbers.
 | Snapshot name | 1 to 64 bytes | |
 | Extended attribute | name 1 to 255 bytes, value 65,536 bytes | |
 | One NFS read or write | 1 MiB | announced to the client |
-| Image size | at least 71 blocks (284 KiB), a multiple of 4 KiB | default of `churnfs-mkfs`: 1 GiB |
+| Image size | at least 1 MiB, a multiple of 4 KiB | checked by `churnfs-mkfs`, also for the logical size of a volume; its default is 1 GiB |
 | Block numbers of an object volume | 2⁵⁰ | they are never used again, so this limits what is written over its whole life |
 | Volume, node name | 1 to 64 of `A–Z a–z 0–9 . _ -` | not `.` or `..` |
 | Data not yet committed | 256 MiB per volume | writers wait above it |

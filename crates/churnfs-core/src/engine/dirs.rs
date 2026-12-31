@@ -1,8 +1,10 @@
 //! Names: lookup, create, link, unlink, rename and readdir.
 
 use super::{
-    DirEnt, DirKey, Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO, XATTR_FILE,
+    Change, DirEnt, DirKey, Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO,
+    XATTR_FILE,
 };
+use crate::BLOCK_SIZE;
 
 impl Fs {
     /// Create the root directory (inode, `.` and `..`) of a fresh
@@ -74,7 +76,7 @@ impl Fs {
         }
         // Quota: a new inode charges 1 block.
         self.check_quota(uid, 1)?;
-        self.check_space(Self::names_need)?;
+        self.check_space(Change::Names)?;
         let ino = self.next_inode;
         self.next_inode += 1;
         let now = self.now();
@@ -188,6 +190,8 @@ impl Fs {
             return Err(FsError::AlreadyExists);
         }
         self.check_quota(uid, Self::blocks_for_size(target.len() as u64))?;
+        // The same goes for the space.
+        self.check_space(Change::Symlink(target.len().div_ceil(BLOCK_SIZE) as u64))?;
         let ino = self.mknode(parent, name, FTYPE_SYMLINK, 0o777, uid, gid)?;
         self.write_raw(ino, 0, target)?;
         Ok(ino)
@@ -217,6 +221,7 @@ impl Fs {
         let mut p = self.getattr_mut(parent)?;
         let mut inode = self.getattr_mut(ent.ino)?;
         self.ensure_pinned()?;
+        self.check_space(Change::Unlink)?;
         let now = self.now();
         self.touch(ent.ino, &mut inode, now)?;
         self.touch_dir(parent, &mut p, now)?;
@@ -239,7 +244,7 @@ impl Fs {
             return Err(FsError::AlreadyExists);
         }
         let mut p = self.getattr_mut(parent)?;
-        self.check_space(Self::names_need)?;
+        self.check_space(Change::Names)?;
         let now = self.now();
         self.touch(target, &mut inode, now)?;
         self.touch_dir(parent, &mut p, now)?;
@@ -275,7 +280,7 @@ impl Fs {
         }
         let mut p = self.getattr_mut(parent)?;
         let mut victim = self.getattr_mut(ent.ino)?;
-        self.check_space(|dirs, inodes| 3 * (2 * dirs - 1) + 3 * inodes - 1)?;
+        self.check_space(Change::Rmdir)?;
         let now = self.now();
         self.touch(ent.ino, &mut victim, now)?;
         self.touch_dir(parent, &mut p, now)?;
@@ -304,20 +309,9 @@ impl Fs {
         self.inodes.remove(&ino)?;
         self.readahead.lock().unwrap().remove(ino);
         self.sub_usage(uid, blocks);
-        // Drop xattrs.
-        let names: Vec<Vec<u8>> = self
-            .xattrs
-            .keys()
-            .filter(|(i, _)| *i == ino)
-            .map(|(_, n)| n.clone())
-            .collect();
-        if !names.is_empty() {
-            self.changes += 1;
-            for n in names {
-                self.xattrs.remove(&(ino, n));
-            }
-            self.persist_xattrs()?;
-        }
+        // Their file still has its extended attributes. Loading skips them,
+        // and the next change of an attribute writes it without them.
+        self.xattrs.retain(|(i, _), _| *i != ino);
         Ok(())
     }
 
@@ -365,12 +359,9 @@ impl Fs {
                 self.ensure_pinned()?;
             }
         }
-        // A replaced directory goes with its two entries and its inode. A
-        // replaced file is not counted: its blocks may take any number.
-        let over_dir = matches!(&victim, Some((_, v)) if v.ftype == FTYPE_DIR);
-        self.check_space(|dirs, inodes| {
-            let more = if over_dir { 4 * dirs + 2 * inodes } else { 0 };
-            Self::names_need(dirs, inodes) + more
+        self.check_space(match victim {
+            Some(_) => Change::RenameOver,
+            None => Change::Names,
         })?;
         let now = self.now();
         if let Some((ino, inode)) = &mut victim {
@@ -382,7 +373,7 @@ impl Fs {
         }
         self.touch_dir(dp, &mut to, now)?;
         if let Some((ino, inode)) = victim {
-            if over_dir {
+            if inode.ftype == FTYPE_DIR {
                 self.dirs.remove(&DirKey::new(ino, b".")?)?;
                 self.dirs.remove(&DirKey::new(ino, b"..")?)?;
                 // T2: release the victim dir's quota (rmdir does this;
@@ -390,7 +381,6 @@ impl Fs {
                 self.sub_usage(inode.uid, Self::blocks_for_size(inode.size));
                 self.inodes.remove(&ino)?;
             } else {
-                self.dirs.remove(&dkey)?;
                 self.drop_link(ino, inode)?;
             }
         }
@@ -409,8 +399,8 @@ impl Fs {
         self.inodes.replace(&ent.ino, moved)?;
         if ent.typ == FTYPE_DIR {
             // Re-point ".." at the new parent.
-            self.dirs.insert(
-                DirKey::new(ent.ino, b"..")?,
+            self.dirs.replace(
+                &DirKey::new(ent.ino, b"..")?,
                 DirEnt {
                     ino: dp,
                     typ: FTYPE_DIR,
@@ -641,23 +631,23 @@ mod tests {
 
     type Op = fn(&mut Fs, &Names) -> Result<(), FsError>;
 
-    /// Changes of names, and if without space they must change nothing.
+    /// Changes of names.
     #[rustfmt::skip]
-    const OPS: [(&str, bool, Op); 14] = [
-        ("create", true, |fs, n| fs.create(n.a, b"new", 0o644, 0, 0).map(drop)),
-        ("mkdir", true, |fs, n| fs.mkdir(n.a, b"new", 0o755, 0, 0).map(drop)),
-        ("symlink", false, |fs, n| fs.symlink(n.a, b"new", b"target", 0, 0).map(drop)),
-        ("link", true, |fs, n| fs.link(n.inos[2], n.b, b"new")),
-        ("unlink", false, |fs, n| fs.unlink(n.a, b"f")),
-        ("unlink one of two", false, |fs, n| fs.unlink(n.a, b"two")),
-        ("rmdir", true, |fs, n| fs.rmdir(n.a, b"empty")),
-        ("rename", true, |fs, n| fs.rename(n.a, b"f", n.a, b"new")),
-        ("move", true, |fs, n| fs.rename(n.a, b"f", n.b, b"new")),
-        ("move a directory", true, |fs, n| fs.rename(n.a, b"d", n.b, b"new")),
-        ("rename over a file", false, |fs, n| fs.rename(n.a, b"f", n.b, b"over")),
-        ("rename over one of two", false, |fs, n| fs.rename(n.a, b"f", n.b, b"two")),
-        ("rename over itself", false, |fs, n| fs.rename(n.a, b"two", n.b, b"two")),
-        ("rename over a directory", true, |fs, n| fs.rename(n.a, b"d", n.b, b"empty")),
+    const OPS: [(&str, Op); 14] = [
+        ("create", |fs, n| fs.create(n.a, b"new", 0o644, 0, 0).map(drop)),
+        ("mkdir", |fs, n| fs.mkdir(n.a, b"new", 0o755, 0, 0).map(drop)),
+        ("symlink", |fs, n| fs.symlink(n.a, b"new", b"target", 0, 0).map(drop)),
+        ("link", |fs, n| fs.link(n.inos[2], n.b, b"new")),
+        ("unlink", |fs, n| fs.unlink(n.a, b"f")),
+        ("unlink one of two", |fs, n| fs.unlink(n.a, b"two")),
+        ("rmdir", |fs, n| fs.rmdir(n.a, b"empty")),
+        ("rename", |fs, n| fs.rename(n.a, b"f", n.a, b"new")),
+        ("move", |fs, n| fs.rename(n.a, b"f", n.b, b"new")),
+        ("move a directory", |fs, n| fs.rename(n.a, b"d", n.b, b"new")),
+        ("rename over a file", |fs, n| fs.rename(n.a, b"f", n.b, b"over")),
+        ("rename over one of two", |fs, n| fs.rename(n.a, b"f", n.b, b"two")),
+        ("rename over itself", |fs, n| fs.rename(n.a, b"two", n.b, b"two")),
+        ("rename over a directory", |fs, n| fs.rename(n.a, b"d", n.b, b"empty")),
     ];
 
     /// Each operation with 0 to `most` free blocks, in trees with `files`
@@ -673,7 +663,7 @@ mod tests {
             fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
         }
         let mut round = 0;
-        for (name, whole, op) in OPS {
+        for (name, op) in OPS {
             let mut want = None;
             let mut refused = 0;
             // The first try has all the space.
@@ -714,10 +704,8 @@ mod tests {
                     }
                     Err(FsError::NoSpace) => {
                         refused += 1;
-                        if whole {
-                            let after: Vec<_> = n.inos.iter().map(|&i| seen(&fs, i)).collect();
-                            assert_eq!(after, before, "{ctx}: half done");
-                        }
+                        let after: Vec<_> = n.inos.iter().map(|&i| seen(&fs, i)).collect();
+                        assert_eq!(after, before, "{ctx}: half done");
                     }
                     Err(e) => panic!("{ctx}: {e}"),
                 }
@@ -739,20 +727,20 @@ mod tests {
     }
 
     /// When the disk is full, what a client may still have in its cache
-    /// must be right: whatever changed has a new change value. And most
-    /// operations change all or nothing.
+    /// must be right: whatever changed has a new change value. And every
+    /// operation changes all or nothing.
     #[test]
     fn without_space_no_change_goes_unseen() {
         for case in 0..8 {
             let (volume, snapshot, committed) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
-            sweep_free_blocks(volume, snapshot, committed, 3 * T_INODE, 64);
+            sweep_free_blocks(volume, snapshot, committed, 3 * T_INODE, 100);
         }
     }
 
     #[test]
     fn without_space_no_change_goes_unseen_in_large_trees() {
         for volume in [false, true] {
-            sweep_free_blocks(volume, false, true, 40 * T_DIR * T_DIR, 80);
+            sweep_free_blocks(volume, false, true, 40 * T_DIR * T_DIR, 120);
         }
     }
 
@@ -760,12 +748,10 @@ mod tests {
     /// for a commit.
     #[test]
     fn a_disk_full_of_data_still_takes_names() {
-        // The target of a symlink is data. An operation that replaces
-        // something may need more.
-        let not = |name: &str| name == "symlink" || name.contains("over");
-        let ops: Vec<_> = OPS.iter().filter(|(name, ..)| !not(name)).collect();
+        // An operation that replaces something may need more.
+        let ops: Vec<_> = OPS.iter().filter(|(n, _)| !n.contains("over")).collect();
         for (volume, files) in [(false, 9), (true, 9), (false, 1960), (true, 1960)] {
-            for (name, _, op) in &ops {
+            for (name, op) in &ops {
                 let mut fs = in_memory(volume, 3000);
                 let a = fs.mkdir(ROOT_INO, b"a", 0o755, 0, 0).unwrap();
                 let b = fs.mkdir(ROOT_INO, b"b", 0o755, 0, 0).unwrap();
@@ -860,9 +846,9 @@ mod tests {
     /// stay full for good.
     #[test]
     fn a_disk_full_of_names_can_be_emptied() {
-        // Sizes that fail if a rename (the first two) or a link (the others)
-        // asks for just what it needs.
-        for (volume, blocks) in [(true, 169), (false, 176), (true, 172), (false, 180)] {
+        // It depends on the last few blocks, so try sizes in a row.
+        for blocks in 165..185 {
+            let volume = blocks % 2 != 0;
             let left = fill_with_names_and_empty(volume, blocks);
             assert_eq!(left, 0, "volume {volume}, {blocks} blocks");
         }

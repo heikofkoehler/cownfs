@@ -61,9 +61,9 @@ fn huge_file_goes_quickly() {
 }
 
 #[test]
-fn steps_leave_nothing_behind() {
+fn deletes_leave_nothing_behind() {
     let (_, fs, reopen) = image(16384);
-    common::steps_leave_nothing_behind(fs, reopen);
+    common::deletes_leave_nothing_behind(fs, reopen);
 }
 
 #[test]
