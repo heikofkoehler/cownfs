@@ -1,25 +1,66 @@
-# ChurnFS
+<p align="center">
+  <a href="https://heikofkoehler.github.io/churnfs/"><img src="site/churny.svg" width="200" height="200" alt="Churny, the ChurnFS mascot: a smiling butter churn"></a>
+</p>
 
-*Freshly churned snapshots.*
+<h1 align="center">ChurnFS</h1>
 
-A from-scratch userspace copy-on-write filesystem in the spirit of ZFS and Btrfs,
-written in Rust and exported directly over NFSv4.0. One self-contained server
-binary, mountable from any operating system with a standard NFS client — no
-kernel modules, no FUSE, no NFS-Ganesha. (Formerly CowNFS — renamed 2026-12-30;
-copy-on-write block churn meets the butter churn.)
+<p align="center"><strong>Millions of volumes, one namespace.</strong></p>
 
-**Status: working prototype, not production.**
+ChurnFS is being built to hold millions of NFS volumes, and one day billions, in
+a single directory tree, and to snapshot or branch any of them in under a
+second. The data sits in an S3 bucket, and you mount it with the NFS client you
+already have.
+
+Give everything its own volume: one per user, per project, per build. Each is a
+complete copy-on-write filesystem with its own snapshots, commits and owner, in
+the spirit of ZFS and Btrfs. The server is one binary, written from scratch in
+Rust and speaking NFSv4.0: no kernel module, no FUSE, no NFS-Ganesha. For a
+single server, a volume can also live in a local image file.
+
+**Status: working prototype, for test data only.** The large numbers are the
+goal, not a measurement:
+
+| | Goal | Today |
+|---|---|---|
+| Volumes | Millions, then billions, in one namespace | One volume per node |
+| Namespace | Every volume reachable from any node | Works, with one level of names under the root |
+| Snapshots | Under a second for any volume | They work, but creating one takes longer the more data the volume holds. Not available in a cluster yet |
+| Branches | Under a second, sharing unchanged blocks | Not built. You can split a directory into a new volume, which copies its data |
+
+[Website](https://heikofkoehler.github.io/churnfs/) ·
+[Quick start](#quick-start) ·
+[Architecture](docs/architecture.md) ·
+[Known gaps](#known-gaps)
+
+Formerly CowNFS, renamed on 2026-12-30:
+[upgrading](#upgrading-from-cownfs).
 
 ---
 
 ## Architecture
 
-One server binary holds an NFSv4.0 server on top of a copy-on-write engine. A
-volume lives in an image file or in an S3-compatible bucket. A cluster of
-servers can present many volumes in one bucket as a single global namespace.
+**Today.** One server binary holds an NFSv4.0 server on top of a copy-on-write
+engine. A volume lives in an image file or in an S3-compatible bucket. A cluster
+of servers presents the volumes of one bucket as a single global namespace. Each
+node owns at most one volume, and every node reads the list of all volumes, so
+this does not reach millions.
 
-How the parts work together, with diagrams:
-[docs/architecture.md](docs/architecture.md).
+**Next.** The design for that is accepted, but none of it is built yet:
+
+- **Volumes open on demand.** A node serves thousands of volumes and closes the
+  ones nobody uses. A closed volume is only objects in the bucket and causes no
+  requests.
+- **The namespace is made of volumes.** A volume appears as a directory entry in
+  another volume, at any depth, instead of in one table that every node reads.
+- **One lease per node** replaces the ownership check per volume, and the node
+  that is asked for a free volume opens it.
+- **Snapshots take one commit**, whatever the size of the volume. **A branch** is
+  a new volume that starts from a snapshot and shares its segments.
+
+How the parts work together today, with diagrams:
+[docs/architecture.md](docs/architecture.md). The design for millions of volumes:
+[docs/volume-scale-design.md](docs/volume-scale-design.md). The order of work:
+[docs/federation-readiness-plan.md](docs/federation-readiness-plan.md).
 
 ---
 
@@ -449,4 +490,6 @@ Release build on a virtual disk, file backend
 
 ## License
 
-[MIT](LICENSE)
+[Apache License 2.0](LICENSE)
+
+Copyright 2026 Heiko Koehler
