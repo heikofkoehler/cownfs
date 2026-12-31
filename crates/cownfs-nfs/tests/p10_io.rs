@@ -161,6 +161,7 @@ fn rename_over_existing_file() {
 
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
+    ops.savefh();
     ops.rename(b"f1", b"f2");
     c.check_ok(b"rename-over", ops);
 
