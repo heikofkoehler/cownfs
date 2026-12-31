@@ -8,9 +8,12 @@
 //!   refused create count: a store bills and delays them too.
 //! - A listing counts one request per 1,000 keys it returns, and at least
 //!   one: the pages S3 would need.
-//! - `bytes_up` is the data given to `put` and `put_create`, `bytes_down`
-//!   the data returned by `get` and `get_range`, and for a listing the
-//!   length of its keys. HTTP headers, new connections and requests the S3
+//! - A batch delete counts one request per 1,000 keys, for the kind and
+//!   volume of the first of them.
+//! - The calls that also return an ETag count as the plain ones.
+//! - `bytes_up` is the data of every kind of PUT, `bytes_down` the data
+//!   returned by every kind of GET, and for a listing the length of its
+//!   keys. HTTP headers, new connections and requests the S3
 //!   client repeats on its own are not in it.
 //! - Only calls to the store are seen. Logs kept in etcd are not.
 
@@ -20,9 +23,11 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use churnfs_object::{Bucket, CreateError, FaultBucket, MemObjectStore};
+use churnfs_object::{
+    Bucket, CreateError, ETag, FaultBucket, Fetched, MemObjectStore, ObjectMeta, ReplaceError,
+};
 
-/// Keys per page of an S3 listing.
+/// Keys per page of an S3 listing, and per batch delete.
 const PAGE: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -33,6 +38,9 @@ pub enum Op {
     GetRange,
     List,
     Delete,
+    Head,
+    PutIfMatch,
+    DeleteMany,
 }
 
 /// What an object is, by its key (churnfs_object::keys).
@@ -230,6 +238,11 @@ impl CountingBucket {
         &self.inner
     }
 
+    fn record_list<'a>(&self, dir: &str, keys: impl ExactSizeIterator<Item = &'a String>) {
+        let pages = keys.len().div_ceil(PAGE).max(1);
+        self.record(Op::List, dir, pages, 0, keys.map(|k| k.len()).sum());
+    }
+
     fn record(&self, op: Op, key: &str, requests: usize, up: usize, down: usize) {
         let t = Tally {
             requests: requests as u64,
@@ -264,9 +277,7 @@ impl Bucket for CountingBucket {
 
     fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
         let r = self.inner.list_after(dir, after);
-        let keys = r.as_deref().unwrap_or_default();
-        let bytes = keys.iter().map(|k| k.len()).sum();
-        self.record(Op::List, dir, keys.len().div_ceil(PAGE).max(1), 0, bytes);
+        self.record_list(dir, r.as_deref().unwrap_or_default().iter());
         r
     }
 
@@ -278,5 +289,53 @@ impl Bucket for CountingBucket {
     fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
         self.record(Op::Put, key, 1, data.len(), 0);
         self.inner.put(key, data)
+    }
+
+    fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
+        self.record(Op::Head, key, 1, 0, 0);
+        self.inner.head(key)
+    }
+
+    fn list_meta(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<(String, ObjectMeta)>> {
+        let r = self.inner.list_meta(dir, after);
+        self.record_list(dir, r.as_deref().unwrap_or_default().iter().map(|(k, _)| k));
+        r
+    }
+
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
+        let r = self.inner.get_if_changed(key, known);
+        let down = match &r {
+            Ok(Fetched::Object { data, .. }) => data.len(),
+            _ => 0,
+        };
+        self.record(Op::Get, key, 1, 0, down);
+        r
+    }
+
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
+        self.record(Op::PutCreate, key, 1, data.len(), 0);
+        self.inner.put_create_etag(key, data)
+    }
+
+    fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
+        self.record(Op::Put, key, 1, data.len(), 0);
+        self.inner.put_etag(key, data)
+    }
+
+    fn put_if_match(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        expected: &ETag,
+    ) -> Result<ETag, ReplaceError> {
+        self.record(Op::PutIfMatch, key, 1, data.len(), 0);
+        self.inner.put_if_match(key, data, expected)
+    }
+
+    fn delete_many(&self, keys: &[String]) -> Vec<io::Result<()>> {
+        for batch in keys.chunks(PAGE) {
+            self.record(Op::DeleteMany, &batch[0], 1, 0, 0);
+        }
+        self.inner.delete_many(keys)
     }
 }

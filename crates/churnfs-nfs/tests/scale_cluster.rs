@@ -398,6 +398,21 @@ fn the_counter_counts() {
     b.get("c/cluster/nodes/n0001").unwrap_err();
     b.list_after(&vol.manifest_dir(), None).unwrap_err();
 
+    // The calls with ETags, and a batch delete of 2,001 keys.
+    let c = cluster.node("c");
+    let pin = vol.pin("c").unwrap();
+    let v1 = c.put_create_etag(&pin, vec![1; 3]).unwrap();
+    let v2 = c.put_if_match(&pin, vec![2; 4], &v1).unwrap();
+    c.put_if_match(&pin, vec![3; 4], &v1).unwrap_err();
+    c.put_etag(&pin, vec![4; 5]).unwrap();
+    let new = c.head(&pin).unwrap().unwrap().etag;
+    c.get_if_changed(&pin, Some(&v2)).unwrap();
+    c.get_if_changed(&pin, Some(&new)).unwrap();
+    assert_eq!(c.list_meta("c/cluster/nodes", None).unwrap().len(), 2500);
+    let segs: Vec<String> = (0..2001).map(|i| vol.segment(1, i)).collect();
+    assert_eq!(c.delete_many(&segs).len(), 2001);
+    assert!(c.delete_many(&[]).is_empty());
+
     let got: Vec<_> = counts
         .snapshot()
         .into_iter()
@@ -424,6 +439,14 @@ fn the_counter_counts() {
         // 2,500 keys of 21 bytes in 3 pages.
         row("b", Op::List, Kind::Heartbeat, None, (3, 0, 2500 * 21)),
         row("b", Op::List, Kind::Manifest, x, (1, 0, 0)),
+        row("c", Op::PutCreate, Kind::Pins, x, (1, 3, 0)),
+        row("c", Op::Put, Kind::Pins, x, (1, 5, 0)),
+        // The second is answered "unchanged".
+        row("c", Op::Get, Kind::Pins, x, (2, 0, 5)),
+        row("c", Op::List, Kind::Heartbeat, None, (3, 0, 2500 * 21)),
+        row("c", Op::Head, Kind::Pins, x, (1, 0, 0)),
+        row("c", Op::PutIfMatch, Kind::Pins, x, (2, 8, 0)),
+        row("c", Op::DeleteMany, Kind::Segment, x, (3, 0, 0)),
     ];
     assert_eq!(got, want, "\n{}", counts.table());
     assert_eq!(counts.per_node()["b"].requests, 7);
@@ -485,6 +508,9 @@ fn virtual_time_is_not_more_than_real_time() {
             BucketOp::GetRange,
             BucketOp::List,
             BucketOp::Delete,
+            BucketOp::Head,
+            BucketOp::PutIfMatch,
+            BucketOp::DeleteMany,
         ] {
             n.bucket.faults().set_delay(op, delay);
         }
