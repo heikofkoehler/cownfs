@@ -131,7 +131,7 @@ struct Address {
     noted: Option<Instant>,
 }
 
-/// How long an address is used before it is looked up again.
+/// How long an address is used before a request has it looked up again.
 const ADDRESS_FRESH: Duration = Duration::from_secs(60);
 
 /// How long a request waits for look-ups that have just been started.
@@ -215,7 +215,13 @@ impl Owners {
         }
         let owner = owner??;
         self.start_address(&mut state, &owner);
-        if let Some(since) = state.address(&owner).and_then(|a| a.running) {
+        let known = state.address(&owner)?;
+        if known.address.is_some() {
+            // Good for this session. If it is being looked up again, the next
+            // requests get the new one.
+            return known.address.clone();
+        }
+        if let Some(since) = known.running {
             // The same for a name service that hangs.
             until = until.min(since + LOOKUP_WAIT);
             state = self.wait(state, until, |s| {
@@ -923,6 +929,15 @@ mod tests {
             let asked = self.asked.lock().unwrap();
             asked.iter().filter(|n| *n == node).count()
         }
+
+        /// Wait until `node` was looked up `n` times, and no more often.
+        fn wait_asked(&self, node: &str, n: usize) {
+            let start = Instant::now();
+            while self.asked(node) < n && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(self.asked(node), n);
+        }
     }
 
     fn ask(owners: &Arc<Owners>, volume: &str) -> Option<String> {
@@ -941,6 +956,13 @@ mod tests {
         let start = Instant::now();
         while ask(owners, volume).as_deref() != Some(want) {
             assert!(start.elapsed() < Duration::from_secs(10), "never {want}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Wait until no address is being looked up.
+    fn settle(owners: &Owners) {
+        while owners.state.lock().unwrap().resolving > 0 {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -986,6 +1008,7 @@ mod tests {
         for i in 1..=2 {
             expire(&owners);
             assert_eq!(ask(&owners, "n2/a").as_deref(), Some("10.0.0.2"));
+            settle(&owners);
             assert_eq!(w.asked("n2"), 1 + i);
         }
         let notes = w.notes.lock().unwrap().clone();
@@ -994,7 +1017,7 @@ mod tests {
         // It has moved, and the name works again.
         w.name("n2", "10.0.0.3");
         expire(&owners);
-        assert_eq!(ask(&owners, "n2/a").as_deref(), Some("10.0.0.3"));
+        ask_until(&owners, "n2/a", "10.0.0.3");
 
         // The node starts again elsewhere: looked up at once.
         w.name("n2", "10.0.0.4");
@@ -1031,15 +1054,15 @@ mod tests {
         assert!(start.elapsed() < LOOKUP_WAIT, "{:?}", start.elapsed());
         assert_eq!(w.asked("n2"), 1);
 
-        // A known address stays in use while its repeat hangs.
+        // A known address stays in use while its repeat hangs, and nobody
+        // waits.
         expire(&owners);
-        assert_eq!(ask(&owners, "n3/a").as_deref(), Some("10.0.0.3"));
         let start = Instant::now();
         for v in ["n3/a", "n3/b", "n3/c"] {
             assert_eq!(ask(&owners, v).as_deref(), Some("10.0.0.3"));
         }
         assert!(start.elapsed() < LOOKUP_WAIT / 2, "{:?}", start.elapsed());
-        assert_eq!(w.asked("n3"), 2);
+        w.wait_asked("n3", 2);
 
         // n2 starts again while a look-up hangs. The one for its new session
         // does not wait for it, and the answer of the old one does not count.
@@ -1048,7 +1071,9 @@ mod tests {
         ask_until(&owners, "n2/a", "10.0.0.2");
         w.hang(&["n2", "n3"]);
         expire(&owners);
+        let asked = w.asked("n2");
         assert_eq!(ask(&owners, "n2/a").as_deref(), Some("10.0.0.2"));
+        w.wait_asked("n2", asked + 1);
         w.name("n2", "10.0.0.5");
         w.start("n2", 2);
         assert_eq!(ask(&owners, "n2/a"), None);
@@ -1057,9 +1082,7 @@ mod tests {
         assert!(start.elapsed() < LOOKUP_WAIT / 2, "{:?}", start.elapsed());
         assert_eq!(w.asked("n2"), asked);
         w.hang(&[]);
-        while owners.state.lock().unwrap().resolving > 0 {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        settle(&owners);
         assert_eq!(ask(&owners, "n2/a").as_deref(), Some("10.0.0.5"));
         assert_eq!(owners.state.lock().unwrap().running, 0);
     }
