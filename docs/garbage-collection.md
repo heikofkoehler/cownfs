@@ -1,21 +1,21 @@
-# Garbage Collection and Space Reclamation in cownfs
+# Garbage Collection and Space Reclamation in churnfs
 
 **Status:** Design and Implementation Complete (P0–P7, P25)  
-**Modules:** `crates/cownfs-core/src/engine.rs`, `crates/cownfs-core/src/store.rs`, `crates/cownfs-core/src/bitmap.rs`
+**Modules:** `crates/churnfs-core/src/engine.rs`, `crates/churnfs-core/src/store.rs`, `crates/churnfs-core/src/bitmap.rs`
 
 ---
 
 ## 1. Overview
 
-In an in-place filesystem (e.g., ext4, XFS), modifying an existing file overwrites blocks at fixed logical addresses. In a pure copy-on-write (CoW) filesystem like `cownfs`, live blocks are never overwritten. Every metadata update or file write allocates newly assigned 4 KiB physical blocks.
+In an in-place filesystem (e.g., ext4, XFS), modifying an existing file overwrites blocks at fixed logical addresses. In a pure copy-on-write (CoW) filesystem like `churnfs`, live blocks are never overwritten. Every metadata update or file write allocates newly assigned 4 KiB physical blocks.
 
-As new versions of tree nodes and file extents are written, old blocks become obsolete. Space reclamation in `cownfs` addresses three distinct challenges:
+As new versions of tree nodes and file extents are written, old blocks become obsolete. Space reclamation in `churnfs` addresses three distinct challenges:
 
 1. **Transactional Safety:** An obsolete block cannot be reallocated within the same uncommitted transaction, because a mid-transaction crash would corrupt the previously committed generation.
 2. **Snapshot Retention:** Blocks shared between the live filesystem and historical snapshots must remain preserved until the last referencing snapshot is deleted.
 3. **Leak Recovery:** Blocks allocated by transactions that crashed prior to committing their superblock must be identified and returned to the allocator.
 
-To solve these challenges, `cownfs` uses a **three-tier space reclamation system**:
+To solve these challenges, `churnfs` uses a **three-tier space reclamation system**:
 
 ```
 +-------------------------------------------------------------------------+
@@ -32,7 +32,7 @@ To solve these challenges, `cownfs` uses a **three-tier space reclamation system
                                     v
 +-------------------------------------------------------------------------+
 | Tier 3: Mark-and-Sweep Offline GC                                       |
-| (cownfs-fsck --reclaim: walk all live & snapshot trees, sweep bitmap)   |
+| (churnfs-fsck --reclaim: walk all live & snapshot trees, sweep bitmap)   |
 +-------------------------------------------------------------------------+
 ```
 
@@ -58,11 +58,11 @@ HAZARD (If freed immediately):
 
 ### 2.2 The Solution: `pending_free` Queue
 
-`cownfs` resolves this by keeping freed blocks allocated until the transaction is durable:
+`churnfs` resolves this by keeping freed blocks allocated until the transaction is durable:
 
 1. When an extent or metadata node is freed, it is appended to `Shared::pending_free`:
    ```rust
-   // crates/cownfs-core/src/engine.rs
+   // crates/churnfs-core/src/engine.rs
    fn free_block(&mut self, blk: u64) {
        if self.snapshot_pinned.contains(&blk) {
            // Guarded by snapshot (Tier 2)
@@ -97,7 +97,7 @@ sequenceDiagram
 
 ### 2.4 Ping-Pong Bitmap Areas
 
-To avoid corrupting the bitmap across crashes, `cownfs` allocates **two alternating bitmap areas** on disk (`area 0` and `area 1`). 
+To avoid corrupting the bitmap across crashes, `churnfs` allocates **two alternating bitmap areas** on disk (`area 0` and `area 1`). 
 
 * The current active superblock points to the currently active bitmap area.
 * During commit, the new bitmap is written to the *inactive* area.
@@ -108,7 +108,7 @@ To avoid corrupting the bitmap across crashes, `cownfs` allocates **two alternat
 
 ## 3. Tier 2: Snapshot Pinning and Reference Counting
 
-Snapshots in `cownfs` share all existing tree nodes and data blocks without copying. Space reclamation must never free a block that remains reachable by any active snapshot.
+Snapshots in `churnfs` share all existing tree nodes and data blocks without copying. Space reclamation must never free a block that remains reachable by any active snapshot.
 
 ### 3.1 Metadata Nodes: Tree Refcounting
 
@@ -130,7 +130,7 @@ pub struct Node<K, V> {
 * **CoW Mutation**: When a shared node (`refcount > 1`) is modified, CoW splits it: a new node with `refcount = 1` is allocated, and the old shared node's reference count is decremented.
 * **Snapshot Deletion (`release`)**: Iteratively decrements reference counts in post-order:
   ```rust
-  // crates/cownfs-core/src/store.rs
+  // crates/churnfs-core/src/store.rs
   fn dec_ref(&mut self, id: NodeId) -> Result<(), StoreError> {
       let mut stack = vec![id];
       while let Some(nid) = stack.pop() {
@@ -152,7 +152,7 @@ pub struct Node<K, V> {
 
 ### 3.2 File Data Blocks: `snapshot_pinned` Set
 
-Because file data extents do not store per-block reverse reference counts on disk, `cownfs` maintains an in-memory pinning set:
+Because file data extents do not store per-block reverse reference counts on disk, `churnfs` maintains an in-memory pinning set:
 
 1. **Building the Set**: At mount time (`Fs::open`), `rebuild_pinned()` scans all snapshot extent trees and populates `self.snapshot_pinned: HashSet<u64>` with every data block referenced by any snapshot.
 2. **Write Protection**: When `free_block(blk)` is called during an overwrite or truncation:
@@ -165,7 +165,7 @@ Because file data extents do not store per-block reverse reference counts on dis
    - `rebuild_pinned()` recomputes the pinned set for all *remaining* snapshots.
    - `reclaim_pinned()` checks which blocks in `deleted_blocks` are no longer in `snapshot_pinned` AND no longer in the live extent tree:
      ```rust
-     // crates/cownfs-core/src/engine.rs
+     // crates/churnfs-core/src/engine.rs
      for blk in deleted_blocks {
          if !self.snapshot_pinned.contains(&blk) && !live.contains(&blk) {
              self.shared.lock().unwrap().pending_free.push(blk);
@@ -189,7 +189,7 @@ If an uncommitted transaction allocates new blocks from the bitmap and writes da
 
 ### 4.2 Mark-and-Sweep Algorithm
 
-`cownfs-fsck --reclaim` (invoking `Fs::reclaim_unreachable()`) provides a complete mark-and-sweep garbage collection:
+`churnfs-fsck --reclaim` (invoking `Fs::reclaim_unreachable()`) provides a complete mark-and-sweep garbage collection:
 
 ```mermaid
 flowchart TD
@@ -219,7 +219,7 @@ flowchart TD
 ### 4.3 Code Implementation
 
 ```rust
-// crates/cownfs-core/src/engine.rs
+// crates/churnfs-core/src/engine.rs
 pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
     let mut reachable: HashSet<u64> = HashSet::new();
 
@@ -280,7 +280,7 @@ pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
 | **Atomic Bitmap Updates** | Ping-pong alternating bitmap areas ensure the active generation always references its matching bitmap. |
 | **Snapshot Independence** | Overwriting a file in the live filesystem preserves data blocks tracked in `snapshot_pinned`. |
 | **Safe Snapshot Pruning** | Deleting a snapshot only frees blocks that have reference count 0 and are absent from all other snapshots and the live tree. |
-| **Leak Self-Healing** | `cownfs-fsck --reclaim` rebuilds the active bitmap from ground truth (reachability of all live and snapshot trees). |
+| **Leak Self-Healing** | `churnfs-fsck --reclaim` rebuilds the active bitmap from ground truth (reachability of all live and snapshot trees). |
 
 ---
 
@@ -290,12 +290,12 @@ pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
 
 Check filesystem health without modifying the image:
 ```sh
-./target/release/cownfs-fsck /data/cow.img
+./target/release/churnfs-fsck /data/churn.img
 ```
 
 Perform an offline mark-and-sweep garbage collection:
 ```sh
-./target/release/cownfs-fsck --reclaim /data/cow.img
+./target/release/churnfs-fsck --reclaim /data/churn.img
 ```
 *Output:*
 ```
@@ -307,7 +307,7 @@ reclaimed 184 unreachable blocks
 
 Free block counts can be inspected via NFS `statvfs` or directly via Prometheus metrics:
 ```sh
-curl http://localhost:3049/metrics | grep cownfs_space
+curl http://localhost:3049/metrics | grep churnfs_space
 ```
-* `cownfs_space_total_bytes` — Total capacity of the underlying image.
-* `cownfs_space_free_bytes` — Available unallocated space in the active bitmap.
+* `churnfs_space_total_bytes` — Total capacity of the underlying image.
+* `churnfs_space_free_bytes` — Available unallocated space in the active bitmap.

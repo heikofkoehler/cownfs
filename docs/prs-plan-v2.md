@@ -1,9 +1,9 @@
-# cownfs — Performance, Resiliency & Scale Plan v2
+# churnfs — Performance, Resiliency & Scale Plan v2
 
 > **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [federation-readiness-plan.md](federation-readiness-plan.md).
 
 Basis: code at `2c5a9c3` (origin/main, 2026-10-04), plus `docs/performance-resiliency-scale-plan.md` (v1, 2026-10-03), `docs/test-gaps.md`, README status.
-Scope: `cownfs-core` engine, `cownfs-nfs` server, tooling, and test infrastructure.
+Scope: `churnfs-core` engine, `churnfs-nfs` server, tooling, and test infrastructure.
 
 ---
 
@@ -60,28 +60,28 @@ Since v1, most Phase-1 items have landed: txg batching, delta bitmap, alloc curs
 
 | ID | Sev | Finding | Evidence |
 |---|---|---|---|
-| R1 | **Critical** | Delta and checkpoint writes overwrite the committed generation's bitmap delta in place before the superblock flip. `apply_delta` treats bad magic, gen mismatch, truncation and CRC mismatch as "no delta" and silently falls back to a stale base | [persist_bitmap_full](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L1456-L1497), [persist_bitmap_delta](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L1500-L1537), [apply_delta](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L1364-L1419) |
-| R2 | **Critical** | WRITE and COMMIT verifier is a constant zero. `DATA_SYNC4` is acknowledged as stable without a sync | [op_write / op_commit](file:///Users/heikokoehler/cownfs/crates/cownfs-nfs/src/server.rs#L1994-L2040) |
-| R3 | High | Falling back to the older superblock slot isn't actually safe. Blocks freed in gen G become reusable in G+1, and the next commit overwrites the older slot's bitmap areas. Fallback can then read reallocated blocks | `pending_free` applied every commit ([persist_bitmap](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L1424-L1431)), [open fallback](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L845-L894) |
-| R4 | High | A stale node generation **panics** (`assert_eq!`) on a read path. In the server that poisons `RwLock<Fs>`, then every `fs().unwrap()` panics and the txg thread silently skips (`if let Ok`). The process stays up but serves nothing | [store.rs load](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/store.rs#L428-L459), [fs()/fs_mut()](file:///Users/heikokoehler/cownfs/crates/cownfs-nfs/src/server.rs#L284-L290), [txg thread](file:///Users/heikokoehler/cownfs/crates/cownfs-nfs/src/server.rs#L141-L180) |
+| R1 | **Critical** | Delta and checkpoint writes overwrite the committed generation's bitmap delta in place before the superblock flip. `apply_delta` treats bad magic, gen mismatch, truncation and CRC mismatch as "no delta" and silently falls back to a stale base | [persist_bitmap_full](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1456-L1497), [persist_bitmap_delta](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1500-L1537), [apply_delta](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1364-L1419) |
+| R2 | **Critical** | WRITE and COMMIT verifier is a constant zero. `DATA_SYNC4` is acknowledged as stable without a sync | [op_write / op_commit](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L1994-L2040) |
+| R3 | High | Falling back to the older superblock slot isn't actually safe. Blocks freed in gen G become reusable in G+1, and the next commit overwrites the older slot's bitmap areas. Fallback can then read reallocated blocks | `pending_free` applied every commit ([persist_bitmap](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1424-L1431)), [open fallback](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L845-L894) |
+| R4 | High | A stale node generation **panics** (`assert_eq!`) on a read path. In the server that poisons `RwLock<Fs>`, then every `fs().unwrap()` panics and the txg thread silently skips (`if let Ok`). The process stays up but serves nothing | [store.rs load](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/store.rs#L428-L459), [fs()/fs_mut()](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L284-L290), [txg thread](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L141-L180) |
 | R5 | Med | No duplicate request cache for NFSv4.0. A retransmission after a TCP reconnect re-executes non-idempotent ops (CREATE, REMOVE, RENAME, LINK), causing spurious EEXIST or ENOENT | No DRC outside v4.1 sessions |
-| R6 | Med | Lease fencing: `flock` only works on one host, and superblock reads go through the page cache (no `O_DIRECT`). On a shared SAN device two hosts can both "win". `write_slots` rewrites both slots, which destroys the fallback generation | [lease_acquire](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L2911-L2940) |
-| R7 | Med | The on-disk version check is strict equality (`version != VERSION`). There are no compat / ro-compat / incompat feature flags, so there is no upgrade or downgrade path | [superblock.rs](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/superblock.rs#L130-L136) |
-| R8 | Med | Quotas are counted from `inode.size`. That over-counts sparse files, ignores snapshot-pinned blocks, and is rebuilt by a full inode scan at mount | [rebuild_quota_usage](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L1726-L1733) |
-| R9 | Low | Node `alloc()` does a best-effort read of the old block to pick the next generation, and ignores read errors. A read error can reuse gen 1 and alias a stale `NodeId` | [store.rs alloc](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/store.rs#L530-L551) |
-| R10 | Low | At the connection limit, sockets are dropped silently (no RPC-level reject or metric). The accept loop busy-polls with a 10 ms sleep | [serve loop](file:///Users/heikokoehler/cownfs/crates/cownfs-nfs/src/server.rs#L2457-L2490) |
+| R6 | Med | Lease fencing: `flock` only works on one host, and superblock reads go through the page cache (no `O_DIRECT`). On a shared SAN device two hosts can both "win". `write_slots` rewrites both slots, which destroys the fallback generation | [lease_acquire](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L2911-L2940) |
+| R7 | Med | The on-disk version check is strict equality (`version != VERSION`). There are no compat / ro-compat / incompat feature flags, so there is no upgrade or downgrade path | [superblock.rs](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/superblock.rs#L130-L136) |
+| R8 | Med | Quotas are counted from `inode.size`. That over-counts sparse files, ignores snapshot-pinned blocks, and is rebuilt by a full inode scan at mount | [rebuild_quota_usage](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1726-L1733) |
+| R9 | Low | Node `alloc()` does a best-effort read of the old block to pick the next generation, and ignores read errors. A read error can reuse gen 1 and alias a stale `NodeId` | [store.rs alloc](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/store.rs#L530-L551) |
+| R10 | Low | At the connection limit, sockets are dropped silently (no RPC-level reject or metric). The accept loop busy-polls with a 10 ms sleep | [serve loop](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L2457-L2490) |
 
 ### 3.2 Performance
 
 | ID | Sev | Finding | Evidence |
 |---|---|---|---|
-| P1 | High | The txg sync holds the `Fs` write lock across `dev.sync()` and the superblock write. Readers stall for about one commit's latency every interval | [txg thread](file:///Users/heikokoehler/cownfs/crates/cownfs-nfs/src/server.rs#L141-L180), [sync_txg](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L1623-L1654) |
-| P2 | High | `op_commit` runs a synchronous `commit()`, so it gets no group commit. Each FILE_SYNC write calls `commit_async()`, which flushes **all** dirty nodes and rewrites the bitmap delta per request | [op_write / op_commit](file:///Users/heikokoehler/cownfs/crates/cownfs-nfs/src/server.rs#L1994-L2040) |
-| P3 | High | Read concurrency serializes on the per-tree `Mutex<BlockArena>` (`get(&mut self)`) and the global `Mutex<Shared>` around the device. `pread` is thread-safe but sits behind that mutex | [Shared](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/store.rs#L108-L118), [BlockArena](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/store.rs#L301-L313) |
-| P4 | High | `free_block_count()` is an O(volume) bit scan per GETATTR space attribute | [engine.rs](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L1039-L1045), [server.rs:1242](file:///Users/heikokoehler/cownfs/crates/cownfs-nfs/src/server.rs#L1242) |
-| P5 | Med | One extent per block means per-block `extents.get` + `alloc` + `insert` on writes, and per-block lookups on reads. No run allocation | [write()](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L2540-L2600) |
-| P6 | Med | The cumulative delta re-writes every word dirtied since the checkpoint on every commit. Then a full bitmap rewrite every 100 commits (32 MiB at 1 TiB) | [persist_bitmap](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L1438-L1451) |
-| P7 | Med | Steady-state overwrites are always CoW (2× write, plus free churn) even when nothing is shared. A3 only covers txg-local blocks | [in-place check](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L2561-L2570) |
+| P1 | High | The txg sync holds the `Fs` write lock across `dev.sync()` and the superblock write. Readers stall for about one commit's latency every interval | [txg thread](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L141-L180), [sync_txg](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1623-L1654) |
+| P2 | High | `op_commit` runs a synchronous `commit()`, so it gets no group commit. Each FILE_SYNC write calls `commit_async()`, which flushes **all** dirty nodes and rewrites the bitmap delta per request | [op_write / op_commit](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L1994-L2040) |
+| P3 | High | Read concurrency serializes on the per-tree `Mutex<BlockArena>` (`get(&mut self)`) and the global `Mutex<Shared>` around the device. `pread` is thread-safe but sits behind that mutex | [Shared](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/store.rs#L108-L118), [BlockArena](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/store.rs#L301-L313) |
+| P4 | High | `free_block_count()` is an O(volume) bit scan per GETATTR space attribute | [engine.rs](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1039-L1045), [server.rs:1242](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/server.rs#L1242) |
+| P5 | Med | One extent per block means per-block `extents.get` + `alloc` + `insert` on writes, and per-block lookups on reads. No run allocation | [write()](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L2540-L2600) |
+| P6 | Med | The cumulative delta re-writes every word dirtied since the checkpoint on every commit. Then a full bitmap rewrite every 100 commits (32 MiB at 1 TiB) | [persist_bitmap](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1438-L1451) |
+| P7 | Med | Steady-state overwrites are always CoW (2× write, plus free churn) even when nothing is shared. A3 only covers txg-local blocks | [in-place check](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L2561-L2570) |
 | P8 | Low | Fixed 264-byte directory keys (255-byte names). Fanout is about 13 entries per node, so a 1M-entry directory is roughly 6 levels and 77k leaves | `T_DIR = 7` |
 | P9 | Low | Per-request allocations: `read()` returns a `Vec`, the reply is copied into `Writer`, then framed again | rpc/server encode path |
 
@@ -89,14 +89,14 @@ Since v1, most Phase-1 items have landed: txg batching, delta bitmap, alloc curs
 
 | ID | Sev | Finding | Evidence |
 |---|---|---|---|
-| S1 | **High** | Snapshot accounting is O(data) in time and memory: `snapshot_pinned` HashSet, full extent walk on create, all-snapshot rebuild on delete | [rebuild_pinned](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L1016-L1028), [snapshot_create pin loop](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L2730-L2745), [reclaim_pinned](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L2785-L2800) |
+| S1 | **High** | Snapshot accounting is O(data) in time and memory: `snapshot_pinned` HashSet, full extent walk on create, all-snapshot rebuild on delete | [rebuild_pinned](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1016-L1028), [snapshot_create pin loop](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L2730-L2745), [reclaim_pinned](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L2785-L2800) |
 | S2 | High | Extent metadata is linear in data (one record per 4 KiB). Max file size is advertised as 1 TiB | `len: 1`, `FATTR4_MAXFILESIZE` |
-| S3 | High | Mount is O(everything): `reachable_multi` over all live and snapshot trees, plus `rebuild_pinned`, `rebuild_quota_usage` and `load_xattrs` | [open_with_sb](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L955-L1011) |
+| S3 | High | Mount is O(everything): `reachable_multi` over all live and snapshot trees, plus `rebuild_pinned`, `rebuild_quota_usage` and `load_xattrs` | [open_with_sb](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L955-L1011) |
 | S4 | Med | The bitmap is fully resident (32 MiB per TiB). Paged bitmap isn't integrated | C1 |
-| S5 | Med | Xattrs live in one hidden `.xattrs` file that is loaded fully into a `HashMap` and rewritten on every change, so `setxattr` is O(total xattrs) | [load_xattrs](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/engine.rs#L1797-L1820) |
-| S6 | Med | Dirty nodes can't be evicted, so a large UNSTABLE burst inside one txg grows the cache without bound. There's no back-pressure on dirty bytes | [MAX_CACHE_NODES](file:///Users/heikokoehler/cownfs/crates/cownfs-core/src/store.rs#L315-L316) |
-| S7 | Med | Thread-per-connection with a hard cap of 1000. Lease expiry scans all clients (O(n)) | [state.rs](file:///Users/heikokoehler/cownfs/crates/cownfs-nfs/src/state.rs#L100-L120) |
-| S8 | Low | Full replication and backup scan the whole bitmap (`allocated_blocks()`). Acceptable for full sends, but there's no throttling | `cownfs-replicate`, `cownfs-backup` |
+| S5 | Med | Xattrs live in one hidden `.xattrs` file that is loaded fully into a `HashMap` and rewritten on every change, so `setxattr` is O(total xattrs) | [load_xattrs](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/engine.rs#L1797-L1820) |
+| S6 | Med | Dirty nodes can't be evicted, so a large UNSTABLE burst inside one txg grows the cache without bound. There's no back-pressure on dirty bytes | [MAX_CACHE_NODES](file:///Users/heikokoehler/churnfs/crates/churnfs-core/src/store.rs#L315-L316) |
+| S7 | Med | Thread-per-connection with a hard cap of 1000. Lease expiry scans all clients (O(n)) | [state.rs](file:///Users/heikokoehler/churnfs/crates/churnfs-nfs/src/state.rs#L100-L120) |
+| S8 | Low | Full replication and backup scan the whole bitmap (`allocated_blocks()`). Acceptable for full sends, but there's no throttling | `churnfs-replicate`, `churnfs-backup` |
 
 ---
 
@@ -146,7 +146,7 @@ Sizing: **S** ≤ 2 days, **M** ≤ 1 week, **L** 2–4 weeks. Every item has an
 | S8 | Online shard move | Strategic | L | Snapshot → incremental send → referral flip → source delete (v1 C4) | e2e test with two servers + a referral flip under load |
 
 > [!NOTE]
-> **Format v4 bundle.** P5, S1, S5, S6 (and optionally a CoW space map replacing the bitmap areas) all change the on-disk format. Do R7 (feature flags) first, then land these behind incompat flags, with a `cownfs-migrate` offline converter (format v3 → v4 via backup/restore streams, which already exist). That way there is one migration rather than four.
+> **Format v4 bundle.** P5, S1, S5, S6 (and optionally a CoW space map replacing the bitmap areas) all change the on-disk format. Do R7 (feature flags) first, then land these behind incompat flags, with a `churnfs-migrate` offline converter (format v3 → v4 via backup/restore streams, which already exist). That way there is one migration rather than four.
 
 ### Workstream T — Testing (explicit)
 
@@ -206,7 +206,7 @@ flowchart LR
         S5i["S5 xattr tree"]
         S6i["S6 hashed dirents"]
         P6i["P6 space map"]
-        MIG["cownfs-migrate"]
+        MIG["churnfs-migrate"]
         T6i["T6 weekly scale gate"]
     end
     P0 --> P1 --> P2 --> P3
@@ -239,7 +239,7 @@ flowchart LR
 
 ## 7. Decisions needed
 
-1. **Format v4 appetite.** Are you OK with an offline migration (v3 → v4 via `cownfs-migrate`) to unlock S1/P5/S5/S6? The alternative is in-place compat layers, which is much more code.
+1. **Format v4 appetite.** Are you OK with an offline migration (v3 → v4 via `churnfs-migrate`) to unlock S1/P5/S5/S6? The alternative is in-place compat layers, which is much more code.
    - **DECIDED 2026-10-05:** Format v4 is implemented. Current `VERSION = 4` with per-slot bitmap areas. No migration needed (v3 was never deployed).
 2. **Pure-CoW purity vs. P7.** Allow in-place overwrite of unshared, ≥ 2-gen-old blocks (faster, ext4-like), or stay strictly CoW and rely on P5 run allocation?
    - **DECIDED 2026-10-05:** Pure CoW is NOT desired. P7 (in-place overwrite for unshared blocks) is approved. The A3 txg-local in-place overwrite stays; extend to ≥2-gen-old unshared blocks per P7 spec.

@@ -1,7 +1,7 @@
 # NFSv4.1 Compliance Assessment
 
 Date: 2026-10-02
-Scope: cownfs server's NFSv4.1 (RFC 5661) implementation
+Scope: churnfs server's NFSv4.1 (RFC 5661) implementation
 Status: **Prototype — not interoperable with real v4.1 clients**
 
 ## What works (tested against our own client helpers)

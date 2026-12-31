@@ -1,13 +1,13 @@
 # Telescoping Snapshot Schedules
 
-**Status:** Implemented in `crates/cownfs-nfs/src/snapshot_sched.rs`  
-**Applies to:** `cownfs-server`, `cownfs-snapshot`, `.snapshots` NFS virtual directory
+**Status:** Implemented in `crates/churnfs-nfs/src/snapshot_sched.rs`  
+**Applies to:** `churnfs-server`, `churnfs-snapshot`, `.snapshots` NFS virtual directory
 
 ---
 
 ## 1. Overview
 
-`cownfs` provides automated, NetApp-style telescoping snapshot schedules directly within `cownfs-server`. Because snapshots in `cownfs` are O(1) root pointer copies with copy-on-write (CoW) block sharing, creating scheduled snapshots incurs virtually zero I/O overhead and consumes storage only as data blocks diverge.
+`churnfs` provides automated, NetApp-style telescoping snapshot schedules directly within `churnfs-server`. Because snapshots in `churnfs` are O(1) root pointer copies with copy-on-write (CoW) block sharing, creating scheduled snapshots incurs virtually zero I/O overhead and consumes storage only as data blocks diverge.
 
 A **telescoping schedule** (often referred to as Grandfather-Father-Son retention) provides fine-grained recovery for recent hours while maintaining coarse-grained history for days, weeks, or months without linearly growing storage consumption.
 
@@ -20,10 +20,10 @@ Snapshots kept: Monthly: 12           Weekly: 4            Daily: 7    Hourly: 2
 
 ## 2. Policy Specification & CLI Usage
 
-Snapshot scheduling is enabled on `cownfs-server` using the `--snapshot-policy` flag:
+Snapshot scheduling is enabled on `churnfs-server` using the `--snapshot-policy` flag:
 
 ```sh
-cownfs-server --snapshot-policy <spec> <image> [addr]
+churnfs-server --snapshot-policy <spec> <image> [addr]
 ```
 
 ### 2.1 Syntax
@@ -54,25 +54,25 @@ spec = tier[:keep][,tier[:keep]]...
 
 * **NetApp Standard (Default recommended):**
   ```sh
-  ./target/release/cownfs-server \
+  ./target/release/churnfs-server \
       --snapshot-policy hourly:24,daily:7,weekly:4 \
-      /data/cow.img 0.0.0.0:2049
+      /data/churn.img 0.0.0.0:2049
   ```
   *Keeps 24 hourly snapshots, 7 daily snapshots, and 4 weekly snapshots.*
 
 * **High-Frequency Development / CI:**
   ```sh
-  ./target/release/cownfs-server \
+  ./target/release/churnfs-server \
       --snapshot-policy hourly:48,daily:14 \
-      /data/cow.img 0.0.0.0:2049
+      /data/churn.img 0.0.0.0:2049
   ```
   *Keeps 48 hours of hourly snapshots and 14 days of dailies.*
 
 * **Daily Archival:**
   ```sh
-  ./target/release/cownfs-server \
+  ./target/release/churnfs-server \
       --snapshot-policy daily:30,monthly:12 \
-      /data/cow.img 0.0.0.0:2049
+      /data/churn.img 0.0.0.0:2049
   ```
 
 ---
@@ -96,7 +96,7 @@ Name = {tier}-YYYYMMDD-HHMMSS
 
 The scheduler operates under strict namespace isolation:
 - **Managed snapshots:** The scheduler will only evaluate or prune snapshots that begin with `{tier}-` (e.g. `hourly-`, `daily-`).
-- **User snapshots:** Any snapshots created manually via the CLI (`cownfs-snapshot create /data/cow.img pre-upgrade-backup`) or management APIs **are never deleted or modified** by the automated scheduler, even if retention limits for scheduled tiers are exceeded.
+- **User snapshots:** Any snapshots created manually via the CLI (`churnfs-snapshot create /data/churn.img pre-upgrade-backup`) or management APIs **are never deleted or modified** by the automated scheduler, even if retention limits for scheduled tiers are exceeded.
 
 ---
 
@@ -146,7 +146,7 @@ Clients do not need special utilities to restore or inspect snapshot versions. E
 From any mounted NFS client (macOS or Linux):
 
 ```sh
-cd /Volumes/cow
+cd /Volumes/churn
 
 # List all available scheduled and user snapshots
 ls -la .snapshots
@@ -185,18 +185,18 @@ rm .snapshots/hourly-20261002-220000/important.docx
 
 ---
 
-## 6. Manual Snapshot Management (`cownfs-snapshot`)
+## 6. Manual Snapshot Management (`churnfs-snapshot`)
 
-For out-of-band administration or scripts, the `cownfs-snapshot` binary provides direct offline snapshot control:
+For out-of-band administration or scripts, the `churnfs-snapshot` binary provides direct offline snapshot control:
 
 ### 6.1 Create
 ```sh
-./target/release/cownfs-snapshot create /data/cow.img pre-upgrade-snap
+./target/release/churnfs-snapshot create /data/churn.img pre-upgrade-snap
 ```
 
 ### 6.2 List
 ```sh
-./target/release/cownfs-snapshot list /data/cow.img
+./target/release/churnfs-snapshot list /data/churn.img
 ```
 *Output:*
 ```
@@ -208,12 +208,12 @@ ID      Name
 
 ### 6.3 Details
 ```sh
-./target/release/cownfs-snapshot info /data/cow.img 3
+./target/release/churnfs-snapshot info /data/churn.img 3
 ```
 
 ### 6.4 Delete
 ```sh
-./target/release/cownfs-snapshot delete /data/cow.img 3
+./target/release/churnfs-snapshot delete /data/churn.img 3
 ```
 *Note: Deleting a snapshot immediately releases its pinned blocks for garbage collection on the next transaction commit.*
 
@@ -221,7 +221,7 @@ ID      Name
 
 ## 7. Operational Best Practices
 
-1. **Space Monitoring:** While snapshot creation is instantaneous and zero-cost initially, data blocks overwritten in the live filesystem are kept pinned by snapshots. Monitor free space using Prometheus metrics (`curl http://localhost:3049/metrics | grep cownfs_space`).
-2. **Replication Integration:** Snapshot schedules work hand-in-hand with `cownfs-replicate`. `cownfs-replicate` uses snapshot diffs to send incremental block runs to off-site replicas.
-3. **Read-Only Server Replicas:** If running `cownfs-server --read-only`, the snapshot scheduler is automatically disabled (with a log warning). Only write primaries create scheduled snapshots.
+1. **Space Monitoring:** While snapshot creation is instantaneous and zero-cost initially, data blocks overwritten in the live filesystem are kept pinned by snapshots. Monitor free space using Prometheus metrics (`curl http://localhost:3049/metrics | grep churnfs_space`).
+2. **Replication Integration:** Snapshot schedules work hand-in-hand with `churnfs-replicate`. `churnfs-replicate` uses snapshot diffs to send incremental block runs to off-site replicas.
+3. **Read-Only Server Replicas:** If running `churnfs-server --read-only`, the snapshot scheduler is automatically disabled (with a log warning). Only write primaries create scheduled snapshots.
 4. **Cluster Mode:** Scheduled snapshots are not available with `--cluster` yet; the server refuses `--snapshot-policy` there.

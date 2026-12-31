@@ -2,7 +2,7 @@
 
 ## Implementation
 
-`Fs::read()` now implements sequential readahead (crates/cownfs-core/src/engine.rs):
+`Fs::read()` now implements sequential readahead (crates/churnfs-core/src/engine.rs):
 
 - **State**: `readahead: Mutex<HashMap<u64, (u64, u64)>>` on `Fs`, mapping
   inode → (last_offset_end, readahead_size).
@@ -21,7 +21,7 @@ per run), so the readahead I/O is efficient.
 ## Benchmark
 
 A 10MB file was read sequentially in 4KB chunks via `Fs::read()` directly
-(`crates/cownfs-core/examples/readahead_bench.rs`, 2560 reads):
+(`crates/churnfs-core/examples/readahead_bench.rs`, 2560 reads):
 
 ```
 # Before (no readahead)
@@ -62,7 +62,7 @@ invalidation on writes — a larger change deferred for now.
 
 ## Tests
 
-`crates/cownfs-core/tests/p56_readahead.rs` (3 tests, all pass):
+`crates/churnfs-core/tests/p56_readahead.rs` (3 tests, all pass):
 - `readahead_sequential_reads_correct`: 1MB file, 4KB sequential reads,
   data verified.
 - `readahead_random_reads_correct`: random offsets, then sequential;

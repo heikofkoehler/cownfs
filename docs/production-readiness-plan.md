@@ -16,7 +16,7 @@ end.
   recovers to last committed generation (`p49_chaos`, 2 tests).
 - ✅ Leader lease in superblock (`lease_holder`/`lease_expiry`,
   `superblock.rs:62-64`); `--node-id` fencing.
-- ✅ `cownfs-backup` full create/restore/verify/list, per-block CRC32C,
+- ✅ `churnfs-backup` full create/restore/verify/list, per-block CRC32C,
   UUID check + `Fs::check()` on restore; incremental `create-inc`
   exports only changed blocks (`diff_roots`, 5 blocks vs full image).
 - ✅ Prometheus `/metrics`, `/healthz` (`server.rs:2318-2320`).
@@ -53,9 +53,9 @@ end.
    corruption error — no "may or may not" assertions.
 
 3. **D5: real SIGKILL chaos.** ❌ `p49_chaos.rs` only drops `Fs`
-   (simulated). Work: spawn `cownfs-server` as a subprocess, run
+   (simulated). Work: spawn `churnfs-server` as a subprocess, run
    NFS traffic, `SIGKILL` mid-flight, restart, assert recovery to
-   last committed state + `cownfs-fsck` clean.
+   last committed state + `churnfs-fsck` clean.
 
 4. **p38_stress defects.** ❌ Line 139: survivor formula uses
    `it.div_ceil(2)` but the comment says odd `i` survive, which is
@@ -68,14 +68,14 @@ end.
    undocumented/manual. Work: `restore-inc <base-image> <inc-file>
    <new-image>` (copy base, apply changed blocks, point superblock
    at new roots), plus an end-to-end test: full + 3 incrementals,
-   restore each stage, compare contents, run `cownfs-fsck`.
+   restore each stage, compare contents, run `churnfs-fsck`.
 
 ## P1 — correctness / operability
 
 6. **C2: plumb paged readdir through NFS.** ❌ `Fs::readdir_paged`
    and `BTree::range_limit` exist but `op_readdir` still calls full
    `Fs::readdir()` (zero references to `readdir_paged` in
-   `crates/cownfs-nfs/src/`). Work: cursor-based `op_readdir`,
+   `crates/churnfs-nfs/src/`). Work: cursor-based `op_readdir`,
    wire-level test with a 100k-entry directory.
 
 7. **Audit UID extraction.** ❌ `server.rs:588-603` hardcodes uid

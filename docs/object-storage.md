@@ -17,7 +17,7 @@ see Limitations.
   recorder). `FileDevice` implements all of them as before; the
   path-based `Fs::format`/`Fs::open` are thin wrappers over the new
   `Fs::format_on`/`Fs::open_on`, which take any device.
-- `crates/cownfs-object`:
+- `crates/churnfs-object`:
   - `MemObjectDevice`: fake in-memory object store. Same layout and
     durability semantics as the real device (atomic PUT, strong
     read-after-write, missing object reads as zeros), plus the same
@@ -28,7 +28,7 @@ see Limitations.
     backend via the `object_store` crate, with a blocking Tokio bridge
     for the engine's synchronous API. Every `write_block` awaits its
     PUT; `write_many` issues PUTs concurrently.
-- `crates/cownfs-object/tests/e2e.rs`: one scenario (format, write,
+- `crates/churnfs-object/tests/e2e.rs`: one scenario (format, write,
   commit, reopen, verify, snapshot read, unlink, snapshot delete,
   reopen, verify) runs against the fake store, a plain file through
   `format_on`/`open_on`, and MinIO.
@@ -83,17 +83,17 @@ chmod +x minio
 MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin ./minio server /tmp/minio-data --address 127.0.0.1:9000
 ```
 
-Create the bucket once (`mc mb local/cownfs-test`, or any S3 client),
+Create the bucket once (`mc mb local/churnfs-test`, or any S3 client),
 then:
 
 ```
-COWNFS_MINIO_REQUIRED=1 cargo test -p cownfs-object --test e2e
+CHURNFS_MINIO_REQUIRED=1 cargo test -p churnfs-object --test e2e
 ```
 
-Without `COWNFS_MINIO_REQUIRED=1`, the MinIO test skips gracefully
-when MinIO is unreachable. `COWNFS_MINIO_ENDPOINT` (default
-`http://127.0.0.1:9000`) and `COWNFS_MINIO_BUCKET` (default
-`cownfs-test`) override the target. Each run uses a unique prefix, so
+Without `CHURNFS_MINIO_REQUIRED=1`, the MinIO test skips gracefully
+when MinIO is unreachable. `CHURNFS_MINIO_ENDPOINT` (default
+`http://127.0.0.1:9000`) and `CHURNFS_MINIO_BUCKET` (default
+`churnfs-test`) override the target. Each run uses a unique prefix, so
 reruns never collide.
 
 ## Limitations / follow-ups
@@ -127,5 +127,5 @@ every backend. Refcount changes on committed nodes exist only in memory,
 so the counts encoded in node blocks can be stale. They are no longer
 used: shared nodes are counted when an image with snapshots is opened,
 and every other node has one owner. Image files that leaked blocks before
-the fix can be cleaned with `cownfs-fsck --reclaim`; object volumes have
+the fix can be cleaned with `churnfs-fsck --reclaim`; object volumes have
 no equivalent yet.

@@ -1,19 +1,19 @@
-# fio over NFS — cownfs performance baseline
+# fio over NFS — churnfs performance baseline
 
-This documents how to run fio against a cownfs NFS mount for the D2
+This documents how to run fio against a churnfs NFS mount for the D2
 performance workstream. Run on a machine with the NFS mount (e.g., Heiko's
-Mac with /Volumes/cow mounted).
+Mac with /Volumes/churn mounted).
 
 ## Prerequisites
 
-- cownfs-server running and mounted via NFSv4.0.
+- churnfs-server running and mounted via NFSv4.0.
 - fio installed (`brew install fio` on Mac, `apt install fio` on Linux).
 
-## Job file: cownfs-fio.job
+## Job file: churnfs-fio.job
 
 ```ini
 [global]
-directory=/Volumes/cow/fio-test
+directory=/Volumes/churn/fio-test
 direct=1
 ioengine=sync
 group_reporting=1
@@ -54,14 +54,14 @@ runtime=60
 ## Running
 
 ```sh
-mkdir -p /Volumes/cow/fio-test
-fio cownfs-fio.job --output=cownfs-fio-results.json
+mkdir -p /Volumes/churn/fio-test
+fio churnfs-fio.job --output=churnfs-fio-results.json
 ```
 
 ## Recording results
 
 Append the summary to `docs/p7-soak-results.md` with:
-- Date and cownfs commit hash.
+- Date and churnfs commit hash.
 - fio version and job file.
 - IOPS and bandwidth for each job.
 - Comparison with previous runs.
