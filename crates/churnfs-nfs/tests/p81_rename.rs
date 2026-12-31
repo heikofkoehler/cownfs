@@ -16,6 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use churnfs_core::block::{BlockDevice, FileDevice};
 use churnfs_core::engine::{Fs, ROOT_INO};
@@ -23,7 +24,7 @@ use churnfs_nfs::nfs4;
 use churnfs_object::liveness::Heartbeat;
 use churnfs_object::namespace::{Control, Namespace};
 use churnfs_object::pins::Pin;
-use churnfs_object::{segment, Bucket, EtcdConfig, MemObjectStore, VolumeKeys};
+use churnfs_object::{Bucket, EtcdConfig, MemObjectStore, VolumeKeys};
 use common::Ops;
 
 fn tmp(name: &str) -> PathBuf {
@@ -92,18 +93,28 @@ fn object_volume_tags() {
     for m in &manifests {
         assert_eq!(head(m), b"cowmfst1", "{m}");
     }
-    let segments = bucket.list_after(&keys.seg_root(), None).unwrap();
-    assert!(!segments.is_empty());
+    // Compaction also runs in the background: the copy may exist already or
+    // be on its way. The original stays until its delete delay is over.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let segments = loop {
+        sink.compact().unwrap();
+        let segments = bucket.list_after(&keys.seg_root(), None).unwrap();
+        if segments.iter().any(|s| keys.parse_compacted(s).is_some()) {
+            break segments;
+        }
+        assert!(Instant::now() < deadline, "no compacted copy: {segments:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut seen = [false; 2];
     for s in &segments {
-        // The tag is in the trailer, the last block or blocks.
+        let compacted = keys.parse_compacted(s).is_some();
+        let tag: &[u8] = if compacted { b"cowsps01" } else { b"cowseg01" };
+        // The tag is in the trailer, at the end.
         let raw = bucket.get(s).unwrap().unwrap();
-        assert!(
-            raw.chunks(4096).any(|b| b.starts_with(b"cowseg01")),
-            "{s}: no segment trailer"
-        );
+        assert!(raw.windows(8).any(|w| w == tag), "{s}: no segment trailer");
+        seen[compacted as usize] = true;
     }
-    let sparse = segment::encode_sparse(7, 1, &[0u8; 4096], &[0]);
-    assert!(sparse.windows(8).any(|w| w == b"cowsps01"));
+    assert_eq!(seen, [true; 2], "both kinds of segment in {segments:?}");
     drop((fs, sink));
 }
 
