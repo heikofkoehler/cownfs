@@ -1,13 +1,14 @@
 //! Housekeeping: abandoned uploads are found again, its cost follows the
 //! work and not the stored objects, and no object is deleted that the
-//! newest manifest needs.
+//! newest manifest or a pinned one needs.
 //!
 //! Tests marked "on each store" also run against S3/RustFS when one is
 //! reachable (see `common`).
 
 mod common;
+mod table_common;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -15,12 +16,15 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_object::gc::{audit_segments, delete_orphans};
 use churnfs_object::manifest::{OldEpoch, MAX_OLD_EPOCHS};
+use churnfs_object::pins::{remove_pin, write_pin, Pin};
+use churnfs_object::segtable::{Change, ObjectName, Stamp, TableRoot};
 use churnfs_object::{
     create_volume, open_volume, open_volume_at, open_volume_read_only, Bucket, BucketOp,
     CreateError, ETag, Fault, FaultBucket, Fetched, GcPolicy, Manifest, ManifestLog,
     MemObjectStore, ObjectMeta, ObjectVolume, ReplaceError, VolumeKeys,
 };
 use common::on_each_store;
+use table_common::Table;
 
 const SIZE: u64 = 1 << 20;
 const BLOCK: usize = 4096;
@@ -43,10 +47,12 @@ struct WatchState {
     /// repeats a request whose reply was lost.
     twice: bool,
     wrong: Vec<String>,
+    /// What each generation needs. Manifests and pages never change.
+    needs: HashMap<u64, HashSet<String>>,
 }
 
 /// Records all calls, can stop one, and refuses to delete an object of
-/// volume `vol` that the newest manifest needs.
+/// volume `v` that the newest manifest or a pinned one needs.
 struct Watch {
     inner: Arc<dyn Bucket>,
     keys: VolumeKeys,
@@ -124,19 +130,26 @@ impl Watch {
         hits.count()
     }
 
-    /// Does the newest manifest need `key`? Written without the functions
-    /// of the crate that decide what may go.
+    /// Does the newest manifest or a pinned one need `key`? Written without
+    /// the functions of the crate that decide what may go.
     fn needed(&self, key: &str) -> bool {
         let log = ManifestLog::in_bucket(Arc::clone(&self.inner), &self.keys);
-        let Some(m) = log.head(0).unwrap() else {
-            return false;
-        };
-        let live = m.seg_live.iter().map(|l| l.0);
-        let dead = m.dead_segments.iter().map(|d| d.segno);
-        live.chain(dead)
-            .any(|s| m.segment_key(&self.keys, s).as_deref() == Some(key))
-            || m.overrides.iter().any(|o| o.key == key)
-            || m.retired.iter().any(|r| r.key == key)
+        let mut gens: Vec<u64> = log.generations(0).unwrap().pop().into_iter().collect();
+        for pin in self.inner.list_after(&self.keys.pins_dir(), None).unwrap() {
+            let pin = self.inner.get(&pin).unwrap();
+            gens.extend(pin.map(|raw| Pin::decode(&raw).unwrap().generation));
+        }
+        gens.into_iter().any(|gen| {
+            if !self.state.lock().unwrap().needs.contains_key(&gen) {
+                // Trimmed in this moment: then a newer one is the head.
+                let Some(m) = log.get(gen).unwrap() else {
+                    return false;
+                };
+                let needs = Table::read(self.inner.as_ref(), &self.keys, &m).needed();
+                self.state.lock().unwrap().needs.insert(gen, needs);
+            }
+            self.state.lock().unwrap().needs[&gen].contains(key)
+        })
     }
 
     fn assert_nothing_wrong(&self) {
@@ -229,6 +242,7 @@ fn compacting() -> GcPolicy {
 
 /// One housekeeping pass.
 fn pass(sink: &ObjectVolume) {
+    sink.collect();
     sink.sweep_orphans().unwrap();
     sink.trim_manifests().unwrap();
     sink.look_at_pins().unwrap();
@@ -236,10 +250,16 @@ fn pass(sink: &ObjectVolume) {
 }
 
 fn settle(fs: &mut Fs, sink: &ObjectVolume) {
-    for _ in 0..8 {
+    for _ in 0..12 {
         fs.commit().unwrap();
         sink.wait_gc();
     }
+}
+
+/// The table of the last manifest.
+fn table(bucket: &dyn Bucket, root: &str, sink: &ObjectVolume) -> Table {
+    let keys = VolumeKeys::new(root, "v").unwrap();
+    Table::read(bucket, &keys, &sink.last_manifest())
 }
 
 /// A volume `v` with a file `keep` whose blocks are the few live ones of
@@ -281,7 +301,7 @@ fn log_of(bucket: &Arc<dyn Bucket>, root: &str) -> (VolumeKeys, ManifestLog) {
 fn assert_clean(bucket: &Arc<dyn Bucket>, root: &str, keep: u64) {
     let (fs, m) = open_volume_read_only(Arc::clone(bucket), root, "v", None).unwrap();
     assert_kept(&fs, keep);
-    let a = audit_segments(bucket.as_ref(), &log_of(bucket, root).0, &m).unwrap();
+    let a = audit_segments(bucket, &log_of(bucket, root).0, &m).unwrap();
     assert_eq!((a.missing, a.unreferenced), (vec![], vec![]));
 }
 
@@ -320,8 +340,11 @@ fn abandoned_uploads_are_deleted_on_each_store() {
             drop((fs, sink));
             let mut left = all(keys.base().to_string());
             left.retain(|k| !before.contains(k));
-            assert!(!left.is_empty());
-            assert_eq!(left.iter().any(|k| k.contains("/copy/")), copy);
+            let is_copy = |k: &&String| k.contains("/copy/");
+            assert_eq!(left.iter().any(|k| is_copy(&k)), copy);
+            for kind in ["/seg/", "/page/"] {
+                assert!(left.iter().any(|k| k.contains(kind)), "{left:?}");
+            }
 
             let store: Arc<dyn Bucket> = bucket();
             let watch = Watch::new(store.clone(), root);
@@ -341,13 +364,29 @@ fn abandoned_uploads_are_deleted_on_each_store() {
 
             sink.set_gc_policy(policy(Duration::ZERO, HOUR));
             assert_eq!(sink.sweep_orphans().unwrap(), left.len() as u64);
-            for k in &left {
+            for k in left.iter().filter(|k| !is_copy(k)) {
                 assert_eq!(store.get(k).unwrap(), None, "{k}");
             }
             let mut calls = watch.take();
             calls.retain(|(op, _)| *op == BucketOp::List);
-            let dirs = [keys.seg_dir(last.epoch), keys.copy_dir(last.epoch)];
-            assert_eq!(calls, dirs.clone().map(|d| (BucketOp::List, d)));
+            let epoch = last.epoch;
+            let dirs = [
+                keys.seg_dir(epoch),
+                keys.page_dir(epoch),
+                keys.copy_dir(epoch),
+            ];
+            assert_eq!(calls, dirs.map(|d| (BucketOp::List, d)));
+            if copy {
+                // A pinned reader may need it, so it goes like a replaced one.
+                fs.commit().unwrap();
+                let garbage = table(store.as_ref(), root, &sink).garbage();
+                assert!(left.iter().filter(is_copy).all(|k| garbage.contains(k)));
+                settle(&mut fs, &sink);
+                for k in &left {
+                    assert_eq!(store.get(k).unwrap(), None, "{k}");
+                }
+                watch.take();
+            }
             // Until the settling time is over there is nothing to do.
             assert_eq!(sink.sweep_orphans().unwrap(), 0);
             assert_eq!(watch.take(), []);
@@ -360,16 +399,24 @@ fn abandoned_uploads_are_deleted_on_each_store() {
             let late = [
                 keys.segment(last.epoch, first_free + 5),
                 keys.copy(last.epoch, last.generation, 1, 99),
+                keys.page(&ObjectName {
+                    epoch: last.epoch as u32,
+                    gen: last.generation + 1,
+                    n: 99,
+                }),
             ];
             for k in &late {
                 store.put_create(k, vec![7; 100]).unwrap();
             }
             sink.set_gc_policy(policy(Duration::ZERO, Duration::ZERO));
-            assert_eq!(sink.sweep_orphans().unwrap(), 2);
+            assert_eq!(sink.sweep_orphans().unwrap(), 3);
             assert_eq!(sink.last_manifest().old_epochs.len(), 1);
             fs.commit().unwrap();
             assert_eq!(sink.last_manifest().old_epochs, []);
             settle(&mut fs, &sink);
+            for k in &late {
+                assert_eq!(store.get(k).unwrap(), None, "{k}");
+            }
             watch.take();
             pass(&sink);
             fs.commit().unwrap();
@@ -490,10 +537,10 @@ fn short_ownerships_settle_all_epochs() {
         sink.sweep_orphans().unwrap();
         fs.commit().unwrap();
     }
+    settle(&mut fs, &sink);
     for k in &left {
         assert_eq!(store.get(k).unwrap(), None, "{k}");
     }
-    settle(&mut fs, &sink);
     watch.assert_nothing_wrong();
     assert_clean(&store, "r", keep);
 }
@@ -519,7 +566,7 @@ fn the_list_of_old_epochs_is_bounded() {
     assert_eq!(sink.sweep_orphans().unwrap(), 0);
     settle(&mut fs, &sink);
     assert_eq!(sink.last_manifest().old_epochs, []);
-    let n = delete_orphans(store.as_ref(), &log, &keys, Duration::ZERO, |_| ());
+    let n = delete_orphans(&store, &log, &keys, Duration::ZERO, |_| ());
     assert_eq!(n.unwrap(), 1);
     assert_eq!(store.get(&lost).unwrap(), None);
     assert_clean(&store, "r", keep);
@@ -532,16 +579,22 @@ fn a_failed_search_is_repeated() {
     let (fs, sink, _) = sparse_volume(net.clone(), "r");
     let m = sink.last_manifest();
     let (keys, _) = log_of(&(net.clone() as Arc<dyn Bucket>), "r");
-    let lost = keys.copy(m.epoch, m.generation, 1, 50);
-    net.put_create(&lost, vec![1]).unwrap();
+    let next = m.next_block.div_ceil(m.segment_blocks as u64);
+    for lost in [
+        keys.copy(m.epoch, m.generation, 1, 50),
+        keys.segment(m.epoch, next),
+    ] {
+        net.put_create(&lost, vec![1]).unwrap();
+    }
     drop((fs, sink));
     let (mut fs, sink) = open_volume(net.clone(), "r", "v", "n2").unwrap();
     sink.set_gc_policy(manual());
     sink.wait_gc();
     for (op, part) in [
         (BucketOp::List, "/seg/"),
+        (BucketOp::Delete, "/seg/"),
+        (BucketOp::List, "/page/"),
         (BucketOp::List, "/copy/"),
-        (BucketOp::Delete, "/copy/"),
     ] {
         net.fail_nth(op, part, 1, Fault::Before);
         assert!(sink.sweep_orphans().is_err());
@@ -562,6 +615,11 @@ fn create_above_leftovers() {
         keys.segment(1, 0),
         keys.segment(3, 2),
         keys.copy(2, 1, 0, 0),
+        keys.page(&ObjectName {
+            epoch: 5,
+            gen: 1,
+            n: 0,
+        }),
     ];
     for k in &left {
         store.put_create(k, vec![7; 100]).unwrap();
@@ -580,11 +638,17 @@ fn create_above_leftovers() {
         ended_secs: m.old_epochs[0].ended_secs,
         searched: false,
     };
-    assert_eq!((m.epoch, &m.old_epochs[..]), (4, &[1, 2, 3].map(old)[..]));
-    assert_eq!(sink.sweep_orphans().unwrap(), 3);
+    assert_eq!(
+        (m.epoch, &m.old_epochs[..]),
+        (6, &[1, 2, 3, 5].map(old)[..])
+    );
+    assert_eq!(sink.sweep_orphans().unwrap(), 4);
     create(&mut fs, "f");
     settle(&mut fs, &sink);
     assert_eq!(sink.last_manifest().old_epochs, []);
+    for k in &left {
+        assert_eq!(store.get(k).unwrap(), None, "{k}");
+    }
     watch.assert_nothing_wrong();
     fs.check().unwrap();
 }
@@ -610,7 +674,7 @@ fn an_idle_volume_sends_no_requests() {
         settle(&mut fs, &sink);
         pass(&sink);
     }
-    assert!(sink.last_manifest().seg_live.len() >= 500);
+    assert!(sink.last_manifest().table.segment_sums().entries >= 500);
     watch.take();
     for _ in 0..20 {
         pass(&sink);
@@ -633,12 +697,13 @@ fn a_pin_is_looked_at_once_per_pass() {
     fs.commit().unwrap();
     let (keys, _) = log_of(&(watch.clone() as Arc<dyn Bucket>), "r");
     let gen = sink.last_manifest().generation;
-    churnfs_object::pins::write_pin(watch.as_ref(), &keys, "reader", gen, HOUR).unwrap();
+    write_pin(watch.as_ref(), &keys, "reader", gen, HOUR).unwrap();
     fs.unlink(ROOT_INO, b"f").unwrap();
     create(&mut fs, "g");
     settle(&mut fs, &sink);
-    let held = sink.last_manifest().dead_segments.len();
-    assert!(held >= 1);
+    let dead = |sink: &ObjectVolume| table(watch.inner.as_ref(), "r", sink).dead();
+    let held = dead(&sink);
+    assert!(!held.is_empty());
 
     watch.take();
     for _ in 0..20 {
@@ -649,7 +714,7 @@ fn a_pin_is_looked_at_once_per_pass() {
     }
     let n = watch.count(BucketOp::List, "/pins");
     assert!(n <= 40, "{n} listings of the pins in 20 passes");
-    assert_eq!(sink.last_manifest().dead_segments.len(), held);
+    assert_eq!(dead(&sink), held);
 
     // Only the pass waits for a store that does not list them. The look for
     // work, which holds the filesystem's lock, does not.
@@ -674,10 +739,10 @@ fn a_pin_is_looked_at_once_per_pass() {
     let mut fs = idle.join().unwrap();
     looking.join().unwrap().unwrap();
 
-    churnfs_object::pins::remove_pin(watch.as_ref(), &keys, "reader").unwrap();
+    remove_pin(watch.as_ref(), &keys, "reader").unwrap();
     pass(&sink);
     settle(&mut fs, &sink);
-    assert!(sink.last_manifest().dead_segments.is_empty());
+    assert_eq!(dead(&sink), [0; 0]);
     watch.assert_nothing_wrong();
 }
 
@@ -700,8 +765,7 @@ fn small_segments_are_not_compacted() {
         assert_eq!(sink.compact().unwrap(), 0);
     }
     assert_eq!(copies(watch.as_ref(), "r"), Vec::<String>::new());
-    let asked = watch.count(BucketOp::Head, "/seg/");
-    assert!(asked <= 45, "each size is asked for once: {asked}");
+    assert_eq!(watch.count(BucketOp::Head, "/seg/"), 0, "sizes are known");
 
     let big = create(&mut fs, "big");
     fs.write(big, 0, &data(505, 1)).unwrap();
@@ -710,29 +774,54 @@ fn small_segments_are_not_compacted() {
     settle(&mut fs, &sink);
     assert_eq!(sink.compact().unwrap(), 1);
     fs.commit().unwrap();
-    let m = sink.last_manifest();
-    assert_eq!(m.overrides.len(), 1);
-    assert!(m.compacted[0].1 < 20, "{:?}", m.compacted);
+    let now = table(watch.as_ref(), "r", &sink);
+    let [(segno, _)] = now.copies()[..] else {
+        panic!("{:?}", now.copies());
+    };
+    assert!(now.segments[&segno].held < 20);
     let want = [data(495, 2), data(505, 1).split_off(495 * BLOCK)].concat();
     assert!(fs.read(big, 0, want.len()).unwrap() == want);
 }
 
-/// A segment whose live count is wrong is left alone, and an idle volume is
-/// not walked again for it.
+/// A segment whose live blocks are recorded wrong is left alone, and an idle
+/// volume is not walked again for it.
 #[test]
-fn a_wrong_live_count_costs_one_walk_per_generation() {
+fn a_wrong_live_map_costs_one_walk_per_generation() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let (fs, sink, keep) = sparse_volume(store.clone(), "r");
     let last = sink.last_manifest();
-    drop((fs, sink));
     let mut wrong = last.next();
-    wrong.seg_live.iter_mut().for_each(|l| l.1 += 1);
-    log_of(&store, "r").1.commit(&last, &wrong).unwrap();
+    let mut segments = HashSet::new();
+    for block in fs.debug_extent_blocks(keep).unwrap() {
+        if segments.insert(block / 512) {
+            wrong.blocks_in_use -= 1;
+            let len = 1;
+            let table = Arc::make_mut(&mut wrong.table);
+            table.record(Change::Free { block, len }).unwrap();
+        }
+    }
+    let at = Stamp {
+        epoch: 1,
+        gen: wrong.generation,
+        secs: 0,
+        n: 900,
+    };
+    let merged = (wrong.table).merge_to(sink.device().as_ref(), at, 0, usize::MAX);
+    let merged = merged.unwrap();
+    let (keys, log) = log_of(&store, "r");
+    for (name, raw) in merged.pages {
+        store.put_create(&keys.page(&name), raw).unwrap();
+    }
+    wrong.table = Arc::new(merged.root);
+    drop((fs, sink));
+    log.commit(&last, &wrong).unwrap();
 
     let watch = Watch::new(store.clone(), "r");
     let (mut fs, sink) = open_volume(watch.clone(), "r", "v", "n2").unwrap();
     sink.set_gc_policy(GcPolicy {
         idle_commit_interval: HOUR,
+        // Not the segments with nothing but tree nodes.
+        compact_min_saving: 100,
         ..compacting()
     });
     let walk = |sink: &ObjectVolume| {
@@ -774,20 +863,26 @@ fn a_late_delete_hits_no_new_copy() {
     watch.close(BucketOp::Delete, "/copy/", false);
     fs.commit().unwrap();
     let mut generations = 0;
-    while sink.last_manifest().overrides.is_empty() {
+    let now = |sink: &ObjectVolume| table(watch.inner.as_ref(), "r", sink);
+    while now(&sink).copies().is_empty() {
         create(&mut fs, &format!("g{generations}"));
         fs.commit().unwrap();
         generations += 1;
         assert!(generations < 5);
     }
-    let m = sink.last_manifest();
-    assert!(m.gc_intent.keys.contains(&first[0]), "{:?}", m.gc_intent);
+    let m = now(&sink);
+    assert!(m.garbage().contains(&first[0]), "{:?}", m.garbage());
     let (keys, _) = log_of(&(watch.clone() as Arc<dyn Bucket>), "r");
     let lost = keys.parse_copy(&first[0]).unwrap();
-    let new = m.overrides.iter().find(|o| o.segno == lost.segno).unwrap();
-    let new = keys.parse_copy(&new.key).unwrap();
+    let copies_now = m.copies();
+    let new = copies_now.iter().find(|c| c.0 == lost.segno).unwrap();
+    let new = keys.parse_copy(&new.1).unwrap();
     assert_eq!((lost.gen, new.gen), (from, from));
     assert_ne!(lost.n, new.n);
+    for i in 0..3 {
+        create(&mut fs, &format!("h{i}"));
+        fs.commit().unwrap();
+    }
     watch.wait_stopped();
     watch.open();
     settle(&mut fs, &sink);
@@ -835,14 +930,14 @@ fn copies_of_a_long_compaction_are_found() {
 
     sink2.set_gc_policy(manual());
     assert!(sink2.sweep_orphans().unwrap() >= 1);
-    assert_eq!(copies(store.as_ref(), "r"), Vec::<String>::new());
     settle(&mut fs2, &sink2);
+    assert_eq!(copies(store.as_ref(), "r"), Vec::<String>::new());
     watch2.assert_nothing_wrong();
     assert_clean(&store, "r", keep);
 }
 
 /// A copy that no commit can use, or whose upload has an unknown outcome,
-/// goes with the next deletion list, also on an idle volume.
+/// is retired by the next commit, also on an idle volume.
 #[test]
 fn own_abandoned_copies_are_deleted() {
     for exists in [false, true] {
@@ -860,20 +955,19 @@ fn own_abandoned_copies_are_deleted() {
             net.fail_nth(BucketOp::PutCreate, "/copy/", 1, Fault::After);
             assert!(sink.compact().is_err());
         }
-        let m = sink.last_manifest();
+        let used = table(watch.as_ref(), "r", &sink).copies();
         let mut useless = copies(watch.as_ref(), "r");
-        useless.retain(|k| m.overrides.iter().all(|o| o.key != *k));
+        useless.retain(|k| used.iter().all(|(_, c)| c != k));
         assert!(!useless.is_empty());
         // Nothing but an idle commit.
         fs.commit().unwrap();
-        let intent = sink.last_manifest().gc_intent.keys;
-        assert!(useless.iter().all(|k| intent.contains(k)), "{intent:?}");
-        sink.wait_gc();
+        let garbage = table(watch.as_ref(), "r", &sink).garbage();
+        assert!(useless.iter().all(|k| garbage.contains(k)), "{garbage:?}");
+        settle(&mut fs, &sink);
         for k in &useless {
             assert_eq!(watch.get(k).unwrap(), None, "{k}");
         }
-        settle(&mut fs, &sink);
-        assert!(sink.last_manifest().gc_intent.keys.is_empty());
+        assert_eq!(table(watch.as_ref(), "r", &sink).garbage(), [""; 0]);
         let gen = sink.last_manifest().generation;
         fs.commit().unwrap();
         assert_eq!(sink.last_manifest().generation, gen, "no idle commits");
@@ -904,7 +998,7 @@ fn a_copy_that_exists_already() {
     let n = sink.compact().unwrap();
     assert!(n > 0);
     settle(&mut fs, &sink);
-    assert_eq!(sink.last_manifest().overrides.len(), n);
+    assert_eq!(table(watch.as_ref(), "r", &sink).copies().len(), n);
     assert_eq!(watch.get(&lost[0]).unwrap(), None);
     assert_eq!(watch.get(&theirs).unwrap(), Some(vec![1]));
     watch.delete(&theirs).unwrap();
@@ -923,13 +1017,13 @@ fn failed_deletes_are_repeated_while_idle() {
     fs.commit().unwrap();
     sink.wait_gc();
     // Every delete of the commits below fails once.
-    for n in 1..=40 {
+    for n in 1..=400 {
         net.fail_nth(BucketOp::Delete, "", n, Fault::Before);
     }
     fs.unlink(ROOT_INO, b"f").unwrap();
     settle(&mut fs, &sink);
-    let intent = sink.last_manifest().gc_intent.keys;
-    assert!(!intent.is_empty());
+    let garbage = table(net.as_ref(), "r", &sink).garbage();
+    assert!(!garbage.is_empty());
     net.heal();
     sink.set_gc_policy(GcPolicy {
         orphan_scan_interval: Duration::from_millis(100),
@@ -937,7 +1031,7 @@ fn failed_deletes_are_repeated_while_idle() {
     });
     sink.start_gc_thread();
     let until = Instant::now() + Duration::from_secs(20);
-    while intent.iter().any(|k| net.get(k).unwrap().is_some()) {
+    while garbage.iter().any(|k| net.get(k).unwrap().is_some()) {
         assert!(Instant::now() < until, "not deleted");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -974,7 +1068,8 @@ fn a_stale_takeover_deletes_nothing() {
     assert_eq!(sink2.last_manifest().generation, head + 1);
     sink2.set_gc_policy(manual());
     assert_eq!(sink2.sweep_orphans().unwrap(), 0);
-    assert_eq!(watch.count(BucketOp::Delete, "/seg/"), 0);
+    sink2.collect();
+    assert_eq!(watch.count(BucketOp::Delete, ""), 0);
     let want: Vec<u8> = (0..10).flat_map(|i| data(1, i)).collect();
     drop((fs, sink));
     let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
@@ -1003,18 +1098,26 @@ fn delete_orphans_on_each_store() {
         fs.commit().unwrap();
         fs.unlink(ROOT_INO, b"f").unwrap();
         settle(&mut fs, &sink);
-        let m = sink.last_manifest();
-        assert!(m.epoch == 2 && !m.overrides.is_empty() && !m.retired.is_empty());
+        assert_eq!(sink.last_manifest().epoch, 2);
+        let now = table(store.as_ref(), root, &sink);
+        assert!(!now.copies().is_empty() && !now.old_places().is_empty());
 
         let (keys, log) = log_of(&store, root);
+        let page = |epoch| {
+            let (gen, n) = (1, 77);
+            keys.page(&ObjectName { epoch, gen, n })
+        };
         let planted = [
-            keys.segment(1, 0x999),
             keys.copy(1, 1, 0, 77),
+            page(1),
+            keys.segment(1, 0x999),
             // Of the owner's epoch and a later one, and of an unknown form.
             keys.segment(2, 0x999),
             keys.copy(2, 1, 0, 77),
+            page(2),
             keys.segment(3, 0x999),
             format!("{}/00000001/junk", keys.seg_root()),
+            format!("{}/00000001/junk", keys.page_root()),
         ];
         let all = || store.list_after(keys.base(), None).unwrap();
         let before = all();
@@ -1022,15 +1125,15 @@ fn delete_orphans_on_each_store() {
             store.put_create(k, vec![7; 100]).unwrap();
         }
         let mut seen = Vec::new();
-        let n = delete_orphans(store.as_ref(), &log, &keys, Duration::ZERO, |k| {
+        let n = delete_orphans(&store, &log, &keys, Duration::ZERO, |k| {
             seen.push(k.to_string())
         });
-        assert_eq!(n.unwrap(), 2);
-        assert_eq!(seen, planted[..2]);
-        let mut want = [&before[..], &planted[2..]].concat();
+        assert_eq!(n.unwrap(), 3);
+        assert_eq!(seen, planted[..3]);
+        let mut want = [&before[..], &planted[3..]].concat();
         want.sort();
         assert_eq!(all(), want);
-        for k in &planted[2..] {
+        for k in &planted[3..] {
             store.delete(k).unwrap();
         }
         assert_clean(&store, root, keep);
@@ -1046,12 +1149,20 @@ fn delete_orphans_spares_readers_and_new_uploads() {
     let last = sink.last_manifest();
     drop((fs, sink));
     let (keys, log) = log_of(&store, "r");
-    // The next manifest forgets a segment, without deleting it.
+    // The next manifest forgets a segment and all pages, without deleting
+    // them.
     let mut next = last.takeover("n2");
-    let (segno, _) = next.seg_live.remove(0);
+    let mut segments = Table::read(store.as_ref(), &keys, &last).segments;
+    let (segno, forgotten) = segments.pop_first().unwrap();
+    let mut table = TableRoot::new(512, 0);
+    for (segno, entry) in segments {
+        table.record(Change::Add { segno, entry }).unwrap();
+    }
+    next.table = Arc::new(table);
+    next.blocks_in_use -= forgotten.live.count() as u64;
     log.commit(&last, &next).unwrap();
-    let key = last.segment_key(&keys, segno).unwrap();
-    let run = |delay| delete_orphans(store.as_ref(), &log, &keys, delay, |_| ()).unwrap();
+    let key = keys.location(segno, &forgotten.at);
+    let run = |delay| delete_orphans(&store, &log, &keys, delay, |_| ()).unwrap();
     assert_eq!(run(Duration::ZERO), 0);
     assert!(store.get(&key).unwrap().is_some());
 
@@ -1068,7 +1179,7 @@ fn delete_orphans_spares_readers_and_new_uploads() {
 
     // Once that manifest is gone, nothing can need the segment.
     log.trim_below(next.generation).unwrap();
-    assert!(run(Duration::ZERO) >= 1);
+    assert!(run(Duration::ZERO) >= 2);
     assert_eq!(store.get(&key).unwrap(), None);
 }
 
@@ -1106,9 +1217,10 @@ fn contents(m: &Model) -> BTreeMap<String, Vec<u8>> {
     m.iter().map(|(n, b)| (n.clone(), content(b))).collect()
 }
 
-/// Random work with failing requests, compactions and takeovers. The store
-/// refuses to delete what the newest manifest needs, and every new owner
-/// finds a state that was committed.
+/// Random work with snapshots, failing requests, compactions, takeovers and a
+/// pinned reader. The store refuses to delete what the newest manifest or the
+/// pinned one needs. Every new owner finds a state that was committed, and a
+/// table that is right for every block of all trees.
 #[test]
 fn nothing_needed_is_ever_deleted() {
     for seed in 1..=4u64 {
@@ -1125,9 +1237,18 @@ fn nothing_needed_is_ever_deleted() {
         // The last acknowledged state, and those that may be committed.
         let mut possible = vec![model.clone()];
         let (mut owners, mut compacted, mut swept, mut failed) = (0, 0, 0, 0);
+        // The generation that a reader has pinned, and what is in it.
+        let mut reader: Option<(u64, Model)> = None;
+        let mut read = 0;
+        let store: Arc<dyn Bucket> = watch.clone();
+        let check_reader = |(gen, model): &(u64, Model)| {
+            let (fs, _) = open_volume_read_only(store.clone(), "r", "v", Some(*gen)).unwrap();
+            assert!(read_all(&fs) == contents(model), "generation {gen}");
+            fs.check().unwrap();
+        };
         for step in 0..700u64 {
             let name = format!("f{}", rng.below(8));
-            match rng.below(20) {
+            match rng.below(23) {
                 0..=6 => {
                     let ino = fs.lookup(ROOT_INO, name.as_bytes()).unwrap();
                     let ino = match ino {
@@ -1157,6 +1278,32 @@ fn nothing_needed_is_ever_deleted() {
                         Err(_) => failed += 1,
                     }
                 }
+                20 => match fs.snapshot_list().unwrap() {
+                    snaps if snaps.len() < 3 => {
+                        fs.snapshot_create(&step.to_le_bytes()).unwrap();
+                    }
+                    snaps => {
+                        let i = rng.below(snaps.len() as u64) as usize;
+                        fs.snapshot_delete(snaps[i].0).unwrap();
+                    }
+                },
+                21 | 22 => match reader.take() {
+                    Some(r) => {
+                        check_reader(&r);
+                        remove_pin(watch.inner.as_ref(), &watch.keys, "reader").unwrap();
+                        read += 1;
+                    }
+                    None => {
+                        possible.push(model.clone());
+                        if fs.commit().is_ok() {
+                            possible = vec![model.clone()];
+                            let gen = sink.last_manifest().generation;
+                            write_pin(watch.inner.as_ref(), &watch.keys, "reader", gen, HOUR)
+                                .unwrap();
+                            reader = Some((gen, model.clone()));
+                        }
+                    }
+                },
                 14 | 15 => compacted += sink.compact().unwrap_or(0),
                 16 => swept += sink.sweep_orphans().unwrap_or(0),
                 17 | 18 => {
@@ -1164,9 +1311,10 @@ fn nothing_needed_is_ever_deleted() {
                         (BucketOp::PutCreate, "/manifest/"),
                         (BucketOp::PutCreate, "/seg/"),
                         (BucketOp::PutCreate, "/copy/"),
+                        (BucketOp::PutCreate, "/page/"),
                         (BucketOp::Delete, ""),
                         (BucketOp::List, ""),
-                    ][rng.below(5) as usize];
+                    ][rng.below(6) as usize];
                     let fault = [Fault::Before, Fault::After][rng.below(2) as usize];
                     net.fail_nth(op, part, 1 + rng.below(3) as usize, fault);
                     if part == "/manifest/" {
@@ -1188,10 +1336,15 @@ fn nothing_needed_is_ever_deleted() {
                     let state = possible.iter().rev().find(|m| contents(m) == found);
                     model = state.expect("a state that was committed").clone();
                     possible = vec![model.clone()];
+                    fs.check().unwrap();
                 }
             }
         }
         net.heal();
+        if let Some(r) = reader {
+            check_reader(&r);
+            remove_pin(watch.inner.as_ref(), &watch.keys, "reader").unwrap();
+        }
         fs.commit().unwrap();
         sink.set_gc_policy(manual());
         settle(&mut fs, &sink);
@@ -1199,16 +1352,15 @@ fn nothing_needed_is_ever_deleted() {
         settle(&mut fs, &sink);
         watch.assert_nothing_wrong();
         drop((fs, sink));
-        let store: Arc<dyn Bucket> = watch;
         let (fs, m) = open_volume_read_only(store.clone(), "r", "v", None).unwrap();
         assert!(read_all(&fs) == contents(&model));
         fs.check().unwrap();
-        let a = audit_segments(store.as_ref(), &log_of(&store, "r").0, &m).unwrap();
+        let a = audit_segments(&store, &log_of(&store, "r").0, &m).unwrap();
         assert_eq!((a.missing, a.unreferenced), (vec![], vec![]), "seed {seed}");
         println!(
             "seed {seed}: {owners} takeovers, {compacted} copies, {swept} swept, \
-             {failed} failed commits"
+             {failed} failed commits, {read} pins"
         );
-        assert!(owners > 5 && compacted > 5 && failed > 5);
+        assert!(owners > 5 && compacted > 5 && failed > 5 && read > 5);
     }
 }

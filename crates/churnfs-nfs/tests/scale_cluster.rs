@@ -155,9 +155,10 @@ impl Sim {
                 gc: Some(GcPolicy {
                     orphan_scan_interval: HOUR,
                     idle_commit_interval: HOUR,
-                    // The first pass comes at any time within the hour, and
-                    // would ask for the sizes of the segments.
                     compact_live_percent: 0,
+                    // Or commits write pages of the segment table as soon as
+                    // the test runs for 30 seconds.
+                    merge_after: HOUR,
                     ..GcPolicy::default()
                 }),
                 grace: Duration::ZERO,

@@ -15,6 +15,8 @@
 //! For the peak memory, run the test program itself under `/usr/bin/time -l`
 //! (macOS) or `/usr/bin/time -v` (Linux).
 
+mod table_common;
+
 use std::fmt::Display;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -26,8 +28,9 @@ use churnfs_object::segment::{decode_segment, encode_segment};
 use churnfs_object::sparse_mem::{fill_block, generated, SparseMemStore};
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, CreateError, ETag, Fetched,
-    GcPolicy, MemObjectStore, ObjectMeta, ObjectVolume, ReplaceError, VolumeKeys,
+    GcPolicy, MemObjectStore, ObjectMeta, ObjectVolume, ReplaceError, SegmentDevice, VolumeKeys,
 };
+use table_common::Table;
 
 /// Blocks in use a volume may have; more than any test here writes.
 const SIZE: u64 = 1 << 31;
@@ -310,8 +313,9 @@ fn a_volume_is_the_same_on_both_stores() {
     settle(&mut fs, &volume);
     volume.compact().unwrap();
     settle(&mut fs, &volume);
-    let m = volume.last_manifest();
-    assert!(!m.overrides.is_empty(), "nothing was compacted");
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let table = Table::read(both.as_ref(), &keys, &volume.last_manifest());
+    assert!(!table.copies().is_empty(), "nothing was compacted");
     fs.check().unwrap();
     drop((fs, volume));
 
@@ -351,7 +355,10 @@ fn a_damaged_block_is_found() {
     drop((b.fs, b.volume));
     let (segno, at) = (blk / 512, (blk % 512) as usize * BLOCK_SIZE);
     let keys = VolumeKeys::new("r", "v").unwrap();
-    let key = m.segment_key(&keys, segno).unwrap();
+    let dev = SegmentDevice::read_only(store.clone(), keys.clone(), &m).unwrap();
+    let place = m.table.locate(&dev, segno).unwrap().unwrap();
+    let key = keys.location(segno, &place);
+    assert_eq!(key, keys.segment(1, segno));
     let read = || -> Result<Vec<u8>, FsError> {
         let (fs, _) = open_volume_read_only(store.clone(), "r", "v", None)?;
         fs.read(ino, 100 * BLOCK_SIZE as u64, BLOCK_SIZE)
@@ -368,8 +375,7 @@ fn a_damaged_block_is_found() {
 
     let mut blocks = decode_segment(&good, segno, None).unwrap();
     blocks[at + 3000] ^= 1;
-    let epoch = m.epoch_of_segment(segno).unwrap();
-    let fitting = encode_segment(segno, epoch, &blocks);
+    let fitting = encode_segment(segno, 1, &blocks);
     store.put(&key, fitting).unwrap();
     let e = read().unwrap_err();
     assert!(matches!(e, FsError::Corrupt(_)), "{e:?}");

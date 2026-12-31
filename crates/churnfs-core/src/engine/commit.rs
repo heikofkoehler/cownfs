@@ -178,7 +178,7 @@ impl Fs {
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             let deferred = sh.pending_free.clone();
             let bump = sh.space.bump_mut().expect("sealed above");
-            (bump.totals(), bump.take_delta(), deferred)
+            (bump.totals(), bump.take_delta(generation), deferred)
         };
         let mut quota_usage: Vec<(u32, u64)> =
             self.quota_usage.iter().map(|(&u, &b)| (u, b)).collect();

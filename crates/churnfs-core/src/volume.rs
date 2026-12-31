@@ -27,13 +27,18 @@
 //!
 //! # No freed block is lost or freed twice
 //!
-//! A commit has the change of the space map, not the map. The live counts of
-//! the newest manifest, plus the change in the commit in flight, plus what
-//! was collected since, are always the counts in memory. A change leaves the
-//! allocator only for the commit in flight, in a step that cannot fail, and
-//! stays there until the manifest is in the log. A manifest is created or
-//! not; a new owner goes on with the counts and the deferred frees of the
-//! newest one and nothing else.
+//! A commit has the change of the space map, not the map. The table of live
+//! blocks of the newest manifest, plus the change in the commit in flight,
+//! plus what was collected since, always give the blocks in use. A change
+//! leaves the allocator only for the commit in flight, in a step that cannot
+//! fail, and stays there until the manifest is in the log. A manifest is
+//! created or not; a new owner goes on with the table and the deferred frees
+//! of the newest one and nothing else.
+//!
+//! The allocator finds a block that is freed twice between two commits. If a
+//! commit is in between, the operation goes through and the sink finds it,
+//! block by block: at once, or in a later commit, when that part of the table
+//! is written. Then no commit succeeds any more, and nothing is deleted.
 
 use std::fmt;
 use std::io;

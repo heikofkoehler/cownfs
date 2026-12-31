@@ -1155,8 +1155,9 @@ impl Page {
         Ok(page)
     }
 
-    /// Everything but the comparison with a reference.
-    fn parse(raw: &[u8]) -> Result<Self> {
+    /// Everything but the comparison with a reference: for a page that this
+    /// process has just made.
+    pub(crate) fn parse(raw: &[u8]) -> Result<Self> {
         let mut h = R(raw);
         if h.u64()? != PAGE_MAGIC {
             return corrupt("not a table page");
@@ -1557,6 +1558,11 @@ impl TableRoot {
     /// it.
     pub fn segment_sums(&self) -> Sums {
         self.segments.root.map_or_else(Sums::default, |r| r.sums)
+    }
+
+    /// How many segments are not dead, with those that wait to be added.
+    pub fn segments(&self) -> u64 {
+        self.segment_sums().entries + self.changes.adds.len() as u64
     }
 
     pub fn pack_sums(&self) -> Sums {
@@ -3067,6 +3073,52 @@ fn end_pack(no: u64, p: &mut PackEntry, at: Stamp) -> Result<()> {
         secs: at.secs,
     });
     Ok(())
+}
+
+/// Tables for the tests of this crate.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// Segments stored at `at` with `held` blocks each, of which the first
+    /// `live` are live: all in the list, none in a page.
+    pub fn table(seg_blocks: u16, segments: &[(u64, Location, u16, u16)]) -> TableRoot {
+        let mut t = TableRoot::new(seg_blocks, 0);
+        for &(segno, at, held, live) in segments {
+            let entry = Entry {
+                held,
+                live: Live::first(live),
+                at,
+                dead: None,
+            };
+            t.record(Change::Add { segno, entry }).unwrap();
+        }
+        t
+    }
+
+    pub fn at_epoch(epoch: u32) -> Location {
+        Location::Own { epoch }
+    }
+
+    /// For tables that have no pages.
+    pub struct NoPages;
+
+    impl PageSource for NoPages {
+        fn page(&self, r: &PageRef) -> Result<Arc<Page>> {
+            corrupt(format!("page {:?} is not expected", r.name))
+        }
+    }
+
+    /// `t` with all changes in pages, made for generation `gen`.
+    pub fn merge(t: &TableRoot, src: &dyn PageSource, epoch: u32, gen: u64) -> Merged {
+        let at = Stamp {
+            epoch,
+            gen,
+            secs: 1_700_000_000 + gen,
+            n: 0,
+        };
+        t.merge_to(src, at, 0, usize::MAX).unwrap()
+    }
 }
 
 #[cfg(test)]

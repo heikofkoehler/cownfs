@@ -236,7 +236,10 @@ fn an_object_volume_shows_its_numbers() {
     assert_eq!(volume("commits_total"), 2.0);
     assert_eq!(volume("commit_errors_total"), 0.0);
     assert_eq!(volume("manifest_bytes"), m.encode().len() as f64);
-    assert_eq!(volume("live_segments"), m.seg_live.len() as f64);
+    let segments = m.next_block / m.segment_blocks as u64;
+    assert_eq!(volume("live_segments"), segments as f64);
+    assert_eq!(volume("table_changes"), m.table.load() as f64);
+    assert!(volume("table_changes") >= segments as f64);
     assert_eq!(volume("uploads_pending"), 0.0);
     assert_eq!(volume("serving"), 1.0);
     let puts = ["put_create", "manifest", "ok"];

@@ -9,39 +9,51 @@ use std::sync::{Arc, Mutex};
 
 use churnfs_core::block::BlockDevice;
 use churnfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
-use churnfs_core::space::BumpSpace;
+use churnfs_core::space::{BumpSpace, SpaceDelta};
 use churnfs_core::volume::{SinkError, VolumeCommit, VolumeSink, VolumeState};
 use churnfs_core::{Block, BLOCK_SIZE};
 
 const SEG: u64 = 512;
 const SIZE: u64 = 1 << 40;
 
+/// Bits of the live blocks of every segment.
+type Live = BTreeMap<u64, [u64; 8]>;
+
 #[derive(Default)]
-struct Disk(Mutex<HashMap<u64, Block>>);
+struct Disk {
+    blocks: Mutex<HashMap<u64, Block>>,
+    log: Arc<Log>,
+}
 
 impl BlockDevice for Disk {
     fn block_count(&self) -> u64 {
         1 << 50
     }
     fn read_block(&self, n: u64, buf: &mut Block) -> io::Result<()> {
-        let blocks = self.0.lock().unwrap();
+        let blocks = self.blocks.lock().unwrap();
         *buf = blocks.get(&n).copied().unwrap_or([0; BLOCK_SIZE]);
         Ok(())
     }
     fn write_block(&self, n: u64, buf: &Block) -> io::Result<()> {
-        self.0.lock().unwrap().insert(n, *buf);
+        self.blocks.lock().unwrap().insert(n, *buf);
         Ok(())
     }
     fn sync(&self) -> io::Result<()> {
         Ok(())
     }
+    fn committed_live(&self, visit: &mut dyn FnMut(u64, &[u64; 8])) -> io::Result<Option<u64>> {
+        let live = self.log.live.lock().unwrap();
+        live.iter().for_each(|(&s, l)| visit(s, l));
+        Ok(self.log.last_generation())
+    }
 }
 
-/// Keeps the commits, and the live counts that they add up to.
+/// Keeps the commits, and the live blocks that they add up to: the table of
+/// the volume, in memory.
 #[derive(Default)]
 struct Log {
     commits: Mutex<Vec<VolumeCommit>>,
-    live: Mutex<BTreeMap<u64, u32>>,
+    live: Mutex<Live>,
     refuse_seal: AtomicBool,
 }
 
@@ -57,12 +69,15 @@ impl VolumeSink for Log {
     fn commit(&self, c: &VolumeCommit) -> Result<(), SinkError> {
         let mut live = self.live.lock().unwrap();
         for a in &c.delta.added {
-            assert!(live.insert(a.segno, a.held).is_none(), "{a:?} twice");
+            let blocks = first(a.held as u64);
+            assert!(live.insert(a.segno, blocks).is_none(), "{a:?} twice");
         }
         for b in c.delta.freed.iter().cloned().flatten() {
-            *live.get_mut(&(b / SEG)).unwrap() -= 1;
+            let word = &mut live.get_mut(&(b / SEG)).unwrap()[(b % SEG / 64) as usize];
+            assert!(*word >> (b % 64) & 1 == 1, "{b} is freed twice");
+            *word ^= 1 << (b % 64);
         }
-        live.retain(|_, n| *n > 0);
+        live.retain(|_, l| *l != [0; 8]);
         self.commits.lock().unwrap().push(c.clone());
         Ok(())
     }
@@ -73,27 +88,48 @@ impl Log {
         self.commits.lock().unwrap().last().unwrap().clone()
     }
 
-    fn live(&self) -> Vec<(u64, u32)> {
+    fn last_generation(&self) -> Option<u64> {
+        let commits = self.commits.lock().unwrap();
+        commits.last().map(|c| c.meta.generation)
+    }
+
+    fn blocks(&self) -> u64 {
         let live = self.live.lock().unwrap();
-        live.iter().map(|(&s, &n)| (s, n)).collect()
+        let count = |l: &[u64; 8]| l.iter().map(|w| w.count_ones() as u64).sum::<u64>();
+        live.values().map(count).sum()
     }
 }
 
+/// The first `n` blocks of a segment.
+fn first(n: u64) -> [u64; 8] {
+    std::array::from_fn(|w| match n.saturating_sub(w as u64 * 64) {
+        0 => 0,
+        n => u64::MAX >> (64 - n.min(64)),
+    })
+}
+
 fn volume() -> (Arc<Disk>, Arc<Log>, Fs) {
-    let (disk, log) = (Arc::new(Disk::default()), Arc::new(Log::default()));
+    let log = Arc::new(Log::default());
+    let disk = Arc::new(Disk {
+        log: log.clone(),
+        ..Default::default()
+    });
     let fs = Fs::format_volume(disk.clone(), log.clone(), [1; 16], SEG, SIZE).unwrap();
     (disk, log, fs)
 }
 
-/// Stage and write a commit. The map in memory was the sum of all commits
-/// when it was staged.
+/// Stage and write a commit. At every point the blocks in use are those of
+/// all commits, plus what the allocator has not handed over.
 fn commit(fs: &mut Fs, log: &Log) {
     let p = fs.prepare_sync().unwrap().unwrap();
     let space = fs.volume_space().unwrap();
+    fs.check().unwrap();
     fs.write_sync(&p).unwrap();
-    assert_eq!(log.live(), space.seg_live());
+    fs.check().unwrap();
+    assert_eq!(log.blocks(), space.in_use());
     assert_eq!(log.last().totals, space.totals());
     fs.finish_sync(p).unwrap();
+    fs.check().unwrap();
 }
 
 /// The size of a commit follows the change, not the volume.
@@ -107,15 +143,14 @@ fn a_small_change_of_a_huge_volume_is_a_small_commit() {
 
     // As if a million segments had been written after that.
     let last = log.last();
-    let mut live = log.live();
-    let first = last.totals.next_block / SEG;
-    live.extend((first..first + 1_000_000).map(|s| (s, 1 + (s % SEG) as u32)));
-    let next = (first + 1_000_000) * SEG;
+    let from = last.totals.next_block / SEG;
+    let more = (from..from + 1_000_000).map(|s| (s, first(1 + s % SEG)));
+    log.live.lock().unwrap().extend(more);
+    let next = (from + 1_000_000) * SEG;
     let state = VolumeState {
         meta: last.meta,
-        space: BumpSpace::restore(SEG, SIZE, next, &live).unwrap(),
+        space: BumpSpace::restore(SEG, SIZE, next, log.blocks()).unwrap(),
     };
-    *log.live.lock().unwrap() = live.into_iter().collect();
     let mut fs = Fs::open_volume(disk, Some(log.clone()), &state).unwrap();
     for i in 0..5 {
         fs.write(f, 0, &[i; BLOCK_SIZE]).unwrap();
@@ -125,7 +160,7 @@ fn a_small_change_of_a_huge_volume_is_a_small_commit() {
         assert!(delta.added[0].held < 10, "{delta:?}");
         assert!(delta.freed.len() < 10, "{delta:?}");
     }
-    assert!(log.live().len() > 1_000_000);
+    assert!(log.live.lock().unwrap().len() > 1_000_000);
 }
 
 /// The next stage has all of it, with what came in between.
@@ -165,7 +200,8 @@ fn a_volume_opens_from_the_sum_of_its_commits() {
     let state = |deferred: Option<u64>| {
         let mut meta = last.meta.clone();
         meta.deferred_free[1].extend(deferred);
-        let space = BumpSpace::restore(SEG, SIZE, last.totals.next_block, &log.live()).unwrap();
+        let next = last.totals.next_block;
+        let space = BumpSpace::restore(SEG, SIZE, next, log.blocks()).unwrap();
         VolumeState { meta, space }
     };
     // A block that is listed twice would be released twice.
@@ -182,4 +218,54 @@ fn a_volume_opens_from_the_sum_of_its_commits() {
     let deferred = last.meta.deferred_free.iter().flatten().count();
     assert_eq!(freed, deferred as u64);
     fs.check().unwrap();
+}
+
+/// One block that is live but not recorded, and another one the other way
+/// round, in the same segment: the numbers agree.
+#[test]
+fn a_check_compares_block_by_block() {
+    let (_, log, mut fs) = volume();
+    let f = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    for i in 0..4u8 {
+        fs.write(f, 0, &[i; 9 * BLOCK_SIZE]).unwrap();
+        commit(&mut fs, &log);
+    }
+    let sound = log.live.lock().unwrap().clone();
+    for (segno, live) in &sound {
+        let mut wrong = *live;
+        let (used, free) = (live[0].trailing_zeros(), (!live[0]).trailing_zeros());
+        wrong[0] ^= 1 << used | 1 << free;
+        log.live.lock().unwrap().insert(*segno, wrong);
+        let e = format!("{:?}", fs.check().unwrap_err());
+        // Found when it is freed again, or by the comparison.
+        let differs = format!("block {} ", segno * SEG + used.min(free) as u64);
+        assert!(e.contains(&differs), "{e}");
+        log.live.lock().unwrap().insert(*segno, *live);
+    }
+    fs.check().unwrap();
+}
+
+/// A check during a commit is right before and after the manifest is there,
+/// and if more commits end while it runs.
+#[test]
+fn a_check_knows_the_commit_in_flight() {
+    let (_, log, mut fs) = volume();
+    let f = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    for i in 0..6u8 {
+        fs.write(f, 0, &vec![i; 600 * BLOCK_SIZE]).unwrap();
+        let p = fs.prepare_sync().unwrap().unwrap();
+        // More goes on meanwhile, and joins the next commit.
+        fs.write(f, i as u64 * 7 * BLOCK_SIZE as u64, &[!i; BLOCK_SIZE])
+            .unwrap();
+        fs.check().unwrap();
+        fs.write_sync(&p).unwrap();
+        fs.check().unwrap();
+        fs.finish_sync(p).unwrap();
+        fs.check().unwrap();
+    }
+    assert_ne!(
+        fs.volume_space().unwrap().changes().1,
+        SpaceDelta::default()
+    );
+    assert_eq!(log.last_generation(), Some(fs.generation()));
 }
