@@ -351,8 +351,9 @@ cownfs-backup create /data/cow.img /backups/cow.bak
   WireGuard, IPsec or stunnel on untrusted networks. See
   [docs/security-decisions.md](docs/security-decisions.md).
 - **Permissions**: mode bits and owners are stored but not checked; any client
-  that can connect can read and change every file. Files created without an
-  explicit owner belong to root. Checks are planned in M2 of
+  that can connect can read and change every file. New files belong to the
+  caller; files that earlier versions created stay root's until you `chown`
+  them. Checks are planned in M2 of
   [docs/federation-readiness-plan.md](docs/federation-readiness-plan.md).
 - **Features**: no ACLs or delegations. Quotas are per-UID accounting keyed by
   the client-asserted UID, not a security boundary.

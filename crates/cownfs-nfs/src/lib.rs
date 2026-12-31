@@ -9,6 +9,7 @@ pub mod layouts;
 pub mod log;
 pub mod metrics;
 pub mod nfs4;
+pub mod perm;
 pub mod referrals;
 pub mod rpc;
 pub mod server;
