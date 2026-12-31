@@ -346,6 +346,7 @@ fn a_session_in_a_volume_that_moved_away() {
     let node = |name: &str| {
         let cfg = ClusterConfig {
             bucket: Arc::clone(&bucket),
+            liveness_bucket: None,
             root: "c".into(),
             node: name.into(),
             liveness: LivenessPolicy {

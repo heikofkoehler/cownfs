@@ -611,6 +611,7 @@ mod tests {
         ns.add(&bucket, "c", "a", "va").unwrap();
         let cfg = ClusterConfig {
             bucket,
+            liveness_bucket: None,
             root: "c".into(),
             node: "n1".into(),
             liveness: LivenessPolicy::default(),
