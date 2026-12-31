@@ -18,6 +18,7 @@ use cownfs_core::engine::{
     Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO, XATTR_FILE,
 };
 
+use crate::exports::{self, ExportRule};
 use crate::nfs4::{
     base_lock_type, encode_compound, AnyFileHandle, AttrMask, AttrValues, Compound, FileAttrs,
     FileHandle, NfsError, Op, OpResult, SnapFileHandle, StateId, DATA_SYNC4, EXCLUSIVE4,
@@ -40,7 +41,7 @@ use crate::nfs4::{
 use crate::nfs4::{FATTR4_OWNER, FATTR4_OWNER_GROUP};
 use crate::perm::{self, Cred, S_ISGID};
 use crate::rpc::{self, Call, RecordReader, RpcError};
-use crate::state::{OpenRecord, StateManager, OPEN4_SHARE_ACCESS_WRITE};
+use crate::state::{OpenRecord, StateManager, OPEN4_SHARE_ACCESS_WRITE, OPEN4_SHARE_DENY_READ};
 use crate::xdr::{Writer, XdrError};
 use cownfs_core::engine::SetAttrs;
 
@@ -198,6 +199,9 @@ pub struct Shared {
     /// Bearer token every POST on the admin port needs. None: POST only on
     /// a loopback address.
     pub admin_token: Option<String>,
+    /// Export rules, the first match wins (`--export`). Empty: every client
+    /// may connect and write, and its root is root.
+    pub exports: Arc<Vec<ExportRule>>,
 }
 
 /// See [`Shared::admin_move`].
@@ -347,6 +351,7 @@ impl Shared {
                     .expect("/dev/urandom readable");
                 v
             },
+            exports: Arc::default(),
         };
         // Grace is entered explicitly by the server binary (see
         // --grace-period-secs); in-process tests start without grace.
@@ -419,6 +424,7 @@ impl Shared {
                     .expect("/dev/urandom readable");
                 v
             },
+            exports: Arc::default(),
         };
         // Grace is entered explicitly by the server binary; in-process
         // tests start without grace.
@@ -526,6 +532,8 @@ struct Session {
     session41: Option<[u8; 16]>,
     /// Client address for audit logging.
     client_addr: String,
+    /// The export rule this connection came in under.
+    export: ExportRule,
     /// Caller of the current RPC.
     cred: Cred,
     /// R5: duplicate request cache — (RPC xid, caller, framed reply) for the most
@@ -549,7 +557,7 @@ enum Fh {
 }
 
 impl Session {
-    fn with_client_addr(shared: &Shared, addr: String) -> Self {
+    fn new(shared: &Shared, addr: String, export: ExportRule) -> Self {
         Session {
             shared: shared.clone(),
             cfh: None,
@@ -558,6 +566,7 @@ impl Session {
             ns_saved: None,
             session41: None,
             client_addr: addr,
+            export,
             cred: Cred::nobody(),
             drc: std::collections::VecDeque::new(),
         }
@@ -581,7 +590,7 @@ impl Session {
 
     /// Whether this session may change the filesystem.
     fn writable(&self) -> bool {
-        !self.shared.is_read_only()
+        !self.shared.is_read_only() && self.export.writable
     }
 
     /// Validate a filename: must be valid UTF-8 (pynfs expects NFS4ERR_INVAL
@@ -882,8 +891,11 @@ impl Session {
                 claim_type,
                 filename,
             } => {
-                // OPEN with CREATE mutates the namespace.
-                if !self.writable() && *opentype == OPEN4_CREATE {
+                // As knfsd, count denying others to read as writing.
+                let writes = *opentype == OPEN4_CREATE
+                    || share_access & OPEN4_SHARE_ACCESS_WRITE != 0
+                    || share_deny & OPEN4_SHARE_DENY_READ != 0;
+                if !self.writable() && writes {
                     return OpResult::err(OP_OPEN, NFS4ERR_ROFS);
                 }
                 self.op_open(
@@ -1011,7 +1023,12 @@ impl Session {
                 self.shared.throttle.release_writer(ino);
                 res
             }
-            Op::Commit { offset, count } => self.op_commit(*offset, *count),
+            Op::Commit { offset, count } => {
+                if !self.writable() {
+                    return OpResult::err(OP_COMMIT, NFS4ERR_ROFS);
+                }
+                self.op_commit(*offset, *count)
+            }
             Op::SetClientId {
                 verifier,
                 client_name,
@@ -2955,15 +2972,33 @@ impl Session {
     }
 }
 
+/// The export rule for a new connection. None: the client may not connect.
+fn admit(stream: &TcpStream, shared: &Shared) -> Option<ExportRule> {
+    if shared.exports.is_empty() {
+        return Some(ExportRule::everyone());
+    }
+    let peer = stream.peer_addr().ok()?.ip();
+    let rule = exports::find(&shared.exports, peer);
+    if rule.is_none() {
+        let client = peer.to_canonical().to_string();
+        crate::log::warn("no export rule for this client", &[("client", &client)]);
+    }
+    rule
+}
+
 /// Serve one TCP connection to completion (client close or fatal error).
-fn serve_connection(stream: TcpStream, shared: &Shared) -> Result<(), ServerError> {
+fn serve_connection(
+    stream: TcpStream,
+    shared: &Shared,
+    export: ExportRule,
+) -> Result<(), ServerError> {
     let mut stream = stream;
     let client_addr = stream
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".to_string());
     let mut rr = RecordReader::new();
-    let mut session = Session::with_client_addr(shared, client_addr);
+    let mut session = Session::new(shared, client_addr, export);
     let mut buf = [0u8; 64 * 1024];
     let debug_rpc = std::env::var("COWNFS_DEBUG_RPC").is_ok();
     loop {
@@ -3056,6 +3091,7 @@ fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u
         gid: call.auth.gid,
         groups: call.auth.gids,
     };
+    session.export.squash(&mut session.cred);
     let mut params = call.params;
     let results = match call.proc {
         crate::rpc::PROC_NULL => rpc::encode_reply(call.xid, &[]),
@@ -3176,7 +3212,9 @@ pub fn serve_listener_until(
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<(), ServerError> {
     accept_until(&listener, stop, |s| {
-        let _ = serve_connection(s, shared);
+        if let Some(export) = admit(&s, shared) {
+            let _ = serve_connection(s, shared, export);
+        }
     })
 }
 
@@ -3388,7 +3426,18 @@ pub fn serve_concurrent_until(
         .unwrap();
     }
 
+    let loopback = listener
+        .local_addr()
+        .is_ok_and(|a| a.ip().to_canonical().is_loopback());
+    for line in exports::startup_lines(&shared.exports, loopback) {
+        eprintln!("{line}");
+    }
+
     accept_until(&listener, &shutdown, |s| {
+        // A refused client gets no thread and does not count.
+        let Some(export) = admit(&s, &shared) else {
+            return;
+        };
         // Connection limit: refuse if too many active.
         if active.load(Ordering::Relaxed) >= 1000 {
             eprintln!("connection limit reached, refusing");
@@ -3400,7 +3449,7 @@ pub fn serve_concurrent_until(
         std::thread::spawn(move || {
             // Set read timeout: idle connections are closed.
             let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(300)));
-            let _ = serve_connection(s, &shared);
+            let _ = serve_connection(s, &shared, export);
             active.fetch_sub(1, Ordering::Relaxed);
         });
     })?;

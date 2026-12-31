@@ -108,6 +108,52 @@ Metrics, health and the `/move` and `/handoff` endpoints are plain HTTP on
   container secrets are often world-readable; 0600 is recommended.
 - `--state-log-addr` and the `cownfs-ds` port have no authentication.
 
+### Export rules
+
+`--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]` says which
+clients may use the NFS port. Repeat it for more rules; the first rule that
+covers the client's address counts, so put single hosts before their network.
+
+- **No match:** the server closes the connection.
+- **No rule at all:** every host may connect and write, and its root is root.
+  The server warns about that if the port is not bound to a loopback address.
+- **Defaults** of a rule are `rw` and `no_root_squash`. That differs from
+  exports(5) on Linux, where they are `ro` and `root_squash`. The server
+  warns at the start about a `rw` rule that names neither squash option.
+- **`ro`:** every change, COMMIT and OPEN for writing or with CREATE get
+  `NFS4ERR_ROFS`.
+- **`root_squash`:** UID 0 and GID 0 in a call, supplementary groups
+  included, become 65534 (nobody). Permission checks, owners of new files,
+  quotas and the audit log all see nobody. Squashed roots and AUTH_NONE
+  callers are one user and own each other's files. Other UIDs pass as sent.
+- A rule that cannot be read, or an address with bits set after its prefix
+  (10.0.0.5/24), stops the start with exit status 2.
+- An IPv4 client matches IPv4 rules only, also on an IPv6 listener;
+  `0.0.0.0/0` does not cover IPv6 clients, nor `::/0` IPv4 clients.
+
+For a trial, keep root for one admin host and squash the others:
+
+```
+cownfs-server --export 10.0.0.5/32:rw,no_root_squash \
+    --export 10.0.0.0/24:rw,root_squash /data/cow.img 0.0.0.0:2049
+```
+
+First correct the owners of old files from the admin host (see
+[Volumes from before the checks](#volumes-from-before-the-checks)): files that
+belong to root are not nobody's.
+
+- Give every node of a cluster, every replica and every standby the same
+  rules: clients follow referrals from one node to another.
+- An address is not proof of identity. Hosts behind NAT, a proxy or a
+  container network all show its address, and through stunnel or an SSH tunnel
+  every client looks like 127.0.0.1.
+- The rules cover the NFS port only: not the admin port, `--state-log-addr` or
+  `cownfs-ds`. Close those with a firewall.
+- Rules are read at the start and hold for whole connections. To change them,
+  restart the server.
+- A `ro` client can still take locks and open files so that others may not
+  write them (share deny).
+
 ## 3. No ACLs, No Delegations
 
 ### NFSv4 ACLs (RFC 7530 §5.11)
@@ -297,6 +343,7 @@ overwrite-heavy workloads on snapshotted files. Not a correctness issue.
 | Fine-grained ACL bypass | N/A (ACLs not implemented) |
 
 **Bottom line:** cownfs is a correct, crash-safe filesystem for trusted
-networks. It is not a hardened multi-tenant storage system: every client
-that can reach the port can claim to be root and then has full access to
-every file. Deploy accordingly.
+networks. It is not a hardened multi-tenant storage system: unless `--export`
+limits the clients and squashes root, every client that can reach the port can
+claim to be root and then has full access to every file. Every other UID is
+believed in any case. Deploy accordingly.

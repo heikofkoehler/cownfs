@@ -87,6 +87,8 @@ fn cluster_accepts_its_flags() {
         "--txg-interval-ms", "50",
         "--admin-addr", "127.0.0.1:0",
         "--admin-token-file", token.to_str().unwrap(),
+        "--export", "10.0.0.5/32:rw,no_root_squash",
+        "--export", "10.0.0.0/24:rw,root_squash",
         URI,
         "127.0.0.1:0",
     ];
@@ -94,6 +96,13 @@ fn cluster_accepts_its_flags() {
     let _ = std::fs::remove_file(&token);
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("AWS_ACCESS_KEY_ID"), "{err}");
+}
+
+#[test]
+fn cluster_refuses_a_bad_export_rule() {
+    let (code, err) = server(&["--cluster", "--export", "10.0.0.5/24", URI]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("error: --export: '10.0.0.5/24'"), "{err}");
 }
 
 #[test]

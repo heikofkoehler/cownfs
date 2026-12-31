@@ -10,6 +10,7 @@
 use std::env;
 
 use cownfs_core::engine::Fs;
+use cownfs_nfs::exports::ExportRule;
 use cownfs_nfs::server;
 
 /// The flags --cluster mode uses. Every other flag is refused there, so a
@@ -28,12 +29,13 @@ const CLUSTER_FLAGS: &[&str] = &[
     "--txg-interval-ms",
     "--admin-addr",
     "--admin-token-file",
+    "--export",
 ];
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: cownfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
+        eprintln!("usage: cownfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
         std::process::exit(1);
     }
     let read_only = args.iter().any(|a| a == "--read-only");
@@ -224,6 +226,11 @@ fn main() {
     // --admin-token-file <path>: every POST on the admin port needs the
     // bearer token in this file.
     let admin_token_file = ms_arg("--admin-token-file");
+    // --export <rule> (repeatable, in order).
+    let exports = parse_exports(&args).unwrap_or_else(|e| {
+        eprintln!("error: --export: {e}");
+        std::process::exit(2);
+    });
     let positional: Vec<&String> = args[1..]
         .iter()
         .filter(|a| {
@@ -251,6 +258,7 @@ fn main() {
                 && *a != "--force-takeover"
                 && *a != "--admin-addr"
                 && *a != "--admin-token-file"
+                && *a != "--export"
                 && *a != "--cluster"
         })
         .collect();
@@ -283,6 +291,7 @@ fn main() {
                 && Some(*a) != admin_arg.as_ref()
                 && Some(*a) != admin_token_file.as_ref()
                 && !quota_args.iter().any(|q| *a == q)
+                && !export_args(&args).any(|e| Some(*a) == e)
         })
         .collect();
     let cluster = args.iter().any(|a| a == "--cluster");
@@ -329,6 +338,7 @@ fn main() {
             txg_interval_ms,
             admin_addr: admin_arg,
             admin_token,
+            exports,
             // Only an explicit --server-id: see run_cluster.
             server_id: if server_id_arg.is_some() {
                 server_id
@@ -596,6 +606,8 @@ fn main() {
         }
         None => shared,
     };
+
+    shared.exports = std::sync::Arc::new(exports);
 
     // Metrics/health/admin HTTP endpoint.
     shared.admin_token = admin_token;
@@ -885,6 +897,22 @@ fn read_admin_token(path: Option<&str>) -> Result<String, String> {
     Ok(token.to_string())
 }
 
+/// The value after each `--export`, in order (None: there is none).
+fn export_args(args: &[String]) -> impl Iterator<Item = Option<&String>> {
+    args.iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--export")
+        .map(|(i, _)| args.get(i + 1))
+}
+
+/// The `--export` rules in order. A bad one is an error, never skipped: it
+/// would let in the wrong clients.
+fn parse_exports(args: &[String]) -> Result<Vec<ExportRule>, String> {
+    export_args(args)
+        .map(|a| ExportRule::parse(a.ok_or("needs a rule, e.g. 10.0.0.0/24:rw,root_squash")?))
+        .collect()
+}
+
 struct ClusterArgs {
     uri: String,
     addr: String,
@@ -895,6 +923,7 @@ struct ClusterArgs {
     txg_interval_ms: u64,
     admin_addr: Option<String>,
     admin_token: Option<String>,
+    exports: Vec<ExportRule>,
     server_id: u32,
 }
 
@@ -946,6 +975,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     let mut fs = cownfs_nfs::cluster::placeholder_fs();
     exit_on_half_applied(&mut fs);
     let mut shared = server::Shared::new(fs);
+    shared.exports = Arc::new(a.exports.clone());
     // 0: ClusterAgent picks a random one (see there).
     shared.set_server_id(a.server_id);
     let agent_cell: Arc<OnceLock<Arc<cownfs_nfs::cluster::ClusterAgent>>> =
@@ -1000,7 +1030,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::admin_addr;
+    use super::{admin_addr, parse_exports};
 
     #[test]
     fn admin_addr_is_loopback_unless_given() {
@@ -1013,5 +1043,28 @@ mod tests {
             assert_eq!(admin_addr(None, nfs).as_deref(), Some("127.0.0.1:3049"));
         }
         assert_eq!(admin_addr(None, "0.0.0.0:65000"), None);
+    }
+
+    #[test]
+    fn exports_keep_their_order_and_never_skip_a_bad_rule() {
+        let parse = |args: &str| {
+            let args: Vec<String> = args.split(' ').map(String::from).collect();
+            parse_exports(&args).map(|r| r.iter().map(|r| r.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(parse("cownfs-server img"), Ok(vec![]));
+        assert_eq!(
+            parse("cownfs-server --export 10.0.0.5/32 img --export 10.0.0.0/24:ro,root_squash"),
+            Ok(vec![
+                "10.0.0.5/32:rw,no_root_squash".into(),
+                "10.0.0.0/24:ro,root_squash".into()
+            ])
+        );
+        for bad in [
+            "cownfs-server img --export",
+            "cownfs-server --export --read-only img",
+            "cownfs-server --export 10.0.0.0/24 --export 10.0.0.5 img",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 }

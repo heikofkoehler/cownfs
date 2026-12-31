@@ -46,7 +46,12 @@ struct Node {
 
 impl Node {
     fn start(bucket: &Arc<dyn Bucket>, name: &str) -> Node {
+        Node::start_with(bucket, name, |_| {})
+    }
+
+    fn start_with(bucket: &Arc<dyn Bucket>, name: &str, setup: impl FnOnce(&mut Shared)) -> Node {
         let mut shared = Shared::new(placeholder_fs());
+        setup(&mut shared);
         let events = Arc::new(Mutex::new(Vec::new()));
         let ev = Arc::clone(&events);
         let cfg = ClusterConfig {
@@ -461,6 +466,51 @@ fn rename_and_link_across_volumes_are_refused() {
     c.check_ok(b"own rename", ops);
     c.lookup_fh(&ua, ROOT_INO, b"y").expect("renamed");
     drop(c);
+    n1.stop();
+}
+
+/// Export rules hold in cluster mode too, also for the volume that is
+/// swapped in after the start.
+#[test]
+fn export_rules_apply_to_the_owned_volume() {
+    let (bucket, ua, _) = setup();
+    let node = |name, rule: &str| {
+        let rule = cownfs_nfs::exports::ExportRule::parse(rule).unwrap();
+        Node::start_with(&bucket, name, |s| s.exports = Arc::new(vec![rule]))
+    };
+    let mkdir = |n: &Node, name: &[u8]| {
+        let mut c = NfsClient::connect(&n.addr);
+        let mut ops = Ops::new();
+        ops.putrootfh();
+        ops.readdir(0, 8192, &[nfs4::FATTR4_FSID]);
+        c.check_ok(b"list the namespace", ops);
+        let mut ops = Ops::new();
+        ops.putrootfh();
+        ops.lookup(b"a");
+        ops.create_dir(name, 0o755);
+        ops.getattr(&[nfs4::FATTR4_OWNER]);
+        c.call(b"mkdir", ops)
+    };
+
+    let n1 = node("n1", "127.0.0.1/32:ro,root_squash");
+    rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
+    n1.agent.round().unwrap();
+    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    assert_eq!(mkdir(&n1, b"d").0, 30); // ROFS
+    n1.stop();
+
+    let n1 = node("n1", "127.0.0.1/32:rw,root_squash");
+    rounds(&[&n1], "va back", || n1.agent.owned_volume().is_some());
+    n1.agent.round().unwrap();
+    let mut c = NfsClient::connect(&n1.addr);
+    assert_eq!(c.lookup_fh(&ua, ROOT_INO, b"d").unwrap_err(), 2);
+    drop(c);
+    let (status, res) = mkdir(&n1, b"d");
+    assert_eq!(status, 0);
+    match &res[3] {
+        Reply::Attrs(a) => assert_eq!(common::attr_string(a, nfs4::FATTR4_OWNER), "65534"),
+        r => panic!("{r:?}"),
+    }
     n1.stop();
 }
 
