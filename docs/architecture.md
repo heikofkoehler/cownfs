@@ -1,0 +1,192 @@
+# Architecture
+
+How ChurnFS works today: one server, its two storage backends, and a cluster
+that serves many volumes as one global namespace. Operating instructions are in
+the [README](../README.md); the reasons behind the design are in the documents
+listed at the end. Update this file together with the code it describes.
+
+## Overview
+
+```mermaid
+flowchart TD
+    Clients["NFS clients<br/>Linux and macOS kernel clients"]
+    NFS["churnfs-nfs<br/>RPC/XDR, NFSv4.0 COMPOUND, opens, locks, leases, referrals"]
+    Engine["churnfs-core<br/>transactions, CoW B-trees, snapshots, allocator, checksums"]
+    File[("File backend<br/>image file or raw block device<br/>superblock commit")]
+    Object[("Object backend<br/>S3-compatible bucket<br/>2 MiB segments + manifest log")]
+
+    Clients -->|"TCP :2049"| NFS
+    NFS --> Engine
+    Engine -->|"image path"| File
+    Engine -->|"s3:// URI"| Object
+```
+
+A **volume** is one filesystem with its own trees, snapshots and commits. One
+server at a time may write to it. A single server serves one volume. A cluster
+serves many object volumes from one bucket.
+
+## Layers of one server
+
+### Engine (`churnfs-core`)
+
+Every write allocates new 4 KiB blocks and copies the tree path up to the root.
+There is no journal: a commit switches to the new roots in one step, and a
+crash leaves the previous generation. Every block has a CRC32C checksum: a data
+block's is stored in the extent that points to it, a tree node's in its own
+header. They are verified when a block is read from storage. A snapshot is a
+copy of the tree roots.
+
+### Server (`churnfs-nfs`)
+
+Hand-written ONC RPC/XDR and NFSv4.0, including client ids, open owners,
+byte-range locks and leases. The server checks the owner, group and mode bits
+of each file for the calling user, and `--export` rules decide which clients
+may connect. Metrics, `/healthz` and the admin calls that move volumes are on a
+separate port, 127.0.0.1 by default.
+
+### Storage backends
+
+The trees are the same on both backends. What differs is where blocks go, how
+space is allocated, and what makes a commit durable.
+
+- **File**: an image file or raw block device. The commit point is a superblock
+  written to the alternate of two slots.
+- **Object** (`churnfs-object`): an S3-compatible bucket. Blocks are packed
+  into write-once segments of up to 2 MiB. The commit point is the next entry
+  of the volume's manifest log, created only if it does not exist yet.
+
+The README compares the two under
+[Storage backends](../README.md#storage-backends).
+
+## Global namespace
+
+With `--cluster`, a set of nodes serves many object volumes as one directory
+tree. A client mounts any node and sees every volume under the same root.
+
+```mermaid
+flowchart TD
+    Client["NFS client<br/>mounts any node"]
+    subgraph Cluster["Cluster nodes: each serves the shared root"]
+        N1["node 1<br/>owns volume a"]
+        N2["node 2<br/>owns volume b<br/>controller"]
+        N3["node 3<br/>spare"]
+    end
+    subgraph Bucket["One bucket"]
+        Meta[("cluster/<br/>ns: junction table<br/>ctl: assignments<br/>nodes: heartbeats")]
+        VA[("vol/a<br/>manifests + segments")]
+        VB[("vol/b<br/>manifests + segments")]
+    end
+
+    Client -->|"(1) look up /b"| N1
+    N1 -.->|"(2) MOVED, fs_locations = node 2"| Client
+    Client -->|"(3) follows the referral"| N2
+    N1 & N2 & N3 <--> Meta
+    N1 --> VA
+    N2 --> VB
+```
+
+### Shared root and junctions
+
+The root is made up by the server and belongs to no volume. It has one entry,
+a **junction**, per volume: the volume made with `--junction b` appears as
+`/b`. Every node builds the same root from the junction table, a log in the
+bucket that all nodes read once per heartbeat interval (2 s).
+
+The root holds only junctions, and there is one level of them. Rename and hard
+links work within a volume, not between two.
+
+### Finding the owner
+
+A node serves the volume it owns directly. For any other volume it answers
+`NFS4ERR_MOVED`, and `fs_locations` names the owner's address. The Linux client
+follows this by itself. Data never passes through a second node.
+
+Every filehandle carries the id of its volume, so any running node can refer a
+client that still holds handles of a volume that has moved. What a node knows
+about other owners is only a hint: if it is out of date, the node it names
+refers the client again. If the owner has never started or has stopped cleanly,
+clients are told to try again (`NFS4ERR_DELAY`). After a crash, the other nodes
+keep naming the crashed node until a new owner has taken over.
+
+### Who owns a volume
+
+Ownership is decided by the volume's own manifest log, not by a lock service. A
+node takes a volume over by creating the next manifest with its name and a new
+**epoch**. Only one node can create that entry. The old owner's next commit or
+ownership check (every 2 s) then fails: it is **fenced**.
+
+An old owner could still answer reads from memory before it notices. So an
+owner serves only within 10 s of its last successful check, and a new owner
+first watches the old one's heartbeat until it has been still for 15 s. A node
+that stopped cleanly or named its successor is not waited for. Both sides use
+their own clocks for elapsed time; the clocks need not agree.
+
+A node that is fenced or has handed its volume over does not keep running: the
+server process exits, with status 3 when fenced and 0 after a move, so no state
+of the old volume is left in memory. Run nodes under a supervisor that restarts
+them in both cases; the node then rejoins as a spare.
+
+### Placement and failover
+
+One node at a time is the **controller**. It watches the heartbeats and assigns
+each volume to a live node. The role is won the same way as a volume, by
+creating the next entry of a log. The controller is not on the data path, and a
+wrong assignment can delay a volume but not damage it, because the manifest log
+still decides who owns it.
+
+| Event | What happens | NFS opens and locks |
+|---|---|---|
+| Owner crashes | If it restarts within 15 s, it takes its volume back at once. Otherwise the controller declares it dead after 15 s and assigns the volume to a free node, which waits another 15 s and continues from the last commit: about 30 s in all | Lost; clients that reach the new owner reclaim them in a grace period |
+| Planned move (`POST /move`) | The old owner commits, stores its NFS state in the volume and names its successor, which takes over without waiting | Kept |
+| Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first row | Not affected, except on a volume it owned |
+| Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear | Lost; clients reclaim them |
+
+### Where the shared state lives
+
+```text
+<root>/cluster/ns/<gen>          junction table           write-once log
+<root>/cluster/ctl/<gen>         controller, assignments  write-once log
+<root>/cluster/nodes/<node>      heartbeat                overwritten
+<root>/vol/<volume>/manifest/…   commits and ownership    write-once log
+<root>/vol/<volume>/seg/…        data                     write-once
+<root>/vol/<volume>/pins/<node>  generation a reader uses overwritten
+<root>/vol/<volume>/state/<gen>  opens, locks in a move   deleted after import
+```
+
+The three logs need a store that can create an object only if it does not
+exist. For stores that cannot, the logs can live in etcd; everything else
+(segments, heartbeats, pins, handed-over NFS state) stays in the bucket.
+
+### Limits today
+
+- A node owns at most one volume. Run one node per volume, plus a spare.
+- A volume does not spread over several nodes: its owner is the limit for its
+  throughput. `churnfs-mkfs --split-from` copies a directory into a volume of
+  its own.
+- Failover moves the volume, not the address. A client that was using the
+  crashed node keeps retrying it and may have to remount through another node.
+  Only clients that reach the new owner within its grace period can reclaim
+  their opens and locks.
+- A planned move hands over opens and locks, but whether a mounted Linux client
+  follows it without an error is not guaranteed yet.
+- The cluster has not been tested on AWS S3 yet, nor with the macOS client.
+
+What comes next is in the
+[federation readiness plan](federation-readiness-plan.md).
+
+### Static referrals
+
+The older way to split a namespace, without a cluster, is a `--referrals` file
+that maps directories to servers. Nothing moves by itself there. See
+[v40-scaleout.md](v40-scaleout.md).
+
+## Further reading
+
+- [shared-object-design.md](shared-object-design.md): design of the object
+  backend and the cluster, with its fault model
+- [shared-object-plan.md](shared-object-plan.md): how it was built, by phase
+- [garbage-collection.md](garbage-collection.md): how space is freed
+- [security-decisions.md](security-decisions.md): permissions, export rules,
+  admin port
+- [architecture-plan.md](architecture-plan.md): the original design of the
+  image file backend and its on-disk format
