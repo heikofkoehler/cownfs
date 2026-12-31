@@ -17,7 +17,9 @@ use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_object::gc::{audit_segments, delete_orphans};
 use churnfs_object::manifest::{OldEpoch, MAX_OLD_EPOCHS};
 use churnfs_object::pins::{remove_pin, write_pin, Pin};
-use churnfs_object::segtable::{Change, ObjectName, Stamp, TableRoot};
+use churnfs_object::segtable::{
+    Change, ObjectName, Page, PageRef, PageSource, Stamp, TableError, TableRoot,
+};
 use churnfs_object::{
     create_volume, open_volume, open_volume_at, open_volume_read_only, Bucket, BucketOp,
     CreateError, ETag, Fault, FaultBucket, Fetched, GcPolicy, Manifest, ManifestLog,
@@ -1177,10 +1179,50 @@ fn delete_orphans_spares_readers_and_new_uploads() {
     assert_eq!(run(Duration::ZERO), 1);
     assert_eq!(store.get(&late).unwrap(), None);
 
+    // A page of the newest table that cannot be read: nothing is deleted. One
+    // of an older table was collected, and no reader needs that any more.
+    let extra = keys.segment(1, 0x998);
+    store.put_create(&extra, vec![1]).unwrap();
+    let mut other = next.next();
+    let segno = other.next_block / 512;
+    let entry = forgotten;
+    let mut table = TableRoot::new(512, 0);
+    table.record(Change::Add { segno, entry }).unwrap();
+    let at = Stamp {
+        epoch: 2,
+        gen: other.generation,
+        secs: 0,
+        n: 0,
+    };
+    let merged = table.merge_to(&NoPages, at, 0, usize::MAX).unwrap();
+    other.next_block += 512;
+    other.blocks_in_use = forgotten.live.count() as u64;
+    other.table = Arc::new(merged.root);
+    log.commit(&next, &other).unwrap();
+    let all = || delete_orphans(&store, &log, &keys, Duration::ZERO, |_| ());
+    let e = all().unwrap_err();
+    assert!(e.to_string().contains("/page/"), "{e}");
+    assert!(store.get(&extra).unwrap().is_some());
+    let mut newest = other.next();
+    newest.table = Arc::clone(&next.table);
+    newest.blocks_in_use = next.blocks_in_use;
+    log.commit(&other, &newest).unwrap();
+    assert_eq!(all().unwrap(), 1);
+    assert_eq!(store.get(&extra).unwrap(), None);
+    assert!(store.get(&key).unwrap().is_some(), "`last` names it");
+
     // Once that manifest is gone, nothing can need the segment.
     log.trim_below(next.generation).unwrap();
     assert!(run(Duration::ZERO) >= 2);
     assert_eq!(store.get(&key).unwrap(), None);
+}
+
+struct NoPages;
+
+impl PageSource for NoPages {
+    fn page(&self, r: &PageRef) -> Result<Arc<Page>, TableError> {
+        panic!("{r:?}")
+    }
 }
 
 struct Rng(u64);
