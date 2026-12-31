@@ -89,7 +89,7 @@ impl Session {
     /// before the first operation, because an OPEN that is refused later
     /// still counts for its owner's sequence number. (A WRITE asks for
     /// itself.)
-    pub(super) fn hold_back(&self, compound: &Compound) -> Option<OpResult> {
+    pub(super) fn hold_back(&mut self, compound: &Compound) -> Option<OpResult> {
         let first = compound.ops.first()?.number();
         let changes = |op: &Op| match op {
             Op::Open { opentype, .. } => *opentype == OPEN4_CREATE,
@@ -115,11 +115,11 @@ impl Session {
             Op::PutRootFh | Op::PutFh(AnyFileHandle::Ns(_)) => slots.all().iter().any(full),
             _ => false,
         };
-        compound
-            .ops
-            .iter()
-            .any(over)
-            .then(|| OpResult::err(first, NFS4ERR_DELAY))
+        if !compound.ops.iter().any(over) {
+            return None;
+        }
+        self.refused = true;
+        Some(OpResult::err(first, NFS4ERR_DELAY))
     }
 
     /// Make everything written so far durable (FILE_SYNC WRITE, COMMIT).

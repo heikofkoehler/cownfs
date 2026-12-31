@@ -305,9 +305,15 @@ fn metadata_changes_are_limited_during_an_upload() {
 
     let mut c = r.client();
     let id = common::establish_client(&mut c, b"full");
+    let mkdir = |c: &mut common::NfsClient, n: u32| {
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, ROOT_INO);
+        ops.create_dir(format!("d{n}").as_bytes(), 0o755);
+        c.call_with_xid(b"mkdir", ops.finish(), 1_000_000 + n).0
+    };
     let mut made = 0;
     let status = loop {
-        match mkdir_status(&mut c, &uuid, format!("d{made}").as_bytes()) {
+        match mkdir(&mut c, made) {
             0 => made += 1,
             e => break e,
         }
@@ -348,6 +354,11 @@ fn metadata_changes_are_limited_during_an_upload() {
     }
     assert_eq!(write_status(&mut c, &uuid, a, b"no"), NFS4ERR_DELAY);
     assert_eq!(dirty(), before);
+    // Refused requests do not push out the reply to one that ran.
+    for i in 1..40 {
+        assert_eq!(mkdir(&mut c, made + i), NFS4ERR_DELAY);
+    }
+    assert_eq!(mkdir(&mut c, made - 1), 0);
     // What changes nothing is answered.
     let mut ops = in_root();
     ops.open_nocreate(id, b"o", 1, b"f0");
