@@ -118,6 +118,7 @@ fn handle_metrics_request(mut s: TcpStream, shared: &Shared, loopback: bool) {
         ("403 Forbidden", "text/plain", why.to_string())
     } else if req.starts_with("GET /metrics") {
         let mut text = shared.metrics.render(&shared.connections, &shared.throttle);
+        crate::metrics::render_waits(shared.state.health(), &mut text);
         churnfs_object::StoreStats::global().render(&mut text);
         if let Some(cache) = churnfs_object::process_cache() {
             cache.render(&mut text);

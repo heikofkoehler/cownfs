@@ -11,6 +11,7 @@
 //! avoid poisoning; this is defense-in-depth.
 
 use std::net::IpAddr;
+use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLockReadGuard, RwLockWriteGuard};
 
 use churnfs_core::engine::{
@@ -114,6 +115,10 @@ fn fattr_str(val: &[u8]) -> Option<&str> {
 
 /// Map engine errors to NFS4 status codes.
 fn fs_to_nfs(e: FsError) -> u32 {
+    // The store does not answer: the client shall ask again.
+    if e.is_outage() {
+        return NFS4ERR_DELAY;
+    }
     match e {
         FsError::NotFound => NFS4ERR_NOENT,
         FsError::NotDir => NFS4ERR_NOTDIR,
@@ -123,8 +128,8 @@ fn fs_to_nfs(e: FsError) -> u32 {
         FsError::BadName => NFS4ERR_INVAL,
         FsError::NoSpace => NFS4ERR_NOSPC,
         FsError::Invalid(_) => NFS4ERR_INVAL,
-        FsError::Store(_) => NFS4ERR_SERVERFAULT,
-        // Corrupt data: I/O error.
+        // What was read is damaged, or a disk fails.
+        FsError::Store(_) => NFS4ERR_IO,
         FsError::Corrupt(_) => NFS4ERR_IO,
         FsError::BitmapCorrupt => NFS4ERR_IO,
         // Injected faults (P7/T9) simulate disk I/O failures; map to IO
@@ -132,10 +137,9 @@ fn fs_to_nfs(e: FsError) -> u32 {
         FsError::InjectedFault(_) => NFS4ERR_IO,
         FsError::QuotaExceeded => NFS4ERR_DQUOT,
         FsError::FileTooBig => NFS4ERR_FBIG,
-        // R6: fenced (lease lost) — the server is no longer the primary.
-        // The renewal thread exits on lease loss; a commit hitting this
-        // is a server fault from the client's perspective.
-        FsError::Fenced => NFS4ERR_SERVERFAULT,
+        // R6: another node has the volume. This process ends soon, and the
+        // client finds the new owner when it asks again.
+        FsError::Fenced => NFS4ERR_DELAY,
         // The server binary exits before anyone sees this one.
         FsError::HalfApplied(_) => NFS4ERR_SERVERFAULT,
         // A flag this version does not know: it may read, not write.
@@ -189,6 +193,8 @@ pub struct Shared {
     pub throttle: Arc<crate::throttle::Throttle>,
     /// Connections served at a time; more are closed at once. 0: no limit.
     pub max_connections: usize,
+    /// How long the last commit may take when the server stops.
+    pub last_commit_limit: std::time::Duration,
     /// The connections counted against `max_connections`.
     pub connections: Arc<ConnStats>,
     /// txg sync interval in milliseconds (atomic so the sync thread sees updates).
@@ -291,6 +297,7 @@ impl Shared {
                 crate::throttle::ThrottleConfig::default(),
             )),
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            last_commit_limit: std::time::Duration::from_secs(30),
             connections: Arc::default(),
             admin_handoff: None,
             cluster: None,
@@ -314,10 +321,11 @@ impl Shared {
         if let Some(f) = self.on_half_applied.get() {
             fs.set_on_failed(Arc::clone(f));
         }
+        fs.set_health(Arc::clone(self.state.health()));
         let slot = VolumeSlot::new(fs, volume, Arc::clone(&self.txg_interval_ms));
         let slot = Arc::new(slot);
         if !self.is_read_only() {
-            start_sync_thread(&slot);
+            start_sync_thread(&slot, self.state.health());
         }
         slot
     }
@@ -424,7 +432,7 @@ impl Shared {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         // A read-only server has no sync thread, and without one a COMMIT
         // waits without end and nothing written becomes durable.
-        start_sync_thread(&slot);
+        start_sync_thread(&slot, self.state.health());
         Ok(())
     }
 
@@ -505,8 +513,23 @@ struct Session {
     export: ExportRule,
     /// Caller of the current RPC.
     cred: Cred,
-    /// The last compound got NFS4ERR_DELAY before any of it ran.
+    /// The last compound got NFS4ERR_DELAY before it changed anything: the
+    /// client sends it again, and it must run then.
     refused: bool,
+    /// The descriptor of the connection, to see whether it is still open.
+    peer: Option<RawFd>,
+    /// Close the connection instead of sending the reply: what the compound
+    /// did may be lost, so the client must send it again.
+    close: bool,
+    /// An operation that may change something has begun in this compound.
+    changed: bool,
+    /// Everything this compound changed is durable.
+    settled: bool,
+    /// The current operation got NFS4ERR_DELAY because of its volume, and did
+    /// nothing.
+    kept_out: bool,
+    /// The volumes this compound has used.
+    used: Vec<Arc<VolumeSlot>>,
     /// R5: duplicate request cache. A retransmitted RPC (same xid) gets the
     /// cached reply instead of re-executing non-idempotent ops.
     drc: ReplyCache,
@@ -565,12 +588,21 @@ impl Session {
             export,
             cred: Cred::nobody(),
             refused: false,
+            peer: None,
+            close: false,
+            changed: false,
+            settled: false,
+            kept_out: false,
+            used: Vec::new(),
             drc: ReplyCache::default(),
         }
     }
 
     /// Make `fh` in the volume of `slot` the current filehandle.
     fn set_fh(&mut self, slot: Arc<VolumeSlot>, fh: Fh) {
+        if !self.used.iter().any(|s| Arc::ptr_eq(s, &slot)) {
+            self.used.push(Arc::clone(&slot));
+        }
         self.cfh = Some(fh);
         self.slot = Some(slot);
         self.ns_cfh = None;
@@ -596,6 +628,13 @@ impl Session {
         self.saved_slot = None;
         self.ns_cfh = None;
         self.ns_saved = None;
+        self.used.clear();
+    }
+
+    /// Is it pointless to wait on, because the client closed the connection
+    /// or the server stops?
+    fn nobody_waits(&self) -> bool {
+        self.shared.state.health().stopping() || self.peer.is_some_and(conn::peer_gone)
     }
 
     /// The volume of the current filehandle. Panics without one: an op must
@@ -686,7 +725,8 @@ impl Session {
                                 return Err(NFS4ERR_STALE);
                             }
                         }
-                        Err(_) => return Err(NFS4ERR_STALE),
+                        Err(FsError::NotFound) => return Err(NFS4ERR_STALE),
+                        Err(e) => return Err(fs_to_nfs(e)),
                     }
                 }
                 Ok((slot, Fh::Live(fh.inode)))
@@ -700,7 +740,7 @@ impl Session {
                 } else {
                     // Verify the snapshot exists.
                     let snaps = slot.fs.read().unwrap().snapshot_list();
-                    let snaps = snaps.map_err(|_| NFS4ERR_IO)?;
+                    let snaps = snaps.map_err(fs_to_nfs)?;
                     if !snaps.iter().any(|(id, _)| *id as u32 == snap.snap_id) {
                         return Err(NFS4ERR_STALE);
                     }

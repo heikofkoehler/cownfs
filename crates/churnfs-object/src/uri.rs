@@ -8,6 +8,9 @@
 //! - `AWS_ENDPOINT_URL` (or `CHURNFS_S3_ENDPOINT`): endpoint, e.g.
 //!   `http://rustfs:9000`; unset means AWS.
 //! - `AWS_REGION` (default `us-east-1`).
+//! - `CHURNFS_S3_ATTEMPT_SECS`, `CHURNFS_S3_RETRY_SECS` and
+//!   `CHURNFS_S3_READ_SECS`: time limits of [`connect`], see
+//!   [`crate::Limits`].
 //!
 //! Credentials come from the first of these that is set. Empty variables
 //! count as not set.
@@ -189,7 +192,8 @@ fn with_credentials(
 /// Connect to the URI's bucket with settings from the environment.
 #[cfg(feature = "s3")]
 pub fn connect(uri: &VolumeUri) -> io::Result<Arc<dyn crate::Bucket>> {
-    connect_with(uri, &crate::Limits::default())
+    let var = |k: &str| std::env::var(k).ok();
+    connect_from(uri, &crate::Limits::from_vars(var)?, var)
 }
 
 /// [`connect`] with other time limits, for example a second handle for

@@ -477,7 +477,7 @@ fn planned_move_needs_no_wait() {
     assert_eq!(fs_b.read(ino, 0, 5).unwrap(), b"moved");
 
     // Nothing more from a.
-    fs_a.write(ino, 0, b"late!").unwrap();
-    assert!(matches!(fs_a.commit(), Err(FsError::Fenced)));
+    let late = fs_a.write(ino, 0, b"late!");
+    assert!(matches!(late, Err(FsError::Fenced)));
     assert!(!sink_a.serving());
 }

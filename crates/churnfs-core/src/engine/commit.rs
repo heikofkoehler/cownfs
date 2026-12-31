@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::{now_secs, CommitParts, FaultPoint, Fs, FsError, OnFailed, PreparedCommit};
 use crate::block::BlockDevice;
 use crate::btree::{NodeId, NodeStore};
+use crate::health::patiently;
 use crate::store::{Shared, StoreError};
 use crate::superblock::{self, Superblock};
 use crate::txg::TxgCoord;
@@ -528,8 +529,20 @@ impl Fs {
         Ok(())
     }
 
-    /// R7: refuse mutations on a read-only open.
+    /// May something be changed now? Not on a read-only open (R7), not after a
+    /// failure, and not in a volume that moves to another node.
     pub fn check_writable(&self) -> Result<(), FsError> {
+        self.check_may_commit()?;
+        // Asked under the caller's lock on this `Fs`, which a move holds from
+        // before its last commit. So a change is in that commit or refused.
+        if self.volume.as_ref().is_some_and(|v| v.moving()) {
+            return Err(FsError::Fenced);
+        }
+        Ok(())
+    }
+
+    /// As [`Self::check_writable`], but the last commit of a move may pass.
+    fn check_may_commit(&self) -> Result<(), FsError> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
@@ -552,6 +565,10 @@ impl Fs {
     /// error before the first change is harmless, and so are errors like
     /// NotFound or NoSpace; the caller may go on.
     ///
+    /// If the store does not answer, the operation waits for it with the
+    /// caller's lock held, so that it is never left half done while this
+    /// node owns the volume.
+    ///
     /// A commit staged before the change is good. If its write has begun it
     /// may complete and be finished; if not, it is not written any more.
     pub(super) fn change<R>(
@@ -561,7 +578,7 @@ impl Fs {
         self.check_writable()?;
         self.check_change_values()?;
         let before = self.change_count();
-        let r = op(self);
+        let r = patiently(|| op(self));
         if let Err(e) = &r {
             let storage = matches!(
                 e,
@@ -613,6 +630,11 @@ impl Fs {
         }
         self.failed = Some(reason.clone());
         self.txg.fail(reason.clone());
+        // Another node has the volume, or the server stops: nobody is served
+        // from this state, and other volumes need the process.
+        if self.patient.as_ref().is_some_and(|p| p.given_up()) {
+            return;
+        }
         if let Some(f) = &self.on_failed {
             f(&reason);
         }
@@ -637,7 +659,7 @@ impl Fs {
 
     /// Checks before any commit phase that may stage.
     fn check_commit(&self) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.check_may_commit()?;
         // N3: fencing — the server's txg thread does not go through
         // commit(). Check here so a fenced node stops immediately instead
         // of waiting for the renewal thread (up to ttl/3 s).
@@ -760,7 +782,7 @@ impl Fs {
     /// the commit stays in flight and can be written again. For an object
     /// volume, [`CommitHandle::write`] does the same without the `Fs`.
     pub fn write_sync(&self, prepared: &Arc<PreparedCommit>) -> Result<(), FsError> {
-        self.check_writable()?;
+        self.check_may_commit()?;
         if let Some(h) = self.commit_handle(prepared) {
             return h.write();
         }

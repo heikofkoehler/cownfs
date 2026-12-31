@@ -86,6 +86,7 @@ away. Image files and read replicas have none.
 | `churnfs_connections` | gauge | | open NFS connections |
 | `churnfs_connections_refused_total` | counter | | connections over the limit |
 | `churnfs_throttled_total` | counter | `limit` | requests that a limit refused. `uncommitted`: too many changes of the volume wait for a commit, because the store is slow or does not answer |
+| `churnfs_store_waiting` | gauge | | commits that are repeated because the store does not answer, and requests that wait for it. Above 0: [an outage](architecture.md#when-the-store-does-not-answer), and leases do not end |
 | `churnfs_uptime_seconds` | gauge | | restarts |
 
 Labels never hold a key, a client, a node or the text of an error, so the number
@@ -129,8 +130,8 @@ creates a file, and snapshots made by the scheduler are not in it:
 
 1. `churnfs_volume_seconds_since_confirmed` is above half of `--stale-ms`: soon
    the volume is not served any more.
-2. `churnfs_volume_commit_errors_total` keeps rising for a minute: clients get
-   no confirmation of their writes.
+2. `churnfs_store_waiting` is above 0, or `churnfs_volume_commit_errors_total`
+   keeps rising, for a minute: clients wait for the confirmation of their writes.
 3. More than 5% of `churnfs_s3_calls_total` have `result="error"` for 5 minutes.
 4. `churnfs_volume_dead_segments` or `churnfs_volume_deletes_pending` grows for
    an hour while `churnfs_gc_errors_total` rises: space does not come back.

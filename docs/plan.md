@@ -362,9 +362,6 @@ Known and open, but in no item and no wave. Most of it was left over by
   ([scaleout.md](scaleout.md#known-faults),
   [v40-state-partitioning.md](v40-state-partitioning.md#43-state-change-log-the-failover-story)).
   Both concern image files only. The documents warn; the code is not repaired.
-- A CLOSE or LOCK that is already running when a planned move starts may be missing
-  from the state that is handed over. Noted when the move was built, not
-  reproduced. Item 4.10 changes this code.
 
 **Image files**
 

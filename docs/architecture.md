@@ -76,8 +76,8 @@ are off unless a flag sets them, and all work with `--cluster`:
 | Size of one RPC record | 8 MiB | The connection is closed |
 
 All connections and mounts of a host share the limits of its address. A lone
-RENEW is never delayed, because the Linux client takes any error on it for a
-lost lease. `/metrics` counts what each limit refuses, except records that are
+RENEW is never delayed by them, so that a client over its limit keeps its lease.
+`/metrics` counts what each limit refuses, except records that are
 too large.
 
 Each connection remembers its last replies (up to 32, and 256 KiB unless the
@@ -122,6 +122,53 @@ their compacted copies are written once, so an entry is never out of date: a
 segment that moves is read under its new key, and a volume that is closed and
 opened again finds its segments. Reads that miss the same segment at the same time
 share one download, also when it fails; the next read tries again.
+
+#### When the store does not answer
+
+An outage of the bucket is a delay for clients, not an error, and costs nobody a
+lock. An outage is every failed request that says nothing about the data: no
+connection, a time limit, a broken reply, any refusal by the server (5xx, 429,
+400, also 401 and 403) and a missing bucket. Every error of etcd counts too.
+Damaged data is no outage: it gives `NFS4ERR_IO` at once, as does any error of an
+image file. While the store fails, a line about it is logged once a minute.
+
+| Request | During an outage |
+|---|---|
+| Changes nothing (READ, GETATTR, LOOKUP, READDIR, ...) | Answered if what it needs is in memory. Else `NFS4ERR_DELAY` for its first operation, and the client sends it again |
+| WRITE with `FILE_SYNC` or `DATA_SYNC`, COMMIT | Waits until a commit has its data. The commit is repeated until it succeeds, with pauses of 0.1 to 5 s |
+| Another change (CREATE, RENAME, OPEN, ...) | Its reads wait. It is never left half done while the node owns the volume. It holds the lock of the volume meanwhile, so all other requests for this volume wait too |
+
+A wait has no time limit of its own. It ends without the change when
+
+- another node has taken the volume over: the client gets `NFS4ERR_DELAY`, or the
+  connection is closed if the compound had changed something before. It then
+  finds the new owner;
+- the client closes the connection: the thread of a waiting WRITE or COMMIT ends
+  within about a second. One that waits inside another change, or for the lock,
+  goes on until the store answers;
+- the server stops. Requests have 30 s to end, the last commit another 30 s. If
+  the store does not answer by then, the server logs that uncommitted changes
+  are lost and exits with status 1.
+
+A waiting request occupies the thread of its connection, so at most as many wait
+as there may be connections.
+
+**Leases.** While somebody waits for the store, or a client is delayed because
+ownership is not confirmed, no lease of the node ends, and all last at least one
+full lease after that. So the locks of a client that died are freed later: one
+lease after the end of the outage. A commit that is only slow does not count, but
+one that takes longer than 20 s does, before any request has failed.
+
+**Ownership** goes first. An owner that cannot confirm that it still has the
+volume stops answering in time, outage or not (see
+[Who owns a volume](#who-owns-a-volume)). This is checked again before each reply:
+what was read is then not sent, and the reply to a change waits until the node
+knows. A WRITE or COMMIT that is stored is always confirmed.
+
+**In a planned move** a change is in the last commit, or it is refused with
+`NFS4ERR_DELAY` and the client repeats it at the new owner. An open or a lock
+that was made too late to be handed over is not confirmed: the connection is
+closed.
 
 The README compares the two under
 [Storage backends](../README.md#storage-backends). How a file, its tree nodes and

@@ -559,7 +559,13 @@ fn main() {
                 }
             }
             let fenced = watched.as_ref().is_some_and(|(s, _)| s.is_fenced())
-                || fenced_slot.fs.read().map(|f| f.is_fenced()).unwrap_or(true);
+                || match fenced_slot.fs.try_read() {
+                    Ok(f) => f.is_fenced(),
+                    // A change may hold it for as long as the store does not
+                    // answer.
+                    Err(std::sync::TryLockError::WouldBlock) => false,
+                    Err(std::sync::TryLockError::Poisoned(_)) => true,
+                };
             if fenced {
                 eprintln!("fenced: another node took the volume over; exiting");
                 std::process::exit(3);
@@ -1101,14 +1107,17 @@ fn run_cluster(a: &ClusterArgs) -> ! {
             eprintln!("error: --cluster {}: {e}", a.uri);
             std::process::exit(2);
         });
-    let connect = |limits: &churnfs_object::Limits| {
-        churnfs_object::uri::connect_with(&parsed, limits).unwrap_or_else(|e| {
+    let connected = |bucket: std::io::Result<Arc<dyn churnfs_object::Bucket>>| {
+        bucket.unwrap_or_else(|e| {
             eprintln!("error: connect {}: {e}", a.uri);
             std::process::exit(1);
         })
     };
-    let bucket = connect(&churnfs_object::Limits::default());
-    let liveness_bucket = Some(connect(&a.liveness.limits()));
+    let bucket = connected(churnfs_object::uri::connect(&parsed));
+    let limits = a.liveness.limits();
+    let liveness_bucket = Some(connected(churnfs_object::uri::connect_with(
+        &parsed, &limits,
+    )));
     let node = a.node.clone();
     let gc = a.gc_delay_secs.map(|secs| {
         let d = std::time::Duration::from_secs(secs);

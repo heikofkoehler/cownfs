@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::block::{BlockDevice, FileDevice};
 use crate::btree::{BTree, NodeId};
+use crate::health::{is_outage, PatientDevice, StoreHealth};
 use crate::store::{self, BlockArena, BlockCodec, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 pub use crate::txg::TxgCoord;
@@ -152,6 +153,13 @@ pub enum FsError {
     /// P0: image is already open for writing by another process on this
     /// host (exclusive-open lock). Multiple writers are not allowed.
     Locked(String),
+}
+
+impl FsError {
+    /// Is it only that the store does not answer (see [`crate::health`])?
+    pub fn is_outage(&self) -> bool {
+        matches!(self, FsError::Store(StoreError::Io(e)) if is_outage(e))
+    }
 }
 
 impl std::fmt::Display for FsError {
@@ -543,6 +551,8 @@ pub struct Fs {
     /// Object volume (plan step 1d): commits go to the manifest log
     /// through this sink instead of superblock slots. None for images.
     volume: Option<Arc<dyn crate::volume::VolumeSink>>,
+    /// Object volume: `dev`, as the type that knows about outages.
+    patient: Option<Arc<PatientDevice>>,
     /// Object volume: blocks were released after the last manifest was
     /// staged, so the in-memory space map is ahead of it.
     volume_released: std::sync::atomic::AtomicBool,
@@ -815,6 +825,7 @@ impl Fs {
             readahead: Default::default(),
             sync_count: std::sync::atomic::AtomicU64::new(0),
             volume: None,
+            patient: None,
             volume_released: std::sync::atomic::AtomicBool::new(false),
             ts_hwm: std::sync::atomic::AtomicU64::new(0),
             change_counter: std::sync::atomic::AtomicU64::new(snaps_change + 1),
@@ -1208,6 +1219,8 @@ impl Fs {
         segment_blocks: u64,
         logical_size: u64,
     ) -> Result<Self, FsError> {
+        let patient = PatientDevice::new(dev, Some(Arc::clone(&sink)));
+        let dev: Arc<dyn BlockDevice> = patient.clone();
         let shared = Arc::new(Mutex::new(Shared {
             dev: Arc::clone(&dev),
             space: crate::space::SpaceMap::Bump(crate::space::BumpSpace::new(
@@ -1238,6 +1251,7 @@ impl Fs {
             1,
         );
         fs.volume = Some(sink);
+        fs.patient = Some(patient);
         fs.xattrs_loaded = true;
         fs.insert_root_dir()?;
         fs.commit()?;
@@ -1259,6 +1273,8 @@ impl Fs {
         for b in state.deferred_free.iter().flatten() {
             space.release(*b).map_err(io)?;
         }
+        let patient = PatientDevice::new(dev, sink.clone());
+        let dev: Arc<dyn BlockDevice> = patient.clone();
         let shared = Arc::new(Mutex::new(Shared {
             dev: Arc::clone(&dev),
             space: crate::space::SpaceMap::Bump(space.clone()),
@@ -1294,6 +1310,7 @@ impl Fs {
         let mut fs = Fs::assemble(shared, dev, sb, trees, state.next_inode, state.next_snap);
         fs.read_only = sink.is_none();
         fs.volume = sink;
+        fs.patient = Some(patient);
         fs.quota_usage = state.quota_usage.iter().copied().collect();
         fs.ts_hwm.store(
             state.ts_high_water_secs,
@@ -1308,6 +1325,13 @@ impl Fs {
             fs.next_change()
         };
         Ok(fs)
+    }
+
+    /// Tell `health` about the waits for the store of this volume.
+    pub fn set_health(&self, health: Arc<StoreHealth>) {
+        if let Some(p) = &self.patient {
+            p.set_health(health);
+        }
     }
 
     /// True for an object volume (bump allocator, manifest commits).
@@ -1392,6 +1416,9 @@ impl Fs {
     /// [`Fs::set_on_failed`].
     pub fn replace_with(&mut self, mut new: Fs) {
         new.on_failed = self.on_failed.take();
+        if let Some(p) = &self.patient {
+            new.set_health(p.health());
+        }
         *self = new;
     }
 

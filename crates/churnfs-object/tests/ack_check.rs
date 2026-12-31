@@ -39,7 +39,7 @@ enum End {
     Crash,
     /// Another node takes the volume over while this one still works.
     Takeover,
-    /// Reads from the store fail until a change stops halfway.
+    /// What is read from the store is damaged until a change stops halfway.
     HalfApplied,
 }
 
@@ -166,7 +166,6 @@ impl Life {
     fn committer(&self) {
         let who = "committer";
         let mut rng = Rng::new(self.ctx.seed, self.n, 100);
-        let mut down = 0;
         loop {
             let last = self.left.load(SeqCst) == 0;
             if last && self.end == End::Takeover {
@@ -176,15 +175,7 @@ impl Life {
             if last && rng.one_in(2) && self.fs.read().unwrap().check_writable().is_ok() {
                 return self.recovers(rng);
             }
-            if down > 0 {
-                down -= 1;
-                if down == 0 {
-                    self.net.as_ref().unwrap().set_down(false);
-                    self.event(who, "store is back");
-                }
-            } else {
-                down = self.arm(&mut rng);
-            }
+            self.arm(&mut rng);
             // A crash can come after each step.
             let steps = if last { rng.below(4) } else { 3 };
             if let Err(e) = self.cycle(steps, rng.one_in(2)) {
@@ -266,11 +257,10 @@ impl Life {
         Ok(())
     }
 
-    /// Draw the faults of one commit. Returns for how many the store is
-    /// down.
-    fn arm(&self, rng: &mut Rng) -> u64 {
+    /// Draw the faults of one commit.
+    fn arm(&self, rng: &mut Rng) {
         use BucketOp::{Get, PutCreate};
-        use Fault::{After, Before, Short};
+        use Fault::{After, Before, Broken, Short};
         let mut points = vec![
             FaultPoint::AfterFlush,
             FaultPoint::AfterBitmap,
@@ -281,15 +271,13 @@ impl Life {
             let p = points[rng.below(points.len() as u64) as usize];
             self.ctx.fault(self.n, format!("{p:?}"));
             self.fs.write().unwrap().set_fault_point(p);
-            0
         };
         let Some(net) = &self.net else {
             points.extend([FaultPoint::AfterQuotaTable, FaultPoint::AfterFinalSync]);
-            return if rng.one_in(2) {
-                point(&points, rng)
-            } else {
-                0
-            };
+            if rng.one_in(2) {
+                point(&points, rng);
+            }
+            return;
         };
         let fail = |op, part, n, fault| {
             self.ctx
@@ -300,14 +288,14 @@ impl Life {
             self.reads_fail.store(true, SeqCst);
             let n = 1 + rng.below(60) as usize;
             let fault = if rng.one_in(2) {
-                Before
+                Broken
             } else {
                 Short(rng.below(5000) as usize)
             };
             fail(Get, "/seg/", n, fault);
         }
         if rng.one_in(2) {
-            return 0;
+            return;
         }
         // Never Short on a manifest: the log compares bytes, so a cut read
         // would look like another owner. Real clients report it as an error.
@@ -329,12 +317,17 @@ impl Life {
                 self.reads_fail.store(true, SeqCst);
                 self.ctx.fault(self.n, "store is down");
                 net.set_down(true);
-                return 1 + rng.below(3);
+                // Not by the committer: a change that waits for the store
+                // keeps it out.
+                let (net, long) = (Arc::clone(net), rng.below(20));
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(long));
+                    net.set_down(false);
+                });
             }
             7 => net.set_delay(PutCreate, Duration::from_micros(rng.below(3000))),
-            _ => return point(&points, rng),
+            _ => point(&points, rng),
         }
-        0
     }
 }
 

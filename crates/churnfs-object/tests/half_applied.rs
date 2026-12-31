@@ -17,6 +17,7 @@ struct Volume {
     base: Arc<MemObjectStore>,
     net: Arc<FaultBucket>,
     calls_before: std::cell::Cell<u64>,
+    fault: Fault,
 }
 
 impl Volume {
@@ -33,6 +34,7 @@ impl Volume {
             net: Arc::new(FaultBucket::new(base.clone())),
             base,
             calls_before: Default::default(),
+            fault: Fault::Broken,
         }
     }
 }
@@ -55,7 +57,7 @@ impl Rig for Volume {
 
     fn arm(&self, n: usize) {
         self.calls_before.set(self.net.calls(BucketOp::Get));
-        self.net.fail_nth(BucketOp::Get, "/seg/", n, Fault::Before);
+        self.net.fail_nth(BucketOp::Get, "/seg/", n, self.fault);
     }
 
     fn calls(&self) -> usize {
@@ -107,6 +109,30 @@ fn every_change_with_every_get_failing_2() {
 #[test]
 fn every_change_with_every_get_failing_3() {
     sweep_part(3);
+}
+
+/// The store does not answer once, at each GET in turn: the change waits
+/// and is complete. Only a look-up before it can fail.
+fn waits(name: &str, op: common::Op) {
+    let mut v = Volume::new();
+    v.fault = Fault::Before;
+    let seen = common::sweep(&mut v, name, op);
+    assert_eq!(seen.failed, 0, "{name}: {seen:?}");
+    assert!(seen.succeeded > 0, "{name}: {seen:?}");
+}
+
+#[test]
+fn a_rename_waits_for_the_store() {
+    waits("rename", common::rename_over_file);
+}
+
+#[test]
+fn an_unlink_waits_for_the_store() {
+    let (name, op) = common::OPS
+        .iter()
+        .find(|(name, _)| *name == "unlink a file of many blocks")
+        .unwrap();
+    waits(name, *op);
 }
 
 /// Extents are removed in steps of 1,024.

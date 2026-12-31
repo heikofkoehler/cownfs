@@ -200,6 +200,7 @@ impl LivenessPolicy {
             retry_timeout: Duration::ZERO,
             max_retries: 0,
             call_timeout: Some(self.call_limit()),
+            read_timeout: self.call_limit(),
         }
     }
 }

@@ -1,5 +1,7 @@
 //! A [`Bucket`] wrapper for tests: delays, failures of a chosen call,
-//! truncated reads and outages, over any store.
+//! truncated reads and outages, over any store. Its errors are those of a
+//! store that does not answer (see [`churnfs_core::health`]), but for
+//! [`Fault::Broken`].
 //!
 //! It lives in `src` like [`crate::MemObjectStore`] so that tests of
 //! other crates can use it; no production path constructs one. Faults
@@ -9,7 +11,9 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::bucket::{Bucket, CreateError, ETag, Fetched, ObjectMeta, ReplaceError};
+use churnfs_core::health::unavailable;
+
+use crate::bucket::{copy_error, Bucket, CreateError, ETag, Fetched, ObjectMeta, ReplaceError};
 
 /// The operations of a [`Bucket`]. The calls that also return an ETag
 /// count as the plain ones: `put_create_etag` is a `PutCreate`,
@@ -34,6 +38,8 @@ const OPS: usize = BucketOp::DeleteMany as usize + 1;
 pub enum Fault {
     /// It fails and the store never saw it.
     Before,
+    /// The same, but the error is no outage: waiting does not help.
+    Broken,
     /// It takes effect, then the reply is lost. After a `DeleteMany`
     /// every key is reported as failed.
     After,
@@ -148,19 +154,26 @@ impl FaultBucket {
             std::thread::sleep(delay);
         }
         if down {
-            return Err(io::Error::other("injected outage"));
+            return Err(injected("outage"));
         }
         if fault == Some(Fault::Before) {
-            return Err(io::Error::other(format!("injected {op:?} failure")));
+            return Err(injected(&format!("{op:?} failure")));
+        }
+        if fault == Some(Fault::Broken) {
+            return Err(io::Error::other("injected damage"));
         }
         Ok(fault)
     }
 }
 
+fn injected(what: &str) -> io::Error {
+    unavailable(io::ErrorKind::Other, format!("injected {what}"))
+}
+
 /// The error of a call that took effect, if its reply is to be lost.
 fn lose_reply(fault: Option<Fault>) -> io::Result<()> {
     match fault {
-        Some(Fault::After) => Err(io::Error::other("injected lost reply")),
+        Some(Fault::After) => Err(injected("lost reply")),
         _ => Ok(()),
     }
 }
@@ -272,9 +285,7 @@ impl Bucket for FaultBucket {
             }
             Err(e) => e,
         };
-        keys.iter()
-            .map(|_| Err(io::Error::other(failed.to_string())))
-            .collect()
+        keys.iter().map(|_| Err(copy_error(&failed))).collect()
     }
 }
 

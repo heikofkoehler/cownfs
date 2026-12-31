@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use churnfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
+use churnfs_core::health::unavailable;
 use churnfs_core::{Block, BLOCK_SIZE};
 use futures::future::join_all;
 use futures::{stream, StreamExt, TryStreamExt};
@@ -33,7 +34,8 @@ use object_store::{
 };
 use tokio::runtime::Runtime;
 
-use crate::bucket::unsupported;
+use crate::bucket::{copy_error, unsupported};
+use crate::volume::once_a_minute;
 use crate::{block_key, CreateError, ETag, Fetched, ObjectMeta, ReplaceError};
 
 /// A [`BlockDevice`] backed by an S3-compatible bucket.
@@ -283,10 +285,12 @@ pub struct S3Bucket {
     /// ever uses (segments carry their epoch), so a check-then-put is
     /// enough to make a retry idempotent.
     conditional: bool,
-    /// How long to repeat a failed segment read (see [`S3Bucket::read`]).
-    segment_wait: Duration,
     /// See [`Limits::call_timeout`].
     call_timeout: Option<Duration>,
+    /// See [`Limits::read_timeout`].
+    read_timeout: Duration,
+    /// When refused credentials, and other trouble, were last reported.
+    noted: Mutex<[Option<Instant>; 2]>,
 }
 
 /// How long an [`S3Bucket`] tries. The defaults suit data. Heartbeats and
@@ -307,27 +311,56 @@ pub struct Limits {
     pub max_retries: usize,
     /// For a whole call with all repeats, pauses, pages of a listing and the
     /// fetching of role credentials. After it the call fails with
-    /// `TimedOut`. For `delete_many` it holds per 1,000 keys. With a limit,
-    /// segment reads are not repeated beyond what the client does.
+    /// `TimedOut`. For `delete_many` it holds per 1,000 keys.
     pub call_timeout: Option<Duration>,
+    /// As `call_timeout`, for reads of one object. A request of a client
+    /// waits for it, so it must be far below the lease of the clients (90 s).
+    pub read_timeout: Duration,
 }
 
 impl Default for Limits {
-    /// The S3 client's own defaults.
+    /// Mostly the S3 client's own defaults. A call that fails after them is
+    /// repeated by the caller, who can see meanwhile whether it still has a
+    /// purpose, so it fails sooner than theirs.
     fn default() -> Self {
-        let retry = RetryConfig::default();
         Self {
             connect_timeout: Duration::from_secs(5),
             attempt_timeout: Duration::from_secs(30),
-            retry_timeout: retry.retry_timeout,
-            max_retries: retry.max_retries,
+            retry_timeout: Duration::from_secs(60),
+            max_retries: RetryConfig::default().max_retries,
             call_timeout: None,
+            read_timeout: Duration::from_secs(30),
         }
     }
 }
 
-/// The default of `S3Bucket::segment_wait`.
-const SEGMENT_WAIT: Duration = Duration::from_secs(60);
+impl Limits {
+    /// The defaults, or what `CHURNFS_S3_ATTEMPT_SECS`, `_RETRY_SECS` and
+    /// `_READ_SECS` say.
+    pub(crate) fn from_vars(var: impl Fn(&str) -> Option<String>) -> io::Result<Self> {
+        let mut limits = Self::default();
+        for (name, limit, max) in [
+            ("CHURNFS_S3_ATTEMPT_SECS", &mut limits.attempt_timeout, 600),
+            ("CHURNFS_S3_RETRY_SECS", &mut limits.retry_timeout, 600),
+            // See `read_timeout`.
+            ("CHURNFS_S3_READ_SECS", &mut limits.read_timeout, 60),
+        ] {
+            let Some(v) = var(name).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            *limit = match v.parse() {
+                Ok(secs) if (1..=max).contains(&secs) => Duration::from_secs(secs),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{name} must be a number of seconds from 1 to {max}, not '{v}'"),
+                    ))
+                }
+            };
+        }
+        Ok(limits)
+    }
+}
 
 /// Pauses between the attempts of a create that S3 answers with 409.
 const CONFLICT_PAUSES_MS: [u64; 4] = [50, 100, 200, 400];
@@ -356,13 +389,18 @@ fn etag(tag: Option<String>, key: &str) -> io::Result<ETag> {
         .ok_or_else(|| io::Error::other(format!("{key}: the store sent no ETag")))
 }
 
-/// Whether `key` is a segment or a compacted copy of one:
-/// `.../vol/<id>/seg/<epoch>/<name>` or `.../copy/<epoch>/<name>`.
-fn is_segment(key: &str) -> bool {
-    let mut parts = key.rsplit('/').skip(2);
-    let dir = parts.next();
-    (dir == Some(crate::keys::SEG_DIR) || dir == Some(crate::keys::COPY_DIR))
-        && parts.nth(1) == Some("vol")
+/// Whether a read failed because the object is shorter than it should be.
+/// That is damage, not an outage. The client passes this on as text only.
+fn is_short(e: &object_store::Error) -> bool {
+    let object_store::Error::Generic { source, .. } = e else {
+        return false;
+    };
+    // The reply to a range that begins behind the end, or was cut there.
+    source.to_string().starts_with("Requested ")
+        || source.source().is_some_and(|s| {
+            let s = s.to_string();
+            s.starts_with("Server returned non-2xx status code: 416 ")
+        })
 }
 
 impl S3Bucket {
@@ -412,8 +450,8 @@ impl S3Bucket {
         let mut b = Self::from_builder(builder.with_client_options(client).with_retry(retry))?;
         if limits.call_timeout.is_some() {
             b.call_timeout = limits.call_timeout;
-            b.segment_wait = Duration::ZERO;
         }
+        b.read_timeout = limits.read_timeout;
         Ok(b)
     }
 
@@ -425,55 +463,90 @@ impl S3Bucket {
             store,
             rt: Runtime::new().expect("tokio runtime for object store"),
             conditional: true,
-            segment_wait: SEGMENT_WAIT,
             call_timeout: None,
+            read_timeout: Limits::default().read_timeout,
+            noted: Mutex::default(),
         }
     }
 
     /// Wait for `call`, at most for `call_timeout`. The error is that the
     /// time ran out; what the call was doing may still take effect.
     fn run<T>(&self, call: impl Future<Output = T>) -> io::Result<T> {
-        let Some(limit) = self.call_timeout else {
-            return Ok(self.rt.block_on(call));
-        };
+        match self.call_timeout {
+            Some(limit) => self.run_within(limit, call),
+            None => Ok(self.rt.block_on(call)),
+        }
+    }
+
+    fn run_within<T>(&self, limit: Duration, call: impl Future<Output = T>) -> io::Result<T> {
         self.rt
             .block_on(async { tokio::time::timeout(limit, call).await })
             .map_err(|_| {
-                let why = format!("s3: no result within {limit:?}");
-                io::Error::new(io::ErrorKind::TimedOut, why)
+                let e = unavailable(
+                    io::ErrorKind::TimedOut,
+                    format!("s3: no result within {limit:?}"),
+                );
+                self.note(&e, false);
+                e
             })
     }
 
-    /// Run one GET; a missing object is `None`.
-    ///
-    /// The client gives up after 10 quick retries, a few seconds in all. A
-    /// segment read that fails in the middle of a change stops the whole
-    /// server (`Fs::change`), so repeat it for up to `segment_wait`. That is
-    /// safe because segments are write-once. The caller may hold the
-    /// filesystem lock meanwhile, as it does during the client's retries.
-    /// Heartbeats, manifests and other keys fail at once: their callers have
-    /// their own timing.
-    fn read<T>(
-        &self,
-        key: &str,
-        get: impl Fn() -> io::Result<object_store::Result<T>>,
-    ) -> io::Result<Option<T>> {
-        let start = Instant::now();
-        let mut pause = Duration::from_secs(1);
-        loop {
-            match get()? {
-                Ok(v) => return Ok(Some(v)),
-                Err(object_store::Error::NotFound { .. }) => return Ok(None),
-                // Generic: no connection, a timeout, or a 5xx reply.
-                Err(e @ object_store::Error::Generic { .. })
-                    if is_segment(key) && start.elapsed() + pause < self.segment_wait =>
-                {
-                    eprintln!("s3: read of {key} failed, trying again: {e}");
-                }
-                Err(e) => return Err(io::Error::other(e)),
+    /// Run one GET; a missing object is `None`. It does not wait for the end
+    /// of an outage: callers have their own timing, and a change that must
+    /// not fail halfway repeats it (`churnfs_core::health::patiently`).
+    fn read<T>(&self, get: impl Future<Output = object_store::Result<T>>) -> io::Result<Option<T>> {
+        let limit = self.call_timeout.unwrap_or(Duration::MAX);
+        match self.run_within(limit.min(self.read_timeout), get)? {
+            Ok(v) => Ok(Some(v)),
+            // Without the bucket nothing is known about its objects.
+            Err(e @ object_store::Error::NotFound { .. })
+                if e.to_string().contains("<Code>NoSuchBucket</Code>") =>
+            {
+                Err(self.error(e))
             }
-            std::thread::sleep(pause);
-            pause = (pause * 2).min(Duration::from_secs(5));
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(self.error(e)),
+        }
+    }
+
+    /// The error of a call that failed with `e`. All but the few that are
+    /// answers about the object or the request itself are outages: the client
+    /// does not pass on the status of most replies, and an outage too many
+    /// only makes somebody wait. `NotFound` is one: callers for which it is
+    /// an answer do not get here.
+    fn error(&self, e: object_store::Error) -> io::Error {
+        use object_store::Error::*;
+        let denied = match &e {
+            NotSupported { .. }
+            | NotImplemented
+            | InvalidPath { .. }
+            | JoinError { .. }
+            | UnknownConfigurationKey { .. }
+            | Precondition { .. }
+            | NotModified { .. } => return io::Error::other(e),
+            _ if is_short(&e) => return io::Error::new(io::ErrorKind::UnexpectedEof, e),
+            PermissionDenied { .. } | Unauthenticated { .. } => true,
+            // S3 answers these with 400.
+            _ => ["ExpiredToken", "InvalidToken"]
+                .iter()
+                .any(|code| e.to_string().contains(&format!("<Code>{code}</Code>"))),
+        };
+        let e = unavailable(io::ErrorKind::Other, e.to_string());
+        self.note(&e, denied);
+        e
+    }
+
+    /// Say that the store does not work, once a minute. The handle for
+    /// heartbeats leaves that to its user, but not refused credentials.
+    fn note(&self, e: &io::Error, denied: bool) {
+        if !denied && self.call_timeout.is_some() {
+            return;
+        }
+        if once_a_minute(&mut self.noted.lock().unwrap()[denied as usize]) {
+            match denied {
+                true => eprintln!("s3: the store refuses the credentials: {e}"),
+                false => eprintln!("s3: the store does not answer: {e}"),
+            }
         }
     }
 
@@ -492,8 +565,8 @@ impl S3Bucket {
                     .store
                     .put(&path, payload)
                     .await
-                    .map_err(|e| CreateError::Io(io::Error::other(e))),
-                Err(e) => Err(CreateError::Io(io::Error::other(e))),
+                    .map_err(|e| CreateError::Io(self.error(e))),
+                Err(e) => Err(CreateError::Io(self.error(e))),
             };
         }
         let mut pauses = CONFLICT_PAUSES_MS.iter();
@@ -508,14 +581,15 @@ impl S3Bucket {
                 Err(e) if is_conflict(&e) => match pauses.next() {
                     Some(&ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
                     None => {
-                        return Err(CreateError::Io(io::Error::other(format!(
-                            "create of {key} kept getting 409 Conflict: {e}"
-                        ))))
+                        return Err(CreateError::Io(unavailable(
+                            io::ErrorKind::Other,
+                            format!("create of {key} kept getting 409 Conflict: {e}"),
+                        )))
                     }
                 },
                 Err(object_store::Error::AlreadyExists { .. })
                 | Err(object_store::Error::Precondition { .. }) => return Err(CreateError::Exists),
-                Err(e) => return Err(CreateError::Io(io::Error::other(e))),
+                Err(e) => return Err(CreateError::Io(self.error(e))),
             }
         }
     }
@@ -530,7 +604,7 @@ impl S3Bucket {
         };
         let mut objects = self
             .run(stream.try_collect::<Vec<_>>())?
-            .map_err(io::Error::other)?;
+            .map_err(|e| self.error(e))?;
         // S3 lists in key order already; sorting keeps the contract
         // independent of the store.
         objects.sort_by(|a, b| a.location.as_ref().cmp(b.location.as_ref()));
@@ -554,9 +628,7 @@ impl crate::Bucket for S3Bucket {
 
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
         let path = ObjPath::from(key);
-        let bytes = self.read(key, || {
-            self.run(async { self.store.get(&path).await?.bytes().await })
-        })?;
+        let bytes = self.read(async { self.store.get(&path).await?.bytes().await })?;
         Ok(bytes.map(|b| b.to_vec()))
     }
 
@@ -565,7 +637,7 @@ impl crate::Bucket for S3Bucket {
             .checked_add(len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range overflows"))?;
         let path = ObjPath::from(key);
-        match self.read(key, || self.run(self.store.get_range(&path, start..end)))? {
+        match self.read(self.store.get_range(&path, start..end))? {
             Some(bytes) if bytes.len() as u64 != len => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!("range {start}+{len} of {key}: got {} bytes", bytes.len()),
@@ -585,14 +657,14 @@ impl crate::Bucket for S3Bucket {
         }
         match self.run(self.store.delete(&ObjPath::from(key)))? {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(io::Error::other(e)),
+            Err(e) => Err(self.error(e)),
         }
     }
 
     fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
         self.run(self.store.put(&ObjPath::from(key), PutPayload::from(data)))?
             .map(|_| ())
-            .map_err(io::Error::other)
+            .map_err(|e| self.error(e))
     }
 
     fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
@@ -602,7 +674,7 @@ impl crate::Bucket for S3Bucket {
                 size: meta.size,
             })),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(io::Error::other(e)),
+            Err(e) => Err(self.error(e)),
         }
     }
 
@@ -622,22 +694,25 @@ impl crate::Bucket for S3Bucket {
             if_none_match: known.map(|t| t.as_str().to_string()),
             ..Default::default()
         };
-        let got = self.run(async {
-            let r = self.store.get_opts(&ObjPath::from(key), opts).await?;
-            let tag = r.meta.e_tag.clone();
-            Ok((r.bytes().await?, tag))
+        let got = self.read(async {
+            let got = async {
+                let r = self.store.get_opts(&ObjPath::from(key), opts).await?;
+                let tag = r.meta.e_tag.clone();
+                Ok((r.bytes().await?, tag))
+            };
+            match got.await {
+                Err(object_store::Error::NotModified { .. }) if known.is_some() => Ok(None),
+                got => got.map(Some),
+            }
         })?;
-        match got {
-            Ok((data, tag)) => Ok(Fetched::Object {
+        Ok(match got {
+            Some(Some((data, tag))) => Fetched::Object {
                 data: data.to_vec(),
                 etag: etag(tag, key)?,
-            }),
-            Err(object_store::Error::NotModified { .. }) if known.is_some() => {
-                Ok(Fetched::Unchanged)
-            }
-            Err(object_store::Error::NotFound { .. }) => Ok(Fetched::Missing),
-            Err(e) => Err(io::Error::other(e)),
-        }
+            },
+            Some(None) => Fetched::Unchanged,
+            None => Fetched::Missing,
+        })
     }
 
     fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
@@ -647,7 +722,7 @@ impl crate::Bucket for S3Bucket {
     fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
         let put = self
             .run(self.store.put(&ObjPath::from(key), PutPayload::from(data)))?
-            .map_err(io::Error::other)?;
+            .map_err(|e| self.error(e))?;
         etag(put.e_tag, key)
     }
 
@@ -676,10 +751,13 @@ impl crate::Bucket for S3Bucket {
             | Err(object_store::Error::NotFound { .. }) => Err(ReplaceError::Stale),
             // The client repeats a 409 itself; `AlreadyExists` means that
             // it gave up. The object may still be the expected one.
-            Err(e @ object_store::Error::AlreadyExists { .. }) => Err(ReplaceError::Io(
-                io::Error::other(format!("replace of {key} kept getting 409 Conflict: {e}")),
-            )),
-            Err(e) => Err(ReplaceError::Io(io::Error::other(e))),
+            Err(e @ object_store::Error::AlreadyExists { .. }) => {
+                Err(ReplaceError::Io(unavailable(
+                    io::ErrorKind::Other,
+                    format!("replace of {key} kept getting 409 Conflict: {e}"),
+                )))
+            }
+            Err(e) => Err(ReplaceError::Io(self.error(e))),
         }
     }
 
@@ -711,27 +789,29 @@ impl crate::Bucket for S3Bucket {
                 Ok(Ok(answers)) if answers.len() == batch.len() => Ok(answers),
                 // The request as a whole failed, which is one single error.
                 Ok(Ok(answers)) => Err(match answers.into_iter().find_map(Result::err) {
-                    Some(e) => e.to_string(),
-                    None => "batch delete: answers are missing".to_string(),
+                    Some(e) => self.error(e),
+                    None => io::Error::other("batch delete: answers are missing"),
                 }),
-                Ok(Err(e)) => Err(e.to_string()),
-                Err(_) => Err("batch delete: the reply names a key not asked for".to_string()),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(io::Error::other(
+                    "batch delete: the reply names a key not asked for",
+                )),
             };
             let answers = match answers {
                 Ok(answers) => answers,
                 Err(why) => {
-                    results.extend(batch.iter().map(|_| Err(io::Error::other(why.clone()))));
+                    results.extend(batch.iter().map(|_| Err(copy_error(&why))));
                     continue;
                 }
             };
             // By key: for a key given twice only one answer has the error.
-            let failed: HashMap<&String, String> = batch
+            let failed: HashMap<&String, io::Error> = batch
                 .iter()
                 .zip(answers)
-                .filter_map(|(key, r)| Some((key, r.err().filter(|e| !is_missing(e))?.to_string())))
+                .filter_map(|(key, r)| Some((key, self.error(r.err().filter(|e| !is_missing(e))?))))
                 .collect();
             results.extend(batch.iter().map(|key| match failed.get(key) {
-                Some(why) => Err(io::Error::other(why.clone())),
+                Some(why) => Err(copy_error(why)),
                 None => Ok(()),
             }));
         }
@@ -749,6 +829,7 @@ fn trace_deletes() -> bool {
 mod tests {
     use super::*;
     use crate::Bucket;
+    use churnfs_core::health::is_outage;
     use object_store::{BackoffConfig, RetryConfig};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
@@ -1225,46 +1306,208 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
-    #[test]
-    fn segment_get_outlasts_the_client_retries() {
-        let (url, requests) = flaky_server(CLIENT_TRIES + 1);
-        let got = connect(&url).get(SEGMENT).unwrap();
-        assert_eq!(got, Some(b"hello".to_vec()));
-        assert_eq!(requests.load(Ordering::SeqCst), CLIENT_TRIES + 2);
+    /// The error of a GET of a segment, of a create of one, and of a listing.
+    fn errors(b: &S3Bucket) -> [io::Error; 3] {
+        let Err(CreateError::Io(create)) = b.put_create(SEGMENT, vec![1]) else {
+            panic!("the create did not fail as expected");
+        };
+        [
+            b.get(SEGMENT).unwrap_err(),
+            create,
+            b.list_after("d", None).unwrap_err(),
+        ]
     }
 
     #[test]
-    fn segment_get_range_outlasts_the_client_retries() {
-        let (url, requests) = flaky_server(CLIENT_TRIES + 1);
+    fn no_answer_is_an_outage() {
+        for reply in [
+            &[("403 Forbidden", "<Error><Code>AccessDenied</Code></Error>")],
+            &[("401 Unauthorized", "")],
+            &[(
+                "400 Bad Request",
+                "<Error><Code>ExpiredToken</Code></Error>",
+            )],
+            &[("400 Bad Request", "")],
+            &[("408 Request Timeout", "")],
+            &[("429 Too Many Requests", "")],
+            &[("500 Internal Server Error", "")],
+            &[SLOW_DOWN],
+            &[("307 Temporary Redirect", "")],
+            &[("404 Not Found", "<Error><Code>NoSuchBucket</Code></Error>")],
+        ] {
+            let b = connect_impatient(&scripted(reply).0);
+            for e in errors(&b) {
+                assert!(is_outage(&e), "{reply:?}: {e}");
+            }
+        }
+        // A create that keeps getting 409.
+        let r = connect(&scripted(&[CONFLICT]).0).put_create("k", vec![1]);
+        assert!(
+            matches!(&r, Err(CreateError::Io(e)) if is_outage(e)),
+            "{r:?}"
+        );
+        let v1 = ETag::new("\"v1\"".into());
+        let r = connect_impatient(&scripted(&[CONFLICT]).0).put_if_match("k", vec![1], &v1);
+        assert!(
+            matches!(&r, Err(ReplaceError::Io(e)) if is_outage(e)),
+            "{r:?}"
+        );
+        // All keys of a batch, or the ones the reply names.
+        let r = connect_impatient(&scripted(&[SLOW_DOWN]).0).delete_many(&keys(2));
+        assert!(
+            r.iter().all(|r| is_outage(r.as_ref().unwrap_err())),
+            "{r:?}"
+        );
+        let r = connect(&scripted(&[("200 OK", DELETE_REPLY)]).0).delete_many(&keys(3));
+        assert!(is_outage(r[1].as_ref().unwrap_err()), "{r:?}");
+    }
+
+    #[test]
+    fn a_broken_connection_is_an_outage() {
+        // Nobody listens.
+        let closed = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        // Closes the connection: at once, or in the middle of the body.
+        let cut = |reply: &'static [u8]| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for conn in l.incoming() {
+                    let mut conn = conn.unwrap();
+                    let _ = conn.read(&mut [0; 4096]);
+                    let _ = conn.write_all(reply);
+                }
+            });
+            url
+        };
+        let hanging = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hanging_url = format!("http://{}", hanging.local_addr().unwrap());
+        let tls = scripted(&[("200 OK", "")]).0.replace("http:", "https:");
+        for url in [
+            closed.as_str(),
+            &cut(b""),
+            &cut(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nETag: \"e\"\r\n\
+                  Last-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\n\r\nhello"),
+            "http://no-such-host.invalid:1",
+            &tls,
+            &hanging_url,
+        ] {
+            let short = Limits {
+                attempt_timeout: Duration::from_millis(300),
+                max_retries: 1,
+                ..Limits::default()
+            };
+            let e = connect_limited(url, short).get(SEGMENT).unwrap_err();
+            assert!(is_outage(&e), "{url}: {e}");
+        }
+    }
+
+    #[test]
+    fn answers_are_not_outages() {
+        // No object: that is known.
+        let missing = &[("404 Not Found", "<Error><Code>NoSuchKey</Code></Error>")];
+        let b = connect(&scripted(missing).0);
+        assert_eq!(b.get(SEGMENT).unwrap(), None);
+        assert_eq!(b.get_range(SEGMENT, 1, 3).unwrap(), None);
+        assert!(matches!(b.get_if_changed("k", None), Ok(Fetched::Missing)));
+        // Without a body the bucket may be missing too. A create cannot fail
+        // for a missing object.
+        let r = b.put_create(SEGMENT, vec![1]);
+        assert!(
+            matches!(&r, Err(CreateError::Io(e)) if is_outage(e)),
+            "{r:?}"
+        );
+
+        // The object is shorter than it should be: damage.
+        for (status, body) in [
+            (
+                "416 Range Not Satisfiable",
+                "<Error><Code>InvalidRange</Code></Error>",
+            ),
+            ("206 Partial Content\r\nContent-Range: bytes 1-2/3", "el"),
+        ] {
+            let (url, seen) = stub(move |_, _| (status.into(), body.into()));
+            let e = connect(&url).get_range(SEGMENT, 1, 3).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{status}: {e}");
+            assert!(!is_outage(&e), "{status}: {e}");
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+        // Not possible at all.
+        let b = connect("http://127.0.0.1:1").without_conditional_create();
+        let r = b.put_if_match("k", vec![1], &ETag::new("\"e\"".into()));
+        assert!(
+            matches!(&r, Err(ReplaceError::Io(e)) if !is_outage(e)),
+            "{r:?}"
+        );
+    }
+
+    /// The client repeats a request by itself, but the caller decides how
+    /// long to wait for the end of an outage.
+    #[test]
+    fn reads_give_up_after_the_client_retries() {
+        for key in [SEGMENT, "r/vol/v/manifest/1"] {
+            let (url, requests) = flaky_server(CLIENT_TRIES - 1);
+            assert_eq!(connect(&url).get(key).unwrap(), Some(b"hello".to_vec()));
+            assert_eq!(requests.load(Ordering::SeqCst), CLIENT_TRIES);
+            let (url, requests) = flaky_server(usize::MAX);
+            assert!(is_outage(&connect(&url).get(key).unwrap_err()));
+            assert_eq!(requests.load(Ordering::SeqCst), CLIENT_TRIES);
+        }
+        let (url, _) = flaky_server(1);
         let got = connect(&url).get_range(SEGMENT, 1, 3).unwrap();
         assert_eq!(got, Some(b"ell".to_vec()));
-        assert_eq!(requests.load(Ordering::SeqCst), CLIENT_TRIES + 2);
     }
 
+    /// All repeats of one read together have a limit; writes do not.
     #[test]
-    fn segment_reads_give_up_in_the_end() {
-        let (url, requests) = flaky_server(usize::MAX);
-        let mut b = connect(&url);
-        b.segment_wait = Duration::ZERO;
-        assert!(b.get(SEGMENT).is_err());
-        assert_eq!(requests.load(Ordering::SeqCst), CLIENT_TRIES);
-    }
-
-    #[test]
-    fn other_reads_fail_without_waiting() {
-        let (url, requests) = flaky_server(usize::MAX);
-        assert!(connect(&url).get("r/vol/v/manifest/1").is_err());
-        assert_eq!(requests.load(Ordering::SeqCst), CLIENT_TRIES);
-    }
-
-    #[test]
-    fn only_segment_keys_are_segments() {
-        let keys = crate::keys::VolumeKeys::new("a/seg", "v").unwrap();
-        assert!(is_segment(&keys.segment(1, 2)));
-        assert!(is_segment(&keys.copy(1, 2, 3, 4)));
-        assert!(is_segment("vol/v/seg/c/0"));
-        for key in ["a/seg/node/n1", "a/vol/seg/manifest/1", "seg/1/2", "x"] {
-            assert!(!is_segment(key), "{key}");
+    fn a_read_ends_in_time() {
+        let limits = || Limits {
+            read_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        };
+        let hanging = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hanging = format!("http://{}", hanging.local_addr().unwrap());
+        let busy = scripted(&[SLOW_DOWN]).0;
+        for url in [&hanging, &busy] {
+            let b = connect_limited(url, limits());
+            let start = Instant::now();
+            for e in [
+                b.get(SEGMENT).unwrap_err(),
+                b.get_range(SEGMENT, 1, 3).unwrap_err(),
+                b.get_if_changed("k", None).err().expect("an error"),
+            ] {
+                assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+                assert!(is_outage(&e), "{e}");
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
         }
+        let (url, _) = scripted(&[SLOW_DOWN, SLOW_DOWN, SLOW_DOWN, ("200 OK", "")]);
+        connect_limited(&url, limits()).put("k", vec![1]).unwrap();
+    }
+
+    #[test]
+    fn limits_from_the_environment() {
+        let limits = |vars: &[(&str, &str)]| {
+            Limits::from_vars(|k| {
+                let v = vars.iter().find(|(name, _)| *name == k)?;
+                Some(v.1.to_string())
+            })
+        };
+        let l = limits(&[("CHURNFS_S3_READ_SECS", "7"), ("CHURNFS_S3_RETRY_SECS", "")]).unwrap();
+        assert_eq!(l.read_timeout, Duration::from_secs(7));
+        assert_eq!(l.retry_timeout, Limits::default().retry_timeout);
+        for bad in ["0", "61", "x", "-1"] {
+            let e = limits(&[("CHURNFS_S3_READ_SECS", bad)]).unwrap_err();
+            assert!(e.to_string().contains("CHURNFS_S3_READ_SECS"), "{e}");
+        }
+        let l = limits(&[
+            ("CHURNFS_S3_ATTEMPT_SECS", "61"),
+            ("CHURNFS_S3_RETRY_SECS", "9"),
+        ]);
+        let l = l.unwrap();
+        assert_eq!(l.attempt_timeout, Duration::from_secs(61));
+        assert_eq!(l.retry_timeout, Duration::from_secs(9));
     }
 }
