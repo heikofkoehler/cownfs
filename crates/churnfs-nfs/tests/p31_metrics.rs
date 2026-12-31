@@ -126,9 +126,14 @@ fn check_labels(samples: &BTreeMap<(String, Labels), f64>) {
                 "direction" => ["up", "down"].contains(&v),
                 "le" => v == "+Inf" || v.parse::<f64>().is_ok(),
                 "step" => churnfs_object::gc::STEPS.contains(&v),
-                "limit" => {
-                    ["client_ops", "client_bytes", "file_bytes", "file_writers"].contains(&v)
-                }
+                "limit" => [
+                    "client_ops",
+                    "client_bytes",
+                    "file_bytes",
+                    "file_writers",
+                    "uncommitted",
+                ]
+                .contains(&v),
                 "volume" => v == "v",
                 _ => false,
             };

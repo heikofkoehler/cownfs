@@ -114,7 +114,7 @@ impl Metrics {
             &mut out,
             "churnfs_throttled_total",
             "counter",
-            "Requests a rate or writer limit refused",
+            "Requests a limit refused, or that found too many changes uncommitted",
         );
         for (limit, n) in throttle.throttled() {
             out.push_str(&format!(

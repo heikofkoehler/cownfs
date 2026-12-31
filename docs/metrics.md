@@ -71,7 +71,7 @@ away. Image files and read replicas have none.
 | `churnfs_op_total`, `churnfs_op_errors`, `churnfs_op_latency_us` | counter | `op` | NFS operations, failed ones, and their time in microseconds. Requests that a limit refused are not in them |
 | `churnfs_connections` | gauge | | open NFS connections |
 | `churnfs_connections_refused_total` | counter | | connections over the limit |
-| `churnfs_throttled_total` | counter | `limit` | requests that a limit refused |
+| `churnfs_throttled_total` | counter | `limit` | requests that a limit refused. `uncommitted`: too many changes of the volume wait for a commit, because the store is slow or does not answer |
 | `churnfs_uptime_seconds` | gauge | | restarts |
 
 Labels never hold a key, a client, a node or the text of an error, so the number
@@ -121,4 +121,5 @@ creates a file, and snapshots made by the scheduler are not in it:
 4. `churnfs_volume_dead_segments` or `churnfs_volume_deletes_pending` grows for
    an hour while `churnfs_gc_errors_total` rises: space does not come back.
 5. `churnfs_connections_refused_total` or `churnfs_throttled_total` rises: a
-   limit is too low, or a client does too much.
+   limit is too low, or a client does too much. For `limit="uncommitted"` look
+   at the store.

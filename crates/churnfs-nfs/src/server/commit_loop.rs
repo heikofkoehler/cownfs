@@ -11,6 +11,7 @@ use crate::nfs4::{
     AnyFileHandle, Compound, Op, OpResult, NFS4ERR_DELAY, NFS4ERR_IO, OPEN4_CREATE, OP_COMMIT,
 };
 use crate::slot::VolumeSlot;
+use crate::throttle::Limit;
 use crate::xdr::Writer;
 
 /// The background sync thread of `slot`. It holds a Weak, so it exits when
@@ -119,6 +120,7 @@ impl Session {
             return None;
         }
         self.refused = true;
+        self.shared.throttle.refuse(Limit::Uncommitted);
         Some(OpResult::err(first, NFS4ERR_DELAY))
     }
 
