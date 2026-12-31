@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::ops::Range;
 
 use crate::bitmap::PagedBitmap;
 
@@ -80,12 +81,77 @@ impl SpaceMap {
     }
 }
 
+/// A segment that got its first blocks since the last commit: its blocks
+/// `0..held` were allocated, at least one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddedSegment {
+    pub segno: u64,
+    pub held: u32,
+}
+
+/// What one commit changes in the space map. All blocks of `added` are live
+/// first, then `freed` are not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpaceDelta {
+    /// Ascending.
+    pub added: Vec<AddedSegment>,
+    /// Ascending; they neither overlap nor touch, and may span segments.
+    pub freed: Vec<Range<u64>>,
+}
+
+/// The totals of a space map, which a delta does not say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpaceTotals {
+    pub next_block: u64,
+    pub in_use: u64,
+    pub logical_size: u64,
+}
+
+impl SpaceTotals {
+    pub fn free_count(&self) -> u64 {
+        self.logical_size.saturating_sub(self.in_use)
+    }
+}
+
+/// The [`SpaceDelta`] of the next commit, while changes come in.
+#[derive(Debug, Clone, Default)]
+struct Collecting {
+    added: Vec<AddedSegment>,
+    /// First block -> end.
+    freed: BTreeMap<u64, u64>,
+}
+
+impl Collecting {
+    fn alloc(&mut self, segno: u64, held: u32) {
+        match self.added.last_mut() {
+            Some(a) if a.segno == segno => a.held = held,
+            _ => self.added.push(AddedSegment { segno, held }),
+        }
+    }
+
+    fn is_freed(&self, block: u64) -> bool {
+        let before = self.freed.range(..=block).next_back();
+        before.is_some_and(|(_, &end)| block < end)
+    }
+
+    /// `block` is not in `freed` yet.
+    fn free(&mut self, block: u64) {
+        let end = self.freed.remove(&(block + 1)).unwrap_or(block + 1);
+        match self.freed.range_mut(..block).next_back() {
+            Some((_, e)) if *e == block => *e = end,
+            _ => {
+                self.freed.insert(block, end);
+            }
+        }
+    }
+}
+
 /// Append-only allocator with per-segment live counts.
 ///
 /// "Full" is synthesized: a volume has a configured logical size, and
 /// allocation fails once the blocks in use reach it (the design's
 /// POSIX rule 4). Block numbers themselves are unbounded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct BumpSpace {
     next_block: u64,
     segment_blocks: u64,
@@ -93,7 +159,20 @@ pub struct BumpSpace {
     in_use: u64,
     /// segno -> live blocks; segments with none are absent.
     seg_live: BTreeMap<u64, u32>,
+    /// What changed since [`Self::take_delta`].
+    delta: Collecting,
 }
+
+/// Compares the map, not how it came about.
+impl PartialEq for BumpSpace {
+    fn eq(&self, o: &Self) -> bool {
+        self.totals() == o.totals()
+            && self.segment_blocks == o.segment_blocks
+            && self.seg_live == o.seg_live
+    }
+}
+
+impl Eq for BumpSpace {}
 
 impl BumpSpace {
     pub fn new(segment_blocks: u64, logical_size: u64) -> Self {
@@ -104,6 +183,7 @@ impl BumpSpace {
             logical_size,
             in_use: 0,
             seg_live: BTreeMap::new(),
+            delta: Collecting::default(),
         }
     }
 
@@ -137,7 +217,10 @@ impl BumpSpace {
         let b = self.next_block;
         self.next_block += 1;
         self.in_use += 1;
-        *self.seg_live.entry(b / self.segment_blocks).or_insert(0) += 1;
+        let segno = b / self.segment_blocks;
+        *self.seg_live.entry(segno).or_insert(0) += 1;
+        let held = (b % self.segment_blocks + 1) as u32;
+        self.delta.alloc(segno, held);
         Some(b)
     }
 
@@ -145,6 +228,8 @@ impl BumpSpace {
         block == self.next_block && self.alloc().is_some()
     }
 
+    /// After an error nothing is changed. A block that was released before
+    /// the last commit is noticed only if its segment has no live block.
     pub fn release(&mut self, block: u64) -> io::Result<()> {
         let segno = block / self.segment_blocks;
         let bad = || {
@@ -156,17 +241,45 @@ impl BumpSpace {
         if block >= self.next_block {
             return Err(bad());
         }
+        if self.delta.is_freed(block) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("release of block {block}, which is free already"),
+            ));
+        }
         let live = self.seg_live.get_mut(&segno).ok_or_else(bad)?;
         *live -= 1;
         if *live == 0 {
             self.seg_live.remove(&segno);
         }
         self.in_use -= 1;
+        self.delta.free(block);
         Ok(())
     }
 
     pub fn free_count(&self) -> u64 {
-        self.logical_size.saturating_sub(self.in_use)
+        self.totals().free_count()
+    }
+
+    pub fn totals(&self) -> SpaceTotals {
+        SpaceTotals {
+            next_block: self.next_block,
+            in_use: self.in_use,
+            logical_size: self.logical_size,
+        }
+    }
+
+    /// What changed since this was called last, for a commit. That commit
+    /// is the only one that gets it: whoever takes it must keep it until it
+    /// is stored. Call [`Self::seal`] before, or the current segment would
+    /// be in two deltas.
+    pub fn take_delta(&mut self) -> SpaceDelta {
+        debug_assert_eq!(self.next_block % self.segment_blocks, 0, "not sealed");
+        let d = std::mem::take(&mut self.delta);
+        SpaceDelta {
+            added: d.added,
+            freed: d.freed.into_iter().map(|(from, to)| from..to).collect(),
+        }
     }
 
     /// Close the current segment: the next allocation starts at the
@@ -281,6 +394,67 @@ mod tests {
             "more live than blocks"
         );
         assert!(BumpSpace::restore(4, 100, 8, &[(0, 0)]).is_err());
+    }
+
+    fn added(d: &SpaceDelta) -> Vec<(u64, u32)> {
+        d.added.iter().map(|a| (a.segno, a.held)).collect()
+    }
+
+    #[test]
+    fn delta_has_what_changed_since_the_last_one() {
+        let mut s = BumpSpace::new(4, 1000);
+        for _ in 0..6 {
+            s.alloc();
+        }
+        s.seal();
+        s.alloc();
+        s.seal();
+        s.seal();
+        let d = s.take_delta();
+        assert_eq!(added(&d), [(0, 4), (1, 2), (2, 1)]);
+        assert_eq!(d.freed, []);
+        assert_eq!(s.take_delta(), SpaceDelta::default());
+
+        // Frees in any order become ranges, also across segments and in a
+        // segment that is new.
+        for _ in 0..3 {
+            s.alloc();
+        }
+        for b in [5, 2, 13, 4, 0, 3, 8] {
+            s.release(b).unwrap();
+        }
+        s.seal();
+        let d = s.take_delta();
+        assert_eq!(added(&d), [(3, 3)]);
+        assert_eq!(d.freed, [0..1, 2..6, 8..9, 13..14]);
+        assert_eq!(s.seg_live(), [(0, 1), (3, 2)]);
+        let totals = SpaceTotals {
+            next_block: 16,
+            in_use: 3,
+            logical_size: 1000,
+        };
+        assert_eq!(s.totals(), totals);
+        assert_eq!(totals.free_count(), 997);
+        assert_eq!(s.take_delta(), SpaceDelta::default());
+    }
+
+    /// Found although the segment has live blocks left.
+    #[test]
+    fn a_double_release_changes_nothing() {
+        let mut s = BumpSpace::new(8, 100);
+        for _ in 0..8 {
+            s.alloc();
+        }
+        for b in [3, 4, 5] {
+            s.release(b).unwrap();
+        }
+        let before = s.clone();
+        for b in [3, 4, 5] {
+            let e = s.release(b).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        }
+        assert_eq!(s, before);
+        assert_eq!(s.take_delta().freed, [3..6]);
     }
 
     #[test]

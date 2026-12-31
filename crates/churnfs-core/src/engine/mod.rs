@@ -614,9 +614,9 @@ pub struct PreparedCommit {
     /// E2: the txg this commit makes durable, closed when it was staged.
     /// Later writes join the next txg.
     pub(crate) txg: u64,
-    /// Object volume: the state the sink commits.
-    pub(crate) volume_state: Option<crate::volume::VolumeState>,
-    /// Image: the quota table (a volume has it in `volume_state`).
+    /// Object volume: what the sink commits.
+    pub(crate) volume_commit: Option<crate::volume::VolumeCommit>,
+    /// Image: the quota table (a volume has it in `volume_commit`).
     quota_usage: std::collections::HashMap<u32, u64>,
     /// Length of `pending_free[0]` when staged. Later frees belong to the
     /// next commit.
@@ -626,6 +626,14 @@ pub struct PreparedCommit {
     dirty_bytes: u64,
     /// Set once the commit is durable; only then may it be finished.
     written: std::sync::atomic::AtomicBool,
+}
+
+impl PreparedCommit {
+    /// Object volume: what the sink gets (tests).
+    #[doc(hidden)]
+    pub fn volume_commit(&self) -> Option<&crate::volume::VolumeCommit> {
+        self.volume_commit.as_ref()
+    }
 }
 
 impl Fs {
@@ -1285,58 +1293,74 @@ impl Fs {
         sink: Option<Arc<dyn crate::volume::VolumeSink>>,
         state: &crate::volume::VolumeState,
     ) -> Result<Self, FsError> {
+        use crate::volume::{tree, TREES};
         let io = |e| FsError::Store(crate::store::StoreError::Io(e));
+        let meta = &state.meta;
+        // A commit would drop the root of a tree it does not know.
+        let unknown = meta.roots.iter().find(|r| !TREES.contains(&r.0));
+        if let (Some((id, _)), true) = (unknown, sink.is_some()) {
+            return Err(FsError::IncompatibleFeature(format!("tree {id}")));
+        }
+        let root = |id| {
+            meta.root(id)
+                .ok_or_else(|| FsError::Invalid(format!("the volume has no root of tree {id}")))
+        };
         // The deferred-free queues hold blocks the committed generation
         // no longer references; release them, as an image open does.
         let mut space = state.space.clone();
-        for b in state.deferred_free.iter().flatten() {
+        // That is part of the first commit's delta.
+        for b in meta.deferred_free.iter().flatten() {
             space.release(*b).map_err(io)?;
         }
+        let totals = space.totals();
         let shared = Arc::new(Mutex::new(Shared {
             dev: Arc::clone(&dev),
-            space: crate::space::SpaceMap::Bump(space.clone()),
+            space: crate::space::SpaceMap::Bump(space),
             pending_free: [Vec::new(), Vec::new()],
             last_gen: std::collections::HashMap::new(),
             fault_point: None,
         }));
-        let mut sb = Superblock::blank(space.logical_size(), 0, 0);
-        sb.uuid = state.uuid;
-        sb.generation = state.generation;
-        let r = &state.roots;
+        let mut sb = Superblock::blank(totals.logical_size, 0, 0);
+        sb.uuid = meta.uuid;
+        sb.generation = meta.generation;
+        let r = root(tree::INODES)?;
         (
             sb.inode_root,
             sb.inode_root_gen,
             sb.inode_len,
             sb.live_inodes,
-        ) = (r[0].block, r[0].gen, r[0].len, r[0].live_nodes);
+        ) = (r.block, r.gen, r.len, r.live_nodes);
+        let r = root(tree::DIRS)?;
         (sb.dir_root, sb.dir_root_gen, sb.dir_len, sb.live_dirs) =
-            (r[1].block, r[1].gen, r[1].len, r[1].live_nodes);
+            (r.block, r.gen, r.len, r.live_nodes);
+        let r = root(tree::EXTENTS)?;
         (
             sb.extent_root,
             sb.extent_root_gen,
             sb.extent_len,
             sb.live_extents,
-        ) = (r[2].block, r[2].gen, r[2].len, r[2].live_nodes);
+        ) = (r.block, r.gen, r.len, r.live_nodes);
+        let r = root(tree::SNAPS)?;
         (sb.snap_root, sb.snap_root_gen, sb.snap_len, sb.live_snaps) =
-            (r[3].block, r[3].gen, r[3].len, r[3].live_nodes);
-        sb.next_inode = state.next_inode;
-        sb.next_snap = state.next_snap;
-        sb.free_blocks = space.free_count();
+            (r.block, r.gen, r.len, r.live_nodes);
+        sb.next_inode = meta.next_inode;
+        sb.next_snap = meta.next_snap;
+        sb.free_blocks = totals.free_count();
         sb.has_live_counts = true;
         let trees = Self::open_trees(&shared, &sb)?;
-        let mut fs = Fs::assemble(shared, dev, sb, trees, state.next_inode, state.next_snap);
+        let mut fs = Fs::assemble(shared, dev, sb, trees, meta.next_inode, meta.next_snap);
         fs.read_only = sink.is_none();
         fs.volume = sink;
-        fs.quota_usage = state.quota_usage.iter().copied().collect();
+        fs.quota_usage = meta.quota_usage.iter().copied().collect();
         fs.ts_hwm.store(
-            state.ts_high_water_secs,
+            meta.ts_high_water_secs,
             std::sync::atomic::Ordering::Relaxed,
         );
         fs.change_counter
-            .store(state.change_counter, std::sync::atomic::Ordering::Relaxed);
-        fs.change_landed = state.change_counter;
+            .store(meta.change_counter, std::sync::atomic::Ordering::Relaxed);
+        fs.change_landed = meta.change_counter;
         fs.snaps_change = if fs.read_only {
-            state.change_counter
+            meta.change_counter
         } else {
             fs.next_change()
         };
@@ -1776,7 +1800,7 @@ mod tests {
         fn seal_below(&self, _: u64) -> io::Result<()> {
             Ok(())
         }
-        fn commit(&self, _: &crate::volume::VolumeState) -> Result<(), crate::volume::SinkError> {
+        fn commit(&self, _: &crate::volume::VolumeCommit) -> Result<(), crate::volume::SinkError> {
             Ok(())
         }
     }

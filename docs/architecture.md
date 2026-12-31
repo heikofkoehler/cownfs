@@ -109,6 +109,15 @@ is stored. An upload that fails is repeated with the same content, and the
 changes made since stay behind it. On an image file, writes wait while a commit
 is written and synced.
 
+On an object volume the engine hands over the change of the space map, not the
+map: the segments that are new and the ranges of blocks that were freed. So
+staging a commit costs as much as the change, at any size of the volume. The
+change stays with its commit until the manifest is stored, so each freed block
+counts once ([volume.rs](../crates/churnfs-core/src/volume.rs) has the reasons).
+Before a manifest is sent, the change is checked against the one before it. If
+they contradict each other, the volume commits nothing more, because objects are
+deleted by these counts. The manifest itself still lists all segments.
+
 What waits for a commit is limited to 256 MiB for each volume: written data, and
 one block of 4 KiB for each changed tree node (which takes up to twice as much
 memory). Above that, a request that changes the volume gets `NFS4ERR_DELAY`
