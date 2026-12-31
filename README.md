@@ -350,8 +350,8 @@ cownfs-backup create /data/cow.img /backups/cow.bak
 - **Authentication**: `AUTH_SYS` only; no Kerberos. Traffic is cleartext; use
   WireGuard, IPsec or stunnel on untrusted networks. See
   [docs/security-decisions.md](docs/security-decisions.md).
-- **Permissions**: mode bits are checked for reads only. Any client that can
-  connect can still change every file, and any client can claim to be root.
+- **Permissions**: owners and mode bits are checked, but the server believes
+  the UID a client sends, and any client can claim to be root.
   Files that earlier versions created belong to root until you `chown` them;
   do that before users need them. See
   [docs/security-decisions.md](docs/security-decisions.md#permission-checks).
