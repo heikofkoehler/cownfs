@@ -23,7 +23,7 @@ use crate::bucket::{under_dir, Bucket, CreateError, ETag, Fetched, ObjectMeta, R
 
 /// The ETag of an object: from its content, so that equal bytes have
 /// equal ETags, as on S3.
-fn etag_of(data: &[u8]) -> ETag {
+pub(crate) fn etag_of(data: &[u8]) -> ETag {
     use std::hash::Hasher;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     h.write(data);
