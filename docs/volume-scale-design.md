@@ -1,6 +1,8 @@
 # Volumes by the million: scale, snapshots and branches
 
-Date: 2026-12-30. Status: proposal, nothing here is implemented.
+Date: 2026-12-30. Status: accepted into the
+[readiness plan](federation-readiness-plan.md), nothing here is implemented. Only
+decision 1 of section 11 is confirmed by the owner so far.
 
 The core idea of ChurnFS is one global namespace holding millions, later
 billions, of NFS volumes, where taking a snapshot of a volume or branching it
@@ -671,6 +673,13 @@ should hold the sessions and the control log only.
 
 ## 9. Phased plan
 
+> The readiness plan has taken these steps over and gives their order. Twelve
+> are part of an older item there: V1.1 in 3.3, V1.2 in 3.2, V1.3 in 3.11, V1.4 in
+> 3.26, V1.5 in 3.8, V2.4 in 4.16, V3.1 and V4.1 in 5.1, V3.2 in 5.2, V3.3 in 5.3,
+> V3.5 in 5.20 and V5.3 in 7.3. Notes are in
+> [federation-work-items.md](federation-work-items.md). The exit conditions below
+> hold. Where order or grouping differs, the plan is right.
+
 Each step is one pull request. Steps are numbered V1.1, V1.2 and so on; numbers
 without the V are items of the plan. Sizes are relative, as there. **F** marks a
 step that changes a stored format. "Uses" names plan items that must be there
@@ -767,6 +776,8 @@ already has (`manifest.rs:43-45`).
 
 ## 10. Changes to the readiness plan
 
+These changes have been made. The table shows what they were when proposed.
+
 First column: item in the reworked plan (churnfs#57). Second: the matching entry
 in the version on `main`.
 
@@ -809,7 +820,7 @@ is wrong today) and [architecture.md](architecture.md).
 
 | # | Question | Recommendation |
 |---|---|---|
-| 1 | Do the format steps go before the freeze, and so before the trial with real data? | Yes. The trial starts later, but the data in it never needs a migration to get branches |
+| 1 | Do the format steps go before the freeze, and so before the trial with real data? | **Decided on 2026-12-30: yes.** The trial starts later, but the data in it never needs a migration to get branches |
 | 2 | Is the namespace made of volumes, or a separate table? | Volumes |
 | 3 | Is a schedule allowed to skip closed volumes and catch up when they open? | Yes. The contents are the same; only the time of creation differs |
 | 4 | What happens on deleting a volume that has branches? | It is hidden and its space stays in use until the last branch is gone or detached |
