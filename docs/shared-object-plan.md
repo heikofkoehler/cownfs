@@ -121,7 +121,7 @@ granularity expected now, to be refined when we get there.
     exists after each create, so a stalled owner cannot reuse a trimmed
     generation. An idle volume commits (rate-limited) while GC work is
     due. (Since item 3.14 the orphan search lists only the end of each
-    older epoch, twice after a takeover; see `churnfs_object::gc`.) fsck audits segment objects against the manifest. The server
+    older epoch, twice after it ended; see `churnfs_object::gc`.) fsck audits segment objects against the manifest. The server
     runs the sweeps in a background thread (`--gc-delay-secs` for tests).
   - 2b done as `churnfs_object::pins` and `churnfs_object::replica`. A
     reader writes `pins/<node>` (`Bucket::put`, the one overwritten

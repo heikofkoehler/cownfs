@@ -157,10 +157,12 @@ The only hazard is GC deleting an object a reader still needs.
   manifest lists the older epochs that may have left some, each with its
   committed high-water mark: a segment number, and a generation for the
   copies. The owner lists only what is above it, once after the delay and
-  once 30 minutes after the takeover, for uploads that were still under
-  way; then the next commit drops the epochs. An owner deletes its own
-  abandoned copies through the deletion list. What arrives later is found
-  by `churnfs-fsck --delete-orphans`, which lists the whole volume.
+  once 30 minutes after the epoch ended, for uploads that were still under
+  way; then the next commit drops the epoch. The entry says when the epoch
+  ended and whether it was searched once, so short ownerships do not start
+  the searches again. At most 64 epochs are listed. An owner deletes its own
+  abandoned copies through the deletion list. What is left or arrives later
+  is found by `churnfs-fsck --delete-orphans`, which lists the whole volume.
 - **Read replicas** follow the manifest log. This is the existing
   read-only mode (R7), with "reload the superblock" replaced by "list
   for a newer manifest".

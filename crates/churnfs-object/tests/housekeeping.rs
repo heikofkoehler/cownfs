@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_object::gc::{audit_segments, delete_orphans};
-use churnfs_object::manifest::OldEpoch;
+use churnfs_object::manifest::{OldEpoch, MAX_OLD_EPOCHS};
 use churnfs_object::{
     create_volume, open_volume, open_volume_at, open_volume_read_only, Bucket, BucketOp,
     CreateError, ETag, Fault, FaultBucket, Fetched, GcPolicy, Manifest, ManifestLog,
@@ -231,6 +231,7 @@ fn compacting() -> GcPolicy {
 fn pass(sink: &ObjectVolume) {
     sink.sweep_orphans().unwrap();
     sink.trim_manifests().unwrap();
+    sink.look_at_pins().unwrap();
     sink.compact().unwrap();
 }
 
@@ -257,6 +258,10 @@ fn sparse_volume(bucket: Arc<dyn Bucket>, root: &str) -> (Fs, Arc<ObjectVolume>,
     fs.unlink(ROOT_INO, b"gone").unwrap();
     settle(&mut fs, &sink);
     (fs, sink, keep)
+}
+
+fn ino_of(fs: &Fs, name: &str) -> u64 {
+    fs.lookup(ROOT_INO, name.as_bytes()).unwrap().unwrap().0
 }
 
 fn assert_kept(fs: &Fs, keep: u64) {
@@ -425,6 +430,101 @@ fn three_takeovers_before_settling() {
     assert_clean(&store, "r", keep);
 }
 
+/// Many owners, none of which stays for as long as the settling time: each
+/// epoch is still searched twice, also for what arrives late, and leaves the
+/// list.
+#[test]
+fn short_ownerships_settle_all_epochs() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (fs, sink, keep) = sparse_volume(store.clone(), "r");
+    let (keys, _) = log_of(&store, "r");
+    let mut last = sink.last_manifest();
+    drop((fs, sink));
+    let watch = Watch::new(store.clone(), "r");
+    let settle_delay = Duration::from_secs(2);
+    let policy = GcPolicy {
+        settle_delay,
+        ..manual()
+    };
+    let (mut left, mut longest) = (Vec::new(), 0);
+    let mut leave = |m: &Manifest, n: u64| {
+        let next = m.next_block.div_ceil(m.segment_blocks as u64);
+        for k in [
+            keys.segment(m.epoch, next + n),
+            keys.copy(m.epoch, m.generation, 0, 9 + n as u32),
+        ] {
+            store.put_create(&k, vec![7; 100]).unwrap();
+            left.push(k);
+        }
+    };
+    for i in 0..50 {
+        let began = Instant::now();
+        leave(&last, 0);
+        let old = last;
+        let (mut fs, sink) = open_volume(watch.clone(), "r", "v", &format!("o{i}")).unwrap();
+        sink.set_gc_policy(policy.clone());
+        // The search is done twice at most, so this one finds what is late.
+        sink.sweep_orphans().unwrap();
+        leave(&old, 1);
+        if i % 5 != 0 {
+            create(&mut fs, &format!("f{i}"));
+        }
+        fs.commit().unwrap();
+        sink.wait_gc();
+        last = sink.last_manifest();
+        longest = longest.max(last.old_epochs.len());
+        std::thread::sleep(Duration::from_millis(200).saturating_sub(began.elapsed()));
+        assert!(sink.last_manifest().epoch == last.epoch && began.elapsed() < settle_delay);
+    }
+    // Two or three seconds of owners, not all of them.
+    assert!((5..30).contains(&longest), "{longest} epochs listed");
+    let lists = watch.count(BucketOp::List, "/seg/");
+    assert!(lists <= 2 * 50, "{lists} searches");
+
+    let (mut fs, sink) = open_volume(watch.clone(), "r", "v", "end").unwrap();
+    sink.set_gc_policy(policy);
+    let until = Instant::now() + Duration::from_secs(20);
+    while !sink.last_manifest().old_epochs.is_empty() {
+        assert!(Instant::now() < until, "still listed");
+        std::thread::sleep(Duration::from_millis(100));
+        sink.sweep_orphans().unwrap();
+        fs.commit().unwrap();
+    }
+    for k in &left {
+        assert_eq!(store.get(k).unwrap(), None, "{k}");
+    }
+    settle(&mut fs, &sink);
+    watch.assert_nothing_wrong();
+    assert_clean(&store, "r", keep);
+}
+
+/// If nothing is ever settled the list stays bounded, and fsck finds what
+/// the dropped epochs left.
+#[test]
+fn the_list_of_old_epochs_is_bounded() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (fs, sink, keep) = sparse_volume(store.clone(), "r");
+    let (keys, log) = log_of(&store, "r");
+    let first = sink.last_manifest();
+    drop((fs, sink));
+    let next = first.next_block.div_ceil(first.segment_blocks as u64);
+    let lost = keys.segment(first.epoch, next);
+    store.put_create(&lost, vec![7; 100]).unwrap();
+    for i in 0..MAX_OLD_EPOCHS + 10 {
+        let (_fs, sink) = open_volume(store.clone(), "r", "v", &format!("o{i}")).unwrap();
+        assert!(sink.last_manifest().old_epochs.len() <= MAX_OLD_EPOCHS);
+    }
+    let (mut fs, sink) = open_volume(store.clone(), "r", "v", "end").unwrap();
+    sink.set_gc_policy(manual());
+    assert_eq!(sink.sweep_orphans().unwrap(), 0);
+    settle(&mut fs, &sink);
+    assert_eq!(sink.last_manifest().old_epochs, []);
+    let n = delete_orphans(store.as_ref(), &log, &keys, Duration::ZERO, |_| ());
+    assert_eq!(n.unwrap(), 1);
+    assert_eq!(store.get(&lost).unwrap(), None);
+    assert_clean(&store, "r", keep);
+}
+
 /// A search that fails is repeated, and the epochs stay listed.
 #[test]
 fn a_failed_search_is_repeated() {
@@ -471,12 +571,15 @@ fn create_above_leftovers() {
     // The pass after the first commit would search by the new policy.
     sink.wait_gc();
     sink.set_gc_policy(manual());
+    let m = sink.last_manifest();
     let old = |epoch| OldEpoch {
         epoch,
         first_segno: 0,
         copy_from: 0,
+        last_gen: 0,
+        ended_secs: m.old_epochs[0].ended_secs,
+        searched: false,
     };
-    let m = sink.last_manifest();
     assert_eq!((m.epoch, &m.old_epochs[..]), (4, &[1, 2, 3].map(old)[..]));
     assert_eq!(sink.sweep_orphans().unwrap(), 3);
     create(&mut fs, "f");
@@ -517,8 +620,9 @@ fn an_idle_volume_sends_no_requests() {
     assert_eq!(watch.take(), []);
 }
 
-/// Garbage that only a pin holds back: the pins are read once per pass, not
-/// at every look for work, and the garbage goes when the pin does.
+/// Garbage that only a pin holds back: the pins are read in the passes (for
+/// the manifests to trim and for the segments), not at every look for work,
+/// and the garbage goes when the pin does.
 #[test]
 fn a_pin_is_looked_at_once_per_pass() {
     let watch = Watch::new(Arc::new(MemObjectStore::new()), "r");
@@ -531,6 +635,7 @@ fn a_pin_is_looked_at_once_per_pass() {
     let gen = sink.last_manifest().generation;
     churnfs_object::pins::write_pin(watch.as_ref(), &keys, "reader", gen, HOUR).unwrap();
     fs.unlink(ROOT_INO, b"f").unwrap();
+    create(&mut fs, "g");
     settle(&mut fs, &sink);
     let held = sink.last_manifest().dead_segments.len();
     assert!(held >= 1);
@@ -543,12 +648,34 @@ fn a_pin_is_looked_at_once_per_pass() {
         }
     }
     let n = watch.count(BucketOp::List, "/pins");
-    assert!(n <= 20, "{n} listings of the pins in 20 passes");
+    assert!(n <= 40, "{n} listings of the pins in 20 passes");
     assert_eq!(sink.last_manifest().dead_segments.len(), held);
 
+    // Only the pass waits for a store that does not list them. The look for
+    // work, which holds the filesystem's lock, does not.
+    watch.close(BucketOp::List, "/pins", false);
+    let looking = {
+        let sink = Arc::clone(&sink);
+        std::thread::spawn(move || sink.look_at_pins())
+    };
+    watch.wait_stopped();
+    let (done, wait) = std::sync::mpsc::channel();
+    let idle = std::thread::spawn(move || {
+        for _ in 0..10 {
+            fs.commit().unwrap();
+        }
+        fs.write(ino_of(&fs, "g"), 0, &data(1, 2)).unwrap();
+        done.send(()).unwrap();
+        fs
+    });
+    let passed = wait.recv_timeout(Duration::from_secs(20));
+    watch.open();
+    assert!(passed.is_ok(), "a write waits for the listing");
+    let mut fs = idle.join().unwrap();
+    looking.join().unwrap().unwrap();
+
     churnfs_object::pins::remove_pin(watch.as_ref(), &keys, "reader").unwrap();
-    // The next interval begins.
-    sink.set_gc_policy(GcPolicy::eager());
+    pass(&sink);
     settle(&mut fs, &sink);
     assert!(sink.last_manifest().dead_segments.is_empty());
     watch.assert_nothing_wrong();

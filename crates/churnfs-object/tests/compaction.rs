@@ -251,6 +251,8 @@ fn pinned_replica_reads_across_a_compaction() {
     replica
         .refresh(move |new| *target.lock().unwrap() = new)
         .unwrap();
+    // As the next housekeeping pass does.
+    sink.look_at_pins().unwrap();
     settle(&mut fs, &sink);
     assert!(sink.last_manifest().retired.is_empty());
     assert_eq!(

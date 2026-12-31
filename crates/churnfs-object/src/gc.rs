@@ -41,13 +41,16 @@
 //! committed segment boundary and the generation from which on its copies
 //! are not accounted for, so that a search lists only that part.
 //!
-//! There are two searches, counted from the takeover: one after
-//! [`GcPolicy::min_delay`], and one after [`GcPolicy::settle_delay`] for
-//! uploads that were still under way. After the second one the next commit
-//! drops the epochs from the list. If another owner comes first, it takes
-//! the list over and starts again. What arrives later still, for example
-//! from a machine that slept, only costs space; `churnfs-fsck
-//! --delete-orphans` finds it ([`delete_orphans`]).
+//! Each epoch is searched twice, counted from its end: once after
+//! [`GcPolicy::min_delay`], and once after [`GcPolicy::settle_delay`] for
+//! uploads that were still under way. The next commit notes the first search
+//! and drops the epoch after the second one. The list goes from owner to
+//! owner with the time each epoch ended, so the searches get done also if no
+//! owner stays that long. It holds at most
+//! [`crate::manifest::MAX_OLD_EPOCHS`] epochs. What is left of an epoch
+//! dropped for that, or arrives later still, for example from a machine that
+//! slept, only costs space; `churnfs-fsck --delete-orphans` finds it
+//! ([`delete_orphans`]).
 //!
 //! An owner deletes copies of its *own* epoch only through the deletion
 //! list of a commit that does not name them. Names are never used twice, so

@@ -263,14 +263,13 @@ struct Compaction {
     blocks: u32,
 }
 
-/// How far the search for uploads of earlier owners has come.
+/// How far the search for the uploads of an earlier epoch has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Search {
-    None,
-    /// Done once, after the GC delay.
+    /// Done once, after the GC delay: the next commit notes it.
     Once,
-    /// Done after the settling time too: the next commit drops the list of
-    /// old epochs.
+    /// Done after the settling time too: the next commit drops the epoch
+    /// from the list.
     Settled,
 }
 
@@ -287,7 +286,8 @@ struct GcState {
     /// Intent keys handed to a delete thread and not yet confirmed.
     scheduled: Mutex<HashSet<String>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
-    search: Mutex<Search>,
+    /// The searches that this owner has done, by epoch.
+    searches: Mutex<HashMap<u64, Search>>,
     /// Start of the last housekeeping pass.
     last_pass: Mutex<Option<Instant>>,
     /// Manifests below this generation are trimmed.
@@ -315,7 +315,6 @@ struct GcState {
     sizes: Mutex<HashMap<u64, u32>>,
     /// The last generation that had nothing to compact.
     nothing_to_compact: Mutex<Option<u64>>,
-    pins_read_at: Mutex<Instant>,
     /// Held by a running compaction: the GC thread and post-commit
     /// housekeeping must not compact at once (they would share
     /// `self_pin` and queue the same copy twice).
@@ -331,7 +330,7 @@ impl GcState {
             deleted: Mutex::new(HashSet::new()),
             scheduled: Mutex::new(HashSet::new()),
             workers: Mutex::new(Vec::new()),
-            search: Mutex::new(Search::None),
+            searches: Mutex::new(HashMap::new()),
             last_pass: Mutex::new(None),
             trimmed: Mutex::new(0),
             // Older generations count as first seen now: their age
@@ -345,7 +344,6 @@ impl GcState {
             copies: AtomicU32::new(0),
             sizes: Mutex::new(HashMap::new()),
             nothing_to_compact: Mutex::new(None),
-            pins_read_at: Mutex::new(now),
             compacting: Mutex::new(()),
         }
     }
@@ -702,22 +700,40 @@ impl ObjectVolume {
     }
 
     /// Delete what earlier owners uploaded and never committed (see
-    /// [`crate::gc`], "Orphans"). There is work only twice after a takeover:
-    /// once the GC delay is over, and once the settling time is. Returns how
-    /// many objects were deleted.
+    /// [`crate::gc`], "Orphans"). There is work only twice for each earlier
+    /// epoch: once the GC delay is over since it ended, and once the settling
+    /// time is. Returns how many objects were deleted.
     pub fn sweep_orphans(&self) -> io::Result<u64> {
         // Before the listings: a manifest names no object of an older epoch
         // that the one before did not name.
         let head = self.head();
         let m = &head.manifest;
-        let done = *self.gc.search.lock().unwrap();
-        if m.old_epochs.is_empty() || done == Search::Settled || !*self.created.lock().unwrap() {
+        if m.old_epochs.is_empty() || !*self.created.lock().unwrap() {
             return Ok(0);
         }
         let policy = self.gc_policy();
-        let age = self.gc.opened.elapsed();
-        let settled = age >= policy.settle_delay.max(policy.min_delay);
-        if age < policy.min_delay || (done == Search::Once && !settled) {
+        let settle_delay = policy.settle_delay.max(policy.min_delay);
+        let (held, now) = (self.gc.opened.elapsed(), gc::now_secs());
+        // How long ago an epoch ended: at least as long as this owner has the
+        // volume. Of the epochs before the last one the wall clock tells
+        // more. If it is wrong, a late upload may be left for fsck; what may
+        // be deleted does not depend on it.
+        let ended = |old: &OldEpoch, delay: Duration| {
+            let ago = Duration::from_secs(now.saturating_sub(old.ended_secs));
+            held >= delay || (old.epoch + 1 < m.epoch && ago >= delay)
+        };
+        let due: Vec<(&OldEpoch, Search)> = {
+            let done = self.gc.searches.lock().unwrap();
+            let next = |old: &OldEpoch| match done.get(&old.epoch) {
+                Some(Search::Settled) => None,
+                _ if ended(old, settle_delay) => Some(Search::Settled),
+                None if !old.searched && ended(old, policy.min_delay) => Some(Search::Once),
+                _ => None,
+            };
+            let old = m.old_epochs.iter();
+            old.filter_map(|o| Some((o, next(o)?))).collect()
+        };
+        if due.is_empty() {
             return Ok(0);
         }
         // An owner that slept through its takeover may have a head that was
@@ -727,7 +743,7 @@ impl ObjectVolume {
             return Ok(0);
         }
         let mut n = 0;
-        for old in &m.old_epochs {
+        for (old, search) in due {
             let last = old.first_segno.checked_sub(1);
             let after = last.map(|s| self.keys.segment(old.epoch, s));
             let mut found = self
@@ -741,12 +757,10 @@ impl ObjectVolume {
                 self.bucket.delete(k)?;
                 n += 1;
             }
+            // Only now: nothing of this epoch failed.
+            let mut done = self.gc.searches.lock().unwrap();
+            done.insert(old.epoch, search);
         }
-        *self.gc.search.lock().unwrap() = if settled {
-            Search::Settled
-        } else {
-            Search::Once
-        };
         Ok(n)
     }
 
@@ -754,8 +768,24 @@ impl ObjectVolume {
     pub fn refresh_min_pin(&self) -> io::Result<Option<u64>> {
         let p = crate::pins::min_pin(self.bucket.as_ref(), &self.keys)?;
         *self.gc.min_pin.lock().unwrap() = p;
-        *self.gc.pins_read_at.lock().unwrap() = Instant::now();
         Ok(p)
+    }
+
+    /// Is there garbage to commit for if the lowest pin is `min_pin`?
+    fn has_ripe_work(&self, min_pin: Option<u64>) -> bool {
+        let deleted = self.gc.deleted.lock().unwrap();
+        let (policy, now) = (self.gc_policy(), gc::now_secs());
+        gc::has_ripe_work(&self.head().manifest, &policy, now, &deleted, min_pin)
+    }
+
+    /// If only the pins hold garbage back, read them again: they may have
+    /// moved. `wants_commit` goes by what is remembered here.
+    pub fn look_at_pins(&self) -> io::Result<()> {
+        let remembered = *self.gc.min_pin.lock().unwrap();
+        if self.has_ripe_work(None) && !self.has_ripe_work(remembered) {
+            self.refresh_min_pin()?;
+        }
+        Ok(())
     }
 
     /// The pin GC must honour: the lowest reader pin, or the generation a
@@ -985,6 +1015,7 @@ impl ObjectVolume {
         self.resume_intent();
         let _ = self.sweep_orphans();
         let _ = self.trim_manifests();
+        let _ = self.look_at_pins();
         let _ = self.compact();
     }
 
@@ -1074,8 +1105,13 @@ impl ObjectVolume {
         // A copy of a lower generation is in this manifest: a compaction
         // that begins later walks `last` or a newer generation.
         next.copy_from = last.generation.min(walking.unwrap_or(u64::MAX));
-        if *self.gc.search.lock().unwrap() == Search::Settled {
-            next.old_epochs.clear();
+        {
+            let done = self.gc.searches.lock().unwrap();
+            next.old_epochs
+                .retain(|o| done.get(&o.epoch) != Some(&Search::Settled));
+            for o in &mut next.old_epochs {
+                o.searched |= done.contains_key(&o.epoch);
+            }
         }
         // Compacted copies replace the object the manifest names,
         // unless the segment died or moved since they were made.
@@ -1249,31 +1285,19 @@ impl VolumeSink for Sink {
         {
             return true;
         }
-        if *me.gc.search.lock().unwrap() == Search::Settled
-            && !me.head().manifest.old_epochs.is_empty()
-        {
-            return true;
-        }
-        let now = gc::now_secs();
-        let ripe = |min_pin: Option<u64>| {
-            let deleted = me.gc.deleted.lock().unwrap();
-            gc::has_ripe_work(&me.head().manifest, &policy, now, &deleted, min_pin)
+        // The first search is noted by whatever commit comes next.
+        let searched = {
+            let done = me.gc.searches.lock().unwrap();
+            let head = me.head();
+            let mut old = head.manifest.old_epochs.iter();
+            old.any(|o| done.get(&o.epoch) == Some(&Search::Settled))
         };
-        if ripe(*me.gc.min_pin.lock().unwrap()) {
+        if searched {
             return true;
         }
-        // Maybe only a pin holds GC back; it may have moved. Re-read
-        // the pins now and then.
-        if ripe(Some(0)) == ripe(None) {
-            return false;
-        }
-        let read = *me.gc.pins_read_at.lock().unwrap();
-        if read.elapsed() < policy.orphan_scan_interval {
-            return false;
-        }
-        // Also if it fails: not again before the interval is over.
-        *me.gc.pins_read_at.lock().unwrap() = Instant::now();
-        me.refresh_min_pin().is_ok_and(ripe)
+        // Not the pins themselves: that is a request (see `look_at_pins`).
+        let min_pin = *me.gc.min_pin.lock().unwrap();
+        me.has_ripe_work(min_pin)
     }
 }
 
@@ -1336,6 +1360,9 @@ pub fn create_volume(
             epoch,
             first_segno: 0,
             copy_from: 0,
+            last_gen: 0,
+            ended_secs: gc::now_secs(),
+            searched: false,
         })
         .collect();
     genesis.epoch_ranges[0].epoch = epoch;

@@ -88,6 +88,8 @@ fn pinned_reader_keeps_its_segments_on_each_store() {
             .refresh(move |new| *target.lock().unwrap() = new)
             .unwrap()
             .expect("newer generation");
+        // As the next housekeeping pass does.
+        sink.look_at_pins().unwrap();
         settle(&mut fs, &sink);
         assert!(sink.last_manifest().dead_segments.is_empty());
         assert_eq!(rfs.lock().unwrap().lookup(ROOT_INO, b"f").unwrap(), None);
