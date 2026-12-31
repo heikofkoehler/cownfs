@@ -1256,6 +1256,7 @@ impl AttrValues {
             FATTR4_FSID,
             FATTR4_UNIQUE_HANDLES,
             FATTR4_LEASE_TIME,
+            FATTR4_RDATTR_ERROR,
             FATTR4_CANSETTIME,
             FATTR4_CASE_INSENSITIVE,
             FATTR4_CASE_PRESERVING,
@@ -1361,6 +1362,10 @@ impl AttrValues {
         // 10 — LEASE_TIME (REQUIRED): 90 seconds (matches state::LEASE_DURATION)
         if requested.wants(FATTR4_LEASE_TIME) {
             set(FATTR4_LEASE_TIME, &mut |w| w.u32(90));
+        }
+        // 11 — RDATTR_ERROR (REQUIRED): no error, the attributes are here
+        if requested.wants(FATTR4_RDATTR_ERROR) {
+            set(FATTR4_RDATTR_ERROR, &mut |w| w.u32(NFS4_OK));
         }
         // 15 — CANSETTIME: we allow the client to set timestamps
         if requested.wants(FATTR4_CANSETTIME) {

@@ -347,6 +347,22 @@ fn readdir_without_search_shows_names_only() {
     }
 }
 
+/// Linux asks only for attributes the server says it supports. Without
+/// rdattr_error the listing above would fail for it as a whole.
+#[test]
+fn rdattr_error_is_a_supported_attribute() {
+    let mut t = T::new();
+    let want = [FATTR4_SUPPORTED_ATTRS, FATTR4_RDATTR_ERROR];
+    let (_, reply) = t.call(ROOT, Live(ROOT_INO), |o| o.getattr(&want));
+    let Reply::Attrs(attrs) = reply else {
+        panic!("{reply:?}")
+    };
+    // bitmap4: number of words, then the words; attribute 11 is in the first.
+    let words = u32::from_be_bytes(attrs[0].1[4..8].try_into().unwrap());
+    assert_eq!((attrs[0].0, words >> 11 & 1), (0, 1), "{attrs:?}");
+    assert_eq!(attrs[1], (11, av_u32(OK)));
+}
+
 /// Every page of a long directory takes the lock and checks again.
 #[test]
 fn long_directories_can_be_listed() {
