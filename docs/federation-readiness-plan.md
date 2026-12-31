@@ -55,6 +55,7 @@ volume scale design, on the same day.
 | 12 | May a snapshot schedule skip closed volumes and catch up when they open? | Yes. The contents are the same, only the time of creation differs | M5 |
 | 13 | What happens on deleting a volume that has branches? | It is hidden, and its space stays in use until the last branch is gone or detached | M5 |
 | 14 | Up to one second between commits when no client waits? | Yes. It lowers the cost of a volume under constant writing by a factor of ten | M7 |
+| 15 | Is a separate volume split needed? | **No** (owner, 2026-12-30). Volumes are divided with branches | M7 |
 
 ## Milestones
 
@@ -285,17 +286,15 @@ hour.
 | 7.1 Opens and locks kept across a clean restart | M |
 | 7.2 Retiring a node, removing broken volumes, slow audit | M |
 | 7.3 Every node follows namespace volumes; replicas keep their caches (is V5.3) | M |
-| 7.4 Volume split (1 of 3): pinned, parallel, bounded | M |
-| 7.5 Volume split (2 of 3): a write stop that survives a crash | M |
 | 7.6 Read-only replicas in a cluster | M |
 | 7.7 Benchmark trends | M |
 | 7.8 Client kernel matrix | S |
 | 7.9 Cluster soak | M |
 | 7.10 Published limits and architecture update | S |
-| 7.11 Volume split (3 of 3): catch up and switch, resumable | M |
 | V2.7 Commit interval per volume | S |
 | V4.7 Branch command and admin call; branch of a live volume | S |
 | V4.9 Detach a branch | M |
+| V4.10 Divide a volume with a branch | M |
 | V5.4 Create, rename and remove volumes as admin calls to the owner | M |
 | V5.5 Nested namespace volumes and referral paths | M |
 | V5.6 Move from the old junction table, then remove it | S |
@@ -305,10 +304,11 @@ hour.
 | V6.3 A billion names in a generated store | S |
 | V6.4 Counted requests against the cost table | S |
 
-**Gate (wave 32).** A 72-hour soak on RustFS with a crash at least hourly loses
+**Gate (wave 31).** A 72-hour soak on RustFS with a crash at least hourly loses
 nothing, fsck is clean on every volume and memory grows under 5% between hours
-12 and 72. A split under a constant writer, with a source crash and a move at
-every step, loses nothing; without a crash it pauses writes under 30 s. One
+12 and 72. Dividing a volume under a constant writer, with a crash and a move
+of the volume at every step, loses nothing; without a crash it pauses writes to
+the moved directory for under 5 s. One
 million volumes, branched from one image, exist on RustFS, and 1,000 of them
 chosen at random open, take writes and snapshots, and close. A branch of a
 mounted volume appears in under 1 s with 20 ms of added delay. Limits
@@ -351,10 +351,9 @@ starts when the one before it is merged.
 | 26 | V5.5 Nested namespace volumes; V4.7 Branch command; V4.9 Detach; 7.7 Benchmark trends |
 | 27 | V5.6 Move from the old table; V5.7 A million junctions; 7.8 Kernel matrix |
 | 28 | 7.2 Retire a node, audit; V6.1 Simulation with 1 million volumes; V6.3 A billion names |
-| 29 | 7.6 Replicas in a cluster; V6.2 One million volumes on RustFS; 7.4 Volume split 1 of 3 |
-| 30 | 7.5 Volume split 2 of 3: durable write stop; V6.4 Requests against the cost table |
-| 31 | 7.11 Volume split 3 of 3: catch up and switch |
-| 32 | 7.9 Cluster soak; 7.10 Published limits |
+| 29 | 7.6 Replicas in a cluster; V6.2 One million volumes on RustFS |
+| 30 | V4.10 Divide a volume with a branch; V6.4 Requests against the cost table |
+| 31 | 7.9 Cluster soak; 7.10 Published limits |
 
 The on-disk format may change without migration until the freeze in wave 23,
 because only test data exists. All nine **F** items (ten steps of the design)
@@ -362,9 +361,10 @@ come before it, and so does the work they rest on. The junction table is the one
 exception: the trial uses it, and V5.6 moves its few lines into the new namespace
 later.
 
-Before wave 29, decide whether the volume split (7.4, 7.5, 7.11) is still needed.
-A branch of the volume, with the other half removed on each side, does the same
-without a long copy.
+The separate volume split (once 7.4, 7.5 and 7.11) is dropped (owner,
+2026-12-30). A volume is divided by branching it and removing the other half on
+each side, without a long copy. V4.10 covers what branches alone do not: the short
+write stop while the names change.
 
 Details of every item, with the files it touches and the corrections from the
 reviews, are in [federation-work-items.md](federation-work-items.md).
@@ -476,7 +476,7 @@ AWS run.
 6. The trial waits for about sixteen format pull requests, the work under them, and a scale gate. The freeze moved from wave 17 to 23 for branches and closed volumes (decision 10). The gain is that real data never needs a migration for them. If the trial becomes urgent, 5.6 and 5.9/5.10 could wait, at the price of a migration later.
 7. Random overwrites on volumes near 10 TiB write a few KB of table per changed block, by estimate. The model in 3.16 gives the real figure. This is accepted, since speed is second.
 8. The controller is the only watcher of all heartbeats. If it dies together with another node, detection of the second takes up to 15 s longer.
-9. A split does not carry locks over, and clients must reopen files at the new path. That is a limit of the first version, not a fault.
+9. Dividing a volume does not carry locks over, and clients must reopen files at the new path. Space is freed only once the branch is detached. Both are limits of the first version, not faults.
 10. Branches (V4.3-V4.6) let a volume read segments that another one owns. A wrong order between creating a branch and deleting its snapshot deletes data that a branch needs. The rules are in section 6 of the volume scale design; V4.6 tests all orders and V4.8 kills nodes at random, both before the freeze.
 11. Closed volumes (V2.1-V2.3) have no owner. A lost answer to the "released" manifest must keep the volume stopped until the result is known, or two nodes serve it.
 

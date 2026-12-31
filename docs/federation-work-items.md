@@ -131,7 +131,7 @@ object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, 
 
 Correctness. Clients keep stale data when two changes fall in one second.
 
-core/engine/{files,dirs}.rs, server/{ops_names,ops_open,ops_read}.rs. PS-08. Before and after values under one write guard, before any durable wait. While the inode format is open, add a flags word and reserve the 'frozen' bit for 7.5. A build that meets a flag it does not know refuses to write the volume. V5.2 uses the flags word's rule that an old build refuses to write.
+core/engine/{files,dirs}.rs, server/{ops_names,ops_open,ops_read}.rs. PS-08. Before and after values under one write guard, before any durable wait. While the inode format is open, add a flags word and reserve the 'frozen' bit for V4.10. A build that meets a flag it does not know refuses to write the volume. V5.2 uses the flags word's rule that an old build refuses to write.
 
 ### 3.20 Clean stop without the 30 s wait (S)
 
@@ -595,18 +595,6 @@ Each refresh throws away all cached data today.
 
 object/{replica,segment}.rs, core/store.rs. Change only the segment map; write-once data stays valid. Load only changed table pages. Is V5.3. Also: a node follows a namespace volume only while its clients use it, checks once for a newer generation before it answers "no such name", writes no pins, and stops answering after 5 minutes without a successful check. If the last one is older than that, a missing next generation proves nothing, so list the log.
 
-### 7.4 Volume split (1 of 3): pinned, parallel, bounded (M)
-
-A split longer than about a minute can fail on a busy source.
-
-object/split.rs. Renewed pin, parallel files, commit by file count as well as bytes. Decide first whether the split is still needed: a branch of the volume, with the other half removed on each side, does the same without a long copy. If not, 7.5 and 7.11 go too, and the frozen flag of 3.19 stays unused.
-
-### 7.5 Volume split (2 of 3): a write stop that survives a crash (M)
-
-A stop known only to one process is lost when the volume moves, and later writes would be missing from the new volume.
-
-core/engine/{files,dirs}.rs, server/{ops_write,ops_open,ops_names}.rs, object/split.rs. Sets the 'frozen' inode flag reserved in 3.19 through a commit; every owner enforces it on the whole directory tree with DELAY, then a read-only error after the switch. Rules: hard links that cross the directory boundary refuse the split before it starts and cannot be created during it; open files keep reading, their writes wait, and are refused after the switch; locks are not carried over, so the runbook tells clients to reopen. Undo is allowed only while the junction does not exist. Test: crash and move the source while frozen; no write gets in.
-
 ### 7.6 Read-only replicas in a cluster (M)
 
 Lets many nodes serve reads of one volume.
@@ -637,12 +625,6 @@ Users need measured limits, and what was only simulated must be marked.
 
 docs/architecture.md, README, runbook.
 
-### 7.11 Volume split (3 of 3): catch up and switch, resumable (M)
-
-Splitting is the only way past the limit of one node per volume, and it must be safe at every step.
-
-object/split.rs, object/namespace.rs, admin tool. Repeat passes over the difference between two generations while writes go on. Then: frozen, final copy, junction added, old directory read-only, and removed only by a separate command. Each step is recorded, so another run continues from there. The directory gets a new path at the root; junctions inside a volume stay in the backlog. Test: crash of the tool, crash of the source and a move at each step, under a constant writer.
-
 ### V2.7 Commit interval per volume (S)
 
 A volume under constant writing costs about $260 a month at ten commits per second (estimate).
@@ -658,6 +640,16 @@ nfs/server/admin.rs, binary. After V4.5, V3.4 and V5.4. A branch of a live volum
 Lets the parent go while the branch stays.
 
 object/branch.rs. After V4.6. The child record goes only when no reader pin from before the detach is left and the delay has passed. Segments that the branch's own snapshots use are copied too.
+
+### V4.10 Divide a volume with a branch (M)
+
+Replaces the separate volume split. A branch gives the second volume at once; what is missing is a switch that loses no write.
+
+core/engine/{files,dirs}.rs, server/{ops_write,ops_open,ops_names}.rs, object/branch.rs, admin call. After V4.7, V4.9 and V5.4. To give a directory a volume of its own: set the 'frozen' inode flag of 3.19 on it through a commit; branch the volume; add the name of the branch; then clear the flag and remove everything else in the branch, and remove the directory in the old volume, in batches (5.11). Every owner enforces the flag on the whole directory tree, with DELAY until the new name exists and a read-only error after it, so it survives a crash or move of the volume. The step reached is recorded in the volume, and another run continues there. Undo is allowed only while the new name does not exist.
+
+Rules: hard links that cross the directory boundary refuse the call before it starts and cannot be created during it; open files keep reading, their writes wait, and are refused after the switch; locks are not carried over, so the runbook tells clients to reopen. The space of the removed halves is free only after V4.9. Remove `churnfs-mkfs --split-from`, which copies, once this works.
+
+Test: under a constant writer, crash the tool, crash the source and move it at each step; every acknowledged write is in exactly one of the two volumes.
 
 ### V5.4 Create, rename and remove volumes as admin calls to the owner (M)
 
