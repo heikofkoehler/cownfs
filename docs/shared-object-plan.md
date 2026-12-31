@@ -164,11 +164,13 @@ granularity expected now, to be refined when we get there.
     A taker waits until the owner's heartbeat has not changed for
     `T + margin` on its own clock, then takes over from exactly the
     generation it examined (`open_volume_at`), so losing a race means
-    waiting for the winner. No wait for a restart of the owner itself,
+    waiting for the winner. No wait for a restart of the owner itself
+    (since item 3.11 of [federation-work-items.md](federation-work-items.md)
+    a restart after a crash does wait: `liveness` says why),
     an owner that stopped cleanly (final `stopped` beat), or one that
     never beat (mkfs). `churnfs-server` on an owned volume is therefore
     a standby until the volume is free; `--force-takeover` skips the
-    wait; `--heartbeat-ms`, `--stale-ms`, `--stale-margin-ms` (defaults
+    wait for its owner; `--heartbeat-ms`, `--stale-ms`, `--stale-margin-ms` (defaults
     2 s, 10 s, 5 s). Reader pins still expire by time.
   - 3b done as `ObjectVolume::begin_handoff`. `POST /handoff?to=<node>`
     on the admin port (`--admin-addr`, default 127.0.0.1 and the NFS

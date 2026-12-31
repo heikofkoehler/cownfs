@@ -6,9 +6,11 @@
 # is created if it does not exist yet.
 set -euo pipefail
 # Cluster mode (plan phase 4): CHURNFS_CLUSTER=s3://bucket/root; volumes
-# and junctions are made beforehand (churnfs-mkfs --junction).
+# and junctions are made beforehand (churnfs-mkfs --junction). The node id
+# must be the name under which the other containers find this one.
 if [[ -n "${CHURNFS_CLUSTER:-}" ]]; then
-  exec churnfs-server --cluster "$@" "$CHURNFS_CLUSTER" 0.0.0.0:2049
+  exec churnfs-server --cluster --node-id "${CHURNFS_NODE_ID:-$(hostname)}" "$@" \
+    "$CHURNFS_CLUSTER" 0.0.0.0:2049
 fi
 IMG=${CHURNFS_IMAGE:-/data/churnfs.img}
 SIZE=${CHURNFS_SIZE:-1G}

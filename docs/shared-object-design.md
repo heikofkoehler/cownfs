@@ -261,17 +261,19 @@ could not confirm ownership within `T`.
 
 A restarted node must take a new epoch for every volume, including
 ones whose newest manifest still names it as owner. Its crashed
-incarnation may have uploaded segments above the committed high-water
+process may have uploaded segments above the committed high-water
 mark under the old epoch; reusing that epoch would reuse those keys.
 So "resume" and "takeover" are the same operation: create the next
 manifest with `epoch+1`.
 
-If the node restarts before the controller has reassigned its
-volumes, it reclaims them this way without waiting for `T`: no other
-node can hold them, and the conditional create settles any race with
-a takeover that is already under way. This assumes a node id belongs
-to at most one running process; starting two servers with the same
-id must be prevented (for example by a host-local lock).
+The new process cannot know that the old one is dead: it may be paused,
+or run on another host under the same id. So the manifest and the
+heartbeat name the process (a random session), and the new process waits
+like any other taker: it replaces the heartbeat, with `If-Match`, only
+once that says `stopped` or has not changed for `T` plus the margin.
+After that the old process has stopped serving and can never confirm
+itself again, so its volumes are free at once. If the heartbeat keeps
+changing, the id is in use and the new process does not start.
 
 ### Other roles
 
@@ -288,8 +290,9 @@ id must be prevented (for example by a host-local lock).
 No controller and no owners are alive. The first node up wins the
 controller log and assigns volumes as nodes register heartbeats. Each
 assigned node takes a new epoch as above. No waiting for `T` is
-needed for a volume whose last owner has itself re-registered with a
-new incarnation; otherwise the normal wait applies.
+needed for a volume whose last owner stopped cleanly. A node that
+crashed waits before it registers again, and its volumes are then free
+at once; otherwise the normal wait applies.
 
 ### Timing
 
@@ -348,8 +351,11 @@ be stopped from committing. That part is enforced by the store.
   new. It does not check that the writer was assigned the volume or
   that the tree roots are valid. A buggy node can win a generation and
   commit a bad tree.
-- **Unique node ids.** Two processes sharing a node id break the
-  restart shortcut in Crash handling.
+- **Unique node ids.** The store refuses the heartbeats of all but one
+  process of a node id. That the others then stop serving is up to their
+  own timers, as for any replaced owner. A copy of a running virtual
+  machine has the same session: both copies take the heartbeats of the
+  other for their own.
 
 ### Hardening
 
@@ -484,8 +490,8 @@ The object-store implementation comes first. An etcd implementation
 covers stores without conditional writes: data objects stay write-once
 with unique names, and only the commit pointer moves to etcd.
 
-Requirement: the store must support conditional create. S3, GCS, Azure
-Blob, R2 and MinIO do.
+Requirement: the store must support conditional create, and conditional
+replace for heartbeats. S3, GCS, Azure Blob, R2 and MinIO do.
 
 ## Limits and risks
 

@@ -70,7 +70,8 @@ pub use s3::{Limits, S3Bucket, S3ObjectDevice};
 pub use segment::{SegmentDevice, SegmentMap};
 pub use uri::VolumeUri;
 pub use volume::{
-    create_volume, open_volume, open_volume_at, open_volume_read_only, ObjectVolume, VolumeStats,
+    create_volume, open_volume, open_volume_as, open_volume_at, open_volume_read_only,
+    ObjectVolume, VolumeStats,
 };
 
 /// Object key for block `n` under `prefix`. Zero-padded so

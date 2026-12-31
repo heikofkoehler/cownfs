@@ -374,7 +374,7 @@ impl ControlLog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     pub node: String,
-    /// The incarnation in its heartbeat: a restarted node is a new one.
+    /// The session in its heartbeat: a restarted node has a new one.
     pub session: u64,
     /// How many volumes its heartbeat lists.
     pub load: u32,
@@ -885,7 +885,7 @@ impl Controller {
                 live.push(LiveNode {
                     node: node.to_string(),
                     session: match &hb {
-                        Some(h) => h.incarnation,
+                        Some(h) => h.session,
                         None => before.and_then(|t| t.get(node)).map_or(0, |m| m.session),
                     },
                     volumes: hb.and_then(|h| h.volumes).unwrap_or_default(),
@@ -1225,10 +1225,11 @@ mod tests {
         fn write(&self, node: &str, stopped: bool, volumes: &[&str]) {
             let hb = Heartbeat {
                 node: node.into(),
-                incarnation: 7,
+                session: 7,
                 seq: self.seq.fetch_add(1, Ordering::SeqCst) as u64,
                 stopped,
                 volumes: Some(volumes.iter().map(|v| v.to_string()).collect()),
+                guarded: false,
             };
             let key = ClusterKeys::new("r").unwrap().node(node).unwrap();
             self.bucket.put(&key, hb.encode()).unwrap();

@@ -71,6 +71,8 @@ pub enum AgentEvent {
     Released { volume: String, to: String },
     /// Another node took `volume` over: stop serving and exit.
     Fenced { volume: String },
+    /// Another process runs as this node: stop serving and exit.
+    Replaced,
     /// Something to log.
     Note(String),
 }
@@ -353,6 +355,17 @@ impl ClusterAgent {
                 self.released(&o.volume, &o.slot, &o.sink);
                 return Ok(());
             }
+        }
+        // Before `is_fenced`, which it implies.
+        if self.lease.is_replaced() {
+            if let Some(o) = self.owned.lock().unwrap().as_ref() {
+                self.close(&o.slot);
+            }
+            self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+            (self.events)(AgentEvent::Replaced);
+            return Ok(());
+        }
+        if let Some(o) = self.owned.lock().unwrap().as_ref() {
             if o.sink.is_fenced() {
                 let volume = o.volume.clone();
                 self.finish(&o.slot, AgentEvent::Fenced { volume });
@@ -548,18 +561,10 @@ impl ClusterAgent {
             slot,
             sink,
         });
-        let why = match why {
-            churnfs_object::liveness::Free::Ours => "restart",
-            churnfs_object::liveness::Free::Successor => "planned move",
-            churnfs_object::liveness::Free::NoHeartbeat => "owner never beat",
-            churnfs_object::liveness::Free::Stopped => "owner stopped",
-            churnfs_object::liveness::Free::Stale => "owner's heartbeat went still",
-            churnfs_object::liveness::Free::NotHeld => "owner restarted without it",
-        };
         (self.events)(AgentEvent::Acquired {
             volume: vol.to_string(),
             name: name.to_string(),
-            why: why.to_string(),
+            why: why.reason().to_string(),
         });
         Ok(())
     }
@@ -648,9 +653,13 @@ impl ClusterAgent {
 
     /// Stop serving `slot` for good. The gate first: a request that still
     /// holds the slot gets NFS4ERR_DELAY at its next operation.
-    fn finish(&self, slot: &VolumeSlot, ev: AgentEvent) {
+    fn close(&self, slot: &VolumeSlot) {
         slot.close_gate();
         self.shared.slots.remove(&slot.uuid());
+    }
+
+    fn finish(&self, slot: &VolumeSlot, ev: AgentEvent) {
+        self.close(slot);
         self.done.store(true, std::sync::atomic::Ordering::SeqCst);
         (self.events)(ev);
     }

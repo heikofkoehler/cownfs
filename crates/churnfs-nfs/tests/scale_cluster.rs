@@ -335,8 +335,13 @@ fn check_idle_cost(nodes: usize, volumes: usize) -> u64 {
     }
 
     // At rest a node writes its heartbeat and nothing else.
-    let writes = counts.total(|k| matches!(k.op, Op::PutCreate | Op::Put | Op::Delete));
-    let beats = counts.total(|k| k.op == Op::Put && k.kind == Kind::Heartbeat);
+    let writes = counts.total(|k| {
+        matches!(
+            k.op,
+            Op::PutCreate | Op::Put | Op::PutIfMatch | Op::Delete | Op::DeleteMany
+        )
+    });
+    let beats = counts.total(|k| k.op == Op::PutIfMatch && k.kind == Kind::Heartbeat);
     assert_eq!((writes, beats.requests), (beats, n), "{what}\n{table}");
     assert_eq!(
         counts.total(|k| k.kind == Kind::Other),

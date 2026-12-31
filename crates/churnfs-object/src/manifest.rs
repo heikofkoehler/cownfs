@@ -160,6 +160,9 @@ pub struct Manifest {
     /// one, so segment keys of different owners never collide.
     pub epoch: u64,
     pub owner: String,
+    /// The process of `owner` that took the volume over (see
+    /// [`crate::liveness`]). 0: written by a tool, which never serves.
+    pub session: u64,
     pub volume_id: String,
     pub uuid: [u8; 16],
     // --- trees and allocators
@@ -218,6 +221,7 @@ impl Manifest {
             generation: 1,
             epoch: 1,
             owner: owner.to_string(),
+            session: 0,
             volume_id: volume_id.to_string(),
             uuid,
             roots: Roots::default(),
@@ -259,10 +263,17 @@ impl Manifest {
 
     /// The manifest a takeover (or a restart) commits: generation + 1,
     /// `owner`, a new epoch, and the same trees. New segments are
-    /// numbered from the next segment boundary under the new epoch.
+    /// numbered from the next segment boundary under the new epoch. The
+    /// taker never serves: see [`Manifest::takeover_by`].
     pub fn takeover(&self, owner: &str) -> Self {
+        self.takeover_by(owner, 0)
+    }
+
+    /// [`Manifest::takeover`] by the process `session` of node `owner`.
+    pub fn takeover_by(&self, owner: &str, session: u64) -> Self {
         let mut m = self.next();
         m.owner = owner.to_string();
+        m.session = session;
         m.epoch = self.epoch + 1;
         let first_segno = self.next_block.div_ceil(self.segment_blocks as u64);
         m.next_block = first_segno * self.segment_blocks as u64;
@@ -444,6 +455,9 @@ impl Manifest {
         if self.epoch == prev.epoch && self.owner != prev.owner {
             return Err("owner changed without a new epoch".into());
         }
+        if self.epoch == prev.epoch && self.session != prev.session {
+            return Err("session changed without a new epoch".into());
+        }
         Ok(())
     }
 
@@ -475,6 +489,7 @@ impl Manifest {
         let mut s = W::default();
         s.str(&self.owner);
         s.str(&self.volume_id);
+        s.u64(self.session);
         section(&mut body, TAG_OWNER, s)?;
 
         let mut s = W::default();
@@ -661,6 +676,11 @@ impl Manifest {
                 TAG_OWNER => {
                     m.owner = s.str()?;
                     m.volume_id = s.str()?;
+                    if s.is_empty() {
+                        return Err(bad("manifest of an older build without a session; \
+                             create the volume again"));
+                    }
+                    m.session = s.u64()?;
                     owner = true;
                 }
                 TAG_ROOTS => {
@@ -1034,40 +1054,44 @@ impl ManifestLog {
     /// is the same operation. `Fenced` means another taker (or the old
     /// owner) won the generation; the caller backs off.
     pub fn take_over(&self, owner: &str) -> Result<Manifest, CommitError> {
-        self.take_over_tagged(owner).map(|(m, _)| m)
+        self.take_over_tagged(owner, 0).map(|(m, _)| m)
     }
 
-    /// [`ManifestLog::take_over`] that also returns the ETag of the new
-    /// manifest, if the log has them.
+    /// [`ManifestLog::take_over`] by the process `session` of `owner`. Also
+    /// returns the ETag of the new manifest, if the log has them.
     pub(crate) fn take_over_tagged(
         &self,
         owner: &str,
+        session: u64,
     ) -> Result<(Manifest, Option<ETag>), CommitError> {
         let head = self.head(0)?.ok_or_else(|| {
             CommitError::Io(io::Error::new(io::ErrorKind::NotFound, "no such volume"))
         })?;
-        self.follow(&head, owner)
+        self.follow(&head, owner, session)
     }
 
     /// Take ownership from generation `gen` exactly: commit `gen + 1`
-    /// naming `owner`. Fails with [`CommitError::Fenced`] if `gen` is no
+    /// naming the process `session` of `owner`. Fails with
+    /// [`CommitError::Fenced`] if `gen` is no
     /// longer the head (someone else moved on since the caller looked).
     /// Returns the new manifest and its ETag, if the log has them.
     pub(crate) fn take_over_at(
         &self,
         owner: &str,
+        session: u64,
         gen: u64,
     ) -> Result<(Manifest, Option<ETag>), CommitError> {
         let head = self.get(gen)?.ok_or(CommitError::Fenced)?;
-        self.follow(&head, owner)
+        self.follow(&head, owner, session)
     }
 
     fn follow(
         &self,
         head: &Manifest,
         owner: &str,
+        session: u64,
     ) -> Result<(Manifest, Option<ETag>), CommitError> {
-        let next = head.takeover(owner);
+        let next = head.takeover_by(owner, session);
         let etag = self.commit_tagged(head, &next)?;
         Ok((next, etag))
     }
@@ -1144,6 +1168,7 @@ mod tests {
         let mut m = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);
         m.generation = 42;
         m.epoch = 3;
+        m.session = 0x0123_4567_89ab_cdef;
         m.roots.inodes = TreeRoot {
             block: 100,
             gen: 2,
@@ -1349,7 +1374,8 @@ mod tests {
         let t = m.takeover("node-c");
         assert_eq!(t.generation, 43);
         assert_eq!(t.epoch, 4);
-        assert_eq!(t.owner, "node-c");
+        assert_eq!((t.owner.as_str(), t.session), ("node-c", 0));
+        assert_eq!(m.takeover_by("node-c", 7).session, 7);
         assert_eq!(t.next_block, 10 * 512);
         assert_eq!(
             t.epoch_ranges.last(),
@@ -1410,26 +1436,47 @@ mod tests {
         assert_eq!(tt.copy_from, 44);
     }
 
+    /// `raw` with each section replaced by what `f` returns for it.
+    fn map_sections(raw: &[u8], f: impl Fn(u16, &[u8]) -> Option<Vec<u8>>) -> Vec<u8> {
+        let body = &raw[HEADER_LEN..];
+        let (mut at, mut new) = (0, Vec::new());
+        while at < body.len() {
+            let tag = u16::from_le_bytes(body[at..at + 2].try_into().unwrap());
+            let len = u32::from_le_bytes(body[at + 2..at + 6].try_into().unwrap()) as usize;
+            if let Some(payload) = f(tag, &body[at + 6..at + 6 + len]) {
+                section(&mut new, tag, W(payload)).unwrap();
+            }
+            at += 6 + len;
+        }
+        let mut out = raw[..16].to_vec();
+        out.extend_from_slice(&(new.len() as u64).to_le_bytes());
+        out.extend_from_slice(&checksum(&new).to_le_bytes());
+        out.extend_from_slice(&new);
+        out
+    }
+
+    #[test]
+    fn a_manifest_without_a_session_is_refused() {
+        let raw = full().encode();
+        assert_eq!(map_sections(&raw, |_, p| Some(p.to_vec())), raw);
+        let cut = |by: usize| {
+            let cut = |tag, p: &[u8]| {
+                let len = p.len() - if tag == TAG_OWNER { by } else { 0 };
+                Some(p[..len].to_vec())
+            };
+            Manifest::decode(&map_sections(&raw, cut)).unwrap_err()
+        };
+        assert!(cut(8).to_string().contains("older build without a session"));
+        assert!(cut(3).to_string().contains("truncated"));
+    }
+
     /// A manifest written before the section existed.
     #[test]
     fn housekeeping_section_may_be_missing() {
         let mut m = full();
         let raw = m.encode();
-        let body = &raw[HEADER_LEN..];
-        let (mut at, mut without) = (0, Vec::new());
-        while at < body.len() {
-            let tag = u16::from_le_bytes(body[at..at + 2].try_into().unwrap());
-            let len = u32::from_le_bytes(body[at + 2..at + 6].try_into().unwrap()) as usize;
-            if tag != TAG_HOUSEKEEPING {
-                without.extend_from_slice(&body[at..at + 6 + len]);
-            }
-            at += 6 + len;
-        }
-        assert!(without.len() < body.len());
-        let mut old = raw[..16].to_vec();
-        old.extend_from_slice(&(without.len() as u64).to_le_bytes());
-        old.extend_from_slice(&checksum(&without).to_le_bytes());
-        old.extend_from_slice(&without);
+        let old = map_sections(&raw, |tag, p| (tag != TAG_HOUSEKEEPING).then(|| p.to_vec()));
+        assert!(old.len() < raw.len());
         m.copy_from = 0;
         m.old_epochs.clear();
         assert_eq!(Manifest::decode(&old).unwrap(), m);
@@ -1448,6 +1495,9 @@ mod tests {
         let mut n = m.next();
         n.owner = "node-z".into();
         assert!(n.check_follows(&m).is_err(), "new owner needs a new epoch");
+        let mut n = m.next();
+        n.session += 1;
+        assert!(n.check_follows(&m).is_err(), "so does a new process of it");
         let mut n = m.next();
         n.generation += 1;
         assert!(n.check_follows(&m).is_err());
