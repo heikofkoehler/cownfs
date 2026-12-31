@@ -314,6 +314,7 @@ overwrite-heavy workloads on snapshotted files. Not a correctness issue.
 | Fine-grained ACL bypass | N/A (ACLs not implemented) |
 
 **Bottom line:** cownfs is a correct, crash-safe filesystem for trusted
-networks. It is not a hardened multi-tenant storage system: every client
-that can reach the port can claim to be root and then has full access to
-every file. Deploy accordingly.
+networks. It is not a hardened multi-tenant storage system: unless `--export`
+limits the clients and squashes root, every client that can reach the port can
+claim to be root and then has full access to every file. Every other UID is
+believed in any case. Deploy accordingly.
