@@ -168,6 +168,9 @@ pub struct Shared {
     /// P0: image path for read-only reload. If set, a read-only server
     /// periodically checks for a newer on-disk generation and re-opens.
     pub image_path: Option<std::path::PathBuf>,
+    /// Held while the filesystem of a read-only server is replaced or
+    /// promoted, so that a reload cannot undo a promotion.
+    replacing: Arc<Mutex<()>>,
     /// P0: throttles reload checks (max once per 5s).
     last_reload_check: std::sync::Arc<Mutex<std::time::Instant>>,
     /// NFSv4.0 referral table: directory inode -> list of targets.
@@ -277,6 +280,7 @@ impl Shared {
             ds_addr: None,
             read_only: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(read_only)),
             image_path,
+            replacing: Arc::default(),
             last_reload_check: std::sync::Arc::new(Mutex::new(std::time::Instant::now())),
             referrals: Arc::new(crate::referrals::ReferralTable::new()),
             overflow_addr: None,
@@ -333,8 +337,12 @@ impl Shared {
 
     /// Serve `new` in place of what this read-only server serves now. If it
     /// has another uuid, the image or volume was replaced by another one,
-    /// which gets its own slot.
+    /// which gets its own slot. Does nothing once the server is promoted.
     pub fn follow(&self, new: Fs) {
+        let _replacing = self.replacing.lock().unwrap();
+        if !self.is_read_only() {
+            return;
+        }
         let Some(slot) = self.slots.only() else {
             return;
         };
@@ -397,26 +405,24 @@ impl Shared {
     }
 
     /// Promote a read-only standby to read-write (§4.3 step 4).
-    /// Acquires the exclusive image lock (fails if the primary still holds
-    /// it — split-brain protection), flips to writable, and enters a grace
-    /// period so clients with unreplicated state can reclaim the tail.
+    /// Opens the newest generation of the image with its exclusive lock
+    /// (fails if the primary still holds it — split-brain protection),
+    /// enters a grace period so clients with unreplicated state can reclaim
+    /// the tail, and flips to writable. On an error it stays a standby.
     pub fn promote(&self) -> Result<(), String> {
+        let _replacing = self.replacing.lock().unwrap();
+        if !self.is_read_only() {
+            return Ok(());
+        }
         let slot = self.slots.only().ok_or("promote: no volume is served")?;
-        slot.fs
-            .write()
-            .unwrap()
-            .promote()
-            .map_err(|e| format!("promote: image lock failed: {e:?}"))?;
+        let mut fs = slot.fs.write().unwrap();
+        fs.promote().map_err(|e| format!("promote: {e:?}"))?;
+        self.enter_grace_period();
+        self.read_only
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // A read-only server has no sync thread, and without one a COMMIT
         // waits without end and nothing written becomes durable.
-        if self
-            .read_only
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
-            start_sync_thread(&slot);
-        }
-        // The unreplicated tail (if any) is reclaimed by clients.
-        self.enter_grace_period();
+        start_sync_thread(&slot);
         Ok(())
     }
 

@@ -323,6 +323,51 @@ fn a_replaced_image_gets_its_own_slot() {
     assert_eq!(failed.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// A reload that began before the promotion must not put a read-only copy
+/// back, neither of the same volume nor of another one.
+#[test]
+fn a_reload_cannot_undo_a_promotion() {
+    let path = std::env::temp_dir().join(format!("churnfs-reload-{}.img", std::process::id()));
+    let mut primary = Fs::format(&path, 1024).unwrap();
+    let shared = Shared::new_read_only(Fs::open_read_only(&path).unwrap(), Some(path.clone()));
+    let ino = primary.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    primary.write(ino, 0, b"confirmed").unwrap();
+    primary.commit().unwrap();
+    assert!(shared.promote().is_err(), "the primary still lives");
+    assert!(shared.is_read_only());
+    drop(primary);
+
+    let late = Fs::open_read_only(&path).unwrap();
+    shared.promote().unwrap();
+    let slot = shared.slot();
+    let sees = || slot.fs.read().unwrap().read(ino, 0, 99).unwrap();
+    assert_eq!(sees(), b"confirmed");
+    slot.fs
+        .write()
+        .unwrap()
+        .write(ino, 0, b"CONFIRMED")
+        .unwrap();
+    shared.follow(late);
+    shared.follow(placeholder_fs());
+    assert!(Arc::ptr_eq(&slot, &shared.slot()));
+    slot.fs.read().unwrap().check_writable().unwrap();
+    assert_eq!(sees(), b"CONFIRMED");
+
+    // The sync thread runs.
+    let (txg, coord) = {
+        let fs = slot.fs.read().unwrap();
+        (fs.mark_txg_dirty(), fs.txg())
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(coord.wait(txg).is_ok()));
+    assert_eq!(rx.recv_timeout(LIMIT), Ok(true));
+    let fs = Fs::open_read_only(&path).unwrap();
+    assert_eq!(fs.read(ino, 0, 99).unwrap(), b"CONFIRMED");
+    fs.check().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let _ = std::fs::remove_file(path.with_extension("img.lock"));
+}
+
 /// `close` waits for whoever still uses the volume.
 #[test]
 fn close_waits_for_a_held_slot() {

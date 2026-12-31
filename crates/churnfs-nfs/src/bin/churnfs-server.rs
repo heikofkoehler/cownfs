@@ -157,6 +157,12 @@ fn main() {
     // --promote-on-primary-loss: standby auto-promotes when the primary
     // is lost (tail connection breaks repeatedly).
     let promote_on_loss = args.iter().any(|a| a == "--promote-on-primary-loss");
+    if promote_on_loss {
+        eprintln!(
+            "warning: --promote-on-primary-loss is experimental and can lose data: it may \
+             promote while the primary is alive (docs/v40-state-partitioning.md, section 4.3)"
+        );
+    }
     // --max-clients <n>: admission control (§4.1 step 5). At the cap, new
     // SETCLIENTID gets NFS4ERR_DELAY. 0 (default) = unlimited.
     let max_clients_arg: Option<String> = args
@@ -679,9 +685,10 @@ fn main() {
     }
 
     // Transaction group sync interval. Shared::new already started the
-    // background sync thread; just tune its interval.
+    // background sync thread; just tune its interval. A standby uses it
+    // once it is promoted.
+    shared.set_txg_interval_ms(txg_interval_ms);
     if !read_only {
-        shared.set_txg_interval_ms(txg_interval_ms);
         eprintln!("txg sync every {txg_interval_ms}ms");
     }
 
