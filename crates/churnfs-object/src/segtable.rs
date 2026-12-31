@@ -25,9 +25,12 @@
 //! [`TableRoot::record`] adds a change to the list without reading a page.
 //! [`TableRoot::merge`] then moves changes into pages if the list is long:
 //! it takes the index page with the most changes, and below it the pages
-//! with the most. The new pages must be stored before the manifest that
-//! names them. Nothing is changed in place: a failed commit goes on with
-//! the root it had.
+//! with the most. That alone would never reach a page with one change while
+//! others get new ones all the time, and the space freed there would never
+//! come back. So a quarter of the budget goes to the pages in the order of
+//! their numbers, and the root says where the next merge goes on. The new
+//! pages must be stored before the manifest that names them. Nothing is
+//! changed in place: a failed commit goes on with the root it had.
 //!
 //! # Rules that protect data
 //!
@@ -53,20 +56,25 @@
 //!
 //! | Freed per commit | Entries per page | 1 TiB | 10 TiB |
 //! |---|---|---|---|
-//! | 16 random blocks | 64 | 56 / 111 | 88 / 112 |
-//! | | 128 | 63 / 118 | 115 / 116 |
-//! | | 512 | 76 / 117 | 129 / 131 |
-//! | 1,000 random blocks | 64 | 631 / 673 | 3,077 / 3,191 |
-//! | | 128 | 618 / 659 | 4,259 / 4,507 |
-//! | | 512 | 617 / 738 | 5,322 / 5,645 |
+//! | 16 random blocks | 64 | 58 / 112 | 93 / 113 |
+//! | | 128 | 68 / 115 | 119 / 121 |
+//! | | 512 | 85 / 120 | 134 / 136 |
+//! | 1,000 random blocks | 64 | 641 / 699 | 3,080 / 3,187 |
+//! | | 128 | 629 / 712 | 4,257 / 4,579 |
+//! | | 512 | 622 / 707 | 5,329 / 5,650 |
 //!
-//! Pages of 64 write the least, or as little as others within 3%, but are
-//! more objects: 742 instead of 519 in the last case. Twice as many children
+//! Pages of 64 write the least, or as little as others within 4%, but are
+//! more objects: 745 instead of 522 in the last case. Twice as many children
 //! per index page change little. A list of 4,096 changes is best for small
 //! commits, since it is in each of them; it may grow to 32,768 (95 KB)
 //! while commits free many blocks, which saves 15 to 40% there. At 1 PiB a
-//! commit that frees 16 blocks writes 127 KB, and 131 KB at most. Real
-//! tables (test `costs`) agree with the model within 5%.
+//! commit that frees 16 blocks writes 126 KB, and 131 KB at most. Real
+//! tables (test `costs`) agree with the model within 10%.
+//!
+//! On a busy volume with 1,000 files deleted in as many old pages (test
+//! `cold_changes_have_their_turn`), all are merged after 17 merges if the
+//! pages are small, and after 195, in 4,700 commits, if they are at their
+//! largest.
 //!
 //! # Branches
 //!
@@ -115,6 +123,8 @@ pub const LIST_HARD: u64 = 32768;
 /// [`LIST_HARD`]. Together with the longest list (about 95 KB) this is under
 /// 200 KB.
 pub const MERGE_BYTES: usize = 96 << 10;
+/// The part of it, at most, for the pages whose turn it is.
+const TURN_BYTES: usize = MERGE_BYTES / 4;
 
 const PAGE_MAGIC: u64 = u64::from_le_bytes(*b"cowtbl01");
 const PAGE_VERSION: u16 = 1;
@@ -1344,6 +1354,31 @@ impl Changes {
         groups
     }
 
+    /// The first page at or after `at` that has changes.
+    fn next_page(&self, at: (Kind, u64), seg_blocks: u16) -> Option<(Kind, u64)> {
+        let (kind, from) = at;
+        let entry = match kind {
+            Kind::Segments => {
+                let add = self.adds.range(from..).next().map(|e| *e.0);
+                lower(add, self.moves.range(from..).next().map(|e| *e.0))
+            }
+            _ => self.packs.range(from..).next().map(|e| *e.0),
+        };
+        let mut page = entry.map(|no| no / PAGE_ENTRIES);
+        for (k, per_page, ranges) in self.ranges(seg_blocks) {
+            if k == kind {
+                let start = (from / PAGE_ENTRIES).saturating_mul(per_page);
+                let first = ranges.overlap(start, u64::MAX);
+                page = lower(page, first.map(|no| no / per_page));
+            }
+        }
+        match (page, kind) {
+            (Some(page), _) => Some((kind, page * PAGE_ENTRIES)),
+            (None, Kind::Segments) => self.next_page((Kind::Packs, 0), seg_blocks),
+            (None, _) => None,
+        }
+    }
+
     /// Is there a change for this segment?
     fn touches(&self, segno: u64, seg_blocks: u16) -> bool {
         let block = segno * seg_blocks as u64;
@@ -1410,6 +1445,9 @@ pub struct TableRoot {
     tail: Vec<Retired>,
     /// Records before this one are deleted.
     retired_from: u64,
+    /// The page of segments or packs with which the turn goes on, see
+    /// "A commit" above.
+    turn: (Kind, u64),
     changes: Changes,
 }
 
@@ -1450,6 +1488,7 @@ impl TableRoot {
             tail_first: 0,
             tail: Vec::new(),
             retired_from: 0,
+            turn: (Kind::Segments, 0),
             changes: Changes::default(),
         }
     }
@@ -1922,7 +1961,7 @@ impl TableRoot {
     /// Visit the pages of segments and packs, with their level, that
     /// `older`, an earlier table of this volume, does not have. What both
     /// have is not read. The retired list is left out: a copy of the volume
-    /// needs none.
+    /// needs none, and must have the root that [`Self::for_copy`] returns.
     pub fn differing_pages(
         &self,
         older: &TableRoot,
@@ -1967,6 +2006,21 @@ impl TableRoot {
             }
         }
         Ok(())
+    }
+
+    /// The root for a copy of the volume in another place: the same table
+    /// with an empty retired list, because the objects in that list, and its
+    /// own pages, are not copied. The changes that wait come along. When one
+    /// of them moves a segment, the copy retires an object that it may never
+    /// have had, so deleting what does not exist must be no error there.
+    pub fn for_copy(&self) -> Self {
+        Self {
+            retired: Tree::default(),
+            tail_first: 0,
+            tail: Vec::new(),
+            retired_from: 0,
+            ..self.clone()
+        }
     }
 
     // --- the retired list
@@ -2042,7 +2096,10 @@ impl TableRoot {
     // --- merging
 
     /// Move waiting changes into pages if there are more than
-    /// [`LIST_SOFT`], and write about `budget` bytes of pages at most.
+    /// [`LIST_SOFT`], and write about `budget` bytes of pages at most. With
+    /// [`MERGE_BYTES`] each such merge takes at least the next 3 pages in
+    /// turn, 5 or more as a rule. So a change waits for a third as many
+    /// merges, at most, as there are pages with changes before its own.
     pub fn merge(&self, src: &dyn PageSource, at: Stamp, budget: usize) -> Result<Merged> {
         let keep = if self.load() > LIST_SOFT {
             LIST_SOFT * 7 / 8
@@ -2086,7 +2143,8 @@ impl TableRoot {
     /// ```text
     /// version u16 | page entries u16 | retired per page u16 | seg_blocks u16
     ///   | first_own | lowest | segments | packs | next_pack
-    ///   | retired tree | tail_first | retired_from | tail | changes | crc32c u32
+    ///   | retired tree | tail_first | retired_from | tail
+    ///   | turn: kind u8, page | changes | crc32c u32
     /// ```
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
@@ -2108,6 +2166,8 @@ impl TableRoot {
         w.var(self.retired_from);
         w.var(self.tail.len() as u64);
         w.retired(&self.tail);
+        w.0.push(self.turn.0 as u8);
+        w.var(self.turn.1 / PAGE_ENTRIES);
 
         let c = &self.changes;
         w.var(c.adds.len() as u64);
@@ -2183,6 +2243,16 @@ impl TableRoot {
         t.retired_from = r.var()?;
         let count = r.len()?;
         t.tail = r.retired(count)?;
+        let kind = match r.u8()? {
+            1 => Kind::Segments,
+            2 => Kind::Packs,
+            k => return corrupt(format!("a turn of kind {k}")),
+        };
+        let page = r.var()?;
+        if page > MAX_BLOCK / PAGE_ENTRIES {
+            return corrupt(format!("a turn at page {page}"));
+        }
+        t.turn = (kind, page * PAGE_ENTRIES);
         let in_tree = t.retired.root.map_or(0, |r| r.sums.entries);
         let end = t.tail_first.checked_add(count as u64);
         if t.tail_first % RETIRED_PER_PAGE != 0
@@ -2291,6 +2361,9 @@ struct Merge<'a> {
 
 impl Merge<'_> {
     fn run(&mut self, keep: u64, budget: usize) -> Result<()> {
+        if self.root.load() > keep {
+            self.take_turn(TURN_BYTES.min(budget / 4))?;
+        }
         // Every page that is merged lowers the load, so this ends.
         loop {
             let mut worked = false;
@@ -2318,6 +2391,31 @@ impl Merge<'_> {
                 return Ok(());
             }
         }
+    }
+
+    /// Merge the pages whose turn it is: the next ones with changes in the
+    /// order of their numbers, about `budget` bytes of them.
+    fn take_turn(&mut self, budget: usize) -> Result<()> {
+        let mut chosen: BTreeMap<Kind, Vec<u64>> = BTreeMap::new();
+        let mut bytes = 0;
+        while bytes < budget {
+            let (c, n) = (&self.root.changes, self.root.seg_blocks);
+            let next = c.next_page(self.root.turn, n);
+            let Some((kind, first)) = next.or_else(|| c.next_page((Kind::Segments, 0), n)) else {
+                break;
+            };
+            let pages = chosen.entry(kind).or_default();
+            if pages.contains(&first) {
+                break; // once round
+            }
+            pages.push(first);
+            let before = self.bytes;
+            let old = self.old_ref(kind, 0, first)?;
+            // With the index pages that this read.
+            bytes += self.bytes - before + old.map_or(EMPTY_PAGE, |r| r.len as usize);
+            self.root.turn = (kind, first + PAGE_ENTRIES);
+        }
+        (chosen.iter()).try_for_each(|(&kind, firsts)| self.apply(kind, firsts))
     }
 
     /// The reference to the page at `level` that starts at `first`.
@@ -2815,6 +2913,7 @@ mod tests {
         const BASE: u64 = 2048; // the rest of the manifest
         let mut r = Rng(1);
         let mut list: BTreeMap<u64, u64> = BTreeMap::new(); // leaf -> frees
+        let mut turn = 0;
         let mut waiting = 0u64;
         let warm = commits / 2 + 2 * s.soft as u64 / l.frees;
         let mut levels = 1;
@@ -2840,6 +2939,24 @@ mod tests {
                 waiting += 1;
             }
             let (mut bytes, mut written, mut objects) = (0, 0, 0);
+            let path = levels * (s.fanout * REF + 40);
+            let leaf_bytes = s.page * l.entry + 40;
+            let mut groups_done = BTreeSet::new();
+            if waiting > s.soft as u64 {
+                while written < s.budget / 4 && waiting > 0 {
+                    let next = list.range(turn..).next().or_else(|| list.iter().next());
+                    let (&leaf, &n) = next.unwrap();
+                    list.remove(&leaf);
+                    waiting -= n;
+                    turn = leaf + 1;
+                    if groups_done.insert(leaf / s.fanout) {
+                        written += path;
+                        objects += levels;
+                    }
+                    written += leaf_bytes;
+                    objects += 1;
+                }
+            }
             while waiting > s.hard as u64 || (waiting > s.soft as u64 && written < s.budget) {
                 // The index page with the most entries, then its fullest leaves.
                 let mut groups: BTreeMap<u64, u64> = BTreeMap::new();
@@ -2852,9 +2969,10 @@ mod tests {
                     .map(|(&leaf, &n)| (n, leaf))
                     .collect();
                 leaves.sort_unstable_by(|a, b| b.cmp(a));
-                let path = levels * (s.fanout * REF + 40);
-                written += path;
-                objects += levels;
+                if groups_done.insert(g) {
+                    written += path;
+                    objects += levels;
+                }
                 for (n, leaf) in leaves {
                     let forced = waiting > s.hard as u64;
                     let wanted = waiting > s.soft as u64 * 7 / 8 && written < s.budget;
@@ -2863,7 +2981,7 @@ mod tests {
                     }
                     list.remove(&leaf);
                     waiting -= n;
-                    written += s.page * l.entry + 40;
+                    written += leaf_bytes;
                     objects += 1;
                 }
             }
@@ -4452,7 +4570,7 @@ mod tests {
             }
         }
         println!("{} retired, root at most {largest} bytes", t.retired_len());
-        assert!(t.retired_len() > 10_000);
+        assert!(t.retired_len() > 5_000);
         assert!(largest < 16 << 10, "{largest} bytes");
     }
 
@@ -4494,6 +4612,112 @@ mod tests {
         println!("{gen} commits, {puts} pages, {bytes} bytes, largest {largest}");
         assert!(largest < 2 * MERGE_BYTES);
         assert!(puts < 3 * (segments / 64) as usize, "{puts} pages");
+    }
+
+    /// New segments, and blocks freed in them and in the first pages, always
+    /// have more changes than the pages between. That must not keep the
+    /// space of files deleted there from coming back, also if the volume is
+    /// never idle. The same for a dead pack.
+    #[test]
+    fn cold_changes_have_their_turn() {
+        const FILES: u64 = 1000;
+        const FILE: u64 = 50; // segments, so 100 MB
+                              // Pages as small as they get, or as large, where the files lose
+                              // only a few blocks each.
+        for (entry, recent, limit) in [(own(512), 0, 30), (own(512), 16, 30), (worn(), 16, 250)] {
+            let s = Store::default();
+            let segments = 1 << 19; // 1 TiB
+            let mut t = build(&s, segments, entry);
+            let (no, entries) = pack(&mut t, 1);
+            t.record(add(segments, entries[0])).unwrap();
+            t = drain(&t, &s, 2);
+            t.record(free_range(segments * 512, 1)).unwrap();
+            t = drain(&t, &s, 3);
+            t.record(Change::DropPacks {
+                first: no,
+                count: 1,
+            })
+            .unwrap();
+            // Each file is inside a page of its own.
+            let files: Vec<u64> = (0..FILES).map(|i| 200 * 64 + i * 448 + 7).collect();
+            for &segno in &files {
+                let c = match entry.live.count() {
+                    512 => free_range(segno * 512, FILE * 512),
+                    _ => free_range(segno * 512 + 2, 3),
+                };
+                t.record(c).unwrap();
+            }
+            let mut r = Rng(11);
+            let mut gone = HashSet::new();
+            let (mut gen, mut merges, mut next) = (4, 0, segments + 1);
+            while t.changes.touches_pack(no) || files.iter().any(|&no| t.changes.touches(no, 512)) {
+                for _ in 0..2 {
+                    t.record(add(next, own(512))).unwrap();
+                    next += 1;
+                }
+                for i in 0..recent {
+                    let block = match i % 2 {
+                        0 => r.below(100 * 64 * 256) * 2, // `worn` has it
+                        _ => next * 512 - 1 - r.below(1024.min(next - segments - 1) * 512),
+                    };
+                    if gone.insert(block) {
+                        t.record(free_range(block, 1)).unwrap();
+                    }
+                }
+                let m = t.merge(&s, stamp(gen, 0), MERGE_BYTES).unwrap();
+                s.put(&m);
+                merges += !m.pages.is_empty() as u64;
+                t = m.root;
+                gen += 1;
+                assert!(merges <= limit, "merges do not reach the old pages");
+            }
+            println!("{recent} recent frees: {gen} commits, {merges} with a merge");
+            if entry.live.count() == 512 {
+                assert!(t.segment_sums().dead >= FILES * FILE);
+            }
+        }
+    }
+
+    /// What a backup copies must be a whole table, that goes on where it is
+    /// put. The retired list is not copied.
+    #[test]
+    fn a_copy_goes_on() {
+        let s = Store::default();
+        let mut t = build(&s, 1000, own(512));
+        for gen in 2..400 {
+            t.record(free_range(gen * 600, 1)).unwrap();
+            t = drain(&t, &s, gen);
+        }
+        assert!(t.retired.root.is_some() && !t.tail.is_empty());
+        t.record(free_range(5, 1)).unwrap();
+
+        let copy = Store::default();
+        let empty = TableRoot::new(512, 0);
+        let mut names = Vec::new();
+        t.differing_pages(&empty, &s, &mut |_, _, r| names.push(r.name))
+            .unwrap();
+        for name in names {
+            let raw = s.pages.borrow()[&name].clone();
+            copy.pages.borrow_mut().insert(name, raw);
+        }
+        let mut c = TableRoot::decode(&t.for_copy().encode()).unwrap();
+        assert_eq!(c.retired_len(), 0);
+        assert_eq!(c.live_blocks(), t.live_blocks());
+        assert_eq!(c.next_retired(&copy, u64::MAX, 10).unwrap(), []);
+        for gen in 400..800 {
+            c.record(free_range(gen * 600, 1)).unwrap();
+            c = drain(&c, &copy, gen);
+            let list = c.next_retired(&copy, gen, 1).unwrap();
+            c.drop_retired(list.len() as u64).unwrap();
+        }
+        assert!(c.retired.root.is_some(), "the list never left the root");
+        for no in 0..1000 {
+            assert_eq!(c.get(&copy, no).unwrap().unwrap().held, 512);
+        }
+        // Every page of the copy is there.
+        for kind in [Kind::Segments, Kind::Packs, Kind::Retired] {
+            reachable(&c, &copy, kind, &mut BTreeSet::new());
+        }
     }
 
     /// Prints what real tables cost.

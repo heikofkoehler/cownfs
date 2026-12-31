@@ -139,7 +139,7 @@ Deleting 1 TiB would otherwise upload hundreds of GB of manifests.
 
 object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, freed blocks as ranges. Each manifest lists only what its own commit retired. An object retired at generation R is deleted when all older manifests are gone and the delay and reader pins allow it, and manifest R is trimmed only after that; otherwise ten commits per second would grow the retired list without limit. At most 4,096 segments per deletion intent, stored by number. DeleteObjects with a few requests in parallel. When idle, merge waiting changes with at most one commit every 30 s. Test: 10,000 commits with a reader pin leave the manifest size flat.
 
-From 3.16: the retired list spills into pages of the table itself, so a manifest need not be kept until its own list is worked off. The merge puts a moved segment's old object on that list. Hold a deletion back while `TableRoot::load` is high.
+From 3.16: the retired list spills into pages of the table itself, so a manifest need not be kept until its own list is worked off. The merge puts a moved segment's old object on that list. Hold a deletion back while `TableRoot::load` is high. A busy volume needs no extra merges for changes on old pages: a quarter of each merge goes to the pages in turn. Until such a page is merged, a wrong release there is not found.
 
 ### 3.19 Change attribute that moves on every change; flags word in the inode (M)
 
@@ -446,6 +446,8 @@ core/engine/check.rs, fsck. One walk, a 512-bit map per segment (34 MB per TiB),
 There is no second copy of an S3 volume today, and a nightly copy must cost what changed.
 
 New object/backup.rs, backup binary. Storage-ops 9, also copying table pages and packs. The destination is bound to one volume uuid by conditional create and records the last complete generation. The next run compares the source table with the destination's copy of the last one, skips pages with the same key, and copies only new objects. Existing objects are checked by size and checksum only when resuming an interrupted run and in the separate verify command. Parallel copy with a renewed pin; manifest last. Test: a second backup after a one-file change uses the same number of requests at 1 GiB and at 100 GiB equivalent. Refuse to back up a branch: its inherited segments are under the parent's prefix. Copying them can come later.
+
+From 3.16: `TableRoot::differing_pages` names the pages to copy, but not those of the retired list. The manifest of the copy must have the root from `TableRoot::for_copy`, or commits on the restored volume stop when that list grows. Deleting an object that the copy never had must be no error.
 
 ### 5.14 Restore (M)
 
