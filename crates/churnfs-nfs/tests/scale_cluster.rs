@@ -39,15 +39,14 @@ const DELAY: Duration = Duration::from_millis(20);
 ///
 /// - `lease().round()`: 1 heartbeat, and 2 GETs for the volume it owns (the
 ///   next manifest, its own manifest).
-/// - `round()`: newest namespace entry 2 (LIST, GET), newest control entry
-///   2, all heartbeats 1 + N; then twice for every volume (`publish_owners`
+/// - `round()`: the next control entry and the next namespace entry 1 each
+///   (both missing), all heartbeats 1 + N; then twice for every volume (`publish_owners`
 ///   before and after acting) its newest manifest 2 and the heartbeat of its
 ///   owner 1, except for the volume it owns, where the heartbeat is not read.
-/// - The controller also reads the namespace again (2) and every manifest (2V).
+/// - The controller also reads every manifest (2V).
 ///
-/// A node: 5 + N + 6V - 2o + 1 + 2o, so owning a volume makes no difference.
-/// Work items that lower this: 3.4 (newest log entry without LIST), 3.6, 3.8
-/// and 3.26 (nothing per volume at rest).
+/// A node: 3 + N + 6V - 2o + 1 + 2o, so owning a volume makes no difference.
+/// Work items that lower this: 3.6, 3.8 and 3.26 (nothing per volume at rest).
 #[derive(Debug, PartialEq, Eq)]
 struct Cost {
     node: u64,
@@ -57,8 +56,8 @@ struct Cost {
 
 impl Cost {
     fn today(nodes: u64, volumes: u64) -> Self {
-        let node = 6 + nodes + 6 * volumes;
-        let extra = 2 + 2 * volumes;
+        let node = 4 + nodes + 6 * volumes;
+        let extra = 2 * volumes;
         Cost {
             node,
             controller: node + extra,
@@ -335,8 +334,8 @@ fn idle_requests_per_node_and_volume() {
         controller,
         cluster,
     };
-    assert_eq!(Cost::today(4, 3), cost(28, 36, 120));
-    assert_eq!(Cost::today(4, 6), cost(46, 60, 198));
+    assert_eq!(Cost::today(4, 3), cost(26, 32, 110));
+    assert_eq!(Cost::today(4, 6), cost(44, 56, 188));
 
     let three = check_idle_cost(4, 3);
     // More volumes than nodes: the last two are served by nobody.
