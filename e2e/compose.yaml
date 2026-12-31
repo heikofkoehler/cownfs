@@ -51,6 +51,31 @@ services:
       retries: 60
     profiles: [client]
 
+  # A server with export rules, and a client with an address to match them.
+  # The rules go by address, so both have fixed ones on a network of their
+  # own; .13 has no rule. COWNFS_EXPORT_NET is the way out if the range is
+  # taken. run.sh picks the client's address with COWNFS_CLIENT_ADDR.
+  cownfs-export:
+    image: cownfs-e2e-server
+    command: ["--grace-period-secs", "0",
+              "--export", "${COWNFS_EXPORT_NET:-10.213.77}.10/32:rw,no_root_squash",
+              "--export", "${COWNFS_EXPORT_NET:-10.213.77}.11/32:rw,root_squash",
+              "--export", "${COWNFS_EXPORT_NET:-10.213.77}.12/32:ro,no_root_squash"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
+      interval: 1s
+      retries: 60
+    networks:
+      exportnet: { ipv4_address: "${COWNFS_EXPORT_NET:-10.213.77}.2" }
+    profiles: [client]
+
+  client-x:
+    <<: *client
+    hostname: client-x
+    environment: { COWNFS_SERVER: cownfs-export, CLIENT_NAME: client-x }
+    networks:
+      exportnet: { ipv4_address: "${COWNFS_EXPORT_NET:-10.213.77}.${COWNFS_CLIENT_ADDR:-10}" }
+
   client-a:
     <<: *client
     hostname: client-a
@@ -262,6 +287,10 @@ services:
 networks:
   default: {}
   storenet: {}
+  exportnet:                  # only the export-rule steps
+    ipam:
+      config:
+        - subnet: "${COWNFS_EXPORT_NET:-10.213.77}.0/24"
 
 volumes:
   ledger:                     # client-side record of acknowledged writes

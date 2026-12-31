@@ -97,6 +97,10 @@ owner may "change" a file's owner to the value it already has.
 **Done when:** the owner/group/other/root matrix passes in the PR checks and
 matches ext4, and a client outside the allow-list is disconnected.
 
+The matrix (p76, p78, p79, p80) runs in the Test job of the PR checks. The
+comparison with ext4 through the Linux client, and the export rules with real
+clients, run nightly (modes `users` and `exports` in [e2e](../e2e/README.md)).
+
 ### M3. Correct and usable on real S3
 
 | Item | Size |
@@ -127,7 +131,7 @@ measured. If the manifest passes 1 MB there, do "smaller manifests" (M7) before 
 | Item | Size |
 |---|---|
 | Correct errors for unknown operations (today the whole request fails) | S |
-| READLINK | S |
+| READLINK. Done early: the M2 client suite needs it. READ of a symlink must still become an error | S |
 | After a restart, tell clients their state is stale; never reuse client IDs; keep a live client valid until its new ID is confirmed | S |
 | Open state: one record per file, sequence number per owner | L |
 | Lock state: several ranges per owner; reclaim works for each of them | L |

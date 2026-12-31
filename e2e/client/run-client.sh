@@ -20,6 +20,13 @@
 #                                  not answer without xclient/<tag> (written
 #                                  on the new owner): errors are fine
 #
+#   run-client.sh users            the same operations by several users on ext4
+#                                  and on cownfs give the same results
+#                                  (users-matrix.sh, users-differences.txt)
+#   run-client.sh exports <admin|denied|squash|ro>  what a client may do under
+#                                  the --export rule for its address; admin
+#                                  first, the others use its files
+#
 #   run-client.sh ns-list <name>...  the mounted root lists exactly these
 #                                  names, each a filesystem of its own
 #
@@ -90,6 +97,7 @@ smoke() {
   local want; want=$(sha256sum < /tmp/big)
   check "64MiB write" cp /tmp/big "$R/big"
   remount
+  check "symlink read-back after remount" bash -c "[[ \$(readlink '$R/a/link') == b/renamed ]]"
   check "64MiB read-back after remount" bash -c "[[ \"\$(sha256sum < '$R/big')\" == '$want' ]]"
 
   # Large directory: create 2000 entries, list them, remove them.
@@ -230,6 +238,184 @@ shell_mode() {
   exit 0
 }
 
+# ---------------------------------------------------------------------------
+# A real unmount, not the lazy one of do_umount: that can leave the old mount
+# and its cache alive, and the client would answer instead of the server.
+fresh_mount() {
+  sync
+  umount "$MNT" || { fail "plain unmount of $MNT"; finish; }
+  do_mount
+}
+
+# ext4 in an image file: a real one whatever the container's own disk is.
+EXT4=/mnt/ext4
+mount_ext4() {
+  local dev; dev=$(losetup -f) || return 1
+  # A device made after the container started has no node in its /dev.
+  [[ -b "$dev" ]] || mknod "$dev" b 7 "${dev#/dev/loop}" || return 1
+  mount -t ext4 -o "loop=$dev" /tmp/ext4.img "$EXT4"
+}
+fresh_ext4() {
+  sync
+  umount "$EXT4" && mount_ext4 || { fail "remount of $EXT4"; finish; }
+}
+
+# Compare the results on ext4 ($1) and cownfs ($2), line by line, with the
+# list of known differences. A line is a key (every field but the last) and a
+# result.
+users_compare() {
+  awk -F ' [|] ' '
+    function bad(what, key, a, b) {
+      printf "%s: %s | ext4: %s | cownfs: %s\n", what, key, a, b; errors++
+    }
+    function split_line(from, to,   i) {
+      key = $1; for (i = 2; i <= to; i++) key = key " | " $i
+      value = $from
+    }
+    FILENAME == ARGV[1] {
+      if ($0 ~ /^#/ || $0 == "") next
+      n = ($1 == "observe") ? 2 : 3
+      if (NF != n + 3 || $NF !~ /[^ ]/) { print "malformed or without a reason: " $0; errors++; next }
+      split_line(n + 1, n)
+      if (key in want_a) { print "listed twice: " key; errors++ }
+      want_a[key] = value; want_b[key] = $(n + 2); next
+    }
+    {
+      split_line(NF, NF - 1)
+      if (FILENAME == ARGV[2]) {
+        if (key in a) { print "twice on ext4: " key; errors++ }
+        a[key] = value; order[++count] = key
+      } else {
+        if (key in b) { print "twice on cownfs: " key; errors++ }
+        b[key] = value; if (!(key in a)) order[++count] = key
+      }
+    }
+    END {
+      for (i = 1; i <= count; i++) {
+        key = order[i]
+        va = (key in a) ? a[key] : "(missing)"; vb = (key in b) ? b[key] : "(missing)"
+        if (key in want_a) {
+          seen[key] = 1
+          if (va != want_a[key] || vb != want_b[key]) bad((va == vb) ? "stale entry" : "not as listed", key, va, vb)
+          else known++
+        } else if (va != vb) bad("unlisted", key, va, vb)
+      }
+      for (key in want_a) if (!(key in seen)) { print "stale entry, no such line: " key; errors++ }
+      printf "users: %d results, %d known differences, %d errors\n", count, known, errors
+      exit errors > 0
+    }' /e2e/users-differences.txt "$1" "$2"
+}
+
+# The matrix on one side: every phase starts without anything cached.
+users_side() {  # users_side <tree> <fresh mount function> <result file>
+  local m=/e2e/users-matrix.sh
+  $m setup "$1" || return 1
+  $2; $m act "$1" > "$3" || return 1
+  $2; $m observe "$1" >> "$3" || return 1
+  rm -rf "$1"
+}
+
+users() {
+  local W="users-$NAME-$$" t0=$SECONDS l
+  export USERS_START; USERS_START=$(date +%s)
+  mkdir -p "$EXT4"
+  truncate -s 64M /tmp/ext4.img
+  mkfs.ext4 -q -F /tmp/ext4.img && mount_ext4 || { fail "ext4 in an image file"; finish; }
+  trap 'umount "$EXT4" 2>/dev/null; do_umount' EXIT
+  check "the reference is ext4" test "$(awk -v m="$EXT4" '$2 == m {print $3}' /proc/mounts)" == ext4
+  log "kernel $(uname -r), ext4 on $(awk -v m="$EXT4" '$2 == m {print $1}' /proc/mounts)"
+
+  check "matrix on ext4" users_side "$EXT4/$W" fresh_ext4 /tmp/users.ext4
+  local t1=$SECONDS
+  check "matrix on cownfs" users_side "$BASE/$W" fresh_mount /tmp/users.cownfs
+  log "matrix took $((t1 - t0))s on ext4, $((SECONDS - t1))s on cownfs"
+  # A side that stopped early would only add a "(missing)" line per result.
+  [[ $FAIL -eq 0 ]] || finish
+
+  # The reference itself, so that equal nonsense on both sides fails.
+  check "at least 500 results" test "$(wc -l < /tmp/users.ext4)" -ge 500
+  while read -r l; do
+    check "ext4: $l" grep -qF -- "$l" /tmp/users.ext4
+  done <<'LINES'
+file 0600 | other | read | Permission denied
+file 0640 | other | read | Permission denied
+file 0640 | member | read | ok
+file 0077 | owner | read | Permission denied
+file 0644 | root | run | Permission denied
+file 0111 | other | run | ok
+directory 1777 | member | unlink | Operation not permitted
+observe | new/plain-owner/d/file | f 644 1001:1001
+LINES
+  check "cownfs gives the same results as ext4" users_compare /tmp/users.ext4 /tmp/users.cownfs
+}
+
+# ---------------------------------------------------------------------------
+# Export rules. compose.yaml gives each role an address with a rule of its
+# own on cownfs-export; .13 has none.
+refused() {  # refused <what> <error> <cmd...>
+  local what=$1 want=$2 out; shift 2
+  if out=$("$@" 2>&1); then fail "$what: it worked"; return; fi
+  if [[ "$out" == *": $want" ]]; then pass "$what: $want"; else fail "$what: $out"; fi
+}
+owner_is() { check "$1 belongs to $2" test "$(stat -c %u:%g "$BASE/$1")" == "$2"; }
+as_1001() { setpriv --reuid 1001 --regid 1001 --clear-groups "$@"; }
+address_is() { check "this client is $(hostname -i)" test "$(hostname -i | awk -F. '{print $4}')" == "$1"; }
+
+exports_admin() {
+  address_is 10
+  check "root creates files" bash -c "umask 077 && echo secret > '$BASE/secret'"
+  check "root creates directories" bash -c "mkdir -m 0777 '$BASE/pub' && mkdir -m 0755 '$BASE/rootdir'"
+  check "1001 creates a file" as_1001 bash -c "echo mine > '$BASE/pub/mine'"
+  check "root gives a file away" bash -c "echo x > '$BASE/pub/given' && chown 1002:2000 '$BASE/pub/given'"
+  fresh_mount
+  owner_is secret 0:0; owner_is pub 0:0
+  owner_is pub/mine 1001:1001; owner_is pub/given 1002:2000
+}
+
+# Runs without a mount.
+exports_denied() {
+  address_is 13
+  timeout 10 bash -c "cat < /dev/tcp/$SERVER/$PORT" > /dev/null 2>/tmp/tcp.err; local rc=$?
+  check "the server hangs up (rc $rc)" test $rc -ne 124
+  check "the server was reached" bash -c "! grep -q 'refused\|resolve\|unreachable\|not known' /tmp/tcp.err"
+  mkdir -p "$MNT"
+  timeout -k 5 60 mount -t nfs -o "$OPTS" "${SERVER}:/" "$MNT" 2>/tmp/mount.err; rc=$?
+  log "mount: rc $rc $(tr '\n' ' ' < /tmp/mount.err)"
+  check "the mount fails" test $rc -ne 0
+  check "nothing is mounted" bash -c "! grep -q ' $MNT ' /proc/mounts"
+}
+
+exports_squash() {
+  address_is 11
+  check "the caller is root" test "$(id -u)" -eq 0
+  check "create in pub" bash -c "echo x > '$BASE/pub/squashed'"
+  refused "read a 0600 file of root" "Permission denied" cat "$BASE/secret"
+  refused "create in a 0755 directory of root" "Permission denied" touch "$BASE/rootdir/x"
+  refused "chown its own file" "Operation not permitted" chown 1001 "$BASE/pub/squashed"
+  refused "chmod a file of 1001" "Operation not permitted" chmod 0666 "$BASE/pub/mine"
+  check "1001 is not squashed" as_1001 bash -c "echo more >> '$BASE/pub/mine'"
+  fresh_mount
+  owner_is pub/squashed 65534:65534
+  check "1001 wrote its file" test "$(tail -n 1 "$BASE/pub/mine")" == more
+}
+
+exports_ro() {
+  address_is 12
+  check "the client mounted read-write" bash -c "grep ' $MNT ' /proc/mounts | grep -q ' rw,'"
+  local P="$BASE/pub" before e="Read-only file system"
+  before=$(cd "$BASE" && find . -printf '%P %m %U:%G %s %T@\n' | sort)
+  check "root reads a 0600 file of root" test "$(cat "$BASE/secret")" == secret
+  refused "create" "$e" bash -c "echo x > '$P/new'"
+  refused "append" "$e" bash -c "echo x >> '$P/mine'"
+  refused "mkdir" "$e" mkdir "$P/dir"
+  refused "chmod" "$e" chmod 0600 "$P/mine"
+  refused "rename" "$e" mv -fT "$P/mine" "$P/moved"
+  refused "unlink" "$e" unlink "$P/mine"
+  fresh_mount
+  check "the tree is unchanged" test \
+    "$(cd "$BASE" && find . -printf '%P %m %U:%G %s %T@\n' | sort)" == "$before"
+}
+
 probe_stale() {
   local out
   out=$(timeout -k 5 30 stat "$BASE/xclient/$1/MANIFEST.sha256" 2>&1); local rc=$?
@@ -250,6 +436,11 @@ if [[ "${1:-}" == probe-stale ]]; then
   fi
   probe_stale "${2:?tag}"
 fi
+if [[ "${1:-} ${2:-}" == "exports denied" ]]; then
+  OPTS="${OPTS/hard/soft}"; OPTS="${OPTS/timeo=50/timeo=20}"; OPTS="${OPTS/retrans=3/retrans=1}"
+  exports_denied
+  finish
+fi
 do_mount
 log "mounted ${SERVER}:/ (${OPTS})"
 case "${1:-smoke}" in
@@ -264,6 +455,11 @@ case "${1:-smoke}" in
   grace)  grace "${2:?tag}" ;;
   ledger) ledger "${2:?tag}" "${3:?secs}" ;;
   ledger-verify) ledger_verify "${2:?tag}" ;;
+  users)  users ;;
+  exports) case "${2:-}" in
+      admin|squash|ro) "exports_$2" ;;
+      *) log "unknown role ${2:-}"; exit 2 ;;
+    esac ;;
   shell)  shift; shell_mode "$@" ;;
   *) log "unknown mode $1"; exit 2 ;;
 esac

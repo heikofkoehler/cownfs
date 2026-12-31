@@ -51,6 +51,8 @@ cleanup() {
   if [[ $FAILED -ne 0 ]]; then
     echo; echo "=== cownfs server log (tail) ==="
     "${DC[@]}" --profile client logs --tail 80 cownfs cownfs-grace || true
+    # A refused client retries many times a second; keep its warnings out.
+    "${DC[@]}" --profile client logs cownfs-export | grep -v 'no export rule' | tail -n 80 || true
     if [[ $CLUSTER -eq 1 ]]; then
       echo; echo "=== cluster node logs (tail) ==="
       "${DC[@]}" --profile cluster logs --tail 40 node-1 node-2 node-3 || true
@@ -88,6 +90,7 @@ step "concurrent writers (a, b)" bash -c "
 step "cross-verify: b reads a's tree"      client client-b verify a-$RUN
 step "cross-verify: a reads b's tree"      client client-a verify b-$RUN
 step "fio randwrite verify (client-a)"        client client-a fio
+step "users: same results as on ext4"      client client-a users
 
 step "server restart" "${DC[@]}" restart cownfs
 step "server healthy after restart" "${DC[@]}" up -d --wait cownfs
@@ -100,6 +103,19 @@ step "grace: server with a 20 s grace period up" "${DC[@]}" --profile client up 
 step "grace: a new open waits it out" \
   "${DC[@]}" --profile client run --rm --no-deps -e COWNFS_SERVER=cownfs-grace client-a grace $RUN
 step "grace: stop server" "${DC[@]}" --profile client stop cownfs-grace
+
+# Export rules go by the client's address; admin makes the files.
+xclient() {  # xclient <last byte of the address> <role>
+  COWNFS_CLIENT_ADDR=$1 "${DC[@]}" --profile client run --rm --no-deps client-x exports "$2"
+}
+step "exports: server with export rules up" "${DC[@]}" --profile client up -d --wait cownfs-export
+step "exports: read-write client, root is root" xclient 10 admin
+step "exports: a client without a rule cannot mount" xclient 13 denied
+step "exports: the server logged the refusal" bash -c "
+  ${DC[*]} --profile client logs --no-log-prefix cownfs-export | grep -m1 'no export rule for this client.*\\.13'"
+step "exports: root is squashed"           xclient 11 squash
+step "exports: read-only client"           xclient 12 ro
+step "exports: stop server" "${DC[@]}" --profile client stop cownfs-export
 
 step "stop server" "${DC[@]}" stop cownfs
 step "offline fsck" "${DC[@]}" run --rm --no-deps --entrypoint cownfs-fsck cownfs /data/cownfs.img
@@ -121,6 +137,7 @@ if [[ $OBJECT -eq 1 ]]; then
     wait \$pa && wait \$pb"
   step "obj: cross-verify b reads a's tree"  oclient client-b verify oa-$RUN
   step "obj: fio randwrite verify"           oclient client-a fio
+  step "obj: users"                          oclient client-a users
   step "obj: server restart (takeover by itself)" "${DC[@]}" --profile object restart cownfs-obj
   step "obj: healthy after restart"          "${DC[@]}" --profile object up -d --wait cownfs-obj
   step "obj: data survives restart"          oclient client-a verify ob-$RUN
@@ -312,6 +329,7 @@ if [[ $CLUSTER -eq 1 ]]; then
   step "move: old owner exits 0"             wait_exit "$OLD" 0 30
   step "move: trees moved along"             cclient "$TO" client-a verify c1-$RUN
   step "move: ledger moved along"            cclient "$TO" client-a ledger-verify crash-$RUN
+  step "cluster: users"                      cclient "$TO" client-a users
 
   # Invariants: fsck (trees, segments, manifest log) and no garbage.
   step "cluster: fsck clean, log contiguous, epochs never decrease" bash -c "
@@ -376,6 +394,8 @@ if [[ $NS -eq 1 ]]; then
     nsclient "$FREE" -e COWNFS_SUBDIR=a client-a write ra-$RUN
   step "ns: read /a through $B_OWNER (referral)" \
     nsclient "$B_OWNER" -e COWNFS_SUBDIR=a client-b verify ra-$RUN
+  step "ns: users on /b through $A_OWNER (referral)" \
+    nsclient "$A_OWNER" -e COWNFS_SUBDIR=b client-a users
 
   # Planned move during I/O: /b from its owner to the free node. What a
   # Linux 4.0 client does with the volume it has mounted is recorded,

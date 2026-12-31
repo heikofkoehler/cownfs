@@ -283,11 +283,11 @@ fn attr_request_order_does_not_matter() {
 fn unsupported_attr_is_silently_omitted() {
     let srv = spawn_server(4096);
     let mut c = NfsClient::connect(&srv.addr);
-    // Attr 11 (FATTR4_RDATTR_ERROR) is not implemented: the server must
+    // Attr 12 (FATTR4_ACL) is not implemented: the server must
     // omit it from the reply mask rather than fail.
-    let attrs = c.getattr(&srv.uuid, ROOT_INO, &[FATTR4_TYPE, 11]).unwrap();
+    let attrs = c.getattr(&srv.uuid, ROOT_INO, &[FATTR4_TYPE, 12]).unwrap();
     assert_eq!(attr_u32(&attrs, FATTR4_TYPE), NF4DIR);
-    assert!(!has_attr(&attrs, 11));
+    assert!(!has_attr(&attrs, 12));
 }
 
 #[test]

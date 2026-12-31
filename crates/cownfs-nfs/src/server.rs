@@ -34,9 +34,10 @@ use crate::nfs4::{
     OPEN4_CREATE, OP_ACCESS, OP_CLOSE, OP_COMMIT, OP_CREATE, OP_CREATE_SESSION,
     OP_DESTROY_CLIENTID, OP_DESTROY_SESSION, OP_EXCHANGE_ID, OP_GETATTR, OP_GETFH, OP_ILLEGAL,
     OP_LAYOUTCOMMIT, OP_LAYOUTGET, OP_LAYOUTRETURN, OP_LINK, OP_LOCK, OP_LOCKU, OP_LOOKUP,
-    OP_LOOKUPP, OP_OPEN, OP_OPEN_DOWNGRADE, OP_PUTFH, OP_PUTROOTFH, OP_READ, OP_READDIR, OP_REMOVE,
-    OP_RENAME, OP_RENEW, OP_RESTOREFH, OP_SAVEFH, OP_SECINFO, OP_SEQUENCE, OP_SETATTR,
-    OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE, SET_TO_CLIENT_TIME4, SET_TO_SERVER_TIME4,
+    OP_LOOKUPP, OP_OPEN, OP_OPEN_DOWNGRADE, OP_PUTFH, OP_PUTROOTFH, OP_READ, OP_READDIR,
+    OP_READLINK, OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH, OP_SAVEFH, OP_SECINFO, OP_SEQUENCE,
+    OP_SETATTR, OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE, SET_TO_CLIENT_TIME4,
+    SET_TO_SERVER_TIME4,
 };
 use crate::nfs4::{FATTR4_OWNER, FATTR4_OWNER_GROUP};
 use crate::perm::{self, Cred, S_ISGID};
@@ -877,6 +878,7 @@ impl Session {
                 ..
             } => self.op_readdir(*cookie, *dircount, *maxcount, mask),
             Op::Read { offset, count } => self.op_read(*offset, *count),
+            Op::ReadLink => self.op_readlink(),
             Op::Access { access } => self.op_access(*access),
             Op::Open {
                 seqid,
@@ -1968,8 +1970,7 @@ impl Session {
             Ok(fh) => fh,
             Err(r) => return r,
         };
-        // READ on a directory or symlink target: symlinks are read via
-        // READ in v4.0 (no READLINK needed for the P4 gate, but support it).
+        // A symlink gives its target here too, not only with READLINK.
         let read = self.read_file(&self.fs(), fh, offset, count.min(1024 * 1024) as usize);
         let (data, size) = match read {
             Ok(r) => r,
@@ -1980,6 +1981,26 @@ impl Session {
         w.bool(eof);
         w.opaque(&data);
         OpResult::ok(OP_READ, w.into_bytes())
+    }
+
+    /// READLINK: the target of a symlink, which anyone may read.
+    fn op_readlink(&self) -> OpResult {
+        let target = self.current(OP_READLINK).and_then(|fh| {
+            let fs = self.fs();
+            let read = Self::inode_of(&fs, fh).and_then(|inode| match inode.ftype {
+                FTYPE_SYMLINK => self.read_file(&fs, fh, 0, inode.size as usize),
+                _ => Err(NFS4ERR_INVAL),
+            });
+            read.map_err(|st| OpResult::err(OP_READLINK, st))
+        });
+        match target {
+            Ok((target, _)) => {
+                let mut w = Writer::new();
+                w.opaque(&target);
+                OpResult::ok(OP_READLINK, w.into_bytes())
+            }
+            Err(r) => r,
+        }
     }
 
     /// Read from a file the caller may read. Returns the data and the file's
@@ -3052,6 +3073,7 @@ fn op_name(op: u32) -> &'static str {
         OP_PUTROOTFH => "PUTROOTFH",
         OP_READ => "READ",
         OP_READDIR => "READDIR",
+        OP_READLINK => "READLINK",
         OP_REMOVE => "REMOVE",
         OP_SECINFO => "SECINFO",
         OP_ILLEGAL => "ILLEGAL",

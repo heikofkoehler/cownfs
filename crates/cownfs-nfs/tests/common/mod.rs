@@ -346,6 +346,7 @@ pub enum Reply {
         granted: u32,
     },
     Secinfo(Vec<u32>),
+    Link(Vec<u8>),
 }
 
 impl Reply {
@@ -538,6 +539,11 @@ impl Ops {
         self.w.raw(&[0u8; 12]); // stateid other
         self.w.u64(offset);
         self.w.u32(count);
+        self.op();
+    }
+
+    pub fn readlink(&mut self) {
+        self.w.u32(nfs4::OP_READLINK);
         self.op();
     }
 
@@ -1217,6 +1223,7 @@ impl NfsClient {
                     let data = r.opaque().expect("data").to_vec();
                     Reply::Read { eof, data }
                 }
+                nfs4::OP_READLINK => Reply::Link(r.opaque().expect("target").to_vec()),
                 nfs4::OP_WRITE => {
                     let count = r.u32().expect("count");
                     let committed = r.u32().expect("committed");

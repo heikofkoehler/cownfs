@@ -21,6 +21,7 @@ const OK: u32 = 0;
 const NOENT: u32 = 2;
 const ACCESS: u32 = 13;
 const NOTDIR: u32 = 20;
+const INVAL: u32 = 22;
 const ROFS: u32 = 30;
 const GRACE: u32 = 10013;
 const STALE_CLIENTID: u32 = 10022;
@@ -343,6 +344,45 @@ fn readdir_without_search_shows_names_only() {
                     assert!(has_attr(&e.attrs, FATTR4_FILEHANDLE), "{e:?}");
                 }
             }
+        }
+    }
+}
+
+/// Linux asks only for attributes the server says it supports. Without
+/// rdattr_error the listing above would fail for it as a whole.
+#[test]
+fn rdattr_error_is_a_supported_attribute() {
+    let mut t = T::new();
+    let want = [FATTR4_SUPPORTED_ATTRS, FATTR4_RDATTR_ERROR];
+    let (_, reply) = t.call(ROOT, Live(ROOT_INO), |o| o.getattr(&want));
+    let Reply::Attrs(attrs) = reply else {
+        panic!("{reply:?}")
+    };
+    // bitmap4: number of words, then the words; attribute 11 is in the first.
+    let words = u32::from_be_bytes(attrs[0].1[4..8].try_into().unwrap());
+    assert_eq!((attrs[0].0, words >> 11 & 1), (0, 1), "{attrs:?}");
+    assert_eq!(attrs[1], (11, av_u32(OK)));
+}
+
+/// READLINK (27) needs no right on the link, and works on links only.
+#[test]
+fn anyone_may_read_a_link() {
+    let mut t = T::new();
+    let link = t.setup(|fs| {
+        fs.symlink(ROOT_INO, b"l", b"some/where", 1000, 3000)
+            .unwrap()
+    });
+    let f = t.file(ROOT_INO, "f", 0o644);
+    let snap = t.snapshot();
+    assert_eq!(OP_READLINK, 27);
+    for who in [OWNER, STRANGER, ROOT] {
+        for at in [Live(link), Snap(snap, link)] {
+            let (status, reply) = t.call(who, at, |o| o.readlink());
+            assert_eq!(status, OK);
+            assert!(matches!(&reply, Reply::Link(l) if l == b"some/where"));
+        }
+        for not_a_link in [f, ROOT_INO] {
+            assert_eq!(t.call(who, Live(not_a_link), |o| o.readlink()).0, INVAL);
         }
     }
 }
