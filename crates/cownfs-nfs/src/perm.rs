@@ -21,7 +21,7 @@ pub const W: u32 = 2;
 pub const X: u32 = 1;
 
 /// Who sent a call.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cred {
     pub uid: u32,
     pub gid: u32,

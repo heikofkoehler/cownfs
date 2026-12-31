@@ -12,11 +12,13 @@
 use std::collections::HashMap;
 
 use crate::nfs4::OpResult;
+use crate::perm::Cred;
 
-/// One session slot: the last executed sequence and its cached reply.
+/// One session slot: the last executed sequence and its cached reply,
+/// with the caller it was made for.
 pub struct Slot {
     pub sequence: u32,
-    pub cached: Option<Vec<OpResult>>,
+    pub cached: Option<(Cred, Vec<OpResult>)>,
 }
 
 impl Slot {

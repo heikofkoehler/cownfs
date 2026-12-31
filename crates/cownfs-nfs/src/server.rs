@@ -29,14 +29,14 @@ use crate::nfs4::{
     NFS4ERR_DQUOT, NFS4ERR_EXIST, NFS4ERR_EXPIRED, NFS4ERR_INVAL, NFS4ERR_IO, NFS4ERR_ISDIR,
     NFS4ERR_MOVED, NFS4ERR_NAMETOOLONG, NFS4ERR_NOENT, NFS4ERR_NOFILEHANDLE, NFS4ERR_NOSPC,
     NFS4ERR_NOTDIR, NFS4ERR_NOTSUPP, NFS4ERR_OP_ILLEGAL, NFS4ERR_RECALLCONFLICT, NFS4ERR_RESOURCE,
-    NFS4ERR_RESTOREFH, NFS4ERR_ROFS, NFS4ERR_SEQ_MISORDERED, NFS4ERR_SERVERFAULT, NFS4ERR_STALE,
-    NFS4ERR_STALE_CLIENTID, NFS4ERR_TOOSMALL, NFS4_OK, OPEN4_CREATE, OP_ACCESS, OP_CLOSE,
-    OP_COMMIT, OP_CREATE, OP_CREATE_SESSION, OP_DESTROY_CLIENTID, OP_DESTROY_SESSION,
-    OP_EXCHANGE_ID, OP_GETATTR, OP_GETFH, OP_ILLEGAL, OP_LAYOUTCOMMIT, OP_LAYOUTGET,
-    OP_LAYOUTRETURN, OP_LINK, OP_LOCK, OP_LOCKU, OP_LOOKUP, OP_LOOKUPP, OP_OPEN, OP_OPEN_DOWNGRADE,
-    OP_PUTFH, OP_PUTROOTFH, OP_READ, OP_READDIR, OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH,
-    OP_SAVEFH, OP_SECINFO, OP_SEQUENCE, OP_SETATTR, OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM,
-    OP_WRITE, SET_TO_CLIENT_TIME4, SET_TO_SERVER_TIME4,
+    NFS4ERR_RESTOREFH, NFS4ERR_ROFS, NFS4ERR_SEQ_FALSE_RETRY, NFS4ERR_SEQ_MISORDERED,
+    NFS4ERR_SERVERFAULT, NFS4ERR_STALE, NFS4ERR_STALE_CLIENTID, NFS4ERR_TOOSMALL, NFS4_OK,
+    OPEN4_CREATE, OP_ACCESS, OP_CLOSE, OP_COMMIT, OP_CREATE, OP_CREATE_SESSION,
+    OP_DESTROY_CLIENTID, OP_DESTROY_SESSION, OP_EXCHANGE_ID, OP_GETATTR, OP_GETFH, OP_ILLEGAL,
+    OP_LAYOUTCOMMIT, OP_LAYOUTGET, OP_LAYOUTRETURN, OP_LINK, OP_LOCK, OP_LOCKU, OP_LOOKUP,
+    OP_LOOKUPP, OP_OPEN, OP_OPEN_DOWNGRADE, OP_PUTFH, OP_PUTROOTFH, OP_READ, OP_READDIR, OP_REMOVE,
+    OP_RENAME, OP_RENEW, OP_RESTOREFH, OP_SAVEFH, OP_SECINFO, OP_SEQUENCE, OP_SETATTR,
+    OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE, SET_TO_CLIENT_TIME4, SET_TO_SERVER_TIME4,
 };
 use crate::nfs4::{FATTR4_OWNER, FATTR4_OWNER_GROUP};
 use crate::perm::{self, Cred, S_ISGID};
@@ -536,10 +536,10 @@ struct Session {
     export: ExportRule,
     /// Caller of the current RPC.
     cred: Cred,
-    /// R5: duplicate request cache — (RPC xid, framed reply) for the most
+    /// R5: duplicate request cache — (RPC xid, caller, framed reply) for the most
     /// recent COMPOUNDs. A retransmitted RPC (same xid) gets the cached
     /// reply instead of re-executing non-idempotent ops.
-    drc: std::collections::VecDeque<(u32, Vec<u8>)>,
+    drc: std::collections::VecDeque<(u32, Cred, Vec<u8>)>,
 }
 
 /// Maximum entries in the per-connection duplicate request cache.
@@ -744,7 +744,11 @@ impl Session {
             if sequenceid == slot.sequence {
                 // Replay: return the cached reply.
                 match &slot.cached {
-                    Some(c) => Some(c.clone()),
+                    Some((cred, c)) if *cred == self.cred => Some(c.clone()),
+                    // The reply may hold what this caller may not see.
+                    Some(_) => {
+                        return vec![OpResult::err(OP_SEQUENCE, NFS4ERR_SEQ_FALSE_RETRY)];
+                    }
                     None => {
                         // Not cached (cachethis was false): the client must
                         // retry as a new request; signal misordered.
@@ -803,7 +807,7 @@ impl Session {
             if let Some(sess) = table.get_session_mut(&sessionid) {
                 if let Some(slot) = sess.slots.get_mut(slotid as usize) {
                     slot.sequence = sequenceid;
-                    slot.cached = if cachethis { Some(out.clone()) } else { None };
+                    slot.cached = cachethis.then(|| (self.cred.clone(), out.clone()));
                 }
             }
         }
@@ -2039,6 +2043,14 @@ impl Session {
             };
             return OpResult::err(OP_OPEN, status);
         }
+        // An OPEN that state.open() below would refuse must not create or
+        // truncate anything: the client repeats it, and the mode of a file
+        // left behind (0444) could then keep out its own creator.
+        match self.shared.state.check_open(clientid, false) {
+            Ok(()) => {}
+            Err(NfsError::Status(s)) => return OpResult::err(OP_OPEN, s),
+            Err(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
+        }
 
         // EXCLUSIVE4 (RFC 7530 §16.16.5): the verifier is stored in the new
         // file's atime/mtime (as knfsd does). A retransmitted OPEN finds the
@@ -2942,8 +2954,11 @@ fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u
             // R5: duplicate request cache. A retransmitted RPC carries the
             // same xid; return the cached reply instead of re-executing
             // (non-idempotent ops like CREATE/REMOVE must not run twice).
-            if let Some(cached) = session.drc.iter().find(|(x, _)| *x == call.xid) {
-                return cached.1.clone();
+            // The same xid from another caller is another call.
+            let same =
+                |(xid, cred, _): &&(u32, Cred, Vec<u8>)| *xid == call.xid && *cred == session.cred;
+            if let Some((_, _, cached)) = session.drc.iter().find(same) {
+                return cached.clone();
             }
             let (overall, payload) = match Compound::decode(&mut params) {
                 Ok(c) => {
@@ -3005,7 +3020,8 @@ fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u
         if session.drc.len() >= DRC_CAPACITY {
             session.drc.pop_front();
         }
-        session.drc.push_back((call.xid, framed.clone()));
+        let cred = session.cred.clone();
+        session.drc.push_back((call.xid, cred, framed.clone()));
     }
     framed
 }
