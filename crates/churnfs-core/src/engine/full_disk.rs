@@ -201,23 +201,41 @@ fn sweep(volume: bool, extents: u64, snapshots: u32, committed: bool) {
     assert!(most.0 > 0);
 }
 
-#[test]
-fn without_space_nothing_changes() {
-    for volume in [false, true] {
-        for snapshots in [0, 1, 3, 40] {
-            for extents in [1, 100, 5_000] {
-                sweep(volume, extents, snapshots, true);
-            }
-        }
-        sweep(volume, 100, 0, false);
-        sweep(volume, 100, 3, false);
+/// Small and large trees, and none, few and many snapshots. The nightly test
+/// below does the rest.
+fn small_sweep(volume: bool) {
+    for (extents, snapshots) in [(1, 0), (1, 40), (5_000, 0), (5_000, 3)] {
+        sweep(volume, extents, snapshots, true);
     }
+    sweep(volume, 100, 3, false);
 }
 
 #[test]
-fn without_space_nothing_changes_with_large_files() {
+fn without_space_nothing_changes_in_an_image() {
+    small_sweep(false);
+}
+
+#[test]
+fn without_space_nothing_changes_in_a_volume() {
+    small_sweep(true);
+}
+
+#[test]
+#[ignore = "takes minutes in a debug build; runs nightly"]
+fn without_space_nothing_changes_nightly() {
     std::thread::scope(|s| {
         for volume in [false, true] {
+            for snapshots in [0, 1, 3, 40] {
+                s.spawn(move || {
+                    for extents in [1, 100, 5_000] {
+                        sweep(volume, extents, snapshots, true);
+                    }
+                });
+            }
+            s.spawn(move || {
+                sweep(volume, 100, 0, false);
+                sweep(volume, 100, 3, false);
+            });
             s.spawn(move || sweep(volume, 100_000, volume as u32, true));
         }
     });
