@@ -1,15 +1,17 @@
 //! Commits: staging, writing and finishing a transaction, the bitmap on
 //! disk, and the write lease that fences them.
 
-use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{now_secs, FaultPoint, Fs, FsError, OnFailed, PreparedCommit};
+use super::{now_secs, CommitParts, FaultPoint, Fs, FsError, OnFailed, PreparedCommit};
 use crate::block::BlockDevice;
 use crate::btree::{NodeId, NodeStore};
 use crate::store::{Shared, StoreError};
 use crate::superblock::{self, Superblock};
 use crate::txg::TxgCoord;
+use crate::volume::{SinkError, VolumeSink};
 use crate::BLOCK_SIZE;
 
 impl Fs {
@@ -126,7 +128,7 @@ impl Fs {
     /// later mutation and commit fails with [`FsError::Fenced`], and the
     /// server must stop serving.
     pub fn is_fenced(&self) -> bool {
-        self.volume_fenced.load(std::sync::atomic::Ordering::SeqCst)
+        self.commit_parts.volume_fenced.load(SeqCst)
     }
 
     /// An idle object volume with GC work pending (see
@@ -216,11 +218,29 @@ impl Fs {
     // -- transactions ------------------------------------------------------
 
     fn flush_all(&self) -> Result<bool, FsError> {
-        let a = self.inodes.flush()?;
-        let b = self.dirs.flush()?;
-        let c = self.extents.flush()?;
-        let d = self.snaps.flush()?;
-        Ok(a || b || c || d)
+        let before = self.dirty_nodes();
+        let flush = || {
+            let a = self.inodes.flush()?;
+            let b = self.dirs.flush()?;
+            let c = self.extents.flush()?;
+            let d = self.snaps.flush()?;
+            Ok(a || b || c || d)
+        };
+        let flushed = flush();
+        // Their blocks wait for the upload now, like written data. Changes
+        // need `&mut Fs`, so no node became dirty meanwhile.
+        let clean = before - self.dirty_nodes();
+        self.dirty_bytes
+            .fetch_add(clean * BLOCK_SIZE as u64, SeqCst);
+        flushed
+    }
+
+    /// Tree nodes that were changed since they were last flushed.
+    fn dirty_nodes(&self) -> u64 {
+        self.inodes.store_handle().dirty_nodes()
+            + self.dirs.store_handle().dirty_nodes()
+            + self.extents.store_handle().dirty_nodes()
+            + self.snaps.store_handle().dirty_nodes()
     }
 
     /// Load the bitmap for the given superblock slot.
@@ -533,7 +553,7 @@ impl Fs {
     pub fn commit(&mut self) -> Result<(), FsError> {
         // An earlier commit may still be in flight (staged, or its upload
         // failed). Complete it first; this one needs its own generation.
-        if self.inflight.get_mut().unwrap().is_some() {
+        if self.commit_parts.inflight.lock().unwrap().is_some() {
             self.sync_txg()?;
         }
         // The read-only (R7) and fencing (R6) checks are in prepare_sync,
@@ -547,7 +567,7 @@ impl Fs {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
-        if self.volume_fenced.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.commit_parts.volume_fenced.load(SeqCst) {
             return Err(FsError::Fenced);
         }
         if let Some(e) = &self.failed {
@@ -563,8 +583,8 @@ impl Fs {
     /// error before the first change is harmless, and so are errors like
     /// NotFound or NoSpace; the caller may go on.
     ///
-    /// A commit staged before the change is good. If it is written already
-    /// it can still be finished; if not, it is not written any more.
+    /// A commit staged before the change is good. If its write has begun it
+    /// may complete and be finished; if not, it is not written any more.
     pub(super) fn change<R>(
         &mut self,
         op: impl FnOnce(&mut Self) -> Result<R, FsError>,
@@ -641,7 +661,7 @@ impl Fs {
     /// in flight, or nothing needed a flush, that is the open txg.
     pub fn commit_async(&self) -> Result<u64, FsError> {
         self.check_commit()?;
-        let mut inflight = self.inflight.lock().unwrap();
+        let mut inflight = self.commit_parts.inflight.lock().unwrap();
         if inflight.is_none() && self.stage(&mut inflight, true)? {
             return Ok(inflight.as_ref().expect("just staged").txg);
         }
@@ -679,7 +699,7 @@ impl Fs {
         // overwrites, not even if a later step fails.
         self.txg_allocated.lock().unwrap().clear();
         let flushed = self.flush_all()?;
-        self.check_fault(FaultPoint::AfterFlush)?;
+        check_fault(&self.shared, FaultPoint::AfterFlush)?;
         if !flushed {
             if only_if_flushed {
                 return Ok(None);
@@ -691,7 +711,7 @@ impl Fs {
         }
         // Exact: frees and writes need &mut Fs, so none can come in between.
         let freed = self.shared.lock().unwrap().pending_free[0].len();
-        let dirty_bytes = self.dirty_bytes();
+        let dirty_bytes = self.dirty_bytes.load(SeqCst);
         let mut new_sb = self.sb.clone();
         new_sb.generation += 1;
         self.fill_roots(&mut new_sb);
@@ -716,7 +736,7 @@ impl Fs {
             quota_usage.clone_from(&self.quota_usage);
             None
         };
-        self.check_fault(FaultPoint::AfterBitmap)?;
+        check_fault(&self.shared, FaultPoint::AfterBitmap)?;
         // Nothing can fail after this.
         Ok(Some(PreparedCommit {
             new_sb,
@@ -736,7 +756,7 @@ impl Fs {
     /// The Fs read lock is enough. Staging an image writes its bitmap area.
     pub fn prepare_sync(&self) -> Result<Option<Arc<PreparedCommit>>, FsError> {
         self.check_commit()?;
-        let mut inflight = self.inflight.lock().unwrap();
+        let mut inflight = self.commit_parts.inflight.lock().unwrap();
         if inflight.is_none() {
             self.stage(&mut inflight, false)?;
         }
@@ -745,52 +765,25 @@ impl Fs {
 
     /// P1 Phase 2: Write the prepared commit (WITHOUT the Fs write lock).
     /// Does fsync + superblock write under the commit_mutex. After an error
-    /// the commit stays in flight and can be written again.
-    pub fn write_sync(&self, prepared: &PreparedCommit) -> Result<(), FsError> {
-        use std::sync::atomic::Ordering::SeqCst;
+    /// the commit stays in flight and can be written again. For an object
+    /// volume, [`CommitHandle::write`] does the same without the `Fs`.
+    pub fn write_sync(&self, prepared: &Arc<PreparedCommit>) -> Result<(), FsError> {
         self.check_writable()?;
-        let in_flight = {
-            let inflight = self.inflight.lock().unwrap();
-            inflight
-                .as_ref()
-                .is_some_and(|p| std::ptr::eq(Arc::as_ptr(p), prepared))
-        };
-        let _guard = self.commit_mutex.lock().unwrap();
+        if let Some(h) = self.commit_handle(prepared) {
+            return h.write();
+        }
+        let in_flight = self.commit_parts.is_in_flight(prepared);
+        let _guard = self.commit_parts.commit_mutex.lock().unwrap();
         if prepared.written.load(SeqCst) {
             return Ok(());
         }
         if !in_flight {
             return Err(FsError::Invalid("not the commit in flight".into()));
         }
-        if let Some(sink) = &self.volume {
-            // Upload the sealed segments (outside the Shared lock, so
-            // allocation for the next txg is not blocked), then create
-            // the manifest: the commit point.
-            self.dev.sync()?;
-            self.check_fault(FaultPoint::AfterSync)?;
-            let st = prepared
-                .volume_state
-                .as_ref()
-                .expect("object volume commit without staged state");
-            match sink.commit(st) {
-                Ok(()) => {}
-                Err(crate::volume::SinkError::Fenced) => {
-                    self.volume_fenced
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    return Err(FsError::Fenced);
-                }
-                Err(crate::volume::SinkError::Io(e)) => {
-                    return Err(FsError::Store(crate::store::StoreError::Io(e)))
-                }
-            }
-            prepared.written.store(true, SeqCst);
-            self.check_fault(FaultPoint::AfterSlotWrite)?;
-            return Ok(());
-        }
         // The new generation's blocks must be on stable storage *before*
         // any superblock slot points at them.
         self.shared.lock().unwrap().dev.sync()?;
-        self.check_fault(FaultPoint::AfterSync)?;
+        check_fault(&self.shared, FaultPoint::AfterSync)?;
         // Write the staged superblock to the new slot.
         // (Lock scopes are split so check_fault can take the shared lock;
         // commit_mutex still serializes the whole phase.)
@@ -798,20 +791,34 @@ impl Fs {
             let sh = self.shared.lock().unwrap();
             superblock::write_slot(sh.dev.as_ref(), prepared.slot, &prepared.new_sb)?;
         }
-        self.check_fault(FaultPoint::AfterSlotWrite)?;
+        check_fault(&self.shared, FaultPoint::AfterSlotWrite)?;
         {
             let sh = self.shared.lock().unwrap();
             // S3: persist the quota usage table in the slot's padding.
             superblock::write_quota_table(sh.dev.as_ref(), prepared.slot, &prepared.quota_usage)?;
         }
-        self.check_fault(FaultPoint::AfterQuotaTable)?;
+        check_fault(&self.shared, FaultPoint::AfterQuotaTable)?;
         {
             let sh = self.shared.lock().unwrap();
             sh.dev.sync()?;
         }
         prepared.written.store(true, SeqCst);
-        self.check_fault(FaultPoint::AfterFinalSync)?;
+        check_fault(&self.shared, FaultPoint::AfterFinalSync)?;
         Ok(())
+    }
+
+    /// What writes the staged commit `prepared` without this `Fs`. None for
+    /// an image: its write phase uses the superblock slots and the bitmap
+    /// area, so it needs the `Fs`.
+    pub fn commit_handle(&self, prepared: &Arc<PreparedCommit>) -> Option<CommitHandle> {
+        Some(CommitHandle {
+            sink: Arc::clone(self.volume.as_ref()?),
+            parts: Arc::clone(&self.commit_parts),
+            prepared: Arc::clone(prepared),
+            dev: Arc::clone(&self.dev),
+            shared: Arc::clone(&self.shared),
+            txg: Arc::clone(&self.txg),
+        })
     }
 
     /// P1 Phase 3: Finish the commit (under write lock, brief).
@@ -819,12 +826,10 @@ impl Fs {
     /// changing nothing, if `prepared` is not in flight: a direct commit()
     /// completed it already, or it belongs to another Fs.
     pub fn finish_sync(&mut self, prepared: Arc<PreparedCommit>) -> Result<bool, FsError> {
-        // Compare pointers, not txg ids: those repeat across Fs instances.
-        let inflight = self.inflight.get_mut().unwrap();
-        if !inflight.as_ref().is_some_and(|p| Arc::ptr_eq(p, &prepared)) {
+        if !self.commit_parts.is_in_flight(&prepared) {
             return Ok(false);
         }
-        if !prepared.written.load(std::sync::atomic::Ordering::SeqCst) {
+        if !prepared.written.load(SeqCst) {
             return Err(FsError::Invalid("the commit is not written".into()));
         }
         // E1: rotate the deferred-free queue once per slot flip. Blocks in
@@ -854,7 +859,7 @@ impl Fs {
         }
         self.active_slot = prepared.slot;
         self.sb = prepared.new_sb.clone();
-        *self.inflight.get_mut().unwrap() = None;
+        *self.commit_parts.inflight.lock().unwrap() = None;
         self.txg.finish(prepared.txg);
         self.dirty_bytes
             .fetch_sub(prepared.dirty_bytes, std::sync::atomic::Ordering::Relaxed);
@@ -867,8 +872,8 @@ impl Fs {
     /// if a txg was synced. Wakes all [`TxgCoord::wait`] waiters.
     ///
     /// Holds the Fs write lock across all three phases. The background
-    /// thread uses prepare_sync/write_sync/finish_sync directly instead, so
-    /// that readers proceed during the fsync.
+    /// thread calls the phases itself instead, so that others can use the
+    /// `Fs` during the upload or fsync.
     pub fn sync_txg(&mut self) -> Result<bool, FsError> {
         let prepared = self.prepare_sync()?;
         match prepared {
@@ -890,12 +895,13 @@ impl Fs {
         *self.last_bitmap_write_bytes.lock().unwrap()
     }
 
-    /// P9: uncommitted dirty data bytes.
+    /// P9: bytes in memory that wait for a commit: written data, and one
+    /// block for each changed tree node.
     pub fn dirty_bytes(&self) -> u64 {
-        self.dirty_bytes.load(std::sync::atomic::Ordering::Relaxed)
+        self.dirty_bytes.load(SeqCst) + self.dirty_nodes() * BLOCK_SIZE as u64
     }
 
-    /// P9: set the dirty-bytes backpressure threshold. WRITEs arriving when
+    /// P9: set the dirty-bytes backpressure threshold. Changes arriving when
     /// dirty_bytes exceeds the threshold get NFS4ERR_DELAY.
     pub fn set_dirty_backpressure_threshold(&self, bytes: u64) {
         self.dirty_backpressure_threshold
@@ -1150,7 +1156,7 @@ impl Fs {
     /// the epoch from our acquire; otherwise another node took the lease
     /// and our commit is rejected.
     fn check_fenced(&self) -> Result<(), FsError> {
-        if self.volume_fenced.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.commit_parts.volume_fenced.load(SeqCst) {
             return Err(FsError::Fenced);
         }
         if let Some(our_epoch) = self.lease_epoch {
@@ -1164,6 +1170,80 @@ impl Fs {
         }
         Ok(())
     }
+}
+
+impl CommitParts {
+    /// Compares pointers, not txg ids: those repeat across Fs instances.
+    fn is_in_flight(&self, prepared: &Arc<PreparedCommit>) -> bool {
+        let inflight = self.inflight.lock().unwrap();
+        inflight.as_ref().is_some_and(|p| Arc::ptr_eq(p, prepared))
+    }
+}
+
+/// Writes one staged commit of an object volume without the `Fs`, so that
+/// readers and writers use the `Fs` during the upload. See
+/// [`Fs::commit_handle`].
+///
+/// What they change meanwhile cannot get into the commit: staging copied
+/// the state, sealed the segments that `sync` uploads and froze the tree
+/// nodes in them. New data goes to new blocks above the seal.
+pub struct CommitHandle {
+    parts: Arc<CommitParts>,
+    prepared: Arc<PreparedCommit>,
+    dev: Arc<dyn BlockDevice>,
+    sink: Arc<dyn VolumeSink>,
+    shared: Arc<Mutex<Shared>>,
+    txg: Arc<TxgCoord>,
+}
+
+impl CommitHandle {
+    /// As [`Fs::write_sync`]. A direct commit may have written and even
+    /// finished this commit already: then this returns Ok and sends nothing.
+    pub fn write(&self) -> Result<(), FsError> {
+        let (parts, prepared) = (&self.parts, &self.prepared);
+        if parts.volume_fenced.load(SeqCst) {
+            return Err(FsError::Fenced);
+        }
+        if let Some(e) = self.txg.failure() {
+            return Err(FsError::HalfApplied(e));
+        }
+        let in_flight = parts.is_in_flight(prepared);
+        let _guard = parts.commit_mutex.lock().unwrap();
+        if prepared.written.load(SeqCst) {
+            return Ok(());
+        }
+        if !in_flight {
+            return Err(FsError::Invalid("not the commit in flight".into()));
+        }
+        // Upload the sealed segments, then create the manifest: the commit
+        // point.
+        self.dev.sync()?;
+        check_fault(&self.shared, FaultPoint::AfterSync)?;
+        let st = prepared
+            .volume_state
+            .as_ref()
+            .expect("object volume commit without staged state");
+        match self.sink.commit(st) {
+            Ok(()) => {}
+            Err(SinkError::Fenced) => {
+                parts.volume_fenced.store(true, SeqCst);
+                return Err(FsError::Fenced);
+            }
+            Err(SinkError::Io(e)) => return Err(FsError::Store(StoreError::Io(e))),
+        }
+        prepared.written.store(true, SeqCst);
+        check_fault(&self.shared, FaultPoint::AfterSlotWrite)
+    }
+}
+
+/// Check for an armed fault point; if matched, disarm and abort.
+fn check_fault(shared: &Mutex<Shared>, point: FaultPoint) -> Result<(), FsError> {
+    let mut sh = shared.lock().unwrap();
+    if sh.fault_point == Some(point) {
+        sh.fault_point = None;
+        return Err(FsError::InjectedFault(point));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

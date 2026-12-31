@@ -27,6 +27,7 @@ mod files;
 mod snapshots;
 
 pub use check::CheckReport;
+pub use commit::CommitHandle;
 
 pub const ROOT_INO: u64 = 1;
 
@@ -486,15 +487,13 @@ pub struct Fs {
     /// Bytes written by the last persist_bitmap (for benchmarking).
     /// P1: Mutex for commit_async(&self).
     last_bitmap_write_bytes: std::sync::Mutex<u64>,
-    /// The one commit that is staged and not yet finished. While it is
-    /// here nothing else is staged, so its superblock slot, bitmap area
-    /// and generation are its own. Held while staging, never across an
-    /// upload or fsync, and never together with `commit_mutex`.
-    inflight: Mutex<Option<Arc<PreparedCommit>>>,
-    /// P9: uncommitted dirty data bytes (backpressure). Incremented on
-    /// write(); a finished commit subtracts what it staged.
+    /// The commit in flight, shared with its [`CommitHandle`].
+    commit_parts: Arc<CommitParts>,
+    /// P9: uncommitted dirty bytes (backpressure): data, added by write(),
+    /// and the tree nodes flushed for a commit. A finished commit subtracts
+    /// what it staged. [`Fs::dirty_bytes`] adds the nodes not flushed yet.
     dirty_bytes: std::sync::atomic::AtomicU64,
-    /// P9: dirty-bytes threshold above which WRITEs get NFS4ERR_DELAY.
+    /// P9: dirty-bytes threshold above which changes get NFS4ERR_DELAY.
     /// Default 256 MiB; tests lower it via set_dirty_backpressure_threshold.
     dirty_backpressure_threshold: std::sync::atomic::AtomicU64,
     /// Blocks allocated in the current txg (not yet committed).
@@ -511,16 +510,9 @@ pub struct Fs {
     /// P2: count of physical sync_txg() calls (for group-commit testing).
     /// Incremented when sync_txg() does actual work (returns Ok(true)).
     sync_count: std::sync::atomic::AtomicU64,
-    /// P1: Serializes the Phase 2 (disk write) of three-phase commit.
-    /// The Fs write lock is NOT held during Phase 2, allowing readers
-    /// to proceed during fsync.
-    commit_mutex: std::sync::Mutex<()>,
     /// Object volume (plan step 1d): commits go to the manifest log
     /// through this sink instead of superblock slots. None for images.
     volume: Option<Arc<dyn crate::volume::VolumeSink>>,
-    /// Object volume: another node won a generation. Every later
-    /// mutation and commit fails with [`FsError::Fenced`].
-    volume_fenced: std::sync::atomic::AtomicBool,
     /// Object volume: blocks were released after the last manifest was
     /// staged, so the in-memory space map is ahead of it.
     volume_released: std::sync::atomic::AtomicBool,
@@ -537,6 +529,25 @@ pub struct Fs {
     failed: Option<String>,
     /// Called once when `failed` is set (see [`Fs::set_on_failed`]).
     on_failed: Option<OnFailed>,
+}
+
+/// What the write phase of a commit shares with the `Fs`, so that it can
+/// run without it (see [`CommitHandle`]).
+#[derive(Default)]
+struct CommitParts {
+    /// The one commit that is staged and not yet finished. While it is
+    /// here nothing else is staged, so its superblock slot, bitmap area
+    /// and generation are its own. It leaves only through `finish_sync`,
+    /// once it is written. Held while staging, never across an upload or
+    /// fsync, and never together with `commit_mutex`.
+    inflight: Mutex<Option<Arc<PreparedCommit>>>,
+    /// Serializes the write phase. Lock order: the lock around the `Fs`
+    /// first, then this one. Whoever holds this one without the `Fs` must
+    /// not ask for the `Fs`.
+    commit_mutex: Mutex<()>,
+    /// Object volume: another node won a generation. Every later
+    /// mutation and commit fails with [`FsError::Fenced`].
+    volume_fenced: std::sync::atomic::AtomicBool,
 }
 
 /// See [`Fs::set_on_failed`].
@@ -572,7 +583,8 @@ pub struct PreparedCommit {
     /// Length of `pending_free[0]` when staged. Later frees belong to the
     /// next commit.
     freed: usize,
-    /// `Fs::dirty_bytes` when staged. Later writes are not in this commit.
+    /// The field `dirty_bytes` of `Fs` when staged. Later changes are not in
+    /// this commit.
     dirty_bytes: u64,
     /// Set once the commit is durable; only then may it be finished.
     written: std::sync::atomic::AtomicBool,
@@ -785,16 +797,14 @@ impl Fs {
             xattrs_loaded: false,
             commits_since_checkpoint: std::sync::Mutex::new(0),
             last_bitmap_write_bytes: std::sync::Mutex::new(0),
-            inflight: Mutex::new(None),
+            commit_parts: Default::default(),
             dirty_bytes: std::sync::atomic::AtomicU64::new(0),
             dirty_backpressure_threshold: std::sync::atomic::AtomicU64::new(256 * 1024 * 1024),
             txg_allocated: std::sync::Mutex::new(std::collections::HashSet::new()),
             has_bitmap_crcs: false,
             readahead: Default::default(),
             sync_count: std::sync::atomic::AtomicU64::new(0),
-            commit_mutex: std::sync::Mutex::new(()),
             volume: None,
-            volume_fenced: std::sync::atomic::AtomicBool::new(false),
             volume_released: std::sync::atomic::AtomicBool::new(false),
             ts_hwm: std::sync::atomic::AtomicU64::new(0),
             change_counter: std::sync::atomic::AtomicU64::new(0),
@@ -1409,16 +1419,6 @@ impl Fs {
     /// Clear device-level fault injection.
     pub fn clear_device_faults(&mut self) {
         self.shared.lock().unwrap().dev.clear_faults();
-    }
-
-    /// Check for an armed fault point; if matched, disarm and abort.
-    fn check_fault(&self, point: FaultPoint) -> Result<(), FsError> {
-        let armed = self.shared.lock().unwrap().fault_point;
-        if armed == Some(point) {
-            self.shared.lock().unwrap().fault_point = None;
-            return Err(FsError::InjectedFault(point));
-        }
-        Ok(())
     }
 
     /// Arm a deterministic crash point for the next `commit()` (P7).

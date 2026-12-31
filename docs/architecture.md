@@ -81,6 +81,20 @@ space is allocated, and what makes a commit durable.
   into write-once segments of up to 2 MiB. The commit point is the next entry
   of the volume's manifest log, created only if it does not exist yet.
 
+A commit takes in every operation that ended before it was staged. On an object
+volume, requests go on while it is uploaded; what they change waits in memory
+for the next commit. So `COMMIT` and `FILE_SYNC` writes that arrive during an
+upload share the next one, and none is answered before a commit staged after it
+is stored. An upload that fails is repeated with the same content, and the
+changes made since stay behind it. On an image file, writes wait while a commit
+is written and synced.
+
+What waits for a commit is limited to 256 MiB for each volume: written data, and
+one block of 4 KiB for each changed tree node (which takes up to twice as much
+memory). Above that, a request that changes the volume gets `NFS4ERR_DELAY`
+until a commit is through, so a slow or hanging store stops the writers instead
+of filling the memory.
+
 The README compares the two under
 [Storage backends](../README.md#storage-backends).
 

@@ -366,6 +366,8 @@ pub struct BlockArena<K, V> {
     changes: AtomicU64,
     /// Cached nodes to aim for ([`MAX_CACHE_NODES`]; tests lower it).
     cache_cap: AtomicUsize,
+    /// How many cached nodes are dirty. They stay in memory until a flush.
+    dirty: AtomicU64,
 }
 
 /// Maximum cached nodes per arena (A5: bounds memory; ~40 MiB for 10k nodes).
@@ -394,12 +396,26 @@ impl<K, V> BlockArena<K, V> {
             rc_override: Mutex::new(HashMap::new()),
             changes: AtomicU64::new(0),
             cache_cap: AtomicUsize::new(MAX_CACHE_NODES),
+            dirty: AtomicU64::new(0),
         }
     }
 
     /// See the field.
     pub(crate) fn changes(&self) -> u64 {
         self.changes.load(Ordering::Relaxed)
+    }
+
+    /// See the field.
+    pub(crate) fn dirty_nodes(&self) -> u64 {
+        self.dirty.load(Ordering::Relaxed)
+    }
+
+    /// `e` was dirty or not and is not any more (flushed, or removed from
+    /// the cache).
+    fn not_dirty(&self, e: &mut CacheEntry<K, V>) {
+        if std::mem::take(&mut e.dirty) {
+            self.dirty.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     fn changed(&self) {
@@ -571,7 +587,9 @@ impl<K, V> BlockArena<K, V> {
     }
 
     fn free_block(&self, block: u64) {
-        self.cache.write().unwrap().remove(&block);
+        if let Some(mut e) = self.cache.write().unwrap().remove(&block) {
+            self.not_dirty(&mut e);
+        }
         self.set_rc_override(block, 0);
         // Deferred: the bit is cleared at commit, after the new bitmap
         // area is written. See `Shared::pending_free`.
@@ -717,7 +735,7 @@ impl<K, V> BlockArena<K, V> {
         let mut cache = self.cache.write().unwrap();
         for block in blocks {
             if let Some(e) = cache.get_mut(block) {
-                e.dirty = false;
+                self.not_dirty(e);
             }
         }
         for e in cache.values_mut() {
@@ -759,7 +777,9 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         let node = Arc::make_mut(&mut e.node);
         self.changed();
         let result = f(node);
-        e.dirty = true;
+        if !std::mem::replace(&mut e.dirty, true) {
+            self.dirty.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(result)
     }
 
@@ -816,6 +836,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
                     used: AtomicU64::new(self.tick()),
                 },
             );
+            self.dirty.fetch_add(1, Ordering::Relaxed);
         }
         self.alloc_count.fetch_add(1, Ordering::Relaxed);
         Ok(NodeId { idx: block, gen })
@@ -824,7 +845,8 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
     fn take(&self, id: NodeId) -> Result<Node<K, V>, StoreError> {
         let mut cache = self.lock_loaded(id)?;
         debug_assert_eq!(cache[&id.idx].node.refcount, 1, "take of shared node");
-        let entry = cache.remove(&id.idx).expect("loaded above");
+        let mut entry = cache.remove(&id.idx).expect("loaded above");
+        self.not_dirty(&mut entry);
         self.changed();
         drop(cache);
         self.set_rc_override(id.idx, 0);
@@ -917,7 +939,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         let mut cache = self.cache.write().unwrap();
         for block in blocks {
             if let Some(e) = cache.get_mut(block) {
-                e.dirty = false;
+                self.not_dirty(e);
             }
         }
         for e in cache.values_mut() {

@@ -19,7 +19,9 @@
 //!    segments), then [`VolumeSink::commit`] with the new
 //!    [`VolumeState`]. [`SinkError::Fenced`] means another node owns
 //!    the volume now: the `Fs` refuses everything from then on. After
-//!    any other error the same state is written again.
+//!    any other error the same state is written again. A
+//!    [`CommitHandle`](crate::engine::CommitHandle) does this step
+//!    without the `Fs`, while others change it.
 //! 3. `finish_sync` publishes the commit and wakes its waiters.
 
 use std::fmt;
@@ -85,7 +87,8 @@ pub trait VolumeSink: Send + Sync {
 
     /// Commit `state` as generation `state.generation`. Called after the
     /// device `sync` succeeded, so every block the state references is
-    /// durable. Generation 1 creates the volume.
+    /// durable. Generation 1 creates the volume. One call at a time; the
+    /// `Fs` may change meanwhile.
     fn commit(&self, state: &VolumeState) -> Result<(), SinkError>;
 
     /// Whether a commit is worth making although nothing is dirty:
