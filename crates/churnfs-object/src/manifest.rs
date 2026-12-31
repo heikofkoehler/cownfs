@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
-use churnfs_core::volume::{now_nanos, CHANGE_STEP};
+use churnfs_core::volume::{now_nanos, tree, TreeId, CHANGE_STEP, TREES};
 
 use crate::bucket::ETag;
 use crate::caslog::{CasError, CasLog, EntryTag};
@@ -61,6 +61,9 @@ const TAG_DEAD_SEGMENTS: u16 = 11 | TAG_WRITE_CRITICAL;
 const TAG_RETIRED: u16 = 12 | TAG_WRITE_CRITICAL;
 const TAG_COMPACTED: u16 = 13 | TAG_WRITE_CRITICAL;
 const TAG_HOUSEKEEPING: u16 = 14 | TAG_WRITE_CRITICAL;
+const TAG_MORE_ROOTS: u16 = 15 | TAG_WRITE_CRITICAL;
+
+const MORE_ROOTS_VERSION: u16 = 1;
 
 /// Blocks per segment unless a volume is formatted otherwise (2 MiB).
 pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
@@ -75,13 +78,16 @@ pub struct TreeRoot {
     pub live_nodes: u64,
 }
 
-/// The four tree roots of a volume.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The tree roots of a volume.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Roots {
     pub inodes: TreeRoot,
     pub dirs: TreeRoot,
     pub extents: TreeRoot,
     pub snaps: TreeRoot,
+    /// Trees that came later, ascending. A build that does not know one of
+    /// them ([`TREES`]) can read the volume but not change it.
+    pub more: Vec<(TreeId, TreeRoot)>,
 }
 
 /// Segments from `first_segno` up to the next range's start were
@@ -361,6 +367,14 @@ impl Manifest {
                 return Err(format!("override table out of order at {}", w[1].segno));
             }
         }
+        // The first four have their own fields.
+        let mut before = tree::SNAPS;
+        for &(id, _) in &self.roots.more {
+            if id <= before {
+                return Err(format!("root of tree {id} out of order"));
+            }
+            before = id;
+        }
         for w in self.seg_live.windows(2) {
             if w[1].0 <= w[0].0 {
                 return Err(format!("segment live counts out of order at {}", w[1].0));
@@ -507,12 +521,20 @@ impl Manifest {
             &self.roots.extents,
             &self.roots.snaps,
         ] {
-            s.u64(r.block);
-            s.u32(r.gen);
-            s.u64(r.len);
-            s.u64(r.live_nodes);
+            s.root(r);
         }
         section(&mut body, TAG_ROOTS, s)?;
+
+        if !self.roots.more.is_empty() {
+            let mut s = W::default();
+            s.bytes(&MORE_ROOTS_VERSION.to_le_bytes());
+            s.u32(self.roots.more.len() as u32);
+            for (id, r) in &self.roots.more {
+                s.bytes(&id.to_le_bytes());
+                s.root(r);
+            }
+            section(&mut body, TAG_MORE_ROOTS, s)?;
+        }
 
         let mut s = W::default();
         s.u32(self.epoch_ranges.len() as u32);
@@ -698,12 +720,21 @@ impl Manifest {
                         &mut m.roots.extents,
                         &mut m.roots.snaps,
                     ] {
-                        root.block = s.u64()?;
-                        root.gen = s.u32()?;
-                        root.len = s.u64()?;
-                        root.live_nodes = s.u64()?;
+                        *root = s.root()?;
                     }
                     roots = true;
+                }
+                TAG_MORE_ROOTS => {
+                    if s.u16()? != MORE_ROOTS_VERSION {
+                        m.writable = false;
+                        continue;
+                    }
+                    let n = s.count(30)?;
+                    for _ in 0..n {
+                        let id = s.u16()?;
+                        m.writable &= TREES.contains(&id);
+                        m.roots.more.push((id, s.root()?));
+                    }
                 }
                 TAG_EPOCHS => {
                     let n = s.count(16)?;
@@ -862,6 +893,12 @@ impl W {
         self.u32(s.len() as u32);
         self.bytes(s.as_bytes());
     }
+    fn root(&mut self, r: &TreeRoot) {
+        self.u64(r.block);
+        self.u32(r.gen);
+        self.u64(r.len);
+        self.u64(r.live_nodes);
+    }
     fn u64s(&mut self, v: &[u64]) {
         self.u32(v.len() as u32);
         for &x in v {
@@ -908,6 +945,14 @@ impl<'a> R<'a> {
     fn str(&mut self) -> io::Result<String> {
         let n = self.count(1)?;
         String::from_utf8(self.take(n)?.to_vec()).map_err(|_| bad("manifest string not UTF-8"))
+    }
+    fn root(&mut self) -> io::Result<TreeRoot> {
+        Ok(TreeRoot {
+            block: self.u64()?,
+            gen: self.u32()?,
+            len: self.u64()?,
+            live_nodes: self.u64()?,
+        })
     }
     fn u64s(&mut self) -> io::Result<Vec<u64>> {
         let n = self.count(8)?;
@@ -1277,6 +1322,66 @@ mod tests {
     fn roundtrip() {
         for m in [Manifest::genesis("v", "n", [1; 16], 10), full()] {
             assert_eq!(Manifest::decode(&m.encode()).unwrap(), m);
+        }
+    }
+
+    /// Volumes with the first four trees only are stored as they were before
+    /// a manifest could have more.
+    #[test]
+    fn more_roots_change_nothing_for_others() {
+        let genesis = Manifest::genesis("v", "n", [1; 16], 10);
+        for (m, len, sum) in [(genesis, 340, 0xe350_3f32), (full(), 803, 0x212e_c35f)] {
+            let raw = m.encode();
+            assert_eq!((raw.len(), checksum(&raw)), (len, sum));
+        }
+    }
+
+    fn with_more(ids: &[TreeId]) -> Manifest {
+        let mut m = full();
+        let root = |&id| {
+            let root = TreeRoot {
+                block: 1000 + id as u64,
+                gen: 3,
+                len: 8,
+                live_nodes: 2,
+            };
+            (id, root)
+        };
+        m.roots.more = ids.iter().map(root).collect();
+        m
+    }
+
+    #[test]
+    fn unknown_trees_can_be_read_only() {
+        let m = with_more(&[tree::DEAD, 900]);
+        let raw = m.encode();
+        let got = Manifest::decode(&raw).unwrap();
+        assert!(!got.writable);
+        let writable = true;
+        assert_eq!(Manifest { writable, ..got }, m);
+
+        // Another version of the section: its content is not looked at.
+        let other = |tag, p: &[u8]| match tag {
+            TAG_MORE_ROOTS => Some(b"\x02\0?".to_vec()),
+            _ => Some(p.to_vec()),
+        };
+        let got = Manifest::decode(&map_sections(&raw, other)).unwrap();
+        assert!(!got.writable && got.roots.more.is_empty());
+
+        for ids in [&[tree::SNAPS][..], &[0], &[6, 5], &[5, 5]] {
+            let e = Manifest::decode(&with_more(ids).encode()).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{ids:?}");
+        }
+        for by in [-1, 1] {
+            let resize = |tag, p: &[u8]| {
+                let mut p = p.to_vec();
+                if tag == TAG_MORE_ROOTS {
+                    p.resize(p.len().saturating_add_signed(by), 0);
+                }
+                Some(p)
+            };
+            let e = Manifest::decode(&map_sections(&raw, resize)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{by} bytes");
         }
     }
 

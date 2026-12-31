@@ -360,10 +360,17 @@ number (2), a length (4) and its content.
 | 12 | retired | objects that a compacted copy replaced, since when | read-only |
 | 13 | compacted | size of each compacted copy | read-only |
 | 14 | housekeeping | earlier epochs that may have left uploads behind | read-only |
+| 15 | more roots | trees beyond the first four: version of the section (2) = 1, count (4), then for each, ascending by number, the number of the tree (2) and its root as in section 3: block (8), generation (4), entries (8), nodes (8) | read-only |
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
-Sections 5 and 8 to 13 are left out while they are empty.
+Sections 5, 8 to 13 and 15 are left out while they are empty.
+
+Trees 1 to 4 are the inodes, directories, extents and snapshots, and always in
+section 3. Number 5 is reserved for the blocks that only snapshots use
+([item 5.2](plan-items.md)); no build writes section 15 yet. A volume with a tree
+that a build does not know, or with another version of this section, opens
+read-only.
 
 Sections 5, 6 and 11 to 13 get longer with the number of segments, and every
 commit writes them all again. The paged segment table

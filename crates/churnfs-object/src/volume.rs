@@ -22,13 +22,15 @@ use std::time::{Duration, Instant, SystemTime};
 use churnfs_core::engine::{Fs, FsError};
 use churnfs_core::space::BumpSpace;
 use churnfs_core::store::StoreError;
-use churnfs_core::volume::{RootState, SinkError, VolumeSink, VolumeState};
+use churnfs_core::volume::{
+    tree, RootState, SinkError, VolumeCommit, VolumeMeta, VolumeSink, VolumeState,
+};
 
 use crate::bucket::{CreateError, ETag};
 use crate::caslog::EntryTag;
 use crate::gc::{self, Candidate, GcPolicy, Step};
 use crate::keys::VolumeKeys;
-use crate::manifest::{CommitError, Manifest, ManifestLog, OldEpoch, TreeRoot};
+use crate::manifest::{CommitError, Manifest, ManifestLog, OldEpoch, Roots, TreeRoot};
 use crate::segment::SegmentDevice;
 use crate::Bucket;
 
@@ -69,54 +71,132 @@ fn from_root(r: &RootState) -> TreeRoot {
 
 /// The engine's view of a manifest.
 pub fn state_from_manifest(m: &Manifest) -> io::Result<VolumeState> {
+    let mut roots = vec![
+        (tree::INODES, to_root(&m.roots.inodes)),
+        (tree::DIRS, to_root(&m.roots.dirs)),
+        (tree::EXTENTS, to_root(&m.roots.extents)),
+        (tree::SNAPS, to_root(&m.roots.snaps)),
+    ];
+    roots.extend(m.roots.more.iter().map(|(id, r)| (*id, to_root(r))));
     Ok(VolumeState {
-        generation: m.generation,
-        uuid: m.uuid,
-        roots: [
-            to_root(&m.roots.inodes),
-            to_root(&m.roots.dirs),
-            to_root(&m.roots.extents),
-            to_root(&m.roots.snaps),
-        ],
-        next_inode: m.next_inode,
-        next_snap: m.next_snap,
+        meta: VolumeMeta {
+            generation: m.generation,
+            uuid: m.uuid,
+            roots,
+            next_inode: m.next_inode,
+            next_snap: m.next_snap,
+            deferred_free: m.deferred_free.clone(),
+            ts_high_water_secs: m.ts_high_water_ns.div_ceil(NS_PER_SEC),
+            change_counter: m.change_counter,
+            quota_usage: m.quota_usage.clone(),
+        },
         space: BumpSpace::restore(
             m.segment_blocks as u64,
             m.logical_size_blocks,
             m.next_block,
             &m.seg_live,
         )?,
-        deferred_free: m.deferred_free.clone(),
-        ts_high_water_secs: m.ts_high_water_ns.div_ceil(NS_PER_SEC),
-        change_counter: m.change_counter,
-        quota_usage: m.quota_usage.clone(),
     })
 }
 
-/// The manifest committing `st` on top of `base` (the previous
+fn roots_of(meta: &VolumeMeta) -> io::Result<Roots> {
+    let root = |id| {
+        let r = meta.root(id).map(from_root);
+        r.ok_or_else(|| contradiction(format!("no root of tree {id}")))
+    };
+    let more = meta.roots.iter().filter(|r| r.0 > tree::SNAPS);
+    Ok(Roots {
+        inodes: root(tree::INODES)?,
+        dirs: root(tree::DIRS)?,
+        extents: root(tree::EXTENTS)?,
+        snaps: root(tree::SNAPS)?,
+        more: more.map(|(id, r)| (*id, from_root(r))).collect(),
+    })
+}
+
+/// A commit that does not fit the manifest before it: a bug. It must not
+/// reach the log, where it would lose blocks or free live ones.
+fn contradiction(what: String) -> io::Error {
+    let what = format!("the commit contradicts the last manifest: {what}");
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+/// Bring the live counts of `m`, still the last manifest, up to `c`.
+fn change_live(m: &mut Manifest, c: &VolumeCommit) -> io::Result<()> {
+    let bad = |what| Err(contradiction(what));
+    let sb = m.segment_blocks as u64;
+    let end = c.totals.next_block;
+    let live = &mut m.seg_live;
+    for a in &c.delta.added {
+        // No block of it can have been there, or the count would grow.
+        let from = a.segno.saturating_mul(sb);
+        let known = live.last().is_some_and(|l| l.0 >= a.segno);
+        if known || from < m.next_block {
+            return bad(format!("segment {} is not new", a.segno));
+        }
+        if a.held == 0 || a.held as u64 > sb || from.saturating_add(a.held as u64) > end {
+            return bad(format!("segment {} with {} blocks", a.segno, a.held));
+        }
+        live.push((a.segno, a.held));
+    }
+    let mut last = 0;
+    for r in &c.delta.freed {
+        if r.start < last || r.start >= r.end || r.end > end {
+            return bad(format!("freed blocks {r:?} out of order"));
+        }
+        last = r.end;
+        for segno in r.start / sb..r.end.div_ceil(sb) {
+            let n = r.end.min((segno + 1) * sb) - r.start.max(segno * sb);
+            let l = live.binary_search_by_key(&segno, |l| l.0);
+            match l.map(|i| &mut live[i].1) {
+                Ok(l) if *l as u64 >= n => *l -= n as u32,
+                _ => {
+                    return bad(format!(
+                        "{n} blocks freed in segment {segno}, which has less"
+                    ))
+                }
+            }
+        }
+    }
+    live.retain(|l| l.1 > 0);
+    let sum: u64 = live.iter().map(|l| l.1 as u64).sum();
+    if sum != c.totals.in_use {
+        return bad(format!("{sum} live blocks, {} in use", c.totals.in_use));
+    }
+    Ok(())
+}
+
+/// The manifest committing `c` on top of `base` (the previous
 /// manifest, or the genesis template): identity, ownership and segment
-/// map come from `base`, everything the engine owns from `st`.
-pub fn manifest_from_state(base: &Manifest, st: &VolumeState) -> Manifest {
+/// map come from `base`, everything the engine owns from `c`. The live
+/// counts are those of `base` with the change in `c`, so it fails if `c` is
+/// not the commit right after `base`.
+pub fn manifest_from_state(base: &Manifest, c: &VolumeCommit) -> io::Result<Manifest> {
+    // The template has the generation of the manifest that it becomes.
+    let template = base.generation == 1 && base.next_block == 0;
+    let follows = base.generation + u64::from(!template);
+    let meta = &c.meta;
+    if meta.generation != follows {
+        let (g, b) = (meta.generation, base.generation);
+        return Err(contradiction(format!("generation {g} after {b}")));
+    }
     let mut m = base.clone();
-    m.generation = st.generation;
+    change_live(&mut m, c)?;
+    m.roots = roots_of(meta)?;
+    m.generation = meta.generation;
     m.successor = None;
-    m.roots.inodes = from_root(&st.roots[0]);
-    m.roots.dirs = from_root(&st.roots[1]);
-    m.roots.extents = from_root(&st.roots[2]);
-    m.roots.snaps = from_root(&st.roots[3]);
-    m.next_inode = st.next_inode;
-    m.next_snap = st.next_snap;
-    m.next_block = st.space.next_block();
-    m.seg_live = st.space.seg_live();
-    m.deferred_free = st.deferred_free.clone();
+    m.next_inode = meta.next_inode;
+    m.next_snap = meta.next_snap;
+    m.next_block = c.totals.next_block;
+    m.deferred_free = meta.deferred_free.clone();
     m.ts_high_water_ns = base
         .ts_high_water_ns
-        .max(st.ts_high_water_secs.saturating_mul(NS_PER_SEC));
-    m.change_counter = base.change_counter.max(st.change_counter);
-    m.logical_size_blocks = st.space.logical_size();
-    m.blocks_in_use = st.space.in_use();
-    m.quota_usage = st.quota_usage.clone();
-    m
+        .max(meta.ts_high_water_secs.saturating_mul(NS_PER_SEC));
+    m.change_counter = base.change_counter.max(meta.change_counter);
+    m.logical_size_blocks = c.totals.logical_size;
+    m.blocks_in_use = c.totals.in_use;
+    m.quota_usage = meta.quota_usage.clone();
+    Ok(m)
 }
 
 /// A moment on both clocks: the monotonic one can stand still while the
@@ -222,7 +302,7 @@ pub struct ObjectVolume {
 struct Pending {
     /// Before it was first sent.
     since: Stamp,
-    state: VolumeState,
+    commit: VolumeCommit,
     manifest: Manifest,
     /// Its ETag, once it was found in the log.
     etag: Mutex<Option<ETag>>,
@@ -1125,10 +1205,10 @@ impl ObjectVolume {
         self.schedule_deletes(&self.head().manifest.gc_intent.keys);
     }
 
-    /// Build the manifest that commits `st`. It depends on the time and
+    /// Build the manifest that commits `c`. It depends on the time and
     /// on what the background threads did meanwhile, so it is built once
     /// per commit.
-    fn plan(&self, st: &VolumeState) -> io::Result<Pending> {
+    fn plan(&self, c: &VolumeCommit) -> io::Result<Pending> {
         let handoff = self.own.handoff.lock().unwrap().clone();
         let policy = self.gc_policy();
         let now = gc::now_secs();
@@ -1151,12 +1231,12 @@ impl ObjectVolume {
         } else {
             None
         };
+        let mut next = manifest_from_state(last, c)?;
         // In this order: a compaction queues its copies before it drops its
         // pin, so either the pin or the queue shows them.
         let walking = *self.gc.self_pin.lock().unwrap();
         let compactions = std::mem::take(&mut *self.gc.compactions.lock().unwrap());
         // Nothing may fail from here on, or the copies would be forgotten.
-        let mut next = manifest_from_state(last, st);
         next.successor = handoff.clone();
         // A copy of a lower generation is in this manifest: a compaction
         // that begins later walks `last` or a newer generation.
@@ -1212,7 +1292,7 @@ impl ObjectVolume {
         }
         Ok(Pending {
             since: Stamp::now(),
-            state: st.clone(),
+            commit: c.clone(),
             manifest: next,
             etag: Mutex::new(None),
             abandoned,
@@ -1236,8 +1316,8 @@ impl VolumeSink for Sink {
         self.0.dev.seal_below(boundary)
     }
 
-    fn commit(&self, st: &VolumeState) -> Result<(), SinkError> {
-        let res = self.commit_state(st);
+    fn commit(&self, c: &VolumeCommit) -> Result<(), SinkError> {
+        let res = self.commit_state(c);
         let gc = &self.0.gc;
         let n = match res {
             Ok(()) => &gc.commits,
@@ -1291,7 +1371,7 @@ impl VolumeSink for Sink {
 }
 
 impl Sink {
-    fn commit_state(&self, st: &VolumeState) -> Result<(), SinkError> {
+    fn commit_state(&self, c: &VolumeCommit) -> Result<(), SinkError> {
         let me = &self.0;
         let _one = me.committing.lock().unwrap();
         if me.handed_off() {
@@ -1299,7 +1379,7 @@ impl Sink {
             return Err(SinkError::Fenced);
         }
         let p = match me.pending() {
-            Some(p) if p.state == *st => p,
+            Some(p) if p.commit == *c => p,
             // The engine retries a failed commit as it was staged.
             Some(_) => {
                 return Err(SinkError::Io(io::Error::other(
@@ -1307,7 +1387,7 @@ impl Sink {
                 )))
             }
             None => {
-                let p = Arc::new(me.plan(st).map_err(SinkError::Io)?);
+                let p = Arc::new(me.plan(c).map_err(SinkError::Io)?);
                 *me.pending.lock().unwrap() = Some(Arc::clone(&p));
                 p
             }
@@ -1517,6 +1597,11 @@ pub fn open_volume_as(
         // `g + 1` was taken, and may be trimmed by now.
         return Err(FsError::Fenced);
     }
+    // Said clearly, and before the volume is taken from its owner.
+    if !head.writable && gen.is_none_or(|g| g == head.generation) {
+        let what = "the manifest has sections or trees that this build does not know";
+        return Err(FsError::IncompatibleFeature(what.into()));
+    }
     // With the ETag the first check of the log need not read the manifest.
     let (m, etag) = match gen {
         None => log.take_over_tagged(node_id, session),
@@ -1668,6 +1753,7 @@ mod tests {
     use super::*;
     use crate::MemObjectStore;
     use churnfs_core::engine::ROOT_INO;
+    use churnfs_core::space::{AddedSegment, SpaceDelta, SpaceTotals};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1767,6 +1853,168 @@ mod tests {
         let name = format!("f{i}");
         fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0)?;
         fs.commit()
+    }
+
+    /// Segments 0 (4 blocks live), 2 (512) and 3 (10), and a commit that adds
+    /// segment 5 and frees blocks of 2, 3 and 5.
+    fn base_and_commit() -> (Manifest, VolumeCommit) {
+        let mut m = Manifest::genesis("v", "n", [1; 16], 1 << 20);
+        m.generation = 7;
+        m.next_block = 4 * 512;
+        m.seg_live = vec![(0, 4), (2, 512), (3, 10)];
+        m.blocks_in_use = 526;
+        let mut meta = state_from_manifest(&m).unwrap().meta;
+        meta.generation = 8;
+        let c = VolumeCommit {
+            meta,
+            totals: SpaceTotals {
+                next_block: 6 * 512,
+                in_use: 526 + 20 - 12 - 2,
+                logical_size: 1 << 20,
+            },
+            delta: SpaceDelta {
+                added: vec![AddedSegment { segno: 5, held: 20 }],
+                freed: vec![3 * 512 - 2..3 * 512 + 10, 5 * 512 + 1..5 * 512 + 3],
+            },
+        };
+        (m, c)
+    }
+
+    #[test]
+    fn a_manifest_is_the_last_one_and_the_change() {
+        let (base, mut c) = base_and_commit();
+        let dead = TreeRoot {
+            block: 9,
+            ..TreeRoot::default()
+        };
+        c.meta.roots.push((tree::DEAD, to_root(&dead)));
+        let m = manifest_from_state(&base, &c).unwrap();
+        assert_eq!(m.seg_live, [(0, 4), (2, 510), (5, 18)]);
+        assert_eq!(
+            (m.generation, m.next_block, m.blocks_in_use),
+            (8, 3072, 532)
+        );
+        assert_eq!(m.roots.more, [(tree::DEAD, dead)]);
+        assert_eq!(state_from_manifest(&m).unwrap().meta, c.meta);
+    }
+
+    #[test]
+    fn a_commit_that_contradicts_the_last_manifest_is_refused() {
+        type Spoil = fn(&mut VolumeCommit);
+        let add = |c: &mut VolumeCommit, segno, held| {
+            c.delta.added.push(AddedSegment { segno, held });
+            c.totals.in_use += held as u64;
+            c.totals.next_block = 7 * 512;
+        };
+        let (base, good) = base_and_commit();
+        let check = |what: &str, c: &VolumeCommit| {
+            let e = manifest_from_state(&base, c).expect_err(what);
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{what}: {e}");
+        };
+        for (segno, held) in [(5, 1), (4, 1), (3, 1), (1, 1), (6, 0), (6, 513), (7, 1)] {
+            let mut c = good.clone();
+            add(&mut c, segno, held);
+            check(&format!("segment {segno} with {held}"), &c);
+        }
+        let mut c = good.clone();
+        add(&mut c, 6, 512);
+        manifest_from_state(&base, &c).unwrap();
+
+        let cases: [(&str, Spoil); 10] = [
+            ("generation left out", |c| c.meta.generation = 9),
+            ("same generation", |c| c.meta.generation = 7),
+            ("in use", |c| c.totals.in_use += 1),
+            ("a lost free", |c| c.delta.freed.truncate(1)),
+            ("a free twice", |c| c.delta.freed.push(2561..2562)),
+            ("a free too many", |c| {
+                c.delta.freed.insert(0, 0..5);
+                c.totals.in_use -= 5;
+            }),
+            ("a free in an empty segment", |c| {
+                c.delta.freed.insert(0, 600..601);
+                c.totals.in_use -= 1;
+            }),
+            ("a free past the end", |c| c.delta.freed.push(3072..3073)),
+            ("an empty range", |c| c.delta.freed.push(2600..2600)),
+            ("no snapshot tree", |c| c.meta.roots.truncate(3)),
+        ];
+        for (what, spoil) in cases {
+            let mut c = good.clone();
+            spoil(&mut c);
+            check(what, &c);
+        }
+        // Generation 1 is made from a template with the same number.
+        let genesis = Manifest::genesis("v", "n", [1; 16], 1 << 20);
+        let mut c = good.clone();
+        c.delta.freed.clear();
+        c.totals.in_use = 20;
+        check("generation 8 of a new volume", &c);
+        c.meta.generation = 1;
+        manifest_from_state(&genesis, &c).unwrap();
+    }
+
+    /// Such a commit is refused each time, and nothing is lost by it: not
+    /// even the copies of a compaction that wait for the next one.
+    #[test]
+    fn a_refused_commit_forgets_no_copy() {
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let (mut fs, v) = create_volume(store, "r", "v", "n", 1 << 20).unwrap();
+        change(&mut fs, 0).unwrap();
+        let copy = Compaction {
+            segno: 0,
+            old_key: "old".into(),
+            key: "new".into(),
+            blocks: 1,
+        };
+        v.gc.compactions.lock().unwrap().push(copy);
+        fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        let p = fs.prepare_sync().unwrap().unwrap();
+        let mut c = p.volume_commit().unwrap().clone();
+        c.totals.in_use += 1;
+        let before = v.last_manifest();
+        for _ in 0..2 {
+            let r = Sink(Arc::clone(&v)).commit(&c);
+            assert!(matches!(r, Err(SinkError::Io(_))), "{r:?}");
+            assert_eq!(v.gc.compactions.lock().unwrap().len(), 1);
+            assert!(v.gc.abandoned.lock().unwrap().is_empty());
+        }
+        assert_eq!(v.last_manifest(), before);
+        // The right one goes through.
+        fs.write_sync(&p).unwrap();
+        assert!(fs.finish_sync(p).unwrap());
+        assert_eq!(v.last_manifest().generation, before.generation + 1);
+        assert!(v.gc.compactions.lock().unwrap().is_empty());
+    }
+
+    /// A tree that this build does not know, as a later one may add it: the
+    /// volume can be read, and is not taken from its owner to write to it.
+    #[test]
+    fn a_volume_with_an_unknown_tree_is_read_only() {
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let (mut fs, v) = create_volume(store.clone(), "r", "v", "n", 4096).unwrap();
+        change(&mut fs, 0).unwrap();
+        let last = v.last_manifest();
+        let mut next = last.next();
+        next.roots.more = vec![(tree::DEAD, last.roots.snaps)];
+        v.log.commit(&last, &next).unwrap();
+
+        let (ro, m) = open_volume_read_only(store.clone(), "r", "v", None).unwrap();
+        assert_eq!(m.roots.more, next.roots.more);
+        assert!(ro.lookup(ROOT_INO, b"f0").unwrap().is_some());
+        ro.check().unwrap();
+        let gen = next.generation;
+        for r in [
+            open_volume(store.clone(), "r", "v", "m"),
+            open_volume_at(store.clone(), "r", "v", "m", gen),
+        ] {
+            assert!(matches!(r, Err(FsError::IncompatibleFeature(_))));
+        }
+        assert_eq!(v.log.head(0).unwrap().unwrap().generation, gen);
+        // The engine itself refuses too.
+        let state = state_from_manifest(&m).unwrap();
+        let sink = Some(Arc::new(Sink(Arc::clone(&v))) as Arc<dyn VolumeSink>);
+        let r = Fs::open_volume(v.dev.clone(), sink, &state);
+        assert!(matches!(r, Err(FsError::IncompatibleFeature(_))));
     }
 
     #[test]

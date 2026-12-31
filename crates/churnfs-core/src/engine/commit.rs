@@ -12,7 +12,9 @@ use crate::health::patiently;
 use crate::store::{Shared, StoreError};
 use crate::superblock::{self, Superblock};
 use crate::txg::TxgCoord;
-use crate::volume::{SinkError, VolumeSink, CHANGE_STEP};
+use crate::volume::{
+    tree, RootState, SinkError, VolumeCommit, VolumeMeta, VolumeSink, CHANGE_STEP,
+};
 use crate::BLOCK_SIZE;
 
 impl Fs {
@@ -113,69 +115,88 @@ impl Fs {
         sink.wants_commit(deferred_pending)
     }
 
-    /// Close the current segment and capture the state that commit
-    /// `generation` persists: the flushed roots, the space map and the
-    /// deferred-free queues, all as of this instant. Called right after a
-    /// flush.
-    fn stage_volume(&self, generation: u64) -> Result<crate::volume::VolumeState, FsError> {
-        let root = |id: NodeId, len: usize, live: usize| crate::volume::RootState {
-            block: id.idx,
-            gen: id.gen,
-            len: len as u64,
-            live_nodes: live as u64,
+    /// Close the current segment and capture what commit `generation`
+    /// persists: the flushed roots, the deferred-free queues and the change
+    /// of the space map, all as of this instant. Called right after a flush,
+    /// with the inflight lock held. After an error the change is still in
+    /// the allocator, for the next try. After Ok it is only in the result,
+    /// which must be put in flight.
+    fn stage_volume(&self, generation: u64) -> Result<VolumeCommit, FsError> {
+        let root = |id, node: NodeId, len: usize, live: usize| {
+            let root = RootState {
+                block: node.idx,
+                gen: node.gen,
+                len: len as u64,
+                live_nodes: live as u64,
+            };
+            (id, root)
         };
-        let roots = [
+        let roots = vec![
             root(
+                tree::INODES,
                 self.inodes.root_id(),
                 self.inodes.len(),
                 self.inodes.store_handle().live(),
             ),
             root(
+                tree::DIRS,
                 self.dirs.root_id(),
                 self.dirs.len(),
                 self.dirs.store_handle().live(),
             ),
             root(
+                tree::EXTENTS,
                 self.extents.root_id(),
                 self.extents.len(),
                 self.extents.store_handle().live(),
             ),
             root(
+                tree::SNAPS,
                 self.snaps.root_id(),
                 self.snaps.len(),
                 self.snaps.store_handle().live(),
             ),
         ];
-        let (boundary, space, deferred) = {
-            let mut sh = self.shared.lock().unwrap();
-            self.volume_released
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            let deferred = sh.pending_free.clone();
-            let bump = sh
-                .space
-                .bump_mut()
-                .ok_or_else(|| FsError::Invalid("not an object volume".into()))?;
-            let boundary = bump.seal();
-            (boundary, bump.clone(), deferred)
-        };
+        let boundary = self
+            .shared
+            .lock()
+            .unwrap()
+            .space
+            .bump_mut()
+            .ok_or_else(|| FsError::Invalid("not an object volume".into()))?
+            .seal();
         self.volume
             .as_ref()
             .expect("stage_volume on an Fs without a volume sink")
             .seal_below(boundary)?;
+        check_fault(&self.shared, FaultPoint::AfterBitmap)?;
+        // Nothing can fail after this. Nor did the allocator change since
+        // the seal: that needs `&mut Fs`.
+        let (totals, delta, deferred) = {
+            let mut sh = self.shared.lock().unwrap();
+            self.volume_released
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            let deferred = sh.pending_free.clone();
+            let bump = sh.space.bump_mut().expect("sealed above");
+            (bump.totals(), bump.take_delta(), deferred)
+        };
         let mut quota_usage: Vec<(u32, u64)> =
             self.quota_usage.iter().map(|(&u, &b)| (u, b)).collect();
         quota_usage.sort_unstable();
-        Ok(crate::volume::VolumeState {
-            generation,
-            uuid: self.sb.uuid,
-            roots,
-            next_inode: self.next_inode,
-            next_snap: self.next_snap,
-            space,
-            deferred_free: deferred,
-            ts_high_water_secs: self.timestamp_high_water(),
-            change_counter: self.change_counter(),
-            quota_usage,
+        Ok(VolumeCommit {
+            meta: VolumeMeta {
+                generation,
+                uuid: self.sb.uuid,
+                roots,
+                next_inode: self.next_inode,
+                next_snap: self.next_snap,
+                deferred_free: deferred,
+                ts_high_water_secs: self.timestamp_high_water(),
+                change_counter: self.change_counter(),
+                quota_usage,
+            },
+            totals,
+            delta,
         })
     }
 
@@ -737,10 +758,10 @@ impl Fs {
         new_sb.live_snaps = self.snaps.store_handle().live() as u64;
         new_sb.has_live_counts = true;
         let mut quota_usage = std::collections::HashMap::new();
-        let volume_state = if self.volume.is_some() {
-            let st = self.stage_volume(new_sb.generation)?;
-            new_sb.free_blocks = st.space.free_count();
-            Some(st)
+        let volume_commit = if self.volume.is_some() {
+            let c = self.stage_volume(new_sb.generation)?;
+            new_sb.free_blocks = c.totals.free_count();
+            Some(c)
         } else {
             // #6: the exact free count of the written area. Unlike the
             // in-memory counter it accounts for deferred-free bits cleared
@@ -748,15 +769,16 @@ impl Fs {
             let (_, written_free) = self.persist_bitmap()?;
             new_sb.free_blocks = written_free;
             quota_usage.clone_from(&self.quota_usage);
+            check_fault(&self.shared, FaultPoint::AfterBitmap)?;
             None
         };
-        check_fault(&self.shared, FaultPoint::AfterBitmap)?;
-        // Nothing can fail after this.
+        // Nothing can fail after this, or the change in `volume_commit`
+        // would be lost.
         Ok(Some(PreparedCommit {
             new_sb,
             slot: 1 - self.active_slot,
             txg: self.txg.close(),
-            volume_state,
+            volume_commit,
             quota_usage,
             freed,
             dirty_bytes,
@@ -867,9 +889,9 @@ impl Fs {
             let later = sh.pending_free[0].split_off(prepared.freed);
             sh.pending_free[1] = std::mem::replace(&mut sh.pending_free[0], later);
         }
-        if let Some(st) = &prepared.volume_state {
+        if let Some(c) = &prepared.volume_commit {
             // More values may have been issued since it was staged.
-            self.change_landed = st.change_counter;
+            self.change_landed = c.meta.change_counter;
         }
         self.active_slot = prepared.slot;
         self.sb = prepared.new_sb.clone();
@@ -1199,8 +1221,9 @@ impl CommitParts {
 /// [`Fs::commit_handle`].
 ///
 /// What they change meanwhile cannot get into the commit: staging copied
-/// the state, sealed the segments that `sync` uploads and froze the tree
-/// nodes in them. New data goes to new blocks above the seal.
+/// the state, took the change of the space map, sealed the segments that
+/// `sync` uploads and froze the tree nodes in them. New data goes to new
+/// blocks above the seal.
 pub struct CommitHandle {
     parts: Arc<CommitParts>,
     prepared: Arc<PreparedCommit>,
@@ -1233,11 +1256,11 @@ impl CommitHandle {
         // point.
         self.dev.sync()?;
         check_fault(&self.shared, FaultPoint::AfterSync)?;
-        let st = prepared
-            .volume_state
+        let c = prepared
+            .volume_commit
             .as_ref()
             .expect("object volume commit without staged state");
-        match self.sink.commit(st) {
+        match self.sink.commit(c) {
             Ok(()) => {}
             Err(SinkError::Fenced) => {
                 parts.volume_fenced.store(true, SeqCst);

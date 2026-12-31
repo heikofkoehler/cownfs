@@ -168,6 +168,8 @@ From 3.14: the manifest records for each older epoch the last generation it comm
 
 From 3.16: `Stamp::n` must go on after the pages of a failed try of the same generation, or two pages get one name. `PageSource::pages` should fetch side by side: a commit that merges reads about as many pages as it writes, 10 to 20 for a small one.
 
+From 3.30: a commit has what `TableRoot::record` takes. Each entry of `added` is a `Change::Add` with `Live::first(held)` and the epoch of the owner, each range of `freed` a `Change::Free`, in this order. The test `commit_delta.rs` does so. `change_live` in object/volume.rs is what the table replaces; the counts in `BumpSpace` go too, and with them the check there for a segment without live blocks.
+
 ### 3.18 Paged segment table (3 of 3): dead segments, freed blocks and batch deletes (M)
 
 Deleting 1 TiB would otherwise upload hundreds of GB of manifests.
@@ -439,6 +441,8 @@ core/engine/{snapshots,files}.rs. Object volumes only: block numbers are never r
 Deletion cost follows what changed, not the volume.
 
 core/engine/snapshots.rs. A tree keyed by snapshot and block range, in the root that 3.30 reserved, so no object-crate file changes. A block freed by the live tree goes on the list of the newest snapshot. Deleting a snapshot goes through its own list only: it frees blocks born after the previous snapshot and hands the rest to the **previous** one, not the next, in batches across commits, resumed after a crash. Model test against full reachability. Is V3.2, **F**. The neighbour must match where freed blocks are filed; the other choice frees blocks that a snapshot needs. The model test must fail on it.
+
+From 3.30: the root is tree 5, `tree::DEAD` in core/volume.rs. Adding it to `TREES` makes a build maintain it, and such a volume is read-only for every older build. The engine must open a volume that has no such root yet.
 
 ### 5.3 Snapshots (3 of 3): same rule for tree nodes; constant-time open (M)
 
