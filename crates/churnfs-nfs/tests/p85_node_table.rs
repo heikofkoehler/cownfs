@@ -21,8 +21,8 @@ use churnfs_nfs::server::Shared;
 use churnfs_object::liveness::Heartbeat;
 use churnfs_object::namespace::{ControlLog, Junction, NamespaceLog};
 use churnfs_object::{
-    create_volume, open_volume, Bucket, CreateError, ETag, Fetched, LivenessPolicy, MemObjectStore,
-    ObjectMeta, ReplaceError,
+    create_volume, open_volume, Bucket, CreateError, ETag, FaultBucket, Fetched, LivenessPolicy,
+    MemObjectStore, ObjectMeta, ReplaceError,
 };
 use common::{NfsClient, Ops, Reply};
 
@@ -126,10 +126,20 @@ fn policy(stale_after: Duration) -> LivenessPolicy {
 impl Node {
     fn start(store: &Arc<MemObjectStore>, name: &str, stale_after: Duration) -> Node {
         let gate = Gate::new(store);
+        Self::start_on(gate.clone(), gate, name, stale_after)
+    }
+
+    /// `bucket` is the node's store and leads through `gate`.
+    fn start_on(
+        bucket: Arc<dyn Bucket>,
+        gate: Arc<Gate>,
+        name: &str,
+        stale_after: Duration,
+    ) -> Node {
         let events = Arc::new(Mutex::new(Vec::new()));
         let ev = Arc::clone(&events);
         let cfg = ClusterConfig {
-            bucket: gate.clone(),
+            bucket,
             liveness_bucket: None,
             root: ROOT.into(),
             node: name.into(),
@@ -513,4 +523,55 @@ fn a_new_controller_keeps_the_referrals() {
     drop((c, c2));
     n2.stop();
     n3.stop();
+}
+
+/// Nobody reaches the store for longer than a node may be silent. When it is
+/// back the controller may read the old heartbeats before their nodes have
+/// beaten again. It must not take them for dead and move their volumes.
+#[test]
+fn an_outage_moves_no_volume() {
+    let store = Arc::new(MemObjectStore::new());
+    add_volume(&store, "a");
+    add_volume(&store, "b");
+    let stale_after = Duration::from_secs(1);
+    let (mut nodes, mut stores) = (Vec::new(), Vec::new());
+    for name in ["n1", "n2", "n3"] {
+        let gate = Gate::new(&store);
+        let faults = Arc::new(FaultBucket::new(gate.clone()));
+        nodes.push(Node::start_on(faults.clone(), gate, name, stale_after));
+        stores.push(faults);
+    }
+    let owners = || {
+        let owned = nodes.iter().map(|n| n.agent.owned_volume());
+        owned.collect::<Vec<_>>()
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let run = |n: &Node| {
+        let (agent, stop) = (Arc::clone(&n.agent), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            while !stop.load(SeqCst) {
+                // Fails during an outage.
+                let _ = agent.round();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+    let threads: Vec<_> = nodes.iter().map(run).collect();
+    let start = Instant::now();
+    while owners().iter().flatten().count() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(20), "not placed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let before = owners();
+    for _ in 0..4 {
+        stores.iter().for_each(|s| s.set_down(true));
+        std::thread::sleep(Duration::from_millis(1600));
+        stores.iter().for_each(|s| s.set_down(false));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(owners(), before);
+    }
+    assert!(nodes.iter().all(|n| !n.agent.is_done()));
+    stop.store(true, SeqCst);
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    nodes.into_iter().for_each(Node::stop);
 }

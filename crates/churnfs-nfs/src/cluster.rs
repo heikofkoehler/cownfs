@@ -53,8 +53,8 @@ pub struct ClusterConfig {
     pub gc: Option<GcPolicy>,
     /// Grace period after taking a volume over (RFC 7530 §8.4).
     pub grace: Duration,
-    /// How clients reach a node, by node id (for `fs_locations`). Only the
-    /// controller asks.
+    /// How clients reach a node, by node id (for `fs_locations`), empty if
+    /// that is not known now. Only the controller asks.
     pub address_of: AddressOf,
 }
 

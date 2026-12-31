@@ -969,14 +969,19 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     });
     // Clients reach a node by its address on the clients' network; the
     // node id resolves to it here (fs_locations carries no port: 2049).
+    // Empty if it does not resolve now.
     let address_of = Arc::new(|n: &str| {
         use std::net::ToSocketAddrs;
-        (n, 2049)
+        let found: Vec<_> = (n, 2049)
             .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.find(|s| s.is_ipv4()))
+            .map(Iterator::collect)
+            .unwrap_or_default();
+        found
+            .iter()
+            .find(|s| s.is_ipv4())
+            .or(found.first())
             .map(|s| s.ip().to_string())
-            .unwrap_or_else(|| n.to_string())
+            .unwrap_or_default()
     });
     let cfg = churnfs_nfs::cluster::ClusterConfig {
         bucket,

@@ -652,41 +652,58 @@ pub fn place(
     out
 }
 
-/// A heartbeat being watched. A node is judged as a taker judges an owner:
-/// it is dead once its heartbeat has not changed for `T + margin` on our
-/// clock, or once it stopped cleanly.
+/// A heartbeat being watched. A node is dead once its heartbeat has not
+/// changed for `T + margin` on our clock, or once it stopped cleanly.
+///
+/// Only time in which the heartbeat could be read counts. While the store is
+/// down for everybody no node can beat, and the first read after that finds
+/// what was there before: every node gets the full `T + margin` again. This
+/// is only the controller's view. It can make a decision late; a taker judges
+/// the owner by itself (see [`crate::liveness`]).
 struct Beat {
     /// None: no read has succeeded yet.
     raw: Option<Vec<u8>>,
-    /// When `raw` was first seen.
-    since: Instant,
-    /// When the last read that succeeded was sent. A read that fails changes
-    /// nothing here, so trouble with the store makes nobody dead.
-    asked: Instant,
+    /// For how long `raw` has been seen unchanged, up to `until`.
+    silent: Duration,
+    until: Instant,
+    /// `silent` began again after a time without reads. Not a second time for
+    /// the same `raw`: where rounds are always slow, a dead node must be found
+    /// too.
+    excused: bool,
     /// The node is known to have been alive lately. See [`Controller::scan`].
     sure: bool,
 }
 
 impl Beat {
     fn new(sure: bool) -> Self {
-        let now = Instant::now();
         Self {
             raw: None,
-            since: now,
-            asked: now,
+            silent: Duration::ZERO,
+            until: Instant::now(),
+            excused: false,
             sure,
         }
     }
 
-    /// A read sent at `asked` returned `raw`.
-    fn saw(&mut self, raw: Vec<u8>, asked: Instant) {
+    /// A read sent at `asked` returned `raw`. Nodes beat once per `interval`.
+    fn saw(&mut self, raw: Vec<u8>, asked: Instant, interval: Duration) {
         if self.raw.as_ref() != Some(&raw) {
             // It has beaten while we watched.
             self.sure |= self.raw.is_some();
             self.raw = Some(raw);
-            self.since = Instant::now();
+            self.silent = Duration::ZERO;
+            self.until = Instant::now();
+            self.excused = false;
+            return;
         }
-        self.asked = asked;
+        let gap = asked.saturating_duration_since(self.until);
+        if gap > interval * 3 && !self.excused {
+            self.silent = Duration::ZERO;
+            self.excused = true;
+        } else {
+            self.silent += gap.min(interval * 2);
+        }
+        self.until = self.until.max(asked);
     }
 
     fn decoded(&self) -> Option<Heartbeat> {
@@ -694,8 +711,7 @@ impl Beat {
     }
 
     fn is_gone(&self, policy: &LivenessPolicy) -> bool {
-        self.asked.saturating_duration_since(self.since) >= policy.takeover_wait()
-            || self.decoded().is_some_and(|h| h.stopped)
+        self.silent >= policy.takeover_wait() || self.decoded().is_some_and(|h| h.stopped)
     }
 }
 
@@ -718,8 +734,21 @@ const RETRY: Duration = Duration::from_secs(60);
 /// After this many manifests that could not be read, a round looks at no more.
 const MAX_FAILURES: usize = 16;
 
-/// How clients reach a node, by node id.
+/// How clients reach a node, by node id. Empty if that is not known at the
+/// moment: never the bare node id then, which clients may not resolve either.
 pub type AddressOf = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// What the controller knows about the address of a live node.
+struct Address {
+    /// The session of the node it was looked up for.
+    session: u64,
+    /// The last usable one that was found for this session.
+    address: Option<String>,
+    /// When to look it up again.
+    due: Instant,
+    /// When a failed look-up was last reported.
+    noted: Option<Instant>,
+}
 
 /// A node's part in choosing and being the controller. Every node runs
 /// [`Controller::round`]; only the controller, or a node replacing one that
@@ -735,8 +764,7 @@ pub struct Controller {
     /// While this node is the controller: every node, by its heartbeat.
     /// None: it has not looked yet.
     nodes: Option<HashMap<String, Beat>>,
-    /// Session, address and when it was looked up.
-    addresses: HashMap<String, (u64, String, Instant)>,
+    addresses: HashMap<String, Address>,
     /// Volumes whose manifest could not be read, and when that was.
     skip: HashMap<String, Instant>,
 }
@@ -828,7 +856,7 @@ impl Controller {
         let asked = Instant::now();
         match read_heartbeat(self.bucket.as_ref(), &self.root, boss) {
             Ok(Some(raw)) => {
-                beat.saw(raw, asked);
+                beat.saw(raw, asked, self.policy.interval);
                 beat.is_gone(&self.policy)
             }
             Ok(None) => true,
@@ -885,7 +913,7 @@ impl Controller {
                 .remove(node)
                 .unwrap_or_else(|| Beat::new(vouched(node)));
             match read {
-                Ok(Some(raw)) => beat.saw(raw, asked),
+                Ok(Some(raw)) => beat.saw(raw, asked, self.policy.interval),
                 Ok(None) => continue,
                 Err(e) => failed.push(format!("{node}: {e}")),
             }
@@ -911,32 +939,65 @@ impl Controller {
     }
 
     /// The table of nodes for `live`. Looks up the addresses of new nodes
-    /// and those that are due again.
+    /// and those that are due again. A node without a usable address is left
+    /// out, so that clients wait: a referral that leads nowhere would be an
+    /// error for the application.
+    ///
+    /// The round waits for the answers. Item 3.15 may take the look-ups out
+    /// of it.
     fn table(&mut self, live: &[LiveNode], note: &mut dyn FnMut(String)) -> Members {
         let due: Vec<&LiveNode> = live
             .iter()
             .filter(|n| {
                 self.addresses
                     .get(&n.node)
-                    .is_none_or(|(session, _, at)| *session != n.session || at.elapsed() >= RETRY)
+                    .is_none_or(|a| a.session != n.session || a.due <= Instant::now())
             })
             .collect();
         // Side by side: a name that does not resolve can take seconds.
-        let found = in_parallel(&due, WIDTH, |n| (self.address_of)(&n.node));
-        for (n, address) in due.into_iter().zip(found) {
-            if !is_address(&address) {
-                note(format!("node {}: no usable address: {address:?}", n.node));
+        let found = in_parallel(&due, WIDTH, |n| {
+            let start = Instant::now();
+            ((self.address_of)(&n.node), start.elapsed())
+        });
+        for (n, (address, took)) in due.into_iter().zip(found) {
+            let last = self.addresses.remove(&n.node);
+            let mut entry = last.filter(|a| a.session == n.session).unwrap_or(Address {
+                session: n.session,
+                address: None,
+                due: Instant::now(),
+                noted: None,
+            });
+            let usable = is_address(&address);
+            if usable {
+                entry.address = Some(address);
+                entry.noted = None;
+            } else if entry.noted.is_none_or(|t| t.elapsed() >= RETRY) {
+                entry.noted = Some(Instant::now());
+                let then = match &entry.address {
+                    Some(last) => format!("{last} stays in use"),
+                    None => "no client is sent there".to_string(),
+                };
+                note(format!(
+                    "node {}: no usable address found: {address:?}; {then}",
+                    n.node
+                ));
             }
-            let entry = (n.session, address, Instant::now());
+            // A new node's name may resolve a moment later, so ask again in
+            // the next round; but a name service that takes long to fail must
+            // not take up most of the time.
+            let wait = match &entry.address {
+                Some(_) => RETRY,
+                None => (took * 10).min(RETRY),
+            };
+            entry.due = Instant::now() + wait;
             self.addresses.insert(n.node.clone(), entry);
         }
         self.addresses
             .retain(|n, _| live.binary_search_by(|l| l.node.cmp(n)).is_ok());
         let member = |n: &LiveNode| {
-            let (_, address, _) = &self.addresses[&n.node];
-            is_address(address).then(|| Member {
+            Some(Member {
                 node: n.node.clone(),
-                address: address.clone(),
+                address: self.addresses[&n.node].address.clone()?,
                 session: n.session,
                 load: n.volumes.len() as u32,
             })
@@ -1276,8 +1337,11 @@ mod tests {
         }
 
         fn side(&self, me: &str) -> Side {
+            self.side_with(me, Arc::new(|n: &str| format!("addr-{n}")))
+        }
+
+        fn side_with(&self, me: &str, address: AddressOf) -> Side {
             let bucket = || Arc::clone(&self.bucket);
-            let address = Arc::new(|n: &str| format!("addr-{n}"));
             Side {
                 c: Controller::new(bucket(), "r", me, self.policy.clone(), address),
                 ctl: ControlLog::new(bucket(), "r").unwrap(),
@@ -1358,10 +1422,16 @@ mod tests {
         assert!(n1.notes.iter().all(|m| m.contains("heartbeats not read")));
         assert!(!n1.notes.is_empty());
 
-        // Now they can, and it has not beaten.
-        w.beat(&["n1", "n3"]);
-        n1.round(&ns);
+        // Now they can, and it does not beat: from here on its time runs.
+        let start = Instant::now();
+        while n1.table().len() == 3 {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+            w.beat(&["n1", "n3"]);
+            n1.round(&ns);
+        }
         assert_eq!(n1.table(), ["n1", "n3"]);
+        assert!(start.elapsed() >= WAIT);
         // A clean stop counts at once, and so does a missing object.
         w.beat(&["n1"]);
         w.write("n3", true, &[]);
@@ -1374,6 +1444,137 @@ mod tests {
         w.bucket.delete("r/cluster/nodes/n2").unwrap();
         n1.round(&ns);
         assert_eq!(n1.table(), ["n1", "n3"]);
+    }
+
+    /// Nobody can reach the store for longer than a node may be silent. The
+    /// first reads after that find what was there before.
+    #[test]
+    fn an_outage_makes_nobody_dead() {
+        let policy = LivenessPolicy {
+            interval: Duration::from_millis(100),
+            ..quick()
+        };
+        let w = World::with_policy(policy);
+        let ns = Namespace::default();
+        w.beat(&["n1", "n2", "n3"]);
+        let (mut n1, mut n2) = (w.side("n1"), w.side("n2"));
+        n1.round(&ns);
+        n2.round(&ns);
+        for _ in 0..3 {
+            w.beat(&["n1", "n2", "n3"]);
+            n1.round(&ns);
+            n2.round(&ns);
+            std::thread::sleep(WAIT * 2);
+            // n1 comes first, before anybody could beat again.
+            n1.round(&ns);
+            assert_eq!(n1.table(), ["n1", "n2", "n3"]);
+            // Nor does the other node replace the controller.
+            assert_eq!(n2.round(&ns).controller, "n1");
+        }
+    }
+
+    /// Where rounds are always slow, each has the look of one after an
+    /// outage. A dead node is found all the same.
+    #[test]
+    fn slow_rounds_find_a_dead_node() {
+        let policy = LivenessPolicy::default();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut beat = Beat::new(true);
+        beat.saw(vec![1], start, policy.interval);
+        beat.until = start;
+        let mut rounds = 0;
+        while !beat.is_gone(&policy) {
+            rounds += 1;
+            assert!(rounds < 10);
+            beat.saw(vec![1], at(rounds * 60), policy.interval);
+        }
+        // One excuse, then two intervals of 2 s for each round.
+        assert_eq!(rounds, 5);
+        beat.saw(vec![2], at(1000), policy.interval);
+        assert!(!beat.is_gone(&policy));
+    }
+
+    type Names = Arc<Mutex<HashMap<String, String>>>;
+
+    /// The controller n1, and the names that resolve.
+    fn resolver(w: &World) -> (Side, Names, Arc<AtomicUsize>) {
+        let names = Names::default();
+        let asked = Arc::new(AtomicUsize::new(0));
+        names.lock().unwrap().insert("n1".into(), "10.0.0.1".into());
+        let (n, a) = (Arc::clone(&names), Arc::clone(&asked));
+        let find = move |node: &str| {
+            a.fetch_add(1, Ordering::SeqCst);
+            n.lock().unwrap().get(node).cloned().unwrap_or_default()
+        };
+        (w.side_with("n1", Arc::new(find)), names, asked)
+    }
+
+    #[test]
+    fn a_name_that_resolves_later() {
+        let w = World::new();
+        let ns = Namespace::default();
+        w.beat(&["n1", "n2"]);
+        let (mut n1, names, asked) = resolver(&w);
+        for _ in 0..3 {
+            n1.round(&ns);
+            assert_eq!(n1.table(), ["n1"], "clients wait for n2");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(n1.notes.len(), 1, "{:?}", n1.notes);
+        assert!(n1.notes[0].starts_with("node n2: no usable address"));
+        names.lock().unwrap().insert("n2".into(), "10.0.0.2".into());
+        n1.round(&ns);
+        assert_eq!(n1.table(), ["n1", "n2"]);
+        // Found, it is not looked up in every round.
+        let before = asked.load(Ordering::SeqCst);
+        n1.round(&ns);
+        assert_eq!(asked.load(Ordering::SeqCst), before);
+    }
+
+    /// The name service fails for a while. An address stays in use for the
+    /// session it was found for, and for no other.
+    #[test]
+    fn an_address_outlives_a_failed_look_up() {
+        let w = World::new();
+        let ns = Namespace::default();
+        w.beat(&["n1", "n2"]);
+        let (mut n1, names, _) = resolver(&w);
+        names.lock().unwrap().insert("n2".into(), "10.0.0.2".into());
+        n1.round(&ns);
+        let expire = |n1: &mut Side| {
+            for a in n1.c.addresses.values_mut() {
+                a.due = Instant::now();
+            }
+        };
+        let gone = names.lock().unwrap().remove("n2").unwrap();
+        for _ in 0..2 {
+            expire(&mut n1);
+            n1.round(&ns);
+            assert_eq!(n1.members.get().unwrap().get("n2").unwrap().address, gone);
+        }
+        assert_eq!(n1.notes.len(), 1, "{:?}", n1.notes);
+        assert!(n1.notes[0].contains("10.0.0.2 stays in use"));
+        // It has moved, and the name works again.
+        names.lock().unwrap().insert("n2".into(), "10.0.0.3".into());
+        expire(&mut n1);
+        n1.round(&ns);
+        let address = |n1: &Side| n1.members.get()?.get("n2").map(|m| m.address.clone());
+        assert_eq!(address(&n1).as_deref(), Some("10.0.0.3"));
+
+        // The node starts again, perhaps elsewhere.
+        names.lock().unwrap().remove("n2");
+        let hb = Heartbeat {
+            node: "n2".into(),
+            incarnation: 8,
+            seq: 1,
+            stopped: false,
+            volumes: Some(Vec::new()),
+        };
+        let key = ClusterKeys::new("r").unwrap().node("n2").unwrap();
+        w.bucket.put(&key, hb.encode()).unwrap();
+        n1.round(&ns);
+        assert_eq!(address(&n1), None);
     }
 
     /// A node that is not the controller reads one heartbeat, and a read
@@ -1391,11 +1592,17 @@ mod tests {
         // Control entry, table of nodes, heartbeat.
         assert_eq!(n2.round(&ns).controller, "n1");
         assert_eq!(w.faults.calls(crate::BucketOp::Get) - gets, 3);
-        std::thread::sleep(WAIT);
-        w.faults
-            .fail_nth(crate::BucketOp::Get, "nodes/n1", 1, crate::Fault::Before);
-        assert_eq!(n2.round(&ns).controller, "n1");
-        let c = n2.round(&ns);
+        let mut c = n2.round(&ns);
+        let start = Instant::now();
+        while c.controller == "n1" {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+            w.faults
+                .fail_nth(crate::BucketOp::Get, "nodes/n1", 1, crate::Fault::Before);
+            assert_eq!(n2.round(&ns).controller, "n1");
+            c = n2.round(&ns);
+        }
+        assert!(start.elapsed() >= WAIT - Duration::from_millis(100));
         assert_eq!(c.controller, "n2");
         // It knows already that n1 is dead.
         assert_eq!(n2.table(), ["n2"]);
