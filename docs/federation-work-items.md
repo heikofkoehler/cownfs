@@ -221,6 +221,16 @@ Each commit copies the live counts of the whole volume, so paging only the uploa
 
 core/{space,volume}.rs, core/engine/commit.rs, and the conversion in object/volume.rs. The engine hands over segments added and blocks freed, not a copy of the space map. A retry compares deltas. Totals are kept apart. The fixed list of four tree roots becomes a versioned list with a reserved entry for the dead-list tree of 5.2. Behaviour stays the same; the old manifest is still written from a full map inside the object crate until 3.17.
 
+### 3.31 Deletes and renames on a full disk change everything or nothing (M)
+
+Correctness. A delete that runs out of space loses blocks for good, and a rename loses the file it was to replace.
+
+core/btree.rs, core/engine/{dirs,files}.rs. Today a delete needs a new tree node for every few dozen blocks of the file. If they run out, REMOVE returns NoSpace, but the name is gone, and what is left of the file has no name: 1,764 blocks of a 24 MB file on a 64 MB image stay in use for good, and check() does not report them. A rename over a large file loses the target and keeps the source name. Wanted: NoSpace means that nothing changed, and on a full disk a delete always gets through after a commit.
+
+Examine first: a range delete in the B-tree. It drops whole inner nodes and copies only the two paths at the boundaries, so a delete of any size needs O(height) new nodes, and also less time (5.11 builds on that). Then the check before the first change that 3.19 gave create, mkdir, link, rmdir and rename also works here. That check counts the worst case from the tree heights; it does not cover the blocks of a replaced file.
+
+Also here, all on a full volume: setxattr empties the file of stored attributes before it writes the new content, and loses them all if that does not fit. A symlink whose target does not fit leaves an empty symlink. Creates use up the reserve that is kept for truncates and deletes, so an rmdir can be refused until something else is deleted. Tests: each operation with 0 to 30 free blocks and with files of 1 to 100,000 extents, on an image and on a volume, with and without a snapshot; check() learns to find inodes without a name.
+
 ## M4. Client state is right, and one node serves many volumes
 
 ### 4.1 Correct errors for unknown operations (S)
