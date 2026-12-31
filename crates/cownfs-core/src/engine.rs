@@ -3762,7 +3762,8 @@ impl Fs {
         }
         let now = self.now();
         inode.atime = attrs.atime.unwrap_or(inode.atime);
-        inode.mtime = attrs.mtime.unwrap_or(now);
+        // Only the content's age; a new size has set it above.
+        inode.mtime = attrs.mtime.unwrap_or(inode.mtime);
         inode.ctime = now;
         self.inodes.insert(ino, inode)?;
         Ok(())

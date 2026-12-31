@@ -441,6 +441,24 @@ fn an_empty_setattr_leaves_the_times_alone() {
     }
 }
 
+/// chmod, chown and a new atime are no change of the content; a new size is.
+#[test]
+fn only_the_content_moves_the_modification_time() {
+    let mut t = T::new();
+    let atime = client_times(1000).remove(0);
+    for (what, attrs, kept) in [
+        ("chmod", vec![mode(0o600)], true),
+        ("chown", vec![owner(1002), group(4000)], true),
+        ("atime", vec![atime], true),
+        ("size", vec![size(1)], false),
+    ] {
+        let f = t.file(ROOT_INO, what, 0o644);
+        assert_eq!(t.setattr(ROOT, f, &client_times(1000)), OK);
+        assert_eq!(t.setattr(ROOT, f, &attrs), OK);
+        assert_eq!(t.inode(f).mtime == 1000, kept, "{what}");
+    }
+}
+
 /// A program must not stay setuid or setgid when its content or its owner
 /// changes.
 #[test]
