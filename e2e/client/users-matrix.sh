@@ -126,6 +126,10 @@ chown_ops() {
   t "chgrp to the same group" chgrp 2000 "g-$WHO"
   t "chown -h of a link" chown -h "$(id -u)" "link-$WHO"
 }
+chown_member() {  # of its own files
+  t "chgrp to a supplementary group" chgrp 2000 member-group
+  t "chgrp to a foreign group" chgrp 5000 member-foreign
+}
 chown_root() {
   t "chown and chgrp" chown 1002:5000 given
   t "chown of a setuid file" chown 1002 setid
@@ -240,6 +244,7 @@ setup() {
   mkdir chown
   for k in same away own-group foreign-group given; do put "chown/$k" 1001:2000 0644; done
   put chown/setid 1001:2000 6755
+  for k in group foreign; do put "chown/member-$k" 1003:1003 0644; done
   for u in owner member other; do
     put "chown/f-$u" 1001:2000 0664; put "chown/g-$u" 1001:2000 0664
     ln -s x "chown/link-$u"; chown -h 1001:2000 "chown/link-$u"
@@ -300,6 +305,7 @@ act() {
   run chmod chmod owner chmod_owner
   run chown chown owner chown_owner
   for u in owner member other; do run chown chown "$u" chown_ops; done
+  run chown chown member chown_member
   run chown chown root chown_root
   for u in owner member other root; do run "times/$u" times "$u" times_ops; done
   run rename rename owner rename_ops
