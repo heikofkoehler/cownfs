@@ -1,7 +1,7 @@
 # Federated NFS on S3: readiness plan
 
-Date: 2026-12-28. Status: work started on M0. Decisions 1 and 3-9
-follow the recommendations below; decision 2 (AWS account) is open and blocks M3.
+Date: 2026-12-28; M3 to M7 reworked on 2026-12-30. Status: the code of M0, M1
+and M2 is merged; M0 and M1 still need their green nights. Next is M3, wave 1.
 Code state audited: `408ec9b`.
 
 The shared-object phases ([shared-object-plan.md](shared-object-plan.md)) are
@@ -18,28 +18,36 @@ Sizes are relative: S, M, L.
 - Every bug fix comes with a test shown to fail on the old code.
 - Every test runs automatically, in the PR checks or nightly.
 - One behaviour has one owner: where two designs overlapped, one was dropped.
+- **Order of priorities** (owner, 2026-12-30): no data loss and correctness,
+  then scalability, then speed. The cost per node must not grow with the
+  cluster, and the cost per commit must not grow with the volume.
+- A scale test compares two sizes and checks the ratio, so that it does not
+  depend on the speed of the machine.
 
 ## Owner decisions
 
 On 2026-12-28 the owner left the open questions to the implementer's judgement.
 Decisions 1 and 3-9 therefore follow the recommendations; the owner can change
-any of them. Decision 2 (AWS account) is still open and blocks M3.
+any of them. On 2026-12-30 the owner chose RustFS in place of AWS for all tests,
+so decision 2 no longer blocks anything, and asked for scalability first, which
+settles decision 9.
 
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
 | 1 | What does the trial run on? | S3 volumes only (no image files), logs in the bucket, no etcd | M1 scope |
-| 2 | Who provides an AWS account, a test bucket and a spending limit? | A dedicated test bucket, manual approval per run, a small monthly cap | M3 |
+| 2 | Where are the S3 suites run? | On RustFS, with 80 ms of injected delay and a local stub for error codes RustFS does not return. A run on AWS is needed only before using AWS | Nothing |
 | 3 | Do create, rename and delete wait for S3 before replying? | Yes, with an opt-out. It limits a client to roughly 10–20 such operations per second (estimate) | M3 |
 | 4 | What do clients see while S3 is down? | They wait, as with a hard NFS mount | M3 |
 | 5 | Is trusting the user ID a client sends (AUTH_SYS) acceptable? | Yes for machines you administer on a private network. Otherwise Kerberos is a separate project | M2 |
 | 6 | Is client root treated as root? | Keep today's default, but the trial configuration maps root to an unprivileged user | M2 |
 | 7 | How much data loss and recovery time is acceptable? | Nightly backup to a second bucket, a restore drill first, and another copy of the data elsewhere | M5 |
-| 8 | Where will it run, and must mounted clients survive a node crash? | Not promised in the trial. Later, give each volume an address that moves with it | M6 |
-| 9 | Does one server need to serve several volumes? | Decide after the trial, from the real number of volumes | Backlog |
+| 8 | Must mounted clients survive a node crash? | Not promised in the trial. Later an address per volume that moves with it, as an option; large clusters use node addresses and referrals | M6 |
+| 9 | Does one server need to serve several volumes? | Yes, up to 64, in M4. The default stays 1 until the scale test has passed | M4 |
 
 ## Milestones
 
-M2 can run alongside M1, and M4 alongside M3. Everything else is in order.
+The milestones overlap in the work, but their gates pass in order. The waves
+further down give the order of work; item numbers are only labels.
 
 ### M0. Stop the known data loss, make CI honest
 
@@ -101,120 +109,315 @@ The matrix (p76, p78, p79, p80) runs in the Test job of the PR checks. The
 comparison with ext4 through the Linux client, and the export rules with real
 clients, run nightly (modes `users` and `exports` in [e2e](../e2e/README.md)).
 
-### M3. Correct and usable on real S3
+### M3. Correct on S3, with bounded cost
 
 | Item | Size |
 |---|---|
-| S3 credentials: session tokens and IAM roles | S |
-| Run the store and single-node suites on real AWS; first measurements | S/M |
-| Metrics for S3, commits, ownership and garbage collection | M |
-| Make the fixed throttles configurable | S |
-| Stop compacting small segments for no gain | S |
-| Find the newest log entry without listing the whole log | S |
-| Do not hold the filesystem lock during an upload | S |
-| **One outage rule:** reads answer "try later"; writes, commits and metadata changes wait until committed or fenced; leases do not expire meanwhile. A read inside a change must wait too: if it fails, the server exits (status 4). Today it waits 60 s | M |
-| Change attribute that moves on every change (today: whole seconds) | M |
-| Remember replies across reconnects, so a resent rename does not fail falsely | M |
-| Commit as soon as a client waits | S |
-| **Metadata changes are durable before the reply** | M |
+| 3.1 Split engine.rs and server.rs by topic, no behaviour change | M |
+| 3.2 Store interface: credentials, HEAD, conditional GET, batch delete | M |
+| 3.3 Test rig: slow store in Compose and an in-process cluster simulator | M |
+| 3.4 Find the newest log entry without listing; trim the namespace and control logs | S |
+| 3.5 Delete and truncate by existing extents; maximum file size; bounded maps | M |
+| 3.6 Ownership check: small, parallel, with its own time limits, and safe against late heartbeats | M |
+| 3.7 Configurable limits and a bounded reply cache | S |
+| 3.8 One cluster view: idle cost per node stays constant | M |
+| 3.9 Metrics for S3, commits, ownership and garbage collection | M |
+| 3.10 Do not hold the filesystem lock during an upload | S |
+| 3.11 Node identity: one process per ID, a name that resolves | M |
+| 3.12 Segment cache limited by bytes and shared by the process | M |
+| 3.13 One outage rule | M |
+| 3.14 Housekeeping cost follows the work, not the stored bytes | S |
+| 3.15 Junction table: read on change, indexed, stable cookie, extensible format | S |
+| 3.16 Paged segment table (1 of 3): format, model and pure table code | M |
+| 3.17 Paged segment table (2 of 3): use it in commits, open and replicas | M |
+| 3.18 Paged segment table (3 of 3): dead segments, freed blocks and batch deletes | M |
+| 3.19 Change attribute that moves on every change; flags word in the inode | M |
+| 3.20 Clean stop without the 30 s wait | S |
+| 3.21 No store reads under the filesystem lock (1 of 2): reads | M |
+| 3.22 No store reads under the filesystem lock (2 of 2): changes | M |
+| 3.23 Remember replies across reconnects | M |
+| 3.24 Commit as soon as a client waits | S |
+| 3.25 A waiting request does not block its connection | M |
+| 3.26 Takeover: check the volume first, wait once | M |
+| 3.27 Metadata changes are durable before the reply | M |
+| 3.28 M3 measurement on RustFS | S |
+| 3.29 Test store for very large volumes | M |
+| 3.30 Commit state carries a delta | M |
 
-The last item comes last on purpose: it multiplies commits, and the ones above
-absorb that. A lock wait must not be held during the S3 commit.
+**Gate (wave 10).** On RustFS with 80 ms injected delay, the store and
+single-node suites pass three times in a row and no segment, page or manifest
+key is written twice. The acknowledged-change check covers create, open with
+create, remove, rename, link and setattr, and loses nothing over 20 consecutive
+seeds with kills and takeovers. A two-minute outage causes no application
+error, no lost lock and nothing applied twice. Unpacking 80,000 small files
+completes and is measured. Requests per node and round are the same for 3 and
+1,000 volumes in the cluster and for 3 and 50 nodes, apart from volumes owned
+and the controller's one request per node. With 500,000 live segments a
+one-file commit uploads under 200 KB. Open needs the same number of requests at
+1,000 and 5 million segments. A taker that is not the controller waits once.
 
-**Done when:** the suites pass on AWS on three days with no segment or manifest
-key written twice; a two-minute injected outage causes no application error, no
-lost lock and nothing applied twice; unpacking about 80,000 small files is
-measured. If the manifest passes 1 MB there, do "smaller manifests" (M7) before M5.
-
-### M4. Linux client state is right
+### M4. Client state is right, and one node serves many volumes
 
 | Item | Size |
 |---|---|
-| Correct errors for unknown operations (today the whole request fails) | S |
-| READLINK. Done early: the M2 client suite needs it. READ of a symlink must still become an error | S |
-| After a restart, tell clients their state is stale; never reuse client IDs; keep a live client valid until its new ID is confirmed | S |
-| Open state: one record per file, sequence number per owner | L |
-| Lock state: several ranges per owner; reclaim works for each of them | L |
-| LOCKT and RELEASE_LOCKOWNER | S |
-| Reads and writes renew the lease | M |
-| pynfs and pjdfstest baselines, image file against bucket, nightly | S + M |
-| Kernel-client lock tests | S |
+| 4.1 Correct errors for unknown operations | S |
+| 4.2 Stale client IDs after a restart; IDs never reused | S |
+| 4.3 pynfs and pjdfstest baselines, image file against bucket | M |
+| 4.4 Open state (1 of 2): records and indexes | M |
+| 4.5 Open state (2 of 2): order of checks and sequence step | M |
+| 4.6 Lock state (1 of 2): range table | M |
+| 4.7 Lock state (2 of 2): operations and reclaim | M |
+| 4.8 LOCKT and RELEASE_LOCKOWNER | S |
+| 4.9 Reads and writes renew the lease | M |
+| 4.10 Grace period, write verifier and moved state per volume | M |
+| 4.11 Kernel-client lock tests | S |
+| 4.12 Volume slots (1 of 2): one slot type for all modes. Runs in wave 2 | M |
+| 4.13 Volume slots (2 of 2): serve several | M |
+| 4.14 Losing or moving one volume does not end the process | M |
+| 4.15 Process-wide budgets for cache, dirty data, uploads and background work | M |
+| 4.16 Placement of several volumes and parallel takeover | M |
+| 4.17 Scale test of the cluster | S |
 
-All of these edit `state.rs`, so they merge one after another.
+**Gate (wave 19).** With a kernel client, two open files, two ranges in one
+file, F_GETLK and SQLite writers from two clients work, and a two-minute stream
+keeps its lock. Every known pynfs and pjdfstest failure is explained. OPEN plus
+CLOSE with 100,000 other opens takes at most twice the time without them. One
+process serves 64 volumes on RustFS; fencing one leaves the others serving; a
+crash takeover of one never returns GRACE on another.
 
-**Done when:** with a kernel client, two open files, two ranges in one file,
-`F_GETLK` and SQLite writers on two machines all work; a two-minute stream with
-a lock held keeps the lock; every known pynfs or pjdfstest failure is explained.
-
-### M5. Trial with real data
+### M5. Format measured and frozen, then the trial
 
 | Item | Size |
 |---|---|
-| Clean stop without the 30 s wait for idle clients | S |
-| Refuse two processes with one node ID; check on every heartbeat write | S |
-| Check that a volume opens before taking it over | S |
-| Refuse to start if the node's own name does not resolve | S |
-| Scheduled snapshots in cluster mode | S |
-| Compaction with bounded memory | S |
-| **Backup, verify and restore for S3 volumes** (two pull requests). A backup target belongs to one volume | L |
-| Bucket versioning runbook; fsck names lost objects | S |
-| Server image and systemd unit | M |
-| Upgrade rule (stop all, upgrade, start) and a test opening data from the previous release | S |
-| Crash tests with several volumes: in process, then with kernel clients | S + M |
-| Fuzz the object-format decoders | S |
+| 5.1 Snapshots (1 of 3): decide by block number whether a block is pinned | M |
+| 5.2 Snapshots (2 of 3): dead lists and deletion | M |
+| 5.3 Snapshots (3 of 3): same rule for tree nodes; constant-time open | M |
+| 5.4 Packed segments (1 of 2): read path and small commits | M |
+| 5.5 Packed segments (2 of 2): compaction from the live map | M |
+| 5.6 Separate segments for metadata and data | M |
+| 5.7 Directory records with a name hash | M |
+| 5.8 READDIR continues by name hash | S |
+| 5.9 Extents of several blocks (1 of 2): all readers accept them | M |
+| 5.10 Extents of several blocks (2 of 2): writers create them | M |
+| 5.11 Large deletes in batches | M |
+| 5.12 Streaming check | M |
+| 5.13 Backup and verify | M |
+| 5.14 Restore | M |
+| 5.15 Fuzz the object decoders | S |
+| 5.16 Server image and systemd unit | M |
+| 5.17 Crash tests with several volumes in the cluster, in process | S |
+| 5.18 Versioning runbook; fsck names lost objects | S |
+| 5.19 Format freeze, upgrade rule and stored test volumes | S |
+| 5.20 Scheduled snapshots in cluster mode | S |
+| 5.21 Kernel-client crash tests with several volumes per node | M |
+| 5.22 Scale gate on the final format | M |
 
-**Go only if:** M0–M4 are done and no open bug loses or exposes data; a restore
-from a second bucket matches every checksum; the crash suite is green 20 nights
-in a row with nothing lost.
+**Gate (wave 19).** Go only if M3 and M4 are done and no open bug loses or
+exposes data; 5.22 passed; a restore from a second store matches every
+checksum; the crash suite passes 20 consecutive seeded runs with nothing lost;
+the streaming check is clean on aged volumes with snapshots; the stored volumes
+open.
 
-**Trial limits:** S3 volumes only; one volume per node plus a spare; about
-100 GiB and an agreed file count per volume; private network; root squash on; a
-second copy of the data elsewhere; mounted clients may need to remount after a
-node crash.
+**Trial limits:** at most 100 GiB and one million files per volume, and at most
+8 volumes per node set by --max-volumes, but never above what 3.28, 4.17, 5.21
+and 5.22 really ran on RustFS; one spare node, so the others can take over a
+failed node's volumes within the limit; S3 volumes only; private network; root
+squash on; a second copy elsewhere; clients may need to remount after a crash.
+Raise the limits later from the soak results. Starting real data is the owner's
+step.
 
 ### M6. Rely on failover
 
-- S3 time limits that fit the ownership window (M). A late heartbeat must not
-  make a node look as if it had given up its volume.
-- Wait only once on a crash takeover (S); never refer clients to a dead node (S);
-  check the target of a move (S).
-- One bad volume does not stop failover for the others (M).
-- Refuse conflicting lock reclaims (M); refuse I/O with an expired state ID (M).
-- Truthful readiness check (S).
-- An address per volume that moves with it (M, decision 8). The old node must
-  release it as soon as it stops serving.
-- Kernel-client tests: a hard mount with an open file and lock through moves and
-  crashes, a slow store, nightly kills (M + S + M + M).
+| Item | Size |
+|---|---|
+| 6.1 Readiness check that tells the truth | S |
+| 6.2 Refuse conflicting lock reclaims | M |
+| 6.3 Check the target of a move | S |
+| 6.4 Refuse I/O with an expired state ID | M |
+| 6.5 Optional address per volume that moves with it | M |
+| 6.6 Record which clients held state | M |
+| 6.7 Hard-mounted client through moves and crashes | M |
+| 6.8 Slow store and nightly kills with kernel clients | M |
+| 6.9 Kill tests on an aged volume | M |
 
-**Done when:** a mounted client with an open file and a lock resumes without an
-application error in 20 of 20 crashes and 20 of 20 moves, within 135 s at the
-default settings, and no conflicting lock is ever granted.
+**Gate (wave 21).** A mounted client with an open file and a lock resumes
+without an application error in 20 of 20 crashes and 20 of 20 moves, within 135
+s at default settings. No conflicting lock is granted. 64 volumes of a dead
+node are served again within 30 s by 10 survivors in the simulator (45 s if the
+controller dies too). Delay below the ownership limit causes no takeover in one
+hour.
 
 ### M7. Production
 
-Namespace admin tool (M), retiring a node (S), less background S3 traffic (M),
-opens and locks kept across a clean restart (M), cheaper orphan scans (S),
-smaller manifests (M), benchmark trends (M), cluster soak (M), client kernel
-matrix (S).
+| Item | Size |
+|---|---|
+| 7.1 Opens and locks kept across a clean restart | M |
+| 7.2 Namespace admin tool and retiring a node | M |
+| 7.3 Read replicas keep their caches | M |
+| 7.4 Volume split (1 of 3): pinned, parallel, bounded | M |
+| 7.5 Volume split (2 of 3): a write stop that survives a crash | M |
+| 7.6 Read-only replicas in a cluster | M |
+| 7.7 Benchmark trends | M |
+| 7.8 Client kernel matrix | S |
+| 7.9 Cluster soak | M |
+| 7.10 Published limits and architecture update | S |
+| 7.11 Volume split (3 of 3): catch up and switch, resumable | M |
 
-**Done when:** a 72-hour soak on real S3 with a crash at least hourly loses
-nothing, supported limits are published from measurements, and someone other
-than the author has done an upgrade, a restore and a node replacement from the
-runbook.
+**Gate (wave 25).** A 72-hour soak on RustFS with a crash at least hourly loses
+nothing, fsck is clean on every volume and memory grows under 5% between hours
+12 and 72. A split under a constant writer, with a source crash and a move at
+every step, loses nothing; without a crash it pauses writes under 30 s. Limits
+are published, each marked measured, simulated or untested on AWS. Someone
+other than the author has done an upgrade, a restore and a node replacement
+from the runbook (needs the owner).
 
-### Backlog: only when a need is shown
+## Order of work
 
-Several volumes per node (L in total), parallel requests per connection (try the
-`nconnect` mount option first), paged segment table, range reads, reclaim and
-rollback for S3 volumes, separate delete credentials, OPEN_CONFIRM, VERIFY and
-NVERIFY, fatal fsync errors on image files (needed first if images ever hold
-real data), the etcd entry size limit.
+One wave is two to four pull requests that touch different files. The next wave
+starts when the one before it is merged.
+
+| Wave | Pull requests |
+|---|---|
+| 1 | 3.1 Split engine.rs and server.rs; 3.2 Store interface; 3.3 Test rig and simulator; 3.4 Newest log entry, trimming |
+| 2 | 4.12 Volume slots 1 of 2; 3.5 Delete by extents, bounded maps; 3.6 Ownership check and late heartbeats; 3.29 Test store for very large volumes |
+| 3 | 3.7 Limits and reply cache; 3.8 Cluster view and beats; 3.10 No lock during upload; 3.14 Housekeeping cost and key layout |
+| 4 | 3.9 Metrics; 3.11 Node identity; 3.16 Segment table 1 of 3; 3.19 Change attribute and flags |
+| 5 | 3.12 Segment cache; 3.13 Outage rule; 3.15 Junction table; 3.30 Commit state as a delta |
+| 6 | 3.17 Segment table 2 of 3; 3.20 Clean stop; 4.1 Unknown operations; 4.3 pynfs and pjdfstest baselines |
+| 7 | 3.18 Segment table 3 of 3; 3.21 Reads without the lock; 3.23 Shared reply cache; 3.24 Commit when a client waits |
+| 8 | 3.22 Changes without store reads under the lock; 3.25 Waiting request frees its connection; 3.26 Takeover checks and single wait; 4.2 Stale client IDs |
+| 9 | 3.27 Durable metadata; 5.1 Snapshots 1 of 3; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
+| 10 | 3.28 M3 measurement; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3; 5.5 Compaction from the live map |
+| 11 | 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; 5.7 Directory records |
+| 12 | 4.7 Lock operations; 5.6 Metadata and data segments; 5.8 READDIR by hash; 5.16 Server image and systemd |
+| 13 | 4.10 Grace, verifier and state per volume; 5.9 Extents 1 of 2; 5.18 Runbook, fsck names objects |
+| 14 | 4.13 Volume slots 2 of 2; 4.9 Lease renewal; 5.10 Extents 2 of 2; 5.12 Streaming check |
+| 15 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; 5.13 Backup and verify |
+| 16 | 5.22 Scale gate on the final format; 4.11 Kernel lock tests; 5.14 Restore; 5.15 Fuzz decoders |
+| 17 | 5.19 Format freeze; 4.15 Process-wide budgets; 6.1 Readiness check |
+| 18 | 4.16 Placement and parallel takeover; 5.20 Scheduled snapshots; 6.2 Conflicting reclaims |
+| 19 | 4.17 Cluster scale test; 5.21 Kernel crash tests, several volumes; 6.3 Check move target; 6.4 Expired state IDs |
+| 20 | 6.5 Address per volume; 6.6 Which clients held state; 6.7 Hard-mounted client tests |
+| 21 | 6.8 Slow store and nightly kills; 6.9 Kill tests on an aged volume; 7.1 State across a clean restart |
+| 22 | 7.2 Admin tool, retire a node; 7.3 Replicas keep caches; 7.4 Volume split 1 of 3 |
+| 23 | 7.5 Volume split 2 of 3: durable write stop; 7.6 Replicas in a cluster; 7.7 Benchmark trends; 7.8 Kernel matrix |
+| 24 | 7.11 Volume split 3 of 3: catch up and switch |
+| 25 | 7.9 Cluster soak; 7.10 Published limits |
+
+The on-disk format may change without migration until the freeze in wave 17,
+because only test data exists. Details of every item, with the files it touches
+and the corrections from the reviews, are in
+[federation-work-items.md](federation-work-items.md).
+
+## Scale targets
+
+These are goals to test for, not results.
+
+### Where they are measured
+
+- Simulator: many nodes in one process on the in-memory store, with counted calls and injected delay. A short form runs in the PR checks.
+- Large-volume store (3.29): in memory, keeps metadata in full and generates data blocks. For table, open, delete and check tests.
+- RustFS in Colima: real server processes, kernel clients, Toxiproxy for delay. The running VM has 18 CPUs, 16 GiB of memory and a 200 GiB disk. Do not resize it; use a separate Colima profile if more is needed.
+- Local HTTP stub: error codes that RustFS does not return.
+
+### Cluster
+
+| Target | In memory | RustFS and Colima |
+|---|---|---|
+| Idle requests per node and round: at most 6, plus 2 per owned volume; the controller adds one per node | simulator, 3 and 50 nodes, 3 and 1,000 volumes; counts per node equal | 4 nodes, 40 volumes; compare /metrics with the RustFS request log |
+| 1,000 volumes on 50 nodes, up to 64 per node; a round under 2 s | simulator, 20 ms per call | no |
+| 64 volumes of a dead node served in 30 s by 10 survivors; 45 s if the controller dies too | simulator, default timings, taker not the controller | 20 volumes on 3 survivors |
+| Fencing one volume does not interrupt the others | simulator | kill, pause and cut steps |
+
+### One volume
+
+All rows run again in 5.22 on the final format.
+
+| Target | In memory | RustFS and Colima |
+|---|---|---|
+| One-file commit uploads under 200 KB with 500,000 live segments (1 TiB) and under 500 KB with 5 million (10 TiB) | synthetic segment table | 50-100 GB fill if disk allows; table and manifest bytes from metrics |
+| CPU and memory per commit equal at 1,000 and 5 million segments | synthetic segment table | no |
+| Table bytes per changed block when a commit overwrites 1,000 random blocks: value for 1 and 10 TiB set by the model in 3.16 | synthetic segment table | fio random write |
+| Open and takeover: same number of requests at any size, with and without snapshots | large-volume store, 1 and 100 GiB; synthetic table, 1,000 and 5 million segments | time a takeover on the filled volume |
+| Manifest size stays flat over 10,000 commits with a reader pin | in-memory store | commit loop on RustFS |
+| 40,000 one-file commits end in under 1,000 objects | in-memory store | list the bucket after the 80,000-file unpack |
+| 10 million files; one million names listed with work proportional to their number | large-volume store, count node reads | one million files through the project's client; 100,000 names through a kernel client while another deletes |
+| Deleting a 100 GiB file never delays others by more than 1 s; a sparse 1 PiB file goes in under 1 s | large-volume store | sparse and 20 GB files |
+| Extent node bytes: sequential at least 2.5 times fewer; small files and random overwrites at most 5% more | large-volume store | no |
+| Check of 100 million blocks in under 500 MB of memory; fewer blocks if building takes too long | large-volume store | filled volume |
+| Second backup after a one-file change: same number of requests at 1 and 100 GiB | large-volume store | two RustFS instances |
+
+### Clients
+
+| Target | In memory | RustFS and Colima |
+|---|---|---|
+| 2,000 connections per node | the project's own client over loopback | a few kernel clients plus the project's client in containers |
+| OPEN and CLOSE with 100,000 other opens at most twice as slow as with none | in-memory store | no |
+| With 100 ms per PUT and 64 connections, the commit rate stays flat and changes per commit grow | in-memory store with delay | Toxiproxy delay |
+| One host with 32 parallel fsync writers shares commits | in-memory store with delay | kernel client with fio |
+| A cold read with a 2 s store delay holds up others by at most 300 ms | in-memory store with delay | Toxiproxy |
+
+### Node
+
+- One node alone: under 4 GiB with 64 volumes under load and the default budgets.
+- Four-node and soak runs: budgets set for 1.5-2 GiB per node, enforced by Compose. Memory growth under 5% between hours 12 and 72.
+
+### Rules
+
+- Each scale test compares two sizes and checks the ratio, so it does not depend on machine speed.
+- Each test must be shown to fail on the code before its fix.
+- Throttles are off in all measurements.
+- A run fails if any container was killed for memory.
+
+## Backlog, with what brings an item back
+
+- One ownership check per node instead of per volume: more than about 500 owned volumes per node. It changes the safety protocol.
+- Junction table split, junctions inside a volume: more than 10,000 volumes, or a split that must keep its path.
+- Event-loop server: a node needs more than about 2,000 connections.
+- One-PUT commits, local disk cache, parallel execution on one connection: a measured speed need.
+- Extended attributes in the trees: when NFS clients can set them. Until then the limit is documented.
+- Reclaim and rollback for S3 volumes, separate delete credentials, OPEN_CONFIRM, VERIFY, NVERIFY, fatal fsync errors on image files: no trigger yet.
+
+## What only the owner can do
+
+Starting real data in M5, publishing an image to a registry, the runbook
+exercise by another person, keeping the Mac awake for the 72-hour soak, and any
+AWS run.
 
 ## Main risks
 
-- **The commit engine (M1)** is the most sensitive code, and its tests missed
-  these bugs before. That is why the new checks run under real concurrency.
-- **Durable metadata may be too slow on S3.** M3 measures it before the trial.
-- **The CI runner may lack an NFSv4.0 client.** M0 checks that first; the
-  fallback is a VM on the runner.
-- **AWS access** (decision 2) blocks M3 and everything after it.
+### Unproven without AWS
+
+- Latency, its spread and throughput, and so the real number of durable operations per second.
+- Conditional create under real contention, including 409 answers, and throttling with 503. The stub shows only that the code reacts correctly.
+- Request limits per key prefix, and actual cost.
+- IAM roles, token refresh, bucket policies, versioning with lifecycle rules.
+- Partial failures and consistency of a distributed store. The RustFS here is one container on one disk.
+- If the target becomes AWS, run the store suites, one outage test and a cost check there first. The trial can run on RustFS, but its durability is then that of one disk.
+
+### Main technical risks
+
+1. Segment table (3.16-3.18, 3.30) and packs (5.4, 5.5) change commit and garbage collection, where a mistake deletes live data. The present compaction check walks the trees and compares with the live count; the new compaction loses that independent check. What replaces it: an error on every double release, no deletion from unmerged pages, the replaced object kept for its full delay, a comparison with full reachability in tests, nightly runs and the soak, and a clean streaming check before the trial. A block freed wrongly just once is found only by the last two, so they are gates.
+2. Snapshots by block number (5.1-5.3) are correct only if numbers are never reused and a snapshot closes all open segments. A test compares the result with full reachability after random operations.
+3. Volume slots (4.12-4.16). Exiting the process clears all old state today; that safety goes away. Mitigation: exit if a slot cannot be torn down in time, a new verifier and epoch per acquisition, and a default of 1 until the scale test passes.
+4. The single takeover wait (3.8, 3.26) rests on a direct read of the owner's heartbeat just before the takeover. Leaving out that read would allow two owners to serve for a short time. It has its own tests.
+5. A moved client that the target already knows under another ID (4.10). How the Linux 4.0 client behaves is not known here. If it fails, such a move uses a grace period instead of handed-over state.
+6. The trial waits for about ten format pull requests and a scale gate. The gain is that real data never needs a migration for them. If the trial becomes urgent, 5.6 and 5.9/5.10 could wait, at the price of a migration later.
+7. Random overwrites on volumes near 10 TiB write a few KB of table per changed block, by estimate. The model in 3.16 gives the real figure. This is accepted, since speed is second.
+8. The controller is the only watcher of all heartbeats. If it dies together with another node, detection of the second takes up to 15 s longer.
+9. A split does not carry locks over, and clients must reopen files at the new path. That is a limit of the first version, not a fault.
+
+### Process risks
+
+- Parallel waves depend on the file split in 3.1 and the slot type in 4.12. If either slips, the waves after it conflict.
+- The server binary and the p71 test helpers are shared spots; rebase those pull requests one after another.
+- One Colima VM with 16 GiB serves all agents. Run kernel suites one at a time, or their timings mislead.
+- A 72-hour soak on a laptop fails if it sleeps. It may need another machine.
+- Several volumes per node arrive only in wave 18, because client state must be per volume first. Until then the cluster needs one node per volume.
+
+### Not verified
+
+- Survey figures were spot-checked in the code, not measured. Its prices and latencies are assumptions.
+- That nconnect may have no effect on NFSv4.0 is from memory; 3.3 checks it.
+- Whether RustFS supports HEAD with a stable ETag, conditional GET, batch delete and versioning as needed; 3.2 checks it.
+- Whether a volume with 100 million extents can be built in reasonable time; 3.29 checks it.

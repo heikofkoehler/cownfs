@@ -1,0 +1,550 @@
+# Federation plan: work items
+
+Notes for whoever implements an item of the
+[readiness plan](federation-readiness-plan.md), milestones M3 to M7. They come
+from a reading of the code at `f390419` on 2026-12-30; check them against
+current code first. Names in the code were still `cownfs` then.
+
+## M3. Correct on S3, with bounded cost
+
+### 3.1 Split engine.rs and server.rs by topic, no behaviour change (M)
+
+Most later items touch these two files (5,703 and 3,514 lines). Without the split, waves cannot run side by side.
+
+core/engine/{mod,commit,files,dirs,snapshots,check}.rs; nfs/server/{mod,conn,exec,commit_loop,ops_read,ops_write,ops_open,ops_names,readdir,admin}.rs. Moves only. Starts after the rename is merged. All other file names in this plan assume this split.
+
+### 3.2 Store interface: credentials, HEAD, conditional GET, batch delete (M)
+
+Cheap ownership checks, the cluster view and mass deletes need these calls.
+
+object/{bucket,s3,mem,fault,uri}.rs, tests/conformance.rs. Design storage-ops 2 for session tokens and roles. PUT and HEAD return the ETag, which 3.6 needs. Each call gets a conformance test on RustFS; if RustFS lacks one, provide a fallback (GET, or single deletes). A local HTTP stub covers 409 on conditional create, 503 SlowDown, the security-token header and role credentials.
+
+### 3.3 Test rig: slow store in Compose and an in-process cluster simulator (M)
+
+Replaces the AWS runs. Every scale target needs counted requests and injected delay.
+
+e2e/compose.yaml, e2e/run.sh, new object/tests/scale_common and nfs/tests/scale_cluster.rs. Pinned Toxiproxy in front of RustFS (testing 12). The simulator runs many ClusterAgents on MemObjectStore behind FaultBucket. First step: check whether nconnect opens more than one connection on 4.0 (the Colima kernel mounts NFSv4.0; the e2e suite runs there). Compose sets a memory limit per container, and a run fails if any container was killed for memory.
+
+### 3.4 Find the newest log entry without listing; trim the namespace and control logs (S)
+
+Both logs grow forever and every node lists them each round.
+
+object/{caslog,etcd,namespace}.rs. Remember the last generation and GET the next until missing. LIST only at start or when the remembered entry is gone. The controller keeps the newest 100 entries and at least one day. After an append that stalled, check that the previous entry still exists, as the volume log does.
+
+### 3.5 Delete and truncate by existing extents; maximum file size; bounded maps (M)
+
+A sparse 1 PiB file can block a volume for days. Two maps grow for the life of the server.
+
+core/engine/{files,dirs}.rs, core/store.rs, object/manifest.rs. Iterate extents by range, set a maximum file size, section() returns an error above u32. rmdir reads at most a few entries. binary_search in is_pinned as a stop-gap until 5.1. Skip last_gen on object volumes; limit the readahead map to 10,000 inodes.
+
+### 3.6 Ownership check: small, parallel, with its own time limits, and safe against late heartbeats (M)
+
+An idle 1 TiB volume downloads about 3 MB/s by the survey's estimate, and one slow request stops every volume of the node. Short limits also make late heartbeats more likely, so the protection must land here.
+
+object/{volume,liveness}.rs. NotHeld needs two heartbeats of the same incarnation with increasing sequence numbers, neither listing the volume; wait_free accepts one today. GET of generation+1 plus HEAD of the current one. The HEAD must return the ETag of the manifest this node wrote; if it differs or is missing, fall back to GET and the epoch check. Do not hold `last` during the manifest PUT. Check volumes in parallel with a deadline each. Liveness gets its own store handle with short limits (storage-ops 10). A waiting standby retries store errors. t0 is taken before the first request, and confirm needs a successful heartbeat after it. Tests: replay an older heartbeat after a takeover; our generation trimmed and then recreated by a stalled node; 503 on the liveness handle only.
+
+### 3.7 Configurable limits and a bounded reply cache (S)
+
+Fixed limits would be what every test measures. 1,000 streaming connections can pin 32 GiB.
+
+nfs/throttle.rs, server/conn.rs, binary flags. Charge per compound, key by client IP, 0 means unlimited, per-file limits off by default. The connection limit is a flag that also works with --cluster, with a metric and a log line. Do not cache replies of read-only compounds. Drop buckets when a connection closes. Keep the state log only when a standby address is set.
+
+### 3.8 One cluster view: idle cost per node stays constant (M)
+
+Background traffic is nodes times volumes today, the first limit a growing cluster hits.
+
+nfs/cluster.rs, object/{namespace,liveness}.rs. Only the controller reads all heartbeats, in parallel. It overwrites two objects. cluster/view (volume to node, live nodes, log generations) changes rarely and is read with a conditional GET. cluster/beats (incarnation and sequence number of each node) is written every round. Every node remembers on its own clock when it first saw each beat. A taker may count that time as waited only if it reads the owner's heartbeat directly and finds the same incarnation and sequence; otherwise it starts a full T+margin wait. This is safe because the owner wrote that beat before the taker saw it, and the view alone never permits a takeover. Also here: errors handled per volume, no referral to a dead node, one takeover does not block the controller. A manifest head is read only for a volume that needs placing or is claimed twice. Tests: a taker that is not the controller, a stale view, a paused owner, an owner that beats again after the object was written, a new controller.
+
+### 3.9 Metrics for S3, commits, ownership and garbage collection (M)
+
+Every later gate reads these numbers.
+
+nfs/metrics.rs, new object/metered.rs, object/{uri,volume}.rs. Storage-ops 7. Add requests per round, manifest and table bytes, commits per second, changes per commit, connections, throttled replies. Labels stay bounded; per-volume series only for owned volumes.
+
+### 3.10 Do not hold the filesystem lock during an upload (S)
+
+Group commit cannot form batches while the lock is held.
+
+core/engine/commit.rs, server/commit_loop.rs. Durability 3; storage-ops 15 stays dropped. Test: with 100 ms per PUT and 64 connections, the commit rate stays flat while changes per commit grow.
+
+### 3.11 Node identity: one process per ID, a name that resolves (M)
+
+Correctness. A duplicate node can break the stale-read bound.
+
+object/{liveness,manifest}.rs, binary. The incarnation check sits inside beat(), so round, set_acquiring and stop all use it. After the first heartbeat, wait one interval and check again. Record the incarnation in the takeover manifest. A 'stopped' heartbeat skips the wait only if its incarnation is the one in the newest manifest, so a late one from an earlier process frees nothing. Require --node-id in cluster mode; refuse to start if it does not resolve.
+
+### 3.12 Segment cache limited by bytes and shared by the process (M)
+
+Ten small commits per second replace the whole read cache in 26 seconds by the survey's estimate.
+
+object/segment.rs. One budget and one flag per process from the start, so several volumes share it. One download for concurrent misses. Evict only changed segments in set_map. Replace the full-map LRU scan.
+
+### 3.13 One outage rule (M)
+
+Correctness. An S3 outage must not cause application errors or lost locks.
+
+server/{commit_loop,ops_read,ops_write}.rs, core/txg.rs, object/s3.rs, state.rs (lease extension). Reads answer DELAY; writes, commits and metadata changes wait until committed or fenced; leases do not expire meanwhile. Corrupt data stays an I/O error. Set the data request limits here (storage-ops 10).
+
+### 3.14 Housekeeping cost follows the work, not the stored bytes (S)
+
+Every segment object is listed each minute, even when idle.
+
+object/{volume,gc,keys}.rs. Fixes the key layout that 3.17 and 5.4 use: segments, compacted copies, table pages and packs each have their own prefix per epoch, and all but segments sort by generation. After a takeover, and again after the settling time, list only the part of each older epoch above its last committed segment or generation; the manifest records both. A living owner deletes its own abandoned uploads. fsck offers a full orphan scan on demand for leftovers of a crash in between. No trim, pin or compaction pass without a commit or waiting work. Random spread on timers. Includes 'stop compacting small segments for no gain'. Test: crash after each kind of upload and before the manifest, take over, object gone after the settling time; 3.17, 5.4 and 5.5 extend it.
+
+### 3.15 Junction table: read on change, indexed, stable cookie, extensible format (S)
+
+Linear scans and a DNS lookup per volume hurt from several hundred volumes. A listing can skip names.
+
+nfs/ns_exec.rs, nfs/cluster.rs, object/namespace.rs. Maps by name and uuid, one address lookup per node and round, a stored number of 3 or more per junction as cookie. Decoders of the junction table, control log and heartbeat skip unknown optional fields.
+
+### 3.16 Paged segment table (1 of 3): format, model and pure table code (M)
+
+Every commit rewrites about 6.3 MB at 1 TiB today. This format decides the limit of a volume.
+
+New object/segtable.rs, not wired in. Start with a small model run that chooses page size (candidates 64, 128, 512 entries) and change-list size; record the table bytes per changed block at 1 and 10 TiB. Segment entry: number, live blocks (all, list or 512-bit map), location with epoch (own object, compacted copy, or pack with offset and length), dead state. Pack record: ID, number of segments that refer to it, live bytes, dead state, updated in the same commit as the entries. Index pages above the table pages hold live blocks, dead segments and the sparsest segment per page, so cleanup finds work without reading all pages. The manifest holds the root, totals and a bounded change list. A freed block is a blind entry in that list; its page is read only when the list is merged or a location is needed. Rule: deletion and compaction use merged pages only, and merging a release of a block that is already free is an error that stops commits. Tests: model with packs included, a double release, bit flips.
+
+### 3.17 Paged segment table (2 of 3): use it in commits, open and replicas (M)
+
+Commit and open cost then follow the change, not the volume.
+
+object/{manifest,volume,gc,segment,replica}.rs, core/{space,volume}.rs, core/engine/commit.rs, fsck. This item owns all of these files in its wave. Open reads the manifest only. Pages load on demand into a cache with a byte budget. Changed pages upload with the segments, before the manifest. Superseded pages follow the retired-object rule. Old manifests are refused with a clear message. Rerun the crash-at-every-PUT, GC and pin suites. Test: requests at open, and CPU and memory per commit, are equal at 1,000 and 5 million segments.
+
+### 3.18 Paged segment table (3 of 3): dead segments, freed blocks and batch deletes (M)
+
+Deleting 1 TiB would otherwise upload hundreds of GB of manifests.
+
+object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, freed blocks as ranges. Each manifest lists only what its own commit retired. An object retired at generation R is deleted when all older manifests are gone and the delay and reader pins allow it, and manifest R is trimmed only after that; otherwise ten commits per second would grow the retired list without limit. At most 4,096 segments per deletion intent, stored by number. DeleteObjects with a few requests in parallel. When idle, merge waiting changes with at most one commit every 30 s. Test: 10,000 commits with a reader pin leave the manifest size flat.
+
+### 3.19 Change attribute that moves on every change; flags word in the inode (M)
+
+Correctness. Clients keep stale data when two changes fall in one second.
+
+core/engine/{files,dirs}.rs, server/{ops_names,ops_open,ops_read}.rs. PS-08. Before and after values under one write guard, before any durable wait. While the inode format is open, add a flags word and reserve the 'frozen' bit for 7.5. A build that meets a flag it does not know refuses to write the volume.
+
+### 3.20 Clean stop without the 30 s wait (S)
+
+Every later cluster test restarts nodes.
+
+server/{mod,conn}.rs, cluster.rs, binary. The connection loop also checks the stop flag. After the drain, close the gate, commit, then write the stopped heartbeat only if the commit succeeded. Test with a client that streams requests through SIGTERM.
+
+### 3.21 No store reads under the filesystem lock (1 of 2): reads (M)
+
+One cold read plus one waiting writer stops the whole volume.
+
+core/{store,btree}.rs, core/engine/files.rs, server/ops_read.rs. A cache miss returns 'need block N'; the caller drops the lock, fetches and retries. Table pages needed for a location are fetched the same way. Test: with a 2 s GET delay, others are delayed at most 300 ms.
+
+### 3.22 No store reads under the filesystem lock (2 of 2): changes (M)
+
+Random writes beyond the cached metadata fall to roughly 20 per second at 50 ms per GET.
+
+core/engine/{files,dirs}.rs, core/btree.rs, server/{ops_write,ops_names}.rs. Load every node a change needs before its first step, so 'need block' never appears halfway. A miss after the first step falls back to waiting. Rerun the every-nth-read failure tests of M1.
+
+### 3.23 Remember replies across reconnects (M)
+
+Correctness. A resent rename must not fail falsely once replies wait for S3.
+
+New nfs/drc.rs, server/conn.rs. Key: client address without port, xid, and a checksum over the whole RPC call including its credentials, so no user can get another user's reply. In-progress state. Limits in bytes per client and in total. Not carried to another node; document that. Repeat the existing two-user test across two connections.
+
+### 3.24 Commit as soon as a client waits (S)
+
+Removes up to 100 ms per durable operation.
+
+core/txg.rs, server/commit_loop.rs. Durability 5. Only after 3.10, otherwise batches shrink to one change.
+
+### 3.25 A waiting request does not block its connection (M)
+
+If a Linux host uses one connection, one wait for S3 stops the whole host, lease renewal included.
+
+server/{conn,commit_loop}.rs. Execution stays in order. The finished reply is queued with its commit ticket and the reader takes the next request. At most 64 waiting replies per connection. If the commit fails for good, send no reply and close the connection. 3.3 checks whether nconnect would be a substitute.
+
+### 3.26 Takeover: check the volume first, wait once (M)
+
+Correctness, and removes the second full wait from crash failover.
+
+object/{liveness,volume}.rs, nfs/cluster.rs. Validate on first sight of the head and again if it changes. Uses the beat times recorded in 3.8. Re-read the owner's heartbeat just before the takeover and restart the wait if it changed. Per-volume retry with back-off.
+
+### 3.27 Metadata changes are durable before the reply (M)
+
+Correctness. A crash can undo acknowledged creates and renames today.
+
+server/{ops_names,ops_open,commit_loop}.rs, nfs/tests/p75_ack_check.rs, e2e ledger. Durability 6 with the review fix: release the conflict lock before waiting; every successful OPEN with CREATE waits for the open transaction. Last on purpose: needs 3.10, 3.17, 3.23, 3.24 and 3.25. Opt-out flag. Tests: p75 counts every acknowledged CREATE, OPEN with CREATE, REMOVE, RENAME, LINK and SETATTR, with kills and takeovers at random points. When a reply arrives, the newest manifest opened read-only already contains the change. The e2e ledger covers renamed and deleted files. An EXCLUSIVE4 OPEN resent on a new connection; a second client's LOCK during a slow create.
+
+### 3.28 M3 measurement on RustFS (S)
+
+Replaces the AWS gate and gives the baseline for 5.22.
+
+e2e only, docs/benchmark.md. 80,000 small files at 0 and 80 ms per request; two-minute outage; suites three times in a row; write-once audit through bucket versioning if RustFS supports it, else its request log.
+
+### 3.29 Test store for very large volumes (M)
+
+The in-memory store keeps every byte and the block size is fixed at 4 KiB, so a 100 GiB volume does not fit in memory.
+
+New object/sparse_mem.rs, for tests only. Keeps tree nodes, tables and manifests in full. For data blocks it keeps length and checksum and generates the bytes from the block number on read. Repeated content is stored once. First check how long building a volume with 100 million extents takes; if too long, use fewer and rely on the ratio between two sizes. Must pass the conformance tests with generated data.
+
+### 3.30 Commit state carries a delta (M)
+
+Each commit copies the live counts of the whole volume, so paging only the upload would leave CPU and memory growing with it.
+
+core/{space,volume}.rs, core/engine/commit.rs, and the conversion in object/volume.rs. The engine hands over segments added and blocks freed, not a copy of the space map. A retry compares deltas. Totals are kept apart. The fixed list of four tree roots becomes a versioned list with a reserved entry for the dead-list tree of 5.2. Behaviour stays the same; the old manifest is still written from a full map inside the object crate until 3.17.
+
+## M4. Client state is right, and one node serves many volumes
+
+### 4.1 Correct errors for unknown operations (S)
+
+One unknown operation fails the whole request today.
+
+nfs/nfs4.rs, server/exec.rs. PS-06. READ of a symlink becomes an error.
+
+### 4.2 Stale client IDs after a restart; IDs never reused (S)
+
+Without it, clients do not reclaim their locks after a crash.
+
+nfs/state.rs. PS-15 with the review fix: a pending record beside the confirmed one until CONFIRM.
+
+### 4.3 pynfs and pjdfstest baselines, image file against bucket (M)
+
+Size the gaps before the state rewrite.
+
+e2e only. Expected-failure lists with a reason and an owning item. Nightly.
+
+### 4.4 Open state (1 of 2): records and indexes (M)
+
+Every OPEN scans all opens under one global lock today.
+
+nfs/state.rs split into state/{clients,opens,log}.rs. Uses the FileKey from 4.12. Map from state ID to record, per-file entries, conflict lock per file. Sequence number per owner. Raise the format number of the move blob and state log. PS-10.
+
+### 4.5 Open state (2 of 2): order of checks and sequence step (M)
+
+A refused OPEN must not have changed the file.
+
+server/{ops_open,exec}.rs. Checks before truncate or create. The sequence step sits where the result is produced, also for errors raised by the namespace layer or a closed gate.
+
+### 4.6 Lock state (1 of 2): range table (M)
+
+An owner needs several ranges.
+
+New nfs/state/locks.rs with a per-byte model test. Indexed per file. PS-11.
+
+### 4.7 Lock state (2 of 2): operations and reclaim (M)
+
+The second range of an owner is lost after a crash today.
+
+nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and existing-owner forms. Remove the client ID 1 fallback. Move test with two ranges.
+
+### 4.8 LOCKT and RELEASE_LOCKOWNER (S)
+
+SQLite uses F_GETLK, and lock owners pile up otherwise.
+
+nfs/nfs4.rs, state/locks.rs, ns_exec.rs pass-through.
+
+### 4.9 Reads and writes renew the lease (M)
+
+A client that only streams can lose its locks.
+
+nfs/nfs4.rs, state/clients.rs, server/{ops_read,ops_write}.rs. PS-13. One index lookup per request, so it follows 4.4.
+
+### 4.10 Grace period, write verifier and moved state per volume (M)
+
+One takeover must not block opens on the node's other volumes. A shared verifier could hide lost writes.
+
+nfs/state/*, nfs/{cluster,slot}.rs, layouts.rs. New verifier for each acquisition. export_records(volume) includes only clients with state there. On import, a client already registered here under another ID keeps both IDs with one lease; RFC 7931 describes migration for 4.0. The kernel test is in 6.7. Moved ahead of 4.8 and 4.9 because serving several volumes waits for it.
+
+### 4.11 Kernel-client lock tests (S)
+
+The project's own client shares the server's assumptions.
+
+e2e/client. Two files, two ranges, F_GETLK, SQLite from two clients, a stream longer than the lease.
+
+### 4.12 Volume slots (1 of 2): one slot type for all modes. Runs in wave 2 (M)
+
+About 20 later items would otherwise be written against one global filesystem, gate and verifier, and then reworked.
+
+server/{mod,exec,commit_loop}.rs, new nfs/slot.rs, cluster.rs, state.rs (key type only). Directly after 3.1, no behaviour change. Slot: uuid, Fs, gate, verifier, ObjectVolume. Session keeps the slot of its current and saved filehandle; Session::fs() uses it. FileKey is volume uuid plus inode. All modes have exactly one slot for now. No handler locks two slots.
+
+### 4.13 Volume slots (2 of 2): serve several (M)
+
+The namespace layer picks the slot at PUTFH and at a junction.
+
+nfs/ns_exec.rs, server/exec.rs. Directly after 4.10. RENAME and LINK between slots give XDEV. Behind --max-volumes with default 1. Test: same inode number in two volumes, one gate closed while the other serves.
+
+### 4.14 Losing or moving one volume does not end the process (M)
+
+One bad volume must not take the others down.
+
+nfs/{cluster,slot}.rs, binary. Close the gate, drop Fs, state, threads and cache, update the heartbeat. A half-applied change reopens the volume under a new epoch and verifier. Exit the process if the teardown exceeds its time limit.
+
+### 4.15 Process-wide budgets for cache, dirty data, uploads and background work (M)
+
+Each volume may take about 670 MiB and several threads today.
+
+core/store.rs, object/{segment,volume}.rs, server/commit_loop.rs. One budget for tree nodes and table pages, one dirty-byte limit, one upload pool with a fair share per volume, one scheduler instead of a commit and a GC thread per volume.
+
+### 4.16 Placement of several volumes and parallel takeover (M)
+
+Removes the limit of one volume per node; a dead node's volumes spread over all survivors.
+
+object/namespace.rs, nfs/cluster.rs. Least-loaded live node up to --max-volumes, reassign without eviction, eight takeovers at once outside the round loop, one shared wait per dead node using the beat times of 3.8. No automatic rebalancing. The default stays 1 until 4.17 passes, then 64. All nodes must run the new version first.
+
+### 4.17 Scale test of the cluster (S)
+
+Shows that the M4 targets hold together.
+
+nfs/tests/scale_cluster.rs, e2e. 50 simulated nodes with 1,000 volumes. In Colima: one node with 64 small volumes at a 4 GiB limit, then four nodes with 40 volumes at 1.5 GiB each.
+
+## M5. Format measured and frozen, then the trial
+
+### 5.1 Snapshots (1 of 3): decide by block number whether a block is pinned (M)
+
+With one snapshot of 1 TiB, each freed block scans about 2 GB of memory.
+
+core/engine/{snapshots,files}.rs. Object volumes only: block numbers are never reused, so a live block below the newest snapshot's boundary is pinned. Creating a snapshot closes open segments and records the boundary. Leaves deletion as it is.
+
+### 5.2 Snapshots (2 of 3): dead lists and deletion (M)
+
+Deletion cost follows what changed, not the volume.
+
+core/engine/snapshots.rs. A tree keyed by snapshot and block range, in the root that 3.30 reserved, so no object-crate file changes. Deleting a snapshot frees blocks born after the previous one and hands the rest to the next, in batches across commits, resumed after a crash. Model test against full reachability.
+
+### 5.3 Snapshots (3 of 3): same rule for tree nodes; constant-time open (M)
+
+Failover with a snapshot walks the whole volume today.
+
+core/{store,btree}.rs, core/engine/mod.rs. No reference counts on object volumes. A node is changed in place only if it is new in the open transaction and above the newest boundary. Test: open needs a constant number of GETs.
+
+### 5.4 Packed segments (1 of 2): read path and small commits (M)
+
+Each small commit leaves an object of its own today.
+
+object/{segment,volume,gc}.rs. Reads use range GET with the pack offset. All short segments of one commit go into one object. Deletion rule: a pack is retired only by the commit that brings its reference count (3.16) to zero, with that generation and time, and then follows the delay, minimum generations and reader pins. Dead-segment and compaction code never puts a pack key into a deletion intent. Until 5.5 the old compaction skips packed segments. fsck recomputes the counts. Tests: one of several packed segments dies; one is compacted; a reader pinned to an older generation still reads the pack; crash after a pack upload.
+
+### 5.5 Packed segments (2 of 2): compaction from the live map (M)
+
+Compaction needs several GB of memory at 1 TiB today and never merges segments.
+
+object/{volume,gc}.rs. Take live blocks from merged table pages; the index names the sparsest ones. Merge short and sparse segments into packs of up to 8 MiB. Budget in bytes that follows the garbage rate. Replaces the override table. The present check by tree walk goes away, so these replace it: the double-release error of 3.16; the replaced object is kept for its full delay; and in tests, nightly runs and the soak, the live map is compared with full reachability, snapshots and deferred frees included, before each round. Test: 40,000 one-file commits end in under 1,000 objects.
+
+### 5.6 Separate segments for metadata and data (M)
+
+Check, takeover warm-up and tree walks then read only metadata objects.
+
+core/space.rs, core/engine/{commit,files}.rs, core/store.rs. Two open segments from one counter. Commit and snapshot close both, so the manifest keeps one pointer. After 5.4, or small commits would need two objects.
+
+### 5.7 Directory records with a name hash (M)
+
+Names are padded to 256 bytes today: 34-58 GB of directory nodes for 100 million files.
+
+core/engine/dirs.rs. Fixed 72-byte records. Key: parent, keyed hash plus 8-bit collision number, chunk. Value: inode, type, length, 38 bytes of name; longer names use more records. The hash never yields a cookie of 0, 1 or 2, which NFS reserves; use 63 bits if the kernel client has trouble with the top bit. Secret hash key per volume, so users cannot build collisions. Lookup reads all entries with the same hash and compares names. Test with forced hashes.
+
+### 5.8 READDIR continues by name hash (S)
+
+Listing one million names is quadratic, and entries can be skipped when others change the directory.
+
+server/readdir.rs, core/engine/dirs.rs. The cookie is the stored hash value, valid on any node after a move. One page of names and attributes under one lock. Kernel-client test with large cookie values.
+
+### 5.9 Extents of several blocks (1 of 2): all readers accept them (M)
+
+1 TiB needs 268 million extents today.
+
+core/engine/{files,check,snapshots}.rs, image backup code. Runs of up to 16 blocks, one checksum per block, never crossing a 16-block boundary of the file. The entry stays 32 bytes: the entry at the first block holds block number, length and first checksum; entries at the next offsets hold three or four checksums each. A one-block extent stays as small as today, a 16-block run takes 5-6 entries. A lookup may step back within its 16-block window.
+
+### 5.10 Extents of several blocks (2 of 2): writers create them (M)
+
+About 3 times fewer entries for sequential files.
+
+core/engine/files.rs. Partial overwrite and truncate split a run without reading data. Random overwrites pass the model test. Measure bytes of extent nodes for sequential, small-file and random-overwrite volumes. Keep 5.9 and 5.10 only if sequential volumes need at least 2.5 times fewer bytes and the other two at most 5% more; otherwise remove both before the freeze.
+
+### 5.11 Large deletes in batches (M)
+
+Deleting a 100 GiB file blocks the volume for minutes today.
+
+core/engine/{files,commit}.rs. Move the inode to an orphan list in one commit, free at most 64,000 blocks per commit, resume after a crash. Agree with the open-file rules of 4.4. Space is reported free only when it is.
+
+### 5.12 Streaming check (M)
+
+fsck needs about 14 GB of memory per TiB today, and every crash test and restore runs it.
+
+core/engine/check.rs, fsck. One walk, a 512-bit map per segment (34 MB per TiB), compared with the segment table and pack counts. Read only the headers of old manifests.
+
+### 5.13 Backup and verify (M)
+
+There is no second copy of an S3 volume today, and a nightly copy must cost what changed.
+
+New object/backup.rs, backup binary. Storage-ops 9, also copying table pages and packs. The destination is bound to one volume uuid by conditional create and records the last complete generation. The next run compares the source table with the destination's copy of the last one, skips pages with the same key, and copies only new objects. Existing objects are checked by size and checksum only when resuming an interrupted run and in the separate verify command. Parallel copy with a renewed pin; manifest last. Test: a second backup after a one-file change uses the same number of requests at 1 GiB and at 100 GiB equivalent.
+
+### 5.14 Restore (M)
+
+The go decision depends on a tested restore.
+
+object/backup.rs, binary. Into an empty prefix under a new uuid. Test between two RustFS instances, since one bucket on one disk is no backup.
+
+### 5.15 Fuzz the object decoders (S)
+
+New formats arrive in 3.16 to 5.11.
+
+fuzz/, nightly.yml. Manifest, table pages, packs, cluster logs, view and beats, moved state. Keep the corpus.
+
+### 5.16 Server image and systemd unit (M)
+
+The trial needs a supervised, repeatable install.
+
+deploy/, pr.yml. Storage-ops 13. Publishing an image to a registry waits for the owner.
+
+### 5.17 Crash tests with several volumes in the cluster, in process (S)
+
+Failover must be tested before one node serves several volumes.
+
+nfs/tests/p71 helpers. Crash, controller crash, unreadable manifest, non-zero grace.
+
+### 5.18 Versioning runbook; fsck names lost objects (S)
+
+An operator cannot act on a segment number.
+
+docs/object-operations.md, fsck, object/gc.rs. The AWS policy examples are marked untested.
+
+### 5.19 Format freeze, upgrade rule and stored test volumes (S)
+
+After this, a format change needs a migration.
+
+Tests and docs. Merges only after 5.22 passes. Stop all, upgrade, start. A stored volume, logs and heartbeat of the frozen version must open in every later build. No format item may merge after this without migration code.
+
+### 5.20 Scheduled snapshots in cluster mode (S)
+
+Safe only after 5.1 to 5.3.
+
+nfs/snapshot_sched.rs, nfs/slot.rs, binary. Per slot, only while its gate is open, with spread start times.
+
+### 5.21 Kernel-client crash tests with several volumes per node (M)
+
+The trial gate.
+
+e2e. Testing 5: kill, pause, cut from the store, kill the controller, with two or more volumes on the killed node.
+
+### 5.22 Scale gate on the final format (M)
+
+The draft measured only before most format changes. A bad page or record size found later would need a migration.
+
+object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28. A clean streaming check on aged volumes with snapshots. Decides whether 5.9 and 5.10 stay. A miss is fixed before 5.19.
+
+## M6. Rely on failover
+
+### 6.1 Readiness check that tells the truth (S)
+
+A supervisor and an operator need to see a node that stopped serving.
+
+server/admin.rs. Storage-ops 12. Per volume in the reply; one unserved volume makes the node not ready, but the document says not to restart on it.
+
+### 6.2 Refuse conflicting lock reclaims (M)
+
+Two clients can both be granted an exclusive lock in the grace period.
+
+nfs/state/{opens,locks}.rs. Uses the per-file index, so a reclaim is not a scan.
+
+### 6.3 Check the target of a move (S)
+
+A typo hands a volume to a node that does not exist.
+
+nfs/cluster.rs. The target must be live and below its volume limit; checked again just before the hand-off.
+
+### 6.4 Refuse I/O with an expired state ID (M)
+
+A client that lost its lock can still overwrite the new holder's data.
+
+nfs/state/*, server/{ops_read,ops_write}.rs. PS-14. Keep a bounded record of removed clients to tell EXPIRED from BAD_STATEID. Ships in count-only mode first and is switched on in 6.7.
+
+### 6.5 Optional address per volume that moves with it (M)
+
+A mounted client otherwise keeps calling a dead address.
+
+nfs/{cluster,slot}.rs, object/namespace.rs, example hook. The server listens on all addresses; a slot owns none or one; on release only connections to that address are closed. Release starts when the gate closes, uses no store call, and must finish within the margin or the process exits. After a pause, check the gate and release before answering.
+
+### 6.6 Record which clients held state (M)
+
+Ends the grace period early for volumes nobody used, which matters when one node returns many volumes.
+
+New nfs/state/clients_log.rs, object/keys.rs. One small object per volume, many clients per PUT; a client's first open waits for its batch. Refuses reclaims from unlisted clients. A missing or unreadable record means unknown: full grace period and no refusals. End early only if a record written under the previous owner's epoch exists and is empty. Test: upgrade from the frozen format with a client that holds a lock.
+
+### 6.7 Hard-mounted client through moves and crashes (M)
+
+Nobody knows yet what a mounted Linux client does here.
+
+e2e. Testing 6 and 7: open file, lock and appends across a planned move, a crash with return and a crash without. Includes one client using two volumes of one node through two addresses, then moving one, and a move to a node that already knows the client. If the kernel client rejects two IDs with one lease (4.10), that move uses a grace period instead.
+
+### 6.8 Slow store and nightly kills with kernel clients (M)
+
+False takeovers appear only with delay.
+
+e2e. Testing 12: 80 ms with jitter, delay above the limit, resets, 2 MB/s.
+
+### 6.9 Kill tests on an aged volume (M)
+
+No long-running test reuses one volume.
+
+object and nfs tests, nightly.yml. Testing 13 with compaction, packs, snapshots, large deletes and two or more volumes per process. Compares the live map with full reachability before each compaction round.
+
+## M7. Production
+
+### 7.1 Opens and locks kept across a clean restart (M)
+
+A rolling restart of nodes with many volumes would otherwise put all of them in grace.
+
+nfs/cluster.rs, nfs/slot.rs. Delete the stored state if the hand-off commit fails.
+
+### 7.2 Namespace admin tool and retiring a node (M)
+
+Broken volumes and old node IDs cannot be removed safely today.
+
+New binary, object/namespace.rs, act() in cluster.rs. List, add, remove, nodes, forget. Forget refuses while any manifest or assignment names the node.
+
+### 7.3 Read replicas keep their caches (M)
+
+Each refresh throws away all cached data today.
+
+object/{replica,segment}.rs, core/store.rs. Change only the segment map; write-once data stays valid. Load only changed table pages.
+
+### 7.4 Volume split (1 of 3): pinned, parallel, bounded (M)
+
+A split longer than about a minute can fail on a busy source.
+
+object/split.rs. Renewed pin, parallel files, commit by file count as well as bytes.
+
+### 7.5 Volume split (2 of 3): a write stop that survives a crash (M)
+
+A stop known only to one process is lost when the volume moves, and later writes would be missing from the new volume.
+
+core/engine/{files,dirs}.rs, server/{ops_write,ops_open,ops_names}.rs, object/split.rs. Sets the 'frozen' inode flag reserved in 3.19 through a commit; every owner enforces it on the whole directory tree with DELAY, then a read-only error after the switch. Rules: hard links that cross the directory boundary refuse the split before it starts and cannot be created during it; open files keep reading, their writes wait, and are refused after the switch; locks are not carried over, so the runbook tells clients to reopen. Undo is allowed only while the junction does not exist. Test: crash and move the source while frozen; no write gets in.
+
+### 7.6 Read-only replicas in a cluster (M)
+
+Lets many nodes serve reads of one volume.
+
+nfs/{cluster,ns_exec,slot}.rs. A read-only slot under its own name, such as /b.ro, with several addresses in fs_locations. Never listed for the writable path.
+
+### 7.7 Benchmark trends (M)
+
+Notices regressions; speed is second priority, so it only reports at first.
+
+e2e, bench crate. RustFS with 0 and 80 ms. Median of seven runs.
+
+### 7.8 Client kernel matrix (S)
+
+4.0 support is a build option in newer kernels.
+
+e2e.yml. Runner images of different versions, plus the Colima kernel.
+
+### 7.9 Cluster soak (M)
+
+Shows that memory, objects and state stay bounded over days.
+
+e2e/soak.sh. Three nodes at 1.5-2 GiB each, 12 volumes, two mounted clients, a kill, pause or move every hour. Samples memory, threads, objects, table and manifest size. Compares the live map with reachability. Fails if a container was killed for memory.
+
+### 7.10 Published limits and architecture update (S)
+
+Users need measured limits, and what was only simulated must be marked.
+
+docs/architecture.md, README, runbook.
+
+### 7.11 Volume split (3 of 3): catch up and switch, resumable (M)
+
+Splitting is the only way past the limit of one node per volume, and it must be safe at every step.
+
+object/split.rs, object/namespace.rs, admin tool. Repeat passes over the difference between two generations while writes go on. Then: frozen, final copy, junction added, old directory read-only, and removed only by a separate command. Each step is recorded, so another run continues from there. The directory gets a new path at the root; junctions inside a volume stay in the backlog. Test: crash of the tool, crash of the source and a move at each step, under a constant writer.
