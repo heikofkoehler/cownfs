@@ -7,7 +7,7 @@ in the other [documents](README.md); what comes next is in the [plan](plan.md).
 The full text of each is in git:
 
 ```sh
-git show 925a112:docs/<name>
+git show f11c9ce:docs/<name>
 ```
 
 ## Documents
@@ -134,7 +134,7 @@ Comments in the code and names of tests use the item names of `prs-plan-v2.md`:
 
 | Items | State |
 |---|---|
-| R1 bitmap areas | Built, more simply: each superblock slot has a bitmap area of its own, and a commit writes all of it. The bitmap that stored only changes (A1 of the first version, P6) is gone, because it could lose allocations in a crash |
+| R1 bitmap areas | Built, more simply: each superblock slot has a bitmap area of its own, and a commit writes all of it. This made format version 4; an image of version 3 cannot be opened. The bitmap that stored only changes (A1 of the first version, P6) is gone, because it could lose allocations in a crash |
 | R2 write verifier, R3 deferred frees, R5 reply cache, R6 lease in its own block, R7 feature flags | Built |
 | R4 no panics | A stale node is an error, not a panic. If a thread panics while it holds a lock, the lock is recovered and the server goes on, instead of ending |
 | R8 quota by blocks, R9 accept loop | Quota: not built. Refused connections are counted; the loop still polls |

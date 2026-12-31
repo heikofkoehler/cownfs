@@ -920,7 +920,7 @@ impl Fs {
                                 std::io::ErrorKind::InvalidData,
                                 "v3 image detected (format version 3). v4 requires migration: \
                                  back up data with a v3 build, reformat with v4 mkfs, and restore. \
-                                 See docs/production-readiness-plan.md R1.",
+                                 See docs/history.md.",
                             ),
                         )));
                     }
