@@ -1,0 +1,491 @@
+# How a file is laid out in storage
+
+What ChurnFS stores for a file, byte by byte where it matters: in an **image
+file** and in an **object volume** (an S3 bucket). This document says *what* is
+stored. *Why* it is so is in [shared-object-design.md](shared-object-design.md);
+how space is freed is in [garbage-collection.md](garbage-collection.md). Update
+this file together with the code it describes.
+
+The formats still change. Until the
+[format freeze](#what-will-change-before-the-freeze) a new build may refuse what
+an old one wrote. There is no migration: create the volume or image again.
+
+| Format | Version today | Defined in |
+|---|---|---|
+| Image file | tag `churnfs1`, version 4 | [superblock.rs](../crates/churnfs-core/src/superblock.rs) |
+| Object volume (manifest) | tag `cowmfst1`, version 1 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
+| Backup file | tag `CHURNBKP`, version 1 (full) and 3 (incremental) | [churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs) |
+
+A complete list of source files is [at the end](#where-each-format-is-defined).
+
+## The picture
+
+```text
+/docs/hello.txt
+   │
+   ▼
+directory tree   (inode of "docs", "hello.txt")  ─▶ inode number 7
+   │
+   ▼
+inode tree       7 ─▶ owner, mode, size, times, change value
+   │
+   ▼
+extent tree      (7, block 0 of the file) ─▶ block 27, checksum
+                 (7, block 1 of the file) ─▶ block 31, checksum
+   │
+   ▼
+4 KiB block      block 27 = the first 4096 bytes of the file
+   │
+   ├─ image file:     byte 27 × 4096 of the image
+   └─ object volume:  segment 27 / 512, position 27 % 512 inside it
+                      ─▶ object vol/<volume>/seg/<epoch>/<segment>
+```
+
+Everything is made of blocks of **4096 bytes**: file data and tree nodes alike.
+A block has a number. The engine and its trees are the same for both kinds of
+storage; only the way from a block number to bytes differs.
+
+Nothing that was committed is changed in place. A change writes new blocks, and
+a commit then switches to them in one step: a new superblock, or a new manifest.
+All integers are little-endian unless a table says otherwise. All checksums are
+CRC32C.
+
+## The trees
+
+A volume has four B-trees. Their roots are in the superblock or the manifest.
+
+| Tree | Key | Value | Entries |
+|---|---|---|---|
+| Inode | inode number (8 bytes) | inode record (128 bytes) | one per file, directory or symlink |
+| Directory | inode of the directory (8), name (256, filled up with zeros) | inode number (8), type (1), zeros (7) | one per name, also for `.` and `..` |
+| Extent | inode number (8), number of the 4 KiB block in the file (8) | block number (8), length in blocks (4), checksum of the data (4) | one per stored 4 KiB block |
+| Snapshot | snapshot number (8) | [snapshot record](#snapshots) (124 bytes) | one per snapshot |
+
+### A tree node
+
+A node is one block. Entries are kept in inner nodes as well as in leaves.
+
+| Bytes | Content |
+|---|---|
+| 0–1 | tag `0xB72E` |
+| 2 | bit 0: this is a leaf |
+| 4–7 | reference count when written; not used when read |
+| 8–11 | generation of the block: raised each time an image uses the block again, always 1 in an object volume |
+| 12–15 | number of keys |
+| 16–23 | checksum of the whole block, computed with these bytes as zero |
+| 32– | leaf: key, value, key, value, … Inner node: child, key, value, child, key, value, …, child |
+
+A child is a block number (8 bytes), the generation expected there (4) and 4
+bytes of padding. A wrong generation or checksum is reported as corruption.
+
+| Tree | Keys in a full node |
+|---|---|
+| Inode | 25 |
+| Directory | 13 |
+| Extent | 83 |
+| Snapshot | 27 |
+
+### The inode record
+
+| Bytes | Field | Notes |
+|---|---|---|
+| 0 | mode (4) | permission bits only |
+| 4, 8 | uid, gid (4 each) | |
+| 12 | link count (4) | |
+| 16 | size in bytes (8) | |
+| 24, 32, 40 | atime, mtime, ctime (8 each) | seconds. Reading a file does not move atime |
+| 48 | generation (8) | part of the NFS filehandle, to detect a stale one |
+| 56 | type (1) | 1 file, 2 directory, 3 symlink |
+| 64 | parent (8) | the directory of the last create or rename, also for a file with several names |
+| 72 | change value (8) | the NFS change attribute; a new, higher one with every change |
+| 80 | flags (4) | see below |
+| 57–63, 84–127 | zeros | free for later fields |
+
+**Flags.** No flag is in use. Bit 0 (*frozen*) is reserved for dividing a volume
+with a branch. A build that is about to change an inode with a flag it does not
+know refuses, and from then on treats the volume as read-only.
+
+**Change value.** Every change takes the next number of one counter per volume.
+An object volume stores the counter in the manifest; a new owner continues far
+above it (2³⁰ higher, or at the clock in nanoseconds if that is more), because the
+last owner may have handed out numbers it never committed. An image stores no counter and starts at
+the clock each time it is opened.
+
+Inode 1 is the root directory. Inode numbers count up and are never used again.
+
+### Special cases
+
+| Case | How it is stored |
+|---|---|
+| Small file | Like any other: one byte of content takes a whole 4 KiB block. Nothing is kept inside the inode |
+| Empty file | An inode and a directory entry, no extent |
+| Hole | No extent entry. It reads as zeros. Making a file longer with truncate only changes the size |
+| Truncate to a shorter size | The extents behind the end go; the rest of the last block is filled with zeros in a new copy |
+| Symlink | An inode of type 3 whose file content is the target |
+| Hard links | Several directory entries with the same inode number, and the link count |
+| Extended attributes | One hidden file `.xattrs` in the root directory holds those of **all** files of the volume, and is rewritten whole at each change. Entry: inode number (8), name length (4), name, value length (4), value. Set with `churnfs-xattr`; it does not appear in listings |
+
+### Checksums
+
+| What | Where its checksum is | Checked |
+|---|---|---|
+| File data | extent entry, per block | on each read (0 means "none") |
+| Tree node | inside the node | when it is loaded |
+| Superblock, manifest | inside | when it is read |
+| Bitmap (image) | separate checksum blocks | when the image is opened |
+| Segment, compacted copy | trailer of the object | when the object is read |
+
+### Snapshots
+
+A snapshot is an entry with the block numbers, generations and entry counts of
+the inode, directory and extent root at that moment, and a name. It copies no
+data and no nodes.
+
+| Bytes | Field |
+|---|---|
+| 0, 8, 16 | root block of the inode, directory and extent tree (8 each) |
+| 24, 28, 32 | generation of these three blocks (4 each) |
+| 36, 44, 52 | entries in these three trees (8 each) |
+| 60–123 | name, filled up with zeros |
+
+Blocks a snapshot needs are kept when the live files let go
+of them. Which blocks those are is **not stored**: it is worked out in memory by
+walking the extent trees of the snapshots, so creating one takes longer the more
+blocks the volume holds. Item [5.1](federation-work-items.md#51-snapshots-1-of-3-decide-by-block-number-whether-a-block-is-pinned-f-m) changes this. Schedules and
+`.snapshots` are described in [snapshot-schedules.md](snapshot-schedules.md).
+
+### Quota
+
+Usage is counted per user ID in blocks: the file size rounded up to 4 KiB, plus
+one for the inode. Holes count, because the size does. The usage table is stored
+(image: beside the superblock; object volume: in the manifest). The **limits**
+are not stored: they are given to the server at start with `--quota`.
+
+## The image file
+
+An image is one file of N blocks. The start is fixed, the rest is for tree nodes
+and file data, mixed.
+
+B = number of bitmap blocks = N / 32,768, rounded up (one bit per block, so one
+bitmap block covers 128 MiB). C = number of checksum blocks = (8 + 4 × B) /
+4096, rounded up.
+
+| First block | Blocks | Content | 1 GiB image |
+|---|---|---|---|
+| 0 | 1 | superblock, slot 0 | 0 |
+| 1 | 1 | superblock, slot 1 | 1 |
+| 2 | 1 | lease | 2 |
+| 3 | B | bitmap of slot 0 | 3–10 |
+| 3 + B | B | bitmap of slot 1 | 11–18 |
+| 3 + 2B | C | bitmap checksums of slot 0 | 19 |
+| 3 + 2B + C | C | bitmap checksums of slot 1 | 20 |
+| 3 + 2B + 2C | the rest | tree nodes and file data | from 21 |
+
+In a new image the first four blocks of the rest are the empty trees, with the
+root directory.
+
+An image is a regular file. Raw block devices are not supported: `churnfs-mkfs`
+refuses a path that exists.
+
+### Files beside an image
+
+None of them holds file data.
+
+| File | Written by | What it is for |
+|---|---|---|
+| `<image>.lock` | every program that opens the image for writing | Empty. The lock on it keeps a second process on the same machine from writing the image |
+| `<image>.repl`, or the file given with `--state` | `churnfs-replicate send` and `drive` | What the replica has: block (8) and generation (4) of the four tree roots, generation of the commit (8), uuid (16), all big-endian. The next `send` sends only what changed since. Without it everything is sent |
+| `<image>.repl.status`, or the `--state` file with the ending `.status` | `churnfs-replicate drive`, after each try | JSON: last success, how far the replica is behind, last error. `churnfs-replicate status` prints it |
+| the file given with `--state-wal` | `churnfs-server` | Log of the opens and locks of NFS clients, so that a restarted server still knows them. A header of 24 bytes with the tag `CWAL`, then one record per change, all big-endian. Not written without the option |
+
+### Superblock slots
+
+Commits write the two slots in turn. When the image is opened, the valid slot
+with the higher generation counts. If its bitmap is damaged, or if a damaged tree
+node is noticed while opening, the older slot is used. Opening does not read all
+tree nodes; without a snapshot it normally reads none. Damage that is found later is
+reported as an error, and the older slot is not tried.
+
+| Bytes | Field |
+|---|---|
+| 0 | tag `churnfs1` (8) |
+| 8 | version (4) |
+| 16 | generation: number of the commit (8) |
+| 24 | blocks in the image (8) |
+| 32 | uuid (16) |
+| 48, 56 | first bitmap block, bitmap blocks per slot (8 each) |
+| 64 | checksum of the 320-byte header (8) |
+| 72, 96, 120, 144 | roots of the inode, directory, extent and snapshot tree: block (8), generation (4), padding (4), entries (8) |
+| 168, 176 | next inode number, next snapshot number (8 each) |
+| 184–255 | left over from older layouts (a lease, delta bitmaps). Written, but they decide nothing today |
+| 256, 264, 272 | feature bits: compatible, read-only compatible, incompatible (8 each) |
+| 280–311 | number of nodes in each tree (8 each) |
+| 312 | free blocks (8) |
+| 1024 | quota usage: tag `QUOTA`, number of users, then uid (4) and blocks (8) each, checksum. With more than 200 users it says "count again" instead |
+
+An unknown *incompatible* bit: the image is not opened. An unknown *read-only
+compatible* bit: it is opened read-only. Of the compatible bits four are in use
+(node counts, quota usage, free blocks, bitmap by page).
+
+### Bitmaps and freed blocks
+
+Slot 0 and slot 1 each have a full bitmap; a set bit means the block is in use.
+Freed blocks may be used again only two commits later, so that the older slot
+stays usable. Until then their numbers wait in a list. The list is stored in the
+unused end of the last bitmap block, as far as there is room; blocks that do not
+fit are marked free in the bitmap on disk, but not in memory. Checksum blocks
+start with the tag `cowbmcrc`, then one checksum (4 bytes) per bitmap block.
+
+### Lease
+
+Block 2 names the server that may write: tag `COWLEASE` (8), holder (32),
+end in seconds since 1970 (8), epoch (8), checksum (4). Unlike the slots, it has
+no second copy: it is overwritten in place. A commit reads it again and refuses
+if the epoch has changed.
+
+## The object volume
+
+An object volume is a set of objects below one key prefix. `<root>` is optional,
+as in `s3://bucket/<root>/<volume>`. Numbers in keys have a fixed length, so that
+a listing is in order:
+
+| In | Digits | Example |
+|---|---|---|
+| `manifest/`, `state/`, `ns/`, `ctl/` | `<gen>`: 20, decimal | `manifest/00000000000000000009` |
+| `seg/` | `<epoch>`: 8, `<segment>`: 16, both hexadecimal | `seg/00000002/0000000000000003` |
+| `copy/` | `<epoch>`: 8, `<gen>`: 16, `<segment>`: 16, `<n>`: 8, all hexadecimal | `copy/00000002/0000000000000009-0000000000000003-00000000` |
+
+`<n>` counts the copies that were made since the volume was opened.
+
+### Keys of a volume
+
+| Key below `<root>/vol/<volume>/` | Content | Written by | Written | Deleted |
+|---|---|---|---|---|
+| `manifest/<gen>` | one commit | `churnfs-mkfs` (the first), then the owner; a new owner starts with one of its own | once | by the owner, lowest first: 16 behind the newest stay, and those younger than 10 minutes, and all that a reader pin needs |
+| `seg/<epoch>/<segment>` | up to 512 blocks | the owner | once | by the owner, at least 60 s and 2 commits after its last block in use went or a compacted copy took its place, and when no reader pin needs it |
+| `copy/<epoch>/<gen>-<segment>-<n>` | the blocks of a segment that are still in use | the owner | once | by the owner, by the same rule |
+| `pins/<node>` | text: the generation a read-only server uses, and until when | read-only servers | again and again | by the server when it stops. One left by a crash is ignored after 5 minutes |
+| `state/<gen>` | opens and locks of NFS clients, for a planned move. Binary, big-endian: tag `CWST`, number of records (4), then length (4) and content of each record | the old owner | for each move | by the new owner after it has read them. One left by a failed move stays |
+
+The names `page/…` and `pack/…` are reserved for later formats. Nothing writes
+them today.
+
+Each time the volume is opened for writing, `<epoch>` goes up by one, also after
+a restart of the same node. So two owners never write the same key.
+
+### Keys of the cluster
+
+| Key below `<root>/cluster/` | Content | Written by | Written | Deleted |
+|---|---|---|---|---|
+| `ns/<gen>` | text: all junctions, one line `j <name> <volume> <uuid>` each | `churnfs-mkfs --junction` | once | by the controller, once an hour: the newest 100 stay, and those it has known for less than a day |
+| `ctl/<gen>` | text: the controller, and one line `a <volume> <node>` per assignment | the controller, or a node that takes over that role; the node that gets `POST /move` | once | the same |
+| `nodes/<node>` | text: heartbeat with session, counter, and the volumes the node owns | each node, every 2 s | overwritten, if unchanged since the node's last write | never |
+| `members` | text: live nodes with session and load | the controller | overwritten when it changes | never |
+
+With `CHURNFS_ETCD` set, the three logs (`manifest/`, `ns/`, `ctl/`) are kept in
+etcd as `<prefix>/<directory of the log>/<gen>`, where an entry can have at most
+1 MiB. All other objects stay in the bucket.
+
+### Segments
+
+Block numbers count up and are never used again. Block n is in segment n / 512,
+at position n % 512. One segment object looks like this:
+
+```text
+┌─────────┬─────────┬─────┬───────────┬──────────────────────────────────────┐
+│ block 0 │ block 1 │ ... │ block k-1 │ trailer, 32 bytes:                   │
+│ 4 KiB   │ 4 KiB   │     │ 4 KiB     │ cowseg01, segment number (8),        │
+│         │         │     │           │ epoch (8), checksum (4), k (4)       │
+└─────────┴─────────┴─────┴───────────┴──────────────────────────────────────┘
+```
+
+A full segment is 2 MiB plus the trailer. A commit closes its last segment, even
+if that holds only a few blocks; the next commit starts with the next segment
+number. The object ends at the last block written, so a small commit makes a
+small object. The number of blocks per segment is stored in the manifest.
+
+**Compacted copy.** When at most a quarter of a segment is still in use, and a
+copy saves at least 64 blocks, the owner writes the blocks still in use to a
+`copy/…` object. The blocks keep their numbers. The manifest says that this
+segment is now found under the new key. The copy holds the blocks, a bitmap of
+which positions they have, and a 40-byte trailer: tag `cowsps01`, segment number
+(8), epoch (8), checksum (4), number of blocks (4), length of the bitmap (4),
+highest position + 1 (4).
+
+### The manifest
+
+A manifest describes the volume completely, so only the newest is needed to open
+it. It starts with 32 bytes: tag `cowmfst1`, version (4), zero (4), length of the
+body (8), checksum of the body (8). The body is a list of sections, each with a
+number (2), a length (4) and its content.
+
+| No. | Section | Content | If a build does not know it |
+|---|---|---|---|
+| 1 | core | generation, epoch, uuid, next inode, snapshot and block number, blocks per segment, latest time stamp, change counter, size of the volume, blocks in use | does not open |
+| 2 | owner | node, volume name, session of the process | does not open |
+| 3 | roots | the four trees: block, generation, entries, nodes | does not open |
+| 4 | epochs | from which segment on which epoch wrote them | does not open |
+| 5 | overrides | segments that are now in a compacted copy, and its key | does not open |
+| 6 | live blocks | per segment, how many blocks are in use | read-only |
+| 7 | freed blocks | two lists: freed by this commit, and by the one before | read-only |
+| 8 | to delete | keys that are deleted after this commit | read-only |
+| 9 | quota | usage per user | read-only |
+| 10 | successor | the next owner in a planned move | read-only |
+| 11 | dead segments | segments without a block in use, since when | read-only |
+| 12 | retired | objects that a compacted copy replaced, since when | read-only |
+| 13 | compacted | size of each compacted copy | read-only |
+| 14 | housekeeping | earlier epochs that may have left uploads behind | read-only |
+
+Two bits in the number say what a build does with a section it does not know:
+refuse to open, or open read-only. Without either bit it skips the section.
+Sections 5 and 8 to 13 are left out while they are empty.
+
+Sections 5, 6 and 11 to 13 get longer with the number of segments, and every
+commit writes them all again. The paged segment table
+([segtable.rs](../crates/churnfs-object/src/segtable.rs)) is to replace this. Its
+code exists, but **nothing uses it yet**.
+
+## What a write and a commit store
+
+A write request changes blocks in memory first. For each 4 KiB block it touches:
+
+1. Look up the extent. If only a part of the block changes, read the old block.
+2. If the block was written since the last commit, change it again. Otherwise
+   take a **new** block number, put the new content there, and put the old number
+   on the list of freed blocks.
+3. Enter block number and checksum in the extent tree.
+
+Then the inode gets its new size, times and change value. The tree nodes on the
+way from each changed entry up to the root are copied too. They stay in memory
+until the commit. Data blocks go to the image file at once, or into the open
+segment in memory.
+
+### Commit of an image
+
+| Step | Written | Where |
+|---|---|---|
+| 1 | changed tree nodes | new blocks |
+| 2 | the whole bitmap, and its checksums | area of the slot not in use |
+| 3 | *fsync* | |
+| 4 | superblock with the next generation, and the quota usage | the slot not in use |
+| 5 | *fsync*: **now the commit is durable** | |
+
+Example, in a new image of 1 GiB: create a file and write one byte. The file has
+one block of data.
+
+| When | Blocks changed |
+|---|---|
+| write | 27: the data |
+| commit | 25, 26, 28: root of the inode, directory and extent tree; 11: first bitmap block of slot 1; 20: its checksums; 1: superblock slot 1 |
+
+All 8 bitmap blocks of the slot are written, but only one has new content. The
+next commit writes slot 0 with blocks 3 and 19. A crash before step 5 leaves the
+other slot as it was.
+
+### Commit of an object volume
+
+| Step | Written | Requests |
+|---|---|---|
+| 1 | changed tree nodes, into the open segment in memory, which is then closed | none |
+| 2 | the closed segments, up to 16 at a time | one create per segment |
+| 3 | `manifest/<gen + 1>`, only if it does not exist: **now the commit is durable** | one create |
+| 4 | later, in the background: delete what an earlier commit listed | as needed |
+
+If step 3 finds the manifest already there, another node has taken the volume
+over, and this one stops serving it. A crash between 2 and 3 leaves segments that
+no manifest names; the next owner looks for them and deletes them.
+
+Example, in a new volume (sizes measured with the store used in the tests):
+
+| Action | Segment object | Manifest object |
+|---|---|---|
+| `churnfs-mkfs` | 4 blocks (the four trees), 16,416 bytes | generation 1, 356 bytes |
+| a server opens the volume | none | generation 2 with its name, 414 bytes |
+| create a file, write one byte, commit | 4 blocks (data, inode, directory, extent), 16,416 bytes | generation 3, 472 bytes |
+| write that byte again, commit | 3 blocks (data, inode, extent), 12,320 bytes | generation 4, 508 bytes |
+
+In a larger volume the trees are deeper: a changed entry then costs one block for
+each level of its tree.
+
+## Backup files
+
+`churnfs-backup` copies **images** only, not object volumes. There is no backup
+of an object volume yet (items [5.13](federation-work-items.md#513-backup-and-verify-m) and [5.14](federation-work-items.md#514-restore-m)).
+
+| Part | Content |
+|---|---|
+| Header | tag (8; an integer, so its letters are in reverse order in the file), version (4), uuid (16), generation (8), time (8) |
+| Only in an incremental one | name (64) and roots of the snapshot it starts from; new roots; entries per tree; next inode and snapshot number |
+| Blocks | their number (8), then for each: block number (8), checksum (4), 4096 bytes |
+| Only in an incremental one | number of freed blocks (8), and the block numbers |
+
+A full backup holds every block in use, also superblocks and bitmaps, so the
+restored image has the same block numbers.
+
+## Limits
+
+| What | Limit | Note |
+|---|---|---|
+| File size | 1 PiB (2⁵⁰ bytes) | NFS clients get `NFS4ERR_FBIG` above it |
+| File, directory or symlink name | 1 to 255 bytes | no `/` and no zero byte; over NFS also valid UTF-8 |
+| Snapshot name | 1 to 64 bytes | |
+| Extended attribute | name 1 to 255 bytes, value 65,536 bytes | |
+| One NFS read or write | 1 MiB | announced to the client |
+| Image size | at least 71 blocks (284 KiB), a multiple of 4 KiB | default of `churnfs-mkfs`: 1 GiB |
+| Block numbers of an object volume | 2⁵⁰ | they are never used again, so this limits what is written over its whole life |
+| Volume, node name | 1 to 64 of `A–Z a–z 0–9 . _ -` | not `.` or `..` |
+| Data not yet committed | 256 MiB per volume | writers wait above it |
+
+These are the limits in the code. They were not all tried out. What was tested is
+in the [readiness plan](federation-readiness-plan.md#scale-targets).
+
+## What will change before the freeze
+
+The formats are frozen by item [5.19](federation-work-items.md#519-format-freeze-upgrade-rule-and-stored-test-volumes-s). Until then only test data may be
+stored. These steps change what this document describes:
+
+| Item | What changes |
+|---|---|
+| [3.17](federation-work-items.md#317-paged-segment-table-2-of-3-use-it-in-commits-open-and-replicas-m), [3.18](federation-work-items.md#318-paged-segment-table-3-of-3-dead-segments-freed-blocks-and-batch-deletes-m) | The lists per segment move from the manifest into a table in pages (`page/…`), so a commit writes only what changed |
+| [V2.1](federation-work-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
+| [5.1](federation-work-items.md#51-snapshots-1-of-3-decide-by-block-number-whether-a-block-is-pinned-f-m), [5.2](federation-work-items.md#52-snapshots-2-of-3-dead-lists-and-deletion-f-m) | A snapshot records the next free block number, and what it alone keeps is stored in lists |
+| [5.4](federation-work-items.md#54-packed-segments-1-of-2-read-path-and-small-commits-m) | Short segments of one commit go into one object (`pack/…`) |
+| [5.6](federation-work-items.md#56-separate-segments-for-metadata-and-data-m) | Tree nodes and file data go into separate segments |
+| [5.7](federation-work-items.md#57-directory-records-with-a-name-hash-m) | Directory entries with a hash of the name, 72 bytes instead of 280 |
+| [5.9](federation-work-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](federation-work-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | One extent for up to 16 blocks |
+| [5.20](federation-work-items.md#520-snapshot-policy-per-volume-catch-up-at-open-f-s) | The snapshot schedule is stored in the volume |
+| [V4.3](federation-work-items.md#v43-branches-lineage-in-the-manifest-f-m), [V4.6](federation-work-items.md#v46-branches-closing-child-records-settling-removing-volumes-f-m) | A branch names the volume it was made from, and reads its segments |
+| [V5.1](federation-work-items.md#v51-the-volume-id-is-the-uuid-f-s) | The name of a volume in the keys becomes its uuid |
+| [V5.2](federation-work-items.md#v52-junction-as-an-inode-type-home-in-the-manifest-f-s) | A junction becomes an inode type: a directory entry that leads to another volume |
+
+The order of these steps is in the
+[readiness plan](federation-readiness-plan.md#order-of-work).
+
+## Where each format is defined
+
+| Format | Source |
+|---|---|
+| Superblock, quota usage, places of bitmaps and checksums | [core/superblock.rs](../crates/churnfs-core/src/superblock.rs) |
+| Bitmap | [core/bitmap.rs](../crates/churnfs-core/src/bitmap.rs), [core/engine/commit.rs](../crates/churnfs-core/src/engine/commit.rs) |
+| Lease | [core/lease.rs](../crates/churnfs-core/src/lease.rs) |
+| Tree node | [core/store.rs](../crates/churnfs-core/src/store.rs) |
+| Inode, directory entry, extent, snapshot | [core/engine/mod.rs](../crates/churnfs-core/src/engine/mod.rs) |
+| Extended attributes, the write path | [core/engine/files.rs](../crates/churnfs-core/src/engine/files.rs) |
+| Commit of an image | [core/engine/commit.rs](../crates/churnfs-core/src/engine/commit.rs) |
+| Keys in the bucket | [object/keys.rs](../crates/churnfs-object/src/keys.rs) |
+| Segment, compacted copy | [object/segment.rs](../crates/churnfs-object/src/segment.rs) |
+| Manifest | [object/manifest.rs](../crates/churnfs-object/src/manifest.rs) |
+| Commit of an object volume | [object/volume.rs](../crates/churnfs-object/src/volume.rs) |
+| When objects are deleted | [object/gc.rs](../crates/churnfs-object/src/gc.rs), [object/caslog.rs](../crates/churnfs-object/src/caslog.rs) |
+| Reader pins | [object/pins.rs](../crates/churnfs-object/src/pins.rs) |
+| Heartbeats | [object/liveness.rs](../crates/churnfs-object/src/liveness.rs) |
+| Junctions, assignments, table of nodes | [object/namespace.rs](../crates/churnfs-object/src/namespace.rs) |
+| Logs in etcd | [object/etcd.rs](../crates/churnfs-object/src/etcd.rs) |
+| NFS state in a planned move | [nfs/cluster.rs](../crates/churnfs-nfs/src/cluster.rs) |
+| Log of `--state-wal` | [nfs/state_wal.rs](../crates/churnfs-nfs/src/state_wal.rs) |
+| State and status of a replication | [nfs/bin/churnfs-replicate.rs](../crates/churnfs-nfs/src/bin/churnfs-replicate.rs) |
+| Paged segment table (not used yet) | [object/segtable.rs](../crates/churnfs-object/src/segtable.rs) |
+| Backup file | [nfs/bin/churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs), [nfs/backup_parse.rs](../crates/churnfs-nfs/src/backup_parse.rs) |
+
+`core`, `object` and `nfs` stand for the crates `churnfs-core`, `churnfs-object`
+and `churnfs-nfs`.
