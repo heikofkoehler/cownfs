@@ -23,8 +23,8 @@ use crate::{Block, BLOCK_SIZE};
 pub const MAGIC: u64 = u64::from_le_bytes(*b"churnfs1");
 pub const VERSION: u32 = 4;
 
-/// Magic identifying a bitmap CRC sidecar area. v3 images lack this magic
-/// in the reserved sidecar blocks → CRC verification is skipped (legacy).
+/// Magic identifying a bitmap CRC sidecar area. Without it CRC verification
+/// is skipped.
 pub const BITMAP_CRC_MAGIC: u64 = u64::from_le_bytes(*b"cowbmcrc");
 
 /// Block numbers of the two superblock slots.

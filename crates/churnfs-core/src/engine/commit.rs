@@ -64,7 +64,7 @@ impl Fs {
     }
 
     /// Check if the CRC sidecar at the given location has the magic.
-    /// Returns false for legacy v3 images (no magic) or if cb is 0.
+    /// Returns false without the magic or if cb is 0.
     pub(super) fn has_crc_magic(dev: &dyn BlockDevice, sidecar_start: u64, cb: u64) -> bool {
         use crate::BLOCK_SIZE;
         if cb == 0 {
@@ -79,7 +79,7 @@ impl Fs {
     }
 
     /// Verify bitmap CRCs against the sidecar. Returns Ok(()) if valid or
-    /// if the image lacks CRC sidecars (legacy v3). Returns
+    /// if the image lacks CRC sidecars (no magic). Returns
     /// Err(FsError::BitmapCorrupt) on mismatch.
     pub(super) fn verify_bitmap_crcs(
         dev: &dyn BlockDevice,
@@ -97,7 +97,7 @@ impl Fs {
         dev.read_block(sidecar_start, &mut blk)?;
         let magic = u64::from_le_bytes(blk[0..8].try_into().unwrap());
         if magic != superblock::BITMAP_CRC_MAGIC {
-            // Legacy v3 image: no CRCs, skip verification.
+            // No magic: skip verification.
             return Ok(());
         }
         // Read full sidecar.

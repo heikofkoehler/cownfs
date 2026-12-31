@@ -531,7 +531,7 @@ pub struct Fs {
     /// P1: Mutex because staging takes &self.
     txg_allocated: std::sync::Mutex<std::collections::HashSet<u64>>,
     /// True if the image has bitmap CRC sidecar areas (magic present).
-    /// v3 images lack them → CRC verification skipped.
+    /// Without it CRC verification is skipped.
     has_bitmap_crcs: bool,
     /// Sequential readahead state. If a read starts where the last one of
     /// that inode ended, it's sequential and we prefetch.
@@ -726,7 +726,7 @@ impl Fs {
         }
         bitmap.mark_all_clean();
         // Mark the CRC sidecar areas with magic so open() knows this image
-        // has bitmap CRCs (v3 images lack the magic → skip verification).
+        // has bitmap CRCs (without the magic it skips verification).
         Self::write_crc_magic(dev.as_ref(), bitmap_start + 2 * bblocks, cb)?;
         Self::write_crc_magic(dev.as_ref(), bitmap_start + 2 * bblocks + cb, cb)?;
         // Write initial CRCs for both bitmap areas.
