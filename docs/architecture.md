@@ -63,6 +63,14 @@ Metrics, `/healthz` and the admin calls that move volumes are on a
 separate port, 127.0.0.1 by default. [metrics.md](metrics.md) lists the metrics
 and what to watch.
 
+An operation that the server cannot run fails alone: those before it in the
+COMPOUND have run, those behind it have not. The error is `NFS4ERR_OP_ILLEGAL`
+for a number that is not defined, `NFS4ERR_NOTSUPP` for DELEGPURGE, DELEGRETURN,
+LOCKT, NVERIFY, OPENATTR, OPEN_CONFIRM, PUTPUBFH, VERIFY and RELEASE_LOCKOWNER,
+and `NFS4ERR_BADXDR` for arguments that cannot be read. Another minor version
+than 0, more than 64 operations or bytes behind the last one fail the COMPOUND
+as a whole, and nothing of it runs.
+
 Limits protect the server from its clients. All but the number of connections
 are off unless a flag sets them, and all work with `--cluster`:
 

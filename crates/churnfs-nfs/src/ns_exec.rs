@@ -593,6 +593,7 @@ impl Session {
             | Op::SetClientIdConfirm { .. }
             | Op::Renew { .. }
             | Op::Illegal
+            | Op::Bad { .. }
             | Op::ExchangeId { .. }
             | Op::CreateSession { .. }
             | Op::DestroySession { .. }

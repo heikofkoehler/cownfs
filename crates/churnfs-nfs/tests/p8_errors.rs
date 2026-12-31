@@ -63,15 +63,14 @@ fn bad_filehandle_fails_boundedly() {
     let srv = spawn_server(4096);
     let mut c = NfsClient::connect(&srv.addr);
 
-    // Garbage magic: the whole COMPOUND fails to decode -> BADXDR,
-    // zero op results.
+    // Garbage magic: no handle of this server.
     let mut w = churnfs_nfs::xdr::Writer::new();
     w.opaque(&[0xFFu8; 32]);
     let mut ops = Ops::new();
     ops.putfh_raw(&w.into_bytes());
     let (overall, res) = c.call(b"bad-magic", ops);
-    assert_eq!(overall, NFS4ERR_BADXDR);
-    assert!(res.is_empty());
+    assert_eq!(overall, NFS4ERR_BADHANDLE);
+    assert!(matches!(res[..], [Reply::Err(NFS4ERR_BADHANDLE)]));
 
     // Well-formed handle, foreign fs uuid -> INVAL on the op.
     let mut ops = Ops::new();
@@ -438,19 +437,19 @@ fn unknown_op_and_bad_minor() {
     let srv = spawn_server(4096);
     let mut c = NfsClient::connect(&srv.addr);
 
-    // Unknown op number -> NOTSUPP, no op results.
+    // Unknown op number -> ILLEGAL.
     let mut ops = Ops::new();
     ops.bogus_op(999);
     let (overall, res) = c.call(b"bogus-op", ops);
-    assert_eq!(overall, NFS4ERR_NOTSUPP);
-    assert!(res.is_empty());
+    assert_eq!(overall, NFS4ERR_OP_ILLEGAL);
+    assert!(matches!(res[..], [Reply::Err(NFS4ERR_OP_ILLEGAL)]));
 
-    // minorversion != 0 -> decode error -> SERVERFAULT, server survives.
+    // minorversion != 0 -> no op results, server survives.
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.getfh();
     let (overall, res) = c.call_raw(b"bad-minor", 1, ops.finish());
-    assert_eq!(overall, NFS4ERR_SERVERFAULT);
+    assert_eq!(overall, NFS4ERR_MINOR_VERS_MISMATCH);
     assert!(res.is_empty());
 
     let mut ops = Ops::new();
@@ -495,15 +494,15 @@ fn write_to_symlink_is_inval_and_target_intact() {
     assert_eq!(overall, NFS4ERR_INVAL);
     assert!(matches!(res[2], Reply::Err(NFS4ERR_INVAL)));
 
-    // The target is intact: READ the symlink fh returns the original path.
+    // The target is intact.
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.lookup(b"s");
-    ops.read(0, 64);
-    let res = c.check_ok(b"read-symlink", ops);
+    ops.readlink();
+    let res = c.check_ok(b"readlink", ops);
     match &res[2] {
-        Reply::Read { data, .. } => assert_eq!(data, b"original-target"),
-        r => panic!("read: unexpected reply {r:?}"),
+        Reply::Link(target) => assert_eq!(target, b"original-target"),
+        r => panic!("readlink: unexpected reply {r:?}"),
     }
 
     // WRITE to a directory fh is INVAL too.

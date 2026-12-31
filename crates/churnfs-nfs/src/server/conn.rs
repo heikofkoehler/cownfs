@@ -15,8 +15,8 @@ use churnfs_core::health::Pauses;
 use super::{ServerError, Session, Shared};
 use crate::exports::{self, ExportRule};
 use crate::nfs4::{
-    encode_compound, Compound, NfsError, Op, NFS4ERR_BADXDR, NFS4ERR_NOTSUPP, NFS4ERR_SERVERFAULT,
-    NFS4_OK,
+    encode_compound, Compound, NfsError, Op, NFS4ERR_BADXDR, NFS4ERR_MINOR_VERS_MISMATCH,
+    NFS4ERR_RESOURCE, NFS4_OK,
 };
 use crate::perm::Cred;
 use crate::rpc::{self, Call, RecordReader, RpcError};
@@ -117,6 +117,8 @@ pub(super) fn only_reads(op: &Op) -> bool {
             | Op::RestoreFh
             | Op::Secinfo(_)
             | Op::Renew { .. }
+            | Op::Illegal
+            | Op::Bad { .. }
     )
 }
 
@@ -351,6 +353,15 @@ pub(crate) fn op_name(op: u32) -> &'static str {
         OP_LAYOUTCOMMIT => "LAYOUTCOMMIT",
         OP_LAYOUTRETURN => "LAYOUTRETURN",
         OP_WRITE => "WRITE",
+        OP_DELEGPURGE => "DELEGPURGE",
+        OP_DELEGRETURN => "DELEGRETURN",
+        OP_LOCKT => "LOCKT",
+        OP_NVERIFY => "NVERIFY",
+        OP_OPENATTR => "OPENATTR",
+        OP_OPEN_CONFIRM => "OPEN_CONFIRM",
+        OP_PUTPUBFH => "PUTPUBFH",
+        OP_VERIFY => "VERIFY",
+        OP_RELEASE_LOCKOWNER => "RELEASE_LOCKOWNER",
         _ => "UNKNOWN",
     }
 }
@@ -383,6 +394,8 @@ fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u
             if let Some(cached) = session.drc.get(call.xid, &session.cred) {
                 return cached;
             }
+            // Goes back to the client even if the rest cannot be read.
+            let tag = params.clone().string().unwrap_or_default();
             let (overall, payload) = match Compound::decode(&mut params) {
                 Ok(c) => {
                     let res = session.run(&c);
@@ -411,26 +424,16 @@ fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u
                     }
                     (overall, encode_compound(c.tag, overall, &res))
                 }
-                Err(NfsError::BadOp(n)) => {
-                    if debug_rpc {
-                        eprintln!("OPS [?] decode error: BadOp({n})");
-                    }
-                    (NFS4ERR_NOTSUPP, encode_compound(b"", NFS4ERR_NOTSUPP, &[]))
-                }
-                Err(NfsError::Xdr(e)) => {
-                    if debug_rpc {
-                        eprintln!("OPS [?] decode error: Xdr({e:?})");
-                    }
-                    (NFS4ERR_BADXDR, encode_compound(b"", NFS4ERR_BADXDR, &[]))
-                }
                 Err(e) => {
                     if debug_rpc {
                         eprintln!("OPS [?] decode error: {e:?}");
                     }
-                    (
-                        NFS4ERR_SERVERFAULT,
-                        encode_compound(b"", NFS4ERR_SERVERFAULT, &[]),
-                    )
+                    let status = match e {
+                        NfsError::BadMinor => NFS4ERR_MINOR_VERS_MISMATCH,
+                        NfsError::TooManyOps => NFS4ERR_RESOURCE,
+                        _ => NFS4ERR_BADXDR,
+                    };
+                    (status, encode_compound(tag, status, &[]))
                 }
             };
             let _ = overall;

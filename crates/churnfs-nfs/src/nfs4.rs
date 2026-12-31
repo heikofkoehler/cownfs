@@ -14,9 +14,12 @@ pub const NFS4ERR_ACCESS: u32 = 13;
 pub const NFS4ERR_EXIST: u32 = 17;
 pub const NFS4ERR_XDEV: u32 = 18;
 pub const NFS4ERR_NOTDIR: u32 = 20;
+pub const NFS4ERR_BADHANDLE: u32 = 10001;
 pub const NFS4ERR_DELAY: u32 = 10008;
 pub const NFS4ERR_RESOURCE: u32 = 10018;
 pub const NFS4ERR_NOFILEHANDLE: u32 = 10020;
+pub const NFS4ERR_MINOR_VERS_MISMATCH: u32 = 10021;
+pub const NFS4ERR_ATTRNOTSUPP: u32 = 10032;
 pub const NFS4ERR_BADXDR: u32 = 10036;
 pub const NFS4ERR_NAMETOOLONG: u32 = 63;
 pub const NFS4ERR_BADNAME: u32 = 10041;
@@ -51,6 +54,7 @@ pub const NFS4ERR_BADSLOT: u32 = 10053;
 pub const NFS4ERR_SEQ_MISORDERED: u32 = 10063;
 pub const NFS4ERR_SEQ_FALSE_RETRY: u32 = 10076;
 pub const NFS4ERR_RECALLCONFLICT: u32 = 10061;
+pub const NFS4ERR_UNKNOWN_LAYOUTTYPE: u32 = 10062;
 
 // Operation numbers.
 pub const OP_ACCESS: u32 = 3;
@@ -82,6 +86,16 @@ pub const OP_RENEW: u32 = 30;
 pub const OP_SETCLIENTID: u32 = 35;
 pub const OP_SETCLIENTID_CONFIRM: u32 = 36;
 pub const OP_ILLEGAL: u32 = 10044;
+// Known, but answered with NFS4ERR_NOTSUPP.
+pub const OP_DELEGPURGE: u32 = 7;
+pub const OP_DELEGRETURN: u32 = 8;
+pub const OP_LOCKT: u32 = 13;
+pub const OP_NVERIFY: u32 = 17;
+pub const OP_OPENATTR: u32 = 19;
+pub const OP_OPEN_CONFIRM: u32 = 20;
+pub const OP_PUTPUBFH: u32 = 23;
+pub const OP_VERIFY: u32 = 37;
+pub const OP_RELEASE_LOCKOWNER: u32 = 39;
 // NFSv4.1 session ops (RFC 5661).
 pub const OP_EXCHANGE_ID: u32 = 42;
 pub const OP_CREATE_SESSION: u32 = 43;
@@ -218,6 +232,8 @@ pub enum NfsError {
     BadOp(u32),
     /// Minor version != 0.
     BadMinor,
+    /// More operations than one COMPOUND may have.
+    TooManyOps,
     /// NFS status code (for state management errors).
     Status(u32),
     /// LOCK conflicts with this lock (NFS4ERR_DENIED plus a body).
@@ -306,11 +322,8 @@ impl AnyFileHandle {
             return Ok(AnyFileHandle::Ns(uuid));
         }
         // Fall back to live filehandle decode.
-        if b.len() != FH_LEN {
-            return Err(NfsError::Xdr(XdrError::Invalid("filehandle length")));
-        }
-        if u32::from_be_bytes(b[0..4].try_into().unwrap()) != FH_MAGIC {
-            return Err(NfsError::Xdr(XdrError::Invalid("filehandle magic")));
+        if b.len() != FH_LEN || u32::from_be_bytes(b[0..4].try_into().unwrap()) != FH_MAGIC {
+            return Err(NfsError::Status(NFS4ERR_BADHANDLE));
         }
         let mut fs_uuid = [0u8; 16];
         fs_uuid.copy_from_slice(&b[4..20]);
@@ -449,6 +462,12 @@ pub enum Op {
     Remove(Vec<u8>),
     Secinfo(Vec<u8>),
     Illegal,
+    /// This operation could not be decoded and fails with `status`. Always
+    /// the last one: nothing behind it was read.
+    Bad {
+        opnum: u32,
+        status: u32,
+    },
     Rename {
         old: Vec<u8>,
         new: Vec<u8>,
@@ -602,6 +621,8 @@ pub struct Compound<'a> {
 }
 
 impl<'a> Compound<'a> {
+    /// An error is one of the whole COMPOUND. An operation that cannot be
+    /// decoded becomes [`Op::Bad`], so that those before it still run.
     pub fn decode(params: &mut Reader<'a>) -> Result<Self, NfsError> {
         let tag = params.string()?;
         let minor = params.u32()?;
@@ -610,11 +631,24 @@ impl<'a> Compound<'a> {
         }
         let nops = params.u32()? as usize;
         if nops > 64 {
-            return Err(NfsError::Xdr(XdrError::Invalid("too many ops")));
+            return Err(NfsError::TooManyOps);
         }
         let mut ops = Vec::with_capacity(nops);
         for _ in 0..nops {
-            ops.push(Op::decode(params)?);
+            // Without a number there is no operation to name in the result.
+            let opnum = params.u32().ok();
+            let op = match opnum {
+                Some(n) => Op::decode_args(n, params),
+                None => Err(XdrError::Truncated.into()),
+            };
+            match op {
+                Ok(op) => ops.push(op),
+                Err(e) => {
+                    ops.push(Op::bad(opnum.unwrap_or(OP_ILLEGAL), e));
+                    // Where the next one begins is unknown.
+                    return Ok(Compound { tag, ops });
+                }
+            }
         }
         params.end()?;
         Ok(Compound { tag, ops })
@@ -723,7 +757,7 @@ fn skip_attr_value(br: &mut Reader, attr: u32) -> Result<(), NfsError> {
                 }
             }
         }
-        _ => return Err(NfsError::Xdr(XdrError::Invalid("unsupported attr"))),
+        _ => return Err(NfsError::Status(NFS4ERR_ATTRNOTSUPP)),
     }
     Ok(())
 }
@@ -731,6 +765,21 @@ fn skip_attr_value(br: &mut Reader, attr: u32) -> Result<(), NfsError> {
 impl Op {
     pub fn decode(r: &mut Reader) -> Result<Self, NfsError> {
         let opnum = r.u32()?;
+        Self::decode_args(opnum, r)
+    }
+
+    /// The result for operation `opnum`, which failed to decode with `e`.
+    fn bad(opnum: u32, e: NfsError) -> Self {
+        let (opnum, status) = match e {
+            // The result has the number of ILLEGAL (RFC 7530 §15.2.4).
+            NfsError::BadOp(_) => (OP_ILLEGAL, NFS4ERR_OP_ILLEGAL),
+            NfsError::Status(status) => (opnum, status),
+            _ => (opnum, NFS4ERR_BADXDR),
+        };
+        Op::Bad { opnum, status }
+    }
+
+    fn decode_args(opnum: u32, r: &mut Reader) -> Result<Self, NfsError> {
         let op = match opnum {
             OP_PUTFH => Op::PutFh(AnyFileHandle::decode(r)?),
             OP_PUTROOTFH => Op::PutRootFh,
@@ -774,6 +823,9 @@ impl Op {
                 let clientid = r.u64()?;
                 let owner = r.opaque()?.to_vec();
                 let opentype = r.u32()?;
+                if opentype > OPEN4_CREATE {
+                    return Err(NfsError::Xdr(XdrError::Invalid("opentype")));
+                }
                 let mut createverf = [0u8; 8];
                 let (createmode, createattrs) = if opentype == OPEN4_CREATE {
                     let mode = r.u32()?;
@@ -800,6 +852,8 @@ impl Op {
                         let _delegate_type = r.u32()?;
                         (1, Vec::new())
                     } // CLAIM_PREVIOUS: no filename; the current FH is the file.
+                    // The claims of a delegation: none is ever granted.
+                    2 | 3 => return Err(NfsError::Status(NFS4ERR_NOTSUPP)),
                     _ => return Err(NfsError::Xdr(XdrError::Invalid("claim_type"))),
                 };
                 Op::Open {
@@ -987,8 +1041,10 @@ impl Op {
                 verifier.copy_from_slice(verifier_bytes);
                 let owner = r.opaque()?.to_vec();
                 let flags = r.u32()?;
-                // Skip state_protect (simplified: assume none).
-                let _sp_how = r.u32()?;
+                // state_protect: SP4_NONE only.
+                if r.u32()? != 0 {
+                    return Err(NfsError::Status(NFS4ERR_NOTSUPP));
+                }
                 Op::ExchangeId {
                     verifier,
                     owner,
@@ -1047,7 +1103,7 @@ impl Op {
             OP_LAYOUTGET => {
                 let layouttype = r.u32()?;
                 if layouttype != LAYOUT4_NFSV4_1_FILES {
-                    return Err(NfsError::BadOp(OP_LAYOUTGET));
+                    return Err(NfsError::Status(NFS4ERR_UNKNOWN_LAYOUTTYPE));
                 }
                 let _iomode = r.u32()?;
                 let offset = r.u64()?;
@@ -1071,7 +1127,7 @@ impl Op {
                 // layoutupdate: layouttype + opaque body.
                 let layouttype = r.u32()?;
                 if layouttype != LAYOUT4_NFSV4_1_FILES {
-                    return Err(NfsError::BadOp(OP_LAYOUTCOMMIT));
+                    return Err(NfsError::Status(NFS4ERR_UNKNOWN_LAYOUTTYPE));
                 }
                 let body = r.opaque()?;
                 let mut br = crate::xdr::Reader::new(body);
@@ -1096,7 +1152,7 @@ impl Op {
                 let _reclaim = r.bool()?;
                 let layouttype = r.u32()?;
                 if layouttype != LAYOUT4_NFSV4_1_FILES {
-                    return Err(NfsError::BadOp(OP_LAYOUTRETURN));
+                    return Err(NfsError::Status(NFS4ERR_UNKNOWN_LAYOUTTYPE));
                 }
                 let _iomode = r.u32()?;
                 // Simplified: always an explicit range.
@@ -1105,6 +1161,10 @@ impl Op {
                 Op::LayoutReturn { offset, length }
             }
             OP_ILLEGAL => Op::Illegal,
+            OP_DELEGPURGE | OP_DELEGRETURN | OP_LOCKT | OP_NVERIFY | OP_OPENATTR
+            | OP_OPEN_CONFIRM | OP_PUTPUBFH | OP_VERIFY | OP_RELEASE_LOCKOWNER => {
+                return Err(NfsError::Status(NFS4ERR_NOTSUPP))
+            }
             n => return Err(NfsError::BadOp(n)),
         };
         Ok(op)
@@ -1127,6 +1187,7 @@ impl Op {
             Op::Remove(_) => OP_REMOVE,
             Op::Secinfo(_) => OP_SECINFO,
             Op::Illegal => OP_ILLEGAL,
+            Op::Bad { opnum, .. } => *opnum,
             Op::Rename { .. } => OP_RENAME,
             Op::Link(_) => OP_LINK,
             Op::SaveFh => OP_SAVEFH,
