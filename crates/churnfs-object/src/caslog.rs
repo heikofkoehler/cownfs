@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::bucket::{Bucket, CreateError};
+use crate::bucket::{Bucket, CreateError, ETag, Fetched};
 use crate::gc::{self, GcPolicy};
 use crate::keys::{gen_name, parse_gen_name};
 
@@ -50,6 +50,15 @@ impl From<io::Error> for CasError {
     }
 }
 
+/// What [`CasLog::tag`] says about an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryTag {
+    Missing,
+    /// This log has no ETags. The entry may or may not exist.
+    Unknown,
+    Is(ETag),
+}
+
 pub trait CasLog: Send + Sync {
     /// Create entry `gen` if absent. `Err(Exists)` means another writer
     /// won. Appending bytes identical to an existing entry succeeds:
@@ -69,6 +78,21 @@ pub trait CasLog: Send + Sync {
     /// first failure, so the entries that remain always form a suffix
     /// of the log. Returns how many were deleted.
     fn trim_below(&self, gen: u64) -> io::Result<u64>;
+
+    /// [`CasLog::append`] that returns the entry's ETag, if there is one.
+    fn append_tagged(&self, gen: u64, bytes: &[u8]) -> Result<Option<ETag>, CasError> {
+        self.append(gen, bytes).map(|()| None)
+    }
+
+    /// The ETag of entry `gen`, without reading the entry.
+    fn tag(&self, _gen: u64) -> io::Result<EntryTag> {
+        Ok(EntryTag::Unknown)
+    }
+
+    /// [`CasLog::get`] with the ETag of what was read, if there is one.
+    fn get_tagged(&self, gen: u64) -> io::Result<Option<(Vec<u8>, Option<ETag>)>> {
+        Ok(self.get(gen)?.map(|bytes| (bytes, None)))
+    }
 }
 
 /// A [`CasLog`] stored as one object per entry in a [`Bucket`].
@@ -113,28 +137,77 @@ impl ObjectCasLog {
         gens.sort_unstable();
         Ok(gens)
     }
+
+    /// The result of a create of `gen` that did not succeed at once.
+    ///
+    /// Either the key exists, or the outcome is unknown. `found` is what
+    /// was read back: our own bytes there mean our create took effect (a
+    /// client-side retry or a lost reply); anything else means another
+    /// writer won. Entries carry the writer's identity (owner and epoch),
+    /// so two writers never produce equal bytes.
+    fn settle<T>(
+        &self,
+        gen: u64,
+        bytes: &[u8],
+        failed: CreateError,
+        found: io::Result<Option<(Vec<u8>, T)>>,
+    ) -> Result<T, CasError> {
+        let first = match failed {
+            CreateError::Exists => None,
+            CreateError::Io(e) => Some(e),
+        };
+        match found {
+            Ok(Some((existing, tag))) if existing == bytes => Ok(tag),
+            Ok(Some(_)) => Err(CasError::Exists),
+            Ok(None) => Err(CasError::Io(first.unwrap_or_else(|| {
+                let key = self.key(gen);
+                io::Error::other(format!("{key}: create refused but object missing"))
+            }))),
+            Err(e) => Err(CasError::Io(first.unwrap_or(e))),
+        }
+    }
+}
+
+/// The store does not offer a call: use the plain one.
+fn is_unsupported(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::Unsupported
 }
 
 impl CasLog for ObjectCasLog {
     fn append(&self, gen: u64, bytes: &[u8]) -> Result<(), CasError> {
-        let key = self.key(gen);
-        let first = match self.bucket.put_create(&key, bytes.to_vec()) {
-            Ok(()) => return Ok(()),
-            Err(CreateError::Exists) => None,
-            Err(CreateError::Io(e)) => Some(e),
-        };
-        // Either the key exists, or the outcome is unknown. Read it
-        // back: our own bytes there mean our create took effect (a
-        // client-side retry or a lost reply); anything else means
-        // another writer won. Entries carry the writer's identity
-        // (owner and epoch), so two writers never produce equal bytes.
-        match self.bucket.get(&key) {
-            Ok(Some(existing)) if existing == bytes => Ok(()),
-            Ok(Some(_)) => Err(CasError::Exists),
-            Ok(None) => Err(CasError::Io(first.unwrap_or_else(|| {
-                io::Error::other(format!("{key}: create refused but object missing"))
-            }))),
-            Err(e) => Err(CasError::Io(first.unwrap_or(e))),
+        match self.bucket.put_create(&self.key(gen), bytes.to_vec()) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let found = self.get(gen).map(|o| o.map(|b| (b, ())));
+                self.settle(gen, bytes, e, found)
+            }
+        }
+    }
+
+    fn append_tagged(&self, gen: u64, bytes: &[u8]) -> Result<Option<ETag>, CasError> {
+        match self.bucket.put_create_etag(&self.key(gen), bytes.to_vec()) {
+            Ok(tag) => Ok(Some(tag)),
+            Err(CreateError::Io(e)) if is_unsupported(&e) => self.append(gen, bytes).map(|()| None),
+            Err(e) => self.settle(gen, bytes, e, self.get_tagged(gen)),
+        }
+    }
+
+    fn tag(&self, gen: u64) -> io::Result<EntryTag> {
+        match self.bucket.head(&self.key(gen)) {
+            Ok(Some(meta)) => Ok(EntryTag::Is(meta.etag)),
+            Ok(None) => Ok(EntryTag::Missing),
+            Err(e) if is_unsupported(&e) => Ok(EntryTag::Unknown),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn get_tagged(&self, gen: u64) -> io::Result<Option<(Vec<u8>, Option<ETag>)>> {
+        match self.bucket.get_if_changed(&self.key(gen), None) {
+            Ok(Fetched::Object { data, etag }) => Ok(Some((data, Some(etag)))),
+            Ok(Fetched::Missing) => Ok(None),
+            Ok(Fetched::Unchanged) => Err(io::Error::other("unchanged from no version")),
+            Err(e) if is_unsupported(&e) => Ok(self.get(gen)?.map(|bytes| (bytes, None))),
+            Err(e) => Err(e),
         }
     }
 

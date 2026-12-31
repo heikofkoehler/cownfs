@@ -129,7 +129,9 @@ How the pieces fit:
   runs but fails its health check, so `run.sh` finds the owner by looking for
   the healthy node.
 - **Cluster timings are short**: heartbeat 0.5 s, `T` = 4 s, margin 2 s, so a
-  takeover after a crash takes about 6 s.
+  takeover after a crash takes about 6 s. A request of a heartbeat or an
+  ownership check may take 0.8 s (a fifth of `T`), so a toxic that delays the
+  store by more than that stops the owner from serving.
 - **Two networks.** Cluster and namespace nodes reach the store only on
   `storenet` (as `store`) and clients on `default`. `run.sh` disconnects a
   cluster node from one network to partition it from the store or from its

@@ -68,6 +68,7 @@ fn node(bucket: &Arc<dyn Bucket>, name: &str) -> (Arc<ClusterAgent>, Shared) {
     let mut shared = Shared::new(placeholder_fs());
     let cfg = ClusterConfig {
         bucket: Arc::clone(bucket),
+        liveness_bucket: None,
         root: ROOT.into(),
         node: name.into(),
         liveness: LivenessPolicy {

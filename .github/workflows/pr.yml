@@ -83,11 +83,12 @@ jobs:
           echo "::error::etcd did not become healthy"
           exit 1
       - run: cargo build --workspace --exclude churnfs-bench --bins
-      # Store conformance, manifest log, segments and volumes on RustFS;
-      # the etcd log on etcd.
+      # Store conformance, manifest log, segments, volumes and who may serve
+      # them on RustFS; the etcd log on etcd.
       - run: >
           cargo test -p churnfs-object --test conformance --test manifest_log
           --test segment_device --test volume --test e2e
           --test gc --test replica --test compaction --test etcd
+          --test ownership
       # Single node on a bucket + commit race, through the binaries.
       - run: cargo test -p churnfs-nfs --test p70_object_volume_server

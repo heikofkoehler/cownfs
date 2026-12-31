@@ -23,10 +23,12 @@
 //!   behind the head and older than [`GcPolicy::manifest_min_age`] are
 //!   trimmed, lowest first. A stalled owner that resumes after its next
 //!   generation was trimmed could otherwise create it again; so an
-//!   owner that has not committed for half that age checks, after a
-//!   successful create, that its previous generation still exists
-//!   (trimming is lowest first, so if it does, the new one was never
-//!   taken).
+//!   owner that has not committed for half that age, on the monotonic or
+//!   on the wall clock, checks after a successful create that its previous
+//!   generation still exists (trimming is lowest first, so if it does, the
+//!   new one was never taken). Likewise the ownership check lists the log
+//!   if the last one was that long ago: the newest manifest is never
+//!   trimmed.
 //!
 //! Pins (step 2b, [`crate::pins`]): a segment that died in generation
 //! `d` is kept while a live pin names a generation below `d`, and no

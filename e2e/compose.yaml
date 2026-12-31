@@ -224,6 +224,7 @@ services:
     command: ["cargo", "test", "--release", "-p", "churnfs-object",
               "--test", "conformance", "--test", "manifest_log", "--test", "segment_device",
               "--test", "volume", "--test", "e2e", "--test", "etcd",
+              "--test", "ownership",
               "--", "--nocapture"]
     volumes:                  # keep the test build between runs
       - cargo-target:/src/target
