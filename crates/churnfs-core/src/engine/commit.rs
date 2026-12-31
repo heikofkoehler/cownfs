@@ -438,7 +438,8 @@ impl Fs {
                 if gi < valid_words {
                     let mut word = *w;
                     if gi + 1 == valid_words && valid_bits_in_last != 0 {
-                        word &= (1u64 << valid_bits_in_last) - 1;
+                        // Bits past the last block are not free either.
+                        word |= u64::MAX << valid_bits_in_last;
                     }
                     written_free += word.count_zeros() as u64;
                 }
@@ -607,6 +608,14 @@ impl Fs {
             );
             if storage && self.change_count() != before {
                 self.fail(e.to_string());
+            }
+            if matches!(e, FsError::NoSpace) {
+                // Freed blocks come back with the next commits. Ask for one,
+                // or trying again would find a full disk for ever.
+                let sh = self.shared.lock().unwrap();
+                if sh.pending_free.iter().any(|q| !q.is_empty()) {
+                    self.txg.mark_dirty();
+                }
             }
         }
         r

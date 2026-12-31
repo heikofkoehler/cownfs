@@ -664,6 +664,33 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
         Ok(old)
     }
 
+    /// Replaces the value of `k` and returns the old one, or does nothing if
+    /// `k` is missing. Splits no node, so a second call for the same key
+    /// needs no space unless a commit or a snapshot came between.
+    pub fn replace(&mut self, k: &K, v: V) -> Result<Option<V>, StoreError> {
+        let a = &*self.store;
+        if self.get(k)?.is_none() {
+            return Ok(None);
+        }
+        self.root = ensure_unique(a, self.root)?;
+        let mut node = self.root;
+        loop {
+            let (pos, child) = {
+                let n = a.get(node)?;
+                match n.keys.binary_search(k) {
+                    Ok(pos) => (pos, None),
+                    Err(pos) => (pos, Some(n.children[pos])),
+                }
+            };
+            let Some(child) = child else {
+                return a.with_mut(node, |n| Some(std::mem::replace(&mut n.vals[pos], v)));
+            };
+            let child = ensure_unique(a, child)?;
+            a.with_mut(node, |n| n.children[pos] = child)?;
+            node = child;
+        }
+    }
+
     /// Removes `k`, returning its value if present.
     pub fn remove(&mut self, k: &K) -> Result<Option<V>, StoreError> {
         let a = &*self.store;
@@ -709,6 +736,13 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
         let a = &*self.store;
         let mut out = Vec::new();
         collect_range(&*a, self.root, lo, hi, &mut out, limit)?;
+        Ok(out)
+    }
+
+    /// The last `limit` entries of `[lo, hi]`, in descending order.
+    pub fn range_last(&self, lo: &K, hi: &K, limit: usize) -> Result<Vec<(K, V)>, StoreError> {
+        let mut out = Vec::new();
+        collect_last(&*self.store, self.root, lo, hi, &mut out, limit)?;
         Ok(out)
     }
 
@@ -793,6 +827,36 @@ fn collect_range<K: Ord + Clone, V: Clone, S: NodeStore<K, V>>(
         out.push((keys[i].clone(), vals[i].clone()));
         if !leaf {
             collect_range(a, children[i + 1], lo, hi, out, limit)?;
+        }
+    }
+    Ok(())
+}
+
+/// Like `collect_range`, from the end.
+fn collect_last<K: Ord + Clone, V: Clone, S: NodeStore<K, V>>(
+    a: &S,
+    id: NodeId,
+    lo: &K,
+    hi: &K,
+    out: &mut Vec<(K, V)>,
+    limit: usize,
+) -> Result<(), StoreError> {
+    if out.len() >= limit {
+        return Ok(());
+    }
+    let n = a.get(id)?;
+    let start = n.keys.partition_point(|k| k < lo);
+    let end = n.keys.partition_point(|k| k <= hi);
+    if !n.is_leaf() {
+        collect_last(a, n.children[end], lo, hi, out, limit)?;
+    }
+    for i in (start..end).rev() {
+        if out.len() >= limit {
+            break;
+        }
+        out.push((n.keys[i].clone(), n.vals[i].clone()));
+        if !n.is_leaf() {
+            collect_last(a, n.children[i], lo, hi, out, limit)?;
         }
     }
     Ok(())
@@ -914,18 +978,11 @@ fn merge_children<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
     node: NodeId,
     i: usize,
 ) -> Result<(), StoreError> {
-    let left_id = {
-        let c = a.get(node)?.children[i];
-        ensure_unique(a, c)?
-    };
-    let right_id = {
-        let c = a.get(node)?.children[i + 1];
-        ensure_unique(a, c)?
-    };
-    a.with_mut(node, |n| {
-        n.children[i] = left_id;
-        n.children[i + 1] = right_id;
-    })?;
+    // Each copy is linked before the next step can run out of space.
+    let left_id = ensure_unique(a, a.get(node)?.children[i])?;
+    a.with_mut(node, |n| n.children[i] = left_id)?;
+    let right_id = ensure_unique(a, a.get(node)?.children[i + 1])?;
+    a.with_mut(node, |n| n.children[i + 1] = right_id)?;
     // take() frees right's slot; its child references transfer to left.
     let right = a.take(right_id)?;
     let (mk, mv) = a.with_mut(node, |n| (n.keys.remove(i), n.vals.remove(i)))?;
@@ -1019,27 +1076,21 @@ fn fill_child<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
     pos: usize,
 ) -> Result<usize, StoreError> {
     let nchildren = a.get(node)?.children.len();
-    if pos > 0 {
-        let sib = {
-            let c = a.get(node)?.children[pos - 1];
-            ensure_unique(a, c)?
-        };
+    // Look before copying: a sibling that is not used costs no space.
+    let can_lend = |i: usize| -> Result<bool, StoreError> {
+        Ok(a.get(a.get(node)?.children[i])?.keys.len() >= T)
+    };
+    if pos > 0 && can_lend(pos - 1)? {
+        let sib = ensure_unique(a, a.get(node)?.children[pos - 1])?;
         a.with_mut(node, |n| n.children[pos - 1] = sib)?;
-        if a.get(sib)?.keys.len() >= T {
-            borrow_from_left::<K, V, S, T>(a, node, pos)?;
-            return Ok(pos);
-        }
+        borrow_from_left::<K, V, S, T>(a, node, pos)?;
+        return Ok(pos);
     }
-    if pos + 1 < nchildren {
-        let sib = {
-            let c = a.get(node)?.children[pos + 1];
-            ensure_unique(a, c)?
-        };
+    if pos + 1 < nchildren && can_lend(pos + 1)? {
+        let sib = ensure_unique(a, a.get(node)?.children[pos + 1])?;
         a.with_mut(node, |n| n.children[pos + 1] = sib)?;
-        if a.get(sib)?.keys.len() >= T {
-            borrow_from_right::<K, V, S, T>(a, node, pos)?;
-            return Ok(pos);
-        }
+        borrow_from_right::<K, V, S, T>(a, node, pos)?;
+        return Ok(pos);
     }
     if pos + 1 < nchildren {
         merge_children::<K, V, S, T>(a, node, pos)?;
@@ -1139,6 +1190,35 @@ mod tests {
         assert_eq!(t.insert(42, 999).unwrap(), Some(420));
         assert_eq!(t.get(&42).unwrap(), Some(999));
         assert_eq!(t.len(), 100);
+    }
+
+    #[test]
+    fn replace_and_range_last() {
+        let mut t = MemBTree::<u64, u64, 2>::new();
+        assert_eq!(t.replace(&1, 1).unwrap(), None);
+        for i in 0..200u64 {
+            t.insert(i * 2, i).unwrap();
+        }
+        let old = t.snapshot();
+        for i in 0..200u64 {
+            assert_eq!(t.replace(&(i * 2), i + 1).unwrap(), Some(i));
+            assert_eq!(t.replace(&(i * 2 + 1), 0).unwrap(), None);
+        }
+        t.verify().unwrap();
+        assert_eq!(t.len(), 200);
+        assert!(old
+            .to_sorted_vec()
+            .unwrap()
+            .iter()
+            .all(|(k, v)| *k == v * 2));
+        for (lo, hi) in [(0, 398), (0, 999), (37, 201), (40, 40), (41, 41), (50, 20)] {
+            let mut want = t.range(&lo, &hi).unwrap();
+            want.reverse();
+            for limit in [0, 1, 7, 1000] {
+                let got = t.range_last(&lo, &hi, limit).unwrap();
+                assert_eq!(got[..], want[..limit.min(want.len())], "{lo}..{hi}");
+            }
+        }
     }
 
     #[test]

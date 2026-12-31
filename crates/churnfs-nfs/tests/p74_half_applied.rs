@@ -1,6 +1,7 @@
 //! A storage error in the middle of a change stops the real server with
 //! status 4, and a restart finds the state before the change. Damage that
-//! stays makes it exit each time; with --read-only it keeps serving.
+//! stays makes it exit each time; with --read-only it keeps serving. A full
+//! disk is no such error.
 
 mod common;
 
@@ -12,7 +13,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, ROOT_INO};
-use common::{free_port, NfsClient, Ops};
+use churnfs_nfs::nfs4::{FATTR4_SIZE, NFS4ERR_NOSPC};
+use common::{av_u64, free_port, NfsClient, Ops};
 
 const BLOCK: usize = 4096;
 
@@ -150,6 +152,56 @@ fn server_exits_when_a_rename_fails_halfway() {
         assert_eq!(fs.read(ino, 0, 9).unwrap(), name.as_bytes());
     }
     drop(fs);
+    let _ = std::fs::remove_file(&img);
+    let _ = std::fs::remove_file(img.with_extension("img.lock"));
+}
+
+/// Truncating a large file is how one gets space back. On a full disk it
+/// may take several requests, but none may stop the server.
+#[test]
+fn a_truncate_on_a_full_disk_does_not_stop_the_server() {
+    let img = std::env::temp_dir().join(format!("churnfs-p74-full-{}.img", std::process::id()));
+    let _ = std::fs::remove_file(&img);
+    let mut fs = Fs::format(&img, 16_384).unwrap();
+    let f = fs.create(ROOT_INO, b"f", 0o666, 0, 0).unwrap();
+    let g = fs.create(ROOT_INO, b"g", 0o666, 0, 0).unwrap();
+    let mib = vec![7; 1 << 20];
+    for i in 0..24 {
+        fs.write(f, i << 20, &mib).unwrap();
+    }
+    fs.commit().unwrap();
+    let mut end = 0;
+    for _ in 0..4 {
+        for len in [1 << 20, BLOCK] {
+            while fs.write(g, end, &mib[..len]).is_ok() {
+                end += len as u64;
+            }
+        }
+        fs.commit().unwrap();
+    }
+    let uuid = fs.uuid();
+    drop(fs);
+
+    let (mut server, addr) = start(&img, &[]);
+    let mut c = NfsClient::connect(&addr);
+    let begin = Instant::now();
+    let mut refused = 0;
+    loop {
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, f);
+        ops.setattr(&[(FATTR4_SIZE, av_u64(0))]);
+        match c.call(b"truncate", ops).0 {
+            0 => break,
+            status => assert_eq!(status, NFS4ERR_NOSPC),
+        }
+        refused += 1;
+        assert!(begin.elapsed() < Duration::from_secs(60), "{refused} tries");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(refused > 0, "the disk was not full");
+    assert!(server.0.try_wait().unwrap().is_none(), "the server stopped");
+    drop(server);
+    Fs::open(&img).unwrap().check().unwrap();
     let _ = std::fs::remove_file(&img);
     let _ = std::fs::remove_file(img.with_extension("img.lock"));
 }

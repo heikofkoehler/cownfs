@@ -14,6 +14,9 @@ use std::collections::HashMap;
 /// Extents removed per step of a delete or truncate.
 const EXTENT_BATCH: usize = 1024;
 
+/// A block to be replaced: its place, what it is now, and the new content.
+type Tail = (ExtentKey, Extent, Box<[u8; BLOCK_SIZE]>);
+
 /// Files with readahead state, at most.
 const READAHEAD_INODES: usize = 10_000;
 
@@ -689,17 +692,19 @@ impl Fs {
         self.truncate_raw(ino, size)
     }
 
-    /// Free every block of `ino` from file block `first` on. Takes time for
-    /// the blocks that exist, not for the size of the file. Call
-    /// `ensure_pinned` before the first change of the operation.
+    /// Free every block of `ino` from file block `first` on, the last one
+    /// first: after an error the file has all blocks below some place and
+    /// none above. Takes time for the blocks that exist, not for the size of
+    /// the file. Call `ensure_pinned` before the first change of the
+    /// operation.
     pub(super) fn remove_extents_from(&mut self, ino: u64, first: u64) -> Result<(), FsError> {
         let (lo, hi) = (
             ExtentKey { ino, off: first },
             ExtentKey { ino, off: u64::MAX },
         );
         loop {
-            // What an earlier step found is gone, so start at `lo` again.
-            let batch = self.extents.range_limit(&lo, &hi, EXTENT_BATCH)?;
+            // What an earlier step found is gone, so start at `hi` again.
+            let batch = self.extents.range_last(&lo, &hi, EXTENT_BATCH)?;
             for (key, _) in &batch {
                 if let Some(ext) = self.extents.remove(key)? {
                     self.free_block(ext.blk)?;
@@ -711,24 +716,31 @@ impl Fs {
         }
     }
 
+    /// Shrinking takes space too, for new tree nodes. If there is too little,
+    /// the file loses only a part of its end and the caller gets `NoSpace`.
+    /// The next commits free what is gone, so trying again gets further.
     fn truncate_raw(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
         let mut inode = self.getattr_mut(ino)?;
         let old_size = inode.size;
         check_new_size(old_size, size)?;
         let uid = inode.uid;
-        let mut shrunk = false;
+        let mut result = Ok(());
         if size < old_size {
             self.ensure_pinned()?;
-            // With no space left for these two nothing has changed.
-            shrunk = self.zero_tail(ino, size)?;
+            // Read before the first change.
+            let tail = self.read_tail(ino, size)?;
+            // Give the inode its tree nodes now. Then storing the size at the
+            // end needs no space.
+            self.inodes.replace(&ino, inode.clone())?;
             let before = self.extents.len();
-            let first_gone = size.div_ceil(BLOCK_SIZE as u64);
-            let removed = self.remove_extents_from(ino, first_gone);
-            shrunk |= self.extents.len() != before;
-            if let Err(e) = removed {
-                return Err(self.half_truncated(shrunk, e));
-            }
+            result = self.shrink(ino, size, tail);
             inode.size = size;
+            if let Err(e) = &result {
+                if !matches!(e, FsError::NoSpace) || self.extents.len() == before {
+                    return result;
+                }
+                inode.size = self.end_of_shrunk(ino, size)?;
+            }
         } else if size > inode.size {
             // Growing: check quota for the new blocks.
             let old_blocks = Self::blocks_for_size(old_size);
@@ -738,54 +750,71 @@ impl Fs {
             }
             inode.size = size; // holes read as zeros
         }
+        // Quota: the size delta.
+        let old_blocks = Self::blocks_for_size(old_size);
+        let new_blocks = Self::blocks_for_size(inode.size);
         let now = self.now();
         inode.mtime = now;
         self.stamp(&mut inode, now);
-        if let Err(e) = self.inodes.insert(ino, inode) {
-            return Err(self.half_truncated(shrunk, e.into()));
+        if let Err(e) = self.inodes.replace(&ino, inode) {
+            if size < old_size {
+                // Blocks are gone, and nothing says so.
+                self.fail(format!("writing the inode: {e}"));
+            }
+            return Err(e.into());
         }
-        // Quota: account for the size delta.
-        let old_blocks = Self::blocks_for_size(old_size);
-        let new_blocks = Self::blocks_for_size(size);
         if new_blocks > old_blocks {
             self.add_usage(uid, new_blocks - old_blocks);
         } else if old_blocks > new_blocks {
             self.sub_usage(uid, old_blocks - new_blocks);
         }
+        result
+    }
+
+    /// Remove what a file has beyond `size`. The `tail` comes last, so that
+    /// on the way the file is always the beginning of what it was.
+    fn shrink(&mut self, ino: u64, size: u64, tail: Option<Tail>) -> Result<(), FsError> {
+        self.remove_extents_from(ino, size.div_ceil(BLOCK_SIZE as u64))?;
+        if let Some((key, ext, buf)) = tail {
+            // CoW: never modify a live data block in place.
+            let blk = self.alloc_block()?;
+            self.write_block(blk, &buf)?;
+            self.point_extent(key, blk, &buf, Some(ext))?;
+        }
         Ok(())
     }
 
-    /// Zero the last block of a file of `size` bytes from there on (CoW:
-    /// never modify a live data block in place). False if there is nothing
-    /// to zero.
-    fn zero_tail(&mut self, ino: u64, size: u64) -> Result<bool, FsError> {
+    /// The size of a file that lost blocks on the way to `size`: up to the
+    /// last block that it still has beyond, or the end of the block of
+    /// `size`.
+    fn end_of_shrunk(&self, ino: u64, size: u64) -> Result<u64, FsError> {
+        let first = size.div_ceil(BLOCK_SIZE as u64);
+        let (lo, hi) = (
+            ExtentKey { ino, off: first },
+            ExtentKey { ino, off: u64::MAX },
+        );
+        let last = self.extents.range_last(&lo, &hi, 1)?;
+        Ok(last.first().map_or(first, |(key, _)| key.off + 1) * BLOCK_SIZE as u64)
+    }
+
+    /// The last block of a file of `size` bytes, zeroed from there on. None
+    /// if there is nothing to zero.
+    fn read_tail(&self, ino: u64, size: u64) -> Result<Option<Tail>, FsError> {
         let in_blk = (size % BLOCK_SIZE as u64) as usize;
         let key = ExtentKey {
             ino,
             off: size / BLOCK_SIZE as u64,
         };
         if in_blk == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(ext) = self.extents.get(&key)? else {
-            return Ok(false);
+            return Ok(None);
         };
-        let mut buf = [0u8; BLOCK_SIZE];
+        let mut buf = Box::new([0u8; BLOCK_SIZE]);
         self.read_block(ext.blk, &mut buf)?;
         buf[in_blk..].fill(0);
-        let blk = self.alloc_block()?;
-        self.write_block(blk, &buf)?;
-        self.point_extent(key, blk, &buf, Some(ext))?;
-        Ok(true)
-    }
-
-    /// A truncate ended with `e`. If a part of the file is `gone` already, no
-    /// space for the rest is as bad as a storage error.
-    fn half_truncated(&mut self, gone: bool, e: FsError) -> FsError {
-        if gone && matches!(e, FsError::NoSpace) {
-            self.fail(format!("truncating: {e}"));
-        }
-        e
+        Ok(Some((key, ext, buf)))
     }
 }
 
@@ -1042,32 +1071,181 @@ mod tests {
         }
     }
 
-    /// Shrinking a file into a block takes a new block first. Without one
-    /// nothing may be gone.
+    /// Shrinking a file into a block takes a new block. Without one the file
+    /// ends at the block boundary, and what is left is as it was.
     #[test]
-    fn a_truncate_without_space_changes_nothing() {
+    fn a_truncate_without_space_loses_only_the_end() {
         let (mut fs, path) = test_fs(512);
         let f = fs.create(ROOT_INO, b"f", 0o644, 1000, 0).unwrap();
         fs.write(f, 0, &[1; 20_000]).unwrap();
         fs.commit().unwrap();
-        // Copies the tree nodes, so that only the block is missing.
-        fs.write(f, 19_999, &[1]).unwrap();
-        let before = (fs.getattr(f).unwrap(), fs.read(f, 0, 1 << 20).unwrap());
+        let committed = (fs.getattr(f).unwrap(), fs.read(f, 0, 1 << 20).unwrap());
         let taken = fill(&fs, 0);
+        // Nothing changes without space for the tree nodes.
         assert!(matches!(fs.truncate(f, 5000), Err(FsError::NoSpace)));
         assert!(matches!(fs.write(f, 0, b"x"), Err(FsError::NoSpace)));
-        let after = (fs.getattr(f).unwrap(), fs.read(f, 0, 1 << 20).unwrap());
-        assert!(before == after);
-        // A block of the open txg can be written all the same.
-        fs.write(f, 19_990, b"y").unwrap();
-        // The size of whole blocks needs none.
-        fs.truncate(f, 8192).unwrap();
+        assert!(committed == (fs.getattr(f).unwrap(), fs.read(f, 0, 1 << 20).unwrap()));
         give_back(&fs, taken);
-        fs.truncate(f, 5000).unwrap();
-        assert_eq!(fs.read(f, 0, 1 << 20).unwrap(), [1; 5000]);
+        // Copies the tree nodes, so that only the block is missing.
+        fs.write(f, 19_999, &[1]).unwrap();
+        let before = fs.getattr(f).unwrap();
+        let taken = fill(&fs, 0);
+        assert!(matches!(fs.truncate(f, 5000), Err(FsError::NoSpace)));
+        let after = fs.getattr(f).unwrap();
+        assert_eq!(after.size, 8192);
+        assert!(after.change > before.change);
+        assert_eq!(fs.quota_usage(1000), Fs::blocks_for_size(8192));
+        assert_eq!(fs.read(f, 0, 1 << 20).unwrap(), [1; 8192]);
+        fs.check_writable().unwrap();
+        // Nothing more to lose.
+        assert!(matches!(fs.truncate(f, 5000), Err(FsError::NoSpace)));
+        assert_eq!(fs.getattr(f).unwrap(), after);
+        // The size of whole blocks needs no block.
+        fs.truncate(f, 4096).unwrap();
+        give_back(&fs, taken);
+        fs.truncate(f, 1000).unwrap();
+        assert_eq!(fs.read(f, 0, 1 << 20).unwrap(), [1; 1000]);
         fs.commit().unwrap();
         fs.check().unwrap();
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Shrinking a large file takes a new tree node for every few dozen
+    /// blocks. On a full disk it needs several tries, and each must leave a
+    /// file that is the beginning of what it was, and a filesystem that
+    /// goes on.
+    #[test]
+    fn a_large_file_can_be_truncated_on_a_full_disk() {
+        const B: usize = BLOCK_SIZE;
+        // Blocks of the file, and free blocks at every try; None: as many as
+        // data writes leave. Written from the end, the leaves of the tree
+        // are half full: about 300 of them, or 50, or 24.
+        let starts = [
+            (12_600, None),
+            (12_600, Some(4)), // not enough
+            (2_100, Some(4)),
+            (2_100, Some(25)),
+            (1_000, Some(4)),
+            (1_000, Some(7)),
+        ];
+        let all = starts.iter().flat_map(|&s| [(s, 0), (s, 5000)]);
+        for case in 0..8 {
+            let (volume, snapshot, reopen) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+            if volume && reopen {
+                continue; // the test volume cannot be opened again
+            }
+            for ((count, start), size) in all.clone() {
+                let ctx = format!("case {case}, {count} blocks, {start:?} free, to {size}");
+                let disk = count as u64 + 1_000;
+                let (mut fs, path) = match volume {
+                    true => (crate::engine::tests::test_volume(disk), None),
+                    false => {
+                        let (fs, path) = test_fs(disk);
+                        (fs, Some(path))
+                    }
+                };
+                let f = fs.create(ROOT_INO, b"f", 0o644, 1000, 0).unwrap();
+                let g = fs.create(ROOT_INO, b"g", 0o644, 1000, 0).unwrap();
+                // Every block of `f` says which one it is.
+                let content = |i: usize| [(i % 251) as u8 + 1; B];
+                for i in (0..count).rev() {
+                    fs.write(f, (i * B) as u64, &content(i)).unwrap();
+                }
+                let snap = snapshot.then(|| fs.snapshot_create(b"s").unwrap());
+                fs.commit().unwrap();
+                // `g` takes the rest of the disk, also what the commits free.
+                let mut end = 0;
+                for len in [256, 256, 1, 1, 1] {
+                    let e = loop {
+                        match fs.write(g, end, &vec![9; len * B]) {
+                            Ok(()) => end += (len * B) as u64,
+                            Err(e) => break e,
+                        }
+                    };
+                    assert!(matches!(e, FsError::NoSpace), "{ctx}: {e}");
+                    fs.commit().unwrap();
+                }
+                let free = fs.free_block_count();
+                let mut take = start.map_or(0, |n| free.saturating_sub(n));
+                // The path to the inode, the path to the last extent, and a
+                // neighbour of every node below the root.
+                let need = fs.inodes.height().unwrap() + 2 * fs.extents.height().unwrap() - 1;
+                let enough = start.is_none_or(|n| n >= need);
+                let mut tries = 0;
+                loop {
+                    tries += 1;
+                    assert!(tries < 200, "{ctx}: no end");
+                    let before = fs.getattr(f).unwrap();
+                    let taken = fill(&fs, fs.free_block_count() - take);
+                    let r = fs.truncate(f, size);
+                    give_back(&fs, taken);
+                    fs.check_writable().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                    let after = fs.getattr(f).unwrap();
+                    assert_eq!(after.change != before.change, after.size != before.size);
+                    assert!(after.size <= before.size && after.size >= size, "{ctx}");
+                    let usage = Fs::blocks_for_size(after.size) + Fs::blocks_for_size(end);
+                    assert_eq!(fs.quota_usage(1000), usage, "{ctx}");
+                    let blocks = after.size.div_ceil(B as u64) as usize;
+                    assert_eq!(fs.debug_extent_blocks(f).unwrap().len(), blocks, "{ctx}");
+                    for i in [0, 1, blocks / 2, blocks.saturating_sub(1)] {
+                        let got = fs.read(f, (i * B) as u64, B).unwrap();
+                        assert_eq!(got, content(i)[..got.len()], "{ctx}: block {i}");
+                    }
+                    fs.commit().unwrap();
+                    fs.check().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                    match r {
+                        Ok(()) => break,
+                        Err(e) => assert!(matches!(e, FsError::NoSpace), "{ctx}: {e}"),
+                    }
+                    if let (true, Some(path)) = (reopen, &path) {
+                        drop(fs);
+                        fs = Fs::open(path).unwrap();
+                    }
+                    if !enough && tries == 3 {
+                        take = 0;
+                    }
+                }
+                assert_eq!(fs.getattr(f).unwrap().size, size);
+                // The space comes back, also if nothing can change any more.
+                let mut tries = 0;
+                while let Err(e) = fs.truncate(f, 20_000) {
+                    tries += 1;
+                    assert!(matches!(e, FsError::NoSpace) && tries < 3, "{ctx}: {e}");
+                    fs.commit().unwrap();
+                }
+                let tail = fs.read(f, size, 20_000).unwrap();
+                assert!(tail.iter().all(|&b| b == 0), "{ctx}: old data is back");
+                if let Some(s) = snap {
+                    let at = ((count - 1) * B) as u64;
+                    assert_eq!(fs.snapshot_read(s, f, at, B).unwrap(), content(count - 1));
+                }
+                if let Some(path) = path {
+                    drop(fs);
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+
+    /// The count of free blocks is stored. It must not count the bits of
+    /// the bitmap that stand for no block, or nothing is kept back.
+    #[test]
+    fn a_reopened_image_knows_how_much_is_free() {
+        for blocks in [512, 513, 540, 575] {
+            let (mut fs, path) = test_fs(blocks);
+            let f = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+            fs.write(f, 0, b"x").unwrap();
+            // The last commits release what the first one replaced.
+            for _ in 0..3 {
+                fs.mark_txg_dirty();
+                fs.commit().unwrap();
+            }
+            let free = fs.free_block_count();
+            drop(fs);
+            let fs = Fs::open(&path).unwrap();
+            assert_eq!(fs.free_block_count(), free, "{blocks} blocks");
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]

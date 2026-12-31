@@ -452,6 +452,10 @@ or removes.
    as today. Space held only by snapshots or by garbage awaiting
    collection counts against the bucket, not against the volume's
    free space as clients see it.
+   Making a file smaller takes new tree nodes first. On a full volume it
+   can end with `ENOSPC` after a part: the file is then shorter, but not
+   as short as asked for. Each commit gives back what is gone, so a
+   client that tries again gets further.
 
 5. **Whoever introduces an inode flag also keeps old builds from
    writing.** The commit that first sets a new flag also writes a
