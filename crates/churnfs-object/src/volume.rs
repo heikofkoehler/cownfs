@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -26,7 +26,7 @@ use churnfs_core::volume::{RootState, SinkError, VolumeSink, VolumeState};
 
 use crate::bucket::{CreateError, ETag};
 use crate::caslog::EntryTag;
-use crate::gc::{self, Candidate, GcPolicy};
+use crate::gc::{self, Candidate, GcPolicy, Step};
 use crate::keys::VolumeKeys;
 use crate::manifest::{CommitError, Manifest, ManifestLog, OldEpoch, TreeRoot};
 use crate::segment::SegmentDevice;
@@ -144,6 +144,13 @@ impl Stamp {
             Ok(wall) => mono.max(wall) < d,
             Err(e) => e.duration() <= Duration::from_secs(1) && mono < d,
         }
+    }
+
+    /// The time since then, by the clock that says more.
+    fn age(&self) -> Duration {
+        self.at
+            .elapsed()
+            .max(self.wall.elapsed().unwrap_or_default())
     }
 }
 
@@ -319,6 +326,15 @@ struct GcState {
     /// housekeeping must not compact at once (they would share
     /// `self_pin` and queue the same copy twice).
     compacting: Mutex<()>,
+    /// For the metrics, like all below. Commits in the log, and attempts
+    /// that failed at the manifest.
+    commits: AtomicU64,
+    commit_errors: AtomicU64,
+    /// Housekeeping passes.
+    runs: AtomicU64,
+    /// Failures of each [`Step`], and when one was last reported.
+    errors: [AtomicU64; gc::STEPS.len()],
+    noted: Mutex<[Option<Instant>; gc::STEPS.len()]>,
 }
 
 impl GcState {
@@ -345,6 +361,23 @@ impl GcState {
             sizes: Mutex::new(HashMap::new()),
             nothing_to_compact: Mutex::new(None),
             compacting: Mutex::new(()),
+            commits: AtomicU64::new(0),
+            commit_errors: AtomicU64::new(0),
+            runs: AtomicU64::new(0),
+            errors: Default::default(),
+            noted: Mutex::default(),
+        }
+    }
+
+    /// Count a failed step of volume `vol`, and say so once in a while.
+    fn failed(&self, vol: &str, step: Step, e: &dyn std::fmt::Display) {
+        let i = step as usize;
+        self.errors[i].fetch_add(1, Ordering::Relaxed);
+        if once_a_minute(&mut self.noted.lock().unwrap()[i]) {
+            eprintln!(
+                "volume {vol}: housekeeping, {}: {e}; trying again in the next pass",
+                gc::STEPS[i]
+            );
         }
     }
 
@@ -688,10 +721,14 @@ impl ObjectVolume {
         }
         let bucket = Arc::clone(&self.bucket);
         let gc = Arc::clone(&self.gc);
+        let vol = self.vol.clone();
         self.gc.spawn(move || {
             for k in todo {
-                if bucket.delete(&k).is_ok() {
-                    gc.deleted.lock().unwrap().insert(k.clone());
+                match bucket.delete(&k) {
+                    Ok(()) => {
+                        gc.deleted.lock().unwrap().insert(k.clone());
+                    }
+                    Err(e) => gc.failed(&vol, Step::Delete, &e),
                 }
                 // Last, or the key could be scheduled once more.
                 gc.scheduled.lock().unwrap().remove(&k);
@@ -1011,12 +1048,22 @@ impl ObjectVolume {
         if self.is_fenced() || self.handed_off() {
             return;
         }
+        self.gc.runs.fetch_add(1, Ordering::Relaxed);
+        let failed = |step, e: &dyn std::fmt::Display| self.gc.failed(&self.vol, step, e);
         // Deletes that failed.
         self.resume_intent();
-        let _ = self.sweep_orphans();
-        let _ = self.trim_manifests();
-        let _ = self.look_at_pins();
-        let _ = self.compact();
+        if let Err(e) = self.sweep_orphans() {
+            failed(Step::Orphans, &e);
+        }
+        if let Err(e) = self.trim_manifests() {
+            failed(Step::Trim, &e);
+        }
+        if let Err(e) = self.look_at_pins() {
+            failed(Step::Pins, &e);
+        }
+        if let Err(e) = self.compact() {
+            failed(Step::Compact, &e);
+        }
     }
 
     /// Is the last housekeeping pass `interval` ago? Then one starts now.
@@ -1181,6 +1228,52 @@ impl VolumeSink for Sink {
     }
 
     fn commit(&self, st: &VolumeState) -> Result<(), SinkError> {
+        let res = self.commit_state(st);
+        let gc = &self.0.gc;
+        let n = match res {
+            Ok(()) => &gc.commits,
+            Err(_) => &gc.commit_errors,
+        };
+        n.fetch_add(1, Ordering::Relaxed);
+        res
+    }
+
+    fn wants_commit(&self, deferred_pending: bool) -> bool {
+        let me = &self.0;
+        if !*me.created.lock().unwrap() {
+            return false;
+        }
+        if me.own.handoff.lock().unwrap().is_some() {
+            return !me.handed_off();
+        }
+        let policy = me.gc_policy();
+        if me.gc.last_commit.lock().unwrap().at.elapsed() < policy.idle_commit_interval {
+            return false;
+        }
+        if deferred_pending
+            || !me.gc.compactions.lock().unwrap().is_empty()
+            || !me.gc.abandoned.lock().unwrap().is_empty()
+        {
+            return true;
+        }
+        // The first search is noted by whatever commit comes next.
+        let searched = {
+            let done = me.gc.searches.lock().unwrap();
+            let head = me.head();
+            let mut old = head.manifest.old_epochs.iter();
+            old.any(|o| done.get(&o.epoch) == Some(&Search::Settled))
+        };
+        if searched {
+            return true;
+        }
+        // Not the pins themselves: that is a request (see `look_at_pins`).
+        let min_pin = *me.gc.min_pin.lock().unwrap();
+        me.has_ripe_work(min_pin)
+    }
+}
+
+impl Sink {
+    fn commit_state(&self, st: &VolumeState) -> Result<(), SinkError> {
         let me = &self.0;
         let _one = me.committing.lock().unwrap();
         if me.handed_off() {
@@ -1265,39 +1358,6 @@ impl VolumeSink for Sink {
         me.schedule_deletes(&intent);
         me.maybe_housekeep();
         Ok(())
-    }
-
-    fn wants_commit(&self, deferred_pending: bool) -> bool {
-        let me = &self.0;
-        if !*me.created.lock().unwrap() {
-            return false;
-        }
-        if me.own.handoff.lock().unwrap().is_some() {
-            return !me.handed_off();
-        }
-        let policy = me.gc_policy();
-        if me.gc.last_commit.lock().unwrap().at.elapsed() < policy.idle_commit_interval {
-            return false;
-        }
-        if deferred_pending
-            || !me.gc.compactions.lock().unwrap().is_empty()
-            || !me.gc.abandoned.lock().unwrap().is_empty()
-        {
-            return true;
-        }
-        // The first search is noted by whatever commit comes next.
-        let searched = {
-            let done = me.gc.searches.lock().unwrap();
-            let head = me.head();
-            let mut old = head.manifest.old_epochs.iter();
-            old.any(|o| done.get(&o.epoch) == Some(&Search::Settled))
-        };
-        if searched {
-            return true;
-        }
-        // Not the pins themselves: that is a request (see `look_at_pins`).
-        let min_pin = *me.gc.min_pin.lock().unwrap();
-        me.has_ripe_work(min_pin)
     }
 }
 
@@ -1498,6 +1558,84 @@ pub fn open_volume_read_only(
     let state = state_from_manifest(&m).map_err(io_err)?;
     let fs = Fs::open_volume(dev, None, &state)?;
     Ok((fs, m))
+}
+
+/// Numbers of one owned volume for the metrics (`docs/metrics.md`). The
+/// counters start when this node took the volume over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeStats {
+    /// The last one this node committed.
+    pub generation: u64,
+    pub commits: u64,
+    /// Attempts that failed, at the upload or at the manifest.
+    pub commit_errors: u64,
+    /// Size of the last manifest.
+    pub manifest_bytes: u64,
+    /// Segments with live blocks, and those of them that a compacted copy
+    /// replaces.
+    pub live_segments: u64,
+    pub overrides: u64,
+    /// Segments without live blocks that are not on the deletion list yet.
+    pub dead_segments: u64,
+    /// Objects on the deletion list and not yet deleted.
+    pub deletes_pending: u64,
+    /// Sealed segments that wait for their upload, and the memory of all
+    /// segments that are not in the store.
+    pub uploads_pending: u64,
+    pub buffered_bytes: u64,
+    /// Since the last commit was sent.
+    pub since_commit: Duration,
+    /// Since the liveness round that last confirmed the ownership. None:
+    /// the volume is served without such a bound.
+    pub since_confirmed: Option<Duration>,
+    pub serving: bool,
+    pub gc_runs: u64,
+    /// By step, see [`gc::STEPS`].
+    pub gc_errors: [u64; gc::STEPS.len()],
+}
+
+/// The lock, also after a panic of its holder: numbers are still wanted then.
+fn look<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl ObjectVolume {
+    /// Sends no request and waits for none: every lock taken here is held
+    /// only for a moment.
+    pub fn stats(&self) -> VolumeStats {
+        let read = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        let gc = &self.gc;
+        let head = Arc::clone(&look(&self.last));
+        let m = &head.manifest;
+        let bounded = look(&self.own.stale_after).is_some();
+        let confirmed = *look(&self.own.confirmed);
+        VolumeStats {
+            generation: m.generation,
+            commits: read(&gc.commits),
+            commit_errors: read(&gc.commit_errors) + self.dev.failed_syncs(),
+            manifest_bytes: self.log.appended_bytes(),
+            live_segments: m.seg_live.len() as u64,
+            overrides: m.overrides.len() as u64,
+            dead_segments: m.dead_segments.len() as u64,
+            // `deleted` holds only keys of the list, apart from the moments
+            // around a commit.
+            deletes_pending: m
+                .gc_intent
+                .keys
+                .len()
+                .saturating_sub(look(&gc.deleted).len()) as u64,
+            uploads_pending: self.dev.pending_uploads() as u64,
+            buffered_bytes: self.dev.buffered_bytes(),
+            since_commit: look(&gc.last_commit).age(),
+            since_confirmed: bounded.then(|| match confirmed {
+                Some(c) => c.age(),
+                None => gc.opened.elapsed(),
+            }),
+            serving: self.serving(),
+            gc_runs: read(&gc.runs),
+            gc_errors: gc.errors.each_ref().map(read),
+        }
+    }
 }
 
 #[cfg(test)]

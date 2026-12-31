@@ -137,6 +137,23 @@ impl GcPolicy {
     }
 }
 
+/// A step of the garbage collection that can fail, and is then tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The search for uploads that earlier owners abandoned.
+    Orphans,
+    /// Deleting old manifests.
+    Trim,
+    /// Reading the reader pins.
+    Pins,
+    Compact,
+    /// Deleting one object of the deletion list.
+    Delete,
+}
+
+/// The names of the steps in messages and metrics, in the order of [`Step`].
+pub const STEPS: [&str; 5] = ["orphans", "trim", "pins", "compact", "delete"];
+
 pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -58,6 +58,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 
 use churnfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
@@ -331,6 +332,8 @@ pub struct SegmentDevice {
     map: RwLock<SegmentMap>,
     writes: Mutex<WriteState>,
     cache: Mutex<Cache>,
+    /// Uploads for a commit that failed, for the metrics.
+    failed_syncs: AtomicU64,
     faults: Mutex<Option<FaultInjector>>,
     recorder: Mutex<Option<Arc<Mutex<Vec<RecordedOp>>>>>,
 }
@@ -384,6 +387,7 @@ impl SegmentDevice {
                 tick: 0,
                 map: HashMap::new(),
             }),
+            failed_syncs: AtomicU64::new(0),
             faults: Mutex::new(None),
             recorder: Mutex::new(None),
         })
@@ -466,6 +470,11 @@ impl SegmentDevice {
     pub fn buffered_bytes(&self) -> u64 {
         let w = self.writes.lock().unwrap();
         (w.open.len() + w.sealed.len()) as u64 * self.segment_blocks * BLOCK_SIZE as u64
+    }
+
+    /// How often [`BlockDevice::sync`] failed.
+    pub(crate) fn failed_syncs(&self) -> u64 {
+        self.failed_syncs.load(Relaxed)
     }
 
     fn key_for(&self, segno: u64) -> Option<(String, Option<u64>)> {
@@ -653,6 +662,7 @@ impl BlockDevice for SegmentDevice {
             }
         }
         if let Some(e) = first_err {
+            self.failed_syncs.fetch_add(1, Relaxed);
             return Err(e);
         }
         self.record(RecordedOp::Sync);
