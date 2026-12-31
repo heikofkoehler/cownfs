@@ -2,10 +2,11 @@
 
 ## Implementation
 
-`Fs::read()` now implements sequential readahead (crates/churnfs-core/src/engine.rs):
+`Fs::read()` now implements sequential readahead (crates/churnfs-core/src/engine/files.rs):
 
-- **State**: `readahead: Mutex<HashMap<u64, (u64, u64)>>` on `Fs`, mapping
-  inode → (last_offset_end, readahead_size).
+- **State**: `readahead: Mutex<ReadAhead>` on `Fs`, mapping
+  inode → (last_offset_end, readahead_size) for the files read last, at most
+  10,000.
 - **Detection**: If `offset == last_offset_end`, the read is sequential.
 - **Growth**: Start at 64KB, double on each sequential read, cap at 1MB.
   Random reads (non-sequential offset) reset to 0.

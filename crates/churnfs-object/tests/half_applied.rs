@@ -21,9 +21,13 @@ struct Volume {
 
 impl Volume {
     fn new() -> Self {
+        Self::with(common::populate)
+    }
+
+    fn with(populate: fn(&mut Fs)) -> Self {
         let base = Arc::new(MemObjectStore::new());
         let (mut fs, sink) = create_volume(base.clone(), "r", "v", "n1", 1 << 20).unwrap();
-        common::populate(&mut fs);
+        populate(&mut fs);
         sink.wait_gc();
         Volume {
             net: Arc::new(FaultBucket::new(base.clone())),
@@ -103,4 +107,17 @@ fn every_change_with_every_get_failing_2() {
 #[test]
 fn every_change_with_every_get_failing_3() {
     sweep_part(3);
+}
+
+/// Extents are removed in steps of 1,024.
+#[test]
+fn unlink_in_two_steps_with_gets_failing() {
+    let mut v = Volume::with(common::populate_two_steps);
+    check("unlink", common::sweep_two_steps(&mut v, 0));
+}
+
+#[test]
+fn truncate_in_two_steps_with_gets_failing() {
+    let mut v = Volume::with(common::populate_two_steps);
+    check("truncate", common::sweep_two_steps(&mut v, 1));
 }

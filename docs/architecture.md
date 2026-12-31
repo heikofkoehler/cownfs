@@ -44,7 +44,8 @@ so it takes longer the more data the volume holds.
 Hand-written ONC RPC/XDR and NFSv4.0, including client ids, open owners,
 byte-range locks and leases. The server checks the owner, group and mode bits
 of each file for the calling user, and `--export` rules decide which clients
-may connect. Metrics, `/healthz` and the admin calls that move volumes are on a
+may connect. A file can be up to 1 PiB; requests for more get `NFS4ERR_FBIG`.
+Metrics, `/healthz` and the admin calls that move volumes are on a
 separate port, 127.0.0.1 by default.
 
 ### Storage backends
