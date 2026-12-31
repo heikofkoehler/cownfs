@@ -14,27 +14,28 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-use cownfs_core::engine::{Fs, FsError, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO};
+use cownfs_core::engine::{
+    Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO, XATTR_FILE,
+};
 
 use crate::nfs4::{
     base_lock_type, encode_compound, AnyFileHandle, AttrMask, AttrValues, Compound, FileAttrs,
-    FileHandle, NfsError, Op, OpResult, SnapFileHandle, StateId, ACCESS4_DELETE, ACCESS4_EXECUTE,
-    ACCESS4_EXTEND, ACCESS4_LOOKUP, ACCESS4_MODIFY, ACCESS4_READ, DATA_SYNC4, EXCLUSIVE4,
-    FATTR4_MODE, FATTR4_SIZE, FATTR4_TIME_ACCESS, FATTR4_TIME_ACCESS_SET, FATTR4_TIME_MODIFY,
-    FATTR4_TIME_MODIFY_SET, FILE_SYNC4, GUARDED4, LAYOUT4_NFSV4_1_FILES, NF4DIR, NF4LNK, NF4REG,
-    NFS4ERR_BADNAME, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT, NFS4ERR_BADTYPE, NFS4ERR_BADXDR,
-    NFS4ERR_BAD_COOKIE, NFS4ERR_DELAY, NFS4ERR_DENIED, NFS4ERR_DQUOT, NFS4ERR_EXIST,
-    NFS4ERR_EXPIRED, NFS4ERR_INVAL, NFS4ERR_IO, NFS4ERR_ISDIR, NFS4ERR_MOVED, NFS4ERR_NAMETOOLONG,
-    NFS4ERR_NOENT, NFS4ERR_NOFILEHANDLE, NFS4ERR_NOSPC, NFS4ERR_NOTDIR, NFS4ERR_NOTSUPP,
-    NFS4ERR_OP_ILLEGAL, NFS4ERR_RECALLCONFLICT, NFS4ERR_RESOURCE, NFS4ERR_RESTOREFH, NFS4ERR_ROFS,
-    NFS4ERR_SEQ_MISORDERED, NFS4ERR_SERVERFAULT, NFS4ERR_STALE, NFS4ERR_STALE_CLIENTID,
-    NFS4ERR_TOOSMALL, NFS4_OK, OPEN4_CREATE, OP_ACCESS, OP_CLOSE, OP_COMMIT, OP_CREATE,
-    OP_CREATE_SESSION, OP_DESTROY_CLIENTID, OP_DESTROY_SESSION, OP_EXCHANGE_ID, OP_GETATTR,
-    OP_GETFH, OP_ILLEGAL, OP_LAYOUTCOMMIT, OP_LAYOUTGET, OP_LAYOUTRETURN, OP_LINK, OP_LOCK,
-    OP_LOCKU, OP_LOOKUP, OP_LOOKUPP, OP_OPEN, OP_OPEN_DOWNGRADE, OP_PUTFH, OP_PUTROOTFH, OP_READ,
-    OP_READDIR, OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH, OP_SAVEFH, OP_SECINFO, OP_SEQUENCE,
-    OP_SETATTR, OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE, SET_TO_CLIENT_TIME4,
-    SET_TO_SERVER_TIME4,
+    FileHandle, NfsError, Op, OpResult, SnapFileHandle, StateId, DATA_SYNC4, EXCLUSIVE4,
+    FATTR4_MODE, FATTR4_RDATTR_ERROR, FATTR4_SIZE, FATTR4_TIME_ACCESS, FATTR4_TIME_ACCESS_SET,
+    FATTR4_TIME_MODIFY, FATTR4_TIME_MODIFY_SET, FILE_SYNC4, GUARDED4, LAYOUT4_NFSV4_1_FILES,
+    NF4DIR, NF4LNK, NF4REG, NFS4ERR_ACCESS, NFS4ERR_BADNAME, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT,
+    NFS4ERR_BADTYPE, NFS4ERR_BADXDR, NFS4ERR_BAD_COOKIE, NFS4ERR_DELAY, NFS4ERR_DENIED,
+    NFS4ERR_DQUOT, NFS4ERR_EXIST, NFS4ERR_EXPIRED, NFS4ERR_INVAL, NFS4ERR_IO, NFS4ERR_ISDIR,
+    NFS4ERR_MOVED, NFS4ERR_NAMETOOLONG, NFS4ERR_NOENT, NFS4ERR_NOFILEHANDLE, NFS4ERR_NOSPC,
+    NFS4ERR_NOTDIR, NFS4ERR_NOTSUPP, NFS4ERR_OP_ILLEGAL, NFS4ERR_RECALLCONFLICT, NFS4ERR_RESOURCE,
+    NFS4ERR_RESTOREFH, NFS4ERR_ROFS, NFS4ERR_SEQ_MISORDERED, NFS4ERR_SERVERFAULT, NFS4ERR_STALE,
+    NFS4ERR_STALE_CLIENTID, NFS4ERR_TOOSMALL, NFS4_OK, OPEN4_CREATE, OP_ACCESS, OP_CLOSE,
+    OP_COMMIT, OP_CREATE, OP_CREATE_SESSION, OP_DESTROY_CLIENTID, OP_DESTROY_SESSION,
+    OP_EXCHANGE_ID, OP_GETATTR, OP_GETFH, OP_ILLEGAL, OP_LAYOUTCOMMIT, OP_LAYOUTGET,
+    OP_LAYOUTRETURN, OP_LINK, OP_LOCK, OP_LOCKU, OP_LOOKUP, OP_LOOKUPP, OP_OPEN, OP_OPEN_DOWNGRADE,
+    OP_PUTFH, OP_PUTROOTFH, OP_READ, OP_READDIR, OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH,
+    OP_SAVEFH, OP_SECINFO, OP_SEQUENCE, OP_SETATTR, OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM,
+    OP_WRITE, SET_TO_CLIENT_TIME4, SET_TO_SERVER_TIME4,
 };
 use crate::nfs4::{FATTR4_OWNER, FATTR4_OWNER_GROUP};
 use crate::perm::{self, Cred, S_ISGID};
@@ -238,6 +239,16 @@ struct CreateAttrs {
     size: Option<u64>,
     /// Bits of the createattrs that were accepted (returned as attrset).
     attrset: AttrMask,
+}
+
+/// What an OPEN by name does, once every check has passed.
+enum OpenPlan {
+    /// Open this file as it is.
+    Open(Fh),
+    /// Set the size of this live file, then open it.
+    Truncate(u64, u64),
+    /// Create the file.
+    Create(CreateAttrs),
 }
 
 impl Shared {
@@ -1362,106 +1373,63 @@ impl Session {
                 return OpResult::err(opnum, NFS4ERR_MOVED);
             }
         }
-        // Hide the xattr backing file from NFS clients.
-        if let Fh::Live(ino) = cfh {
-            if ino == ROOT_INO && name == cownfs_core::engine::XATTR_FILE {
-                return OpResult::err(opnum, NFS4ERR_NOENT);
-            }
+        if name == b".." {
+            return self.op_lookupp_inner(opnum);
         }
-        // "." and ".." are handled by LOOKUPP; treat "." as self.
-        // Handle snapshot filehandles.
-        let result: Result<Option<(Fh, u8)>, u32> = match cfh {
-            Fh::Live(ino) => {
-                // Special: ".snapshots" in any directory → virtual dir.
-                if name == b".snapshots" {
-                    // Verify it's a directory.
-                    match self.fs().getattr(ino) {
-                        Ok(attr) if attr.ftype == FTYPE_DIR => {}
-                        _ => return OpResult::err(opnum, NFS4ERR_NOTDIR),
-                    }
-                    self.cfh = Some(Fh::SnapshotsDir);
-                    return OpResult::ok(opnum, Vec::new());
-                }
-                if name == b"." {
-                    Ok(Some((Fh::Live(ino), 0)))
-                } else if name == b".." {
-                    return self.op_lookupp_inner(opnum);
-                } else {
-                    match self.fs().lookup(ino, name) {
-                        Ok(Some((child, typ))) => Ok(Some((Fh::Live(child), typ))),
-                        Ok(None) => Ok(None),
-                        Err(e) => Err(fs_to_nfs(e)),
-                    }
-                }
-            }
-            Fh::SnapshotsDir => {
-                if name == b"." {
-                    Ok(Some((Fh::SnapshotsDir, 2)))
-                } else if name == b".." {
-                    // Parent is the live root (simplification).
-                    self.cfh = Some(Fh::Live(ROOT_INO));
-                    return OpResult::ok(opnum, Vec::new());
-                } else {
-                    // Look up snapshot by name.
-                    let snaps = match self.fs().snapshot_list() {
-                        Ok(s) => s,
-                        Err(_) => return OpResult::err(opnum, NFS4ERR_IO),
-                    };
-                    for (id, snap_name) in snaps {
-                        if snap_name == name {
-                            let fh = Fh::Snapshot {
-                                snap_id: id as u32,
-                                ino: ROOT_INO,
-                            };
-                            self.cfh = Some(fh);
-                            return OpResult::ok(opnum, Vec::new());
-                        }
-                    }
-                    Ok(None)
-                }
-            }
-            Fh::Snapshot { snap_id, ino } => {
-                if name == b"." {
-                    Ok(Some((Fh::Snapshot { snap_id, ino }, 0)))
-                } else if name == b".." {
-                    // TODO: handle parent within snapshot.
-                    // For now, go to snapshot root.
-                    Ok(Some((
-                        Fh::Snapshot {
-                            snap_id,
-                            ino: ROOT_INO,
-                        },
-                        2,
-                    )))
-                } else {
-                    match self.fs().snapshot_lookup(snap_id as u64, ino, name) {
-                        Ok(Some((child, typ))) => Ok(Some((
-                            Fh::Snapshot {
-                                snap_id,
-                                ino: child,
-                            },
-                            typ,
-                        ))),
-                        Ok(None) => Ok(None),
-                        Err(e) => Err(fs_to_nfs(e)),
-                    }
-                }
-            }
-        };
-        match result {
-            Ok(Some((child_fh, _))) => {
+        if Self::is_hidden(cfh, name) {
+            return OpResult::err(opnum, NFS4ERR_NOENT);
+        }
+        let found = self.lookup_in(&self.fs(), cfh, name);
+        match found {
+            Ok(Some(child_fh)) => {
+                self.cfh = Some(child_fh);
                 // Referral: only for live files.
                 if let Fh::Live(child_ino) = child_fh {
                     if self.shared.referrals.lookup(child_ino).is_some() {
-                        self.cfh = Some(child_fh);
                         return OpResult::err(opnum, NFS4ERR_MOVED);
                     }
                 }
-                self.cfh = Some(child_fh);
                 OpResult::ok(opnum, Vec::new())
             }
             Ok(None) => OpResult::err(opnum, NFS4ERR_NOENT),
             Err(st) => OpResult::err(opnum, st),
+        }
+    }
+
+    /// Look up `name` (not "..") in `dir`, if the caller may search it.
+    fn lookup_in(&self, fs: &Fs, dir: Fh, name: &[u8]) -> Result<Option<Fh>, u32> {
+        let inode = self.check_search(fs, dir)?;
+        if name == b"." {
+            return Ok(Some(dir));
+        }
+        match dir {
+            // ".snapshots" in any directory is the virtual directory.
+            Fh::Live(_) if name == b".snapshots" => {
+                if inode.ftype != FTYPE_DIR {
+                    return Err(NFS4ERR_NOTDIR);
+                }
+                Ok(Some(Fh::SnapshotsDir))
+            }
+            Fh::Live(ino) => {
+                let found = fs.lookup(ino, name).map_err(fs_to_nfs)?;
+                Ok(found.map(|(child, _)| Fh::Live(child)))
+            }
+            Fh::SnapshotsDir => {
+                let snaps = fs.snapshot_list().map_err(|_| NFS4ERR_IO)?;
+                Ok(snaps
+                    .into_iter()
+                    .find(|(_, snap_name)| snap_name == name)
+                    .map(|(id, _)| Fh::Snapshot {
+                        snap_id: id as u32,
+                        ino: ROOT_INO,
+                    }))
+            }
+            Fh::Snapshot { snap_id, ino } => {
+                let found = fs
+                    .snapshot_lookup(snap_id as u64, ino, name)
+                    .map_err(fs_to_nfs)?;
+                Ok(found.map(|(ino, _)| Fh::Snapshot { snap_id, ino }))
+            }
         }
     }
 
@@ -1474,44 +1442,90 @@ impl Session {
             Some(fh) => fh,
             None => return OpResult::err(opnum, NFS4ERR_NOFILEHANDLE),
         };
-        match fh {
-            Fh::Live(ino) => {
-                if ino == ROOT_INO {
-                    // Root's parent is itself.
-                    self.cfh = Some(Fh::Live(ROOT_INO));
-                    return OpResult::ok(opnum, Vec::new());
-                }
-                let parent = self.fs().lookup(ino, b"..");
-                match parent {
-                    Ok(Some((parent, _))) => {
-                        self.cfh = Some(Fh::Live(parent));
-                        OpResult::ok(opnum, Vec::new())
-                    }
-                    Ok(None) => OpResult::err(opnum, NFS4ERR_NOENT),
-                    Err(e) => OpResult::err(opnum, fs_to_nfs(e)),
-                }
-            }
-            Fh::SnapshotsDir => {
-                // Parent of .snapshots is the live root (simplification).
-                self.cfh = Some(Fh::Live(ROOT_INO));
+        let parent = self.parent_of(&self.fs(), fh);
+        match parent {
+            Ok(parent) => {
+                self.cfh = Some(parent);
                 OpResult::ok(opnum, Vec::new())
             }
-            Fh::Snapshot { snap_id, ino } => {
-                if ino == ROOT_INO {
-                    // Snapshot root's parent is .snapshots dir.
-                    self.cfh = Some(Fh::SnapshotsDir);
-                    OpResult::ok(opnum, Vec::new())
-                } else {
-                    // TODO: proper parent lookup within snapshot.
-                    // For now, go to snapshot root.
-                    self.cfh = Some(Fh::Snapshot {
-                        snap_id,
-                        ino: ROOT_INO,
-                    });
-                    OpResult::ok(opnum, Vec::new())
-                }
-            }
+            Err(st) => OpResult::err(opnum, st),
         }
+    }
+
+    /// The parent of `fh`, if the caller may search `fh`.
+    fn parent_of(&self, fs: &Fs, fh: Fh) -> Result<Fh, u32> {
+        self.check_search(fs, fh)?;
+        match fh {
+            // Root's parent is itself.
+            Fh::Live(ROOT_INO) => Ok(fh),
+            Fh::Live(ino) => match fs.lookup(ino, b"..").map_err(fs_to_nfs)? {
+                Some((parent, _)) => Ok(Fh::Live(parent)),
+                None => Err(NFS4ERR_NOENT),
+            },
+            // Parent of .snapshots is the live root (simplification).
+            Fh::SnapshotsDir => Ok(Fh::Live(ROOT_INO)),
+            // Snapshot root's parent is .snapshots dir.
+            Fh::Snapshot { ino: ROOT_INO, .. } => Ok(Fh::SnapshotsDir),
+            // TODO: proper parent lookup within snapshot.
+            // For now, go to snapshot root.
+            Fh::Snapshot { snap_id, .. } => Ok(Fh::Snapshot {
+                snap_id,
+                ino: ROOT_INO,
+            }),
+        }
+    }
+
+    /// The inode behind `fh`. Like the checks below it takes the caller's
+    /// guard, so that a check and what it allows see the same state. None
+    /// of them may lock: a second read guard deadlocks if a writer waits.
+    fn inode_of(fs: &Fs, fh: Fh) -> Result<Inode, u32> {
+        match fh {
+            Fh::Live(ino) => fs.getattr(ino).map_err(fs_to_nfs),
+            Fh::Snapshot { snap_id, ino } => {
+                fs.snapshot_getattr(snap_id as u64, ino).map_err(fs_to_nfs)
+            }
+            // Synthetic directory attributes for .snapshots.
+            Fh::SnapshotsDir => Ok(Inode {
+                ftype: FTYPE_DIR,
+                mode: 0o555,
+                nlink: 2,
+                uid: 0,
+                gid: 0,
+                size: 0,
+                atime: 0,
+                mtime: 0,
+                ctime: 0,
+                gen: 0,
+                parent: ROOT_INO,
+            }),
+        }
+    }
+
+    /// `fh` must be a directory on which the caller has all rights in `want`.
+    fn check_dir(&self, fs: &Fs, fh: Fh, want: u32) -> Result<Inode, u32> {
+        let inode = Self::inode_of(fs, fh)?;
+        if inode.ftype != FTYPE_DIR {
+            return Err(NFS4ERR_NOTDIR);
+        }
+        if !perm::may(&self.cred, &inode, want) {
+            return Err(NFS4ERR_ACCESS);
+        }
+        Ok(inode)
+    }
+
+    /// If `fh` is a directory, the caller must be allowed to search it. What
+    /// a lookup in something else means is up to the lookup.
+    fn check_search(&self, fs: &Fs, fh: Fh) -> Result<Inode, u32> {
+        let inode = Self::inode_of(fs, fh)?;
+        if inode.ftype == FTYPE_DIR && !perm::may(&self.cred, &inode, perm::X) {
+            return Err(NFS4ERR_ACCESS);
+        }
+        Ok(inode)
+    }
+
+    /// The file that holds the xattrs is not visible to NFS clients.
+    fn is_hidden(dir: Fh, name: &[u8]) -> bool {
+        name == XATTR_FILE && matches!(dir, Fh::Live(ROOT_INO) | Fh::Snapshot { ino: ROOT_INO, .. })
     }
 
     /// Build a `FileAttrs` for the given inode, including filesystem-level
@@ -1519,7 +1533,7 @@ impl Session {
     /// Filehandle bytes for FATTR4_FILEHANDLE, matching the Fh variant.
     /// Snapshot objects get snapshot filehandles so clients can PUTFH them
     /// back; a live filehandle here would fail validation with STALE.
-    fn fh_attr_bytes(&self, fh: &Fh, inode: &cownfs_core::engine::Inode) -> Vec<u8> {
+    fn fh_attr_bytes(&self, fh: &Fh, inode: &Inode) -> Vec<u8> {
         let fs_uuid = self.fs().uuid();
         match fh {
             Fh::Live(ino) => FileHandle {
@@ -1546,12 +1560,7 @@ impl Session {
         }
     }
 
-    fn make_file_attrs(
-        &self,
-        ino: u64,
-        inode: &cownfs_core::engine::Inode,
-        fh_bytes: Vec<u8>,
-    ) -> FileAttrs {
+    fn make_file_attrs(&self, ino: u64, inode: &Inode, fh_bytes: Vec<u8>) -> FileAttrs {
         let ftype = match inode.ftype {
             FTYPE_DIR => NF4DIR,
             FTYPE_SYMLINK => NF4LNK,
@@ -1623,48 +1632,36 @@ impl Session {
             Ok(fh) => fh,
             Err(r) => return r,
         };
-        // Get inode attributes based on filehandle type.
-        let (fh_for_attr, ino, inode) = match fh {
-            Fh::Live(ino) => {
-                let inode_res = self.fs().getattr(ino);
-                let inode = match inode_res {
-                    Ok(i) => i,
-                    Err(e) => return OpResult::err(OP_GETATTR, fs_to_nfs(e)),
-                };
-                (Fh::Live(ino), ino, inode)
-            }
-            Fh::SnapshotsDir => {
-                // Synthetic directory attributes for .snapshots.
-                let inode = cownfs_core::engine::Inode {
-                    ftype: FTYPE_DIR,
-                    mode: 0o555,
-                    nlink: 2,
-                    uid: 0,
-                    gid: 0,
-                    size: 0,
-                    atime: 0,
-                    mtime: 0,
-                    ctime: 0,
-                    gen: 0,
-                    parent: ROOT_INO,
-                };
-                (Fh::SnapshotsDir, u64::MAX, inode)
-            }
-            Fh::Snapshot { snap_id, ino } => {
-                let inode_res = self.fs().snapshot_getattr(snap_id as u64, ino);
-                let inode = match inode_res {
-                    Ok(i) => i,
-                    Err(e) => return OpResult::err(OP_GETATTR, fs_to_nfs(e)),
-                };
-                (Fh::Snapshot { snap_id, ino }, ino, inode)
-            }
+        let inode = Self::inode_of(&self.fs(), fh);
+        let inode = match inode {
+            Ok(i) => i,
+            Err(st) => return OpResult::err(OP_GETATTR, st),
         };
-        let fh_bytes = self.fh_attr_bytes(&fh_for_attr, &inode);
+        let ino = match fh {
+            Fh::Live(ino) | Fh::Snapshot { ino, .. } => ino,
+            Fh::SnapshotsDir => u64::MAX,
+        };
+        let fh_bytes = self.fh_attr_bytes(&fh, &inode);
         let fa = self.make_file_attrs(ino, &inode, fh_bytes);
         let vals = AttrValues::encode(mask, &fa);
         let mut w = Writer::new();
         vals.encode_result(&mut w);
         OpResult::ok(OP_GETATTR, w.into_bytes())
+    }
+
+    /// Attributes of a READDIR entry whose directory the caller may list but
+    /// not search: an error in their place if the client asked for it, else
+    /// the whole READDIR fails (as knfsd).
+    fn denied_entry_attrs(mask: &AttrMask) -> Result<AttrValues, OpResult> {
+        if !mask.wants(FATTR4_RDATTR_ERROR) {
+            return Err(OpResult::err(OP_READDIR, NFS4ERR_ACCESS));
+        }
+        Ok(AttrValues {
+            mask: AttrMask {
+                words: vec![1 << FATTR4_RDATTR_ERROR, 0],
+            },
+            values: NFS4ERR_ACCESS.to_be_bytes().to_vec(),
+        })
     }
 
     fn op_readdir(&self, cookie: u64, _dircount: u32, maxcount: u32, mask: &AttrMask) -> OpResult {
@@ -1693,6 +1690,8 @@ impl Session {
         if let Fh::Live(ino) = fh {
             return self.op_readdir_paged(ino, cookie, maxcount, mask);
         }
+        // May the caller see more than the names?
+        let mut search = true;
         let entries: Vec<(Vec<u8>, EntryFh, u8)> = match fh {
             Fh::Live(_) => unreachable!("handled above"),
             Fh::SnapshotsDir => {
@@ -1706,10 +1705,18 @@ impl Session {
                     .collect()
             }
             Fh::Snapshot { snap_id, ino } => {
-                let snap_entries = match self.fs().snapshot_readdir(snap_id as u64, ino) {
-                    Ok(e) => e,
-                    Err(e) => return OpResult::err(OP_READDIR, fs_to_nfs(e)),
+                let listed = {
+                    let fs = self.fs();
+                    self.check_dir(&fs, fh, perm::R).and_then(|dir| {
+                        let entries = fs.snapshot_readdir(snap_id as u64, ino);
+                        Ok((dir, entries.map_err(fs_to_nfs)?))
+                    })
                 };
+                let (dir, snap_entries) = match listed {
+                    Ok(l) => l,
+                    Err(st) => return OpResult::err(OP_READDIR, st),
+                };
+                search = perm::may(&self.cred, &dir, perm::X);
                 snap_entries
                     .into_iter()
                     .map(|(name, child_ino, typ)| (name, EntryFh::Snap(snap_id, child_ino), typ))
@@ -1731,26 +1738,33 @@ impl Session {
         let mut emitted = 0usize;
         let mut eof = true;
         for (idx, (name, child_fh, _typ)) in entries.iter().enumerate().skip(start) {
-            let (attr_ino, inode, fh_for_attr) = match child_fh {
-                EntryFh::Snap(snap_id, child_ino) => {
-                    let inode = match self.fs().snapshot_getattr(*snap_id as u64, *child_ino) {
-                        Ok(i) => i,
-                        Err(_) => continue,
-                    };
-                    // Use a synthetic ino for attrs (snap_id in high bits).
-                    (
-                        (*snap_id as u64) << 32 | *child_ino,
-                        inode,
-                        Fh::Snapshot {
-                            snap_id: *snap_id,
-                            ino: *child_ino,
-                        },
-                    )
+            let vals = if search {
+                let (attr_ino, inode, fh_for_attr) = match child_fh {
+                    EntryFh::Snap(snap_id, child_ino) => {
+                        let inode = match self.fs().snapshot_getattr(*snap_id as u64, *child_ino) {
+                            Ok(i) => i,
+                            Err(_) => continue,
+                        };
+                        // Use a synthetic ino for attrs (snap_id in high bits).
+                        (
+                            (*snap_id as u64) << 32 | *child_ino,
+                            inode,
+                            Fh::Snapshot {
+                                snap_id: *snap_id,
+                                ino: *child_ino,
+                            },
+                        )
+                    }
+                };
+                let fh_bytes = self.fh_attr_bytes(&fh_for_attr, &inode);
+                let fa = self.make_file_attrs(attr_ino, &inode, fh_bytes);
+                AttrValues::encode(mask, &fa)
+            } else {
+                match Self::denied_entry_attrs(mask) {
+                    Ok(v) => v,
+                    Err(r) => return r,
                 }
             };
-            let fh_bytes = self.fh_attr_bytes(&fh_for_attr, &inode);
-            let fa = self.make_file_attrs(attr_ino, &inode, fh_bytes);
-            let vals = AttrValues::encode(mask, &fa);
             // entry: cookie, name, attrs, next-entry flag
             let mut ew = Writer::new();
             ew.u64((idx + 3) as u64); // 3-based: 1 and 2 are reserved
@@ -1794,11 +1808,19 @@ impl Session {
         // Page size: bounded memory per fetch, amortized syscalls.
         const PAGE: usize = 128;
         loop {
-            let (page, has_more) = match self.fs().readdir_paged(ino, start_after.as_deref(), PAGE)
-            {
-                Ok(p) => p,
-                Err(e) => return OpResult::err(OP_READDIR, fs_to_nfs(e)),
+            let listed = {
+                let fs = self.fs();
+                self.check_dir(&fs, Fh::Live(ino), perm::R).and_then(|dir| {
+                    let page = fs.readdir_paged(ino, start_after.as_deref(), PAGE);
+                    Ok((dir, page.map_err(fs_to_nfs)?))
+                })
             };
+            let (dir, (page, has_more)) = match listed {
+                Ok(l) => l,
+                Err(st) => return OpResult::err(OP_READDIR, st),
+            };
+            // May the caller see more than the names?
+            let search = perm::may(&self.cred, &dir, perm::X);
             if page.is_empty() {
                 eof = true;
                 break;
@@ -1809,17 +1831,24 @@ impl Session {
                     idx += 1;
                     continue;
                 }
-                let inode = match self.fs().getattr(*child_ino) {
-                    Ok(i) => i,
-                    Err(_) => {
-                        idx += 1;
-                        continue;
+                let vals = if search {
+                    let inode = match self.fs().getattr(*child_ino) {
+                        Ok(i) => i,
+                        Err(_) => {
+                            idx += 1;
+                            continue;
+                        }
+                    };
+                    let fh_for_attr = Fh::Live(*child_ino);
+                    let fh_bytes = self.fh_attr_bytes(&fh_for_attr, &inode);
+                    let fa = self.make_file_attrs(*child_ino, &inode, fh_bytes);
+                    AttrValues::encode(mask, &fa)
+                } else {
+                    match Self::denied_entry_attrs(mask) {
+                        Ok(v) => v,
+                        Err(r) => return r,
                     }
                 };
-                let fh_for_attr = Fh::Live(*child_ino);
-                let fh_bytes = self.fh_attr_bytes(&fh_for_attr, &inode);
-                let fa = self.make_file_attrs(*child_ino, &inode, fh_bytes);
-                let vals = AttrValues::encode(mask, &fa);
                 let mut ew = Writer::new();
                 ew.u64((idx + 3) as u64); // 3-based: 1 and 2 are reserved
                 ew.opaque(name);
@@ -1859,43 +1888,34 @@ impl Session {
         };
         // READ on a directory or symlink target: symlinks are read via
         // READ in v4.0 (no READLINK needed for the P4 gate, but support it).
-        let (data, size) = match fh {
-            Fh::Live(ino) => {
-                let data = match self.fs().read(ino, offset, count.min(1024 * 1024) as usize) {
-                    Ok(d) => d,
-                    Err(e) => return OpResult::err(OP_READ, fs_to_nfs(e)),
-                };
-                let inode = match self.fs().getattr(ino) {
-                    Ok(i) => i,
-                    Err(e) => return OpResult::err(OP_READ, fs_to_nfs(e)),
-                };
-                (data, inode.size)
-            }
-            Fh::Snapshot { snap_id, ino } => {
-                let data = match self.fs().snapshot_read(
-                    snap_id as u64,
-                    ino,
-                    offset,
-                    count.min(1024 * 1024) as usize,
-                ) {
-                    Ok(d) => d,
-                    Err(e) => return OpResult::err(OP_READ, fs_to_nfs(e)),
-                };
-                let inode = match self.fs().snapshot_getattr(snap_id as u64, ino) {
-                    Ok(i) => i,
-                    Err(e) => return OpResult::err(OP_READ, fs_to_nfs(e)),
-                };
-                (data, inode.size)
-            }
-            Fh::SnapshotsDir => {
-                return OpResult::err(OP_READ, NFS4ERR_ISDIR);
-            }
+        let read = self.read_file(&self.fs(), fh, offset, count.min(1024 * 1024) as usize);
+        let (data, size) = match read {
+            Ok(r) => r,
+            Err(st) => return OpResult::err(OP_READ, st),
         };
         let eof = offset + data.len() as u64 >= size;
         let mut w = Writer::new();
         w.bool(eof);
         w.opaque(&data);
         OpResult::ok(OP_READ, w.into_bytes())
+    }
+
+    /// Read from a file the caller may read. Returns the data and the file's
+    /// size.
+    fn read_file(&self, fs: &Fs, fh: Fh, offset: u64, len: usize) -> Result<(Vec<u8>, u64), u32> {
+        let inode = Self::inode_of(fs, fh)?;
+        if inode.ftype == FTYPE_DIR {
+            return Err(NFS4ERR_ISDIR);
+        }
+        if !perm::may_read(&self.cred, &inode) {
+            return Err(NFS4ERR_ACCESS);
+        }
+        let data = match fh {
+            Fh::Live(ino) => fs.read(ino, offset, len),
+            Fh::Snapshot { snap_id, ino } => fs.snapshot_read(snap_id as u64, ino, offset, len),
+            Fh::SnapshotsDir => return Err(NFS4ERR_ISDIR),
+        };
+        Ok((data.map_err(fs_to_nfs)?, inode.size))
     }
 
     /// Extract mode/owner/group (and, for OPEN, size) from createattrs
@@ -1985,48 +2005,23 @@ impl Session {
         }
         // Resolve the directory handle: live or snapshot. Snapshot handles
         // allow read-only opens (no CREATE, no WRITE share access).
-        #[derive(Clone, Copy)]
-        enum DirCtx {
-            Live(u64),
-            Snap(u32, u64),
-        }
+        let create = opentype == OPEN4_CREATE;
         let dir = match self.current(OP_OPEN) {
-            Ok(Fh::Live(ino)) => DirCtx::Live(ino),
             Ok(Fh::SnapshotsDir) => return OpResult::err(OP_OPEN, NFS4ERR_ISDIR),
-            Ok(Fh::Snapshot { snap_id, ino }) => {
-                if opentype == OPEN4_CREATE {
-                    return OpResult::err(OP_OPEN, NFS4ERR_ROFS);
-                }
-                if share_access & OPEN4_SHARE_ACCESS_WRITE != 0 {
-                    return OpResult::err(OP_OPEN, NFS4ERR_ROFS);
-                }
-                DirCtx::Snap(snap_id, ino)
+            Ok(Fh::Snapshot { .. }) if create || share_access & OPEN4_SHARE_ACCESS_WRITE != 0 => {
+                return OpResult::err(OP_OPEN, NFS4ERR_ROFS);
             }
+            Ok(fh) => fh,
             Err(r) => return r,
         };
-        // Check the cfh is a directory.
-        let dir_inode = match dir {
-            DirCtx::Live(dir_ino) => self.fs().getattr(dir_ino),
-            DirCtx::Snap(snap_id, dir_ino) => self.fs().snapshot_getattr(snap_id as u64, dir_ino),
-        };
-        match dir_inode {
-            Ok(inode) if inode.ftype == FTYPE_DIR => {}
-            Ok(_) => return OpResult::err(OP_OPEN, NFS4ERR_NOTDIR),
-            Err(e) => return OpResult::err(OP_OPEN, fs_to_nfs(e)),
+        if Self::is_hidden(dir, filename) {
+            let status = if create {
+                NFS4ERR_ACCESS
+            } else {
+                NFS4ERR_NOENT
+            };
+            return OpResult::err(OP_OPEN, status);
         }
-        let (snap_id_opt, dir_ino) = match dir {
-            DirCtx::Live(ino) => (None, ino),
-            DirCtx::Snap(snap_id, ino) => (Some(snap_id), ino),
-        };
-
-        let existing = match snap_id_opt {
-            Some(snap_id) => self.fs().snapshot_lookup(snap_id as u64, dir_ino, filename),
-            None => self.fs().lookup(dir_ino, filename),
-        };
-        let existing = match existing {
-            Ok(o) => o,
-            Err(e) => return OpResult::err(OP_OPEN, fs_to_nfs(e)),
-        };
 
         // EXCLUSIVE4 (RFC 7530 §16.16.5): the verifier is stored in the new
         // file's atime/mtime (as knfsd does). A retransmitted OPEN finds the
@@ -2035,125 +2030,130 @@ impl Session {
         // real times (and mode) in place, prompted by the attrset bits.
         let verf_atime = u32::from_be_bytes(createverf[..4].try_into().unwrap()) as u64;
         let verf_mtime = u32::from_be_bytes(createverf[4..].try_into().unwrap()) as u64;
-        let exclusive = opentype == OPEN4_CREATE && createmode == EXCLUSIVE4;
-        let mut attrset = AttrMask { words: vec![0, 0] };
+        let exclusive = create && createmode == EXCLUSIVE4;
+        let verf_attrs = (1 << (FATTR4_TIME_ACCESS - 32)) | (1 << (FATTR4_TIME_MODIFY - 32));
 
-        // Snapshots are read-only: CREATE was already rejected above, so a
-        // missing file here is always NOENT (never create).
-        let file_ino = match (existing, opentype == OPEN4_CREATE) {
-            (Some(_), _) if createmode == GUARDED4 && opentype == OPEN4_CREATE => {
-                return OpResult::err(OP_OPEN, NFS4ERR_EXIST)
-            }
-            (Some((ino, _)), true) if exclusive => match self.fs().getattr(ino) {
-                Ok(a)
-                    if a.ftype == FTYPE_FILE && a.atime == verf_atime && a.mtime == verf_mtime =>
-                {
-                    attrset.words[1] |=
-                        (1 << (FATTR4_TIME_ACCESS - 32)) | (1 << (FATTR4_TIME_MODIFY - 32));
-                    ino
+        // Decide what this OPEN does. Every check is in here.
+        let plan = |fs: &Fs| -> Result<OpenPlan, u32> {
+            self.check_dir(fs, dir, perm::X)?;
+            let found = match dir {
+                Fh::Snapshot { snap_id, ino } => fs.snapshot_lookup(snap_id as u64, ino, filename),
+                Fh::Live(ino) => fs.lookup(ino, filename),
+                Fh::SnapshotsDir => return Err(NFS4ERR_ISDIR),
+            };
+            let Some((ino, _)) = found.map_err(fs_to_nfs)? else {
+                // Snapshots are read-only: CREATE was already rejected above.
+                if !create {
+                    return Err(NFS4ERR_NOENT);
                 }
-                Ok(_) => return OpResult::err(OP_OPEN, NFS4ERR_EXIST),
-                Err(e) => return OpResult::err(OP_OPEN, fs_to_nfs(e)),
-            },
-            (Some((ino, _)), true) => {
-                // UNCHECKED4 on an existing file: createattrs apply as a
-                // SETATTR would. In practice only SIZE (O_TRUNC) matters;
-                // mode/owner are ignored for an existing file.
-                let ca = match Self::parse_createattrs(createattrs, true) {
-                    Ok(v) => v,
-                    Err(s) => return OpResult::err(OP_OPEN, s),
-                };
-                if let Some(size) = ca.size {
-                    match self.fs().getattr(ino) {
-                        Ok(a) if a.ftype == FTYPE_DIR => {
-                            return OpResult::err(OP_OPEN, NFS4ERR_ISDIR)
-                        }
-                        Ok(a) if a.ftype != FTYPE_FILE => {
-                            return OpResult::err(OP_OPEN, NFS4ERR_INVAL)
-                        }
-                        Ok(_) => {}
-                        Err(e) => return OpResult::err(OP_OPEN, fs_to_nfs(e)),
-                    }
-                    if share_access & OPEN4_SHARE_ACCESS_WRITE == 0 {
-                        return OpResult::err(OP_OPEN, NFS4ERR_INVAL);
-                    }
-                    if let Err(e) = self.fs_mut().truncate(ino, size) {
-                        return OpResult::err(OP_OPEN, fs_to_nfs(e));
-                    }
-                    attrset.words[0] |= 1 << FATTR4_SIZE;
-                }
-                ino
-            }
-            (Some((ino, _)), false) => ino,
-            (None, true) => {
-                // Create the file.
-                let ca = if exclusive {
-                    CreateAttrs {
+                if exclusive {
+                    return Ok(OpenPlan::Create(CreateAttrs {
                         mode: 0o600,
                         owner: None,
                         group: None,
                         size: None,
                         attrset: AttrMask { words: vec![0, 0] },
-                    }
-                } else {
-                    match Self::parse_createattrs(createattrs, true) {
-                        Ok(v) => v,
-                        Err(s) => return OpResult::err(OP_OPEN, s),
-                    }
-                };
-                let mut fs = self.fs_mut();
-                let created =
-                    self.new_object(&fs, dir_ino, &ca, false)
-                        .and_then(|(uid, gid, mode)| {
-                            fs.create(dir_ino, filename, mode, uid, gid)
-                                .map_err(fs_to_nfs)
-                        });
-                drop(fs);
-                let ino = match created {
-                    Ok(ino) => ino,
-                    Err(s) => return OpResult::err(OP_OPEN, s),
-                };
-                let mut post = SetAttrs {
-                    mode: None,
-                    uid: None,
-                    gid: None,
-                    size: ca.size.filter(|&s| s != 0),
-                    atime: None,
-                    mtime: None,
-                };
-                if exclusive {
-                    post.atime = Some(verf_atime);
-                    post.mtime = Some(verf_mtime);
+                    }));
                 }
-                if post.size.is_some() || exclusive {
-                    if let Err(e) = self.fs_mut().setattr(ino, &post) {
-                        return OpResult::err(OP_OPEN, fs_to_nfs(e));
-                    }
-                }
-                attrset = ca.attrset;
-                if exclusive {
-                    attrset.words[1] |=
-                        (1 << (FATTR4_TIME_ACCESS - 32)) | (1 << (FATTR4_TIME_MODIFY - 32));
-                }
-                ino
+                return Self::parse_createattrs(createattrs, true).map(OpenPlan::Create);
+            };
+            if create && createmode == GUARDED4 {
+                return Err(NFS4ERR_EXIST);
             }
-            (None, false) => return OpResult::err(OP_OPEN, NFS4ERR_NOENT),
+            let file = match dir {
+                Fh::Snapshot { snap_id, .. } => Fh::Snapshot { snap_id, ino },
+                _ => Fh::Live(ino),
+            };
+            let inode = Self::inode_of(fs, file)?;
+            let mut truncate = None;
+            if exclusive {
+                if inode.ftype != FTYPE_FILE
+                    || inode.atime != verf_atime
+                    || inode.mtime != verf_mtime
+                {
+                    return Err(NFS4ERR_EXIST);
+                }
+            } else if create {
+                // UNCHECKED4 on an existing file: createattrs apply as a
+                // SETATTR would. In practice only SIZE (O_TRUNC) matters;
+                // mode/owner are ignored for an existing file.
+                truncate = Self::parse_createattrs(createattrs, true)?.size;
+                if truncate.is_some() {
+                    if inode.ftype == FTYPE_DIR {
+                        return Err(NFS4ERR_ISDIR);
+                    }
+                    if inode.ftype != FTYPE_FILE || share_access & OPEN4_SHARE_ACCESS_WRITE == 0 {
+                        return Err(NFS4ERR_INVAL);
+                    }
+                }
+            }
+            // A replayed EXCLUSIVE4 is still the creator's own OPEN.
+            if !perm::may_open(&self.cred, &inode, share_access, share_deny, exclusive) {
+                return Err(NFS4ERR_ACCESS);
+            }
+            Ok(match truncate {
+                Some(size) => OpenPlan::Truncate(ino, size),
+                None => OpenPlan::Open(file),
+            })
         };
+
+        // A read guard is enough to open a file as it is. To create or
+        // truncate, decide again under the write guard that makes the change:
+        // things may have moved in between. Not every OPEN takes the write
+        // guard, because a commit holds a read guard while it uploads.
+        let mut attrset = AttrMask { words: vec![0, 0] };
+        let mut created = exclusive;
+        let mut planned = plan(&self.fs());
+        if let Ok(OpenPlan::Create(_) | OpenPlan::Truncate(..)) = planned {
+            let mut fs = self.fs_mut();
+            planned = plan(&fs).and_then(|p| match p {
+                OpenPlan::Create(ca) => {
+                    let Fh::Live(dir_ino) = dir else {
+                        return Err(NFS4ERR_ROFS);
+                    };
+                    let (uid, gid, mode) = self.new_object(&fs, dir_ino, &ca, false)?;
+                    let ino = fs
+                        .create(dir_ino, filename, mode, uid, gid)
+                        .map_err(fs_to_nfs)?;
+                    let post = SetAttrs {
+                        size: ca.size.filter(|&s| s != 0),
+                        atime: exclusive.then_some(verf_atime),
+                        mtime: exclusive.then_some(verf_mtime),
+                        ..Default::default()
+                    };
+                    if post.size.is_some() || exclusive {
+                        fs.setattr(ino, &post).map_err(fs_to_nfs)?;
+                    }
+                    attrset = ca.attrset;
+                    created = true;
+                    Ok(OpenPlan::Open(Fh::Live(ino)))
+                }
+                OpenPlan::Truncate(ino, size) => {
+                    fs.truncate(ino, size).map_err(fs_to_nfs)?;
+                    attrset.words[0] |= 1 << FATTR4_SIZE;
+                    Ok(OpenPlan::Open(Fh::Live(ino)))
+                }
+                open => Ok(open),
+            });
+        }
+        let file = match planned {
+            Ok(OpenPlan::Open(fh)) => fh,
+            Ok(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
+            Err(st) => return OpResult::err(OP_OPEN, st),
+        };
+        if exclusive {
+            attrset.words[1] |= verf_attrs;
+        }
 
         // Set the current FH to the opened file (snapshot-aware) and record
         // open state. Snapshot inodes are namespaced into the high bits for
         // the state table so they can't collide with live inodes.
-        let (new_cfh, state_ino) = match snap_id_opt {
-            Some(snap_id) => (
-                Fh::Snapshot {
-                    snap_id,
-                    ino: file_ino,
-                },
-                ((snap_id as u64) << 32) | file_ino,
-            ),
-            None => (Fh::Live(file_ino), file_ino),
+        let state_ino = match file {
+            Fh::Snapshot { snap_id, ino } => ((snap_id as u64) << 32) | ino,
+            Fh::Live(ino) => ino,
+            Fh::SnapshotsDir => return OpResult::err(OP_OPEN, NFS4ERR_ISDIR),
         };
-        self.cfh = Some(new_cfh);
+        self.cfh = Some(file);
         // P6: create real open state with share reservation checking.
         let open_rec = match self.shared.state.open(
             seqid,
@@ -2168,19 +2168,24 @@ impl Session {
             Err(NfsError::Status(s)) => return OpResult::err(OP_OPEN, s),
             Err(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
         };
-        Self::encode_open_response(&open_rec, &attrset)
+        Self::encode_open_response(&open_rec, &attrset, created)
     }
 
     /// Encode the OPEN response for an open record (shared by the
     /// CLAIM_NULL and CLAIM_PREVIOUS paths). `attrset` lists the
     /// createattrs the server applied (for EXCLUSIVE4: the attrs that hold
     /// the verifier, which the client must overwrite with a SETATTR).
-    fn encode_open_response(open_rec: &OpenRecord, attrset: &AttrMask) -> OpResult {
+    ///
+    /// `created`: this OPEN made the file. Linux learns that only from
+    /// `before` and `after` being different, and then skips its own check
+    /// of the mode, so that O_CREAT with mode 0444 can write. PS-08 will put
+    /// the real change values here.
+    fn encode_open_response(open_rec: &OpenRecord, attrset: &AttrMask, created: bool) -> OpResult {
         let mut w = Writer::new();
         open_rec.stateid.encode(&mut w);
         // change_info4: atomic(bool) + before(u64) + after(u64)  [RFC 7530 §16.16]
         w.bool(true); // atomic
-        w.u64(0); // before changeid
+        w.u64(created as u64); // before changeid
         w.u64(0); // after changeid
                   // rflags (OPEN4_RESULT_* bits; 0 = nothing special)
         w.u32(0);
@@ -2207,9 +2212,14 @@ impl Session {
             Ok(_) => return OpResult::err(OP_OPEN, NFS4ERR_NOTSUPP),
             Err(r) => return r,
         };
-        // The file must still exist.
-        if let Err(e) = self.fs().getattr(file_ino) {
-            return OpResult::err(OP_OPEN, fs_to_nfs(e));
+        // The file must still exist, and the caller be allowed to open it.
+        // Its owner always is: the mode may be one the owner itself could
+        // not open again (O_CREAT with 0444).
+        let inode = Self::inode_of(&self.fs(), Fh::Live(file_ino));
+        match inode {
+            Ok(i) if perm::may_open(&self.cred, &i, share_access, share_deny, true) => {}
+            Ok(_) => return OpResult::err(OP_OPEN, NFS4ERR_ACCESS),
+            Err(st) => return OpResult::err(OP_OPEN, st),
         }
         let open_rec = match self.shared.state.open(
             seqid,
@@ -2224,7 +2234,7 @@ impl Session {
             Err(NfsError::Status(s)) => return OpResult::err(OP_OPEN, s),
             Err(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
         };
-        Self::encode_open_response(&open_rec, &AttrMask { words: vec![0, 0] })
+        Self::encode_open_response(&open_rec, &AttrMask { words: vec![0, 0] }, false)
     }
 
     fn op_create(
@@ -2773,54 +2783,17 @@ impl Session {
             Ok(fh) => fh,
             Err(r) => return r,
         };
-        // Verify the file exists (and get attrs for snapshot case).
-        match fh {
-            Fh::Live(ino) => {
-                if let Err(e) = self.fs().getattr(ino) {
-                    return OpResult::err(OP_ACCESS, fs_to_nfs(e));
-                }
-            }
-            Fh::SnapshotsDir => {
-                // Always exists.
-            }
-            Fh::Snapshot { snap_id, ino } => {
-                if let Err(e) = self.fs().snapshot_getattr(snap_id as u64, ino) {
-                    return OpResult::err(OP_ACCESS, fs_to_nfs(e));
-                }
-            }
-        }
-        // For snapshots: read-only (grant READ/LOOKUP/EXECUTE only).
-        let is_snapshot = !matches!(fh, Fh::Live(_));
-        // Read-write server: support and grant all standard access bits.
-        // The filesystem enforces permissions; ACCESS is advisory.
-        let supported: u32 = ACCESS4_READ
-            | ACCESS4_LOOKUP
-            | ACCESS4_MODIFY
-            | ACCESS4_EXTEND
-            | ACCESS4_DELETE
-            | ACCESS4_EXECUTE;
-        let mut granted: u32 = 0;
-        // Snapshot: only grant read bits.
-        let allowed_bits = if is_snapshot {
-            ACCESS4_READ | ACCESS4_LOOKUP | ACCESS4_EXECUTE
-        } else {
-            supported
+        let inode = Self::inode_of(&self.fs(), fh);
+        let inode = match inode {
+            Ok(i) => i,
+            Err(st) => return OpResult::err(OP_ACCESS, st),
         };
-        for bit in [
-            ACCESS4_READ,
-            ACCESS4_LOOKUP,
-            ACCESS4_MODIFY,
-            ACCESS4_EXTEND,
-            ACCESS4_DELETE,
-            ACCESS4_EXECUTE,
-        ] {
-            if access & bit != 0 && allowed_bits & bit != 0 {
-                granted |= bit;
-            }
-        }
+        // Snapshots are read-only.
+        let writable = self.writable() && matches!(fh, Fh::Live(_));
+        let (supported, allowed) = perm::access_bits(&self.cred, &inode, writable);
         let mut w = Writer::new();
         w.u32(supported);
-        w.u32(granted);
+        w.u32(access & allowed);
         OpResult::ok(OP_ACCESS, w.into_bytes())
     }
 }

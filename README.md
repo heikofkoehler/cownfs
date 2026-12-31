@@ -350,11 +350,11 @@ cownfs-backup create /data/cow.img /backups/cow.bak
 - **Authentication**: `AUTH_SYS` only; no Kerberos. Traffic is cleartext; use
   WireGuard, IPsec or stunnel on untrusted networks. See
   [docs/security-decisions.md](docs/security-decisions.md).
-- **Permissions**: mode bits and owners are stored but not checked; any client
-  that can connect can read and change every file. New files belong to the
-  caller; files that earlier versions created stay root's until you `chown`
-  them. Checks are planned in M2 of
-  [docs/federation-readiness-plan.md](docs/federation-readiness-plan.md).
+- **Permissions**: mode bits are checked for reads only. Any client that can
+  connect can still change every file, and any client can claim to be root.
+  Files that earlier versions created belong to root until you `chown` them;
+  do that before users need them. See
+  [docs/security-decisions.md](docs/security-decisions.md#permission-checks).
 - **Features**: no ACLs or delegations. Quotas are per-UID accounting keyed by
   the client-asserted UID, not a security boundary.
 - **Object backend**: NFS opens and locks survive a planned move in

@@ -22,7 +22,8 @@ target use case.
 - AUTH_NONE calls carry no identity. They run as nobody (UID and GID 65534).
 - UID spoofing is trivial: `mount` with a crafted AUTH_SYS credential gives
   full access to any file, regardless of the server's UID-based quotas.
-  The server does not check ownership or mode bits either (see §3).
+  Mode bits are checked against the UID the client claims (see §3), so they
+  separate the users of clients you trust, not clients you do not.
 - There is no integrity protection. RPCs can be tampered with in transit.
 
 **When Kerberos would be needed:** Multi-user environments where clients
@@ -112,17 +113,13 @@ Metrics, health and the `/move` and `/handoff` endpoints are plain HTTP on
 ### NFSv4 ACLs (RFC 7530 §5.11)
 
 **Not implemented.** cownfs stores and returns POSIX mode bits
-(owner/group/other, rwx) but does **not** enforce them. The `FATTR4_ACL`
+(owner/group/other, rwx) and checks them (see below). The `FATTR4_ACL`
 attribute is not supported; setting it fails with `NFS4ERR_NOTSUPP` in
 SETATTR and with `NFS4ERR_INVAL` when creating a file.
 
 **What this means:**
 - No fine-grained access control lists.
 - No inheritance, no named users/groups in ACLs.
-- No permission checks at all: no operation checks the caller's UID or GID.
-  ACCESS grants everything on live files and only read access in snapshots.
-  Mode-bit checks are planned in M2 of
-  [federation-readiness-plan.md](federation-readiness-plan.md).
 
 **Ownership of new files:** a new file, directory or symlink belongs to the
 caller's UID and GID. In a setgid directory it takes the directory's group,
@@ -137,9 +134,69 @@ prefers names when it sends an owner, so `chown` to another user or group
 from macOS fails (`root` included); run it from a Linux client. Creating
 files from macOS works, because it sends no owner for the caller's own files.
 
-**Why no ACLs:** POSIX mode bits, once enforced, cover the target use case.
+**Why no ACLs:** POSIX mode bits cover the target use case.
 Full NFSv4 ACL semantics (ALLOW/DENY ACEs, inheritance flags, audit alarms)
 are complex and rarely used in practice outside Windows-interop scenarios.
+
+### Permission checks
+
+The server checks the owner and mode bits of what a call wants to look at,
+for the UID, GID and groups in that call. The rules are those of Linux with ext4 behind knfsd:
+
+- One class counts, the first that matches: owner, group, other. An owner
+  with mode 0077 has no access.
+- UID 0 may do everything, except execute a file that has no x bit at all.
+- LOOKUP, LOOKUPP and OPEN need x on the directory, READDIR needs r. With r
+  but no x a listing shows names only, no attributes.
+- OPEN of an existing file needs r, w or both, as asked for. Setting its size
+  in OPEN needs w. A client that wants to keep others from reading (share
+  deny) needs w.
+- READ is checked on every call, not only at OPEN: someone who loses the
+  right in between gets `NFS4ERR_ACCESS` on the next READ. The owner can
+  always read, so a file created with mode 0444 or 0000 stays usable for its
+  creator, also when the open is reclaimed after a server restart.
+- An execute-only file (mode 0111) can be opened and read, because running a
+  program over NFS reads it. ACCESS reports only x, and the client refuses a
+  plain read.
+- ACCESS reports what the caller may do. It never grants a change in a
+  snapshot or on a read-only server.
+- Snapshots keep the owners and modes of the time they were taken. A later
+  `chmod 0600` does not protect the copy in an older snapshot.
+
+Not checked: GETATTR and the use of a filehandle as such. Who has a handle can
+use it without x on the path, as with `no_subtree_check` in knfsd. Targets of
+symlinks can always be read. LOCK and CLOSE do not check the caller.
+
+AUTH_SYS carries at most 16 supplementary groups per call; a user in more
+groups than that may be refused. Clients cache ACCESS results for a while, so a
+new mode may take some seconds to show on other clients. All AUTH_NONE callers
+are the same user (UID 65534) and own each other's files.
+
+**Changes are not checked yet.** Any client can still create, remove, rename,
+link, write and change attributes everywhere, as before. These checks come
+next in M2 of [federation-readiness-plan.md](federation-readiness-plan.md).
+
+### Volumes from before the checks
+
+Earlier versions gave new files to root. Such a file with mode 0644 can be
+read but not opened for writing by the user it is meant for; with mode 0600 it
+cannot be read either. Correct the owners before the upgrade, or afterwards
+from a Linux client whose root is not squashed:
+
+```
+find /mnt/cow -xdev -uid 0                # what belongs to root
+chown -hR alice:staff /mnt/cow/home/alice # per tree
+chmod 1777 /mnt/cow                       # or tighter
+```
+
+- In cluster mode do this for every junction: each one is a file system of
+  its own, and `-xdev` does not cross into it.
+- `chown` moves the quota charge to the new owner and fails with
+  `NFS4ERR_DQUOT` if that quota is too small.
+- macOS sends names instead of numbers, so `chown` does not work from there.
+- Snapshots cannot be changed. Files in old snapshots stay root's.
+- The root of a new volume has mode 0777 without the sticky bit: every user
+  may create, rename and remove entries there. Hence the `chmod`.
 
 ### Delegations (RFC 7530 §9)
 
@@ -207,9 +264,10 @@ overwrite-heavy workloads on snapshotted files. Not a correctness issue.
 | Malicious client exceeding quota | Partial (quotas enforced, but UID is spoofable) |
 | Crash consistency | **Yes** (CoW, ping-pong superblock) |
 | Bit rot (bitmap) | **Yes** (CRC32C sidecars, generation fallback) |
-| Unauthorized file access via mode bits | **No** (mode bits are not checked; planned, M2) |
+| Unauthorized file access via mode bits | Partial (reads only; changes are not checked yet, and the UID is spoofable) |
 | Fine-grained ACL bypass | N/A (ACLs not implemented) |
 
 **Bottom line:** cownfs is a correct, crash-safe filesystem for trusted
 networks. It is not a hardened multi-tenant storage system: every client
-that can reach the port has full access to every file. Deploy accordingly.
+that can reach the port can claim to be root and then has full access to
+every file. Deploy accordingly.
