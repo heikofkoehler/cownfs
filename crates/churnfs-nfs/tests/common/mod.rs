@@ -246,6 +246,15 @@ fn spawn_concurrent_server_inner(blocks: u64, read_only: bool) -> TestServer {
     TestServer::concurrent(bind_free(), uuid, shared, Some(img))
 }
 
+/// Same as spawn_concurrent_server, after `tune` has changed the settings
+/// that must be in place before serving (e.g. limits).
+pub fn spawn_tuned_server(blocks: u64, tune: impl FnOnce(&mut Shared)) -> TestServer {
+    let (img, uuid) = fresh_image(blocks);
+    let mut shared = Shared::new(open_image(&img));
+    tune(&mut shared);
+    TestServer::concurrent(bind_free(), uuid, shared, Some(img))
+}
+
 /// Serve an existing image file read-write on a free port. The image is
 /// NOT removed on drop (caller owns it).
 pub fn spawn_server_on(img: &std::path::Path) -> TestServer {

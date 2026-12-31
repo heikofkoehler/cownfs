@@ -27,6 +27,7 @@ mod files;
 mod snapshots;
 
 pub use check::CheckReport;
+pub use commit::CommitHandle;
 
 pub const ROOT_INO: u64 = 1;
 
@@ -486,15 +487,13 @@ pub struct Fs {
     /// Bytes written by the last persist_bitmap (for benchmarking).
     /// P1: Mutex for commit_async(&self).
     last_bitmap_write_bytes: std::sync::Mutex<u64>,
-    /// The one commit that is staged and not yet finished. While it is
-    /// here nothing else is staged, so its superblock slot, bitmap area
-    /// and generation are its own. Held while staging, never across an
-    /// upload or fsync, and never together with `commit_mutex`.
-    inflight: Mutex<Option<Arc<PreparedCommit>>>,
-    /// P9: uncommitted dirty data bytes (backpressure). Incremented on
-    /// write(); a finished commit subtracts what it staged.
+    /// The commit in flight, shared with its [`CommitHandle`].
+    commit_parts: Arc<CommitParts>,
+    /// P9: uncommitted dirty bytes (backpressure): data, added by write(),
+    /// and the tree nodes flushed for a commit. A finished commit subtracts
+    /// what it staged. [`Fs::dirty_bytes`] adds the nodes not flushed yet.
     dirty_bytes: std::sync::atomic::AtomicU64,
-    /// P9: dirty-bytes threshold above which WRITEs get NFS4ERR_DELAY.
+    /// P9: dirty-bytes threshold above which changes get NFS4ERR_DELAY.
     /// Default 256 MiB; tests lower it via set_dirty_backpressure_threshold.
     dirty_backpressure_threshold: std::sync::atomic::AtomicU64,
     /// Blocks allocated in the current txg (not yet committed).
@@ -511,16 +510,9 @@ pub struct Fs {
     /// P2: count of physical sync_txg() calls (for group-commit testing).
     /// Incremented when sync_txg() does actual work (returns Ok(true)).
     sync_count: std::sync::atomic::AtomicU64,
-    /// P1: Serializes the Phase 2 (disk write) of three-phase commit.
-    /// The Fs write lock is NOT held during Phase 2, allowing readers
-    /// to proceed during fsync.
-    commit_mutex: std::sync::Mutex<()>,
     /// Object volume (plan step 1d): commits go to the manifest log
     /// through this sink instead of superblock slots. None for images.
     volume: Option<Arc<dyn crate::volume::VolumeSink>>,
-    /// Object volume: another node won a generation. Every later
-    /// mutation and commit fails with [`FsError::Fenced`].
-    volume_fenced: std::sync::atomic::AtomicBool,
     /// Object volume: blocks were released after the last manifest was
     /// staged, so the in-memory space map is ahead of it.
     volume_released: std::sync::atomic::AtomicBool,
@@ -537,6 +529,25 @@ pub struct Fs {
     failed: Option<String>,
     /// Called once when `failed` is set (see [`Fs::set_on_failed`]).
     on_failed: Option<OnFailed>,
+}
+
+/// What the write phase of a commit shares with the `Fs`, so that it can
+/// run without it (see [`CommitHandle`]).
+#[derive(Default)]
+struct CommitParts {
+    /// The one commit that is staged and not yet finished. While it is
+    /// here nothing else is staged, so its superblock slot, bitmap area
+    /// and generation are its own. It leaves only through `finish_sync`,
+    /// once it is written. Held while staging, never across an upload or
+    /// fsync, and never together with `commit_mutex`.
+    inflight: Mutex<Option<Arc<PreparedCommit>>>,
+    /// Serializes the write phase. Lock order: the lock around the `Fs`
+    /// first, then this one. Whoever holds this one without the `Fs` must
+    /// not ask for the `Fs`.
+    commit_mutex: Mutex<()>,
+    /// Object volume: another node won a generation. Every later
+    /// mutation and commit fails with [`FsError::Fenced`].
+    volume_fenced: std::sync::atomic::AtomicBool,
 }
 
 /// See [`Fs::set_on_failed`].
@@ -572,7 +583,8 @@ pub struct PreparedCommit {
     /// Length of `pending_free[0]` when staged. Later frees belong to the
     /// next commit.
     freed: usize,
-    /// `Fs::dirty_bytes` when staged. Later writes are not in this commit.
+    /// The field `dirty_bytes` of `Fs` when staged. Later changes are not in
+    /// this commit.
     dirty_bytes: u64,
     /// Set once the commit is durable; only then may it be finished.
     written: std::sync::atomic::AtomicBool,
@@ -785,16 +797,14 @@ impl Fs {
             xattrs_loaded: false,
             commits_since_checkpoint: std::sync::Mutex::new(0),
             last_bitmap_write_bytes: std::sync::Mutex::new(0),
-            inflight: Mutex::new(None),
+            commit_parts: Default::default(),
             dirty_bytes: std::sync::atomic::AtomicU64::new(0),
             dirty_backpressure_threshold: std::sync::atomic::AtomicU64::new(256 * 1024 * 1024),
             txg_allocated: std::sync::Mutex::new(std::collections::HashSet::new()),
             has_bitmap_crcs: false,
             readahead: Default::default(),
             sync_count: std::sync::atomic::AtomicU64::new(0),
-            commit_mutex: std::sync::Mutex::new(()),
             volume: None,
-            volume_fenced: std::sync::atomic::AtomicBool::new(false),
             volume_released: std::sync::atomic::AtomicBool::new(false),
             ts_hwm: std::sync::atomic::AtomicU64::new(0),
             change_counter: std::sync::atomic::AtomicU64::new(0),
@@ -839,6 +849,15 @@ impl Fs {
         path: Option<&Path>,
         force_read_only: bool,
     ) -> Result<Self, FsError> {
+        // P0: exclusive-open lock (fails if another writer holds it), taken
+        // before the first read: a writer that commits and exits between
+        // the read and the lock would leave us on an older generation, and
+        // our next commit would overwrite its data. Device-based opens take
+        // no lock file.
+        let mut lock_file = match path {
+            Some(p) => Self::acquire_open_lock(p, force_read_only)?,
+            None => None,
+        };
         // Collect valid superblock slots, newest generation first.
         let slots: Vec<(superblock::Superblock, usize)> = {
             let mut slots = Vec::new();
@@ -883,6 +902,9 @@ impl Fs {
             )));
         }
         let read_only = force_read_only || newest.ro_compat & !superblock::KNOWN_RO_COMPAT != 0;
+        if read_only {
+            lock_file = None;
+        }
 
         // Try each slot newest-first; fall back to the older generation if
         // the bitmap CRCs don't verify OR if the tree blocks are corrupt
@@ -912,7 +934,10 @@ impl Fs {
             // are corrupt (torn write), fall back to the older generation.
             let gen = sb.generation;
             match Self::open_with_sb(Arc::clone(&dev), path, sb, slot, has_crcs, read_only) {
-                Ok(fs) => return Ok(fs),
+                Ok(mut fs) => {
+                    fs._lock_file = lock_file;
+                    return Ok(fs);
+                }
                 Err(FsError::Corrupt(what)) => {
                     eprintln!(
                         "corrupt tree block in slot {} (gen {}): {}, trying older generation",
@@ -944,12 +969,6 @@ impl Fs {
         has_bitmap_crcs: bool,
         read_only: bool,
     ) -> Result<Self, FsError> {
-        // P0: exclusive-open lock (fails if another writer holds it).
-        // Device-based opens take no lock file.
-        let lock_file = match path {
-            Some(p) => Self::acquire_open_lock(p, read_only)?,
-            None => None,
-        };
         let next_inode = sb.next_inode;
         let next_snap = sb.next_snap;
         let (mut bitmap, deferred) = Self::load_bitmap(dev.as_ref(), &sb, active_slot)?;
@@ -1008,7 +1027,6 @@ impl Fs {
             next_snap,
         );
         fs.image_path = path.map(|p| p.to_path_buf());
-        fs._lock_file = lock_file;
         fs.lease_block = lease_block;
         fs.read_only = read_only;
         fs.active_slot = active_slot;
@@ -1351,20 +1369,27 @@ impl Fs {
     }
 
     /// Promote a read-only Fs to writable (standby failover, §4.3 step 4).
-    /// Acquires the exclusive open lock (fails if the primary still holds
-    /// it) and clears the read-only flag. The caller must ensure the
-    /// underlying image is up to date (via churnfs-replicate).
+    ///
+    /// Opens the image again, for writing: this takes the exclusive open
+    /// lock (fails if the primary still holds it) and reads the newest
+    /// generation. What is in memory may be older, and a commit on top of
+    /// it would overwrite data the primary has confirmed. On an error
+    /// nothing changes.
     pub fn promote(&mut self) -> Result<(), FsError> {
         self.not_volume("promote")?;
         if !self.read_only {
             return Ok(());
         }
-        let lock_file = match &self.image_path {
-            Some(p) => Self::acquire_open_lock(p, false)?,
-            None => None,
+        let new = match &self.image_path {
+            Some(p) => Self::open(p)?,
+            None => Self::open_on(Arc::clone(&self.dev))?,
         };
-        self._lock_file = lock_file;
-        self.read_only = false;
+        if new.uuid() != self.uuid() {
+            return Err(FsError::Invalid("the image is another volume now".into()));
+        }
+        // Still read-only if it has a feature this version does not know.
+        new.check_writable()?;
+        self.replace_with(new);
         Ok(())
     }
 
@@ -1394,16 +1419,6 @@ impl Fs {
     /// Clear device-level fault injection.
     pub fn clear_device_faults(&mut self) {
         self.shared.lock().unwrap().dev.clear_faults();
-    }
-
-    /// Check for an armed fault point; if matched, disarm and abort.
-    fn check_fault(&self, point: FaultPoint) -> Result<(), FsError> {
-        let armed = self.shared.lock().unwrap().fault_point;
-        if armed == Some(point) {
-            self.shared.lock().unwrap().fault_point = None;
-            return Err(FsError::InjectedFault(point));
-        }
-        Ok(())
     }
 
     /// Arm a deterministic crash point for the next `commit()` (P7).
@@ -1505,6 +1520,105 @@ mod tests {
         ));
         let fs = Fs::format(&path, blocks).unwrap();
         (fs, path)
+    }
+
+    fn remove_image(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("img.lock"));
+    }
+
+    /// A standby that last read the image before the primary's commits must
+    /// not commit on top of what it has in memory.
+    #[test]
+    fn promotion_continues_from_the_newest_generation() {
+        let (mut primary, path) = test_fs(512);
+        let mut standby = Fs::open_read_only(&path).unwrap();
+        for i in 0..5u8 {
+            let ino = primary.create(ROOT_INO, &[b'a' + i], 0o644, 0, 0).unwrap();
+            primary.write(ino, 0, &[i; 5000]).unwrap();
+            primary.commit().unwrap();
+        }
+        // Not while the primary lives, and that changes nothing.
+        assert!(matches!(standby.promote(), Err(FsError::Locked(_))));
+        assert!(matches!(standby.check_writable(), Err(FsError::ReadOnly)));
+        let gen = primary.generation();
+        drop(primary);
+
+        standby.promote().unwrap();
+        assert_eq!(standby.generation(), gen);
+        assert!(matches!(Fs::open(&path), Err(FsError::Locked(_))));
+        let ino = standby.create(ROOT_INO, b"new", 0o644, 0, 0).unwrap();
+        standby.write(ino, 0, &[9; 5000]).unwrap();
+        standby.commit().unwrap();
+        drop(standby);
+
+        let fs = Fs::open(&path).unwrap();
+        for i in 0..5u8 {
+            let (ino, _) = fs.lookup(ROOT_INO, &[b'a' + i]).unwrap().unwrap();
+            assert_eq!(fs.read(ino, 0, 5000).unwrap(), [i; 5000]);
+        }
+        assert!(fs.lookup(ROOT_INO, b"new").unwrap().is_some());
+        fs.check().unwrap();
+        drop(fs);
+        remove_image(&path);
+    }
+
+    #[test]
+    fn promotion_refuses_another_volume() {
+        let (fs, path) = test_fs(512);
+        let mut standby = Fs::open_read_only(&path).unwrap();
+        drop(fs);
+        drop(Fs::format(&path, 512).unwrap());
+        assert!(matches!(standby.promote(), Err(FsError::Invalid(_))));
+        assert!(matches!(standby.check_writable(), Err(FsError::ReadOnly)));
+        // The refused copy does not keep the lock.
+        drop(Fs::open(&path).unwrap());
+        remove_image(&path);
+    }
+
+    /// Reads of the image while its lock is free are counted.
+    struct LockWatch {
+        dev: crate::block::FileDevice,
+        lock: std::path::PathBuf,
+        unlocked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BlockDevice for LockWatch {
+        fn block_count(&self) -> u64 {
+            self.dev.block_count()
+        }
+        fn read_block(&self, n: u64, buf: &mut crate::Block) -> std::io::Result<()> {
+            use fs2::FileExt;
+            let f = std::fs::File::open(&self.lock)?;
+            if f.try_lock_exclusive().is_ok() {
+                self.unlocked
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.dev.read_block(n, buf)
+        }
+        fn write_block(&self, n: u64, buf: &crate::Block) -> std::io::Result<()> {
+            self.dev.write_block(n, buf)
+        }
+        fn sync(&self) -> std::io::Result<()> {
+            self.dev.sync()
+        }
+    }
+
+    /// Otherwise a writer could commit and exit after we read the
+    /// generation, and our next commit would overwrite its data.
+    #[test]
+    fn the_image_is_locked_before_it_is_read() {
+        let (fs, path) = test_fs(512);
+        drop(fs);
+        let dev = Arc::new(LockWatch {
+            dev: crate::block::FileDevice::open(&path).unwrap(),
+            lock: path.with_extension("img.lock"),
+            unlocked: Default::default(),
+        });
+        let fs = Fs::open_inner(dev.clone(), Some(&path), false).unwrap();
+        assert_eq!(dev.unlocked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(fs);
+        remove_image(&path);
     }
 
     /// An endless device for an object volume. It keeps no zero blocks.

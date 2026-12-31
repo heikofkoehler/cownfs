@@ -153,7 +153,7 @@ impl Fs {
     ) -> Result<(), FsError> {
         self.not_volume("apply_incremental")?;
         // Both would write the inactive slot.
-        if self.inflight.get_mut().unwrap().is_some() {
+        if self.commit_parts.inflight.lock().unwrap().is_some() {
             return Err(FsError::Invalid("a commit is in flight".into()));
         }
         // Exact-base check: the data-tree roots must match. (The snap-tree

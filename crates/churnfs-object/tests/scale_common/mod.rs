@@ -49,6 +49,8 @@ pub enum Kind {
     NsLog,
     CtlLog,
     Heartbeat,
+    /// The table of nodes.
+    Members,
     Manifest,
     Segment,
     Pins,
@@ -69,6 +71,7 @@ fn classify(root: &str, key: &str) -> (Kind, Option<String>) {
         ["cluster", "ns", ..] => (Kind::NsLog, None),
         ["cluster", "ctl", ..] => (Kind::CtlLog, None),
         ["cluster", "nodes", ..] => (Kind::Heartbeat, None),
+        ["cluster", "members"] => (Kind::Members, None),
         ["vol", id, dir, ..] => {
             let kind = match dir {
                 "manifest" => Kind::Manifest,
@@ -153,9 +156,8 @@ impl Counts {
     }
 
     /// How long `node` would have waited for the store: its requests times
-    /// the delay given to [`Cluster::new`]. Nobody sleeps. This assumes that
-    /// a node sends one request after another, which is so today; once it
-    /// sends some in parallel, this is an upper limit.
+    /// the delay given to [`Cluster::new`]. Nobody sleeps. This is an upper
+    /// limit: the controller reads heartbeats and manifests side by side.
     pub fn virtual_time(&self, node: &str) -> Duration {
         let n = self.total(|k| k.node == node).requests;
         self.delay * u32::try_from(n).unwrap()

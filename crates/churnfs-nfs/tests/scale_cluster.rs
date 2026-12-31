@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use churnfs_nfs::server::Shared;
-use churnfs_object::namespace::{ControlLog, NamespaceLog};
+use churnfs_object::namespace::{ControlLog, Junction, NamespaceLog};
 use churnfs_object::{
     create_volume, set_log_backend, Bucket, BucketOp, GcPolicy, LivenessPolicy, VolumeKeys,
 };
@@ -34,34 +34,37 @@ const HOUR: Duration = Duration::from_secs(3600);
 /// What one request takes in virtual time.
 const DELAY: Duration = Duration::from_millis(20);
 
-/// Requests of one round of a cluster at rest, as the code is today, for N
-/// nodes and V volumes. A node owns o = 1 volume, or none (o = 0):
+/// Requests of one round of a cluster at rest, for N nodes and V volumes. A
+/// node owns o = 1 volume, or none (o = 0):
 ///
 /// - `lease().round()`: 1 heartbeat, and for the volume it owns 2 HEAD
 ///   (the next manifest, missing, and its own).
-/// - `round()`: the next control entry and the next namespace entry 1 each
-///   (both missing), all heartbeats 1 + N; then twice for every volume (`publish_owners`
-///   before and after acting) its newest manifest 2 and the heartbeat of its
-///   owner 1, except for the volume it owns, where the heartbeat is not read.
-/// - The controller also reads every manifest (2V).
+/// - `round()`: the next control entry and the next namespace entry (both
+///   missing), the table of nodes (unchanged) and the controller's heartbeat,
+///   1 each.
+/// - The controller does not read its own heartbeat like that, but lists all
+///   of them (1 for up to 1,000 nodes) and reads each (N).
 ///
-/// A node: 3 + N + 6V - 2o + 1 + 2o, so owning a volume makes no difference.
-/// Work items that lower this: 3.8 and 3.26 (nothing per volume at rest).
+/// Nothing depends on V, and only the controller's count on N. Work item
+/// 3.26 removes the 2o.
 #[derive(Debug, PartialEq, Eq)]
 struct Cost {
-    node: u64,
+    owner: u64,
+    spare: u64,
+    /// The controller, if it owns a volume.
     controller: u64,
     cluster: u64,
 }
 
 impl Cost {
     fn today(nodes: u64, volumes: u64) -> Self {
-        let node = 4 + nodes + 6 * volumes;
-        let extra = 2 * volumes;
+        let (spare, own) = (5, 2);
+        let extra = nodes;
         Cost {
-            node,
-            controller: node + extra,
-            cluster: nodes * node + extra,
+            owner: spare + own,
+            spare,
+            controller: spare + own + extra,
+            cluster: nodes * spare + own * nodes.min(volumes) + extra,
         }
     }
 }
@@ -181,6 +184,21 @@ impl Sim {
         ns.add(&store, ROOT, &format!("j{v:02}"), &vol).unwrap();
     }
 
+    /// Add junctions of volumes that do not exist. They sort after the real
+    /// ones. Uncounted.
+    fn add_junctions(&self, n: usize) {
+        let ns = NamespaceLog::new(self.cluster.store(), ROOT).unwrap();
+        ns.update(|js| {
+            js.extend((0..n).map(|i| Junction {
+                name: format!("z{i:06}"),
+                volume: format!("z{i:06}"),
+                uuid: (i as u128 + 1).to_be_bytes(),
+            }));
+            Ok(())
+        })
+        .unwrap();
+    }
+
     fn round(&self) {
         for n in &self.nodes {
             n.step();
@@ -275,11 +293,19 @@ fn check_idle_cost(nodes: usize, volumes: usize) -> u64 {
     assert_eq!(per_node.len(), nodes, "{what}: nodes that sent requests");
     let mut largest = 0;
     for (node, t) in &per_node {
+        let sim_node = sim.nodes.iter().find(|n| n.name == *node).unwrap();
+        let owns = sim_node.agent.owned_volume().is_some();
         let expected = if *node == controller {
+            // The first node placed the first volume on itself.
+            assert!(owns, "{what}: the controller owns no volume");
             want.controller
         } else {
             largest = largest.max(t.requests);
-            want.node
+            if owns {
+                want.owner
+            } else {
+                want.spare
+            }
         };
         assert_eq!(t.requests, expected, "{what}: {node}\n{table}");
         assert_eq!(counts.virtual_time(node), DELAY * expected as u32);
@@ -287,8 +313,8 @@ fn check_idle_cost(nodes: usize, volumes: usize) -> u64 {
     let all = counts.total(|_| true);
     assert_eq!(all.requests, want.cluster, "{what}: cluster\n{table}");
 
-    // Per volume: its manifest, read 2 x 2 times by every node, twice more
-    // by the controller, and twice by its owner's liveness round.
+    // Per volume: its manifest, asked for twice by its owner's liveness
+    // round, and nothing for a volume without a node.
     let owned: Vec<String> = sim
         .nodes
         .iter()
@@ -298,7 +324,7 @@ fn check_idle_cost(nodes: usize, volumes: usize) -> u64 {
     for i in 0..volumes {
         let vol = format!("v{i:02}");
         let of_volume = |k: &scale_common::Key| k.volume.as_ref() == Some(&vol);
-        let expected = 4 * n + 2 + if owned.contains(&vol) { 2 } else { 0 };
+        let expected = if owned.contains(&vol) { 2 } else { 0 };
         assert_eq!(
             counts.total(of_volume).requests,
             expected,
@@ -318,12 +344,13 @@ fn check_idle_cost(nodes: usize, volumes: usize) -> u64 {
         "{what}: keys the count does not know\n{table}"
     );
     println!(
-        "{what}: {} requests per node, {} for the controller, {} in all; {:?} per round of a \
-         node at {DELAY:?} per request\n{}",
-        want.node,
+        "{what}: {} requests per owner, {} per spare node, {} for the controller, {} in all; \
+         {:?} per round of an owner at {DELAY:?} per request\n{}",
+        want.owner,
+        want.spare,
         want.controller,
         all.requests,
-        DELAY * want.node as u32,
+        DELAY * want.owner as u32,
         if nodes <= 4 { &table } else { "" }
     );
     sim.stop();
@@ -333,42 +360,54 @@ fn check_idle_cost(nodes: usize, volumes: usize) -> u64 {
 #[test]
 fn idle_requests_per_node_and_volume() {
     // The formulas in numbers.
-    let cost = |node, controller, cluster| Cost {
-        node,
+    let cost = |owner, spare, controller, cluster| Cost {
+        owner,
+        spare,
         controller,
         cluster,
     };
-    assert_eq!(Cost::today(4, 3), cost(26, 32, 110));
-    assert_eq!(Cost::today(4, 6), cost(44, 56, 188));
+    assert_eq!(Cost::today(4, 3), cost(7, 5, 11, 30));
+    assert_eq!(Cost::today(4, 6), cost(7, 5, 11, 32));
+    assert_eq!(Cost::today(8, 6), cost(7, 5, 15, 60));
+    assert_eq!(Cost::today(50, 50), cost(7, 5, 57, 400));
 
     let three = check_idle_cost(4, 3);
     // More volumes than nodes: the last two are served by nobody.
     let six = check_idle_cost(4, 6);
-    check_idle_cost(8, 6);
-    // Every volume costs every node 6 requests a round.
-    assert_eq!(six - three, 6 * 3);
+    let eight = check_idle_cost(8, 6);
+    assert_eq!((three, six, eight), (7, 7, 7));
 }
 
 /// Takes about a second in a debug build.
 #[test]
 fn idle_requests_50_nodes_50_volumes() {
-    check_idle_cost(50, 50);
+    assert_eq!(check_idle_cost(50, 50), 7);
 }
 
-/// The target. False today: item 3.26 (one lease per node) makes it true and
-/// removes the `ignore`.
+/// What a node that is not the controller costs at rest is the same with 3
+/// and 100,000 volumes and with 3 and 50 nodes.
 #[test]
-#[ignore = "target of item 3.26, fails today"]
 fn idle_cost_does_not_depend_on_volumes() {
-    let largest = |volumes| {
-        let sim = Sim::new(4, volumes);
+    let largest = |nodes: usize, volumes: usize, more: usize| {
+        let sim = Sim::new(nodes, volumes);
+        if more > 0 {
+            sim.add_junctions(more);
+        }
         sim.settle(volumes);
-        sim.idle_round();
+        let table = sim.idle_round();
         let per_node = sim.cluster.counts().per_node();
+        let controller = sim.controller();
+        // Volumes nobody can take cost nothing, not even for the controller.
+        let extra = nodes as u64;
+        assert_eq!(per_node[&controller].requests, 7 + extra, "\n{table}");
         sim.stop();
-        per_node.values().map(|t| t.requests).max()
+        let others = per_node.iter().filter(|(n, _)| **n != controller);
+        others.map(|(_, t)| t.requests).max().unwrap()
     };
-    assert_eq!(largest(3), largest(6), "requests of the busiest node");
+    assert_eq!(largest(4, 4, 0), 7);
+    assert_eq!(largest(4, 6, 0), 7);
+    assert_eq!(largest(3, 3, 100_000), 7);
+    assert_eq!(largest(50, 3, 0), 7);
 }
 
 /// One call of each kind, and the whole table.
@@ -521,12 +560,14 @@ fn virtual_time_is_not_more_than_real_time() {
     }
     let counts = sim.cluster.counts();
     counts.reset();
-    for n in &sim.nodes {
+    // The controller sends requests side by side.
+    let controller = sim.controller();
+    for n in sim.nodes.iter().filter(|n| n.name != controller) {
         let t0 = Instant::now();
         n.step();
         let real = t0.elapsed();
         let charged = counts.virtual_time(&n.name) / 4;
-        assert!(charged >= delay * 10, "{}: {charged:?}", n.name);
+        assert!(charged >= delay * 5, "{}: {charged:?}", n.name);
         assert!(real >= charged, "{}: {real:?} < {charged:?}", n.name);
     }
     sim.stop();
@@ -566,13 +607,11 @@ fn failover_touches_only_the_lost_volume() {
     let counts = sim.cluster.counts();
     counts.reset();
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mut rounds = 0;
     while taker.agent.owned_volume().is_none() {
         assert!(Instant::now() < deadline, "nobody took {lost} over");
         for n in &alive {
             n.step();
         }
-        rounds += 1;
         std::thread::sleep(policy.interval);
     }
     assert_eq!(taker.agent.owned_volume().as_deref(), Some(lost));
@@ -584,19 +623,21 @@ fn failover_touches_only_the_lost_volume() {
     // The decision and the takeover.
     assert!(of(&|k| k.op == Op::PutCreate && k.kind == Kind::CtlLog) >= 1);
     assert!(of(&|k| k.op == Op::PutCreate && vol(k, lost)) >= 1);
-    // The other volume: nothing written, no data read, and its manifest
-    // listed as often as at rest (twice a round, by the controller 3 times).
+    // The other volume: its owner goes on checking it, and nothing else.
     assert_eq!(
-        of(&|k| vol(k, kept) && (k.kind != Kind::Manifest || k.op == Op::PutCreate)),
+        of(&|k| vol(k, kept) && (k.kind != Kind::Manifest || k.op != Op::Head)),
         0,
         "\n{table}"
     );
-    let lists = of(&|k| vol(k, kept) && k.op == Op::List);
-    assert!(lists <= 5 * rounds, "{lists} in {rounds} rounds\n{table}");
-    // And nothing was written but heartbeats, the decision and the lost volume.
+    // The controller reads the lost volume's manifest once, to place it.
+    let read = |k: &scale_common::Key, op| k.node == controller && vol(k, lost) && k.op == op;
+    let placing = (of(&|k| read(k, Op::List)), of(&|k| read(k, Op::Get)));
+    assert_eq!(placing, (1, 1), "\n{table}");
+    // And nothing was written but heartbeats, the decision, the table of
+    // nodes and the lost volume.
     let writes = of(&|k| {
-        matches!(k.op, Op::PutCreate | Op::Put | Op::Delete)
-            && !matches!(k.kind, Kind::Heartbeat | Kind::CtlLog)
+        matches!(k.op, Op::PutCreate | Op::Put | Op::PutIfMatch | Op::Delete)
+            && !matches!(k.kind, Kind::Heartbeat | Kind::CtlLog | Kind::Members)
             && !vol(k, lost)
     });
     assert_eq!(writes, 0, "\n{table}");

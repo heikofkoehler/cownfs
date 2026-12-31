@@ -94,6 +94,8 @@ The filesystem lives in one image file or on a raw block device.
   image fences a stale primary when the image is on shared storage.
 - **Replicas**: `--read-only` servers serve the same image and pick up new
   generations; `churnfs-replicate` copies snapshot diffs to another image.
+  Automatic promotion of such a replica (`--promote-on-primary-loss`) is
+  [experimental](docs/v40-state-partitioning.md) and can lose data.
 
 ```sh
 churnfs-mkfs --size 1G /tmp/churn.img
@@ -111,9 +113,11 @@ filesystem state is write-once.
 <root>/vol/<volume>/copy/<epoch>/<gen>-<segment>-<n>   compacted copy
 <root>/vol/<volume>/pins/<node>               lowest generation a reader uses
 <root>/cluster/nodes/<node>                   heartbeat
+<root>/cluster/members                        live nodes and their addresses
 ```
 
-Only pins and heartbeats are overwritten; they hold no filesystem state.
+Only pins, heartbeats and the table of nodes are overwritten; they hold no
+filesystem state.
 
 - **Segments**: block `n` lives in segment `n / 512`. Writes are buffered in
   memory; a commit seals the open segments and uploads them, 16 at a time.
@@ -191,7 +195,9 @@ at `/NAME` in the shared root.
   `NFS4ERR_DELAY`.
 - **Placement**: one node at a time acts as controller, fenced
   through the controller log, and assigns each volume to a live node. Heartbeats list the volumes a node holds, so
-  a whole-cluster restart in any order comes back.
+  a whole-cluster restart in any order comes back. The requests of an idle node
+  do not grow with the number of nodes or volumes; only the controller reads
+  every heartbeat.
 - **Planned move**: `POST /move?volume=<v>&to=<node>` on any node's admin
   port, from the node itself or with a token. The old owner hands the volume
   and its NFS opens and locks to the new one, which serves without a grace
@@ -206,7 +212,7 @@ at `/NAME` in the shared root.
   the two volumes share no segments.
 - **Flags**: a cluster node refuses flags it does not support, such as
   `--snapshot-policy`, `--quota` and `--max-clients`, and exits with status 2.
-  Give every node the same `--export` rules.
+  Give every node the same `--export` rules and limits.
 
 ```sh
 churnfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a
@@ -295,6 +301,13 @@ host, takes one transfer and exits; start it again before the next `send`:
 ./target/release/churnfs-replicate receive /tmp/replica.img 127.0.0.1:2050 &
 ./target/release/churnfs-replicate send /tmp/churn.img 127.0.0.1:2050
 ```
+
+If a transfer breaks off, do not use the replica until a later `send` has
+finished. Delete `/tmp/churn.img.repl` first, which forces a full copy, if that
+`send` fails with `diff:` or if the replica was written to. If the primary is
+lost, the replica may be damaged: `churnfs-fsck` checks its structure, but not
+the contents of files.
+[More limits](docs/v40-state-partitioning.md).
 
 ### Upgrading from CowNFS
 
@@ -402,6 +415,16 @@ churnfs-server --referrals /etc/churnfs/referrals.conf /data/namespace.img 0.0.0
 
 # Scheduled snapshots: 24 hourly, 7 daily, 4 weekly; browse at .snapshots/
 churnfs-server --snapshot-policy hourly:24,daily:7,weekly:4 /data/churn.img 0.0.0.0:2049
+
+# Limits: 500 requests (COMPOUNDs) and 200 written MiB per second for each client
+# address, 100 written MiB per second and 8 writers for each file. 0 means no
+# limit and is the default. A client over a limit is told to try again later.
+# At most 4096 connections are served unless --max-connections says otherwise.
+# Each needs an open file, and 256 more are kept for the store: the server raises
+# its limit (ulimit -n) as far as it may, and serves fewer if that is not enough
+churnfs-server --client-ops-per-sec 500 --client-mib-per-sec 200 \
+    --file-mib-per-sec 100 --file-max-writers 8 --max-connections 10000 \
+    /data/churn.img 0.0.0.0:2049
 
 # Metrics and health: 127.0.0.1, NFS port + 1000. To read them from another
 # machine, start the server with --admin-addr, e.g. 0.0.0.0:3049

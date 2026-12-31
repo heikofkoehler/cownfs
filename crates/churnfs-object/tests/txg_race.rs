@@ -6,10 +6,11 @@
 
 use std::sync::{Arc, RwLock};
 
+use churnfs_core::block::FaultInjector;
 use churnfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
 use churnfs_object::{
-    create_volume, open_volume, open_volume_read_only, Bucket, GcPolicy, MemObjectStore,
-    ObjectVolume,
+    create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, FaultBucket, GcPolicy,
+    MemObjectStore, ObjectVolume,
 };
 
 /// A volume with one committed file.
@@ -276,12 +277,102 @@ fn bytes_written_during_a_failed_commit_stay_counted() {
     let (store, mut fs, _sink) = volume();
     let ino = create(&mut fs, "b");
     fs.write(ino, 0, &[1; 10 * 4096]).unwrap();
+    let staged = fs.dirty_bytes();
+    assert!(staged > 10 * 4096);
     store.fail_creates_after(0);
     assert!(fs.sync_txg().is_err());
+    assert_eq!(fs.dirty_bytes(), staged);
     store.heal_creates();
     fs.write(ino, 0, &[2; 3 * 4096]).unwrap();
+    let later = fs.dirty_bytes() - staged;
+    assert!(later > 3 * 4096);
     assert!(fs.sync_txg().unwrap()); // the same commit
-    assert_eq!(fs.dirty_bytes(), 3 * 4096);
+    assert_eq!(fs.dirty_bytes(), later);
     fs.commit().unwrap();
     assert_eq!(fs.dirty_bytes(), 0);
+}
+
+/// The server writes a commit through its handle, without the lock around
+/// the `Fs`. A direct commit may come first and do all of it.
+#[test]
+fn handle_of_a_commit_that_was_made_directly_sends_nothing() {
+    let store = Arc::new(MemObjectStore::new());
+    let net = Arc::new(FaultBucket::new(store.clone()));
+    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 16).unwrap();
+    create(&mut fs, "a");
+    let p = fs.prepare_sync().unwrap().unwrap();
+    let handle = fs.commit_handle(&p).unwrap();
+    create(&mut fs, "b");
+    fs.commit().unwrap();
+    // The volume may even have moved on to another node.
+    sink.begin_handoff("n2").unwrap();
+    fs.commit().unwrap();
+    assert!(sink.handed_off());
+    let creates = net.calls(BucketOp::PutCreate);
+    handle.write().unwrap();
+    assert_eq!(net.calls(BucketOp::PutCreate), creates);
+    assert!(!fs.finish_sync(p).unwrap());
+    assert!(!fs.is_fenced());
+    let stored = stored(&store);
+    assert!(exists(&stored, "a") && exists(&stored, "b"));
+}
+
+#[test]
+fn direct_commit_after_a_handle_failed() {
+    let (store, mut fs, _sink) = volume();
+    create(&mut fs, "b");
+    let p = fs.prepare_sync().unwrap().unwrap();
+    let handle = fs.commit_handle(&p).unwrap();
+    assert!(fs.finish_sync(Arc::clone(&p)).is_err(), "not written");
+    store.fail_creates_after(0);
+    assert!(handle.write().is_err());
+    store.heal_creates();
+    assert!(fs.finish_sync(Arc::clone(&p)).is_err(), "not written");
+    create(&mut fs, "c");
+    let gen = fs.generation();
+    fs.commit().unwrap();
+    assert_eq!(fs.generation(), gen + 2);
+    handle.write().unwrap();
+    assert!(!fs.finish_sync(p).unwrap());
+    let stored = stored(&store);
+    assert!(exists(&stored, "b") && exists(&stored, "c"));
+}
+
+/// The handle makes the checks that the `Fs` makes.
+#[test]
+fn handle_refuses_what_the_fs_refuses() {
+    // A change failed halfway before the write began.
+    let (store, mut fs, sink) = volume();
+    let ino = create(&mut fs, "b");
+    fs.write(ino, 0, &[1; 3 * 4096]).unwrap();
+    fs.commit().unwrap();
+    create(&mut fs, "c");
+    let p = fs.prepare_sync().unwrap().unwrap();
+    let handle = fs.commit_handle(&p).unwrap();
+    let mut faults = FaultInjector::new();
+    faults.fail_reads = true;
+    fs.set_device_faults(faults);
+    assert!(fs.truncate(ino, 4096 + 5).is_err());
+    fs.clear_device_faults();
+    let gen = sink.last_manifest().generation;
+    assert!(matches!(handle.write(), Err(FsError::HalfApplied(_))));
+    assert_eq!(sink.last_manifest().generation, gen);
+    assert!(!exists(&stored(&store), "c"));
+
+    // Another node took the volume over: the `Fs` learns it too.
+    let (store, mut fs, _sink) = volume();
+    create(&mut fs, "b");
+    let p = fs.prepare_sync().unwrap().unwrap();
+    let handle = fs.commit_handle(&p).unwrap();
+    let _other = open_volume(store, "r", "v", "n2").unwrap();
+    for _ in 0..2 {
+        assert!(matches!(handle.write(), Err(FsError::Fenced)));
+        assert!(fs.is_fenced());
+    }
+    assert!(matches!(fs.unlink(ROOT_INO, b"b"), Err(FsError::Fenced)));
+
+    // A commit that another `Fs` staged.
+    let (_, other, _sink) = volume();
+    let handle = other.commit_handle(&p).unwrap();
+    assert!(matches!(handle.write(), Err(FsError::Invalid(_))));
 }

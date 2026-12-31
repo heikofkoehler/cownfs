@@ -15,19 +15,20 @@ fn dirty_backpressure_returns_delay_then_recovers() {
     // u64::MAX makes op_commit/op_write commit directly instead of waiting
     // on the (disabled) background thread.
     srv.shared.set_txg_interval_ms(u64::MAX);
-    // Low threshold for the test.
-    srv.shared
-        .slot()
-        .fs
-        .read()
-        .unwrap()
-        .set_dirty_backpressure_threshold(100);
-
     let mut c = NfsClient::connect(&srv.addr);
     let clientid = common::establish_client_verifier(&mut c, &[7, 7, 7, 7, 7, 7, 7, 7], b"p9");
     let ino = common::create_file(&mut c, &srv.uuid, clientid, ROOT_INO, b"f", 0o644);
 
-    // UNSTABLE write of 200 bytes: dirty_bytes (200) > threshold (100).
+    // Low threshold for the test. The file is committed, or the tree nodes
+    // it changed would count.
+    {
+        let slot = srv.shared.slot();
+        let mut fs = slot.fs.write().unwrap();
+        fs.commit().unwrap();
+        fs.set_dirty_backpressure_threshold(100);
+    }
+
+    // UNSTABLE write of 200 bytes: dirty_bytes (over 200) > threshold (100).
     // UNSTABLE does not commit, so dirty stays.
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ino);

@@ -14,6 +14,7 @@
 //! <root>/cluster/ns/<gen:020>                        write-once; namespace map
 //! <root>/cluster/ctl/<gen:020>                       write-once; controller log
 //! <root>/cluster/nodes/<node-id>                     heartbeat
+//! <root>/cluster/members                             table of nodes, by the controller
 //! ```
 //!
 //! Numbers are zero-padded so lexicographic order (the order S3 lists
@@ -241,6 +242,12 @@ impl ClusterKeys {
         validate_id("node id", node_id)?;
         Ok(format!("{}/nodes/{node_id}", self.base))
     }
+
+    /// The table of live nodes and their addresses. Not below `nodes/`, so a
+    /// listing of the heartbeats does not return it.
+    pub fn members(&self) -> String {
+        format!("{}/members", self.base)
+    }
 }
 
 #[cfg(test)]
@@ -309,6 +316,7 @@ mod tests {
         assert_eq!(k.ns_dir(), "r/cluster/ns");
         assert_eq!(k.ctl_dir(), "r/cluster/ctl");
         assert_eq!(k.node("n1").unwrap(), "r/cluster/nodes/n1");
+        assert_eq!(k.members(), "r/cluster/members");
     }
 
     #[test]

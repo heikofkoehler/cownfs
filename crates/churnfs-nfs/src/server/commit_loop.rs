@@ -7,7 +7,9 @@ use std::time::Duration;
 use churnfs_core::engine::FsError;
 
 use super::{fs_to_nfs, Session};
-use crate::nfs4::{OpResult, NFS4ERR_IO, OP_COMMIT};
+use crate::nfs4::{
+    AnyFileHandle, Compound, Op, OpResult, NFS4ERR_DELAY, NFS4ERR_IO, OPEN4_CREATE, OP_COMMIT,
+};
 use crate::slot::VolumeSlot;
 use crate::xdr::Writer;
 
@@ -52,33 +54,83 @@ pub(super) fn start_sync_thread(slot: &Arc<VolumeSlot>) {
     });
 }
 
-/// One cycle of the background sync thread. Staging and writing share one
-/// read guard, so readers proceed during the upload and no writer sees a
-/// staged commit that was not even tried. A commit left in flight by an
-/// error is written again, unchanged, by the next call.
+/// One cycle of the background sync thread. Staging holds the read lock, so
+/// it takes in whole operations only. The upload of an object volume holds
+/// no lock: requests go on, and what they change joins the next commit. An
+/// image needs its `Fs` for the write phase, so there writers wait. A commit
+/// left in flight by an error is written again, unchanged, by the next call.
 fn background_commit(slot: &VolumeSlot) -> Result<(), FsError> {
     let poisoned = || FsError::Invalid("lock poisoned".to_string());
-    let prepared = {
+    let (prepared, handle) = {
         let f = slot.fs.read().map_err(|_| poisoned())?;
         let Some(p) = f.prepare_sync()? else {
             return Ok(());
         };
-        f.write_sync(&p)?;
-        p
+        let handle = f.commit_handle(&p);
+        if handle.is_none() {
+            f.write_sync(&p)?;
+        }
+        (p, handle)
     };
-    // A direct commit() may have finished this commit; finish_sync then does
-    // nothing.
+    if let Some(h) = handle {
+        h.write()?;
+    }
+    // A direct commit() may have written and finished this commit meanwhile;
+    // write() and finish_sync then do nothing.
     let mut fs = slot.fs.write().map_err(|_| poisoned())?;
     fs.finish_sync(prepared)?;
     Ok(())
 }
 
 impl Session {
+    /// NFS4ERR_DELAY for a compound with metadata changes, while its volume
+    /// has more uncommitted changes in memory than it may: the store is slow
+    /// or does not answer, and nothing else would stop the clients. Asked
+    /// before the first operation, because an OPEN that is refused later
+    /// still counts for its owner's sequence number. (A WRITE asks for
+    /// itself.)
+    pub(super) fn hold_back(&mut self, compound: &Compound) -> Option<OpResult> {
+        let first = compound.ops.first()?.number();
+        let changes = |op: &Op| match op {
+            Op::Open { opentype, .. } => *opentype == OPEN4_CREATE,
+            Op::Create { .. }
+            | Op::Remove(_)
+            | Op::Rename { .. }
+            | Op::Link(_)
+            | Op::SetAttr { .. }
+            | Op::LayoutCommit { .. } => true,
+            _ => false,
+        };
+        if !compound.ops.iter().any(changes) {
+            return None;
+        }
+        let full = |slot: &Arc<VolumeSlot>| {
+            let fs = slot.fs.read().unwrap();
+            fs.dirty_bytes() > fs.dirty_backpressure_threshold()
+        };
+        let slots = &self.shared.slots;
+        let over = |op: &Op| match op {
+            Op::PutFh(AnyFileHandle::Live(h)) => slots.get(&h.fs_uuid).is_some_and(|s| full(&s)),
+            // From a root filehandle it can get into any volume.
+            Op::PutRootFh | Op::PutFh(AnyFileHandle::Ns(_)) => slots.all().iter().any(full),
+            _ => false,
+        };
+        if !compound.ops.iter().any(over) {
+            return None;
+        }
+        self.refused = true;
+        Some(OpResult::err(first, NFS4ERR_DELAY))
+    }
+
     /// Make everything written so far durable (FILE_SYNC WRITE, COMMIT).
-    /// Client ops never stage a commit themselves: staging while the
-    /// background commit is between its phases loses the staged data. Mark
-    /// the txg dirty and wait for the background thread, which coalesces
-    /// many callers onto one physical commit.
+    /// Client ops never stage a commit themselves. They mark the txg dirty
+    /// and wait for the background thread, which coalesces many callers
+    /// onto one physical commit.
+    ///
+    /// The ticket is taken after the caller's data is in the `Fs`. Staging
+    /// closes the open txg, so a ticket is acknowledged only by a commit
+    /// that was staged after it was taken. One taken during an upload waits
+    /// for the next commit, even if this one holds its data.
     pub(super) fn sync_open_txg(&self) -> Result<(), u32> {
         // Ticket and coordinator from the same Fs; never wait holding the Fs
         // lock.

@@ -5,29 +5,37 @@
 //! rounds, one per heartbeat interval:
 //!
 //! 1. Read the namespace log and publish the junction table.
-//! 2. Run the controller step: every node does, only the controller
-//!    (or a node replacing a dead one) writes `cluster/ctl/`.
-//! 3. Read each volume's manifest head to learn who serves it (the
-//!    owner, or the successor of a planned move) and publish where
-//!    clients find it, for `fs_locations`.
+//! 2. Look for a newer table of nodes (`cluster/members`).
+//! 3. Run the [`Controller`]'s part: every node does, only the controller
+//!    (or a node replacing a dead one) writes `cluster/ctl/` and the table
+//!    of nodes.
 //! 4. Act on the newest assignment: take over the volume assigned to
 //!    this node (waiting until it is free, as a standby does), or hand
-//!    the owned volume to the node it was moved to.
+//!    the owned volume to the node it was moved to. A takeover runs in a
+//!    thread of its own, so the rounds go on while it waits.
+//!
+//! A round makes no request for a volume this node does not own. Who
+//! serves such a volume is looked up when a client asks
+//! ([`Owners`]).
 //!
 //! A node that hands its volume off or finds it fenced is done
 //! ([`AgentEvent::Released`], [`AgentEvent::Fenced`]); the server
 //! process exits and comes back as a fresh node, so no state of the
 //! old volume outlives it.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
-use churnfs_object::namespace::{controller_step, Control, ControlLog, NamespaceLog, NodeWatch};
-use churnfs_object::{Bucket, GcPolicy, LivenessPolicy, NodeLease, ObjectVolume, VolumeKeys};
+use churnfs_object::namespace::{
+    AddressOf, Control, ControlLog, Controller, MembersTable, NamespaceLog,
+};
+use churnfs_object::{
+    Bucket, GcPolicy, LivenessPolicy, ManifestLog, NodeLease, ObjectVolume, VolumeKeys,
+};
 
-use crate::server::{ClusterView, NsJunction, Shared};
+use crate::server::{ClusterView, NsJunction, Owners, Shared};
 use crate::slot::VolumeSlot;
 use crate::state::StateLogRecord;
 
@@ -45,8 +53,9 @@ pub struct ClusterConfig {
     pub gc: Option<GcPolicy>,
     /// Grace period after taking a volume over (RFC 7530 §8.4).
     pub grace: Duration,
-    /// How clients reach a node, by node id (for `fs_locations`).
-    pub address_of: Arc<dyn Fn(&str) -> String + Send + Sync>,
+    /// How clients reach a node, by node id (for `fs_locations`), empty if
+    /// that is not known now. Only the controller asks.
+    pub address_of: AddressOf,
 }
 
 /// What the agent reports to its host.
@@ -116,6 +125,8 @@ pub fn decode_state(raw: &[u8], volume: [u8; 16]) -> std::io::Result<Vec<StateLo
 
 /// One node's agent. See the module docs.
 pub struct ClusterAgent {
+    /// For the thread of a takeover.
+    me: Weak<ClusterAgent>,
     cfg: ClusterConfig,
     shared: Shared,
     view: Arc<ClusterView>,
@@ -124,12 +135,21 @@ pub struct ClusterAgent {
     ctl: Arc<ControlLog>,
     /// When the logs were last trimmed (or this node started), and the
     /// thread that did it.
-    trimmed: Mutex<(Instant, Option<std::thread::JoinHandle<()>>)>,
-    watch: Mutex<NodeWatch>,
+    trimmed: Mutex<(Instant, Option<JoinHandle<()>>)>,
+    members: Arc<MembersTable>,
+    controller: Mutex<Controller>,
+    /// The volume the newest decision gives this node.
+    wanted: Mutex<Option<String>>,
+    /// The takeover under way, or ended and not looked at yet.
+    acquiring: Mutex<Option<JoinHandle<std::io::Result<()>>>>,
     owned: Mutex<Option<Owned>>,
     done: std::sync::atomic::AtomicBool,
-    events: Box<dyn Fn(AgentEvent) + Send + Sync>,
+    events: Arc<dyn Fn(AgentEvent) + Send + Sync>,
 }
+
+/// How long the round that starts a takeover waits for it. A volume that is
+/// free at once is then served, and an error reported, in the same round.
+const ACQUIRE_WAIT: Duration = Duration::from_secs(1);
 
 /// How often the controller trims the namespace and control logs.
 const TRIM_INTERVAL: Duration = Duration::from_secs(3600);
@@ -148,6 +168,47 @@ fn trim_logs(
                 }
             }
         })
+}
+
+/// How this node finds out who serves a volume.
+fn owners(
+    cfg: &ClusterConfig,
+    members: &Arc<MembersTable>,
+    events: &Arc<dyn Fn(AgentEvent) + Send + Sync>,
+) -> Owners {
+    let (bucket, root) = (Arc::clone(&cfg.bucket), cfg.root.clone());
+    let events = Arc::clone(events);
+    let noted = Mutex::new(None::<Instant>);
+    let find = move |vol: &str, from: u64| {
+        let found = VolumeKeys::new(&root, vol)
+            .and_then(|keys| ManifestLog::in_bucket(Arc::clone(&bucket), &keys).head(from));
+        if let Err(e) = &found {
+            // Clients ask again and again.
+            let mut noted = noted.lock().unwrap();
+            if noted.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                *noted = Some(Instant::now());
+                events(AgentEvent::Note(format!(
+                    "volume {vol}: cannot find out who serves it: {e}"
+                )));
+            }
+        }
+        Ok(found?.map(|m| (m.generation, m.successor.unwrap_or(m.owner))))
+    };
+    let (members, me) = (Arc::clone(members), cfg.node.clone());
+    let address = move |node: &str| {
+        // Never refer clients to ourselves: what is ours is in the slots, or
+        // about to be.
+        if node == me {
+            return None;
+        }
+        Some(members.get()?.get(node)?.address.clone())
+    };
+    Owners::new(
+        find,
+        address,
+        cfg.liveness.stale_after / 2,
+        cfg.liveness.interval,
+    )
 }
 
 /// A placeholder filesystem for a node that owns no volume yet:
@@ -186,13 +247,26 @@ impl ClusterAgent {
             std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
             shared.set_server_id(u32::from_le_bytes(b).max(1));
         }
-        let view = Arc::new(ClusterView::new(crate::server::ns_uuid_for(&cfg.root)));
+        let events: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(events);
+        let members = Arc::new(MembersTable::new(Arc::clone(&cfg.bucket), &cfg.root)?);
+        let view = Arc::new(ClusterView::with_owners(
+            crate::server::ns_uuid_for(&cfg.root),
+            owners(&cfg, &members, &events),
+        ));
+        let controller = Controller::new(
+            Arc::clone(&cfg.bucket),
+            &cfg.root,
+            &cfg.node,
+            cfg.liveness.clone(),
+            Arc::clone(&cfg.address_of),
+        );
         shared.cluster = Some(Arc::clone(&view));
         // The placeholder. From now on the node serves what it acquires.
         for slot in shared.slots.all() {
             shared.slots.remove(&slot.uuid());
         }
-        let me = Arc::new(Self {
+        let me = Arc::new_cyclic(|me| Self {
+            me: Weak::clone(me),
             cfg,
             shared: shared.clone(),
             view,
@@ -200,10 +274,13 @@ impl ClusterAgent {
             ns,
             ctl,
             trimmed: Mutex::new((Instant::now(), None)),
-            watch: Mutex::new(NodeWatch::default()),
+            members,
+            controller: Mutex::new(controller),
+            wanted: Mutex::new(None),
+            acquiring: Mutex::new(None),
             owned: Mutex::new(None),
             done: std::sync::atomic::AtomicBool::new(false),
-            events: Box::new(events),
+            events,
         });
         let weak = Arc::downgrade(&me);
         shared.admin_move = Some(Arc::new(move |vol: &str, to: &str| {
@@ -280,9 +357,8 @@ impl ClusterAgent {
                 return Ok(());
             }
         }
-        let bucket = &self.cfg.bucket;
-        let root = &self.cfg.root;
-        // Before the namespace, see `controller_step`; but a failure here
+        let note = |m: String| (self.events)(AgentEvent::Note(m));
+        // Before the namespace, see `Controller::round`; but a failure here
         // must not keep new junctions from being published.
         let head = self.ctl.head();
         let ns = self.ns.head()?;
@@ -291,30 +367,25 @@ impl ClusterAgent {
                 .iter()
                 .map(|j| NsJunction {
                     name: j.name.clone(),
+                    volume: j.volume.clone(),
                     uuid: j.uuid,
                 })
                 .collect(),
         );
-        let control = {
-            let mut watch = self.watch.lock().unwrap();
-            controller_step(
-                bucket,
-                root,
-                &self.cfg.node,
-                &self.cfg.liveness,
-                &mut watch,
-                &self.ctl,
-                head?,
-                &ns,
-            )?
-        };
-        // Before acting, which may wait long or fail every round.
+        if let Err(e) = self.members.refresh() {
+            // The last table still serves.
+            note(format!("reading the table of nodes failed: {e}"));
+        }
+        let control = self.controller.lock().unwrap().round(
+            &self.ctl,
+            &self.members,
+            head?,
+            &ns,
+            &mut |m| note(m),
+        )?;
+        // Before acting, which may fail every round.
         self.trim_if_due(control.as_ref());
-        // Before acting (a takeover may wait a while) and after (it may
-        // have changed who serves what).
-        self.publish_owners(&ns.junctions)?;
-        self.act(&ns.junctions, control.as_ref())?;
-        self.publish_owners(&ns.junctions)
+        self.act(&ns.junctions, control.as_ref())
     }
 
     /// If this node is the controller, trim the logs about once an hour.
@@ -335,42 +406,16 @@ impl ClusterAgent {
         }
     }
 
-    fn publish_owners(&self, js: &[churnfs_object::namespace::Junction]) -> std::io::Result<()> {
-        let mut owners = HashMap::new();
-        for j in js {
-            let keys = VolumeKeys::new(&self.cfg.root, &j.volume)?;
-            let log = churnfs_object::ManifestLog::in_bucket(Arc::clone(&self.cfg.bucket), &keys);
-            let Some(m) = log.head(0)? else { continue };
-            let serves = m.successor.clone().unwrap_or(m.owner);
-            if serves == self.cfg.node {
-                // Ours, or about to be: never refer clients to ourselves.
-                continue;
-            }
-            // Nobody serves a volume whose owner never beat (mkfs) or
-            // stopped: clients get NFS4ERR_DELAY until a node takes it.
-            let beat = churnfs_object::liveness::read_heartbeat(
-                self.cfg.bucket.as_ref(),
-                &self.cfg.root,
-                &serves,
-            )?;
-            let alive = beat.is_some_and(|b| {
-                churnfs_object::liveness::Heartbeat::decode(&b).is_ok_and(|h| !h.stopped)
-            });
-            if !alive {
-                continue;
-            }
-            owners.insert(j.uuid, (self.cfg.address_of)(&serves));
-        }
-        self.view.set_owners(owners);
-        Ok(())
-    }
-
     fn act(
         &self,
         js: &[churnfs_object::namespace::Junction],
         control: Option<&Control>,
     ) -> std::io::Result<()> {
         let assigned = control.and_then(|c| c.volume_of(&self.cfg.node).map(str::to_string));
+        // A takeover of another volume gives up when it sees this.
+        *self.wanted.lock().unwrap() = assigned.clone();
+        let ended = self.collect_acquired();
+        // Asked after that: a takeover that has ended is in here.
         let owned = self.owned_volume();
         match (owned, assigned) {
             (Some(have), want) if want.as_deref() != Some(have.as_str()) => {
@@ -382,44 +427,82 @@ impl ClusterAgent {
                 Ok(())
             }
             (None, Some(want)) => {
+                if !ended? {
+                    return Ok(());
+                }
                 let Some(j) = js.iter().find(|j| j.volume == want) else {
                     return Ok(());
                 };
-                self.acquire(&want, &j.name, j.uuid)
+                self.start_acquire(want, j.name.clone(), j.uuid)
             }
-            _ => Ok(()),
+            _ => ended.map(drop),
         }
     }
 
-    fn acquire(&self, vol: &str, name: &str, uuid: [u8; 16]) -> std::io::Result<()> {
-        let still_assigned = || {
-            self.ctl
-                .head()
-                .ok()
-                .flatten()
-                .is_some_and(|c| c.volume_of(&self.cfg.node) == Some(vol))
+    /// `Ok(false)`: a takeover is under way. Otherwise there is none now, and
+    /// an error is that of the one that ended.
+    fn collect_acquired(&self) -> std::io::Result<bool> {
+        let mut acquiring = self.acquiring.lock().unwrap();
+        if acquiring.as_ref().is_some_and(|t| !t.is_finished()) {
+            return Ok(false);
+        }
+        match acquiring.take().map(JoinHandle::join) {
+            None => Ok(true),
+            Some(Ok(result)) => result.map(|()| true),
+            Some(Err(_)) => Err(std::io::Error::other("the takeover panicked")),
+        }
+    }
+
+    /// Take `vol` over in a thread: its owner may have to be waited for, and
+    /// meanwhile the rounds go on, above all if this node is the controller.
+    fn start_acquire(&self, vol: String, name: String, uuid: [u8; 16]) -> std::io::Result<()> {
+        let Some(me) = self.me.upgrade() else {
+            return Ok(());
         };
-        let mut last_check = Instant::now();
+        let (ended, wait) = mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("acquire".into())
+            .spawn(move || {
+                // Dropped at the end, also by a panic.
+                let _ended = ended;
+                me.acquire(&vol, &name, uuid)
+            })?;
+        *self.acquiring.lock().unwrap() = Some(thread);
+        match wait.recv_timeout(ACQUIRE_WAIT) {
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+            _ => self.finish_acquire(),
+        }
+    }
+
+    /// The takeover has ended: its result.
+    fn finish_acquire(&self) -> std::io::Result<()> {
+        // `_ended` goes a moment before the thread does.
+        while !self.collect_acquired()? {
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
+    /// Should a takeover of `vol` that still waits be given up?
+    fn is_unwanted(&self, vol: &str) -> bool {
+        self.wanted.lock().unwrap().as_deref() != Some(vol)
+            || self.is_done()
+            || self.lease.is_stopped()
+    }
+
+    fn acquire(&self, vol: &str, name: &str, uuid: [u8; 16]) -> std::io::Result<()> {
         let got = churnfs_object::acquire_volume_unless(
             &self.cfg.bucket,
             &self.cfg.root,
             vol,
             &self.lease,
             |m| (self.events)(AgentEvent::Note(m.to_string())),
-            || {
-                // Asked every poll; read the control log about once a
-                // heartbeat interval.
-                if last_check.elapsed() < self.cfg.liveness.interval {
-                    return false;
-                }
-                last_check = Instant::now();
-                !still_assigned()
-            },
+            || self.is_unwanted(vol),
         )
         .map_err(|e| std::io::Error::other(format!("take over {vol}: {e:?}")))?;
         let Some((fs, sink, why)) = got else {
             (self.events)(AgentEvent::Note(format!(
-                "volume {vol} was assigned elsewhere while waiting"
+                "volume {vol}: no longer waiting for it"
             )));
             return Ok(());
         };

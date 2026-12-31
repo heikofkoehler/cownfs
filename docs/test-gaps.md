@@ -21,14 +21,11 @@ Race condition only manifests with timing delays.
 **Gap:** No test for slow/lazy clients. Need a test that connects,
 waits, then sends (forcing the server to block on read).
 
-### 2. Throttling integration — NOT TESTED
+### 2. Throttling integration — TESTED
 
-**Status:** `p28_throttle` tests the token bucket logic in isolation.
-No test verifies that an actual NFS op returns `NFS4ERR_DELAY` when
-the client exceeds the rate limit.
-
-**Gap:** The `exec()` throttling check could have a bug (wrong opnum,
-panic on unknown variant, etc.) and we'd never know.
+**Status:** `p28_throttle` tests the token buckets in isolation,
+`p84_limits` what a client gets when it exceeds a limit. Not tested: how a
+kernel client behaves under a limit.
 
 ### 3. Metrics/health endpoints — NOT TESTED
 

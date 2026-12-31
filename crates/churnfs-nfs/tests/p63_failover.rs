@@ -10,6 +10,7 @@ mod common;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
 use common::{establish_client, free_port, NfsClient, Ops, Reply};
+use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -230,4 +231,107 @@ fn failover_with_warm_state() {
     kill9(&mut standby);
     let _ = std::fs::remove_file(&img);
     let _ = std::fs::remove_file(&img_standby);
+}
+
+/// Stops the server however the test ends.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Primary and standby on one image. Nobody asks the standby anything before
+/// it is promoted (a request makes it read the image again), so what it has
+/// in memory is from its start.
+#[test]
+fn promoted_standby_keeps_what_the_primary_confirmed() {
+    let img = std::env::temp_dir().join(format!("churnfs-shared-{}.img", std::process::id()));
+    let uuid = {
+        let mut fs = Fs::format(&img, 8192).expect("format");
+        fs.commit().expect("commit");
+        fs.uuid()
+    };
+    let (port_p, port_log, port_s) = (free_port(), free_port(), free_port());
+    let start = |port: u16, args: &[&str], stderr: Stdio| {
+        let child = Command::new(server_bin())
+            .arg(&img)
+            .arg(format!("127.0.0.1:{port}"))
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .expect("spawn");
+        wait_ready(port);
+        Running(child)
+    };
+    let log = format!("127.0.0.1:{port_log}");
+    let mut primary = start(
+        port_p,
+        &["--state-log-addr", &log, "--grace-period-secs", "0"],
+        Stdio::null(),
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let mut standby = start(
+        port_s,
+        &[
+            "--read-only",
+            "--tail-state",
+            &log,
+            "--promote-on-primary-loss",
+        ],
+        Stdio::piped(),
+    );
+    let stderr = standby.0.stderr.take().unwrap();
+    let (tx, promoted) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if line.starts_with("promoted:") {
+                let _ = tx.send(());
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_secs(1));
+
+    let mut c = NfsClient::connect(&format!("127.0.0.1:{port_p}").parse().unwrap());
+    let clientid = establish_client(&mut c, b"shared-image");
+    let names: Vec<_> = (0..20).map(|i| format!("f{i}").into_bytes()).collect();
+    for name in &names {
+        let ino = common::create_file(&mut c, &uuid, clientid, ROOT_INO, name, 0o644);
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, ino);
+        ops.write(0, 2, name);
+        ops.commit();
+        c.check_ok(b"write", ops);
+    }
+    kill9(&mut primary.0);
+
+    promoted
+        .recv_timeout(Duration::from_secs(60))
+        .expect("not promoted");
+    let mut c = NfsClient::connect(&format!("127.0.0.1:{port_s}").parse().unwrap());
+    for i in 0..6 {
+        let mut ops = Ops::new();
+        ops.putrootfh();
+        ops.create_dir(format!("d{i}").as_bytes(), 0o755);
+        ops.commit();
+        c.check_ok(b"mkdir", ops);
+    }
+    drop(standby);
+
+    let fs = Fs::open(&img).unwrap();
+    for name in &names {
+        let (ino, _) = fs.lookup(ROOT_INO, name).unwrap().expect("file is gone");
+        assert_eq!(&fs.read(ino, 0, 99).unwrap(), name);
+    }
+    for i in 0..6 {
+        let dir = format!("d{i}");
+        assert!(fs.lookup(ROOT_INO, dir.as_bytes()).unwrap().is_some());
+    }
+    fs.check().unwrap();
+    drop(fs);
+    let _ = std::fs::remove_file(&img);
+    let _ = std::fs::remove_file(img.with_extension("img.lock"));
 }
