@@ -25,6 +25,7 @@ pub const NFS4ERR_BAD_COOKIE: u32 = 10003;
 pub const NFS4ERR_TOOSMALL: u32 = 10005;
 pub const NFS4ERR_ISDIR: u32 = 21;
 pub const NFS4ERR_INVAL: u32 = 22;
+pub const NFS4ERR_FBIG: u32 = 27;
 pub const NFS4ERR_NOSPC: u32 = 28;
 pub const NFS4ERR_DQUOT: u32 = 69;
 pub const NFS4ERR_ROFS: u32 = 30;
@@ -1437,9 +1438,11 @@ impl AttrValues {
         if requested.wants(FATTR4_HOMOGENEOUS) {
             set(FATTR4_HOMOGENEOUS, &mut |w| w.bool(true));
         }
-        // 27 — MAXFILESIZE: up to 64-bit, cap at 1 TiB
+        // 27 — MAXFILESIZE: the limit the engine enforces
         if requested.wants(FATTR4_MAXFILESIZE) {
-            set(FATTR4_MAXFILESIZE, &mut |w| w.u64(1u64 << 40));
+            set(FATTR4_MAXFILESIZE, &mut |w| {
+                w.u64(churnfs_core::engine::MAX_FILE_SIZE)
+            });
         }
         // 28 — MAXLINK
         if requested.wants(FATTR4_MAXLINK) {

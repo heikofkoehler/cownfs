@@ -44,7 +44,7 @@ impl Fs {
         Ok(self
             .snapshot_pinned
             .as_ref()
-            .map(|s| s.contains(&blk))
+            .map(|s| s.binary_search(&blk).is_ok())
             .unwrap_or(true))
     }
 

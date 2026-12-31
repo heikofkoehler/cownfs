@@ -40,6 +40,7 @@ fn disc(e: &FsError) -> &'static str {
         FsError::Corrupt(_) => "Corrupt",
         FsError::InjectedFault(_) => "InjectedFault",
         FsError::QuotaExceeded => "QuotaExceeded",
+        FsError::FileTooBig => "FileTooBig",
         FsError::BitmapCorrupt => "BitmapCorrupt",
         FsError::Fenced => "Fenced",
         FsError::HalfApplied(_) => "HalfApplied",
