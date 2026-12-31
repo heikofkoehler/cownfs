@@ -178,7 +178,10 @@ hard mount would hang the container.
 for example `b` to write into the volume at `/b`, through a referral if
 another node owns it.
 
-The `users` mode covers tar but not git, which is not in the client image.
+The `users` mode covers tar but not git, which is not in the client image. The
+Linux client enforces the sticky bit itself, so a server without that check
+still passes here; the wire test p79 (`the_sticky_bit_protects_entries`)
+covers the server side.
 
 Remounting before a read-back drops the client's page cache, so the data comes
 from the server.
