@@ -8,6 +8,7 @@
 //! Usage: `nfs-loadgen` (all jobs, ~1 GiB file, 64 MiB image for metadata).
 
 #[path = "../nfs_client.rs"]
+#[allow(dead_code)] // also part of churnfs-bench, which uses the rest
 mod nfs_client;
 
 use churnfs_core::engine::{Fs, ROOT_INO};

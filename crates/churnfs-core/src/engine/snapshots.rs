@@ -680,8 +680,7 @@ mod tests {
         // R3: extra commit to drain deferred-free queues.
         fs.commit().unwrap();
 
-        let before = fs.check().unwrap();
-        let snap_blocks_before = before.allocated_blocks;
+        fs.check().unwrap();
 
         // Overwrite ALL live data (and unlink one file, add another).
         let new_a: Vec<u8> = (0..6000u32).map(|i| (255 - i % 251) as u8).collect();

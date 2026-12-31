@@ -10,7 +10,8 @@
 //! - Range GET returns exactly the requested bytes.
 //! - Conditional update (compare-and-swap on the ETag).
 //! - HEAD, listing with ETags, conditional GET, conditional replace and
-//!   batch delete, through [`churnfs_object::Bucket`] and also on the in-memory store.
+//!   batch delete, through [`churnfs_object::Bucket`] and also on the in-memory
+//!   stores.
 //!
 //! Runs against the S3-compatible store at `CHURNFS_MINIO_ENDPOINT`
 //! (default `http://127.0.0.1:9000`), bucket `CHURNFS_MINIO_BUCKET`
@@ -25,6 +26,7 @@ mod common;
 use std::sync::{Arc, Barrier};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use churnfs_object::sparse_mem::generated;
 use churnfs_object::{CreateError, ETag, Fetched, ReplaceError};
 use common::on_each_store;
 use futures::future::join_all;
@@ -302,7 +304,7 @@ fn update_requires_current_version() {
 }
 
 // The calls of `Bucket` that the engine will use for cheap ownership checks,
-// leases and mass deletes, on the in-memory store and on S3.
+// leases and mass deletes, on the in-memory stores and on S3.
 
 fn body(got: Fetched) -> (Vec<u8>, ETag) {
     match got {
@@ -516,5 +518,71 @@ fn delete_many_deletes_all_and_only_the_given_keys() {
             assert!(r.is_ok(), "{key}: {r:?}");
         }
         assert_eq!(b.list_after(&dir, None).unwrap(), [neighbour]);
+    });
+}
+
+/// The same promises with the test data that the sparse in-memory store
+/// keeps by its seed: exact bytes, one winner, and an ETag of the content.
+#[test]
+fn generated_content_is_stored_exactly() {
+    const WRITERS: usize = 8;
+
+    on_each_store("generated", |bucket, root| {
+        let b = bucket();
+        let key = format!("{root}/dir/obj");
+        // Like a segment: blocks, then a short end.
+        let mut first = generated(1000, 64);
+        first.extend_from_slice(b"trailer");
+        let v1 = b.put_create_etag(&key, first.clone()).unwrap();
+        let again = b.put_create(&key, generated(5000, 64));
+        assert!(matches!(again, Err(CreateError::Exists)), "{again:?}");
+        assert!(b.get(&key).unwrap().unwrap() == first);
+        for (start, end) in [
+            (0, 4096),
+            (4096, 8192),
+            (4095, 4097),
+            (10_000, 100_001),
+            (first.len() - 5000, first.len()),
+        ] {
+            let got = b.get_range(&key, start as u64, (end - start) as u64);
+            assert!(got.unwrap().unwrap() == first[start..end], "{start}..{end}");
+        }
+
+        // One bit is another version; the old content brings the old one back.
+        let mut flipped = first.clone();
+        flipped[20_000] ^= 1;
+        let v2 = b.put_if_match(&key, flipped.clone(), &v1).unwrap();
+        assert_ne!(v1, v2);
+        assert!(body(b.get_if_changed(&key, Some(&v1)).unwrap()) == (flipped, v2.clone()));
+        let stale = b.put_if_match(&key, generated(1, 1), &v1);
+        assert!(matches!(stale, Err(ReplaceError::Stale)), "{stale:?}");
+        assert_eq!(b.put_if_match(&key, first.clone(), &v2).unwrap(), v1);
+        let listed = b.list_meta(&format!("{root}/dir"), None).unwrap();
+        let listed: Vec<_> = listed.iter().map(|(k, m)| (k, &m.etag, m.size)).collect();
+        assert_eq!(listed, [(&key, &v1, first.len() as u64)]);
+
+        let key = format!("{root}/race");
+        let body_of = |w: usize| generated(w as u64 * 1000, 64);
+        let gate = Barrier::new(WRITERS);
+        let won: Vec<bool> = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|w| {
+                    let (key, gate) = (&key, &gate);
+                    s.spawn(move || {
+                        let b = bucket();
+                        gate.wait();
+                        match b.put_create(key, body_of(w)) {
+                            Ok(()) => true,
+                            Err(CreateError::Exists) => false,
+                            Err(e) => panic!("writer {w}: {e}"),
+                        }
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(won.iter().filter(|w| **w).count(), 1, "{won:?}");
+        let winner = won.iter().position(|w| *w).unwrap();
+        assert!(b.get(&key).unwrap().unwrap() == body_of(winner));
     });
 }

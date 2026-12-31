@@ -11,8 +11,9 @@
 //! blindly ([`Bucket::put`]) or only while they hold a known version
 //! ([`Bucket::put_if_match`]).
 //!
-//! Implementations: [`crate::MemObjectStore`] (in-memory fake) and
-//! [`crate::S3Bucket`] (feature `s3`).
+//! Implementations: [`crate::MemObjectStore`] (in-memory fake),
+//! [`crate::S3Bucket`] (feature `s3`) and, for tests of very large volumes,
+//! `sparse_mem::SparseMemStore`.
 
 use std::fmt;
 use std::io;
