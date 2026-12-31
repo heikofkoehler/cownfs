@@ -193,6 +193,7 @@ fn the_namespace_root_has_no_volume() {
         &mut shared,
         vec![NsJunction {
             name: "a".into(),
+            volume: "va".into(),
             uuid,
         }],
     );
@@ -249,7 +250,8 @@ fn a_closed_gate() {
     assert_eq!(run(&shared, ops(vec![Op::PutRootFh])), [NFS4_OK]);
 
     let name = "a".to_string();
-    view(&mut shared, vec![NsJunction { name, uuid }]);
+    let volume = "va".to_string();
+    view(&mut shared, vec![NsJunction { name, volume, uuid }]);
     slot.close_gate();
     assert_ne!(run(&shared, renew()), [NFS4ERR_DELAY]);
     let lookup = || ops(vec![Op::PutRootFh, Op::Lookup(b"a".to_vec())]);
