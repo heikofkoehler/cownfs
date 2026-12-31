@@ -120,7 +120,8 @@ granularity expected now, to be refined when we get there.
     committed for half that age verifies its previous generation still
     exists after each create, so a stalled owner cannot reuse a trimmed
     generation. An idle volume commits (rate-limited) while GC work is
-    due. fsck audits segment objects against the manifest. The server
+    due. (Since item 3.14 the orphan search lists only the end of each
+    older epoch, twice after a takeover; see `churnfs_object::gc`.) fsck audits segment objects against the manifest. The server
     runs the sweeps in a background thread (`--gc-delay-secs` for tests).
   - 2b done as `churnfs_object::pins` and `churnfs_object::replica`. A
     reader writes `pins/<node>` (`Bucket::put`, the one overwritten
@@ -134,7 +135,7 @@ granularity expected now, to be refined when we get there.
     Expiry by node heartbeat comes with phase 3.
   - 2c done as `ObjectVolume::compact`. A sealed segment with at most
     `compact_live_percent` (default 25) of its blocks live is rewritten
-    as a sparse copy `seg/<epoch>/<segno>.c<gen>` (`cowsps01` trailer,
+    as a sparse copy `copy/<epoch>/<gen>-<segno>-<n>` (`cowsps01` trailer,
     presence bitmap, crc over body and trailer) holding the blocks
     reachable at the last generation; block numbers do not change. The
     next commit points the override table at the copy, records how many

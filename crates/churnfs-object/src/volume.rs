@@ -12,9 +12,9 @@
 //! [`FsError::Fenced`] from its next commit, and every later mutation
 //! fails the same way.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -24,11 +24,11 @@ use churnfs_core::space::BumpSpace;
 use churnfs_core::store::StoreError;
 use churnfs_core::volume::{RootState, SinkError, VolumeSink, VolumeState};
 
-use crate::bucket::ETag;
+use crate::bucket::{CreateError, ETag};
 use crate::caslog::EntryTag;
-use crate::gc::{self, GcPolicy, OrphanClock};
+use crate::gc::{self, Candidate, GcPolicy};
 use crate::keys::VolumeKeys;
-use crate::manifest::{CommitError, Manifest, ManifestLog, TreeRoot};
+use crate::manifest::{CommitError, Manifest, ManifestLog, OldEpoch, TreeRoot};
 use crate::segment::SegmentDevice;
 use crate::Bucket;
 
@@ -219,9 +219,9 @@ struct Pending {
     manifest: Manifest,
     /// Its ETag, once it was found in the log.
     etag: Mutex<Option<ETag>>,
-    /// Compacted copies that `manifest` made useless: deleted once it
-    /// is committed.
-    unused: Vec<String>,
+    /// Uploads this owner had given up when `manifest` was built. It lists
+    /// them for deletion.
+    abandoned: Vec<String>,
 }
 
 /// What this node knows about holding the volume (plan step 3a).
@@ -263,16 +263,35 @@ struct Compaction {
     blocks: u32,
 }
 
+/// How far the search for uploads of earlier owners has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Search {
+    None,
+    /// Done once, after the GC delay.
+    Once,
+    /// Done after the settling time too: the next commit drops the list of
+    /// old epochs.
+    Settled,
+}
+
+/// Requests for the size of a segment in one compaction pass.
+const SIZES_PER_PASS: usize = 256;
+
 /// GC bookkeeping shared with the background delete threads.
 struct GcState {
+    /// When this node took the volume over.
+    opened: Instant,
     policy: Mutex<GcPolicy>,
     /// Intent keys whose delete succeeded.
     deleted: Mutex<HashSet<String>>,
     /// Intent keys handed to a delete thread and not yet confirmed.
     scheduled: Mutex<HashSet<String>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
-    orphans: Mutex<OrphanClock>,
-    last_orphan_scan: Mutex<Option<Instant>>,
+    search: Mutex<Search>,
+    /// Start of the last housekeeping pass.
+    last_pass: Mutex<Option<Instant>>,
+    /// Manifests below this generation are trimmed.
+    trimmed: Mutex<u64>,
     /// Generations known to this owner and when it first knew them
     /// (for manifest trimming), ascending.
     known: Mutex<Vec<(u64, Instant)>>,
@@ -285,6 +304,17 @@ struct GcState {
     self_pin: Mutex<Option<u64>>,
     /// Compacted copies uploaded and waiting for the next commit.
     compactions: Mutex<Vec<Compaction>>,
+    /// Compacted copies of this epoch that may exist and that no commit
+    /// will use. The next commit lists them for deletion. A key is never
+    /// both here and in `compactions`.
+    abandoned: Mutex<Vec<String>>,
+    /// Copies named so far, for a new name each time.
+    copies: AtomicU32,
+    /// How many blocks the objects of live segments hold, of those that were
+    /// asked for.
+    sizes: Mutex<HashMap<u64, u32>>,
+    /// The last generation that had nothing to compact.
+    nothing_to_compact: Mutex<Option<u64>>,
     pins_read_at: Mutex<Instant>,
     /// Held by a running compaction: the GC thread and post-commit
     /// housekeeping must not compact at once (they would share
@@ -296,12 +326,14 @@ impl GcState {
     fn new(head: u64, since: Stamp) -> Self {
         let now = Instant::now();
         Self {
+            opened: now,
             policy: Mutex::new(GcPolicy::default()),
             deleted: Mutex::new(HashSet::new()),
             scheduled: Mutex::new(HashSet::new()),
             workers: Mutex::new(Vec::new()),
-            orphans: Mutex::new(OrphanClock::default()),
-            last_orphan_scan: Mutex::new(None),
+            search: Mutex::new(Search::None),
+            last_pass: Mutex::new(None),
+            trimmed: Mutex::new(0),
             // Older generations count as first seen now: their age
             // starts when this owner arrives.
             known: Mutex::new(if head > 0 { vec![(head, now)] } else { vec![] }),
@@ -309,6 +341,10 @@ impl GcState {
             min_pin: Mutex::new(None),
             self_pin: Mutex::new(None),
             compactions: Mutex::new(Vec::new()),
+            abandoned: Mutex::new(Vec::new()),
+            copies: AtomicU32::new(0),
+            sizes: Mutex::new(HashMap::new()),
+            nothing_to_compact: Mutex::new(None),
             pins_read_at: Mutex::new(now),
             compacting: Mutex::new(()),
         }
@@ -318,6 +354,23 @@ impl GcState {
         let mut w = self.workers.lock().unwrap();
         w.retain(|h| !h.is_finished());
         w.push(std::thread::spawn(f));
+    }
+}
+
+/// Keeps GC off what a compaction reads, and the commits' `copy_from` at or
+/// below its generation, until dropped.
+struct SelfPin<'a>(&'a GcState);
+
+impl<'a> SelfPin<'a> {
+    fn new(gc: &'a GcState, gen: u64) -> Self {
+        *gc.self_pin.lock().unwrap() = Some(gen);
+        Self(gc)
+    }
+}
+
+impl Drop for SelfPin<'_> {
+    fn drop(&mut self) {
+        *self.0.self_pin.lock().unwrap() = None;
     }
 }
 
@@ -604,13 +657,19 @@ impl ObjectVolume {
 
     pub fn set_gc_policy(&self, policy: GcPolicy) {
         *self.gc.policy.lock().unwrap() = policy;
+        *self.gc.nothing_to_compact.lock().unwrap() = None;
     }
 
-    /// Wait for the background deletes started so far.
+    /// Wait for the background work started so far, and for what that starts.
     pub fn wait_gc(&self) {
-        let workers: Vec<JoinHandle<()>> = std::mem::take(&mut *self.gc.workers.lock().unwrap());
-        for w in workers {
-            let _ = w.join();
+        loop {
+            let workers = std::mem::take(&mut *self.gc.workers.lock().unwrap());
+            if workers.is_empty() {
+                return;
+            }
+            for w in workers {
+                let _ = w.join();
+            }
         }
     }
 
@@ -633,30 +692,61 @@ impl ObjectVolume {
         let gc = Arc::clone(&self.gc);
         self.gc.spawn(move || {
             for k in todo {
-                let ok = bucket.delete(&k).is_ok();
-                gc.scheduled.lock().unwrap().remove(&k);
-                if ok {
-                    gc.deleted.lock().unwrap().insert(k);
+                if bucket.delete(&k).is_ok() {
+                    gc.deleted.lock().unwrap().insert(k.clone());
                 }
+                // Last, or the key could be scheduled once more.
+                gc.scheduled.lock().unwrap().remove(&k);
             }
         });
     }
 
-    /// List the bucket for orphan segments and delete those seen for
-    /// the GC delay. Returns how many were deleted.
+    /// Delete what earlier owners uploaded and never committed (see
+    /// [`crate::gc`], "Orphans"). There is work only twice after a takeover:
+    /// once the GC delay is over, and once the settling time is. Returns how
+    /// many objects were deleted.
     pub fn sweep_orphans(&self) -> io::Result<u64> {
-        let m = self.last_manifest();
-        let listing = self.bucket.list_after(&self.keys.seg_root(), None)?;
-        let found: Vec<String> = gc::orphans(&m, &self.keys, &listing).cloned().collect();
-        let delay = self.gc_policy().min_delay;
-        let ripe = self.gc.orphans.lock().unwrap().ripe(&found, delay);
-        let mut n = 0;
-        for k in ripe {
-            self.bucket.delete(&k)?;
-            self.gc.orphans.lock().unwrap().forget(&k);
-            n += 1;
+        // Before the listings: a manifest names no object of an older epoch
+        // that the one before did not name.
+        let head = self.head();
+        let m = &head.manifest;
+        let done = *self.gc.search.lock().unwrap();
+        if m.old_epochs.is_empty() || done == Search::Settled || !*self.created.lock().unwrap() {
+            return Ok(0);
         }
-        *self.gc.last_orphan_scan.lock().unwrap() = Some(Instant::now());
+        let policy = self.gc_policy();
+        let age = self.gc.opened.elapsed();
+        let settled = age >= policy.settle_delay.max(policy.min_delay);
+        if age < policy.min_delay || (done == Search::Once && !settled) {
+            return Ok(0);
+        }
+        // An owner that slept through its takeover may have a head that was
+        // trimmed and overtaken since: the epochs before it could then have
+        // committed what it takes for abandoned.
+        if !self.check_head()? {
+            return Ok(0);
+        }
+        let mut n = 0;
+        for old in &m.old_epochs {
+            let last = old.first_segno.checked_sub(1);
+            let after = last.map(|s| self.keys.segment(old.epoch, s));
+            let mut found = self
+                .bucket
+                .list_after(&self.keys.seg_dir(old.epoch), after.as_deref())?;
+            let dir = self.keys.copy_dir(old.epoch);
+            // Sorts before every copy of that generation.
+            let after = format!("{dir}/{:016x}", old.copy_from);
+            found.extend(self.bucket.list_after(&dir, Some(&after))?);
+            for k in gc::orphans(m, &self.keys, &found) {
+                self.bucket.delete(k)?;
+                n += 1;
+            }
+        }
+        *self.gc.search.lock().unwrap() = if settled {
+            Search::Settled
+        } else {
+            Search::Once
+        };
         Ok(n)
     }
 
@@ -664,6 +754,7 @@ impl ObjectVolume {
     pub fn refresh_min_pin(&self) -> io::Result<Option<u64>> {
         let p = crate::pins::min_pin(self.bucket.as_ref(), &self.keys)?;
         *self.gc.min_pin.lock().unwrap() = p;
+        *self.gc.pins_read_at.lock().unwrap() = Instant::now();
         Ok(p)
     }
 
@@ -688,50 +779,109 @@ impl ObjectVolume {
         let Ok(_running) = self.gc.compacting.try_lock() else {
             return Ok(0);
         };
-        let policy = self.gc_policy();
-        let m = self.last_manifest();
         if !*self.created.lock().unwrap() {
             return Ok(0);
         }
-        let queued: HashSet<u64> = self
-            .gc
-            .compactions
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|c| c.segno)
-            .collect();
-        let candidates: Vec<(u64, u32)> =
-            gc::compaction_candidates(&m, policy.compact_live_percent, policy.compact_batch)
-                .into_iter()
-                .filter(|(s, _)| !queued.contains(s))
-                .collect();
-        if candidates.is_empty() {
+        // First the pin, then the head: a commit that did not see the pin
+        // then ended before the walk, or it follows the generation walked.
+        let (head, _pin) = loop {
+            let gen = self.head().manifest.generation;
+            let pin = SelfPin::new(&self.gc, gen);
+            compact_hook();
+            let head = self.head();
+            if head.manifest.generation == gen {
+                break (head, pin);
+            }
+        };
+        let m = &head.manifest;
+        if *self.gc.nothing_to_compact.lock().unwrap() == Some(m.generation) {
             return Ok(0);
         }
-        // Walk generation m: keep GC off what it reads meanwhile.
-        *self.gc.self_pin.lock().unwrap() = Some(m.generation);
-        let res = self.compact_at(&m, &candidates);
-        *self.gc.self_pin.lock().unwrap() = None;
-        res
+        let (candidates, complete) = self.choose_segments(m)?;
+        let n = if candidates.is_empty() {
+            0
+        } else {
+            self.compact_at(m, &candidates)?
+        };
+        if n == 0 && complete {
+            *self.gc.nothing_to_compact.lock().unwrap() = Some(m.generation);
+        }
+        Ok(n)
+    }
+
+    /// The segments of `m` to compact in this pass, and whether all were
+    /// looked at.
+    fn choose_segments(&self, m: &Manifest) -> Result<(Vec<Candidate>, bool), FsError> {
+        let policy = self.gc_policy();
+        let queued: HashSet<u64> = {
+            let q = self.gc.compactions.lock().unwrap();
+            q.iter().map(|c| c.segno).collect()
+        };
+        let sizes = {
+            let mut sizes = self.gc.sizes.lock().unwrap();
+            sizes.retain(|s, _| m.seg_live.binary_search_by_key(s, |l| l.0).is_ok());
+            sizes.clone()
+        };
+        let (mut chosen, mut asked, mut complete) = (Vec::new(), 0, true);
+        for c in gc::compaction_candidates(m, &policy, &sizes) {
+            if chosen.len() >= policy.compact_batch || queued.contains(&c.segno) {
+                continue;
+            }
+            if !c.sure {
+                if asked == SIZES_PER_PASS {
+                    complete = false;
+                    continue;
+                }
+                asked += 1;
+                let Some(key) = m.segment_key(&self.keys, c.segno) else {
+                    continue;
+                };
+                let Some(held) = self.blocks_held(&key).map_err(io_err)? else {
+                    continue;
+                };
+                self.gc.sizes.lock().unwrap().insert(c.segno, held);
+                if !policy.gains(c.live, held) {
+                    continue;
+                }
+            }
+            chosen.push(c);
+        }
+        Ok((chosen, complete))
+    }
+
+    /// How many blocks the segment object `key` holds, by its size.
+    fn blocks_held(&self, key: &str) -> io::Result<Option<u32>> {
+        let size = match self.bucket.head(key) {
+            Ok(meta) => meta.map(|m| m.size),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                self.bucket.get(key)?.map(|raw| raw.len() as u64)
+            }
+            Err(e) => return Err(e),
+        };
+        let blocks = |size: u64| {
+            size.saturating_sub(crate::segment::TRAILER_LEN as u64)
+                / churnfs_core::BLOCK_SIZE as u64
+        };
+        Ok(size.map(|s| blocks(s) as u32))
     }
 
     /// Compact as if generation `gen` were the last committed one: the
     /// view a compaction has when a commit lands while it runs (tests).
     #[doc(hidden)]
     pub fn compact_as_of(&self, gen: u64) -> Result<usize, FsError> {
+        let _running = self.gc.compacting.lock().unwrap();
         let m = self
             .log
             .get(gen)
             .map_err(io_err)?
             .ok_or(FsError::NotFound)?;
-        let policy = self.gc_policy();
-        let candidates =
-            gc::compaction_candidates(&m, policy.compact_live_percent, policy.compact_batch);
+        let _pin = SelfPin::new(&self.gc, gen);
+        let (candidates, _) = self.choose_segments(&m)?;
         self.compact_at(&m, &candidates)
     }
 
-    fn compact_at(&self, m: &Manifest, candidates: &[(u64, u32)]) -> Result<usize, FsError> {
+    /// Call with `m` pinned, see [`SelfPin`].
+    fn compact_at(&self, m: &Manifest, candidates: &[Candidate]) -> Result<usize, FsError> {
         let (fs, _) = open_volume_read_only(
             Arc::clone(&self.bucket),
             &self.root,
@@ -743,7 +893,7 @@ impl ObjectVolume {
         drop(fs);
         let sb = m.segment_blocks as u64;
         let mut n = 0;
-        for &(segno, live) in candidates {
+        for &Candidate { segno, live, .. } in candidates {
             let Some(old_key) = m.segment_key(&self.keys, segno) else {
                 continue;
             };
@@ -771,16 +921,25 @@ impl ObjectVolume {
                 continue;
             }
             let obj = crate::segment::encode_sparse(segno, m.epoch, &payload, &present);
-            let key = self.keys.compacted(m.epoch, segno, m.generation);
-            match self.bucket.put_create(&key, obj.clone()) {
-                Ok(()) => {}
-                Err(crate::CreateError::Exists) => {
-                    // Our own earlier attempt, or junk: only reuse ours.
-                    if self.bucket.get(&key).map_err(io_err)?.as_deref() != Some(&obj[..]) {
-                        continue;
-                    }
-                }
-                Err(crate::CreateError::Io(e)) => return Err(io_err(e)),
+            let nth = self.gc.copies.fetch_add(1, Ordering::Relaxed);
+            let key = self.keys.copy(m.epoch, m.generation, segno, nth);
+            // Every way out of here leaves the key in `compactions` or in
+            // `abandoned` if the object may exist and is ours.
+            let created = match self.bucket.put_create(&key, obj.clone()) {
+                Err(CreateError::Exists) => match self.bucket.get(&key) {
+                    // A repeated request of our own, whose reply was lost.
+                    Ok(Some(found)) if found == obj => Ok(()),
+                    // Another process with this node ID and epoch wrote it.
+                    // At most one of the two can commit; leave it alone.
+                    Ok(_) => continue,
+                    Err(e) => Err(e),
+                },
+                Err(CreateError::Io(e)) => Err(e),
+                Ok(()) => Ok(()),
+            };
+            if let Err(e) = created {
+                self.gc.abandoned.lock().unwrap().push(key);
+                return Err(io_err(e));
             }
             self.gc.compactions.lock().unwrap().push(Compaction {
                 segno,
@@ -795,58 +954,80 @@ impl ObjectVolume {
 
     /// Trim manifests the policy no longer keeps. Returns how many.
     pub fn trim_manifests(&self) -> io::Result<u64> {
-        let head = self.last_manifest().generation;
+        let head = self.head().manifest.generation;
         let policy = self.gc_policy();
-        let min_pin = self.effective_pin(self.refresh_min_pin()?);
-        let bound = gc::trim_bound(head, &self.gc.known.lock().unwrap(), &policy, min_pin);
-        if bound <= 1 {
+        let bound = |pin| gc::trim_bound(head, &self.gc.known.lock().unwrap(), &policy, pin);
+        let nothing = |bound| bound <= 1 || bound <= *self.gc.trimmed.lock().unwrap();
+        // Pins only lower the bound: read them only if it matters.
+        if nothing(bound(None)) {
+            return Ok(0);
+        }
+        let bound = bound(self.effective_pin(self.refresh_min_pin()?));
+        if nothing(bound) {
             return Ok(0);
         }
         let n = self.log.trim_below(bound)?;
         self.gc.known.lock().unwrap().retain(|&(g, _)| g >= bound);
+        let mut trimmed = self.gc.trimmed.lock().unwrap();
+        *trimmed = bound.max(*trimmed);
         Ok(n)
     }
 
-    /// Background housekeeping after a commit: orphan scan and
-    /// manifest trimming, at most once per scan interval.
-    fn maybe_housekeep(self: &Arc<Self>) {
-        let interval = self.gc_policy().orphan_scan_interval;
-        {
-            let mut last = self.gc.last_orphan_scan.lock().unwrap();
-            if last.is_some_and(|t| t.elapsed() < interval) {
-                return;
-            }
-            *last = Some(Instant::now());
+    /// One housekeeping pass. Each step looks first, without a request,
+    /// whether it has anything to do. What fails is tried in the next pass.
+    fn housekeep(&self) {
+        // The next owner does it. What this one uploaded now, nobody would
+        // look for after the settling time.
+        if self.is_fenced() || self.handed_off() {
+            return;
         }
-        let me = Arc::clone(self);
-        self.gc.spawn(move || {
-            let _ = me.sweep_orphans();
-            let _ = me.trim_manifests();
-            let _ = me.compact();
-        });
+        // Deletes that failed.
+        self.resume_intent();
+        let _ = self.sweep_orphans();
+        let _ = self.trim_manifests();
+        let _ = self.compact();
     }
 
-    /// Run orphan sweeps and manifest trimming every scan interval in a
-    /// background thread, also while the volume is idle (servers). The
-    /// thread ends when the volume is dropped.
+    /// Is the last housekeeping pass `interval` ago? Then one starts now.
+    fn pass_due(&self, interval: Duration) -> bool {
+        let mut last = self.gc.last_pass.lock().unwrap();
+        let due = last.is_none_or(|t| t.elapsed() >= interval);
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
+    }
+
+    /// A housekeeping pass in the background after a commit, unless there
+    /// was one within the interval.
+    fn maybe_housekeep(self: &Arc<Self>) {
+        if self.pass_due(self.gc_policy().orphan_scan_interval) {
+            let me = Arc::clone(self);
+            self.gc.spawn(move || me.housekeep());
+        }
+    }
+
+    /// Do the housekeeping in a background thread, also while the volume is
+    /// idle (servers). The thread ends when the volume is dropped. The time
+    /// of the passes differs from volume to volume, so that a node with many
+    /// of them does not do all at once.
     pub fn start_gc_thread(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
-        std::thread::spawn(move || loop {
-            let interval = match weak.upgrade() {
-                Some(v) => v.gc_policy().orphan_scan_interval,
-                None => return,
-            };
-            std::thread::sleep(interval.max(std::time::Duration::from_millis(100)));
-            let Some(v) = weak.upgrade() else { return };
-            let due =
-                v.gc.last_orphan_scan
-                    .lock()
-                    .unwrap()
-                    .is_none_or(|t| t.elapsed() >= interval);
-            if due {
-                let _ = v.sweep_orphans();
-                let _ = v.trim_manifests();
-                let _ = v.compact();
+        let uuid = self.head().manifest.uuid;
+        std::thread::spawn(move || {
+            for turn in 0.. {
+                let interval = match weak.upgrade() {
+                    Some(v) => v.gc_policy().orphan_scan_interval,
+                    None => return,
+                };
+                let part = gc::spread(&uuid, turn);
+                let part = if turn == 0 { part } else { 0.75 + part / 2.0 };
+                let wait = interval.mul_f64(part).max(Duration::from_millis(100));
+                std::thread::sleep(wait);
+                let Some(v) = weak.upgrade() else { return };
+                if v.pass_due(wait) {
+                    v.housekeep();
+                }
             }
         });
     }
@@ -854,8 +1035,7 @@ impl ObjectVolume {
     /// Delete the keys of the head's GC intent (a restarted or new
     /// owner resuming a crashed owner's deletion list).
     fn resume_intent(&self) {
-        let keys = self.last_manifest().gc_intent.keys;
-        self.schedule_deletes(&keys);
+        self.schedule_deletes(&self.head().manifest.gc_intent.keys);
     }
 
     /// Build the manifest that commits `st`. It depends on the time and
@@ -884,24 +1064,26 @@ impl ObjectVolume {
         } else {
             None
         };
+        // In this order: a compaction queues its copies before it drops its
+        // pin, so either the pin or the queue shows them.
+        let walking = *self.gc.self_pin.lock().unwrap();
         let compactions = std::mem::take(&mut *self.gc.compactions.lock().unwrap());
-        let mut unused = Vec::new();
+        // Nothing may fail from here on, or the copies would be forgotten.
         let mut next = manifest_from_state(last, st);
         next.successor = handoff.clone();
+        // A copy of a lower generation is in this manifest: a compaction
+        // that begins later walks `last` or a newer generation.
+        next.copy_from = last.generation.min(walking.unwrap_or(u64::MAX));
+        if *self.gc.search.lock().unwrap() == Search::Settled {
+            next.old_epochs.clear();
+        }
         // Compacted copies replace the object the manifest names,
         // unless the segment died or moved since they were made.
         for c in &compactions {
             let still = next.seg_live.iter().any(|&(s, _)| s == c.segno)
                 && next.segment_key(&self.keys, c.segno).as_deref() == Some(&c.old_key);
             if !still {
-                // A copy queued twice (a compaction that read the
-                // manifest while a commit was applying the same copy)
-                // is the live override now: never delete that.
-                let referenced = next.overrides.iter().any(|o| o.key == c.key)
-                    || next.retired.iter().any(|r| r.key == c.key);
-                if !referenced {
-                    unused.push(c.key.clone());
-                }
+                self.gc.abandoned.lock().unwrap().push(c.key.clone());
                 continue;
             }
             match next.overrides.binary_search_by_key(&c.segno, |o| o.segno) {
@@ -928,15 +1110,30 @@ impl ObjectVolume {
         gc::plan_commit(
             last, &mut next, &self.keys, &policy, now, &confirmed, min_pin,
         );
+        // Our own abandoned uploads. That `next` does not name them is
+        // certain already, but a delete cannot be taken back.
+        let abandoned = self.gc.abandoned.lock().unwrap().clone();
+        let useless = gc::unnamed(&next, &self.keys, abandoned.clone());
+        if !useless.is_empty() {
+            next.gc_intent.keys.extend(useless);
+            next.gc_intent.decided_gen = next.generation;
+        }
         Ok(Pending {
             since: Stamp::now(),
             state: st.clone(),
             manifest: next,
             etag: Mutex::new(None),
-            unused,
+            abandoned,
         })
     }
 }
+
+/// Called between the pin and the look at the head that follows it, for a
+/// test that lets a commit through there.
+#[cfg(not(test))]
+fn compact_hook() {}
+#[cfg(test)]
+use tests::compact_hook;
 
 /// The sink handed to the engine: an [`ObjectVolume`] behind an `Arc`,
 /// so a commit can start background GC work that outlives it.
@@ -1009,6 +1206,11 @@ impl VolumeSink for Sink {
                 .lock()
                 .unwrap()
                 .retain(|k| next.gc_intent.keys.contains(k));
+            me.gc
+                .abandoned
+                .lock()
+                .unwrap()
+                .retain(|k| !p.abandoned.contains(k));
             if last.overrides != next.overrides {
                 me.dev
                     .set_map(crate::segment::SegmentMap::from_manifest(&next));
@@ -1025,15 +1227,6 @@ impl VolumeSink for Sink {
             intent
         };
         me.schedule_deletes(&intent);
-        if !p.unused.is_empty() {
-            // Copies of segments that died or moved: never referenced.
-            let bucket = Arc::clone(&me.bucket);
-            me.gc.spawn(move || {
-                for k in &p.unused {
-                    let _ = bucket.delete(k);
-                }
-            });
-        }
         me.maybe_housekeep();
         Ok(())
     }
@@ -1050,7 +1243,15 @@ impl VolumeSink for Sink {
         if me.gc.last_commit.lock().unwrap().at.elapsed() < policy.idle_commit_interval {
             return false;
         }
-        if deferred_pending || !me.gc.compactions.lock().unwrap().is_empty() {
+        if deferred_pending
+            || !me.gc.compactions.lock().unwrap().is_empty()
+            || !me.gc.abandoned.lock().unwrap().is_empty()
+        {
+            return true;
+        }
+        if *me.gc.search.lock().unwrap() == Search::Settled
+            && !me.head().manifest.old_epochs.is_empty()
+        {
             return true;
         }
         let now = gc::now_secs();
@@ -1066,12 +1267,12 @@ impl VolumeSink for Sink {
         if ripe(Some(0)) == ripe(None) {
             return false;
         }
-        let mut at = me.gc.pins_read_at.lock().unwrap();
-        if at.elapsed() < policy.idle_commit_interval {
+        let read = *me.gc.pins_read_at.lock().unwrap();
+        if read.elapsed() < policy.orphan_scan_interval {
             return false;
         }
-        *at = Instant::now();
-        drop(at);
+        // Also if it fails: not again before the interval is over.
+        *me.gc.pins_read_at.lock().unwrap() = Instant::now();
         me.refresh_min_pin().is_ok_and(ripe)
     }
 }
@@ -1088,24 +1289,17 @@ fn random_uuid() -> io::Result<[u8; 16]> {
     Ok(uuid)
 }
 
-/// The highest epoch any segment directory of the volume was written
-/// under (segments of a create that crashed before its manifest).
-fn highest_segment_epoch(bucket: &dyn Bucket, keys: &VolumeKeys) -> io::Result<u64> {
-    let root = keys.seg_root();
-    let mut max = 0;
-    for key in bucket.list_after(&root, None)? {
-        let Some(rest) = key.get(root.len() + 1..) else {
-            continue;
-        };
-        if let Some(epoch) = rest
-            .split('/')
-            .next()
-            .and_then(|e| u64::from_str_radix(e, 16).ok())
-        {
-            max = max.max(epoch);
+/// The epochs under which the volume has segments or copies (of a create
+/// that crashed before its manifest).
+fn upload_epochs(bucket: &dyn Bucket, keys: &VolumeKeys) -> io::Result<BTreeSet<u64>> {
+    let mut epochs = BTreeSet::new();
+    for dir in [keys.seg_root(), keys.copy_root()] {
+        for key in bucket.list_after(&dir, None)? {
+            let epoch = key[dir.len() + 1..].split('/').next();
+            epochs.extend(epoch.and_then(|e| u64::from_str_radix(e, 16).ok()));
         }
     }
-    Ok(max)
+    Ok(epochs)
 }
 
 /// Create volume `vol_id` under `root`, owned by `node_id`, with room
@@ -1133,8 +1327,17 @@ pub fn create_volume(
     // A create that crashed after uploading segments but before its
     // manifest left them under some epoch; start above it so this
     // create never collides with them.
-    let epoch = highest_segment_epoch(bucket.as_ref(), &keys).map_err(io_err)? + 1;
+    let found = upload_epochs(bucket.as_ref(), &keys).map_err(io_err)?;
+    let epoch = found.last().map_or(1, |e| e + 1);
     genesis.epoch = epoch;
+    genesis.old_epochs = found
+        .iter()
+        .map(|&epoch| OldEpoch {
+            epoch,
+            first_segno: 0,
+            copy_from: 0,
+        })
+        .collect();
     genesis.epoch_ranges[0].epoch = epoch;
     genesis.validate().map_err(FsError::Invalid)?;
     let dev = Arc::new(
@@ -1275,8 +1478,21 @@ mod tests {
     use super::*;
     use crate::MemObjectStore;
     use churnfs_core::engine::ROOT_INO;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     const HOUR: Duration = Duration::from_secs(3600);
+
+    type Hook = Box<dyn FnOnce()>;
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn compact_hook() {
+        if let Some(f) = HOOK.take() {
+            f();
+        }
+    }
 
     /// What `s` would be if the machine had slept for `d` since: only the
     /// wall clock went on.
@@ -1348,5 +1564,57 @@ mod tests {
             let r = change(&mut fs, 9);
             assert_eq!(matches!(r, Err(FsError::Fenced)), asleep, "{r:?}");
         }
+    }
+
+    /// A commit that lands when a compaction has set its pin and not yet
+    /// looked at the head: the compaction walks what it has pinned.
+    #[test]
+    fn a_compaction_walks_the_generation_it_pinned() {
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let (mut fs, v) = create_volume(store, "r", "v", "n", 1 << 20).unwrap();
+        v.set_gc_policy(GcPolicy {
+            orphan_scan_interval: HOUR,
+            compact_live_percent: 50,
+            ..GcPolicy::eager()
+        });
+        let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        fs.write(ino, 0, &[1; 100 * 4096]).unwrap();
+        fs.commit().unwrap();
+        fs.write(ino, 0, &[2; 90 * 4096]).unwrap();
+        for i in 0..5 {
+            change(&mut fs, i).unwrap();
+            v.wait_gc();
+        }
+        let before = v.head().manifest.generation;
+        let fs = Rc::new(RefCell::new(fs));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        // Runs at both looks at the head, and commits at the first.
+        fn look(v: Arc<ObjectVolume>, seen: Rc<RefCell<Vec<u64>>>, f: Hook) {
+            HOOK.set(Some(Box::new(move || {
+                seen.borrow_mut()
+                    .push(v.gc.self_pin.lock().unwrap().unwrap());
+                f();
+            })));
+        }
+        let (v2, seen2, fs2) = (Arc::clone(&v), seen.clone(), fs.clone());
+        look(
+            Arc::clone(&v),
+            seen.clone(),
+            Box::new(move || {
+                change(&mut fs2.borrow_mut(), 9).unwrap();
+                look(v2, seen2, Box::new(|| ()));
+            }),
+        );
+        assert!(v.compact().unwrap() > 0);
+        assert_eq!(*seen.borrow(), [before, before + 1]);
+        assert_eq!(*v.gc.self_pin.lock().unwrap(), None);
+        for c in v.gc.compactions.lock().unwrap().iter() {
+            assert_eq!(v.keys.parse_copy(&c.key).unwrap().gen, before + 1);
+        }
+        fs.borrow_mut().commit().unwrap();
+        let m = v.last_manifest();
+        assert!(!m.overrides.is_empty());
+        assert_eq!(m.copy_from, before + 1);
+        fs.borrow().check().unwrap();
     }
 }

@@ -4,6 +4,12 @@
 //! ```text
 //! <root>/vol/<vol-id>/manifest/<gen:020>             write-once; the commit point
 //! <root>/vol/<vol-id>/seg/<epoch:08x>/<segno:016x>   write-once; segment of 4 KiB blocks
+//! <root>/vol/<vol-id>/copy/<epoch:08x>/<gen:016x>-<segno:016x>-<n:08x>
+//!                                                    write-once; compacted copy of a segment
+//! <root>/vol/<vol-id>/page/<epoch:08x>/<gen:016x>-<n:08x>
+//!                                                    reserved: page of the segment table
+//! <root>/vol/<vol-id>/pack/<epoch:08x>/<gen:016x>-<n:08x>
+//!                                                    reserved: several segments in one object
 //! <root>/vol/<vol-id>/pins/<node-id>                 reader pin
 //! <root>/cluster/ns/<gen:020>                        write-once; namespace map
 //! <root>/cluster/ctl/<gen:020>                       write-once; controller log
@@ -12,6 +18,13 @@
 //!
 //! Numbers are zero-padded so lexicographic order (the order S3 lists
 //! in) equals numeric order.
+//!
+//! Every kind of data object has its own directory per epoch and sorts by
+//! what a commit moves forward: segments by number, the others by `gen`,
+//! the generation they were made from. So what an owner uploaded and never
+//! committed is at the end of each directory. `n` counts up while a volume
+//! is open, and every open has its own epoch: no name is used twice, and a
+//! late delete cannot hit a newer object.
 
 use std::io;
 
@@ -74,6 +87,29 @@ pub fn parse_gen_name(name: &str) -> Option<u64> {
     }
 }
 
+/// Directories of the data objects of a volume.
+pub const SEG_DIR: &str = "seg";
+pub const COPY_DIR: &str = "copy";
+/// Not used yet, see the layout above.
+pub const PAGE_DIR: &str = "page";
+pub const PACK_DIR: &str = "pack";
+
+/// What the key of a compacted copy says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyKey {
+    pub epoch: u64,
+    /// The generation the compaction walked.
+    pub gen: u64,
+    pub segno: u64,
+    pub n: u32,
+}
+
+/// A number written with exactly `len` hex digits.
+fn parse_hex(s: &str, len: usize) -> Option<u64> {
+    let digits = s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+    digits.then(|| u64::from_str_radix(s, 16).ok()).flatten()
+}
+
 /// Keys of one volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeKeys {
@@ -105,32 +141,50 @@ impl VolumeKeys {
 
     /// Directory of all segments.
     pub fn seg_root(&self) -> String {
-        format!("{}/seg", self.base)
+        format!("{}/{SEG_DIR}", self.base)
     }
 
     /// Directory of the segments written under one ownership epoch.
     pub fn seg_dir(&self, epoch: u64) -> String {
-        format!("{}/seg/{epoch:08x}", self.base)
+        format!("{}/{SEG_DIR}/{epoch:08x}", self.base)
     }
 
     pub fn segment(&self, epoch: u64, segno: u64) -> String {
-        format!("{}/seg/{epoch:08x}/{segno:016x}", self.base)
+        format!("{}/{SEG_DIR}/{epoch:08x}/{segno:016x}", self.base)
     }
 
-    /// A compacted copy of segment `segno`, written by the owner of
-    /// `epoch` from generation `gen`.
-    pub fn compacted(&self, epoch: u64, segno: u64, gen: u64) -> String {
-        format!("{}/seg/{epoch:08x}/{segno:016x}.c{gen:016x}", self.base)
+    /// Directory of all compacted copies.
+    pub fn copy_root(&self) -> String {
+        format!("{}/{COPY_DIR}", self.base)
     }
 
-    /// `(epoch, segno, gen)` of a compacted-segment key of this volume.
-    pub fn parse_compacted(&self, key: &str) -> Option<(u64, u64, u64)> {
-        let (seg, gen) = key.rsplit_once(".c")?;
-        let (epoch, segno) = self.parse_segment(seg)?;
-        if gen.len() != 16 {
-            return None;
-        }
-        Some((epoch, segno, u64::from_str_radix(gen, 16).ok()?))
+    /// Directory of the compacted copies written under one epoch.
+    pub fn copy_dir(&self, epoch: u64) -> String {
+        format!("{}/{COPY_DIR}/{epoch:08x}", self.base)
+    }
+
+    /// The `n`th compacted copy that the owner of `epoch` writes, of
+    /// segment `segno`, from generation `gen`.
+    pub fn copy(&self, epoch: u64, gen: u64, segno: u64, n: u32) -> String {
+        format!(
+            "{}/{COPY_DIR}/{epoch:08x}/{gen:016x}-{segno:016x}-{n:08x}",
+            self.base
+        )
+    }
+
+    /// The parts of a compacted copy's key, or `None` for anything else.
+    pub fn parse_copy(&self, key: &str) -> Option<CopyKey> {
+        let rest = key.strip_prefix(&self.copy_root())?.strip_prefix('/')?;
+        let (epoch, name) = rest.split_once('/')?;
+        let mut parts = name.split('-');
+        let mut next = |len| parse_hex(parts.next()?, len);
+        let (gen, segno, n) = (next(16)?, next(16)?, next(8)?);
+        parts.next().is_none().then_some(CopyKey {
+            epoch: parse_hex(epoch, 8)?,
+            gen,
+            segno,
+            n: n as u32,
+        })
     }
 
     /// `(epoch, segno)` of a segment key of this volume, or `None` for
@@ -138,13 +192,7 @@ impl VolumeKeys {
     pub fn parse_segment(&self, key: &str) -> Option<(u64, u64)> {
         let rest = key.strip_prefix(&self.seg_root())?.strip_prefix('/')?;
         let (epoch, segno) = rest.split_once('/')?;
-        if epoch.len() != 8 || segno.len() != 16 {
-            return None;
-        }
-        Some((
-            u64::from_str_radix(epoch, 16).ok()?,
-            u64::from_str_radix(segno, 16).ok()?,
-        ))
+        Some((parse_hex(epoch, 8)?, parse_hex(segno, 16)?))
     }
 
     pub fn pins_dir(&self) -> String {
@@ -217,6 +265,42 @@ mod tests {
         );
         let bare = VolumeKeys::new("", "v").unwrap();
         assert_eq!(bare.manifest(0), "vol/v/manifest/00000000000000000000");
+    }
+
+    #[test]
+    fn copies_sort_by_generation() {
+        let k = VolumeKeys::new("r", "v").unwrap();
+        let key = k.copy(2, 0x1f, 7, 3);
+        assert_eq!(
+            key,
+            "r/vol/v/copy/00000002/000000000000001f-0000000000000007-00000003"
+        );
+        let parts = CopyKey {
+            epoch: 2,
+            gen: 0x1f,
+            segno: 7,
+            n: 3,
+        };
+        assert_eq!(k.parse_copy(&key), Some(parts));
+        assert!(key < k.copy(2, 0x20, 0, 0));
+        // The start of a listing from a generation on.
+        assert!(format!("{}/{:016x}", k.copy_dir(2), 0x1f) < k.copy(2, 0x1f, 0, 0));
+        assert!(format!("{}/{:016x}", k.copy_dir(2), 0x1f) > k.copy(2, 0x1e, u64::MAX, u32::MAX));
+
+        assert_eq!(k.parse_segment(&k.segment(2, 7)), Some((2, 7)));
+        assert_eq!(k.parse_segment(&key), None);
+        assert_eq!(k.parse_copy(&k.segment(2, 7)), None);
+        let other = VolumeKeys::new("r", "w").unwrap();
+        assert_eq!(k.parse_copy(&other.copy(2, 0x1f, 7, 3)), None);
+        for bad in [
+            format!("{key}-00000001"),
+            format!("{key}0"),
+            key.replace("-00000003", ""),
+            key.replace("00000003", "+0000003"),
+            key.replace("copy/00000002", "copy/2"),
+        ] {
+            assert_eq!(k.parse_copy(&bad), None, "{bad}");
+        }
     }
 
     #[test]
