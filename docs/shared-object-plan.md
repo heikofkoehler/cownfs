@@ -170,7 +170,8 @@ granularity expected now, to be refined when we get there.
     wait; `--heartbeat-ms`, `--stale-ms`, `--stale-margin-ms` (defaults
     2 s, 10 s, 5 s). Reader pins still expire by time.
   - 3b done as `ObjectVolume::begin_handoff`. `POST /handoff?to=<node>`
-    on the admin port (`--admin-addr`, default metrics port) stops
+    on the admin port (`--admin-addr`, default 127.0.0.1 and the NFS
+    port + 1000) stops
     serving, and the next commit names the successor in the manifest;
     the owner then beats `stopped` and exits 0. The named successor
     takes over without waiting (`Free::Successor`); any other node

@@ -89,6 +89,23 @@ encrypted tunnel, a malicious client can still claim any UID. Encryption
 protects against eavesdropping and tampering, not against malicious
 clients.
 
+### Admin port
+
+Metrics, health and the `/move` and `/handoff` endpoints are plain HTTP on
+127.0.0.1, on the NFS port + 1000. `--admin-addr` changes the address.
+
+- **GET** (`/metrics`, `/status`, `/healthz`) never needs a token.
+- **POST** moves volumes. Without `--admin-token-file` it is answered only if
+  the port is bound to a loopback address; on any other address, 0.0.0.0
+  included, it gets 403, also for a caller on the same machine. With a token
+  file every POST needs `Authorization: Bearer <token>`, on loopback too.
+- The token travels in clear text: use a private network or a tunnel.
+- Without a token, every local user can move volumes, and so can a web page
+  open in a browser on that machine. Set a token on shared machines.
+- The token file is read once at the start. Its mode is not checked, because
+  container secrets are often world-readable; 0600 is recommended.
+- `--state-log-addr` and the `cownfs-ds` port have no authentication.
+
 ## 3. No ACLs, No Delegations
 
 ### NFSv4 ACLs (RFC 7530 §5.11)

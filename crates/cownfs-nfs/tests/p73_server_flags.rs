@@ -71,6 +71,8 @@ fn cluster_reports_every_unsupported_flag() {
 
 #[test]
 fn cluster_accepts_its_flags() {
+    let token = std::env::temp_dir().join(format!("p73-{}.token", std::process::id()));
+    std::fs::write(&token, "s3cret\n").unwrap();
     #[rustfmt::skip]
     let args = [
         "--cluster",
@@ -84,10 +86,12 @@ fn cluster_accepts_its_flags() {
         "--grace-period-secs", "0",
         "--txg-interval-ms", "50",
         "--admin-addr", "127.0.0.1:0",
+        "--admin-token-file", token.to_str().unwrap(),
         URI,
         "127.0.0.1:0",
     ];
     let (code, err) = server(&args);
+    let _ = std::fs::remove_file(&token);
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("AWS_ACCESS_KEY_ID"), "{err}");
 }
