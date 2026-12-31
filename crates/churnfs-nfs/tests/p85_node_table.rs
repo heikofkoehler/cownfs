@@ -1,6 +1,7 @@
 //! The table of nodes and the look-up of an owner when a client asks: what
 //! clients see while the table or a remembered owner is out of date, while
-//! the store or the name service hangs, which address they get, and that a takeover does not hold up a node's rounds.
+//! the store or the name service hangs, which address they get, and that a
+//! takeover does not hold up a node's rounds.
 //!
 //! In-process nodes on one memory store; the test drives their rounds. Every
 //! node has its own way to the store ([`Gate`]).

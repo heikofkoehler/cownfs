@@ -137,7 +137,8 @@ The table names nodes, not addresses. The node that refers a client looks up
 the owner's name itself and never its own, because a machine's own name often
 leads to an address that only it can reach, such as 127.0.1.1. So the name of
 every node must resolve on every other node to an address that clients reach.
-A node uses an address for up to 60 s, and looks it up again at once when the
+A node looks an address up again when it is asked for and older than 60 s, and
+uses the old one until the answer is there. It looks it up at once when the
 owner has started again.
 
 Every filehandle carries the id of its volume, so any running node can refer a
