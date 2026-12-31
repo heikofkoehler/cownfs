@@ -11,29 +11,32 @@ use std::env;
 use std::path::Path;
 
 use churnfs_core::engine::Fs;
+use churnfs_nfs::cli;
+
+const USAGE: &str = "usage:
+  churnfs-snapshot create <image> <name>
+  churnfs-snapshot list <image>
+  churnfs-snapshot delete <image> <id>
+  churnfs-snapshot info <image> <id>";
 
 fn usage() -> ! {
-    eprintln!("usage:");
-    eprintln!("  churnfs-snapshot create <image> <name>");
-    eprintln!("  churnfs-snapshot list <image>");
-    eprintln!("  churnfs-snapshot delete <image> <id>");
-    eprintln!("  churnfs-snapshot info <image> <id>");
+    eprintln!("{USAGE}");
     std::process::exit(1);
 }
 
 fn do_create(image: &Path, name: &str) -> Result<(), String> {
-    let mut fs = Fs::open(image).map_err(|e| format!("open: {e:?}"))?;
+    let mut fs = Fs::open(image).map_err(|e| format!("open: {e}"))?;
     let id = fs
         .snapshot_create(name.as_bytes())
-        .map_err(|e| format!("create: {e:?}"))?;
-    fs.commit().map_err(|e| format!("commit: {e:?}"))?;
+        .map_err(|e| format!("create: {e}"))?;
+    fs.commit().map_err(|e| format!("commit: {e}"))?;
     println!("Snapshot '{name}' created with id {id}");
     Ok(())
 }
 
 fn do_list(image: &Path) -> Result<(), String> {
-    let fs = Fs::open(image).map_err(|e| format!("open: {e:?}"))?;
-    let snaps = fs.snapshot_list().map_err(|e| format!("list: {e:?}"))?;
+    let fs = Fs::open(image).map_err(|e| format!("open: {e}"))?;
+    let snaps = fs.snapshot_list().map_err(|e| format!("list: {e}"))?;
     if snaps.is_empty() {
         println!("No snapshots.");
     } else {
@@ -47,17 +50,16 @@ fn do_list(image: &Path) -> Result<(), String> {
 }
 
 fn do_delete(image: &Path, id: u64) -> Result<(), String> {
-    let mut fs = Fs::open(image).map_err(|e| format!("open: {e:?}"))?;
-    fs.snapshot_delete(id)
-        .map_err(|e| format!("delete: {e:?}"))?;
-    fs.commit().map_err(|e| format!("commit: {e:?}"))?;
+    let mut fs = Fs::open(image).map_err(|e| format!("open: {e}"))?;
+    fs.snapshot_delete(id).map_err(|e| format!("delete: {e}"))?;
+    fs.commit().map_err(|e| format!("commit: {e}"))?;
     println!("Snapshot {id} deleted.");
     Ok(())
 }
 
 fn do_info(image: &Path, id: u64) -> Result<(), String> {
-    let fs = Fs::open(image).map_err(|e| format!("open: {e:?}"))?;
-    let snaps = fs.snapshot_list().map_err(|e| format!("list: {e:?}"))?;
+    let fs = Fs::open(image).map_err(|e| format!("open: {e}"))?;
+    let snaps = fs.snapshot_list().map_err(|e| format!("list: {e}"))?;
     for (sid, name) in snaps {
         if sid == id {
             let name_str = String::from_utf8_lossy(&name);
@@ -72,6 +74,11 @@ fn do_info(image: &Path, id: u64) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    cli::help(args.get(1..2).unwrap_or_default(), USAGE);
+    // A name may start with '-'.
+    let named = args.get(1).is_some_and(|a| a == "create");
+    let checked = if named { 3 } else { args.len() };
+    cli::no_flags(&args[1..args.len().min(checked)], USAGE);
     if args.len() < 3 {
         usage();
     }

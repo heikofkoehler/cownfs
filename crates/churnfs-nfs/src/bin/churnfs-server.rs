@@ -13,6 +13,7 @@
 use std::env;
 
 use churnfs_core::engine::Fs;
+use churnfs_nfs::cli;
 use churnfs_nfs::exports::ExportRule;
 use churnfs_nfs::server;
 use churnfs_nfs::throttle::{Throttle, ThrottleConfig};
@@ -52,12 +53,15 @@ const LIMIT_FLAGS: &[&str] = &[
     "--segment-cache-mib",
 ];
 
+const USAGE: &str = "usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]
+limits: 0 means none, the default except for --max-connections (4096). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address
+--segment-cache-mib: memory for cached segments of all object volumes together (default 512; 0 keeps none)";
+
 fn main() {
     let args: Vec<String> = env::args().collect();
+    cli::help(&args[1..], USAGE);
     if args.len() < 2 {
-        eprintln!("usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
-        eprintln!("limits: 0 means none, the default except for --max-connections (4096). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address");
-        eprintln!("--segment-cache-mib: memory for cached segments of all object volumes together (default 512; 0 keeps none)");
+        eprintln!("{USAGE}");
         std::process::exit(1);
     }
     let read_only = args.iter().any(|a| a == "--read-only");
@@ -333,7 +337,7 @@ fn main() {
     // mode must not ignore a flag it does not use.
     let mut bad_flags: Vec<String> = positional
         .iter()
-        .filter(|a| a.starts_with("--"))
+        .filter(|a| a.starts_with('-'))
         .map(|a| format!("unknown flag {a}"))
         .collect();
     if bad_flags.is_empty() && cluster {
@@ -351,6 +355,7 @@ fn main() {
         for e in &bad_flags {
             eprintln!("error: {e}");
         }
+        eprintln!("churnfs-server --help lists the flags");
         std::process::exit(2);
     }
     let admin_token = args.iter().any(|a| a == "--admin-token-file").then(|| {
@@ -900,11 +905,19 @@ fn exit_on_half_applied(shared: &server::Shared) {
 /// This node's id when `--node-id` is not given: the hostname, or "churnfs"
 /// on a host without one.
 fn default_node() -> String {
-    std::fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok())
+    node_name(
+        std::fs::read_to_string("/etc/hostname").ok(),
+        std::env::var("HOSTNAME").ok(),
+    )
+}
+
+/// The name in /etc/hostname, else the one in $HOSTNAME.
+fn node_name(file: Option<String>, env: Option<String>) -> String {
+    [file, env]
+        .into_iter()
+        .flatten()
+        .map(|name| name.trim().to_string())
+        .find(|name| !name.is_empty())
         .unwrap_or_else(|| "churnfs".to_string())
 }
 
@@ -1214,12 +1227,20 @@ fn run_cluster(a: &ClusterArgs) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{admin_addr, default_node, is_ipv6, parse_exports, parse_limits};
+    use super::{admin_addr, default_node, is_ipv6, node_name, parse_exports, parse_limits};
 
     /// Also on a host without a name.
     #[test]
     fn default_node_id_is_a_valid_id() {
         churnfs_object::keys::validate_id("node id", &default_node()).unwrap();
+        let name = |file: Option<&str>, env: Option<&str>| {
+            node_name(file.map(str::to_string), env.map(str::to_string))
+        };
+        assert_eq!(name(Some("a\n"), Some("b")), "a");
+        assert_eq!(name(None, Some(" b\n")), "b");
+        assert_eq!(name(Some("\n"), Some("b")), "b");
+        assert_eq!(name(Some(""), Some("")), "churnfs");
+        assert_eq!(name(None, None), "churnfs");
     }
 
     #[test]

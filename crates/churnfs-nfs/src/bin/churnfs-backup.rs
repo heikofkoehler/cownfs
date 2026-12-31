@@ -19,20 +19,23 @@ use std::path::Path;
 use churnfs_core::block::{BlockDevice, FileDevice};
 use churnfs_core::checksum::checksum32;
 use churnfs_core::engine::Fs;
+use churnfs_nfs::cli;
 
 const MAGIC: u64 = 0x434855524e424b50; // "CHURNBKP"
 const VERSION: u32 = 1;
 const INC_VERSION: u32 = 3;
 const BLOCK_SIZE: usize = 4096;
 
+const USAGE: &str = "usage:
+  churnfs-backup create <image> <backup-file>
+  churnfs-backup create-inc <image> <snap> <backup-file>
+  churnfs-backup restore <backup-file> <image>
+  churnfs-backup restore-inc <image> <backup-file>
+  churnfs-backup verify <backup-file>
+  churnfs-backup list <backup-file>";
+
 fn usage() -> ! {
-    eprintln!("usage:");
-    eprintln!("  churnfs-backup create <image> <backup-file>");
-    eprintln!("  churnfs-backup create-inc <image> <snap> <backup-file>");
-    eprintln!("  churnfs-backup restore <backup-file> <image>");
-    eprintln!("  churnfs-backup restore-inc <image> <backup-file>");
-    eprintln!("  churnfs-backup verify <backup-file>");
-    eprintln!("  churnfs-backup list <backup-file>");
+    eprintln!("{USAGE}");
     std::process::exit(1);
 }
 
@@ -567,6 +570,13 @@ fn do_restore_inc(image: &Path, backup: &Path) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    cli::help(args.get(1..2).unwrap_or_default(), USAGE);
+    // The snapshot is given by its name, which may start with '-'.
+    let mut paths = args[1..].to_vec();
+    if paths.len() > 2 && paths[0] == "create-inc" {
+        paths.remove(2);
+    }
+    cli::no_flags(&paths, USAGE);
     if args.len() < 2 {
         usage();
     }

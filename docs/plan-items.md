@@ -272,6 +272,12 @@ Examine first: a range delete in the B-tree. It drops whole inner nodes and copi
 
 Also here, all on a full volume: setxattr empties the file of stored attributes before it writes the new content, and loses them all if that does not fit. A symlink whose target does not fit leaves an empty symlink. Creates use up the reserve that is kept for truncates and deletes. They leave enough for an rmdir, so a disk full of names can be emptied, but a truncate or the delete of a large file can need more. With snapshots a full disk can still get stuck for good: unlink and setattr go down to a single free block, and from 28 snapshots on, deleting one needs more (reproduced with 41 snapshots on an image, and with 61 also on a volume). With fewer, by reading the code: one more snapshot and a chmod take the last block too. So unlink, setattr and creating a snapshot must refuse before they take what a snapshot delete needs, about two nodes per level of the snapshot tree. churnfs-mkfs accepts volumes from 64 KiB, but below 148 KiB they take no data; raise the smallest size. Tests: each operation with 0 to 30 free blocks and with files of 1 to 100,000 extents, on an image and on a volume, without a snapshot, with one, with a few and with 40 or more; check() learns to find inodes without a name.
 
+### 3.32 Image tools refuse what they cannot use (S)
+
+Correctness. `churnfs-replicate receive` overwrites any file of the right size, and a new image is lost if its first superblock slot is damaged before the first commit.
+
+nfs/bin/*, mkfs, fsck, bench, core/superblock.rs, core/engine/{mod,commit}.rs. A receiver takes changes only for a copy of the same primary, and nothing at all for a file that is no image. mkfs writes the bitmap and its checksums for both slots. An image of another format version is reported as such, and a slot whose bitmap checksums have lost their tag counts as damaged. Every program has `--help` and refuses arguments it does not know before it touches a file. The faults of `churnfs-replicate` that lose data ([scaleout.md](scaleout.md#known-faults)) stay.
+
 ## M4. Client state is right, and a volume is open only while it is used
 
 ### 4.1 Correct errors for unknown operations (S)

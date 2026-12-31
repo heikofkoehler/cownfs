@@ -22,6 +22,9 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
 use churnfs_core::BLOCK_SIZE;
+use churnfs_nfs::cli;
+
+const USAGE: &str = "usage: churnfs-ds <store-file> [listen-addr]";
 
 const MAGIC: u32 = 0x4453_3031;
 const VERSION: u32 = 1;
@@ -167,8 +170,10 @@ fn handle_client(mut s: TcpStream, store: Arc<Mutex<Store>>) -> std::io::Result<
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    cli::help(&args[1..], USAGE);
+    cli::no_flags(&args[1..], USAGE);
     if args.len() < 2 {
-        eprintln!("usage: churnfs-ds <store-file> [listen-addr]");
+        eprintln!("{USAGE}");
         std::process::exit(1);
     }
     let addr = args

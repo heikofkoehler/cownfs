@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use churnfs_core::engine::Fs;
+use churnfs_core::engine::{Fs, FsError};
 use churnfs_object::VolumeUri;
 
 fn parse_size(s: &str) -> Result<u64, String> {
@@ -28,8 +28,16 @@ fn hex_uuid(uuid: &[u8; 16]) -> String {
     uuid.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+const USAGE: &str =
+    "usage: churnfs-mkfs [--size 1G] IMAGE|s3://BUCKET/[ROOT/]VOLUME [--junction NAME] \
+     [--split-from VOLUME --path DIR]";
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return;
+    }
     let mut size = 1024u64.pow(3); // default 1 GiB
     let mut image: Option<String> = None;
     let mut junction: Option<String> = None;
@@ -75,15 +83,16 @@ fn main() {
                     split_from = Some(v);
                 }
             }
+            other if other.starts_with('-') => {
+                eprintln!("unknown argument: {other}\n{USAGE}");
+                std::process::exit(2);
+            }
             other => image = Some(other.to_string()),
         }
         i += 1;
     }
     let image = image.unwrap_or_else(|| {
-        eprintln!(
-            "usage: churnfs-mkfs [--size 1G] IMAGE|s3://BUCKET/[ROOT/]VOLUME [--junction NAME] \\
-             [--split-from VOLUME --path DIR]"
-        );
+        eprintln!("{USAGE}");
         std::process::exit(2);
     });
 
@@ -126,6 +135,12 @@ fn main() {
         ),
         Err(e) => {
             eprintln!("format {image}: {e}");
+            // Neither was there before, unless another program makes the
+            // same image right now.
+            if !matches!(e, FsError::Locked(_)) {
+                let _ = std::fs::remove_file(&image);
+                let _ = std::fs::remove_file(format!("{image}.lock"));
+            }
             std::process::exit(1);
         }
     }

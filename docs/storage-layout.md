@@ -234,7 +234,8 @@ Freed blocks may be used again only two commits later, so that the older slot
 stays usable. Until then their numbers wait in a list. The list is stored in the
 unused end of the last bitmap block, as far as there is room; blocks that do not
 fit are marked free in the bitmap on disk, but not in memory. Checksum blocks
-start with the tag `cowbmcrc`, then one checksum (4 bytes) per bitmap block.
+start with the tag `cowbmcrc`, then one checksum (4 bytes) per bitmap block. If the
+tag or a checksum is wrong, the image is opened from the other slot.
 
 ### Lease
 
