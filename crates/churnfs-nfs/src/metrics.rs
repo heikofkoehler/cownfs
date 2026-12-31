@@ -2,6 +2,8 @@
 //!
 //! Exposed via a Prometheus-compatible text endpoint.
 
+use crate::server::ConnStats;
+use crate::throttle::Throttle;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -41,7 +43,7 @@ impl Metrics {
     }
 
     /// Render as Prometheus text format.
-    pub fn render(&self) -> String {
+    pub fn render(&self, connections: &ConnStats, throttle: &Throttle) -> String {
         let ops = self.ops.lock().unwrap();
         let mut out = String::new();
         out.push_str("# HELP churnfs_op_total Total NFS operations\n");
@@ -64,6 +66,22 @@ impl Metrics {
             out.push_str(&format!(
                 "churnfs_uptime_seconds {}\n",
                 start.elapsed().as_secs()
+            ));
+        }
+        out.push_str("# HELP churnfs_connections Open NFS connections\n");
+        out.push_str("# TYPE churnfs_connections gauge\n");
+        out.push_str(&format!("churnfs_connections {}\n", connections.active()));
+        out.push_str("# HELP churnfs_connections_refused_total NFS connections closed at once, over the limit or without a thread\n");
+        out.push_str("# TYPE churnfs_connections_refused_total counter\n");
+        out.push_str(&format!(
+            "churnfs_connections_refused_total {}\n",
+            connections.refused()
+        ));
+        out.push_str("# HELP churnfs_throttled_total Requests a rate or writer limit refused\n");
+        out.push_str("# TYPE churnfs_throttled_total counter\n");
+        for (limit, n) in throttle.throttled() {
+            out.push_str(&format!(
+                "churnfs_throttled_total{{limit=\"{limit}\"}} {n}\n"
             ));
         }
         out

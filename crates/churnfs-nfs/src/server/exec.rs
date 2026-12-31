@@ -1,17 +1,19 @@
 //! Runs a COMPOUND: dispatch of its operations, sessions and client IDs.
 
+use std::sync::Arc;
+
 use churnfs_core::engine::ROOT_INO;
 
 use super::conn::op_name;
 use super::{lock_recover, Fh, Session};
 use crate::nfs4::{
     Compound, FileHandle, Op, OpResult, SnapFileHandle, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT,
-    NFS4ERR_DELAY, NFS4ERR_EXPIRED, NFS4ERR_NOFILEHANDLE, NFS4ERR_OP_ILLEGAL, NFS4ERR_RESOURCE,
-    NFS4ERR_RESTOREFH, NFS4ERR_ROFS, NFS4ERR_SEQ_FALSE_RETRY, NFS4ERR_SEQ_MISORDERED,
-    NFS4ERR_STALE_CLIENTID, NFS4_OK, OPEN4_CREATE, OP_COMMIT, OP_CREATE, OP_CREATE_SESSION,
-    OP_DESTROY_CLIENTID, OP_DESTROY_SESSION, OP_EXCHANGE_ID, OP_GETFH, OP_ILLEGAL, OP_LINK,
-    OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_PUTROOTFH, OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH,
-    OP_SAVEFH, OP_SEQUENCE, OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE,
+    NFS4ERR_DELAY, NFS4ERR_EXPIRED, NFS4ERR_NOFILEHANDLE, NFS4ERR_OP_ILLEGAL, NFS4ERR_RESTOREFH,
+    NFS4ERR_ROFS, NFS4ERR_SEQ_FALSE_RETRY, NFS4ERR_SEQ_MISORDERED, NFS4ERR_STALE_CLIENTID, NFS4_OK,
+    OPEN4_CREATE, OP_COMMIT, OP_CREATE, OP_CREATE_SESSION, OP_DESTROY_CLIENTID, OP_DESTROY_SESSION,
+    OP_EXCHANGE_ID, OP_GETFH, OP_ILLEGAL, OP_LINK, OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_PUTROOTFH,
+    OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH, OP_SAVEFH, OP_SEQUENCE, OP_SETCLIENTID,
+    OP_SETCLIENTID_CONFIRM, OP_WRITE,
 };
 use crate::state::{OPEN4_SHARE_ACCESS_WRITE, OPEN4_SHARE_DENY_READ};
 use crate::xdr::Writer;
@@ -21,6 +23,7 @@ impl Session {
         // Current and saved filehandles are per-COMPOUND (RFC 7530 §2.6):
         // each COMPOUND starts with no cfh/sfh. Clients must PUTFH first.
         self.reset_fhs();
+        self.refused = false;
         let out = self.run_ops(compound);
         // An idle connection keeps no volume open.
         self.reset_fhs();
@@ -58,24 +61,35 @@ impl Session {
         out
     }
 
-    /// Per-client op rate limit, charged once per COMPOUND before any op
+    /// Limits per client address, charged once per COMPOUND before any op
     /// runs. When throttled, the reply is NFS4ERR_DELAY on the first op, so
     /// nothing in the compound has taken effect and the client's retry is
-    /// safe (RFC 7530 §15.1.1.3).
+    /// safe (RFC 7530 §15.1.1.3). Refusing a later op would not be: the
+    /// client would repeat a REMOVE or an OPEN that already ran.
+    /// RENEW alone always passes: the Linux client takes any error on it,
+    /// DELAY too, for a lost lease and starts to recover its state.
     /// Also DELAY while the volume's ownership is unconfirmed: nothing
     /// may be answered from state that another owner may have replaced. In a
     /// cluster `ns_exec` asks this per operation, because the namespace root
     /// needs no volume.
-    fn throttle_compound(&self, compound: &Compound) -> Option<OpResult> {
-        let n = compound.ops.len();
+    fn throttle_compound(&mut self, compound: &Compound) -> Option<OpResult> {
+        let first = compound.ops.first()?.number();
         let gated = || self.shared.slots.only().is_some_and(|s| !s.serving());
-        if n > 0 && self.shared.cluster.is_none() && gated() {
-            return Some(OpResult::err(compound.ops[0].number(), NFS4ERR_DELAY));
+        if !(self.shared.cluster.is_none() && gated()) {
+            if compound.ops.iter().all(|op| matches!(op, Op::Renew { .. })) {
+                return None;
+            }
+            let written = |op: &Op| match op {
+                Op::Write { data, .. } => data.len() as u64,
+                _ => 0,
+            };
+            let bytes = compound.ops.iter().map(written).sum();
+            if self.shared.throttle.admit(self.client_ip, bytes).is_ok() {
+                return None;
+            }
         }
-        if n == 0 || self.shared.throttle.check_client_ops(&self.client_addr, n) {
-            return None;
-        }
-        Some(OpResult::err(compound.ops[0].number(), NFS4ERR_DELAY))
+        self.refused = true;
+        Some(OpResult::err(first, NFS4ERR_DELAY))
     }
 
     /// Execute a compound whose first op is SEQUENCE, with replay protection.
@@ -353,23 +367,10 @@ impl Session {
                     Ok(ino) => self.key(ino),
                     Err(r) => return r,
                 };
-                if !self
-                    .shared
-                    .throttle
-                    .check_client_bytes(&self.client_addr, data.len() as u64)
-                {
+                let throttle = Arc::clone(&self.shared.throttle);
+                let Ok(_writer) = throttle.admit_file(file, data.len() as u64) else {
                     return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
-                }
-                if !self
-                    .shared
-                    .throttle
-                    .check_file_bytes(file, data.len() as u64)
-                {
-                    return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
-                }
-                if !self.shared.throttle.acquire_writer(file) {
-                    return OpResult::err(OP_WRITE, NFS4ERR_RESOURCE);
-                }
+                };
                 // P9: dirty-data backpressure — if uncommitted dirty bytes
                 // exceed the threshold, tell the client to retry later
                 // instead of growing memory without bound.
@@ -378,12 +379,9 @@ impl Session {
                     fs.dirty_bytes() > fs.dirty_backpressure_threshold()
                 };
                 if over_pressure {
-                    self.shared.throttle.release_writer(file);
                     return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
                 }
-                let res = self.op_write(*offset, *stable, data);
-                self.shared.throttle.release_writer(file);
-                res
+                self.op_write(*offset, *stable, data)
             }
             Op::Commit { offset, count } => {
                 if !self.writable() {

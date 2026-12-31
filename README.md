@@ -204,7 +204,7 @@ at `/NAME` in the shared root.
   the two volumes share no segments.
 - **Flags**: a cluster node refuses flags it does not support, such as
   `--snapshot-policy`, `--quota` and `--max-clients`, and exits with status 2.
-  Give every node the same `--export` rules.
+  Give every node the same `--export` rules and limits.
 
 ```sh
 churnfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a
@@ -407,6 +407,16 @@ churnfs-server --referrals /etc/churnfs/referrals.conf /data/namespace.img 0.0.0
 
 # Scheduled snapshots: 24 hourly, 7 daily, 4 weekly; browse at .snapshots/
 churnfs-server --snapshot-policy hourly:24,daily:7,weekly:4 /data/churn.img 0.0.0.0:2049
+
+# Limits: 500 requests (COMPOUNDs) and 200 written MiB per second for each client
+# address, 100 written MiB per second and 8 writers for each file. 0 means no
+# limit and is the default. A client over a limit is told to try again later.
+# At most 4096 connections are served unless --max-connections says otherwise.
+# Each needs an open file, and 256 more are kept for the store: the server raises
+# its limit (ulimit -n) as far as it may, and serves fewer if that is not enough
+churnfs-server --client-ops-per-sec 500 --client-mib-per-sec 200 \
+    --file-mib-per-sec 100 --file-max-writers 8 --max-connections 10000 \
+    /data/churn.img 0.0.0.0:2049
 
 # Metrics and health: 127.0.0.1, NFS port + 1000. To read them from another
 # machine, start the server with --admin-addr, e.g. 0.0.0.0:3049
