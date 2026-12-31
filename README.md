@@ -473,4 +473,6 @@ Release build on a virtual disk, file backend
 
 ## License
 
-[MIT](LICENSE)
+[Apache License 2.0](LICENSE)
+
+Copyright 2026 Heiko Koehler
