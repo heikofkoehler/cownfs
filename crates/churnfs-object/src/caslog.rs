@@ -269,7 +269,7 @@ impl Default for Retention {
 #[derive(Debug, Clone)]
 struct Seen {
     gen: u64,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     at: Instant,
     wall: SystemTime,
 }
@@ -322,8 +322,9 @@ impl LogTail {
         }
     }
 
-    /// The newest entry, or `None` if the log is empty.
-    pub fn head(&self) -> io::Result<Option<(u64, Vec<u8>)>> {
+    /// The newest entry, or `None` if the log is empty. As long as it is the
+    /// same, so is the `Arc`.
+    pub fn head(&self) -> io::Result<Option<(u64, Arc<Vec<u8>>)>> {
         Ok(self.newest()?.map(|s| (s.gen, s.bytes)))
     }
 
@@ -365,7 +366,7 @@ impl LogTail {
         };
         self.remember(&Seen {
             gen,
-            bytes: bytes.to_vec(),
+            bytes: Arc::new(bytes.to_vec()),
             at,
             wall,
         });
@@ -437,7 +438,7 @@ impl LogTail {
                     // the time since the last known end shows that.
                     Some(bytes) => {
                         s.gen += 1;
-                        s.bytes = bytes;
+                        s.bytes = Arc::new(bytes);
                     }
                     // Asked after the reply, which may have taken long.
                     None if !self.is_recent(&s) => break,
@@ -463,7 +464,7 @@ impl LogTail {
         // ends earlier or otherwise than before, it was restored from a
         // backup: then what is known about later entries is void.
         if let Some(b) = before {
-            let same = found.as_ref().is_some_and(|(_, bytes)| *bytes == b.bytes);
+            let same = found.as_ref().is_some_and(|(_, bytes)| *bytes == *b.bytes);
             if end < b.gen || (end == b.gen && !same) {
                 let mut last = self.last.lock().unwrap();
                 if last
@@ -486,6 +487,10 @@ impl LogTail {
         let Some((gen, bytes)) = found else {
             self.forget();
             return Ok(None);
+        };
+        let bytes = match before {
+            Some(b) if b.gen == gen && *b.bytes == bytes => Arc::clone(&b.bytes),
+            _ => Arc::new(bytes),
         };
         let s = Seen {
             gen,
@@ -649,7 +654,7 @@ mod tests {
     }
 
     fn head_is(t: &LogTail, g: u64) {
-        assert_eq!(t.head().unwrap(), Some((g, entry(g))));
+        assert_eq!(t.head().unwrap(), Some((g, entry(g).into())));
     }
 
     #[test]
@@ -787,7 +792,7 @@ mod tests {
 
         s.fill(2..=10);
         s.raw().trim_below(7).unwrap();
-        let stale = (0..looks).take_while(|_| t.head().unwrap() == Some((1, entry(1))));
+        let stale = (0..looks).take_while(|_| t.head().unwrap() == Some((1, entry(1).into())));
         assert_eq!(stale.count() as u64, looks - 1);
         head_is(&t, 10);
 
@@ -844,7 +849,7 @@ mod tests {
         s.raw().append(6, b"restored").unwrap();
         pause(&t);
         for _ in 0..2 {
-            assert_eq!(t.head().unwrap(), Some((6, b"restored".to_vec())));
+            assert_eq!(t.head().unwrap(), Some((6, b"restored".to_vec().into())));
         }
 
         // Empty.

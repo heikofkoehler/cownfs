@@ -152,7 +152,7 @@ fn text_record_tags() {
     assert_eq!(pin.encode(), b"cowpin1 n 7 9\n");
     let ns = Namespace {
         generation: 3,
-        junctions: vec![],
+        ..Namespace::default()
     };
     assert_eq!(ns.encode(), b"cowns1 3\n");
     let ctl = Control {

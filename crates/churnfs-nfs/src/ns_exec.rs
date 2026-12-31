@@ -23,18 +23,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
+use churnfs_object::namespace::{Junction, NsTable};
 
 use super::{OpResult, Session};
 use crate::nfs4::*;
 use crate::xdr::Writer;
-
-/// One junction of the namespace root.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NsJunction {
-    pub name: String,
-    pub volume: String,
-    pub uuid: [u8; 16],
-}
 
 /// What a node knows about the cluster's namespace; the node's agent
 /// keeps it current. Which volume the node serves itself is in
@@ -42,7 +35,7 @@ pub struct NsJunction {
 pub struct ClusterView {
     /// Identifies the namespace root handle (the same on every node).
     pub ns_uuid: [u8; 16],
-    junctions: RwLock<Vec<NsJunction>>,
+    table: RwLock<Arc<NsTable>>,
     /// None: other nodes' volumes are never referred (tests).
     owners: Option<Arc<Owners>>,
     /// Change attribute of the root: bumped with the junction table.
@@ -187,7 +180,7 @@ impl Owners {
     }
 
     /// The address remembered for `j`, without a request.
-    fn remembered(&self, j: &NsJunction) -> Option<String> {
+    fn remembered(&self, j: &Junction) -> Option<String> {
         let state = self.state.lock().unwrap();
         let owner = self.recall(&state, &j.uuid, self.fresh * 2)??;
         state.address(&owner)?.address.clone()
@@ -196,7 +189,7 @@ impl Owners {
     /// The address where `j` is served, by an answer of the store not older
     /// than `max_age`. None: nobody serves it, or an answer did not come in
     /// time.
-    fn locate(self: &Arc<Self>, j: &NsJunction, max_age: Duration) -> Option<String> {
+    fn locate(self: &Arc<Self>, j: &Junction, max_age: Duration) -> Option<String> {
         let mut until = Instant::now() + LOOKUP_WAIT;
         let mut state = self.state.lock().unwrap();
         let mut owner = self.recall(&state, &j.uuid, max_age);
@@ -243,7 +236,7 @@ impl Owners {
     }
 
     /// Start a look-up. None if there are too many.
-    fn start(self: &Arc<Self>, state: &mut Remembered, j: &NsJunction) -> Option<Instant> {
+    fn start(self: &Arc<Self>, state: &mut Remembered, j: &Junction) -> Option<Instant> {
         if state.running >= MAX_LOOKUPS {
             return None;
         }
@@ -413,62 +406,61 @@ impl ClusterView {
             .unwrap_or(0);
         Self {
             ns_uuid,
-            junctions: RwLock::new(Vec::new()),
+            table: RwLock::default(),
             owners: None,
             change: std::sync::atomic::AtomicU64::new(now),
             started_secs: now,
         }
     }
 
-    /// Replace the junction table (sorted by name).
-    pub fn set_junctions(&self, mut js: Vec<NsJunction>) {
-        js.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut cur = self.junctions.write().unwrap();
-        if *cur != js {
-            *cur = js;
+    /// Replace the junction table. Clients drop what they know about the root
+    /// only if the junctions are others than before.
+    pub fn set_table(&self, table: Arc<NsTable>) {
+        if Arc::ptr_eq(&table, &self.table.read().unwrap()) {
+            return;
+        }
+        let mut cur = self.table.write().unwrap();
+        let changed = cur.ns().junctions != table.ns().junctions;
+        *cur = table;
+        if changed {
             self.change
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    pub fn junctions(&self) -> Vec<NsJunction> {
-        self.junctions.read().unwrap().clone()
+    /// The change attribute of the root.
+    pub(super) fn change(&self) -> u64 {
+        self.change.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn by_name(&self, name: &[u8]) -> Option<NsJunction> {
-        self.junctions
-            .read()
-            .unwrap()
-            .iter()
-            .find(|j| j.name.as_bytes() == name)
-            .cloned()
+    pub fn table(&self) -> Arc<NsTable> {
+        Arc::clone(&self.table.read().unwrap())
     }
 
-    fn by_uuid(&self, uuid: &[u8; 16]) -> Option<NsJunction> {
-        self.junctions
-            .read()
-            .unwrap()
-            .iter()
-            .find(|j| &j.uuid == uuid)
-            .cloned()
+    fn by_name(&self, name: &[u8]) -> Option<Junction> {
+        self.table.read().unwrap().by_name(name).cloned()
+    }
+
+    fn by_uuid(&self, uuid: &[u8; 16]) -> Option<Junction> {
+        self.table.read().unwrap().by_uuid(uuid).cloned()
     }
 
     /// The address of the node that serves an absent volume, looked up if
     /// need be. None while nobody serves it.
-    fn locate(&self, j: &NsJunction) -> Option<String> {
+    fn locate(&self, j: &Junction) -> Option<String> {
         let owners = self.owners.as_ref()?;
         owners.locate(j, owners.fresh)
     }
 
     /// The same for the request that follows a referral. It also takes an
     /// answer that was fresh a moment ago, for the LOOKUP before it.
-    fn locate_again(&self, j: &NsJunction) -> Option<String> {
+    fn locate_again(&self, j: &Junction) -> Option<String> {
         let owners = self.owners.as_ref()?;
         owners.locate(j, owners.fresh * 2)
     }
 
     /// The same for a listing: only what is remembered.
-    fn remembered(&self, j: &NsJunction) -> Option<String> {
+    fn remembered(&self, j: &Junction) -> Option<String> {
         self.owners.as_ref()?.remembered(j)
     }
 }
@@ -717,13 +709,13 @@ impl Session {
 
     fn ns_root_attrs(&self, cl: &ClusterView) -> FileAttrs {
         let (fsid_major, fsid_minor) = fsid_of(&cl.ns_uuid);
-        let change = cl.change.load(std::sync::atomic::Ordering::Relaxed);
+        let change = cl.change();
         FileAttrs {
             ftype: NF4DIR,
             size: 4096,
             fileid: ROOT_INO,
             mode: 0o555,
-            nlink: 2 + cl.junctions().len() as u32,
+            nlink: 2 + cl.table().len() as u32,
             fsid_major,
             fsid_minor,
             fh: ns_fh_bytes(&cl.ns_uuid).to_vec(),
@@ -744,14 +736,9 @@ impl Session {
     /// Attributes of a junction as the root directory lists it: the
     /// root of another filesystem (its own fsid), mounted on the
     /// junction's fileid. `server` is where the volume is served.
-    fn junction_attrs(
-        &self,
-        cl: &ClusterView,
-        j: &NsJunction,
-        server: Option<String>,
-    ) -> FileAttrs {
+    fn junction_attrs(&self, cl: &ClusterView, j: &Junction, server: Option<String>) -> FileAttrs {
         let (fsid_major, fsid_minor) = fsid_of(&j.uuid);
-        let change = cl.change.load(std::sync::atomic::Ordering::Relaxed);
+        let change = cl.change();
         FileAttrs {
             ftype: NF4DIR,
             size: 4096,
@@ -823,21 +810,16 @@ impl Session {
         if maxcount == 0 {
             return OpResult::err(OP_READDIR, NFS4ERR_TOOSMALL);
         }
-        let start = if cookie == 0 {
-            0
-        } else {
-            (cookie - 2) as usize
-        };
-        let js = cl.junctions();
+        let table = cl.table();
         let mut w = Writer::new();
         w.u64(0); // cookieverf
         let mut used: u32 = 16;
         let max = maxcount.min(1024 * 1024);
         let mut emitted = 0;
         let mut eof = true;
-        for (idx, j) in js.iter().enumerate().skip(start) {
+        for j in table.after(cookie) {
             let mut ew = Writer::new();
-            ew.u64((idx + 3) as u64);
+            ew.u64(j.number);
             ew.opaque(j.name.as_bytes());
             let attrs = self.junction_attrs(cl, j, cl.remembered(j));
             if self.shared.slots.get(&j.uuid).is_some() {
@@ -947,10 +929,11 @@ mod tests {
     fn ask(owners: &Arc<Owners>, volume: &str) -> Option<String> {
         let mut uuid = [0; 16];
         uuid[..volume.len()].copy_from_slice(volume.as_bytes());
-        let j = NsJunction {
+        let j = Junction {
             name: volume.into(),
             volume: volume.into(),
             uuid,
+            number: 0,
         };
         owners.locate(&j, FRESH)
     }

@@ -152,7 +152,10 @@ flowchart TD
 The root is made up by the server and belongs to no volume. It has one entry,
 a **junction**, per volume: the volume made with `--junction b` appears as
 `/b`. Every node builds the same root from the junction table, a log in the
-bucket that all nodes read once per heartbeat interval (2 s).
+bucket. Once per heartbeat interval (2 s) each node looks whether there is a newer
+one, and reads it only then; a round without a change costs the same with any number
+of junctions. A listing goes on where it was when junctions are added or removed
+between its pages, also on another node.
 
 The root holds only junctions, and there is one level of them. Rename and hard
 links work within a volume, not between two.
@@ -347,8 +350,8 @@ it.
 
 The goal is millions, later billions, of volumes in one namespace, each
 snapshotted or branched in under a second. The present cluster cannot reach
-that: a node owns one volume, every node reads the whole junction table, and the
-controller assigns every volume.
+that: a node owns one volume, every node reads the whole junction table when it
+changes, and the controller assigns every volume.
 The accepted design changes this:
 
 | | Today | Planned |

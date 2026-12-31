@@ -193,6 +193,7 @@ impl Sim {
                 name: format!("z{i:06}"),
                 volume: format!("z{i:06}"),
                 uuid: (i as u128 + 1).to_be_bytes(),
+                number: 0,
             }));
             Ok(())
         })
@@ -413,6 +414,33 @@ fn idle_cost_does_not_depend_on_volumes() {
     assert_eq!(largest(4, 6, 0), 7);
     assert_eq!(largest(3, 3, 100_000), 7);
     assert_eq!(largest(50, 3, 0), 7);
+}
+
+/// Prints the time of a round without the liveness checks, which the counts
+/// above do not show: `--release -- --ignored --nocapture junctions`.
+#[test]
+#[ignore = "prints times; run by hand"]
+fn time_of_a_round_by_junctions() {
+    for more in [1_000, 100_000] {
+        let sim = Sim::new(2, 2);
+        sim.add_junctions(more);
+        sim.settle(2);
+        let controller = sim.controller();
+        for n in &sim.nodes {
+            let start = Instant::now();
+            for _ in 0..100 {
+                n.agent.round().unwrap();
+            }
+            let took = start.elapsed() / 100;
+            let role = if n.name == controller {
+                "controller"
+            } else {
+                "other"
+            };
+            println!("{more} junctions, {role}: {took:?} per round");
+        }
+        sim.stop();
+    }
 }
 
 /// One call of each kind, and the whole table.
