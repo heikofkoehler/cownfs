@@ -37,8 +37,8 @@ const DELAY: Duration = Duration::from_millis(20);
 /// Requests of one round of a cluster at rest, as the code is today, for N
 /// nodes and V volumes. A node owns o = 1 volume, or none (o = 0):
 ///
-/// - `lease().round()`: 1 heartbeat, and for the volume it owns 1 GET (the
-///   next manifest, missing) and 1 HEAD (its own manifest).
+/// - `lease().round()`: 1 heartbeat, and for the volume it owns 2 HEAD
+///   (the next manifest, missing, and its own).
 /// - `round()`: the next control entry and the next namespace entry 1 each
 ///   (both missing), all heartbeats 1 + N; then twice for every volume (`publish_owners`
 ///   before and after acting) its newest manifest 2 and the heartbeat of its

@@ -154,6 +154,25 @@ struct Head {
     etag: Mutex<Option<ETag>>,
 }
 
+impl Head {
+    fn new(manifest: Manifest, etag: Option<ETag>) -> Arc<Self> {
+        Arc::new(Self {
+            manifest,
+            etag: Mutex::new(etag),
+        })
+    }
+}
+
+/// Is entry `gen` there, given what [`ManifestLog::tag`] said about it? Its
+/// content is not read, unless the log has no ETags.
+fn exists(log: &ManifestLog, gen: u64, found: &EntryTag) -> io::Result<bool> {
+    match found {
+        EntryTag::Missing => Ok(false),
+        EntryTag::Is(_) => Ok(true),
+        EntryTag::Unknown => Ok(log.get(gen)?.is_some()),
+    }
+}
+
 /// How often a check of the log head starts over because a commit of our
 /// own went through meanwhile.
 const CHECK_TRIES: usize = 8;
@@ -162,7 +181,8 @@ const CHECK_TRIES: usize = 8;
 pub struct ObjectVolume {
     log: ManifestLog,
     /// The same log through the store handle of the liveness rounds, with
-    /// its short time limits. None: use `log`.
+    /// its short time limits: for requests whose answer is small. None: use
+    /// `log`.
     check_log: Mutex<Option<Arc<ManifestLog>>>,
     dev: Arc<SegmentDevice>,
     bucket: Arc<dyn Bucket>,
@@ -197,6 +217,8 @@ struct Pending {
     since: Stamp,
     state: VolumeState,
     manifest: Manifest,
+    /// Its ETag, once it was found in the log.
+    etag: Mutex<Option<ETag>>,
     /// Compacted copies that `manifest` made useless: deleted once it
     /// is committed.
     unused: Vec<String>,
@@ -216,6 +238,18 @@ struct Ownership {
     handoff: Mutex<Option<String>>,
     /// The handoff manifest committed: no more commits, never serve.
     handed_off: AtomicBool,
+    /// When a failed check was last reported.
+    noted: Mutex<Option<Instant>>,
+}
+
+/// Is it time to report trouble again that was last reported at `noted`?
+/// Then it counts as reported now.
+pub(crate) fn once_a_minute(noted: &mut Option<Instant>) -> bool {
+    let due = noted.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+    if due {
+        *noted = Some(Instant::now());
+    }
+    due
 }
 
 /// A compacted copy of a segment, uploaded, not yet committed.
@@ -295,11 +329,11 @@ impl ObjectVolume {
         bucket: Arc<dyn Bucket>,
         root: &str,
         vol: &str,
-        last: Manifest,
+        last: Arc<Head>,
         created: bool,
         since: Stamp,
     ) -> Result<Arc<Self>, FsError> {
-        let head = if created { last.generation } else { 0 };
+        let head = if created { last.manifest.generation } else { 0 };
         Ok(Arc::new(Self {
             log,
             check_log: Mutex::new(None),
@@ -308,10 +342,7 @@ impl ObjectVolume {
             keys: keys_for(root, vol)?,
             root: root.to_string(),
             vol: vol.to_string(),
-            last: Mutex::new(Arc::new(Head {
-                manifest: last,
-                etag: Mutex::new(None),
-            })),
+            last: Mutex::new(last),
             created: Mutex::new(created),
             pending: Mutex::new(None),
             committing: Mutex::new(()),
@@ -421,9 +452,22 @@ impl ObjectVolume {
         }
     }
 
+    /// A liveness round could not tell whether we hold the volume. Clients
+    /// see only delays, so say why.
+    pub(crate) fn report_failed_check(&self, e: &io::Error) {
+        if once_a_minute(&mut self.own.noted.lock().unwrap()) {
+            eprintln!(
+                "volume {}: cannot check that this node still owns it, and stops serving it \
+                 if that goes on: {e}",
+                self.vol
+            );
+        }
+    }
+
     /// Does this node still hold the log head? `Ok(false)`: another
     /// owner committed (the volume is lost for good). An error says
-    /// neither. At rest this is a GET that finds nothing and a HEAD.
+    /// neither. At rest this is two HEAD requests, one of which finds
+    /// nothing.
     pub fn check_head(&self) -> io::Result<bool> {
         if !*self.created.lock().unwrap() {
             return Ok(true);
@@ -467,16 +511,18 @@ impl ObjectVolume {
     ) -> io::Result<bool> {
         let gen = last.manifest.generation;
         let mut newest = gen;
-        if let Some(next) = log.get(gen + 1)? {
-            // Compared in full: another process of this node could have
-            // the same owner and epoch.
-            if pending.is_none_or(|p| p.manifest != next) {
+        let found = log.tag(gen + 1)?;
+        if exists(log, gen + 1, &found)? {
+            let Some(p) = pending else {
+                return Ok(false);
+            };
+            if !self.is_same(log, &p.manifest, &p.etag, found)? {
                 return Ok(false);
             }
             // Ours, its reply was lost or is under way. Another owner may
             // have followed it.
-            if log.get(gen + 2)?.is_some() {
-                if next.successor.is_some() {
+            if exists(log, gen + 2, &log.tag(gen + 2)?)? {
+                if p.manifest.successor.is_some() {
                     // The volume was handed over, not lost. The retry of the
                     // commit reports that; until then we do not serve.
                     return Err(io::Error::other("the last commit of a move is not settled"));
@@ -484,7 +530,7 @@ impl ObjectVolume {
                 return Ok(false);
             }
             newest = gen + 1;
-        } else if !self.is_unchanged(log, last)? {
+        } else if !self.is_same(log, &last.manifest, &last.etag, log.tag(gen)?)? {
             // Trimming goes lowest first: if our generation is still there,
             // a later one was not committed and trimmed away meanwhile.
             return Ok(false);
@@ -505,24 +551,33 @@ impl ObjectVolume {
         Ok(listed == Some(newest))
     }
 
-    /// Is `last` in the log as we committed it? Its ETag tells, or else the
-    /// whole manifest.
-    fn is_unchanged(&self, log: &ManifestLog, last: &Head) -> io::Result<bool> {
-        let gen = last.manifest.generation;
-        let known = last.etag.lock().unwrap().clone();
-        if let Some(known) = known {
-            match log.tag(gen)? {
-                EntryTag::Is(tag) if tag == known => return Ok(true),
-                EntryTag::Missing => return Ok(false),
-                _ => {}
-            }
-        }
-        match log.get_tagged(gen)? {
-            Some((m, tag)) if m == last.manifest => {
-                *last.etag.lock().unwrap() = tag;
-                Ok(true)
-            }
-            _ => Ok(false),
+    /// Is the entry of `ours.generation` this very manifest, given what
+    /// [`ManifestLog::tag`] said about it? Its ETag tells, once `known`.
+    /// Before that the whole manifest is compared: another process of this
+    /// node could have the same owner and epoch.
+    fn is_same(
+        &self,
+        log: &ManifestLog,
+        ours: &Manifest,
+        known: &Mutex<Option<ETag>>,
+        found: EntryTag,
+    ) -> io::Result<bool> {
+        let gen = ours.generation;
+        match found {
+            EntryTag::Missing => Ok(false),
+            // The log is in etcd: its entries are small, and `log` limits
+            // each step, not the whole call.
+            EntryTag::Unknown => Ok(log.get(gen)?.as_ref() == Some(ours)),
+            EntryTag::Is(tag) if known.lock().unwrap().as_ref() == Some(&tag) => Ok(true),
+            // A large manifest can take longer than a request of `log` may,
+            // and would then never be read. So not through `log`.
+            EntryTag::Is(_) => match self.log.get_tagged(gen)? {
+                Some((m, tag)) if m == *ours => {
+                    *known.lock().unwrap() = tag;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
         }
     }
 
@@ -877,6 +932,7 @@ impl ObjectVolume {
             since: Stamp::now(),
             state: st.clone(),
             manifest: next,
+            etag: Mutex::new(None),
             unused,
         })
     }
@@ -924,7 +980,7 @@ impl VolumeSink for Sink {
             let res = if created {
                 me.log.commit_tagged(last, &p.manifest)
             } else {
-                me.log.create(&p.manifest).map(|()| None)
+                me.log.create_tagged(&p.manifest)
             };
             let etag = match res {
                 Ok(etag) => etag,
@@ -961,10 +1017,7 @@ impl VolumeSink for Sink {
                 me.own.handed_off.store(true, Ordering::SeqCst);
             }
             let (gen, intent) = (next.generation, next.gc_intent.keys.clone());
-            *me.last.lock().unwrap() = Arc::new(Head {
-                manifest: next,
-                etag: Mutex::new(etag),
-            });
+            *me.last.lock().unwrap() = Head::new(next, etag);
             *me.created.lock().unwrap() = true;
             *me.pending.lock().unwrap() = None;
             *me.gc.last_commit.lock().unwrap() = p.since;
@@ -1094,7 +1147,7 @@ pub fn create_volume(
         Arc::clone(&bucket),
         root,
         vol_id,
-        genesis.clone(),
+        Head::new(genesis.clone(), None),
         false,
         Stamp::now(),
     )?;
@@ -1150,8 +1203,9 @@ fn open_volume_from(
         // `g + 1` was taken, and may be trimmed by now.
         return Err(FsError::Fenced);
     }
-    let m = match gen {
-        None => log.take_over(node_id),
+    // With the ETag the first check of the log need not read the manifest.
+    let (m, etag) = match gen {
+        None => log.take_over_tagged(node_id),
         Some(g) => log.take_over_at(node_id, g),
     }
     .map_err(commit_err)?;
@@ -1166,7 +1220,7 @@ fn open_volume_from(
         Arc::clone(&bucket),
         root,
         vol_id,
-        m,
+        Head::new(m, etag),
         true,
         since,
     )?;

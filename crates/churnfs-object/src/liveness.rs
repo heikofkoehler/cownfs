@@ -80,7 +80,7 @@ use churnfs_core::store::StoreError;
 use crate::bucket::{Fetched, ReplaceError};
 use crate::keys::{ClusterKeys, VolumeKeys};
 use crate::manifest::{Manifest, ManifestLog};
-use crate::volume::{open_volume_at, ObjectVolume, Stamp};
+use crate::volume::{once_a_minute, open_volume_at, ObjectVolume, Stamp};
 use crate::Bucket;
 
 const HB_MAGIC: &str = "cowhb1";
@@ -214,7 +214,8 @@ impl Heartbeat {
 /// `stopped` heartbeat: that is [`NodeLease::stop`]).
 pub struct NodeLease {
     /// For heartbeats and for the checks of the rounds, and nothing else:
-    /// its time limits are short ([`LivenessPolicy::limits`]).
+    /// its time limits are short ([`LivenessPolicy::limits`]), too short to
+    /// read a large manifest.
     bucket: Arc<dyn Bucket>,
     key: String,
     node: String,
@@ -228,6 +229,8 @@ pub struct NodeLease {
     acquiring: Mutex<Vec<String>>,
     stopped: AtomicBool,
     round: Mutex<()>,
+    /// When a failed heartbeat was last reported.
+    noted: Mutex<Option<Instant>>,
     /// Tests switch off one half of the protection of a takeover, to show
     /// that both are needed: check the log before the heartbeat, as was done
     /// once, or do not look at the old owner's heartbeat again.
@@ -268,6 +271,7 @@ impl NodeLease {
             acquiring: Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
             round: Mutex::new(()),
+            noted: Mutex::new(None),
             #[cfg(test)]
             check_first: AtomicBool::new(false),
             #[cfg(test)]
@@ -394,7 +398,10 @@ impl NodeLease {
                 false
             }
             // Neither confirmed nor lost.
-            Err(_) => false,
+            Err(e) => {
+                v.report_failed_check(&e);
+                false
+            }
         };
         #[cfg(test)]
         if self.check_first.load(Ordering::SeqCst) {
@@ -406,7 +413,13 @@ impl NodeLease {
         }
         // Without an answer no check could confirm anything. An unreachable
         // store then costs one time limit, not one per volume.
-        if self.beat().is_err() {
+        if let Err(e) = self.beat() {
+            if once_a_minute(&mut self.noted.lock().unwrap()) {
+                eprintln!(
+                    "node {}: cannot write its heartbeat, and stops serving if that goes on: {e}",
+                    self.node
+                );
+            }
             return;
         }
         vols.retain(is_ours);
@@ -634,9 +647,8 @@ impl<'a> Waiter<'a> {
             FsError::Store(StoreError::Io(io)) if is_temporary(io) => {}
             _ => return Err(e),
         }
-        if self.noted.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+        if once_a_minute(&mut self.noted) {
             note(&format!("volume {}: {e}; trying again", self.vol));
-            self.noted = Some(Instant::now());
         }
         Ok(())
     }

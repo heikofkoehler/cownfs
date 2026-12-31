@@ -143,7 +143,9 @@ when a volume was taken over after a crash and nothing was written since.
 
 Heartbeats and checks have their own connection to the store, on which a request
 may take a fifth of the 10 s and is not repeated. A slow upload does not hold
-them up, and an owner cut off from the store stops serving after 10 s.
+them up, and an owner cut off from the store stops serving after 10 s. The rare
+check that must read a whole manifest (a commit's reply was lost) does so on the
+other connection, because a large one can take longer.
 
 A node that is fenced or has handed its volume over does not keep running: the
 server process exits, with status 3 when fenced and 0 after a move, so no state

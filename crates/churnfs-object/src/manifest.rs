@@ -864,10 +864,15 @@ impl ManifestLog {
     /// Create the volume: commit generation 1. Fails with `Fenced` if
     /// the volume already exists.
     pub fn create(&self, genesis: &Manifest) -> Result<(), CommitError> {
+        self.create_tagged(genesis).map(drop)
+    }
+
+    /// [`ManifestLog::create`] that returns the ETag, if the log has them.
+    pub(crate) fn create_tagged(&self, genesis: &Manifest) -> Result<Option<ETag>, CommitError> {
         if genesis.generation != 1 {
             return Err(CommitError::Io(bad("a new volume starts at generation 1")));
         }
-        self.append(genesis).map(drop)
+        self.append(genesis)
     }
 
     /// Commit `next`, which must follow `prev` (the caller's last
@@ -898,22 +903,42 @@ impl ManifestLog {
     /// is the same operation. `Fenced` means another taker (or the old
     /// owner) won the generation; the caller backs off.
     pub fn take_over(&self, owner: &str) -> Result<Manifest, CommitError> {
+        self.take_over_tagged(owner).map(|(m, _)| m)
+    }
+
+    /// [`ManifestLog::take_over`] that also returns the ETag of the new
+    /// manifest, if the log has them.
+    pub(crate) fn take_over_tagged(
+        &self,
+        owner: &str,
+    ) -> Result<(Manifest, Option<ETag>), CommitError> {
         let head = self.head(0)?.ok_or_else(|| {
             CommitError::Io(io::Error::new(io::ErrorKind::NotFound, "no such volume"))
         })?;
-        let next = head.takeover(owner);
-        self.commit(&head, &next)?;
-        Ok(next)
+        self.follow(&head, owner)
     }
 
     /// Take ownership from generation `gen` exactly: commit `gen + 1`
     /// naming `owner`. Fails with [`CommitError::Fenced`] if `gen` is no
     /// longer the head (someone else moved on since the caller looked).
-    pub fn take_over_at(&self, owner: &str, gen: u64) -> Result<Manifest, CommitError> {
+    /// Returns the new manifest and its ETag, if the log has them.
+    pub(crate) fn take_over_at(
+        &self,
+        owner: &str,
+        gen: u64,
+    ) -> Result<(Manifest, Option<ETag>), CommitError> {
         let head = self.get(gen)?.ok_or(CommitError::Fenced)?;
+        self.follow(&head, owner)
+    }
+
+    fn follow(
+        &self,
+        head: &Manifest,
+        owner: &str,
+    ) -> Result<(Manifest, Option<ETag>), CommitError> {
         let next = head.takeover(owner);
-        self.commit(&head, &next)?;
-        Ok(next)
+        let etag = self.commit_tagged(head, &next)?;
+        Ok((next, etag))
     }
 
     /// Delete manifests below generation `gen`, lowest first.
