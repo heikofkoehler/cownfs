@@ -33,8 +33,11 @@ Every write allocates new 4 KiB blocks and copies the tree path up to the root.
 There is no journal: a commit switches to the new roots in one step, and a
 crash leaves the previous generation. Every block has a CRC32C checksum: a data
 block's is stored in the extent that points to it, a tree node's in its own
-header. They are verified when a block is read from storage. A snapshot is a
-copy of the tree roots.
+header. They are verified when a block is read from storage.
+
+A snapshot keeps the tree roots and shares all blocks with the live volume.
+Creating one reads the whole extent tree and marks every data block as pinned,
+so it takes longer the more data the volume holds.
 
 ### Server (`churnfs-nfs`)
 
@@ -171,7 +174,25 @@ exist. For stores that cannot, the logs can live in etcd; everything else
   follows it without an error is not guaranteed yet.
 - The cluster has not been tested on AWS S3 yet, nor with the macOS client.
 
-What comes next is in the
+### Planned: millions of volumes
+
+Nothing in this section is built yet. The goal is millions, later billions, of
+volumes in one namespace, each snapshotted or branched in under a second. The
+present cluster cannot reach that: a node owns one volume, every node reads the
+whole junction table, and the controller looks at every volume in every round.
+The accepted design changes this:
+
+| | Today | Planned |
+|---|---|---|
+| Volumes per node | One, always open | Thousands, open only while used. A closed volume is only objects in the bucket and causes no requests |
+| Ownership check | Per volume | One lease per node covers all its open volumes; the manifest log still decides who owns a volume |
+| Namespace | One junction table, one level | Made of ChurnFS volumes: a junction is a directory entry, at any depth |
+| Placement | The controller assigns every volume | The node that is asked for a free volume opens it, or refers the client if it is full. The controller watches nodes, not volumes |
+| Snapshots | Refused in a cluster; cost grows with the volume | One commit, whatever the size |
+| Branches | None; a split copies the data | A new volume that starts from a snapshot and shares its segments |
+
+The reasons, targets and risks are in
+[volume-scale-design.md](volume-scale-design.md), the order of work in the
 [federation readiness plan](federation-readiness-plan.md).
 
 ### Static referrals
@@ -185,6 +206,8 @@ that maps directories to servers. Nothing moves by itself there. See
 - [shared-object-design.md](shared-object-design.md): design of the object
   backend and the cluster, with its fault model
 - [shared-object-plan.md](shared-object-plan.md): how it was built, by phase
+- [volume-scale-design.md](volume-scale-design.md): the accepted design for
+  millions of volumes, constant-time snapshots and branches, not built yet
 - [garbage-collection.md](garbage-collection.md): how space is freed
 - [security-decisions.md](security-decisions.md): permissions, export rules,
   admin port
