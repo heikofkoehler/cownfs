@@ -83,6 +83,30 @@ fn limit() {
     common::limit(image(4096).1);
 }
 
+/// A write that runs out of space leaves blocks beyond the end of the file:
+/// the size is set last. They must go with the file.
+#[test]
+fn blocks_beyond_the_size_are_freed_too() {
+    let (_, mut fs, mut reopen) = image(1024);
+    fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    fs.commit().unwrap();
+    fs = reopen(fs);
+    let free = fs.free_block_count();
+    let (ino, _) = fs.lookup(ROOT_INO, b"f").unwrap().unwrap();
+    // Copies the tree nodes that the unlink changes while there is space.
+    fs.create(ROOT_INO, b"other", 0o644, 0, 0).unwrap();
+    let e = fs.write(ino, 0, &vec![1; 1024 * BLOCK_SIZE]).unwrap_err();
+    assert!(matches!(e, FsError::NoSpace), "{e:?}");
+    assert_eq!(fs.getattr(ino).unwrap().size, 0);
+    fs.unlink(ROOT_INO, b"other").unwrap();
+    fs.unlink(ROOT_INO, b"f").unwrap();
+    fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    fs.commit().unwrap();
+    fs = reopen(fs);
+    assert_eq!(fs.check().unwrap().data_blocks, 0);
+    assert_eq!(fs.free_block_count(), free);
+}
+
 /// To know that a directory is not empty takes a few reads, however many
 /// entries it has.
 #[test]
