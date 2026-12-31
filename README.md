@@ -128,7 +128,13 @@ filesystem state.
 - **Ownership and fencing**: opening a volume for writing commits a manifest
   with a new epoch. If another server created the generation first, the
   writer is fenced: every later operation fails and `churnfs-server` exits
-  with status 3. A restart is a takeover by the same node.
+  with status 3. The manifest names the owner's node ID and its process.
+- **One process per node ID**: `--node-id` is the hostname by default. A second
+  process with the ID of a running one, on the same bucket and root, exits with
+  status 1. So give each server its own ID if several run on one host. After a
+  crash the node's next process waits `T` + 5 s (see below) before it serves,
+  because it cannot tell a dead process from a paused one. After a clean stop
+  it does not wait, unless the stopped process ran for less than that.
 - **Standby and takeover**: each node writes a heartbeat every 2 s. The
   owner serves only within `T` (10 s) of its last successful liveness check
   and answers `NFS4ERR_DELAY` otherwise. A second server on the same volume
@@ -205,11 +211,16 @@ at `/NAME` in the shared root.
 - **Logs in etcd**: with `CHURNFS_ETCD=http://host:2379` the manifest,
   namespace and controller logs live in etcd under `CHURNFS_ETCD_PREFIX`
   (default `churnfs`). `CHURNFS_S3_CONDITIONAL=0` then writes segments
-  without conditional PUTs, for stores that lack `If-None-Match`; it
-  needs `CHURNFS_ETCD`.
+  without conditional PUTs, for stores that lack `If-None-Match` or `If-Match`;
+  it needs `CHURNFS_ETCD`. Two processes with one node ID are then found less
+  reliably, and a node that restarts waits longer, also after a clean stop.
 - **Split**: `churnfs-mkfs NEWVOL --split-from VOL --path DIR --junction NAME`
   copies `DIR` of a volume into a new volume at `/NAME`. It is a copy, so
   the two volumes share no segments.
+- **Node IDs**: `--node-id` is required, and must be a name that resolves to the
+  node's address, because the other nodes send clients there. A node whose own ID
+  does not resolve exits with status 1. If another process takes over its ID, a
+  node exits with status 3.
 - **Flags**: a cluster node refuses flags it does not support, such as
   `--snapshot-policy`, `--quota` and `--max-clients`, and exits with status 2.
   Give every node the same `--export` rules and limits.
@@ -217,6 +228,7 @@ at `/NAME` in the shared root.
 ```sh
 churnfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a
 churnfs-mkfs --size 1T s3://my-bucket/ns/vol2 --junction b
+# n1 and n2 are names that nodes and clients can resolve
 churnfs-server --cluster --node-id n1 s3://my-bucket/ns 0.0.0.0:2049
 churnfs-server --cluster --node-id n2 s3://my-bucket/ns 0.0.0.0:2049
 curl -X POST 'http://127.0.0.1:3049/move?volume=vol2&to=n2'   # on any node
@@ -237,10 +249,9 @@ curl -X POST -H "Authorization: Bearer $(cat /etc/churnfs/admin.token)" \
 Design and phases: [docs/shared-object-design.md](docs/shared-object-design.md),
 [docs/shared-object-plan.md](docs/shared-object-plan.md).
 
-The store must support conditional create, read-after-write listing and range
-GET. `crates/churnfs-object/tests/conformance.rs` checks these, and also HEAD,
-conditional GET and replace, and batch delete, which the server does not use
-yet. RustFS 1.0.7 passes.
+The store must support conditional create and replace, read-after-write listing
+and range GET. `crates/churnfs-object/tests/conformance.rs` checks these, and
+also HEAD, conditional GET and batch delete. RustFS 1.0.7 passes.
 
 Not implemented yet:
 

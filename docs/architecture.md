@@ -160,6 +160,32 @@ after its last heartbeat; until then clients are still sent to it. Time in
 which the controller could not reach the store does not count, so an outage of
 the store moves no volume.
 
+### Who a node is
+
+A node is one process with a node ID (`--node-id`), which has to be a name that
+resolves to its address. Each process draws a random **session** number, and
+its heartbeat and the volumes it takes over name it. A process replaces its
+heartbeat only if it is still the version it wrote before (`If-Match`), so it
+notices at its next round if another process has the ID. It then stops serving
+and exits with status 3.
+
+A process that starts and finds a heartbeat of another one watches it. If that
+says `stopped`, the new process goes on at once. If it stays the same for 15 s,
+the earlier process is gone or has stopped serving, and the new one replaces it.
+If it keeps changing, the ID is in use, and the new process exits with status 1.
+It has written nothing until then, so it does not disturb the first one.
+
+Heartbeats say `guarded` once it is certain that no earlier process with this ID
+serves any more. If a heartbeat was deleted by hand, the next process cannot
+know that at first, and the volumes of the earlier one are not free before 15 s
+have passed.
+
+A store without `If-Match` (`CHURNFS_S3_CONDITIONAL=0`) gives less: a process
+reads the heartbeat before each write, and a late write can still hide another
+process for a while. No committed data is lost then, but both processes may
+exit. No heartbeat says `guarded`, so it can take 45 s after a crash, and 30 s
+after a clean stop, until the restarted node serves its volume again.
+
 ### Who owns a volume
 
 Ownership is decided by the volume's own manifest log, not by a lock service. A
@@ -172,8 +198,9 @@ reads its own manifest.)
 
 An old owner could still answer reads from memory before it notices. So an
 owner serves only within 10 s of its last successful check, and a new owner
-first watches the old one's heartbeat until it has been still for 15 s. A node
-that stopped cleanly or named its successor is not waited for. Both sides use
+first watches the old one's heartbeat until it has been still for 15 s. A
+process that stopped cleanly or named its successor is not waited for, nor one
+whose node runs a new process with a `guarded` heartbeat. Both sides use
 their own clocks for elapsed time; the clocks need not agree.
 
 An old owner may also wake up from a long pause at the very moment of a
@@ -187,7 +214,7 @@ takeover. Two rules keep both from serving:
 If a new owner dies before it did this, the next one cannot know whether the
 owner before it has stopped. A takeover manifest that no commit followed
 therefore makes the next takeover wait 15 s, also for a node that restarts,
-unless the earlier owner stopped cleanly or was never started. This also happens
+unless the earlier owner has surely stopped or was never started. This also happens
 when a volume was taken over after a crash and nothing was written since.
 
 Heartbeats and checks have their own connection to the store, on which a request
@@ -218,10 +245,10 @@ waits a minute and the others go on.
 
 | Event | What happens | NFS opens and locks |
 |---|---|---|
-| Owner crashes | If it restarts within 15 s, it takes its volume back at once (after 15 s if it had not committed since it took the volume over from a crashed owner). Otherwise the controller declares it dead after 15 s and assigns the volume to a free node, which waits another 15 s and continues from the last commit: about 30 s in all | Lost; clients that reach the new owner reclaim them in a grace period |
+| Owner crashes | If it restarts, it waits 15 s before it joins, and then takes its volume back at once if that is still assigned to it. The controller declares it dead after 15 s. If a node is free then, it gets the volume, waits another 15 s, or until the restarted node is back, and continues from the last commit: at most about 30 s in all | Lost; clients that reach the new owner reclaim them in a grace period |
 | Planned move (`POST /move`) | The old owner commits, stores its NFS state in the volume and names its successor, which takes over without waiting | Kept |
 | Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first row | Not affected, except on a volume it owned |
-| Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear | Lost; clients reclaim them |
+| Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear. After a crash every node first waits 15 s | Lost; clients reclaim them |
 
 ### Where the shared state lives
 
@@ -238,9 +265,10 @@ waits a minute and the others go on.
 ```
 
 The three logs need a store that can create an object only if it does not
-exist. For stores that cannot, the logs can live in etcd; everything else
-(segments, heartbeats, the table of nodes, pins, handed-over NFS state) stays in
-the bucket.
+exist, and heartbeats one that replaces an object only if it is still the
+expected version. For stores that cannot, the logs can live in etcd; everything
+else (segments, heartbeats, the table of nodes, pins, handed-over NFS state)
+stays in the bucket.
 
 Nodes poll the `ns` and `ctl` logs. A node remembers the newest entry and asks
 only for the next number; it lists the log at start, and if it could not look
