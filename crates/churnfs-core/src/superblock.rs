@@ -17,10 +17,9 @@ use crate::block::BlockDevice;
 use crate::checksum::checksum;
 use crate::{Block, BLOCK_SIZE};
 
-// The project was once called cownfs. The name stays in every format tag,
-// here and in the other crates: existing volumes must open. The test
-// churnfs-nfs/tests/p81_rename.rs holds the list.
-pub const MAGIC: u64 = u64::from_le_bytes(*b"cownfs01");
+/// The first 8 bytes of each superblock slot. The test
+/// `churnfs-nfs/tests/p81_format_tags.rs` lists the tags of all stored formats.
+pub const MAGIC: u64 = u64::from_le_bytes(*b"churnfs1");
 pub const VERSION: u32 = 4;
 
 /// Magic identifying a bitmap CRC sidecar area. v3 images lack this magic
@@ -349,19 +348,32 @@ pub fn read_slot(dev: &dyn BlockDevice, slot: usize) -> Option<Superblock> {
     Superblock::decode(&hdr)
 }
 
-/// Check if a slot contains a v3 superblock (for R1 migration error).
-/// Returns true if the magic matches but the version is 3.
-pub fn is_v3_slot(dev: &dyn BlockDevice, slot: usize) -> bool {
-    let mut blk: Block = [0; BLOCK_SIZE];
-    if dev.read_block(SLOT_BLOCKS[slot], &mut blk).is_err() {
-        return false;
+/// The error for a device on which no slot is valid. It tells a file with
+/// another tag (not an image, or one of another version) from a damaged or
+/// empty image.
+pub(crate) fn no_valid_slot(dev: &dyn BlockDevice) -> io::Error {
+    let mut other = None;
+    for (i, block) in SLOT_BLOCKS.into_iter().enumerate() {
+        let mut blk: Block = [0; BLOCK_SIZE];
+        if dev.read_block(block, &mut blk).is_err() || blk[..8] == [0; 8] {
+            continue;
+        }
+        if blk[..8] == MAGIC.to_le_bytes() {
+            other = None;
+            break;
+        }
+        other = other.or(Some((i, blk[..8].escape_ascii().to_string())));
     }
-    let magic = u64::from_le_bytes(blk[0..8].try_into().unwrap_or([0u8; 8]));
-    if magic != MAGIC {
-        return false;
-    }
-    let version = u32::from_le_bytes(blk[8..12].try_into().unwrap_or([0u8; 4]));
-    version == 3
+    let text = match other {
+        None => "no valid superblock slot".to_string(),
+        Some((slot, tag)) => format!(
+            "not a ChurnFS image of this version: superblock slot {slot} starts with \
+             \"{tag}\" instead of \"{}\". An image of another version cannot be opened or \
+             converted; make a new one with churnfs-mkfs",
+            MAGIC.to_le_bytes().escape_ascii()
+        ),
+    };
+    io::Error::new(io::ErrorKind::InvalidData, text)
 }
 
 /// Formats a fresh P0-style image: writes the bitmap and both superblock
@@ -409,7 +421,7 @@ pub fn open(dev: &dyn BlockDevice) -> io::Result<(Superblock, usize)> {
             }
         }
     }
-    best.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no valid superblock slot"))
+    best.ok_or_else(|| no_valid_slot(dev))
 }
 
 /// Transaction commit: advances the generation by writing the inactive slot

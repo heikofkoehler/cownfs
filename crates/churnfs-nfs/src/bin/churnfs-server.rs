@@ -51,7 +51,6 @@ const LIMIT_FLAGS: &[&str] = &[
 ];
 
 fn main() {
-    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
@@ -424,7 +423,10 @@ fn main() {
         } else {
             Fs::open(image)
         }
-        .expect("open image"),
+        .unwrap_or_else(|e| {
+            eprintln!("error: open {}: {e}", positional[0]);
+            std::process::exit(1);
+        }),
     };
 
     // Per-UID block quotas (write limits; meaningless when read-only).
@@ -888,19 +890,15 @@ fn exit_on_half_applied(shared: &server::Shared) {
     }));
 }
 
-/// The node id of a host without a name. The old project name stays: node
-/// ids are in manifests and heartbeats, and under another id the node would
-/// not know its own volume after the upgrade.
-const NAMELESS_NODE: &str = "cownfs";
-
-/// This node's id when `--node-id` is not given: the hostname.
+/// This node's id when `--node-id` is not given: the hostname, or "churnfs"
+/// on a host without one.
 fn default_node() -> String {
     std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty())
         .or_else(|| std::env::var("HOSTNAME").ok())
-        .unwrap_or_else(|| NAMELESS_NODE.to_string())
+        .unwrap_or_else(|| "churnfs".to_string())
 }
 
 /// Where the metrics/health/admin endpoint listens: `explicit`
@@ -1084,12 +1082,6 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     };
     let bucket = connect(&churnfs_object::Limits::default());
     let liveness_bucket = Some(connect(&a.liveness.limits()));
-    churnfs_object::ClusterKeys::new(&parsed.root)
-        .and_then(|k| churnfs_object::etcd::refuse_old_logs(&[&k.ns_dir(), &k.ctl_dir()]))
-        .unwrap_or_else(|e| {
-            eprintln!("error: --cluster {}: {e}", a.uri);
-            std::process::exit(1);
-        });
     let node = a.node.clone();
     let gc = a.gc_delay_secs.map(|secs| {
         let d = std::time::Duration::from_secs(secs);
@@ -1208,12 +1200,12 @@ fn run_cluster(a: &ClusterArgs) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{admin_addr, is_ipv6, parse_exports, parse_limits, NAMELESS_NODE};
+    use super::{admin_addr, default_node, is_ipv6, parse_exports, parse_limits};
 
-    /// Stored in manifests and heartbeats (see tests/p81_rename.rs).
+    /// Also on a host without a name.
     #[test]
-    fn nameless_node_keeps_its_id() {
-        assert_eq!(NAMELESS_NODE, "cownfs");
+    fn default_node_id_is_a_valid_id() {
+        churnfs_object::keys::validate_id("node id", &default_node()).unwrap();
     }
 
     #[test]

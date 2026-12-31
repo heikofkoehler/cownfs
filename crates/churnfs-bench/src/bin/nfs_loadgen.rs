@@ -123,12 +123,11 @@ fn rand_plan(blocks: u64, n: u64, writes: bool, seed: u64) -> Vec<(bool, u64)> {
 }
 
 fn main() {
-    churnfs_core::env::refuse_old_names();
-    // 1 GiB file in a 2 GiB image (sparse). Lives in the workspace, not
-    // /tmp, because the pre-sized file occupies real blocks.
+    // 1 GiB file in a 2 GiB image (sparse). Lives in the current directory
+    // by default, not in /tmp, because the pre-sized file occupies real
+    // blocks.
     let dir = std::env::var_os("CHURNFS_LOADGEN_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/home/hatch/workspace/cownfs"));
+        .map_or_else(|| ".".into(), std::path::PathBuf::from);
     let img = dir.join(format!("churnfs-loadgen-{}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
     let file_bytes: u64 = 1 << 30;

@@ -21,7 +21,6 @@ fn usage() -> ! {
 }
 
 fn main() {
-    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 || args[1] != "init" {
         usage();

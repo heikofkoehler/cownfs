@@ -25,10 +25,6 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 
-# The names from before the rename are not read any more.
-old=$(compgen -e COWNFS_ || true)
-[[ -z $old ]] || { echo "error: set CHURNFS_* instead of:" $old >&2; exit 2; }
-
 OBJECT=0; KEEP=0; CLUSTER=0; NS=0; BASE=1
 for a in "$@"; do
   case "$a" in

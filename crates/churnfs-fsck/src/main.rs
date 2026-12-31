@@ -20,7 +20,6 @@ fn hex_uuid(uuid: &[u8; 16]) -> String {
 }
 
 fn main() {
-    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = std::env::args().collect();
     let mut reclaim = false;
     let mut image = None;

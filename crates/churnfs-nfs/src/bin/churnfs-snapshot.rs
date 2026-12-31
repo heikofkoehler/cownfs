@@ -71,7 +71,6 @@ fn do_info(image: &Path, id: u64) -> Result<(), String> {
 }
 
 fn main() {
-    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         usage();

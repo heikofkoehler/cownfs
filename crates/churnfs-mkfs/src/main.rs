@@ -29,7 +29,6 @@ fn hex_uuid(uuid: &[u8; 16]) -> String {
 }
 
 fn main() {
-    churnfs_core::env::refuse_old_names();
     let args: Vec<String> = std::env::args().collect();
     let mut size = 1024u64.pow(3); // default 1 GiB
     let mut image: Option<String> = None;
@@ -153,15 +152,6 @@ fn make_volume(
             return 1;
         }
     };
-    if junction.is_some() {
-        // Before the volume is made, not after.
-        let checked = churnfs_object::ClusterKeys::new(&parsed.root)
-            .and_then(|k| churnfs_object::etcd::refuse_old_logs(&[&k.ns_dir()]));
-        if let Err(e) = checked {
-            eprintln!("--junction: {e}");
-            return 1;
-        }
-    }
     let created = match &split {
         None => churnfs_object::create_volume(
             bucket.clone(),

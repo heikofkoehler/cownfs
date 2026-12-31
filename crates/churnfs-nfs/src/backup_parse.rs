@@ -3,7 +3,7 @@
 //! Parses the churnfs backup stream format without performing I/O.
 //! Exposed for fuzzing to ensure malformed inputs don't cause panics.
 
-const MAGIC: u64 = 0x434f574e42554b50; // "COWNBUKP"
+const MAGIC: u64 = 0x434855524e424b50; // "CHURNBKP"
 const VERSION: u32 = 1;
 const INC_VERSION: u32 = 3;
 const BLOCK_SIZE: usize = 4096;
