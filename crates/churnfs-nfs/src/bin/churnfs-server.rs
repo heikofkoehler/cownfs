@@ -12,6 +12,7 @@ use std::env;
 use churnfs_core::engine::Fs;
 use churnfs_nfs::exports::ExportRule;
 use churnfs_nfs::server;
+use churnfs_nfs::throttle::{Throttle, ThrottleConfig};
 
 /// The flags --cluster mode uses. Every other flag is refused there, so a
 /// flag added later stays refused until it is wired into `run_cluster` and
@@ -30,13 +31,28 @@ const CLUSTER_FLAGS: &[&str] = &[
     "--admin-addr",
     "--admin-token-file",
     "--export",
+    "--client-ops-per-sec",
+    "--client-mib-per-sec",
+    "--file-mib-per-sec",
+    "--file-max-writers",
+    "--max-connections",
+];
+
+/// The flags of [`parse_limits`]. Each takes a value.
+const LIMIT_FLAGS: &[&str] = &[
+    "--client-ops-per-sec",
+    "--client-mib-per-sec",
+    "--file-mib-per-sec",
+    "--file-max-writers",
+    "--max-connections",
 ];
 
 fn main() {
     churnfs_core::env::refuse_old_names();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
+        eprintln!("usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]");
+        eprintln!("limits: 0 means none, the default except for --max-connections (4096). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address");
         std::process::exit(1);
     }
     let read_only = args.iter().any(|a| a == "--read-only");
@@ -141,6 +157,12 @@ fn main() {
     // --promote-on-primary-loss: standby auto-promotes when the primary
     // is lost (tail connection breaks repeatedly).
     let promote_on_loss = args.iter().any(|a| a == "--promote-on-primary-loss");
+    if promote_on_loss {
+        eprintln!(
+            "warning: --promote-on-primary-loss is experimental and can lose data: it may \
+             promote while the primary is alive (docs/v40-state-partitioning.md, section 4.3)"
+        );
+    }
     // --max-clients <n>: admission control (§4.1 step 5). At the cap, new
     // SETCLIENTID gets NFS4ERR_DELAY. 0 (default) = unlimited.
     let max_clients_arg: Option<String> = args
@@ -232,6 +254,10 @@ fn main() {
         eprintln!("error: --export: {e}");
         std::process::exit(2);
     });
+    let mut limits = parse_limits(&args).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
     let positional: Vec<&String> = args[1..]
         .iter()
         .filter(|a| {
@@ -261,6 +287,7 @@ fn main() {
                 && *a != "--admin-token-file"
                 && *a != "--export"
                 && *a != "--cluster"
+                && !LIMIT_FLAGS.contains(&a.as_str())
         })
         .collect();
     // Remove the option values from positionals.
@@ -293,6 +320,7 @@ fn main() {
                 && Some(*a) != admin_token_file.as_ref()
                 && !quota_args.iter().any(|q| *a == q)
                 && !export_args(&args).any(|e| Some(*a) == e)
+                && !limit_args(&args).any(|(_, v)| Some(*a) == v)
         })
         .collect();
     let cluster = args.iter().any(|a| a == "--cluster");
@@ -322,6 +350,12 @@ fn main() {
             std::process::exit(2);
         })
     });
+    if let Some(files) = server::raise_open_files() {
+        if let Some(warning) = limits.fit(files) {
+            eprintln!("{warning}");
+        }
+    }
+    eprintln!("{limits}");
     let addr = positional
         .get(1)
         .cloned()
@@ -340,6 +374,7 @@ fn main() {
             admin_addr: admin_arg,
             admin_token,
             exports,
+            limits,
             // Only an explicit --server-id: see run_cluster.
             server_id: if server_id_arg.is_some() {
                 server_id
@@ -606,6 +641,7 @@ fn main() {
     };
 
     shared.exports = std::sync::Arc::new(exports);
+    limits.set(&mut shared);
 
     // Metrics/health/admin HTTP endpoint.
     shared.admin_token = admin_token;
@@ -616,6 +652,8 @@ fn main() {
     // State mutation log tail server (primary side, §4.3 step 4).
     if let Some(log_addr) = state_log_addr {
         let log_state = shared.state.clone();
+        // Before the first client can change any state.
+        log_state.keep_log();
         eprintln!("state log tail server on {log_addr}");
         std::thread::spawn(move || {
             if let Err(e) = churnfs_nfs::state_log::serve_tail(&log_addr, log_state) {
@@ -647,9 +685,10 @@ fn main() {
     }
 
     // Transaction group sync interval. Shared::new already started the
-    // background sync thread; just tune its interval.
+    // background sync thread; just tune its interval. A standby uses it
+    // once it is promoted.
+    shared.set_txg_interval_ms(txg_interval_ms);
     if !read_only {
-        shared.set_txg_interval_ms(txg_interval_ms);
         eprintln!("txg sync every {txg_interval_ms}ms");
     }
 
@@ -918,6 +957,91 @@ fn parse_exports(args: &[String]) -> Result<Vec<ExportRule>, String> {
         .collect()
 }
 
+/// The limits on clients. 0 means none.
+#[derive(Debug, Clone, PartialEq)]
+struct Limits {
+    throttle: ThrottleConfig,
+    max_connections: usize,
+}
+
+impl Limits {
+    /// Lower the number of connections to what `files` open files allow.
+    /// Returns a warning if it is less than what was asked for.
+    fn fit(&mut self, files: u64) -> Option<String> {
+        let wanted = self.max_connections;
+        self.max_connections = server::connections_that_fit(wanted, files);
+        (self.max_connections < wanted).then(|| {
+            format!(
+                "warning: at most {} connections instead of {wanted}: this process may open only \
+                 {files} files (see ulimit -n, or LimitNOFILE in systemd)",
+                self.max_connections
+            )
+        })
+    }
+
+    /// Use these in `shared`. Call it before serving.
+    fn set(&self, shared: &mut server::Shared) {
+        shared.throttle = std::sync::Arc::new(Throttle::new(self.throttle.clone()));
+        shared.max_connections = self.max_connections;
+    }
+}
+
+impl std::fmt::Display for Limits {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let show = |n: f64| match n > 0.0 {
+            true => n.to_string(),
+            false => "off".to_string(),
+        };
+        let t = &self.throttle;
+        write!(
+            f,
+            "limits: client-ops/s {}, client-MiB/s {}, file-MiB/s {}, writers per file {}, \
+             connections {}",
+            show(t.client_ops_per_sec),
+            show(t.client_bytes_per_sec / MIB),
+            show(t.file_bytes_per_sec / MIB),
+            show(t.file_max_writers as f64),
+            show(self.max_connections as f64),
+        )
+    }
+}
+
+const MIB: f64 = 1024.0 * 1024.0;
+
+/// Each limit flag with the value after it, in order (None: there is none).
+fn limit_args(args: &[String]) -> impl Iterator<Item = (&String, Option<&String>)> {
+    args.iter()
+        .enumerate()
+        .filter(|(_, a)| LIMIT_FLAGS.contains(&a.as_str()))
+        .map(|(i, a)| (a, args.get(i + 1)))
+}
+
+/// The limits on the command line. A bad value is an error: the server must
+/// not start with another limit than the operator meant.
+fn parse_limits(args: &[String]) -> Result<Limits, String> {
+    fn rate(v: &str, unit: f64) -> Option<f64> {
+        let n = v.parse::<f64>().ok()? * unit;
+        (n.is_finite() && n >= 0.0).then_some(n)
+    }
+    let mut limits = Limits {
+        throttle: ThrottleConfig::default(),
+        max_connections: server::DEFAULT_MAX_CONNECTIONS,
+    };
+    let t = &mut limits.throttle;
+    for (flag, value) in limit_args(args) {
+        let v = value.ok_or_else(|| format!("{flag} needs a number"))?;
+        let done = match flag.as_str() {
+            "--client-ops-per-sec" => rate(v, 1.0).map(|n| t.client_ops_per_sec = n),
+            "--client-mib-per-sec" => rate(v, MIB).map(|n| t.client_bytes_per_sec = n),
+            "--file-mib-per-sec" => rate(v, MIB).map(|n| t.file_bytes_per_sec = n),
+            "--file-max-writers" => v.parse().ok().map(|n| t.file_max_writers = n),
+            _ => v.parse().ok().map(|n| limits.max_connections = n),
+        };
+        done.ok_or_else(|| format!("{flag}: '{v}' is not a number from 0 up"))?;
+    }
+    Ok(limits)
+}
+
 struct ClusterArgs {
     uri: String,
     addr: String,
@@ -929,6 +1053,7 @@ struct ClusterArgs {
     admin_addr: Option<String>,
     admin_token: Option<String>,
     exports: Vec<ExportRule>,
+    limits: Limits,
     server_id: u32,
 }
 
@@ -998,6 +1123,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     let mut shared = server::Shared::new(churnfs_nfs::cluster::placeholder_fs());
     exit_on_half_applied(&shared);
     shared.exports = Arc::new(a.exports.clone());
+    a.limits.set(&mut shared);
     // 0: ClusterAgent picks a random one (see there).
     shared.set_server_id(a.server_id);
     let agent_cell: Arc<OnceLock<Arc<churnfs_nfs::cluster::ClusterAgent>>> =
@@ -1052,7 +1178,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{admin_addr, parse_exports, NAMELESS_NODE};
+    use super::{admin_addr, parse_exports, parse_limits, NAMELESS_NODE};
 
     /// Stored in manifests and heartbeats (see tests/p81_rename.rs).
     #[test]
@@ -1071,6 +1197,47 @@ mod tests {
             assert_eq!(admin_addr(None, nfs).as_deref(), Some("127.0.0.1:3049"));
         }
         assert_eq!(admin_addr(None, "0.0.0.0:65000"), None);
+    }
+
+    #[test]
+    fn limits_are_shown_as_given() {
+        let parse = |args: &str| {
+            let args: Vec<String> = args.split(' ').map(String::from).collect();
+            parse_limits(&args).map(|l| l.to_string())
+        };
+        assert_eq!(
+            parse("churnfs-server img").unwrap(),
+            "limits: client-ops/s off, client-MiB/s off, file-MiB/s off, \
+             writers per file off, connections 4096"
+        );
+        assert_eq!(
+            parse(
+                "churnfs-server --client-ops-per-sec 500 --client-mib-per-sec 0.5 img \
+                 --file-mib-per-sec 20 --file-max-writers 3 --max-connections 0"
+            )
+            .unwrap(),
+            "limits: client-ops/s 500, client-MiB/s 0.5, file-MiB/s 20, \
+             writers per file 3, connections off"
+        );
+    }
+
+    #[test]
+    fn connections_fit_into_the_open_files() {
+        let fit = |wanted: usize, files: u64| {
+            let args = ["x", "--max-connections", &wanted.to_string()].map(String::from);
+            let mut l = parse_limits(&args).unwrap();
+            let warned = l.fit(files).is_some();
+            (l.max_connections, warned)
+        };
+        assert_eq!(fit(4096, 1 << 20), (4096, false));
+        assert_eq!(fit(4096, 4096 + 256), (4096, false));
+        assert_eq!(fit(4096, 1024), (768, true));
+        assert_eq!(fit(4096, 256), (128, true));
+        assert_eq!(fit(100, 1024), (100, false));
+        // No limit was asked for: what there is room for.
+        assert_eq!(fit(0, 1024), (768, false));
+        // 0 would mean no limit.
+        assert_eq!(fit(4096, 0), (1, true));
     }
 
     #[test]

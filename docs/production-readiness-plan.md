@@ -22,8 +22,8 @@ end.
 - ✅ Prometheus `/metrics`, `/healthz` (`server.rs:2318-2320`).
 - ✅ JSON structured logging + JSON audit log (`log.rs:49-60`).
 - ✅ Graceful shutdown on SIGTERM/SIGINT (`server.rs:2339-2351`).
-- ✅ Connection cap 1000 (`server.rs:2375`); per-client/per-file token
-  buckets (`throttle.rs`).
+- ✅ Connection cap (`--max-connections`, default 4096); per-client/per-file
+  token buckets (`throttle.rs`), off by default.
 - ✅ 100 concurrent clients × 10 getattrs in 386ms (`p51_conn_scale`);
   thread-per-connection does not collapse at this scale.
 - ✅ Quotas: `set_quota`/`quota_usage`/`QuotaExceeded` in engine,

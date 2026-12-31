@@ -121,6 +121,37 @@ serves immediately. Only the unreplicated tail (sub-second) falls back to
 client reclaim — and reclaim remains implemented anyway because the spec
 requires it.
 
+**Automatic promotion is experimental; do not use it for data you need.**
+Found on 2026-12-31 by test and by reading the code. With
+`--promote-on-primary-loss`:
+
+- If the primary has no client in the first 90 s or so after the standby
+  starts, the standby promotes itself after about 150 s, even if clients have
+  mounted since. If it has clients earlier, the thread that watches the
+  primary dies soon after it first sees one, and the standby never
+  takes over.
+- It also promotes after about 4 s if the primary is stopped or restarted
+  (`churnfs-replicate send` needs it stopped), or if the primary logged more
+  than a million state changes before the standby started.
+- Primary and standby then both accept writes. On a shared image the open lock
+  prevents that only if both run on the same host. The promoted standby takes
+  no lease, so `--node-id` does not protect either. If the lock refuses it,
+  the standby stops watching: promotion is tried once.
+
+With `churnfs-replicate`, whether or not the flag is set:
+
+- `receive` overwrites a standby that was promoted or written to, without a
+  warning.
+- If a `send` breaks off, the copy can open cleanly although its free-block
+  map and some blocks are from the newer generation. Old files may already be
+  unreadable, and new writes damage more.
+- An incremental `send` leaves out blocks that only a snapshot uses, if the
+  snapshot was taken after the previous `send` and the files changed since.
+  That snapshot is broken on the copy.
+
+Failover for real data is the cluster on object volumes
+([architecture.md](architecture.md)).
+
 Cost: one small sequential append per state mutation. State mutations are
 orders of magnitude rarer than data I/O, so this is noise.
 

@@ -223,7 +223,7 @@ One unknown operation fails the whole request today.
 
 nfs/nfs4.rs, server/exec.rs. PS-06. READ of a symlink becomes an error.
 
-From 3.5, both only with a data server: LAYOUTCOMMIT with more blocks than its length covers underflows while it holds the filesystem lock, and LAYOUTGET near 2^64 makes a layout whose end overflows. Check both ranges first. From 4.12: a read-only standby that rereads its image at the moment it is promoted can swap a read-only copy back in; test and close that.
+From 3.5, both only with a data server: LAYOUTCOMMIT with more blocks than its length covers underflows while it holds the filesystem lock, and LAYOUTGET near 2^64 makes a layout whose end overflows. Check both ranges first.
 
 ### 4.2 Stale client IDs after a restart; IDs never reused (S)
 

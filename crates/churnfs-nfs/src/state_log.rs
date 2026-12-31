@@ -14,7 +14,7 @@
 //!   The stream stays open; the primary sends new records as they appear.
 
 use crate::state::{StateLogRecord, StateManager};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +23,7 @@ use std::time::Duration;
 /// `state` is the primary's StateManager.
 pub fn serve_tail(addr: &str, state: Arc<StateManager>) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
+    state.keep_log();
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
@@ -59,6 +60,11 @@ fn handle_tail(mut stream: TcpStream, state: &Arc<StateManager>) -> std::io::Res
     stream.write_all(&state.server_id().to_be_bytes())?;
     stream.write_all(&state.boot_gen().to_be_bytes())?;
 
+    // The standby sends nothing more: the peek below waits this long for new
+    // records, and sees when the connection closes.
+    let pause = Duration::from_millis(10);
+    stream.set_read_timeout(Some(pause))?;
+
     // Stream records.
     let mut next = from_seq;
     loop {
@@ -72,14 +78,11 @@ fn handle_tail(mut stream: TcpStream, state: &Arc<StateManager>) -> std::io::Res
             stream.write_all(&encoded)?;
             next = seq + 1;
         }
-        // Wait for more records (or connection close).
-        std::thread::sleep(Duration::from_millis(10));
-        // Peek to detect close without blocking.
         let mut peek = [0u8; 1];
         match stream.peek(&mut peek) {
-            Ok(0) => return Ok(()), // closed
-            Ok(_) => {}             // unexpected data; ignore
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(0) => return Ok(()),             // closed
+            Ok(_) => std::thread::sleep(pause), // unexpected data; ignore
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(_) => return Ok(()),
         }
     }

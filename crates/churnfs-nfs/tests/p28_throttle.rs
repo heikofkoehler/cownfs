@@ -1,7 +1,8 @@
-//! Throttling: per-client and per-file rate limits.
+//! Throttling: rate limits per client address and per file.
 
 use churnfs_nfs::slot::FileKey;
-use churnfs_nfs::throttle::{Throttle, ThrottleConfig};
+use churnfs_nfs::throttle::{Limit, Throttle, ThrottleConfig};
+use std::net::IpAddr;
 
 fn key(ino: u64) -> FileKey {
     FileKey {
@@ -10,105 +11,146 @@ fn key(ino: u64) -> FileKey {
     }
 }
 
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+/// Rates so low that nothing is refilled while a test runs, with buckets
+/// that hold exactly one request.
+const ONE: f64 = 0.001;
+
+#[test]
+fn nothing_is_limited_by_default() {
+    let t = Throttle::new(ThrottleConfig::default());
+    let guards: Vec<_> = (0..10_000)
+        .map(|_| {
+            t.admit(ip("10.0.0.1"), 1 << 30).unwrap();
+            t.admit_file(key(1), 1 << 30).ok().unwrap()
+        })
+        .collect();
+    drop(guards);
+    assert!(t.throttled().iter().all(|(_, n)| *n == 0));
+}
+
 #[test]
 fn client_op_rate_limit() {
-    let config = ThrottleConfig {
+    let t = Throttle::new(ThrottleConfig {
         client_ops_per_sec: 10.0,
         ..Default::default()
-    };
-    let t = Throttle::new(config);
+    });
+    let passed = (0..1000)
+        .take_while(|_| t.admit(ip("10.0.0.1"), 0).is_ok())
+        .count();
+    // The bucket holds 10. A slow machine may refill a few.
+    assert!((10..1000).contains(&passed), "{passed}");
+    // Another client has its own bucket.
+    assert_eq!(t.admit(ip("10.0.0.2"), 0), Ok(()));
+}
 
-    // Burst of 10 should succeed (bucket starts full).
-    for _ in 0..10 {
-        assert!(t.check_client_op("client1"));
+/// The same IPv4 client over an IPv4 and a dual-stack socket.
+#[test]
+fn a_mapped_address_is_the_same_client() {
+    let t = Throttle::new(ThrottleConfig {
+        client_ops_per_sec: ONE,
+        ..Default::default()
+    });
+    assert_eq!(t.admit(ip("10.0.0.1"), 0), Ok(()));
+    assert_eq!(t.admit(ip("::ffff:10.0.0.1"), 0), Err(Limit::ClientOps));
+}
+
+/// A compound is charged to both limits of the client or to neither.
+#[test]
+fn client_limits_are_charged_together() {
+    let t = Throttle::new(ThrottleConfig {
+        client_ops_per_sec: 3.0,
+        client_bytes_per_sec: ONE,
+        ..Default::default()
+    });
+    let c = ip("10.0.0.1");
+    assert_eq!(t.admit(c, 1), Ok(()));
+    // These cost no operation ...
+    for _ in 0..100 {
+        assert_eq!(t.admit(c, 1), Err(Limit::ClientBytes));
     }
-    // 11th should fail (no tokens left).
-    assert!(!t.check_client_op("client1"));
+    // ... so two are left. What writes nothing needs no bytes.
+    assert_eq!(t.admit(c, 0), Ok(()));
+    assert_eq!(t.admit(c, 0), Ok(()));
 
-    // Different client has its own bucket.
-    assert!(t.check_client_op("client2"));
-}
-
-/// A COMPOUND is charged all at once: admitted whole or not at all.
-#[test]
-fn client_compound_charged_all_or_nothing() {
     let t = Throttle::new(ThrottleConfig {
-        client_ops_per_sec: 10.0,
+        client_ops_per_sec: ONE,
+        client_bytes_per_sec: ONE,
         ..Default::default()
     });
-    assert!(t.check_client_ops("c", 4)); // 6 left
-    assert!(t.check_client_ops("c", 4)); // 2 left
-    assert!(!t.check_client_ops("c", 4)); // not enough: nothing charged
-    assert!(t.check_client_ops("c", 2)); // the remaining 2 are still there
-    assert!(!t.check_client_op("c"));
-
-    // A compound larger than the bucket still runs once the bucket is full.
-    let t = Throttle::new(ThrottleConfig {
-        client_ops_per_sec: 10.0,
-        ..Default::default()
-    });
-    assert!(t.check_client_ops("big", 50));
-    assert!(!t.check_client_op("big"));
-}
-
-#[test]
-fn client_byte_rate_limit() {
-    let config = ThrottleConfig {
-        client_bytes_per_sec: 1000.0,
-        ..Default::default()
-    };
-    let t = Throttle::new(config);
-
-    // 1000 bytes should succeed.
-    assert!(t.check_client_bytes("c1", 1000));
-    // Another 1000 should fail (bucket empty).
-    assert!(!t.check_client_bytes("c1", 1000));
+    assert_eq!(t.admit(c, 0), Ok(()));
+    assert_eq!(t.admit(c, 1), Err(Limit::ClientOps));
+    assert_eq!(t.throttled()[0], ("client_ops", 1));
 }
 
 #[test]
 fn file_writer_limit() {
-    let config = ThrottleConfig {
+    let t = Throttle::new(ThrottleConfig {
         file_max_writers: 2,
         ..Default::default()
-    };
-    let t = Throttle::new(config);
+    });
+    let admit = |ino| t.admit_file(key(ino), 1);
+    let one = admit(42).ok().unwrap();
+    let _two = admit(42).ok().unwrap();
+    assert_eq!(admit(42).err(), Some(Limit::FileWriters));
+    // Another file has its own limit.
+    let _other = admit(43).ok().unwrap();
 
-    // Two writers OK.
-    assert!(t.acquire_writer(key(42)));
-    assert!(t.acquire_writer(key(42)));
-    // Third fails.
-    assert!(!t.acquire_writer(key(42)));
-
-    // Release one, now OK.
-    t.release_writer(key(42));
-    assert!(t.acquire_writer(key(42)));
-
-    // Different file has its own limit.
-    assert!(t.acquire_writer(key(43)));
+    drop(one);
+    let _again = admit(42).ok().unwrap();
+    assert_eq!(admit(42).err(), Some(Limit::FileWriters));
 }
 
+/// A panic does not lose the place of a writer.
 #[test]
-fn file_byte_rate_limit() {
-    let config = ThrottleConfig {
-        file_bytes_per_sec: 500.0,
+fn a_panic_frees_the_place() {
+    let t = Throttle::new(ThrottleConfig {
+        file_max_writers: 1,
         ..Default::default()
-    };
-    let t = Throttle::new(config);
-
-    assert!(t.check_file_bytes(key(1), 500));
-    assert!(!t.check_file_bytes(key(1), 500));
-    // Different file OK.
-    assert!(t.check_file_bytes(key(2), 500));
+    });
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _w = t.admit_file(key(1), 1).ok().unwrap();
+        panic!("on purpose");
+    }));
+    assert!(res.is_err());
+    assert!(t.admit_file(key(1), 1).is_ok());
 }
 
-/// The same inode number in two volumes is two files.
+/// A WRITE is charged and gets a place, or neither.
 #[test]
-fn volumes_have_their_own_limits() {
+fn file_limits_go_together() {
     let t = Throttle::new(ThrottleConfig {
         file_bytes_per_sec: 1000.0,
         file_max_writers: 1,
         ..Default::default()
     });
+    let w = t.admit_file(key(1), 1).ok().unwrap();
+    for _ in 0..100 {
+        assert_eq!(t.admit_file(key(1), 900).err(), Some(Limit::FileWriters));
+    }
+    drop(w);
+    // None of those took any bytes.
+    let w = t.admit_file(key(1), 900).ok().unwrap();
+    drop(w);
+
+    let t = Throttle::new(ThrottleConfig {
+        file_bytes_per_sec: ONE,
+        file_max_writers: 1,
+        ..Default::default()
+    });
+    drop(t.admit_file(key(1), 1).ok().unwrap());
+    // Refused for its bytes, it leaves no writer behind.
+    for _ in 0..3 {
+        assert_eq!(t.admit_file(key(1), 1).err(), Some(Limit::FileBytes));
+    }
+}
+
+/// The same inode number in two volumes is two files.
+#[test]
+fn volumes_have_their_own_limits() {
     let (x, y) = (
         key(7),
         FileKey {
@@ -116,12 +158,34 @@ fn volumes_have_their_own_limits() {
             ino: 7,
         },
     );
-    assert!(t.acquire_writer(x));
-    assert!(!t.acquire_writer(x));
-    assert!(t.acquire_writer(y));
-    t.release_writer(y);
-    assert!(!t.acquire_writer(x), "the writer of the other volume left");
-    assert!(t.check_file_bytes(x, 1000));
-    assert!(!t.check_file_bytes(x, 1000));
-    assert!(t.check_file_bytes(y, 1000));
+    let t = Throttle::new(ThrottleConfig {
+        file_bytes_per_sec: ONE,
+        file_max_writers: 1,
+        ..Default::default()
+    });
+    let _x = t.admit_file(x, 1).ok().unwrap();
+    let in_y = t.admit_file(y, 1).ok().unwrap();
+    drop(in_y);
+    assert_eq!(
+        t.admit_file(x, 1).err(),
+        Some(Limit::FileWriters),
+        "the writer of the other volume left"
+    );
+}
+
+/// `sweep` forgets who has a full budget, and nobody else.
+#[test]
+fn a_sweep_brings_no_new_budget() {
+    let t = Throttle::new(ThrottleConfig {
+        client_ops_per_sec: ONE,
+        client_bytes_per_sec: ONE,
+        file_bytes_per_sec: ONE,
+        ..Default::default()
+    });
+    let c = ip("10.0.0.1");
+    assert_eq!(t.admit(c, 1), Ok(()));
+    drop(t.admit_file(key(1), 1).ok().unwrap());
+    t.sweep();
+    assert_eq!(t.admit(c, 0), Err(Limit::ClientOps));
+    assert_eq!(t.admit_file(key(1), 1).err(), Some(Limit::FileBytes));
 }
