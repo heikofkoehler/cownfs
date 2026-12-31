@@ -210,8 +210,8 @@ The earlier prototype that stored one object per block
 Prerequisite: a Rust toolchain ([rustup.rs](https://rustup.rs)).
 
 ```sh
-git clone https://github.com/heikofkoehler/cownfs.git
-cd cownfs
+git clone https://github.com/heikofkoehler/churnfs.git
+cd churnfs
 cargo build --release
 
 ./target/release/cownfs-mkfs --size 1G /tmp/cow.img
@@ -378,7 +378,7 @@ cownfs-backup create /data/cow.img /backups/cow.bak
 - **Unverified at scale**: 8× parallel read scaling (needs 16 cores) and
   10M-inode mount time. The image-file engine passed a 2,000,000-operation
   soak on two machines (63.5 min on Linux, about 11 h on a Mac;
-  [issue #3](https://github.com/heikofkoehler/cownfs/issues/3)). No long soak
+  [issue #3](https://github.com/heikofkoehler/churnfs/issues/3)). No long soak
   has run on object volumes or through mounted clients.
 
 ---

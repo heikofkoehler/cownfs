@@ -52,7 +52,7 @@ long soak that did finish, see
 ## 2M-operation soak, two machines (issue #3)
 
 `p7_soak` with `COWNFS_SOAK_ITERS=2000000` on a 256 MiB image file, recorded in
-[issue #3](https://github.com/heikofkoehler/cownfs/issues/3):
+[issue #3](https://github.com/heikofkoehler/churnfs/issues/3):
 
 | Machine | Duration | Result |
 |---|---|---|
