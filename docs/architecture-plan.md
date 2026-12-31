@@ -1,11 +1,11 @@
-# cownfs: architecture and implementation plan
+# churnfs: architecture and implementation plan
 
 **Status:** original image-file design, implemented; S3 volumes and clustering are in [shared-object-design.md](shared-object-design.md)  
 **Scope:** single-node, single-device, userspace copy-on-write filesystem exported only through NFSv4.0
 
 ## 1. Design in one page
 
-`cownfs` is a storage engine and NFS server in one process. It never exposes a local mount API and has no FUSE, NFS-Ganesha, or FSAL dependency. The storage engine uses immutable 4 KiB blocks, copy-on-write B-trees, checksummed parent pointers, and two ping-pong superblocks. A transaction becomes visible only when a valid superblock with the next generation is durable. Snapshots are additional references to existing tree roots; subsequent writes copy only the diverging paths.
+`churnfs` is a storage engine and NFS server in one process. It never exposes a local mount API and has no FUSE, NFS-Ganesha, or FSAL dependency. The storage engine uses immutable 4 KiB blocks, copy-on-write B-trees, checksummed parent pointers, and two ping-pong superblocks. A transaction becomes visible only when a valid superblock with the next generation is durable. Snapshots are additional references to existing tree roots; subsequent writes copy only the diverging paths.
 
 The first implementation is deliberately narrow: one process, one backing file or block device, one writer transaction at a time, NFSv4.0 over TCP/2049, and AUTH_SYS. Linux is the first server platform. Client portability comes from NFS: Linux and macOS use their native NFS clients.
 
@@ -320,10 +320,10 @@ src/
   nfs4/         XDR codecs, attributes, COMPOUND, state, locks
   server/       lifecycle, worker pool, lease reaper
 cmd/
-  cownfsd       server
-  mkcownfs      formatter
-  cownfs-fsck   verifier/reclaimer
-  cownfs-dump   offline inspector
+  churnfsd       server
+  mkchurnfs      formatter
+  churnfs-fsck   verifier/reclaimer
+  churnfs-dump   offline inspector
 tests/
   unit/ model/ crash/ nfs/ fixtures/
 ```
@@ -336,7 +336,7 @@ Keep on-disk codecs distinct from in-memory types. Golden-byte tests should make
 
 ### P0 — Blocks, superblocks, and tools
 
-Implement the block store, checksum abstraction, dual superblocks, format codecs, `mkcownfs`, and an `fsck` traversal skeleton.
+Implement the block store, checksum abstraction, dual superblocks, format codecs, `mkchurnfs`, and an `fsck` traversal skeleton.
 
 **Gate:** format an image; dump both superblocks; flip one bit in the active slot; verify corruption is detected and mount selects the older valid slot where applicable.
 
@@ -388,7 +388,7 @@ No phase is complete merely because its happy path works. Its gate becomes a reg
 
 ## 7. Testing strategy
 
-**pynfs, maintained by the Linux NFS project, is the NFS correctness gold standard for `cownfs`.** It speaks the protocol directly and exercises operation sequencing, state, locking, replay, and error results that normal kernel-client workloads may never send. RFC 7530 remains normative—the pynfs maintainers explicitly caution that an individual test failure is not automatically proof of a server bug. Pin a specific revision, run only explicitly unsupported feature exclusions, and keep the exclusion list reviewed and small. A Linux kernel NFS server baseline helps distinguish suite assumptions from `cownfs` failures.
+**pynfs, maintained by the Linux NFS project, is the NFS correctness gold standard for `churnfs`.** It speaks the protocol directly and exercises operation sequencing, state, locking, replay, and error results that normal kernel-client workloads may never send. RFC 7530 remains normative—the pynfs maintainers explicitly caution that an individual test failure is not automatically proof of a server bug. Pin a specific revision, run only explicitly unsupported feature exclusions, and keep the exclusion list reviewed and small. A Linux kernel NFS server baseline helps distinguish suite assumptions from `churnfs` failures.
 
 The remaining test pillars are:
 

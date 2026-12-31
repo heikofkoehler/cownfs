@@ -1,9 +1,12 @@
-# cownfs
+# ChurnFS
+
+*Freshly churned snapshots.*
 
 A from-scratch userspace copy-on-write filesystem in the spirit of ZFS and Btrfs,
 written in Rust and exported directly over NFSv4.0. One self-contained server
 binary, mountable from any operating system with a standard NFS client — no
-kernel modules, no FUSE, no NFS-Ganesha.
+kernel modules, no FUSE, no NFS-Ganesha. (Formerly CowNFS — renamed 2026-12-30;
+copy-on-write block churn meets the butter churn.)
 
 **Status: working prototype, not production.**
 
@@ -14,8 +17,8 @@ kernel modules, no FUSE, no NFS-Ganesha.
 ```mermaid
 flowchart TD
     Clients["NFS clients<br/>Linux and macOS kernel clients"]
-    NFS["cownfs-nfs<br/>RPC/XDR, NFSv4.0 COMPOUND, opens, locks, leases, referrals"]
-    Engine["cownfs-core<br/>transactions, CoW B-trees, snapshots, allocator, checksums"]
+    NFS["churnfs-nfs<br/>RPC/XDR, NFSv4.0 COMPOUND, opens, locks, leases, referrals"]
+    Engine["churnfs-core<br/>transactions, CoW B-trees, snapshots, allocator, checksums"]
     File[("File backend<br/>image file or raw block device<br/>superblock commit")]
     Object[("Object backend<br/>S3-compatible bucket<br/>2 MiB segments + manifest log")]
 
@@ -25,11 +28,11 @@ flowchart TD
     Engine -->|"s3:// URI"| Object
 ```
 
-- **Engine (`cownfs-core`)**: every write allocates new 4 KiB blocks and copies
+- **Engine (`churnfs-core`)**: every write allocates new 4 KiB blocks and copies
   the tree path up to the root. There is no journal. CRC32C checksums are
   stored in parent pointers and verified on every read. A snapshot is a copy
   of the tree roots.
-- **Server (`cownfs-nfs`)**: hand-written ONC RPC/XDR and NFSv4.0, including
+- **Server (`churnfs-nfs`)**: hand-written ONC RPC/XDR and NFSv4.0, including
   client ids, open owners, byte-range locks and leases. Referrals
   (`NFS4ERR_MOVED` + `fs_locations`) shard a namespace across servers.
   Prometheus metrics and `/healthz` are served on 127.0.0.1, on the NFS
@@ -41,7 +44,7 @@ flowchart TD
 
 ## Storage backends
 
-`cownfs-mkfs`, `cownfs-server` and `cownfs-fsck` take either an image path or
+`churnfs-mkfs`, `churnfs-server` and `churnfs-fsck` take either an image path or
 an `s3://bucket/[root/]volume` URI.
 
 | | File | Object |
@@ -68,11 +71,11 @@ The filesystem lives in one image file or on a raw block device.
 - **Leader lease**: with `--node-id` and `--lease-ttl`, a lease block on the
   image fences a stale primary when the image is on shared storage.
 - **Replicas**: `--read-only` servers serve the same image and pick up new
-  generations; `cownfs-replicate` copies snapshot diffs to another image.
+  generations; `churnfs-replicate` copies snapshot diffs to another image.
 
 ```sh
-cownfs-mkfs --size 1G /tmp/cow.img
-cownfs-server /tmp/cow.img 127.0.0.1:2049
+churnfs-mkfs --size 1G /tmp/churn.img
+churnfs-server /tmp/churn.img 127.0.0.1:2049
 ```
 
 ### Object backend
@@ -97,7 +100,7 @@ Only pins and heartbeats are overwritten; they hold no filesystem state.
   allocator state and the GC lists, so it is the whole commit.
 - **Ownership and fencing**: opening a volume for writing commits a manifest
   with a new epoch. If another server created the generation first, the
-  writer is fenced: every later operation fails and `cownfs-server` exits
+  writer is fenced: every later operation fails and `churnfs-server` exits
   with status 3. A restart is a takeover by the same node.
 - **Standby and takeover**: each node writes a heartbeat every 2 s. The
   owner serves only within `T` (10 s) of its last successful liveness check
@@ -125,17 +128,17 @@ Only pins and heartbeats are overwritten; they hold no filesystem state.
 export AWS_ENDPOINT_URL=http://127.0.0.1:9000   # unset for AWS
 export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
 
-cownfs-mkfs --size 1T s3://my-bucket/prod/vol1
-cownfs-server --node-id node1 s3://my-bucket/prod/vol1 0.0.0.0:2049
-cownfs-server --node-id node2 s3://my-bucket/prod/vol1 0.0.0.0:2049   # standby
-cownfs-server --read-only s3://my-bucket/prod/vol1 0.0.0.0:2050       # replica
-cownfs-fsck s3://my-bucket/prod/vol1
+churnfs-mkfs --size 1T s3://my-bucket/prod/vol1
+churnfs-server --node-id node1 s3://my-bucket/prod/vol1 0.0.0.0:2049
+churnfs-server --node-id node2 s3://my-bucket/prod/vol1 0.0.0.0:2049   # standby
+churnfs-server --read-only s3://my-bucket/prod/vol1 0.0.0.0:2050       # replica
+churnfs-fsck s3://my-bucket/prod/vol1
 ```
 
 ### Cluster namespace
 
 `--cluster` serves many object volumes as one namespace from a set of
-nodes. Each volume is made with `cownfs-mkfs --junction NAME`, which puts it
+nodes. Each volume is made with `churnfs-mkfs --junction NAME`, which puts it
 at `/NAME` in the shared root.
 
 - **Shared root**: every node serves the root. A volume the node does not
@@ -149,12 +152,12 @@ at `/NAME` in the shared root.
   port, from the node itself or with a token. The old owner hands the volume
   and its NFS opens and locks to the new one, which serves without a grace
   period (about 2 s).
-- **Logs in etcd**: with `COWNFS_ETCD=http://host:2379` the manifest,
-  namespace and controller logs live in etcd under `COWNFS_ETCD_PREFIX`
-  (default `cownfs`). `COWNFS_S3_CONDITIONAL=0` then writes segments
+- **Logs in etcd**: with `CHURNFS_ETCD=http://host:2379` the manifest,
+  namespace and controller logs live in etcd under `CHURNFS_ETCD_PREFIX`
+  (default `churnfs`). `CHURNFS_S3_CONDITIONAL=0` then writes segments
   without conditional PUTs, for stores that lack `If-None-Match`; it
-  needs `COWNFS_ETCD`.
-- **Split**: `cownfs-mkfs NEWVOL --split-from VOL --path DIR --junction NAME`
+  needs `CHURNFS_ETCD`.
+- **Split**: `churnfs-mkfs NEWVOL --split-from VOL --path DIR --junction NAME`
   copies `DIR` of a volume into a new volume at `/NAME`. It is a copy, so
   the two volumes share no segments.
 - **Flags**: a cluster node refuses flags it does not support, such as
@@ -162,12 +165,12 @@ at `/NAME` in the shared root.
   Give every node the same `--export` rules.
 
 ```sh
-cownfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a
-cownfs-mkfs --size 1T s3://my-bucket/ns/vol2 --junction b
-cownfs-server --cluster --node-id n1 s3://my-bucket/ns 0.0.0.0:2049
-cownfs-server --cluster --node-id n2 s3://my-bucket/ns 0.0.0.0:2049
+churnfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction a
+churnfs-mkfs --size 1T s3://my-bucket/ns/vol2 --junction b
+churnfs-server --cluster --node-id n1 s3://my-bucket/ns 0.0.0.0:2049
+churnfs-server --cluster --node-id n2 s3://my-bucket/ns 0.0.0.0:2049
 curl -X POST 'http://127.0.0.1:3049/move?volume=vol2&to=n2'   # on any node
-cownfs-mkfs s3://my-bucket/ns/vol3 --split-from vol1 --path /proj --junction c
+churnfs-mkfs s3://my-bucket/ns/vol3 --split-from vol1 --path /proj --junction c
 ```
 
 To move volumes from another machine, give the admin port a reachable
@@ -175,9 +178,9 @@ address and a token. The file holds the token alone; make it readable only
 for the server's user (mode 0600). The server reads it at the start.
 
 ```sh
-cownfs-server --cluster --node-id n1 --admin-addr 0.0.0.0:3049 \
-    --admin-token-file /etc/cownfs/admin.token s3://my-bucket/ns 0.0.0.0:2049
-curl -X POST -H "Authorization: Bearer $(cat /etc/cownfs/admin.token)" \
+churnfs-server --cluster --node-id n1 --admin-addr 0.0.0.0:3049 \
+    --admin-token-file /etc/churnfs/admin.token s3://my-bucket/ns 0.0.0.0:2049
+curl -X POST -H "Authorization: Bearer $(cat /etc/churnfs/admin.token)" \
     'http://n1:3049/move?volume=vol2&to=n2'
 ```
 
@@ -185,7 +188,7 @@ Design and phases: [docs/shared-object-design.md](docs/shared-object-design.md),
 [docs/shared-object-plan.md](docs/shared-object-plan.md).
 
 The store must support conditional create, read-after-write listing and range
-GET. `crates/cownfs-object/tests/conformance.rs` checks these; RustFS 1.0.7
+GET. `crates/churnfs-object/tests/conformance.rs` checks these; RustFS 1.0.7
 passes.
 
 Not implemented yet:
@@ -210,34 +213,34 @@ The earlier prototype that stored one object per block
 Prerequisite: a Rust toolchain ([rustup.rs](https://rustup.rs)).
 
 ```sh
-git clone https://github.com/heikofkoehler/cownfs.git
-cd cownfs
+git clone https://github.com/heikofkoehler/churnfs.git
+cd churnfs
 cargo build --release
 
-./target/release/cownfs-mkfs --size 1G /tmp/cow.img
-./target/release/cownfs-server /tmp/cow.img 127.0.0.1:2049 &
+./target/release/churnfs-mkfs --size 1G /tmp/churn.img
+./target/release/churnfs-server /tmp/churn.img 127.0.0.1:2049 &
 ```
 
 Mount on Linux:
 
 ```sh
-sudo mkdir -p /mnt/cow
-sudo mount -t nfs -o vers=4.0,port=2049 127.0.0.1:/ /mnt/cow
+sudo mkdir -p /mnt/churn
+sudo mount -t nfs -o vers=4.0,port=2049 127.0.0.1:/ /mnt/churn
 ```
 
 Mount on macOS (use `vers=4` if `vers=4.0` is rejected):
 
 ```sh
-sudo mkdir -p /Volumes/cow
-sudo mount -t nfs -o vers=4.0,tcp,port=2049,resvport 127.0.0.1:/ /Volumes/cow
+sudo mkdir -p /Volumes/churn
+sudo mount -t nfs -o vers=4.0,tcp,port=2049,resvport 127.0.0.1:/ /Volumes/churn
 ```
 
 Check and maintain an image (server stopped):
 
 ```sh
-./target/release/cownfs-fsck /tmp/cow.img             # verify consistency
-./target/release/cownfs-fsck --reclaim /tmp/cow.img   # also reclaim leaked blocks
-./target/release/cownfs-replicate /tmp/cow.img /tmp/replica.img
+./target/release/churnfs-fsck /tmp/churn.img             # verify consistency
+./target/release/churnfs-fsck --reclaim /tmp/churn.img   # also reclaim leaked blocks
+./target/release/churnfs-replicate /tmp/churn.img /tmp/replica.img
 ```
 
 ---
@@ -250,14 +253,14 @@ cargo test --workspace
 
 `p4_parallel_reads_scale` needs 16 cores and fails on smaller hosts by design.
 The object backend's store tests skip when no S3-compatible store is reachable
-at `COWNFS_MINIO_ENDPOINT`; set `COWNFS_MINIO_REQUIRED=1` to make them
-mandatory. The etcd tests likewise skip without `COWNFS_ETCD_TEST`
-(`http://host:2379`), and `COWNFS_ETCD_REQUIRED=1` makes them mandatory. CI
+at `CHURNFS_MINIO_ENDPOINT`; set `CHURNFS_MINIO_REQUIRED=1` to make them
+mandatory. The etcd tests likewise skip without `CHURNFS_ETCD_TEST`
+(`http://host:2379`), and `CHURNFS_ETCD_REQUIRED=1` makes them mandatory. CI
 runs both against RustFS and etcd on every pull request.
 
 ### Compose e2e suite (real kernel NFS clients)
 
-`e2e/` runs cownfs in a container and mounts it from privileged Linux
+`e2e/` runs churnfs in a container and mounts it from privileged Linux
 containers using the kernel NFSv4.0 client. This works on macOS too
 (OrbStack / Docker Desktop), with no host mount privileges needed.
 
@@ -275,7 +278,7 @@ e2e/run.sh --keep     # leave the stack up; server on localhost:22049
 It covers POSIX smoke tests (rename, links, truncate, 2000-entry readdir,
 64 MiB read-back after remount), two concurrent writers with cross-client
 verification, `fio` with crc32c verification, data surviving a server
-restart, and an offline `cownfs-fsck` at the end.
+restart, and an offline `churnfs-fsck` at the end.
 
 With `--object` the same suites run against a server on a bucket, followed by
 space reclamation (segments are deleted after a 96 MiB file is removed),
@@ -309,29 +312,29 @@ e2e profiles.
 
 ```sh
 # Primary with leader lease fencing
-cownfs-server --node-id primary1 --lease-ttl 30 /data/cow.img 0.0.0.0:2049
+churnfs-server --node-id primary1 --lease-ttl 30 /data/churn.img 0.0.0.0:2049
 
 # Who may connect: root on one admin host, squashed on the others, the rest is
 # disconnected. The first match counts; without --export everyone may connect
-cownfs-server --export 10.0.0.5/32:rw,no_root_squash \
-    --export 10.0.0.0/24:rw,root_squash /data/cow.img 0.0.0.0:2049
+churnfs-server --export 10.0.0.5/32:rw,no_root_squash \
+    --export 10.0.0.0/24:rw,root_squash /data/churn.img 0.0.0.0:2049
 
 # Object volume; a fenced server exits with status 3
-cownfs-server --node-id node1 s3://my-bucket/prod/vol1 0.0.0.0:2049
+churnfs-server --node-id node1 s3://my-bucket/prod/vol1 0.0.0.0:2049
 
 # Standby timings (defaults) and the admin port for planned moves
-cownfs-server --node-id node2 --heartbeat-ms 2000 --stale-ms 10000 \
+churnfs-server --node-id node2 --heartbeat-ms 2000 --stale-ms 10000 \
     --stale-margin-ms 5000 --admin-addr 127.0.0.1:3049 s3://my-bucket/prod/vol1
 curl -X POST 'http://127.0.0.1:3049/handoff?to=node2'   # on the owner
 
 # Read-only replica
-cownfs-server --read-only /data/replica.img 0.0.0.0:2050
+churnfs-server --read-only /data/replica.img 0.0.0.0:2050
 
 # Referral server for sharding a namespace across servers
-cownfs-server --referrals /etc/cownfs/referrals.conf /data/namespace.img 0.0.0.0:2049
+churnfs-server --referrals /etc/churnfs/referrals.conf /data/namespace.img 0.0.0.0:2049
 
 # Scheduled snapshots: 24 hourly, 7 daily, 4 weekly; browse at .snapshots/
-cownfs-server --snapshot-policy hourly:24,daily:7,weekly:4 /data/cow.img 0.0.0.0:2049
+churnfs-server --snapshot-policy hourly:24,daily:7,weekly:4 /data/churn.img 0.0.0.0:2049
 
 # Metrics and health: 127.0.0.1, NFS port + 1000. To read them from another
 # machine, start the server with --admin-addr, e.g. 0.0.0.0:3049
@@ -342,11 +345,11 @@ curl http://127.0.0.1:3049/healthz
 # change was committed; restart the server to reopen the last committed state.
 # If the error names a corrupt block, or status 4 repeats, restarting does not
 # help: clients resend the change and the server exits again. Keep the
-# supervisor from restarting it, run cownfs-fsck and restore from a backup;
+# supervisor from restarting it, run churnfs-fsck and restore from a backup;
 # until then, serve with --read-only
 
 # Offline full backup
-cownfs-backup create /data/cow.img /backups/cow.bak
+churnfs-backup create /data/churn.img /backups/churn.bak
 ```
 
 ---
@@ -378,7 +381,7 @@ cownfs-backup create /data/cow.img /backups/cow.bak
 - **Unverified at scale**: 8× parallel read scaling (needs 16 cores) and
   10M-inode mount time. The image-file engine passed a 2,000,000-operation
   soak on two machines (63.5 min on Linux, about 11 h on a Mac;
-  [issue #3](https://github.com/heikofkoehler/cownfs/issues/3)). No long soak
+  [issue #3](https://github.com/heikofkoehler/churnfs/issues/3)). No long soak
   has run on object volumes or through mounted clients.
 
 ---
@@ -397,17 +400,17 @@ Release build on a virtual disk, file backend
 
 ## Repository layout
 
-- [`crates/cownfs-core/`](crates/cownfs-core/) — block device trait and file
+- [`crates/churnfs-core/`](crates/churnfs-core/) — block device trait and file
   backend, superblocks, bitmap, CoW B-tree, filesystem engine.
-- [`crates/cownfs-object/`](crates/cownfs-object/) — object backend: bucket
+- [`crates/churnfs-object/`](crates/churnfs-object/) — object backend: bucket
   primitives, manifest log, segment device, volumes, GC, compaction, reader
   pins, replicas, heartbeats.
-- [`crates/cownfs-nfs/`](crates/cownfs-nfs/) — RPC/XDR, NFSv4.0 server, and the
-  binaries `cownfs-server`, `cownfs-backup`, `cownfs-replicate`,
-  `cownfs-snapshot`, `cownfs-shard`, `cownfs-cluster`, `cownfs-ds`
+- [`crates/churnfs-nfs/`](crates/churnfs-nfs/) — RPC/XDR, NFSv4.0 server, and the
+  binaries `churnfs-server`, `churnfs-backup`, `churnfs-replicate`,
+  `churnfs-snapshot`, `churnfs-shard`, `churnfs-cluster`, `churnfs-ds`
   (experimental pNFS data server).
-- [`crates/cownfs-mkfs/`](crates/cownfs-mkfs/), [`crates/cownfs-fsck/`](crates/cownfs-fsck/),
-  [`crates/cownfs-bench/`](crates/cownfs-bench/) — formatter, checker and
+- [`crates/churnfs-mkfs/`](crates/churnfs-mkfs/), [`crates/churnfs-fsck/`](crates/churnfs-fsck/),
+  [`crates/churnfs-bench/`](crates/churnfs-bench/) — formatter, checker and
   reclaimer, benchmarks.
 - [`e2e/`](e2e/) — Compose suite with kernel NFS clients.
 - [`docs/`](docs/) — design and operations notes. Start with

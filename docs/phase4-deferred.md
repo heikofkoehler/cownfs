@@ -14,8 +14,8 @@ threshold that would reopen it.
   - **Phase 2** (subtree sharding): metadata *write* scaling by
     partitioning the namespace. Each shard is independent.
   - **Phase 3** (pNFS data path): data *write* throughput scaling;
-    `cownfs-ds` is delivered, 4.1 sessions remain.
-- A single cownfs MDS handles the metadata rate of one shard. Sharding
+    `churnfs-ds` is delivered, 4.1 sessions remain.
+- A single churnfs MDS handles the metadata rate of one shard. Sharding
   (Phase 2) multiplies that linearly without any consensus.
 - Consensus on the metadata path is the hardest distributed-systems
   problem in this design space (leader election, log replication,

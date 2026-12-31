@@ -1,15 +1,15 @@
-# cownfs Security Decisions
+# churnfs Security Decisions
 
-This document records the deliberate security tradeoffs in cownfs.
+This document records the deliberate security tradeoffs in churnfs.
 It is not a hardening guide — it is an honest accounting of what the
 system does and does not protect against.
 
 ## 1. AUTH_SYS Only (No Kerberos)
 
-**Decision:** cownfs implements AUTH_SYS and AUTH_NONE only. There is no
+**Decision:** churnfs implements AUTH_SYS and AUTH_NONE only. There is no
 RPCSEC_GSS / Kerberos support, and none is planned.
 
-**Why:** cownfs is designed for trusted local networks (homelab, single-team
+**Why:** churnfs is designed for trusted local networks (homelab, single-team
 dev infrastructure, CI). AUTH_SYS is what every NFS client speaks by default,
 and it requires zero configuration. Adding Kerberos would mean KDC setup,
 keytabs, and clock synchronization — a heavy operational burden for the
@@ -48,7 +48,7 @@ is no TLS, and none is planned for the NFS protocol itself.
   security is assumed. An attacker with network tap access is already
   inside the trust boundary.
 - **Untrusted network** (internet, shared cloud VPC, hostile LAN):
-  **Do not run cownfs directly.** All file data, metadata, and AUTH_SYS
+  **Do not run churnfs directly.** All file data, metadata, and AUTH_SYS
   credentials traverse the wire in cleartext.
 
 **Recommendation for untrusted networks:** Tunnel the NFS traffic through
@@ -56,9 +56,9 @@ an encrypted transport. Options:
 
 ### stunnel (TLS tunnel)
 
-Server side (`/etc/stunnel/cownfs.conf`):
+Server side (`/etc/stunnel/churnfs.conf`):
 ```
-[cownfs]
+[churnfs]
 accept = 0.0.0.0:2050
 connect = 127.0.0.1:2049
 cert = /etc/stunnel/server.pem
@@ -66,7 +66,7 @@ cert = /etc/stunnel/server.pem
 
 Client side:
 ```
-[cownfs]
+[churnfs]
 client = yes
 accept = 127.0.0.1:2049
 connect = <server>:2050
@@ -76,7 +76,7 @@ verifyChain = yes
 
 Then mount via the local stunnel endpoint:
 ```
-mount -t nfs -o vers=4.0,tcp,port=2049 127.0.0.1:/ /mnt/cow
+mount -t nfs -o vers=4.0,tcp,port=2049 127.0.0.1:/ /mnt/churn
 ```
 
 ### Alternatives
@@ -106,7 +106,7 @@ Metrics, health and the `/move` and `/handoff` endpoints are plain HTTP on
   open in a browser on that machine. Set a token on shared machines.
 - The token file is read once at the start. Its mode is not checked, because
   container secrets are often world-readable; 0600 is recommended.
-- `--state-log-addr` and the `cownfs-ds` port have no authentication.
+- `--state-log-addr` and the `churnfs-ds` port have no authentication.
 
 ### Export rules
 
@@ -134,8 +134,8 @@ covers the client's address counts, so put single hosts before their network.
 For a trial, keep root for one admin host and squash the others:
 
 ```
-cownfs-server --export 10.0.0.5/32:rw,no_root_squash \
-    --export 10.0.0.0/24:rw,root_squash /data/cow.img 0.0.0.0:2049
+churnfs-server --export 10.0.0.5/32:rw,no_root_squash \
+    --export 10.0.0.0/24:rw,root_squash /data/churn.img 0.0.0.0:2049
 ```
 
 First correct the owners of old files from the admin host (see
@@ -148,7 +148,7 @@ belong to root are not nobody's.
   container network all show its address, and through stunnel or an SSH tunnel
   every client looks like 127.0.0.1.
 - The rules cover the NFS port only: not the admin port, `--state-log-addr` or
-  `cownfs-ds`. Close those with a firewall.
+  `churnfs-ds`. Close those with a firewall.
 - Rules are read at the start and hold for whole connections. To change them,
   restart the server.
 - A `ro` client can still take locks and open files so that others may not
@@ -158,7 +158,7 @@ belong to root are not nobody's.
 
 ### NFSv4 ACLs (RFC 7530 §5.11)
 
-**Not implemented.** cownfs stores and returns POSIX mode bits
+**Not implemented.** churnfs stores and returns POSIX mode bits
 (owner/group/other, rwx) and checks them (see below). The `FATTR4_ACL`
 attribute is not supported; setting it fails with `NFS4ERR_NOTSUPP` in
 SETATTR and with `NFS4ERR_INVAL` when creating a file.
@@ -259,9 +259,9 @@ create, rename or remove anything. Correct the owners before the upgrade, or
 afterwards from a Linux client whose root is not squashed:
 
 ```
-find /mnt/cow -xdev -uid 0                # what belongs to root
-chown -hR alice:staff /mnt/cow/home/alice # per tree
-chmod 1777 /mnt/cow                       # or tighter
+find /mnt/churn -xdev -uid 0                # what belongs to root
+chown -hR alice:staff /mnt/churn/home/alice # per tree
+chmod 1777 /mnt/churn                       # or tighter
 ```
 
 - In cluster mode do this for every junction: each one is a file system of
@@ -288,7 +288,7 @@ delegations. All `OPEN` operations complete without delegation state.
 
 **Why:** Delegations add significant protocol complexity (recall races,
 client crash handling) for a performance optimization that matters most
-for single-client workloads. cownfs targets shared, multi-client use
+for single-client workloads. churnfs targets shared, multi-client use
 where delegations provide less benefit.
 
 ### Other intentionally unimplemented RFC 7530 features
@@ -342,7 +342,7 @@ overwrite-heavy workloads on snapshotted files. Not a correctness issue.
 | Unauthorized file access via mode bits | Partial (checked for reads and changes, but the UID is spoofable) |
 | Fine-grained ACL bypass | N/A (ACLs not implemented) |
 
-**Bottom line:** cownfs is a correct, crash-safe filesystem for trusted
+**Bottom line:** churnfs is a correct, crash-safe filesystem for trusted
 networks. It is not a hardened multi-tenant storage system: unless `--export`
 limits the clients and squashes root, every client that can reach the port can
 claim to be root and then has full access to every file. Every other UID is

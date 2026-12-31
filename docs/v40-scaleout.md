@@ -7,7 +7,7 @@ that compose into a full scale-out story. All three are implemented.
 
 ## 1. Read replicas (DONE)
 
-`cownfs-replicate send/receive` copies block-level diffs to a replica.
+`churnfs-replicate send/receive` copies block-level diffs to a replica.
 The replica serves with `--read-only`.
 
 - Scales **reads** linearly: N replicas = N× read throughput.
@@ -19,9 +19,9 @@ The replica serves with `--read-only`.
 
 ## 2. Subtree sharding (DONE, manual)
 
-`cownfs-shard` does static longest-prefix routing: `/shard0/...` goes
+`churnfs-shard` does static longest-prefix routing: `/shard0/...` goes
 to server A, `/shard1/...` to server B. Each shard is an independent
-cownfs image.
+churnfs image.
 
 - Scales **writes** and **capacity**: each shard is independent.
 - Today it's manual: the client mounts each shard separately
@@ -50,12 +50,12 @@ It's like an HTTP 302 redirect, but for NFS. The client handles it.
 ### What was implemented
 
 - **FATTR4_FS_LOCATIONS** (attr 32): `fs_location4` list — hostname,
-  port, and path for each replica/shard. (`crates/cownfs-nfs/src/nfs4.rs`)
+  port, and path for each replica/shard. (`crates/churnfs-nfs/src/nfs4.rs`)
 - **NFS4ERR_MOVED** (error 87): Returned from LOOKUP when the
-  directory is a referral. (`crates/cownfs-nfs/src/server.rs`)
-- **Referral config**: `crates/cownfs-nfs/src/referrals.rs`. Text file
+  directory is a referral. (`crates/churnfs-nfs/src/server.rs`)
+- **Referral config**: `crates/churnfs-nfs/src/referrals.rs`. Text file
   format: `<inode> <server>[:port] <path>` per line.
-- **Server flag**: `cownfs-server --referrals <file>`.
+- **Server flag**: `churnfs-server --referrals <file>`.
 - **Tests**: `p24_referrals` (MOVED + fs_locations encoding).
 
 ### Architecture with referrals
@@ -117,29 +117,29 @@ That's a complete scale-out story on v4.0 alone.
 
 ```bash
 # Primary
-cownfs-mkfs /data/primary.img
-cownfs-server /data/primary.img 0.0.0.0:2049
+churnfs-mkfs /data/primary.img
+churnfs-server /data/primary.img 0.0.0.0:2049
 
 # Replica 1 (on another host)
-cownfs-replicate receive /data/replica.img 0.0.0.0:2050
-cownfs-server --read-only /data/replica.img 0.0.0.0:2049
+churnfs-replicate receive /data/replica.img 0.0.0.0:2050
+churnfs-server --read-only /data/replica.img 0.0.0.0:2049
 
 # Periodic sync (cron every 60s)
-cownfs-replicate send /data/primary.img replica-host:2050
+churnfs-replicate send /data/primary.img replica-host:2050
 ```
 
 ### Sharded namespace with referrals
 
 ```bash
 # Shard servers (each independent)
-cownfs-mkfs /data/shard0.img && cownfs-server /data/shard0.img 10.0.0.10:2049 &
-cownfs-mkfs /data/shard1.img && cownfs-server /data/shard1.img 10.0.0.11:2049 &
+churnfs-mkfs /data/shard0.img && churnfs-server /data/shard0.img 10.0.0.10:2049 &
+churnfs-mkfs /data/shard1.img && churnfs-server /data/shard1.img 10.0.0.11:2049 &
 
 # Referral server (namespace skeleton)
-cownfs-mkfs /data/referral.img
-cownfs-server /data/referral.img 10.0.0.1:2049 &
+churnfs-mkfs /data/referral.img
+churnfs-server /data/referral.img 10.0.0.1:2049 &
 # Create the shard mountpoints, get their inodes:
-#   mkdir /mnt/shard0; mkdir /mnt/shard1  (via NFS or cownfs CLI)
+#   mkdir /mnt/shard0; mkdir /mnt/shard1  (via NFS or churnfs CLI)
 #   <get inodes via stat>
 
 # referrals.conf:
@@ -147,7 +147,7 @@ cownfs-server /data/referral.img 10.0.0.1:2049 &
 # <shard1-ino> 10.0.0.11 /data
 
 # Restart referral server with config:
-cownfs-server --referrals referrals.conf /data/referral.img 10.0.0.1:2049
+churnfs-server --referrals referrals.conf /data/referral.img 10.0.0.1:2049
 ```
 
 Client mounts only `10.0.0.1:/`. LOOKUP on `/shard0` returns MOVED;
@@ -166,7 +166,7 @@ Referral server → Shard 0 → Replica 0a, 0b
 
 ## Tooling
 
-- `cownfs-shard`: Static sharding CLI (route, list, init, check).
-- `cownfs-replicate`: Block-level replication (send/receive/drive).
-- `cownfs-server --referrals`: Referral server mode.
-- `cownfs-cluster` (planned): One-command topology setup.
+- `churnfs-shard`: Static sharding CLI (route, list, init, check).
+- `churnfs-replicate`: Block-level replication (send/receive/drive).
+- `churnfs-server --referrals`: Referral server mode.
+- `churnfs-cluster` (planned): One-command topology setup.

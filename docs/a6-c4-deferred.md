@@ -19,7 +19,7 @@ correct, and fast enough.
 
 **Design sketch:**
 1. Snapshot the shard to move.
-2. `cownfs-backup create` the snapshot (full) or use incremental.
+2. `churnfs-backup create` the snapshot (full) or use incremental.
 3. Restore to the new node.
 4. Update the referral table to point to the new node.
 5. Delete the source shard (after verifying the new one serves).

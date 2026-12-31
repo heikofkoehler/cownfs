@@ -1,4 +1,4 @@
-# cownfs Horizontal Scaling Plan
+# churnfs Horizontal Scaling Plan
 
 > **Superseded** (2026-12-28). Kept for history; statements about the code may be out of date. Current plan: [federation-readiness-plan.md](federation-readiness-plan.md).
 
@@ -8,7 +8,7 @@
 
 ## Goal
 
-Scale cownfs beyond a single node using **NFSv4.0 only**. No pNFS required.
+Scale churnfs beyond a single node using **NFSv4.0 only**. No pNFS required.
 
 ## Why CoW helps
 
@@ -61,7 +61,7 @@ replicas. This is documented, not hidden.
 
 ### 1a. Read-only server mode
 
-- Add `--read-only` flag to `cownfs-server`.
+- Add `--read-only` flag to `churnfs-server`.
 - In read-only mode, mutating ops (CREATE, REMOVE, RENAME, WRITE,
   SETATTR with size/mode changes, LINK) return `NFS4ERR_ROFS`.
 - Non-mutating ops (LOOKUP, READ, READDIR, GETATTR, ACCESS) work normally.
@@ -71,7 +71,7 @@ replicas. This is documented, not hidden.
 
 ### 1b. Snapshot diff (incremental block send)
 
-- New `cownfs-core` API: `diff_roots(old_root: BlockId, new_root: BlockId)
+- New `churnfs-core` API: `diff_roots(old_root: BlockId, new_root: BlockId)
   -> Vec<BlockId>` — walk both B-trees in lockstep, emit blocks present
   in new but not old (or with different content ids).
 - Because of CoW, any block reachable from the new root but not the old
@@ -83,7 +83,7 @@ replicas. This is documented, not hidden.
 
 ### 1c. Replication transport
 
-- New binary `cownfs-replicate`: connects to primary, requests "send
+- New binary `churnfs-replicate`: connects to primary, requests "send
   snapshot S", receives `(block_id, block_data)` pairs, writes them into
   the replica's local image, then atomically swings the replica's
   superblock to the new root.
@@ -97,7 +97,7 @@ replicas. This is documented, not hidden.
 
 ### 1d. Replication driver
 
-- Simplest viable: `cownfs-replicate` run on a cron/loop, or a
+- Simplest viable: `churnfs-replicate` run on a cron/loop, or a
   `--replicate-to <addr>` flag on the primary that pushes after every N
   commits or T seconds.
 - Track the last-replicated root per replica so each run is incremental.
@@ -117,21 +117,21 @@ replicas. This is documented, not hidden.
 
 - [ ] `--read-only` server mode with ROFS on all mutating ops
 - [ ] `diff_roots` with model-tested correctness
-- [ ] `cownfs-replicate` binary doing incremental snapshot shipping
+- [ ] `churnfs-replicate` binary doing incremental snapshot shipping
 - [ ] p16 integration tests green
 - [ ] Docs: replica setup, consistency model, lag metrics
 
 ## Phase 2 — Subtree sharding ✓ DONE
 
 **Value:** Metadata write scaling. Split the namespace across servers
-by directory subtree. `cownfs-shard` CLI + `cownfs-cluster init` for
+by directory subtree. `churnfs-shard` CLI + `churnfs-cluster init` for
 automated setup.
 
 - Shard map: `/home -> mds-a`, `/data -> mds-b`, configured statically
   (no dynamic rebalancing in v1).
 - Cross-shard RENAME is rejected with `NFS4ERR_XDEV` (same as cross-device
   rename today — clients already handle this).
-- Each shard is an independent cownfs image with its own replication
+- Each shard is an independent churnfs image with its own replication
   (Phase 1 applies per-shard).
 - Client-visible: mount each shard separately, or a thin referral layer.
 - Hard part: none protocol-wise; the work is operational (shard map
@@ -143,7 +143,7 @@ automated setup.
 on shard dirs returns MOVED + fs_locations, client follows automatically.
 
 Implements RFC 7530 §6.4: FATTR4_FS_LOCATIONS, NFS4ERR_MOVED, referral
-config file, `cownfs-server --referrals`.
+config file, `churnfs-server --referrals`.
 
 ## Phase 4 — pNFS data path — DEPRECATED
 
@@ -152,7 +152,7 @@ we have transparent write sharding and read scaling on NFSv4.0 alone.
 pNFS would add single-file parallel I/O (striping), which is not a
 requirement.
 
-The pNFS prototype code (`cownfs-ds`, layout ops) remains in the tree
+The pNFS prototype code (`churnfs-ds`, layout ops) remains in the tree
 as experimental, but it is not on the scaling path. See
 `docs/nfsv41-compliance.md` for the gap analysis.
 

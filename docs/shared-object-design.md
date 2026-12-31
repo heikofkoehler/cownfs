@@ -29,7 +29,7 @@ Every object is write-once. A single primitive — "create this object
 only if it does not exist" (`If-None-Match: *` on S3; `PutMode::Create`
 in the `object_store` crate) — serves as commit, lock and fencing.
 
-A **volume** is one cownfs filesystem (today's shard). Each volume has
+A **volume** is one churnfs filesystem (today's shard). Each volume has
 a write-once log of manifests. Creating manifest `gen+1` is the commit.
 Exactly one creator can win a generation, so a writer that has been
 replaced finds out at its next commit, from the store itself.
@@ -176,7 +176,7 @@ GC rule.
 - **Namespace map**: `cluster/ns/<gen>` is a write-once log of the
   junction table (path → volume id). It is small and changes rarely.
   Nodes poll it. It replaces the static `--referrals` file and the
-  `cownfs-shard` map file.
+  `churnfs-shard` map file.
 - **Routing**: every node serves the namespace root and all junctions.
   A LOOKUP that crosses a junction returns `NFS4ERR_MOVED`, and
   `fs_locations` names the owner — the existing `referrals.rs` path.
@@ -526,7 +526,7 @@ Each phase has matching suites in End-to-end testing.
 ## End-to-end testing
 
 The Compose suite in `e2e/` is the test bed. It already runs RustFS, an
-S3-compatible store, under the `object` profile, next to the cownfs
+S3-compatible store, under the `object` profile, next to the churnfs
 server and two Linux kernel NFS clients. RustFS is the reference store
 for these tests: MinIO's community server is archived (see
 [object-storage.md](object-storage.md)), and RustFS runs as a single
@@ -544,7 +544,7 @@ first and gates everything else:
    object as soon as its PUT is acknowledged.
 3. **Range GET** returns exactly the requested bytes.
 
-`crates/cownfs-object/tests/conformance.rs` checks these through the
+`crates/churnfs-object/tests/conformance.rs` checks these through the
 `object_store` crate, the same client the engine uses:
 
 | Test | What it checks |
@@ -557,7 +557,7 @@ first and gates everything else:
 
 `e2e/run.sh --object` runs it against RustFS before the engine test.
 Under plain `cargo test` it skips when no store is reachable; set
-`COWNFS_MINIO_REQUIRED=1` to make it mandatory.
+`CHURNFS_MINIO_REQUIRED=1` to make it mandatory.
 
 As of 2026-12-06 all five pass against the `rustfs/rustfs:latest`
 image (built 2026-11-26, single node). An earlier manual run with
@@ -573,7 +573,7 @@ upgrade cannot silently change test results.
 
 ```
 rustfs  +  rustfs-init (creates the bucket)
-node-1, node-2, node-3     cownfs-server, all on the same bucket
+node-1, node-2, node-3     churnfs-server, all on the same bucket
 client-a, client-b         privileged containers, kernel NFSv4.0 client
 ```
 

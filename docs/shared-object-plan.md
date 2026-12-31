@@ -38,7 +38,7 @@ granularity expected now, to be refined when we get there.
 ## Design phase 1 — volume format (single node)
 
 **1a. Store primitives + manifest log** (no engine changes) — done
-- `cownfs-object`: an internal `ObjectStore`-style abstraction with
+- `churnfs-object`: an internal `ObjectStore`-style abstraction with
   `put_create` (create-if-absent), `get`, `get_range`, `list_after`,
   `delete`; implemented for `MemObjectStore` (gaining conditional
   create, ordered listing, delete, fault/latency hooks) and for S3 via
@@ -69,7 +69,7 @@ granularity expected now, to be refined when we get there.
 
 **1c. Allocator abstraction (refactor, no behavior change)**
 - Pull the bitmap allocator behind an `Allocator` trait in
-  `cownfs-core` (alloc, alloc_hint, deferred free, rotate on commit,
+  `churnfs-core` (alloc, alloc_hint, deferred free, rotate on commit,
   free count, check support). File images keep today's format and pass
   the whole existing suite unchanged.
 
@@ -89,13 +89,13 @@ granularity expected now, to be refined when we get there.
   loser is fenced; restart takes a new epoch and never reuses keys.
 
 **1e. Binaries + e2e on a bucket**
-- `s3://bucket/root/vol-id` URIs in cownfs-server, mkfs, fsck (creds
+- `s3://bucket/root/vol-id` URIs in churnfs-server, mkfs, fsck (creds
   from env); server option to serve an object volume.
 - e2e: "single node on a bucket" (smoke, concurrent writers, fio,
   restart, fsck with the server on RustFS) and "commit race" (two
   servers on one volume). Pin the RustFS image version. CI runs
   conformance + single-node on PRs.
-- Done as: `cownfs_object::uri` (`VolumeUri`, `connect` from `AWS_*`
+- Done as: `churnfs_object::uri` (`VolumeUri`, `connect` from `AWS_*`
   env). The server takes the volume over as `--node-id` (default the
   hostname); a fenced server exits with status 3. CI's "Object store
   (RustFS)" job runs the object tests and `p70_object_volume_server`
@@ -108,7 +108,7 @@ granularity expected now, to be refined when we get there.
 - **2 GC and pins**: 2a deletion list in manifest + segment GC + orphan
   cleanup; 2b pins + read replicas following the log; 2c compaction
   (sparse segments + override table). e2e "space reclamation".
-  - 2a done as `cownfs_object::gc`. Manifests carry `dead_segments`
+  - 2a done as `churnfs_object::gc`. Manifests carry `dead_segments`
     (segno, generation and time of death); a dead segment moves to the
     `gc_intent` deletion list after `min_generations` (≥ 2) and
     `min_delay`, is deleted after that manifest commits, and leaves the
@@ -122,14 +122,14 @@ granularity expected now, to be refined when we get there.
     generation. An idle volume commits (rate-limited) while GC work is
     due. fsck audits segment objects against the manifest. The server
     runs the sweeps in a background thread (`--gc-delay-secs` for tests).
-  - 2b done as `cownfs_object::pins` and `cownfs_object::replica`. A
+  - 2b done as `churnfs_object::pins` and `churnfs_object::replica`. A
     reader writes `pins/<node>` (`Bucket::put`, the one overwritten
     object kind) naming the lowest generation it reads, with an expiry
     (default 5 min, renewed at a third). The owner keeps a segment that
     died after the lowest live pin and never trims a manifest at or
     above it; a malformed pin protects everything. A `ReadReplica`
     pins, opens the head read-only, and on refresh opens the newer
-    generation, swaps it in, then moves its pin. `cownfs-server
+    generation, swaps it in, then moves its pin. `churnfs-server
     --read-only s3://…` is a replica that follows the log every second.
     Expiry by node heartbeat comes with phase 3.
   - 2c done as `ObjectVolume::compact`. A sealed segment with at most
@@ -152,7 +152,7 @@ granularity expected now, to be refined when we get there.
 - **3 Multi-node**: 3a heartbeats + stale-read bound `T`; 3b takeover +
   planned moves; 3c `--cluster` e2e (3 nodes, kill/pause/partition,
   ledger check).
-  - 3a done as `cownfs_object::liveness`. Each node overwrites
+  - 3a done as `churnfs_object::liveness`. Each node overwrites
     `cluster/nodes/<node>` every interval (`cowhb1 <node> <incarnation>
     <seq> live|stopped`). A liveness round starts at `t0`, checks that
     no newer generation of each owned volume exists (and that its own
@@ -165,7 +165,7 @@ granularity expected now, to be refined when we get there.
     generation it examined (`open_volume_at`), so losing a race means
     waiting for the winner. No wait for a restart of the owner itself,
     an owner that stopped cleanly (final `stopped` beat), or one that
-    never beat (mkfs). `cownfs-server` on an owned volume is therefore
+    never beat (mkfs). `churnfs-server` on an owned volume is therefore
     a standby until the volume is free; `--force-takeover` skips the
     wait; `--heartbeat-ms`, `--stale-ms`, `--stale-margin-ms` (defaults
     2 s, 10 s, 5 s). Reader pins still expire by time.
@@ -185,13 +185,13 @@ granularity expected now, to be refined when we get there.
     resuming, exits 3), a partition from the store (stops serving within
     `T`, fenced on return), a partition from the clients only (no
     takeover), a planned move (no wait), then fsck: no missing segment,
-    contiguous log, epochs never decrease. `COWNFS_TRACE_DELETES=1`
+    contiguous log, epochs never decrease. `CHURNFS_TRACE_DELETES=1`
     logs every object a node deletes.
 - **4 Global namespace**: 4a volume id in filehandles + `NFS4ERR_MOVED`
   from any node; 4b namespace log + controller/placement; 4c per-volume
   grace; referral / planned-move / whole-cluster-restart e2e.
   - 4a: filehandles already carried the volume uuid (`[magic][fs
-    uuid][inode][gen]`). In cluster mode (`cownfs-server --cluster
+    uuid][inode][gen]`). In cluster mode (`churnfs-server --cluster
     s3://bucket/root`) every node serves one synthetic root (handle
     magic `CWNS` + a namespace id derived from the cluster root, the
     same on every node) listing a junction per volume. The junction of
@@ -209,8 +209,8 @@ granularity expected now, to be refined when we get there.
     answered with just the absent-filesystem attributes (as knfsd
     does), and `NFS4ERR_DELAY` on LOOKUP, not on that GETATTR, while
     no owner is known (the client retries only the former).
-  - 4b as `cownfs_object::namespace` and `cownfs_nfs::cluster`.
-    `cluster/ns/<gen>` holds the junction table (`cownfs-mkfs
+  - 4b as `churnfs_object::namespace` and `churnfs_nfs::cluster`.
+    `cluster/ns/<gen>` holds the junction table (`churnfs-mkfs
     --junction NAME`), `cluster/ctl/<gen>` the controller's decisions.
     Every node runs the controller step each heartbeat; only the
     controller (or a node replacing a dead one) appends. Placement:
@@ -243,13 +243,13 @@ granularity expected now, to be refined when we get there.
     --namespace` (three nodes, the Linux client walking referrals, a
     move under a write ledger, restart in another order, fsck).
 - **5 Optional**: etcd `CasLog`, state log in the volume, volume split.
-  - 5a: `cownfs_object::etcd`. `EtcdCasLog` keeps entry `gen` of a log
+  - 5a: `churnfs_object::etcd`. `EtcdCasLog` keeps entry `gen` of a log
     at `dir` as the etcd key `<prefix>/<dir>/<gen:020>`, created by a
     transaction comparing its create revision with 0; it speaks etcd's
-    JSON gateway over HTTP/1.1, so no gRPC stack. `COWNFS_ETCD=http://
-    host:2379` (and `COWNFS_ETCD_PREFIX`, default `cownfs`) puts every
+    JSON gateway over HTTP/1.1, so no gRPC stack. `CHURNFS_ETCD=http://
+    host:2379` (and `CHURNFS_ETCD_PREFIX`, default `churnfs`) puts every
     log of the process there: manifests, namespace, controller. Data
-    objects stay in the store; with `COWNFS_S3_CONDITIONAL=0` (only
+    objects stay in the store; with `CHURNFS_S3_CONDITIONAL=0` (only
     allowed together with etcd) the store needs no conditional writes:
     segments are created by check-then-put, safe because only the
     owner of an epoch writes its segment names. Entries are capped at
@@ -270,7 +270,7 @@ granularity expected now, to be refined when we get there.
     owner stops serving may miss the export. Tests: `p71` (RENEW and
     CLOSE on the new owner with the old ids), state unit tests, and
     the namespace e2e checks the successor took the state.
-  - 5c: `cownfs_object::split`, `cownfs-mkfs s3://.../NEW --split-from
+  - 5c: `churnfs_object::split`, `churnfs-mkfs s3://.../NEW --split-from
     VOL --path DIR [--junction NAME]`. A split copies: it reads VOL at
     its newest committed generation (the owner keeps serving) and
     writes DIR's tree (directories, files, symlinks, hard links, modes,

@@ -152,7 +152,7 @@ and actually kills the renewal thread / expires the lease. Add:
 
 ### B5. Incremental backup (strategic)
 
-**Problem.** `cownfs-backup` is full-only. For TB-scale images, daily
+**Problem.** `churnfs-backup` is full-only. For TB-scale images, daily
 fulls are untenable.
 
 **Fix.** `backup --incremental --since <snapshot>`: walk tree diff
@@ -223,7 +223,7 @@ From `docs/test-gaps.md` backlog + new-feature gaps:
 
 ### D2. Soak + fio (GH #3, strategic)
 
-- [ ] Multi-hour soak: `COWNFS_SOAK_ITERS=100M` create/write/rename/
+- [ ] Multi-hour soak: `CHURNFS_SOAK_ITERS=100M` create/write/rename/
       delete/snapshot mix; record results in `docs/p7-soak-results.md`.
 - [ ] **fio over NFS**: randread/randwrite/seqread/seqwrite, 4K/64K/1M,
       iodepth 1/16 — the industry baseline. Publish numbers next to the
@@ -234,13 +234,13 @@ From `docs/test-gaps.md` backlog + new-feature gaps:
 ### D3. Fault-injection harness (strategic)
 
 Build the fake block device (torn + reordered + bit-flip modes) as a
-`cownfs-core` test backend. Gate: every commit-stage fault point ×
+`churnfs-core` test backend. Gate: every commit-stage fault point ×
 every fault mode → reopen → `check()` clean, no panic. This is the
 meat of GH #3.
 
 ### D4. Performance regression suite (tactical)
 
-`cownfs-bench` exists but isn't gated. Add:
+`churnfs-bench` exists but isn't gated. Add:
 - `cargo bench` smoke subset (30s) run in CI-ish fashion before pushes.
 - Track: commit latency p99, 4K sync-write IOPS, bitmap bytes/commit
   (A1's metric), alloc latency at 80% full (A2's metric).

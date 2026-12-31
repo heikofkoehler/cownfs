@@ -45,9 +45,9 @@ Already in `.github/workflows/pr.yml`:
 
 ### 2. Loom (concurrency model checking)
 
-**Tests**: the models in `crates/cownfs-core/tests/t4_loom.rs`. They run on the real `TxgCoord` (`crates/cownfs-core/src/txg.rs`).
+**Tests**: the models in `crates/churnfs-core/tests/t4_loom.rs`. They run on the real `TxgCoord` (`crates/churnfs-core/src/txg.rs`).
 
-**Command**: `RUSTFLAGS="--cfg loom" cargo test --release -p cownfs-core --test t4_loom` (loom requires release mode; without the flag the file is empty)
+**Command**: `RUSTFLAGS="--cfg loom" cargo test --release -p churnfs-core --test t4_loom` (loom requires release mode; without the flag the file is empty)
 
 **Resources**: Little. All models together take under a second on a laptop; most of the time is the build.
 
@@ -57,7 +57,7 @@ Already in `.github/workflows/pr.yml`:
 
 **Test**: `cargo test --release --test t7_chaos t7_chaos_nightly -- --ignored --nocapture`
 
-**What it does**: Spawns real `cownfs-server`, does FILE_SYNC writes with ledger, random SIGKILL, restart, verifies ledger + fsck. Loops for 1 hour.
+**What it does**: Spawns real `churnfs-server`, does FILE_SYNC writes with ledger, random SIGKILL, restart, verifies ledger + fsck. Loops for 1 hour.
 
 **Resources**: Needs to bind to 127.0.0.1 ports; uses temp files. 1 CPU.
 
@@ -99,7 +99,7 @@ jobs:
       - uses: actions-rust-lang/rustup@v1
         with:
           toolchain: stable
-      - run: cargo test --release -p cownfs-core --test t4_loom
+      - run: cargo test --release -p churnfs-core --test t4_loom
         env:
           RUSTFLAGS: --cfg loom
 

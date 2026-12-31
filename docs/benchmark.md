@@ -1,19 +1,19 @@
-# cownfs benchmarks and stress test
+# churnfs benchmarks and stress test
 
 Date: 2026-09-29. Machine: 2× AMD EPYC 9D25, 8 GiB RAM, Linux 7.0.0-38-generic.
-Release build (`cargo build --release -p cownfs-bench`).
+Release build (`cargo build --release -p churnfs-bench`).
 
 ## How to run
 
 ```
-cargo run --release -p cownfs-bench          # full run
-cargo run --release -p cownfs-bench -- --quick
-COWNFS_BENCH_DIR=/path/to/disk ./target/release/cownfs-bench
+cargo run --release -p churnfs-bench          # full run
+cargo run --release -p churnfs-bench -- --quick
+CHURNFS_BENCH_DIR=/path/to/disk ./target/release/churnfs-bench
 ```
 
-`COWNFS_BENCH_DIR` selects where bench images live (default: temp dir).
-The stress test: `cargo test -p cownfs-core --test stress`
-(`COWNFS_STRESS_ITERS`, default 20000).
+`CHURNFS_BENCH_DIR` selects where bench images live (default: temp dir).
+The stress test: `cargo test -p churnfs-core --test stress`
+(`CHURNFS_STRESS_ITERS`, default 20000).
 
 ## Results
 
@@ -66,7 +66,7 @@ cost — no disk in the path) and on a btrfs virtual disk (realistic).
 
 ## Stress test
 
-`crates/cownfs-core/tests/stress.rs`: 20k randomized ops (create,
+`crates/churnfs-core/tests/stress.rs`: 20k randomized ops (create,
 overlapping random writes, truncate, rename, unlink, hard link, mkdir,
 snapshot create/delete) against a byte-exact in-memory shadow model.
 Commits at random 1–20 op intervals; the image is reopened and `check()`ed

@@ -14,7 +14,7 @@ Sizes are relative: S, M, L.
 
 ## Rules
 
-- Until M5 is reached, cownfs holds **test data only**.
+- Until M5 is reached, churnfs holds **test data only**.
 - Every bug fix comes with a test shown to fail on the old code.
 - Every test runs automatically, in the PR checks or nightly.
 - One behaviour has one owner: where two designs overlapped, one was dropped.

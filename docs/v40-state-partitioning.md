@@ -3,13 +3,13 @@
 **Status:** Partly implemented: bucketed state, server-qualified ids, state
 log and WAL, admission control (see §7).
 **Date:** 2026-10-06.
-**Scope:** How `cownfs-server`'s NFSv4.0 client/open/lock state scales from
+**Scope:** How `churnfs-server`'s NFSv4.0 client/open/lock state scales from
 ~1K clients per server to a 100M-client fleet. Companion to
 `docs/horizontal-scaling-plan.md` (data path) — this doc is the state path.
 
 ## 1. Current state model (as of `main`)
 
-`crates/cownfs-nfs/src/state.rs`: a single `StateManager` behind one
+`crates/churnfs-nfs/src/state.rs`: a single `StateManager` behind one
 `Arc<Mutex<…>>` per server process, all in memory:
 
 - `clients: HashMap<u64, ClientRecord>` — verifier, name, confirmed flag,
@@ -115,7 +115,7 @@ derivable from liveness; logging them would be write amplification for
 zero benefit).
 
 The shard standby tails the log over a dedicated TCP stream (or piggyback
-on the `cownfs-replicate` channel). On primary failure the standby
+on the `churnfs-replicate` channel). On primary failure the standby
 promotes with warm state: it takes over the virtual IP / updates DNS and
 serves immediately. Only the unreplicated tail (sub-second) falls back to
 client reclaim — and reclaim remains implemented anyway because the spec

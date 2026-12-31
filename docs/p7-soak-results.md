@@ -1,4 +1,4 @@
-# cownfs #3 — P7 Hardening: Benchmark & Soak Results
+# churnfs #3 — P7 Hardening: Benchmark & Soak Results
 
 Date: 2026-10-02
 Build: release
@@ -32,7 +32,7 @@ equivalent for context.
 
 ## Soak test
 
-`p7_soak` with COWNFS_SOAK_ITERS=100000000 (100M, ~3 hours at 10k iters/sec).
+`p7_soak` with CHURNFS_SOAK_ITERS=100000000 (100M, ~3 hours at 10k iters/sec).
 Workload: create/write/rename/delete/snapshot mix. Verifies the image is
 clean after the run.
 
@@ -42,7 +42,7 @@ long soak that did finish, see
 
 ## 2026-10-03: 10K validation soak (post A1-A4, B1-B3)
 
-- **Iters:** 10,000 (COWNFS_SOAK_ITERS=10000)
+- **Iters:** 10,000 (CHURNFS_SOAK_ITERS=10000)
 - **Duration:** 11.29s
 - **Result:** PASS — 96 files, 1692 snapshots, check clean.
 - **Notes:** Validates delta bitmap, allocation cursor, in-place
@@ -51,8 +51,8 @@ long soak that did finish, see
 
 ## 2M-operation soak, two machines (issue #3)
 
-`p7_soak` with `COWNFS_SOAK_ITERS=2000000` on a 256 MiB image file, recorded in
-[issue #3](https://github.com/heikofkoehler/cownfs/issues/3):
+`p7_soak` with `CHURNFS_SOAK_ITERS=2000000` on a 256 MiB image file, recorded in
+[issue #3](https://github.com/heikofkoehler/churnfs/issues/3):
 
 | Machine | Duration | Result |
 |---|---|---|
