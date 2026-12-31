@@ -58,13 +58,30 @@ client() { "${DC[@]}" --profile client run --rm "$@"; }
 # Containers killed for memory. Docker's events also show the ones that were
 # removed or restarted since. Printed at once as well: a hard mount hangs when
 # its server is killed, and then this is the last line of the log.
+# Docker sometimes loses the oom event of a container that ends in the same
+# moment. So a container that ended with SIGKILL (137) counts too, unless
+# Docker sent the signal.
 OOM_PROBE=$PROJECT-oom-probe
 OOM_PID=""
 oom_watch() {
   OOM_DIR=$(mktemp -d); OOM_LOG=$OOM_DIR/oom.log
-  docker events --filter event=oom --filter "label=com.docker.compose.project=$PROJECT" \
-    --format 'killed for memory: {{.Actor.Attributes.name}}' > >(tee "$OOM_LOG" >&2) & OOM_PID=$!
+  docker events --filter event=oom --filter event=kill --filter event=die \
+    --filter "label=com.docker.compose.project=$PROJECT" \
+    --format '{{.Action}} {{index .Actor.Attributes "name"}} {{or (index .Actor.Attributes "signal") "-"}} {{or (index .Actor.Attributes "exitCode") "-"}}' \
+    > >(oom_filter | tee "$OOM_LOG" >&2) & OOM_PID=$!
   sleep 1
+}
+oom_filter() {  # <action> <container> <signal> <exit code> per line
+  local action name signal code ours=" "
+  while read -r action name signal code; do
+    case $action in
+      oom) echo "killed for memory: $name" ;;
+      kill) [[ $signal == 9 ]] && ours+="$name " ;;
+      die)
+        [[ $code != 137 || $ours == *" $name "* ]] || echo "killed for memory: $name"
+        ours=${ours// $name / } ;;
+    esac
+  done
 }
 oom_seen() {  # the watch works: a container over its limit is reported
   local i

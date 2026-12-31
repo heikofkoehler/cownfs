@@ -295,7 +295,9 @@ Steps with `--namespace`:
 A container that reaches its limit is killed, and the run fails: `run.sh`
 follows Docker's `oom` events, which also show containers that were removed or
 restarted since. It prints `killed for memory: <container>` at once, because a
-client with a hard mount hangs when its server is gone.
+client with a hard mount hangs when its server is gone. Docker sometimes loses
+that event when the container ends in the same moment, so a container that ended
+with `SIGKILL` counts as well, unless Docker sent the signal.
 
 The peaks are from two runs that cover every mode (`docker stats`,
 sampled every few seconds, without the file cache that can be given back), so
