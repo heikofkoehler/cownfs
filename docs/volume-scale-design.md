@@ -346,7 +346,7 @@ manifest picks one, as today; the other refers its client to the winner.
   so a changed ETag is a beat. The contents (address, load) are read once every
   30 s per session, not every round.
 - Breaking sessions that stand still.
-- One small object `cluster/members`: node, address, session, load, draining or
+- One small object `cluster/members`: node, session, load, draining or
   not. Nodes read it once per round with a conditional GET. It replaces the owner
   map.
 - Operator wishes: drain a node, move a volume, keep a volume on certain nodes.
