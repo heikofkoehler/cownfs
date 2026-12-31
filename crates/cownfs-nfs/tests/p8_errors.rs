@@ -23,6 +23,42 @@ fn getfh_without_cfh_is_nofilehandle() {
 }
 
 #[test]
+fn rename_without_saved_fh() {
+    let srv = spawn_server(4096);
+    let mut c = NfsClient::connect(&srv.addr);
+    let id = establish_client(&mut c, b"p8");
+    let f = common::create_file(&mut c, &srv.uuid, id, ROOT_INO, b"f", 0o644);
+
+    let mut ops = Ops::new();
+    ops.putfh(&srv.uuid, ROOT_INO);
+    ops.rename(b"f", b"g");
+    let (overall, _) = c.call(b"rename-nosaved", ops);
+    assert_eq!(overall, 10020, "NFS4ERR_NOFILEHANDLE");
+    let fh = c.lookup_fh(&srv.uuid, ROOT_INO, b"f").unwrap();
+    assert_eq!(fh.inode, f);
+    assert_eq!(c.lookup_fh(&srv.uuid, ROOT_INO, b"g").unwrap_err(), 2);
+
+    let mut ops = Ops::new();
+    ops.putfh(&srv.uuid, ROOT_INO);
+    ops.savefh();
+    ops.rename(b"f", b"g");
+    c.check_ok(b"rename-saved", ops);
+    let fh = c.lookup_fh(&srv.uuid, ROOT_INO, b"g").unwrap();
+    assert_eq!(fh.inode, f);
+}
+
+#[test]
+fn restorefh_without_saved_fh() {
+    let srv = spawn_server(4096);
+    let mut c = NfsClient::connect(&srv.addr);
+    let mut ops = Ops::new();
+    ops.putfh(&srv.uuid, ROOT_INO);
+    ops.restorefh();
+    let (overall, _) = c.call(b"restorefh-nosaved", ops);
+    assert_eq!(overall, 10030, "NFS4ERR_RESTOREFH");
+}
+
+#[test]
 fn bad_filehandle_fails_boundedly() {
     let srv = spawn_server(4096);
     let mut c = NfsClient::connect(&srv.addr);

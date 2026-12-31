@@ -501,8 +501,9 @@ fn p5_mutation_gate() {
     // RENAME f1 -> f1renamed (same dir).
     let mut ops = Ops::new();
     ops.putfh(&uuid, d1_ino);
+    ops.savefh();
     ops.rename(b"f1", b"f1renamed");
-    c.check_ok(ops, 2);
+    c.check_ok(ops, 3);
 
     // REMOVE the symlink.
     let mut ops = Ops::new();

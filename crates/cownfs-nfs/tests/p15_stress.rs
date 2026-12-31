@@ -173,6 +173,7 @@ fn stress_rename_races() {
             // rename mine -> stage-i
             let mut ops = Ops::new();
             ops.putfh(&uuid, ROOT_INO);
+            ops.savefh();
             ops.putfh(&uuid, ROOT_INO);
             ops.rename(mine.as_bytes(), stage.as_bytes());
             let (st, _) = c.call(b"rn-fwd", ops);
@@ -183,6 +184,7 @@ fn stress_rename_races() {
             // rename stage-i -> mine
             let mut ops = Ops::new();
             ops.putfh(&uuid, ROOT_INO);
+            ops.savefh();
             ops.putfh(&uuid, ROOT_INO);
             ops.rename(stage.as_bytes(), mine.as_bytes());
             let (st, _) = c.call(b"rn-back", ops);

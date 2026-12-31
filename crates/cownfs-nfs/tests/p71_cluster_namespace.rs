@@ -403,6 +403,67 @@ fn namespace_root_referrals_move_and_restart() {
     m3.stop();
 }
 
+/// RENAME and LINK whose saved and current handles are in different
+/// filesystems are refused, and nothing changes in the owned volume.
+#[test]
+fn rename_and_link_across_volumes_are_refused() {
+    let (bucket, ua, ub) = setup();
+    let n1 = Node::start(&bucket, "n1");
+    rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
+    // One more round: the node knows both junctions.
+    n1.agent.round().unwrap();
+    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    write_file(&n1.addr, &ua, b"x", b"data");
+
+    // Handles for the saved and the current directory; None is the
+    // namespace root.
+    type Dir = Option<[u8; 16]>;
+    let put = |ops: &mut Ops, dir: Dir| match dir {
+        Some(uuid) => ops.putfh(&uuid, ROOT_INO),
+        None => ops.putrootfh(),
+    };
+    let (own, foreign, root) = (Some(ua), Some(ub), None);
+    let mut c = NfsClient::connect(&n1.addr);
+    // The expected statuses are the numbers of RFC 7530 §13.1:
+    // 18 XDEV, 30 ROFS, 10019 MOVED.
+    for (what, saved, current, want) in [
+        ("foreign to own", foreign, own, 18),
+        ("own to foreign", own, foreign, 18),
+        ("root to own", root, own, 18),
+        ("own to root", own, root, 18),
+        ("foreign to root", foreign, root, 18),
+        ("within foreign", foreign, foreign, 10019),
+        ("within root", root, root, 30),
+    ] {
+        for link in [false, true] {
+            let mut ops = Ops::new();
+            put(&mut ops, saved);
+            ops.savefh();
+            put(&mut ops, current);
+            if link {
+                ops.link(b"y");
+            } else {
+                ops.rename(b"x", b"y");
+            }
+            let (status, res) = c.call(b"cross", ops);
+            assert_eq!(status, want, "{what}, link: {link}");
+            assert_eq!(res.len(), 4, "{what}, link: {link}");
+            c.lookup_fh(&ua, ROOT_INO, b"x").expect("x is still there");
+            assert_eq!(c.lookup_fh(&ua, ROOT_INO, b"y").unwrap_err(), 2);
+        }
+    }
+
+    // Within the owned volume a rename works.
+    let mut ops = Ops::new();
+    ops.putfh(&ua, ROOT_INO);
+    ops.savefh();
+    ops.rename(b"x", b"y");
+    c.check_ok(b"own rename", ops);
+    c.lookup_fh(&ua, ROOT_INO, b"y").expect("renamed");
+    drop(c);
+    n1.stop();
+}
+
 /// A planned move that starts while a failed upload waits for its retry
 /// moves everything, and the old owner is released. The older commit must
 /// not be the one that names the successor.

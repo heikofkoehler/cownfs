@@ -258,6 +258,7 @@ fn tarball_extraction_workload() {
     // ---- mutate: rename 10 files, remove 10 files ----
     let mut ops = common::Ops::new();
     ops.putfh(&srv.uuid, src);
+    ops.savefh();
     for i in 0..10 {
         let old = format!("mod{i:03}.c");
         let new = format!("mod{i:03}.renamed.c");
