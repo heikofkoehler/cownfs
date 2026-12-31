@@ -286,14 +286,20 @@ Check and maintain an image (server stopped):
 ```
 
 Copy it to a replica image of the same size. `receive` runs on the replica's
-host, takes one transfer and exits; start it again before the next `send`. If a
-transfer breaks off, run a complete one before using the replica:
+host, takes one transfer and exits; start it again before the next `send`:
 
 ```sh
 ./target/release/churnfs-mkfs --size 1G /tmp/replica.img
 ./target/release/churnfs-replicate receive /tmp/replica.img 127.0.0.1:2050 &
 ./target/release/churnfs-replicate send /tmp/churn.img 127.0.0.1:2050
 ```
+
+If a transfer breaks off, do not use the replica until a later `send` has
+finished. Delete `/tmp/churn.img.repl` first, which forces a full copy, if that
+`send` fails with `diff:` or if the replica was written to. If the primary is
+lost, the replica may be damaged: `churnfs-fsck` checks its structure, but not
+the contents of files.
+[More limits](docs/v40-state-partitioning.md).
 
 ### Upgrading from CowNFS
 
