@@ -242,8 +242,8 @@ fn sweep_some(rig: &mut dyn Rig, name: &str, op: Op, next: fn(usize) -> usize) -
     seen
 }
 
-/// A file of more extents than a delete or truncate removes in one step.
-pub fn populate_two_steps(fs: &mut Fs) {
+/// A file whose extents fill many tree nodes.
+pub fn populate_many_extents(fs: &mut Fs) {
     let f = fs.create(ROOT_INO, b"steps", 0o644, 1000, 5).unwrap();
     for i in 0..1100 {
         fs.write(f, i * 2 * 4096, &[i as u8; 10]).unwrap();
@@ -254,16 +254,16 @@ pub fn populate_two_steps(fs: &mut Fs) {
     }
 }
 
-/// Sweep one of [`TWO_STEPS`] on a filesystem of [`populate_two_steps`].
+/// Sweep one of [`MANY_EXTENTS`] on a filesystem of [`populate_many_extents`].
 /// These make many calls: from the 30th on, every fifth fails.
-pub fn sweep_two_steps(rig: &mut dyn Rig, i: usize) -> Seen {
-    let (name, op) = TWO_STEPS[i];
+pub fn sweep_many_extents(rig: &mut dyn Rig, i: usize) -> Seen {
+    let (name, op) = MANY_EXTENTS[i];
     sweep_some(rig, name, op, |n| if n < 30 { n + 1 } else { n + 5 })
 }
 
-const TWO_STEPS: &[(&str, Op)] = &[
-    ("unlink in two steps", |fs| fs.unlink(ROOT_INO, b"steps")),
-    ("truncate in two steps", |fs| {
+const MANY_EXTENTS: &[(&str, Op)] = &[
+    ("unlink of many extents", |fs| fs.unlink(ROOT_INO, b"steps")),
+    ("truncate of many extents", |fs| {
         let f = dir(fs, b"steps")?;
         fs.truncate(f, 5)
     }),

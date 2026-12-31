@@ -109,15 +109,15 @@ fn every_change_with_every_get_failing_3() {
     sweep_part(3);
 }
 
-/// Extents are removed in steps of 1,024.
+/// A file whose extents fill many tree nodes.
 #[test]
-fn unlink_in_two_steps_with_gets_failing() {
-    let mut v = Volume::with(common::populate_two_steps);
-    check("unlink", common::sweep_two_steps(&mut v, 0));
+fn unlink_of_many_extents_with_gets_failing() {
+    let mut v = Volume::with(common::populate_many_extents);
+    check("unlink", common::sweep_many_extents(&mut v, 0));
 }
 
 #[test]
-fn truncate_in_two_steps_with_gets_failing() {
-    let mut v = Volume::with(common::populate_two_steps);
-    check("truncate", common::sweep_two_steps(&mut v, 1));
+fn truncate_of_many_extents_with_gets_failing() {
+    let mut v = Volume::with(common::populate_many_extents);
+    check("truncate", common::sweep_many_extents(&mut v, 1));
 }

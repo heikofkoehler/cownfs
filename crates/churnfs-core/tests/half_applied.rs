@@ -189,20 +189,20 @@ fn every_change_with_every_write_failing() {
     }
 }
 
-/// Extents are removed in steps of 1,024.
+/// A file whose extents fill many tree nodes.
 #[test]
-fn unlink_in_two_steps_with_reads_failing() {
-    let mut img = Image::with(false, common::populate_two_steps);
-    check("unlink", common::sweep_two_steps(&mut img, 0));
+fn unlink_of_many_extents_with_reads_failing() {
+    let mut img = Image::with(false, common::populate_many_extents);
+    check("unlink", common::sweep_many_extents(&mut img, 0));
 }
 
 #[test]
-fn truncate_in_two_steps_with_reads_and_writes_failing() {
-    let mut img = Image::with(false, common::populate_two_steps);
-    check("truncate", common::sweep_two_steps(&mut img, 1));
+fn truncate_of_many_extents_with_reads_and_writes_failing() {
+    let mut img = Image::with(false, common::populate_many_extents);
+    check("truncate", common::sweep_many_extents(&mut img, 1));
     // The only write is the new last block.
-    let mut img = Image::with(true, common::populate_two_steps);
-    let seen = common::sweep_two_steps(&mut img, 1);
+    let mut img = Image::with(true, common::populate_many_extents);
+    let seen = common::sweep_many_extents(&mut img, 1);
     assert!(seen.failed == 1 && seen.harmless == 0, "{seen:?}");
 }
 

@@ -598,6 +598,7 @@ impl Fs {
         self.check_change_values()?;
         let before = self.change_count();
         let r = op(self);
+        let counted = self.counted.take();
         if let Err(e) = &r {
             let storage = matches!(
                 e,
@@ -607,7 +608,10 @@ impl Fs {
                     // An inode it may not change, found too late.
                     | FsError::IncompatibleFeature(_)
             );
-            if storage && self.change_count() != before {
+            // The space was counted before the first change, and wrongly.
+            let short =
+                matches!(e, FsError::NoSpace) && counted.is_some_and(|c| c != self.change_count());
+            if short || storage && self.change_count() != before {
                 self.fail(e.to_string());
             }
             if matches!(e, FsError::NoSpace) {
@@ -635,7 +639,7 @@ impl Fs {
     }
 
     /// Changes made in memory so far. Only useful to compare.
-    fn change_count(&self) -> u64 {
+    pub(super) fn change_count(&self) -> u64 {
         self.changes
             + self.inodes.store_handle().changes()
             + self.dirs.store_handle().changes()

@@ -264,6 +264,8 @@ core/{space,volume}.rs, core/engine/commit.rs, and the conversion in object/volu
 
 ### 3.31 Deletes and renames on a full disk change everything or nothing (M)
 
+*Merged.*
+
 Correctness. A delete that runs out of space loses blocks for good, and a rename loses the file it was to replace.
 
 core/btree.rs, core/engine/{dirs,files}.rs. Today a delete needs a new tree node for every few dozen blocks of the file. If they run out, REMOVE returns NoSpace, but the name is gone, and what is left of the file has no name: 1,764 blocks of a 24 MB file on a 64 MB image stay in use for good, and check() does not report them. A rename over a large file loses the target and keeps the source name. Wanted: NoSpace means that nothing changed, and on a full disk a delete always gets through after a commit.
@@ -483,6 +485,8 @@ core/engine/files.rs. Partial overwrite and truncate split a run without reading
 Deleting a 100 GiB file blocks the volume for minutes today.
 
 core/engine/{files,commit}.rs. Move the inode to an orphan list in one commit, free at most 64,000 blocks per commit, resume after a crash. Agree with the open-file rules of 4.4. Space is reported free only when it is.
+
+From 3.31: `BTree::remove_range` changes only a few tree nodes, but reads every node that it drops, and its caller keeps the numbers of all freed blocks in memory. Clients still get NFS4ERR_NOSPC while freed blocks wait for the second commit. Files that lost their name before 3.31 are reported by check() and not repaired: `churnfs-fsck --reclaim` does not free their blocks, since the extent tree still refers to them.
 
 ### 5.12 Streaming check (M)
 

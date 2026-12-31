@@ -52,8 +52,8 @@ fn interleaved(fs: &mut Fs, names: &[&[u8]], len: usize) -> Vec<(u64, Vec<u8>)> 
         for (ino, data) in &files {
             let end = (off + CHUNK).min(len);
             fs.write(*ino, off as u64, &data[off..end]).unwrap();
-            fs.commit().unwrap();
         }
+        fs.commit().unwrap();
     }
     files
 }

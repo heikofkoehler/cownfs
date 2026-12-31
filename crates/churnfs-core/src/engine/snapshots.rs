@@ -2,8 +2,8 @@
 
 use super::files::read_from;
 use super::{
-    DirKey, DirTree, ExtentTree, Fs, FsError, FsRoots, Inode, InodeTree, SnapRecord, SnapTree,
-    FTYPE_DIR, ROOT_INO, XATTR_FILE,
+    Change, DirKey, DirTree, ExtentTree, Fs, FsError, FsRoots, Inode, InodeTree, SnapRecord,
+    SnapTree, FTYPE_DIR, ROOT_INO, XATTR_FILE,
 };
 use crate::btree::NodeId;
 use crate::superblock;
@@ -268,8 +268,9 @@ impl Fs {
         // change. S3: the pinned set is lazy.
         self.ensure_pinned()?;
         let extents = self.extents.to_sorted_vec()?;
-        // Pin the roots before inserting: the insert may fail (NoSpace),
-        // in which case the pins are released again.
+        self.check_space(Change::SnapshotCreate)?;
+        // Pin the roots before inserting: the insert may fail, in which case
+        // the pins are released again.
         let roots = [
             self.inodes.root_id(),
             self.dirs.root_id(),
@@ -296,7 +297,7 @@ impl Fs {
             self.inodes.release(roots[0])?;
             self.dirs.release(roots[1])?;
             self.extents.release(roots[2])?;
-            return Err(FsError::Store(e));
+            return Err(e.into());
         }
         // Pin the snapshot's data blocks: the live tree may overwrite
         // them, but they must not be reallocated until this snapshot dies.
@@ -335,6 +336,7 @@ impl Fs {
         }
         drop(snap_extents);
 
+        self.check_space(Change::SnapshotDelete)?;
         let rec = self.snaps.remove(&snap_id)?.ok_or(FsError::NotFound)?;
         let ids = [
             NodeId {

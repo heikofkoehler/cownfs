@@ -87,8 +87,10 @@ fn main() {
         std::process::exit(2);
     });
 
-    if size % 4096 != 0 || size < 64 * 1024 {
-        eprintln!("size must be a multiple of 4K and at least 64K");
+    // Less would hold a few small files at most: a part of the space is kept
+    // for deletes.
+    if size % 4096 != 0 || size < 1024 * 1024 {
+        eprintln!("size must be a multiple of 4K and at least 1M");
         std::process::exit(2);
     }
     let blocks = size / 4096;

@@ -30,10 +30,10 @@ fn huge_file_goes_quickly() {
 }
 
 #[test]
-fn steps_leave_nothing_behind() {
-    common::on_each_store("sparse-steps", |bucket, root| {
+fn deletes_leave_nothing_behind() {
+    common::on_each_store("sparse-deletes", |bucket, root| {
         let (fs, reopen) = volume(bucket(), root);
-        sparse::steps_leave_nothing_behind(fs, reopen);
+        sparse::deletes_leave_nothing_behind(fs, reopen);
     });
 }
 
