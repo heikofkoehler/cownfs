@@ -456,7 +456,6 @@ fn main() {
             .map(|a| format!(" (ds: {a})"))
             .unwrap_or_default(),
     );
-    exit_on_half_applied(&mut fs);
     let shared = if read_only {
         // Reload-on-change watches an image file; a read-only object
         // volume serves the generation it opened.
@@ -464,17 +463,21 @@ fn main() {
             .is_none()
             .then(|| std::path::PathBuf::from(&positional[0]));
         server::Shared::new_read_only(fs, path)
+    } else if let Some((sink, _)) = &owned {
+        // The volume says when ownership is unconfirmed; everything gets
+        // DELAY then (stale-read bound).
+        server::Shared::new_volume(fs, sink.clone())
     } else {
         server::Shared::new(fs)
     };
+    exit_on_half_applied(&shared);
     if let Some(replica) = replica {
         // A read replica follows the manifest log: it swaps in each new
         // generation the owner commits, then moves its pin.
         let follow_shared = shared.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
-            let swap = |new_fs| follow_shared.fs.write().unwrap().replace_with(new_fs);
-            match replica.refresh(swap) {
+            match replica.refresh(|new_fs| follow_shared.follow(new_fs)) {
                 Ok(Some(g)) => eprintln!("replica: now at generation {g}"),
                 Ok(None) => {}
                 Err(e) => eprintln!("replica: refresh failed: {e}"),
@@ -486,7 +489,7 @@ fn main() {
         // and anything this one still answered from memory may be stale.
         // One that handed the volume off is done, whether the request or a
         // retry in the background made the last commit.
-        let fenced_shared = shared.clone();
+        let fenced_slot = shared.slot();
         let watched = owned.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -500,11 +503,7 @@ fn main() {
                 }
             }
             let fenced = watched.as_ref().is_some_and(|(s, _)| s.is_fenced())
-                || fenced_shared
-                    .fs
-                    .read()
-                    .map(|f| f.is_fenced())
-                    .unwrap_or(true);
+                || fenced_slot.fs.read().map(|f| f.is_fenced()).unwrap_or(true);
             if fenced {
                 eprintln!("fenced: another node took the volume over; exiting");
                 std::process::exit(3);
@@ -519,19 +518,16 @@ fn main() {
     }
     let mut shared = shared;
     if let Some((sink, _)) = &owned {
-        // Stale-read bound: DELAY everything while ownership is
-        // unconfirmed.
-        let gate = sink.clone();
-        shared.set_serving_gate(std::sync::Arc::new(move || gate.serving()));
         // Planned move: commit, stop serving, commit a last manifest
         // naming the successor (writers excluded), then stop cleanly. The
         // first commit completes one left by a failed upload, which must
         // not name the successor: nothing can follow the one that does.
         // The watchdog above exits once the last commit is made.
         let sink = sink.clone();
-        let fs = shared.fs.clone();
+        let slot = shared.slot();
         shared.admin_handoff = Some(std::sync::Arc::new(move |to: &str| {
-            let mut fs = fs
+            let mut fs = slot
+                .fs
                 .write()
                 .map_err(|_| "filesystem lock poisoned".to_string())?;
             let committed = fs.commit();
@@ -572,7 +568,8 @@ fn main() {
                 // Adopt the WAL's identity so replayed stateids stay valid.
                 shared.set_server_id(wal_server_id);
                 shared.state.set_boot_gen(wal_boot_gen);
-                let n = churnfs_nfs::state_wal::StateWal::replay(&wal_path, &shared.state)
+                let volume = shared.slot().uuid();
+                let n = churnfs_nfs::state_wal::StateWal::replay(&wal_path, &shared.state, volume)
                     .expect("replay state WAL");
                 eprintln!(
                     "state WAL replayed: {n} records (server-id {wal_server_id}, boot_gen {wal_boot_gen})"
@@ -631,9 +628,10 @@ fn main() {
     if let Some(primary) = tail_state {
         let tail_state = shared.state.clone();
         let promote_shared = shared.clone();
+        let volume = shared.slot().uuid();
         eprintln!("tailing state log from {primary}");
         std::thread::spawn(move || {
-            churnfs_nfs::state_log::tail_forever(&primary, tail_state, 1, move || {
+            churnfs_nfs::state_log::tail_forever(&primary, tail_state, 1, volume, move || {
                 if promote_on_loss {
                     eprintln!("promoting to primary!");
                     if let Err(e) = promote_shared.promote() {
@@ -664,7 +662,7 @@ fn main() {
             match churnfs_nfs::snapshot_sched::SnapshotPolicy::parse(&spec) {
                 Ok(policy) => {
                     eprintln!("snapshot scheduler: {spec}");
-                    let sched_shared = shared.clone();
+                    let slot = shared.slot();
                     std::thread::spawn(move || {
                         let tick = std::time::Duration::from_secs(60);
                         loop {
@@ -672,7 +670,7 @@ fn main() {
                             let now = std::time::SystemTime::now();
                             // Hold the fs lock across schedule + commit so no
                             // NFS op interleaves between them.
-                            let mut fs = sched_shared.fs.write().unwrap();
+                            let mut fs = slot.fs.write().unwrap();
                             let events = match policy.run_once(&mut fs, now) {
                                 Ok(ev) => ev,
                                 Err(e) => {
@@ -834,10 +832,10 @@ fn open_object_volume(
 
 /// Exit when a change fails halfway, before anyone reads the half-applied
 /// state: the next start reopens the last committed state. This is a crash,
-/// not a clean stop, so the heartbeat is not stopped either. A volume or
-/// generation swapped in later keeps this ([`Fs::replace_with`]).
-fn exit_on_half_applied(fs: &mut Fs) {
-    fs.set_on_failed(std::sync::Arc::new(|e: &str| {
+/// not a clean stop, so the heartbeat is not stopped either. It holds for
+/// volumes and generations that come later too.
+fn exit_on_half_applied(shared: &server::Shared) {
+    shared.set_on_half_applied(std::sync::Arc::new(|e: &str| {
         // Not eprintln!, which panics if stderr is closed.
         use std::io::Write;
         let _ = writeln!(
@@ -985,9 +983,8 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         grace: std::time::Duration::from_secs(a.grace_period_secs),
         address_of,
     };
-    let mut fs = churnfs_nfs::cluster::placeholder_fs();
-    exit_on_half_applied(&mut fs);
-    let mut shared = server::Shared::new(fs);
+    let mut shared = server::Shared::new(churnfs_nfs::cluster::placeholder_fs());
+    exit_on_half_applied(&shared);
     shared.exports = Arc::new(a.exports.clone());
     // 0: ClusterAgent picks a random one (see there).
     shared.set_server_id(a.server_id);

@@ -61,12 +61,12 @@ impl Session {
         }
         // Cap the layout length at 1 MiB per LAYOUTGET in v1.
         let length = length.min(1024 * 1024).max(minlength.min(1024 * 1024));
-        let layout = self
-            .shared
-            .layouts
-            .lock()
-            .unwrap()
-            .layout_get(sessionid, ino, offset, length);
+        let layout = self.shared.layouts.lock().unwrap().layout_get(
+            sessionid,
+            self.key(ino),
+            offset,
+            length,
+        );
 
         let mut w = Writer::new();
         w.u32(1); // return_on_close = true
@@ -110,12 +110,12 @@ impl Session {
             Ok(i) => i,
             Err(r) => return r,
         };
-        let n = self
-            .shared
-            .layouts
-            .lock()
-            .unwrap()
-            .layout_return(&sessionid, ino, offset, length);
+        let n = self.shared.layouts.lock().unwrap().layout_return(
+            &sessionid,
+            self.key(ino),
+            offset,
+            length,
+        );
         let mut w = Writer::new();
         w.u32(if n > 0 { 0 } else { 1 }); // status: 0 = returned
         OpResult::ok(OP_LAYOUTRETURN, w.into_bytes())

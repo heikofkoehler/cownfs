@@ -9,6 +9,7 @@
 //! Throttled requests return NFS4ERR_DELAY (retry) or NFS4ERR_RESOURCE
 //! (overload). Clients should back off and retry.
 
+use crate::slot::FileKey;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -78,9 +79,9 @@ pub struct Throttle {
     /// Per-client byte buckets.
     client_bytes: Mutex<HashMap<String, Bucket>>,
     /// Per-file byte buckets.
-    file_bytes: Mutex<HashMap<u64, Bucket>>,
+    file_bytes: Mutex<HashMap<FileKey, Bucket>>,
     /// Per-file active writer count.
-    file_writers: Mutex<HashMap<u64, usize>>,
+    file_writers: Mutex<HashMap<FileKey, usize>>,
 }
 
 impl Throttle {
@@ -132,12 +133,12 @@ impl Throttle {
     }
 
     /// Check if file can accept `bytes` write. Returns false if throttled.
-    pub fn check_file_bytes(&self, ino: u64, bytes: u64) -> bool {
+    pub fn check_file_bytes(&self, file: FileKey, bytes: u64) -> bool {
         if self.config.file_bytes_per_sec == 0.0 {
             return true;
         }
         let mut buckets = self.file_bytes.lock().unwrap();
-        let bucket = buckets.entry(ino).or_insert_with(|| {
+        let bucket = buckets.entry(file).or_insert_with(|| {
             Bucket::new(
                 self.config.file_bytes_per_sec,
                 self.config.file_bytes_per_sec,
@@ -147,9 +148,9 @@ impl Throttle {
     }
 
     /// Try to acquire a write slot for a file. Returns false if too many writers.
-    pub fn acquire_writer(&self, ino: u64) -> bool {
+    pub fn acquire_writer(&self, file: FileKey) -> bool {
         let mut writers = self.file_writers.lock().unwrap();
-        let count = writers.entry(ino).or_insert(0);
+        let count = writers.entry(file).or_insert(0);
         if *count >= self.config.file_max_writers {
             false
         } else {
@@ -159,12 +160,12 @@ impl Throttle {
     }
 
     /// Release a write slot.
-    pub fn release_writer(&self, ino: u64) {
+    pub fn release_writer(&self, file: FileKey) {
         let mut writers = self.file_writers.lock().unwrap();
-        if let Some(count) = writers.get_mut(&ino) {
+        if let Some(count) = writers.get_mut(&file) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                writers.remove(&ino);
+                writers.remove(&file);
             }
         }
     }

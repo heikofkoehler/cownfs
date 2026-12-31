@@ -17,6 +17,7 @@ fn dirty_backpressure_returns_delay_then_recovers() {
     srv.shared.set_txg_interval_ms(u64::MAX);
     // Low threshold for the test.
     srv.shared
+        .slot()
         .fs
         .read()
         .unwrap()

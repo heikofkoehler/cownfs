@@ -145,7 +145,7 @@ fn p2_group_commit_coalesces() {
     srv.shared.set_txg_interval_ms(200);
 
     let uuid = srv.uuid;
-    let baseline = srv.shared.fs.read().unwrap().sync_count();
+    let baseline = srv.shared.slot().fs.read().unwrap().sync_count();
 
     // 64 threads, each doing a FILE_SYNC write to its own file.
     // Use a barrier so all threads hit commit_async simultaneously,
@@ -180,7 +180,7 @@ fn p2_group_commit_coalesces() {
         h.join().unwrap();
     }
 
-    let final_count = srv.shared.fs.read().unwrap().sync_count();
+    let final_count = srv.shared.slot().fs.read().unwrap().sync_count();
     let physical_commits = final_count - baseline;
 
     drop(srv);
@@ -203,7 +203,7 @@ fn p2_commit_coalesces() {
     srv.shared.set_txg_interval_ms(200);
 
     let uuid = srv.uuid;
-    let baseline = srv.shared.fs.read().unwrap().sync_count();
+    let baseline = srv.shared.slot().fs.read().unwrap().sync_count();
 
     // 64 threads, each doing an UNSTABLE write followed by COMMIT.
     // The UNSTABLE writes dirty the trees; the COMMITs should coalesce.
@@ -244,7 +244,7 @@ fn p2_commit_coalesces() {
         h.join().unwrap();
     }
 
-    let final_count = srv.shared.fs.read().unwrap().sync_count();
+    let final_count = srv.shared.slot().fs.read().unwrap().sync_count();
     let physical_commits = final_count - baseline;
 
     drop(srv);

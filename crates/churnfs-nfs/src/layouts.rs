@@ -5,11 +5,13 @@
 //! blocks to the DS directly; LAYOUTCOMMIT verifies checksums from the
 //! DS and swings the CoW B-tree pointers. No multi-DS striping yet.
 
+use crate::slot::FileKey;
+
 /// An outstanding layout: a file range mapped to DS block IDs.
 #[derive(Debug, Clone)]
 pub struct Layout {
     pub session_id: [u8; 16],
-    pub file_ino: u64,
+    pub file: FileKey,
     pub offset: u64,
     pub length: u64,
     pub first_block_id: u64,
@@ -37,11 +39,11 @@ impl LayoutTable {
         }
     }
 
-    /// Allocate DS block IDs for [offset, offset+length) on file_ino.
+    /// Allocate DS block IDs for [offset, offset+length) on `file`.
     pub fn layout_get(
         &mut self,
         session_id: [u8; 16],
-        file_ino: u64,
+        file: FileKey,
         offset: u64,
         length: u64,
     ) -> Layout {
@@ -50,7 +52,7 @@ impl LayoutTable {
         self.next_block_id += nblocks;
         let l = Layout {
             session_id,
-            file_ino,
+            file,
             offset,
             length,
             first_block_id: first,
@@ -66,13 +68,13 @@ impl LayoutTable {
     pub fn find(
         &self,
         session_id: &[u8; 16],
-        file_ino: u64,
+        file: FileKey,
         offset: u64,
         length: u64,
     ) -> Option<&Layout> {
         self.layouts.iter().find(|l| {
             l.session_id == *session_id
-                && l.file_ino == file_ino
+                && l.file == file
                 && l.offset <= offset
                 && offset + length <= l.offset + l.length
         })
@@ -83,14 +85,14 @@ impl LayoutTable {
     pub fn layout_return(
         &mut self,
         session_id: &[u8; 16],
-        file_ino: u64,
+        file: FileKey,
         offset: u64,
         length: u64,
     ) -> usize {
         let before = self.layouts.len();
         self.layouts.retain(|l| {
             !(l.session_id == *session_id
-                && l.file_ino == file_ino
+                && l.file == file
                 && l.offset < offset + length
                 && offset < l.offset + l.length)
         });
@@ -100,10 +102,10 @@ impl LayoutTable {
     /// Recall all layouts for a file (e.g., before deletion/truncation).
     /// Returns the number recalled. The backchannel CB_LAYOUTRECALL
     /// delivery is future work; recalled layouts reject commits.
-    pub fn recall(&mut self, file_ino: u64) -> usize {
+    pub fn recall(&mut self, file: FileKey) -> usize {
         let mut n = 0;
         for l in &mut self.layouts {
-            if l.file_ino == file_ino && !l.recalled {
+            if l.file == file && !l.recalled {
                 l.recalled = true;
                 n += 1;
             }
@@ -120,15 +122,22 @@ impl LayoutTable {
 mod tests {
     use super::*;
 
+    fn key(ino: u64) -> FileKey {
+        FileKey {
+            volume: [9; 16],
+            ino,
+        }
+    }
+
     #[test]
     fn alloc_find_return() {
         let mut t = LayoutTable::new();
         let sid = [7u8; 16];
-        let l = t.layout_get(sid, 100, 0, 8192);
+        let l = t.layout_get(sid, key(100), 0, 8192);
         assert_eq!(l.nblocks, 2);
-        assert!(t.find(&sid, 100, 0, 8192).is_some());
-        assert!(t.find(&sid, 100, 0, 8193).is_none());
-        assert_eq!(t.layout_return(&sid, 100, 0, 8192), 1);
+        assert!(t.find(&sid, key(100), 0, 8192).is_some());
+        assert!(t.find(&sid, key(100), 0, 8193).is_none());
+        assert_eq!(t.layout_return(&sid, key(100), 0, 8192), 1);
         assert_eq!(t.outstanding(), 0);
     }
 
@@ -136,8 +145,8 @@ mod tests {
     fn ids_are_unique_across_layouts() {
         let mut t = LayoutTable::new();
         let sid = [7u8; 16];
-        let a = t.layout_get(sid, 100, 0, 4096);
-        let b = t.layout_get(sid, 101, 0, 4096);
+        let a = t.layout_get(sid, key(100), 0, 4096);
+        let b = t.layout_get(sid, key(101), 0, 4096);
         assert_ne!(a.first_block_id, b.first_block_id);
     }
 
@@ -145,12 +154,33 @@ mod tests {
     fn recall_marks_layouts() {
         let mut t = LayoutTable::new();
         let sid = [7u8; 16];
-        t.layout_get(sid, 100, 0, 4096);
-        t.layout_get(sid, 101, 0, 4096);
-        assert_eq!(t.recall(100), 1);
-        let l = t.find(&sid, 100, 0, 4096).unwrap();
+        t.layout_get(sid, key(100), 0, 4096);
+        t.layout_get(sid, key(101), 0, 4096);
+        assert_eq!(t.recall(key(100)), 1);
+        let l = t.find(&sid, key(100), 0, 4096).unwrap();
         assert!(l.recalled);
-        let l2 = t.find(&sid, 101, 0, 4096).unwrap();
+        let l2 = t.find(&sid, key(101), 0, 4096).unwrap();
         assert!(!l2.recalled);
+    }
+
+    #[test]
+    fn volumes_are_apart() {
+        let mut t = LayoutTable::new();
+        let sid = [7u8; 16];
+        let (x, y) = (
+            key(100),
+            FileKey {
+                volume: [8; 16],
+                ino: 100,
+            },
+        );
+        t.layout_get(sid, x, 0, 4096);
+        assert!(t.find(&sid, y, 0, 4096).is_none());
+        t.layout_get(sid, y, 0, 4096);
+        assert_eq!(t.recall(x), 1);
+        assert!(t.find(&sid, x, 0, 4096).unwrap().recalled);
+        assert!(!t.find(&sid, y, 0, 4096).unwrap().recalled);
+        assert_eq!(t.layout_return(&sid, y, 0, 4096), 1);
+        assert!(t.find(&sid, x, 0, 4096).is_some());
     }
 }

@@ -1,0 +1,442 @@
+//! How a session keeps the volume of its filehandles. The table takes one
+//! volume for now; these tests put in two by hand.
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
+use crate::nfs4::{
+    Compound, FileHandle, Op, StateId, FATTR4_TYPE, NFS4ERR_BADSESSION, NFS4ERR_DENIED,
+    NFS4ERR_MOVED, NFS4ERR_XDEV, NFS4_OK, UNSTABLE4,
+};
+use churnfs_object::{create_volume, namespace::NamespaceLog, Bucket, LivenessPolicy};
+
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// A server with the volumes X and Y; both have a file "f", the same inode.
+fn two_volumes() -> (Shared, Arc<VolumeSlot>, Arc<VolumeSlot>, u64) {
+    let volume = |data: &[u8]| {
+        let mut fs = placeholder_fs();
+        let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        fs.write(ino, 0, data).unwrap();
+        (fs, ino)
+    };
+    let ((x, ino), (y, same)) = (volume(b"in x"), volume(b"in y"));
+    assert_eq!(ino, same);
+    let shared = Shared::new(x);
+    let x = shared.slot();
+    let y = shared.make_slot(y, None);
+    shared.slots.insert_another(Arc::clone(&y));
+    (shared, x, y, ino)
+}
+
+fn session(shared: &Shared) -> Session {
+    let mut s = Session::new(shared, "test".into(), ExportRule::everyone());
+    s.cred = Cred {
+        uid: 0,
+        gid: 0,
+        groups: Vec::new(),
+    };
+    s
+}
+
+fn put(uuid: [u8; 16], inode: u64) -> Op {
+    Op::PutFh(AnyFileHandle::Live(FileHandle {
+        fs_uuid: uuid,
+        inode,
+        gen: 0,
+    }))
+}
+
+fn getattr() -> Op {
+    Op::GetAttr(AttrMask {
+        words: vec![1 << FATTR4_TYPE, 0],
+    })
+}
+
+fn ok(s: &mut Session, ops: &[Op]) {
+    for op in ops {
+        assert_eq!(s.exec(op).status, NFS4_OK, "{op:?}");
+    }
+}
+
+fn holds(s: &Session, slot: &Arc<VolumeSlot>, fh: Fh) -> bool {
+    s.cfh == Some(fh) && s.slot.as_ref().is_some_and(|have| Arc::ptr_eq(have, slot))
+}
+
+/// RENAME and LINK between two volumes are refused before either is locked:
+/// here both are locked already.
+#[test]
+fn rename_and_link_between_volumes_lock_nothing() {
+    let (shared, x, y, ino) = two_volumes();
+    let rename = || Op::Rename {
+        old: b"f".to_vec(),
+        new: b"g".to_vec(),
+    };
+    for (saved, op) in [(ROOT_INO, rename()), (ino, Op::Link(b"g".to_vec()))] {
+        for (from, to) in [(&x, &y), (&y, &x)] {
+            let mut s = session(&shared);
+            ok(
+                &mut s,
+                &[
+                    put(from.uuid(), saved),
+                    Op::SaveFh,
+                    put(to.uuid(), ROOT_INO),
+                ],
+            );
+            let op = op.clone();
+            let (tx, rx) = mpsc::channel();
+            let locks = (x.fs.write().unwrap(), y.fs.write().unwrap());
+            let t = std::thread::spawn(move || {
+                let _ = tx.send(s.exec(&op).status);
+            });
+            let status = rx.recv_timeout(LIMIT);
+            drop(locks);
+            t.join().unwrap();
+            assert_eq!(status, Ok(NFS4ERR_XDEV));
+        }
+    }
+    // Within one volume both work, and only there.
+    let mut s = session(&shared);
+    ok(&mut s, &[put(x.uuid(), ROOT_INO), Op::SaveFh, rename()]);
+    let has = |slot: &VolumeSlot, name: &[u8]| {
+        let fs = slot.fs.read().unwrap();
+        fs.lookup(ROOT_INO, name).unwrap().is_some()
+    };
+    assert!(has(&x, b"g") && !has(&x, b"f"));
+    assert!(has(&y, b"f") && !has(&y, b"g"));
+}
+
+#[test]
+fn restorefh_brings_back_handle_and_volume() {
+    let (shared, x, y, ino) = two_volumes();
+    let mut s = session(&shared);
+    ok(&mut s, &[put(x.uuid(), ino), Op::SaveFh]);
+    ok(&mut s, &[put(y.uuid(), ROOT_INO)]);
+    assert!(holds(&s, &y, Fh::Live(ROOT_INO)));
+    ok(&mut s, &[Op::Lookup(b"f".to_vec())]);
+    assert!(holds(&s, &y, Fh::Live(ino)), "LOOKUP stays in the volume");
+    ok(&mut s, &[Op::RestoreFh]);
+    assert!(holds(&s, &x, Fh::Live(ino)));
+
+    // An idle connection holds no volume.
+    let ops = vec![put(x.uuid(), ino), Op::SaveFh];
+    let res = s.run(&Compound { tag: b"", ops });
+    assert!(res.iter().all(|r| r.status == NFS4_OK));
+    assert!(s.cfh.is_none() && s.slot.is_none());
+    assert!(s.saved_fh.is_none() && s.saved_slot.is_none());
+}
+
+/// Each op works on the volume of its handle: data, verifier and open state.
+#[test]
+fn ops_use_the_volume_of_the_handle() {
+    let (shared, x, y, ino) = two_volumes();
+    assert_ne!(x.verifier(), y.verifier());
+    let mut s = session(&shared);
+    ok(&mut s, &[put(y.uuid(), ino)]);
+    let write = Op::Write {
+        offset: 0,
+        stable: UNSTABLE4,
+        data: b"NEW!".to_vec(),
+    };
+    let commit = Op::Commit {
+        offset: 0,
+        count: 0,
+    };
+    for op in [write, commit] {
+        let r = s.exec(&op);
+        assert_eq!(r.status, NFS4_OK);
+        assert!(r.body.ends_with(&y.verifier()), "{op:?}");
+    }
+    let data = |slot: &VolumeSlot| slot.fs.read().unwrap().read(ino, 0, 4).unwrap();
+    assert_eq!(data(&x), b"in x");
+    assert_eq!(data(&y), b"NEW!");
+
+    // Two clients open the same inode number and deny each other everything.
+    let mut open = |uuid, n: u8| {
+        let (clientid, _) = shared.state.setclientid([n; 8], vec![n]).unwrap();
+        assert!(shared.state.confirm(clientid, [n; 8]));
+        ok(&mut s, &[put(uuid, ROOT_INO)]);
+        let r = s.exec(&Op::Open {
+            seqid: 1,
+            clientid,
+            owner: b"o".to_vec(),
+            share_access: 3,
+            share_deny: 3,
+            opentype: 0,
+            createmode: 0,
+            createattrs: Vec::new(),
+            createverf: [0; 8],
+            claim_type: 0,
+            filename: b"f".to_vec(),
+        });
+        r.status
+    };
+    assert_eq!(open(x.uuid(), 1), NFS4_OK);
+    assert_eq!(open(y.uuid(), 2), NFS4_OK);
+    assert_eq!(open(x.uuid(), 3), NFS4ERR_DENIED);
+}
+
+fn view(shared: &mut Shared, junctions: Vec<NsJunction>) {
+    let cl = ClusterView::new([1; 16]);
+    cl.set_junctions(junctions);
+    shared.cluster = Some(Arc::new(cl));
+}
+
+#[test]
+fn the_namespace_root_has_no_volume() {
+    let mut shared = Shared::new(placeholder_fs());
+    let slot = shared.slot();
+    let uuid = slot.uuid();
+    view(
+        &mut shared,
+        vec![NsJunction {
+            name: "a".into(),
+            uuid,
+        }],
+    );
+    let mut s = session(&shared);
+    ok(&mut s, &[Op::PutRootFh, Op::SaveFh]);
+    assert!(s.cfh.is_none() && s.slot.is_none() && s.saved_slot.is_none());
+    ok(&mut s, &[Op::Lookup(b"a".to_vec())]);
+    assert!(holds(&s, &slot, Fh::Live(ROOT_INO)) && s.ns_cfh.is_none());
+    ok(&mut s, &[Op::RestoreFh]);
+    assert!(s.cfh.is_none() && s.slot.is_none() && s.saved_slot.is_none());
+    assert!(s.ns_cfh.is_some());
+    // And back: LOOKUPP leaves the volume.
+    ok(&mut s, &[put(uuid, ROOT_INO), Op::SaveFh, Op::LookupP]);
+    assert!(s.cfh.is_none() && s.slot.is_none());
+    ok(&mut s, &[Op::RestoreFh]);
+    assert!(holds(&s, &slot, Fh::Live(ROOT_INO)));
+}
+
+/// The volume may go away between the lookup of the namespace layer and the
+/// one of PUTFH: the client must ask again, not fail.
+#[test]
+fn putfh_of_a_volume_that_just_went() {
+    let mut shared = Shared::new(placeholder_fs());
+    let uuid = shared.slot().uuid();
+    let fh = AnyFileHandle::Live(FileHandle {
+        fs_uuid: uuid,
+        inode: ROOT_INO,
+        gen: 0,
+    });
+    shared.slots.remove(&uuid);
+    let status = |shared: &Shared| session(shared).check_fh(&fh).err();
+    assert_eq!(status(&shared), Some(NFS4ERR_INVAL));
+    assert_eq!(session(&shared).exec(&Op::PutRootFh).status, NFS4ERR_DELAY);
+    view(&mut shared, Vec::new());
+    assert_eq!(status(&shared), Some(NFS4ERR_DELAY));
+}
+
+/// In a single-volume mode a closed gate stops the whole COMPOUND, in a
+/// cluster only what concerns the volume.
+#[test]
+fn a_closed_gate() {
+    let mut shared = Shared::new(placeholder_fs());
+    let slot = shared.slot();
+    let uuid = slot.uuid();
+    let ops = |ops| Compound { tag: b"", ops };
+    let run = |shared: &Shared, c: Compound| -> Vec<u32> {
+        session(shared).run(&c).iter().map(|r| r.status).collect()
+    };
+    let renew = || ops(vec![Op::Renew { clientid: 1 }]);
+    slot.close_gate();
+    assert_eq!(run(&shared, renew()), [NFS4ERR_DELAY]);
+    assert_eq!(run(&shared, ops(vec![Op::PutRootFh])), [NFS4ERR_DELAY]);
+    slot.open_gate();
+    assert_eq!(run(&shared, ops(vec![Op::PutRootFh])), [NFS4_OK]);
+
+    let name = "a".to_string();
+    view(&mut shared, vec![NsJunction { name, uuid }]);
+    slot.close_gate();
+    assert_ne!(run(&shared, renew()), [NFS4ERR_DELAY]);
+    let lookup = || ops(vec![Op::PutRootFh, Op::Lookup(b"a".to_vec())]);
+    assert_eq!(run(&shared, lookup()), [NFS4_OK, NFS4ERR_DELAY]);
+    let putfh = ops(vec![put(uuid, ROOT_INO)]);
+    assert_eq!(run(&shared, putfh), [NFS4ERR_DELAY]);
+    slot.open_gate();
+    assert_eq!(run(&shared, lookup()), [NFS4_OK, NFS4_OK]);
+}
+
+/// Over the wire these need a 4.1 session; see also p83_volume_slots.rs.
+#[test]
+fn layout_ops_need_a_filehandle() {
+    let shared = Shared::new(placeholder_fs()).with_ds_addr("127.0.0.1:1".into());
+    let mut s = session(&shared);
+    let ops = [
+        Op::LayoutGet {
+            offset: 0,
+            length: 4096,
+            minlength: 0,
+        },
+        Op::LayoutCommit {
+            offset: 0,
+            length: 4096,
+            blocks: Vec::new(),
+            new_size: None,
+        },
+        Op::LayoutReturn {
+            offset: 0,
+            length: 4096,
+        },
+    ];
+    for op in &ops {
+        assert_eq!(s.exec(op).status, NFS4ERR_BADSESSION);
+    }
+    s.session41 = Some([1; 16]);
+    for op in &ops {
+        assert_eq!(s.exec(op).status, NFS4ERR_NOFILEHANDLE);
+    }
+}
+
+#[test]
+fn a_replaced_image_gets_its_own_slot() {
+    let shared = Shared::new_read_only(placeholder_fs(), None);
+    let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let f = Arc::clone(&failed);
+    shared.set_on_half_applied(Arc::new(move |_: &str| {
+        f.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let old = shared.slot();
+    let mut new = placeholder_fs();
+    let ino = new.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    new.write(ino, 0, &[1; 3 * 4096]).unwrap();
+    new.commit().unwrap();
+    let uuid = new.uuid();
+    shared.follow(new);
+    let slot = shared.slot();
+    assert_eq!(slot.uuid(), uuid);
+    assert!(shared.slots.get(&old.uuid()).is_none());
+    assert_ne!(slot.verifier(), old.verifier());
+
+    // The hook set for the first one holds for this one too.
+    let mut fs = slot.fs.write().unwrap();
+    assert_eq!(fs.read(ino, 0, 1).unwrap(), [1]);
+    assert!(fs.snapshot_list().unwrap().is_empty());
+    let mut faults = churnfs_core::block::FaultInjector::new();
+    faults.fail_reads = true;
+    fs.set_device_faults(faults);
+    assert!(fs.truncate(ino, 4096 + 5).is_err());
+    assert_eq!(failed.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// `close` waits for whoever still uses the volume.
+#[test]
+fn close_waits_for_a_held_slot() {
+    let shared = Shared::new(placeholder_fs());
+    let slot = shared.slot();
+    let other = shared.clone();
+    assert!(!shared.close(Duration::from_millis(50)));
+    drop((slot, other));
+    assert!(Shared::new(placeholder_fs()).close(LIMIT));
+}
+
+/// A node hands its volume off while a session is in it: DELAY at the next
+/// operation, then a referral.
+#[test]
+fn a_session_in_a_volume_that_moved_away() {
+    let bucket: Arc<dyn Bucket> = Arc::new(churnfs_object::MemObjectStore::new());
+    let (fs, _sink) = create_volume(Arc::clone(&bucket), "c", "va", "mkfs", 4096).unwrap();
+    let uuid = fs.uuid();
+    drop(fs);
+    let ns = NamespaceLog::new(Arc::clone(&bucket), "c").unwrap();
+    ns.add(&bucket, "c", "a", "va").unwrap();
+    let node = |name: &str| {
+        let cfg = ClusterConfig {
+            bucket: Arc::clone(&bucket),
+            root: "c".into(),
+            node: name.into(),
+            liveness: LivenessPolicy {
+                interval: Duration::from_millis(50),
+                stale_after: LIMIT,
+                margin: Duration::from_millis(200),
+            },
+            gc: None,
+            grace: Duration::ZERO,
+            address_of: Arc::new(|n: &str| n.to_string()),
+        };
+        let mut shared = Shared::new(placeholder_fs());
+        let placeholder = shared.slot().uuid();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = Arc::clone(&released);
+        let agent = ClusterAgent::new(cfg, &mut shared, move |e| {
+            if matches!(e, AgentEvent::Released { .. }) {
+                r.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        // The placeholder is gone, and no volume is there yet.
+        assert!(shared.slots.all().is_empty());
+        let mut s = session(&shared);
+        assert_eq!(s.exec(&put(placeholder, ROOT_INO)).status, NFS4ERR_STALE);
+        (shared, agent, released)
+    };
+    let deadline = Instant::now() + LIMIT;
+    let wait = |done: &dyn Fn() -> bool, agents: &[&Arc<ClusterAgent>]| {
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out");
+            for a in agents {
+                a.round().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let (shared, n1, released) = node("n1");
+    wait(&|| n1.owned_volume().is_some(), &[&n1]);
+    let mut s = session(&shared);
+    ok(&mut s, &[put(uuid, ROOT_INO), getattr()]);
+    let slot = shared.slot();
+
+    let (_shared2, n2, _) = node("n2");
+    n2.round().unwrap();
+    n1.request_move("va", "n2").unwrap();
+    wait(
+        &|| released.load(std::sync::atomic::Ordering::SeqCst),
+        &[&n1],
+    );
+    assert!(shared.slots.all().is_empty() && !slot.serving());
+    assert_eq!(s.exec(&getattr()).status, NFS4ERR_DELAY);
+    ok(&mut s, &[put(uuid, ROOT_INO)]);
+    assert_eq!(s.exec(&getattr()).status, NFS4ERR_MOVED);
+    wait(&|| n2.owned_volume().is_some(), &[&n2]);
+    let _ = (n1.lease().stop(), n2.lease().stop());
+}
+
+/// LOCK reaches the state table with
+/// the key of the current volume.
+#[test]
+fn locks_are_per_volume() {
+    let (shared, x, y, ino) = two_volumes();
+    let mut s = session(&shared);
+    let mut lock = |uuid, n: u8| {
+        let (clientid, _) = shared.state.setclientid([n; 8], vec![n]).unwrap();
+        assert!(shared.state.confirm(clientid, [n; 8]));
+        let key = shared.slots.get(&uuid).unwrap().key(ino);
+        let state = &shared.state;
+        let open = state
+            .open(1, clientid, b"o".to_vec(), key, 3, 0, false)
+            .unwrap();
+        ok(&mut s, &[put(uuid, ino)]);
+        let r = s.exec(&Op::Lock {
+            locktype: 2,
+            reclaim: false,
+            offset: 0,
+            length: 10,
+            new_lock_owner: true,
+            open_seqid: 1,
+            open_stateid: open.stateid,
+            lock_seqid: 0,
+            lock_stateid: StateId {
+                seqid: 0,
+                other: [0; 12],
+            },
+            lock_owner: (clientid, b"l".to_vec()),
+        });
+        r.status
+    };
+    assert_eq!(lock(x.uuid(), 1), NFS4_OK);
+    assert_eq!(lock(y.uuid(), 2), NFS4_OK);
+    assert_eq!(lock(x.uuid(), 3), NFS4ERR_DENIED);
+}

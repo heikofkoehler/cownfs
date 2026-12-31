@@ -33,20 +33,16 @@ pub struct NsJunction {
 }
 
 /// What a node knows about the cluster's namespace; the node's agent
-/// keeps it current.
+/// keeps it current. Which volume the node serves itself is in
+/// [`Shared::slots`](super::Shared::slots).
 pub struct ClusterView {
     /// Identifies the namespace root handle (the same on every node).
     pub ns_uuid: [u8; 16],
     junctions: RwLock<Vec<NsJunction>>,
-    /// The volume this node owns and serves (its uuid), if any.
-    own: RwLock<Option<[u8; 16]>>,
     /// Where each volume is served: owner address (as clients reach
     /// it), by volume uuid. A hint; the referred node refers again if
     /// it is stale.
     owners: RwLock<HashMap<[u8; 16], String>>,
-    /// The stale-read bound of the owned volume (plan step 3a): false
-    /// while ownership is unconfirmed.
-    gate: RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     /// Change attribute of the root: bumped with the junction table.
     change: std::sync::atomic::AtomicU64,
     started_secs: u64,
@@ -69,9 +65,7 @@ impl ClusterView {
         Self {
             ns_uuid,
             junctions: RwLock::new(Vec::new()),
-            own: RwLock::new(None),
             owners: RwLock::new(HashMap::new()),
-            gate: RwLock::new(None),
             change: std::sync::atomic::AtomicU64::new(now),
             started_secs: now,
         }
@@ -92,26 +86,8 @@ impl ClusterView {
         self.junctions.read().unwrap().clone()
     }
 
-    /// The volume this node serves now, with its stale-read gate.
-    pub fn set_own(
-        &self,
-        uuid: Option<[u8; 16]>,
-        gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-    ) {
-        *self.gate.write().unwrap() = gate;
-        *self.own.write().unwrap() = uuid;
-    }
-
-    pub fn own(&self) -> Option<[u8; 16]> {
-        *self.own.read().unwrap()
-    }
-
     pub fn set_owners(&self, owners: HashMap<[u8; 16], String>) {
         *self.owners.write().unwrap() = owners;
-    }
-
-    fn serving(&self) -> bool {
-        self.gate.read().unwrap().as_ref().is_none_or(|g| g())
     }
 
     fn by_name(&self, name: &[u8]) -> Option<NsJunction> {
@@ -237,9 +213,8 @@ impl Session {
                     AnyFileHandle::Live(f) => f.fs_uuid,
                     AnyFileHandle::Snap(f) => f.fs_uuid,
                 };
-                if cl.own() == Some(uuid) {
-                    self.ns_cfh = None;
-                    if !cl.serving() {
+                if let Some(slot) = self.shared.slots.get(&uuid) {
+                    if !slot.serving() {
                         return Some(OpResult::err(OP_PUTFH, NFS4ERR_DELAY));
                     }
                     return None;
@@ -258,6 +233,7 @@ impl Session {
                 if let Some(ns) = self.ns_saved {
                     self.enter_ns(ns);
                     self.saved_fh = None;
+                    self.saved_slot = None;
                     return Some(OpResult::ok(OP_RESTOREFH, Vec::new()));
                 }
                 self.ns_cfh = None;
@@ -275,8 +251,8 @@ impl Session {
             | Op::DestroyClientid { .. } => return None,
             _ => {}
         }
-        // RENAME and LINK work within one filesystem only. Two handles
-        // without namespace state are both in the one volume a node owns.
+        // RENAME and LINK work within one filesystem only. For two handles
+        // without namespace state the op itself compares the volumes.
         if matches!(op, Op::Rename { .. } | Op::Link(_)) {
             let saved = self.ns_saved.is_some() || self.saved_fh.is_some();
             let current = self.ns_cfh.is_some() || self.cfh.is_some();
@@ -291,12 +267,12 @@ impl Session {
                 _ => OpResult::err(opnum, NFS4ERR_MOVED),
             }),
             None => {
-                // Inside the owned volume.
+                // Inside a volume served here.
                 if matches!(op, Op::LookupP) && self.cfh == Some(super::Fh::Live(ROOT_INO)) {
                     self.enter_ns(NsFh::Root);
                     return Some(OpResult::ok(OP_LOOKUPP, Vec::new()));
                 }
-                if self.cfh.is_some() && !cl.serving() {
+                if self.slot.as_ref().is_some_and(|s| !s.serving()) {
                     return Some(OpResult::err(opnum, NFS4ERR_DELAY));
                 }
                 None
@@ -305,8 +281,8 @@ impl Session {
     }
 
     fn enter_ns(&mut self, ns: NsFh) {
+        self.clear_fh();
         self.ns_cfh = Some(ns);
-        self.cfh = None;
     }
 
     fn ns_root_op(&mut self, cl: &Arc<ClusterView>, op: &Op) -> OpResult {
@@ -342,12 +318,11 @@ impl Session {
                 let Some(j) = cl.by_name(name) else {
                     return OpResult::err(OP_LOOKUP, NFS4ERR_NOENT);
                 };
-                if cl.own() == Some(j.uuid) {
-                    if !cl.serving() {
+                if let Some(slot) = self.shared.slots.get(&j.uuid) {
+                    if !slot.serving() {
                         return OpResult::err(OP_LOOKUP, NFS4ERR_DELAY);
                     }
-                    self.ns_cfh = None;
-                    self.cfh = Some(super::Fh::Live(ROOT_INO));
+                    self.set_fh(slot, super::Fh::Live(ROOT_INO));
                 } else {
                     // Nobody to refer to yet (placement or a takeover under
                     // way): the client retries a LOOKUP that is delayed,
@@ -497,7 +472,7 @@ impl Session {
             ew.u64((idx + 3) as u64);
             ew.opaque(j.name.as_bytes());
             let attrs = self.junction_attrs(cl, j);
-            if cl.own() == Some(j.uuid) {
+            if self.shared.slots.get(&j.uuid).is_some() {
                 AttrValues::encode(mask, &attrs).encode_result(&mut ew);
             } else {
                 absent_entry_attrs(mask, &attrs, &mut ew);

@@ -87,16 +87,18 @@ fn handle_tail(mut stream: TcpStream, state: &Arc<StateManager>) -> std::io::Res
 
 /// Tail the primary's log forever, applying records to `state`.
 /// `from_seq` is the sequence to resume from (1 = from the beginning).
+/// `volume` is the one the primary's files are in; the stream does not say.
 /// Calls `on_primary_loss` when the connection breaks and reconnect fails.
 pub fn tail_forever(
     primary_addr: &str,
     state: Arc<StateManager>,
     mut from_seq: u64,
+    volume: [u8; 16],
     on_primary_loss: impl Fn() + Send + 'static,
 ) {
     let mut consecutive_failures = 0u32;
     loop {
-        match tail_once(primary_addr, &state, &mut from_seq) {
+        match tail_once(primary_addr, &state, &mut from_seq, volume) {
             Ok(()) => {
                 // Clean EOF (primary closed). Reconnect after a beat.
                 consecutive_failures = 0;
@@ -122,6 +124,7 @@ fn tail_once(
     primary_addr: &str,
     state: &Arc<StateManager>,
     from_seq: &mut u64,
+    volume: [u8; 16],
 ) -> std::io::Result<()> {
     let mut stream = TcpStream::connect(primary_addr)?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -160,7 +163,7 @@ fn tail_once(
         }
         let mut buf = vec![0u8; len];
         stream.read_exact(&mut buf)?;
-        let (rec, _) = StateLogRecord::decode(&buf)
+        let (rec, _) = StateLogRecord::decode(&buf, volume)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad record"))?;
         state.apply_record(&rec);
         *from_seq = seq + 1;

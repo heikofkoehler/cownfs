@@ -10,19 +10,23 @@
 //! (returning `Corrupt` instead of panicking) is the primary mechanism to
 //! avoid poisoning; this is defense-in-depth.
 
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLockReadGuard, RwLockWriteGuard};
 
-use churnfs_core::engine::{Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, ROOT_INO, XATTR_FILE};
+use churnfs_core::engine::{
+    Fs, FsError, Inode, OnFailed, FTYPE_DIR, FTYPE_FILE, ROOT_INO, XATTR_FILE,
+};
+use churnfs_object::ObjectVolume;
 
 use crate::exports::ExportRule;
 use crate::nfs4::{
     AnyFileHandle, AttrMask, NfsError, OpResult, FATTR4_MODE, NFS4ERR_ACCESS, NFS4ERR_BADNAME,
-    NFS4ERR_DQUOT, NFS4ERR_EXIST, NFS4ERR_INVAL, NFS4ERR_IO, NFS4ERR_ISDIR, NFS4ERR_NAMETOOLONG,
-    NFS4ERR_NOENT, NFS4ERR_NOFILEHANDLE, NFS4ERR_NOSPC, NFS4ERR_NOTDIR, NFS4ERR_NOTSUPP,
-    NFS4ERR_ROFS, NFS4ERR_SERVERFAULT, NFS4ERR_STALE,
+    NFS4ERR_DELAY, NFS4ERR_DQUOT, NFS4ERR_EXIST, NFS4ERR_INVAL, NFS4ERR_IO, NFS4ERR_ISDIR,
+    NFS4ERR_NAMETOOLONG, NFS4ERR_NOENT, NFS4ERR_NOFILEHANDLE, NFS4ERR_NOSPC, NFS4ERR_NOTDIR,
+    NFS4ERR_NOTSUPP, NFS4ERR_ROFS, NFS4ERR_SERVERFAULT, NFS4ERR_STALE,
 };
 use crate::perm::{self, Cred};
 use crate::rpc::RpcError;
+use crate::slot::{FileKey, Slots, VolumeSlot};
 use crate::state::StateManager;
 use crate::xdr::XdrError;
 use churnfs_core::engine::SetAttrs;
@@ -42,7 +46,7 @@ pub use conn::{
     serve, serve_concurrent, serve_concurrent_until, serve_listener, serve_listener_until,
 };
 
-use commit_loop::background_commit;
+use commit_loop::start_sync_thread;
 
 /// R4: recover from a poisoned mutex instead of panicking.
 /// If a worker thread panicked while holding the lock, log a warning and
@@ -136,12 +140,16 @@ fn fs_to_nfs(e: FsError) -> u32 {
     }
 }
 
-/// Server state shared across all connections: the filesystem and the
+/// Server state shared across all connections: the served volume and the
 /// NFSv4 client/open/lock table (leases, open owners, byte-range locks).
 /// `cfh`/`saved_fh` stay per-connection inside [`Session`].
 #[derive(Clone)]
 pub struct Shared {
-    pub fs: Arc<RwLock<Fs>>,
+    /// The volumes served here: one, or none on a cluster node that owns no
+    /// volume.
+    pub slots: Arc<Slots>,
+    /// See [`Shared::set_on_half_applied`].
+    on_half_applied: Arc<OnceLock<OnFailed>>,
     pub state: Arc<StateManager>,
     /// NFSv4.1 client/session/slot table (exactly-once semantics).
     pub sessions: Arc<Mutex<crate::sessions::SessionTable>>,
@@ -169,28 +177,15 @@ pub struct Shared {
     pub metrics: Arc<crate::metrics::Metrics>,
     /// Throttling (per-client and per-file rate limits).
     pub throttle: Arc<crate::throttle::Throttle>,
-    /// Transaction group coordinator of the Fs the server started with
-    /// (FILE_SYNC4 and COMMIT wait on the current Fs's own, which differs
-    /// once cluster mode swaps a volume in).
-    pub txg: Arc<churnfs_core::engine::TxgCoord>,
     /// txg sync interval in milliseconds (atomic so the sync thread sees updates).
     txg_interval_ms: Arc<std::sync::atomic::AtomicU64>,
-    /// R2 fix: server boot verifier (RFC 7530 §16.8.3). Generated randomly
-    /// on startup; returned in WRITE and COMMIT responses. Clients compare
-    /// the WRITE verifier with the COMMIT verifier to detect server restart
-    /// (which loses UNSTABLE writes).
-    pub boot_verifier: [u8; 8],
-    /// Object volumes: false while this node cannot confirm it still
-    /// owns the volume (stale-read bound, plan step 3a). Every request
-    /// gets NFS4ERR_DELAY meanwhile. None: always serving.
-    pub serving_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Object volumes: `POST /handoff?to=<node>` on the metrics port
     /// starts a planned move (plan step 3b). Returns a message or an
     /// error. None: the endpoint answers 404.
     pub admin_handoff: Option<HandoffFn>,
     /// Cluster mode (plan phase 4): the namespace root every node
-    /// serves, and which volume this node owns. None: a single volume
-    /// at the root, as before.
+    /// serves, and where the volumes of other nodes are. None: a single
+    /// volume at the root, as before.
     pub cluster: Option<Arc<ClusterView>>,
     /// Cluster mode: `POST /move?volume=<v>&to=<node>` on the admin port
     /// reassigns a volume. None: the endpoint answers 404.
@@ -226,15 +221,15 @@ struct CreateAttrs {
 
 impl Shared {
     /// Drop this handle and wait up to `timeout` for the filesystem to
-    /// close, i.e. for every other holder (serving threads, the txg sync
-    /// thread mid-cycle) to let go. Once this returns `true` the image's
-    /// exclusive-open lock is released and the image can be reopened.
+    /// close, i.e. for every other holder of its slot (serving threads, the
+    /// txg sync thread mid-cycle) to let go. Once this returns `true` the
+    /// image's exclusive-open lock is released and the image can be reopened.
     /// Stop the serving loop first (see [`serve_concurrent_until`]).
     pub fn close(self, timeout: std::time::Duration) -> bool {
-        let weak = Arc::downgrade(&self.fs);
+        let weak: Vec<_> = self.slots.all().iter().map(Arc::downgrade).collect();
         drop(self);
         let start = std::time::Instant::now();
-        while weak.strong_count() > 0 {
+        while weak.iter().any(|w| w.strong_count() > 0) {
             if start.elapsed() > timeout {
                 return false;
             }
@@ -244,62 +239,35 @@ impl Shared {
     }
 
     pub fn new(fs: Fs) -> Self {
-        let txg = fs.txg();
-        let fs = Arc::new(RwLock::new(fs));
-        let txg_interval_ms = Arc::new(std::sync::atomic::AtomicU64::new(100));
-        // Background txg sync thread. Uses a Weak so it exits when the
-        // last Shared clone is dropped. Required: FILE_SYNC4 waits on the
-        // txg condvar, which never fires without this thread.
-        let weak_fs = Arc::downgrade(&fs);
-        let interval = Arc::clone(&txg_interval_ms);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(
-                interval.load(std::sync::atomic::Ordering::Relaxed),
-            ));
-            match weak_fs.upgrade() {
-                Some(fs) => {
-                    // Retry up to 3 times.
-                    let mut last_err = None;
-                    for _ in 0..3 {
-                        match background_commit(&fs) {
-                            Ok(()) => {
-                                last_err = None;
-                                break;
-                            }
-                            Err(e) => {
-                                // T9: deterministic injected faults are not
-                                // retried — retrying a one-shot fault would
-                                // silently succeed and defeat the test's
-                                // error-mapping check. Real transient errors
-                                // (EIO) still retry.
-                                let injected = matches!(e, FsError::InjectedFault(_));
-                                last_err = Some(format!("{e:?}"));
-                                if injected {
-                                    break;
-                                }
-                            }
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                    if let Some(e) = last_err {
-                        if let Ok(f) = fs.read() {
-                            f.txg().set_error(e);
-                        }
-                    }
-                }
-                None => break,
-            }
-        });
+        Self::build(fs, None, false, None)
+    }
+
+    /// Like [`Shared::new`], for an object volume: `volume` says whether it
+    /// is still owned here.
+    pub fn new_volume(fs: Fs, volume: Arc<ObjectVolume>) -> Self {
+        Self::build(fs, Some(volume), false, None)
+    }
+
+    pub fn new_read_only(fs: Fs, image_path: Option<std::path::PathBuf>) -> Self {
+        Self::build(fs, None, true, image_path)
+    }
+
+    fn build(
+        fs: Fs,
+        volume: Option<Arc<ObjectVolume>>,
+        read_only: bool,
+        image_path: Option<std::path::PathBuf>,
+    ) -> Self {
         let shared = Shared {
-            fs,
-            txg,
-            txg_interval_ms,
+            slots: Arc::default(),
+            on_half_applied: Arc::default(),
+            txg_interval_ms: Arc::new(std::sync::atomic::AtomicU64::new(100)),
             state: Arc::new(StateManager::new()),
             sessions: Arc::new(Mutex::new(crate::sessions::SessionTable::new())),
             layouts: Arc::new(Mutex::new(crate::layouts::LayoutTable::new())),
             ds_addr: None,
-            read_only: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            image_path: None,
+            read_only: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(read_only)),
+            image_path,
             last_reload_check: std::sync::Arc::new(Mutex::new(std::time::Instant::now())),
             referrals: Arc::new(crate::referrals::ReferralTable::new()),
             overflow_addr: None,
@@ -307,24 +275,62 @@ impl Shared {
             throttle: Arc::new(crate::throttle::Throttle::new(
                 crate::throttle::ThrottleConfig::default(),
             )),
-            // R2: random boot verifier from OS entropy.
-            serving_gate: None,
             admin_handoff: None,
             cluster: None,
             admin_move: None,
             admin_token: None,
-            boot_verifier: {
-                let mut v = [0u8; 8];
-                std::fs::File::open("/dev/urandom")
-                    .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut v))
-                    .expect("/dev/urandom readable");
-                v
-            },
             exports: Arc::default(),
         };
+        let slot = shared.make_slot(fs, volume);
+        // The table is new, so there is room.
+        let _ = shared.slots.insert(slot);
         // Grace is entered explicitly by the server binary (see
         // --grace-period-secs); in-process tests start without grace.
         shared
+    }
+
+    /// The one way to make a slot, in every mode: with the hook for
+    /// half-applied changes and, unless this server is read-only, the
+    /// thread that commits. No request reaches the slot before it is in
+    /// [`Shared::slots`]; the caller puts it there.
+    pub fn make_slot(&self, mut fs: Fs, volume: Option<Arc<ObjectVolume>>) -> Arc<VolumeSlot> {
+        if let Some(f) = self.on_half_applied.get() {
+            fs.set_on_failed(Arc::clone(f));
+        }
+        let slot = VolumeSlot::new(fs, volume, Arc::clone(&self.txg_interval_ms));
+        let slot = Arc::new(slot);
+        if !self.is_read_only() {
+            start_sync_thread(&slot);
+        }
+        slot
+    }
+
+    /// Call `f` when a change fails halfway ([`Fs::set_on_failed`]), in the
+    /// volumes served now and in all later ones. Set once, before serving.
+    pub fn set_on_half_applied(&self, f: OnFailed) {
+        let f = self.on_half_applied.get_or_init(|| f);
+        for slot in self.slots.all() {
+            slot.fs.write().unwrap().set_on_failed(Arc::clone(f));
+        }
+    }
+
+    /// The only slot, for tests, the binary and modes with a single volume.
+    /// Panics if there is none, so request handlers must not use it.
+    pub fn slot(&self) -> Arc<VolumeSlot> {
+        self.slots.only().expect("exactly one volume is served")
+    }
+
+    /// Serve `new` in place of what this read-only server serves now. If it
+    /// has another uuid, the image or volume was replaced by another one,
+    /// which gets its own slot.
+    pub fn follow(&self, new: Fs) {
+        let Some(slot) = self.slots.only() else {
+            return;
+        };
+        if let Err(new) = slot.swap_fs(new) {
+            self.slots.remove(&slot.uuid());
+            let _ = self.slots.insert(self.make_slot(new, None));
+        }
     }
 
     /// Leave the grace period immediately (tests).
@@ -362,44 +368,6 @@ impl Shared {
         self.state.server_id()
     }
 
-    pub fn new_read_only(fs: Fs, image_path: Option<std::path::PathBuf>) -> Self {
-        let txg = fs.txg();
-        let shared = Shared {
-            fs: Arc::new(RwLock::new(fs)),
-            txg,
-            txg_interval_ms: Arc::new(std::sync::atomic::AtomicU64::new(100)),
-            state: Arc::new(StateManager::new()),
-            sessions: Arc::new(Mutex::new(crate::sessions::SessionTable::new())),
-            layouts: Arc::new(Mutex::new(crate::layouts::LayoutTable::new())),
-            ds_addr: None,
-            read_only: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            image_path,
-            last_reload_check: std::sync::Arc::new(Mutex::new(std::time::Instant::now())),
-            referrals: Arc::new(crate::referrals::ReferralTable::new()),
-            overflow_addr: None,
-            metrics: crate::metrics::Metrics::new(),
-            throttle: Arc::new(crate::throttle::Throttle::new(
-                crate::throttle::ThrottleConfig::default(),
-            )),
-            serving_gate: None,
-            admin_handoff: None,
-            cluster: None,
-            admin_move: None,
-            admin_token: None,
-            boot_verifier: {
-                let mut v = [0u8; 8];
-                std::fs::File::open("/dev/urandom")
-                    .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut v))
-                    .expect("/dev/urandom readable");
-                v
-            },
-            exports: Arc::default(),
-        };
-        // Grace is entered explicitly by the server binary; in-process
-        // tests start without grace.
-        shared
-    }
-
     /// Attach a data server address, enabling pNFS layouts.
     pub fn with_ds_addr(mut self, addr: String) -> Self {
         self.ds_addr = Some(addr);
@@ -413,11 +381,6 @@ impl Shared {
     }
 
     /// Set the admission-control overflow target (§4.1 step 5).
-    /// See [`Shared::serving_gate`].
-    pub fn set_serving_gate(&mut self, gate: Arc<dyn Fn() -> bool + Send + Sync>) {
-        self.serving_gate = Some(gate);
-    }
-
     pub fn set_overflow_addr(&mut self, addr: String) {
         self.overflow_addr = Some(addr);
     }
@@ -428,7 +391,8 @@ impl Shared {
     /// period so clients with unreplicated state can reclaim the tail.
     pub fn promote(&self) -> Result<(), String> {
         {
-            let mut fs = self.fs.write().unwrap();
+            let slot = self.slots.only().ok_or("promote: no volume is served")?;
+            let mut fs = slot.fs.write().unwrap();
             fs.promote()
                 .map_err(|e| format!("promote: image lock failed: {e:?}"))?;
         }
@@ -466,7 +430,10 @@ impl Shared {
         // Read on-disk generation via a lightweight superblock open.
         // We use Fs::open which handles the full init; if the generation
         // hasn't changed, we drop it immediately (cheap: just superblock reads).
-        let current_gen = self.fs.read().unwrap().generation();
+        let Some(slot) = self.slots.only() else {
+            return;
+        };
+        let current_gen = slot.fs.read().unwrap().generation();
         // Open a new Fs to check the on-disk generation. A read-only open
         // takes no exclusive lock, so this is safe on a live primary (a
         // plain Fs::open would collide with the lock and never reload).
@@ -475,7 +442,7 @@ impl Shared {
                 let new_gen = new_fs.generation();
                 if new_gen > current_gen {
                     // New generation available; swap it in.
-                    self.fs.write().unwrap().replace_with(new_fs);
+                    self.follow(new_fs);
                 }
                 // Else: drop new_fs, keep current.
             }
@@ -491,12 +458,18 @@ struct Session {
     shared: Shared,
     /// Current filehandle (None = none selected).
     cfh: Option<Fh>,
+    /// The volume `cfh` is in: set exactly when `cfh` is. Only `set_fh`,
+    /// `move_fh`, `clear_fh`, `reset_fhs`, SAVEFH and RESTOREFH change these
+    /// two and the saved pair below.
+    slot: Option<Arc<VolumeSlot>>,
     /// Cluster mode: the current filehandle is the namespace root or a
     /// volume this node does not serve (then `cfh` is None).
     ns_cfh: Option<ns_exec::NsFh>,
     ns_saved: Option<ns_exec::NsFh>,
     /// Saved filehandle (SAVEFH/RESTOREFH).
     saved_fh: Option<Fh>,
+    /// The volume `saved_fh` is in.
+    saved_slot: Option<Arc<VolumeSlot>>,
     /// v4.1 session ID from the compound's SEQUENCE (None in 4.0 mode).
     session41: Option<[u8; 16]>,
     /// Client address for audit logging.
@@ -527,7 +500,9 @@ impl Session {
         Session {
             shared: shared.clone(),
             cfh: None,
+            slot: None,
             saved_fh: None,
+            saved_slot: None,
             ns_cfh: None,
             ns_saved: None,
             session41: None,
@@ -538,20 +513,62 @@ impl Session {
         }
     }
 
-    /// Lock the filesystem. Each op takes and releases this guard within a
-    /// single statement, so guards never nest and lock order is trivial.
+    /// Make `fh` in the volume of `slot` the current filehandle.
+    fn set_fh(&mut self, slot: Arc<VolumeSlot>, fh: Fh) {
+        self.cfh = Some(fh);
+        self.slot = Some(slot);
+        self.ns_cfh = None;
+    }
+
+    /// Go to another file of the current volume.
+    fn move_fh(&mut self, fh: Fh) {
+        debug_assert!(self.slot.is_some());
+        self.cfh = Some(fh);
+    }
+
+    /// No current filehandle in a volume.
+    fn clear_fh(&mut self) {
+        self.cfh = None;
+        self.slot = None;
+    }
+
+    /// Forget the current and the saved filehandle, and let go of their
+    /// volumes.
+    fn reset_fhs(&mut self) {
+        self.clear_fh();
+        self.saved_fh = None;
+        self.saved_slot = None;
+        self.ns_cfh = None;
+        self.ns_saved = None;
+    }
+
+    /// The volume of the current filehandle. Panics without one: an op must
+    /// have its filehandle ([`Self::current`]) before it asks for this or
+    /// for anything below.
+    fn slot(&self) -> &Arc<VolumeSlot> {
+        self.slot.as_ref().expect("no current filehandle")
+    }
+
+    /// The key of the current volume's file `ino`.
+    fn key(&self, ino: u64) -> FileKey {
+        self.slot().key(ino)
+    }
+
+    /// Lock the filesystem of the current filehandle. Each op takes and
+    /// releases this guard within a single statement, so guards never nest
+    /// and lock order is trivial. No op locks two volumes.
     ///
     /// WARNING: never use `self.fs()` as a temporary method receiver twice
     /// in one expression (e.g. two fields of one struct literal). A
-    /// temporary `MutexGuard` that is the receiver of a method call lives
+    /// temporary guard that is the receiver of a method call lives
     /// until the end of the enclosing expression, so the second `self.fs()`
     /// deadlocks the thread on itself. Bind each call to a local first.
-    fn fs(&self) -> std::sync::RwLockReadGuard<'_, Fs> {
-        self.shared.fs.read().unwrap()
+    fn fs(&self) -> RwLockReadGuard<'_, Fs> {
+        self.slot().fs.read().unwrap()
     }
 
-    fn fs_mut(&self) -> std::sync::RwLockWriteGuard<'_, Fs> {
-        self.shared.fs.write().unwrap()
+    fn fs_mut(&self) -> RwLockWriteGuard<'_, Fs> {
+        self.slot().fs.write().unwrap()
     }
 
     /// Whether this session may change the filesystem.
@@ -589,16 +606,27 @@ impl Session {
     /// Check for '.'/'..' in mutating ops (CREATE/REMOVE/RENAME/LINK).
     /// LOOKUP of '.'/'..' is legal; creating/removing them is not.
 
-    fn check_fh(&self, fh: &AnyFileHandle) -> Result<Fh, u32> {
+    /// The served volume with this uuid.
+    fn find_slot(&self, uuid: &[u8; 16]) -> Result<Arc<VolumeSlot>, u32> {
+        match self.shared.slots.get(uuid) {
+            Some(slot) => Ok(slot),
+            // `ns_exec` found it, so it went away just now. The repeated
+            // request gets a referral.
+            None if self.shared.cluster.is_some() => Err(NFS4ERR_DELAY),
+            None => Err(NFS4ERR_INVAL),
+        }
+    }
+
+    /// Check a filehandle a client sent, and find the volume it is in.
+    fn check_fh(&self, fh: &AnyFileHandle) -> Result<(Arc<VolumeSlot>, Fh), u32> {
         match fh {
             AnyFileHandle::Live(fh) => {
-                if fh.fs_uuid != self.fs().uuid() {
-                    return Err(NFS4ERR_INVAL);
-                }
+                let slot = self.find_slot(&fh.fs_uuid)?;
                 // Validate inode generation: reject stale filehandles for
                 // deleted/reused inodes. gen=0 skips validation (old format).
                 if fh.gen != 0 {
-                    match self.fs().getattr(fh.inode) {
+                    let found = slot.fs.read().unwrap().getattr(fh.inode);
+                    match found {
                         Ok(attr) => {
                             let ino_gen = attr.gen as u32;
                             if ino_gen != fh.gen {
@@ -608,26 +636,23 @@ impl Session {
                         Err(_) => return Err(NFS4ERR_STALE),
                     }
                 }
-                Ok(Fh::Live(fh.inode))
+                Ok((slot, Fh::Live(fh.inode)))
             }
             // Namespace handles are answered by `ns_exec` in cluster mode.
             AnyFileHandle::Ns(_) => Err(NFS4ERR_STALE),
             AnyFileHandle::Snap(snap) => {
-                if snap.fs_uuid != self.fs().uuid() {
-                    return Err(NFS4ERR_INVAL);
-                }
+                let slot = self.find_slot(&snap.fs_uuid)?;
                 if snap.snap_id == 0 {
-                    Ok(Fh::SnapshotsDir)
+                    Ok((slot, Fh::SnapshotsDir))
                 } else {
                     // Verify the snapshot exists.
-                    let snaps = self.fs().snapshot_list().map_err(|_| NFS4ERR_IO)?;
+                    let snaps = slot.fs.read().unwrap().snapshot_list();
+                    let snaps = snaps.map_err(|_| NFS4ERR_IO)?;
                     if !snaps.iter().any(|(id, _)| *id as u32 == snap.snap_id) {
                         return Err(NFS4ERR_STALE);
                     }
-                    Ok(Fh::Snapshot {
-                        snap_id: snap.snap_id,
-                        ino: snap.inode,
-                    })
+                    let (snap_id, ino) = (snap.snap_id, snap.inode);
+                    Ok((slot, Fh::Snapshot { snap_id, ino }))
                 }
             }
         }
@@ -751,3 +776,6 @@ impl Session {
 fn _mode_attr() -> u32 {
     FATTR4_MODE
 }
+
+#[cfg(test)]
+mod tests;

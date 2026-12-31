@@ -67,6 +67,7 @@ impl TestServer {
     /// The fault fires once on the next commit_async, then disarms.
     pub fn arm_fault(&self, point: churnfs_core::engine::FaultPoint) {
         self.shared
+            .slot()
             .fs
             .write()
             .expect("fs lock")

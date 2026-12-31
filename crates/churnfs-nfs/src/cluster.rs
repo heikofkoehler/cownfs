@@ -28,6 +28,7 @@ use churnfs_object::namespace::{controller_step, Control, ControlLog, NamespaceL
 use churnfs_object::{Bucket, GcPolicy, LivenessPolicy, NodeLease, ObjectVolume, VolumeKeys};
 
 use crate::server::{ClusterView, NsJunction, Shared};
+use crate::slot::VolumeSlot;
 use crate::state::StateLogRecord;
 
 /// How a node is set up.
@@ -64,7 +65,7 @@ pub enum AgentEvent {
 
 struct Owned {
     volume: String,
-    uuid: [u8; 16],
+    slot: Arc<VolumeSlot>,
     sink: Arc<ObjectVolume>,
 }
 
@@ -82,7 +83,8 @@ pub fn encode_state(records: &[StateLogRecord]) -> Vec<u8> {
     out
 }
 
-pub fn decode_state(raw: &[u8]) -> std::io::Result<Vec<StateLogRecord>> {
+/// The state of `volume`: the format does not name it.
+pub fn decode_state(raw: &[u8], volume: [u8; 16]) -> std::io::Result<Vec<StateLogRecord>> {
     let bad = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -96,7 +98,7 @@ pub fn decode_state(raw: &[u8]) -> std::io::Result<Vec<StateLogRecord>> {
     for _ in 0..n {
         let len = u32::from_be_bytes(rest.get(..4).ok_or_else(bad)?.try_into().unwrap()) as usize;
         let body = rest.get(4..4 + len).ok_or_else(bad)?;
-        let (r, used) = StateLogRecord::decode(body).ok_or_else(bad)?;
+        let (r, used) = StateLogRecord::decode(body, volume).ok_or_else(bad)?;
         if used != len {
             return Err(bad());
         }
@@ -145,9 +147,9 @@ fn trim_logs(
         })
 }
 
-/// A placeholder filesystem for a node that owns no volume: nothing
-/// reaches it (the namespace layer answers until a volume is owned),
-/// but the server needs an `Fs`.
+/// A placeholder filesystem for a node that owns no volume yet:
+/// [`Shared::new`] needs an `Fs`. [`ClusterAgent::new`] takes it out again,
+/// so nothing reaches it.
 /// A plain in-memory device, not a volume: a volume's manifest log
 /// would go wherever this process keeps logs (etcd, plan 5a).
 pub fn placeholder_fs() -> Fs {
@@ -183,9 +185,10 @@ impl ClusterAgent {
         }
         let view = Arc::new(ClusterView::new(crate::server::ns_uuid_for(&cfg.root)));
         shared.cluster = Some(Arc::clone(&view));
-        // The stale-read bound is per volume, applied by the namespace
-        // layer; the whole-server gate would also stop the root.
-        shared.serving_gate = None;
+        // The placeholder. From now on the node serves what it acquires.
+        for slot in shared.slots.all() {
+            shared.slots.remove(&slot.uuid());
+        }
         let me = Arc::new(Self {
             cfg,
             shared: shared.clone(),
@@ -265,13 +268,12 @@ impl ClusterAgent {
             // The last commit of a move, retried in the background after
             // an unknown outcome, went through.
             if o.sink.handed_off() {
-                self.released(&o.volume, &o.sink);
+                self.released(&o.volume, &o.slot, &o.sink);
                 return Ok(());
             }
             if o.sink.is_fenced() {
-                self.finish(AgentEvent::Fenced {
-                    volume: o.volume.clone(),
-                });
+                let volume = o.volume.clone();
+                self.finish(&o.slot, AgentEvent::Fenced { volume });
                 return Ok(());
             }
         }
@@ -431,14 +433,14 @@ impl ClusterAgent {
         // opens and locks, and nobody needs a grace period to reclaim.
         let mut handed_over = None;
         if why == churnfs_object::liveness::Free::Successor {
-            match self.take_state(vol, sink.last_manifest().generation - 1) {
+            match self.take_state(vol, uuid, sink.last_manifest().generation - 1) {
                 Ok(n) => handed_over = n,
                 Err(e) => (self.events)(AgentEvent::Note(format!(
                     "volume {vol}: handed-over state unusable ({e}); clients reclaim"
                 ))),
             }
         }
-        self.shared.fs.write().unwrap().replace_with(fs);
+        let slot = self.shared.make_slot(fs, Some(Arc::clone(&sink)));
         if let Some(n) = handed_over {
             (self.events)(AgentEvent::Note(format!(
                 "volume {vol}: took over {n} state records, no grace period"
@@ -446,12 +448,16 @@ impl ClusterAgent {
         } else if !self.cfg.grace.is_zero() {
             self.shared.enter_grace_period_for(self.cfg.grace);
         }
-        let gate = Arc::clone(&sink);
-        self.view
-            .set_own(Some(uuid), Some(Arc::new(move || gate.serving())));
+        // Only now can a request reach the volume: the grace period is on.
+        if let Err(slot) = self.shared.slots.insert(Arc::clone(&slot)) {
+            slot.close_gate();
+            return Err(std::io::Error::other(format!(
+                "volume {vol} not served: this node still serves another one"
+            )));
+        }
         *self.owned.lock().unwrap() = Some(Owned {
             volume: vol.to_string(),
-            uuid,
+            slot,
             sink,
         });
         let why = match why {
@@ -472,23 +478,23 @@ impl ClusterAgent {
 
     /// Import the state a planned move stored under generation `gen`;
     /// `None` if there is none.
-    fn take_state(&self, vol: &str, gen: u64) -> std::io::Result<Option<usize>> {
+    fn take_state(&self, vol: &str, uuid: [u8; 16], gen: u64) -> std::io::Result<Option<usize>> {
         let key = VolumeKeys::new(&self.cfg.root, vol)?.handoff_state(gen);
         let Some(raw) = self.cfg.bucket.get(&key)? else {
             return Ok(None);
         };
-        let records = decode_state(&raw)?;
+        let records = decode_state(&raw, uuid)?;
         let n = self.shared.state.import_records(&records);
         let _ = self.cfg.bucket.delete(&key);
         Ok(Some(n))
     }
 
     fn hand_off(&self, vol: &str, to: &str) {
-        let (sink, uuid) = match self.owned.lock().unwrap().as_ref() {
-            Some(o) => (Arc::clone(&o.sink), o.uuid),
+        let (slot, sink) = match self.owned.lock().unwrap().as_ref() {
+            Some(o) => (Arc::clone(&o.slot), Arc::clone(&o.sink)),
             None => return,
         };
-        let mut fs = self.shared.fs.write().unwrap();
+        let mut fs = slot.fs.write().unwrap();
         // Commit first: a commit left by a failed upload must not be the
         // one that names the successor, because nothing can follow it.
         // Under the write lock nothing new can be staged before the last
@@ -498,7 +504,7 @@ impl ClusterAgent {
             // It was the last commit of an earlier try, whose outcome was
             // unknown. Nothing can follow it, so `committed` may be an error.
             drop(fs);
-            self.released(vol, &sink);
+            self.released(vol, &slot, &sink);
             return;
         }
         if let Err(e) = committed {
@@ -509,12 +515,7 @@ impl ClusterAgent {
         }
         // Stop serving the volume (clients get NFS4ERR_DELAY until they
         // follow it), so the state written below is final.
-        let gate = Arc::clone(&sink);
-        let resume = || {
-            self.view
-                .set_own(Some(uuid), Some(Arc::new(move || gate.serving())))
-        };
-        self.view.set_own(Some(uuid), Some(Arc::new(|| false)));
+        slot.close_gate();
         let gen = sink.last_manifest().generation + 1;
         let state = encode_state(&self.shared.state.export_records());
         let stored = VolumeKeys::new(&self.cfg.root, vol)
@@ -526,7 +527,7 @@ impl ClusterAgent {
             )));
         }
         if let Err(e) = sink.begin_handoff(to) {
-            resume();
+            slot.open_gate();
             (self.events)(AgentEvent::Note(format!("hand off {vol} to {to}: {e}")));
             return;
         }
@@ -536,27 +537,32 @@ impl ClusterAgent {
             } else {
                 "; the move may already be visible: not serving, retrying"
             };
-            // After a refused cancel the sink itself still says no.
-            resume();
+            // After a refused cancel the sink itself still says no. The slot
+            // stays, so its sync thread retries the commit.
+            slot.open_gate();
             (self.events)(AgentEvent::Note(format!(
                 "hand off {vol} to {to}: commit failed: {e:?}{state}"
             )));
             return;
         }
         drop(fs);
-        self.released(vol, &sink);
+        self.released(vol, &slot, &sink);
     }
 
     /// The manifest naming the successor is committed: done.
-    fn released(&self, vol: &str, sink: &ObjectVolume) {
-        self.finish(AgentEvent::Released {
+    fn released(&self, vol: &str, slot: &VolumeSlot, sink: &ObjectVolume) {
+        let ev = AgentEvent::Released {
             volume: vol.to_string(),
             to: sink.last_manifest().successor.unwrap_or_default(),
-        });
+        };
+        self.finish(slot, ev);
     }
 
-    fn finish(&self, ev: AgentEvent) {
-        self.view.set_own(None, Some(Arc::new(|| false)));
+    /// Stop serving `slot` for good. The gate first: a request that still
+    /// holds the slot gets NFS4ERR_DELAY at its next operation.
+    fn finish(&self, slot: &VolumeSlot, ev: AgentEvent) {
+        slot.close_gate();
+        self.shared.slots.remove(&slot.uuid());
         self.done.store(true, std::sync::atomic::Ordering::SeqCst);
         (self.events)(ev);
     }
@@ -582,10 +588,46 @@ mod tests {
             },
         ];
         let raw = encode_state(&recs);
-        let back = decode_state(&raw).unwrap();
+        let volume = [9; 16];
+        let back = decode_state(&raw, volume).unwrap();
         assert_eq!(format!("{back:?}"), format!("{recs:?}"));
-        assert!(decode_state(&raw[..raw.len() - 1]).is_err());
-        assert!(decode_state(b"nope").is_err());
+        assert!(decode_state(&raw[..raw.len() - 1], volume).is_err());
+        assert!(decode_state(b"nope", volume).is_err());
+    }
+
+    /// The table has room for one volume. Another one that finds it full is
+    /// not served, and nobody panics.
+    #[test]
+    fn a_second_volume_is_not_served() {
+        let bucket: Arc<dyn Bucket> = Arc::new(churnfs_object::MemObjectStore::new());
+        let (fs, _sink) =
+            churnfs_object::create_volume(Arc::clone(&bucket), "c", "va", "mkfs", 4096).unwrap();
+        let uuid = fs.uuid();
+        drop(fs);
+        let ns = NamespaceLog::new(Arc::clone(&bucket), "c").unwrap();
+        ns.add(&bucket, "c", "a", "va").unwrap();
+        let cfg = ClusterConfig {
+            bucket,
+            root: "c".into(),
+            node: "n1".into(),
+            liveness: LivenessPolicy::default(),
+            gc: None,
+            grace: Duration::ZERO,
+            address_of: Arc::new(|n: &str| n.to_string()),
+        };
+        let mut shared = Shared::new(placeholder_fs());
+        let agent = ClusterAgent::new(cfg, &mut shared, |_| {}).unwrap();
+        let first = shared.make_slot(placeholder_fs(), None);
+        assert!(shared.slots.insert(Arc::clone(&first)).is_ok());
+        let e = agent.round().unwrap_err().to_string();
+        assert!(e.contains("volume va not served"), "{e}");
+        assert!(agent.owned_volume().is_none() && shared.slots.get(&uuid).is_none());
+        // Once there is room, the next round serves it.
+        shared.slots.remove(&first.uuid());
+        agent.round().unwrap();
+        assert_eq!(agent.owned_volume().as_deref(), Some("va"));
+        assert!(shared.slot().uuid() == uuid && shared.slot().serving());
+        let _ = agent.lease().stop();
     }
 
     /// The controller trims once an hour, other nodes never.

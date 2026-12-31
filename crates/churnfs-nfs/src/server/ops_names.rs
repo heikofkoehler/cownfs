@@ -1,5 +1,7 @@
 //! Names: LOOKUP, LOOKUPP, CREATE, REMOVE, RENAME, LINK and SECINFO.
 
+use std::sync::Arc;
+
 use churnfs_core::engine::{Fs, FTYPE_DIR, ROOT_INO};
 
 use super::{fattr_str, fs_to_nfs, CreateAttrs, Fh, Session};
@@ -7,7 +9,7 @@ use crate::nfs4::{
     AttrMask, OpResult, FATTR4_MODE, FATTR4_OWNER, FATTR4_OWNER_GROUP, FATTR4_SIZE, NF4DIR, NF4LNK,
     NF4REG, NFS4ERR_ACCESS, NFS4ERR_BADTYPE, NFS4ERR_EXIST, NFS4ERR_INVAL, NFS4ERR_IO,
     NFS4ERR_MOVED, NFS4ERR_NOENT, NFS4ERR_NOFILEHANDLE, NFS4ERR_NOTDIR, NFS4ERR_NOTSUPP,
-    NFS4ERR_ROFS, OP_CREATE, OP_LINK, OP_LOOKUPP, OP_REMOVE, OP_RENAME, OP_SECINFO,
+    NFS4ERR_ROFS, NFS4ERR_XDEV, OP_CREATE, OP_LINK, OP_LOOKUPP, OP_REMOVE, OP_RENAME, OP_SECINFO,
 };
 use crate::perm::{self, S_ISGID};
 use crate::xdr::Writer;
@@ -30,7 +32,7 @@ impl Session {
                 && self.shared.overflow_addr.is_some()
                 && self.shared.state.at_client_cap()
             {
-                self.cfh = Some(Fh::Live(ROOT_INO));
+                self.move_fh(Fh::Live(ROOT_INO));
                 return OpResult::err(opnum, NFS4ERR_MOVED);
             }
         }
@@ -43,7 +45,7 @@ impl Session {
         let found = self.lookup_in(&self.fs(), cfh, name);
         match found {
             Ok(Some(child_fh)) => {
-                self.cfh = Some(child_fh);
+                self.move_fh(child_fh);
                 // Referral: only for live files.
                 if let Fh::Live(child_ino) = child_fh {
                     if self.shared.referrals.lookup(child_ino).is_some() {
@@ -106,7 +108,7 @@ impl Session {
         let parent = self.parent_of(&self.fs(), fh);
         match parent {
             Ok(parent) => {
-                self.cfh = Some(parent);
+                self.move_fh(parent);
                 OpResult::ok(opnum, Vec::new())
             }
             Err(st) => OpResult::err(opnum, st),
@@ -261,7 +263,7 @@ impl Session {
                 // the new object. Clients follow CREATE with GETFH/GETATTR
                 // and would otherwise alias the new entry to its parent
                 // (Linux: mkdir fails with ELOOP).
-                self.cfh = Some(Fh::Live(new_ino));
+                self.move_fh(Fh::Live(new_ino));
                 let mut w = Writer::new();
                 w.bool(true); // atomic
                 w.u64(0); // before changeid
@@ -297,7 +299,7 @@ impl Session {
             // (Backchannel CB_LAYOUTRECALL delivery is future work; the recall
             // marks the layouts so commits are rejected with RECALLCONFLICT.)
             // Lock order: Fs, then layouts.
-            let recalled = self.shared.layouts.lock().unwrap().recall(ino);
+            let recalled = self.shared.layouts.lock().unwrap().recall(self.key(ino));
             if recalled > 0 {
                 eprintln!("recalled {recalled} layouts for ino {ino} (REMOVE)");
             }
@@ -340,6 +342,14 @@ impl Session {
         OpResult::ok(OP_SECINFO, w.into_bytes())
     }
 
+    /// RENAME and LINK work within one volume, and no op locks two.
+    fn crosses_volumes(&self) -> bool {
+        match (&self.saved_slot, &self.slot) {
+            (Some(saved), Some(current)) => !Arc::ptr_eq(saved, current),
+            _ => true,
+        }
+    }
+
     pub(super) fn op_rename(&mut self, old: &[u8], new: &[u8]) -> OpResult {
         if let Err(e) = Self::check_name(old, OP_RENAME) {
             return e;
@@ -364,6 +374,9 @@ impl Session {
             Some(_) => return OpResult::err(OP_RENAME, NFS4ERR_ROFS),
             None => return OpResult::err(OP_RENAME, NFS4ERR_NOFILEHANDLE),
         };
+        if self.crosses_volumes() {
+            return OpResult::err(OP_RENAME, NFS4ERR_XDEV);
+        }
         let (src, dst) = (Fh::Live(src_dir), Fh::Live(dst_dir));
         if Self::is_hidden(src, old) {
             return OpResult::err(OP_RENAME, NFS4ERR_NOENT);
@@ -423,6 +436,9 @@ impl Session {
             Some(_) => return OpResult::err(OP_LINK, NFS4ERR_ROFS),
             None => return OpResult::err(OP_LINK, NFS4ERR_NOFILEHANDLE),
         };
+        if self.crosses_volumes() {
+            return OpResult::err(OP_LINK, NFS4ERR_XDEV);
+        }
         let dir = Fh::Live(dir_ino);
         if Self::is_hidden(dir, name) {
             return OpResult::err(OP_LINK, NFS4ERR_ACCESS);

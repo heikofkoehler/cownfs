@@ -20,10 +20,14 @@ impl Session {
     pub(super) fn run(&mut self, compound: &Compound) -> Vec<OpResult> {
         // Current and saved filehandles are per-COMPOUND (RFC 7530 §2.6):
         // each COMPOUND starts with no cfh/sfh. Clients must PUTFH first.
-        self.cfh = None;
-        self.saved_fh = None;
-        self.ns_cfh = None;
-        self.ns_saved = None;
+        self.reset_fhs();
+        let out = self.run_ops(compound);
+        // An idle connection keeps no volume open.
+        self.reset_fhs();
+        out
+    }
+
+    fn run_ops(&mut self, compound: &Compound) -> Vec<OpResult> {
         // NFSv4.1: if the first op is SEQUENCE, run with exactly-once
         // semantics (replay detection via the session slot table).
         if let Some(Op::Sequence {
@@ -59,10 +63,13 @@ impl Session {
     /// nothing in the compound has taken effect and the client's retry is
     /// safe (RFC 7530 §15.1.1.3).
     /// Also DELAY while the volume's ownership is unconfirmed: nothing
-    /// may be answered from state that another owner may have replaced.
+    /// may be answered from state that another owner may have replaced. In a
+    /// cluster `ns_exec` asks this per operation, because the namespace root
+    /// needs no volume.
     fn throttle_compound(&self, compound: &Compound) -> Option<OpResult> {
         let n = compound.ops.len();
-        if n > 0 && self.shared.serving_gate.as_ref().is_some_and(|g| !g()) {
+        let gated = || self.shared.slots.only().is_some_and(|s| !s.serving());
+        if n > 0 && self.shared.cluster.is_none() && gated() {
             return Some(OpResult::err(compound.ops[0].number(), NFS4ERR_DELAY));
         }
         if n == 0 || self.shared.throttle.check_client_ops(&self.client_addr, n) {
@@ -164,7 +171,7 @@ impl Session {
         out
     }
 
-    fn exec(&mut self, op: &Op) -> OpResult {
+    pub(super) fn exec(&mut self, op: &Op) -> OpResult {
         if let Some(cl) = self.shared.cluster.clone() {
             if let Some(r) = self.ns_exec(&cl, op) {
                 return r;
@@ -172,14 +179,17 @@ impl Session {
         }
         match op {
             Op::PutFh(fh) => match self.check_fh(fh) {
-                Ok(fh) => {
-                    self.cfh = Some(fh);
+                Ok((slot, fh)) => {
+                    self.set_fh(slot, fh);
                     OpResult::ok(OP_PUTFH, Vec::new())
                 }
                 Err(st) => OpResult::err(OP_PUTFH, st),
             },
             Op::PutRootFh => {
-                self.cfh = Some(Fh::Live(ROOT_INO));
+                let Some(slot) = self.shared.slots.only() else {
+                    return OpResult::err(OP_PUTROOTFH, NFS4ERR_DELAY);
+                };
+                self.set_fh(slot, Fh::Live(ROOT_INO));
                 OpResult::ok(OP_PUTROOTFH, Vec::new())
             }
             Op::GetFh => match self.cfh {
@@ -314,14 +324,15 @@ impl Session {
             }
             Op::SaveFh => {
                 self.saved_fh = self.cfh;
+                self.saved_slot = self.slot.clone();
                 OpResult::ok(OP_SAVEFH, Vec::new())
             }
-            Op::RestoreFh => match self.saved_fh {
-                Some(ino) => {
-                    self.cfh = Some(ino);
+            Op::RestoreFh => match (self.saved_slot.clone(), self.saved_fh) {
+                (Some(slot), Some(fh)) => {
+                    self.set_fh(slot, fh);
                     OpResult::ok(OP_RESTOREFH, Vec::new())
                 }
-                None => OpResult::err(OP_RESTOREFH, NFS4ERR_RESTOREFH),
+                _ => OpResult::err(OP_RESTOREFH, NFS4ERR_RESTOREFH),
             },
             Op::SetAttr { attrs } => {
                 if !self.writable() {
@@ -338,8 +349,8 @@ impl Session {
                     return OpResult::err(OP_WRITE, NFS4ERR_ROFS);
                 }
                 // Per-file throttling: limit bytes/sec and concurrent writers.
-                let ino = match self.current_live(OP_WRITE) {
-                    Ok(i) => i,
+                let file = match self.current_live(OP_WRITE) {
+                    Ok(ino) => self.key(ino),
                     Err(r) => return r,
                 };
                 if !self
@@ -352,11 +363,11 @@ impl Session {
                 if !self
                     .shared
                     .throttle
-                    .check_file_bytes(ino, data.len() as u64)
+                    .check_file_bytes(file, data.len() as u64)
                 {
                     return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
                 }
-                if !self.shared.throttle.acquire_writer(ino) {
+                if !self.shared.throttle.acquire_writer(file) {
                     return OpResult::err(OP_WRITE, NFS4ERR_RESOURCE);
                 }
                 // P9: dirty-data backpressure — if uncommitted dirty bytes
@@ -367,11 +378,11 @@ impl Session {
                     fs.dirty_bytes() > fs.dirty_backpressure_threshold()
                 };
                 if over_pressure {
-                    self.shared.throttle.release_writer(ino);
+                    self.shared.throttle.release_writer(file);
                     return OpResult::err(OP_WRITE, NFS4ERR_DELAY);
                 }
                 let res = self.op_write(*offset, *stable, data);
-                self.shared.throttle.release_writer(ino);
+                self.shared.throttle.release_writer(file);
                 res
             }
             Op::Commit { offset, count } => {

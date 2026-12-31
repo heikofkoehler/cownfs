@@ -342,11 +342,13 @@ pub fn serve_concurrent_until(
 
     // Commit before exiting (a read-only server has nothing to commit).
     if !shared.read_only.load(Ordering::Relaxed) {
-        if let Ok(mut fs) = shared.fs.write() {
-            if let Err(e) = fs.commit() {
-                eprintln!("shutdown: commit failed: {e:?}");
-            } else {
-                eprintln!("shutdown: committed");
+        for slot in shared.slots.all() {
+            if let Ok(mut fs) = slot.fs.write() {
+                if let Err(e) = fs.commit() {
+                    eprintln!("shutdown: commit failed: {e:?}");
+                } else {
+                    eprintln!("shutdown: committed");
+                }
             }
         }
     }

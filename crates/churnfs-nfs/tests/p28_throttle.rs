@@ -1,6 +1,14 @@
 //! Throttling: per-client and per-file rate limits.
 
+use churnfs_nfs::slot::FileKey;
 use churnfs_nfs::throttle::{Throttle, ThrottleConfig};
+
+fn key(ino: u64) -> FileKey {
+    FileKey {
+        volume: [9; 16],
+        ino,
+    }
+}
 
 #[test]
 fn client_op_rate_limit() {
@@ -66,17 +74,17 @@ fn file_writer_limit() {
     let t = Throttle::new(config);
 
     // Two writers OK.
-    assert!(t.acquire_writer(42));
-    assert!(t.acquire_writer(42));
+    assert!(t.acquire_writer(key(42)));
+    assert!(t.acquire_writer(key(42)));
     // Third fails.
-    assert!(!t.acquire_writer(42));
+    assert!(!t.acquire_writer(key(42)));
 
     // Release one, now OK.
-    t.release_writer(42);
-    assert!(t.acquire_writer(42));
+    t.release_writer(key(42));
+    assert!(t.acquire_writer(key(42)));
 
     // Different file has its own limit.
-    assert!(t.acquire_writer(43));
+    assert!(t.acquire_writer(key(43)));
 }
 
 #[test]
@@ -87,8 +95,33 @@ fn file_byte_rate_limit() {
     };
     let t = Throttle::new(config);
 
-    assert!(t.check_file_bytes(1, 500));
-    assert!(!t.check_file_bytes(1, 500));
+    assert!(t.check_file_bytes(key(1), 500));
+    assert!(!t.check_file_bytes(key(1), 500));
     // Different file OK.
-    assert!(t.check_file_bytes(2, 500));
+    assert!(t.check_file_bytes(key(2), 500));
+}
+
+/// The same inode number in two volumes is two files.
+#[test]
+fn volumes_have_their_own_limits() {
+    let t = Throttle::new(ThrottleConfig {
+        file_bytes_per_sec: 1000.0,
+        file_max_writers: 1,
+        ..Default::default()
+    });
+    let (x, y) = (
+        key(7),
+        FileKey {
+            volume: [8; 16],
+            ino: 7,
+        },
+    );
+    assert!(t.acquire_writer(x));
+    assert!(!t.acquire_writer(x));
+    assert!(t.acquire_writer(y));
+    t.release_writer(y);
+    assert!(!t.acquire_writer(x), "the writer of the other volume left");
+    assert!(t.check_file_bytes(x, 1000));
+    assert!(!t.check_file_bytes(x, 1000));
+    assert!(t.check_file_bytes(y, 1000));
 }
