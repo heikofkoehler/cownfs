@@ -647,9 +647,10 @@ fn main() {
     }
 
     // Transaction group sync interval. Shared::new already started the
-    // background sync thread; just tune its interval.
+    // background sync thread; just tune its interval. A standby uses it
+    // once it is promoted.
+    shared.set_txg_interval_ms(txg_interval_ms);
     if !read_only {
-        shared.set_txg_interval_ms(txg_interval_ms);
         eprintln!("txg sync every {txg_interval_ms}ms");
     }
 
