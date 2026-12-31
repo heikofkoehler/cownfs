@@ -3,7 +3,7 @@
 Date: 2026-12-28; M3 to M7 reworked on 2026-12-30, and again that day for the
 [volume scale design](volume-scale-design.md). Status: the code of M0, M1
 and M2 is merged; M0 and M1 still need their green nights. Waves 1
-and 2 of M3 are merged; next is wave 3.
+to 3 of M3 are merged; next is wave 4.
 Code state audited: `408ec9b`.
 
 The shared-object phases ([shared-object-plan.md](shared-object-plan.md)) are

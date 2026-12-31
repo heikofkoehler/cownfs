@@ -75,6 +75,8 @@ Every later gate reads these numbers.
 
 nfs/metrics.rs, new object/metered.rs, object/{uri,volume}.rs. Storage-ops 7. Add requests per round, manifest and table bytes, commits per second, changes per commit, connections, throttled replies. Labels stay bounded; per-volume series only for owned volumes.
 
+From 3.7: `/metrics` already shows connections, refused connections and throttled requests per limit.
+
 ### 3.10 Do not hold the filesystem lock during an upload (S)
 
 Group commit cannot form batches while the lock is held.
@@ -113,6 +115,8 @@ Linear scans and a DNS lookup per volume hurt from several hundred volumes. A li
 
 nfs/ns_exec.rs, nfs/cluster.rs, object/namespace.rs. Maps by name and uuid, one address lookup per node and round, a stored number of 3 or more per junction as cookie. Decoders of the junction table, control log and heartbeat skip unknown optional fields. Do not extend this format for growth: V5.4 and V5.6 replace the table.
 
+From 3.8: the controller looks up all node addresses inside its round. A name service that hangs holds up placement and failover; take the look-ups out of the round. The controller also parses all junctions in every round, which was not measured at 100,000.
+
 ### 3.16 Paged segment table (1 of 3): format, model and pure table code (M)
 
 Every commit rewrites about 6.3 MB at 1 TiB today. This format decides the limit of a volume.
@@ -124,6 +128,8 @@ New object/segtable.rs, not wired in. Start with a small model run that chooses 
 Commit and open cost then follow the change, not the volume.
 
 object/{manifest,volume,gc,segment,replica}.rs, core/{space,volume}.rs, core/engine/commit.rs, fsck. This item owns all of these files in its wave. Open reads the manifest only. Pages load on demand into a cache with a byte budget. Changed pages upload with the segments, before the manifest. Superseded pages follow the retired-object rule. Old manifests are refused with a clear message. Rerun the crash-at-every-PUT, GC and pin suites. Test: requests at open, and CPU and memory per commit, are equal at 1,000 and 5 million segments.
+
+From 3.14: the manifest records for each older epoch the last generation it committed (`last_gen`), so table pages above it belong to no commit.
 
 ### 3.18 Paged segment table (3 of 3): dead segments, freed blocks and batch deletes (M)
 
@@ -296,6 +302,8 @@ server/{mod,exec,commit_loop}.rs, new nfs/slot.rs, cluster.rs, state.rs (key typ
 The namespace layer picks the slot at PUTFH and at a junction.
 
 nfs/ns_exec.rs, server/exec.rs. Directly after 4.10. RENAME and LINK between slots give XDEV. Behind --max-volumes with default 1. Test: same inode number in two volumes, one gate closed while the other serves.
+
+From 3.10: a request that starts at the root and changes something looks at every volume of the node to see whether it holds too many uncommitted changes (`Session::hold_back`). Decide this at the junction instead.
 
 ### 4.14 Losing or moving one volume does not end the process (M)
 
