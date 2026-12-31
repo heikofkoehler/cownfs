@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 280" width="280" height="280" role="img" aria-label="Churny — ChurnFS Mascot">
+  <title>Churny — ChurnFS</title>
+  <!-- Ground shadow -->
+  <ellipse cx="140" cy="248" rx="68" ry="11" fill="#1E293B" opacity="0.11"/>
+
+  <!-- Floating cream puff splash behind dasher collar -->
+  <path d="M104 103 C92 91, 106 77, 118 86 C121 71, 140 69, 149 80 C161 70, 179 78, 173 94 C184 99, 180 110, 168 109 Z"
+        fill="#FFF6E0" stroke="#1E293B" stroke-width="3" stroke-linejoin="round"/>
+
+  <!-- Tilted wooden dasher plunger handle -->
+  <g transform="rotate(-7 140 108)">
+    <rect x="131.5" y="28" width="17" height="78" rx="7" fill="#8D5A36" stroke="#1E293B" stroke-width="3.2"/>
+    <rect x="135" y="32" width="4.8" height="68" rx="2.4" fill="#B27B52"/>
+    <ellipse cx="140" cy="29" rx="12" ry="7.2" fill="#B27B52" stroke="#1E293B" stroke-width="3.2"/>
+    <path d="M133 27 Q140 23.5 147 27" fill="none" stroke="#FFE082" stroke-width="2.2" stroke-linecap="round"/>
+  </g>
+
+  <!-- Popping motion arcs -->
+  <path d="M97 72 Q86 62 76 64" fill="none" stroke="#DE6B35" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="3.5 4.5"/>
+  <path d="M174 75 Q185 60 194 58" fill="none" stroke="#DE6B35" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="3.5 4.5"/>
+
+  <!-- Golden 4 KiB snapshot cubes popping out playfully -->
+  <g transform="translate(62, 66) rotate(-14)">
+    <polygon points="0,-12 14,-3.5 0,5 -14,-3.5" fill="#FFE082" stroke="#1E293B" stroke-width="2.6" stroke-linejoin="round"/>
+    <polygon points="-14,-3.5 0,5 0,19 -14,10.5" fill="#F4C95D" stroke="#1E293B" stroke-width="2.6" stroke-linejoin="round"/>
+    <polygon points="0,5 14,-3.5 14,10.5 0,19" fill="#D9A126" stroke="#1E293B" stroke-width="2.6" stroke-linejoin="round"/>
+  </g>
+  <g transform="translate(206, 53) rotate(16)">
+    <polygon points="0,-13.5 15.5,-4 0,5.5 -15.5,-4" fill="#FFE082" stroke="#1E293B" stroke-width="2.7" stroke-linejoin="round"/>
+    <polygon points="-15.5,-4 0,5.5 0,21.5 -15.5,12" fill="#F4C95D" stroke="#1E293B" stroke-width="2.7" stroke-linejoin="round"/>
+    <polygon points="0,5.5 15.5,-4 15.5,12 0,21.5" fill="#D9A126" stroke="#1E293B" stroke-width="2.7" stroke-linejoin="round"/>
+  </g>
+  <g transform="translate(229, 96) rotate(7)">
+    <polygon points="0,-8.5 9.8,-2.5 0,3.5 -9.8,-2.5" fill="#FFE082" stroke="#1E293B" stroke-width="2.3" stroke-linejoin="round"/>
+    <polygon points="-9.8,-2.5 0,3.5 0,13.5 -9.8,7.5" fill="#F4C95D" stroke="#1E293B" stroke-width="2.3" stroke-linejoin="round"/>
+    <polygon points="0,3.5 9.8,-2.5 9.8,7.5 0,13.5" fill="#D9A126" stroke="#1E293B" stroke-width="2.3" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Stout tapered wooden barrel body -->
+  <path d="M95 104 L185 104 C194 142, 201 191, 194 236 C191 246, 168 250, 140 250 C112 250, 89 246, 86 236 C79 191, 86 142, 95 104 Z"
+        fill="#8D5A36" stroke="#1E293B" stroke-width="3.6" stroke-linejoin="round"/>
+
+  <!-- Wooden stave lines & lighting -->
+  <path d="M114 106 C108 149, 107 196, 110 245" fill="none" stroke="#633C21" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M140 106 L140 249" fill="none" stroke="#633C21" stroke-width="2.1" stroke-linecap="round" opacity="0.65"/>
+  <path d="M166 106 C172 149, 173 196, 170 245" fill="none" stroke="#633C21" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M101 112 C95 154, 94 196, 97 232 L106 234 C104 196, 105 154, 110 112 Z" fill="#B27B52" opacity="0.52"/>
+  <path d="M179 112 C185 152, 189 192, 186 232 L192 231 C196 191, 192 146, 184 108 Z" fill="#633C21" opacity="0.48"/>
+
+  <!-- Lower rust-orange copper hoop -->
+  <path d="M82 203 C114 212, 166 212, 198 203 L196 222 C166 231, 114 231, 84 222 Z"
+        fill="#C85A27" stroke="#1E293B" stroke-width="3.2" stroke-linejoin="round"/>
+  <path d="M90 209 C116 216, 164 216, 186 209" fill="none" stroke="#DE6B35" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="102" cy="216" r="3" fill="#FFE082" stroke="#1E293B" stroke-width="1.6"/>
+  <circle cx="140" cy="221" r="3" fill="#FFE082" stroke="#1E293B" stroke-width="1.6"/>
+  <circle cx="178" cy="216" r="3" fill="#FFE082" stroke="#1E293B" stroke-width="1.6"/>
+
+  <!-- Upper rust-orange copper hoop -->
+  <path d="M90 123 C118 132, 162 132, 190 123 L193 141 C163 150, 117 150, 87 141 Z"
+        fill="#C85A27" stroke="#1E293B" stroke-width="3.2" stroke-linejoin="round"/>
+  <path d="M97 129 C120 136, 160 136, 182 129" fill="none" stroke="#DE6B35" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="107" cy="136" r="2.8" fill="#FFE082" stroke="#1E293B" stroke-width="1.6"/>
+  <circle cx="140" cy="140" r="2.8" fill="#FFE082" stroke="#1E293B" stroke-width="1.6"/>
+  <circle cx="173" cy="136" r="2.8" fill="#FFE082" stroke="#1E293B" stroke-width="1.6"/>
+
+  <!-- Wooden collar rim & butter pool inside -->
+  <ellipse cx="140" cy="104" rx="47" ry="13" fill="#B27B52" stroke="#1E293B" stroke-width="3.2"/>
+  <ellipse cx="140" cy="104" rx="35" ry="8.2" fill="#633C21" stroke="#1E293B" stroke-width="2.2"/>
+  <ellipse cx="140" cy="105.5" rx="26" ry="5.5" fill="#F4C95D"/>
+  <ellipse cx="132" cy="104.5" rx="9" ry="2.2" fill="#FFE082" opacity="0.8"/>
+
+  <!-- Lower dasher rod emerging straight from collar -->
+  <g transform="rotate(-7 140 108)">
+    <rect x="131.5" y="64" width="17" height="44" rx="3" fill="#8D5A36" stroke="#1E293B" stroke-width="3.2"/>
+    <rect x="135" y="67" width="4.4" height="38" rx="2" fill="#B27B52"/>
+  </g>
+
+  <!-- Friendly face -->
+  <ellipse cx="113" cy="180" rx="8.5" ry="4.8" fill="#DE6B35" opacity="0.58"/>
+  <ellipse cx="167" cy="180" rx="8.5" ry="4.8" fill="#DE6B35" opacity="0.58"/>
+
+  <ellipse cx="122" cy="168" rx="7.2" ry="9.4" fill="#1E293B"/>
+  <circle cx="124.5" cy="164.5" r="2.8" fill="#FFF6E0"/>
+  <circle cx="120.2" cy="171.5" r="1.4" fill="#FFF6E0"/>
+
+  <ellipse cx="158" cy="168" rx="7.2" ry="9.4" fill="#1E293B"/>
+  <circle cx="160.5" cy="164.5" r="2.8" fill="#FFF6E0"/>
+  <circle cx="156.2" cy="171.5" r="1.4" fill="#FFF6E0"/>
+
+  <path d="M129 180 C133 194, 147 194, 151 180 Z" fill="#1E293B" stroke="#1E293B" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M134 187 C137.5 190.5, 142.5 190.5, 146 187 C143.5 183.5, 136.5 183.5, 134 187 Z" fill="#DE6B35"/>
+
+  <!-- Arms & cream-gloved hands gripping dasher -->
+  <path d="M90 146 C64 130, 69 77, 126 77" fill="none" stroke="#1E293B" stroke-width="7.8" stroke-linecap="round"/>
+  <path d="M90 146 C64 130, 69 77, 126 77" fill="none" stroke="#633C21" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M190 146 C210 130, 203 82, 147 76" fill="none" stroke="#1E293B" stroke-width="7.8" stroke-linecap="round"/>
+  <path d="M190 146 C210 130, 203 82, 147 76" fill="none" stroke="#633C21" stroke-width="3.4" stroke-linecap="round"/>
+
+  <g transform="rotate(-7 140 108)">
+    <rect x="119" y="71" width="18.5" height="14" rx="7" fill="#FFF6E0" stroke="#1E293B" stroke-width="2.8"/>
+    <rect x="142.5" y="69" width="18.5" height="14" rx="7" fill="#FFF6E0" stroke="#1E293B" stroke-width="2.8"/>
+  </g>
+
+  <!-- Crisp sparkle accents -->
+  <path d="M48 112 L50.5 104.5 L53 112 L60.5 114.5 L53 117 L50.5 124.5 L48 117 L40.5 114.5 Z" fill="#F4C95D"/>
+  <circle cx="222" cy="130" r="3.6" fill="#DE6B35"/>
+</svg>
