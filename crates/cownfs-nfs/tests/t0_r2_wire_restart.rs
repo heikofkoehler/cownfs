@@ -11,9 +11,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{establish_client, NfsClient, Ops, Reply};
+use common::{establish_client, free_port, NfsClient, Ops, Reply};
 use cownfs_nfs::nfs4::{DATA_SYNC4, UNSTABLE4};
-use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -23,13 +22,6 @@ fn server_bin() -> std::path::PathBuf {
 
 fn mkfs_bin() -> std::path::PathBuf {
     workspace_bin("cownfs-mkfs")
-}
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let p = l.local_addr().unwrap().port();
-    drop(l);
-    p
 }
 
 fn start_server(img: &std::path::Path, port: u16) -> Child {

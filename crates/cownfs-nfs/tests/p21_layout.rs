@@ -4,21 +4,13 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{establish_client, spawn_layout_server, NfsClient, Ops, Reply};
+use common::{establish_client, free_port, spawn_layout_server, NfsClient, Ops, Reply};
 use cownfs_nfs::nfs4::*;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
 
 /// Write one block to the DS, returning the checksum.
 fn ds_write(addr: &str, block_id: u64, data: &[u8; 4096]) -> u64 {

@@ -1,5 +1,9 @@
 //! Graceful shutdown: SIGTERM drains connections and commits.
 
+#[path = "common/port.rs"]
+mod port;
+
+use port::free_port;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -38,11 +42,7 @@ impl TestServer {
             .unwrap();
         assert!(out.status.success());
 
-        // Find free port.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-
+        let port = free_port();
         let addr = format!("127.0.0.1:{port}");
         let child = Command::new(server_bin())
             .arg(img.to_str().unwrap())

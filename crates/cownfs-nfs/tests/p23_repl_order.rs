@@ -1,6 +1,10 @@
 //! Replication crash-safety: superblock slots must be transmitted last,
 //! so a crash before COMMIT never exposes a torn generation.
 
+#[path = "common/port.rs"]
+mod port;
+
+use port::free_port;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -13,14 +17,6 @@ fn test_dir(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("cownfs-repl-order-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&p).unwrap();
     p
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn bin() -> PathBuf {
