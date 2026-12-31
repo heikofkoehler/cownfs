@@ -125,11 +125,11 @@ requires it.
 Found on 2026-12-31 by test and by reading the code. With
 `--promote-on-primary-loss`:
 
-- If the primary has no client in the first 90 s or so after the standby
-  starts, the standby promotes itself after about 150 s, even if clients have
-  mounted since. If it has clients earlier, the thread that watches the
-  primary dies soon after it first sees one, and the standby never
-  takes over.
+- If the primary logs no state change in the first 2 minutes or so after the
+  standby starts, the standby promotes itself after about 150 s or a little
+  later, even if clients have mounted since. If it logs one earlier, the thread
+  that watches the primary dies about 30 s after the log next falls quiet, and
+  the standby never takes over.
 - It also promotes after about 4 s if the primary is stopped or restarted
   (`churnfs-replicate send` needs it stopped), or if the primary logged more
   than a million state changes before the standby started.

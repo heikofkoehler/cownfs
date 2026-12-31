@@ -65,7 +65,7 @@ nfs/throttle.rs, server/conn.rs, binary flags. Charge per compound, key by clien
 
 Is V1.5. Background traffic is nodes times volumes today, the first limit a growing cluster hits.
 
-nfs/cluster.rs, object/{namespace,liveness}.rs. Only the controller reads all heartbeats, in parallel. It writes one object, cluster/members (node, address, session, load, draining, name of the controller), only when it changes; nodes read it with a conditional GET. There is no map from volume to node: a node that is asked for a volume reads its newest manifest, takes the owner's address from cluster/members, and remembers the answer for a short time. publish_owners and the owner map go. A remembered generation proves nothing once it may have been trimmed: if the last successful check is older than half the time manifests are kept, list the log again.
+nfs/cluster.rs, object/{namespace,liveness}.rs. Only the controller reads all heartbeats, in parallel. It writes one object, cluster/members (node, session, load, draining, name of the controller), only when it changes; nodes read it with a conditional GET. There is no map from volume to node: a node that is asked for a volume reads its newest manifest, looks up the address of an owner that is in cluster/members, and remembers the answer for a short time. publish_owners and the owner map go. A remembered generation proves nothing once it may have been trimmed: if the last successful check is older than half the time manifests are kept, list the log again.
 
 Also here: errors handled per volume, no referral to a node that is not in the table, one takeover does not block the controller. A manifest head is read by the controller only for a volume that needs placing or is claimed twice; for this, heartbeats keep the list of held volumes until 4.16. A taker that is not the controller still waits a second time until 3.26. Tests: counted requests as in V1.5, a stale table, a new controller.
 
@@ -75,7 +75,7 @@ Every later gate reads these numbers.
 
 nfs/metrics.rs, new object/metered.rs, object/{uri,volume}.rs. Storage-ops 7. Add requests per round, manifest and table bytes, commits per second, changes per commit, connections, throttled replies. Labels stay bounded; per-volume series only for owned volumes.
 
-From 3.7: `/metrics` already shows connections, refused connections and throttled requests per limit.
+From 3.7: `/metrics` already shows connections, refused connections and throttled requests per limit. From 3.10: requests held back because too many changes wait for a commit (`Session::hold_back`) are not counted yet.
 
 ### 3.10 Do not hold the filesystem lock during an upload (S)
 
@@ -113,9 +113,9 @@ From 3.2: a key that the reply to a batch delete leaves out is returned as delet
 
 Linear scans and a DNS lookup per volume hurt from several hundred volumes. A listing can skip names.
 
-nfs/ns_exec.rs, nfs/cluster.rs, object/namespace.rs. Maps by name and uuid, one address lookup per node and round, a stored number of 3 or more per junction as cookie. Decoders of the junction table, control log and heartbeat skip unknown optional fields. Do not extend this format for growth: V5.4 and V5.6 replace the table.
+nfs/ns_exec.rs, nfs/cluster.rs, object/namespace.rs. Maps by name and uuid, a stored number of 3 or more per junction as cookie. Decoders of the junction table, control log and heartbeat skip unknown optional fields. Do not extend this format for growth: V5.4 and V5.6 replace the table.
 
-From 3.8: the controller looks up all node addresses inside its round. A name service that hangs holds up placement and failover; take the look-ups out of the round. The controller also parses all junctions in every round, which was not measured at 100,000.
+From 3.8: address look-ups are no longer part of a round. Every node still parses all junctions in every round, which was not measured at 100,000.
 
 ### 3.16 Paged segment table (1 of 3): format, model and pure table code (M)
 

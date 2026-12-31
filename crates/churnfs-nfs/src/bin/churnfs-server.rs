@@ -1058,6 +1058,13 @@ struct ClusterArgs {
     server_id: u32,
 }
 
+/// Whether the server gets an IPv6 address if it listens on `addr`.
+fn is_ipv6(addr: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let first = addr.to_socket_addrs().ok().and_then(|mut l| l.next());
+    first.is_some_and(|a| a.is_ipv6())
+}
+
 /// Serve as a node of the cluster at `s3://bucket/root` (plan phase 4):
 /// the namespace root, plus the volume the controller assigns to this
 /// node. Exits 0 after handing its volume off (planned move) and 3 when
@@ -1094,11 +1101,11 @@ fn run_cluster(a: &ClusterArgs) -> ! {
             ..churnfs_object::GcPolicy::default()
         }
     });
-    // Clients reach a node by its address on the clients' network; the
+    // Clients reach another node by its address on the clients' network; its
     // node id resolves to it here (fs_locations carries no port: 2049).
     // Empty if it does not resolve now. IPv6 only if this node listens on
     // it: the nodes of a cluster are set up alike.
-    let ipv6 = a.addr.starts_with('[');
+    let ipv6 = is_ipv6(&a.addr);
     let address_of = Arc::new(move |n: &str| {
         use std::net::ToSocketAddrs;
         let found: Vec<_> = (n, 2049)
@@ -1180,12 +1187,25 @@ fn run_cluster(a: &ClusterArgs) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{admin_addr, parse_exports, parse_limits, NAMELESS_NODE};
+    use super::{admin_addr, is_ipv6, parse_exports, parse_limits, NAMELESS_NODE};
 
     /// Stored in manifests and heartbeats (see tests/p81_rename.rs).
     #[test]
     fn nameless_node_keeps_its_id() {
         assert_eq!(NAMELESS_NODE, "cownfs");
+    }
+
+    #[test]
+    fn ipv6_is_found_in_every_form_of_an_address() {
+        for (addr, want) in [
+            ("[::]:2049", true),
+            (":::2049", true),
+            ("0.0.0.0:2049", false),
+            ("192.0.2.1:2049", false),
+            ("nonsense", false),
+        ] {
+            assert_eq!(is_ipv6(addr), want, "{addr}");
+        }
     }
 
     #[test]
