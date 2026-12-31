@@ -47,7 +47,7 @@ same bucket, using the same primitive. etcd is optional.
 <root>/cluster/ns/<gen:020>                     write-once; namespace map
 <root>/cluster/ctl/<gen:020>                    write-once; controller election + placement
 <root>/cluster/nodes/<node-id>                  heartbeat
-<root>/cluster/members                          live nodes and addresses, written by the controller
+<root>/cluster/members                          live nodes, written by the controller
 ```
 
 The heartbeats, the pins and the table of nodes are the only objects that are
@@ -185,7 +185,9 @@ GC rule.
   Clients can mount any node (DNS round-robin or a virtual IP).
 - **Owner lookup**: the volume's manifest head is authoritative. A node
   reads it when a client asks for the volume, remembers the owner for a
-  few seconds as a hint, and takes its address from `cluster/members`.
+  few seconds as a hint, and refers clients to it if it is in the table of
+  live nodes, `cluster/members`. It looks up the address of the owner's name
+  itself, since a name can lead elsewhere on another machine.
   A stale hint sends the client to a node that knows it is not the owner
   and refers again, so routing corrects itself.
 - **Filehandles** must carry the volume id, so any node can recognize
