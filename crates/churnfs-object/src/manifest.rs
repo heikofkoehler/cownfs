@@ -31,7 +31,8 @@ use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
 
-use crate::caslog::{CasError, CasLog};
+use crate::bucket::ETag;
+use crate::caslog::{CasError, CasLog, EntryTag};
 use crate::keys::{validate_id, VolumeKeys};
 use crate::Bucket;
 
@@ -801,6 +802,21 @@ impl ManifestLog {
         Self { log }
     }
 
+    /// [`ManifestLog::in_bucket`] for checks that need an answer in time:
+    /// with the logs in etcd each step of a call takes at most `limit`. In
+    /// the bucket the limits of `bucket` hold.
+    pub(crate) fn in_bucket_within(
+        bucket: Arc<dyn Bucket>,
+        keys: &VolumeKeys,
+        limit: std::time::Duration,
+    ) -> Self {
+        Self::new(crate::etcd::open_log_within(
+            bucket,
+            &keys.manifest_dir(),
+            Some(limit),
+        ))
+    }
+
     /// The manifest log of `keys`' volume, as objects in `bucket`.
     pub fn in_bucket(bucket: Arc<dyn Bucket>, keys: &VolumeKeys) -> Self {
         Self::new(crate::etcd::open_log(bucket, &keys.manifest_dir()))
@@ -832,18 +848,41 @@ impl ManifestLog {
         self.log.get(gen)?.map(|b| Manifest::decode(&b)).transpose()
     }
 
+    /// The ETag of generation `gen`, without reading it.
+    pub(crate) fn tag(&self, gen: u64) -> io::Result<EntryTag> {
+        self.log.tag(gen)
+    }
+
+    /// [`ManifestLog::get`] with the ETag, if the log has them.
+    pub(crate) fn get_tagged(&self, gen: u64) -> io::Result<Option<(Manifest, Option<ETag>)>> {
+        self.log
+            .get_tagged(gen)?
+            .map(|(b, tag)| Ok((Manifest::decode(&b)?, tag)))
+            .transpose()
+    }
+
     /// Create the volume: commit generation 1. Fails with `Fenced` if
     /// the volume already exists.
     pub fn create(&self, genesis: &Manifest) -> Result<(), CommitError> {
         if genesis.generation != 1 {
             return Err(CommitError::Io(bad("a new volume starts at generation 1")));
         }
-        self.append(genesis)
+        self.append(genesis).map(drop)
     }
 
     /// Commit `next`, which must follow `prev` (the caller's last
     /// committed manifest). `Fenced` means another node won.
     pub fn commit(&self, prev: &Manifest, next: &Manifest) -> Result<(), CommitError> {
+        self.commit_tagged(prev, next).map(drop)
+    }
+
+    /// [`ManifestLog::commit`] that returns the ETag of `next`, if the log
+    /// has them.
+    pub(crate) fn commit_tagged(
+        &self,
+        prev: &Manifest,
+        next: &Manifest,
+    ) -> Result<Option<ETag>, CommitError> {
         if !prev.writable {
             return Err(CommitError::Io(bad(
                 "manifest has sections this build cannot carry forward",
@@ -882,10 +921,10 @@ impl ManifestLog {
         self.log.trim_below(gen)
     }
 
-    fn append(&self, m: &Manifest) -> Result<(), CommitError> {
+    fn append(&self, m: &Manifest) -> Result<Option<ETag>, CommitError> {
         m.validate().map_err(|e| CommitError::Io(bad(&e)))?;
-        match self.log.append(m.generation, &m.encode()) {
-            Ok(()) => Ok(()),
+        match self.log.append_tagged(m.generation, &m.encode()) {
+            Ok(tag) => Ok(tag),
             Err(CasError::Exists) => Err(CommitError::Fenced),
             Err(CasError::Io(e)) => Err(CommitError::Io(e)),
         }

@@ -26,6 +26,10 @@
 //! prototype layout; segment packing is follow-up work (see
 //! `docs/object-storage.md`).
 
+// So that unit tests can share code with the integration tests.
+#[cfg(test)]
+extern crate self as churnfs_object;
+
 pub mod bucket;
 pub mod caslog;
 pub mod etcd;

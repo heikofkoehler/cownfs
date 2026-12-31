@@ -56,6 +56,7 @@ impl Node {
         let ev = Arc::clone(&events);
         let cfg = ClusterConfig {
             bucket: Arc::clone(bucket),
+            liveness_bucket: None,
             root: ROOT.into(),
             node: name.into(),
             liveness: policy(),

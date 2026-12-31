@@ -421,8 +421,23 @@ pub fn refuse_old_logs(dirs: &[&str]) -> io::Result<()> {
 /// The log at `dir`: in etcd if this process uses etcd, else objects
 /// under `dir` in `bucket`.
 pub fn open_log(bucket: Arc<dyn Bucket>, dir: &str) -> Box<dyn CasLog> {
+    open_log_within(bucket, dir, None)
+}
+
+/// [`open_log`] with another limit for each step (connect, send, receive)
+/// of a call to etcd. For objects the limits of `bucket` hold.
+pub fn open_log_within(
+    bucket: Arc<dyn Bucket>,
+    dir: &str,
+    timeout: Option<Duration>,
+) -> Box<dyn CasLog> {
     match log_backend() {
-        Some(cfg) => Box::new(EtcdCasLog::new(cfg, dir)),
+        Some(mut cfg) => {
+            if let Some(t) = timeout {
+                cfg.timeout = t;
+            }
+            Box::new(EtcdCasLog::new(cfg, dir))
+        }
         None => Box::new(ObjectCasLog::new(bucket, dir)),
     }
 }

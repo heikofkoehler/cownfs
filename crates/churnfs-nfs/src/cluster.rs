@@ -33,6 +33,9 @@ use crate::state::StateLogRecord;
 /// How a node is set up.
 pub struct ClusterConfig {
     pub bucket: Arc<dyn Bucket>,
+    /// The store handle for this node's heartbeat and ownership checks, with
+    /// the limits of [`LivenessPolicy::limits`]. None: use `bucket`.
+    pub liveness_bucket: Option<Arc<dyn Bucket>>,
     /// Key prefix of the cluster in the bucket.
     pub root: String,
     pub node: String,
@@ -166,7 +169,7 @@ impl ClusterAgent {
         let ns = Arc::new(NamespaceLog::new(Arc::clone(&cfg.bucket), &cfg.root)?);
         let ctl = Arc::new(ControlLog::new(Arc::clone(&cfg.bucket), &cfg.root)?);
         let lease = NodeLease::start(
-            Arc::clone(&cfg.bucket),
+            Arc::clone(cfg.liveness_bucket.as_ref().unwrap_or(&cfg.bucket)),
             &cfg.root,
             &cfg.node,
             cfg.liveness.clone(),
@@ -594,6 +597,7 @@ mod tests {
         let bucket: Arc<dyn Bucket> = Arc::new(churnfs_object::MemObjectStore::new());
         let cfg = ClusterConfig {
             bucket: Arc::clone(&bucket),
+            liveness_bucket: None,
             root: "c".into(),
             node: "n1".into(),
             liveness: LivenessPolicy::default(),

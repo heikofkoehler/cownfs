@@ -128,7 +128,9 @@ Only pins and heartbeats are overwritten; they hold no filesystem state.
   owner serves only within `T` (10 s) of its last successful liveness check
   and answers `NFS4ERR_DELAY` otherwise. A second server on the same volume
   waits as a standby until the owner's heartbeat has been still for
-  `T` + 5 s, then takes over. `--force-takeover` skips the wait.
+  `T` + 5 s, then takes over. If it hears of the owner again during the
+  takeover, it waits as long once more before it serves. A standby keeps
+  waiting while the store fails. `--force-takeover` skips the wait.
 - **Planned move**: `POST /handoff?to=<node>` on the admin port names a
   successor in the next manifest; that node takes over without waiting and
   the old owner exits 0. From another machine this needs a token, as shown

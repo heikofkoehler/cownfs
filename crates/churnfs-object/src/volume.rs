@@ -17,13 +17,15 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use churnfs_core::engine::{Fs, FsError};
 use churnfs_core::space::BumpSpace;
 use churnfs_core::store::StoreError;
 use churnfs_core::volume::{RootState, SinkError, VolumeSink, VolumeState};
 
+use crate::bucket::ETag;
+use crate::caslog::EntryTag;
 use crate::gc::{self, GcPolicy, OrphanClock};
 use crate::keys::VolumeKeys;
 use crate::manifest::{CommitError, Manifest, ManifestLog, TreeRoot};
@@ -117,21 +119,72 @@ pub fn manifest_from_state(base: &Manifest, st: &VolumeState) -> Manifest {
     m
 }
 
+/// A moment on both clocks: the monotonic one can stand still while the
+/// machine sleeps, the other can be set.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Stamp {
+    at: Instant,
+    wall: SystemTime,
+}
+
+impl Stamp {
+    pub(crate) fn now() -> Self {
+        Self {
+            at: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    /// Is it certain that less than `d` has passed since then? The clock
+    /// that says more counts. A wall clock that was set back, by more than
+    /// the small steps of time synchronization, makes it uncertain.
+    pub(crate) fn is_within(&self, d: Duration) -> bool {
+        let mono = self.at.elapsed();
+        match self.wall.elapsed() {
+            Ok(wall) => mono.max(wall) < d,
+            Err(e) => e.duration() <= Duration::from_secs(1) && mono < d,
+        }
+    }
+}
+
+/// The newest manifest this node knows to be in the log.
+struct Head {
+    manifest: Manifest,
+    /// Its ETag, once known.
+    etag: Mutex<Option<ETag>>,
+}
+
+/// How often a check of the log head starts over because a commit of our
+/// own went through meanwhile.
+const CHECK_TRIES: usize = 8;
+
 /// The [`VolumeSink`] of one owned volume.
 pub struct ObjectVolume {
     log: ManifestLog,
+    /// The same log through the store handle of the liveness rounds, with
+    /// its short time limits. None: use `log`.
+    check_log: Mutex<Option<Arc<ManifestLog>>>,
     dev: Arc<SegmentDevice>,
     bucket: Arc<dyn Bucket>,
     keys: VolumeKeys,
     root: String,
     vol: String,
     /// The last manifest this node committed, or (before generation 1
-    /// exists) the genesis template.
-    last: Mutex<Manifest>,
+    /// exists) the genesis template. Locked only to read or set it, never
+    /// during I/O.
+    last: Mutex<Arc<Head>>,
     created: Mutex<bool>,
     /// The commit whose outcome is unknown. Locked only to read or set
     /// it, never during I/O.
+    ///
+    /// A commit sets `pending`, sends the manifest, sets `last` and then
+    /// clears `pending`. [`Self::check_head`] relies on this order.
     pending: Mutex<Option<Arc<Pending>>>,
+    /// Held by a commit from start to end, and by nothing else.
+    committing: Mutex<()>,
+    /// Start of the last look at the log that found nobody after us. At
+    /// first, the time before the takeover.
+    checked: Mutex<Stamp>,
     gc: Arc<GcState>,
     own: Ownership,
 }
@@ -140,6 +193,8 @@ pub struct ObjectVolume {
 /// manifest may be in the log. A retry must send exactly this one, or
 /// the owner would take its own manifest for another owner's.
 struct Pending {
+    /// Before it was first sent.
+    since: Stamp,
     state: VolumeState,
     manifest: Manifest,
     /// Compacted copies that `manifest` made useless: deleted once it
@@ -154,7 +209,7 @@ struct Ownership {
     fenced: AtomicBool,
     /// Start of the last liveness round that confirmed we still held the
     /// log head and published our heartbeat.
-    confirmed: Mutex<Option<Instant>>,
+    confirmed: Mutex<Option<Stamp>>,
     /// Serve only within this of `confirmed` (None: no liveness, always).
     stale_after: Mutex<Option<Duration>>,
     /// A planned move in progress: the next commit names this successor.
@@ -187,7 +242,8 @@ struct GcState {
     /// Generations known to this owner and when it first knew them
     /// (for manifest trimming), ascending.
     known: Mutex<Vec<(u64, Instant)>>,
-    last_commit: Mutex<Instant>,
+    /// Before the last committed manifest was first sent.
+    last_commit: Mutex<Stamp>,
     /// The lowest live reader pin as last read (None: no pins).
     min_pin: Mutex<Option<u64>>,
     /// The generation a running compaction walks: GC keeps what it
@@ -203,7 +259,7 @@ struct GcState {
 }
 
 impl GcState {
-    fn new(head: u64) -> Self {
+    fn new(head: u64, since: Stamp) -> Self {
         let now = Instant::now();
         Self {
             policy: Mutex::new(GcPolicy::default()),
@@ -215,7 +271,7 @@ impl GcState {
             // Older generations count as first seen now: their age
             // starts when this owner arrives.
             known: Mutex::new(if head > 0 { vec![(head, now)] } else { vec![] }),
-            last_commit: Mutex::new(now),
+            last_commit: Mutex::new(since),
             min_pin: Mutex::new(None),
             self_pin: Mutex::new(None),
             compactions: Mutex::new(Vec::new()),
@@ -241,30 +297,37 @@ impl ObjectVolume {
         vol: &str,
         last: Manifest,
         created: bool,
+        since: Stamp,
     ) -> Result<Arc<Self>, FsError> {
         let head = if created { last.generation } else { 0 };
         Ok(Arc::new(Self {
             log,
+            check_log: Mutex::new(None),
             dev,
             bucket,
             keys: keys_for(root, vol)?,
             root: root.to_string(),
             vol: vol.to_string(),
-            last: Mutex::new(last),
+            last: Mutex::new(Arc::new(Head {
+                manifest: last,
+                etag: Mutex::new(None),
+            })),
             created: Mutex::new(created),
             pending: Mutex::new(None),
-            gc: Arc::new(GcState::new(head)),
+            committing: Mutex::new(()),
+            checked: Mutex::new(since),
+            gc: Arc::new(GcState::new(head, since)),
             own: Ownership::default(),
         }))
     }
 
-    /// True once this node learned that another owner took the volume
-    /// over (a commit or a liveness round found a newer generation).
     /// The volume's id (its directory under the root).
     pub fn vol_id(&self) -> &str {
         &self.vol
     }
 
+    /// True once this node learned that another owner took the volume
+    /// over (a commit or a liveness round found a newer generation).
     pub fn is_fenced(&self) -> bool {
         self.own.fenced.load(Ordering::SeqCst)
     }
@@ -278,6 +341,13 @@ impl ObjectVolume {
     /// `None` (the default) serves until fenced.
     pub fn set_stale_bound(&self, t: Option<Duration>) {
         *self.own.stale_after.lock().unwrap() = t;
+    }
+
+    /// Look at the log through `bucket` in [`Self::check_head`], or for at
+    /// most `limit` per step if it is in etcd.
+    pub(crate) fn set_check_log(&self, bucket: Arc<dyn Bucket>, limit: Duration) {
+        let log = ManifestLog::in_bucket_within(bucket, &self.keys, limit);
+        *self.check_log.lock().unwrap() = Some(Arc::new(log));
     }
 
     /// Start a planned move to `successor` (plan step 3b): stop serving
@@ -339,51 +409,134 @@ impl ObjectVolume {
                 .confirmed
                 .lock()
                 .unwrap()
-                .is_some_and(|c| c.elapsed() < t),
+                .is_some_and(|c| c.is_within(t)),
         }
     }
 
     /// A liveness round that started at `t0` confirmed ownership.
-    pub(crate) fn confirm(&self, t0: Instant) {
+    pub(crate) fn confirm(&self, t0: Stamp) {
         let mut c = self.own.confirmed.lock().unwrap();
-        if c.is_none_or(|prev| prev < t0) {
+        if c.is_none_or(|prev| prev.at < t0.at) {
             *c = Some(t0);
         }
     }
 
     /// Does this node still hold the log head? `Ok(false)`: another
-    /// owner committed (the volume is lost for good).
+    /// owner committed (the volume is lost for good). An error says
+    /// neither. At rest this is a GET that finds nothing and a HEAD.
     pub fn check_head(&self) -> io::Result<bool> {
         if !*self.created.lock().unwrap() {
             return Ok(true);
         }
-        let last = self.last_manifest();
-        match self.log.get(last.generation + 1)? {
-            None => {}
-            // Our own commit raced the check: still ours.
-            Some(next) if next.epoch == last.epoch => return Ok(true),
-            Some(_) => return Ok(false),
-        }
-        // Trimming goes lowest first: if our generation is still there,
-        // a later one was not committed and trimmed away meanwhile.
-        match self.log.get(last.generation)? {
-            Some(m) if m.epoch == last.epoch => Ok(true),
-            Some(_) => Ok(false),
-            // Our own newer commit may have trimmed it: look again.
-            None => {
-                let now = self.last_manifest();
-                if now.generation > last.generation {
-                    self.check_head()
-                } else {
-                    Ok(false)
+        let log = self.check_log.lock().unwrap().clone();
+        let log = log.as_deref().unwrap_or(&self.log);
+        for _ in 0..CHECK_TRIES {
+            let start = Stamp::now();
+            // In this order, see `pending`: a commit that ends in between
+            // shows as a newer `last`.
+            let pending = self.pending();
+            let last = self.head();
+            if self.is_newest(log, &last, pending.as_deref())? {
+                let mut checked = self.checked.lock().unwrap();
+                if checked.at < start.at {
+                    *checked = start;
                 }
+                return Ok(true);
+            }
+            // What was found is not ours, or a commit of ours that began or
+            // ended meanwhile.
+            let same = match (&pending, self.pending()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, &b),
+                _ => false,
+            };
+            if same && Arc::ptr_eq(&last, &self.head()) {
+                return Ok(false);
             }
         }
+        Err(io::Error::other("commits kept changing the log head"))
+    }
+
+    /// Is `last` the newest manifest in the log, or followed only by our
+    /// own `pending`?
+    fn is_newest(
+        &self,
+        log: &ManifestLog,
+        last: &Head,
+        pending: Option<&Pending>,
+    ) -> io::Result<bool> {
+        let gen = last.manifest.generation;
+        let mut newest = gen;
+        if let Some(next) = log.get(gen + 1)? {
+            // Compared in full: another process of this node could have
+            // the same owner and epoch.
+            if pending.is_none_or(|p| p.manifest != next) {
+                return Ok(false);
+            }
+            // Ours, its reply was lost or is under way. Another owner may
+            // have followed it.
+            if log.get(gen + 2)?.is_some() {
+                if next.successor.is_some() {
+                    // The volume was handed over, not lost. The retry of the
+                    // commit reports that; until then we do not serve.
+                    return Err(io::Error::other("the last commit of a move is not settled"));
+                }
+                return Ok(false);
+            }
+            newest = gen + 1;
+        } else if !self.is_unchanged(log, last)? {
+            // Trimming goes lowest first: if our generation is still there,
+            // a later one was not committed and trimmed away meanwhile.
+            return Ok(false);
+        }
+        // Later generations are trimmed only after `manifest_min_age`, and
+        // our own could then be created again by a late request. So after a
+        // long time only the newest entry counts, which is never trimmed.
+        // Asked after the replies, which may have taken long.
+        let checked = *self.checked.lock().unwrap();
+        if checked.is_within(self.gc_policy().manifest_min_age / 2) {
+            return Ok(true);
+        }
+        let listed = log.generations(gen)?.last().copied();
+        if pending.is_some() && newest == gen && listed == Some(gen + 1) {
+            // Perhaps `pending` arrived since we asked for it: compare.
+            return self.is_newest(log, last, pending);
+        }
+        Ok(listed == Some(newest))
+    }
+
+    /// Is `last` in the log as we committed it? Its ETag tells, or else the
+    /// whole manifest.
+    fn is_unchanged(&self, log: &ManifestLog, last: &Head) -> io::Result<bool> {
+        let gen = last.manifest.generation;
+        let known = last.etag.lock().unwrap().clone();
+        if let Some(known) = known {
+            match log.tag(gen)? {
+                EntryTag::Is(tag) if tag == known => return Ok(true),
+                EntryTag::Missing => return Ok(false),
+                _ => {}
+            }
+        }
+        match log.get_tagged(gen)? {
+            Some((m, tag)) if m == last.manifest => {
+                *last.etag.lock().unwrap() = tag;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn head(&self) -> Arc<Head> {
+        Arc::clone(&self.last.lock().unwrap())
+    }
+
+    fn pending(&self) -> Option<Arc<Pending>> {
+        self.pending.lock().unwrap().clone()
     }
 
     /// The manifest this node committed last.
     pub fn last_manifest(&self) -> Manifest {
-        self.last.lock().unwrap().clone()
+        self.head().manifest.clone()
     }
 
     pub fn device(&self) -> &Arc<SegmentDevice> {
@@ -659,8 +812,9 @@ impl ObjectVolume {
         let now = gc::now_secs();
         // Pins only matter when a dead segment is otherwise due; read
         // them then, fresh.
+        let head = self.head();
+        let last = &head.manifest;
         let due = {
-            let last = self.last.lock().unwrap();
             let min_delay = policy.min_delay.as_secs();
             last.dead_segments
                 .iter()
@@ -677,8 +831,7 @@ impl ObjectVolume {
         };
         let compactions = std::mem::take(&mut *self.gc.compactions.lock().unwrap());
         let mut unused = Vec::new();
-        let last = self.last.lock().unwrap();
-        let mut next = manifest_from_state(&last, st);
+        let mut next = manifest_from_state(last, st);
         next.successor = handoff.clone();
         // Compacted copies replace the object the manifest names,
         // unless the segment died or moved since they were made.
@@ -718,9 +871,10 @@ impl ObjectVolume {
         }
         let confirmed = self.gc.deleted.lock().unwrap().clone();
         gc::plan_commit(
-            &last, &mut next, &self.keys, &policy, now, &confirmed, min_pin,
+            last, &mut next, &self.keys, &policy, now, &confirmed, min_pin,
         );
         Ok(Pending {
+            since: Stamp::now(),
             state: st.clone(),
             manifest: next,
             unused,
@@ -739,12 +893,12 @@ impl VolumeSink for Sink {
 
     fn commit(&self, st: &VolumeState) -> Result<(), SinkError> {
         let me = &self.0;
+        let _one = me.committing.lock().unwrap();
         if me.handed_off() {
             // The successor may own it already.
             return Err(SinkError::Fenced);
         }
-        let pending = me.pending.lock().unwrap().clone();
-        let p = match pending {
+        let p = match me.pending() {
             Some(p) if p.state == *st => p,
             // The engine retries a failed commit as it was staged.
             Some(_) => {
@@ -764,27 +918,27 @@ impl VolumeSink for Sink {
             Err(SinkError::Fenced)
         };
         let intent = {
-            let mut last = me.last.lock().unwrap();
-            let mut created = me.created.lock().unwrap();
-            let policy = me.gc_policy();
-            let stalled =
-                me.gc.last_commit.lock().unwrap().elapsed() >= policy.manifest_min_age / 2;
-            let res = if *created {
-                me.log.commit(&last, &p.manifest)
+            let head = me.head();
+            let last = &head.manifest;
+            let created = *me.created.lock().unwrap();
+            let res = if created {
+                me.log.commit_tagged(last, &p.manifest)
             } else {
-                me.log.create(&p.manifest)
+                me.log.create(&p.manifest).map(|()| None)
             };
-            match res {
-                Ok(()) => {}
+            let etag = match res {
+                Ok(etag) => etag,
                 Err(CommitError::Fenced) => return fenced(),
                 // It may be committed, or still arrive: `pending` stays.
                 Err(CommitError::Io(e)) => return Err(SinkError::Io(e)),
-            }
+            };
             // A stalled owner's create can succeed on a generation that
             // was committed by another owner and trimmed since. Trimming
             // goes lowest first, so if our previous generation still
-            // exists, nobody took the new one.
-            if *created && stalled {
+            // exists, nobody took the new one. Asked after the reply,
+            // which may have taken long.
+            let since = *me.gc.last_commit.lock().unwrap();
+            if created && !since.is_within(me.gc_policy().manifest_min_age / 2) {
                 match me.log.get(last.generation) {
                     Ok(Some(prev)) if prev == *last => {}
                     Ok(_) => return fenced(),
@@ -806,16 +960,16 @@ impl VolumeSink for Sink {
             if next.successor.is_some() {
                 me.own.handed_off.store(true, Ordering::SeqCst);
             }
-            *last = next;
-            *created = true;
+            let (gen, intent) = (next.generation, next.gc_intent.keys.clone());
+            *me.last.lock().unwrap() = Arc::new(Head {
+                manifest: next,
+                etag: Mutex::new(etag),
+            });
+            *me.created.lock().unwrap() = true;
             *me.pending.lock().unwrap() = None;
-            *me.gc.last_commit.lock().unwrap() = Instant::now();
-            me.gc
-                .known
-                .lock()
-                .unwrap()
-                .push((last.generation, Instant::now()));
-            last.gc_intent.keys.clone()
+            *me.gc.last_commit.lock().unwrap() = p.since;
+            me.gc.known.lock().unwrap().push((gen, Instant::now()));
+            intent
         };
         me.schedule_deletes(&intent);
         if !p.unused.is_empty() {
@@ -840,7 +994,7 @@ impl VolumeSink for Sink {
             return !me.handed_off();
         }
         let policy = me.gc_policy();
-        if me.gc.last_commit.lock().unwrap().elapsed() < policy.idle_commit_interval {
+        if me.gc.last_commit.lock().unwrap().at.elapsed() < policy.idle_commit_interval {
             return false;
         }
         if deferred_pending || !me.gc.compactions.lock().unwrap().is_empty() {
@@ -848,9 +1002,8 @@ impl VolumeSink for Sink {
         }
         let now = gc::now_secs();
         let ripe = |min_pin: Option<u64>| {
-            let last = me.last.lock().unwrap();
             let deleted = me.gc.deleted.lock().unwrap();
-            gc::has_ripe_work(&last, &policy, now, &deleted, min_pin)
+            gc::has_ripe_work(&me.head().manifest, &policy, now, &deleted, min_pin)
         };
         if ripe(*me.gc.min_pin.lock().unwrap()) {
             return true;
@@ -943,6 +1096,7 @@ pub fn create_volume(
         vol_id,
         genesis.clone(),
         false,
+        Stamp::now(),
     )?;
     let fs = Fs::format_volume(
         dev,
@@ -986,10 +1140,15 @@ fn open_volume_from(
     node_id: &str,
     gen: Option<u64>,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
+    // Before the look at the head: once this is long ago, the generation
+    // after it may have been used and trimmed.
+    let since = Stamp::now();
     let keys = VolumeKeys::new(root, vol_id).map_err(io_err)?;
     let log = ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
-    if log.head(0).map_err(io_err)?.is_none() {
-        return Err(FsError::NotFound);
+    let head = log.head(0).map_err(io_err)?.ok_or(FsError::NotFound)?;
+    if gen.is_some_and(|g| head.generation > g + 1) {
+        // `g + 1` was taken, and may be trimmed by now.
+        return Err(FsError::Fenced);
     }
     let m = match gen {
         None => log.take_over(node_id),
@@ -1009,6 +1168,7 @@ fn open_volume_from(
         vol_id,
         m,
         true,
+        since,
     )?;
     let fs = Fs::open_volume(
         dev,
@@ -1054,4 +1214,85 @@ pub fn open_volume_read_only(
     let state = state_from_manifest(&m).map_err(io_err)?;
     let fs = Fs::open_volume(dev, None, &state)?;
     Ok((fs, m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemObjectStore;
+    use churnfs_core::engine::ROOT_INO;
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// What `s` would be if the machine had slept for `d` since: only the
+    /// wall clock went on.
+    fn slept(s: Stamp, d: Duration) -> Stamp {
+        Stamp {
+            wall: s.wall - d,
+            ..s
+        }
+    }
+
+    #[test]
+    fn a_stamp_needs_both_clocks() {
+        let now = Stamp::now();
+        assert!(now.is_within(HOUR));
+        assert!(!slept(now, HOUR).is_within(HOUR));
+        let ahead = |d| Stamp {
+            wall: now.wall + d,
+            ..now
+        };
+        assert!(ahead(Duration::from_millis(500)).is_within(HOUR));
+        assert!(!ahead(Duration::from_secs(10)).is_within(HOUR));
+        let old = Stamp {
+            at: now.at.checked_sub(Duration::from_secs(10)).unwrap(),
+            ..now
+        };
+        assert!(!old.is_within(Duration::from_secs(10)));
+    }
+
+    fn change(fs: &mut Fs, i: usize) -> Result<(), FsError> {
+        let name = format!("f{i}");
+        fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0)?;
+        fs.commit()
+    }
+
+    #[test]
+    fn a_sleeping_machine_does_not_serve() {
+        let store = Arc::new(MemObjectStore::new());
+        let (_fs, p) = create_volume(store, "r", "v", "p", 4096).unwrap();
+        p.set_stale_bound(Some(HOUR));
+        assert!(!p.serving());
+        p.confirm(slept(Stamp::now(), HOUR));
+        assert!(!p.serving());
+        p.confirm(Stamp::now());
+        assert!(p.serving());
+    }
+
+    /// The machine slept while another owner took the volume, committed on
+    /// and trimmed the next generation. The create then succeeds.
+    #[test]
+    fn a_commit_after_a_sleep_is_checked() {
+        for asleep in [true, false] {
+            let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+            let (mut fs, p) = create_volume(store.clone(), "r", "v", "p", 4096).unwrap();
+            change(&mut fs, 0).unwrap();
+            assert!(p.check_head().unwrap());
+            if asleep {
+                let (mut fs2, q) = open_volume(store, "r", "v", "q").unwrap();
+                q.set_gc_policy(GcPolicy::eager());
+                for i in 1..8 {
+                    change(&mut fs2, i).unwrap();
+                }
+                assert!(q.trim_manifests().unwrap() > 0);
+            }
+            for s in [&p.gc.last_commit, &p.checked] {
+                let mut s = s.lock().unwrap();
+                *s = slept(*s, HOUR);
+            }
+            assert_eq!(p.check_head().unwrap(), !asleep);
+            let r = change(&mut fs, 9);
+            assert_eq!(matches!(r, Err(FsError::Fenced)), asleep, "{r:?}");
+        }
+    }
 }

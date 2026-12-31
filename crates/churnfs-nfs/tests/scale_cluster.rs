@@ -37,8 +37,8 @@ const DELAY: Duration = Duration::from_millis(20);
 /// Requests of one round of a cluster at rest, as the code is today, for N
 /// nodes and V volumes. A node owns o = 1 volume, or none (o = 0):
 ///
-/// - `lease().round()`: 1 heartbeat, and 2 GETs for the volume it owns (the
-///   next manifest, its own manifest).
+/// - `lease().round()`: 1 heartbeat, and for the volume it owns 1 GET (the
+///   next manifest, missing) and 1 HEAD (its own manifest).
 /// - `round()`: the next control entry and the next namespace entry 1 each
 ///   (both missing), all heartbeats 1 + N; then twice for every volume (`publish_owners`
 ///   before and after acting) its newest manifest 2 and the heartbeat of its
@@ -46,7 +46,7 @@ const DELAY: Duration = Duration::from_millis(20);
 /// - The controller also reads every manifest (2V).
 ///
 /// A node: 3 + N + 6V - 2o + 1 + 2o, so owning a volume makes no difference.
-/// Work items that lower this: 3.6, 3.8 and 3.26 (nothing per volume at rest).
+/// Work items that lower this: 3.8 and 3.26 (nothing per volume at rest).
 #[derive(Debug, PartialEq, Eq)]
 struct Cost {
     node: u64,
@@ -145,6 +145,7 @@ impl Sim {
             shared.set_txg_interval_ms(HOUR.as_millis() as u64);
             let cfg = ClusterConfig {
                 bucket: bucket.clone(),
+                liveness_bucket: None,
                 root: ROOT.into(),
                 node: name.clone(),
                 liveness: liveness.clone(),
