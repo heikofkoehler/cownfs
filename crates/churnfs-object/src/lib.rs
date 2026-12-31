@@ -48,6 +48,7 @@ pub mod pins;
 pub mod replica;
 #[cfg(feature = "s3")]
 pub mod s3;
+pub mod segcache;
 pub mod segment;
 pub mod segtable;
 #[cfg(feature = "sparse-mem")]
@@ -69,6 +70,7 @@ pub use metered::{MeteredBucket, StoreStats};
 pub use replica::{open_replica, ReadReplica};
 #[cfg(feature = "s3")]
 pub use s3::{Limits, S3Bucket, S3ObjectDevice};
+pub use segcache::{process_cache, set_process_cache, SegmentCache, SegmentCacheStats};
 pub use segment::{SegmentDevice, SegmentMap};
 pub use uri::VolumeUri;
 pub use volume::{

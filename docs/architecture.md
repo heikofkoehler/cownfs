@@ -115,6 +115,14 @@ memory). Above that, a request that changes the volume gets `NFS4ERR_DELAY`
 until a commit is through, so a slow or hanging store stops the writers instead
 of filling the memory.
 
+All object volumes of a process share one cache of segments, limited by bytes
+(`--segment-cache-mib`). What was used longest ago goes first. An entry is keyed
+by the volume's uuid and the key of the object it came from. Both the segments and
+their compacted copies are written once, so an entry is never out of date: a
+segment that moves is read under its new key, and a volume that is closed and
+opened again finds its segments. Reads that miss the same segment at the same time
+share one download, also when it fails; the next read tries again.
+
 The README compares the two under
 [Storage backends](../README.md#storage-backends). How a file, its tree nodes and
 a commit are stored in each is described in

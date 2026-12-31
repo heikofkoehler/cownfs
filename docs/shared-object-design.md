@@ -82,7 +82,8 @@ The keys of all objects are listed in
   The manifest holds a short range table (`first segno → epoch`) so a
   reader can derive any segment's key.
 - A read that misses the cache fetches the whole segment. The cache is in
-  memory and holds 256 segments. Metadata and file data share segments.
+  memory ([architecture](architecture.md#storage-backends)). Metadata and file
+  data share segments.
 - Planned: reads of parts of a segment with range GETs (item 5.4 of the
   [plan](plan-items.md)), and separate segments for
   metadata and file data, because their lifetimes differ and metadata is

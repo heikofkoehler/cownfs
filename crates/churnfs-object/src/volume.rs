@@ -1553,6 +1553,7 @@ pub fn open_volume_read_only(
         SegmentDevice::new(
             bucket,
             keys,
+            m.uuid,
             m.segment_blocks,
             m.epoch,
             crate::segment::SegmentMap::from_manifest(&m),
