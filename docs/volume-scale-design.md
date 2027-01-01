@@ -813,7 +813,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 | V3.3 Tree nodes by the same rule (5.3) | Opening makes the same number of requests with 0 and 100 snapshots, at 1 and 100 GiB |
 | V3.4 Create, list and delete through the cluster | Called on a node that does not own the volume, a snapshot appears in `.snapshots` of a mounted client. A repeated call with the same ID makes no second one |
 | V3.5 Policy per volume, catch-up at open **F** (5.20) | Simulated clock: a volume closed for 30 days gets no request; when opened, the due snapshot exists before the first write; an unchanged volume gets no new snapshot |
-| V3.6 Roll back to a snapshot | One commit, whatever was written since. After random operations with rollbacks the live map equals full reachability. No old handle or cached page stands for other content |
+| V3.6 Roll back to a snapshot | The switch is one commit, whatever was written since; the space follows in batches. After random operations with rollbacks the live map equals full reachability. No old handle or cached page stands for other content |
 
 ### Phase 4. Branches
 

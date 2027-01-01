@@ -21,8 +21,8 @@ snapshot in a cluster cannot be made. The items are in the
 | Clean up | The volume expires (V4.12) |
 
 Take checkpoints as snapshots, and make a branch only for a fork. A branch of a
-branch of a branch has to look up blocks in each ancestor, so its first access is
-slower with every generation. The ancestors also keep their space until the last fork
+branch of a branch finds its blocks directly, but its first accesses read the tables
+of each ancestor whose data it uses, and no ancestor can go while it has branches. The ancestors also keep their space until the last fork
 is gone, even if they expired. More than 16 generations are refused.
 
 Put into the workspace only what the sandbox changes. The Linux client caches files
