@@ -307,7 +307,9 @@ From 3.27: unpacking now takes three commits per file, one after the other. By t
 - **All 80,000 files with 64 unpackers at once**, default setting, at 0 and 80 ms: about 11 minutes at 80 ms. Each needs a part of the files and a user of its own, since a client sends the OPENs of one user one after the other.
 - **One unpacker with 1,000 files**, at 0 and 80 ms, with the setting on (about 9 minutes at 80 ms) and off (about 3).
 
-At 0 ms the time of RustFS for a PUT decides, which nobody has measured: 5 ms would be 40 minutes for all files with one client. Try 1,000 files first. Open question for the owner: is about half a second per file for one client at 80 ms good enough for the trial, or is a faster way needed first (see what 3.27 left open)?
+At 0 ms the time of RustFS for a PUT decides, which nobody has measured: 5 ms would be 40 minutes for all files with one client. Try 1,000 files first. The owner decided on 2027-01-01 that half a second per file is too slow: changes are to be confirmed from a log on the server's own disk.
+
+Write down the number of live segments and of objects after the unpack too (`churnfs_volume_live_segments`, or the `segments:` line of fsck). Each change of a name now has its own commit and so its own small object, and nothing merges those before 5.5.
 
 ### 3.29 Test store for very large volumes (M)
 
@@ -630,6 +632,8 @@ Density (decision 17): a clean stop closes no volume, so before `stopped` the no
 
 ### 5.1 Snapshots (1 of 3): decide by block number whether a block is pinned **F** (M)
 
+*Merged.*
+
 With one snapshot of 1 TiB, each freed block scans about 2 GB of memory.
 
 core/engine/{snapshots,files}.rs. Object volumes only: block numbers are never reused, so a live block below the newest snapshot's boundary is pinned. Creating a snapshot closes open segments and records the boundary. Leaves deletion as it is. Is V3.1 with V4.1, **F**. The snapshot record also stores the boundary, live counts, next inode number, usage and a closing mark, since a branch starts from them without a walk.
@@ -658,7 +662,7 @@ core/{store,btree}.rs, core/engine/mod.rs. No reference counts on object volumes
 
 ### 5.4 Packed segments (1 of 2): read path and small commits (M)
 
-*Done.* What a pack is: [storage-layout.md](storage-layout.md#segments); how it is chosen and deleted: the text at the top of object/segment.rs and object/gc.rs.
+*Merged.* What a pack is: [storage-layout.md](storage-layout.md#segments); how it is chosen and deleted: the text at the top of object/segment.rs and object/gc.rs.
 
 Each small commit leaves an object of its own today.
 
@@ -757,6 +761,8 @@ The trial needs a supervised, repeatable install.
 deploy/, pr.yml. Storage-ops 13. Publishing an image to a registry waits for the owner.
 
 ### 5.17 Crash tests with several volumes in the cluster, in process (S)
+
+*Merged.*
 
 Failover must be tested before one node serves several volumes.
 
