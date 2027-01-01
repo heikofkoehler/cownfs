@@ -1,0 +1,11 @@
+<section id="controller" class="dark">
+<p class="eyebrow">4 · Cluster</p>
+<h2>The controller decides where a volume should be. The log decides where it is.</h2>
+<div class="stage" style="top:350px;height:600px">
+<div class="bx" style="left:0;top:0;width:528px;height:300px;background:#2A3B50"><h3 style="color:#F2C14E">What it does</h3><p>Watches the heartbeats, keeps the table of live nodes, and gives each volume to a node that is free.</p></div>
+<div class="bx" style="left:568px;top:0;width:528px;height:300px;background:#2A3B50"><h3 style="color:#F2C14E">How one is chosen</h3><p>The way a volume gets its owner: a node creates the next entry of a log. If the controller dies, another node has the role after 15 s.</p></div>
+<div class="bx" style="left:1136px;top:0;width:528px;height:300px;background:#2A3B50"><h3 style="color:#F2C14E">What it cannot break</h3><p>It is not on the data path. A wrong assignment can delay a volume, but never give it two writers.</p></div>
+<p style="position:absolute;left:0;top:370px;width:1560px;font-size:36px;line-height:1.35">At rest, a node makes 5 small requests every 2 seconds, and 2 more if it owns a volume, however large the cluster is.</p>
+</div>
+<aside>The controller also lists and reads all heartbeats, so its own cost grows with the number of nodes, one read per node and round. Today it assigns every volume. In the planned design the node that is asked for a free volume opens it itself, and the controller watches only nodes.</aside>
+</section>

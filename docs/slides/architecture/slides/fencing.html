@@ -1,0 +1,17 @@
+<section id="fencing">
+<p class="eyebrow">4 · Cluster</p>
+<h2>The manifest log decides who owns a volume, and time keeps reads safe</h2>
+<div class="stage" style="top:350px">
+<svg class="draw" width="1664" height="330" viewBox="0 0 1664 330" aria-label="Timeline of a crash. Old owner may serve until 10 seconds after its last check. Declared dead at 15. New owner creates its manifest, waits, serves at about 30 seconds"><g stroke="#CFC4A6" stroke-width="3"><path d="M260 40V290M696 40V290M914 40V290M1568 40V290"/></g><path d="M260 90H696" stroke="#1F5FA8" stroke-width="28"/><path d="M914 210H1568" stroke="#F2C14E" stroke-width="28"/><path d="M1568 210H1664" stroke="#1F5FA8" stroke-width="28"/></svg>
+<p class="lb" style="left:0;top:74px;width:240px"><b>Old owner</b></p>
+<p class="lb" style="left:0;top:194px;width:240px"><b>New owner</b></p>
+<p class="lb" style="left:276px;top:112px;width:420px">may still serve</p>
+<p class="lb" style="left:930px;top:232px;width:600px">creates the next manifest, then waits</p>
+<p class="lb" style="left:1480px;top:150px;width:184px;text-align:right">serves</p>
+<p class="lb mono" style="left:238px;top:296px;width:200px">0 s</p><p class="lb mono" style="left:667px;top:296px;width:140px">10 s</p><p class="lb mono" style="left:885px;top:296px;width:140px">15 s</p><p class="lb mono" style="left:1525px;top:296px;width:139px">≤ 30 s</p>
+<p class="lb" style="left:260px;top:0;width:330px">Last check</p><p class="lb" style="left:914px;top:0;width:330px">Declared dead</p>
+<div class="bx gold" style="left:0;top:370px;width:812px;height:245px"><h3>Writes: fenced by the log</h3><p>The new owner creates the next manifest with a new epoch. Only one node can. The old owner’s next commit finds the entry taken, and the node exits.</p></div>
+<div class="bx" style="left:852px;top:370px;width:812px;height:245px"><h3>Reads: fenced by time</h3><p>An owner serves only within 10 s of its last successful check. A taker waits until the old heartbeat has stood still for 15 s. Clocks need not agree.</p></div>
+</div>
+<aside>Two different dangers. A late write is impossible, because the store lets only one node create the next manifest. A late read is the subtle one: an old owner could answer from memory. So it must check every two seconds, and stops by itself ten seconds after the last success. The new owner waits out that time plus a margin of five. If the old owner says it stopped, or named its successor, nobody waits. Both sides measure elapsed time on their own clock.</aside>
+</section>

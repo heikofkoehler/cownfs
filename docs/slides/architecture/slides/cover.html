@@ -1,0 +1,8 @@
+<section id="cover" class="butter">
+<p class="eyebrow">ChurnFS architecture</p>
+<div style="position:absolute;left:128px;top:300px;width:1664px">
+<h1>One writer,<br>many volumes,<br>no journal</h1>
+</div>
+<p style="position:absolute;left:128px;top:850px;width:1664px;font-size:36px">A copy-on-write filesystem, served over NFSv4.0, stored in an image file or an S3 bucket</p>
+<aside>Four areas, from the disk upwards: how the engine commits, what the NFS server has to remember, how the same engine runs on object storage, and how a cluster gives each volume exactly one writer. The thread through all of them: every state change that matters is one atomic step.</aside>
+</section>

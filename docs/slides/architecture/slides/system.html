@@ -1,0 +1,20 @@
+<section id="system" class="fine">
+<p class="eyebrow">Overview</p>
+<h2>One engine, two kinds of storage</h2>
+<div class="stage">
+<svg class="draw" width="1664" height="648" viewBox="0 0 1664 648" aria-label="Arrows from clients to the NFS server, to the engine, and to the two storage backends"><g stroke="#1B2838" stroke-width="4" fill="none"><path d="M500 88V130M500 256V298M300 424V466M780 424V466"/></g><g fill="#1B2838"><path d="M488 128h24l-12 16zM488 296h24l-12 16zM288 464h24l-12 16zM768 464h24l-12 16z"/></g></svg>
+<div class="bx ghost" style="left:0;top:0;width:1000px;height:88px;padding:22px 28px"><h3>Linux and macOS NFS clients</h3></div>
+<div class="bx blue" style="left:0;top:144px;width:1000px;height:112px"><h3>NFSv4.0 server</h3><p style="margin-top:2px">Requests, opens, locks, leases, permissions, referrals</p></div>
+<div class="bx ink" style="left:0;top:312px;width:1000px;height:112px"><h3>Copy-on-write engine</h3><p style="margin-top:2px">Transactions, B-trees, snapshots, checksums</p></div>
+<div class="bx" style="left:0;top:480px;width:480px;height:168px"><h3>Image file</h3><p>Commit: one superblock, written to the older of two slots</p></div>
+<div class="bx" style="left:520px;top:480px;width:480px;height:168px"><h3>S3 bucket</h3><p>Commit: the next manifest, created only if it does not exist</p></div>
+<div style="position:absolute;left:1080px;top:0;width:584px">
+<p class="eyebrow">Four areas</p>
+<p style="margin-bottom:22px"><b>1. Crash-safe engine.</b> A crash leaves the last commit, whole.</p>
+<p style="margin-bottom:22px"><b>2. NFSv4.0 server.</b> A stateful protocol, written from scratch.</p>
+<p style="margin-bottom:22px"><b>3. Object storage.</b> The same engine on objects that are written once.</p>
+<p><b>4. Cluster.</b> Every volume has one writer, and can move to another node.</p>
+</div>
+</div>
+<aside>The engine and its trees are the same on both backends. Only three things differ: where blocks go, how space is allocated, and what makes a commit durable. A volume is one filesystem with its own trees, snapshots and commits, and one server at a time may write to it.</aside>
+</section>

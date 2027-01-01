@@ -1,0 +1,15 @@
+<section id="segments">
+<p class="eyebrow">3 · Object storage</p>
+<h2>512 blocks become one object, written once</h2>
+<div class="stage">
+<svg class="draw" width="1664" height="300" viewBox="0 0 1664 300" aria-label="Block 1563 is found through the segment table in segment 3 at position 27"><g stroke="#1B2838" stroke-width="4"><path d="M380 90H464M900 90H984"/></g><g fill="#1B2838"><path d="M462 78v24l16-12zM982 78v24l16-12z"/></g></svg>
+<div class="bx" style="left:0;top:0;width:380px;height:180px"><h3>Block 1563</h3><p>The number that the trees use</p></div>
+<div class="bx blue" style="left:480px;top:0;width:420px;height:180px"><h3>Segment 3</h3><p>1563 ÷ 512 = 3, rest 27. A table knows its object</p></div>
+<div class="bx ink" style="left:1000px;top:0;width:664px;height:180px"><h3>One object, up to 2 MiB</h3><p class="mono">vol/photos/seg/00000002/<br>0000000000000003</p></div>
+<div style="position:absolute;left:0;top:250px;width:500px"><h3>Block numbers only count up</h3><p style="margin-top:10px">A number is never used again, so a cached block cannot be out of date.</p></div>
+<div style="position:absolute;left:582px;top:250px;width:500px"><h3>The epoch is in the key</h3><p style="margin-top:10px">It rises each time the volume is opened for writing. Two owners never write the same key.</p></div>
+<div style="position:absolute;left:1164px;top:250px;width:500px"><h3>The engine does not notice</h3><p style="margin-top:10px">Trees, snapshots and checksums are the same as in an image file.</p></div>
+<div class="bx gold" style="left:0;top:500px;width:1664px;height:100px;padding:28px"><h3>In exchange, space comes back only when a whole object can go.</h3></div>
+</div>
+<aside>The example: block 1563 is in segment 1563 divided by 512, which is 3, at position 27. A commit closes its last segment even if only a few blocks are in it, so many segments are small. Compaction rewrites sparse segments: it copies the blocks still in use when at most a quarter of them are, and at least 64 blocks are saved.</aside>
+</section>
