@@ -252,17 +252,19 @@ From 3.13: the pauses of `sync_cycle` during an outage stay as they are; only th
 
 ### 3.25 A waiting request does not block its connection (M)
 
-If a Linux host uses one connection, one wait for S3 stops the whole host, lease renewal included.
+*Merged.*
 
-server/{conn,commit_loop}.rs. Execution stays in order. The finished reply is queued with its commit ticket and the reader takes the next request. At most 64 waiting replies per connection. If the commit fails for good, send no reply and close the connection. From 3.13: `TxgCoord::wait_for` with no time is one look at a ticket, `Session::close` ends a request without a reply, and a waiting reply needs a `Hold` so that leases last. 3.3 checks whether nconnect would be a substitute.
+If a Linux host uses one connection, one wait for S3 stopped the whole host, lease renewal included.
 
-From 3.20: a connection that is ended by a stop (`ConnStats::drain`) must send its queued replies first, and it must still read `slot.stopping()` after the change and before the reply is queued.
+The rules as built are in [architecture.md](architecture.md#replies-that-wait). Tests: nfs/tests/p93_*.rs.
 
-From wave 5: a RENEW behind several waiting writes on one connection waits for one commit each. It still counts if it comes after the end of the lease, unless a request of another client has removed the state meanwhile: one that needs its locks, a SETCLIENTID, or any from a client in the same of the 64 buckets. The same goes for requests that wait for the filesystem lock during a long commit of the snapshot scheduler or of a move that failed: they take no `Hold`. Test: 5 synced writes, then RENEW, commits of 9 s, a lease of 30 s, and a second client that sends SETCLIENTID and asks for the lock.
+Left open:
+
+- A READ, or a change that reads, still keeps its connection while the store does not answer. So does a request that waits for the filesystem lock, during a long commit of the snapshot scheduler or of a move that failed; those take no `Hold`. A RENEW behind them waits too. It still counts if it comes after the end of the lease, unless a request of another client has removed the state meanwhile: one that needs its locks, a SETCLIENTID, or any from a client in the same of the 64 buckets.
+- Each connection still has a thread. 2,000 connections with 8 waiting replies each used 4 threads and 8 descriptors more than without, and 64 MB more memory (debug build, macOS).
+- On Linux, 2,000 connections that change one volume at the same moment compete for the lock of its `Fs`, and nearly all the time goes to waking threads: 16,000 unsynced writes took 0.3 s, but 5 to 9 s in the first round (18 cores, release build). Older than this item; with 1,000 connections it is rare.
 
 From 3.3: Linux 6.8.0 opens four connections with `vers=4.0,nconnect=4` and sends requests on all of them ([e2e](../e2e/README.md#observations)). Clients that mount without it still use one.
-
-From 3.23: the right to run a request (`drc::Claim`) can move to another thread, and `finish` takes the finished bytes. So a queued reply keeps its claim until its ticket is settled, and is remembered only then. Until this item a change that ran, but whose client did not come back within 5 s, is forgotten; if the client repeats it later, it runs on top of the first one. `Session::nobody_waits` decides that, and asks for the claim in the session.
 
 ### 3.26 Takeover through one lease per node: check the volume first, wait once (L)
 
@@ -283,6 +285,8 @@ From 3.6: a volume that was taken over and never committed to makes the next tak
 Correctness. A crash can undo acknowledged creates and renames today.
 
 server/{ops_names,ops_open,commit_loop}.rs, nfs/tests/p75_ack_check.rs, e2e ledger. Durability 6 with the review fix: release the conflict lock before waiting; every successful OPEN with CREATE waits for the open transaction. Last on purpose: needs 3.10, 3.17, 3.23, 3.24 and 3.25. Opt-out flag. Tests: p75 counts every acknowledged CREATE, OPEN with CREATE, REMOVE, RENAME, LINK and SETATTR, with kills and takeovers at random points. When a reply arrives, the newest manifest opened read-only already contains the change. The e2e ledger covers renamed and deleted files. An EXCLUSIVE4 OPEN resent on a new connection; a second client's LOCK during a slow create.
+
+From 3.25: `Session::sync_open_txg` leaves a `waiting::Ticket`, and the reply waits for that without its connection. So a metadata operation calls it at its end, without the lock of the `Fs`, and needs no other way to wait. The next change in the same compound waits for it on the thread of the connection: a compound with several changes should take one ticket, for the last one. An OPEN changes opens too, which are not in a commit; `Unsettled::locks` keeps the check for that.
 
 ### 3.28 M3 measurement on RustFS (S)
 

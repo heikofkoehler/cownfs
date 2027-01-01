@@ -265,8 +265,8 @@ fn nobody_notices(outage: Duration, lease: Duration) {
             ops
         }),
     );
-    // The first client has one connection: behind this WRITE its RENEW
-    // waits.
+    // The first client has one connection, and sends no RENEW while this
+    // WRITE waits.
     let mut ops = r.at(inos[0]);
     ops.write(0, FILE_SYNC4, b"locked");
     one.send_raw(b"behind", 0, ops.finish());
@@ -680,28 +680,37 @@ fn a_change_is_answered_once_the_node_has_the_volume() {
 
 // -- the end of a wait -------------------------------------------------------
 
-/// Nobody waits for a client that closed its connection and does not come
-/// back: 5 s for a change, which the client may send again.
+/// A closed connection ends at once, whatever its requests wait for. A change
+/// goes on, since the client may come back and ask for its reply. A COMMIT
+/// would run again then, so nobody waits for it.
 #[test]
-fn a_closed_connection_ends_the_wait() {
+fn a_closed_connection_ends_at_once() {
     let r = Rig::new(1);
-    r.net
-        .set_delay(BucketOp::PutCreate, Duration::from_secs(14));
+    let held = Duration::from_secs(5);
+    let waiting = || r.srv.shared.connections.waiting();
+    let until = |what: &str, limit: Duration, done: &dyn Fn() -> bool| {
+        let begin = Instant::now();
+        while !done() {
+            assert!(begin.elapsed() < limit, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    r.net.set_delay(BucketOp::PutCreate, held);
     let mut c = r.client();
     c.send_raw(b"write", 0, r.write(0, b"data").finish());
-    let active = || r.srv.shared.connections.active();
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(active(), 1);
+    let mut commit = r.at(r.inos[0]);
+    commit.commit();
+    c.send_raw(b"commit", 0, commit.finish());
+    until("both wait", held / 2, &|| waiting() == 2);
     drop(c);
-    let begin = Instant::now();
-    while active() > 0 {
-        assert!(begin.elapsed() < Duration::from_secs(8), "still waiting");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        begin.elapsed() > Duration::from_secs(4),
-        "gave up too early"
-    );
+    let second = Duration::from_secs(1);
+    let active = || r.srv.shared.connections.active();
+    until("the connection is open", second, &|| active() == 0);
+    until("the COMMIT still waits", 3 * second, &|| waiting() == 1);
+    until("the change was given up", TIMEOUT, &|| waiting() == 0);
+    r.net.heal();
+    let (_, replies) = r.client().call(b"read", r.read(0));
+    assert!(data(&replies).starts_with(b"data"));
 }
 
 /// A server that stops in an outage ends in time, says that something is

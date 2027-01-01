@@ -83,10 +83,10 @@ away. Image files and read replicas have none.
 
 | Name | Type | Labels | For |
 |---|---|---|---|
-| `churnfs_op_total`, `churnfs_op_errors`, `churnfs_op_latency_us` | counter | `op` | NFS operations, failed ones, and their time in microseconds. Requests refused before their first operation (limits per client, changes held back) are not in them. A WRITE refused by a limit per file, or because too much is uncommitted, counts as failed |
+| `churnfs_op_total`, `churnfs_op_errors`, `churnfs_op_latency_us` | counter | `op` | NFS operations, failed ones, and their time in microseconds, which includes the wait for a commit. Requests refused before their first operation (limits per client, changes held back) are not in them. A WRITE refused by a limit per file, or because too much is uncommitted, counts as failed |
 | `churnfs_connections` | gauge | | open NFS connections |
 | `churnfs_connections_refused_total` | counter | | connections over the limit |
-| `churnfs_drc_replies_total` | counter | `kind` | repeated requests that got [the reply of the first one](architecture.md#server-churnfs-nfs): `done`, or `running` if they had to wait for it. Clients that lose their connections |
+| `churnfs_drc_replies_total` | counter | `kind` | repeated requests that got [the reply of the first one](architecture.md#server-churnfs-nfs): `done`, or `running` if it still ran or waited. Clients that lose their connections |
 | `churnfs_drc_bytes` | gauge | | memory of the remembered replies, at most about 64 MiB |
 | `churnfs_drc_evicted_total` | counter | | remembered replies dropped because of a limit in bytes. Busy clients always cause some |
 | `churnfs_throttled_total` | counter | `limit` | requests that a limit refused. `uncommitted`: too many changes of the volume wait for a commit, because the store is slow or does not answer |
@@ -95,6 +95,8 @@ away. Image files and read replicas have none.
 | `churnfs_reads_under_lock_total` | counter | | requests that gave up on that after 64 rounds and waited for the store under the lock, which stops the volume. Normally 0 |
 | `churnfs_changes_again_total` | counter | | the same rounds for requests that change something |
 | `churnfs_changes_under_lock_total` | counter | | changes that waited for the store under the lock: after 128 rounds, when they needed more than 32,768 blocks (a very large delete), or because a block was not foreseen. Normally 0 |
+| `churnfs_replies_waiting` | gauge | | finished replies that [wait](architecture.md#replies-that-wait) for a commit, for the ownership of a volume or for a client that does not read. High for long: the store is slow |
+| `churnfs_replies_waited_inline_total` | counter | | requests that waited for one of these and kept their connection meanwhile, because of a limit, an NFSv4.1 session or a second change in the same compound. If it rises fast, clients with one connection wait behind them |
 | `churnfs_uptime_seconds` | gauge | | restarts |
 
 Labels never hold a key, a client, a node or the text of an error, so the number

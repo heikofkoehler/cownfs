@@ -311,7 +311,7 @@ fn a_request_that_still_runs_is_not_run_again() {
 
 /// The client comes back while its change waits, because the node does not
 /// know whether it still has the volume. It gets the result of the first run,
-/// which takes longer than a lost connection is normally waited for.
+/// however long that takes.
 #[test]
 fn a_client_that_comes_back_gets_the_first_result() {
     let r = rig();
@@ -404,10 +404,10 @@ fn a_refused_request_is_not_remembered() {
     assert_eq!(ran(&r.srv, "CREATE"), 1);
 }
 
-/// A write whose connection is closed without a reply, because its client did
-/// not come back in time, runs again when it does.
+/// The client is gone for a part of an outage. Its write goes on without it,
+/// and is not run again.
 #[test]
-fn a_request_without_a_reply_is_not_remembered() {
+fn a_request_goes_on_without_its_client() {
     let r = rig();
     r.net.set_down(true);
     let call = r.write(1, b"data");
@@ -415,10 +415,13 @@ fn a_request_without_a_reply_is_not_remembered() {
     std::thread::sleep(Duration::from_millis(300));
     drop(first);
     until("still waiting", || r.srv.shared.connections.active() == 0);
-    assert_eq!(ran(&r.srv, "WRITE"), 1);
+    std::thread::sleep(Duration::from_secs(1));
+    let mut second = send(&r.srv, &call);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ran(&r.srv, "WRITE"), 0);
     r.net.set_down(false);
-    assert_eq!(status(&ask(&r.srv, &call)), NFS4_OK);
-    assert_eq!(ran(&r.srv, "WRITE"), 2);
+    assert_eq!(status(&reply(&mut second).unwrap()), NFS4_OK);
+    assert_eq!(ran(&r.srv, "WRITE"), 1);
 }
 
 /// An old reply to a COMMIT could confirm what was written after it.

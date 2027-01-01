@@ -9,7 +9,7 @@
 
 use churnfs_core::txg::{Synced, TxgCoord};
 use loom::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use loom::sync::RwLock;
+use loom::sync::{Condvar, Mutex, RwLock};
 use loom::thread;
 use std::sync::Arc;
 use std::time::Duration;
@@ -378,5 +378,55 @@ fn loom_a_ticket_during_a_commit_asks_for_another() {
         let id = late.join().unwrap();
         assert!(txg.synced() < id);
         assert!(txg.wait_wanted(Duration::ZERO));
+    });
+}
+
+/// T4.13: who does not wait for a ticket but looks at it again each time the
+/// hook is called learns its fate, whatever decides it and whenever the hook
+/// is set.
+fn the_hook_misses_nothing(decide: fn(&TxgCoord)) {
+    loom::model(move || {
+        let txg = Arc::new(TxgCoord::new());
+        let id = txg.mark_dirty();
+        let committer = {
+            let txg = Arc::clone(&txg);
+            thread::spawn(move || decide(&txg))
+        };
+        let called = Arc::new((Mutex::new(false), Condvar::new()));
+        let c = Arc::clone(&called);
+        txg.on_settle(move || {
+            *c.0.lock().unwrap() = true;
+            c.1.notify_all();
+        });
+        while txg.wait_for(id, Duration::ZERO) == Synced::NotYet {
+            // Without a time-out: a missed call would hang here.
+            let mut woken = called.0.lock().unwrap();
+            while !std::mem::take(&mut *woken) {
+                woken = called.1.wait(woken).unwrap();
+            }
+        }
+        committer.join().unwrap();
+    });
+}
+
+#[test]
+fn loom_the_hook_misses_nothing() {
+    the_hook_misses_nothing(|txg| {
+        let t = txg.close();
+        txg.finish(t);
+    });
+    the_hook_misses_nothing(|txg| txg.set_error("io".into()));
+    the_hook_misses_nothing(|txg| txg.fail("gone".into()));
+}
+
+/// T4.14: an error that a new ticket clears at once leaves the old ticket
+/// open. The commit that the new one asks for decides both.
+#[test]
+fn loom_the_hook_after_a_cleared_error() {
+    the_hook_misses_nothing(|txg| {
+        txg.set_error("io".into());
+        txg.mark_dirty();
+        let t = txg.close();
+        txg.finish(t);
     });
 }

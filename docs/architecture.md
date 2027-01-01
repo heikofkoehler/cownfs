@@ -71,15 +71,17 @@ and `NFS4ERR_BADXDR` for arguments that cannot be read. Another minor version
 than 0, more than 64 operations or bytes behind the last one fail the COMPOUND
 as a whole, and nothing of it runs.
 
-Limits protect the server from its clients. All but the number of connections
-are off unless a flag sets them, and all work with `--cluster`:
+Limits protect the server from its clients. Those per address or file are off
+unless a flag sets them, and all work with `--cluster`:
 
 | Limit | Default | A request over it |
 |---|---|---|
 | COMPOUNDs per second per client address | off | `NFS4ERR_DELAY` before its first operation, so nothing of it ran; the client sends it again |
 | Written MiB per second per client address | off | the same |
 | Written MiB per second per file | off | `NFS4ERR_DELAY` for the WRITE |
-| WRITEs at a time per file | off | `NFS4ERR_DELAY` for the WRITE |
+| WRITEs at a time per file | off | `NFS4ERR_DELAY` for the WRITE. One that only waits for its commit does not count |
+| [Replies that wait](#replies-that-wait), per connection | 64, or 4 MiB | The next request begins once one of them is sent |
+| Replies that wait, in all | 65,536, and 64 MiB | The request keeps its connection while it waits |
 | Connections | 4096, or fewer if the process may not open that many files | The connection is closed at once |
 | Size of one RPC record | 8 MiB | The connection is closed |
 
@@ -95,16 +97,18 @@ does not run twice: a repeated RENAME would fail although the first one worked.
 - A request is the same if it comes from the same address (the port does not
   count) with the same xid, the same credential and the same bytes. So nobody gets
   the reply to another user.
-- If the first one still runs, the repeated one waits for it and gets its reply.
-  A change whose client is gone waits 5 s longer for that, and as long as
-  necessary once the client is back.
+- If the first one still runs or waits, the repeated one gets its reply once there
+  is one. Its connection takes other requests meanwhile. If the first one ends
+  without a reply, the connection of the repeated one is closed too, so that the
+  client sends it once more.
+- A change goes on if its client is gone, and its reply is remembered.
 - Replies are kept for 120 s, up to 256 KiB per address (the newest one even if it
   is larger) and 64 MiB in all: 1 MiB for each of 64 groups of addresses. In a
   full group the address with the most bytes loses its oldest.
 - Not remembered: requests that change nothing, such as READ, and those that only
   COMMIT, which are right to run again; a request that was refused with
   `NFS4ERR_DELAY` before it changed anything; and one that got no reply, because
-  the server stopped, the volume has another owner or the client did not come back.
+  the server stopped or the volume has another owner.
 - The memory is that of one process. After a restart, a takeover or a move, a
   repeated CREATE, REMOVE or RENAME can fail although the first one worked.
 
@@ -112,6 +116,40 @@ An `UNSTABLE` write that no COMMIT followed can be lost in a crash, as in any NF
 server. Replies to WRITE and COMMIT carry a **write verifier**, a random number that
 is new for each start of the server and each time it takes a volume over. A client
 that sees another number sends its uncommitted writes again.
+
+#### Replies that wait
+
+The requests of a connection run one after the other, in the order in which they
+came. But a connection does not wait with a request: if its reply has to wait, the
+connection takes the next one. So replies can come in another order than the
+requests, and the client matches them by xid. A RENEW is answered while writes
+before it wait, and many writes of one connection share a commit.
+
+A reply waits
+
+- for a commit, if a WRITE or COMMIT in it has to be durable;
+- until the node knows that it still has the volume, if the request changed
+  something (see [ownership](#when-the-store-does-not-answer)).
+
+One function decides what becomes of it, `Unsettled::verdict` in
+[waiting.rs](../crates/churnfs-nfs/src/server/waiting.rs): send it, send an error, or
+close the connection. It looks only after the change was made, and again each time it
+said to wait. So a reply whose change was lost in a takeover or came after the last
+commit is never sent. If the commit fails for good, the operation that waited for it
+has the error, and what came after it in the compound is not in the reply. Only
+operations that change nothing run behind one that waits; the next change in the same
+compound begins once the one before it is durable.
+
+Up to 4 threads for the whole process, the *settler*, keep these replies, each thread
+those of its share of the connections. A commit wakes them, and they never wait for a
+client: what one does not take is sent when it reads on
+([outbox.rs](../crates/churnfs-nfs/src/server/outbox.rs)). Before a reply is sent, it is
+remembered for a repeated request. A waiting reply takes about 4 KiB and its results.
+
+These still wait on the thread of their connection, which takes no other request
+meanwhile: a read or a change that needs the store or the lock of its volume, a
+compound that changes something after a synced WRITE, and requests in an NFSv4.1
+session.
 
 ### Storage backends
 
@@ -267,14 +305,14 @@ A wait has no time limit of its own. It ends without the change when
 - another node has taken the volume over: the client gets `NFS4ERR_DELAY`, or the
   connection is closed if the compound had changed something before. It then
   finds the new owner;
-- the client closes the connection: a waiting COMMIT ends within about a second,
-  and a waiting WRITE after 5 s, unless the client has [sent it
-  again](#server-churnfs-nfs) on another connection. One that waits inside another
-  change, for a read after one, or for the lock goes on until the store answers;
+- the client closes the connection: a waiting COMMIT ends within about a second. A
+  WRITE or another change goes on, since the client may [send it
+  again](#server-churnfs-nfs) on another connection and then gets its reply;
 - the server stops, see [below](#stopping-a-server).
 
-A waiting request occupies the thread of its connection, so at most as many wait
-as there may be connections.
+A request that waits for a commit does [not keep its
+connection](#replies-that-wait). One that waits for a read does, and so do those
+behind it, a RENEW too.
 
 **Leases.** While somebody waits for the store, or a client is delayed because
 ownership is not confirmed, no lease of the node ends, and all last at least one
@@ -303,9 +341,11 @@ On SIGTERM or SIGINT, or if it cannot accept connections any more, a server
 1. accepts no more connections; a cluster node takes no more part in moves and
    takeovers;
 2. closes every connection that waits for a request, and each of the others after
-   the reply to the request it runs. Requests that have arrived but not begun are
-   not run. This may take 30 s, but only a request that hangs needs that long;
-3. stops confirming changes, except those that are durable already;
+   the reply to the request it runs and all that wait. Requests that have arrived
+   but not begun are not run. This may take 30 s, but only a request that hangs
+   needs that long;
+3. stops confirming changes, except those that are durable already: it closes the
+   connections of the replies that still wait;
 4. makes the last commit, for which it has another 30 s;
 5. writes a last heartbeat that says `stopped`, so that the next owner need not
    wait, and exits with status 0.

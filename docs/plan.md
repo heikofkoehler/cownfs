@@ -8,7 +8,8 @@ implements an item are in [plan-items.md](plan-items.md). What was built before 
 plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2027-01-01:** M0 and M2 are reached. The code of M1 is merged, and its
-gate still needs five green nights. Waves 1 to 7 are merged. Wave 8 is next.
+gate still needs five green nights. Waves 1 to 7 are merged. Wave 8 is next;
+3.25 of it is done.
 
 ## The plan at a glance
 

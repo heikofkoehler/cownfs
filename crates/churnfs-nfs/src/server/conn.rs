@@ -1,22 +1,24 @@
 //! Connections: listeners, admission by export rule, and around each COMPOUND
 //! the RPC framing and the duplicate request cache.
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::FsError;
 use churnfs_core::health::Pauses;
 
+use super::outbox::{Outbox, Room};
+use super::waiting::Reply;
 use super::{ServerError, Session, Shared};
-use crate::drc::Claimed;
+use crate::drc::{Claimed, Follow};
 use crate::exports::{self, ExportRule};
 use crate::nfs4::{
-    encode_compound, Compound, NfsError, Op, NFS4ERR_BADXDR, NFS4ERR_MINOR_VERS_MISMATCH,
+    encode_compound, Compound, NfsError, Op, OpResult, NFS4ERR_BADXDR, NFS4ERR_MINOR_VERS_MISMATCH,
     NFS4ERR_RESOURCE, NFS4_OK,
 };
 use crate::perm::Cred;
@@ -102,6 +104,8 @@ pub fn connections_that_fit(wanted: usize, files: u64) -> usize {
 pub struct ConnStats {
     active: AtomicUsize,
     refused: AtomicU64,
+    /// The replies that wait, of all connections.
+    waiting: Arc<Room>,
     /// See [`Self::drain`].
     draining: AtomicBool,
     /// [`Self::drain`] shuts down the first end. Every connection that waits
@@ -114,6 +118,7 @@ impl Default for ConnStats {
         ConnStats {
             active: AtomicUsize::new(0),
             refused: AtomicU64::new(0),
+            waiting: Arc::default(),
             draining: AtomicBool::new(false),
             wake: UnixStream::pair().expect("two descriptors"),
         }
@@ -132,6 +137,12 @@ impl ConnStats {
         self.refused.load(Ordering::Relaxed)
     }
 
+    /// Replies that wait for a commit, for the ownership of a volume or for
+    /// a client that does not take them.
+    pub fn waiting(&self) -> usize {
+        self.waiting.replies()
+    }
+
     /// Count one more connection, unless there are `max` (0: no limit).
     fn enter(self: &Arc<Self>, max: usize) -> Option<ConnPlace> {
         let before = self.active.fetch_add(1, Ordering::Relaxed);
@@ -139,10 +150,10 @@ impl ConnStats {
         (max == 0 || before < max).then_some(place)
     }
 
-    /// End all connections, for good: those that wait for a request at once,
-    /// the others when they have sent the reply to the one they run. The
-    /// sockets are left alone here: a shut down one would look to
-    /// [`peer_gone`] as if the client had closed it.
+    /// End all connections, for good: each once it has sent the reply to the
+    /// request it runs and those that wait. The sockets are left alone here: a
+    /// shut down one would look to [`peer_gone`] as if the client had closed
+    /// it.
     fn drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
         let _ = self.wake.0.shutdown(Shutdown::Both);
@@ -225,50 +236,83 @@ fn admit(stream: &TcpStream, shared: &Shared) -> Option<ExportRule> {
     rule
 }
 
+/// Closes the connection, also after a panic: nobody else would read from it
+/// any more, and a reply that waits must not keep it open.
+struct Closing(Arc<Outbox>);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// Serve one TCP connection to completion (client close or fatal error).
 fn serve_connection(
     stream: TcpStream,
     shared: &Shared,
     export: ExportRule,
 ) -> Result<(), ServerError> {
-    let mut stream = stream;
     let (client_addr, client_ip) = match stream.peer_addr() {
         Ok(a) => (a.to_string(), a.ip()),
         Err(_) => ("unknown".to_string(), IpAddr::from(Ipv4Addr::UNSPECIFIED)),
     };
+    let idle_limit = stream.read_timeout()?;
+    // Whoever settles a reply sends it, and must not wait for the client. This
+    // thread waits in poll(), before it reads and when it cannot send.
+    stream.set_nonblocking(true)?;
+    let (fd, stream) = (stream.as_raw_fd(), Arc::new(stream));
+    let outbox = Arc::new(Outbox::new(Arc::clone(&stream)));
+    let _closing = Closing(Arc::clone(&outbox));
     let mut rr = RecordReader::new();
     let mut session = Session::new(shared, client_addr, client_ip, export);
-    session.peer = Some(stream.as_raw_fd());
+    session.peer = Some(fd);
     let mut buf = [0u8; 64 * 1024];
-    let debug_rpc = std::env::var("CHURNFS_DEBUG_RPC").is_ok();
-    let idle_limit = stream.read_timeout()?;
+    let finish = || {
+        outbox.wait_empty(shared.drain_limit, || peer_gone(fd));
+        hang_up(&stream);
+    };
     loop {
-        if !shared.connections.wait(&stream, idle_limit)? {
-            hang_up(&mut stream);
-            return Ok(());
+        match shared.connections.wait(&stream, idle_limit) {
+            Ok(true) => {}
+            Ok(false) => {
+                finish();
+                return Ok(());
+            }
+            // Not idle: the client waits.
+            Err(e) if e.kind() == ErrorKind::TimedOut && outbox.waiting() => continue,
+            Err(e) => return Err(e.into()),
         }
-        let n = stream.read(&mut buf)?;
+        let n = match (&*stream).read(&mut buf) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                continue
+            }
+            n => n?,
+        };
         if n == 0 {
             return Ok(());
         }
         rr.feed(&buf[..n]);
         while let Some(record) = rr.next_record()? {
+            if !outbox.wait_for_room(|| peer_gone(fd)) {
+                return Ok(());
+            }
+            if shared.connections.draining() {
+                finish();
+                return Ok(());
+            }
             // P0: read-only servers reload if the primary wrote a new generation.
             // Throttled to max once per 5s inside maybe_reload().
             shared.maybe_reload();
-            if debug_rpc {
+            if debug_rpc() {
                 eprintln!("RPC> {} bytes: {}", record.len(), hex(&record));
             }
-            let reply = handle_record(&record, &mut session, debug_rpc);
-            if debug_rpc {
-                eprintln!("RPC< {} bytes: {}", reply.len(), hex(&reply));
+            match handle_record(&record, &mut session, &outbox) {
+                Handled::Done(reply) => outbox.send(reply)?,
+                Handled::Later => {}
+                Handled::Close => return Ok(()),
             }
-            if session.close {
-                return Ok(());
-            }
-            stream.write_all(&reply)?;
             if shared.connections.draining() {
-                hang_up(&mut stream);
+                finish();
                 return Ok(());
             }
         }
@@ -278,17 +322,24 @@ fn serve_connection(
 /// End a connection that may have requests under way, which are not run. They
 /// are read all the same: closing a socket with unread data resets the
 /// connection, and that can destroy the last reply on its way.
-fn hang_up(stream: &mut TcpStream) {
+fn hang_up(stream: &TcpStream) {
     let _ = stream.shutdown(Shutdown::Write);
     let end = Instant::now() + Duration::from_secs(1);
     let mut buf = [0u8; 64 * 1024];
     loop {
         let left = end.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+        if left.is_zero() {
             return;
         }
-        match stream.read(&mut buf) {
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+        let mut p = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        unsafe { libc::poll(&mut p, 1, left.as_millis() as libc::c_int + 1) };
+        match (&*stream).read(&mut buf) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
@@ -318,6 +369,12 @@ pub(super) fn peer_gone(fd: RawFd) -> bool {
     let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
     // SAFETY: the buffer has the length given.
     unsafe { libc::recv(fd, (&mut byte as *mut u8).cast(), 1, flags) == 0 }
+}
+
+/// Print every request and reply?
+fn debug_rpc() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CHURNFS_DEBUG_RPC").is_ok())
 }
 
 fn hex(b: &[u8]) -> String {
@@ -382,15 +439,60 @@ pub(crate) fn op_name(op: u32) -> &'static str {
     }
 }
 
-fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u8> {
-    let call = match Call::decode(record) {
+/// What became of a request.
+enum Handled {
+    /// Send this, with its record mark. Nothing if it is empty.
+    Done(Arc<[u8]>),
+    /// Somebody else sends the reply, or closes the connection.
+    Later,
+    Close,
+}
+
+/// The reply to a COMPOUND, with its record mark.
+pub(super) fn encode_reply(xid: u32, tag: &[u8], results: &[OpResult]) -> Arc<[u8]> {
+    let failed = results.iter().find(|r| r.status != NFS4_OK);
+    let overall = failed.map_or(NFS4_OK, |r| r.status);
+    // Human-readable op log: tag [OP→status OP→status …]
+    if debug_rpc() {
+        let ops: Vec<String> = results
+            .iter()
+            .map(|r| {
+                let name = op_name(r.opnum);
+                if r.status == NFS4_OK {
+                    name.to_string()
+                } else {
+                    format!("{name}→{}", r.status)
+                }
+            })
+            .collect();
+        let tag = String::from_utf8_lossy(tag).trim().to_string();
+        eprintln!("OPS [{}] {}", tag, ops.join(" "));
+    }
+    framed(xid, &encode_compound(tag, overall, results))
+}
+
+fn framed(xid: u32, results: &[u8]) -> Arc<[u8]> {
+    record(&rpc::encode_reply(xid, results))
+}
+
+fn record(reply: &[u8]) -> Arc<[u8]> {
+    let record = rpc::frame_shared(reply);
+    if debug_rpc() {
+        eprintln!("RPC< {} bytes: {}", record.len(), hex(&record));
+    }
+    record
+}
+
+fn handle_record(raw: &[u8], session: &mut Session, outbox: &Arc<Outbox>) -> Handled {
+    let call = match Call::decode(raw) {
         Ok(c) => c,
         Err(RpcError::BadProgram) => {
             // Best-effort xid extraction for the reject.
-            let xid = u32::from_be_bytes(record[..4].try_into().unwrap_or([0; 4]));
-            return rpc::frame_record(&rpc::encode_reject(xid, 1)); // PROG_UNAVAIL
+            let xid = u32::from_be_bytes(raw[..4].try_into().unwrap_or([0; 4]));
+            return Handled::Done(record(&rpc::encode_reject(xid, 1))); // PROG_UNAVAIL
         }
-        Err(_) => return Vec::new(), // drop malformed records silently
+        // drop malformed records silently
+        Err(_) => return Handled::Done(Arc::default()),
     };
     // One connection can carry calls of many users.
     session.cred = Cred {
@@ -399,78 +501,113 @@ fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u
         groups: call.auth.gids,
     };
     session.export.squash(&mut session.cred);
+    if call.proc != rpc::PROC_COMPOUND {
+        return Handled::Done(framed(call.xid, &[]));
+    }
     let mut params = call.params;
-    let results = match call.proc {
-        crate::rpc::PROC_NULL => rpc::encode_reply(call.xid, &[]),
-        crate::rpc::PROC_COMPOUND => {
-            // Goes back to the client even if the rest cannot be read.
-            let tag = params.clone().string().unwrap_or_default();
-            let (overall, payload) = match Compound::decode(&mut params) {
-                Ok(c) => {
-                    if must_cache(&c) {
-                        let id = session.shared.drc.id(call.xid, call.cred, call.rest);
-                        let gone = || session.hung_up();
-                        match session.shared.drc.claim(session.client_ip, id, gone) {
-                            Claimed::Run(claim) => session.claim = Some(claim),
-                            Claimed::Reply(reply) => return reply.to_vec(),
-                            Claimed::GaveUp => {
-                                session.close = true;
-                                return Vec::new();
-                            }
-                        }
-                    }
-                    let res = session.run(&c);
-                    let overall = res
-                        .iter()
-                        .find(|r| r.status != NFS4_OK)
-                        .map(|r| r.status)
-                        .unwrap_or(NFS4_OK);
-                    // Human-readable op log: tag [OP→status OP→status …]
-                    if debug_rpc {
-                        let ops: Vec<String> = res
-                            .iter()
-                            .map(|r| {
-                                let name = op_name(r.opnum);
-                                if r.status == NFS4_OK {
-                                    name.to_string()
-                                } else {
-                                    format!("{name}→{}", r.status)
-                                }
-                            })
-                            .collect();
-                        let tag = String::from_utf8_lossy(c.tag).trim().to_string();
-                        eprintln!("OPS [{}] {}", tag, ops.join(" "));
-                    }
-                    (overall, encode_compound(c.tag, overall, &res))
-                }
-                Err(e) => {
-                    if debug_rpc {
-                        eprintln!("OPS [?] decode error: {e:?}");
-                    }
-                    let status = match e {
-                        NfsError::BadMinor => NFS4ERR_MINOR_VERS_MISMATCH,
-                        NfsError::TooManyOps => NFS4ERR_RESOURCE,
-                        _ => NFS4ERR_BADXDR,
-                    };
-                    (status, encode_compound(tag, status, &[]))
-                }
+    // Goes back to the client even if the rest cannot be read.
+    let tag = params.clone().string().unwrap_or_default();
+    let c = match Compound::decode(&mut params) {
+        Ok(c) => c,
+        Err(e) => {
+            if debug_rpc() {
+                eprintln!("OPS [?] decode error: {e:?}");
+            }
+            let status = match e {
+                NfsError::BadMinor => NFS4ERR_MINOR_VERS_MISMATCH,
+                NfsError::TooManyOps => NFS4ERR_RESOURCE,
+                _ => NFS4ERR_BADXDR,
             };
-            let _ = overall;
-            rpc::encode_reply(call.xid, &payload)
+            return Handled::Done(framed(call.xid, &encode_compound(tag, status, &[])));
         }
-
-        _ => rpc::encode_reply(call.xid, &[]),
     };
-    let framed = rpc::frame_record(&results);
-    // Before the reply is sent, since it may get lost. One that says that
-    // nothing ran, or that is not sent, is forgotten: then a repeated request
-    // has to run.
-    if let Some(claim) = session.claim.take() {
-        if !session.refused && !session.close {
-            claim.finish(&framed);
+    if must_cache(&c) {
+        let drc = &session.shared.drc;
+        let id = drc.id(call.xid, call.cred, call.rest);
+        match drc.claim(session.client_ip, id) {
+            Claimed::Run(claim) => session.claim = Some(claim),
+            Claimed::Reply(reply) => return Handled::Done(reply),
+            Claimed::Running(first) => return follow(first, session, outbox),
         }
     }
-    framed
+    let results = session.run(&c);
+    let claim = session.claim.take();
+    if let Some(what) = session.unsettled.take() {
+        let reply = Reply {
+            what,
+            results,
+            xid: call.xid,
+            tag: c.tag.to_vec(),
+            claim,
+        };
+        return wait_off_connection(reply, session, outbox);
+    }
+    // One that says that nothing ran, or that is not sent, is forgotten: then
+    // a repeated request has to run.
+    if session.close {
+        return Handled::Close;
+    }
+    let reply = encode_reply(call.xid, c.tag, &results);
+    // Before the reply is sent, since it may get lost.
+    if let Some(claim) = claim.filter(|_| !session.refused) {
+        claim.finish(Arc::clone(&reply));
+    }
+    Handled::Done(reply)
+}
+
+/// Leave a finished reply to the settler, so that this connection can take the
+/// next request. If that has no room or no threads, wait here.
+fn wait_off_connection(reply: Reply, session: &mut Session, outbox: &Arc<Outbox>) -> Handled {
+    let shared = &session.shared;
+    let (health, metrics) = (shared.state.health(), &shared.metrics);
+    let desks = shared.settler.desks(health, metrics);
+    let place = outbox.place(&shared.connections.waiting, reply.bytes());
+    let mut reply = match (desks, place) {
+        (Some(desks), Some(place)) => match desks.add(reply, outbox, place) {
+            Ok(()) => return Handled::Later,
+            Err(reply) => *reply,
+        },
+        _ => reply,
+    };
+    metrics.waited_inline();
+    // For `nobody_waits`, and back.
+    session.claim = reply.claim.take();
+    let verdict = reply.what.wait(health, || session.nobody_waits());
+    reply.claim = session.claim.take();
+    match reply.end(verdict, metrics) {
+        Some(reply) => Handled::Done(reply),
+        None => Handled::Close,
+    }
+}
+
+/// A repeated request whose first one still runs, or waits: it gets the same
+/// reply. If there is none, the connection is closed, so that the client sends
+/// the request once more and it runs then.
+fn follow(first: Follow, session: &Session, outbox: &Arc<Outbox>) -> Handled {
+    let shared = &session.shared;
+    let desks = shared.settler.desks(shared.state.health(), &shared.metrics);
+    // The cache and everyone who waits share the bytes of the reply.
+    let place = outbox.place(&shared.connections.waiting, 0);
+    if let (Some(desks), Some(place)) = (desks, place) {
+        let outbox = Arc::clone(outbox);
+        first.then(move |reply| match reply {
+            Some(reply) => desks.send(&outbox, reply, place),
+            None => outbox.close(),
+        });
+        return Handled::Later;
+    }
+    shared.metrics.waited_inline();
+    let (tell, end) = mpsc::channel();
+    first.then(move |reply| {
+        let _ = tell.send(reply);
+    });
+    loop {
+        match end.recv_timeout(Duration::from_secs(1)) {
+            Ok(Some(reply)) => return Handled::Done(reply),
+            Err(mpsc::RecvTimeoutError::Timeout) if !session.hung_up() => {}
+            _ => return Handled::Close,
+        }
+    }
 }
 
 /// Whether accepting works again after this error: the client was gone
@@ -643,8 +780,10 @@ pub fn serve_concurrent_until(
     // Before the last commit: a request that still runs may change something
     // after it, and must not confirm that (`Session::check_owner`).
     let slots = shared.slots.stop();
-    // What still waits for the store gives up, and lets go of its locks.
+    // What still waits for the store gives up, and lets go of its locks. So do
+    // the replies that wait.
     shared.state.health().stop();
+    shared.settler.stop();
     // Commit before exiting (a read-only server has nothing to commit).
     if !shared.read_only.load(Ordering::Relaxed) {
         let end = Instant::now() + shared.last_commit_limit;
