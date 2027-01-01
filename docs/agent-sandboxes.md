@@ -109,11 +109,24 @@ home nodes of the host that does. Listing the names makes nothing.
 ## What an agent can do
 
 Who may write in the root of a workspace may make checkpoints and forks of it, and remove its own
-checkpoints and unused names. It cannot remove checkpoints of a schedule or of the operator. Limits
-hold for each workspace: checkpoints, and forks with a number for each generation. Whether forks are
-allowed without a setting is [not decided](plan.md#owner-decisions) (22). Each fork can grow to the
-size of its parent unless a smaller size is set, so the bucket is bounded by the number of names
-times the size.
+checkpoints and unused names. It cannot remove checkpoints of a schedule or of the operator.
+
+What it can use up is limited. Each workspace has a number of checkpoints and a size. And an
+operator sets two limits for a whole **tree**, that is a volume with all its forks and their
+forks (V4.15): how many bytes they may use together, where shared data counts once, and how many forks
+there may be. An agent cannot change them. Whether forks are allowed without a setting is
+[not decided](plan.md#owner-decisions) (22).
+
+- At a limit of the tree a write or `mkdir` fails with "Disk quota exceeded". At the size of the
+  workspace it is "No space left on device". Reading and deleting still work.
+- **All workspaces that start from one image are one tree**, and so are the forks of the image for
+  each host. Count them all: 10 hosts with 1,000 workspaces each, forked four times, are 50,010
+  forks. The limit of 10,000 that we plan as a default is too small for that, so set a higher one
+  on the image.
+- One workspace can take what is left for the others. Give groups that do not trust each other
+  images of their own.
+- A tree can be full although other workspaces do not use all that they hold: each one holds some
+  space in advance.
 
 An agent sees the forks of its own workspace, not those beside or above it. That holds only as long
 as it cannot reach the NFS port (see [Mounting](#mounting)).
