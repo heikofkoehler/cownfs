@@ -79,8 +79,8 @@ pub use segcache::{process_cache, set_process_cache, SegmentCache, SegmentCacheS
 pub use segment::{SegmentDevice, TableView};
 pub use uri::VolumeUri;
 pub use volume::{
-    create_volume, open_volume, open_volume_as, open_volume_at, open_volume_read_only,
-    ObjectVolume, VolumeStats,
+    compactions_waiting, create_volume, open_volume, open_volume_as, open_volume_at,
+    open_volume_read_only, ObjectVolume, VolumeStats,
 };
 
 /// Object key for block `n` under `prefix`. Zero-padded so

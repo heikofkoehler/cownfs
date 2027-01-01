@@ -136,7 +136,7 @@ Inode 1 is the root directory. Inode numbers count up and are never used again.
 | Tree node | inside the node | when it is loaded |
 | Superblock, manifest | inside | when it is read |
 | Bitmap (image) | separate checksum blocks | when the image is opened |
-| Segment, also in a pack; compacted copy | trailer of the segment | when the object is read |
+| Segment, also in a pack | trailer of the segment | when the object is read |
 
 ### Snapshots
 
@@ -307,20 +307,19 @@ a listing is in order:
 |---|---|---|
 | `manifest/`, `state/`, `ns/`, `ctl/` | `<gen>`: 20, decimal | `manifest/00000000000000000009` |
 | `seg/` | `<epoch>`: 8, `<segment>`: 16, both hexadecimal | `seg/00000002/0000000000000003` |
-| `copy/` | `<epoch>`: 8, `<gen>`: 16, `<segment>`: 16, `<n>`: 8, all hexadecimal | `copy/00000002/0000000000000009-0000000000000003-00000000` |
-| `page/`, `pack/` | `<epoch>`: 8, `<gen>`: 16, `<n>`: 8, all hexadecimal | `page/00000002/0000000000000009-00000000` |
+| `page/`, `pack/`, `cpack/` | `<epoch>`: 8, `<gen>`: 16, `<n>`: 8, all hexadecimal | `page/00000002/0000000000000009-00000000` |
 
-`<n>` counts the copies, the pages or the packs that were made since the volume was
-opened.
+`<n>` counts the pages or the packs that were made since the volume was opened. In
+`cpack/` it starts at `80000000`.
 
 ### Keys of a volume
 
 | Key below `<root>/vol/<volume>/` | Content | Written by | Written | Deleted |
 |---|---|---|---|---|
 | `manifest/<gen>` | one commit | `churnfs-mkfs` (the first), then the owner; a new owner starts with one of its own | once | by the owner, lowest first, once it is old and no reader pin needs it |
-| `seg/<epoch>/<segment>` | up to 512 blocks | the owner | once | by the owner, some time after its last block in use went or a compacted copy took its place, and when no reader pin needs it |
-| `pack/<epoch>/<gen>-<n>` | short [segments](#segments) of one commit, that of generation `<gen>` | the owner | once | by the owner, by the same rule once all its segments are dead |
-| `copy/<epoch>/<gen>-<segment>-<n>` | the blocks of a segment that are still in use | the owner | once | by the owner, by the same rule |
+| `seg/<epoch>/<segment>` | up to 512 blocks | the owner | once | by the owner, some time after its last block in use went or its blocks were moved to a pack, and when no reader pin needs it |
+| `pack/<epoch>/<gen>-<n>` | short [segments](#segments) of one commit, that of generation `<gen>` | the owner | once | by the owner, by the same rule once none of its segments is found there any more |
+| `cpack/<epoch>/<gen>-<n>` | a pack that the compaction made by the table of generation `<gen>`. A later commit takes it | the owner | once | by the owner, by the same rule |
 | `page/<epoch>/<gen>-<n>` | one page of the [segment table](#the-segment-table), for the manifest of generation `<gen>` | the owner | once | by the owner, by the same rule once a newer page took its place |
 | `pins/<node>` | text: the generation a read-only server uses, and until when | read-only servers | again and again | by the server when it stops. One left by a crash runs out and is then ignored |
 | `state/<gen>` | opens and locks of NFS clients, for a planned move. Binary, big-endian: tag `CWST`, version (1 byte, 2 today), number of records (4), then length (4) and content of each record. Another version, or a file of another volume in it: the new owner runs a grace period, and clients reclaim | the old owner | for each move; one that is tried again may overwrite it | by the new owner after it has read them. One left by a failed move stays |
@@ -415,11 +414,11 @@ several. A full segment is never in one. The segment table has the key, the
 position and the length of each segment in it, so a read asks for the bytes of its
 segment only. Most small commits have a single segment, which keeps its own object.
 
-**Compacted copy.** When few of the blocks that a segment object holds are still in
-use ([limits](garbage-collection.md#7-object-volumes)), the owner writes those to a
-`copy/…` object. The blocks keep their numbers. The segment table says that this
-segment is now found under the new key. The copy holds the blocks, a bitmap of
-which positions they have, and a 40-byte trailer: tag `cowsps01`, segment number
+**Pack of the compaction.** The owner puts the blocks that are still in use, from sparse
+and from small objects, into `cpack/…` objects of up to 8 MiB
+([when](garbage-collection.md#compaction)). The blocks keep their numbers, and the segment
+table says where each segment is found now. Each segment in such a pack holds the blocks,
+a bitmap of which positions they have, and a 40-byte trailer: tag `cowsps01`, segment number
 (8), epoch (8), checksum (4), number of blocks (4), length of the bitmap (4),
 number of positions that the bitmap covers (4).
 
@@ -471,10 +470,11 @@ three trees of pages, and each page is an object that is never changed:
 |---|---|---|
 | segments | segment with a block in use, and dead segment that is not deleted yet | 64 |
 | packs | [object with several segments](#segments): how many of them are not dead, and their bytes; since when it is dead | 64 |
-| retired | object that another one replaced: a page of this table, or what a compacted copy took the place of; since which generation and when | 256 |
+| retired | object that another one replaced: a page of this table, the object of a segment that was moved, or a pack that no commit took; since which generation and when | 256 |
 
 An index page above them names up to 64 pages and says of each how much is in use
-or dead below it, so that a search reads only pages that have what it looks for.
+or dead below it, how many objects are small, and how much the sparsest one uses, so that
+a search reads only pages that have what it looks for.
 Two levels of index pages are enough for 512 GiB, three for 32 TiB.
 
 A page has its tag `cowtbl01`, its place in the tree, its entries and a checksum. The
@@ -678,7 +678,7 @@ The order of these steps is in the
 | Extended attributes, the write path | [core/engine/files.rs](../crates/churnfs-core/src/engine/files.rs) |
 | Commit of an image | [core/engine/commit.rs](../crates/churnfs-core/src/engine/commit.rs) |
 | Keys in the bucket | [object/keys.rs](../crates/churnfs-object/src/keys.rs) |
-| Segment, pack, compacted copy | [object/segment.rs](../crates/churnfs-object/src/segment.rs) |
+| Segment, pack | [object/segment.rs](../crates/churnfs-object/src/segment.rs) |
 | Manifest | [object/manifest.rs](../crates/churnfs-object/src/manifest.rs) |
 | Commit of an object volume | [object/volume.rs](../crates/churnfs-object/src/volume.rs) |
 | When objects are deleted | [object/gc.rs](../crates/churnfs-object/src/gc.rs), [object/caslog.rs](../crates/churnfs-object/src/caslog.rs) |

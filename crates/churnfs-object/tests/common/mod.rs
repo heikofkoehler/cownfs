@@ -7,6 +7,8 @@
 
 #![allow(dead_code)]
 
+pub mod live_map;
+
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 

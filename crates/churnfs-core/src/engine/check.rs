@@ -54,8 +54,9 @@ impl Fs {
     }
 
     /// Every block the current trees reach (tree nodes, file data,
-    /// snapshot-pinned blocks). Object-volume compaction keeps exactly
-    /// these (plus the deferred-free queues) when it rewrites a segment.
+    /// snapshot-pinned blocks). Only for tests, which compare the
+    /// blocks in use with it. The compaction of an object volume does not: it
+    /// goes by the segment table.
     pub fn reachable_block_set(&self) -> Result<std::collections::HashSet<u64>, FsError> {
         self.reachable_blocks(&self.roots())
     }

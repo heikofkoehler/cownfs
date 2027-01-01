@@ -37,8 +37,8 @@
 //! Block `i` is at byte offset `i * 4096`. The trailer lets a reader
 //! verify it fetched the segment it asked for, intact.
 //!
-//! A **compacted** segment (plan step 2c) keeps only the blocks still
-//! reachable, and says which offsets they are:
+//! A segment that the compaction moved ([`crate::gc`]) keeps only the blocks
+//! that were live, and says which offsets they are:
 //!
 //! ```text
 //! present blocks | presence bitmap | trailer (40 bytes)
@@ -46,9 +46,9 @@
 //!           | present blocks u32 | bitmap bytes u32 | high u32
 //! ```
 //!
-//! It is stored under a new key named in the segment table; block numbers
-//! do not change. Offsets not present read as zeros, like never-written
-//! blocks: nothing reachable is ever absent.
+//! It is in a pack, and the segment table says where; block numbers do not
+//! change. Offsets not present read as zeros, like never-written blocks:
+//! nothing reachable is ever absent.
 //!
 //! # Packs
 //!
@@ -60,12 +60,17 @@
 //! finds them between the upload and the commit. The name has the generation
 //! of the commit that will name the pack.
 //!
+//! The compaction makes packs too, larger ones with segments of any length,
+//! and under names of their own ([`ObjectName::of_compaction`]). The object
+//! has no index: whoever has to know what is in it reads the trailers from
+//! the end on (`segments_of_pack`). Readers go by the table.
+//!
 //! # Read path
 //!
 //! A read first checks the write buffer, then the [`SegmentCache`] of whole
 //! segments, which a server shares between its volumes; a miss fetches and
 //! verifies the whole segment (at most 2 MiB with the default size), of a
-//! pack only the bytes of that segment (at most 256 KiB and a trailer).
+//! pack only the bytes of that segment.
 //! Uploaded segments go into the cache.
 //!
 //! Where a segment is stored is looked up in the table of the last committed
@@ -91,7 +96,9 @@ use crate::bucket::{Bucket, CreateError};
 use crate::keys::VolumeKeys;
 use crate::manifest::Manifest;
 use crate::segcache::{process_cache, CacheKey, Cached, SegmentCache, ENTRY_COST};
-use crate::segtable::{self, Location, ObjectName, Page, PageRef, PageSource, TableRoot};
+use crate::segtable::{
+    self, Live, Location, ObjectName, Page, PageRef, PageSource, TableRoot, MAX_SEG_BLOCKS,
+};
 
 pub const SEGMENT_MAGIC: u64 = u64::from_le_bytes(*b"cowseg01");
 pub const TRAILER_LEN: usize = 32;
@@ -101,8 +108,9 @@ pub const SPARSE_TRAILER_LEN: usize = 40;
 /// Uploads in flight at once during a `sync`.
 pub const UPLOAD_CONCURRENCY: usize = 16;
 
-/// Most blocks of a segment that goes into a pack (256 KiB). A longer one is
-/// worth compacting on its own, and a segment in a pack cannot be compacted.
+/// Most blocks of a segment that a commit puts into a pack (256 KiB). A longer
+/// one pays for a request of its own, and is not uploaded after others. The
+/// compaction moves segments of any length.
 pub const PACK_SEGMENT_BLOCKS: u64 = 64;
 
 /// Most bytes of a pack.
@@ -203,8 +211,8 @@ pub fn encode_segment(segno: u64, epoch: u64, blocks: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Verify a segment object and return its block payload. `epoch` is
-/// `None` for a compacted segment, whose place says it by its name.
+/// Verify a segment object and return its block payload. `epoch` is the one
+/// it must have been written under, if known.
 pub fn decode_segment(raw: &[u8], segno: u64, epoch: Option<u64>) -> io::Result<Vec<u8>> {
     let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
     if raw.len() < TRAILER_LEN || (raw.len() - TRAILER_LEN) % BLOCK_SIZE != 0 {
@@ -337,17 +345,84 @@ pub fn decode_sparse(raw: &[u8], segno: u64) -> io::Result<(Vec<u8>, Vec<u32>)> 
     Ok((payload, present))
 }
 
-/// Decode either format: a whole segment (checked against `epoch` when
-/// known) or a compacted one.
+/// Is there a trailer of the format with absent blocks at the end of `raw`?
+fn is_sparse(raw: &[u8]) -> bool {
+    let magic = |trailer: usize| {
+        let at = raw.len().checked_sub(trailer)?;
+        Some(u64::from_le_bytes(raw[at..at + 8].try_into().unwrap()))
+    };
+    // First the other one. Before its trailer is the end of a block, which
+    // may have any content. Here that place has the segment number, which is
+    // never that high.
+    magic(TRAILER_LEN) != Some(SEGMENT_MAGIC) && magic(SPARSE_TRAILER_LEN) == Some(SPARSE_MAGIC)
+}
+
+/// Decode either format, and check that it was written under `epoch` if that
+/// is known.
 pub fn decode_any(raw: &[u8], segno: u64, epoch: Option<u64>) -> io::Result<Vec<u8>> {
-    let sparse = raw.len() >= SPARSE_TRAILER_LEN
-        && raw[raw.len() - SPARSE_TRAILER_LEN..raw.len() - SPARSE_TRAILER_LEN + 8]
-            == SPARSE_MAGIC.to_le_bytes();
-    if sparse {
-        Ok(decode_sparse(raw, segno)?.0)
-    } else {
-        decode_segment(raw, segno, epoch)
+    if !is_sparse(raw) {
+        return decode_segment(raw, segno, epoch);
     }
+    let payload = decode_sparse(raw, segno)?.0;
+    let t = &raw[raw.len() - SPARSE_TRAILER_LEN..];
+    let found = u64::from_le_bytes(t[16..24].try_into().unwrap());
+    if epoch.is_some_and(|e| e != found) {
+        let what = format!("segment {segno:#x}: moved under epoch {found}, expected {epoch:?}");
+        return Err(io::Error::new(io::ErrorKind::InvalidData, what));
+    }
+    Ok(payload)
+}
+
+/// [`decode_any`] with the blocks that the object holds.
+pub(crate) fn decode_held(raw: &[u8], segno: u64, epoch: u64) -> io::Result<(Vec<u8>, Live)> {
+    let payload = decode_any(raw, segno, Some(epoch))?;
+    let high = (payload.len() / BLOCK_SIZE).min(MAX_SEG_BLOCKS as usize) as u16;
+    if !is_sparse(raw) {
+        return Ok((payload, Live::first(high)));
+    }
+    let map = &raw[..raw.len() - SPARSE_TRAILER_LEN];
+    let map = &map[map.len() - (payload.len() / BLOCK_SIZE).div_ceil(8)..];
+    let mut held = Live::none();
+    for i in (0..high).filter(|&i| map[i as usize / 8] >> (i % 8) & 1 == 1) {
+        held.set(i, i + 1);
+    }
+    Ok((payload, held))
+}
+
+/// Which segments are where in the pack `raw`, in the order of their offsets.
+/// Found from the trailers, from the end on. The content is not checked.
+pub(crate) fn segments_of_pack(raw: &[u8]) -> io::Result<Vec<PackPart>> {
+    let bad = |at: usize| {
+        let what = format!("a pack has no segment that ends at byte {at}");
+        io::Error::new(io::ErrorKind::InvalidData, what)
+    };
+    let mut parts = Vec::new();
+    let mut end = raw.len();
+    while end > 0 {
+        let rest = &raw[..end];
+        let trailer = match is_sparse(rest) {
+            true => SPARSE_TRAILER_LEN,
+            false => TRAILER_LEN,
+        };
+        let t = rest.len().checked_sub(trailer).map(|at| &rest[at..]);
+        let t = t.ok_or_else(|| bad(end))?;
+        let u64_at = |o: usize| u64::from_le_bytes(t[o..o + 8].try_into().unwrap());
+        let u32_at = |o: usize| u32::from_le_bytes(t[o..o + 4].try_into().unwrap()) as u64;
+        // Blocks, and bytes of the map.
+        let (blocks, map) = match u64_at(0) {
+            SPARSE_MAGIC => (u32_at(28), u32_at(32)),
+            SEGMENT_MAGIC => (u32_at(28), 0),
+            _ => return Err(bad(end)),
+        };
+        let len = blocks * BLOCK_SIZE as u64 + map + trailer as u64;
+        let (segno, offset) = (u64_at(8), (end as u64).checked_sub(len));
+        let offset = offset.ok_or_else(|| bad(end))?;
+        let len = u32::try_from(len).map_err(|_| bad(end))?;
+        parts.push(PackPart { segno, offset, len });
+        end = offset as usize;
+    }
+    parts.reverse();
+    Ok(parts)
 }
 
 /// Blocks of one segment not yet uploaded.
@@ -400,6 +475,11 @@ impl PackPlan {
 /// Bytes of the object of a segment with `blocks` blocks.
 pub(crate) fn segment_bytes(blocks: u64) -> u64 {
     blocks * BLOCK_SIZE as u64 + TRAILER_LEN as u64
+}
+
+/// Most bytes of a moved segment of which `blocks` blocks are left.
+pub(crate) fn moved_bytes(blocks: u64) -> u64 {
+    blocks * BLOCK_SIZE as u64 + MAX_SEG_BLOCKS as u64 / 8 + SPARSE_TRAILER_LEN as u64
 }
 
 #[derive(Default)]
@@ -818,7 +898,6 @@ impl SegmentDevice {
             let epoch = match at {
                 Location::Own { epoch } => Some(epoch as u64),
                 Location::Pack { name, .. } => Some(name.epoch as u64),
-                Location::Copy(_) => None,
             };
             let (object, key) = self.segment_key(segno, &at);
             let found = self.cache().get_or_load(&key, || {
@@ -1208,8 +1287,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::segtable::testing::{at_epoch, merge, table, NoPages};
-    use crate::segtable::{Change, Entry, Live};
+    use crate::segtable::testing::{at_epoch, in_cpack, merge, table, NoPages};
+    use crate::segtable::{Change, Entry};
     use crate::{BucketOp, Fault, FaultBucket, MemObjectStore};
 
     type Hook = Box<dyn FnOnce()>;
@@ -1263,9 +1342,11 @@ mod tests {
         }
     }
 
-    fn copy_at(gen: u64) -> Location {
-        let (epoch, n) = (1, 0);
-        Location::Copy(ObjectName { epoch, gen, n })
+    /// Store `object`, a moved segment, as a pack, and return the place.
+    fn move_to_pack(store: &dyn Bucket, keys: &VolumeKeys, object: Vec<u8>) -> Location {
+        let at = in_cpack(0, 1, 1, object.len());
+        store.put_create(&keys.location(0, &at), object).unwrap();
+        at
     }
 
     /// A device of epoch `epoch` that writes after the segments of `view`.
@@ -1312,7 +1393,7 @@ mod tests {
         assert_eq!(full[..BLOCK_SIZE], three[..BLOCK_SIZE]);
         assert!(full[BLOCK_SIZE..2 * BLOCK_SIZE].iter().all(|&b| b == 0));
         assert_eq!(full[2 * BLOCK_SIZE..], three[2 * BLOCK_SIZE..]);
-        assert_eq!(decode_any(&sparse, 5, Some(3)).unwrap(), full);
+        assert_eq!(decode_any(&sparse, 5, Some(9)).unwrap(), full);
         assert_eq!(decode_any(&obj, 5, Some(3)).unwrap(), payload);
         assert!(decode_sparse(&sparse, 6).is_err());
         for i in 0..sparse.len() {
@@ -1324,6 +1405,64 @@ mod tests {
             decode_segment(&encode_segment(0, 1, &[]), 0, Some(1)).unwrap(),
             Vec::<u8>::new()
         );
+    }
+
+    /// A file may have anything in it, also what ends a moved segment.
+    #[test]
+    fn data_like_a_trailer_is_data() {
+        let mut block = blk(1);
+        block[BLOCK_SIZE - 8..].copy_from_slice(&SPARSE_MAGIC.to_le_bytes());
+        let raw = encode_segment(5, 1, &block);
+        assert!(decode_any(&raw, 5, Some(1)).unwrap() == block);
+        block[BLOCK_SIZE - 8..].copy_from_slice(&SEGMENT_MAGIC.to_le_bytes());
+        for raw in [
+            encode_segment(5, 1, &block),
+            encode_sparse(5, 1, &block, &[0]),
+        ] {
+            assert!(decode_any(&raw, 5, Some(1)).unwrap() == block);
+            assert!(decode_any(&raw, 5, Some(2)).is_err(), "another epoch");
+        }
+    }
+
+    /// What is in a pack can be told from the object alone.
+    #[test]
+    fn a_pack_says_what_is_in_it() {
+        let payload: Vec<u8> = (0..9).flat_map(blk).collect();
+        let objects = [
+            (7, encode_segment(7, 1, &payload)),
+            (3, encode_sparse(3, 1, &payload, &[0, 8])),
+            (9, encode_sparse(9, 1, &payload, &[])),
+            (1 << 40, encode_sparse(1 << 40, 1, &[], &[])),
+            (4, encode_segment(4, 1, &blk(2))),
+        ];
+        let raw: Vec<u8> = objects.iter().flat_map(|o| o.1.clone()).collect();
+        let parts = segments_of_pack(&raw).unwrap();
+        let mut offset = 0;
+        for (p, (segno, object)) in parts.iter().zip(&objects) {
+            let len = object.len() as u32;
+            let (segno, want) = (*segno, offset);
+            assert_eq!(
+                *p,
+                PackPart {
+                    segno,
+                    offset: want,
+                    len
+                }
+            );
+            offset += len as u64;
+        }
+        assert_eq!((parts.len(), offset), (5, raw.len() as u64));
+        assert_eq!(segments_of_pack(&[]).unwrap(), []);
+        for bad in [&raw[1..], &raw[..raw.len() - 1], &[1; 20], &[1; 200]] {
+            segments_of_pack(bad).unwrap_err();
+        }
+
+        let (data, held) = decode_held(&objects[0].1, 7, 1).unwrap();
+        assert!(data == payload && held == Live::first(9));
+        let (data, held) = decode_held(&objects[1].1, 3, 1).unwrap();
+        assert!(held.blocks().eq([0, 8]) && data[8 * BLOCK_SIZE..] == blk(8));
+        decode_held(&objects[1].1, 3, 2).unwrap_err();
+        decode_held(&objects[1].1, 7, 1).unwrap_err();
     }
 
     #[test]
@@ -1700,20 +1839,6 @@ mod tests {
         assert!((1..16).contains(&n), "{n} for 256 blocks");
     }
 
-    #[test]
-    fn copies_redirect_reads() {
-        let (store, keys, dev) = setup();
-        dev.write_block(0, &blk(7)).unwrap();
-        dev.seal_below(8).unwrap();
-        dev.sync().unwrap();
-        let object = keys.location(0, &copy_at(1));
-        store
-            .put_create(&object, encode_segment(0, 1, &blk(0x55)))
-            .unwrap();
-        dev.set_table(view(1, &[copy_at(1)]));
-        assert_eq!(read(&dev, 0), blk(0x55));
-    }
-
     /// `segments` uploaded segments (block `n` holds `blk(n)`), and a device
     /// that has read none of them, over a store that counts.
     fn uploaded(segments: u64) -> (Arc<MemObjectStore>, Arc<FaultBucket>, SegmentDevice) {
@@ -1776,15 +1901,13 @@ mod tests {
             read(&dev, n);
         }
         assert_eq!(bucket.calls(BucketOp::Get), 3);
-        let copy = dev.keys.location(1, &copy_at(1));
-        store
-            .put_create(&copy, encode_sparse(1, 1, &blk(0x55), &[0]))
-            .unwrap();
-        dev.set_table(view(2, &[at_epoch(1), copy_at(1), at_epoch(1)]));
+        let moved = encode_sparse(1, 1, &blk(0x55), &[0]);
+        let to = move_to_pack(store.as_ref(), &dev.keys, moved);
+        dev.set_table(view(2, &[at_epoch(1), to, at_epoch(1)]));
         assert_eq!((read(&dev, 0), read(&dev, 16)), (blk(0), blk(16)));
-        assert_eq!(bucket.calls(BucketOp::Get), 3);
+        assert_eq!(bucket.calls(BucketOp::SegmentRead), 3);
         assert_eq!(read(&dev, 8), blk(0x55));
-        assert_eq!(bucket.calls(BucketOp::Get), 4);
+        assert_eq!(bucket.calls(BucketOp::SegmentRead), 4);
     }
 
     /// Compaction and garbage collection overtake a download.
@@ -1792,7 +1915,6 @@ mod tests {
     fn a_segment_that_moves_during_its_download_is_found() {
         let (store, bucket, dev) = uploaded(1);
         let old = dev.keys.segment(1, 0);
-        let copy = dev.keys.location(0, &copy_at(1));
         bucket.set_delay(BucketOp::Get, Duration::from_millis(500));
         let got = std::thread::scope(|s| {
             let reader = s.spawn(|| read(&dev, 3));
@@ -1800,10 +1922,9 @@ mod tests {
                 std::thread::yield_now();
             }
             let payload: Vec<u8> = (0..4).flat_map(blk).collect();
-            store
-                .put_create(&copy, encode_sparse(0, 1, &payload, &[3]))
-                .unwrap();
-            dev.set_table(view(2, &[copy_at(1)]));
+            let moved = encode_sparse(0, 1, &payload, &[3]);
+            let to = move_to_pack(store.as_ref(), &dev.keys, moved);
+            dev.set_table(view(2, &[to]));
             store.delete(&old).unwrap();
             reader.join().unwrap()
         });
@@ -1862,12 +1983,11 @@ mod tests {
         assert_eq!(gets(), before);
 
         // Compacted and collected after it was missed: the read that follows
-        // goes to the copy.
+        // goes to the new place.
         let payload: Vec<u8> = (0..4).flat_map(blk).collect();
-        let copy = dev.keys.location(0, &copy_at(1));
-        let sparse = encode_sparse(0, 1, &payload, &[3]);
-        store.put_create(&copy, sparse).unwrap();
-        dev.set_table(view(2, &[copy_at(1), at_epoch(1), at_epoch(1)]));
+        let moved = encode_sparse(0, 1, &payload, &[3]);
+        let to = move_to_pack(store.as_ref(), &dev.keys, moved);
+        dev.set_table(view(2, &[to, at_epoch(1), at_epoch(1)]));
         store.delete(&dev.keys.segment(1, 0)).unwrap();
         assert_eq!(missing(&dev, 3, 1).1, [3..4]);
         assert_eq!(read(&dev, 3), blk(3));

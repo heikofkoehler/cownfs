@@ -22,11 +22,12 @@ zero with the process, those of a volume when the node takes the volume over.
   reads of other sessions, which never repeats a request; `data` is everything else.
 - `op`: `put_create`, `put`, `put_if_match`, `get`, `get_range`, `head`,
   `list`, `delete`, `delete_many`.
-- `kind`: what the key names: `manifest`, `segment`, `copy`, `page`, `pack`,
-  `pin`, `state`, `heartbeat`, `members`, `namespace`, `control`, `other`.
+- `kind`: what the key names: `manifest`, `segment`, `page`, `pack`,
+  `compacted_pack`, `pin`, `state`, `heartbeat`, `members`, `namespace`, `control`, `other`.
   `heartbeat` is a [session or a claim](storage-layout.md#sessions-and-claims).
   `page` is the [segment table](storage-layout.md#the-segment-table), and `pack` an
   object with [several short segments](storage-layout.md#segments).
+  `compacted_pack` is one that the [compaction](garbage-collection.md#compaction) made.
 - `result`: `refused` is a conditional write that found another object. That is
   a normal answer. A read of a missing object is `ok`.
 - `direction`: `up` is object content sent, also by calls that were refused or
@@ -100,6 +101,7 @@ away. Image files and read replicas have none.
 | `churnfs_changes_under_lock_total` | counter | | changes that waited for the store under the lock: after 128 rounds, when they needed more than 32,768 blocks (a very large delete), or because a block was not foreseen. Normally 0 |
 | `churnfs_replies_waiting` | gauge | | finished replies that [wait](architecture.md#replies-that-wait) for a commit, for the ownership of a volume or for a client that does not read. High for long: the store is slow |
 | `churnfs_replies_waited_inline_total` | counter | | requests that waited for one of these and kept their connection meanwhile, because of a limit, an NFSv4.1 session or a second change in the same compound. If it rises fast, clients with one connection wait behind them |
+| `churnfs_compactions_waiting` | gauge | | volumes that have work for the [compaction](garbage-collection.md#compaction) and wait for their turn. High for long: the node makes garbage and small objects faster than it puts them together, and the number of objects grows |
 | `churnfs_uptime_seconds` | gauge | | restarts |
 
 Labels never hold a key, a client, a node or the text of an error, so the number
@@ -113,7 +115,7 @@ writes its session once per round:
 
 ```promql
 sum by (instance) (
-  increase(churnfs_s3_calls_total{kind!~"manifest|segment|copy|page|pack"}[10m])
+  increase(churnfs_s3_calls_total{kind!~"manifest|segment|page|pack|compacted_pack"}[10m])
   or increase(churnfs_s3_calls_total{kind="manifest",op!="put_create"}[10m]) )
 / sum by (instance) (
   increase(churnfs_s3_calls_total{kind="heartbeat",op=~"put|put_if_match",result="ok"}[10m]) )

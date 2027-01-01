@@ -4,6 +4,8 @@
 //! `engine::snapshots::Pinned`; random orders of single steps, with a check of
 //! every block, are in `churnfs-core`, engine/snapshot_model.rs.
 
+mod common;
+
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher};
@@ -18,6 +20,7 @@ use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, Fault,
     FaultBucket, GcPolicy, MemObjectStore, ObjectVolume, VolumeKeys,
 };
+use common::live_map::assert_live_map;
 
 const B: usize = 4096;
 /// What a commit creates: its blocks, in segments or packs of them, and the
@@ -811,6 +814,7 @@ fn model(seed: u64, steps: usize) -> usize {
                 net.heal();
                 stored.insert(fs.generation(), now.clone());
                 volume.wait_gc();
+                assert_live_map(inner.clone(), "r", "v");
                 compacted += volume.compact().unwrap();
                 same(&fs, &now);
             }
@@ -837,7 +841,7 @@ fn model(seed: u64, steps: usize) -> usize {
         .object_keys()
         .iter()
         .filter(|k| {
-            let blocks = ["/seg/", "/pack/", "/copy/"];
+            let blocks = ["/seg/", "/pack/", "/cpack/"];
             blocks.iter().any(|dir| k.contains(dir))
         })
         .map(|k| inner.get(k).unwrap().unwrap().len())

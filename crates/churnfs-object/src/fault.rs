@@ -30,11 +30,11 @@ pub enum BucketOp {
     PutIfMatch,
     DeleteMany,
     /// Not an operation but every read of segment data, whatever object has
-    /// the segment: a `Get` or `GetRange` of a segment, a copy or a pack.
+    /// the segment: a `Get` or `GetRange` of a segment or a pack.
     /// Such a call counts under its own name too.
     SegmentRead,
     /// The same for the upload of a commit: a `PutCreate` of a segment or a
-    /// pack. Copies are background work and do not count.
+    /// pack. What the compaction writes is background work and does not count.
     SegmentCreate,
 }
 
@@ -44,7 +44,7 @@ const OPS: usize = BucketOp::SegmentCreate as usize + 1;
 fn segment_op(op: BucketOp, key: &str) -> Option<BucketOp> {
     let of = |dirs: &[&str]| dirs.iter().any(|d| key.contains(d));
     match op {
-        BucketOp::Get | BucketOp::GetRange if of(&["/seg/", "/copy/", "/pack/"]) => {
+        BucketOp::Get | BucketOp::GetRange if of(&["/seg/", "/pack/", "/cpack/"]) => {
             Some(BucketOp::SegmentRead)
         }
         BucketOp::PutCreate if of(&["/seg/", "/pack/"]) => Some(BucketOp::SegmentCreate),
@@ -429,12 +429,12 @@ mod tests {
     fn segment_data_is_one_kind_of_call() {
         use BucketOp::{Get, GetRange, PutCreate, SegmentCreate, SegmentRead};
         let (_, b) = setup();
-        for key in ["v/seg/1", "v/pack/1", "v/copy/1", "v/page/1"] {
+        for key in ["v/seg/1", "v/pack/1", "v/cpack/1", "v/page/1"] {
             b.put_create(key, vec![1, 2]).unwrap();
         }
         assert_eq!((b.calls(PutCreate), b.calls(SegmentCreate)), (4, 2));
         b.fail_nth(SegmentCreate, "", 2, Fault::Before);
-        b.put_create("v/copy/2", vec![]).unwrap();
+        b.put_create("v/cpack/2", vec![]).unwrap();
         b.put_create("v/seg/2", vec![]).unwrap();
         assert!(b.put_create("v/pack/2", vec![]).is_err());
 
@@ -444,7 +444,7 @@ mod tests {
                 b.get("v/page/1").unwrap(),
                 b.get("v/seg/1").unwrap(),
                 b.get_range("v/pack/1", 0, 2).unwrap(),
-                b.get("v/copy/1").unwrap(),
+                b.get("v/cpack/1").unwrap(),
             ];
             for (i, data) in found.into_iter().enumerate() {
                 let len = if i == short + 1 { 1 } else { 2 };

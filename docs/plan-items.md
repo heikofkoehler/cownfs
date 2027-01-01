@@ -146,7 +146,7 @@ The rule as built is in [architecture.md](architecture.md#when-the-store-does-no
 
 Every segment object is listed each minute, even when idle.
 
-object/{volume,gc,keys}.rs. Fixes the key layout that 3.17 and 5.4 use: segments, compacted copies, table pages and packs each have their own prefix per epoch, and all but segments sort by generation. After a takeover, and again after the settling time, list only the part of each older epoch above its last committed segment or generation; the manifest records both. A living owner deletes its own abandoned uploads. fsck offers a full orphan scan on demand for leftovers of a crash in between. No trim, pin or compaction pass without a commit or waiting work. Random spread on timers. Includes 'stop compacting small segments for no gain'. Test: crash after each kind of upload and before the manifest, take over, object gone after the settling time; 3.17, 5.4 and 5.5 extend it.
+object/{volume,gc,keys}.rs. Fixes the key layout that 3.17 and 5.4 use: segments, packs of the compaction, table pages and packs of commits each have their own prefix per epoch, and all but segments sort by generation. After a takeover, and again after the settling time, list only the part of each older epoch above its last committed segment or generation; the manifest records both. A living owner deletes its own abandoned uploads. fsck offers a full orphan scan on demand for leftovers of a crash in between. No trim, pin or compaction pass without a commit or waiting work. Random spread on timers. Includes 'stop compacting small segments for no gain'. Test: crash after each kind of upload and before the manifest, take over, object gone after the settling time; 3.17, 5.4 and 5.5 extend it.
 
 From 3.2: a key that the reply to a batch delete leaves out is returned as deleted. Only the orphan scan finds it again.
 
@@ -314,7 +314,7 @@ From 3.27: at `s3`, and today at the only level there is, unpacking takes three 
 
 At 0 ms the time of RustFS for a PUT decides, which nobody has measured: 5 ms would be 40 minutes for all files with one client. Try 1,000 files first.
 
-Write down the number of live segments and of objects after the unpack too (`churnfs_volume_live_segments`, or the `segments:` line of fsck). Each change of a name now has its own commit and so its own small object, and nothing merges those before 5.5.
+Write down the number of live segments and of objects after the unpack too (`churnfs_volume_live_segments`, or the `segments:` line of fsck). Each change of a name now has its own commit and so its own small object; 5.5 merges them.
 
 *Local log*: the unpack runs at `local` with one client and with 64, at 0 and 80 ms, and at `s3` with 64. First measure the disk: median and p99 of `fdatasync` for 4 KiB, 64 KiB and 8 MiB in the VM of Colima, and write it beside every figure. Then the rows for one volume in [section 9](local-log-design.md#9-to-be-measured) of the log design, except the requests of a constant writer, which need V2.7. If one client misses 5 minutes for 40,000 files on a disk that syncs in 1 ms, find out which of the three waits per file is more than one sync.
 
@@ -606,6 +606,8 @@ The budget is 8 GiB by default. Tests set it lower: 4 GiB on RustFS in Colima, 2
 
 *Local log*: the limit for unsaved bytes also bounds the log, so keep it below `--log-size` with room for frames. The buffers of records count towards the same budget, and a block that is in the cache and in a buffer counts twice. A volume that reaches its share waits for its upload, not for the log. Uploads go first to the volumes with the oldest unsaved change, since that is what a failover loses.
 
+From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, and about 500 once 5.6 is there. [Measured](garbage-collection.md#compaction), two passes manage 600 with 20 ms per request, but only 270 to 430 with 50 ms. So two are too few after 5.6 on a slow store. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
+
 ### 4.16 Placement by request, home nodes, limits, drain (L)
 
 Is V2.4. A dead node's volumes spread over the survivors, and the controller has no work per volume.
@@ -633,6 +635,8 @@ nfs/tests/{density,scale_cluster}.rs, e2e. The [density table](plan.md#density) 
 Until V5.6 all names are in one table, so the test writes it once for all volumes. Creating this many volumes one by one is no target before V5.4. If a target is missed, the default of `--max-volumes` is what was reached, and the plan says so.
 
 *Local log*: the run has one log for all volumes. Measure syncs per second and bytes of log at 2,500 busy volumes, and a kill and start with records of 2,500 volumes: all served within 10 s, no volume taken by another node. Also a start with a full log of 8 GiB on a disk limited to 125 MB/s (section 9 of the log design).
+
+From 5.5: with the 250 commits per second of the busy volumes, on a store with 20 and with 50 ms per request, `churnfs_compactions_waiting` must not keep growing, nor the number of objects (the arithmetic is in 4.15).
 
 ### 4.18 RENAME and OPEN must not destroy what they meet (S)
 
@@ -842,21 +846,26 @@ For tests: a fault, a delay or a count that is meant for segment data, whatever 
 
 ### 5.5 Packed segments (2 of 2): compaction from the live map (M)
 
-Compaction needs several GB of memory at 1 TiB today and never merges segments.
+*Merged.* What it does, costs and relies on: [garbage-collection.md](garbage-collection.md#compaction); the arguments: the text at the top of object/gc.rs; the code: object/volume/compact.rs.
 
-object/{volume,gc}.rs. Take live blocks from merged table pages; the index names the sparsest ones. Merge short and sparse segments into packs of up to 8 MiB. Budget in bytes that follows the garbage rate. Replaces the override table. The present check by tree walk goes away, so these replace it: the double-release error of 3.16; the replaced object is kept for its full delay; and in tests, nightly runs and the soak, the live map is compared with full reachability, snapshots and deferred frees included, before each round. Test: 40,000 one-file commits end in under 1,000 objects.
+Left for others:
 
-From 3.16: compaction keeps segment numbers, so a volume that is overwritten at random for long ends with several times as many entries as it has full segments: about 7 per 2 MiB of live data by calculation, if all blocks are equally likely.
-
-From 5.4: `compaction_candidates` leaves out segments in packs; the search still finds them, and goes on behind them. A segment that moves out of a pack takes one from its count, which `Change::Move` does already. The names of packs belong to one commit (`gen` is the generation that will name them, and a search for orphans relies on it), so a pack made by compaction needs a name of its own kind, as copies have, or the rule of the copies for orphans: retire, do not delete. Reads, deletion and fsck take packs of any size up to `u32` bytes per segment.
-
-From 3.17: the walk still runs for each round. A short segment, as each small commit makes one, keeps the `sparsest` value of its page low although nothing is gained by a copy, so each search reads that page again.
+- *5.6*: a commit then makes two segments, and 40,000 commits more small objects to put together. `compaction_cost` must still end under 1,000.
+- *5.6*, before the freeze (5.19): random overwrites cost 2.9 GB read and about 2,100 GETs per GB of garbage, three times what was estimated, because a pack that is mostly garbage is read whole to learn which segments it has. An index at the end of a pack should save most of that. It changes the format, so 5.6 decides it.
+- *4.15, 4.17*: how much the compaction of a node gets done is fixed by its two threads.
+- *4.19*: a housekeeping pass only repeats a compaction that failed. Passes start after a commit and run in at most two threads for the process, none at rest.
+- *5.21*: the soak runs `churnfs-fsck`, which compares the live map with the trees. Tests call `common::live_map::assert_live_map` before they compact.
+- A volume that is overwritten at random for long ends with about 7 table entries per 2 MiB of live data (calculated), since segment numbers stay.
+- What the compaction has saved up for writing (at most 64 MiB) is not stored: each owner starts with all of it.
+- A moved segment is read from the store again, although its old place was in the cache.
 
 ### 5.6 Separate segments for metadata and data (M)
 
 Check, takeover warm-up and tree walks then read only metadata objects.
 
 core/space.rs, core/engine/{commit,files}.rs, core/store.rs. Two open segments from one counter. Commit and snapshot close both, so the manifest keeps one pointer. After 5.4, or small commits would need two objects.
+
+From 5.5: decide here whether a pack gets an index of its segments at its end, since this item changes packs anyway and 5.19 freezes them. Measure it with `compaction_cost`: now 2.9 GB read and about 2,100 GETs per GB of garbage with random overwrites.
 
 ### 5.7 Directory records with a name hash (M)
 
@@ -1051,6 +1060,8 @@ object/{manifest,volume,segment}.rs, core/{space,volume}.rs. After 3.17, 5.1, 5.
 The parent moves segments, the branch must find them.
 
 object/{segment,volume}.rs. After V4.3 and 5.5. The branch looks up inherited segments in the table of the parent's newest manifest. On "not found" it reads that manifest again and retries once; then it is an error.
+
+Since 5.5: `TableRoot::locate` on that table gives the object, the offset and the length of a segment (`Location`), also after several moves. No other index is needed, since segment numbers never change. The parent compacts by its own table, so its live map must count what its branches use (V4.3). A branch must not compact inherited segments: its searches start at its first own number.
 
 A process keeps one copy of a parent's manifest and table pages for all its branches, not one per branch. Test: the first read in 100 branches of one snapshot on one node makes the requests to the parent's prefix only once.
 
@@ -1341,6 +1352,8 @@ object/branch.rs. After V4.6 and V5.4: its name under `.branches` goes with the 
 Replaces the separate volume split. A branch gives the second volume at once; what is missing is a switch that loses no write.
 
 core/engine/{files,dirs}.rs, server/{ops_write,ops_open,ops_names}.rs, object/branch.rs, admin call. After V4.7, V4.9 and V5.4. To give a directory a volume of its own: set the 'frozen' inode flag of 3.19 on it through a commit; branch the volume; give the branch a name in the namespace (V5.4); then clear the flag and remove everything else in the branch, and remove the directory in the old volume, in batches (5.11). Every owner enforces the flag on the whole directory tree, with DELAY until the new name exists and a read-only error after it, so it survives a crash or move of the volume. The step reached is recorded in the volume, and another run continues there. Undo is allowed only while the new name does not exist.
+
+What the compaction of the source moves meanwhile needs nothing here: the branch finds it as in V4.4.
 
 Rules: hard links that cross the directory boundary refuse the call before it starts and cannot be created during it; open files keep reading, their writes wait, and are refused after the switch; locks are not carried over, so the runbook tells clients to reopen. The space of the removed halves is free only after V4.9. Remove `churnfs-mkfs --split-from`, which copies, once this works.
 

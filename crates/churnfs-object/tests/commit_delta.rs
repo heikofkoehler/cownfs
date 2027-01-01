@@ -245,6 +245,8 @@ impl Run {
             0 => GcPolicy::default(),
             _ => GcPolicy {
                 compact_live_percent: 60,
+                compact_after: 0,
+                merge_objects: 8,
                 ..GcPolicy::eager()
             },
         };
@@ -356,7 +358,7 @@ impl Run {
         self.write(&p).unwrap();
         let m = self.vol.last_manifest();
         let table = Table::read(self.net.as_ref(), &keys(), &m);
-        self.moved += !table.copies().is_empty() as usize;
+        self.moved += !table.moved().is_empty() as usize;
         self.model.commit(&c, &m);
         assert!(self.fs.finish_sync(p).unwrap());
         self.staged.clear();

@@ -121,6 +121,7 @@ fn handle_metrics_request(mut s: TcpStream, shared: &Shared, loopback: bool) {
         crate::metrics::render_waits(shared.state.health(), &mut text);
         crate::metrics::render_drc(&shared.drc, &mut text);
         churnfs_object::StoreStats::global().render(&mut text);
+        crate::metrics::render_compactions(&mut text);
         if let Some(cache) = churnfs_object::process_cache() {
             cache.render(&mut text);
         }
