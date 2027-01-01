@@ -355,6 +355,8 @@ nfs/bin/*, mkfs, fsck, bench, core/superblock.rs, core/engine/{mod,commit}.rs. A
 
 ### 3.33 Numbers skip ahead at a takeover (S)
 
+*Merged.*
+
 Correctness, at every level. Two files could have the same handle: an owner gives out inode number N, another client sees the file, the owner dies before the commit, and the next owner gives N to another file. `gen` is the number itself, so the old handle leads to the new file. A test in nfs/tests/p95_cluster_crashes.rs showed it, also for the number of a snapshot.
 
 object/manifest.rs, core/engine/{mod,dirs}.rs. How it works: [architecture.md](architecture.md#who-owns-a-volume). 5.2, in the same wave, adds the limit for snapshots, because that is in snapshots.rs. Small steps on purpose: programs of 32 bits fail with a file ID above 2^32, and a snapshot number has 32 bits in the handle.
@@ -776,7 +778,7 @@ As built: the rule and why it is right are in [architecture.md](architecture.md#
 
 ### 5.2 Snapshots (2 of 3): dead lists and deletion **F** (M)
 
-*Built.*
+*Merged.*
 
 Deletion cost follows what changed, not the volume.
 

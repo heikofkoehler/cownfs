@@ -1,4 +1,4 @@
-//! P97: the deletion of a snapshot on a server: it goes on in the background,
+//! P98: the deletion of a snapshot on a server: it goes on in the background,
 //! batch after batch, and stops nobody (docs/architecture.md, "Deleting a
 //! snapshot").
 
@@ -12,8 +12,10 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_core::wanted::Wanted;
-use churnfs_nfs::nfs4::NFS4ERR_NOENT;
+use churnfs_nfs::nfs4::{FILE_SYNC4, NFS4ERR_NOENT};
+use churnfs_nfs::slot::VolumeSlot;
 use churnfs_nfs::snapshot_sched::{SchedEvent, SnapshotPolicy};
+use churnfs_object::{BucketOp, Fault};
 use cold::{Rig, TIMEOUT};
 
 const BLOCK: usize = 4096;
@@ -42,6 +44,20 @@ fn id_of(fs: &Fs, name: &[u8]) -> Option<u64> {
     all.iter().find(|(_, n)| n == name).map(|(id, _)| *id)
 }
 
+/// `then` runs before the background thread can begin with the deletion.
+fn delete(slot: &VolumeSlot, id: u64, then: impl FnOnce()) {
+    let mut wanted = Wanted::default();
+    loop {
+        let mut fs = slot.fs.write().unwrap();
+        if let Some(done) = fs.try_change(&mut wanted, |fs| fs.snapshot_delete(id)) {
+            done.unwrap();
+            return then();
+        }
+        drop(fs);
+        wanted.fetch().unwrap();
+    }
+}
+
 fn wait_for_the_end(r: &Rig) {
     let slot = r.srv.shared.slot();
     let begin = Instant::now();
@@ -60,15 +76,7 @@ fn a_deletion_stops_nobody() {
     let slot = r.srv.shared.slot();
     let id = id_of(&slot.fs.read().unwrap(), b"big").unwrap();
     let blocks = slot.fs.read().unwrap().free_block_count();
-    let mut wanted = Wanted::default();
-    while let None = {
-        let mut fs = slot.fs.write().unwrap();
-        let done = fs.try_change(&mut wanted, |fs| fs.snapshot_delete(id));
-        done.map(Result::unwrap)
-    } {
-        wanted.fetch().unwrap();
-    }
-    r.slow();
+    delete(&slot, id, || r.slow());
     // Gone at once, for a client too.
     assert_eq!(id_of(&slot.fs.read().unwrap(), b"big"), None);
     let gone = slot.fs.read().unwrap().snapshot_lookup(id, ROOT_INO, b"f");
@@ -90,6 +98,37 @@ fn a_deletion_stops_nobody() {
         slot.fs.read().unwrap().mark_txg_dirty();
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The lists cannot be read, and that is no outage. The deletion stops, and
+/// what clients write is committed as before.
+#[test]
+fn a_broken_deletion_stops_nobody() {
+    let r = Rig::with(scattered);
+    let slot = r.srv.shared.slot();
+    let id = id_of(&slot.fs.read().unwrap(), b"big").unwrap();
+    let gets = r.gets();
+    delete(&slot, id, || {
+        for n in 1..=1000 {
+            r.net.fail_nth(BucketOp::Get, "", n, Fault::Broken);
+            r.net.fail_nth(BucketOp::GetRange, "", n, Fault::Broken);
+        }
+    });
+    let mut c = r.client();
+    let mut last = slot.fs.read().unwrap().generation();
+    for i in 0..3 {
+        let mut ops = r.at(r.warm);
+        ops.write(0, FILE_SYNC4, &[i; BLOCK]);
+        c.check_ok(b"write", ops);
+        let now = slot.fs.read().unwrap().generation();
+        assert!(now > last, "generation {now} after {last}");
+        last = now;
+    }
+    assert!(r.gets() > gets, "no GET failed");
+    assert!(!slot.fs.read().unwrap().has_snapshot_work());
+    // Nothing of it was done by half.
+    r.net.heal();
+    slot.fs.read().unwrap().check().unwrap();
 }
 
 /// The scheduler waits for the commit with the change, not for the end of the

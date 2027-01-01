@@ -242,16 +242,25 @@ impl Fs {
         self.keep_nodes(false);
         match done {
             Ok(()) => Ok(!self.closing.is_empty()),
-            // The commit is for the data of the clients. It goes on without
-            // the deletion, if nothing was changed yet.
-            Err(e) if !is_noting() && !e.is_outage() && self.check_writable().is_ok() => {
-                let id = self.closing[0];
-                eprintln!("snapshot {id} cannot be deleted before the volume is opened again: {e}");
-                self.deletion_stopped = true;
-                Ok(false)
-            }
-            Err(e) => Err(e),
+            Err(e) if is_noting() => Err(e),
+            Err(e) => self.stop_snapshot_work(e).map(|()| false),
         }
+    }
+
+    /// A batch failed with `e`, in [`Self::snapshot_work`] or while its blocks
+    /// were fetched. The next commit is for the data of the clients: it goes on
+    /// without the deletion, which waits for the next open. Gives `e` back if
+    /// that commit cannot succeed either: the store does not answer, or nothing
+    /// may be changed any more, for example because the batch was half done.
+    pub fn stop_snapshot_work(&mut self, e: FsError) -> Result<(), FsError> {
+        if e.is_outage() || self.check_writable().is_err() {
+            return Err(e);
+        }
+        if let (Some(id), false) = (self.closing.first(), self.deletion_stopped) {
+            eprintln!("snapshot {id} cannot be deleted before the volume is opened again: {e}");
+            self.deletion_stopped = true;
+        }
+        Ok(())
     }
 
     fn do_snapshot_work(&mut self) -> Result<(), FsError> {

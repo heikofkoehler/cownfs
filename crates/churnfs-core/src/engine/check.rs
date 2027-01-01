@@ -55,9 +55,7 @@ impl Fs {
 
     /// Every block the current trees reach (tree nodes, file data,
     /// snapshot-pinned blocks). Object-volume compaction keeps exactly
-    /// these (plus the deferred-free queues) when it rewrites a segment. Of a
-    /// snapshot that is being deleted only the rows of its list count: its
-    /// trees are not read any more, and parts of them are gone.
+    /// these (plus the deferred-free queues) when it rewrites a segment.
     pub fn reachable_block_set(&self) -> Result<std::collections::HashSet<u64>, FsError> {
         self.reachable_blocks(&self.roots())
     }
@@ -107,6 +105,8 @@ impl Fs {
         // Snapshot-pinned trees and their data blocks.
         for (sid, rec) in snap_records(&sv)? {
             if self.closing.contains(&sid) {
+                // Only the rows of its list count, above. Its trees are not read
+                // any more, and parts of them are gone.
                 continue;
             }
             let pinned = [

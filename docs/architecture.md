@@ -451,8 +451,9 @@ blocks wait for their commits, no more are freed. There is no thread or timer fo
 it: the one that commits does it, and a volume without a deletion does nothing.
 
 Deleting and filing take blocks beyond the size of the volume if need be, so both work
-when it is full. If a list cannot be read because it is damaged, the deletion stops until
-the volume is opened again, with a line in the log, and commits go on.
+when it is full. If a list cannot be read although the store answers (it is damaged, or the
+store refuses it), the deletion stops until the volume is opened again, with a line in the
+log, and commits go on. Only a commit that has to add to the damaged part itself fails.
 
 What it costs: a snapshot of 1 TiB that nobody shares goes in about 1,024 commits if it is in
 large runs. If every block was overwritten alone, at random, a commit frees only 16 MiB,
