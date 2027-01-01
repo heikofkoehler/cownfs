@@ -18,6 +18,7 @@ use churnfs_core::engine::ROOT_INO;
 use churnfs_core::BLOCK_SIZE;
 use churnfs_object::gc::audit_segments;
 use churnfs_object::pins::{remove_pin, write_pin};
+use churnfs_object::segment::encode_segment;
 use churnfs_object::segtable::{
     Change, Entry, Live, Location, Page, PageRef, PageSource, Stamp, TableError, LIST_HARD,
     LIST_SOFT,
@@ -128,10 +129,10 @@ struct Cost {
     commit_peak: usize,
 }
 
-/// A volume with one file and `segments` more segments of which `live` are
-/// the live blocks. `freed` blocks at the start of each are freed since the
-/// commit before the last one.
-fn made_up(segments: u64, live: impl Fn(u64) -> Live, freed: u64) -> Arc<MemObjectStore> {
+/// A volume with one file and `segments` more segments. `holds` says how many
+/// blocks each has and which are live. `freed` blocks at the start of each are
+/// freed since the commit before the last one.
+fn made_up(segments: u64, holds: impl Fn(u64) -> (u16, Live), freed: u64) -> Arc<MemObjectStore> {
     let mem = Arc::new(MemObjectStore::new());
     let keys = VolumeKeys::new("r", "v").unwrap();
     {
@@ -150,12 +151,12 @@ fn made_up(segments: u64, live: impl Fn(u64) -> Live, freed: u64) -> Arc<MemObje
     let start = Instant::now();
     let mut n = 0;
     for segno in first..first + segments {
-        let live = live(segno);
+        let (held, live) = holds(segno);
         if freed > 0 {
             m.deferred_free[1].push(segno * 512..segno * 512 + freed);
         }
         m.blocks_in_use += live.count() as u64;
-        let (held, dead) = (512, None);
+        let dead = None;
         let at = Location::Own { epoch: 1 };
         let entry = Entry {
             held,
@@ -195,7 +196,7 @@ fn measure(segments: u64, seed: u64) -> Cost {
     let live = |segno: u64| {
         let mut live = Live::none();
         live.set(0, 100 + (segno.wrapping_mul(seed) % 412) as u16);
-        live
+        (512, live)
     };
     let mem = made_up(segments, live, 0);
     let store = Arc::new(Counted {
@@ -286,7 +287,7 @@ fn a_commit_frees_in_few_segments() {
     let _one = alone();
     const SEGMENTS: u64 = 100_000;
     for reopen in [false, true] {
-        let mem = made_up(SEGMENTS, |_| Live::first(1), 1);
+        let mem = made_up(SEGMENTS, |_| (512, Live::first(1)), 1);
         let store = Arc::new(Counted {
             inner: mem.clone(),
             calls: Mutex::default(),
@@ -376,6 +377,62 @@ fn a_pinned_manifest_stays_flat() {
     assert!(audit.objects < 50, "{audit:?}");
     assert_eq!((audit.pending, audit.unreferenced), (0, vec![]));
     fs.check().unwrap();
+}
+
+/// One pass of the compaction. Of `segments` segments every `every`th is
+/// short and has few live blocks, far more than one pass takes.
+fn one_pass(segments: u64, every: u64) {
+    let sparse = |segno: u64| segno % every == 0;
+    let holds = |segno| match sparse(segno) {
+        true => (20, Live::first(5)),
+        false => (512, Live::first(512)),
+    };
+    let mem = made_up(segments, holds, 0);
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let object = |segno| encode_segment(segno, 1, &[3; 20 * BLOCK_SIZE]);
+    for segno in (1..segments).filter(|s| sparse(*s)).take(200) {
+        let key = keys.segment(1, segno);
+        mem.put_create(&key, object(segno)).unwrap();
+    }
+    let store = Arc::new(Counted {
+        inner: mem,
+        calls: Mutex::default(),
+    });
+    let (_fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    sink.set_gc_policy(GcPolicy {
+        orphan_scan_interval: HOUR,
+        ..GcPolicy::default()
+    });
+    sink.wait_gc();
+    store.take();
+    let (moved, peak) = peak(|| sink.compact().unwrap());
+    let (calls, _) = store.take();
+    let count = |what: &str| calls.iter().filter(|c| *c == what).count();
+    let (objects, pages, puts) = (count("get seg"), count("get page"), count("create cpack"));
+    println!("  {moved} segments moved, {objects} objects and {pages} pages read, {peak} bytes");
+    assert_eq!(sink.stats().gc_errors, [0; 5], "an object was missing");
+    assert!(moved >= 50 && objects == moved && puts == 1);
+    // Each of two searches: 64 pages, and those above them.
+    assert!(pages <= 2 * (64 + 64 + 3), "{pages} pages");
+    assert_eq!(calls.len(), objects + pages + puts);
+    assert!(peak < 32 << 20, "{peak} bytes");
+}
+
+/// What a pass reads and holds in memory does not follow the volume, and it
+/// reads no tree: there is only one file.
+#[test]
+fn a_pass_of_the_compaction_does_not_grow() {
+    let _one = alone();
+    one_pass(20_000, 64);
+    one_pass(200_000, 100);
+}
+
+/// 10 TiB.
+#[test]
+#[ignore = "builds a table of 5 million segments; nightly"]
+fn a_pass_of_the_compaction_of_a_large_volume() {
+    let _one = alone();
+    one_pass(5_000_000, 100);
 }
 
 /// 10 TiB.
