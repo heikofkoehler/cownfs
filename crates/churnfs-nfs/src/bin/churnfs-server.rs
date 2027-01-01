@@ -32,6 +32,7 @@ const CLUSTER_FLAGS: &[&str] = &[
     "--gc-delay-secs",
     "--grace-period-secs",
     "--txg-interval-ms",
+    "--metadata-sync",
     "--admin-addr",
     "--admin-token-file",
     "--export",
@@ -53,8 +54,9 @@ const LIMIT_FLAGS: &[&str] = &[
     "--segment-cache-mib",
 ];
 
-const USAGE: &str = "usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]
+const USAGE: &str = "usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--metadata-sync on|off] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]
 limits: 0 means none, the default except for --max-connections (4096). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address
+--metadata-sync off: answer changes of names and attributes before they are stored; a crash can take back those of the last moments (default on)
 --segment-cache-mib: memory for cached segments of all object volumes together (default 512; 0 keeps none)";
 
 fn main() {
@@ -134,6 +136,20 @@ fn main() {
         .position(|a| a == "--txg-interval-ms")
         .and_then(|i| args.get(i + 1))
         .cloned();
+    // --metadata-sync on|off: whether changes of names and attributes are
+    // durable before the reply. Nobody shall believe they are by a typo.
+    let metadata_sync_arg = args
+        .iter()
+        .position(|a| a == "--metadata-sync")
+        .map(|i| args.get(i + 1).cloned().unwrap_or_default());
+    let metadata_sync = match metadata_sync_arg.as_deref() {
+        None | Some("on") => true,
+        Some("off") => false,
+        Some(v) => {
+            eprintln!("error: --metadata-sync: '{v}' is neither on nor off");
+            std::process::exit(2);
+        }
+    };
     // Grace period after (re)start (RFC 7530 §8.4): reclaim accepted, new
     // state establishment gets NFS4ERR_GRACE. Default 90s (the NFS lease
     // duration). 0 disables it (reclaim impossible; clients re-establish
@@ -279,6 +295,7 @@ fn main() {
                 && *a != "--log-level"
                 && *a != "--snapshot-policy"
                 && *a != "--txg-interval-ms"
+                && *a != "--metadata-sync"
                 && *a != "--grace-period-secs"
                 && *a != "--state-log-addr"
                 && *a != "--tail-state"
@@ -314,6 +331,7 @@ fn main() {
                         .and_then(|i| args.get(i + 1))
                 && Some(*a) != snapshot_policy.as_ref()
                 && Some(*a) != txg_interval_arg.as_ref()
+                && Some(*a) != metadata_sync_arg.as_ref()
                 && Some(*a) != server_id_arg.as_ref()
                 && Some(*a) != grace_period_arg.as_ref()
                 && Some(*a) != state_log_addr.as_ref()
@@ -389,6 +407,7 @@ fn main() {
             gc_delay_secs,
             grace_period_secs,
             txg_interval_ms,
+            metadata_sync,
             admin_addr: admin_arg,
             admin_token,
             exports,
@@ -711,8 +730,10 @@ fn main() {
     // background sync thread; just tune its interval. A standby uses it
     // once it is promoted.
     shared.set_txg_interval_ms(txg_interval_ms);
+    shared.set_metadata_sync(metadata_sync);
     if !read_only {
         eprintln!("txg sync every {txg_interval_ms}ms");
+        warn_metadata_sync(metadata_sync);
     }
 
     // Telescoping snapshot scheduler (NetApp-style). Ticks once a minute;
@@ -1080,11 +1101,21 @@ struct ClusterArgs {
     gc_delay_secs: Option<u64>,
     grace_period_secs: u64,
     txg_interval_ms: u64,
+    metadata_sync: bool,
     admin_addr: Option<String>,
     admin_token: Option<String>,
     exports: Vec<ExportRule>,
     limits: Limits,
     server_id: u32,
+}
+
+fn warn_metadata_sync(on: bool) {
+    if !on {
+        eprintln!(
+            "warning: --metadata-sync off: a crash can take back changes of names and attributes \
+             that clients were told of"
+        );
+    }
 }
 
 /// Whether the server gets an IPv6 address if it listens on `addr`.
@@ -1220,6 +1251,8 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         a.uri, a.addr
     );
     shared.set_txg_interval_ms(a.txg_interval_ms);
+    shared.set_metadata_sync(a.metadata_sync);
+    warn_metadata_sync(a.metadata_sync);
     shared.admin_token = a.admin_token.clone();
     if let Some(m) = admin_addr(a.admin_addr.as_deref(), &a.addr) {
         spawn_admin(m, shared.clone());

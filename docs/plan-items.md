@@ -132,7 +132,7 @@ Correctness. An S3 outage must not cause application errors or lost locks.
 
 server/{commit_loop,ops_read,ops_write}.rs, core/txg.rs, object/s3.rs, state.rs (lease extension). Reads answer DELAY; writes, commits and metadata changes wait until committed or fenced; leases do not expire meanwhile. Corrupt data stays an I/O error. Set the data request limits here (storage-ops 10).
 
-The rule as built is in [architecture.md](architecture.md#when-the-store-does-not-answer). A reply to CREATE, REMOVE, RENAME, LINK or SETATTR is still sent before the change is stored, until 3.27.
+The rule as built is in [architecture.md](architecture.md#when-the-store-does-not-answer).
 
 ### 3.14 Housekeeping cost follows the work, not the stored bytes (S)
 
@@ -282,17 +282,32 @@ What later items build on:
 
 ### 3.27 Metadata changes are durable before the reply (M)
 
-Correctness. A crash can undo acknowledged creates and renames today.
+*Merged.*
 
-server/{ops_names,ops_open,commit_loop}.rs, nfs/tests/p75_ack_check.rs, e2e ledger. Durability 6 with the review fix: release the conflict lock before waiting; every successful OPEN with CREATE waits for the open transaction. Last on purpose: needs 3.10, 3.17, 3.23, 3.24 and 3.25. Opt-out flag. Tests: p75 counts every acknowledged CREATE, OPEN with CREATE, REMOVE, RENAME, LINK and SETATTR, with kills and takeovers at random points. When a reply arrives, the newest manifest opened read-only already contains the change. The e2e ledger covers renamed and deleted files. An EXCLUSIVE4 OPEN resent on a new connection; a second client's LOCK during a slow create.
+Correctness. A crash could undo acknowledged creates and renames.
 
-From 3.25: `Session::sync_open_txg` leaves a `waiting::Ticket`, and the reply waits for that without its connection. So a metadata operation calls it at its end, without the lock of the `Fs`, and needs no other way to wait. The next change in the same compound waits for it on the thread of the connection: a compound with several changes should take one ticket, for the last one. An OPEN changes opens too, which are not in a commit; `Unsettled::locks` keeps the check for that.
+The rules as built are in [architecture.md](architecture.md#what-a-reply-stands-for). Tests: nfs/tests/p96_durable_names.rs, p75_ack_check.rs, core/tests/state_ticket.rs, and the e2e ledger with renamed and deleted names.
+
+Left open:
+
+- One client that makes files one after the other is as slow as the commits. Only a log that is faster than a commit, or delegations of directories, would change that.
+- An OPEN with CREATE of a file that was stored long ago waits for a commit if anybody has changes that are not durable, such as unsynced data of another client. To wait for that file only, `Fs::ticket_for_state` would have to know for each inode and name in which commit it last changed.
+- A change that is sent again to the next owner after a crash can fail although it was made; see 6.6.
+- NFSv4.1 sessions still wait on the thread of their connection.
+- After an error of a broken disk, an OPEN that joined an open of the same owner leaves the state ID one step further than the client knows. That matters once 6.4 refuses old ones.
 
 ### 3.28 M3 measurement on RustFS (S)
 
 Replaces the AWS gate and gives the baseline for 5.22.
 
 e2e only, docs/benchmark.md. 80,000 small files at 0 and 80 ms per request; two-minute outage; suites three times in a row; write-once audit through bucket versioning if RustFS supports it, else its request log.
+
+From 3.27: unpacking now takes three commits per file, one after the other. By the [numbers measured at 100 ms](benchmark.md#files-made-with-durable-replies), one client makes about 2 files/s at 80 ms, so 80,000 files take about 11 hours, and the e2e job ends after 45 minutes. `--metadata-sync off` leaves one commit per file, which is still about 4 hours. So measure two things, and write the setting next to each number, since 5.22 compares with them (all times are calculated):
+
+- **All 80,000 files with 64 unpackers at once**, default setting, at 0 and 80 ms: about 11 minutes at 80 ms. Each needs a part of the files and a user of its own, since a client sends the OPENs of one user one after the other.
+- **One unpacker with 1,000 files**, at 0 and 80 ms, with the setting on (about 9 minutes at 80 ms) and off (about 3).
+
+At 0 ms the time of RustFS for a PUT decides, which nobody has measured: 5 ms would be 40 minutes for all files with one client. Try 1,000 files first. Open question for the owner: is about half a second per file for one client at 80 ms good enough for the trial, or is a faster way needed first (see what 3.27 left open)?
 
 ### 3.29 Test store for very large volumes (M)
 
@@ -759,7 +774,7 @@ e2e. Testing 5: kill, pause, cut from the store, kill the controller, with two o
 
 The draft measured only before most format changes. A bad page or record size found later would need a migration.
 
-object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28. A clean streaming check on aged volumes with snapshots. Decides whether 5.9 and 5.10 stay. A miss is fixed before 5.19. Also: creating a snapshot and a branch at two sizes, and opening a branch. And the density run of 4.17 with 50,000 open volumes on RustFS, so that a surprise comes before the freeze.
+object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28, with the same number of clients and the same `--metadata-sync`; the one million files need many clients at once too. A clean streaming check on aged volumes with snapshots. Decides whether 5.9 and 5.10 stay. A miss is fixed before 5.19. Also: creating a snapshot and a branch at two sizes, and opening a branch. And the density run of 4.17 with 50,000 open volumes on RustFS, so that a surprise comes before the freeze.
 
 ### 5.23 Remove etcd (M)
 
@@ -862,6 +877,8 @@ Density (decisions 17 and 18): the survivor may already be near its limits for v
 Ends the grace period early for volumes nobody used, which matters when one node returns many volumes.
 
 New nfs/state/clients_log.rs, object/keys.rs. One small object per volume, many clients per PUT; a client's first open waits for its batch. Refuses reclaims from unlisted clients. A session says whether its process writes such records. If it does, and there is no record of any epoch, nobody held state, so that a volume without opens costs no request. For that, an owner that starts a grace period, or gets state by a move, writes a record with the clients it knows of and the mark "grace not over" or "state unknown" before it serves, and if there was no record, before its takeover manifest, with a conditional create (a record left by a node that lost the takeover only costs a full grace period), and replaces or deletes it when the grace period ends. A record with such a mark, or one of an epoch before the previous owner's, means a full grace period; clients that it names may reclaim, and nobody is refused if the state was unknown. An unreadable record, or a session that does not say it, means unknown: full grace period and no refusals. End early only if a record written under the previous owner's epoch is empty and has no mark, or if there is no record in the sense above. Test two crashes in a row, the second during the grace period. Test: upgrade from the frozen format with a client that holds a lock.
+
+From 3.27: a commit could also store the last reply of each client (4.0) or session slot (4.1) to a change that must not run twice. The next owner would then answer a repeated REMOVE or RENAME as the first one did, instead of `NOENT`. It belongs to the format, so decide before 5.19.
 
 ### 6.7 Hard-mounted client through moves and crashes (M)
 

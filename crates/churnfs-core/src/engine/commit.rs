@@ -714,6 +714,31 @@ impl Fs {
         self.txg.mark_dirty()
     }
 
+    /// The newest commit has every change made so far.
+    pub(super) fn all_is_staged(&self) {
+        self.staged_changes.store(self.change_count(), SeqCst);
+    }
+
+    /// The txg to wait for until all that this `Fs` shows now is durable, also
+    /// what others changed. None: it is. The caller's lock on the `Fs` keeps
+    /// out changes and the end of a commit, and the inflight lock the
+    /// beginning of one.
+    pub fn ticket_for_state(&self) -> Option<u64> {
+        if self.read_only {
+            return None;
+        }
+        let inflight = self.commit_parts.inflight.lock().unwrap();
+        // Something changed since the last stage, or that failed. Or a ticket
+        // was taken: the next commit comes soon, and it may be for a reason
+        // that the count does not show. After an error nobody writes the
+        // commit in flight until a new ticket asks for it.
+        let open = self.change_count() != self.staged_changes.load(SeqCst);
+        if open || self.txg.is_dirty() || inflight.is_some() && self.txg.has_error() {
+            return Some(self.txg.mark_dirty());
+        }
+        inflight.as_ref().map(|p| p.txg)
+    }
+
     /// Checks before any commit phase that may stage.
     fn check_commit(&self) -> Result<(), FsError> {
         self.check_may_commit()?;
@@ -810,6 +835,7 @@ impl Fs {
         };
         // Nothing can fail after this, or the change in `volume_commit`
         // would be lost.
+        self.all_is_staged();
         Ok(Some(PreparedCommit {
             new_sb,
             slot: 1 - self.active_slot,

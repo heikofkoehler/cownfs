@@ -1,5 +1,7 @@
 //! Open state and locks: OPEN, CLOSE, OPEN_DOWNGRADE, LOCK and LOCKU.
 
+use std::sync::Arc;
+
 use churnfs_core::engine::{check_new_size, Fs, SetAttrs, FTYPE_DIR, FTYPE_FILE};
 
 use super::{fs_to_nfs, ChangeInfo, CreateAttrs, Fh, Session};
@@ -251,6 +253,26 @@ impl Session {
             Err(NfsError::Status(s)) => return OpResult::err(OP_OPEN, s),
             Err(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
         };
+        // Also if the file was there: what made it may not be durable yet.
+        if create {
+            let id = &open_rec.stateid;
+            let synced = self.sync_names();
+            // Merged with an open that the client knows if it counts further.
+            if id.seqid == 0 {
+                match (&synced, &mut self.pending) {
+                    (Err(_), _) => {
+                        self.shared.state.forget_open(id);
+                    }
+                    (Ok(()), Some(t)) => {
+                        t.opened.push((Arc::clone(&self.shared.state), id.clone()));
+                    }
+                    (Ok(()), None) => {}
+                }
+            }
+            if let Err(s) = synced {
+                return OpResult::err(OP_OPEN, s);
+            }
+        }
         Self::encode_open_response(&open_rec, &attrset, Some(cinfo))
     }
 

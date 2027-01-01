@@ -148,7 +148,7 @@ before it wait, and many writes of one connection share a commit.
 
 A reply waits
 
-- for a commit, if a WRITE or COMMIT in it has to be durable;
+- for a commit, if it stands for something [durable](#what-a-reply-stands-for);
 - until the node knows that it still has the volume, if the request changed
   something (see [ownership](#when-the-store-does-not-answer)).
 
@@ -157,9 +157,11 @@ One function decides what becomes of it, `Unsettled::verdict` in
 close the connection. It looks only after the change was made, and again each time it
 said to wait. So a reply whose change was lost in a takeover or came after the last
 commit is never sent. If the commit fails for good, the operation that waited for it
-has the error, and what came after it in the compound is not in the reply. Only
-operations that change nothing run behind one that waits; the next change in the same
-compound begins once the one before it is durable.
+has the error, and what came after it in the compound is not in the reply. An open
+that this OPEN made is then taken back. Operations that change nothing run behind one
+that waits. So do changes of names and attributes behind each other, and they share
+one commit; if it fails, the first of them has the error. Any other change begins once
+the one before it is durable.
 
 Up to 4 threads for the whole process, the *settler*, keep these replies, each thread
 those of its share of the connections. A commit wakes them, and they never wait for a
@@ -172,6 +174,50 @@ meanwhile: a read or a change that needs the store or the lock of its volume, a
 compound that changes something after a synced WRITE, and requests in an NFSv4.1
 session.
 
+#### What a reply stands for
+
+| Reply without an error | What it says |
+|---|---|
+| CREATE, REMOVE, RENAME, LINK, SETATTR, OPEN with CREATE | The change is durable. An OPEN with CREATE that finds the file waits too, if anything in the volume is not durable yet (see below); else it costs no commit |
+| COMMIT, WRITE with `FILE_SYNC` or `DATA_SYNC` | The data is durable, and every earlier change of the volume too |
+| WRITE with `UNSTABLE` | The data is in memory, until a COMMIT |
+| Anything else | Nothing about durability |
+
+With `--metadata-sync off` the first row waits for nothing, and a crash takes back what
+was answered since the last commit.
+
+What the first row means for clients:
+
+- **Others see a change before it is durable**, as they see unsynced data in the page
+  cache of Linux. LOOKUP, READ, GETATTR and the errors `EXIST` and `NOENT` do not wait,
+  and a crash can take back what they showed. Waiting there would cost every reader a
+  commit next to a busy writer.
+- **What a client builds on that is safe.** A commit has everything that came before
+  it in its volume. So once a client has the reply to a change of its own, or to a
+  COMMIT, all that it saw in that volume before is durable too. Between two volumes
+  there is no such order.
+- **Nobody is held up**: no lock of the volume, a file or an open is held while a
+  reply waits.
+- **No reply, or an error, leaves it open** whether the change was made. An outage only
+  delays the reply. After `NFS4ERR_IO` from a broken disk the change is in memory and a
+  later commit may store it. When a volume is lost or a server stops, a change that is
+  not durable is not confirmed ([when](#when-the-store-does-not-answer)), and the client
+  sends it again.
+- **A change that is sent again after a crash may fail** although it was made: the next
+  owner has the files, but not the [replies](#server-churnfs-nfs) of the one before. REMOVE
+  and RENAME then get `NOENT`; CREATE, LINK and OPEN with `GUARDED` get `EXIST`. An
+  exclusive create succeeds, because its verifier is stored with the file in one commit.
+
+An OPEN with CREATE that finds the file cannot tell who made it or when. So it asks for
+a commit, and waits for it, whenever the volume has changes that are not durable, also
+those of other clients to other files. That commit has all unsynced data of the volume,
+up to 256 MiB by default. So `echo >> log` can be slow next to a client that writes a lot.
+
+The price is time. A client that makes one change after the other waits for a commit
+each time, but all clients share the commits
+([numbers](benchmark.md#files-made-with-durable-replies)). NFSv4.0 has each user of a
+client send OPENs one after the other, so one user's parallel programs do not share.
+
 ### Storage backends
 
 The trees are the same on both backends. What differs is where blocks go, how
@@ -183,18 +229,20 @@ space is allocated, and what makes a commit durable.
   into write-once segments of up to 2 MiB. The commit point is the next entry
   of the volume's manifest log, created only if it does not exist yet.
 
-A commit begins as soon as a client waits for one (`COMMIT`, a `FILE_SYNC` write).
-It lets others join for an eighth of the time that the last commit took, at least
-1 ms and at most 10 ms, and two commits begin at least 10 ms apart. After a commit that
-failed the next one waits up to 100 ms. Changes that nobody waits for are committed
+A commit begins as soon as a client [waits for one](#what-a-reply-stands-for). It lets
+others join for an eighth of the time that the last commit took, at least 1 ms and at
+most 10 ms, and two commits begin at least 10 ms apart. If nobody has joined after 1 ms,
+it begins at once: one client alone would only wait longer. After a commit that failed
+the next one waits up to 100 ms. Changes that nobody waits for are committed
 every 100 ms (`--txg-interval-ms`, which also is the limit of all these pauses). With no
 changes nothing is sent.
 
 A commit takes in every operation that ended before it was staged. On an object
 volume, requests go on while it is uploaded; what they change waits in memory
-for the next commit. So `COMMIT` and `FILE_SYNC` writes that arrive during an
-upload share the next one, and none is answered before a commit staged after it
-is stored. An upload that fails is repeated with the same content, and the
+for the next commit. So changes and `COMMIT`s that arrive during an upload share the
+next one, and none is answered before a commit staged after it is stored. A request
+that changed nothing waits only for the one under way
+(`Fs::ticket_for_state`). An upload that fails is repeated with the same content, and the
 changes made since stay behind it. On an image file, writes wait while a commit
 is written and synced. So there one client that writes with `FILE_SYNC` all the time
 slows the others down: nearly always a commit is under way.
@@ -321,7 +369,7 @@ deleted blocks come back only with the commits after the outage.
 |---|---|
 | Changes nothing (READ, GETATTR, LOOKUP, READDIR, ...) | Answered if what it needs is in memory. Else `NFS4ERR_DELAY` for its first operation, and the client sends it again. After a change in the same compound it waits instead, without [the lock](#reads-and-the-lock) |
 | WRITE with `FILE_SYNC` or `DATA_SYNC`, COMMIT | Waits until a commit has its data. The commit is repeated until it succeeds, with pauses of 0.1 to 5 s |
-| Another change (CREATE, RENAME, OPEN, ...) | Its reads wait, without [the lock](#reads-and-the-lock), so others go on. It is never left half done while the node owns the volume |
+| Another change (CREATE, RENAME, OPEN, ...) | Its reads wait, without [the lock](#reads-and-the-lock), so others go on. It is never left half done while the node owns the volume. The reply waits like that of a COMMIT |
 
 A wait has no time limit of its own. It ends without the change when
 
@@ -350,7 +398,8 @@ not freed.
 volume stops answering in time, outage or not (see
 [Who owns a volume](#who-owns-a-volume)). This is checked again before each reply:
 what was read is then not sent, and the reply to a change waits until the node
-knows. A WRITE or COMMIT that is stored is always confirmed.
+knows. A change that is stored is always confirmed, except an open or a lock, which is
+not part of a commit.
 
 **In a planned move** a change is in the last commit, or it is refused with
 `NFS4ERR_DELAY` and the client repeats it at the new owner. An open or a lock

@@ -264,6 +264,9 @@ impl Session {
                 // and would otherwise alias the new entry to its parent
                 // (Linux: mkdir fails with ELOOP).
                 self.move_fh(Fh::Live(new_ino));
+                if let Err(s) = self.sync_names() {
+                    return OpResult::err(OP_CREATE, s);
+                }
                 let mut w = Writer::new();
                 cinfo.encode(&mut w);
                 ca.attrset.encode(&mut w);
@@ -313,6 +316,9 @@ impl Session {
         });
         match result {
             Ok(cinfo) => {
+                if let Err(s) = self.sync_names() {
+                    return OpResult::err(OP_REMOVE, s);
+                }
                 let mut w = Writer::new();
                 cinfo.encode(&mut w);
                 OpResult::ok(OP_REMOVE, w.into_bytes())
@@ -404,6 +410,9 @@ impl Session {
         });
         match result {
             Ok((source, target)) => {
+                if let Err(s) = self.sync_names() {
+                    return OpResult::err(OP_RENAME, s);
+                }
                 let mut w = Writer::new();
                 source.encode(&mut w);
                 target.encode(&mut w);
@@ -447,6 +456,9 @@ impl Session {
         });
         match result {
             Ok(cinfo) => {
+                if let Err(s) = self.sync_names() {
+                    return OpResult::err(OP_LINK, s);
+                }
                 let mut w = Writer::new();
                 cinfo.encode(&mut w);
                 OpResult::ok(OP_LINK, w.into_bytes())

@@ -424,13 +424,13 @@ enum Done {
     Gone(String),
 }
 
-/// Send changes that ask to be durable, up to 24 at a time, until the server
+/// Send changes whose replies say that they are durable, up to 24 at a time, until the server
 /// is gone. Returns those that were confirmed.
 fn load(addr: SocketAddr, uuid: [u8; 16], file: u64, w: usize) -> Vec<Done> {
     let mut c = NfsClient::connect(&addr);
     let (mut sent, mut done) = (HashMap::new(), Vec::new());
     for n in 0u64.. {
-        let (mut ops, what) = match (n * 7 + w as u64) % 5 {
+        let (ops, what) = match (n * 7 + w as u64) % 5 {
             0 | 1 => {
                 let mut ops = at(&uuid, file);
                 ops.write(n * 8, FILE_SYNC4, &n.to_be_bytes());
@@ -457,10 +457,6 @@ fn load(addr: SocketAddr, uuid: [u8; 16], file: u64, w: usize) -> Vec<Done> {
                 (ops, Done::Gone(name))
             }
         };
-        if !matches!(what, Done::Written(_)) {
-            ops.putfh(&uuid, file);
-            ops.commit();
-        }
         let sending = std::panic::AssertUnwindSafe(|| c.send(b"load", 0, ops.finish()));
         // The server may be gone.
         let Ok(xid) = std::panic::catch_unwind(sending) else {
@@ -571,23 +567,38 @@ fn a_killed_server_loses_nothing_confirmed() {
     assert!(all > 200, "only {all} changes");
 }
 
-/// The volume moves while 20 writes wait for their commit. Each is refused or
-/// is with the next owner.
+/// The volume moves while 25 changes wait for their commit: 20 writes and new
+/// directories of one client, and 5 new files that another one opens. Each is
+/// refused or is with the next owner. The new owner may not know an open that
+/// waited, so the connection of that client may close instead.
 #[test]
 fn a_move_with_waiting_replies() {
     for (gate, early) in [(false, true), (true, true), (true, false)] {
         let r = Rig::new(1);
         r.slow(MS * 200);
-        let mut c = r.client();
+        let (mut c, mut opener) = (r.client(), r.client());
+        let id = establish_client(&mut opener, b"opener");
         let mut sent = HashMap::new();
-        let mut send = |from: u64, c: &mut NfsClient| {
+        let mut send = |from: u64, c: &mut NfsClient, opener: &mut NfsClient| {
             for i in from..from + 20 {
-                let call = r.write(0, i * 8, &(i + 1).to_be_bytes()).finish();
-                sent.insert(c.send(b"write", 0, call), i);
+                let ops = if i % 2 == 0 {
+                    r.write(0, i * 8, &(i + 1).to_be_bytes())
+                } else {
+                    let mut ops = r.at(ROOT_INO);
+                    ops.create_dir(format!("d{i}").as_bytes(), 0o755);
+                    ops
+                };
+                sent.insert(c.send(b"change", 0, ops.finish()), i);
+            }
+            for i in from..from + 5 {
+                let mut ops = r.at(ROOT_INO);
+                let name = format!("o{i}");
+                ops.open_create(id, b"owner", 3, name.as_bytes(), 0o644);
+                opener.send_with_xid(b"open", 0, ops.finish(), i as u32);
             }
         };
-        send(0, &mut c);
-        until("they wait", || r.waiting() == 20);
+        send(0, &mut c, &mut opener);
+        until("they wait", || r.waiting() == 25);
         let slot = r.srv.shared.slot();
         let last;
         {
@@ -596,7 +607,7 @@ fn a_move_with_waiting_replies() {
                 fs.commit().unwrap();
             }
             // These wait for the lock.
-            send(20, &mut c);
+            send(20, &mut c, &mut opener);
             if gate {
                 slot.close_gate();
             }
@@ -607,46 +618,74 @@ fn a_move_with_waiting_replies() {
             assert!(last.is_ok() || !early, "{last:?}");
             assert!(r.sink.handed_off());
         }
-        let mut replies = Vec::new();
-        for _ in 0..40 {
-            let Some((xid, status, _)) = c.receive_any() else {
-                break;
-            };
-            assert!([NFS4_OK, NFS4ERR_DELAY].contains(&status), "{status}");
-            if status == NFS4_OK {
-                replies.push(sent[&xid]);
+        let receive = |c: &mut NfsClient, n| {
+            let mut replies = Vec::new();
+            for _ in 0..n {
+                let Some((xid, status, _)) = c.receive_any() else {
+                    break;
+                };
+                assert!([NFS4_OK, NFS4ERR_DELAY].contains(&status), "{status}");
+                if status == NFS4_OK {
+                    replies.push(xid);
+                }
             }
-        }
+            replies
+        };
+        let (changed, opened) = (receive(&mut c, 40), receive(&mut opener, 10));
         let (fs, _) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
-        for i in &replies {
-            let data = fs.read(r.inos[0], i * 8, 8).unwrap();
-            assert_eq!(data, (i + 1).to_be_bytes(), "{gate} {early} {i}");
+        let has = |name: String| fs.lookup(ROOT_INO, name.as_bytes()).unwrap().is_some();
+        for xid in &changed {
+            let i = sent[xid];
+            let there = if i % 2 == 0 {
+                fs.read(r.inos[0], i * 8, 8).unwrap() == (i + 1).to_be_bytes()
+            } else {
+                has(format!("d{i}"))
+            };
+            assert!(there, "{gate} {early} {i}");
         }
-        let all = last.is_err() || replies.len() >= 20;
-        assert!(all, "{gate} {early} {}", replies.len());
+        for i in opened {
+            assert!(has(format!("o{i}")), "{gate} {early} open {i}");
+        }
+        let all = last.is_err() || changed.len() >= 20;
+        assert!(all, "{gate} {early} {}", changed.len());
     }
 }
 
 /// Another node takes the volume while changes wait for their commit. None is
-/// confirmed: a WRITE alone is refused, and a request that changed something
-/// before gets no reply.
+/// confirmed: a request with one change is refused, and one that changed
+/// something before gets no reply.
 #[test]
 fn a_lost_volume_confirms_nothing() {
     let r = Rig::new(1);
     r.slow(MS * 700);
-    let (mut one, mut two) = (r.client(), r.client());
-    one.send(b"write", 0, r.write(0, 0, b"data").finish());
-    let mut ops = r.at(ROOT_INO);
-    ops.create_dir(b"d", 0o755);
-    ops.putfh(&r.srv.uuid, r.inos[0]);
-    ops.commit();
-    two.send(b"mkdir", 0, ops.finish());
-    until("both wait", || r.waiting() == 2);
+    let id = establish_client(&mut r.client(), b"c");
+    let mut calls = [
+        r.write(0, 0, b"data"),
+        r.at(ROOT_INO),
+        r.at(ROOT_INO),
+        r.at(ROOT_INO),
+    ];
+    calls[1].create_dir(b"d", 0o755);
+    calls[2].open_create(id, b"owner", 3, b"new", 0o644);
+    calls[3].create_dir(b"d1", 0o755);
+    calls[3].putfh(&r.srv.uuid, ROOT_INO);
+    calls[3].create_dir(b"d2", 0o755);
+    let mut clients = calls.map(|ops| {
+        let mut c = r.client();
+        c.send(b"change", 0, ops.finish());
+        c
+    });
+    until("all wait", || r.waiting() == 4);
     let (other, _) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
-    let (_, status, replies) = one.receive_any().expect("closed");
-    assert_eq!((status, replies.len()), (NFS4ERR_DELAY, 1), "{replies:?}");
-    assert!(two.receive_any().is_none());
-    assert!(other.lookup(ROOT_INO, b"d").unwrap().is_none());
+    for c in &mut clients[..3] {
+        let (_, status, replies) = c.receive_any().expect("closed");
+        assert_eq!((status, replies.len()), (NFS4ERR_DELAY, 1), "{replies:?}");
+    }
+    assert!(clients[3].receive_any().is_none());
+    for name in ["d", "new", "d1", "d2"] {
+        let found = other.lookup(ROOT_INO, name.as_bytes()).unwrap();
+        assert!(found.is_none(), "{name}");
+    }
 }
 
 /// A broken store: the error is that of the change, and what came before it
@@ -720,11 +759,12 @@ fn a_closed_gate_does_not_confirm_a_change() {
     assert!(next.lookup(ROOT_INO, b"d").unwrap().is_none());
 }
 
-/// The node does not know whether it still has the volume. A change waits for
-/// that, and its connection serves other requests.
+/// The node does not know whether it still has the volume. A change that is not
+/// durable waits for that, and its connection serves other requests.
 #[test]
 fn a_change_waits_for_the_ownership() {
     let r = Rig::new(1);
+    r.srv.shared.set_metadata_sync(false);
     let mut c = r.client();
     let id = establish_client(&mut c, b"c");
     let mut ops = r.at(ROOT_INO);

@@ -4,11 +4,10 @@
 //! how to replay a seed; ack_check.rs of churnfs-object is the same check
 //! at the engine.
 //!
-//! Only COMMIT and FILE_SYNC WRITE acknowledge. In this server either
-//! covers everything the same client did before. A plain reply to CREATE,
-//! RENAME or REMOVE is not counted: the server does not make these durable
-//! before it answers yet (a later item of the federation plan, "durable
-//! metadata replies").
+//! Every reply without an error acknowledges, except the one to an UNSTABLE
+//! WRITE: OPEN with CREATE, SETATTR, RENAME, LINK, REMOVE, COMMIT and a
+//! FILE_SYNC WRITE. In this server each covers everything the same client did
+//! before.
 
 #[path = "../../churnfs-object/tests/ack_common/mod.rs"]
 mod ack_common;
@@ -22,9 +21,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use ack_common::{count, gc_policy, Ctx, Kind, Op, Owner, Rng, Store, World, WORKERS};
+use ack_common::{count, gc_policy, Ctx, Kind, Op, Owner, Rng, State, Store, World, WORKERS};
 use churnfs_core::engine::FaultPoint;
-use churnfs_nfs::nfs4::{FILE_SYNC4, NFS4ERR_IO, NFS4_OK, UNSTABLE4};
+use churnfs_nfs::nfs4::{
+    FATTR4_SIZE, FILE_SYNC4, NFS4ERR_IO, NFS4_OK, OPEN4_CREATE, UNCHECKED4, UNSTABLE4,
+};
 use churnfs_object::{BucketOp, Fault, FaultBucket};
 use common::{establish_client, NfsClient, Ops, Reply, TestServer};
 
@@ -36,7 +37,7 @@ const SERVER: Kind = Kind {
     name: "server",
     test: "-p churnfs-nfs --test p75_ack_check ack_check_server",
     run: server_scenario,
-    min_acks: 15,
+    min_acks: 30,
 };
 
 /// What the clients of one server share.
@@ -270,8 +271,8 @@ impl<'a> Client<'a> {
         self.life.world.track(self.dir).applied()
     }
 
-    /// Handle the answer to a COMMIT or FILE_SYNC WRITE that covers state
-    /// `k`. Returns false if this client must stop.
+    /// Handle an answer that acknowledges state `k` if it is no error.
+    /// Returns false if this client must stop.
     fn settle(&mut self, k: u64, status: u32) -> bool {
         let life = self.life;
         if status == NFS4_OK {
@@ -294,48 +295,71 @@ impl<'a> Client<'a> {
 
     /// Change the directory. Returns false if this client must stop.
     fn change(&mut self) -> bool {
+        let last = self.life.world.track(self.dir).last().clone();
+        match Op::draw(&mut self.rng, &last) {
+            // Now and then a LINK and a REMOVE instead.
+            Op::Rename(a, b) if !last.contains_key(&b) && self.rng.one_in(2) => {
+                let link = Change::Link(a.clone(), b);
+                self.make(link) && self.make(Change::One(Op::Unlink(a)))
+            }
+            // By a SETATTR, or by an OPEN.
+            Op::Truncate(n, _) if self.rng.one_in(2) => self.make(Change::One(Op::Truncate(n, 0))),
+            op => self.make(Change::One(op)),
+        }
+    }
+
+    fn make(&mut self, change: Change) -> bool {
         let life = self.life;
         let dir = life.world.dirs[self.dir];
         // The new state is possible as soon as the request is sent.
-        let (op, k) = {
+        let k = {
             let mut track = life.world.track(self.dir);
-            let op = loop {
-                let op = Op::draw(&mut self.rng, track.last());
-                if !matches!(op, Op::Truncate(..)) {
-                    break op;
-                }
-            };
-            let next = op.apply(track.last());
+            let next = change.apply(track.last());
             track.push(next);
-            (op, track.applied())
+            track.applied()
         };
         life.ctx
-            .event(life.n, &self.who, format!("state {k}: {op}"));
+            .event(life.n, &self.who, format!("state {k}: {change}"));
         let mut ops = Ops::new();
-        let mut sync = false;
-        match &op {
-            Op::Create(n) => {
+        let mut acknowledges = true;
+        match &change {
+            Change::One(Op::Create(n)) => {
                 ops.putfh(&life.uuid, dir);
                 ops.open_create(self.id, b"owner", 3, n.as_bytes(), 0o644);
-                ops.getfh();
             }
-            Op::Write(n, off, data) => {
-                sync = self.rng.one_in(3);
+            Change::One(Op::Write(n, off, data)) => {
+                acknowledges = self.rng.one_in(3);
+                let stable = if acknowledges { FILE_SYNC4 } else { UNSTABLE4 };
                 ops.putfh(&life.uuid, self.inos[n]);
-                ops.write(*off, if sync { FILE_SYNC4 } else { UNSTABLE4 }, data);
+                ops.write(*off, stable, data);
             }
-            Op::Rename(a, b) => {
+            Change::One(Op::Truncate(n, 0)) => {
+                let size = [(FATTR4_SIZE, common::av_u64(0))];
+                let (create, how) = (OPEN4_CREATE, UNCHECKED4);
+                ops.putfh(&life.uuid, dir);
+                ops.open(self.id, b"owner", 3, create, how, &size, 0, n.as_bytes());
+            }
+            Change::One(Op::Truncate(n, size)) => {
+                ops.putfh(&life.uuid, self.inos[n]);
+                ops.setattr(&[(FATTR4_SIZE, common::av_u64(*size))]);
+            }
+            Change::One(Op::Rename(a, b)) => {
                 ops.putfh(&life.uuid, dir);
                 ops.savefh();
                 ops.rename(a.as_bytes(), b.as_bytes());
             }
-            Op::Unlink(n) => {
+            Change::One(Op::Unlink(n)) => {
                 ops.putfh(&life.uuid, dir);
                 ops.remove(n.as_bytes());
             }
-            Op::Truncate(..) => unreachable!(),
+            Change::Link(a, b) => {
+                ops.putfh(&life.uuid, self.inos[a]);
+                ops.savefh();
+                ops.putfh(&life.uuid, dir);
+                ops.link(b.as_bytes());
+            }
         }
-        let Some((status, replies)) = self.nfs.try_call(b"change", ops) else {
+        let Some((status, _)) = self.nfs.try_call(b"change", ops) else {
             // The new owner may not have the change.
             if !life.replaced.load(SeqCst) {
                 life.ctx.fail(life.n, &self.who, "connection closed");
@@ -344,35 +368,83 @@ impl<'a> Client<'a> {
             return false;
         };
         life.ops.fetch_add(1, SeqCst);
-        if sync {
-            return self.settle(k, status);
-        }
-        if status != NFS4_OK {
+        if acknowledges {
+            if !self.settle(k, status) {
+                return false;
+            }
+        } else if status != NFS4_OK {
             if life.replaced.load(SeqCst) {
                 count(&life.ctx.counters.fenced);
             } else {
-                let what = format!("{op}: status {status}");
+                let what = format!("{change}: status {status}");
                 life.ctx.fail(life.n, &self.who, what);
             }
             return false;
         }
-        match op {
-            Op::Create(n) => {
+        // The change was made, also if it was not acknowledged.
+        match change {
+            Change::One(Op::Create(n)) => {
+                // An error does not say which file it is.
+                let mut ops = Ops::new();
+                ops.putfh(&life.uuid, dir);
+                ops.lookup(n.as_bytes());
+                ops.getfh();
+                let found = self.nfs.try_call(b"lookup", ops);
+                let Some((NFS4_OK, replies)) = found else {
+                    if !life.replaced.load(SeqCst) {
+                        life.ctx
+                            .fail(life.n, &self.who, "the new file is not there");
+                    }
+                    count(&life.ctx.counters.fenced);
+                    return false;
+                };
                 let Some(Reply::Fh(fh)) = replies.last() else {
                     panic!("no file handle: {replies:?}");
                 };
                 self.inos.insert(n, fh.inode);
             }
-            Op::Rename(a, b) => {
+            Change::One(Op::Rename(a, b)) => {
                 let ino = self.inos.remove(&a).unwrap();
                 self.inos.insert(b, ino);
             }
-            Op::Unlink(n) => {
+            Change::One(Op::Unlink(n)) => {
                 self.inos.remove(&n);
             }
-            _ => {}
+            Change::Link(a, b) => {
+                self.inos.insert(b, self.inos[&a]);
+            }
+            Change::One(Op::Write(..) | Op::Truncate(..)) => {}
         }
         true
+    }
+}
+
+/// What a client does with one request.
+enum Change {
+    One(Op),
+    /// Followed by the removal of the first name.
+    Link(String, String),
+}
+
+impl Change {
+    fn apply(&self, s: &State) -> State {
+        match self {
+            Change::One(op) => op.apply(s),
+            Change::Link(a, b) => {
+                let mut s = s.clone();
+                s.insert(b.clone(), s[a].clone());
+                s
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Change::One(op) => op.fmt(f),
+            Change::Link(a, b) => write!(f, "link {a} to {b}"),
+        }
     }
 }
 

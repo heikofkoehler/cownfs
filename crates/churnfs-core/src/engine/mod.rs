@@ -697,6 +697,9 @@ pub struct Fs {
     /// Counts changes to the state outside the trees (allocator, quota
     /// usage, xattrs). See [`Fs::change`].
     changes: u64,
+    /// `change_count` when the newest commit was staged, or at the open.
+    /// Written with the inflight lock held. See [`Fs::ticket_for_state`].
+    staged_changes: std::sync::atomic::AtomicU64,
     /// Set once the change in progress has counted its space: `change_count`
     /// at that time. See [`Fs::check_space`].
     counted: Option<u64>,
@@ -910,6 +913,7 @@ impl Fs {
         fs.sb.bitmap_delta_gen = 1;
         fs.sb.bitmap_base_area = 0;
         fs.commit_to_slots()?;
+        fs.all_is_staged();
         Ok(fs)
     }
 
@@ -969,6 +973,7 @@ impl Fs {
             snaps_change,
             foreign_flags: std::sync::atomic::AtomicBool::new(false),
             changes: 0,
+            staged_changes: std::sync::atomic::AtomicU64::new(0),
             counted: None,
             failed: None,
             on_failed: None,
@@ -1194,6 +1199,7 @@ impl Fs {
             }
         };
         // S3: xattrs load lazily on first access (ensure_xattrs).
+        fs.all_is_staged();
         Ok(fs)
     }
 
@@ -1479,6 +1485,7 @@ impl Fs {
         } else {
             fs.next_change()
         };
+        fs.all_is_staged();
         Ok(fs)
     }
 

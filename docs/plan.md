@@ -47,7 +47,7 @@ format.
 | 6 | merged | M3, M4 | 3.17 Segment table 2 of 3; 3.20 Clean stop; 4.1 Unknown operations; 4.3 pynfs and pjdfstest baselines |
 | 7 | merged | M3, M4 | 3.18 Segment table 3 of 3; 3.21 Reads without the lock; 3.23 Shared reply cache; 3.24 Commit when a client waits; 4.18 RENAME and OPEN that destroy data |
 | 8 | merged | M3, M4 | 3.22 Changes without store reads under the lock; 3.25 Waiting request frees its connection; 3.26 One lease per node, takeover checks; 4.2 Stale client IDs |
-| 9 | **next** | M3, M5 | 3.27 Durable metadata; 5.1 Snapshots 1 of 3 **F**; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
+| 9 | **next** | M3, M5 | 3.27 Durable metadata (done); 5.1 Snapshots 1 of 3 **F**; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
 | 10 | open | M3, M4, M5; **gate of M3** | 3.28 M3 measurement; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3 **F**; 5.5 Compaction from the live map |
 | 11 | open | M4, M5 | 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; 5.23 Remove etcd; V4.2 Missing segment is an error |
 | 12 | open | M4, M5 | 4.7 Lock operations; 4.19 No thread, timer or loop per volume; 5.7 Directory records; 5.16 Server image and systemd |
@@ -218,7 +218,8 @@ key is written twice. The acknowledged-change check covers create, open with
 create, remove, rename, link and setattr, and loses nothing over 20 consecutive
 seeds with kills and takeovers. A two-minute outage causes no application
 error, no lost lock and nothing applied twice. Unpacking 80,000 small files
-completes and is measured. Requests per node and round are the same for 3 and
+by 64 parallel clients completes and is measured; one client alone would need about
+11 hours since 3.27, so it unpacks fewer ([3.28](plan-items.md#328-m3-measurement-on-rustfs-s)). Requests per node and round are the same for 3 and
 1,000 volumes in the cluster, for 1 and 100 volumes owned, and for 3 and 50
 nodes, apart from the controller's one request per node. With 500,000 live segments a
 one-file commit uploads under 200 KB. Open needs the same number of requests at
