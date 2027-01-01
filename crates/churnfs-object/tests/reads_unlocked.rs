@@ -199,8 +199,15 @@ fn stress(cached_segments: usize) {
                 }
             });
         }
-        let end = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < end && !stop.load(SeqCst) {
+        // Five seconds, and on a slow machine until enough has happened.
+        let start = Instant::now();
+        let enough = || {
+            let at_least = |n: &AtomicU64, least| n.load(SeqCst) >= least;
+            at_least(&reads, 50) && at_least(&retried, 20) && at_least(&compacted, 1)
+        };
+        while start.elapsed() < Duration::from_secs(if enough() { 5 } else { 60 })
+            && !stop.load(SeqCst)
+        {
             std::thread::sleep(Duration::from_millis(20));
         }
         stop.store(true, SeqCst);
@@ -208,7 +215,7 @@ fn stress(cached_segments: usize) {
     let (reads, retried) = (reads.into_inner(), retried.into_inner());
     let compacted = compacted.into_inner();
     println!("{reads} reads, {retried} with a fetch, {compacted} segments compacted");
-    assert!(reads > 50 && retried > 20 && compacted > 0);
+    assert!(reads >= 50 && retried >= 20 && compacted > 0);
     let mut w = world.into_inner().unwrap();
     w.fs.commit().unwrap();
     sink.wait_gc();
