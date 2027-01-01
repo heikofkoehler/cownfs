@@ -178,9 +178,15 @@ each volume reads only its own. Volumes without such records cost nothing.
 and a volume that lacks only its last ones shows no gap. With the new ID, every volume that
 has the mark of the old one counts as one that may have lost changes (section 5), also if
 it is opened a week later. What can be read is still replayed in this run, each volume up
-to its first gap. Once every volume in the index has stored its replay, the segments from
-before the new ID are wiped and the directory is synced. Until then a further start finds
-the damage again and reports it again, which is safe.
+to its first gap.
+
+The file `id` keeps the earlier IDs, and is synced with them before the new one is used. As
+long as it has any, a further start treats the log as damaged, whatever it finds, and
+replays by all of these IDs. Once no volume needs a record from before the new ID (its
+replay is stored, or its records were moved to a `tail-…` file or dropped), the old segments
+are deleted, lowest first, the directory is synced, and then `id` is written with the new ID
+alone. A volume whose replay was refused does not hold this up: its records are moved as
+well.
 
 **Limits and failures:**
 
@@ -307,9 +313,9 @@ The step for inodes is the same after a restart on the same node. Replay uses th
 in the records; new files start above the skip.
 
 **Locks.** Whoever holds a lock believes that what it wrote is there. After a takeover that
-may have lost changes, the new owner refuses to give locks back (`NFS4ERR_NO_GRACE`). So
-does every owner after it, until one of them has completed a grace period. Linux
-then fails reads and writes under such a lock with an error (from memory, to be tested in
+may have lost changes, the new owner refuses to give locks back (`NFS4ERR_NO_GRACE`;
+open: [decision 23](plan.md#owner-decisions)). So does every owner after it, until one of
+them has completed a grace period. Linux then fails reads and writes under such a lock with an error (from memory, to be tested in
 4.11). Opens are given back, because refusing them does not stop a client: it opens the
 file again by name.
 
@@ -344,7 +350,8 @@ before had a mark and this owner has no sound log with that ID: it is the log of
 node, there is none here, or it was damaged or old (section 3). If an operator accepts a
 difference (rule 6), the next commit has the section. It says when, from which node, and up
 to which time changes were kept. Its word `open` is cleared by one commit when the
-first complete grace period has ended, also if nothing else has changed. Until then locks
+first complete grace period has ended, also if nothing else has changed. A release or a
+move after that moment clears it in its own commit. Until then locks
 are refused, and another loss keeps the earlier time. The section stays until the next loss or until an operator clears it. The admin port
 shows it, a metric counts it. It says "may have lost": only the old log knows whether there
 was more.
@@ -355,7 +362,7 @@ was more.
 |---|---|
 | fsync, names, attributes | No, at `local` |
 | Snapshot, checkpoint | **Yes.** The answer means that the snapshot and everything confirmed before it are in the bucket |
-| Name of a fork | No, at `local` (V4.13). Until it has a record it is a barrier. A name that a takeover loses was never used |
+| Name of a fork | No, at `local` (V4.13). Until it has a record it is a barrier. A name that a takeover loses was never used. Removing one needs the decision object in the bucket first, then a record of its own in the log |
 | First use of a fork | **Yes**, its name must be in the bucket: another node opens it and sees the bucket only. If the name is not there yet, the owner commits. The first change in the fork waits for the mark |
 | Rollback | **Yes**, one commit; the gate is closed until it is stored |
 | Planned move, a volume that follows its host | **Yes**: the last commit, without the mark |

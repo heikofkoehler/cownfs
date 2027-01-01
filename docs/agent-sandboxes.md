@@ -18,7 +18,7 @@ time on this page has been measured for this use.
 | Workspace | A fork of that snapshot: a volume of its own that shares unchanged data |
 | Checkpoint | A snapshot of the workspace: `mkdir .snapshots/<name>` |
 | Fork | A fork of a checkpoint: `mkdir .branches/<checkpoint>/<name>` |
-| Go back | Roll the volume back to a checkpoint (V3.6) |
+| Go back | Fork an older checkpoint, which an agent can do itself; or the operator rolls the volume back (V3.6), with its processes stopped |
 | Clean up | The volume expires (V4.12) |
 
 Take checkpoints as snapshots, and make a fork only where two agents go on separately. A
@@ -70,8 +70,8 @@ so about its own checkpoint or fork. Names have at most 64 bytes, and must not b
 like those of a schedule (`daily-`). `rmdir` removes a checkpoint that was made with `mkdir`.
 
 Checkpoints keep deleted data, and it counts towards the size of the volume. A full
-workspace gets space again only when old checkpoints go, so give them an expiry
-(V4.12).
+workspace gets space again only when old checkpoints go, so set an expiry for them on the
+volume (V4.12), or remove them with `rmdir`.
 
 If a later checkpoint has a fork, also one that was never used, the volume cannot be rolled
 back. Fork the older checkpoint instead; this always works.
@@ -87,8 +87,8 @@ mkdir .branches/before-test/agent-1 .branches/before-test/agent-2
 
 Each name is a writable volume that starts with the files of the checkpoint. More names can
 follow at any time. `.branches/<checkpoint>` is there for every checkpoint. `mkdir` only
-records the name; the volume is made when a program first opens the directory, on a server
-near the host that does. Listing the names makes nothing.
+records the name; the volume is made when a program first opens the directory, on one of the
+home nodes of the host that does. Listing the names makes nothing.
 
 - **A name that was never used can be lost** if its server fails in the first seconds, at the
   level `local`. Make it again; there was nothing in it. A fork that was used keeps its name.
@@ -96,8 +96,8 @@ near the host that does. Listing the names makes nothing.
 - Another host that has looked for a name before may not see it for up to a minute.
 - One host makes names one after the other. At `s3` 1,000 take about 45 seconds (estimate). The
   call of V4.11 makes them at once.
-- A checkpoint with forks cannot be deleted. What happens to a workspace with forks that is
-  removed is [not decided](plan.md#owner-decisions) (13).
+- A checkpoint with forks cannot be deleted, and neither can a workspace with forks. Remove the
+  forks first, or make them independent (V4.9). They never go because their parent does.
 - A fork is a mount of its own. Before you give it to another sandbox with a bind mount, open it
   once on the host: `ls .branches/before-test/agent-1/`.
 - Names have at most 64 bytes, files up to 255.

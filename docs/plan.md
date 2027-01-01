@@ -78,6 +78,10 @@ design and the mark of the local log) come before it, and so does the work they 
 on. In wave 23 V4.13 merges before 5.19. The junction table is the one exception: the trial uses it, and V5.6 moves its few
 lines into the new namespace later.
 
+If V4.7 or V4.13 is late, the freeze need not wait for them: the record of V4.13 is only in
+the local log, which is empty after the clean stop that an upgrade needs. The gate of M5
+does wait.
+
 The gate of M3 moved from wave 10 to 14 (2027-01-01), behind the local log: it measures
 small files, and would otherwise judge a default that is replaced right after it. Item
 3.38 follows in wave 15, since it matters only once a node serves several volumes.
@@ -123,9 +127,10 @@ Decisions 1 and 3-9 therefore follow the recommendations; the owner can change
 any of them. On 2026-12-30 the owner chose RustFS in place of AWS for all tests,
 so decision 2 no longer blocks anything, and asked for scalability first, which
 settles decision 9. The owner answered decisions 10 to 14, which come from the
-volume scale design, on the same day, decision 16 on 2026-12-31, and decisions 17
-to 21 on 2027-01-01. Two questions are open for him: decision 22, and a change of
-decision 13.
+volume scale design, on the same day, decision 16 on 2026-12-31, and on 2027-01-01
+decisions 17 to 21 and 24 and a new answer to 13. Two questions are open for him:
+decision 23, needed before wave 13 (4.10), and decision 22, before wave 23 (V4.13).
+Until he answers, the items follow the recommendation.
 
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
@@ -141,7 +146,7 @@ decision 13.
 | 10 | Do the format steps of the volume scale design land before the format freeze? | **Yes** (owner, 2026-12-30). The trial starts later, and its data never needs a migration for them | M5 |
 | 11 | Is the namespace made of volumes, or a separate table? | **Volumes** (owner, 2026-12-30). A junction is a directory entry; V5.2 stores it | M5 |
 | 12 | May a snapshot schedule skip closed volumes and catch up when they open? | Yes. The contents are the same, only the time of creation differs | M5 |
-| 13 | What happens on deleting a volume that has branches? | It is hidden, and its space stays in use until the last branch is gone or detached. **Open, for the owner:** we recommend to refuse instead, and to say how many branches there are. Since decision 21 forks live under the path of their volume, and would lose it | M5 |
+| 13 | What happens on deleting a volume that has branches? | **It is refused, and the answer says how many there are** (owner, 2027-01-01): "I'm fine with rejecting the delete of the parent. That way we can keep the name." No fork is ever deleted because its parent is: "A deleted parent doesn't delete branches." Before, such a volume was to be hidden. How: [design](volume-scale-design.md#removing-forks-snapshots-and-volumes) | M5 |
 | 14 | Up to one second between commits when no client waits? | Yes. It lowers the cost of a volume under constant writing by a factor of ten. At `local` it is also about what a failover loses | M4 |
 | 15 | Is a separate volume split needed? | **No** (owner, 2026-12-30). Volumes are divided with branches | M7 |
 | 16 | May the logs still live in etcd? | **No** (owner, 2026-12-31). Both S3 and RustFS support logs in the bucket. etcd is removed completely before the format freeze, without a transition (5.23) | M5 |
@@ -152,7 +157,7 @@ decision 13.
 | 21 | How does an agent make checkpoints and forks? | **With mkdir in the volume, without admin access** (owner, 2027-01-01). `mkdir .snapshots/<snapshot>` is answered once the checkpoint is in the bucket. `mkdir .branches/<snapshot>/<name>` records the name of a fork, with the durability of the volume. The fork becomes a volume of its own when it is first used, and from then on its name is safe in the bucket. Names, not numbers, so that it is clear which subagent has which fork. Several mkdirs are not all or nothing. A checkpoint with forks cannot be deleted. How: [design](volume-scale-design.md#checkpoints-and-forks-through-the-mount) | M5 |
 | 22 | Are forks with mkdir possible before an operator allows them? | **Open, for the owner.** Recommended: yes, with built-in limits for each volume: 100 checkpoints and 100 forks, 10 for each of these forks, and none below. Otherwise mkdir fails for every agent until an operator acts. A name costs next to nothing until it is used | M5 |
 | 23 | After a takeover that may have lost changes, does a program get its file locks back? | **Open, for the owner.** Recommended: no. Such a program, for example a database, then gets an error and must be restarted, instead of writing on top of older data (4.10) | M4 |
-| 24 | At which level does the server image run without a directory for the log? | **Open, for the owner.** Recommended: `s3`, because a container cannot tell whether its directory lasts (5.16, 3.37) | M5 |
+| 24 | At which level does the server image run without a directory for the log? | **At `s3`, until it is given one** (owner, 2027-01-01: "Yes, use S3"). A container cannot tell whether its directory lasts. The example deployment gives one (5.16, 3.37) | M3, M5 |
 
 ## Milestones in detail
 
@@ -399,7 +404,7 @@ V2.7 and 4.17 measure them.
 | Target | In memory | RustFS and Colima |
 |---|---|---|
 | Creating a snapshot: same bytes and requests at 1,000 and 10 million extents | large-volume store | time on the filled volume |
-| First use of a fork: at most 12 requests one after the other for the first fork of a parent on a node, 5 for the next ones, equal at 1 GiB and 1 TiB | large-volume store | 100 forks of a mounted 50 GB volume, each under 1 s with 20 ms of added delay |
+| First use of a fork: at most 12 requests one after the other for the first fork of a parent on a node, 5 for the next ones (up to 1,000 names, parent unchanged; one more with an expiry, and for each further or changed level of its snapshot tree), equal at 1 GiB and 1 TiB | large-volume store | 100 forks of a mounted 50 GB volume, each under 1 s with 20 ms of added delay |
 | 1 million volumes on 50 nodes, 250,000 open: requests per node as with 1,000 volumes | simulator | 1 million real volumes, branched from one image |
 | 1 billion names: a path is found with at most 2 more requests than with 1 million | generated store | no |
 
@@ -540,7 +545,7 @@ Known and open, but in no item and no wave. Most of it was left over by
 
 ## What only the owner can do
 
-Answering decision 22 and the question in decision 13, starting real data in M5, publishing an image to a registry, the runbook
+Answering decisions 22 and 23, starting real data in M5, publishing an image to a registry, the runbook
 exercise by another person, keeping the Mac awake for the 72-hour soak, and any
 AWS run.
 

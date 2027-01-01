@@ -649,30 +649,51 @@ A fork becomes real when somebody first opens it. A home node H of the host that
 The path that leads the client there names the fork U, its parent P and the key of the entry. An
 entry counts only if it has the uuid U, since slots are used again.
 
-1. U has a log: open it like any volume, and skip the rest.
+1. U has a log: open it like any volume, and skip the rest. If its newest manifest is number 1,
+   first read P's newest manifest: without the entry, answer "no such file".
 2. Look for the entry in what H remembers of P, then in P's newest manifest in the bucket. H
    never takes the word of P's owner for it. If the entry is not there, H asks P's owner, which
-   commits if it has one, and reads again. "No such file" is the answer only if P has an owner
-   that says so. Until then the client waits: the name may be in the log of a node that comes
-   back.
-3. Create the **decision object** `vol/P/forks/<key>-<U>` with the content `used`. If it is
-   there with `used`, go on. If it says `dropped`, the name is being removed: tell P's owner to
-   finish that, and answer "no such file".
-4. Read P's newest manifest again. Without the entry, answer "no such file".
-5. Create manifest 1 of U: the roots of the snapshot, the lineage with the key of the entry, an
-   empty list of snapshots, next block number `B0`, settings, and H's session.
+   commits if it has one, and reads again. If P was released, its newest manifest is the last
+   word. If nobody has P open, or its owner is dead, H has P opened like any volume that is asked
+   for (4.16), and the new owner answers. Until then the client waits. A name that was only in the
+   log of a dead node is then lost, and the answer is "no such file".
+3. If the entry has an expiry, write the due marker of U (V4.12) and wait for it. Then create the
+   **decision object** `vol/P/forks/<key>-<U>` with the content `used`. If it is there with
+   `used`, go on. If it says `dropped`, the name is being removed: tell P's owner to finish that,
+   and answer "no such file".
+4. Create manifest 1 of U: the roots of the snapshot, the lineage with the key of the entry, an
+   empty list of snapshots, next block number `B0`, settings, and H's session. If there is one
+   already, begin again at step 1.
+5. When step 4 has its answer, do two things side by side: list U's log, and read P's newest
+   manifest again. If the log has anything but H's manifest 1, begin again at step 1. If the entry
+   is gone, serve nothing and answer "no such file".
 6. Serve. From here on U is a volume like any other.
 
-Steps 3 and 5 are conditional creates, so of two nodes one wins each. Steps 2 and 4 each need one
-read for all forks of P that wait at that moment.
+Steps 3 and 4 are conditional creates, so of two nodes one wins each. Forks of P that wait at the
+same moment share the reads of P in steps 2 and 5. But a read counts for step 5 of a fork only if
+it began after that fork's step 4 had its answer. One that was under way, or the copy that the
+process keeps (V4.4), does not count.
 
 | Case | Requests, one after the other | Est. at 20 to 50 ms each |
 |---|---|---|
-| First fork of P on a node | 1 to look for U's log, 5 for P's manifest and the entry, 1 decision, 2 to read P again, 1 manifest, 2 for the roots = 12 | 0.25 to 0.6 s |
-| The next ones there | 1, 1 decision, 2, 1 manifest = 5 | 0.1 to 0.25 s |
+| First fork of P on a node | 1 to look for U's log, 5 for P's manifest and the entry, 1 decision, 1 manifest, 2 to read P again, 2 for the roots = 12 | 0.25 to 0.6 s |
+| The next ones there | 1, 1 decision, 1 manifest, 2 = 5 | 0.1 to 0.25 s |
+| The entry has an expiry | + 1 | + 0.02 to 0.05 s |
 | The entry is not in the bucket yet | + 3, one commit of P for all that wait | + 0.06 to 0.15 s |
 
-The size of the volume plays no part.
+The size of the volume plays no part. The number of names does: the 5 requests for the entry are
+for up to three levels of the snapshot tree (several thousand names), and a million names have two
+levels more. If P has committed since H last read it, each level that changed on the way to the
+entry costs one more read in step 5. All first uses that wait share the upper levels.
+
+**Why step 5 lists the log.** A living fork trims its log, and after ten minutes number 1 is free
+again. So a node that stalled before step 4 can create a second manifest 1, and the create does not
+show it. The listing does. It needs no clock, and since it runs beside the read of P, no more time.
+
+| Other way | Why not |
+|---|---|
+| Look at the clock, and list only after more than half of the ten minutes | One request less, but correct only if nobody changes that time |
+| The decision object names the node that may create manifest 1 | The next node must take it over with a conditional replace, and H must read it after step 4. That is as many requests, and a second rule |
 
 ### Removing forks, snapshots and volumes
 
@@ -681,25 +702,33 @@ The size of the volume plays no part.
 1. Create the decision object with `dropped`. If the outcome is unknown, the entry stays and the
    create is repeated.
 2. It was created: U can never become real. Drop the entry.
-3. It says `used`: remove U as a volume, which begins with a "deleted" manifest in U's log, number
-   1 if it has none. Then drop the entry.
+3. It says `used`: remove U as a volume. First a due marker for U (V2.6), then a "deleted"
+   manifest as the newest one in U's log. If the log was empty, that is number 1, and the log is
+   listed again afterwards, as in step 5 of the first use: if it has anything else, go on with that.
+   Once no reader pin of U is left, its segments go, and then the entry.
 4. Once a manifest of P without the entry is in the bucket, delete the decision object. At level
-   `local` the record in the log is not enough for that. The last manifest of U goes a day later
-   still.
+   `local` the record in the log is not enough for that. What is left of U's log goes a day after
+   that manifest, never before, the lowest number first. The marker of U leads there.
 
 What can go wrong:
 
 | Case | Result |
 |---|---|
 | A name is lost in a failover at level `local` | It was never in the bucket, so nobody can have used it, and no volume with its uuid exists |
-| H sleeps before step 3 of the first use, and the name is removed meanwhile | H finds `dropped`, or creates the object and finds no entry in step 4 |
-| H sleeps after step 4 | The object says `used`, so the remover goes through U's log, and one manifest 1 wins |
-| H sleeps there for days, until U's log is gone too | Its create succeeds, but its session has ended and it serves nothing. **Whoever opens a fork whose newest manifest is number 1 first looks for the entry**, and refuses if it is gone |
+| H sleeps before step 3 of the first use, and the name is removed meanwhile | H finds `dropped`, or creates the object and manifest 1 and finds no entry in step 5 |
+| H sleeps before step 4, or the remover after it found U's log empty. Meanwhile another node makes U, and U trims its log | The late manifest 1 is stored, but the listing shows newer ones. H begins again at step 1, and the remover goes on with the log that it found |
+| H sleeps before step 4 until U is removed and its log is gone | The entry went a day before the log, so step 5 finds none |
+| H dies between steps 4 and 5 | **Whoever opens a fork whose newest manifest is number 1 first looks for the entry**, and refuses if it is gone, or if P is gone |
+| A manifest 1 that came too late stays behind | In a living fork the next trimming takes it away. Until then `churnfs-fsck` reports it as a leftover, not as a gap |
+| H dies after step 3 | The object says `used`, and U has no log. The next use goes on. If nobody comes, the due marker leads there, or `rmdir` |
 | The remover has lost P without knowing it | `dropped` is there and the entry too. The next use tells P's present owner, which drops the entry |
 | A crash between two steps | The next use, or the next try to remove, goes on with what it finds |
 
-The search for orphans (4.19) also lists `vol/P/forks/` and deletes what has no entry. Volumes that
-have manifest 1 only and no entry are found by the audit (7.2).
+The search for orphans (4.19) also covers `vol/P/forks/`. It lists first, **then** reads P's newest
+manifest from the bucket, and deletes only what has no entry in that one. What the owner remembers
+does not count, since it may have lost P. This is enough: an entry is in the bucket before its
+object is made, and a uuid never comes back. Volumes that have manifest 1 only and no entry are
+found by the audit (7.2).
 
 **Why an object of its own decides.** The obvious choice is manifest 1 of U: a remover creates it
 with the content "abandoned", and one wins.
@@ -717,19 +746,27 @@ the one object that a node writes below another volume. Only P's owner deletes i
 **Removing a snapshot** is refused while it has entries. Otherwise it is committed as *closing*, is
 no longer visible, takes no new names, and its space follows in steps (5.2).
 
-**Removing a volume** commits a "deleted" manifest. Its segments go once no reader pin is left, the
-last manifest a day later, and then its entry in its parent. Its junction goes first, if it has one.
+**Removing a volume.** One with forks is refused, and the answer says how many there are
+([decision 13](plan.md#owner-decisions)). So it keeps its name, and its forks keep their path. No
+fork is ever deleted because its parent is. Who wants the parent gone removes its forks first, or
+detaches them. The rest follows from that and is our judgement:
 
-**A volume with forks** is hidden by decision 13: it leaves the namespace, its segments and entries
-stay until the last fork is gone, and a marker under `cluster/due/` triggers the rest. That decision
-is older than forks that live under the path of their parent. Hidden, they could be reached only by
-hosts that have them mounted, or by a name of their own in the namespace. So we recommend to refuse
-instead. This is open ([decision 13](plan.md#owner-decisions)).
+- A volume with forks does not expire before they are gone.
+- The same holds for a fork with forks of its own, by `rmdir`, by an admin call and by expiry.
+- A name that was never used counts as a fork, until it is removed or expires.
+
+Without forks, the owner commits the *closing* mark, in one step with the look at its entries,
+also those that are only in the log. From then on it takes no new names. Then a due marker, and the
+junction goes, if it has one. Then comes the "deleted" manifest. The segments go once no reader pin
+is left, then the entry in its parent, and the last manifest a day after the parent's manifest
+without the entry is in the bucket.
 
 **Making a branch independent** ("detach") copies every inherited segment that the branch or one of
 its snapshots still uses under its own prefix, in the background, at the same block numbers, and
 commits the new locations. The entry goes only when no reader pin from before that commit is left
-and the usual delay has passed, since an older reader still reads from the parent. The name under
+and the usual delay has passed, since an older reader still reads from the parent. Here P's owner
+leaves out steps 1 to 3 of the order above: it drops the entry and keeps U. Step 4 follows for the
+decision object only, not for U's log. The name under
 `.branches` goes with it, so the branch needs a name in the namespace before. Detaching is refused
 while the branch has branches of its own, because those refer to the first parent as well, and it
 blocks new ones with the *closing* mark.
@@ -750,7 +787,8 @@ What is said here about the Linux client was read in the sources of its version 
 **Names.** `.snapshots` can be used in every directory, as today; mkdir works only in the one of the
 volume's root, since a checkpoint is always one of the whole volume. `.branches` exists only in the
 root. It has a directory for each snapshot, and that one has the forks. Neither shows up in
-listings.
+listings. A real entry called `.snapshots`, or `.branches` in the root, cannot be made or be the
+target of a rename. One that is there already can still be removed or renamed away.
 
 **Errors:**
 
@@ -764,7 +802,7 @@ listings.
 | Too many checkpoints in a second | DELAY |
 | Over 64 bytes | NAMETOOLONG |
 | A checkpoint with a prefix of the schedules (`daily-`), which the schedule would delete | INVAL |
-| rmdir of a checkpoint with forks | NOTEMPTY |
+| rmdir of a checkpoint with forks, or of a fork with forks of its own | NOTEMPTY |
 
 **mkdir of a fork** answers with a handle that stays in P, and with the attributes of the snapshot's
 root, but the fsid of the fork. Linux makes the directory an automount point and opens nothing. The
@@ -824,8 +862,9 @@ Whether forks are on without a setting is open ([decision 22](plan.md#owner-deci
 ### Check and backup
 
 - `churnfs-fsck` must follow the lineage: each inherited block has to be live in
-  the parent's table. A branch whose parent has no entry for it is an error. So is an entry
-  with a decision object `used` whose branch is gone, unless it is being removed.
+  the parent's table. A branch whose parent has no entry for it is an error. An entry
+  with a decision object `used` whose branch has no log is a warning: a first use may have stopped
+  there.
 - Backup (item 5.13) copies one volume. For a branch it must either copy the
   inherited segments as well or refuse. Refuse first.
 
@@ -886,7 +925,7 @@ node for the controller. The prices above were not worked out again.
 | 1 million volumes, each opened 10 times a day | | about $170 a day |
 | Snapshot | 2 PUT | $0.00001 |
 | Name of a fork | a share of a commit | |
-| First use of a fork, when its parent is known | 2 PUT, 2 LIST, 1 GET | $0.00002 |
+| First use of a fork, when its parent is known | 2 PUT, 3 with an expiry, 3 LIST, 1 GET | $0.00003 |
 | Volume under constant writing, one commit per second | 2 PUT/s | about $26 a month |
 
 **Active volumes are then the larger part.** A commit costs at least one segment
@@ -956,10 +995,10 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 |---|---|
 | V4.1 Snapshot record with boundary, counts, next inode, usage and closing mark **F** (5.1) | A volume opened read-only at a snapshot reports the same counts and usage as when it was taken, without a walk |
 | V4.2 A missing segment is an error that names the object | Reading a volume with one deleted segment gives an I/O error and logs the key; a hole still reads as zeros |
-| V4.3 Lineage in the manifest **F** | A manifest of a branch reads the parent's data and writes its own. A build without lineage refuses it. No write or delete goes to the parent's prefix (checked by the store wrapper) |
+| V4.3 Lineage in the manifest **F** | A manifest of a branch reads the parent's data and writes its own. A build without lineage refuses it. No write or delete goes to the parent's prefix, but for the decision object of V4.5 (checked by the store wrapper) |
 | V4.4 Follow the parent's compaction | The parent compacts every segment and deletes the old objects while a branch reads all files: no error, contents equal |
-| V4.5 Fork entry, first use **F** | 2 million names in one snapshot: a name is found with as many node reads as among 1,000, but for names with the same slot. At most 12 requests in sequence for the first fork on a node and 5 for the next, equal at 1 GiB and 1 TiB (large-volume store). A crash at every request leaves a name that works when it is used again. 1,000 first uses at the same time all work |
-| V4.6 Removing forks, snapshots, volumes **F** | All orders of first use, removal of the name, removal of the snapshot and takeover of the parent: the fork works or the name is gone, and no segment that a fork uses is deleted. Also with a creator that slept for two days, and a remover that had lost the volume. After the last fork is gone, a removed parent leaves nothing but its last manifest |
+| V4.5 Fork entry, first use **F** | 2 million names in one snapshot: a name is found with at most 2 more node reads than among 1,000, but for names with the same slot. At most 12 requests in sequence for the first fork on a node and 5 for the next, one more with an expiry, with up to 1,000 names and a parent that does not change; at most one more for each further or changed level of the snapshot tree. Equal at 1 GiB and 1 TiB (large-volume store). A crash at every request leaves a name that works when it is used again. 1,000 first uses at the same time all work |
+| V4.6 Removing forks, snapshots, volumes **F** | All orders of first use, removal of the name, removal of the snapshot and takeover of the parent: the fork works or the name is gone, and no segment that a fork uses is deleted. Also with a creator that slept for two days, a creator and a remover that stall while another node makes the fork and trims its log, and a remover that had lost the volume. A volume with a fork is refused, with the number |
 | V4.7 Forks are found and opened; command and admin call | `ls`, `ls -l` and `stat` with a kernel client on 1,000 names open none. On RustFS with 20 ms added delay, 100 forks of a mounted 50 GB volume under write load: each can be read in under 1 s. 64 first uses on one connection do not delay a read on it |
 | V4.8 Check with lineage, and kill tests | `churnfs-fsck` finds a removed inherited segment and a missing fork entry. 20 seeded kill runs with branches, compaction and snapshot deletion lose nothing |
 | V4.9 Detach | After a detach the parent can be deleted and the branch still passes a full read, also for a reader pinned before the detach. A crash at every PUT leaves it attached or detached |
