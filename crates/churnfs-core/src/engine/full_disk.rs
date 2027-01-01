@@ -59,7 +59,7 @@ const OPS: [(&str, Change, Op); 27] = [
     ("much larger attribute", Change::Xattrs(Some(4), 20), |fs| fs.setxattr(ino(fs, b"g"), b"b", &[1; 65_000])),
     ("smaller attribute", Change::Xattrs(Some(20), 16), |fs| fs.setxattr(ino(fs, b"g"), b"a", b"1")),
     ("remove an attribute", Change::Xattrs(Some(16), 1), |fs| fs.removexattr(ino(fs, b"g"), b"b").map(drop)),
-    ("new snapshot", Change::SnapshotCreate, |fs| fs.snapshot_create(b"new").map(drop)),
+    ("new snapshot", Change::SnapshotCreate(0), |fs| fs.snapshot_create(b"new").map(drop)),
     ("delete a snapshot", Change::SnapshotDelete, |fs| {
         let (id, _) = fs.snapshot_list()?[0];
         fs.snapshot_delete(id)
@@ -132,6 +132,12 @@ fn still_needed(change: Change, h: Heights) -> u64 {
     }
 }
 
+/// The companion records of a snapshot made now, for a few users.
+fn companions(fs: &Fs) -> u64 {
+    let users = fs.quota_usage.values().filter(|&&n| n > 0).count() as u64;
+    fs.is_volume() as u64 * (1 + users.div_ceil(10))
+}
+
 /// Do each of [`OPS`] with 0, 1, 2, ... free blocks until it works.
 fn sweep(volume: bool, extents: u64, snapshots: u32, committed: bool) {
     // Room for the trees too.
@@ -144,6 +150,10 @@ fn sweep(volume: bool, extents: u64, snapshots: u32, committed: bool) {
     build(&mut fs, extents, snapshots);
     let mut most = (0, "");
     for (name, change, op) in OPS {
+        let change = match change {
+            Change::SnapshotCreate(_) => Change::SnapshotCreate(companions(&fs)),
+            other => other,
+        };
         if change == Change::SnapshotDelete && snapshots == 0 {
             fs.snapshot_create(b"s").unwrap();
         }
@@ -317,8 +327,8 @@ fn no_change_takes_more_than_it_asks_for() {
                     (Change::Xattrs(had, xattr_blocks(&fs).unwrap()), r)
                 }
                 (34, Some(_)) if snaps.len() < 35 => {
-                    let r = fs.snapshot_create(b"s");
-                    (Change::SnapshotCreate, r.map(drop))
+                    let change = Change::SnapshotCreate(companions(&fs));
+                    (change, fs.snapshot_create(b"s").map(drop))
                 }
                 (35, Some(_)) if !snaps.is_empty() => {
                     let (id, _) = snaps[rnd(snaps.len() as u64) as usize];
@@ -361,6 +371,7 @@ fn no_tree_is_so_high_that_a_change_needs_more_than_short() {
         dirs: highest(T_DIR),
         extents: highest(T_EXTENT),
         snaps: highest(T_SNAP),
+        companions: true,
     };
     let write = 5 * h.extents + h.inodes + 2;
     let mut most = write + Change::Names.blocks(h) + Change::Names.leaves(h);

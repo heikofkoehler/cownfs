@@ -400,6 +400,8 @@ pub struct BTree<K, V, S: NodeStore<K, V>, const T: usize> {
     store: Arc<S>,
     root: NodeId,
     len: usize,
+    /// Nodes reachable from `root`, if that is known (see [`Self::counted`]).
+    nodes: Option<u64>,
     /// Whether this handle owns a reference on `root` (i.e. it allocated
     /// the root or incremented its refcount). `open` handles borrow the
     /// root from elsewhere (e.g. the superblock) and must not release it.
@@ -419,9 +421,23 @@ impl<K, V, S: NodeStore<K, V>, const T: usize> BTree<K, V, S, T> {
             store,
             root,
             len,
+            nodes: None,
             owned: false,
             _types: std::marker::PhantomData,
         }
+    }
+
+    /// Say how many nodes the tree has, to keep count of them from here on.
+    pub fn counted(mut self, nodes: u64) -> Self {
+        self.nodes = Some(nodes);
+        self
+    }
+
+    /// Nodes reachable from the root, without a walk: of a new tree, and of
+    /// one opened with [`Self::counted`]. Unlike `live` of the store it leaves
+    /// out nodes that only snapshots hold.
+    pub fn nodes(&self) -> Option<u64> {
+        self.nodes
     }
 
     /// Current root id (changes across CoW mutations; recorded at commit).
@@ -596,6 +612,7 @@ impl<K, V, S: NodeStore<K, V> + Default, const T: usize> BTree<K, V, S, T> {
             store: Arc::new(store),
             root,
             len: 0,
+            nodes: Some(1),
             owned: true,
             _types: std::marker::PhantomData,
         }
@@ -608,6 +625,7 @@ impl<K, V, S: NodeStore<K, V> + Default, const T: usize> BTree<K, V, S, T> {
             store,
             root,
             len: 0,
+            nodes: Some(1),
             owned: true,
             _types: std::marker::PhantomData,
         })
@@ -623,6 +641,7 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
             store: Arc::clone(&self.store),
             root: self.root,
             len: self.len,
+            nodes: self.nodes,
             owned: true,
             _types: std::marker::PhantomData,
         }
@@ -731,6 +750,18 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
 
     /// Inserts `k -> v`, returning the old value if `k` was present.
     pub fn insert(&mut self, k: K, v: V) -> Result<Option<V>, StoreError> {
+        let mut grown = 0;
+        let old = self.do_insert(k, v, &mut grown);
+        self.grow(grown);
+        old
+    }
+
+    /// The tree has so many nodes more, also if the change then failed.
+    fn grow(&mut self, by: i64) {
+        self.nodes = self.nodes.map(|n| n.wrapping_add_signed(by));
+    }
+
+    fn do_insert(&mut self, k: K, v: V, grown: &mut i64) -> Result<Option<V>, StoreError> {
         let a = &*self.store;
         let root = ensure_unique(&*a, self.root)?;
         self.root = root;
@@ -745,10 +776,11 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
                 refcount: 1,
             })?;
             self.root = new_root;
-            split_child::<K, V, S, T>(&*a, new_root, 0)?;
-            old = insert_nonfull::<K, V, S, T>(&*a, new_root, k, v)?;
+            *grown += 1;
+            split_child::<K, V, S, T>(&*a, new_root, 0, grown)?;
+            old = insert_nonfull::<K, V, S, T>(&*a, new_root, k, v, grown)?;
         } else {
-            old = insert_nonfull::<K, V, S, T>(&*a, root, k, v)?;
+            old = insert_nonfull::<K, V, S, T>(&*a, root, k, v, grown)?;
         }
         if old.is_none() {
             self.len += 1;
@@ -785,10 +817,17 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
 
     /// Removes `k`, returning its value if present.
     pub fn remove(&mut self, k: &K) -> Result<Option<V>, StoreError> {
+        let mut grown = 0;
+        let old = self.do_remove(k, &mut grown);
+        self.grow(grown);
+        old
+    }
+
+    fn do_remove(&mut self, k: &K, grown: &mut i64) -> Result<Option<V>, StoreError> {
         let a = &*self.store;
         let root = ensure_unique(&*a, self.root)?;
         self.root = root;
-        let out = remove_from::<K, V, S, T>(&*a, self.root, k)?;
+        let out = remove_from::<K, V, S, T>(&*a, self.root, k, grown)?;
         // Shrink: an empty internal root is replaced by its only child.
         let shrink = {
             let r = a.get(self.root)?;
@@ -799,6 +838,7 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
             a.inc_ref(new_root)?;
             a.dec_ref(self.root)?; // frees old root, balancing the inc above
             self.root = new_root;
+            *grown -= 1;
         }
         if out.is_some() {
             self.len -= 1;
@@ -990,11 +1030,13 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
 
         // From here on the tree changes, and needs no more space.
         let mut removed = gone.len();
+        let mut grown = formed.len() as i64 - apart.len() as i64;
         gone.iter().for_each(&mut each);
         let mut subtrees: Vec<NodeId> = dropped.iter().map(|&(id, _)| id).collect();
         while let Some(id) = subtrees.pop() {
             let n = a.get(id)?;
             removed += n.vals.len();
+            grown -= 1;
             n.vals.iter().for_each(&mut each);
             subtrees.extend_from_slice(&n.children);
         }
@@ -1020,6 +1062,7 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
         }
         self.root = new_root;
         self.len -= removed;
+        self.grow(grown);
         Ok(removed)
     }
 
@@ -1100,6 +1143,23 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
             ..Scan::all(Some(lo), Some(hi))
         };
         scan.run(&*self.store, self.root)
+    }
+
+    /// Largest key below `k`, if any.
+    pub fn last_before(&self, k: &K) -> Result<Option<K>, StoreError> {
+        let mut best = None;
+        let mut id = self.root;
+        loop {
+            let n = self.store.get(id)?;
+            let pos = n.keys.partition_point(|have| have < k);
+            if pos > 0 {
+                best = Some(n.keys[pos - 1].clone());
+            }
+            if n.is_leaf() {
+                return Ok(best);
+            }
+            id = n.children[pos];
+        }
     }
 
     /// Largest key, if any.
@@ -1249,6 +1309,7 @@ fn split_child<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
     a: &S,
     parent: NodeId,
     i: usize,
+    grown: &mut i64,
 ) -> Result<(), StoreError> {
     let child_id = {
         let c = a.get(parent)?.children[i];
@@ -1282,6 +1343,7 @@ fn split_child<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
         p.vals.insert(i, mv);
         p.children.insert(i + 1, z_id);
     })?;
+    *grown += 1;
     Ok(())
 }
 
@@ -1291,6 +1353,7 @@ fn insert_nonfull<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
     node: NodeId,
     k: K,
     v: V,
+    grown: &mut i64,
 ) -> Result<Option<V>, StoreError> {
     let pos = a.get(node)?.keys.partition_point(|ek| ek < &k);
     if a.get(node)?.is_leaf() {
@@ -1313,7 +1376,7 @@ fn insert_nonfull<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
     };
     a.with_mut(node, |n| n.children[pos] = child)?;
     if a.get(child)?.keys.len() == 2 * T - 1 {
-        split_child::<K, V, S, T>(a, node, pos)?;
+        split_child::<K, V, S, T>(a, node, pos, grown)?;
         // The median moved up to node.keys[pos]; decide where k goes.
         // (Bind first: the match scrutinee borrow must end before mutation.)
         let ord = {
@@ -1330,7 +1393,7 @@ fn insert_nonfull<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
         // Both split products are unique; no ensure needed.
         child = a.get(node)?.children[child_pos];
     }
-    insert_nonfull::<K, V, S, T>(a, child, k, v)
+    insert_nonfull::<K, V, S, T>(a, child, k, v, grown)
 }
 
 fn max_key<K: Clone, V, S: NodeStore<K, V>>(a: &S, mut id: NodeId) -> Result<K, StoreError> {
@@ -1359,6 +1422,7 @@ fn merge_children<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
     a: &S,
     node: NodeId,
     i: usize,
+    grown: &mut i64,
 ) -> Result<(), StoreError> {
     // Each copy is linked before the next step can run out of space.
     let left_id = ensure_unique(a, a.get(node)?.children[i])?;
@@ -1369,6 +1433,7 @@ fn merge_children<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
     let right = a.take(right_id)?;
     let (mk, mv) = a.with_mut(node, |n| (n.keys.remove(i), n.vals.remove(i)))?;
     a.with_mut(node, |n| n.children.remove(i + 1))?;
+    *grown -= 1;
     a.with_mut(left_id, |left| {
         left.keys.push(mk);
         left.vals.push(mv);
@@ -1456,6 +1521,7 @@ fn fill_child<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
     a: &S,
     node: NodeId,
     pos: usize,
+    grown: &mut i64,
 ) -> Result<usize, StoreError> {
     let nchildren = a.get(node)?.children.len();
     // Look before copying: a sibling that is not used costs no space.
@@ -1475,10 +1541,10 @@ fn fill_child<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
         return Ok(pos);
     }
     if pos + 1 < nchildren {
-        merge_children::<K, V, S, T>(a, node, pos)?;
+        merge_children::<K, V, S, T>(a, node, pos, grown)?;
         Ok(pos)
     } else {
-        merge_children::<K, V, S, T>(a, node, pos - 1)?;
+        merge_children::<K, V, S, T>(a, node, pos - 1, grown)?;
         Ok(pos - 1)
     }
 }
@@ -1489,6 +1555,7 @@ fn remove_from_internal<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: u
     node: NodeId,
     pos: usize,
     k: &K,
+    grown: &mut i64,
 ) -> Result<Option<V>, StoreError> {
     let left = {
         let c = a.get(node)?.children[pos];
@@ -1497,7 +1564,7 @@ fn remove_from_internal<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: u
     a.with_mut(node, |n| n.children[pos] = left)?;
     if a.get(left)?.keys.len() >= T {
         let pk = max_key(a, left)?;
-        let pv = remove_from::<K, V, S, T>(a, left, &pk)?.expect("predecessor exists");
+        let pv = remove_from::<K, V, S, T>(a, left, &pk, grown)?.expect("predecessor exists");
         return a.with_mut(node, |n| {
             n.keys[pos] = pk;
             Ok(Some(std::mem::replace(&mut n.vals[pos], pv)))
@@ -1510,15 +1577,15 @@ fn remove_from_internal<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: u
     a.with_mut(node, |n| n.children[pos + 1] = right)?;
     if a.get(right)?.keys.len() >= T {
         let sk = min_key(a, right)?;
-        let sv = remove_from::<K, V, S, T>(a, right, &sk)?.expect("successor exists");
+        let sv = remove_from::<K, V, S, T>(a, right, &sk, grown)?.expect("successor exists");
         return a.with_mut(node, |n| {
             n.keys[pos] = sk;
             Ok(Some(std::mem::replace(&mut n.vals[pos], sv)))
         })?;
     }
-    merge_children::<K, V, S, T>(a, node, pos)?;
+    merge_children::<K, V, S, T>(a, node, pos, grown)?;
     let merged = a.get(node)?.children[pos];
-    remove_from::<K, V, S, T>(a, merged, k)
+    remove_from::<K, V, S, T>(a, merged, k, grown)
 }
 
 /// Removes `k` from the subtree at unique `node`. Returns the old value.
@@ -1526,6 +1593,7 @@ fn remove_from<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
     a: &S,
     node: NodeId,
     k: &K,
+    grown: &mut i64,
 ) -> Result<Option<V>, StoreError> {
     let pos = a.get(node)?.keys.partition_point(|ek| ek < k);
     let found = pos < a.get(node)?.keys.len() && a.get(node)?.keys[pos] == *k;
@@ -1536,7 +1604,7 @@ fn remove_from<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
                 Ok(Some(n.vals.remove(pos)))
             })?;
         }
-        return remove_from_internal::<K, V, S, T>(a, node, pos, k);
+        return remove_from_internal::<K, V, S, T>(a, node, pos, k, grown);
     }
     if a.get(node)?.is_leaf() {
         return Ok(None);
@@ -1547,10 +1615,10 @@ fn remove_from<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize>(
     };
     a.with_mut(node, |n| n.children[pos] = child)?;
     if a.get(child)?.keys.len() == T - 1 {
-        let idx = fill_child::<K, V, S, T>(a, node, pos)?;
+        let idx = fill_child::<K, V, S, T>(a, node, pos, grown)?;
         child = a.get(node)?.children[idx];
     }
-    remove_from::<K, V, S, T>(a, child, k)
+    remove_from::<K, V, S, T>(a, child, k, grown)
 }
 
 #[cfg(test)]
@@ -1640,6 +1708,10 @@ mod tests {
         assert_eq!(r[0], (20, 40));
         assert_eq!(r[9], (29, 58));
         assert!(t.range(&200, &300).unwrap().is_empty());
+        for k in 0..110u64 {
+            let want = k.min(100).checked_sub(1);
+            assert_eq!(t.last_before(&k).unwrap(), want);
+        }
     }
 
     /// Deterministic xorshift64 PRNG (no external crates in core).
@@ -1662,14 +1734,23 @@ mod tests {
     {
         let store = Arc::new(mk());
         let root = store.alloc(Node::leaf()).unwrap();
-        let mut t = BTree::<u64, u64, S, TT>::open(store, root, 0);
+        let mut t = BTree::<u64, u64, S, TT>::open(store, root, 0).counted(1);
         let mut m = BTreeMap::<u64, u64>::new();
         let mut snaps: Vec<BTree<u64, u64, S, TT>> = Vec::new();
         let mut snap_models: Vec<BTreeMap<u64, u64>> = Vec::new();
         let mut rng = Rng(seed);
 
         for _ in 0..ops {
-            match rng.next() % 10 {
+            assert_eq!(t.nodes(), Some(t.reachable_node_count() as u64));
+            match rng.next() % 11 {
+                10 if rng.next() % 8 == 0 => {
+                    let lo = rng.next() % 200;
+                    let hi = lo + rng.next() % 60;
+                    let n = t.remove_range(&lo, &hi, |_| ()).unwrap();
+                    let before = m.len();
+                    m.retain(|k, _| !(lo..=hi).contains(k));
+                    assert_eq!(n, before - m.len());
+                }
                 0..=4 => {
                     let k = rng.next() % 200;
                     let v = rng.next() % 1000;
@@ -1746,6 +1827,7 @@ mod tests {
                     assert_eq!((count, got), (want.len(), want), "{n}: {lo}..={hi}");
                     assert_eq!(t.to_sorted_vec().unwrap(), keep);
                     assert_eq!(t.len(), keep.len());
+                    assert_eq!(t.nodes(), Some(t.reachable_node_count() as u64));
                     if let Some(s) = snap {
                         assert_eq!(s.to_sorted_vec().unwrap(), all);
                     }

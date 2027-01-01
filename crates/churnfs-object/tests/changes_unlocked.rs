@@ -276,11 +276,16 @@ fn model(seed: u64, blocks: u64, steps: usize) -> (usize, usize) {
                 }
             }
             10 => {
-                for fs in [&mut cold, &mut warm] {
-                    match fs.snapshot_list().unwrap().as_slice() {
-                        [] | [_] => drop(fs.snapshot_create(b"s")),
-                        [(id, _), ..] => fs.snapshot_delete(*id).unwrap(),
-                    }
+                let snaps = cold.snapshot_list().unwrap();
+                assert_eq!(warm.snapshot_list().unwrap(), snaps);
+                if let [(id, _), _, ..] = snaps[..] {
+                    cold.snapshot_delete(id).unwrap();
+                    warm.snapshot_delete(id).unwrap();
+                } else {
+                    let create = |fs: &mut Fs| fs.snapshot_create(b"s");
+                    let (got, _) = change(&mut cold, &net, create, |_| ());
+                    let want = Some(create(&mut warm));
+                    assert_eq!(format!("{got:?}"), format!("{want:?}"));
                 }
             }
             _ => {}
@@ -322,8 +327,8 @@ fn a_full_disk_asks_no_store_under_the_lock() {
     }
 }
 
-/// The first overwrite after opening reads the extent trees of all snapshots.
-/// They come side by side: a round trip for each level, not for each snapshot.
+/// Nothing reads the extent trees of the snapshots: an overwrite fetches no
+/// more than without them, and a snapshot only a path of their own tree.
 #[test]
 fn many_snapshots_need_few_fetches() {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
@@ -346,5 +351,11 @@ fn many_snapshots_need_few_fetches() {
     fs.set_node_cache_cap(1);
     let (done, fetches) = change(&mut fs, &net, |fs| write(fs, 7), |_| ());
     done.unwrap().unwrap();
-    assert!(fetches <= 9, "{fetches} fetches");
+    assert!(fetches <= 5, "{fetches} fetches");
+    let create = |fs: &mut Fs| fs.snapshot_create(b"new");
+    let (done, fetches) = change(&mut fs, &net, create, |_| ());
+    done.unwrap().unwrap();
+    assert!((1..=3).contains(&fetches), "{fetches} fetches");
+    // Each snapshot is found by its own records.
+    assert_eq!(fs.snapshot_list().unwrap().len(), 301);
 }

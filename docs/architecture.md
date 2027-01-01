@@ -35,9 +35,10 @@ crash leaves the previous generation. Every block has a CRC32C checksum: a data
 block's is stored in the extent that points to it, a tree node's in its own
 header. They are verified when a block is read from storage.
 
-A snapshot keeps the tree roots and shares all blocks with the live volume.
-Creating one reads the whole extent tree and marks every data block as pinned,
-so it takes longer the more data the volume holds.
+A snapshot keeps the tree roots and shares all blocks with the live volume. In an
+image file, creating one reads the whole extent tree and marks every data block as
+pinned, so it takes longer the more data the image holds. In an object volume it
+costs [the same at any size](#snapshots-of-an-object-volume).
 
 These rules hold on both backends, and every change to the engine has to keep them:
 
@@ -297,14 +298,51 @@ steps, and more:
   (4 MiB). Of the changes of a volume that need more than that in all, only one at a
   time goes on. Beyond 32,768 blocks (128 MiB) the rest is read under the lock, until
   item 5.11 of the [plan](plan.md) deletes in batches.
-- *The first change that frees data after a volume with snapshots was opened*
-  reads the extent trees of all snapshots, to learn which blocks they hold. All
-  trees are read side by side, so 300 snapshots need about as many rounds as 30.
-  Each round walks all of these trees in memory under the lock, which takes seconds
-  for 1,000 snapshots of a very fragmented volume.
-  The same limits apply as to large deletes, until item 5.1 needs no such list.
+- *Deleting a snapshot* walks its extent tree, those of all other snapshots and the
+  live one, under the lock. Item 5.2 changes that. Creating one reads a path of the
+  tree of snapshots at most.
 
 LAYOUTCOMMIT, which only clients with pNFS layouts send, still reads under the lock.
+
+#### Snapshots of an object volume
+
+Each snapshot stores a **boundary**: the next free block number when it was made,
+rounded up to the start of a segment. From then on new blocks go into the next
+segment. The rule for a live data block: **it belongs to a snapshot exactly if its
+number is below the boundary of the newest one.** Such a block is not overwritten in
+place, and not freed when the live files let go of it. So a snapshot needs no list of
+its blocks, neither stored nor in memory, and no walk: it shares the three roots and
+writes two records or a few more ([format](storage-layout.md#companion-records)).
+It makes no request but for a path of its tree, and is stored by the next commit.
+
+Why the rule is right:
+
+- Numbers only rise and are never given out twice. Each commit stores the next one,
+  so this also holds for the next owner after a crash.
+- A block that the live tree has let go of never comes back to it. So a live block
+  below the boundary was live when the snapshot was made, and is in it. One at or
+  above the boundary is younger than all snapshots.
+
+What follows from it:
+
+- *Write, snapshot and overwrite in one commit:* the first block is in no commit yet,
+  but below the boundary, so the overwrite takes a new one.
+- *A block that was let go of before the snapshot* is below the boundary too, and may
+  be freed: the rule is asked only when a live block is let go of.
+- *A snapshot during an upload* is not in that commit, but in the next one. The commit
+  under way stays as it was staged, also if it fails and is sent again.
+- *A crash before the commit* loses the snapshot together with the boundary. A new
+  owner goes on after the last stored number, which is not below a stored boundary.
+- *Compaction* moves blocks to other objects, but keeps their numbers.
+- *Deleting the newest snapshot* lowers the boundary to that of the one before.
+  Deleting another one leaves it. What only the deleted one had is found by walking
+  the trees, and freed.
+
+The rule covers file data. Tree nodes still have a count of the trees that share
+them, which is worked out when a volume with snapshots is opened (until item 5.3).
+
+The scheduler holds the lock while it makes and deletes snapshots, and waits for the
+commit without it, like a client.
 
 #### When the store does not answer
 
@@ -630,7 +668,7 @@ The accepted design changes this:
 | Ownership check | Per volume | One lease per node covers all its open volumes; the manifest log still decides who owns a volume |
 | Namespace | One junction table, one level | Made of ChurnFS volumes: a junction is a directory entry, at any depth |
 | Placement | The controller assigns every volume | The node that is asked for a free volume opens it, or refers the client if it is full. The controller watches nodes, not volumes |
-| Snapshots | Refused in a cluster; cost grows with the volume | One commit, whatever the size |
+| Snapshots | Refused in a cluster. One commit, whatever the size; deleting one and opening a volume with snapshots still walk it | Deletion and opening do not depend on the size either |
 | Branches | None; a split copies the data | A new volume that starts from a snapshot and shares its segments |
 
 The reasons, targets and risks are in
