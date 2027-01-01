@@ -45,7 +45,7 @@ format.
 | 4 | merged | M3 | 3.9 Metrics; 3.11 Node identity, session in the manifest **F**; 3.16 Segment table 1 of 3; 3.19 Change attribute and flags |
 | 5 | merged | M3 | 3.12 Segment cache; 3.13 Outage rule; 3.15 Junction table; 3.30 Commit state as a delta; 3.31 Deletes and renames on a full disk; 3.32 Image tools and checks |
 | 6 | **next** | M3, M4 | 3.17 Segment table 2 of 3; 3.20 Clean stop; 4.1 Unknown operations; 4.3 pynfs and pjdfstest baselines |
-| 7 | open | M3 | 3.18 Segment table 3 of 3; 3.21 Reads without the lock; 3.23 Shared reply cache; 3.24 Commit when a client waits |
+| 7 | open | M3, M4 | 3.18 Segment table 3 of 3; 3.21 Reads without the lock; 3.23 Shared reply cache; 3.24 Commit when a client waits; 4.18 RENAME and OPEN that destroy data |
 | 8 | open | M3, M4 | 3.22 Changes without store reads under the lock; 3.25 Waiting request frees its connection; 3.26 One lease per node, takeover checks; 4.2 Stale client IDs |
 | 9 | open | M3, M5 | 3.27 Durable metadata; 5.1 Snapshots 1 of 3 **F**; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
 | 10 | open | M3, M4, M5; **gate of M3** | 3.28 M3 measurement; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3 **F**; 5.5 Compaction from the live map |
@@ -214,7 +214,7 @@ one-file commit uploads under 200 KB. Open needs the same number of requests at
 
 ### M4. Client state is right, and a volume is open only while it is used
 
-Items: 4.1 to 4.17, V2.1 to V2.3, V2.5, V2.6.
+Items: 4.1 to 4.18, V2.1 to V2.3, V2.5, V2.6.
 
 **Gate (wave 21).** With a kernel client, two open files, two ranges in one
 file, F_GETLK and SQLite writers from two clients work, and a two-minute stream
@@ -364,10 +364,8 @@ Known and open, but in no item and no wave. Most of it was left over by
   Both concern image files only. The documents warn; the code is not repaired.
 - The faults that pynfs and pjdfstest found and no item covers: the lines with `open`
   in `pynfs-expected.txt` and `pjdfstest-expected.txt`
-  ([e2e/README.md](../e2e/README.md#conformance-runs)). Three can lose data when a
-  client does not check first: RENAME of a directory over a file removes the file,
-  RENAME of a file over an empty directory removes the directory, and OPEN with
-  UNCHECKED4 and a size above 0 cuts a file that exists.
+  ([e2e/README.md](../e2e/README.md#conformance-runs)). Those that can lose data are
+  item 4.18.
 
 **Image files**
 
