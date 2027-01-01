@@ -216,8 +216,8 @@ A wait has no time limit of its own. It ends without the change when
   connection is closed if the compound had changed something before. It then
   finds the new owner;
 - the client closes the connection: the thread of a waiting WRITE or COMMIT ends
-  within about a second. One that waits inside another change, for a read after
-  one, or for the lock goes on until the store answers;
+  within about a second. One that waits inside another change, or for the lock,
+  goes on until the store answers;
 - the server stops, see [below](#stopping-a-server).
 
 A waiting request occupies the thread of its connection, so at most as many wait
