@@ -44,6 +44,8 @@ struct TxgInner {
     /// A ticket was taken that no closed txg covers, and whoever holds it
     /// was not told of an error since. Implies `dirty`.
     wanted: bool,
+    /// The tickets taken since the last close.
+    tickets: u64,
     /// If sync failed, the error. Waiters wake with this error.
     /// Cleared on the next successful sync.
     error: Option<String>,
@@ -107,6 +109,7 @@ impl TxgCoord {
                 synced: 0,
                 dirty: false,
                 wanted: false,
+                tickets: 0,
                 error: None,
                 syncing: None,
                 failed: false,
@@ -248,6 +251,7 @@ impl TxgCoord {
         let mut t = self.state.lock().unwrap();
         t.dirty = true;
         t.wanted = true;
+        t.tickets += 1;
         self.work.notify_all();
         // T9: new transaction, old errors are stale. A persistent failure
         // will set the error again on the next background attempt.
@@ -263,6 +267,16 @@ impl TxgCoord {
     #[doc(hidden)]
     pub fn is_dirty(&self) -> bool {
         self.state.lock().unwrap().dirty
+    }
+
+    /// How many tickets wait for a commit that has not begun.
+    pub fn tickets(&self) -> u64 {
+        self.state.lock().unwrap().tickets
+    }
+
+    /// The last try to commit failed, and nobody asked for another one since.
+    pub(crate) fn has_error(&self) -> bool {
+        self.state.lock().unwrap().error.is_some()
     }
 
     /// A stage failed. The trees may be clean by now, so the next one must
@@ -283,6 +297,7 @@ impl TxgCoord {
         t.current += 1;
         t.dirty = false;
         t.wanted = false;
+        t.tickets = 0;
         closed
     }
 
@@ -324,6 +339,23 @@ impl TxgCoord {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tickets_are_counted_until_the_close() {
+        let txg = TxgCoord::new();
+        assert_eq!(txg.tickets(), 0);
+        txg.mark_dirty();
+        txg.mark_dirty();
+        assert_eq!(txg.tickets(), 2);
+        // The next try still has to serve them.
+        txg.set_error("io".into());
+        assert_eq!(txg.tickets(), 2);
+        let t = txg.close();
+        assert_eq!(txg.tickets(), 0);
+        txg.mark_dirty();
+        txg.finish(t);
+        assert_eq!(txg.tickets(), 1);
+    }
 
     #[test]
     fn a_wait_ends_with_its_slice() {

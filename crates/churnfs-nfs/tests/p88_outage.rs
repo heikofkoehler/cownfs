@@ -661,11 +661,12 @@ fn a_read_that_hung_is_not_answered_without_the_volume() {
     assert_eq!(data(&replies), [0; LEN]);
 }
 
-/// The same for a change: it may be lost, so the answer waits until the node
-/// knows.
+/// The same for a change that is not durable: it may be lost, so the answer
+/// waits until the node knows.
 #[test]
 fn a_change_is_answered_once_the_node_has_the_volume() {
     let r = Rig::new(1);
+    r.srv.shared.set_metadata_sync(false);
     let mut ops = r.at(ROOT_INO);
     ops.create_dir(b"d", 0o755);
     r.net.set_delay(BucketOp::Get, Duration::from_millis(300));

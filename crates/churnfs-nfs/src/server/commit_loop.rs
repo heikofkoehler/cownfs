@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use churnfs_core::engine::FsError;
+use churnfs_core::engine::{FsError, TxgCoord};
 use churnfs_core::health::{Pauses, StoreHealth};
 
 use super::waiting::{Fate, Ticket};
@@ -48,7 +48,7 @@ pub(super) fn start_sync_thread(slot: &Arc<VolumeSlot>, health: &Arc<StoreHealth
             }
             let interval = Duration::from_millis(interval);
             let slice = interval.saturating_sub(since.elapsed()).min(SLICE);
-            let wanted = match coord {
+            let wanted = match &coord {
                 Some(c) => c.wait_wanted(slice),
                 None => {
                     // The lock is poisoned; the cycle says so.
@@ -57,7 +57,12 @@ pub(super) fn start_sync_thread(slot: &Arc<VolumeSlot>, health: &Arc<StoreHealth
                 }
             };
             if wanted {
-                std::thread::sleep(pace.gather(Instant::now(), interval));
+                let begin = Instant::now();
+                std::thread::sleep(pace.gather(begin, interval, 1));
+                // The first one is mostly alone when it wakes this thread.
+                let tickets = coord.as_ref().map_or(1, |c| c.tickets());
+                let pause = pace.gather(begin, interval, tickets);
+                std::thread::sleep(pause.saturating_sub(begin.elapsed()));
             } else if since.elapsed() < interval {
                 continue;
             }
@@ -82,18 +87,22 @@ struct Pace {
 }
 
 impl Pace {
-    /// Commits begin at least this far apart.
+    /// Commits begin at least this far apart if several clients wait.
     const APART: Duration = Duration::from_millis(10);
+    /// For one that waits alone, since a client that makes one change after
+    /// the other has a commit for each.
+    const ALONE: Duration = Duration::from_millis(1);
     /// No busy loop on a broken disk.
     const AFTER_ERROR: Duration = Duration::from_millis(100);
 
-    fn gather(&self, now: Instant, interval: Duration) -> Duration {
+    fn gather(&self, now: Instant, interval: Duration, tickets: u64) -> Duration {
         let pause = match self.failed {
             true => Self::AFTER_ERROR,
+            false if tickets <= 1 => Self::ALONE,
             false => {
                 let next = self.began.map_or(now, |b| b + Self::APART);
                 (self.took / 8)
-                    .clamp(Duration::from_millis(1), Self::APART)
+                    .clamp(Self::ALONE, Self::APART)
                     .max(next.saturating_duration_since(now))
             }
         };
@@ -196,6 +205,20 @@ fn background_commit(slot: &VolumeSlot) -> Result<(), FsError> {
     Ok(())
 }
 
+/// Does `op` change names or attributes? Then [`Session::sync_names`] is its
+/// last step.
+pub(super) fn changes_names(op: &Op) -> bool {
+    match op {
+        Op::Open { opentype, .. } => *opentype == OPEN4_CREATE,
+        Op::Create { .. }
+        | Op::Remove(_)
+        | Op::Rename { .. }
+        | Op::Link(_)
+        | Op::SetAttr { .. } => true,
+        _ => false,
+    }
+}
+
 impl Session {
     /// NFS4ERR_DELAY for a compound with metadata changes, while its volume
     /// has more uncommitted changes in memory than it may: the store is slow
@@ -205,16 +228,7 @@ impl Session {
     /// itself.)
     pub(super) fn hold_back(&mut self, compound: &Compound) -> Option<OpResult> {
         let first = compound.ops.first()?.number();
-        let changes = |op: &Op| match op {
-            Op::Open { opentype, .. } => *opentype == OPEN4_CREATE,
-            Op::Create { .. }
-            | Op::Remove(_)
-            | Op::Rename { .. }
-            | Op::Link(_)
-            | Op::SetAttr { .. }
-            | Op::LayoutCommit { .. } => true,
-            _ => false,
-        };
+        let changes = |op: &Op| changes_names(op) || matches!(op, Op::LayoutCommit { .. });
         if !compound.ops.iter().any(changes) {
             return None;
         }
@@ -260,22 +274,59 @@ impl Session {
             (fs.mark_txg_dirty(), fs.txg())
         };
         // Background sync disabled (tests): flush and commit directly.
-        if self.slot().txg_interval_ms.load(Ordering::Relaxed) == u64::MAX {
+        if self.commits_itself() {
             return self.commit_here();
         }
+        self.wait_later(id, coord, false);
+        match self.may_go_on() {
+            true => Ok(()),
+            false => self.settle(),
+        }
+    }
+
+    /// The last step of every operation that changes names or attributes, also
+    /// if it found that nothing was left to change: what its reply shows must
+    /// be durable before it is sent. A COMMIT does not help the client here,
+    /// because it asks for the data of a file.
+    ///
+    /// Leaves a ticket in `pending` and never waits for it, so that the next
+    /// such operation in the compound shares its commit. No lock is held when
+    /// this returns. The state of a volume that is not served any more is
+    /// not asked for here: a change that was made in time is in its last
+    /// commit, and the ticket knows whether it is.
+    pub(super) fn sync_names(&mut self) -> Result<(), u32> {
+        if !self.shared.metadata_sync.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let (id, coord) = {
+            let fs = self.fs();
+            (fs.ticket_for_state(), fs.txg())
+        };
+        if id.is_some() && self.commits_itself() {
+            return self.commit_here();
+        }
+        // 0: durable already.
+        self.wait_later(id.unwrap_or(0), coord, true);
+        Ok(())
+    }
+
+    /// Is there no background thread that commits (tests)?
+    fn commits_itself(&self) -> bool {
+        self.slot().txg_interval_ms.load(Ordering::Relaxed) == u64::MAX
+    }
+
+    fn wait_later(&mut self, id: u64, coord: Arc<TxgCoord>, names: bool) {
         self.pending = Some(Ticket {
             slot: Arc::clone(self.slot()),
             coord,
             id,
             only: !self.changed,
+            names,
+            opened: Vec::new(),
             opnum: 0,
             at: 0,
             start: Instant::now(),
         });
-        match self.may_go_on() {
-            true => Ok(()),
-            false => self.settle(),
-        }
     }
 
     /// Wait on this thread for the ticket in `pending`. While the store does
@@ -298,6 +349,7 @@ impl Session {
                     return Ok(());
                 }
                 Fate::Lost(status) => {
+                    ticket.take_opens_back();
                     self.kept_out = status == NFS4ERR_DELAY;
                     return Err(status);
                 }
@@ -378,17 +430,21 @@ mod tests {
             failed,
         };
         // The first commit.
-        assert_eq!(Pace::default().gather(now, second), MS);
+        assert_eq!(Pace::default().gather(now, second, 2), MS);
         // A slow one: an eighth of it, at most 10 ms.
-        assert_eq!(pace(40, 40, false).gather(now, second), MS * 5);
-        assert_eq!(pace(900, 900, false).gather(now, second), MS * 10);
+        assert_eq!(pace(40, 40, false).gather(now, second, 2), MS * 5);
+        assert_eq!(pace(900, 900, false).gather(now, second, 2), MS * 10);
         // A fast one: commits begin 10 ms apart.
-        assert_eq!(pace(2, 1, false).gather(now, second), MS * 8);
-        assert_eq!(pace(20, 1, false).gather(now, second), MS);
+        assert_eq!(pace(2, 1, false).gather(now, second, 2), MS * 8);
+        assert_eq!(pace(20, 1, false).gather(now, second, 2), MS);
+        // One client alone waits for nobody.
+        assert_eq!(pace(2, 1, false).gather(now, second, 1), MS);
+        assert_eq!(pace(900, 900, false).gather(now, second, 0), MS);
         // After an error, and never longer than the interval.
-        assert_eq!(pace(500, 400, true).gather(now, second), MS * 100);
-        assert_eq!(pace(500, 400, true).gather(now, MS * 2), MS * 2);
-        assert_eq!(pace(1, 1, false).gather(now, MS * 2), MS * 2);
+        assert_eq!(pace(500, 400, true).gather(now, second, 2), MS * 100);
+        assert_eq!(pace(500, 400, true).gather(now, second, 1), MS * 100);
+        assert_eq!(pace(500, 400, true).gather(now, MS * 2, 2), MS * 2);
+        assert_eq!(pace(1, 1, false).gather(now, MS * 2, 2), MS * 2);
     }
 
     /// A slot with a background thread; the thread also holds `health`.

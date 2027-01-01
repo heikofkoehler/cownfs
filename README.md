@@ -119,8 +119,15 @@ object. What to know when running it:
   process, limited by `--segment-cache-mib` (default 512; 0 keeps nothing).
 - **Commits** begin [as soon as a client waits](docs/architecture.md#storage-backends) for
   one. Changes that nobody waits for are committed every `--txg-interval-ms`
-  (default 100). A longer interval saves requests only for these: clients that sync
-  get a commit each time, as often as the store can take one.
+  (default 100). A longer interval saves requests only for these: clients that sync,
+  or change names or attributes, get a commit each time, as often as the store can
+  take one.
+- **Changes of names and attributes** are stored before the client gets its reply. So
+  a program that makes files one after the other waits for
+  [one commit each](docs/benchmark.md#files-made-with-durable-replies). With
+  `--metadata-sync off` it does not wait, and a crash can take back such changes of the
+  last `--txg-interval-ms`, longer if the store is slow. Data that was written with
+  `fsync` stays safe. This applies to images too.
 - **Ownership and fencing**: one server at a time may write a volume. If another
   one takes it over, the first is fenced: every later operation fails and
   `churnfs-server` exits with status 3.

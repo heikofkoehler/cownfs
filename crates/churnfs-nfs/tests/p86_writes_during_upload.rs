@@ -256,6 +256,8 @@ fn exists(fs: &Fs, name: &str) -> bool {
 /// While the upload stands still, every kind of request is answered.
 fn requests_go_on(part: &'static str) {
     let r = Rig::new(2);
+    // So that one client can go on with its next change.
+    r.srv.shared.set_metadata_sync(false);
     let (a, b) = (r.inos[0], r.inos[1]);
     r.staged(part, |fs| {
         fs.write(a, 0, b"staged").unwrap();
@@ -293,6 +295,8 @@ fn requests_go_on_while_the_manifest_is_created() {
 #[test]
 fn metadata_changes_are_limited_during_an_upload() {
     let r = Rig::new(2);
+    // So that one client can go on with its next change.
+    r.srv.shared.set_metadata_sync(false);
     let (a, uuid) = (r.inos[0], r.srv.uuid);
     r.staged(SEGMENT, |fs| {
         fs.write(a, 0, b"staged").unwrap();
@@ -427,6 +431,8 @@ fn commit_during_an_upload_waits_for_the_next_commit() {
 fn changes_stay_out(part: &'static str) {
     const LEN: usize = 5 * 4096;
     let r = Rig::new(3);
+    // So that one client can go on with its next change.
+    r.srv.shared.set_metadata_sync(false);
     let (a, b, c) = (r.inos[0], r.inos[1], r.inos[2]);
     let gen = r.staged(part, |fs| {
         for ino in [a, b, c] {

@@ -92,6 +92,7 @@ fn cluster_accepts_its_flags() {
         "--gc-delay-secs", "2",
         "--grace-period-secs", "0",
         "--txg-interval-ms", "50",
+        "--metadata-sync", "off",
         "--admin-addr", "127.0.0.1:0",
         "--admin-token-file", token.to_str().unwrap(),
         "--export", "10.0.0.5/32:rw,no_root_squash",
@@ -141,6 +142,23 @@ fn a_node_id_that_does_not_resolve_is_refused() {
 }
 
 /// A limit the server cannot read ends the start, in both modes.
+/// Nobody shall believe by a typo that changes are stored, or that they are not.
+#[test]
+fn metadata_sync_is_on_or_off() {
+    for cluster in [false, true] {
+        for value in [Some("yes"), Some(""), Some("ON"), None] {
+            let mut args = vec!["/tmp/never-created.img", "--metadata-sync"];
+            args.extend(value);
+            if cluster {
+                args.splice(0..1, ["--cluster", "--node-id", "n1", URI]);
+            }
+            let (code, err) = server(&args);
+            assert_eq!(code, Some(2), "{args:?}: {err}");
+            assert!(err.contains("error: --metadata-sync: "), "{args:?}: {err}");
+        }
+    }
+}
+
 #[test]
 fn a_bad_limit_is_refused() {
     let rates = [

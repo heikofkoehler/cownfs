@@ -192,8 +192,8 @@ hard mount would hang the container.
 | `nconnect` | Mounts with `nconnect=4`, writes four files at the same time and compares them after a remount, reading them at the same time. Prints the kernel version and how many connections it opened; only an I/O error or wrong data fails |
 | `users` | Runs about 1700 operations and checks as owner, group member, other user and root, once on an ext4 image mounted in the container and once on churnfs, with an unmount before each phase so that the server answers. Any difference that is not in `users-differences.txt` fails, and so does an entry there that no longer occurs |
 | `exports <role>` | What a client may do under the `--export` rule for its address: `admin` (makes the files, so it runs first), `denied` (no rule: disconnected, no mount), `squash`, `ro` |
-| `ledger <tag> <secs>` | Writes numbered records, each fsynced, and appends a record's number and SHA-256 to `/ledger/<tag>` only after its fsync returned |
-| `ledger-verify <tag>` | Checks that every record in the ledger is present with the right content |
+| `ledger <tag> <secs>` | Writes numbered records, each fsynced, and appends a record's number and SHA-256 to `/ledger/<tag>` only after its fsync returned. After each it renames one new empty file and deletes another, without an fsync, and notes each that had no error |
+| `ledger-verify <tag>` | Checks that every record in the ledger is present with the right content, every new name is there, and no old or deleted one |
 | `ns-list <name>...` | The mounted root lists exactly these names, each on its own filesystem |
 | `shell [cmd...]` | Manual testing: an interactive bash in the mount, or one command; unmounts on exit |
 | `probe-stale <tag>` | Fails if the server answers and `/xclient/<tag>` is missing; an error or a refused mount passes |

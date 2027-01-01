@@ -10,12 +10,23 @@ mod common;
 
 use churnfs_core::engine::{FaultPoint, ROOT_INO};
 use churnfs_nfs::nfs4::{self, FILE_SYNC4, NFS4ERR_IO};
-use common::{NfsClient, Ops};
+use common::{NfsClient, Ops, TestServer};
 
 /// Create file `name` in root via OPEN_CREATE + GETFH and FILE_SYNC-write `data`.
-/// Returns the overall compound status of the WRITE.
-fn write_file(c: &mut NfsClient, uuid: &[u8; 16], clientid: u64, name: &[u8], data: &[u8]) -> u32 {
+/// `fault` hits the WRITE. Returns its overall compound status.
+fn write_file(
+    srv: &TestServer,
+    c: &mut NfsClient,
+    clientid: u64,
+    name: &[u8],
+    data: &[u8],
+    fault: Option<FaultPoint>,
+) -> u32 {
+    let uuid = &srv.uuid;
     let ino = common::create_file(c, uuid, clientid, ROOT_INO, name, 0o644);
+    if let Some(point) = fault {
+        srv.arm_fault(point);
+    }
     let mut ops = Ops::new();
     ops.putfh(uuid, ino);
     ops.write(0, FILE_SYNC4, data);
@@ -29,8 +40,8 @@ fn fault_after_flush_returns_io_and_server_survives() {
     let mut c = NfsClient::connect(&srv.addr);
     let clientid = common::establish_client_verifier(&mut c, &[1, 2, 3, 4, 5, 6, 7, 8], b"t9");
 
-    srv.arm_fault(FaultPoint::AfterFlush);
-    let overall = write_file(&mut c, &srv.uuid, clientid, b"f", b"hello");
+    let fault = Some(FaultPoint::AfterFlush);
+    let overall = write_file(&srv, &mut c, clientid, b"f", b"hello", fault);
     assert_eq!(
         overall, NFS4ERR_IO,
         "faulted WRITE should return NFS4ERR_IO"
@@ -43,7 +54,7 @@ fn fault_after_flush_returns_io_and_server_survives() {
     c.check_ok(b"alive", ops);
 
     // Retry (fault is one-shot) succeeds and data is intact.
-    let overall = write_file(&mut c, &srv.uuid, clientid, b"g", b"hello");
+    let overall = write_file(&srv, &mut c, clientid, b"g", b"hello", None);
     assert_eq!(overall, nfs4::NFS4_OK, "retry after fault should succeed");
     // LOOKUP sets cfh; READ directly.
     let mut ops = Ops::new();
@@ -63,8 +74,8 @@ fn fault_after_bitmap_returns_io() {
     let mut c = NfsClient::connect(&srv.addr);
     let clientid = common::establish_client_verifier(&mut c, &[1, 2, 3, 4, 5, 6, 7, 8], b"t9");
 
-    srv.arm_fault(FaultPoint::AfterBitmap);
-    let overall = write_file(&mut c, &srv.uuid, clientid, b"f", b"world");
+    let fault = Some(FaultPoint::AfterBitmap);
+    let overall = write_file(&srv, &mut c, clientid, b"f", b"world", fault);
     assert_eq!(
         overall, NFS4ERR_IO,
         "faulted WRITE should return NFS4ERR_IO"
@@ -75,6 +86,6 @@ fn fault_after_bitmap_returns_io() {
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.getattr(&[nfs4::FATTR4_TYPE]);
     c.check_ok(b"alive", ops);
-    let overall = write_file(&mut c, &srv.uuid, clientid, b"g", b"world");
+    let overall = write_file(&srv, &mut c, clientid, b"g", b"world", None);
     assert_eq!(overall, nfs4::NFS4_OK, "retry after fault should succeed");
 }

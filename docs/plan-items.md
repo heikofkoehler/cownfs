@@ -132,7 +132,7 @@ Correctness. An S3 outage must not cause application errors or lost locks.
 
 server/{commit_loop,ops_read,ops_write}.rs, core/txg.rs, object/s3.rs, state.rs (lease extension). Reads answer DELAY; writes, commits and metadata changes wait until committed or fenced; leases do not expire meanwhile. Corrupt data stays an I/O error. Set the data request limits here (storage-ops 10).
 
-The rule as built is in [architecture.md](architecture.md#when-the-store-does-not-answer). A reply to CREATE, REMOVE, RENAME, LINK or SETATTR is still sent before the change is stored, until 3.27.
+The rule as built is in [architecture.md](architecture.md#when-the-store-does-not-answer).
 
 ### 3.14 Housekeeping cost follows the work, not the stored bytes (S)
 
@@ -282,11 +282,18 @@ What later items build on:
 
 ### 3.27 Metadata changes are durable before the reply (M)
 
-Correctness. A crash can undo acknowledged creates and renames today.
+*Merged.*
 
-server/{ops_names,ops_open,commit_loop}.rs, nfs/tests/p75_ack_check.rs, e2e ledger. Durability 6 with the review fix: release the conflict lock before waiting; every successful OPEN with CREATE waits for the open transaction. Last on purpose: needs 3.10, 3.17, 3.23, 3.24 and 3.25. Opt-out flag. Tests: p75 counts every acknowledged CREATE, OPEN with CREATE, REMOVE, RENAME, LINK and SETATTR, with kills and takeovers at random points. When a reply arrives, the newest manifest opened read-only already contains the change. The e2e ledger covers renamed and deleted files. An EXCLUSIVE4 OPEN resent on a new connection; a second client's LOCK during a slow create.
+Correctness. A crash could undo acknowledged creates and renames.
 
-From 3.25: `Session::sync_open_txg` leaves a `waiting::Ticket`, and the reply waits for that without its connection. So a metadata operation calls it at its end, without the lock of the `Fs`, and needs no other way to wait. The next change in the same compound waits for it on the thread of the connection: a compound with several changes should take one ticket, for the last one. An OPEN changes opens too, which are not in a commit; `Unsettled::locks` keeps the check for that.
+The rules as built are in [architecture.md](architecture.md#what-a-reply-stands-for). Tests: nfs/tests/p96_durable_names.rs, p75_ack_check.rs, core/tests/state_ticket.rs, and the e2e ledger with renamed and deleted names.
+
+Left open:
+
+- One client that makes files one after the other is as slow as the commits. Only a log that is faster than a commit, or delegations of directories, would change that.
+- A change that is sent again to the next owner after a crash can fail although it was made; see 6.6.
+- NFSv4.1 sessions still wait on the thread of their connection.
+- After an error of a broken disk, an OPEN that joined an open of the same owner leaves the state ID one step further than the client knows. That matters once 6.4 refuses old ones.
 
 ### 3.28 M3 measurement on RustFS (S)
 
@@ -755,6 +762,8 @@ nfs/cluster.rs, object/namespace.rs, example hook. Each node has an address of i
 Ends the grace period early for volumes nobody used, which matters when one node returns many volumes.
 
 New nfs/state/clients_log.rs, object/keys.rs. One small object per volume, many clients per PUT; a client's first open waits for its batch. Refuses reclaims from unlisted clients. A missing or unreadable record means unknown: full grace period and no refusals. End early only if a record written under the previous owner's epoch exists and is empty. Test: upgrade from the frozen format with a client that holds a lock.
+
+From 3.27: a commit could also store the last reply of each client (4.0) or session slot (4.1) to a change that must not run twice. The next owner would then answer a repeated REMOVE or RENAME as the first one did, instead of `NOENT`. It belongs to the format, so decide before 5.19.
 
 ### 6.7 Hard-mounted client through moves and crashes (M)
 
