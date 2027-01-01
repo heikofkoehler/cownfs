@@ -2,7 +2,9 @@
 
 Date: 2026-12-30. Status: accepted by the owner on the same day (decisions 9 to 15
 of the [plan](plan.md#owner-decisions)). Changed on 2027-01-01 for hundreds of
-thousands of volumes per node and for home nodes (decisions 17 and 18). Of the steps in
+thousands of volumes per node and for home nodes (decisions 17 and 18), for replies
+from a log on the node's disk (decision 20, [local log design](local-log-design.md)), and for
+checkpoints and forks with `mkdir` (decision 21, section 6). Of the steps in
 [section 9](#9-what-each-step-proves), V1.1, V1.2, V1.3 and V1.5 are merged.
 Everything else is planned: closed volumes, snapshots in cluster mode, branches and
 namespace volumes do not exist yet.
@@ -233,7 +235,8 @@ in-memory store. The targets, and today's values, are in the
   and 4.21 remove them.
 - **A stop must not touch each volume.** The session that says `stopped` frees them
   all with one PUT. A "released" manifest is only for a volume that closes while its
-  node goes on.
+  node goes on. With the local log a stop also commits the volumes that changed in the
+  last minute.
 - **A crash concerns many.** Opening a volume elsewhere takes about 9 requests, so
   2 million for all. Only volumes that are asked for are opened, a node limits how
   many it opens at once, and those with a waiting client come first. One watcher per
@@ -314,7 +317,8 @@ the filesystem.
   branch, rename and remove are admin calls that any node accepts and forwards to
   the owner of that namespace volume. Changes that arrive together share a
   commit, so thousands of new volumes per second need about ten commits (est.).
-  Letting clients create volumes with `mkdir` can come later.
+  Clients do not create volumes here with `mkdir`; a fork is made in its parent
+  (section 6).
 - **Every node serves reads from a replica.** A node follows a namespace volume
   only while its clients use it, with one GET per interval for the next
   generation. Today `replica.rs:98` opens a new filesystem for each generation
@@ -338,7 +342,8 @@ the filesystem.
 - **The path in a referral.** `fs_locations` needs the path of the volume. The
   manifest stores its *home*: the namespace volume and inode of its junction. The
   path is found by walking up the parents. A rename keeps the inode and needs no
-  change to the volume. From memory, Linux checks that the path in the referral
+  change to the volume. A fork without a junction has no home and needs none: the
+  referral to it leads to its uuid. From memory, Linux checks that the path in the referral
   is a prefix of its own; step V5.5 tests this with nested junctions.
 
 **Cycles and duplicates.** A volume has one home, so the namespace is a tree. The
@@ -525,7 +530,8 @@ filesystem lock (item 3.10, merged), and the amount of dirty data must be bounde
 
 ## 6. Branches
 
-A branch is a new volume with its own uuid, owner, epochs, log and junction. It
+A branch, or fork, is a new volume with its own uuid, owner, epochs and log. Its name is
+under its parent, `.branches/<snapshot>/<name>`, and it can get a junction as well. It
 starts with the contents of a snapshot of its parent and shares the parent's
 segments. It is writable, and can have snapshots and branches of its own.
 
@@ -544,13 +550,14 @@ but the cause is hidden.
 | A. A counter per segment, updated by all volumes that use it | A branch of 1 TiB updates 500,000 counters. Two owners write one record, so fencing one of them is not enough. A lost update deletes data |
 | B. Central garbage collection: mark all volumes, delete the rest | Correct only if no volume is missed; cost follows all volumes. Useful as an audit |
 | C. Copy the parent's segments into the branch | Not under a second; S3 has no cheap link |
-| **D. The branch holds a snapshot of the parent; the parent keeps every segment the snapshot needs** | One record per branch. All deleting stays with one owner |
+| **D. The branch holds a snapshot of the parent; the parent keeps every segment the snapshot needs** | One entry per branch, in the parent. All deleting stays with one owner |
 
 **Recommended: D**, as ZFS clones do. The rules:
 
 - **R1.** A segment under `vol/P/` is deleted by the owner of P and nobody else.
 - **R2.** A branch refers only to parent blocks that its origin snapshot holds.
-- **R3.** A snapshot that has a branch cannot be removed.
+- **R3.** A snapshot with a fork entry (below) cannot be removed, whether the fork was
+  ever used or not.
 - **R4.** A volume never puts a key outside its own prefix into a list of
   deletions.
 
@@ -605,90 +612,420 @@ Nothing is shared between two owners that both write it:
   its branches, and the other way round.
 - P may be closed, or its node dead. Branches read its newest manifest and its
   segments from the bucket and never need its owner.
-- The one step that involves both volumes is making and removing the hold:
+- Two owners meet only when a fork is first used and when it is removed. One object,
+  created once, decides between them (below).
 
-### Creating a branch
+### Recording a fork
 
-The hold is an object `vol/P/children/<snapshot>/<branch>`. The branch writes
-it and deletes it; P's owner deletes only records that were abandoned. It is the
-only object that a volume writes outside its own prefix.
+A fork begins as an **entry in the snapshot tree of its parent P**: one record with the
+name, a random uuid, who made it and when, a hash of the call, what the fork may use of the limits
+of its tree, and the size, level and expiry if the call gave them. Nothing else exists until the fork is used.
 
-1. Write the child record.
-2. **Then** read P's newest manifest. P must not be deleted, and the snapshot
-   must exist and must not be marked *closing*. Otherwise delete the child record
-   and fail.
-3. Create the branch's first manifest: S's tree roots, the lineage, an empty list
-   of snapshots, next block number `B0`.
-4. Read the child record again. If it is gone, the branch has no hold: remove the
-   branch and fail.
-5. Add the junction.
+- P's owner writes entries in ordinary commits. So names share commits and the
+  [local log](local-log-design.md), and P's manifest fences them.
+- Entries are beside the snapshots, not in them: no snapshot contains them, no fork inherits
+  them, a rollback leaves them.
+- **The entry is the hold on the snapshot.** Only P's owner removes snapshots, and it sees its
+  own entries, also those that are not stored yet.
+- The key has bit 62, the number of the snapshot (39 bits) and a slot (23 bits). The slot
+  comes from a hash of the name with a secret key of the volume, and the next free one is
+  taken if it is in use. So a name is found with one short range, and a directory is one
+  range. A snapshot can have 2 million names, a quarter of its slots.
 
-Deleting snapshot S in P:
+**This needs P's owner; using the fork does not.** An earlier version of this design gave each
+branch an object under P, written by whoever made the branch, so that no step needed P's owner.
+It is dropped. mkdir arrives at P's owner anyway, since the directory is in P. The objects cost
+a PUT for each name, a LIST for each listing, a second protocol for those that were abandoned,
+and they could not be in the log. One owner can record thousands of names in a commit.
 
-1. Commit S as *closing*. It is no longer visible and takes no new branches.
-2. **Then** list its children (one LIST).
-3. None: remove S. Some: leave it closing until the last child is gone.
+The limit for one image is not the owner's speed but connections: each host that runs mkdir in
+the image must have it mounted. If many hosts fork one image, give each host, or each group of
+hosts, a fork of it, and fork that one. It opens on a home node of the host, so the image's own
+node sees one name per host. One call of V4.11 makes them.
 
-Both sides write first and read second. If the branch read P's manifest before
-the *closing* commit, its child record is older than the listing, and the listing
-shows it. This needs a listing that shows every object written before it began.
-S3 promises that, and the store tests must check it.
+### First use of a fork
 
-**A crash after step 1** leaves a child record without a branch. When the owner
-of P wants to remove the snapshot and the record is over an hour old, it settles
-the record:
+A fork becomes real when somebody first opens it. A home node H of the host that asks does it.
+The path that leads the client there names the fork U, its parent P and the key of the entry. An
+entry counts only if it has the uuid U, since slots are used again.
 
-1. List the branch's log. If it has any entry, the branch exists: keep the
-   record.
-2. Otherwise create manifest 1 of that branch, marked *abandoned*. The create is
-   conditional, so either the mark is there and a slow creator fails in its step
-   3, or the branch is there and the record stays.
-3. **List the log again.** If it holds anything besides the mark, the branch was
-   made in between: delete the mark and keep the record. This matters because a
-   living branch trims its old manifests, so a missing manifest 1 alone proves
-   nothing.
-4. Delete the child record. The mark goes a day later. A creator that sleeps
-   longer than that is caught by its step 4.
+1. U has a log: open it like any volume, and skip the rest. If its newest manifest is number 1,
+   first read P's newest manifest: without the entry, answer "no such file".
+2. Look for the entry in what H remembers of P, then in P's newest manifest in the bucket. H
+   never takes the word of P's owner for it. If the entry is not there, H asks P's owner, which
+   commits if it has one, and reads again. If P was released, its newest manifest is the last
+   word. If nobody has P open, or its owner is dead, H has P opened like any volume that is asked
+   for (4.16), and the new owner answers. Until then the client waits. A name that was only in the
+   log of a dead node is then lost, and the answer is "no such file".
+3. If the entry has an expiry, write the due marker of U (V4.12) and wait for it. Then create the
+   **decision object** `vol/P/forks/<key>-<U>` with the content `used`. If it is there with
+   `used`, go on. If it says `dropped`, the name is being removed: tell P's owner to finish that,
+   and answer "no such file".
+4. Create manifest 1 of U: the roots of the snapshot, the lineage with the key of the entry, an
+   empty list of snapshots, next block number `B0`, settings, and H's session. If there is one
+   already, begin again at step 1.
+5. When step 4 has its answer, do two things side by side: list U's log, and read P's newest
+   manifest again. If the log has anything but H's manifest 1, begin again at step 1. If the entry
+   is gone, serve nothing and answer "no such file".
+6. Serve. From here on U is a volume like any other.
 
-**No step needs P's owner.** A million branches of one golden image can be made
-in parallel, and P may be closed all the time. A branch of the *live* state of a
-volume is a snapshot, through the owner, and then a branch of it.
+Steps 3 and 4 are conditional creates, so of two nodes one wins each. Forks of P that wait at the
+same moment share the reads of P in steps 2 and 5. But a read counts for step 5 of a fork only if
+it began after that fork's step 4 had its answer. One that was under way, or the copy that the
+process keeps (V4.4), does not count.
 
-| Case | Store requests, one after the other | Est. at 20-50 ms each |
+| Case | Requests, one after the other | Est. at 20 to 50 ms each |
 |---|---|---|
-| Branch from an existing snapshot | 1 child record, 3 to read manifest and snapshot record, 1 manifest, 1 to read the record again, 2 for the junction's commit = 8 | 0.15-0.4 s |
-| Branch of an open volume | + 2 for the snapshot's commit = 10, plus dirty data | 0.2-0.5 s |
-| Branch of a closed volume | + 4 to open it (tree roots in parallel) = 14 | 0.3-0.7 s |
+| First fork of P on a node | 1 to look for U's log, 5 for P's manifest and the entry, 1 decision, 1 manifest, 2 to read P again, 2 for the roots = 12 | 0.25 to 0.6 s |
+| The next ones there | 1, 1 decision, 1 manifest, 2 = 5 | 0.1 to 0.25 s |
+| The entry has an expiry | + 1 | + 0.02 to 0.05 s |
+| The entry is not in the bucket yet | + 3, one commit of P for all that wait | + 0.06 to 0.15 s |
 
-With the 80 ms of injected delay that the plan uses in its tests, the last case
-takes about 1.1 s. It meets "less than a second" only with less delay, or if the
-junction is written while the volume opens. The size of the volume plays no part.
+The size of the volume plays no part. The number of names does: the 5 requests for the entry are
+for up to three levels of the snapshot tree (several thousand names), and a million names have two
+levels more. If P has committed since H last read it, each level that changed on the way to the
+entry costs one more read in step 5. All first uses that wait share the upper levels.
 
-### Removing volumes and branches
+**Why step 5 lists the log.** A living fork trims its log, and after ten minutes number 1 is free
+again. So a node that stalled before step 4 can create a second manifest 1, and the create does not
+show it. The listing does. It needs no clock, and since it runs beside the read of P, no more time.
 
-- **Removing a volume** takes its junction away first, then commits a "deleted"
-  manifest, and **then** lists the children of its snapshots, in the same order
-  as for one snapshot. Without branches, its segments are deleted once no reader
-  pin is left, then its child record in the parent, and the last manifest a day
-  later.
-- **A volume with branches** is hidden, not deleted: its segments stay until the
-  last branch is gone. The command says so and shows how much space is held. A
-  marker under `cluster/due/` triggers the rest when the last child record goes.
-- **Making a branch independent** ("detach") copies every inherited segment that
-  the branch or one of its snapshots still uses under its own prefix, in the
-  background, at the same block numbers, and commits the new locations. The child
-  record goes only when no reader pin from before that commit is left and the
-  usual delay has passed, since an older reader still reads from the parent.
-  Detaching is refused while the branch has branches of its own, because those
-  refer to the first parent as well, and it blocks new ones with the *closing*
-  mark.
-- **Swapping a branch with its parent** is one rename in the namespace.
+| Other way | Why not |
+|---|---|
+| Look at the clock, and list only after more than half of the ten minutes | One request less, but correct only if nobody changes that time |
+| The decision object names the node that may create manifest 1 | The next node must take it over with a conditional replace, and H must read it after step 4. That is as many requests, and a second rule |
+
+### Removing forks, snapshots and volumes
+
+**P's owner removes an entry** in this order:
+
+1. Create the decision object with `dropped`. If the outcome is unknown, the entry stays and the
+   create is repeated.
+2. It was created: U can never become real. Drop the entry.
+3. It says `used`: remove U as a volume. First a due marker for U (V2.6), then a "deleted"
+   manifest as the newest one in U's log. If the log was empty, that is number 1, and the log is
+   listed again afterwards, as in step 5 of the first use: if it has anything else, go on with that.
+   Once no reader pin of U is left, its segments go, and then the entry.
+4. Once a manifest of P without the entry is in the bucket, delete the decision object. At level
+   `local` the record in the log is not enough for that. What is left of U's log goes a day after
+   that manifest, never before, the lowest number first. The marker of U leads there.
+
+What can go wrong:
+
+| Case | Result |
+|---|---|
+| A name is lost in a failover at level `local` | It was never in the bucket, so nobody can have used it, and no volume with its uuid exists |
+| H sleeps before step 3 of the first use, and the name is removed meanwhile | H finds `dropped`, or creates the object and manifest 1 and finds no entry in step 5 |
+| H sleeps before step 4, or the remover after it found U's log empty. Meanwhile another node makes U, and U trims its log | The late manifest 1 is stored, but the listing shows newer ones. H begins again at step 1, and the remover goes on with the log that it found |
+| H sleeps before step 4 until U is removed and its log is gone | The entry went a day before the log, so step 5 finds none |
+| H dies between steps 4 and 5 | **Whoever opens a fork whose newest manifest is number 1 first looks for the entry**, and refuses if it is gone, or if P is gone |
+| A manifest 1 that came too late stays behind | In a living fork the next trimming takes it away. Until then `churnfs-fsck` reports it as a leftover, not as a gap |
+| H dies after step 3 | The object says `used`, and U has no log. The next use goes on. If nobody comes, the due marker leads there, or `rmdir` |
+| The remover has lost P without knowing it | `dropped` is there and the entry too. The next use tells P's present owner, which drops the entry |
+| A crash between two steps | The next use, or the next try to remove, goes on with what it finds |
+
+The search for orphans (4.19) also covers `vol/P/forks/`. It lists first, **then** reads P's newest
+manifest from the bucket, and deletes only what has no entry in that one. What the owner remembers
+does not count, since it may have lost P. This is enough: an entry is in the bucket before its
+object is made, and a uuid never comes back. Volumes that have manifest 1 only and no entry are
+found by the audit (7.2).
+
+**Why an object of its own decides.** The obvious choice is manifest 1 of U: a remover creates it
+with the content "abandoned", and one wins.
+
+| | Manifest 1 decides | An object below U | **An object below P** |
+|---|---|---|---|
+| Requests of a first use | 11, then 4; a check after manifest 1 | 12, then 5 | 12, then 5 |
+| In the commit path | Manifest 1 must stay for the life of U, so the log has a gap. Today a commit after a sleep, trimming, the search for the owner and `churnfs-fsck` rely on a log without one. The manifest needs the states "abandoned" and "not confirmed yet" | Nothing | Nothing |
+| Which forks of P were used? | A request for each, or a flag that P must be told | A request for each | One listing for 1,000, in the order of the entries |
+| Left over from removed names | Belongs to no volume | Belongs to no volume | Is below P, and P's owner sees it |
+
+The last column costs one request more, and leaves one rule for volumes, in the table above. It is
+the one object that a node writes below another volume. Only P's owner deletes it.
+
+**Removing a snapshot** is refused while it has entries. Otherwise it is committed as *closing*, is
+no longer visible, takes no new names, and its space follows in steps (5.2).
+
+**Removing a volume.** One with forks is refused, and the answer says how many there are
+([decision 13](plan.md#owner-decisions)). So it keeps its name, and its forks keep their path. No
+fork is ever deleted because its parent is. Who wants the parent gone removes its forks first, or
+detaches them. The rest follows from that and is our judgement:
+
+- A volume with forks does not expire before they are gone.
+- The same holds for a fork with forks of its own, by `rmdir`, by an admin call and by expiry.
+- A name that was never used counts as a fork, until it is removed or expires.
+
+Without forks, a due marker comes first; for a volume that is not closing it does nothing. Then the
+owner commits the *closing* mark, in one step with the look at its entries, also those that are only
+in the log. From then on it takes no new names. The junction goes, if it has one. Then comes the "deleted" manifest. The segments go once no reader pin
+is left, then the entry in its parent, and the last manifest a day after the parent's manifest
+without the entry is in the bucket.
+
+**Making a branch independent** ("detach") copies every inherited segment that the branch or one of
+its snapshots still uses under its own prefix, in the background, at the same block numbers, and
+commits the new locations. The entry goes only when no reader pin from before that commit is left
+and the usual delay has passed, since an older reader still reads from the parent. Here P's owner
+leaves out steps 1 to 3 of the order above: it drops the entry and keeps U. Step 4 follows for the
+decision object only, not for U's log. The name under
+`.branches` goes with it, so the branch needs a name in the namespace before. Detaching is refused
+while the branch has branches of its own, because those refer to the first parent as well, and it
+blocks new ones with the *closing* mark.
+
+**Swapping a branch with its parent** is one rename in the namespace, once both have a name there.
+
+### Checkpoints and forks through the mount
+
+Decision 21. An agent needs no admin access:
+
+```
+mkdir .snapshots/before-test           # a checkpoint, in the bucket when mkdir returns
+mkdir .branches/before-test/agent-7    # a fork of it
+```
+
+What is said here about the Linux client was read in the sources of its version 6.8, not tried.
+
+**Names.** `.snapshots` can be used in every directory, as today; mkdir works only in the one of the
+volume's root, since a checkpoint is always one of the whole volume. `.branches` exists only in the
+root. It has a directory for each snapshot, and that one has the forks. Neither shows up in
+listings. A real entry called `.snapshots`, or `.branches` in the root, cannot be made or be the
+target of a rename. One that is there already can still be removed or renamed away.
+
+**Errors:**
+
+| Case | Error |
+|---|---|
+| The name is there; it is checked first, for `mkdir -p` | EXIST |
+| The export is read-only; a file, link or rename in these directories | ROFS |
+| No write right on the volume's root | ACCESS |
+| mkdir in `.branches` itself, or in `.snapshots` of a subdirectory; switched off for the volume | PERM |
+| At the limit of checkpoints, or of the forks of the tree; more than 16 generations | DQUOT |
+| Too many checkpoints in a second | DELAY |
+| Over 64 bytes | NAMETOOLONG |
+| A checkpoint with a prefix of the schedules (`daily-`), which the schedule would delete | INVAL |
+| rmdir of a checkpoint with forks, or of a fork with forks of its own | NOTEMPTY |
+
+**mkdir of a fork** answers with a handle that stays in P, and with the attributes of the snapshot's
+root, but the fsid of the fork. Linux makes the directory an automount point and opens nothing. The
+answer is never MOVED, or Linux would begin to move the mount of P.
+
+**Looking a fork up** always answers MOVED, also if this node serves it. Linux then asks for the
+location, even for a plain `stat`; so neither makes the fork real. The location is a home node of the
+host, or the last owner that P's node knows. Its path is `/.volumes/<U>.<P>.<key>`, which every node
+can resolve, and its root is `/`. A path through P would lead back to P's owner, and Linux gives up
+after two referrals, one inside the other. A `mount` command with the whole path of a fork uses up
+the first of them. **Opening that path is the first use.** The rules for clients apply to it as to
+any path.
+
+**Waiting.** The client is not told DELAY, since Linux repeats that after 0.1 s, then 0.2 s, and so
+on up to 15 s. The request is put aside, the connection goes on, and the whole compound runs again
+once the volume is served. Nothing in it changed anything.
+
+**Listing** reads P's tree only. Linux takes no handle from it, so `ls` costs nothing for a fork, and
+`ls -l` two round trips to P's node for each.
+
+**The same call twice.** The record of a checkpoint and a fork entry hold a hash of the client's
+address, the number of the call, its credential and its content. The same call, sent again to the next
+owner, then succeeds. Linux gives a call a new number after DELAY (from memory). So a CREATE that
+arrives while the volume is being opened is put aside too.
+
+**mkdir after mkdir.** Linux holds the parent directory until the reply is there. So one host makes
+the forks of a checkpoint one after the other, whatever it is mounted with. At level `local`, 1,000
+take as long as 1,000 round trips and syncs of the log; at `s3` about 45 s at 20 ms per request
+(est.). V4.11 makes them in one commit.
+
+**Rights and limits.** Who may write in the root of a volume may do all this. With AUTH_SYS that is
+whoever the client says. So isolation rests on the mounts: who reaches the port can also open a fork
+whose uuid he knows. What a program without good will can do is bounded:
+
+- Checkpoints made with mkdir: 100 per volume, and one per second with 10 at once. rmdir removes
+  these, and no others.
+- Forks: the two limits of their tree (below).
+- A fork may grow to the size of its parent unless the settings say less.
+- rmdir of a fork that was used deletes a whole volume, and says PERM unless the volume allows it.
+
+Forks are on without a setting ([decision 22](plan.md#owner-decisions)).
+
+**Rejected forms:**
+
+| Form | Why not |
+|---|---|
+| A numbered set, `run7@50` | One mkdir for all, and the smallest record. But names shall say which subagent has which fork |
+| mkdir that makes the whole volume at once | 5 to 12 requests for each, one fork after the other |
+| A junction in the namespace | A second owner and a second commit for each name, and it shows up on other nodes only after up to 2 s |
+| A junction in a real directory of P | Snapshots would contain it, forks would inherit their siblings, a rollback would lose it |
+
+### Limits for a whole tree
+
+Decision 25. A **tree** is a volume that is not a fork, with all its forks and their forks. An
+operator sets two limits on that first volume, on the admin port: bytes, and number of forks.
+
+**What counts as bytes:** every block that a file or a checkpoint of any volume in the tree still
+needs, once, however many forks share it. Trees of names and extents are made of blocks too. Garbage
+that waits for its deletion does not count, nor does a second copy that compaction makes, nor
+manifests and tables. So the bucket holds more than the limit says, at worst about four times as
+much, since a segment is cleaned only when a quarter of it or less is in use. To that comes what was
+overwritten or deleted during the GC delay, or while a reader has a pin. A block counts in the
+volume that wrote it. So nobody has to find out who shares what. **What counts as a fork:** every
+entry, used or not, whoever made it.
+
+The size of a volume stays as it is: a limit for one volume, which counts what it has inherited too.
+
+| Way | Judgement |
+|---|---|
+| A. Count at the first volume | A request for each change of each fork, all to one node |
+| B. One record for the tree in the bucket, changed in portions | One object that all owners replace, one after the other: 1,000 at once take about a minute (est.). To give back what a removed fork had, it must list who holds what, so it grows with the forks. In its favour: the parent's owner is not needed |
+| **C. Each volume holds an allowance, which it borrows from its parent in portions** | Two owners, one call. The record of what a fork holds is in its entry, which is there anyway |
+
+**Recommended: C.** Every volume has an **allowance** of bytes and of names, for itself and all
+below it. That of the first volume is the limit. Each owner looks at its own numbers only:
+
+> What a volume uses itself, plus what it has handed to its forks, is never more than its
+> allowance. That holds for bytes and for names.
+
+If that holds in every volume, and no fork has more than its parent has handed to it, the sum over
+the tree is never above the limit. So data and new names never exceed the limit, not even for a
+moment. Two exceptions: a limit that is lowered (below), and the tree blocks that a deletion or a
+rename writes anew before its commit frees the old ones, at most what the
+changes of one commit write anew.
+
+**Portions.** The sizes are first values, to be measured in V4.15.
+
+- **The first portion comes with the entry**, so a fork that writes little never asks anybody, and
+  a first use costs no request more. It is 16 MiB, or a quarter of the limit of bytes divided by the
+  limit of forks if that is less, in whole MiB, and never less than 1. So the command refuses limits
+  with less than 4 MiB for each allowed fork, and names that nobody uses hold at most a quarter of
+  the bytes. Only if a limit was lowered or the tree is nearly full can an entry hold none; the fork
+  then asks with its first change.
+- "What a volume uses" means its own blocks and what it has handed out. So one that only has forks
+  asks for enough for them.
+- A volume asks its parent for more **before** it runs out: when less than an eighth of what it uses
+  is left, or half a first portion. It asks for as much as it uses, but at least one first
+  portion and up to four, and later for a quarter of what it uses. The parent gives at most an eighth of what it has left, so
+  that portions get smaller towards the end, but at least 1 MiB, and never the blocks that its own
+  trees need. Growing to 1 TiB takes about 50 calls.
+- Names: none at first, since most forks are never forked. Then 4, then as many as are in use. Each
+  brings its first portion of bytes with it.
+- It gives back what it does not need: when more is unused than it uses, plus one first portion. Then
+  it keeps a quarter of what it uses, but at least one first portion, so that it does not ask again at
+  once. A commit that frees blocks sees that; no timer looks for it. Closing, moving and stopping give
+  nothing back. For names the same holds, with 4 in place of a first portion. The first portions that
+  came with names not used yet do not count as unused here. They go back together with those names, in
+  the same "less".
+- When an entry goes, everything that the fork had is back in the parent, in the same commit.
+
+**Who writes first.** A fork must never hold more than its parent has recorded. Two things are
+stored: in the entry what was handed out, in the fork's manifest what it holds, both as totals.
+
+| | First | Then |
+|---|---|---|
+| More | The parent commits the new total into the entry. **It answers only when that is in the bucket**, also at level `local` | The fork uses it, and stores its new total with its next commit |
+| Less | The fork keeps to the smaller total **from the moment it decides**, and commits it with the next number. It makes no call with that number before the commit is known to be in the bucket | It tells its parent, which lowers the entry and **answers when that is in the bucket**. The fork stores with a later commit that the parent knows |
+
+Each call has the uuid of the fork, what it holds, what it wants, and the number of its last "less".
+With a higher number than in the entry, the parent first sets the entry to what the fork holds. With
+the same number it only raises the entry. A call with a smaller number is ignored. So calls may come
+twice, late or in the wrong order.
+
+An answer carries the number of its call, and the fork ignores one with another number than its
+present one. Otherwise a late "more" would undo a "less". Every answer that gives or confirms
+something, also to a repeated call, waits until a manifest with that entry is in the bucket, not only
+in the memory of the parent. "Later" and "full" come at once and confirm nothing: after them the fork
+does not note that its parent knows of its last "less". In a request for several volumes the quick
+answers may wait for the others.
+
+| Case | Result |
+|---|---|
+| The parent crashes before its commit | It never answered. The fork asks again |
+| The parent crashes after it lowered an entry in memory | It has not answered, so the fork tells it again |
+| The answer is lost | The fork asks again. If the entry is in the bucket already, that takes no commit |
+| The fork crashes after the answer | Its manifest has the smaller total, the entry the larger one. That is safe. The difference is used with the next call, and is back at the latest when the entry goes |
+| The fork restarts and replays its log | Replay never refuses. If it uses more than its manifest allows, it asks at once, and the parent has recorded it already |
+| The fork crashes between its commit and the call | Its next owner sees that the parent has not been told, and tells it |
+| An old "more" or "less" arrives late | Its number is too small, or the entry is as high already. At worst the entry stays too high, which is safe |
+| The parent is taken over | Every answer that it gave is in its manifest |
+| The entry is gone | "No such fork": the fork has been removed |
+
+What the parent hands out needs no record in the local log and is no barrier: if it is lost, nobody
+has used it.
+
+**If the parent has too little** it gives what it has and asks its own parent. Nobody waits in a
+chain of calls: the answer is "so much", "later" or "full". Only the first volume says "full", or a
+parent whose limit for each fork is reached (below). The call is repeated after 0.1 s, then after
+twice as long each time, up to 15 s. One queue per node holds the volumes that ask. The node sends
+what they want from one owner together, up to 1,000 in a request, and has one such request under way
+for each owner. So 1,000 forks do not need 1,000 connections to the admin port, which takes 64. Calls
+that arrive at a parent together share a commit.
+
+**If the parent's owner is away**, the fork goes on with what it has. Then its writes wait, as for
+any volume that is being opened; they do not fail. A parent without an owner is opened, which takes
+about 10 requests.
+
+**What a client sees.**
+
+| | |
+|---|---|
+| The tree is full | DQUOT, "Disk quota exceeded", for a write or a new fork. Reading, deleting and renaming go on: as today, data stops while there are blocks left for the trees. They also go on in a volume that is over its allowance, for example after a limit was lowered |
+| The volume has reached its size | NOSPC, "No space left on device", as today. So the error tells which limit it is |
+| More is on its way | The request is put aside, then DELAY |
+| `df` | The size of the volume, and as available the smaller of what is left of it and of the tree. What the tree has left is known from the last answer of the parent, so it can be old. `df` causes no request |
+
+After "full" a volume asks again with the next write, but at most once in 10 s.
+
+**What can be lost to portions.** A volume holds at most about as much unused as it uses, usually an
+eighth to a quarter. Names that nobody has used hold up to a quarter of the limit. So the tree can be
+full for one fork while others have a part that they do not use. In a bad case, with most names
+unused and much deleted just before, only about a third of the limit is really in use (est.).
+Nobody takes that part away from the others. It comes back when they delete, are
+removed or expire. An operator sees on the first volume how much is used there, how much is handed
+out and how much is left. What the forks really use is not known without asking them all.
+
+**The operator changes a limit.** A higher one counts from the next call on. A lower one removes
+nothing: if more is handed out already, the first volume gives nothing more until enough has come
+back. Until then forks can use up what they hold, so the tree can grow to what was handed out before.
+
+**Together with other steps.**
+
+- A fork of a fork: the fork is a parent like any other, with the allowance that it has.
+- Detach: the call gives the new tree its limits, otherwise the defaults hold. They must be large
+  enough for the copied blocks. The commit that makes the branch independent also makes its limits
+  its allowance. What it had from the old tree goes back with its entry.
+- Rollback: the allowance and what was handed out do not go back. The freed blocks are given back as
+  after any deletion.
+- Removal and expiry: with the entry. The bytes of a removed fork are free for the tree when its
+  entry goes.
+
+**Cost.** 1,000 forks that grow at the same time make one request from each node that has some of
+them, and a few commits of the parent. A million forks that stay below half their first portion make
+none. In memory and in the manifest
+it is about 40 bytes per volume.
+
+**Everything made from one image is one tree.** So its limits hold for all workspaces together, and
+one of them without good will can take what the others need. Images for each group of users keep them
+apart, or the next limit.
+
+**A smaller limit for each fork.** An operator can set on a volume how much each of its forks may hold
+at most, in bytes and in names, with everything below it. The owner of the volume keeps to it when it
+hands out, so the fork needs no field and no check. On an image it bounds each host or workspace, on
+the fork of a host each workspace there. It holds for forks that an agent makes with mkdir as well. A
+fork at this limit gets the same error as in a full tree. This is our addition to decision 25.
+
+**If nothing is set** ([decision 22](plan.md#owner-decisions)), a tree may have 10,000 forks, and ten
+times the size of the first volume in bytes, but at least 40 GiB. The 40 GiB are our addition: with
+less, 10,000 forks would not get their first portions. Workspaces of an image and their forks all
+count, so 100 forks would be reached on the first day, while the entries of 10,000 take about 1.5 MB.
+Without a limit of bytes, 10,000 forks could grow to 10,000 times the size. Ten times follows what
+somebody chose as the size of the volume, which a fixed number would not, and leaves each fork 16 MiB
+at once from a volume of 64 GiB on.
+
+**Before the freeze** come the fields: the limits in the settings, the allowance in the manifest, in
+the entry and in the log record of a name. The calls and the rules for portions follow in V4.15.
 
 ### Check and backup
 
 - `churnfs-fsck` must follow the lineage: each inherited block has to be live in
-  the parent's table. It must also report child records without a branch and
-  branches without a child record; the second is an error.
+  the parent's table. A branch whose parent has no entry for it is an error. An entry
+  with a decision object `used` whose branch has no log is a warning: a first use may have stopped
+  there.
 - Backup (item 5.13) copies one volume. For a branch it must either copy the
   inherited segments as well or refuse. Refuse first.
 
@@ -726,7 +1063,8 @@ the design, not measured. A month has 30 days.
 | One volume under constant writing | 10 commits/s with 2 PUT each | about $260 a month |
 
 The last row holds while no client waits for a commit. Since item 3.24 synced writes can
-cause more of them ([V2.7](plan-items.md#v27-commit-interval-per-volume-s)).
+cause more of them ([V2.7](plan-items.md#v27-commit-interval-per-volume-s)). At level `local`
+(decision 20, planned) a client that waits is answered from the log and causes none.
 
 The first two rows are what grows as nodes × volumes: each node reads the head
 and the heartbeat of each volume twice per round (section 4).
@@ -747,7 +1085,9 @@ node for the controller. The prices above were not worked out again.
 | Open and close once | 3 PUT/LIST, about 6 GET | about $0.00002 |
 | 1 million volumes, each opened 10 times a day | | about $170 a day |
 | Snapshot | 2 PUT | $0.00001 |
-| Branch from a snapshot | 4 PUT, 1 LIST, 3 GET | $0.00003 |
+| Name of a fork | a share of a commit | |
+| More allowance for a fork | a share of a commit of its parent | |
+| First use of a fork, when its parent is known | 2 PUT, 3 with an expiry, 3 LIST, 1 GET | $0.00003 |
 | Volume under constant writing, one commit per second | 2 PUT/s | about $26 a month |
 
 **Active volumes are then the larger part.** A commit costs at least one segment
@@ -797,6 +1137,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 | V2.6 Due markers and cleaning of closed volumes | Garbage of a closed volume is gone after its due day. A volume without garbage gets no request in 30 simulated days. A crash in between leaves the marker |
 | V2.7 Commit interval per volume | A constant writer without COMMIT makes at most 2 PUT/s; a waiting client is not delayed by the interval |
 | V2.8 Free the memory of a volume at rest | After 10,000 volumes were used, memory is back within 20% of what it was before. A client with an open file and a lock continues without an error |
+| V2.9 Level per volume, `local` or `s3` | Two volumes of different levels on one node each keep the promise in the [local log design](local-log-design.md#1-the-promise) through kills, restarts and takeovers. After a volume was set to `s3`, nothing confirmed is lost |
 
 ### Phase 3. Snapshots
 
@@ -805,8 +1146,10 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 | V3.1 Create by block number **F** (5.1, done) | Creating uploads the same bytes in the same number of requests with 1,000 and 10 million extents |
 | V3.2 Dead lists and deletion in steps **F** (5.2) | After 10,000 random operations with snapshots, the live map equals full reachability. Deletion resumes after a crash at every commit |
 | V3.3 Tree nodes by the same rule (5.3) | Opening makes the same number of requests with 0 and 100 snapshots, at 1 and 100 GiB |
-| V3.4 Create, list and delete through the cluster | Called on a node that does not own the volume, a snapshot appears in `.snapshots` of a mounted client. A repeated call with the same ID makes no second one |
+| V3.4 Create, list and delete through the cluster **F** | Called on a node that does not own the volume, a snapshot appears in `.snapshots` of a mounted client. A repeated call with the same ID makes no second one, also after a takeover |
 | V3.5 Policy per volume, catch-up at open **F** (5.20) | Simulated clock: a volume closed for 30 days gets no request; when opened, the due snapshot exists before the first write; an unchanged volume gets no new snapshot |
+| V3.6 Roll back to a snapshot | The switch is one commit, whatever was written since; the space follows in batches. After random operations with rollbacks the live map equals full reachability. No old handle or cached page stands for other content |
+| V3.7 Checkpoint by mkdir | A kernel client makes one and reads it. After a kill at every request, each checkpoint that was answered is complete. The same call again succeeds, another one with the same name gets "File exists" |
 
 ### Phase 4. Branches
 
@@ -814,14 +1157,19 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 |---|---|
 | V4.1 Snapshot record with boundary, counts, next inode, usage and closing mark **F** (5.1, done) | A volume opened read-only at a snapshot reports the same counts and usage as when it was taken, without a walk |
 | V4.2 A missing segment is an error that names the object | Reading a volume with one deleted segment gives an I/O error and logs the key; a hole still reads as zeros |
-| V4.3 Lineage in the manifest **F** | A manifest of a branch reads the parent's data and writes its own. A build without lineage refuses it. No write or delete goes to the parent's prefix (checked by the store wrapper) |
+| V4.3 Lineage in the manifest **F** | A manifest of a branch reads the parent's data and writes its own. A build without lineage refuses it. No write or delete goes to the parent's prefix, but for the decision object of V4.5 (checked by the store wrapper) |
 | V4.4 Follow the parent's compaction | The parent compacts every segment and deletes the old objects while a branch reads all files: no error, contents equal |
-| V4.5 Create a branch from a snapshot | At most 8 requests in sequence, equal at 1 GiB and 1 TiB (large-volume store). A crash at every request leaves a working branch, none, or one without a name that the audit reports. 1,000 branches of one snapshot made in parallel all work |
-| V4.6 Closing, child records, settling, removing volumes **F** | All orders of "create branch" and "delete snapshot": the branch works or creation fails, and no segment that a branch uses is deleted. The same for "settle", with a branch whose log was trimmed and with a creator that slept for two days. After the last branch is gone, the hidden parent's prefix is empty but for the last manifest |
-| V4.7 Command and admin call; branch of a live volume | On RustFS with 20 ms added delay, 100 branches of a mounted 50 GB volume under write load: each appears as a directory in under 1 s, measured from call to reply |
-| V4.8 Check with lineage, and kill tests | `churnfs-fsck` finds a removed inherited segment, a missing child record and an abandoned one. 20 seeded kill runs with branches, compaction and snapshot deletion lose nothing |
+| V4.5 Fork entry, first use **F** | 2 million names in one snapshot: a name is found with at most 2 more node reads than among 1,000, but for names with the same slot. At most 12 requests in sequence for the first fork on a node and 5 for the next, one more with an expiry, with up to 1,000 names and a parent that does not change; at most one more for each further or changed level of the snapshot tree. Equal at 1 GiB and 1 TiB (large-volume store). A crash at every request leaves a name that works when it is used again. 1,000 first uses at the same time all work |
+| V4.6 Removing forks, snapshots, volumes **F** | All orders of first use, removal of the name, removal of the snapshot and takeover of the parent: the fork works or the name is gone, and no segment that a fork uses is deleted. Also with a creator that slept for two days, a creator and a remover that stall while another node makes the fork and trims its log, and a remover that had lost the volume. A volume with a fork is refused, with the number |
+| V4.7 Forks are found and opened; command and admin call | `ls`, `ls -l` and `stat` with a kernel client on 1,000 names open none. On RustFS with 20 ms added delay, 100 forks of a mounted 50 GB volume under write load: each can be read in under 1 s. 64 first uses on one connection do not delay a read on it |
+| V4.8 Check with lineage, and kill tests | `churnfs-fsck` finds a removed inherited segment and a missing fork entry. 20 seeded kill runs with branches, compaction and snapshot deletion lose nothing |
 | V4.9 Detach | After a detach the parent can be deleted and the branch still passes a full read, also for a reader pinned before the detach. A crash at every PUT leaves it attached or detached |
 | V4.10 Divide a volume: freeze a directory, branch, name the branch, remove the other half on each side | Under a constant writer, with a crash and a move at every step, every acknowledged write is in exactly one of the two volumes. Without a crash, writes to the directory pause for under 5 s |
+| V4.11 Checkpoint and fork in one call | The checkpoint and 1,000 names are one commit. With 20 ms of added delay 99% of 10 forks of a busy volume can be read within 1 s of the call. A crash at every request and a retry with the same ID give one checkpoint and one fork for each name |
+| V4.12 Expiry | Simulated clock: an unused volume is gone at most a day after its time, and one in use stays. No request for a volume before its day. A parent of 100,000 used forks looks for unused names with one request for 1,000 of them |
+| V4.13 Fork by mkdir **F** | 1,000 names within the [target](plan.md#agent-sandboxes). After a takeover that lost names, no volume with one of their uuids exists. The names of a volume stop at the limit of its tree |
+| V4.15 Limits for a whole tree | With random forks of forks, writes, deletions, closings, crashes at every step, takeovers at both levels, and calls and answers that are lost, late or repeated, data and names of all volumes together never pass a limit, and when all forks are gone the first volume has everything back. Files can be deleted in a volume that is over its allowance. 1,000 forks that grow at the same time all get more. A fork below half its first portion causes no request to another volume |
+| V4.14 Admin tokens for some volumes and calls | A token for a volume works for the forks of its forks and for no other volume. Each call is tested with a token that lacks it |
 
 ### Phase 5. The namespace
 
@@ -843,6 +1191,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 | V6.2 One million real volumes on RustFS | Branched from one image; 1,000 chosen at random are opened, written, snapshotted and closed. One node holds 250,000 open for an hour while 1% are used. A full check is clean |
 | V6.3 A billion names in a generated store | Finding a volume by path makes at most 2 more requests than with a million |
 | V6.4 Counted requests against section 8 | Each row of "Proposed" is within 20% of the count, or the table is corrected |
+| V6.5 Agent sandboxes | 1,000 sandboxes from one image on RustFS meet the [targets](plan.md#agent-sandboxes) |
 
 **All F steps must merge before the format freeze** (item 5.19). After it, real data
 exists, and each of them needs a migration. All but V3.1, V3.2 and V4.3 are small as
@@ -860,7 +1209,7 @@ pinned blocks, for object volumes) and
 ## 10. Risks and open points
 
 **Highest risk: a segment that a branch needs is deleted.** The protection is R1
-to R4, the order of writes in section 6, a missing segment being an error, and a
+to R4, the decision object of section 6, a missing segment being an error, and a
 check that follows the lineage. Step V4.6 enumerates all orders before branches
 can be used, and V4.8 kills nodes at random.
 
@@ -882,11 +1231,13 @@ not been tested.
   referrals. Both are from memory.
 - Whether the Linux client closes its connection to a node that it no longer uses, and
   whether it follows a referral for a volume it has mounted (4.11).
+- The Linux client with checkpoints and forks by mkdir: 4.11 tries what would change the
+  design, before the formats of V4.5 are written.
 - All times and costs marked est., and the prices.
 - How 250,000 open volumes behave on Linux and with a real store. The measurement
   ran on macOS and in memory. V6.2 does it on RustFS, whose single disk says little
   about how S3 takes the requests after a crash.
 
 **Left out on purpose:** merging a branch back into its parent, moving data
-between regions, quotas across volumes, creating volumes with `mkdir`, and
-balancing of busy volumes.
+between regions, limits for several trees together, creating empty volumes with `mkdir`,
+and balancing of busy volumes.

@@ -713,8 +713,8 @@ never trims; the logs then grow until one runs longer.
 
 ### Planned: millions of volumes
 
-Nothing in this section works yet, except that a commit on a large volume costs as
-much as on a small one.
+Nothing in this section works yet, except that a commit, and making a
+snapshot outside a cluster, cost the same on a large volume as on a small one.
 
 The goal is millions, later billions, of volumes in one namespace, each
 snapshotted or branched in under a second. The present cluster cannot reach
@@ -728,12 +728,13 @@ The accepted design changes this:
 | Ownership check | Per volume | One lease per node covers all its open volumes; the manifest log still decides who owns a volume |
 | Namespace | One junction table, one level | Made of ChurnFS volumes: a junction is a directory entry, at any depth |
 | Placement | The controller assigns every volume | A volume opens on one of a few home nodes of the host that asks for it, so a host does not need a connection to every node. The controller watches nodes, not volumes |
+| When fsync returns | When the change is in the bucket | When it is in a log on the server's own disk. The bucket has it about a second later, and a takeover by another node loses what was not there yet. Waiting for the bucket is a setting of the volume |
 | Snapshots | Refused in a cluster. One commit, whatever the size; deleting one and opening a volume with snapshots still walk it | Deletion and opening do not depend on the size either |
 | Branches | None; a split copies the data | A new volume that starts from a snapshot and shares its segments |
 
 The reasons, targets and risks are in
-[volume-scale-design.md](volume-scale-design.md), the order of work in the
-[plan](plan.md).
+[volume-scale-design.md](volume-scale-design.md), those for the log in
+[local-log-design.md](local-log-design.md), the order of work in the [plan](plan.md).
 
 ### Static referrals
 
@@ -749,6 +750,8 @@ that maps directories to servers. Nothing moves by itself there. See
   backend and the cluster, with its fault model
 - [volume-scale-design.md](volume-scale-design.md): the accepted design for
   millions of volumes, constant-time snapshots and branches, not built yet
+- [local-log-design.md](local-log-design.md): the design for replies from
+  a log on the server's disk, not built yet
 - [garbage-collection.md](garbage-collection.md): how space is freed
 - [security-decisions.md](security-decisions.md): permissions, export rules,
   admin port

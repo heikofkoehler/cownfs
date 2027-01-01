@@ -24,6 +24,7 @@ Each fact has one home; the other documents link to it.
 |---|---|
 | [snapshot-schedules.md](snapshot-schedules.md) | Automatic snapshots, how long they are kept, and `.snapshots` |
 | [security-decisions.md](security-decisions.md) | What the server protects against and what not: permissions, export rules, admin port |
+| [agent-sandboxes.md](agent-sandboxes.md) | Workspaces for many agent sandboxes: how to mount, checkpoint and fork. Mostly planned |
 | [metrics.md](metrics.md) | Every number that `/metrics` returns |
 | [scaleout.md](scaleout.md) | Several servers for image files: read replicas, shards, referrals, and their known faults |
 | [benchmark.md](benchmark.md) | Benchmarks and long runs: results, and how to repeat them |
@@ -39,6 +40,7 @@ are described in [e2e](../e2e/README.md).
 | [plan.md](plan.md) | **The plan**: milestones M0 to M7, all waves with their state, owner decisions, scale targets, unplanned work, risks |
 | [plan-items.md](plan-items.md) | Notes for whoever implements an item of the plan |
 | [volume-scale-design.md](volume-scale-design.md) | Accepted design for millions of volumes, with snapshots and branches in under a second: the reasons, and what each step has to prove |
+| [local-log-design.md](local-log-design.md) | Design for fast replies, not built yet: fsync returns once the change is in a log on the server's disk. What survives which failure, and why |
 
 ## What came before
 

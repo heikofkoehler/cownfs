@@ -54,6 +54,13 @@ this does not reach millions.
 - **A host uses a few nodes.** A free volume opens on one of a few home nodes of the
   host that asks for it, so that a host with many volumes does not need a connection
   to every node.
+- **fsync returns from the local disk.** A change is confirmed once it is in a log on the
+  disk of its server, and is in the bucket about a second later. A server that crashes
+  and is back on its disk within about 15 seconds loses nothing. If another node takes
+  over, for example while a machine reboots, the last moments are lost. A volume that
+  must not lose them waits for the bucket instead
+  ([what each level promises](docs/local-log-design.md#1-the-promise)). Today every volume
+  in a bucket waits.
 - **Snapshots take one commit**, whatever the size of the volume. **A branch** is
   a new volume that starts from a snapshot and shares its segments.
 
