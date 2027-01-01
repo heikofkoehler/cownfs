@@ -913,8 +913,15 @@ const KEEP_ENDED: Duration = Duration::from_secs(3600);
 /// A node, and the number of one of its sessions.
 type SessionId = (String, u64);
 
-/// How long a volume is left alone after its manifest could not be read.
-const RETRY: Duration = Duration::from_secs(60);
+/// How long a volume is left alone after its manifest could not be read: a
+/// minute, and less only where the rounds follow each other much faster than by
+/// default.
+fn retry_after(policy: &LivenessPolicy) -> Duration {
+    policy
+        .interval
+        .saturating_mul(30)
+        .min(Duration::from_secs(60))
+}
 
 /// After this many manifests that could not be read, a round looks at no more.
 const MAX_FAILURES: usize = 16;
@@ -1271,7 +1278,8 @@ impl Controller {
             }
         }
         let (bucket, root, skip) = (&self.bucket, &self.root, &mut self.skip);
-        skip.retain(|_, at| at.elapsed() < RETRY);
+        let wait = retry_after(&self.policy);
+        skip.retain(|_, at| at.elapsed() < wait);
         let mut failures = 0;
         let placed = place(&table.ns, prev, &names, |js| {
             let holder = |j: &Junction| holders.get(j.volume.as_str()).copied().flatten();
@@ -2032,6 +2040,21 @@ mod tests {
         let lists = w.lists();
         assert_eq!(n1.round(&ns), c);
         assert_eq!(w.lists() - lists, 1, "sessions");
+    }
+
+    #[test]
+    fn an_unreadable_manifest_is_tried_again_after_a_minute() {
+        let wait = |interval| {
+            retry_after(&LivenessPolicy {
+                interval,
+                ..LivenessPolicy::default()
+            })
+        };
+        let secs = Duration::from_secs;
+        assert_eq!(retry_after(&LivenessPolicy::default()), secs(60));
+        assert_eq!(wait(Duration::from_millis(100)), secs(3));
+        assert_eq!(wait(secs(3600)), secs(60));
+        assert_eq!(wait(Duration::MAX), secs(60));
     }
 
     #[test]
