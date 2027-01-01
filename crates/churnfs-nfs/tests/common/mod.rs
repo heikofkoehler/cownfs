@@ -1136,8 +1136,18 @@ impl NfsClient {
 
     /// Send a COMPOUND without waiting for the reply.
     pub fn send_raw(&mut self, tag: &[u8], minor: u32, ops: Vec<u8>) {
-        self.xid += 1;
-        let xid = self.xid;
+        self.send(tag, minor, ops);
+    }
+
+    /// The same. Returns the xid, for [`Self::receive_any`].
+    pub fn send(&mut self, tag: &[u8], minor: u32, ops: Vec<u8>) -> u32 {
+        self.send_with_xid(tag, minor, ops, self.xid + 1);
+        self.xid
+    }
+
+    /// The same with this xid, to repeat a request of another connection.
+    pub fn send_with_xid(&mut self, tag: &[u8], minor: u32, ops: Vec<u8>, xid: u32) {
+        self.xid = xid;
         let mut w = Writer::new();
         w.u32(xid);
         w.u32(0); // CALL
@@ -1165,6 +1175,15 @@ impl NfsClient {
         Some(Self::decode(&record, self.xid, &mut self.changes))
     }
 
+    /// The next reply, whatever it answers, with its xid.
+    pub fn receive_any(&mut self) -> Option<(u32, u32, Vec<Reply>)> {
+        let record = self.try_read_record()?;
+        self.changes.clear();
+        let xid = Reader::new(&record).u32().expect("xid");
+        let (status, replies) = Self::decode(&record, xid, &mut self.changes);
+        Some((xid, status, replies))
+    }
+
     pub fn set_reply_timeout(&self, limit: Duration) {
         self.stream
             .set_read_timeout(Some(limit))
@@ -1180,6 +1199,10 @@ impl NfsClient {
     fn try_read_record(&mut self) -> Option<Vec<u8>> {
         let mut buf = [0u8; 256 * 1024];
         loop {
+            // Several replies may have come at once.
+            if let Some(record) = self.rr.next_record().expect("record decode") {
+                return Some(record);
+            }
             let n = match self.stream.read(&mut buf) {
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => 0,
                 n => n.expect("read rpc reply"),
@@ -1188,9 +1211,6 @@ impl NfsClient {
                 return None;
             }
             self.rr.feed(&buf[..n]);
-            if let Some(record) = self.rr.next_record().expect("record decode") {
-                return Some(record);
-            }
         }
     }
 

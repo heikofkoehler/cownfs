@@ -4,14 +4,14 @@
 //! A client whose connection breaks sends what is unanswered again on a new
 //! one, byte for byte. A change must not run a second time then: the repeated
 //! RENAME would fail although the first one worked. So a repeated call gets
-//! the reply of the first one, and waits for it if that one still runs.
+//! the reply of the first one, if that one still runs when it is done.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::server::lock_recover;
@@ -24,9 +24,6 @@ const SHARDS: usize = 64;
 /// credential.
 const ENTRY: usize = 200;
 const CLIENT: usize = 200;
-
-/// How often a repeated call that waits looks whether it is still wanted.
-const SLICE: Duration = Duration::from_secs(1);
 
 /// What the cache may hold.
 #[derive(Debug, Clone)]
@@ -63,32 +60,20 @@ pub struct CallId {
     cred: Arc<[u8]>,
 }
 
-/// A call that runs.
-#[derive(Default)]
-struct Run {
-    over: Mutex<bool>,
-    cv: Condvar,
-    /// Repeated calls that wait for this one.
-    others: AtomicUsize,
-}
+/// What a repeated call wants to know of the first one: its reply, or None if
+/// it was forgotten.
+type Then = Box<dyn FnOnce(Option<Arc<[u8]>>) + Send>;
 
-impl Run {
-    /// Wait for the end. False: `gone` said that nobody needs the answer.
-    fn wait(&self, mut gone: impl FnMut() -> bool) -> bool {
-        let mut over = lock_recover(&self.over);
-        while !*over {
-            let slice = self.cv.wait_timeout(over, SLICE);
-            over = slice.unwrap_or_else(|e| e.into_inner()).0;
-            if !*over {
-                drop(over);
-                if gone() {
-                    return false;
-                }
-                over = lock_recover(&self.over);
-            }
-        }
-        true
-    }
+/// A call that runs, or whose reply waits.
+#[derive(Default)]
+struct Run(Mutex<RunState>);
+
+#[derive(Default)]
+struct RunState {
+    /// How it ended.
+    over: Option<Option<Arc<[u8]>>>,
+    /// The repeated calls.
+    then: Vec<Then>,
 }
 
 enum State {
@@ -102,8 +87,8 @@ struct Client {
     calls: HashMap<CallId, State>,
     /// The calls that are done and when they were, oldest first.
     done: VecDeque<(CallId, Instant)>,
-    /// Of what is done, and [`CLIENT`]. There are no more calls that run than
-    /// connections.
+    /// Of what is done, and [`CLIENT`]. Calls that run are limited by the
+    /// connections and by the replies that may wait.
     bytes: usize,
 }
 
@@ -178,7 +163,7 @@ impl Shard {
 pub struct DrcNumbers {
     /// Repeated calls that got the reply of one that was done.
     pub done: u64,
-    /// Repeated calls that waited for the reply of one that ran.
+    /// Repeated calls that got the reply of one that still ran.
     pub running: u64,
     /// Replies forgotten because of a limit in bytes.
     pub evicted: u64,
@@ -203,8 +188,38 @@ pub enum Claimed {
     Run(Claim),
     /// It ran already: this is the reply.
     Reply(Arc<[u8]>),
-    /// Nobody waits for the reply any more.
-    GaveUp,
+    /// It runs, on this or another connection.
+    Running(Follow),
+}
+
+/// A repeated call whose first one runs.
+pub struct Follow {
+    cache: Arc<ReplyCache>,
+    run: Arc<Run>,
+}
+
+impl Follow {
+    /// Call `f` with the reply once there is one, or with None once the first
+    /// call is forgotten: then this one has not run either, and the client has
+    /// to send it again. `f` is called once, here or by whoever ends the first
+    /// call. It must not block.
+    pub fn then(self, f: impl FnOnce(Option<Arc<[u8]>>) + Send + 'static) {
+        let Follow { cache, run } = self;
+        let f = move |reply: Option<Arc<[u8]>>| {
+            if reply.is_some() {
+                cache.running.fetch_add(1, Relaxed);
+            }
+            f(reply);
+        };
+        let mut state = lock_recover(&run.0);
+        match state.over.clone() {
+            None => state.then.push(Box::new(f)),
+            Some(reply) => {
+                drop(state);
+                f(reply);
+            }
+        }
+    }
 }
 
 enum Look {
@@ -244,48 +259,23 @@ impl ReplyCache {
         }
     }
 
-    /// Ask to run the call `id` of the client `ip`. If it runs already, on
-    /// another connection, this waits for its end. Meanwhile `gone` is asked
-    /// every second whether the reply has become useless.
-    pub fn claim(
-        self: &Arc<Self>,
-        ip: IpAddr,
-        id: CallId,
-        mut gone: impl FnMut() -> bool,
-    ) -> Claimed {
+    /// Ask to run the call `id` of the client `ip`. Does not wait.
+    pub fn claim(self: &Arc<Self>, ip: IpAddr, id: CallId) -> Claimed {
         let ip = ip.to_canonical();
-        let mut waited = false;
-        loop {
-            match self.look(ip, &id, Instant::now()) {
-                Look::Mine(run) => {
-                    let claim = Claim {
-                        cache: Arc::clone(self),
-                        ip,
-                        id,
-                        run,
-                        ended: false,
-                    };
-                    // Dropping the claim lets the next one try.
-                    return match waited && gone() {
-                        true => Claimed::GaveUp,
-                        false => Claimed::Run(claim),
-                    };
-                }
-                Look::Done(reply) => {
-                    let n = if waited { &self.running } else { &self.done };
-                    n.fetch_add(1, Relaxed);
-                    return Claimed::Reply(reply);
-                }
-                Look::Running(run) => {
-                    let over = run.wait(&mut gone);
-                    run.others.fetch_sub(1, SeqCst);
-                    if !over {
-                        return Claimed::GaveUp;
-                    }
-                    // It may have ended without a reply, so look again.
-                    waited = true;
-                }
+        let cache = Arc::clone(self);
+        match self.look(ip, &id, Instant::now()) {
+            Look::Mine(run) => Claimed::Run(Claim {
+                cache,
+                ip,
+                id,
+                run,
+                ended: false,
+            }),
+            Look::Done(reply) => {
+                self.done.fetch_add(1, Relaxed);
+                Claimed::Reply(reply)
             }
+            Look::Running(run) => Claimed::Running(Follow { cache, run }),
         }
     }
 
@@ -309,10 +299,7 @@ impl ReplyCache {
         *bytes -= client.expire(now, self.limits.keep);
         match client.calls.get(id) {
             Some(State::Done(reply)) => Look::Done(Arc::clone(reply)),
-            Some(State::Running(run)) => {
-                run.others.fetch_add(1, SeqCst);
-                Look::Running(Arc::clone(run))
-            }
+            Some(State::Running(run)) => Look::Running(Arc::clone(run)),
             None => {
                 let run = Arc::<Run>::default();
                 let state = State::Running(Arc::clone(&run));
@@ -333,7 +320,8 @@ impl ReplyCache {
 }
 
 /// The right to run a call. Dropped without [`Self::finish`], also by a
-/// panic, the call is forgotten: it may run again.
+/// panic, the call is forgotten: it may run again. It may go to another
+/// thread, and the connection that the call came in on may be gone.
 pub struct Claim {
     cache: Arc<ReplyCache>,
     ip: IpAddr,
@@ -345,13 +333,8 @@ pub struct Claim {
 impl Claim {
     /// Remember `reply`, with its record mark. Only for a reply that may be
     /// sent, and before it is: a client that loses it must find it here.
-    pub fn finish(mut self, reply: &[u8]) {
-        self.end(Some(reply.into()), Instant::now());
-    }
-
-    /// Does the client wait for the reply on another connection?
-    pub fn others_wait(&self) -> bool {
-        self.run.others.load(SeqCst) > 0
+    pub fn finish(mut self, reply: Arc<[u8]>) {
+        self.end(Some(reply), Instant::now());
     }
 
     fn end(&mut self, reply: Option<Arc<[u8]>>, now: Instant) {
@@ -362,9 +345,10 @@ impl Claim {
         let mut shard = self.cache.shard(self.ip);
         let Shard { clients, bytes } = &mut *shard;
         let client = clients.get_mut(&self.ip).expect("it has a call that runs");
-        if let Some(reply) = reply {
-            let size = size(&self.id, &reply);
-            client.calls.insert(self.id.clone(), State::Done(reply));
+        if let Some(reply) = &reply {
+            let size = size(&self.id, reply);
+            let done = State::Done(Arc::clone(reply));
+            client.calls.insert(self.id.clone(), done);
             client.done.push_back((self.id.clone(), now));
             client.bytes += size;
             *bytes += size;
@@ -386,8 +370,13 @@ impl Claim {
             }
         }
         drop(shard);
-        *lock_recover(&self.run.over) = true;
-        self.run.cv.notify_all();
+        // A call that saw this one run, but did not say yet what it wants,
+        // finds the end in `over`.
+        let mut state = lock_recover(&self.run.0);
+        state.over = Some(reply.clone());
+        let then = std::mem::take(&mut state.then);
+        drop(state);
+        then.into_iter().for_each(|f| f(reply.clone()));
     }
 }
 
@@ -400,7 +389,8 @@ impl Drop for Claim {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::mpsc;
 
     const KEEP: Duration = Duration::from_secs(120);
 
@@ -473,7 +463,7 @@ mod tests {
         match c {
             Claimed::Run(claim) => claim,
             Claimed::Reply(_) => panic!("a reply"),
-            Claimed::GaveUp => panic!("gave up"),
+            Claimed::Running(_) => panic!("it runs"),
         }
     }
 
@@ -560,7 +550,7 @@ mod tests {
     fn another_call_is_another_call() {
         let c = cache(1 << 20, 1 << 30);
         let one = id(1);
-        is_mine(c.claim(ip(1), one.clone(), || false)).finish(b"one");
+        is_mine(c.claim(ip(1), one.clone())).finish(b"one"[..].into());
         let others = [
             CallId {
                 xid: 2,
@@ -580,84 +570,75 @@ mod tests {
             },
         ];
         for other in others {
-            drop(is_mine(c.claim(ip(1), other, || false)));
+            drop(is_mine(c.claim(ip(1), other)));
         }
-        drop(is_mine(c.claim(ip(2), one.clone(), || false)));
+        drop(is_mine(c.claim(ip(2), one.clone())));
         // The same address, written in the way of IPv6.
         let IpAddr::V4(v4) = ip(1) else { panic!() };
         let mapped = IpAddr::V6(v4.to_ipv6_mapped());
-        assert!(matches!(c.claim(mapped, one, || false), Claimed::Reply(r) if *r == *b"one"));
+        assert!(matches!(c.claim(mapped, one), Claimed::Reply(r) if *r == *b"one"));
         check(&c);
     }
 
-    /// What ended without a reply runs again, and only once if many wait.
+    /// What to send to a repeated call, and how often it was told.
+    fn follow(c: &Arc<ReplyCache>, xid: u32) -> mpsc::Receiver<Option<Arc<[u8]>>> {
+        let (tx, rx) = mpsc::channel();
+        match c.claim(ip(1), id(xid)) {
+            Claimed::Running(f) => f.then(move |reply| tx.send(reply).unwrap()),
+            _ => panic!("it does not run"),
+        }
+        rx
+    }
+
+    /// Everyone who asks while a call runs gets its reply. If there is none,
+    /// they learn that, and the call may run again.
     #[test]
-    fn a_call_without_a_reply_runs_again() {
+    fn repeated_calls_learn_the_end() {
         let c = cache(1 << 20, 1 << 30);
-        let first = is_mine(c.claim(ip(1), id(1), || false));
-        assert!(!first.others_wait());
-        let runs = Arc::new(AtomicUsize::new(0));
-        let waiting: Vec<_> = (0..3)
-            .map(|_| {
-                let (c, runs) = (Arc::clone(&c), Arc::clone(&runs));
-                std::thread::spawn(move || match c.claim(ip(1), id(1), || false) {
-                    Claimed::Run(claim) => {
-                        runs.fetch_add(1, SeqCst);
-                        claim.finish(b"second");
-                        b"second"[..].into()
-                    }
-                    Claimed::Reply(reply) => reply,
-                    Claimed::GaveUp => panic!("gave up"),
-                })
-            })
-            .collect();
-        while first.run.others.load(SeqCst) < 3 {
-            std::thread::yield_now();
+        for reply in [None, Some(&b"reply"[..])] {
+            let first = is_mine(c.claim(ip(1), id(1)));
+            let others: Vec<_> = (0..3).map(|_| follow(&c, 1)).collect();
+            // One that looked before the end, and asks after it.
+            let Claimed::Running(late) = c.claim(ip(1), id(1)) else {
+                panic!("it does not run")
+            };
+            assert!(others.iter().all(|o| o.try_recv().is_err()));
+            match reply {
+                Some(r) => first.finish(r.into()),
+                None => drop(first),
+            }
+            for o in others {
+                assert_eq!(o.recv().unwrap().as_deref(), reply);
+                assert!(o.recv().is_err(), "told twice");
+            }
+            let (tx, rx) = mpsc::channel();
+            late.then(move |reply| tx.send(reply).unwrap());
+            assert_eq!(rx.recv().unwrap().as_deref(), reply);
+            check(&c);
         }
-        assert!(first.others_wait());
-        drop(first);
-        for w in waiting {
-            assert_eq!(*w.join().unwrap(), *b"second");
-        }
-        assert_eq!(runs.load(SeqCst), 1);
-        assert_eq!((c.numbers().running, c.numbers().done), (2, 0));
-        check(&c);
+        assert_eq!((c.numbers().running, c.numbers().done), (4, 0));
+        assert!(matches!(c.claim(ip(1), id(1)), Claimed::Reply(r) if *r == *b"reply"));
+        assert_eq!(c.numbers().done, 1);
     }
 
     #[test]
     fn a_panic_ends_the_call() {
         let c = cache(1 << 20, 1 << 30);
-        let claim = is_mine(c.claim(ip(1), id(1), || false));
+        let claim = is_mine(c.claim(ip(1), id(1)));
+        let other = follow(&c, 1);
         let thread = std::thread::spawn(move || {
             let _claim = claim;
             panic!("on purpose");
         });
         assert!(thread.join().is_err());
+        assert_eq!(other.recv().unwrap(), None);
         assert_eq!(c.numbers().bytes, 0);
-        drop(is_mine(c.claim(ip(1), id(1), || false)));
+        drop(is_mine(c.claim(ip(1), id(1))));
     }
 
-    #[test]
-    fn a_wait_can_be_given_up() {
-        let c = cache(1 << 20, 1 << 30);
-        let first = is_mine(c.claim(ip(1), id(1), || false));
-        assert!(matches!(c.claim(ip(1), id(1), || true), Claimed::GaveUp));
-        assert!(!first.others_wait());
-        // Nor does it run if the first one ends without a reply meanwhile.
-        let gone = Arc::new(AtomicBool::new(false));
-        let (c2, gone2) = (Arc::clone(&c), Arc::clone(&gone));
-        let wait = std::thread::spawn(move || c2.claim(ip(1), id(1), move || gone2.load(SeqCst)));
-        while !first.others_wait() {
-            std::thread::yield_now();
-        }
-        gone.store(true, SeqCst);
-        drop(first);
-        assert!(matches!(wait.join().unwrap(), Claimed::GaveUp));
-        assert_eq!(c.numbers().bytes, 0);
-    }
-
-    /// Eight threads send the same few calls again and again. None runs twice
-    /// at a time, none runs again once it has a reply, and nobody hangs.
+    /// Eight threads send the same few calls again and again, and some of the
+    /// claims end on another thread. No call runs twice at a time, none runs
+    /// again once it has a reply, and everyone who asks is told once.
     #[test]
     fn no_call_runs_twice() {
         const CALLS: usize = 4;
@@ -665,33 +646,55 @@ mod tests {
             let c = cache(1 << 20, 1 << 30);
             let active: Arc<[AtomicUsize; CALLS]> = Arc::default();
             let replied: Arc<[AtomicUsize; CALLS]> = Arc::default();
+            let asked = Arc::new(AtomicUsize::new(0));
+            let told = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = mpsc::channel::<(Claim, usize, bool)>();
+            let ender = {
+                let (active, replied) = (active.clone(), replied.clone());
+                std::thread::spawn(move || {
+                    for (claim, n, reply) in rx {
+                        active[n].fetch_sub(1, SeqCst);
+                        if reply {
+                            replied[n].fetch_add(1, SeqCst);
+                            claim.finish([n as u8].into());
+                        }
+                    }
+                })
+            };
             let threads: Vec<_> = (0..8)
                 .map(|t| {
                     let (c, active, replied) = (c.clone(), active.clone(), replied.clone());
+                    let (asked, told, tx) = (asked.clone(), told.clone(), tx.clone());
                     std::thread::spawn(move || {
                         for i in 0..40 {
                             let n = (i * (t + 1) + round) % CALLS;
-                            match c.claim(ip(1), id(n as u32), || false) {
+                            match c.claim(ip(1), id(n as u32)) {
                                 Claimed::Run(claim) => {
                                     assert_eq!(active[n].fetch_add(1, SeqCst), 0);
                                     assert_eq!(replied[n].load(SeqCst), 0);
                                     std::thread::yield_now();
-                                    active[n].fetch_sub(1, SeqCst);
-                                    if (i + t) % 3 == 0 {
-                                        replied[n].fetch_add(1, SeqCst);
-                                        claim.finish(&[n as u8]);
-                                    }
+                                    tx.send((claim, n, (i + t) % 3 == 0)).unwrap();
                                 }
                                 Claimed::Reply(r) => assert_eq!(*r, [n as u8]),
-                                Claimed::GaveUp => panic!("gave up"),
+                                Claimed::Running(f) => {
+                                    asked.fetch_add(1, SeqCst);
+                                    let told = told.clone();
+                                    f.then(move |r| {
+                                        assert!(r.is_none_or(|r| *r == [n as u8]));
+                                        told.fetch_add(1, SeqCst);
+                                    });
+                                }
                             }
                         }
                     })
                 })
                 .collect();
+            drop(tx);
             for t in threads {
                 t.join().unwrap();
             }
+            ender.join().unwrap();
+            assert_eq!(asked.load(SeqCst), told.load(SeqCst));
             check(&c);
         }
     }

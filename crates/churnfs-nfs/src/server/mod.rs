@@ -10,11 +10,9 @@
 //! (returning `Corrupt` instead of panicking) is the primary mechanism to
 //! avoid poisoning; this is defense-in-depth.
 
-use std::cell::Cell;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{
     Fs, FsError, Inode, OnFailed, FTYPE_DIR, FTYPE_FILE, ROOT_INO, XATTR_FILE,
@@ -46,7 +44,9 @@ mod ops_names;
 mod ops_open;
 mod ops_read;
 mod ops_write;
+mod outbox;
 mod readdir;
+mod waiting;
 
 pub use admin::{serve_metrics, serve_metrics_until};
 pub use commit_loop::PARKED;
@@ -212,6 +212,8 @@ pub struct Shared {
     pub last_commit_limit: std::time::Duration,
     /// The connections counted against `max_connections`.
     pub connections: Arc<ConnStats>,
+    /// Keeps the replies that wait.
+    settler: Arc<waiting::Settler>,
     /// txg sync interval in milliseconds (atomic so the sync thread sees updates).
     txg_interval_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Object volumes: `POST /handoff?to=<node>` on the metrics port
@@ -319,6 +321,7 @@ impl Shared {
             drain_limit: std::time::Duration::from_secs(30),
             last_commit_limit: std::time::Duration::from_secs(30),
             connections: Arc::default(),
+            settler: Arc::default(),
             admin_handoff: None,
             cluster: None,
             admin_move: None,
@@ -547,6 +550,11 @@ struct Session {
     changed: bool,
     /// Everything this compound changed is durable.
     settled: bool,
+    /// The last change of this compound was made, and waits for its commit.
+    pending: Option<waiting::Ticket>,
+    /// What the results of the last compound wait for. Only if
+    /// [`Self::may_go_on`].
+    unsettled: Option<waiting::Unsettled>,
     /// The current operation got NFS4ERR_DELAY because of its volume, and did
     /// nothing.
     kept_out: bool,
@@ -554,14 +562,7 @@ struct Session {
     used: Vec<Arc<VolumeSlot>>,
     /// The entry of the current RPC in [`Shared::drc`], if it gets one.
     claim: Option<Claim>,
-    /// When the client was first seen to have closed the connection.
-    gone_since: Cell<Option<Instant>>,
 }
-
-/// How long a change goes on waiting after its client closed the connection.
-/// The client may be back at once and send it again, and then wants to know
-/// how the first one ended.
-const RECONNECT: Duration = Duration::from_secs(5);
 
 /// What a change did to the change attribute of its directory. Both values
 /// are read under the write guard that made the change, so the reply may call
@@ -620,10 +621,11 @@ impl Session {
             close: false,
             changed: false,
             settled: false,
+            pending: None,
+            unsettled: None,
             kept_out: false,
             used: Vec::new(),
             claim: None,
-            gone_since: Cell::new(None),
         }
     }
 
@@ -666,25 +668,21 @@ impl Session {
     }
 
     /// Is it pointless to wait on, because the server stops, or the client
-    /// closed the connection and does not come back on another one?
+    /// closed the connection? It may come back on another one and send the
+    /// request again. If that has an entry, it finds the first one, which has
+    /// to go on then however long the client is away.
     fn nobody_waits(&self) -> bool {
-        if !self.hung_up() {
-            return false;
+        match self.claim {
+            Some(_) => self.shared.state.health().stopping(),
+            None => self.hung_up(),
         }
-        // Without an entry, a repeated request does not find this one.
-        let Some(claim) = &self.claim else {
-            return true;
-        };
-        if self.shared.state.health().stopping() {
-            return true;
-        }
-        if claim.others_wait() {
-            self.gone_since.set(None);
-            return false;
-        }
-        let since = self.gone_since.get().unwrap_or_else(Instant::now);
-        self.gone_since.set(Some(since));
-        since.elapsed() >= RECONNECT
+    }
+
+    /// May this connection take the next request while the reply to this one
+    /// waits? Not in an NFSv4.1 session, whose slot table gets the reply once
+    /// the request has run. A session without a connection is a test.
+    fn may_go_on(&self) -> bool {
+        self.peer.is_some() && self.session41.is_none()
     }
 
     /// The volume of the current filehandle. Panics without one: an op must

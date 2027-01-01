@@ -50,9 +50,9 @@ pub struct VolumeSlot {
 
 /// A commit that takes longer than this is taken for an outage, although no
 /// request has failed yet. Clients renew their lease of 90 s after 60 s. So
-/// the lease of one whose RENEW waits has 30 s left. One waiting request can
-/// span two commits: the one that runs and the next. With several on the same
-/// connection it takes longer (plan item 3.25).
+/// the lease of one whose RENEW waits has 30 s left. A RENEW can wait behind a
+/// request that changes something after a synced WRITE, and so spans two
+/// commits: the one that runs and the next.
 const OVERDUE: Duration = Duration::from_secs(10);
 
 #[derive(Default)]

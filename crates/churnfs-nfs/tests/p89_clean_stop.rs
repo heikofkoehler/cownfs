@@ -283,6 +283,57 @@ fn a_write_that_waits_for_its_commit_is_answered() {
     assert_eq!(fs.read(ino, 0, 4).unwrap(), b"data");
 }
 
+/// Many requests of one connection wait for a commit when the stop begins. All
+/// get their reply before the connection ends. If the commit never ends, none
+/// does, and the server stops in time.
+#[test]
+fn replies_that_wait_are_sent_before_the_end() {
+    for away in [false, true] {
+        let store = Arc::new(MemObjectStore::new());
+        let net = Arc::new(FaultBucket::new(store.clone()));
+        let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 18).unwrap();
+        let ino = fs.create(ROOT_INO, b"f", 0o666, 0, 0).unwrap();
+        fs.commit().unwrap();
+        let uuid = fs.uuid();
+        let mut shared = Shared::new_volume(fs, sink);
+        shared.drain_limit = Duration::from_secs(if away { 1 } else { 30 });
+        shared.last_commit_limit = Duration::from_secs(1);
+        let connections = Arc::clone(&shared.connections);
+        let server = Server::start(shared);
+        net.set_delay(BucketOp::PutCreate, Duration::from_millis(700));
+        net.set_down(away);
+        let mut c = NfsClient::connect(&server.addr);
+        for i in 0..20 {
+            let mut ops = Ops::new();
+            ops.putfh(&uuid, ino);
+            ops.write(i * 8, FILE_SYNC4, &i.to_be_bytes());
+            c.send_raw(b"write", 0, ops.finish());
+        }
+        let begin = Instant::now();
+        while connections.waiting() < 20 {
+            assert!(begin.elapsed() < SOON, "they do not wait");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let begin = Instant::now();
+        server.stop.store(true, SeqCst);
+        let mut replies = 0;
+        while let Some((_, status, _)) = c.receive_any() {
+            assert_eq!(status, NFS4_OK);
+            replies += 1;
+        }
+        assert_eq!(replies, if away { 0 } else { 20 });
+        assert_eq!(server.end().is_err(), away);
+        assert!(begin.elapsed() < SOON, "{:?}", begin.elapsed());
+        assert_eq!((connections.active(), connections.waiting()), (0, 0));
+        if !away {
+            let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+            for i in 0..20u64 {
+                assert_eq!(fs.read(ino, i * 8, 8).unwrap(), i.to_be_bytes());
+            }
+        }
+    }
+}
+
 /// The same request on two connections, and the first one still runs when the
 /// stop begins. Both get the reply, or neither does if the store is away.
 #[test]

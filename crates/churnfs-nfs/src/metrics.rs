@@ -32,6 +32,7 @@ pub struct Metrics {
     ops: [OpMetrics; OP_SLOTS + 1],
     reads_again: AtomicU64,
     reads_under_lock: AtomicU64,
+    waited_inline: AtomicU64,
     start: Instant,
 }
 
@@ -41,6 +42,7 @@ impl Metrics {
             ops: std::array::from_fn(|_| OpMetrics::default()),
             reads_again: AtomicU64::new(0),
             reads_under_lock: AtomicU64::new(0),
+            waited_inline: AtomicU64::new(0),
             start: Instant::now(),
         })
     }
@@ -64,6 +66,12 @@ impl Metrics {
     /// A request did that too often and waits for the store under the lock.
     pub fn read_under_lock(&self) {
         self.reads_under_lock.fetch_add(1, Relaxed);
+    }
+
+    /// A request waited on the thread of its connection, which took no other
+    /// one meanwhile.
+    pub fn waited_inline(&self) {
+        self.waited_inline.fetch_add(1, Relaxed);
     }
 
     /// Count, errors and microseconds of each operation seen, by name:
@@ -115,6 +123,11 @@ impl Metrics {
                 "Requests that waited for the store under the lock of the volume",
                 &self.reads_under_lock,
             ),
+            (
+                "churnfs_replies_waited_inline_total",
+                "Requests that waited for a commit and kept their connection",
+                &self.waited_inline,
+            ),
         ] {
             head(&mut out, name, "counter", help);
             out.push_str(&format!("{name} {}\n", n.load(Relaxed)));
@@ -131,6 +144,10 @@ impl Metrics {
             "Open NFS connections",
         );
         out.push_str(&format!("churnfs_connections {}\n", connections.active()));
+        let name = "churnfs_replies_waiting";
+        let help = "Finished replies that wait to be sent";
+        head(&mut out, name, "gauge", help);
+        out.push_str(&format!("{name} {}\n", connections.waiting()));
         head(
             &mut out,
             "churnfs_connections_refused_total",
