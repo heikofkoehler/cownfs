@@ -42,6 +42,10 @@ fn sync_cycle(weak: &Weak<VolumeSlot>, health: &Arc<StoreHealth>) -> bool {
         let Some(slot) = weak.upgrade() else {
             return false;
         };
+        // The last commit takes in everything.
+        if slot.stopping() {
+            return false;
+        }
         slot.commit_begins();
         let result = background_commit(&slot);
         let outage = matches!(&result, Err(e) if e.is_outage());

@@ -795,10 +795,16 @@ fn main() {
     }
     // Stopped serving and committed: takers need not wait for us.
     if let Some((_, lease)) = owned {
-        match lease.stop() {
-            Ok(()) => eprintln!("heartbeat: stopped"),
-            Err(e) => eprintln!("heartbeat: final beat failed: {e}"),
-        }
+        last_beat(&lease);
+    }
+}
+
+/// Tell other nodes that this one has stopped, so that they need not wait.
+/// Only after a last commit that succeeded.
+fn last_beat(lease: &churnfs_object::NodeLease) {
+    match lease.stop() {
+        Ok(()) => eprintln!("heartbeat: stopped"),
+        Err(e) => eprintln!("heartbeat: final beat failed: {e}"),
     }
 }
 
@@ -1232,7 +1238,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         eprintln!("server error: {e:?}");
         std::process::exit(1);
     }
-    let _ = agent.lease().stop();
+    last_beat(agent.lease());
     std::process::exit(0);
 }
 
