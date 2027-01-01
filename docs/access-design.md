@@ -6,7 +6,7 @@ in waves 24 to 30; notes for each are in
 
 The owner decided ([decision 26](plan.md#owner-decisions)): TLS client certificates, with
 WireGuard as the fallback; one key per host; rights per volume tree that forks inherit; limited
-user IDs per host; no Kerberos; after the trial. What he agreed to also says that the host
+user IDs per host; no Kerberos; after the trial. What they agreed to also says that the host
 mounts the volumes and sandboxes never see the key. **How all that works is a proposal**,
 reviewed twice, not decided. A tree is a volume with all its forks and their forks.
 
@@ -20,14 +20,14 @@ It holds once K1 to K8 are all built, for a volume with a list of rights, and fo
 in a `closed` cluster (section 4). **Until then only hosts that the operator trusts may reach
 the port**; what is missing at each step is in the notes of K3.
 
-| Who | What he can do |
+| Who | What they can do |
 |---|---|
 | A host without a right | Nothing in the volume: not read, not write, not see names or attributes, also with a forged or copied filehandle |
 | A host with `ro` | Read, as the mode bits allow |
 | A host with `rw` | Read and write, as the mode bits allow, with the user IDs of its range |
 | A host with `rw` whose root is root | **Everything in the tree.** Its range then protects only against mistakes |
 | A host that lost its right | Nothing more after normally 5 s, at most about 20 s. What it has read stays in its cache |
-| Somebody on the network | With TLS or the tunnel he can neither read nor change the traffic |
+| Somebody on the network | Can neither read nor change the traffic that uses TLS or the tunnel |
 
 What it does not do:
 
@@ -196,7 +196,7 @@ open it (4.16), or asks its owner to give it up (4.22). A barred handle opens no
 stranger cannot make nodes open volumes.
 
 **A fork is reached as `/.volumes/<U>.<P>.<key>`, and only U counts.** P and the key come from
-the client, who can name a parent of his own. If U has a log, the way up goes from volume to
+the client, who can name any parent. If U has a log, the way up goes from volume to
 volume: U's manifest names its parent, the parent's manifest names the next one. The lineage
 that U stores for its data does not count for rights, since a volume above it may have been
 detached meanwhile. It only says which manifests can be read side by side. If U has no log, its

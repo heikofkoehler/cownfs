@@ -29,7 +29,7 @@ target use case.
 - There is no integrity protection. RPCs can be tampered with in transit.
 
 **What the planned keys do not replace:** They prove the host, not the user. Inside its
-range a host is still believed. Where each user must prove who he is, or rules demand it,
+range a host is still believed. Where each user must prove who they are, or rules demand it,
 Kerberos would be needed, and churnfs is the wrong choice.
 
 **Not recommended for:** Untrusted networks, multi-tenant environments,

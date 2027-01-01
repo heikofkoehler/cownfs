@@ -835,7 +835,7 @@ take as long as 1,000 round trips and syncs of the log; at `s3` about 45 s at 20
 
 **Rights and limits.** Who may write in the root of a volume may do all this. With AUTH_SYS that is
 whoever the client says. So isolation rests on the mounts: who reaches the port can also open a fork
-whose uuid he knows. Rights per volume are planned ([access design](access-design.md)). What a program without good will can do is bounded:
+whose uuid they know. Rights per volume are planned ([access design](access-design.md)). What a program without good will can do is bounded:
 
 - Checkpoints made with mkdir: 100 per volume, and one per second with 10 at once. rmdir removes
   these, and no others.
