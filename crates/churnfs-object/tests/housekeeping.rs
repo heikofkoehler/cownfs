@@ -528,7 +528,9 @@ fn short_ownerships_settle_all_epochs() {
     // Two or three seconds of owners, not all of them.
     assert!((5..30).contains(&longest), "{longest} epochs listed");
     let lists = watch.count(BucketOp::List, "/seg/");
-    assert!(lists <= 2 * 50, "{lists} searches");
+    // Two for each epoch, and one more if it came due between the search of
+    // an owner and the pass after its commit: no commit notes that one.
+    assert!(lists <= 3 * 50, "{lists} searches");
 
     let (mut fs, sink) = open_volume(watch.clone(), "r", "v", "end").unwrap();
     sink.set_gc_policy(policy);
