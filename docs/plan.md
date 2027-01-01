@@ -376,7 +376,8 @@ in 5.22 and 250,000 in V6.2, there with a server limited to 10 GiB and a budget 
 ### Replies from the local log
 
 Level `local`, items 3.33 to 3.39. The figures and how they were chosen are in the
-[local log design](local-log-design.md#9-to-be-measured); all are estimates until 3.28.
+[local log design](local-log-design.md#9-to-be-measured); all are estimates until 3.28,
+V2.7 and 4.17 measure them.
 
 | Target | In memory | RustFS and Colima |
 |---|---|---|

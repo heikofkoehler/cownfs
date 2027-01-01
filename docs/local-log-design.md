@@ -165,7 +165,10 @@ It reads the log once. The index holds the places of the records that no note co
 each volume reads only its own. Volumes without such records cost nothing.
 
 - *Torn end:* an invalid frame with nothing valid behind it, or where the next segment says
-  that the log ended. Its sync never ended, so it was not confirmed. It is dropped.
+  that the log ended. Normally its sync never ended, so it was not confirmed. It is
+  dropped. One case looks the same: the disk lost or damaged a frame that was synced after
+  the last beat. Then up to about 2 s of changes are lost without a report. That takes a
+  disk that breaks its promise and a crash in the same moment.
 - *Damage:* any other invalid frame, or a missing segment.
 - *Old copy:* the log ends before the place up to which it was synced at the last beat of
   the session (section 4). The machine was set back, or the disk lost synced data. If that
@@ -175,7 +178,9 @@ each volume reads only its own. Volumes without such records cost nothing.
 and a volume that lacks only its last ones shows no gap. With the new ID, every volume that
 has the mark of the old one counts as one that may have lost changes (section 5), also if
 it is opened a week later. What can be read is still replayed in this run, each volume up
-to its first gap.
+to its first gap. Once every volume in the index has stored its replay, the segments from
+before the new ID are wiped and the directory is synced. Until then a further start finds
+the damage again and reports it again, which is safe.
 
 **Limits and failures:**
 
@@ -198,7 +203,7 @@ reliable there) and on the overlay of a container (gone with the container), unl
 serves every volume as `s3`. It says so at the start, in a metric and on the admin port.
 
 The check cannot see every directory that vanishes: an anonymous volume of Docker and an
-`emptyDir` of Kubernetes look like a disk. So the server image (5.16) gets no default
+`emptyDir` of Kubernetes look like a disk. So the server image (5.16, 3.37) gets no default
 directory, and whoever gives `--log-dir` there says that it lasts. An `emptyDir` survives
 a restart of the container; a deleted pod counts as a lost disk.
 
@@ -234,13 +239,14 @@ by the old ID.
 **Is it the same node with the same disk?** A node that restarts today waits 15 s, because
 it cannot tell a dead process from a paused one
 ([liveness.rs](../crates/churnfs-object/src/liveness.rs)). With the log it can. The
-session object gets three more words:
+session object gets four more words:
 
 - `lock`: the log ID, the boot ID of the machine (Linux `boot_id`, macOS
   `kern.bootsessionuuid`), and device and inode of the file `lock`;
 - `run`: a random number for each process;
 - `synced`: the place up to which the log is synced, one segment number and one position
-  per node. Until a new process has checked the log, its beats repeat the place it found.
+  per node. Until a new process has checked the log, its beats repeat the place it found;
+- `unclean`: volumes of this session may have been left with changes that no manifest has.
 
 A process that holds the lock on a file with the same identity, in the same boot, knows
 that the process before it is gone: the system gives a lock up only when its holder has
@@ -255,6 +261,12 @@ is as safe as breaking it. A process that finds another `run` in its session has
 If the session has ended by then, `stopped` or `broken`, it is never continued: the new
 process begins a new one. Its log may still be replayed, since the mark names the log and
 not the session.
+
+A continued session says `unclean` from its first beat on and never takes that back. The
+process before it crashed, and the new one does not know all volumes which that one had
+changed. So a later `stopped` frees the volumes at once, but takers skip numbers (section
+5) and search for orphans as after a crash. The next start after a clean stop has a new
+session without the word.
 
 Late requests of the dead process do no harm: a beat names a version that is gone, a
 manifest loses or wins its place as in any takeover, and segments have the old epoch.
@@ -331,9 +343,9 @@ whole.
 before had a mark and this owner has no sound log with that ID: it is the log of another
 node, there is none here, or it was damaged or old (section 3). If an operator accepts a
 difference (rule 6), the next commit has the section. It says when, from which node, and up
-to which time changes were kept. Its word `open` is cleared by a commit after the first
-complete grace period; until then locks are refused, and another loss keeps the earlier
-time. The section stays until the next loss or until an operator clears it. The admin port
+to which time changes were kept. Its word `open` is cleared by one commit when the
+first complete grace period has ended, also if nothing else has changed. Until then locks
+are refused, and another loss keeps the earlier time. The section stays until the next loss or until an operator clears it. The admin port
 shows it, a metric counts it. It says "may have lost": only the old log knows whether there
 was more.
 
@@ -390,7 +402,7 @@ uses a volume in a bucket.
 
 First targets, all *est.* Item 3.28 measures the rows for one volume and names the disk. The
 requests of a constant writer are measured with V2.7, the rows for 2,500 and 250,000 volumes
-in 4.17.
+and the restart with a full log in 4.17.
 
 | What | Target |
 |---|---|
@@ -444,7 +456,8 @@ levels and judges each kind of failure by the table in section 1.
 
 **E. The file.** Each byte of a log is changed or cut; recovery finds the torn end or
 reports damage, and never takes a wrong record. If the damaged frame held the last records
-of a volume, that volume reports a loss. A failed sync followed by a crash of the process
+of a volume and lies before the place that the last beat named, that volume reports a loss.
+After a damaged log was replayed and stored, a second restart reports none. A failed sync followed by a crash of the process
 and a power cut leaves no gap before a confirmed record. A power cut comes between the
 making or renaming of a file and the sync of the directory. Old content of a used segment
 is never read as new. The decoder is fuzzed (5.15).
