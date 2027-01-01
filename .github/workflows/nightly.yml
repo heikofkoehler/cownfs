@@ -95,6 +95,25 @@ jobs:
             exit 1
           fi
 
+  open-state-scale:
+    name: A million open files in 250,000 volumes
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - name: Memory of an open, time of OPEN and CLOSE
+        shell: bash   # sets pipefail: tee must not hide a test failure
+        run: |
+          cargo test --release -p churnfs-nfs --test open_state_scale \
+            a_million_opens -- --ignored --nocapture 2>&1 | tee open-state-scale.log
+          if ! grep -qE '^running [1-9][0-9]* tests?' open-state-scale.log; then
+            echo "::error::the open state job ran 0 tests"
+            exit 1
+          fi
+
   ack-check:
     name: Acknowledgement check (random faults)
     runs-on: ubuntu-latest

@@ -1,0 +1,230 @@
+//! What the opens of clients cost in memory, and that one OPEN or CLOSE costs
+//! the same with a million others (v40-state-partitioning §4.1).
+//!
+//! ```text
+//! cargo test --release -p churnfs-nfs --test open_state_scale -- \
+//!     --include-ignored --nocapture
+//! ```
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use churnfs_nfs::nfs4::StateId;
+use churnfs_nfs::slot::FileKey;
+use churnfs_nfs::state::StateManager;
+
+/// Counts what is allocated.
+struct Counting;
+
+static NOW: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        NOW.fetch_add(l.size(), Relaxed);
+        System.alloc(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        NOW.fetch_sub(l.size(), Relaxed);
+        System.dealloc(p, l)
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+/// One test at a time: they share the counter and the clock.
+static ALONE: Mutex<()> = Mutex::new(());
+
+fn volume(n: u64) -> [u8; 16] {
+    let mut id = [0xa5; 16];
+    // Spread like the random IDs of real volumes.
+    id[..8].copy_from_slice(&n.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_be_bytes());
+    id
+}
+
+fn client(sm: &StateManager, n: u64) -> u64 {
+    let (id, confirm) = sm.setclientid([1; 8], n.to_be_bytes().to_vec(), 0).unwrap();
+    sm.confirm(id, confirm, 0).unwrap();
+    id
+}
+
+/// The middle time of an OPEN, a look at the open, and its CLOSE, in
+/// nanoseconds, by a client that nobody else is, in volumes that have opens.
+fn step_ns(sm: &StateManager, cid: u64, from: u64) -> [u128; 3] {
+    let mut times: [Vec<u128>; 3] = Default::default();
+    for i in 0..20_000u64 {
+        let file = FileKey {
+            volume: volume((from + i) % 1000),
+            ino: 1_000_000 + i,
+        };
+        let seqid = 2 * i as u32;
+        let t = Instant::now();
+        let o = sm.open(seqid, cid, b"steps".to_vec(), file, 3, 0, false);
+        times[0].push(t.elapsed().as_nanos());
+        let id = o.unwrap().stateid;
+        let t = Instant::now();
+        assert!(sm.find_open(&id).is_some());
+        times[1].push(t.elapsed().as_nanos());
+        let t = Instant::now();
+        sm.close(&id, seqid + 1).unwrap();
+        times[2].push(t.elapsed().as_nanos());
+    }
+    times.map(|mut t| {
+        t.sort();
+        t[t.len() / 2]
+    })
+}
+
+fn opens_of_many_volumes(clients: u64, volumes: u64, opens: u64) {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let sm = StateManager::new();
+    sm.set_lease(Duration::from_secs(3600));
+    let cids: Vec<u64> = (0..clients).map(|n| client(&sm, n)).collect();
+    let me = client(&sm, u64::MAX);
+    let empty = step_ns(&sm, me, 0);
+
+    let mut ids: Vec<(StateId, u32)> = Vec::with_capacity(opens as usize);
+    let before = NOW.load(Relaxed);
+    let start = Instant::now();
+    for i in 0..opens {
+        // Each client has 10 owners, as if 10 processes had the files open.
+        let cid = cids[(i % volumes % clients) as usize];
+        let owner = format!("open id:{:08}", i % 10).into_bytes();
+        let file = FileKey {
+            volume: volume(i % volumes),
+            ino: 2 + i / volumes,
+        };
+        let n = (i + 1) as u32;
+        let o = sm.open(n, cid, owner, file, 3, 0, false).unwrap();
+        ids.push((o.stateid, n));
+    }
+    let filled = start.elapsed();
+    let each = (NOW.load(Relaxed) - before) / opens as usize;
+    let full = step_ns(&sm, me, 0);
+
+    let of_one = |n: u64| {
+        let t = Instant::now();
+        let found = sm.opens_of(&volume(n)).len() as u64;
+        assert_eq!(found, opens / volumes);
+        t.elapsed()
+    };
+    let mut times: Vec<Duration> = (0..1000).map(|n| of_one(n % volumes)).collect();
+    times.sort();
+    println!(
+        "{opens} opens in {volumes} volumes by {clients} clients: {each} bytes each, made in \
+         {filled:?}; the opens of one volume {:?}; \
+         OPEN, find_open, CLOSE in ns: empty {empty:?}, full {full:?}",
+        times[500]
+    );
+    assert!(each <= 500, "{each} bytes for an open");
+    for (empty, full) in empty.iter().zip(full) {
+        // Larger tables are less often in the cache of the CPU, and in a
+        // debug build other tests run beside this one.
+        let slack = if cfg!(debug_assertions) { 20_000 } else { 1000 };
+        assert!(full <= 2 * empty + slack, "{full} ns, alone {empty} ns");
+    }
+
+    for (id, n) in &ids {
+        sm.close(id, n + opens as u32).unwrap();
+    }
+    assert!((0..volumes).all(|n| !sm.has_opens(&volume(n))));
+    // Room in the tables of IDs, and the owners that are kept for a repetition.
+    let left = NOW.load(Relaxed) - before;
+    println!("after the last CLOSE: {left} bytes");
+}
+
+#[test]
+fn opens_of_a_few_volumes() {
+    opens_of_many_volumes(20, 2_000, 10_000);
+}
+
+#[test]
+#[ignore = "seconds and 600 MB in release; nightly"]
+fn a_million_opens() {
+    opens_of_many_volumes(1_000, 250_000, 1_000_000);
+}
+
+/// How long a client with a million opens is in the way of others when its
+/// lease ends, and what many opens of one file cost: those are looked through.
+#[test]
+#[ignore = "prints numbers"]
+fn large_clients_and_busy_files() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let sm = StateManager::new();
+    sm.set_lease(Duration::from_secs(3600));
+    let me = client(&sm, 1);
+    for n in [1_000u64, 10_000, 100_000] {
+        let file = FileKey {
+            volume: volume(n),
+            ino: 2,
+        };
+        for i in 0..n {
+            let owner = i.to_be_bytes().to_vec();
+            sm.apply_record(&churnfs_nfs::state::StateLogRecord::Open {
+                clientid: me,
+                owner,
+                file,
+                share_access: 1,
+                share_deny: 0,
+                stateid: StateId {
+                    seqid: 0,
+                    other: {
+                        let mut o = [n.ilog10() as u8; 12];
+                        o[4..].copy_from_slice(&i.to_be_bytes());
+                        o
+                    },
+                },
+                seqid: 1,
+            });
+        }
+        let t = Instant::now();
+        for i in 0..100u32 {
+            let owner = i.to_le_bytes().to_vec();
+            sm.open(1, me, owner, file, 1, 0, false).unwrap();
+        }
+        println!("OPEN of a file with {n} opens: {:?}", t.elapsed() / 100);
+    }
+
+    let large = client(&sm, 2);
+    for i in 0..1_000_000u64 {
+        let file = FileKey {
+            volume: volume(i % 250_000),
+            ino: i,
+        };
+        sm.open(1, large, b"o".to_vec(), file, 3, 0, false).unwrap();
+    }
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let others = s.spawn(|| {
+            let (mut longest, mut n) = (Duration::ZERO, 0u32);
+            while !done.load(Relaxed) {
+                let file = FileKey {
+                    volume: volume(n as u64),
+                    ino: u64::MAX,
+                };
+                let t = Instant::now();
+                let o = sm.open(2 * n + 1, me, b"x".to_vec(), file, 3, 0, false);
+                sm.close(&o.unwrap().stateid, 2 * n + 2).unwrap();
+                longest = longest.max(t.elapsed());
+                n += 1;
+            }
+            (longest, n)
+        });
+        // Started again: what it had goes.
+        let (id, confirm) = sm
+            .setclientid([2; 8], 2u64.to_be_bytes().to_vec(), 0)
+            .unwrap();
+        let t = Instant::now();
+        sm.confirm(id, confirm, 0).unwrap();
+        let took = t.elapsed();
+        done.store(true, Relaxed);
+        let (longest, n) = others.join().unwrap();
+        println!(
+            "a million opens of one client removed in {took:?}; meanwhile {n} OPENs with \
+             CLOSE of another one, the longest {longest:?}"
+        );
+    });
+    assert!(!sm.has_opens(&volume(3)));
+}
