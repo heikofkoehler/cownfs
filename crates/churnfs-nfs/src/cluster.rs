@@ -264,16 +264,6 @@ impl ClusterAgent {
             &cfg.node,
             cfg.liveness.clone(),
         )?;
-        // Clientids and stateids carry the server id, and state moves
-        // between nodes with a volume (plan 5b): unless one was given,
-        // every process takes a random one, so a restarted node never
-        // reissues ids its previous process handed out.
-        if shared.state.server_id() == 0 {
-            let mut b = [0u8; 4];
-            use std::io::Read;
-            std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-            shared.set_server_id(u32::from_le_bytes(b).max(1));
-        }
         let events: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(events);
         let members = Arc::new(MembersTable::new(Arc::clone(&cfg.bucket), &cfg.root)?);
         let view = Arc::new(ClusterView::with_owners(
