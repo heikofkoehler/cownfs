@@ -127,7 +127,6 @@ RNM21 both open CLOSE is STALE after RENAME has removed the open file
 RNM7 both open RENAME looks for the old name before it checks the new one
 RM8 both open a directory that is not empty is refused with NOTSUPP, not NOTEMPTY
 RNM16 both open a directory that is not empty is refused with NOTSUPP, not NOTEMPTY
-RNM17 both open a directory that is not empty is refused with NOTSUPP, not NOTEMPTY
 pynfs:cleanup both open follows from RM8: pynfs removes a tree by the error NOTEMPTY
 OPEN7a both open OPEN of a directory or symlink succeeds
 OPEN7d both open OPEN of a directory or symlink succeeds
