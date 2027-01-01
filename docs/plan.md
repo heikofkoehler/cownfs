@@ -362,6 +362,12 @@ Known and open, but in no item and no wave. Most of it was left over by
   ([scaleout.md](scaleout.md#known-faults),
   [v40-state-partitioning.md](v40-state-partitioning.md#43-state-change-log-the-failover-story)).
   Both concern image files only. The documents warn; the code is not repaired.
+- The faults that pynfs and pjdfstest found and no item covers: the lines with `open`
+  in `pynfs-expected.txt` and `pjdfstest-expected.txt`
+  ([e2e/README.md](../e2e/README.md#conformance-runs)). Three can lose data when a
+  client does not check first: RENAME of a directory over a file removes the file,
+  RENAME of a file over an empty directory removes the directory, and OPEN with
+  UNCHECKED4 and a size above 0 cuts a file that exists.
 
 **Image files**
 

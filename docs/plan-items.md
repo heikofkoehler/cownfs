@@ -320,7 +320,9 @@ nfs/state.rs. PS-15 with the review fix: a pending record beside the confirmed o
 
 Size the gaps before the state rewrite.
 
-e2e only. Expected-failure lists with a reason and an owning item. Nightly.
+e2e only. Expected-failure lists with a reason and an owning item. Nightly. Described in [e2e/README.md](../e2e/README.md#conformance-runs).
+
+An item that repairs something removes its lines from the lists. The lines with `open` belong to no item yet, see [Unplanned work](plan.md#unplanned-work).
 
 ### 4.4 Open state (1 of 2): records and indexes (M)
 
