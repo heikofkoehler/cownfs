@@ -45,9 +45,9 @@ this does not reach millions.
 
 **Next.** The design for that is accepted, but none of it works yet:
 
-- **Volumes open on demand.** A node serves thousands of volumes and closes the
-  ones nobody uses. A closed volume is only objects in the bucket and causes no
-  requests.
+- **Volumes open on demand.** A node holds hundreds of thousands of volumes
+  open, most of them at rest, and closes the ones nobody uses. A closed volume is
+  only objects in the bucket and causes no requests.
 - **The namespace is made of volumes.** A volume appears as a directory entry in
   another volume, at any depth, instead of in one table that every node reads.
 - **One lease per node** replaces the ownership check per volume, and the node

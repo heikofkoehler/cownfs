@@ -1,7 +1,8 @@
 # Volumes by the million: scale, snapshots and branches
 
 Date: 2026-12-30. Status: accepted by the owner on the same day (decisions 9 to 15
-of the [plan](plan.md#owner-decisions)). Of the steps in
+of the [plan](plan.md#owner-decisions)). Changed on 2027-01-01 for hundreds of
+thousands of volumes per node (decision 17). Of the steps in
 [section 9](#9-what-each-step-proves), V1.1, V1.2, V1.3 and V1.5 are merged.
 Everything else is planned: closed volumes, snapshots in cluster mode, branches and
 namespace volumes do not exist yet.
@@ -31,7 +32,7 @@ get from here to there.
 
 | Topic | Today | Recommendation |
 |---|---|---|
-| Volumes per node | One, always open, checked every 2 s | Thousands. A volume is open only while it is used. A closed volume is only objects in the bucket |
+| Volumes per node | One, always open, checked every 2 s | Hundreds of thousands open at the same time (decision 17), most of them at rest. A volume nobody uses closes, and is then only objects in the bucket |
 | Ownership check | Per volume | Per node: one heartbeat, written with compare-and-swap, covers all open volumes |
 | Namespace | One flat text object read by every node | The namespace is made of ChurnFS volumes. A junction is a directory entry, at any depth |
 | Placement | A controller assigns every volume, one log for all | A volume is opened by the node that is asked for it. The controller watches nodes, not volumes |
@@ -41,8 +42,9 @@ get from here to there.
 
 Three rules carry the design:
 
-1. **Nothing periodic may loop over volumes.** Work per volume happens because
-   someone uses that volume or because it left work behind.
+1. **Nothing may loop over the volumes of a node, and no volume has a thread or a
+   timer.** Work per volume happens because someone uses that volume or because it
+   left work behind.
 2. **No object lists all volumes.** What must be found by name is in the
    namespace, what must be found by ID is under the volume's own key.
 3. **Only a volume's owner deletes the volume's segments.** Sharing never needs a
@@ -57,8 +59,8 @@ access to a closed volume, snapshots, branches and large volumes.
 | Quantity | Target |
 |---|---|
 | Volumes in one namespace | 1 million on RustFS, 1 billion in a simulated store |
-| Background requests per node | The same for 0 and 10,000 open idle volumes, and for 1,000 and 1 million volumes in the cluster |
-| Open volumes per node | 10,000 idle in 4 GiB, of which 100 busy (est.) |
+| Background requests per node | The same for 0 and 250,000 open idle volumes, and for 1,000 and 1 million volumes in the cluster |
+| Open volumes per node | 250,000, of which 2,500 are busy: at most 16 KB for each one at rest (9 KB measured without its threads), and a fixed budget for the busy ones. All figures: [density](plan.md#density) |
 | Takeover after a node crash | Each volume when next asked for, no loop over all of them |
 
 ## 2. Many volumes per node
@@ -95,7 +97,7 @@ node still owns at most one volume.
 ### States of a volume
 
 ```
-          first access                      no use for 5 min
+          first access                    no use for an hour
  closed ───────────────▶ opening ──▶ open ───────────────────▶ closing ─┐
    ▲                                  │ node dies                       │
    │                                  ▼                                 │
@@ -105,6 +107,11 @@ node still owns at most one volume.
 
 A closed volume is not known to any node. A volume whose owner died stays as it
 is, at no cost, until someone asks for it.
+
+An open volume is **busy** or **at rest**. After 5 minutes without a request it
+gives up its trees and caches and keeps its manifest, its owner and the opens and
+locks of its clients (V2.8). That leaves about 9 KB. Going back needs no request
+for the volume itself and under 0.1 ms, and then 1 to 3 GETs for the first file.
 
 ### Ownership check: options
 
@@ -164,7 +171,8 @@ itself. Opening needs: find the head (LIST + GET), one PUT for the takeover, and
 the tree roots (up to 4 GET), est. 0.1-0.5 s. A volume last held by another
 session needs that session's object too, and the wait if it is not yet broken.
 
-**Close when idle.** A volume closes when it has had no request for 5 minutes,
+**Close when idle.** A volume closes when it has had no request for an hour (at rest
+it costs only memory, while closing and opening it costs about 10 requests),
 no client holds an open or a lock on it, and nothing is dirty. The owner first
 **stops serving** it, then commits a last manifest with the flag **released**.
 After that any node may take the volume at once, without looking at a session.
@@ -203,7 +211,30 @@ volume it walks into; the limit and the idle close keep that bounded.
   branches of one image share one cached copy.
 
 Without the life cycle (open on demand, close, released), "several volumes per
-node" would mean a fixed set of 64, and the cluster would end at 64 × nodes.
+node" would mean a fixed set.
+
+### 250,000 open volumes
+
+Measured on 2027-01-01 with up to 250,000 small volumes in one process, on an
+in-memory store. The targets, and today's values, are in the
+[plan](plan.md#density).
+
+- **Memory is not the obstacle.** An idle open volume takes 9 KB. The busy 1% decide
+  how much a node needs: one that reads 5,000 files keeps 8 MB, and the first small
+  write takes a buffer of 2 MB. Hence one budget for all volumes (4.15), and memory
+  that is given back at rest (V2.8).
+- **Two threads per volume are.** 4,000 idle volumes keep 7.5 cores busy. Commits and
+  cleaning go to a fixed number of threads and a queue (4.19).
+- **So are lists and loops over all volumes.** The list in the session object would
+  have 8 MB and be written every 2 s. Every change that starts at the root looks at
+  every volume, which takes 105 ms. `/metrics` would have 370 MB. Items 4.13, 4.16
+  and 4.19 remove them.
+- **A stop must not touch each volume.** The session that says `stopped` frees them
+  all with one PUT. A "released" manifest is only for a volume that closes while its
+  node goes on.
+- **A crash concerns many.** Opening a volume elsewhere takes about 9 requests, so
+  2 million for all. Only volumes that are asked for are opened, a node limits how
+  many it opens at once, and those with a waiting client come first.
 
 ### Garbage of closed volumes
 
@@ -720,11 +751,12 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 |---|---|
 | V2.1 "Released" manifest on a clean close **F** | Another node opens the volume without waiting and without reading a session. A crash at every PUT of the close leaves a volume that can be opened, with all acknowledged data |
 | V2.2 Open on demand | A node opens a volume assigned to it when it is first asked for, and none before. A first access makes at most 9 requests. A slow open does not delay another volume on the same connection |
-| V2.3 Close when idle, and at the limit | One node with a limit of 64 open volumes serves a file from each of 1,000 closed ones. After they closed, it makes no request for them and its memory is within 10% of the start. A volume with an open file or a lock stays open. A lost answer to the "released" PUT never leaves two nodes serving. A kernel client with an old handle continues without an error |
-| V2.4 Placement by request, limits, drain (4.16) | Simulator: 10,000 volumes asked for through one node end up spread over 10 nodes, none above its limit. After a node is killed only volumes that are asked for are opened. A drained node ends with none. The controller makes one LIST per round and no request per volume |
+| V2.3 Close when idle, and at the limit | One node with a limit of 1,000 open volumes serves a file from each of 10,000 closed ones. After they closed, it makes no request for them and its memory is within 10% of the start. A volume with an open file or a lock stays open. A lost answer to the "released" PUT never leaves two nodes serving. A kernel client with an old handle continues without an error |
+| V2.4 Placement by request, limits, drain (4.16) | Simulator: 250,000 volumes asked for through one node with a limit of 100,000 end up spread over 10 nodes, none above its limit. The session object has the same size with 1 and 100,000 volumes. After a node is killed only volumes that are asked for are opened. A drained node ends with none. The controller makes one LIST per round and no request per volume |
 | V2.5 Listing never opens a volume | `ls -l` with a kernel client on 1,000 junctions opens none; reading a file behind one opens one |
 | V2.6 Due markers and cleaning of closed volumes | Garbage of a closed volume is gone after its due day. A volume without garbage gets no request in 30 simulated days. A crash in between leaves the marker |
 | V2.7 Commit interval per volume | A constant writer without COMMIT makes at most 2 PUT/s; a waiting client is not delayed by the interval |
+| V2.8 Free the memory of a volume at rest | After 10,000 volumes were used, memory is back within 20% of what it was before. A client with an open file and a lock continues without an error |
 
 ### Phase 3. Snapshots
 
@@ -767,8 +799,8 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 
 | Step | Done when |
 |---|---|
-| V6.1 Cluster simulation: 50 nodes, 1 million volumes, 1% open | Requests per node equal those with 1,000 volumes. A killed node's open volumes are served again within 30 s of being asked for |
-| V6.2 One million real volumes on RustFS | Branched from one image; 1,000 chosen at random are opened, written, snapshotted and closed. A full check is clean |
+| V6.1 Cluster simulation: 50 nodes, 1 million volumes, 250,000 open, 100,000 of them on one node | Requests per node equal those with 1,000 volumes. A killed node's open volumes are served again within 30 s of being asked for |
+| V6.2 One million real volumes on RustFS | Branched from one image; 1,000 chosen at random are opened, written, snapshotted and closed. One node holds 250,000 open for an hour while 1% are used. A full check is clean |
 | V6.3 A billion names in a generated store | Finding a volume by path makes at most 2 more requests than with a million |
 | V6.4 Counted requests against section 8 | Each row of "Proposed" is within 20% of the count, or the table is corrected |
 
@@ -809,8 +841,9 @@ not been tested.
 - The behaviour of the Linux client for `stat` on a junction and for nested
   referrals. Both are from memory.
 - All times and costs marked est., and the prices.
-- That 10,000 idle volumes fit in 4 GiB. It assumes about 100 KB per open idle
-  volume beside the shared caches.
+- How 250,000 open volumes behave on Linux and with a real store. The measurement
+  ran on macOS and in memory. V6.2 does it on RustFS, whose single disk says little
+  about how S3 takes the requests after a crash.
 
 **Left out on purpose:** merging a branch back into its parent, moving data
 between regions, quotas across volumes, creating volumes with `mkdir`, and
