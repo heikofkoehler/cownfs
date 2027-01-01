@@ -274,7 +274,7 @@ impl StateManager {
         self.reap_bucket(Self::bucket_idx(holder));
         let b = self.bucket(holder);
         if b.clients.contains_key(&holder) {
-            return Err(NfsError::Status(NFS4ERR_DENIED));
+            return Err(NfsError::Status(NFS4ERR_SHARE_DENIED));
         }
         // Gone, but whoever removed it is not done with its opens yet.
         self.opens.forget(&key.other);

@@ -656,7 +656,7 @@ fn a_denied_open_does_not_cut_the_file() {
         let status = c.call(b"open", ops).0;
         (status, c.read_all(&uuid, f, 100))
     };
-    let denied = (NFS4ERR_DENIED, b"keep me".to_vec());
+    let denied = (NFS4ERR_SHARE_DENIED, b"keep me".to_vec());
     assert_eq!(truncate(other, b"o"), denied);
     assert_eq!(truncate(holder, b"o"), denied, "another owner");
     // Its own opens are no conflict.

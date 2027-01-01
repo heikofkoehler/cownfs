@@ -1534,7 +1534,7 @@ fn an_expired_client_gives_way() {
         sm.open(1, old, owner.to_vec(), key(1), 1, 2, false)
             .unwrap();
     }
-    let denied = Err(NfsError::Status(NFS4ERR_DENIED));
+    let denied = Err(NfsError::Status(NFS4ERR_SHARE_DENIED));
     assert_eq!(sm.check_share(new, b"o", key(1), 2, 0), denied);
     expire(&sm, old);
     assert_eq!(sm.check_share(new, b"o", key(1), 2, 0), Ok(()));

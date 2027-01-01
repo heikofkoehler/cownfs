@@ -10,7 +10,9 @@ mod common;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::nfs4::*;
-use common::{establish_client, free_port, spawn_read_only_server_on, NfsClient, Ops, Reply};
+use common::{
+    establish_client, free_port, open_image, spawn_read_only_server_on, NfsClient, Ops, Reply,
+};
 use std::io::Write;
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -35,7 +37,7 @@ fn bin() -> PathBuf {
 /// Returns the receiver child (which should exit with an error).
 /// It names the image's own uuid, as for a transfer of changes.
 fn partial_send(replica_img: &PathBuf, port: u16, blocks_to_send: usize) -> std::process::Child {
-    let uuid = Fs::open(replica_img).unwrap().uuid();
+    let uuid = open_image(replica_img).uuid();
     let rx = Command::new(bin())
         .args([
             "receive",
@@ -110,7 +112,7 @@ fn torn_replication_leaves_old_snapshot() {
     assert!(!ok, "receiver should fail on truncated stream");
 
     // Replica must still serve the old consistent snapshot.
-    let fs2 = Fs::open(&replica).unwrap();
+    let fs2 = open_image(&replica);
     assert_eq!(fs2.generation(), gen_before, "generation must not advance");
     let (ino, _) = fs2.lookup(ROOT_INO, b"stable.txt").unwrap().unwrap();
     assert_eq!(fs2.read(ino, 0, 99).unwrap(), b"stable data");
@@ -168,7 +170,7 @@ fn read_only_replica_serves_replicated_data() {
 
     // READ the replicated file.
     let (ino2, _) = {
-        let fs2 = Fs::open(&replica).unwrap();
+        let fs2 = open_image(&replica);
         fs2.lookup(ROOT_INO, b"shared.txt").unwrap().unwrap()
     };
     let mut ops = Ops::new();

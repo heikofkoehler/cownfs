@@ -154,7 +154,7 @@ fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
 /// Open an image for writing. A test that starts a program while another one
 /// closes its image can keep that image locked for a moment: the new process
 /// holds a copy of the open file until it runs the program. So wait a little.
-fn open_image(img: &std::path::Path) -> Fs {
+pub fn open_image(img: &std::path::Path) -> Fs {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match Fs::open(img) {

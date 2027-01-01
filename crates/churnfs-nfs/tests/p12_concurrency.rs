@@ -274,8 +274,8 @@ fn cross_connection_share_deny() {
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.open_nocreate(idb, b"ob", 2, b"deny.dat");
     let (overall, res) = cb.call(b"open-denied", ops);
-    assert_eq!(overall, NFS4ERR_DENIED);
-    assert!(matches!(res[1], Reply::Err(NFS4ERR_DENIED)));
+    assert_eq!(overall, NFS4ERR_SHARE_DENIED);
+    assert!(matches!(res[1], Reply::Err(NFS4ERR_SHARE_DENIED)));
 
     // B read-only -> allowed.
     let mut ops = Ops::new();

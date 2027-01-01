@@ -240,7 +240,7 @@ fn a_replayed_log_and_new_opens_share_no_id() {
             open_files.retain(|n| *n != name);
             for n in &names {
                 let want = match open_files.contains(&n) {
-                    true => Err(NFS4ERR_DENIED),
+                    true => Err(NFS4ERR_SHARE_DENIED),
                     false => Ok(()),
                 };
                 let got = open(&mut c, other, "probe", 2, n);

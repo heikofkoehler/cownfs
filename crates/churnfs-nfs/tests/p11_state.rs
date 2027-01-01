@@ -129,8 +129,8 @@ fn share_deny_conflict_between_clients() {
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.open_nocreate(idb, b"ob", 2, b"f");
     let (overall, res) = c.call(b"open-deny-write", ops);
-    assert_eq!(overall, NFS4ERR_DENIED);
-    assert!(matches!(res[1], Reply::Err(NFS4ERR_DENIED)));
+    assert_eq!(overall, NFS4ERR_SHARE_DENIED);
+    assert!(matches!(res[1], Reply::Err(NFS4ERR_SHARE_DENIED)));
 
     // B wants read-only access -> allowed.
     let sb = open_stateid(&open_file(&mut c, &srv.uuid, idb, b"ob", 1, b"f"));

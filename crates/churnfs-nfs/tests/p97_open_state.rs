@@ -124,7 +124,7 @@ impl Rig {
                 false
             }
             Err(status) => {
-                assert_eq!(status, NFS4ERR_DENIED);
+                assert_eq!(status, NFS4ERR_SHARE_DENIED);
                 true
             }
         }
@@ -160,9 +160,12 @@ fn a_close_after_a_failed_open() {
 fn another_owner_of_the_client_meets_the_share_modes() {
     let mut r = Rig::new();
     let held = r.open(r.ida, "o1", 1, BOTH | DENY_WRITE, "a").unwrap();
-    assert_eq!(r.truncate(r.ida, "o2", 1, "a"), NFS4ERR_DENIED);
+    assert_eq!(r.truncate(r.ida, "o2", 1, "a"), NFS4ERR_SHARE_DENIED);
     assert_eq!(r.size("a"), 4, "a refused OPEN has emptied the file");
-    assert_eq!(r.open(r.ida, "o2", 2, WRITE, "a"), Err(NFS4ERR_DENIED));
+    assert_eq!(
+        r.open(r.ida, "o2", 2, WRITE, "a"),
+        Err(NFS4ERR_SHARE_DENIED)
+    );
     r.open(r.ida, "o2", 3, READ, "a").unwrap();
     // It does not keep itself out.
     assert_eq!(r.truncate(r.ida, "o1", 2, "a"), NFS4_OK);

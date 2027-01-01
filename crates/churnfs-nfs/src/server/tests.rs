@@ -8,7 +8,8 @@ use super::*;
 use crate::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use crate::nfs4::{
     Compound, FileHandle, Op, StateId, FATTR4_SIZE, FATTR4_TYPE, NFS4ERR_BADSESSION,
-    NFS4ERR_DENIED, NFS4ERR_MOVED, NFS4ERR_XDEV, NFS4_OK, OPEN4_CREATE, UNCHECKED4, UNSTABLE4,
+    NFS4ERR_DENIED, NFS4ERR_MOVED, NFS4ERR_SHARE_DENIED, NFS4ERR_XDEV, NFS4_OK, OPEN4_CREATE,
+    UNCHECKED4, UNSTABLE4,
 };
 use crate::xdr::Reader;
 use churnfs_object::namespace::{Junction, NamespaceLog};
@@ -179,7 +180,7 @@ fn ops_use_the_volume_of_the_handle() {
     };
     assert_eq!(open(x.uuid(), 1), NFS4_OK);
     assert_eq!(open(y.uuid(), 2), NFS4_OK);
-    assert_eq!(open(x.uuid(), 3), NFS4ERR_DENIED);
+    assert_eq!(open(x.uuid(), 3), NFS4ERR_SHARE_DENIED);
 }
 
 /// A client that is registered and confirmed.

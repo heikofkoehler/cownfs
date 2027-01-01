@@ -3,21 +3,18 @@
 # at least 410
 
 # Open state
-OPEN18 both 4.4 share modes are not checked between owners of one client
-OPEN21 both 4.4 share modes are not checked between owners of one client
-OPEN22 both 4.4 share modes are not checked between owners of one client
-OPEN25 both 4.4 share modes are not checked between owners of one client
-OPEN26 both 4.4 share modes are not checked between owners of one client
-OPEN30 both 4.4 the sequence number belongs to the open file, not to the owner
-OPEN31 both 4.4 the sequence number belongs to the open file, not to the owner
-OPEN20 both 4.4 the sequence number belongs to the open file, not to the owner
-LOCK8b both 4.4 the sequence number belongs to the open file, not to the owner
-CLOSE10 both 4.4 a repeated CLOSE is EXPIRED instead of the first answer
-CLOSE12 both 4.4 a repeated CLOSE is EXPIRED instead of the first answer
-OPDG2 both 4.4 OPEN_DOWNGRADE to a mode that was never opened is accepted
-OPDG3 both 4.4 OPEN_DOWNGRADE to a mode that was never opened is accepted
+OPEN21 both 4.5 an owner can open a file again against its own deny mode
+OPEN25 both 4.5 an owner can open a file again against its own deny mode
+OPEN30 both 4.5 OPEN accepts any sequence number
+OPEN31 both 4.5 OPEN accepts any sequence number
+CLOSE3 both 4.5 a sequence number too far ahead is accepted, since failed steps do not count yet
+OPDG4 both 4.5 a sequence number too far ahead is accepted, since failed steps do not count yet
+RPLY11 both 4.5 a sequence number too far ahead is accepted, since failed steps do not count yet
+OPDG2 both 4.5 OPEN_DOWNGRADE to a mode that was never opened is accepted
+OPDG3 both 4.5 OPEN_DOWNGRADE to a mode that was never opened is accepted
 
 # Locks
+LOCK8b both 4.7 LOCK accepts a wrong sequence number of the open owner
 LOCK4 both 4.7 a write lock is given on a file that is open for reading only
 LOCK8a both 4.7 a second LOCK with the state ID of the first is EXPIRED
 LOCK9a both 4.7 a second LOCK with the state ID of the first is EXPIRED
