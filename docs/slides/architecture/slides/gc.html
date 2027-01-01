@@ -1,0 +1,17 @@
+<section id="gc">
+<p class="eyebrow">3 · Object storage</p>
+<h2>Garbage collection waits for the slowest reader</h2>
+<div class="stage" style="top:280px;height:690px">
+<svg class="draw" width="1664" height="260" viewBox="0 0 1664 260" aria-label="Generations 100 to 106. A replica pins 102. A segment replaced in 104 is still needed by 102 and 103"><path d="M60 130H1604" stroke="#8A8472" stroke-width="4"/><path d="M60 130H976" stroke="#1F5FA8" stroke-width="16"/><g fill="#1B2838"><circle cx="60" cy="130" r="12"/><circle cx="317" cy="130" r="12"/><circle cx="832" cy="130" r="12"/><circle cx="1347" cy="130" r="12"/><circle cx="1604" cy="130" r="12"/></g><circle cx="574" cy="130" r="20" fill="#F2C14E" stroke="#1B2838" stroke-width="5"/><circle cx="1090" cy="130" r="20" fill="#FBF7EC" stroke="#1B2838" stroke-width="5"/></svg>
+<p class="lb" style="left:0;top:0;width:900px"><b>Segment 3 is in use up to generation 103</b></p>
+<p class="lb mono" style="left:36px;top:160px">100</p><p class="lb mono" style="left:293px;top:160px">101</p><p class="lb mono" style="left:550px;top:160px">102</p><p class="lb mono" style="left:808px;top:160px">103</p><p class="lb mono" style="left:1066px;top:160px">104</p><p class="lb mono" style="left:1323px;top:160px">105</p><p class="lb mono" style="left:1570px;top:160px">106</p>
+<p class="lb" style="left:440px;top:200px;width:330px"><b>Replica reads here (pin)</b></p>
+<p class="lb" style="left:970px;top:200px;width:330px"><b>Segment 3 is replaced</b></p>
+<h3 style="position:absolute;left:0;top:300px;width:1600px">The owner deletes an object only when all three hold</h3>
+<div class="bx" style="left:0;top:360px;width:528px;height:170px"><h3>Two generations</h3><p>have followed its replacement</p></div>
+<div class="bx" style="left:568px;top:360px;width:528px;height:170px"><h3>60 seconds</h3><p>have passed, by the recorded time and by the owner’s own clock</p></div>
+<div class="bx gold" style="left:1136px;top:360px;width:528px;height:170px"><h3>No pin below it</h3><p>Here the pin at 102 keeps segment 3</p></div>
+<p style="position:absolute;left:0;top:572px;width:1600px">A pin lasts 5 minutes and is renewed long before. <b>A pin that cannot be read protects everything</b>.</p>
+</div>
+<aside>A read-only server writes a pin object naming the lowest generation it still reads. Old manifests stay as well: the newest 16, those younger than ten minutes, and all that a pin needs. Uploads that a crashed owner never committed are found by listing its epoch, twice: after one minute and after thirty. If a commit ever frees a block that is free already, the volume stops committing and deleting, because the table could no longer say what is garbage.</aside>
+</section>

@@ -1,0 +1,18 @@
+<section id="handoff">
+<p class="eyebrow">4 · Cluster</p>
+<h2>In a planned move, opens and locks travel with the volume</h2>
+<div class="stage" style="top:290px;height:690px">
+<svg class="draw" width="1664" height="220" viewBox="0 0 1664 220" aria-label="Four steps of a planned move"><g stroke="#1B2838" stroke-width="4"><path d="M380 105H414M808 105H842M1236 105H1270"/></g><g fill="#1B2838"><path d="M412 93v24l16-12zM840 93v24l16-12zM1268 93v24l16-12z"/></g></svg>
+<div class="bx blue step" style="left:0;top:0;width:380px;height:210px"><h3>1. Commit and pause</h3><p>Then the old owner asks clients to try again shortly</p></div>
+<div class="bx blue step d1" style="left:428px;top:0;width:380px;height:210px"><h3>2. Store the state</h3><p>Opens and locks go into the volume, as <span class="mono">state/</span></p></div>
+<div class="bx gold step d2" style="left:856px;top:0;width:380px;height:210px"><h3>3. Last commit</h3><p>Its manifest names the successor</p></div>
+<div class="bx ink step d3" style="left:1284px;top:0;width:380px;height:210px"><h3>4. Take over</h3><p>The new owner loads the state and serves at once</p></div>
+<table style="position:absolute;left:0;top:270px">
+<tr><th style="width:420px"></th><th style="width:600px">Planned move</th><th>Owner crashes</th></tr>
+<tr><td><b>Wait</b></td><td>None, beyond the move itself</td><td>At most about 30 s</td></tr>
+<tr><td><b>Opens and locks</b></td><td>Kept</td><td>Lost, then reclaimed by the clients</td></tr>
+<tr><td><b>Confirmed changes</b></td><td>All kept</td><td>All kept that were confirmed as stored</td></tr>
+</table>
+</div>
+<aside>A change is either in the last commit or it is refused, so the client repeats it at the new owner. An open or lock that comes too late to be handed over is not confirmed. Naming the successor in the manifest is what makes waiting unnecessary: the old owner has given up the volume in the same log that decides ownership. One honest limit: it is not guaranteed yet that a mounted Linux client follows every move without an error.</aside>
+</section>

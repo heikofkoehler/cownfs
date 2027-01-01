@@ -1,0 +1,18 @@
+<section id="grace">
+<p class="eyebrow">2 · NFSv4.0 server</p>
+<h2>After a crash, clients have 90 seconds to reclaim</h2>
+<div class="stage">
+<svg class="draw" width="1664" height="180" viewBox="0 0 1664 180" aria-label="Timeline: normal service, crash, grace period of 90 seconds, normal service"><path d="M0 90H1664" stroke="#8A8472" stroke-width="4"/><path d="M0 90H430" stroke="#1F5FA8" stroke-width="16"/><path d="M560 90H1180" stroke="#F2C14E" stroke-width="16"/><path d="M1180 90H1664" stroke="#1F5FA8" stroke-width="16"/><g fill="#1B2838"><circle cx="430" cy="90" r="14"/><circle cx="560" cy="90" r="14"/><circle cx="1180" cy="90" r="14"/></g></svg>
+<p class="lb" style="left:0;top:30px;width:300px"><b>Serving</b></p>
+<p class="lb" style="left:380px;top:118px;width:120px"><b>Crash</b></p>
+<p class="lb" style="left:520px;top:118px;width:160px"><b>Restart</b></p>
+<p class="lb" style="left:720px;top:30px;width:400px"><b>Grace period, 90 s</b></p>
+<p class="lb" style="left:1100px;top:118px;width:240px"><b>Grace ends</b></p>
+<p class="lb" style="left:1260px;top:30px;width:300px"><b>Serving</b></p>
+<div class="bx" style="left:0;top:220px;width:528px;height:250px"><h3>A client that held a lock</h3><p>Learns that its client ID is stale, registers again, and sends its opens and locks marked as reclaims.</p></div>
+<div class="bx gold" style="left:568px;top:220px;width:528px;height:250px"><h3>A client that wants a new one</h3><p>Gets <span class="mono">NFS4ERR_GRACE</span> and tries again later, so nobody takes a lock before its holder is back.</p></div>
+<div class="bx" style="left:1136px;top:220px;width:528px;height:250px"><h3>A client with unsaved writes</h3><p>Sees a new write verifier and sends again every write that no COMMIT had confirmed.</p></div>
+<p style="position:absolute;left:0;top:520px;width:1560px;font-size:32px"><b>A planned move needs none of this: opens and locks travel with the volume.</b></p>
+</div>
+<aside>A server that crashed has lost its table of opens and locks; only the clients still know. The grace period gives them the first word. The write verifier is a random number that is new for each start and each takeover. It is what makes an UNSTABLE write safe: the client keeps the data until a COMMIT returns the same number.</aside>
+</section>

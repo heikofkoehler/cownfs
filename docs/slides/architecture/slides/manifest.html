@@ -1,0 +1,18 @@
+<section id="manifest">
+<p class="eyebrow">3 · Object storage</p>
+<h2>Creating the next manifest is the commit</h2>
+<div class="stage" style="top:280px;height:690px">
+<svg class="draw" width="1664" height="210" viewBox="0 0 1664 210" aria-label="Segments first, then table pages, then the manifest"><g stroke="#1B2838" stroke-width="4"><path d="M480 95H564M1056 95H1140"/></g><g fill="#1B2838"><path d="M562 83v24l16-12zM1138 83v24l16-12z"/></g></svg>
+<div class="bx step" style="left:0;top:0;width:480px;height:190px"><h3>1. Segments</h3><p>The new blocks, in objects that nothing refers to yet</p></div>
+<div class="bx step d1" style="left:580px;top:0;width:476px;height:190px"><h3>2. Pages of the table</h3><p>Only the pages that this commit changes</p></div>
+<div class="bx gold step d2" style="left:1156px;top:0;width:508px;height:190px"><h3>3. Manifest 42</h3><p class="mono">PUT manifest/…42<br>If-None-Match: *</p></div>
+<table style="position:absolute;left:0;top:240px">
+<tr><th style="width:420px">Answer from the store</th><th style="width:560px">What it means</th><th>What the owner does</th></tr>
+<tr><td>Created</td><td>The commit is durable</td><td>Answers the waiting clients</td></tr>
+<tr><td>Exists already</td><td>Another node owns the volume now</td><td>Stops serving: it is fenced</td></tr>
+<tr><td>No answer</td><td>It may or may not have arrived</td><td>Sends the identical manifest again</td></tr>
+</table>
+<p class="small" style="position:absolute;left:0;top:590px;width:1600px">A one-file commit writes about 2.6 KB of pages and manifest, at 500,000 and at 5 million segments. Before the paged table: 6 MB.</p>
+</div>
+<aside>The same idea as the superblock: everything new is written first, and one atomic step makes it count. Here the atomic step is a conditional PUT: the object is created only if it does not exist. The store itself therefore decides between two writers, without a lock service. The figures come from the scale test with a synthetic segment table, not from 10 TiB of real data.</aside>
+</section>

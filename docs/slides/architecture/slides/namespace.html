@@ -1,0 +1,16 @@
+<section id="namespace">
+<p class="eyebrow">4 · Cluster</p>
+<h2>A client mounts any node and is referred to the one that owns the volume</h2>
+<div class="stage" style="top:340px">
+<svg class="draw" width="1664" height="620" viewBox="0 0 1664 620" aria-label="The client asks node 1 for /b, is referred to node 2, and reads from node 2. All nodes share one bucket"><g stroke="#1F5FA8" stroke-width="5" fill="none"><path d="M360 100H604"/><path d="M360 300H604"/></g><path d="M604 160H360" stroke="#8A6A10" stroke-width="5" stroke-dasharray="12 9"/><g fill="#1F5FA8"><path d="M602 86v28l18-14zM602 286v28l18-14z"/></g><path d="M362 146v28l-18-14z" fill="#8A6A10"/><g stroke="#1B2838" stroke-width="4"><path d="M1040 130H1184M1040 310H1184M1040 490H1184"/></g></svg>
+<div class="bx ink" style="left:0;top:50px;width:340px;height:330px"><h3>NFS client</h3><p>Mounts node 1 and sees <span class="mono">/a</span> and <span class="mono">/b</span> under one root</p></div>
+<p class="lb" style="left:366px;top:58px;width:240px">1. look up /b</p>
+<p class="lb" style="left:366px;top:176px;width:240px">2. moved, node 2</p>
+<p class="lb" style="left:366px;top:316px;width:240px">3. read and write</p>
+<div class="bx blue" style="left:624px;top:50px;width:416px;height:150px"><h3>Node 1</h3><p>Owns volume a</p></div>
+<div class="bx blue" style="left:624px;top:230px;width:416px;height:150px"><h3>Node 2, controller</h3><p>Owns volume b</p></div>
+<div class="bx ghost" style="left:624px;top:410px;width:416px;height:150px"><h3>Node 3</h3><p>Spare, ready to take over</p></div>
+<div class="bx" style="left:1184px;top:50px;width:480px;height:510px"><h3>One bucket</h3><p class="mono" style="margin-top:24px">cluster/ns</p><p style="margin-top:0">The names under the root</p><p class="mono" style="margin-top:18px">cluster/ctl</p><p style="margin-top:0">Which node gets which volume</p><p class="mono" style="margin-top:18px">cluster/nodes</p><p style="margin-top:0">Heartbeats</p><p class="mono" style="margin-top:18px">vol/a, vol/b</p><p style="margin-top:0">Manifests and segments</p></div>
+</div>
+<aside>The root belongs to no volume. Every node builds it from the junction table in the bucket. For a volume it does not own, a node answers NFS4ERR_MOVED, and fs_locations names the owner. The Linux client follows by itself, and data never passes through a second node. What a node knows about other owners is only a hint: if it is out of date, the next node refers the client again.</aside>
+</section>

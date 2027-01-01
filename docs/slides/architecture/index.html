@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>ChurnFS architecture</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap">
+<style>
+section { padding:112px 128px; background:#FBF7EC; color:#1B2838; font-family:'IBM Plex Sans', Arial, sans-serif; }
+section.dark { background:#1B2838; color:#FBF7EC; }
+section.butter { background:#F2C14E; color:#1B2838; }
+h1 { margin:0; font-size:132px; line-height:1.05; font-weight:700; letter-spacing:-2px; }
+h2 { margin:0; font-size:56px; line-height:1.12; font-weight:700; width:1560px; }
+h3 { margin:0; font-size:32px; line-height:1.2; font-weight:600; }
+p { margin:0; font-size:28px; line-height:1.38; }
+.eyebrow { font-family:'JetBrains Mono', 'Courier New', monospace; font-size:24px; font-weight:700; color:#1F5FA8; margin:0 0 16px; }
+.dark .eyebrow { color:#F2C14E; }
+.butter .eyebrow { color:#1B2838; }
+.mono { font-family:'JetBrains Mono', 'Courier New', monospace; font-size:24px; }
+.small { font-size:24px; line-height:1.35; }
+.stage { position:absolute; left:128px; top:300px; width:1664px; height:648px; }
+.bx { position:absolute; box-sizing:border-box; padding:24px 28px; border-radius:10px; background:#EFE5CC; }
+.bx p { margin-top:8px; font-size:28px; line-height:1.3; }
+.fine .bx p { font-size:24px; }
+.bx p.mono { font-size:24px; line-height:1.4; }
+.ink { background:#1B2838; color:#FBF7EC; }
+.blue { background:#1F5FA8; color:#FBF7EC; }
+.gold { background:#F2C14E; color:#1B2838; }
+.ghost { background:#FBF7EC; border:3px dashed #8A8472; }
+.lb { position:absolute; margin:0; font-size:24px; line-height:1.3; }
+.draw { position:absolute; left:0; top:0; }
+table { border-collapse:collapse; width:1664px; }
+th { text-align:left; font-size:24px; font-weight:600; color:#1F5FA8; padding:12px 24px 12px 0; border-bottom:3px solid #1B2838; }
+td { font-size:28px; line-height:1.35; padding:18px 24px 18px 0; border-bottom:1px solid #CFC4A6; vertical-align:top; }
+.step { animation:arrive .4s ease-out both; }
+.d1 { animation-delay:.15s; } .d2 { animation-delay:.3s; } .d3 { animation-delay:.45s; }
+@keyframes arrive { from { opacity:0; transform:translateY(16px); } }
+
+/* Only for this page: the slides one below the other, as wide as the window. */
+body { margin:0; background:#555; }
+section { position:relative; width:1920px; height:1080px; box-sizing:border-box; overflow:hidden; margin-bottom:24px; }
+aside { display:none; }
+</style>
+<section id="cover" class="butter">
+<p class="eyebrow">ChurnFS architecture</p>
+<div style="position:absolute;left:128px;top:300px;width:1664px">
+<h1>One writer,<br>many volumes,<br>no journal</h1>
+</div>
+<p style="position:absolute;left:128px;top:850px;width:1664px;font-size:36px">A copy-on-write filesystem, served over NFSv4.0, stored in an image file or an S3 bucket</p>
+<aside>Four areas, from the disk upwards: how the engine commits, what the NFS server has to remember, how the same engine runs on object storage, and how a cluster gives each volume exactly one writer. The thread through all of them: every state change that matters is one atomic step.</aside>
+</section>
+<section id="system" class="fine">
+<p class="eyebrow">Overview</p>
+<h2>One engine, two kinds of storage</h2>
+<div class="stage">
+<svg class="draw" width="1664" height="648" viewBox="0 0 1664 648" aria-label="Arrows from clients to the NFS server, to the engine, and to the two storage backends"><g stroke="#1B2838" stroke-width="4" fill="none"><path d="M500 88V130M500 256V298M300 424V466M780 424V466"/></g><g fill="#1B2838"><path d="M488 128h24l-12 16zM488 296h24l-12 16zM288 464h24l-12 16zM768 464h24l-12 16z"/></g></svg>
+<div class="bx ghost" style="left:0;top:0;width:1000px;height:88px;padding:22px 28px"><h3>Linux and macOS NFS clients</h3></div>
+<div class="bx blue" style="left:0;top:144px;width:1000px;height:112px"><h3>NFSv4.0 server</h3><p style="margin-top:2px">Requests, opens, locks, leases, permissions, referrals</p></div>
+<div class="bx ink" style="left:0;top:312px;width:1000px;height:112px"><h3>Copy-on-write engine</h3><p style="margin-top:2px">Transactions, B-trees, snapshots, checksums</p></div>
+<div class="bx" style="left:0;top:480px;width:480px;height:168px"><h3>Image file</h3><p>Commit: one superblock, written to the older of two slots</p></div>
+<div class="bx" style="left:520px;top:480px;width:480px;height:168px"><h3>S3 bucket</h3><p>Commit: the next manifest, created only if it does not exist</p></div>
+<div style="position:absolute;left:1080px;top:0;width:584px">
+<p class="eyebrow">Four areas</p>
+<p style="margin-bottom:22px"><b>1. Crash-safe engine.</b> A crash leaves the last commit, whole.</p>
+<p style="margin-bottom:22px"><b>2. NFSv4.0 server.</b> A stateful protocol, written from scratch.</p>
+<p style="margin-bottom:22px"><b>3. Object storage.</b> The same engine on objects that are written once.</p>
+<p><b>4. Cluster.</b> Every volume has one writer, and can move to another node.</p>
+</div>
+</div>
+<aside>The engine and its trees are the same on both backends. Only three things differ: where blocks go, how space is allocated, and what makes a commit durable. A volume is one filesystem with its own trees, snapshots and commits, and one server at a time may write to it.</aside>
+</section>
+<section id="cow" class="fine">
+<p class="eyebrow">1 · Crash-safe engine</p>
+<h2>A change copies one path, and the old tree stays whole</h2>
+<div class="stage">
+<svg class="draw" width="1040" height="600" viewBox="0 0 1040 600" aria-label="Old root and new root. The new path of root, inner node and block is copied; the unchanged subtree is shared by both roots"><g stroke="#1B2838" stroke-width="4" fill="none"><path d="M240 100L130 230M240 100L470 230M130 330L130 460"/><path d="M470 330L400 460M470 330L600 460" /></g><g stroke="#1F5FA8" stroke-width="5" fill="none"><path d="M760 100L880 230M760 100L510 230M880 330L880 460"/></g></svg>
+<div class="bx" style="left:110px;top:0;width:260px;height:100px;padding:18px 24px"><h3>Old root</h3><p style="margin-top:0">commit 41</p></div>
+<div class="bx blue step d2" style="left:630px;top:0;width:260px;height:100px;padding:18px 24px"><h3>New root</h3><p style="margin-top:0">commit 42</p></div>
+<div class="bx" style="left:20px;top:230px;width:220px;height:100px;padding:30px 24px"><h3>Node A</h3></div>
+<div class="bx" style="left:360px;top:230px;width:240px;height:100px;padding:18px 24px"><h3>Node B</h3><p style="margin-top:0">shared</p></div>
+<div class="bx blue step d1" style="left:770px;top:230px;width:220px;height:100px;padding:18px 24px"><h3>Node A′</h3><p style="margin-top:0">copy</p></div>
+<div class="bx" style="left:20px;top:460px;width:220px;height:100px;padding:30px 24px"><h3>Old data</h3></div>
+<div class="bx" style="left:300px;top:460px;width:180px;height:100px;padding:30px 24px"><h3>Data</h3></div>
+<div class="bx" style="left:510px;top:460px;width:180px;height:100px;padding:30px 24px"><h3>Data</h3></div>
+<div class="bx blue step" style="left:770px;top:460px;width:220px;height:100px;padding:30px 24px"><h3>New data</h3></div>
+<div style="position:absolute;left:1100px;top:0;width:564px">
+<h3>No journal</h3><p style="margin:8px 0 36px">There is nothing to replay. Until the new root counts, the old one is complete.</p>
+<h3>Cheap sharing</h3><p style="margin:8px 0 36px">A snapshot keeps the old roots and copies no data.</p>
+<h3>Delayed reuse</h3><p style="margin:8px 0 0">In an image, a freed block waits two commits, so the older superblock stays usable too.</p>
+</div>
+</div>
+<aside>Everything is 4 KiB blocks, file data and tree nodes alike. A volume has four B-trees: inodes, directories, extents and snapshots. Creating a snapshot copies no data, but today it still reads the whole extent tree, so it takes longer the more data the volume holds. Constant-time snapshots are planned.</aside>
+</section>
+<section id="superblock">
+<p class="eyebrow">1 · Crash-safe engine</p>
+<h2>A commit counts when one superblock slot is on disk</h2>
+<div class="stage" style="top:290px;height:690px">
+<svg class="draw" width="1664" height="230" viewBox="0 0 1664 230" aria-label="Four commit steps from left to right"><g stroke="#1B2838" stroke-width="4"><path d="M380 100H414M808 100H842M1236 100H1270"/></g><g fill="#1B2838"><path d="M412 88v24l16-12zM840 88v24l16-12zM1268 88v24l16-12z"/></g></svg>
+<div class="bx step" style="left:0;top:0;width:380px;height:215px"><h3>1. Write blocks</h3><p>New nodes, and the bitmap of the inactive slot</p></div>
+<div class="bx ink step d1" style="left:428px;top:0;width:380px;height:215px"><h3>2. fsync</h3><p>All the new commit refers to is now durable</p></div>
+<div class="bx gold step d2" style="left:856px;top:0;width:380px;height:215px"><h3>3. Write the slot</h3><p>Generation 42 goes into the inactive slot</p></div>
+<div class="bx ink step d3" style="left:1284px;top:0;width:380px;height:215px"><h3>4. fsync</h3><p>The commit counts, and the slots swap roles</p></div>
+<table style="position:absolute;left:0;top:270px">
+<tr><th style="width:420px">Crash during</th><th style="width:330px">Slot 0</th><th style="width:330px">Slot 1</th><th>Opens as</th></tr>
+<tr><td>Steps 1 and 2</td><td>41, valid</td><td>40, valid</td><td>Commit 41</td></tr>
+<tr><td>Step 3, half written</td><td>41, valid</td><td>Checksum fails</td><td>Commit 41</td></tr>
+<tr><td>After step 4</td><td>41, valid</td><td>42, valid</td><td>Commit 42, the higher one</td></tr>
+</table>
+</div>
+<aside>The superblock holds the four tree roots and a generation number, and has its own checksum. Commits write the two slots in turn. On opening, the valid slot with the higher generation counts. Each slot has its own full bitmap with checksums, so falling back to the older slot also falls back to the matching free-space map.</aside>
+</section>
+<section id="checksums">
+<p class="eyebrow">1 · Crash-safe engine</p>
+<h2>A damaged block is an error, never wrong data</h2>
+<table style="margin-top:56px">
+<tr><th style="width:360px">What is read</th><th style="width:560px">What it is checked against</th><th>What that catches</th></tr>
+<tr><td><b>File data</b></td><td>CRC32C in the extent entry that points to it</td><td>Bit flips, lost writes, a block in the wrong place</td></tr>
+<tr><td><b>Tree node</b></td><td>CRC32C in its own header, and the generation its parent expects</td><td>Bit flips, and an old node where a newer one belongs</td></tr>
+<tr><td><b>Superblock, manifest</b></td><td>CRC32C inside</td><td>A commit that was written halfway</td></tr>
+<tr><td><b>Segment object</b></td><td>CRC32C in its trailer, with its number and epoch</td><td>A damaged or wrong object from the store</td></tr>
+</table>
+<p style="position:absolute;left:128px;top:860px;width:1500px;font-size:32px"><b>The client gets an I/O error. The checks run on every read from storage.</b></p>
+<aside>Precise wording matters if somebody asks: the checksum of a data block is stored in the parent, that is in the extent entry. A tree node carries its checksum itself, and the parent stores the generation it expects. Together both detect a stale node, which a checksum in the node alone would not.</aside>
+</section>
+<section id="nfsstate" class="fine">
+<p class="eyebrow">2 · NFSv4.0 server</p>
+<h2>The server tracks opens and locks, under a lease</h2>
+<div class="stage">
+<svg class="draw" width="1000" height="600" viewBox="0 0 1000 600" aria-label="A client has open owners and lock owners, which refer to a file"><g stroke="#1B2838" stroke-width="4" fill="none"><path d="M480 130V180M220 180H740M220 180V230M740 180V230M220 390V450M740 390V450"/></g></svg>
+<div class="bx ink" style="left:160px;top:0;width:640px;height:130px"><h3>Client ID</h3><p>Confirmed in two steps, kept alive by RENEW</p></div>
+<div class="bx blue" style="left:0;top:230px;width:450px;height:160px"><h3>Open owner</h3><p>Access and deny modes, a state ID, a sequence number</p></div>
+<div class="bx blue" style="left:510px;top:230px;width:450px;height:160px"><h3>Lock owner</h3><p>Read or write lock on a byte range, with its own state ID</p></div>
+<div class="bx" style="left:0;top:450px;width:960px;height:110px;padding:18px 28px"><h3>File</h3><p style="margin-top:2px">Conflicts are checked here, across all clients</p></div>
+<div style="position:absolute;left:1060px;top:0;width:604px">
+<h3>Lease: 90 s</h3><p style="margin:8px 0 32px">A client that falls silent loses its opens and locks, so a dead machine does not hold them forever.</p>
+<h3>Sequence numbers</h3><p style="margin:8px 0 32px">An open or lock that arrives twice gets its first answer and does not run again.</p>
+<h3>64 buckets</h3><p style="margin:8px 0 0">State is split by client ID. Only the check for conflicts takes one lock for all.</p>
+</div>
+</div>
+<aside>RPC, XDR and the protocol are hand-written. Two properties are worth pointing out. State IDs contain a random number for each server start, so an ID from before a restart can never be taken for a new one. And while the store does not answer, no lease ends: an outage of S3 must not cost a client its locks.</aside>
+</section>
+<section id="grace">
+<p class="eyebrow">2 · NFSv4.0 server</p>
+<h2>After a crash, clients have 90 seconds to reclaim</h2>
+<div class="stage">
+<svg class="draw" width="1664" height="180" viewBox="0 0 1664 180" aria-label="Timeline: normal service, crash, grace period of 90 seconds, normal service"><path d="M0 90H1664" stroke="#8A8472" stroke-width="4"/><path d="M0 90H430" stroke="#1F5FA8" stroke-width="16"/><path d="M560 90H1180" stroke="#F2C14E" stroke-width="16"/><path d="M1180 90H1664" stroke="#1F5FA8" stroke-width="16"/><g fill="#1B2838"><circle cx="430" cy="90" r="14"/><circle cx="560" cy="90" r="14"/><circle cx="1180" cy="90" r="14"/></g></svg>
+<p class="lb" style="left:0;top:30px;width:300px"><b>Serving</b></p>
+<p class="lb" style="left:380px;top:118px;width:120px"><b>Crash</b></p>
+<p class="lb" style="left:520px;top:118px;width:160px"><b>Restart</b></p>
+<p class="lb" style="left:720px;top:30px;width:400px"><b>Grace period, 90 s</b></p>
+<p class="lb" style="left:1100px;top:118px;width:240px"><b>Grace ends</b></p>
+<p class="lb" style="left:1260px;top:30px;width:300px"><b>Serving</b></p>
+<div class="bx" style="left:0;top:220px;width:528px;height:250px"><h3>A client that held a lock</h3><p>Learns that its client ID is stale, registers again, and sends its opens and locks marked as reclaims.</p></div>
+<div class="bx gold" style="left:568px;top:220px;width:528px;height:250px"><h3>A client that wants a new one</h3><p>Gets <span class="mono">NFS4ERR_GRACE</span> and tries again later, so nobody takes a lock before its holder is back.</p></div>
+<div class="bx" style="left:1136px;top:220px;width:528px;height:250px"><h3>A client with unsaved writes</h3><p>Sees a new write verifier and sends again every write that no COMMIT had confirmed.</p></div>
+<p style="position:absolute;left:0;top:520px;width:1560px;font-size:32px"><b>A planned move needs none of this: opens and locks travel with the volume.</b></p>
+</div>
+<aside>A server that crashed has lost its table of opens and locks; only the clients still know. The grace period gives them the first word. The write verifier is a random number that is new for each start and each takeover. It is what makes an UNSTABLE write safe: the client keeps the data until a COMMIT returns the same number.</aside>
+</section>
+<section id="segments">
+<p class="eyebrow">3 · Object storage</p>
+<h2>512 blocks become one object, written once</h2>
+<div class="stage">
+<svg class="draw" width="1664" height="300" viewBox="0 0 1664 300" aria-label="Block 1563 is found through the segment table in segment 3 at position 27"><g stroke="#1B2838" stroke-width="4"><path d="M380 90H464M900 90H984"/></g><g fill="#1B2838"><path d="M462 78v24l16-12zM982 78v24l16-12z"/></g></svg>
+<div class="bx" style="left:0;top:0;width:380px;height:180px"><h3>Block 1563</h3><p>The number that the trees use</p></div>
+<div class="bx blue" style="left:480px;top:0;width:420px;height:180px"><h3>Segment 3</h3><p>1563 ÷ 512 = 3, rest 27. A table knows its object</p></div>
+<div class="bx ink" style="left:1000px;top:0;width:664px;height:180px"><h3>One object, up to 2 MiB</h3><p class="mono">vol/photos/seg/00000002/<br>0000000000000003</p></div>
+<div style="position:absolute;left:0;top:250px;width:500px"><h3>Block numbers only count up</h3><p style="margin-top:10px">A number is never used again, so a cached block cannot be out of date.</p></div>
+<div style="position:absolute;left:582px;top:250px;width:500px"><h3>The epoch is in the key</h3><p style="margin-top:10px">It rises each time the volume is opened for writing. Two owners never write the same key.</p></div>
+<div style="position:absolute;left:1164px;top:250px;width:500px"><h3>The engine does not notice</h3><p style="margin-top:10px">Trees, snapshots and checksums are the same as in an image file.</p></div>
+<div class="bx gold" style="left:0;top:500px;width:1664px;height:100px;padding:28px"><h3>In exchange, space comes back only when a whole object can go.</h3></div>
+</div>
+<aside>The example: block 1563 is in segment 1563 divided by 512, which is 3, at position 27. A commit closes its last segment even if only a few blocks are in it, so many segments are small. Compaction rewrites sparse segments: it copies the blocks still in use when at most a quarter of them are, and at least 64 blocks are saved.</aside>
+</section>
+<section id="manifest">
+<p class="eyebrow">3 · Object storage</p>
+<h2>Creating the next manifest is the commit</h2>
+<div class="stage" style="top:280px;height:690px">
+<svg class="draw" width="1664" height="210" viewBox="0 0 1664 210" aria-label="Segments first, then table pages, then the manifest"><g stroke="#1B2838" stroke-width="4"><path d="M480 95H564M1056 95H1140"/></g><g fill="#1B2838"><path d="M562 83v24l16-12zM1138 83v24l16-12z"/></g></svg>
+<div class="bx step" style="left:0;top:0;width:480px;height:190px"><h3>1. Segments</h3><p>The new blocks, in objects that nothing refers to yet</p></div>
+<div class="bx step d1" style="left:580px;top:0;width:476px;height:190px"><h3>2. Pages of the table</h3><p>Only the pages that this commit changes</p></div>
+<div class="bx gold step d2" style="left:1156px;top:0;width:508px;height:190px"><h3>3. Manifest 42</h3><p class="mono">PUT manifest/…42<br>If-None-Match: *</p></div>
+<table style="position:absolute;left:0;top:240px">
+<tr><th style="width:420px">Answer from the store</th><th style="width:560px">What it means</th><th>What the owner does</th></tr>
+<tr><td>Created</td><td>The commit is durable</td><td>Answers the waiting clients</td></tr>
+<tr><td>Exists already</td><td>Another node owns the volume now</td><td>Stops serving: it is fenced</td></tr>
+<tr><td>No answer</td><td>It may or may not have arrived</td><td>Sends the identical manifest again</td></tr>
+</table>
+<p class="small" style="position:absolute;left:0;top:590px;width:1600px">A one-file commit writes about 2.6 KB of pages and manifest, at 500,000 and at 5 million segments. Before the paged table: 6 MB.</p>
+</div>
+<aside>The same idea as the superblock: everything new is written first, and one atomic step makes it count. Here the atomic step is a conditional PUT: the object is created only if it does not exist. The store itself therefore decides between two writers, without a lock service. The figures come from the scale test with a synthetic segment table, not from 10 TiB of real data.</aside>
+</section>
+<section id="gc">
+<p class="eyebrow">3 · Object storage</p>
+<h2>Garbage collection waits for the slowest reader</h2>
+<div class="stage" style="top:280px;height:690px">
+<svg class="draw" width="1664" height="260" viewBox="0 0 1664 260" aria-label="Generations 100 to 106. A replica pins 102. A segment replaced in 104 is still needed by 102 and 103"><path d="M60 130H1604" stroke="#8A8472" stroke-width="4"/><path d="M60 130H976" stroke="#1F5FA8" stroke-width="16"/><g fill="#1B2838"><circle cx="60" cy="130" r="12"/><circle cx="317" cy="130" r="12"/><circle cx="832" cy="130" r="12"/><circle cx="1347" cy="130" r="12"/><circle cx="1604" cy="130" r="12"/></g><circle cx="574" cy="130" r="20" fill="#F2C14E" stroke="#1B2838" stroke-width="5"/><circle cx="1090" cy="130" r="20" fill="#FBF7EC" stroke="#1B2838" stroke-width="5"/></svg>
+<p class="lb" style="left:0;top:0;width:900px"><b>Segment 3 is in use up to generation 103</b></p>
+<p class="lb mono" style="left:36px;top:160px">100</p><p class="lb mono" style="left:293px;top:160px">101</p><p class="lb mono" style="left:550px;top:160px">102</p><p class="lb mono" style="left:808px;top:160px">103</p><p class="lb mono" style="left:1066px;top:160px">104</p><p class="lb mono" style="left:1323px;top:160px">105</p><p class="lb mono" style="left:1570px;top:160px">106</p>
+<p class="lb" style="left:440px;top:200px;width:330px"><b>Replica reads here (pin)</b></p>
+<p class="lb" style="left:970px;top:200px;width:330px"><b>Segment 3 is replaced</b></p>
+<h3 style="position:absolute;left:0;top:300px;width:1600px">The owner deletes an object only when all three hold</h3>
+<div class="bx" style="left:0;top:360px;width:528px;height:170px"><h3>Two generations</h3><p>have followed its replacement</p></div>
+<div class="bx" style="left:568px;top:360px;width:528px;height:170px"><h3>60 seconds</h3><p>have passed, by the recorded time and by the owner’s own clock</p></div>
+<div class="bx gold" style="left:1136px;top:360px;width:528px;height:170px"><h3>No pin below it</h3><p>Here the pin at 102 keeps segment 3</p></div>
+<p style="position:absolute;left:0;top:572px;width:1600px">A pin lasts 5 minutes and is renewed long before. <b>A pin that cannot be read protects everything</b>.</p>
+</div>
+<aside>A read-only server writes a pin object naming the lowest generation it still reads. Old manifests stay as well: the newest 16, those younger than ten minutes, and all that a pin needs. Uploads that a crashed owner never committed are found by listing its epoch, twice: after one minute and after thirty. If a commit ever frees a block that is free already, the volume stops committing and deleting, because the table could no longer say what is garbage.</aside>
+</section>
+<section id="namespace">
+<p class="eyebrow">4 · Cluster</p>
+<h2>A client mounts any node and is referred to the one that owns the volume</h2>
+<div class="stage" style="top:340px">
+<svg class="draw" width="1664" height="620" viewBox="0 0 1664 620" aria-label="The client asks node 1 for /b, is referred to node 2, and reads from node 2. All nodes share one bucket"><g stroke="#1F5FA8" stroke-width="5" fill="none"><path d="M360 100H604"/><path d="M360 300H604"/></g><path d="M604 160H360" stroke="#8A6A10" stroke-width="5" stroke-dasharray="12 9"/><g fill="#1F5FA8"><path d="M602 86v28l18-14zM602 286v28l18-14z"/></g><path d="M362 146v28l-18-14z" fill="#8A6A10"/><g stroke="#1B2838" stroke-width="4"><path d="M1040 130H1184M1040 310H1184M1040 490H1184"/></g></svg>
+<div class="bx ink" style="left:0;top:50px;width:340px;height:330px"><h3>NFS client</h3><p>Mounts node 1 and sees <span class="mono">/a</span> and <span class="mono">/b</span> under one root</p></div>
+<p class="lb" style="left:366px;top:58px;width:240px">1. look up /b</p>
+<p class="lb" style="left:366px;top:176px;width:240px">2. moved, node 2</p>
+<p class="lb" style="left:366px;top:316px;width:240px">3. read and write</p>
+<div class="bx blue" style="left:624px;top:50px;width:416px;height:150px"><h3>Node 1</h3><p>Owns volume a</p></div>
+<div class="bx blue" style="left:624px;top:230px;width:416px;height:150px"><h3>Node 2, controller</h3><p>Owns volume b</p></div>
+<div class="bx ghost" style="left:624px;top:410px;width:416px;height:150px"><h3>Node 3</h3><p>Spare, ready to take over</p></div>
+<div class="bx" style="left:1184px;top:50px;width:480px;height:510px"><h3>One bucket</h3><p class="mono" style="margin-top:24px">cluster/ns</p><p style="margin-top:0">The names under the root</p><p class="mono" style="margin-top:18px">cluster/ctl</p><p style="margin-top:0">Which node gets which volume</p><p class="mono" style="margin-top:18px">cluster/nodes</p><p style="margin-top:0">Heartbeats</p><p class="mono" style="margin-top:18px">vol/a, vol/b</p><p style="margin-top:0">Manifests and segments</p></div>
+</div>
+<aside>The root belongs to no volume. Every node builds it from the junction table in the bucket. For a volume it does not own, a node answers NFS4ERR_MOVED, and fs_locations names the owner. The Linux client follows by itself, and data never passes through a second node. What a node knows about other owners is only a hint: if it is out of date, the next node refers the client again.</aside>
+</section>
+<section id="fencing">
+<p class="eyebrow">4 · Cluster</p>
+<h2>The manifest log decides who owns a volume, and time keeps reads safe</h2>
+<div class="stage" style="top:350px">
+<svg class="draw" width="1664" height="330" viewBox="0 0 1664 330" aria-label="Timeline of a crash. Old owner may serve until 10 seconds after its last check. Declared dead at 15. New owner creates its manifest, waits, serves at about 30 seconds"><g stroke="#CFC4A6" stroke-width="3"><path d="M260 40V290M696 40V290M914 40V290M1568 40V290"/></g><path d="M260 90H696" stroke="#1F5FA8" stroke-width="28"/><path d="M914 210H1568" stroke="#F2C14E" stroke-width="28"/><path d="M1568 210H1664" stroke="#1F5FA8" stroke-width="28"/></svg>
+<p class="lb" style="left:0;top:74px;width:240px"><b>Old owner</b></p>
+<p class="lb" style="left:0;top:194px;width:240px"><b>New owner</b></p>
+<p class="lb" style="left:276px;top:112px;width:420px">may still serve</p>
+<p class="lb" style="left:930px;top:232px;width:600px">creates the next manifest, then waits</p>
+<p class="lb" style="left:1480px;top:150px;width:184px;text-align:right">serves</p>
+<p class="lb mono" style="left:238px;top:296px;width:200px">0 s</p><p class="lb mono" style="left:667px;top:296px;width:140px">10 s</p><p class="lb mono" style="left:885px;top:296px;width:140px">15 s</p><p class="lb mono" style="left:1525px;top:296px;width:139px">≤ 30 s</p>
+<p class="lb" style="left:260px;top:0;width:330px">Last check</p><p class="lb" style="left:914px;top:0;width:330px">Declared dead</p>
+<div class="bx gold" style="left:0;top:370px;width:812px;height:245px"><h3>Writes: fenced by the log</h3><p>The new owner creates the next manifest with a new epoch. Only one node can. The old owner’s next commit finds the entry taken, and the node exits.</p></div>
+<div class="bx" style="left:852px;top:370px;width:812px;height:245px"><h3>Reads: fenced by time</h3><p>An owner serves only within 10 s of its last successful check. A taker waits until the old heartbeat has stood still for 15 s. Clocks need not agree.</p></div>
+</div>
+<aside>Two different dangers. A late write is impossible, because the store lets only one node create the next manifest. A late read is the subtle one: an old owner could answer from memory. So it must check every two seconds, and stops by itself ten seconds after the last success. The new owner waits out that time plus a margin of five. If the old owner says it stopped, or named its successor, nobody waits. Both sides measure elapsed time on their own clock.</aside>
+</section>
+<section id="handoff">
+<p class="eyebrow">4 · Cluster</p>
+<h2>In a planned move, opens and locks travel with the volume</h2>
+<div class="stage" style="top:290px;height:690px">
+<svg class="draw" width="1664" height="220" viewBox="0 0 1664 220" aria-label="Four steps of a planned move"><g stroke="#1B2838" stroke-width="4"><path d="M380 105H414M808 105H842M1236 105H1270"/></g><g fill="#1B2838"><path d="M412 93v24l16-12zM840 93v24l16-12zM1268 93v24l16-12z"/></g></svg>
+<div class="bx blue step" style="left:0;top:0;width:380px;height:210px"><h3>1. Commit and pause</h3><p>Then the old owner asks clients to try again shortly</p></div>
+<div class="bx blue step d1" style="left:428px;top:0;width:380px;height:210px"><h3>2. Store the state</h3><p>Opens and locks go into the volume, as <span class="mono">state/</span></p></div>
+<div class="bx gold step d2" style="left:856px;top:0;width:380px;height:210px"><h3>3. Last commit</h3><p>Its manifest names the successor</p></div>
+<div class="bx ink step d3" style="left:1284px;top:0;width:380px;height:210px"><h3>4. Take over</h3><p>The new owner loads the state and serves at once</p></div>
+<table style="position:absolute;left:0;top:270px">
+<tr><th style="width:420px"></th><th style="width:600px">Planned move</th><th>Owner crashes</th></tr>
+<tr><td><b>Wait</b></td><td>None, beyond the move itself</td><td>At most about 30 s</td></tr>
+<tr><td><b>Opens and locks</b></td><td>Kept</td><td>Lost, then reclaimed by the clients</td></tr>
+<tr><td><b>Confirmed changes</b></td><td>All kept</td><td>All kept that were confirmed as stored</td></tr>
+</table>
+</div>
+<aside>A change is either in the last commit or it is refused, so the client repeats it at the new owner. An open or lock that comes too late to be handed over is not confirmed. Naming the successor in the manifest is what makes waiting unnecessary: the old owner has given up the volume in the same log that decides ownership. One honest limit: it is not guaranteed yet that a mounted Linux client follows every move without an error.</aside>
+</section>
+<section id="controller" class="dark">
+<p class="eyebrow">4 · Cluster</p>
+<h2>The controller decides where a volume should be. The log decides where it is.</h2>
+<div class="stage" style="top:350px;height:600px">
+<div class="bx" style="left:0;top:0;width:528px;height:300px;background:#2A3B50"><h3 style="color:#F2C14E">What it does</h3><p>Watches the heartbeats, keeps the table of live nodes, and gives each volume to a node that is free.</p></div>
+<div class="bx" style="left:568px;top:0;width:528px;height:300px;background:#2A3B50"><h3 style="color:#F2C14E">How one is chosen</h3><p>The way a volume gets its owner: a node creates the next entry of a log. If the controller dies, another node has the role after 15 s.</p></div>
+<div class="bx" style="left:1136px;top:0;width:528px;height:300px;background:#2A3B50"><h3 style="color:#F2C14E">What it cannot break</h3><p>It is not on the data path. A wrong assignment can delay a volume, but never give it two writers.</p></div>
+<p style="position:absolute;left:0;top:370px;width:1560px;font-size:36px;line-height:1.35">At rest, a node makes 5 small requests every 2 seconds, and 2 more if it owns a volume, however large the cluster is.</p>
+</div>
+<aside>The controller also lists and reads all heartbeats, so its own cost grows with the number of nodes, one read per node and round. Today it assigns every volume. In the planned design the node that is asked for a free volume opens it itself, and the controller watches only nodes.</aside>
+</section>
+<section id="limits">
+<p class="eyebrow">Today and next</p>
+<h2>The commit path is ready for large volumes. The cluster is not yet ready for many.</h2>
+<table style="margin-top:44px">
+<tr><th style="width:330px"></th><th style="width:600px">Today</th><th>Planned</th></tr>
+<tr><td><b>Volumes per node</b></td><td>One, always open</td><td>Thousands, open only while used</td></tr>
+<tr><td><b>Namespace</b></td><td>One table, one level of names</td><td>Volumes inside volumes, at any depth</td></tr>
+<tr><td><b>Snapshots</b></td><td>Cost grows with the volume; refused in a cluster</td><td>One commit, whatever the size</td></tr>
+<tr><td><b>Branches</b></td><td>None</td><td>A new volume that shares its parent’s segments</td></tr>
+<tr><td><b>Byte-range locks</b></td><td>One range per lock owner, no LOCKT</td><td>Several ranges, and LOCKT</td></tr>
+<tr><td><b>After a crash</b></td><td>A client may have to remount</td><td>It resumes without an error</td></tr>
+</table>
+<p class="small" style="position:absolute;left:128px;top:930px;width:1660px">Not tested yet: real AWS S3, and macOS clients with a cluster. The stored format may still change, and only test data is in it.</p>
+<aside>The goal is millions of volumes in one namespace, each snapshotted or branched in under a second. The planned column is an accepted design, not code. The order of work is in docs/plan.md, and the design behind it in docs/volume-scale-design.md.</aside>
+</section>
+<script>
+const fit = () => document.querySelectorAll('section').forEach(
+  s => s.style.zoom = document.documentElement.clientWidth / 1920);
+addEventListener('resize', fit);
+fit();
+</script>
+</html>

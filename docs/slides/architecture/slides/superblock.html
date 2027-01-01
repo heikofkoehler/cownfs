@@ -1,0 +1,18 @@
+<section id="superblock">
+<p class="eyebrow">1 · Crash-safe engine</p>
+<h2>A commit counts when one superblock slot is on disk</h2>
+<div class="stage" style="top:290px;height:690px">
+<svg class="draw" width="1664" height="230" viewBox="0 0 1664 230" aria-label="Four commit steps from left to right"><g stroke="#1B2838" stroke-width="4"><path d="M380 100H414M808 100H842M1236 100H1270"/></g><g fill="#1B2838"><path d="M412 88v24l16-12zM840 88v24l16-12zM1268 88v24l16-12z"/></g></svg>
+<div class="bx step" style="left:0;top:0;width:380px;height:215px"><h3>1. Write blocks</h3><p>New nodes, and the bitmap of the inactive slot</p></div>
+<div class="bx ink step d1" style="left:428px;top:0;width:380px;height:215px"><h3>2. fsync</h3><p>All the new commit refers to is now durable</p></div>
+<div class="bx gold step d2" style="left:856px;top:0;width:380px;height:215px"><h3>3. Write the slot</h3><p>Generation 42 goes into the inactive slot</p></div>
+<div class="bx ink step d3" style="left:1284px;top:0;width:380px;height:215px"><h3>4. fsync</h3><p>The commit counts, and the slots swap roles</p></div>
+<table style="position:absolute;left:0;top:270px">
+<tr><th style="width:420px">Crash during</th><th style="width:330px">Slot 0</th><th style="width:330px">Slot 1</th><th>Opens as</th></tr>
+<tr><td>Steps 1 and 2</td><td>41, valid</td><td>40, valid</td><td>Commit 41</td></tr>
+<tr><td>Step 3, half written</td><td>41, valid</td><td>Checksum fails</td><td>Commit 41</td></tr>
+<tr><td>After step 4</td><td>41, valid</td><td>42, valid</td><td>Commit 42, the higher one</td></tr>
+</table>
+</div>
+<aside>The superblock holds the four tree roots and a generation number, and has its own checksum. Commits write the two slots in turn. On opening, the valid slot with the higher generation counts. Each slot has its own full bitmap with checksums, so falling back to the older slot also falls back to the matching free-space map.</aside>
+</section>

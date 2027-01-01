@@ -1,0 +1,15 @@
+<section id="limits">
+<p class="eyebrow">Today and next</p>
+<h2>The commit path is ready for large volumes. The cluster is not yet ready for many.</h2>
+<table style="margin-top:44px">
+<tr><th style="width:330px"></th><th style="width:600px">Today</th><th>Planned</th></tr>
+<tr><td><b>Volumes per node</b></td><td>One, always open</td><td>Thousands, open only while used</td></tr>
+<tr><td><b>Namespace</b></td><td>One table, one level of names</td><td>Volumes inside volumes, at any depth</td></tr>
+<tr><td><b>Snapshots</b></td><td>Cost grows with the volume; refused in a cluster</td><td>One commit, whatever the size</td></tr>
+<tr><td><b>Branches</b></td><td>None</td><td>A new volume that shares its parent’s segments</td></tr>
+<tr><td><b>Byte-range locks</b></td><td>One range per lock owner, no LOCKT</td><td>Several ranges, and LOCKT</td></tr>
+<tr><td><b>After a crash</b></td><td>A client may have to remount</td><td>It resumes without an error</td></tr>
+</table>
+<p class="small" style="position:absolute;left:128px;top:930px;width:1660px">Not tested yet: real AWS S3, and macOS clients with a cluster. The stored format may still change, and only test data is in it.</p>
+<aside>The goal is millions of volumes in one namespace, each snapshotted or branched in under a second. The planned column is an accepted design, not code. The order of work is in docs/plan.md, and the design behind it in docs/volume-scale-design.md.</aside>
+</section>

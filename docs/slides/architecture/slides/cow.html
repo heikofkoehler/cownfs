@@ -1,0 +1,22 @@
+<section id="cow" class="fine">
+<p class="eyebrow">1 · Crash-safe engine</p>
+<h2>A change copies one path, and the old tree stays whole</h2>
+<div class="stage">
+<svg class="draw" width="1040" height="600" viewBox="0 0 1040 600" aria-label="Old root and new root. The new path of root, inner node and block is copied; the unchanged subtree is shared by both roots"><g stroke="#1B2838" stroke-width="4" fill="none"><path d="M240 100L130 230M240 100L470 230M130 330L130 460"/><path d="M470 330L400 460M470 330L600 460" /></g><g stroke="#1F5FA8" stroke-width="5" fill="none"><path d="M760 100L880 230M760 100L510 230M880 330L880 460"/></g></svg>
+<div class="bx" style="left:110px;top:0;width:260px;height:100px;padding:18px 24px"><h3>Old root</h3><p style="margin-top:0">commit 41</p></div>
+<div class="bx blue step d2" style="left:630px;top:0;width:260px;height:100px;padding:18px 24px"><h3>New root</h3><p style="margin-top:0">commit 42</p></div>
+<div class="bx" style="left:20px;top:230px;width:220px;height:100px;padding:30px 24px"><h3>Node A</h3></div>
+<div class="bx" style="left:360px;top:230px;width:240px;height:100px;padding:18px 24px"><h3>Node B</h3><p style="margin-top:0">shared</p></div>
+<div class="bx blue step d1" style="left:770px;top:230px;width:220px;height:100px;padding:18px 24px"><h3>Node A′</h3><p style="margin-top:0">copy</p></div>
+<div class="bx" style="left:20px;top:460px;width:220px;height:100px;padding:30px 24px"><h3>Old data</h3></div>
+<div class="bx" style="left:300px;top:460px;width:180px;height:100px;padding:30px 24px"><h3>Data</h3></div>
+<div class="bx" style="left:510px;top:460px;width:180px;height:100px;padding:30px 24px"><h3>Data</h3></div>
+<div class="bx blue step" style="left:770px;top:460px;width:220px;height:100px;padding:30px 24px"><h3>New data</h3></div>
+<div style="position:absolute;left:1100px;top:0;width:564px">
+<h3>No journal</h3><p style="margin:8px 0 36px">There is nothing to replay. Until the new root counts, the old one is complete.</p>
+<h3>Cheap sharing</h3><p style="margin:8px 0 36px">A snapshot keeps the old roots and copies no data.</p>
+<h3>Delayed reuse</h3><p style="margin:8px 0 0">In an image, a freed block waits two commits, so the older superblock stays usable too.</p>
+</div>
+</div>
+<aside>Everything is 4 KiB blocks, file data and tree nodes alike. A volume has four B-trees: inodes, directories, extents and snapshots. Creating a snapshot copies no data, but today it still reads the whole extent tree, so it takes longer the more data the volume holds. Constant-time snapshots are planned.</aside>
+</section>
