@@ -480,8 +480,8 @@ fn three_takeovers_before_settling() {
 }
 
 /// Many owners, none of which stays for as long as the settling time: each
-/// epoch is still searched twice, also for what arrives late, and leaves the
-/// list.
+/// epoch is still searched at least twice, also for what arrives late, and
+/// leaves the list.
 #[test]
 fn short_ownerships_settle_all_epochs() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
@@ -512,7 +512,7 @@ fn short_ownerships_settle_all_epochs() {
         let old = last;
         let (mut fs, sink) = open_volume(watch.clone(), "r", "v", &format!("o{i}")).unwrap();
         sink.set_gc_policy(policy.clone());
-        // The search is done twice at most, so this one finds what is late.
+        // The first search. What is left after it is for the next one to find.
         sink.sweep_orphans().unwrap();
         leave(&old, 1);
         if i % 5 != 0 {
@@ -837,6 +837,11 @@ fn a_wrong_live_map_costs_one_walk_per_generation() {
     for _ in 0..5 {
         assert_eq!(walk(&sink), 0);
     }
+    // The first commit of an owner starts a pass in the background, which may
+    // walk first. The commit after it starts none, by the interval.
+    create(&mut fs, "e");
+    fs.commit().unwrap();
+    sink.wait_gc();
     create(&mut fs, "f");
     fs.commit().unwrap();
     assert!(walk(&sink) > 0, "a new generation");

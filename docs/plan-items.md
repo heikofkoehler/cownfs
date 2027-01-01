@@ -362,7 +362,7 @@ An owner needs several ranges.
 
 New nfs/state/locks.rs with a per-byte model test. Indexed per file. PS-11.
 
-From wave 5: replaying an `Unlock` record removes a lock only if offset and length are the same as the lock's. The server removes the whole lock of that state ID, so after LOCK 0–10 and LOCKU of the whole file a standby still has the lock. Replay has to do the same range operation as `unlock()`. Test: that sequence, then replay.
+From wave 5: replaying an `Unlock` record removes a lock only if offset and length are the same as the lock's. The server removes the whole lock of that state ID, so after LOCK 0–10 and LOCKU of the whole file the lock is still there after a replay (`--state-wal`) and on a standby. Replay has to do the same range operation as `unlock()`. Test: that sequence, then replay.
 
 ### 4.7 Lock state (2 of 2): operations and reclaim (M)
 
