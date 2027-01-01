@@ -29,10 +29,11 @@
 //!    the oldest go first. So a commit stays small after the deletion of a
 //!    large and scattered file. It always releases more pieces than the
 //!    finished commit freed, so never more wait than the largest commit
-//!    freed, and the rest of a large deletion gets less with each commit.
-//!    (Each open can add what the last commit freed, since both queues of
-//!    the manifest are then one. Every commit after the first one of an
-//!    owner makes the queue shorter again.)
+//!    freed, counted in pieces, and the rest of a large deletion gets less
+//!    with each commit. (Each open can add what the last commit freed,
+//!    since both queues of the manifest are then one. Every commit after
+//!    the first one of an owner makes the queue shorter again while it is
+//!    longer than that.)
 //!
 //! # No freed block is lost or freed twice
 //!
