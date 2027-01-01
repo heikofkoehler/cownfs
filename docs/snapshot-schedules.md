@@ -121,10 +121,11 @@ flowchart TD
     end
     
     RunOnce --> AnyEvents{"Any snapshots\ncreated or pruned?"}
-    AnyEvents -- Yes --> Commit["fs.commit() (Atomically syncs new generation & bitmap)"]
+    AnyEvents -- Yes --> Ticket["Ask for a commit and unlock"]
     AnyEvents -- No --> Unlock["Unlock"]
-    Commit --> UnlockLog["Unlock, then log created and pruned snapshots to stderr"]
-    UnlockLog --> Sleep
+    Ticket --> Wait["Wait for the commit without the lock"]
+    Wait --> Log["Log created and pruned snapshots to stderr"]
+    Log --> Sleep
     Unlock --> Sleep
 ```
 
@@ -133,7 +134,7 @@ flowchart TD
 2. **Due Check:** For each configured tier, the scheduler locates the newest snapshot carrying the tier's prefix. If no snapshot exists or the elapsed time since the newest timestamp is at least `interval_secs`, a snapshot is created.
 3. **Collision Handling:** If a snapshot with the exact target timestamp name already exists, the creation is skipped (`SchedEvent::SkippedCollision`).
 4. **Pruning:** Snapshots for each tier are sorted by timestamp and ID. Any snapshot exceeding the configured `keep` count is pruned using `fs.snapshot_delete()`. Unparseable tier-prefixed names sort as oldest and rotate out first.
-5. **Atomic Commit:** If any snapshot was created or deleted, `fs.commit()` is executed immediately, persisting the new generation, updating root metadata, and queuing the blocks that only a deleted snapshot used. They can be used again after two commits (see [garbage-collection.md](garbage-collection.md)).
+5. **Atomic Commit:** If any snapshot was created or deleted, the scheduler asks the background thread for a commit, as a client that syncs does, and lets go of the lock. One commit stores all changes of the pass. Requests go on meanwhile; of an image file only reads do. Blocks that only a deleted snapshot used can be used again after two commits (see [garbage-collection.md](garbage-collection.md)).
 
 ---
 

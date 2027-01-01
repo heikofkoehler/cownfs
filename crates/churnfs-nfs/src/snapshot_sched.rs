@@ -2,7 +2,7 @@
 //!
 //! A [`SnapshotPolicy`] is an ordered list of retention tiers (hourly,
 //! daily, weekly, ...). A background thread in `churnfs-server` ticks once
-//! a minute and calls [`SnapshotPolicy::run_once`]: for each tier it
+//! a minute and calls [`SnapshotPolicy::run_on`]: for each tier it
 //! creates a timestamped snapshot when the tier is due, then prunes the
 //! tier's oldest snapshots beyond its keep count.
 //!
@@ -11,8 +11,13 @@
 //! ever created or deleted by the scheduler; user snapshots (created via
 //! `churnfs-snapshot`) are left alone.
 
+use std::sync::atomic::Ordering;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use churnfs_core::engine::{Fs, FsError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use churnfs_core::txg::Synced;
+
+use crate::slot::VolumeSlot;
 
 /// One retention tier: snapshots every `interval_secs`, keeping the newest `keep`.
 #[derive(Debug, Clone)]
@@ -56,6 +61,38 @@ pub struct SnapshotPolicy {
 }
 
 impl SnapshotPolicy {
+    /// One pass on a volume that is served. Returns when its changes are
+    /// durable. The lock of the volume is held for the changes only: no
+    /// request comes in between, and none waits for the commit, which is one
+    /// of the background thread, as for a client.
+    pub fn run_on(&self, slot: &VolumeSlot, now: SystemTime) -> Result<Vec<SchedEvent>, String> {
+        let (events, coord, id) = {
+            let mut fs = slot.fs.write().unwrap();
+            let events = self.run_once(&mut fs, now).map_err(|e| format!("{e:?}"))?;
+            if events.is_empty() {
+                return Ok(events);
+            }
+            if slot.txg_interval_ms.load(Ordering::Relaxed) == u64::MAX {
+                // There is no background thread.
+                fs.commit().map_err(|e| format!("commit failed: {e:?}"))?;
+                return Ok(events);
+            }
+            (events, fs.txg(), fs.mark_txg_dirty())
+        };
+        loop {
+            match coord.wait_for(id, Duration::from_secs(1)) {
+                Synced::Yes => return Ok(events),
+                Synced::Failed(e) | Synced::Closed(e) => return Err(format!("commit failed: {e}")),
+                // The last commit of a server that stops takes it in, and
+                // another owner does not have it.
+                Synced::NotYet if slot.stopping() || slot.gone() => {
+                    return Err("the volume closes before the commit".into());
+                }
+                Synced::NotYet => {}
+            }
+        }
+    }
+
     /// NetApp-style default: 24 hourly, 7 daily, 4 weekly.
     pub fn netapp_default() -> Self {
         SnapshotPolicy {
