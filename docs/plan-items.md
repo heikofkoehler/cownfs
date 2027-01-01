@@ -626,6 +626,14 @@ Failover must be tested before one node serves several volumes.
 
 nfs/tests/p71 helpers. Crash, controller crash, unreadable manifest, non-zero grace.
 
+As built: nfs/tests/p95_cluster_crashes.rs, on the helpers in tests/common/nodes.rs. A `Rig` is a cluster that runs by itself on a store in memory. `kill`, `cut`, `heal` and `start` act on a node, `spoiled` on objects, and `Line::hold` stops a node at the create of a manifest. `write_all` starts clients that write into every volume; `Ledger::check` ends the test and compares what was confirmed with what clients and the store have. New crash tests should use them:
+
+- 4.13 and 4.14: raise `RigOptions::volumes_per_node` and pass it on to the server in `Rig::start`. `owners`, `serving` and `until_taken` already work per volume, and `Rig::spares` means nodes without any volume. `Rig::in_grace` asks the whole process until 4.10. `assert_unhurt` takes a lost volume for a lost lease; 4.14 has to tell them apart.
+- 6.x: `Rig::connect` finds the owner as a client does. Locks and reclaims are in `grace_after_a_takeover`.
+- Wait with `Rig::until`, never for a fixed time. Prove that what the test is about happened, and with `Others::went_on` that the other volumes were served meanwhile.
+
+With `GcPolicy::eager`, which the rig uses, an owner reads its last manifest after every commit and gives the volume up if it is gone. By default it does so only after a commit that took over 5 minutes.
+
 ### 5.18 Versioning runbook; fsck names lost objects (S)
 
 An operator cannot act on a segment number.

@@ -1,0 +1,1428 @@
+//! Nodes of a cluster in one process, on a store in memory.
+//!
+//! [`Node`] is one server with its agent; the test runs its rounds
+//! ([`rounds`]). [`Rig`] is a cluster that runs by itself: it can lose nodes
+//! and the store, and a [`Load`] of clients writes meanwhile. Its [`Ledger`]
+//! knows what was confirmed, and compares that with what clients and the store
+//! have at the end.
+//!
+//! Nothing in a [`Rig`] waits for a fixed time: [`Rig::until`] waits for what
+//! the test needs. Volumes are named by their place in [`Rig::vols`], and who
+//! serves one is asked for each volume, so that a node may have several (4.13).
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::health::unavailable;
+use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
+use churnfs_nfs::nfs4;
+use churnfs_nfs::server::Shared;
+use churnfs_object::namespace::{ControlLog, MembersTable, NamespaceLog};
+use churnfs_object::{
+    create_volume, open_volume_read_only, Bucket, CreateError, ETag, Fetched, GcPolicy,
+    LivenessPolicy, Manifest, ManifestLog, MemObjectStore, ObjectMeta, ReplaceError, VolumeKeys,
+};
+
+use crate::common::{self, establish_client, NfsClient, Ops, Reply};
+
+/// The cluster's prefix in the bucket.
+pub const ROOT: &str = "c";
+
+// -- one node ----------------------------------------------------------------
+
+/// Times for tests that run the rounds themselves.
+pub fn policy() -> LivenessPolicy {
+    LivenessPolicy {
+        interval: Duration::from_millis(50),
+        stale_after: Duration::from_millis(400),
+        margin: Duration::from_millis(200),
+    }
+}
+
+pub struct Node {
+    pub name: String,
+    pub addr: SocketAddr,
+    pub agent: Arc<ClusterAgent>,
+    pub shared: Shared,
+    /// What the agent reported, and when.
+    pub events: Arc<Mutex<Vec<(Instant, AgentEvent)>>>,
+    pub stop: Arc<AtomicBool>,
+}
+
+pub fn config(bucket: &Arc<dyn Bucket>, name: &str) -> ClusterConfig {
+    ClusterConfig {
+        bucket: Arc::clone(bucket),
+        liveness_bucket: None,
+        root: ROOT.into(),
+        node: name.into(),
+        liveness: policy(),
+        gc: Some(GcPolicy::eager()),
+        grace: Duration::ZERO,
+        address_of: Arc::new(|n: &str| format!("addr-{n}")),
+    }
+}
+
+impl Node {
+    pub fn start(bucket: &Arc<dyn Bucket>, name: &str) -> Node {
+        Node::start_with(bucket, name, |_| {})
+    }
+
+    pub fn start_with(
+        bucket: &Arc<dyn Bucket>,
+        name: &str,
+        setup: impl FnOnce(&mut Shared),
+    ) -> Node {
+        Node::start_as(config(bucket, name), setup)
+    }
+
+    /// Serves one connection at a time.
+    pub fn start_as(cfg: ClusterConfig, setup: impl FnOnce(&mut Shared)) -> Node {
+        let serve = |listener: TcpListener, shared: Shared, stop: Arc<AtomicBool>| {
+            let _ = churnfs_nfs::server::serve_listener_until(listener, &shared, &stop);
+        };
+        Node::launch(cfg, setup, serve).0
+    }
+
+    /// Also returns the thread that runs `serve`.
+    fn launch(
+        cfg: ClusterConfig,
+        setup: impl FnOnce(&mut Shared),
+        serve: impl FnOnce(TcpListener, Shared, Arc<AtomicBool>) + Send + 'static,
+    ) -> (Node, JoinHandle<()>) {
+        let name = cfg.node.clone();
+        let mut shared = Shared::new(placeholder_fs());
+        setup(&mut shared);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev = Arc::clone(&events);
+        let report = move |e| ev.lock().unwrap().push((Instant::now(), e));
+        let agent = ClusterAgent::new(cfg, &mut shared, report).expect("start node");
+        let listener = common::bind_free();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (served, s) = (shared.clone(), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || serve(listener, served, s));
+        let node = Node {
+            name,
+            addr,
+            agent,
+            shared,
+            events,
+            stop,
+        };
+        (node, thread)
+    }
+
+    /// Was an event like this reported?
+    pub fn saw(&self, like: impl Fn(&AgentEvent) -> bool) -> bool {
+        self.events.lock().unwrap().iter().any(|(_, e)| like(e))
+    }
+
+    pub fn released(&self) -> bool {
+        self.saw(|e| matches!(e, AgentEvent::Released { .. }))
+    }
+
+    pub fn fenced(&self) -> bool {
+        self.saw(|e| matches!(e, AgentEvent::Fenced { .. }))
+    }
+
+    pub fn replaced(&self) -> usize {
+        let events = self.events.lock().unwrap();
+        let replaced = |e: &&(Instant, AgentEvent)| matches!(e.1, AgentEvent::Replaced);
+        events.iter().filter(replaced).count()
+    }
+
+    pub fn noted(&self, text: &str) -> bool {
+        self.saw(|e| matches!(e, AgentEvent::Note(m) if m.contains(text)))
+    }
+
+    /// The notes since `from` that contain `text`.
+    pub fn notes_since(&self, from: Instant, text: &str) -> Vec<String> {
+        let events = self.events.lock().unwrap();
+        let notes = events.iter().filter(|(at, _)| *at >= from);
+        let notes = notes.filter_map(|(_, e)| match e {
+            AgentEvent::Note(m) if m.contains(text) => Some(m.clone()),
+            _ => None,
+        });
+        notes.collect()
+    }
+
+    /// When the node took `vol` over for the last time, and why.
+    pub fn acquired(&self, vol: &str) -> Option<(Instant, String)> {
+        let events = self.events.lock().unwrap();
+        events.iter().rev().find_map(|(at, e)| match e {
+            AgentEvent::Acquired { volume, why, .. } if volume == vol => Some((*at, why.clone())),
+            _ => None,
+        })
+    }
+
+    /// Stop cleanly, as a server process does on SIGTERM.
+    pub fn stop(self) {
+        self.stop.store(true, SeqCst);
+        let _ = self.agent.lease().stop();
+    }
+}
+
+/// Run rounds on every node until `done` holds.
+pub fn rounds(nodes: &[&Node], what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        for n in nodes {
+            n.agent.round().expect("round");
+        }
+        std::thread::sleep(policy().interval);
+    }
+}
+
+/// A bucket with the volumes `va` and `vb` at the junctions `a` and `b`, and
+/// their uuids.
+pub fn setup() -> (Arc<dyn Bucket>, [u8; 16], [u8; 16]) {
+    let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let mut uuids = Vec::new();
+    for v in ["va", "vb"] {
+        let (fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, v, "mkfs", 4096).unwrap();
+        uuids.push(fs.uuid());
+    }
+    let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
+    ns.add(&bucket, ROOT, "a", "va").unwrap();
+    ns.add(&bucket, ROOT, "b", "vb").unwrap();
+    (bucket, uuids[0], uuids[1])
+}
+
+pub fn write_file(addr: &SocketAddr, uuid: &[u8; 16], name: &[u8], data: &[u8]) {
+    let mut c = NfsClient::connect(addr);
+    let clientid = establish_client(&mut c, b"writer");
+    let ino = common::create_file(&mut c, uuid, clientid, ROOT_INO, name, 0o644);
+    let mut ops = Ops::new();
+    ops.putfh(uuid, ino);
+    ops.write(0, nfs4::FILE_SYNC4, data);
+    c.check_ok(b"write", ops);
+}
+
+pub fn read_file(addr: &SocketAddr, uuid: &[u8; 16], name: &[u8]) -> Vec<u8> {
+    let mut c = NfsClient::connect(addr);
+    let fh = c.lookup_fh(uuid, ROOT_INO, name).expect("lookup");
+    c.read_all(uuid, fh.inode, 1 << 16)
+}
+
+pub fn locations(attrs: &[(u32, Vec<u8>)]) -> Vec<(String, String)> {
+    common::cluster::decode_fs_locations(common::attr_raw(attrs, nfs4::FATTR4_FS_LOCATIONS))
+}
+
+// -- the way of a node to the store ------------------------------------------
+
+/// What is wrong with some objects of the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spoil {
+    /// Every request for them fails, writes too.
+    Error,
+    /// Their content is junk.
+    Garbage,
+    /// They seem not to exist.
+    Missing,
+}
+
+/// Directories whose objects are spoiled, for all nodes, until the rule is
+/// taken away. No object is changed for this.
+#[derive(Default)]
+pub struct Spoiled {
+    rules: Mutex<Vec<(String, Spoil)>>,
+    /// Requests that were answered wrongly, by node.
+    hits: Mutex<BTreeMap<String, u64>>,
+}
+
+impl Spoiled {
+    pub fn add(&self, dir: &str, what: Spoil) {
+        self.rules.lock().unwrap().push((dir.to_string(), what));
+    }
+
+    pub fn clear(&self) {
+        self.rules.lock().unwrap().clear();
+    }
+
+    pub fn hits(&self, node: &str) -> u64 {
+        self.hits.lock().unwrap().get(node).copied().unwrap_or(0)
+    }
+
+    /// The rule for an object or a directory.
+    fn rule(&self, key: &str) -> Option<Spoil> {
+        let rules = self.rules.lock().unwrap();
+        let rule = rules.iter().find(|(dir, _)| under(key, dir));
+        rule.map(|(_, what)| *what)
+    }
+
+    fn hit(&self, node: &str) {
+        *self.hits.lock().unwrap().entry(node.into()).or_default() += 1;
+    }
+}
+
+/// Is `key` the directory `dir`, or in it?
+fn under(key: &str, dir: &str) -> bool {
+    let rest = key.strip_prefix(dir);
+    rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
+/// A manifest that was stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub vol: String,
+    pub generation: u64,
+    pub epoch: u64,
+    pub owner: String,
+    pub session: u64,
+}
+
+/// What becomes of a request that was held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// It never arrives.
+    Lost,
+    /// It arrives, and its answer is lost.
+    Stored,
+}
+
+/// See [`Line::hold`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Hold {
+    No,
+    Armed(String),
+    Held,
+    LetGo(Fate),
+}
+
+/// The way of one node to the shared store. Unlike
+/// [`churnfs_object::FaultBucket`] it can be cut so that no request is still
+/// under way afterwards.
+pub struct Line {
+    node: String,
+    store: Arc<MemObjectStore>,
+    /// Requests hold it for reading while they run.
+    cut: RwLock<bool>,
+    spoiled: Arc<Spoiled>,
+    hold: Mutex<Hold>,
+    moved: Condvar,
+    /// Requests that reached the store.
+    passed: AtomicUsize,
+    /// Every manifest that was stored, by all nodes: the log itself is trimmed.
+    stored: Arc<Mutex<Vec<Stored>>>,
+}
+
+impl Line {
+    /// From the return on, no request of the node reaches the store.
+    pub fn cut(&self) {
+        *self.cut.write().unwrap() = true;
+    }
+
+    pub fn heal(&self) {
+        *self.cut.write().unwrap() = false;
+    }
+
+    /// Requests that reached the store so far.
+    pub fn passed(&self) -> usize {
+        self.passed.load(SeqCst)
+    }
+
+    /// Stop the next create of an object in `dir`, until [`Self::let_go`].
+    pub fn hold(&self, dir: &str) {
+        *self.hold.lock().unwrap() = Hold::Armed(dir.to_string());
+    }
+
+    /// Let requests pass again, if none was held.
+    pub fn hold_none(&self) {
+        let mut hold = self.hold.lock().unwrap();
+        assert_ne!(*hold, Hold::Held);
+        *hold = Hold::No;
+    }
+
+    pub fn is_held(&self) -> bool {
+        *self.hold.lock().unwrap() == Hold::Held
+    }
+
+    /// Also if the line was cut meanwhile.
+    pub fn let_go(&self, fate: Fate) {
+        let mut hold = self.hold.lock().unwrap();
+        assert_eq!(*hold, Hold::Held);
+        *hold = Hold::LetGo(fate);
+        self.moved.notify_all();
+    }
+
+    fn wait_if_held(&self, key: &str) -> Option<Fate> {
+        let mut hold = self.hold.lock().unwrap();
+        match &*hold {
+            Hold::Armed(dir) if under(key, dir) => *hold = Hold::Held,
+            _ => return None,
+        }
+        loop {
+            hold = self.moved.wait(hold).unwrap();
+            if let Hold::LetGo(fate) = *hold {
+                *hold = Hold::No;
+                return Some(fate);
+            }
+        }
+    }
+
+    /// Begin a request. It is under way as long as the guard lives.
+    fn begin(&self) -> io::Result<RwLockReadGuard<'_, bool>> {
+        let cut = self.cut.read().unwrap();
+        if *cut {
+            return Err(failed("the line is cut"));
+        }
+        self.passed.fetch_add(1, SeqCst);
+        Ok(cut)
+    }
+
+    /// Begin a request that reads `key`.
+    fn read(&self, key: &str) -> io::Result<(RwLockReadGuard<'_, bool>, Option<Spoil>)> {
+        let line = self.begin()?;
+        let rule = self.spoiled.rule(key);
+        if rule.is_some() {
+            self.spoiled.hit(&self.node);
+        }
+        match rule {
+            Some(Spoil::Error) => Err(failed("the object is spoiled")),
+            rule => Ok((line, rule)),
+        }
+    }
+
+    /// Begin a request that writes `key`.
+    fn write(&self, key: &str) -> io::Result<RwLockReadGuard<'_, bool>> {
+        let line = self.begin()?;
+        match self.spoiled.rule(key) {
+            Some(Spoil::Error) => {
+                self.spoiled.hit(&self.node);
+                Err(failed("the object is spoiled"))
+            }
+            _ => Ok(line),
+        }
+    }
+
+    fn create<T>(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        put: impl Fn(&MemObjectStore, Vec<u8>) -> Result<T, CreateError>,
+    ) -> Result<T, CreateError> {
+        let put = |data: Vec<u8>| {
+            let manifest = key.contains("/manifest/").then(|| data.clone());
+            // Held, so that the list has the order of the store.
+            let mut stored = self.stored.lock().unwrap();
+            let done = put(&self.store, data)?;
+            if let Some(m) = manifest.and_then(|raw| Manifest::decode(&raw).ok()) {
+                stored.push(Stored {
+                    vol: m.volume_id,
+                    generation: m.generation,
+                    epoch: m.epoch,
+                    owner: m.owner,
+                    session: m.session,
+                });
+            }
+            Ok(done)
+        };
+        match self.wait_if_held(key) {
+            Some(Fate::Lost) => Err(failed("lost").into()),
+            Some(Fate::Stored) => {
+                put(data)?;
+                Err(failed("the answer is lost").into())
+            }
+            None => {
+                let _line = self.write(key)?;
+                put(data)
+            }
+        }
+    }
+}
+
+fn failed(what: &str) -> io::Error {
+    unavailable(io::ErrorKind::Other, format!("injected: {what}"))
+}
+
+/// A listing of `dir` as `rule` shows it.
+fn listed<T>(
+    line: &Line,
+    dir: &str,
+    found: Vec<T>,
+    key: impl Fn(&T) -> &str,
+) -> io::Result<Vec<T>> {
+    let rule = line.spoiled.rule(dir);
+    let missing = |k: &str| line.spoiled.rule(k) == Some(Spoil::Missing);
+    let all = found.len();
+    let left: Vec<T> = found.into_iter().filter(|t| !missing(key(t))).collect();
+    if rule.is_some() || left.len() < all {
+        line.spoiled.hit(&line.node);
+    }
+    Ok(left)
+}
+
+const JUNK: &[u8] = b"\xffjunk\xff";
+
+impl Bucket for Line {
+    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+        self.create(key, data, |s, data| s.put_create(key, data))
+    }
+
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
+        self.create(key, data, |s, data| s.put_create_etag(key, data))
+    }
+
+    fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        let (_line, rule) = self.read(key)?;
+        let found = self.store.get(key)?;
+        Ok(match rule {
+            Some(Spoil::Missing) => None,
+            Some(_) => found.map(|_| JUNK.to_vec()),
+            None => found,
+        })
+    }
+
+    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+        let (_line, rule) = self.read(key)?;
+        let found = self.store.get_range(key, start, len)?;
+        Ok(match rule {
+            Some(Spoil::Missing) => None,
+            Some(_) => found.map(|d| vec![0xff; d.len()]),
+            None => found,
+        })
+    }
+
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
+        let (_line, rule) = self.read(key)?;
+        let found = self.store.get_if_changed(key, known)?;
+        Ok(match (rule, found) {
+            (Some(Spoil::Missing), _) => Fetched::Missing,
+            (Some(_), Fetched::Object { etag, .. }) => Fetched::Object {
+                data: JUNK.to_vec(),
+                etag,
+            },
+            (_, found) => found,
+        })
+    }
+
+    fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
+        let (_line, rule) = self.read(key)?;
+        match rule {
+            Some(Spoil::Missing) => Ok(None),
+            _ => self.store.head(key),
+        }
+    }
+
+    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
+        let _line = self.write(dir)?;
+        listed(self, dir, self.store.list_after(dir, after)?, |k| k)
+    }
+
+    fn list_meta(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<(String, ObjectMeta)>> {
+        let _line = self.write(dir)?;
+        listed(self, dir, self.store.list_meta(dir, after)?, |(k, _)| k)
+    }
+
+    fn delete(&self, key: &str) -> io::Result<()> {
+        let _line = self.write(key)?;
+        self.store.delete(key)
+    }
+
+    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+        let _line = self.write(key)?;
+        self.store.put(key, data)
+    }
+
+    fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
+        let _line = self.write(key)?;
+        self.store.put_etag(key, data)
+    }
+
+    fn put_if_match(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        expected: &ETag,
+    ) -> Result<ETag, ReplaceError> {
+        let _line = self.write(key)?;
+        self.store.put_if_match(key, data, expected)
+    }
+}
+
+// -- a cluster that runs by itself -------------------------------------------
+
+/// Nothing takes this long unless it hangs.
+const LIMIT: Duration = Duration::from_secs(60);
+
+pub struct Vol {
+    pub id: String,
+    pub junction: String,
+    pub uuid: [u8; 16],
+}
+
+pub struct RigOptions {
+    /// `va`, `vb`, ... at the junctions `a`, `b`, ...
+    pub volumes: usize,
+    /// `n1`, `n2`, ...
+    pub nodes: usize,
+    /// Which of them is the controller at first, counted from 1.
+    pub controller: usize,
+    /// After a takeover. The first one, for an empty volume, has none.
+    pub grace: Duration,
+    pub liveness: LivenessPolicy,
+    pub gc: GcPolicy,
+    /// 1 until item 4.13.
+    pub volumes_per_node: usize,
+}
+
+impl Default for RigOptions {
+    fn default() -> Self {
+        RigOptions {
+            volumes: 3,
+            nodes: 4,
+            controller: 1,
+            grace: Duration::ZERO,
+            liveness: LivenessPolicy {
+                interval: Duration::from_millis(100),
+                stale_after: Duration::from_millis(1500),
+                margin: Duration::from_millis(500),
+            },
+            gc: GcPolicy::eager(),
+            volumes_per_node: 1,
+        }
+    }
+}
+
+/// The name service: the newest process of every node.
+type Directory = Arc<Mutex<BTreeMap<String, SocketAddr>>>;
+
+/// A node with its own way to the store and its own threads.
+pub struct Member {
+    pub node: Node,
+    pub line: Arc<Line>,
+    /// The test did something to it, so it may lose its lease.
+    hurt: bool,
+    rounds: Option<JoinHandle<()>>,
+    server: Option<JoinHandle<()>>,
+}
+
+impl Member {
+    fn is_dead(&self) -> bool {
+        self.server.is_none()
+    }
+
+    fn serves(&self, uuid: &[u8; 16]) -> bool {
+        let slot = self.node.shared.slots.get(uuid);
+        slot.is_some_and(|s| s.serving())
+    }
+}
+
+pub struct Rig {
+    pub store: Arc<MemObjectStore>,
+    pub vols: Vec<Vol>,
+    pub spoiled: Arc<Spoiled>,
+    nodes: BTreeMap<String, Member>,
+    /// Earlier processes of nodes that were started again.
+    former: Vec<Member>,
+    opts: RigOptions,
+    directory: Directory,
+    stored: Arc<Mutex<Vec<Stored>>>,
+}
+
+impl Rig {
+    /// A cluster whose volumes are all served. If nothing else decides, they
+    /// are on the first nodes in order, and the last nodes are free.
+    pub fn new(opts: RigOptions) -> Rig {
+        assert!(opts.volumes <= opts.nodes * opts.volumes_per_node);
+        let (volumes, nodes, first) = (opts.volumes, opts.nodes, opts.controller);
+        let mut rig = Rig {
+            store: Arc::new(MemObjectStore::new()),
+            vols: Vec::new(),
+            spoiled: Arc::default(),
+            nodes: BTreeMap::new(),
+            former: Vec::new(),
+            opts,
+            directory: Arc::default(),
+            stored: Arc::default(),
+        };
+        let first = format!("n{first}");
+        rig.start(&first);
+        rig.until("a controller", |r| r.controller().is_some());
+        let names: Vec<String> = (1..=nodes).map(|i| format!("n{i}")).collect();
+        for name in names.iter().filter(|n| **n != first) {
+            rig.start(name);
+        }
+        rig.until("all nodes in the table", |r| r.members().len() == nodes);
+        assert_eq!(rig.controller(), Some(first));
+        for _ in 0..volumes {
+            rig.add_volume();
+        }
+        rig.until_served();
+        // Nobody has anything to reclaim.
+        for m in rig.nodes.values() {
+            m.node.shared.exit_grace_period();
+        }
+        rig
+    }
+
+    /// Make one more volume with a junction. Returns its place in `vols`.
+    pub fn add_volume(&mut self) -> usize {
+        let junction = char::from(b'a' + self.vols.len() as u8).to_string();
+        let id = format!("v{junction}");
+        let bucket = Arc::clone(&self.store) as Arc<dyn Bucket>;
+        let (fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, &id, "mkfs", 1 << 16).unwrap();
+        let uuid = fs.uuid();
+        drop(fs);
+        let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
+        ns.add(&bucket, ROOT, &junction, &id).unwrap();
+        self.vols.push(Vol { id, junction, uuid });
+        self.vols.len() - 1
+    }
+
+    /// The newest process of a node, also if it is dead.
+    pub fn node(&self, name: &str) -> &Node {
+        &self.member(name).node
+    }
+
+    pub fn line(&self, name: &str) -> &Line {
+        &self.member(name).line
+    }
+
+    pub fn member(&self, name: &str) -> &Member {
+        self.nodes.get(name).expect("a node of the rig")
+    }
+
+    /// The process that ran as `name` before the one that does now.
+    pub fn former(&self, name: &str) -> &Member {
+        let of = |m: &&Member| m.node.name == name;
+        self.former.iter().rev().find(of).expect("started twice")
+    }
+
+    /// The nodes that were not killed.
+    pub fn alive(&self) -> Vec<String> {
+        let alive = self.nodes.iter().filter(|(_, m)| !m.is_dead());
+        alive.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// The nodes that are alive and have no volume.
+    pub fn spares(&self) -> Vec<String> {
+        let busy: BTreeSet<String> = self.owners().into_values().map(|(n, _)| n).collect();
+        let mut alive = self.alive();
+        alive.retain(|n| !busy.contains(n));
+        alive
+    }
+
+    /// Node and epoch of every volume by its newest manifest. Read from the
+    /// store, not from a node.
+    pub fn owners(&self) -> BTreeMap<String, (String, u64)> {
+        let owner = |v: &Vol| {
+            let m = self.manifest(&v.id);
+            (v.id.clone(), (m.owner, m.epoch))
+        };
+        self.vols.iter().map(owner).collect()
+    }
+
+    pub fn owner(&self, vol: &str) -> String {
+        self.manifest(vol).owner
+    }
+
+    fn manifest(&self, vol: &str) -> Manifest {
+        let keys = VolumeKeys::new(ROOT, vol).unwrap();
+        let log = ManifestLog::in_bucket(Arc::clone(&self.store) as _, &keys);
+        log.head(0).unwrap().expect("a manifest")
+    }
+
+    /// The directory of the manifests of `vol`.
+    pub fn manifests(&self, vol: &str) -> String {
+        VolumeKeys::new(ROOT, vol).unwrap().manifest_dir()
+    }
+
+    /// The objects in `dir`, from the store.
+    pub fn objects(&self, dir: &str) -> BTreeMap<String, Vec<u8>> {
+        let keys = self.store.list_after(dir, None).unwrap();
+        let get = |k: String| Some((k.clone(), self.store.get(&k).unwrap()?));
+        keys.into_iter().filter_map(get).collect()
+    }
+
+    /// Every manifest of `vol` that a node has stored, in order.
+    pub fn stored(&self, vol: &str) -> Vec<Stored> {
+        let stored = self.stored.lock().unwrap();
+        stored.iter().filter(|s| s.vol == vol).cloned().collect()
+    }
+
+    /// The nodes that answer for `vol` now, earlier processes included.
+    pub fn serving(&self, vol: &str) -> Vec<String> {
+        let vol = self.vols.iter().find(|v| v.id == vol).expect("a volume");
+        let all = self.nodes.values().chain(&self.former);
+        let serving = all.filter(|m| m.serves(&vol.uuid));
+        serving.map(|m| m.node.name.clone()).collect()
+    }
+
+    /// Is the node that serves `vol` in its grace period for it?
+    pub fn in_grace(&self, vol: &str) -> bool {
+        // For the whole process until item 4.10.
+        self.node(&self.owner(vol)).shared.state.in_grace()
+    }
+
+    /// The controller by the newest decision in the store.
+    pub fn controller(&self) -> Option<String> {
+        let ctl = ControlLog::new(Arc::clone(&self.store) as _, ROOT).unwrap();
+        ctl.head().unwrap().map(|c| c.controller)
+    }
+
+    fn members(&self) -> Vec<String> {
+        let table = MembersTable::new(Arc::clone(&self.store) as _, ROOT).unwrap();
+        table.refresh().unwrap();
+        let table = table.get();
+        table.map_or(Vec::new(), |t| {
+            t.nodes.iter().map(|m| m.node.clone()).collect()
+        })
+    }
+
+    /// Let nodes die, all at the same moment: from the store's side first, and
+    /// then from that of the clients. When this returns, nothing of them can
+    /// reach either. There is no clean stop and no last beat; what they had in
+    /// memory stays there. Returns since when they are dead.
+    pub fn kill(&mut self, names: &[&str]) -> Instant {
+        let of = |m: &&mut Member| names.contains(&m.node.name.as_str());
+        let mut dying: Vec<&mut Member> = self.nodes.values_mut().filter(of).collect();
+        assert_eq!(dying.len(), names.len());
+        dying.iter_mut().for_each(|m| m.hurt = true);
+        end(&mut dying);
+        Instant::now()
+    }
+
+    /// Take the store away from a node, and nothing else. Returns since when.
+    pub fn cut(&mut self, name: &str) -> Instant {
+        let m = self.nodes.get_mut(name).expect("a node of the rig");
+        m.hurt = true;
+        m.line.cut();
+        Instant::now()
+    }
+
+    pub fn heal(&self, name: &str) {
+        self.line(name).heal();
+    }
+
+    /// Start a process as `name`. An earlier one that was killed or cut stays
+    /// in memory, see [`Self::former`]. Returns once it has the node ID.
+    pub fn start(&mut self, name: &str) {
+        if let Some(m) = self.nodes.remove(name) {
+            assert!(m.hurt, "{name} runs");
+            self.former.push(m);
+        }
+        let line = Arc::new(Line {
+            node: name.to_string(),
+            store: Arc::clone(&self.store),
+            cut: RwLock::new(false),
+            spoiled: Arc::clone(&self.spoiled),
+            hold: Mutex::new(Hold::No),
+            moved: Condvar::new(),
+            passed: AtomicUsize::new(0),
+            stored: Arc::clone(&self.stored),
+        });
+        let bucket = Arc::clone(&line) as Arc<dyn Bucket>;
+        let cfg = ClusterConfig {
+            liveness: self.opts.liveness.clone(),
+            grace: self.opts.grace,
+            gc: Some(self.opts.gc.clone()),
+            ..config(&bucket, name)
+        };
+        let setup = |s: &mut Shared| {
+            // For `kill`: nothing can be committed any more.
+            s.drain_limit = Duration::from_millis(100);
+            s.last_commit_limit = Duration::ZERO;
+        };
+        let serve = |listener: TcpListener, shared: Shared, stop: Arc<AtomicBool>| {
+            let _ = churnfs_nfs::server::serve_concurrent_until(listener, shared, stop);
+        };
+        let (node, server) = Node::launch(cfg, setup, serve);
+        let rounds = node.agent.spawn();
+        let mut directory = self.directory.lock().unwrap();
+        directory.insert(name.to_string(), node.addr);
+        let member = Member {
+            node,
+            line,
+            hurt: false,
+            rounds: Some(rounds),
+            server: Some(server),
+        };
+        self.nodes.insert(name.to_string(), member);
+    }
+
+    /// Wait until `done` holds.
+    pub fn until(&self, what: &str, mut done: impl FnMut(&Rig) -> bool) {
+        let deadline = Instant::now() + LIMIT;
+        while !done(self) {
+            self.assert_unhurt();
+            if Instant::now() > deadline {
+                self.print();
+                panic!("timed out: {what}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Wait until each volume is served, and by one node.
+    pub fn until_served(&self) {
+        let served = |r: &Rig, v: &Vol| r.serving(&v.id).len() == 1;
+        self.until("every volume is served", |r| {
+            r.vols.iter().all(|v| served(r, v))
+        });
+    }
+
+    /// Wait until a later epoch than `before` of `vol` is served. Returns when
+    /// that was reported.
+    pub fn until_taken(&self, vol: &str, before: u64) -> Instant {
+        let mut at = None;
+        self.until(&format!("{vol} is taken over"), |r| {
+            let (owner, epoch) = r.owners()[vol].clone();
+            let node = r.nodes.get(&owner).expect("a node of the rig");
+            at = node.node.acquired(vol).map(|(at, _)| at);
+            epoch > before && r.serving(vol) == [owner] && at.is_some()
+        });
+        at.unwrap()
+    }
+
+    /// A node that the test did not touch must not lose its lease. If it does,
+    /// its threads did not run for too long.
+    fn assert_unhurt(&self) {
+        for (name, m) in self.nodes.iter().filter(|(_, m)| !m.hurt) {
+            let lost = m.node.fenced() || m.node.replaced() > 0;
+            if lost {
+                self.print();
+            }
+            assert!(!lost, "the machine was too slow: {name} lost its lease");
+        }
+    }
+
+    fn print(&self) {
+        eprintln!("owners: {:?}", self.owners());
+        eprintln!("controller: {:?}", self.controller());
+        for m in self.nodes.values().chain(&self.former) {
+            let events = m.node.events.lock().unwrap();
+            let owned = m.node.agent.owned_volume();
+            eprintln!("{} (dead: {}) has {owned:?}:", m.node.name, m.is_dead());
+            for (at, e) in events.iter().rev().take(10).rev() {
+                eprintln!("  {:.1?} ago: {e:?}", at.elapsed());
+            }
+        }
+    }
+
+    /// Clients that write into each of these volumes.
+    pub fn write_to(&self, vols: &[usize], clients_per_volume: usize) -> Load {
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        let (load, stop) = (LOADS.fetch_add(1, SeqCst), Arc::<AtomicBool>::default());
+        let ledger = Arc::new(Ledger::default());
+        let mut threads = Vec::new();
+        for &vol in vols {
+            for i in 0..clients_per_volume {
+                let writer = Writer {
+                    directory: Arc::clone(&self.directory),
+                    ledger: Arc::clone(&ledger),
+                    stop: Arc::clone(&stop),
+                    vol,
+                    junction: self.vols[vol].junction.clone(),
+                    uuid: self.vols[vol].uuid,
+                    file: format!("load{load}-{i}"),
+                    conn: None,
+                    ino: None,
+                    sure: false,
+                    opens: 0,
+                };
+                threads.push(std::thread::spawn(move || writer.run()));
+            }
+        }
+        Load {
+            stop,
+            ledger,
+            threads,
+        }
+    }
+
+    /// Clients that write into all volumes.
+    pub fn write_all(&self, clients_per_volume: usize) -> Load {
+        let all: Vec<usize> = (0..self.vols.len()).collect();
+        self.write_to(&all, clients_per_volume)
+    }
+
+    /// A connection to a node that serves `vol`, found through the namespace.
+    pub fn connect(&self, vol: usize) -> NfsClient {
+        let mut found = None;
+        self.until("a client finds the volume", |r| {
+            found = locate(&r.directory, &r.vols[vol].junction, 0).unwrap();
+            found.is_some()
+        });
+        found.unwrap()
+    }
+}
+
+/// See [`Rig::kill`].
+fn end(dying: &mut [&mut Member]) {
+    dying.iter().for_each(|m| m.line.cut());
+    for m in dying.iter() {
+        m.node.agent.stop();
+        m.node.stop.store(true, SeqCst);
+    }
+    for m in dying.iter_mut() {
+        if let Some(server) = m.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
+impl Drop for Rig {
+    /// Everybody dies. What remains in memory ends its threads.
+    fn drop(&mut self) {
+        let mut all: Vec<&mut Member> = self.nodes.values_mut().collect();
+        all.extend(&mut self.former);
+        end(&mut all);
+        for m in all {
+            let _ = m.node.agent.lease().stop();
+            // A panic of the test must not hang here.
+            if let Some(rounds) = m.rounds.take().filter(|_| !std::thread::panicking()) {
+                let _ = rounds.join();
+            }
+        }
+    }
+}
+
+// -- clients that write, and what they know ----------------------------------
+
+pub const BLOCK: usize = 4096;
+/// Blocks of a file. Small, so that most writes overwrite something.
+const BLOCKS: u64 = 12;
+
+/// What the write number `seed` puts at `offset` of `file`.
+pub fn content(file: &str, offset: u64, seed: u64) -> Vec<u8> {
+    let name = file
+        .bytes()
+        .fold(7u64, |h, b| h * 31 % 1_000_003 + b as u64);
+    let mut out = seed.to_be_bytes().to_vec();
+    let mut x = (seed << 32) ^ (name << 12) ^ offset ^ 0x9e37_79b9_7f4a_7c15;
+    while out.len() < BLOCK {
+        x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).rotate_left(23) + 1;
+        out.extend(x.to_be_bytes());
+    }
+    out
+}
+
+/// Volume, file and offset.
+pub type Place = (usize, String, u64);
+
+/// One block.
+#[derive(Default)]
+struct Writes {
+    /// The last one that was confirmed.
+    confirmed: Option<u64>,
+    /// Those sent since. Each may be there or not.
+    open: Vec<u64>,
+}
+
+/// What clients sent and what was confirmed to them.
+#[derive(Default)]
+pub struct Ledger {
+    blocks: Mutex<BTreeMap<Place, Writes>>,
+    /// The volume and the time of every confirmation.
+    times: Mutex<Vec<(usize, Instant)>>,
+    /// Answers that no client may get.
+    wrong: Mutex<Vec<String>>,
+}
+
+impl Ledger {
+    /// The write `seed` is about to be sent.
+    pub fn sends(&self, place: &Place, seed: u64) {
+        let mut blocks = self.blocks.lock().unwrap();
+        blocks.entry(place.clone()).or_default().open.push(seed);
+    }
+
+    /// The last write to `place` was confirmed: a crash must not take it back.
+    pub fn confirm(&self, place: &Place) {
+        let mut blocks = self.blocks.lock().unwrap();
+        let w = blocks.get_mut(place).expect("sent before");
+        w.confirmed = w.open.last().copied();
+        w.open.clear();
+        self.times.lock().unwrap().push((place.0, Instant::now()));
+    }
+
+    fn wrong(&self, what: String) {
+        self.wrong.lock().unwrap().push(what);
+    }
+
+    /// May `place` hold `data`?
+    pub fn judge(&self, place: &Place, data: &[u8]) -> Result<(), String> {
+        let blocks = self.blocks.lock().unwrap();
+        let Some(w) = blocks.get(place) else {
+            return Ok(());
+        };
+        let Some(confirmed) = w.confirmed else {
+            return Ok(());
+        };
+        let (_, file, offset) = place;
+        let is = |seed: &u64| data == content(file, *offset, *seed);
+        if is(&confirmed) || w.open.iter().any(is) {
+            return Ok(());
+        }
+        let found = match data.get(..8) {
+            None => "nothing".to_string(),
+            Some(b) => match u64::from_be_bytes(b.try_into().unwrap()) {
+                seed if is(&seed) => format!("write {seed}"),
+                _ => "something else".to_string(),
+            },
+        };
+        let open = &w.open;
+        Err(format!(
+            "{place:?}: write {confirmed} was confirmed, {open:?} sent since; found {found}"
+        ))
+    }
+
+    /// The blocks with something confirmed, by file.
+    fn files(&self, vol: usize) -> BTreeMap<String, Vec<u64>> {
+        let mut files: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for ((_, file, offset), _) in (self.blocks.lock().unwrap().iter())
+            .filter(|((v, ..), w)| *v == vol && w.confirmed.is_some())
+        {
+            files.entry(file.clone()).or_default().push(*offset);
+        }
+        files
+    }
+
+    /// Compare everything with the volumes of `rig`: first as a client sees
+    /// them, then, after all nodes have died, as they are in the store. The
+    /// second look finds what a server had only in memory. Call it for each
+    /// ledger of a test at once.
+    pub fn check(ledgers: &[Ledger], rig: Rig) {
+        let mut wrong: Vec<String> = Vec::new();
+        for l in ledgers {
+            wrong.append(&mut l.wrong.lock().unwrap());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        rig.until_served();
+        for (vol, v) in rig.vols.iter().enumerate() {
+            let mut c = rig.connect(vol);
+            for l in ledgers {
+                for (file, offsets) in l.files(vol) {
+                    let ino = match c.lookup_fh(&v.uuid, ROOT_INO, file.as_bytes()) {
+                        Ok(fh) => fh.inode,
+                        Err(status) => {
+                            wrong.push(format!("over NFS: {} {file}: status {status}", v.id));
+                            continue;
+                        }
+                    };
+                    for offset in offsets {
+                        let data = read_block(&mut c, &v.uuid, ino, offset);
+                        let judged = l.judge(&(vol, file.clone(), offset), &data);
+                        wrong.extend(judged.err().map(|e| format!("over NFS: {e}")));
+                    }
+                }
+            }
+        }
+        rig.assert_unhurt();
+        let (store, vols) = (Arc::clone(&rig.store), &rig.vols);
+        rig.check_epochs();
+        let vols: Vec<String> = vols.iter().map(|v| v.id.clone()).collect();
+        drop(rig);
+        for (vol, id) in vols.iter().enumerate() {
+            let (fs, _) = open_volume_read_only(Arc::clone(&store) as _, ROOT, id, None).unwrap();
+            fs.check()
+                .unwrap_or_else(|e| panic!("{id} is damaged: {e}"));
+            for l in ledgers {
+                wrong.extend(l.compare(vol, &fs).into_iter());
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// What is missing in `fs`, which holds the volume `vol`.
+    pub fn compare(&self, vol: usize, fs: &Fs) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (file, offsets) in self.files(vol) {
+            let Some((ino, _)) = fs.lookup(ROOT_INO, file.as_bytes()).unwrap() else {
+                wrong.push(format!("in the store: no file {file} in volume {vol}"));
+                continue;
+            };
+            for offset in offsets {
+                let data = fs.read(ino, offset, BLOCK).unwrap();
+                let judged = self.judge(&(vol, file.clone(), offset), &data);
+                wrong.extend(judged.err().map(|e| format!("in the store: {e}")));
+            }
+        }
+        wrong
+    }
+}
+
+fn read_block(c: &mut NfsClient, uuid: &[u8; 16], ino: u64, offset: u64) -> Vec<u8> {
+    let mut ops = Ops::new();
+    ops.putfh(uuid, ino);
+    ops.read(offset, BLOCK as u32);
+    match c.check_ok(b"read", ops).pop() {
+        Some(Reply::Read { data, .. }) => data,
+        r => panic!("{r:?}"),
+    }
+}
+
+impl Rig {
+    /// Of every volume: the generations and epochs rise by one, and an epoch
+    /// has one owner. Only an owner that was replaced may come later with a
+    /// generation that is there or was trimmed; its session must end there.
+    fn check_epochs(&self) {
+        for v in &self.vols {
+            let stored = self.stored(&v.id);
+            let mut last = &stored[0];
+            let mut over = BTreeSet::new();
+            for m in &stored[1..] {
+                assert!(!over.contains(&m.session), "{last:?} {m:?}");
+                if m.epoch < last.epoch && m.generation <= last.generation {
+                    over.insert(m.session);
+                    continue;
+                }
+                assert_eq!(m.generation, last.generation + 1, "{last:?} {m:?}");
+                // A node that got no answer may take a volume over twice.
+                let same =
+                    m.epoch == last.epoch && (&m.owner, m.session) == (&last.owner, last.session);
+                assert!(same || m.epoch == last.epoch + 1, "{last:?} {m:?}");
+                last = m;
+            }
+        }
+    }
+}
+
+/// Clients that write until [`Self::stop`].
+pub struct Load {
+    stop: Arc<AtomicBool>,
+    ledger: Arc<Ledger>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Load {
+    /// How many writes to `vol` were confirmed.
+    pub fn confirmed(&self, vol: usize) -> usize {
+        let times = self.ledger.times.lock().unwrap();
+        times.iter().filter(|(v, _)| *v == vol).count()
+    }
+
+    /// The same between two moments.
+    pub fn confirmed_between(&self, vol: usize, from: Instant, to: Instant) -> usize {
+        let times = self.ledger.times.lock().unwrap();
+        let counts = |(v, at): &&(usize, Instant)| *v == vol && (from..to).contains(at);
+        times.iter().filter(counts).count()
+    }
+
+    /// Wait until some more writes to each of `vols` are confirmed.
+    pub fn goes_on(&self, rig: &Rig, vols: &[usize]) {
+        let before: Vec<usize> = vols.iter().map(|v| self.confirmed(*v)).collect();
+        rig.until("clients go on", |_| {
+            let mut now = vols.iter().zip(&before);
+            now.all(|(v, before)| self.confirmed(*v) >= before + 5)
+        });
+    }
+
+    /// What was confirmed.
+    pub fn stop(self) -> Ledger {
+        self.stop.store(true, SeqCst);
+        for t in self.threads {
+            t.join().expect("a client");
+        }
+        Arc::into_inner(self.ledger).expect("its clients have ended")
+    }
+}
+
+/// A client with one file. It goes on with the next write only when the one
+/// before is confirmed, and sends it again until then.
+struct Writer {
+    directory: Directory,
+    ledger: Arc<Ledger>,
+    stop: Arc<AtomicBool>,
+    vol: usize,
+    junction: String,
+    uuid: [u8; 16],
+    file: String,
+    conn: Option<NfsClient>,
+    /// None: look it up, or create it.
+    ino: Option<u64>,
+    /// A write into the file was confirmed, so the file must exist.
+    sure: bool,
+    /// Every OPEN has another owner, so that none is a repeated one.
+    opens: usize,
+}
+
+impl Writer {
+    fn run(mut self) {
+        for seed in 1.. {
+            let at = |i: u64| (i % BLOCKS) * BLOCK as u64;
+            // Every third time two writes and a COMMIT, else a synced write.
+            let offsets = match seed % 3 {
+                0 => vec![at(seed * 5), at(seed * 5 + 1)],
+                _ => vec![at(seed * 5)],
+            };
+            let place = |offset: &u64| (self.vol, self.file.clone(), *offset);
+            let places: Vec<Place> = offsets.iter().map(place).collect();
+            places.iter().for_each(|p| self.ledger.sends(p, seed));
+            while self.write(&offsets, seed).is_none() {
+                if self.stop.load(SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            self.sure = true;
+            places.iter().for_each(|p| self.ledger.confirm(p));
+            if self.stop.load(SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Some only if all of it was confirmed.
+    fn write(&mut self, offsets: &[u64], seed: u64) -> Option<()> {
+        if self.conn.is_none() {
+            let found = locate(&self.directory, &self.junction, self.opens);
+            self.conn = found.unwrap_or_else(|e| {
+                self.ledger.wrong(e);
+                None
+            });
+            self.opens += 1;
+        }
+        self.conn.as_ref()?;
+        let ino = self.open()?;
+        let sync = offsets.len() == 1;
+        let mut verifiers = Vec::new();
+        for &offset in offsets {
+            let stable = if sync {
+                nfs4::FILE_SYNC4
+            } else {
+                nfs4::UNSTABLE4
+            };
+            let mut ops = Ops::new();
+            ops.putfh(&self.uuid, ino);
+            ops.write(offset, stable, &content(&self.file, offset, seed));
+            let replies = self.call(ops)?;
+            let whole =
+                |r: &Reply| matches!(r, Reply::Written { count, .. } if *count as usize == BLOCK);
+            assert!(whole(&replies[1]), "{replies:?}");
+            verifiers.push(self.conn.as_ref()?.verifier);
+        }
+        if !sync {
+            let mut ops = Ops::new();
+            ops.putfh(&self.uuid, ino);
+            ops.commit();
+            self.call(ops)?;
+            let now = self.conn.as_ref()?.verifier;
+            if verifiers.iter().any(|v| *v != now) {
+                // The server was another one when it had them.
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn open(&mut self) -> Option<u64> {
+        if let Some(ino) = self.ino {
+            return Some(ino);
+        }
+        let mut ops = Ops::new();
+        ops.setclientid(&[5; 8], format!("{}-{}", self.file, self.vol).as_bytes());
+        let Reply::NewClient { id, confirm } = self.call(ops)?[0] else {
+            panic!("no client ID");
+        };
+        let mut ops = Ops::new();
+        ops.confirm(id, &confirm);
+        self.call(ops)?;
+        let owner = format!("open{}", self.opens);
+        let mut ops = Ops::new();
+        ops.putfh(&self.uuid, ROOT_INO);
+        ops.open_create(id, owner.as_bytes(), 3, self.file.as_bytes(), 0o644);
+        ops.getfh();
+        let Reply::Fh(fh) = &self.call(ops)?[2] else {
+            panic!("no filehandle");
+        };
+        self.ino = Some(fh.inode);
+        self.ino
+    }
+
+    /// The replies if all is well. Else the next try begins anew.
+    fn call(&mut self, ops: Ops) -> Option<Vec<Reply>> {
+        let answer = self.conn.as_mut()?.try_call(b"load", ops);
+        if let Some((nfs4::NFS4_OK, replies)) = answer {
+            return Some(replies);
+        }
+        self.conn = None;
+        if !self.sure {
+            // It may be gone with the node that made it, and its inode number
+            // may belong to another file now.
+            self.ino = None;
+        }
+        if let Some((status, _)) = answer {
+            let gone = [nfs4::NFS4ERR_STALE, nfs4::NFS4ERR_NOENT];
+            if !may_wait(status) && (self.sure || !gone.contains(&status)) {
+                let (file, vol) = (&self.file, self.vol);
+                self.ledger
+                    .wrong(format!("a client of {file} in volume {vol} got {status}"));
+            }
+        }
+        None
+    }
+}
+
+/// Statuses that say: ask again, or elsewhere.
+pub fn may_wait(status: u32) -> bool {
+    [
+        nfs4::NFS4ERR_MOVED,
+        nfs4::NFS4ERR_DELAY,
+        nfs4::NFS4ERR_GRACE,
+        nfs4::NFS4ERR_STALE_CLIENTID,
+    ]
+    .contains(&status)
+}
+
+/// A connection to the node that serves `junction`, as a client finds it: it
+/// asks any node, beginning with the `first`th, and follows a referral. None:
+/// try again. An error: an answer that no client may get.
+fn locate(
+    directory: &Directory,
+    junction: &str,
+    first: usize,
+) -> Result<Option<NfsClient>, String> {
+    let known = directory.lock().unwrap().clone();
+    let addrs: Vec<SocketAddr> = known.values().copied().collect();
+    let connect = |addr: &SocketAddr| {
+        let c = NfsClient::try_connect(addr).ok()?;
+        c.set_reply_timeout(LIMIT);
+        Some(c)
+    };
+    for i in 0..addrs.len() {
+        let Some(mut c) = connect(&addrs[(first + i) % addrs.len()]) else {
+            continue;
+        };
+        let mut ops = Ops::new();
+        ops.putrootfh();
+        ops.lookup(junction.as_bytes());
+        ops.getfh();
+        match c.try_call(b"find", ops) {
+            None => continue,
+            Some((nfs4::NFS4_OK, _)) => return Ok(Some(c)),
+            Some((nfs4::NFS4ERR_MOVED, _)) => {}
+            Some((status, _)) if may_wait(status) => continue,
+            Some((status, r)) => return Err(format!("LOOKUP of {junction}: {status} {r:?}")),
+        }
+        let mut ops = Ops::new();
+        ops.putrootfh();
+        ops.lookup(junction.as_bytes());
+        ops.getattr(&[nfs4::FATTR4_FS_LOCATIONS]);
+        // It may have become the owner meanwhile, and say that it has none.
+        let Some((nfs4::NFS4_OK, replies)) = c.try_call(b"where", ops) else {
+            continue;
+        };
+        let Reply::Attrs(attrs) = &replies[2] else {
+            panic!("{replies:?}");
+        };
+        if !common::has_attr(attrs, nfs4::FATTR4_FS_LOCATIONS) {
+            continue;
+        }
+        let server = locations(attrs).remove(0).0;
+        let name = server.strip_prefix("addr-").expect("a name of ours");
+        if let Some(c) = known.get(name).and_then(connect) {
+            return Ok(Some(c));
+        }
+    }
+    Ok(None)
+}
