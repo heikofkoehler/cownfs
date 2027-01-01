@@ -582,6 +582,8 @@ The budget is 8 GiB by default. Tests set it lower: 4 GiB on RustFS in Colima, 2
 
 *Local log*: the limit for unsaved bytes also bounds the log, so keep it below `--log-size` with room for frames. The buffers of records count towards the same budget, and a block that is in the cache and in a buffer counts twice. A volume that reaches its share waits for its upload, not for the log. Uploads go first to the volumes with the oldest unsaved change, since that is what a failover loses.
 
+From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, and about 500 once 5.6 is there. [Measured](garbage-collection.md#compaction), two passes manage 600 with 20 ms per request, but only 270 to 430 with 50 ms. So two are too few after 5.6 on a slow store. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
+
 ### 4.16 Placement by request, home nodes, limits, drain (L)
 
 Is V2.4. A dead node's volumes spread over the survivors, and the controller has no work per volume.
@@ -609,6 +611,8 @@ nfs/tests/{density,scale_cluster}.rs, e2e. The [density table](plan.md#density) 
 Until V5.6 all names are in one table, so the test writes it once for all volumes. Creating this many volumes one by one is no target before V5.4. If a target is missed, the default of `--max-volumes` is what was reached, and the plan says so.
 
 *Local log*: the run has one log for all volumes. Measure syncs per second and bytes of log at 2,500 busy volumes, and a kill and start with records of 2,500 volumes: all served within 10 s, no volume taken by another node. Also a start with a full log of 8 GiB on a disk limited to 125 MB/s (section 9 of the log design).
+
+From 5.5: with the 250 commits per second of the busy volumes, on a store with 20 and with 50 ms per request, `churnfs_compactions_waiting` must not keep growing, nor the number of objects (the arithmetic is in 4.15).
 
 ### 4.18 RENAME and OPEN must not destroy what they meet (S)
 
@@ -805,11 +809,13 @@ For tests: a fault, a delay or a count that is meant for segment data, whatever 
 
 ### 5.5 Packed segments (2 of 2): compaction from the live map (M)
 
-*Built.* What it does, costs and relies on: [garbage-collection.md](garbage-collection.md#compaction); the arguments: the text at the top of object/gc.rs; the code: object/volume/compact.rs.
+*Merged.* What it does, costs and relies on: [garbage-collection.md](garbage-collection.md#compaction); the arguments: the text at the top of object/gc.rs; the code: object/volume/compact.rs.
 
 Left for others:
 
 - *5.6*: a commit then makes two segments, and 40,000 commits more small objects to put together. `compaction_cost` must still end under 1,000.
+- *5.6*, before the freeze (5.19): random overwrites cost 2.9 GB read and about 2,100 GETs per GB of garbage, three times what was estimated, because a pack that is mostly garbage is read whole to learn which segments it has. An index at the end of a pack should save most of that. It changes the format, so 5.6 decides it.
+- *4.15, 4.17*: how much the compaction of a node gets done is fixed by its two threads.
 - *4.19*: a housekeeping pass only repeats a compaction that failed. Passes start after a commit and run in at most two threads for the process, none at rest.
 - *5.21*: the soak runs `churnfs-fsck`, which compares the live map with the trees. Tests call `common::live_map::assert_live_map` before they compact.
 - A volume that is overwritten at random for long ends with about 7 table entries per 2 MiB of live data (calculated), since segment numbers stay.
@@ -821,6 +827,8 @@ Left for others:
 Check, takeover warm-up and tree walks then read only metadata objects.
 
 core/space.rs, core/engine/{commit,files}.rs, core/store.rs. Two open segments from one counter. Commit and snapshot close both, so the manifest keeps one pointer. After 5.4, or small commits would need two objects.
+
+From 5.5: decide here whether a pack gets an index of its segments at its end, since this item changes packs anyway and 5.19 freezes them. Measure it with `compaction_cost`: now 2.9 GB read and about 2,100 GETs per GB of garbage with random overwrites.
 
 ### 5.7 Directory records with a name hash (M)
 

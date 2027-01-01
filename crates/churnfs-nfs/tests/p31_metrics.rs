@@ -258,6 +258,7 @@ fn an_object_volume_shows_its_numbers() {
             "{name}"
         );
     }
+    assert_eq!(value(&before, "churnfs_compactions_waiting", &[]), 0.0);
     // Served without a bound on stale reads: no such number.
     let confirmed = "churnfs_volume_seconds_since_confirmed";
     assert!(before.keys().all(|(name, _)| name != confirmed));

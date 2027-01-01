@@ -141,7 +141,14 @@ struct Queue {
 }
 
 /// Passes at once in the process. Each has up to 16 MiB of objects in memory.
+/// How much they get done is in docs/garbage-collection.md, "Compaction". The
+/// budget of item 4.15 is to replace this number.
 const THREADS: usize = 2;
+
+/// How many volumes of this process wait for a pass.
+pub fn compactions_waiting() -> usize {
+    QUEUE.lock().unwrap().waiting.len()
+}
 
 fn work_off() {
     let mut q = QUEUE.lock().unwrap();

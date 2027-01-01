@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_object::BucketOp::{Delete, DeleteMany, Get, GetRange, List, Put, PutCreate};
-use churnfs_object::{create_volume, FaultBucket, GcPolicy, MemObjectStore};
+use churnfs_object::{compactions_waiting, create_volume, FaultBucket, GcPolicy, MemObjectStore};
 
 fn threads() -> usize {
     if cfg!(target_os = "linux") {
@@ -67,4 +67,5 @@ fn a_thousand_idle_volumes() {
         sink.wait_gc();
     }
     assert_eq!(requests(), last);
+    assert_eq!(compactions_waiting(), 0);
 }

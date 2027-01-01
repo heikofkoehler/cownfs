@@ -101,6 +101,7 @@ away. Image files and read replicas have none.
 | `churnfs_changes_under_lock_total` | counter | | changes that waited for the store under the lock: after 128 rounds, when they needed more than 32,768 blocks (a very large delete), or because a block was not foreseen. Normally 0 |
 | `churnfs_replies_waiting` | gauge | | finished replies that [wait](architecture.md#replies-that-wait) for a commit, for the ownership of a volume or for a client that does not read. High for long: the store is slow |
 | `churnfs_replies_waited_inline_total` | counter | | requests that waited for one of these and kept their connection meanwhile, because of a limit, an NFSv4.1 session or a second change in the same compound. If it rises fast, clients with one connection wait behind them |
+| `churnfs_compactions_waiting` | gauge | | volumes that have work for the [compaction](garbage-collection.md#compaction) and wait for their turn. High for long: the node makes garbage and small objects faster than it puts them together, and the number of objects grows |
 | `churnfs_uptime_seconds` | gauge | | restarts |
 
 Labels never hold a key, a client, a node or the text of an error, so the number

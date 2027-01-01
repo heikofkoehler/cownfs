@@ -20,8 +20,8 @@ use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_object::gc::{audit_segments, MAX_CREDIT};
 use churnfs_object::sparse_mem::{fill_block, SparseMemStore};
 use churnfs_object::{
-    create_volume, open_volume, Bucket, CreateError, GcPolicy, MemObjectStore, ObjectVolume,
-    VolumeKeys,
+    compactions_waiting, create_volume, open_volume, Bucket, BucketOp, CreateError, FaultBucket,
+    GcPolicy, MemObjectStore, ObjectVolume, VolumeKeys,
 };
 use common::live_map::assert_live_map;
 
@@ -410,6 +410,48 @@ fn an_idle_volume_pays_nothing() {
     assert_eq!(store.take(), Calls::new());
 }
 
+/// How many small objects one pass puts together in a second if each request
+/// takes long. Only prints.
+#[test]
+#[ignore = "measures; nightly"]
+fn a_pass_on_a_slow_store() {
+    for (commits, delay) in [(68, 20), (1000, 20), (68, 50), (1000, 50)] {
+        let store = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
+        let by_hand = GcPolicy {
+            compact_live_percent: 0,
+            orphan_scan_interval: HOUR,
+            ..GcPolicy::eager()
+        };
+        let (mut fs, sink) = volume(store.clone(), by_hand.clone());
+        for i in 0..commits {
+            let f = fs.create(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0);
+            fs.write(f.unwrap(), 0, &[1; BLOCK]).unwrap();
+            fs.commit().unwrap();
+        }
+        // A pass sees only what is in the pages of the table.
+        for _ in 0..8 {
+            fs.commit().unwrap();
+            sink.wait_gc();
+        }
+        drop((fs, sink));
+        let (_fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+        sink.wait_gc();
+        sink.set_gc_policy(GcPolicy {
+            compact_live_percent: 50,
+            ..by_hand
+        });
+        for op in [BucketOp::Get, BucketOp::GetRange, BucketOp::PutCreate] {
+            store.set_delay(op, Duration::from_millis(delay));
+        }
+        let (small, begin) = (sink.last_manifest().table.small(), Instant::now());
+        let moved = sink.compact().unwrap();
+        let took = begin.elapsed();
+        let rate = moved as f64 / took.as_secs_f64();
+        println!("{delay} ms: {moved} of {small} small objects in {took:?}, {rate:.0} per second");
+        assert!(moved > 0);
+    }
+}
+
 /// Many volumes have work at the same time. Two passes run at once, for
 /// whichever volumes, and all get their turn.
 #[test]
@@ -469,10 +511,13 @@ fn two_passes_run_at_once() {
         });
         volumes.push((fs, sink));
     }
+    let mut waiting = 0;
     for (fs, _) in &mut volumes {
         fs.create(ROOT_INO, b"g", 0o644, 0, 0).unwrap();
         fs.commit().unwrap();
+        waiting = waiting.max(compactions_waiting());
     }
+    assert!(waiting > 0, "the number of those that wait");
     for (_, sink) in &volumes {
         sink.wait_gc();
     }

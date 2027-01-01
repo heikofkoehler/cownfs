@@ -404,9 +404,16 @@ Measured in memory with `cargo test --release -p churnfs-object --test compactio
 | 256 MiB file, 1.9 GB of random overwrites of 4 KiB | at least 63% of the stored bytes in use at rest, 54% while writing |
 | The same, per GB of garbage | 2.9 GB read with about 2,100 requests, 0.9 GB written with 170, 140 requests to delete |
 | A pass with 5 million segments (10 TiB) | 64 segments moved, 69 pages read, 4 MiB of memory |
+| One pass, each request takes 20 ms | 68 small objects in 0.22 s, 1,000 in 2.2 s |
+| The same with 50 ms | 0.5 s and 4.6 s |
 
 It reads more than it writes because a pack that is mostly garbage is read whole: only the
 pack says what is in it.
+
+With 20 ms per request the two passes of a process so put together 600 small objects per
+second if each volume has the 64 that start a pass, and 900 if there are more in each. With
+50 ms it is 270 and 430. If more are made, they pile up, and
+[`churnfs_compactions_waiting`](metrics.md#server) stays high.
 
 **What finds a wrong segment table.** The compaction relies on the table, and has no other
 source to compare it with. A block that the table has as in use, and no tree reaches, only

@@ -41,6 +41,8 @@ use crate::Bucket;
 
 mod compact;
 
+pub use compact::compactions_waiting;
+
 /// Highest block number + 1 a segment device accepts. Block numbers
 /// are never reused, so this only has to keep byte offsets in range.
 pub const VOLUME_BLOCK_LIMIT: u64 = 1 << 50;
