@@ -141,7 +141,6 @@ fn a_node_id_that_does_not_resolve_is_refused() {
     assert!(err.contains(want), "{err}");
 }
 
-/// A limit the server cannot read ends the start, in both modes.
 /// Nobody shall believe by a typo that changes are stored, or that they are not.
 #[test]
 fn metadata_sync_is_on_or_off() {
@@ -159,6 +158,23 @@ fn metadata_sync_is_on_or_off() {
     }
 }
 
+/// Two nodes with the same number could take each other's stateids for their own.
+#[test]
+fn a_server_id_is_a_number() {
+    for cluster in [false, true] {
+        for value in ["n1", "-1", "4294967296", ""] {
+            let mut args = vec!["/tmp/never-created.img", "--server-id", value];
+            if cluster {
+                args.splice(0..1, ["--cluster", "--node-id", "n1", URI]);
+            }
+            let (code, err) = server(&args);
+            assert_eq!(code, Some(2), "{args:?}: {err}");
+            assert!(err.contains("error: --server-id "), "{args:?}: {err}");
+        }
+    }
+}
+
+/// A limit the server cannot read ends the start, in both modes.
 #[test]
 fn a_bad_limit_is_refused() {
     let rates = [

@@ -165,7 +165,9 @@ impl Unsettled {
         let settled =
             |s: &Arc<VolumeSlot>| !self.locks && durable.is_some_and(|d| Arc::ptr_eq(d, s));
         for slot in self.used.iter().filter(|s| !settled(s)) {
-            // The change is not lost yet.
+            // The change is not lost yet. In a planned move this is false from
+            // `begin_handoff` on. That is safe because both callers commit
+            // under the same write lock before they end.
             if slot.unconfirmed() {
                 return wait(Verdict::WaitForOwner);
             }

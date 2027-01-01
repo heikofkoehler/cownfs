@@ -101,7 +101,12 @@ fn main() {
         .cloned();
     let server_id: u32 = server_id_arg
         .as_deref()
-        .and_then(|s| s.parse().ok())
+        .map(|s| {
+            s.parse().unwrap_or_else(|_| {
+                eprintln!("error: --server-id needs a number from 0 to {}", u32::MAX);
+                std::process::exit(2);
+            })
+        })
         .or_else(|| {
             node_id
                 .as_ref()
@@ -1196,7 +1201,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     exit_on_half_applied(&shared);
     shared.exports = Arc::new(a.exports.clone());
     a.limits.set(&mut shared);
-    // 0: ClusterAgent picks a random one (see there).
+    // 0 keeps the random one that the state manager has drawn.
     shared.set_server_id(a.server_id);
     let agent_cell: Arc<OnceLock<Arc<churnfs_nfs::cluster::ClusterAgent>>> =
         Arc::new(OnceLock::new());

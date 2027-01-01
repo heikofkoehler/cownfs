@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_nfs::nfs4::{
     FATTR4_SIZE, FILE_SYNC4, NFS4ERR_DELAY, NFS4ERR_DENIED, NFS4ERR_IO, NFS4_OK, UNSTABLE4,
     WRITE_LT,
@@ -615,7 +615,8 @@ fn a_move_with_waiting_replies() {
             // Without the commit before, one that is under way may be the last
             // one, and what it does not contain is lost.
             last = fs.commit();
-            assert!(last.is_ok() || !early, "{last:?}");
+            let lost = matches!(last, Err(FsError::Fenced));
+            assert!(last.is_ok() || (lost && !early), "{last:?}");
             assert!(r.sink.handed_off());
         }
         let receive = |c: &mut NfsClient, n| {
@@ -737,26 +738,36 @@ fn a_failed_commit_is_the_error_of_its_operation() {
 /// since the next owner does not have it.
 #[test]
 fn a_closed_gate_does_not_confirm_a_change() {
-    let r = Rig::new(1);
-    let mut c = r.client();
-    let mut ops = r.at(ROOT_INO);
-    ops.create_dir(b"d", 0o755);
-    let slot = r.srv.shared.slot();
-    let fs = slot.fs.write().unwrap();
-    c.send(b"mkdir", 0, ops.finish());
-    std::thread::sleep(MS * 200);
-    // Before the change runs, so that no commit of it can come first.
-    let (next, _) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
-    r.sink.set_stale_bound(Some(Duration::ZERO));
-    // The next commit finds out that the volume is lost, but not soon.
-    r.slow(MS * 3000);
-    drop(fs);
-    until("CREATE", || r.ran("CREATE") == 1);
-    slot.close_gate();
-    assert!(!r.sink.is_fenced());
-    assert!(c.receive_any().is_none(), "the change is confirmed");
-    assert!(r.sink.is_fenced());
-    assert!(next.lookup(ROOT_INO, b"d").unwrap().is_none());
+    for sync in [false, true] {
+        let r = Rig::new(1);
+        r.srv.shared.set_metadata_sync(sync);
+        let mut c = r.client();
+        let mut ops = r.at(ROOT_INO);
+        ops.create_dir(b"d", 0o755);
+        let slot = r.srv.shared.slot();
+        let fs = slot.fs.write().unwrap();
+        c.send(b"mkdir", 0, ops.finish());
+        std::thread::sleep(MS * 200);
+        // Before the change runs, so that no commit of it can come first.
+        let (next, _) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
+        r.sink.set_stale_bound(Some(Duration::ZERO));
+        // The next commit finds out that the volume is lost, but not soon.
+        r.slow(MS * 3000);
+        drop(fs);
+        if sync {
+            // It counts as run only once it is stored.
+            until("it waits", || r.waiting() == 1);
+        } else {
+            until("CREATE", || r.ran("CREATE") == 1);
+        }
+        slot.close_gate();
+        assert!(!r.sink.is_fenced());
+        // A change that waits for its own commit can still be refused.
+        let want = sync.then_some(NFS4ERR_DELAY);
+        assert_eq!(c.receive_any().map(|(_, status, _)| status), want);
+        assert!(r.sink.is_fenced());
+        assert!(next.lookup(ROOT_INO, b"d").unwrap().is_none());
+    }
 }
 
 /// The node does not know whether it still has the volume. A change that is not
