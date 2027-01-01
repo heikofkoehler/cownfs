@@ -84,10 +84,10 @@ impl Ops {
         self.w.u32(0); // callback_ident
         self.n += 1;
     }
-    fn setclientid_confirm(&mut self, clientid: u64) {
+    fn setclientid_confirm(&mut self, clientid: u64, confirm: &[u8; 8]) {
         self.w.u32(OP_SETCLIENTID_CONFIRM);
         self.w.u64(clientid);
-        self.w.opaque_fixed(&[1u8, 2, 3, 4, 5, 6, 7, 8]);
+        self.w.opaque_fixed(confirm);
         self.n += 1;
     }
     fn open_create(&mut self, clientid: u64, name: &[u8], mode: u32) {
@@ -195,6 +195,7 @@ enum R {
     Data(Vec<u8>),
     Attrs(u32, u64, u32), // ftype, size, mode
     Written(u32),
+    Client(u64, [u8; 8]), // ID, what confirms it
 }
 
 struct Client {
@@ -362,9 +363,9 @@ impl Client {
                     out.push(R::Ok);
                 }
                 OP_SETCLIENTID => {
-                    let _ = r.u64().unwrap(); // clientid
-                    let _ = r.opaque_fixed(8).unwrap(); // verifier
-                    out.push(R::Ok);
+                    let id = r.u64().unwrap();
+                    let confirm = r.opaque_fixed(8).unwrap().try_into().unwrap();
+                    out.push(R::Client(id, confirm));
                 }
                 OP_SETCLIENTID_CONFIRM => out.push(R::Ok),
                 _ => out.push(R::Ok),
@@ -380,7 +381,7 @@ impl Client {
             assert!(
                 matches!(
                     r,
-                    R::Ok | R::Fh(_) | R::Data(_) | R::Attrs(..) | R::Written(_)
+                    R::Ok | R::Fh(_) | R::Data(_) | R::Attrs(..) | R::Written(_) | R::Client(..)
                 ),
                 "op failed: {r:?}"
             );
@@ -420,14 +421,12 @@ fn p5_mutation_gate() {
     // Establish NFSv4 client (P6).
     let mut ops = Ops::new();
     ops.setclientid(b"p5test");
-    c.check_ok(ops, 1);
-    // Extract clientid from SETCLIENTID response.
-    let clientid: u64 = {
-        // We need to parse it; for the test, we know it's 1 (first client).
-        1
+    let res = c.check_ok(ops, 1);
+    let R::Client(clientid, confirm) = res[0] else {
+        panic!("{res:?}");
     };
     let mut ops = Ops::new();
-    ops.setclientid_confirm(clientid);
+    ops.setclientid_confirm(clientid, &confirm);
     c.check_ok(ops, 1);
 
     // OPEN+CREATE file "d1/f1", WRITE data with FILE_SYNC, COMMIT.

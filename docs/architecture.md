@@ -117,6 +117,27 @@ server. Replies to WRITE and COMMIT carry a **write verifier**, a random number 
 is new for each start of the server and each time it takes a volume over. A client
 that sees another number sends its uncommitted writes again.
 
+**Clients after a restart.** The server hands out client IDs and state IDs for
+opens and locks. They contain a random number that is new for each start, so no ID
+comes back. What the server answers to an ID it does not know decides what a
+client does:
+
+| The ID | Answer | The client |
+|---|---|---|
+| comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID` | registers again and reclaims its opens and locks in the grace period |
+| was valid here, and its state is gone: the lease ran out, the file was closed, the client started again | `EXPIRED` | must not reclaim, since somebody else may have its locks by now |
+
+After a planned move, and with `--state-wal`, the new process knows the IDs of the
+earlier one and they stay valid.
+
+A client registers in two steps, SETCLIENTID and SETCLIENTID_CONFIRM. The first
+changes nothing for a client that is already registered: its opens and locks go only
+when the second one confirms that the client has started again. While a client has
+opens or locks, another user cannot register under its name (`CLID_INUSE`). Users
+are told apart by the uid in the request, which AUTH_SYS does not prove. After a
+restart or a move the server does not know who registered a client, until the
+client does it again.
+
 #### Replies that wait
 
 The requests of a connection run one after the other, in the order in which they

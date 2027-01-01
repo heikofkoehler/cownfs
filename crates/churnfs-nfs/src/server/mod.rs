@@ -413,15 +413,14 @@ impl Shared {
             .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Set the server id used to qualify issued clientids/stateids
-    /// (docs/v40-state-partitioning.md §4.2). Must be called before the
-    /// server accepts clients. Every shard primary (and its standbys)
-    /// needs a distinct id; 0 is the single-server default.
+    /// Set the server id in the stateids this server issues
+    /// (docs/v40-state-partitioning.md §4.2); 0 keeps the random one. Must
+    /// be called before the server accepts clients.
     pub fn set_server_id(&self, server_id: u32) {
         self.state.set_server_id(server_id);
     }
 
-    /// The server id this instance qualifies clientids/stateids with.
+    /// The server id in the stateids of this instance. Never 0.
     pub fn server_id(&self) -> u32 {
         self.state.server_id()
     }

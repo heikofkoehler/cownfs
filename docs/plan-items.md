@@ -344,6 +344,8 @@ From 3.5, both only with a data server: LAYOUTCOMMIT with more blocks than its l
 
 ### 4.2 Stale client IDs after a restart; IDs never reused (S)
 
+*Merged.*
+
 Without it, clients do not reclaim their locks after a crash.
 
 nfs/state.rs. PS-15 with the review fix: a pending record beside the confirmed one until CONFIRM.
@@ -390,7 +392,9 @@ From wave 5: replaying an `Unlock` record removes a lock only if offset and leng
 
 The second range of an owner is lost after a crash today.
 
-nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and existing-owner forms. Remove the client ID 1 fallback. Move test with two ranges.
+nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and existing-owner forms. Move test with two ranges.
+
+From 4.2: LOCK with a state ID that names no open gets the error of `StateManager::missing_state`; the client ID 1 fallback is gone. For an existing lock owner the lock is still not looked up.
 
 ### 4.8 LOCKT and RELEASE_LOCKOWNER (S)
 
@@ -411,6 +415,8 @@ nfs/nfs4.rs, state/clients.rs, server/{ops_read,ops_write}.rs. PS-13. One index 
 One takeover must not block opens on the node's other volumes. A shared verifier could hide lost writes.
 
 nfs/state/*, nfs/{cluster,slot}.rs, layouts.rs. New verifier for each acquisition. export_records(volume) includes only clients with state there. On import, a client already registered here under another ID keeps both IDs with one lease; RFC 7931 describes migration for 4.0. The kernel test is in 6.7. Moved ahead of 4.8 and 4.9 because serving several volumes waits for it.
+
+From 4.2: `StateManager` keeps the generations of the IDs that came by a move (`adopted`) for the whole process, and such an ID that it does not know is EXPIRED. With several volumes that is wrong in one case: node A moves one volume to B and crashes, and B takes over a second one. Clients of the second one have IDs of the same generation and would get EXPIRED, so they would not reclaim. Keep the generations per volume.
 
 ### 4.11 Kernel-client lock tests (S)
 
@@ -731,6 +737,8 @@ nfs/cluster.rs. The target must be live and below its volume limit; checked agai
 A client that lost its lock can still overwrite the new holder's data.
 
 nfs/state/*, server/{ops_read,ops_write}.rs. PS-14. Keep a bounded record of removed clients to tell EXPIRED from BAD_STATEID. Ships in count-only mode first and is switched on in 6.7.
+
+From 4.2: CLOSE, LOCKU, OPEN_DOWNGRADE and LOCK already tell a state ID of another start (STALE) from one whose state is gone here (EXPIRED). An old sequence number (OLD_STATEID) is still accepted.
 
 From 4.18, both reproduced: SETATTR with size 0 and a made-up state ID empties the file, and WRITE and SETATTR of the size ignore the DENY_WRITE of another client.
 
