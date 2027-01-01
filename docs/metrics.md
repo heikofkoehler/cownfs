@@ -93,6 +93,8 @@ away. Image files and read replicas have none.
 | `churnfs_store_waiting` | gauge | | commits that are repeated because the store does not answer, and requests that wait for it. Above 0: [an outage](architecture.md#when-the-store-does-not-answer), and leases do not end |
 | `churnfs_reads_again_total` | counter | | rounds in which a request let go of the lock of its volume to read from the store, and then started again ([why](architecture.md#reads-and-the-lock)). Much higher than the number of requests that miss the cache: they compete with changes |
 | `churnfs_reads_under_lock_total` | counter | | requests that gave up on that after 64 rounds and waited for the store under the lock, which stops the volume. Normally 0 |
+| `churnfs_changes_again_total` | counter | | the same rounds for requests that change something |
+| `churnfs_changes_under_lock_total` | counter | | changes that waited for the store under the lock: after 128 rounds, when they needed more than 32,768 blocks (a very large delete), or because a block was not foreseen. Normally 0 |
 | `churnfs_uptime_seconds` | gauge | | restarts |
 
 Labels never hold a key, a client, a node or the text of an error, so the number
