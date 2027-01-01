@@ -11,7 +11,8 @@
 //! serves one is asked for each volume, so that a node may have several (4.13).
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::btree_map::{BTreeMap, Entry};
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -924,7 +925,8 @@ impl Rig {
                     junction: self.vols[vol].junction.clone(),
                     uuid: self.vols[vol].uuid,
                     file: format!("load{load}-{i}"),
-                    conn: None,
+                    conns: Conns::new(),
+                    at: None,
                     ino: None,
                     sure: false,
                     opens: 0,
@@ -947,12 +949,12 @@ impl Rig {
 
     /// A connection to a node that serves `vol`, found through the namespace.
     pub fn connect(&self, vol: usize) -> NfsClient {
-        let mut found = None;
+        let (mut conns, mut found) = (Conns::new(), None);
         self.until("a client finds the volume", |r| {
-            found = locate(&r.directory, &r.vols[vol].junction, 0).unwrap();
+            found = locate(&mut conns, &r.directory, &r.vols[vol].junction, 0).unwrap();
             found.is_some()
         });
-        found.unwrap()
+        conns.remove(&found.unwrap()).unwrap()
     }
 }
 
@@ -1236,7 +1238,9 @@ struct Writer {
     junction: String,
     uuid: [u8; 16],
     file: String,
-    conn: Option<NfsClient>,
+    conns: Conns,
+    /// The node that serves the volume, as far as is known.
+    at: Option<SocketAddr>,
     /// None: look it up, or create it.
     ino: Option<u64>,
     /// A write into the file was confirmed, so the file must exist.
@@ -1274,15 +1278,16 @@ impl Writer {
 
     /// Some only if all of it was confirmed.
     fn write(&mut self, offsets: &[u64], seed: u64) -> Option<()> {
-        if self.conn.is_none() {
-            let found = locate(&self.directory, &self.junction, self.opens);
-            self.conn = found.unwrap_or_else(|e| {
+        if self.at.is_none() {
+            let (conns, first) = (&mut self.conns, self.opens);
+            let found = locate(conns, &self.directory, &self.junction, first);
+            self.at = found.unwrap_or_else(|e| {
                 self.ledger.wrong(e);
                 None
             });
             self.opens += 1;
         }
-        self.conn.as_ref()?;
+        self.at?;
         let ino = self.open()?;
         let sync = offsets.len() == 1;
         let mut verifiers = Vec::new();
@@ -1299,14 +1304,14 @@ impl Writer {
             let whole =
                 |r: &Reply| matches!(r, Reply::Written { count, .. } if *count as usize == BLOCK);
             assert!(whole(&replies[1]), "{replies:?}");
-            verifiers.push(self.conn.as_ref()?.verifier);
+            verifiers.push(self.verifier()?);
         }
         if !sync {
             let mut ops = Ops::new();
             ops.putfh(&self.uuid, ino);
             ops.commit();
             self.call(ops)?;
-            let now = self.conn.as_ref()?.verifier;
+            let now = self.verifier()?;
             if verifiers.iter().any(|v| *v != now) {
                 // The server was another one when it had them.
                 return None;
@@ -1339,13 +1344,21 @@ impl Writer {
         self.ino
     }
 
+    fn verifier(&self) -> Option<[u8; 8]> {
+        Some(self.conns.get(&self.at?)?.verifier)
+    }
+
     /// The replies if all is well. Else the next try begins anew.
     fn call(&mut self, ops: Ops) -> Option<Vec<Reply>> {
-        let answer = self.conn.as_mut()?.try_call(b"load", ops);
+        let at = self.at?;
+        let answer = self.conns.get_mut(&at)?.try_call(b"load", ops);
         if let Some((nfs4::NFS4_OK, replies)) = answer {
             return Some(replies);
         }
-        self.conn = None;
+        self.at = None;
+        if answer.is_none() {
+            self.conns.remove(&at);
+        }
         if !self.sure {
             // It may be gone with the node that made it, and its inode number
             // may belong to another file now.
@@ -1374,42 +1387,58 @@ pub fn may_wait(status: u32) -> bool {
     .contains(&status)
 }
 
-/// A connection to the node that serves `junction`, as a client finds it: it
-/// asks any node, beginning with the `first`th, and follows a referral. None:
-/// try again. An error: an answer that no client may get.
+/// The connections of a client. It keeps them, also to nodes that do not serve
+/// its volume: with a new one for every question the clients of a few tests
+/// would use up the ports of the machine.
+type Conns = BTreeMap<SocketAddr, NfsClient>;
+
+/// The reply of the node at `addr`. None: it cannot be reached.
+fn ask(conns: &mut Conns, addr: SocketAddr, tag: &[u8], ops: Ops) -> Option<(u32, Vec<Reply>)> {
+    if let Entry::Vacant(e) = conns.entry(addr) {
+        let c = NfsClient::try_connect(&addr).ok()?;
+        c.set_reply_timeout(LIMIT);
+        e.insert(c);
+    }
+    let answer = conns.get_mut(&addr)?.try_call(tag, ops);
+    if answer.is_none() {
+        conns.remove(&addr);
+    }
+    answer
+}
+
+/// The node that serves `junction`, as a client finds it: it asks any node,
+/// beginning with the `first`th, and follows a referral. `conns` has a
+/// connection to it then. None: try again. An error: an answer that no client
+/// may get.
 fn locate(
+    conns: &mut Conns,
     directory: &Directory,
     junction: &str,
     first: usize,
-) -> Result<Option<NfsClient>, String> {
+) -> Result<Option<SocketAddr>, String> {
     let known = directory.lock().unwrap().clone();
     let addrs: Vec<SocketAddr> = known.values().copied().collect();
-    let connect = |addr: &SocketAddr| {
-        let c = NfsClient::try_connect(addr).ok()?;
-        c.set_reply_timeout(LIMIT);
-        Some(c)
-    };
-    for i in 0..addrs.len() {
-        let Some(mut c) = connect(&addrs[(first + i) % addrs.len()]) else {
-            continue;
-        };
+    let look = || {
         let mut ops = Ops::new();
         ops.putrootfh();
         ops.lookup(junction.as_bytes());
+        ops
+    };
+    for i in 0..addrs.len() {
+        let addr = addrs[(first + i) % addrs.len()];
+        let mut ops = look();
         ops.getfh();
-        match c.try_call(b"find", ops) {
+        match ask(conns, addr, b"find", ops) {
             None => continue,
-            Some((nfs4::NFS4_OK, _)) => return Ok(Some(c)),
+            Some((nfs4::NFS4_OK, _)) => return Ok(Some(addr)),
             Some((nfs4::NFS4ERR_MOVED, _)) => {}
             Some((status, _)) if may_wait(status) => continue,
             Some((status, r)) => return Err(format!("LOOKUP of {junction}: {status} {r:?}")),
         }
-        let mut ops = Ops::new();
-        ops.putrootfh();
-        ops.lookup(junction.as_bytes());
+        let mut ops = look();
         ops.getattr(&[nfs4::FATTR4_FS_LOCATIONS]);
         // It may have become the owner meanwhile, and say that it has none.
-        let Some((nfs4::NFS4_OK, replies)) = c.try_call(b"where", ops) else {
+        let Some((nfs4::NFS4_OK, replies)) = ask(conns, addr, b"where", ops) else {
             continue;
         };
         let Reply::Attrs(attrs) = &replies[2] else {
@@ -1420,8 +1449,13 @@ fn locate(
         }
         let server = locations(attrs).remove(0).0;
         let name = server.strip_prefix("addr-").expect("a name of ours");
-        if let Some(c) = known.get(name).and_then(connect) {
-            return Ok(Some(c));
+        let Some(&owner) = known.get(name) else {
+            continue;
+        };
+        let mut ops = Ops::new();
+        ops.putrootfh();
+        if ask(conns, owner, b"there", ops).is_some() {
+            return Ok(Some(owner));
         }
     }
     Ok(None)
