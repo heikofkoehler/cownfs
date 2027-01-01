@@ -1020,7 +1020,7 @@ server/{mod,ops_names}.rs, core/engine/{snapshots,record}.rs, e2e. After V3.7, V
 - The entry gets a record in the local log, with its uuid and its slot. So at `local` mkdir waits for the log only. A build that meets a kind of record it does not know refuses the volume and keeps the records.
 - The limits of 5.20 apply, for checkpoints too. An owner counts only its own names. A limit that is lowered removes nothing; new names get DQUOT. Replay counts, but never refuses.
 - The first portion of bytes goes into the entry, its record and manifest 1, so that V4.15 changes no format. Until V4.15 nobody checks the bytes of a tree, and mkdir of a fork in a fork gets DQUOT.
-- Without a setting a volume may have 100 checkpoints and its tree 10,000 forks. Whether forks are on by default is open (decision 22); it changes this one value.
+- Without a setting a volume may have 100 checkpoints and its tree 10,000 forks (decision 22).
 - rmdir of a fork that was never used removes it (V4.6). That needs the decision object in the bucket first, then a record of its own in the log. One that was used is PERM until V4.12.
 - The change value of the directory is stored with the snapshot (V3.4), so that opening the parent again does not move it.
 
@@ -1192,7 +1192,7 @@ New nfs/allowance.rs, core/space.rs, core/engine/{mod,snapshots}.rs, server/{adm
 - "More" and "less" are calls between nodes like that of V3.4. An answer to "more" waits for the bucket, whatever the level. Calls that wait are in one queue per node; a volume has one under way.
 - A volume from before this item may use more than it holds. It asks first, and then counts as one whose limit was lowered.
 - The admin port shows for the first volume of a tree: limits, own use, handed out, left. `churnfs-fsck` compares the sum of the entries with the manifest, and with an option each fork with its entry.
-- The default for bytes depends on decision 22.
+- The default for bytes is ten times the size of the first volume (decision 22).
 
 Tests: a simulation with random forks of forks, writes, deletions, closings and removals, crashes at every step, takeovers at both levels, and calls that are lost, late, repeated or in the wrong order. After each step no limit is passed, and no manifest in the bucket holds more than the entry of its fork. When all forks are gone, everything is back. Each rule switched off once, and the simulation must find it. Also a limit lowered below the use and raised again; a parent that is away; `rm` in a full tree; `df`; a million forks that stay below their first portion, without one call; 1,000 that grow at the same time, with the commits of the parent counted; how much is unused when a tree says that it is full.
 

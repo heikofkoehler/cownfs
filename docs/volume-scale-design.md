@@ -843,7 +843,7 @@ whose uuid he knows. What a program without good will can do is bounded:
 - A fork may grow to the size of its parent unless the settings say less.
 - rmdir of a fork that was used deletes a whole volume, and says PERM unless the volume allows it.
 
-Whether forks are on without a setting is open ([decision 22](plan.md#owner-decisions)).
+Forks are on without a setting ([decision 22](plan.md#owner-decisions)).
 
 **Rejected forms:**
 
@@ -982,7 +982,7 @@ it is about 40 bytes per volume.
 one of them without good will can take what the others need. Images for each group of users keep them
 apart.
 
-**If nothing is set** ([decision 22](plan.md#owner-decisions), open): we recommend 10,000 forks, and ten
+**If nothing is set** ([decision 22](plan.md#owner-decisions)): 10,000 forks, and ten
 times the size of the first volume in bytes. Workspaces of an image and their forks all count, so 100
 would be reached on the first day, while the entries of 10,000 take about 1.5 MB. Without a limit of
 bytes, 10,000 forks could grow to 10,000 times the size. Ten times follows what somebody chose as
