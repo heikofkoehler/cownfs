@@ -132,6 +132,10 @@ a node:
 | `report` | As `open`. What `closed` would refuse is counted and logged once for each host and tree |
 | `closed` | Nobody. The root of the cluster, and a namespace volume without a list, can still be read by every known host, or nobody could mount anything |
 
+A single server has no control log. It takes the option from a line `!rights open`, `!rights
+report` or `!rights closed` in its file `--hosts`. An image file cannot have a list; for it only
+`--export` and the option count.
+
 `--export` stays in front of all that, and the stricter rule counts.
 
 **To separate hosts** that start from one image: put the image at `ro`, and give each host, or
@@ -286,7 +290,8 @@ the reply cache follow the same rule. So no host can end, use or reclaim the sta
    marks are set.
 4. A change stays in the log until every live node has reported it, but at most a minute.
    Changes are numbered, so a node sees that it has missed some. It then marks all its records
-   as old, with one counter.
+   as old, with one counter. A node that starts takes the newest number before it enters its
+   first record.
 5. The command returns when every live node has reported, normally after about 5 s, and
    otherwise after 20 s. By then a node that has not reported serves nothing, and the command
    names it. If the bucket was so slow that the entry is not yet 10 s old, the command says

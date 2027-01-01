@@ -1403,8 +1403,8 @@ New nfs/rights.rs, nfs/{slot,ns_exec}.rs, nfs/server/{mod,exec,ops_read,ops_writ
 - The list is a new section with `TAG_READ_CRITICAL`. The command refuses the first list of a cluster, and `closed`, until every live node says in its session that it enforces them.
 - The section has a version and already the mark "not announced" of K7. A kind of entry or right that the build does not know makes it refuse the volume. So later items change nothing that is stored.
 - An operation asks for the right where it asks `writable()` today. `check_fh` must not look up an inode or a snapshot before the check. `enter_ns` needs the check too; it does not go through `set_fh`.
-- The option `open`, `report` or `closed` is a line with `!` in the control log.
-- A fork that has a list, or inherits one, cannot be detached (V4.9) until K8.
+- The option `open`, `report` or `closed` is a line with `!` in the control log. A single server reads it from the file `--hosts`.
+- A fork that has a list, or inherits one, cannot be detached (V4.9) until K8. That is looked at again, from the bucket, just before the detach gives up the lineage.
 - Home nodes (4.16) go by the number of the host, or by its field `home`, instead of its address.
 - Who comes in through `anyone` is nobody from this item on, with the squash that is there already. The mark `noroot` counts as unknown until K5, and the command refuses it. It says with each list that `ids` and `root` of hosts are not enforced before K5.
 - Until K7 a list, **also the first one**, holds at once only on the owner of its volume. Each opening of a fork reads the manifests above it anew and puts them into the shared records, which never go back to an older generation. So on other nodes the change holds from the next such opening on, for all forks there, and that can take days. To be sure, restart the other nodes one after the other. What works at once everywhere, except on a node that cannot read the control log or the table: removing a host or a key from the table, and `closed`. The command says so and names the nodes.
