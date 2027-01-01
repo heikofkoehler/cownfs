@@ -238,6 +238,10 @@ steps, and more:
   (4 MiB). Of the changes of a volume that need more than that in all, only one at a
   time goes on. Beyond 32,768 blocks (128 MiB) the rest is read under the lock, until
   item 5.11 of the [plan](plan.md) deletes in batches.
+- *The first change that frees data after a volume with snapshots was opened*
+  reads the extent trees of all snapshots, to learn which blocks they hold. All
+  trees are read side by side, so 300 snapshots need about as many rounds as 30.
+  The same limits apply as to large deletes, until item 5.1 needs no such list.
 
 LAYOUTCOMMIT, which only clients with pNFS layouts send, still reads under the lock.
 

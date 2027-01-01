@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use churnfs_core::engine::{Fs, FsError, SetAttrs, FTYPE_DIR, FTYPE_FILE, ROOT_INO};
 use churnfs_core::wanted::Wanted;
-use churnfs_object::{create_volume, BucketOp, Fault, FaultBucket, MemObjectStore, ObjectVolume};
+use churnfs_object::{
+    create_volume, open_volume, BucketOp, Fault, FaultBucket, MemObjectStore, ObjectVolume,
+};
 
 const BLOCK: u64 = 4096;
 
@@ -318,4 +320,31 @@ fn a_full_disk_asks_no_store_under_the_lock() {
     for (_, refused) in models(10..14, 5500, 300) {
         assert!(refused > 5, "{refused} refused");
     }
+}
+
+/// The first overwrite after opening reads the extent trees of all snapshots.
+/// They come side by side: a round trip for each level, not for each snapshot.
+#[test]
+fn many_snapshots_need_few_fetches() {
+    let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
+    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 20).unwrap();
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    let write = |fs: &mut Fs, i: u64| fs.write(ino, 2 * i * BLOCK, &[1; BLOCK as usize]);
+    for i in 0..4000 {
+        write(&mut fs, i).unwrap();
+    }
+    for n in 0..300 {
+        fs.snapshot_create(format!("s{n}").as_bytes()).unwrap();
+        write(&mut fs, n * 13).unwrap();
+    }
+    fs.commit().unwrap();
+    sink.wait_gc();
+    drop((fs, sink));
+    let (mut fs, sink) = open_volume(net.clone(), "r", "v", "n1").unwrap();
+    sink.wait_gc();
+    sink.device().set_cache_segments(0);
+    fs.set_node_cache_cap(1);
+    let (done, fetches) = change(&mut fs, &net, |fs| write(fs, 7), |_| ());
+    done.unwrap().unwrap();
+    assert!(fetches <= 9, "{fetches} fetches");
 }

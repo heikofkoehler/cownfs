@@ -12,7 +12,7 @@
 //! to its end: a read then takes what was fetched, or waits for the store.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -35,9 +35,9 @@ const MAX_BLOCKS: usize = 32 * MAX_ROUND;
 /// What a request needs from the store, and what was fetched for it.
 #[derive(Default)]
 pub struct Wanted {
-    /// Noted by the last try, and how many blocks that are.
+    /// Noted by the last try, and the blocks in it, each once.
     missing: Vec<Range<u64>>,
-    noted: usize,
+    noted: HashSet<u64>,
     /// The change has begun, or no more is fetched ahead: nothing is noted,
     /// and a read waits for the store.
     settled: bool,
@@ -114,7 +114,7 @@ impl Wanted {
             }
         }
         self.missing.clear();
-        self.noted = 0;
+        self.noted.clear();
         self.settled = settled;
         let before = ASKING.replace(Some(std::mem::take(self)));
         let _leave = Leave(self, before);
@@ -128,12 +128,12 @@ impl Wanted {
 
     /// Will more be fetched than one try can note?
     pub fn is_large(&self) -> bool {
-        self.have.len() + self.noted > MAX_ROUND
+        self.have.len() + self.noted.len() > MAX_ROUND
     }
 
     /// Would [`Self::fetch`] get more than one request may have?
     pub fn is_full(&self) -> bool {
-        self.have.len() + self.noted > MAX_BLOCKS
+        self.have.len() + self.noted.len() > MAX_BLOCKS
     }
 
     /// Reads that asked the store although the change had begun.
@@ -146,7 +146,7 @@ impl Wanted {
     /// [`patiently`], as every read does.
     pub fn fetch(&mut self) -> io::Result<()> {
         let runs = merged(std::mem::take(&mut self.missing));
-        self.noted = 0;
+        self.noted.clear();
         let Some(dev) = &self.dev else {
             return Ok(());
         };
@@ -218,13 +218,15 @@ impl Wanted {
             self.late += 1;
             return None;
         }
-        let more: usize = (self.missing[before..].iter())
-            .map(|r| (r.end - r.start) as usize)
-            .sum();
-        if before > 0 && self.noted + more > MAX_ROUND {
+        // Snapshots share most of their nodes, so many are missed again.
+        let new = |n: &u64| !self.noted.contains(n);
+        let new: Vec<u64> = (self.missing[before..].iter().cloned().flatten())
+            .filter(new)
+            .collect();
+        if new.is_empty() || (before > 0 && self.noted.len() + new.len() > MAX_ROUND) {
             self.missing.truncate(before);
         } else {
-            self.noted += more;
+            self.noted.extend(new);
         }
         self.dev.get_or_insert_with(|| dev.shared());
         Some(r.and(Err(io::Error::other(Noted))))
@@ -274,7 +276,6 @@ fn merged(mut runs: Vec<Range<u64>>) -> Vec<Range<u64>> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
     use std::sync::Mutex;
     use std::time::Duration;
 
