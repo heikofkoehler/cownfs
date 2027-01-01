@@ -59,16 +59,17 @@
 //!
 //! Where a segment is stored is looked up in the table of the last committed
 //! generation ([`TableView`]): in its list of changes, then in at most a few
-//! pages, which are kept in the same cache. A page or an object that is
+//! pages, which are kept in the same cache; the device remembers those it used
+//! last ([`RecentPages`]). A page or an object that is
 //! missing may have been deleted because a newer generation does not need
 //! it, so the read starts over if there is one. If there is none, a missing
 //! page is an error: it would hide data.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use churnfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
 use churnfs_core::checksum::checksum32;
@@ -108,6 +109,47 @@ impl TableView {
             table: Arc::clone(&m.table),
             end: m.next_block.div_ceil(m.segment_blocks as u64),
         }
+    }
+}
+
+/// The table pages that a device used last, so that a read of a cached block
+/// takes the lock of the cache, which all volumes share, once for the segment
+/// and not once more for each page on the way to it. The cache owns the pages:
+/// one that it gives up is not found here either, so this needs no budget. A
+/// page never changes, so nothing here gets old.
+#[derive(Default)]
+struct RecentPages(RwLock<HashMap<ObjectName, Recent>>);
+
+struct Recent {
+    page: Weak<Page>,
+    uses: AtomicU32,
+}
+
+/// Pages that [`RecentPages`] knows at most.
+const RECENT_PAGES: usize = 256;
+
+/// After so many uses a page is asked for in the cache again. Otherwise the
+/// cache would take a page in constant use for an old one.
+const RECENT_USES: u32 = 16;
+
+impl RecentPages {
+    fn get(&self, name: &ObjectName) -> Option<Arc<Page>> {
+        let pages = self.0.read().unwrap();
+        let found = pages.get(name)?;
+        let page = found.page.upgrade()?;
+        (found.uses.fetch_add(1, Relaxed) < RECENT_USES).then_some(page)
+    }
+
+    fn insert(&self, name: ObjectName, page: &Arc<Page>) {
+        let recent = Recent {
+            page: Arc::downgrade(page),
+            uses: AtomicU32::new(0),
+        };
+        let mut pages = self.0.write().unwrap();
+        if pages.len() >= RECENT_PAGES && !pages.contains_key(&name) {
+            pages.clear();
+        }
+        pages.insert(name, recent);
     }
 }
 
@@ -327,6 +369,7 @@ pub struct SegmentDevice {
     view: RwLock<Arc<TableView>>,
     writes: Mutex<WriteState>,
     cache: RwLock<Arc<SegmentCache>>,
+    recent: RecentPages,
     /// Uploads for a commit that failed, for the metrics.
     failed_syncs: AtomicU64,
     faults: Mutex<Option<FaultInjector>>,
@@ -372,6 +415,7 @@ impl SegmentDevice {
                 ..Default::default()
             }),
             cache: RwLock::new(cache),
+            recent: RecentPages::default(),
             failed_syncs: AtomicU64::new(0),
             faults: Mutex::new(None),
             recorder: Mutex::new(None),
@@ -415,6 +459,7 @@ impl SegmentDevice {
     /// Use `cache` from now on.
     pub fn set_cache(&self, cache: Arc<SegmentCache>) {
         *self.cache.write().unwrap() = cache;
+        self.recent.0.write().unwrap().clear();
     }
 
     fn cache(&self) -> Arc<SegmentCache> {
@@ -639,7 +684,7 @@ pub(crate) struct NewPage {
 }
 
 /// Run `f` on every item at the same time.
-fn at_once<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+pub(crate) fn at_once<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
     if let [one] = items {
         return vec![f(one)];
     }
@@ -654,6 +699,9 @@ fn at_once<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> 
 
 impl PageSource for SegmentDevice {
     fn page(&self, r: &PageRef) -> Result<Arc<Page>, segtable::TableError> {
+        if let Some(page) = self.recent.get(&r.name) {
+            return Ok(page);
+        }
         let (object, key) = self.page_key(r);
         let found = self.cache().get_or_load(&key, || {
             let raw = self.bucket.get(&object)?;
@@ -661,7 +709,10 @@ impl PageSource for SegmentDevice {
             Ok(page.map(|p| Cached::Page(Arc::new(p))))
         })?;
         match found {
-            Some(Cached::Page(page)) => Ok(page),
+            Some(Cached::Page(page)) => {
+                self.recent.insert(r.name, &page);
+                Ok(page)
+            }
             Some(Cached::Bytes(_)) => unreachable!("a page has another key than a segment"),
             None => {
                 let missing = MissingPage(object);
@@ -699,7 +750,8 @@ impl BlockDevice for SegmentDevice {
     }
 
     /// Asks the write buffer and the cache once for each segment, not for each
-    /// block: the lock of the cache is shared by all volumes.
+    /// block: the lock of the cache is shared by all volumes. The cache is
+    /// asked for a page of the table only if [`RecentPages`] does not have it.
     fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
         assert!(buf.len() % BLOCK_SIZE == 0);
         let faults = self.faults.lock().unwrap();
@@ -1372,8 +1424,9 @@ mod tests {
             both > data + ENTRY_COST + 4 * 64,
             "{both}: no room for the page"
         );
-        // Room for the page and one segment: with each new segment, what was
-        // used last stays, and that is never more than the budget.
+        // Room for the page and one segment: each new segment may push the
+        // page out, since the cache does not see every use of it. There is
+        // never more than the budget.
         let cache = SegmentCache::new(both);
         dev.set_cache(Arc::clone(&cache));
         let before = bucket.calls(BucketOp::Get);
@@ -1382,7 +1435,50 @@ mod tests {
             assert!(cache.stats().bytes <= both);
         }
         let gets = bucket.calls(BucketOp::Get) - before;
-        assert_eq!(gets, 5, "4 segments, and the page once: it was used last");
+        assert!((5..=8).contains(&gets), "{gets}: 4 segments, and the page");
+    }
+
+    /// The lock of the cache is shared by all volumes, so a read should not
+    /// take it again for each page on its way.
+    #[test]
+    fn cached_reads_ask_the_cache_for_no_page() {
+        let (_store, bucket, dev, page) = uploaded_paged(2);
+        read(&dev, 3);
+        let hits = || dev.cache().stats().hits;
+        let before = hits();
+        for i in 0..1000 {
+            assert_eq!(read(&dev, i % 16), blk((i % 16) as u8));
+        }
+        let pages = hits() - before - 999;
+        assert!((1..=1000 / RECENT_USES as u64).contains(&pages), "{pages}");
+        assert_eq!(bucket.calls(BucketOp::Get), 3);
+
+        // The cache owns the pages: it can give one up.
+        let name = dev.view().table.tree(segtable::Kind::Segments).root;
+        let name = name.unwrap().name;
+        assert_eq!(dev.keys.page(&name), page);
+        assert!(dev.recent.get(&name).is_some());
+        dev.set_cache_segments(0);
+        assert!(dev.recent.get(&name).is_none());
+    }
+
+    #[test]
+    fn recent_pages_are_few() {
+        let recent = RecentPages::default();
+        let (_store, _, dev, _) = uploaded_paged(2);
+        let root = dev
+            .view()
+            .table
+            .tree(segtable::Kind::Segments)
+            .root
+            .unwrap();
+        let page = dev.page(&root).unwrap();
+        for n in 0..3 * RECENT_PAGES as u32 {
+            let name = ObjectName { n, ..root.name };
+            recent.insert(name, &page);
+            assert!(recent.get(&name).is_some());
+            assert!(recent.0.read().unwrap().len() <= RECENT_PAGES);
+        }
     }
 
     /// A volume that is deleted and created again has the same keys.
