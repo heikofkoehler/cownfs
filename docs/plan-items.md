@@ -360,6 +360,8 @@ SQLite uses F_GETLK, and lock owners pile up otherwise.
 
 nfs/nfs4.rs, state/locks.rs, ns_exec.rs pass-through.
 
+From 4.1: `Op::decode_args` refuses both with `NFS4ERR_NOTSUPP`. `UNSUPPORTED` in p90_unknown_ops.rs and the list in [architecture.md](architecture.md) name them.
+
 ### 4.9 Reads and writes renew the lease (M)
 
 A client that only streams can lose its locks.

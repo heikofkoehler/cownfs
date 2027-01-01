@@ -76,11 +76,12 @@ impl LayoutTable {
             l.session_id == *session_id
                 && l.file == file
                 && l.offset <= offset
-                && offset + length <= l.offset + l.length
+                && offset.saturating_add(length) <= l.offset.saturating_add(l.length)
         })
     }
 
-    /// Release layouts overlapping [offset, offset+length).
+    /// Release layouts overlapping [offset, offset+length). A length of
+    /// 2^64-1 means up to the end of the file.
     /// Returns the number released.
     pub fn layout_return(
         &mut self,
@@ -93,8 +94,8 @@ impl LayoutTable {
         self.layouts.retain(|l| {
             !(l.session_id == *session_id
                 && l.file == file
-                && l.offset < offset + length
-                && offset < l.offset + l.length)
+                && l.offset < offset.saturating_add(length)
+                && offset < l.offset.saturating_add(l.length))
         });
         before - self.layouts.len()
     }

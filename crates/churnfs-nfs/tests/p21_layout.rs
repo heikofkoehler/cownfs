@@ -292,3 +292,86 @@ fn layout_recall_on_remove_rejects_commit() {
     ds.wait().ok();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A client may send any range. None may bring the server down or leave a
+/// lock behind that nobody can take again.
+#[test]
+fn ranges_that_do_not_fit() {
+    const FBIG: u32 = 27;
+    const INVAL: u32 = 22;
+    const LARGEST: u64 = 1 << 50; // the largest file
+
+    let dir = std::env::temp_dir().join(format!("churnfs-layout4-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ds_addr = format!("127.0.0.1:{}", free_port());
+    let mut ds = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_churnfs-ds")))
+        .args([dir.join("ds.bin").to_str().unwrap(), &ds_addr])
+        .spawn()
+        .expect("spawn ds");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let srv = spawn_layout_server(4096, &ds_addr);
+    let mut c = NfsClient::connect(&srv.addr);
+    let id = establish_client(&mut c, b"layout-range");
+    let ino = common::create_file(&mut c, &srv.uuid, id, 1, b"f", 0o644);
+    let sid = establish_session(&mut c);
+    let mut n = 0;
+    let mut call = |op: &dyn Fn(&mut Ops)| {
+        n += 1;
+        let mut ops = Ops::new();
+        ops.sequence(&sid, n, 0, true);
+        ops.putfh(&srv.uuid, ino);
+        op(&mut ops);
+        let (status, mut res) = c.call(b"range", ops);
+        (status, res.pop().unwrap())
+    };
+    let blocks = |reply| match reply {
+        Reply::Layout {
+            first_block_id,
+            nblocks,
+            ..
+        } => (first_block_id, nblocks),
+        r => panic!("{r:?}"),
+    };
+
+    // "To the end of the file" is a length clients do send.
+    let (_, layout) = call(&|o| o.layoutget(0, u64::MAX));
+    let (first, count) = blocks(layout);
+    assert_eq!(count, 256);
+    for offset in [u64::MAX, u64::MAX - 4095, LARGEST, LARGEST + 4096] {
+        assert_eq!(call(&|o| o.layoutget(offset, 4096)).0, FBIG, "{offset}");
+        assert_eq!(call(&|o| o.layoutget(offset, u64::MAX)).0, FBIG);
+    }
+    // The last block of the largest file, but not one more.
+    let (_, layout) = call(&|o| o.layoutget(LARGEST - 4096, 4096));
+    assert_eq!(blocks(layout).1, 1);
+    assert_eq!(call(&|o| o.layoutget(LARGEST - 4096, 8192)).0, FBIG);
+
+    // More blocks than the range has, and ranges past the largest file.
+    let sum = ds_write(&ds_addr, first, &[7; 4096]);
+    let three = [(first, sum); 3];
+    let commit = |offset, length| move |o: &mut Ops| o.layoutcommit(offset, length, &three, None);
+    assert_eq!(call(&commit(0, 4096)).0, INVAL);
+    assert_eq!(call(&commit(0, 8192)).0, INVAL);
+    assert_eq!(call(&commit(0, 0)).0, INVAL);
+    assert_eq!(call(&commit(0, u64::MAX)).0, FBIG);
+    assert_eq!(call(&commit(u64::MAX, 4096)).0, FBIG);
+
+    // The volume still works, and the last block is cut to the range.
+    let one = [(first, sum), (first, sum)];
+    assert_eq!(call(&|o| o.layoutcommit(0, 4100, &one, None)).0, NFS4_OK);
+    match call(&|o| o.read(0, 8192)).1 {
+        Reply::Read { data, .. } => assert_eq!(data, [7; 4100]),
+        r => panic!("{r:?}"),
+    }
+    let held = || srv.shared.layouts.lock().unwrap().outstanding();
+    assert_eq!(held(), 2);
+    assert_eq!(call(&|o| o.layoutreturn(u64::MAX, u64::MAX)).0, NFS4_OK);
+    assert_eq!(held(), 2);
+    assert_eq!(call(&|o| o.layoutreturn(4096, u64::MAX)).0, NFS4_OK);
+    assert_eq!(held(), 0);
+
+    ds.kill().ok();
+    ds.wait().ok();
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -103,17 +103,17 @@ impl<'a> Px<'a> {
         }
     }
 
-    /// Read a symlink's target (the server serves it via READ).
+    /// Read a symlink's target.
     fn read_target(&mut self, ino: u64) -> Result<Vec<u8>, u32> {
         let mut ops = Ops::new();
         ops.putfh(&self.uuid, ino);
-        ops.read(0, 4096);
+        ops.readlink();
         let (st, res) = self.c.call(b"px-readlink", ops);
         if st != NFS4_OK {
             return Err(st);
         }
         match &res[1] {
-            Reply::Read { data, .. } => Ok(data.clone()),
+            Reply::Link(target) => Ok(target.clone()),
             r => panic!("px-readlink: unexpected reply {r:?}"),
         }
     }

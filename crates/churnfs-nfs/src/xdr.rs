@@ -14,6 +14,7 @@ pub enum XdrError {
 }
 
 /// Sequential XDR decoder over a byte slice.
+#[derive(Clone)]
 pub struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
