@@ -7,7 +7,9 @@ system does and does not protect against.
 ## 1. AUTH_SYS Only (No Kerberos)
 
 **Decision:** churnfs implements AUTH_SYS and AUTH_NONE only. There is no
-RPCSEC_GSS / Kerberos support, and none is planned.
+RPCSEC_GSS / Kerberos support, and none is planned. Planned instead, **not built**: a
+host proves with a key who it is, gets rights on volumes, and may claim only its range of
+user IDs ([access-design.md](access-design.md)).
 
 **Why:** churnfs is designed for trusted local networks (homelab, single-team
 dev infrastructure, CI). AUTH_SYS is what every NFS client speaks by default,
@@ -26,10 +28,9 @@ target use case.
   separate the users of clients you trust, not clients you do not.
 - There is no integrity protection. RPCs can be tampered with in transit.
 
-**When Kerberos would be needed:** Multi-user environments where clients
-are not fully trusted, any deployment where UID spoofing would be a
-security boundary violation, or compliance regimes requiring authenticated
-access.
+**What the planned keys do not replace:** They prove the host, not the user. Inside its
+range a host is still believed. Where each user must prove who they are, or rules demand it,
+Kerberos would be needed, and churnfs is the wrong choice.
 
 **Not recommended for:** Untrusted networks, multi-tenant environments,
 or any deployment where clients are not under the same administrative
@@ -41,7 +42,8 @@ The server advertises AUTH_SYS via SECINFO (op 33).
 ## 2. No Transport Encryption
 
 **Decision:** NFS traffic between client and server is unencrypted. There
-is no TLS, and none is planned for the NFS protocol itself.
+is no TLS yet. TLS for the NFS port itself (RFC 9289) is planned, as items K1 and K2 of the
+[plan](plan.md).
 
 **Threat model:**
 - **Trusted local network** (the intended deployment): Switch-level
@@ -93,6 +95,8 @@ clients.
 
 ### Admin port
 
+TLS for it, and between nodes, is planned (K6).
+
 Metrics, health and the `/move` and `/handoff` endpoints are plain HTTP on
 127.0.0.1, on the NFS port + 1000. `--admin-addr` changes the address.
 
@@ -106,7 +110,7 @@ Metrics, health and the `/move` and `/handoff` endpoints are plain HTTP on
   open in a browser on that machine. Set a token on shared machines.
 - The token file is read once at the start. Its mode is not checked, because
   container secrets are often world-readable; 0600 is recommended.
-- `--state-log-addr` and the `churnfs-ds` port have no authentication.
+- `--state-log-addr` and the `churnfs-ds` port have no authentication, and none is planned.
 
 ### Export rules
 
@@ -147,6 +151,8 @@ churnfs-server --export 10.0.0.5/32:rw,no_root_squash \
   `churnfs-ds`. Close those with a firewall.
 - Rules are read at the start and hold for whole connections. To change them,
   restart the server.
+- Planned: `--export` stays in front of rights by key, and the stricter of the two counts
+  ([access-design.md](access-design.md#4-rights)).
 - A `ro` client can still take locks and open files so that others may not
   write them (share deny).
 
@@ -337,4 +343,5 @@ correctness issue.
 networks. It is not a hardened multi-tenant storage system: unless `--export`
 limits the clients and squashes root, every client that can reach the port can
 claim to be root and then has full access to every file. Every other UID is
-believed in any case. Deploy accordingly.
+believed in any case. Deploy accordingly. What changes with access by key, and for which
+volumes, is in the [access design](access-design.md#1-the-promise); none of it is built.

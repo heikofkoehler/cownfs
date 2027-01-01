@@ -45,7 +45,8 @@ that has the image.
   [limit](architecture.md).
 - **A sandbox must not reach the NFS port itself.** With AUTH_SYS the server believes
   the user ID that a client sends, so code in a sandbox could claim another one
-  ([security-decisions.md](security-decisions.md)).
+  ([security-decisions.md](security-decisions.md)). This stays so with the planned
+  [keys](#keys-and-rights).
 - **Sandboxes of one host share a connection to each node**, and requests on one
   connection run one after the other. A read that waits for the store delays the
   others. Mounting with `nconnect=4` helps, but it also multiplies the connections of
@@ -54,6 +55,26 @@ that has the image.
   mount namespace by default (`fs.mount-max`), and each new container first copies the
   list, so give a container only its own workspace. A virtual machine needs the
   directory handed in, for example with virtiofs.
+
+## Keys and rights
+
+**Planned (items K1 to K8, after the trial).** The host mounts with a key of its own and gets rights
+on volumes, which their forks inherit ([access design](access-design.md)). Sandboxes never see the
+key. They must still not reach the NFS port. That matters most with WireGuard, where
+everything that comes through the tunnel of the host counts as the host.
+
+**Workspaces of one image are one tree and have the same rights.** So hosts that may write the
+image reach each other's workspaces. To keep them apart, set the image to `ro`, and give each
+host, or each group of hosts that run the same sandboxes, a fork of the image with its own right.
+The call of V4.11 makes such forks together with their rights.
+
+Each host may use only the user IDs of its range. What to set depends on how containers run:
+
+| Containers | Setting of the host | What to know |
+|---|---|---|
+| As root, without user namespaces | `root=yes`, with a fork of the image for this host alone | The range protects nothing then, only the tree does. With `root=no` unpacking and package managers fail |
+| As a fixed user | That user and its group in `ids`, for example `ids=1000,100000-165535` | A user that is not in `ids` gets "Permission denied" everywhere |
+| With user namespaces | `ids` is the range of `/etc/subuid` and `/etc/subgid` | `chown` in the container fails, since the server sees a normal user. Unpack images on the host |
 
 ## Checkpoint
 
@@ -130,7 +151,8 @@ its first volume, but at least 40 GiB.
   room. The default of 10,000 is too small for that, so set a higher limit on the image, with at least
   4 MiB for each fork.
 - One workspace can take what is left for the others, unless the operator sets a limit for each fork
-  on the image. Groups that do not trust each other are better off with images of their own.
+  on the image. Groups that do not trust each other are better off with images of their own, or, once K1 to
+  K8 are built and the cluster is `closed`, with a fork each that only they have rights on.
 - A tree can be full although other workspaces do not use all that they hold: each one holds some
   space in advance.
 

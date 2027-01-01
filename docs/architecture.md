@@ -416,6 +416,11 @@ deleted blocks come back only with the commits after the outage.
 | WRITE with `FILE_SYNC` or `DATA_SYNC`, COMMIT | Waits until a commit has its data. The commit is repeated until it succeeds, with pauses of 0.1 to 5 s |
 | Another change (CREATE, RENAME, OPEN, ...) | Its reads wait, without [the lock](#reads-and-the-lock), so others go on. It is never left half done while the node owns the volume. The reply waits like that of a COMMIT |
 
+This holds for requests that begin in the first 10 s or so. After that the server cannot
+confirm any more that it still [owns the volume](#who-owns-a-volume), in a cluster or
+alone, and every new request for it gets `NFS4ERR_DELAY`, also a read from memory. A change
+that has begun goes on waiting. A read-only server goes on.
+
 A wait has no time limit of its own. It ends without the change when
 
 - another node has taken the volume over: the client gets `NFS4ERR_DELAY`, or the
@@ -730,11 +735,13 @@ The accepted design changes this:
 | Placement | The controller assigns every volume | A volume opens on one of a few home nodes of the host that asks for it, so a host does not need a connection to every node. The controller watches nodes, not volumes |
 | When fsync returns | When the change is in the bucket | When it is in a log on the server's own disk. The bucket has it about a second later, and a takeover by another node loses what was not there yet. Waiting for the bucket is a setting of the volume |
 | Snapshots | Refused in a cluster. One commit, whatever the size; deleting one and opening a volume with snapshots still walk it | Deletion and opening do not depend on the size either |
+| Access | Every host that `--export` lets in may use every volume of the node, and is believed who its users are | One key per host, over TLS. Rights per volume, which its forks inherit, and a range of user IDs for each host |
 | Branches | None; a split copies the data | A new volume that starts from a snapshot and shares its segments |
 
 The reasons, targets and risks are in
 [volume-scale-design.md](volume-scale-design.md), those for the log in
-[local-log-design.md](local-log-design.md), the order of work in the [plan](plan.md).
+[local-log-design.md](local-log-design.md), those for access in
+[access-design.md](access-design.md), the order of work in the [plan](plan.md).
 
 ### Static referrals
 
@@ -752,6 +759,8 @@ that maps directories to servers. Nothing moves by itself there. See
   millions of volumes, constant-time snapshots and branches, not built yet
 - [local-log-design.md](local-log-design.md): the design for replies from
   a log on the server's disk, not built yet
+- [access-design.md](access-design.md): the design for a key per host and rights
+  per volume, not built yet
 - [garbage-collection.md](garbage-collection.md): how space is freed
 - [security-decisions.md](security-decisions.md): permissions, export rules,
   admin port

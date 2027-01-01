@@ -436,7 +436,8 @@ churnfs-backup create /data/churn.img /backups/churn.bak
   by address, which is no proof of identity; without it every host may connect
   and its root is root. Traffic is cleartext; use
   WireGuard, IPsec or stunnel on untrusted networks. See
-  [docs/security-decisions.md](docs/security-decisions.md).
+  [docs/security-decisions.md](docs/security-decisions.md). Planned, not built: a
+  key per host, TLS, and rights per volume ([docs/access-design.md](docs/access-design.md)).
 - **Permissions**: owners and mode bits are checked, but the server believes
   the UID a client sends, so they do not stop a hostile client. See
   [docs/security-decisions.md](docs/security-decisions.md#permission-checks).

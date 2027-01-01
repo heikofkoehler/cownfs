@@ -19,6 +19,9 @@ where a note says otherwise.
 "The log design" is the [local log design](local-log-design.md). Notes marked *Local log*
 say what the levels `local` and `s3` (decision 20) change for an item.
 
+Items named K build access by key (decision 26), and "the access design" is
+[access-design.md](access-design.md). Notes marked *Access* say what it changes for an item.
+
 ## M3. Correct on S3, with bounded cost
 
 ### 3.1 Split engine.rs and server.rs by topic, no behaviour change (M)
@@ -540,6 +543,8 @@ Also the questions on which checkpoints and forks by mkdir rest ([design](volume
 
 *Local log*: what does a program see that holds a lock when the reclaim is refused, and what does one see that only has the file open when the file is gone or shorter? The log design assumes an error for the first (from memory).
 
+*Access*: two questions for K1, which the NFS server of Linux can answer: does a 4.0 mount with `xprtsec=mtls` keep TLS and the certificate over a referral, and what does a program see when the handshake fails?
+
 ### 4.12 Volume slots (1 of 2): one slot type for all modes. Runs in wave 2 (M)
 
 *Merged.*
@@ -592,7 +597,7 @@ A request with a filehandle of a free volume is different: it comes from a clien
 
 --max-volumes now counts open volumes. The conditional create of the takeover manifest decides between two nodes. The map from volume to node in the control log goes; only drains, moves and volumes tied to certain nodes are stored. Heartbeats stop listing volumes. The controller finds beats with one LIST per 1,000 nodes, by ETag, and reads address and load of each session every 30 s. No automatic rebalancing. The default stays 1 until 4.17 passes, then 10,000. It is never above what ran on RustFS: 50,000 after 5.22 and 250,000 after V6.2 (decision 17); the simulator alone does not raise it. It is less if the memory limit of the process is too small. All nodes must run the new version first. This changes stored objects of the cluster (session, control log), so it must merge before 5.19.
 
-Home nodes (decision 18): a host that uses thousands of volumes must not end up with a connection to every node. Each node ranks the nodes of `cluster/members` for a host by a hash of the host and the node ID (rendezvous hashing), and the first three (an option) are its home nodes. So all nodes get the same answer, nothing is stored per host, and a new or lost node changes the set of few hosts. The host is the source address of its connection, or the group that an address range belongs to: for hosts that share many volumes, and for hosts behind one NAT address. Groups are lines in the control log (`cluster/ctl`), written by an admin command; a node that does not know such a line must keep it. Of the home nodes, those with at most 10% plus 100 open volumes more than the emptiest one are candidates, by the numbers in `cluster/members`, and a hash of the volume's uuid picks one of them. So a burst does not all go to one node while the table is up to 30 s old. Draining nodes are left out. A node is full at --max-volumes, or when unsaved data has been above 80% of its limit for a minute; a full cache does not count, since a cache is always full in the end. The node publishes this in its session. Only when all three are full does the next one in the ranking follow. Never refer to the least loaded node of the whole cluster: that spreads the volumes of each host over all nodes.
+Home nodes (decision 18): a host that uses thousands of volumes must not end up with a connection to every node. Each node ranks the nodes of `cluster/members` for a host by a hash of the host and the node ID (rendezvous hashing), and the first three (an option) are its home nodes. So all nodes get the same answer, nothing is stored per host, and a new or lost node changes the set of few hosts. The host is the source address of its connection, or the group that an address range belongs to: for hosts that share many volumes, and for hosts behind one NAT address. Groups are lines in the control log (`cluster/ctl`), written by an admin command; a node that does not know such a line must keep it. The exception is a line that begins with `!`: a node that does not know it serves nothing and says why, so that later rules cannot be passed by on an old node (K3). Today `Control::decode` refuses every line that it does not know. Of the home nodes, those with at most 10% plus 100 open volumes more than the emptiest one are candidates, by the numbers in `cluster/members`, and a hash of the volume's uuid picks one of them. So a burst does not all go to one node while the table is up to 30 s old. Draining nodes are left out. A node is full at --max-volumes, or when unsaved data has been above 80% of its limit for a minute; a full cache does not count, since a cache is always full in the end. The node publishes this in its session. Only when all three are full does the next one in the ranking follow. Never refer to the least loaded node of the whole cluster: that spreads the volumes of each host over all nodes.
 
 A volume with a live owner stays where it is, and the client is referred there, also if that is not a home node. 4.22 brings such volumes back.
 
@@ -935,6 +940,8 @@ After this, a format change needs a migration.
 
 Tests and docs. Merges only after 5.22 passes. Before it, decide whether a commit stores the last reply of each client (6.6), since that is a format. Stop all, upgrade, start. A stored volume, logs and heartbeat of the frozen version must open in every later build. No format item may merge after this without migration code. No **F** step may be missing (owner, 2026-12-30). The stored volumes include a released one, one released with a successor, one with snapshots, one with a level and an expiry, one with the mark of a log together with that log directory, one that reports a loss, and one with a junction inode. For forks: a parent with one name that was never used, one that is used, one that is being removed, and a slot that became free; the used fork; a checkpoint made by mkdir; a volume with all settings of 5.20; a parent and a fork with allowances that a test tool wrote; and a log with the record of a new name.
 
+*Access* (K3): rights on volumes come after the freeze, as a section of the manifest of their own that a build which does not know it must refuse (`TAG_READ_CRITICAL`). So no field for them is stored now. Three tests make sure that this works later: a volume with an unknown section of that kind is not served; nor is a fork whose parent or grandparent has one (V4.7); an unknown line with `!` in the control log stops a node from serving (4.16). New sections, kinds of records and objects may come after the freeze without migration code, if stored data without them keeps its meaning.
+
 ### 5.20 Settings per volume: snapshot policy, durability, expiry **F** (M)
 
 Is V3.5. Safe only after 5.1 to 5.3, and after V2.2 and V3.4.
@@ -944,6 +951,8 @@ nfs/snapshot_sched.rs, nfs/slot.rs, object/manifest.rs, binary. The policy is st
 The same place in the volume holds two more settings, so that they come before the freeze (5.19): the level, `local` or `s3` (V2.9) and an expiry of the volume (V4.12). The record of a snapshot gets an expiry too. And for what is made with mkdir ([design](volume-scale-design.md#checkpoints-and-forks-through-the-mount)): the number and the expiry of checkpoints made with mkdir, the size and the expiry of new forks, and whether rmdir may remove a used fork. A volume that is not a fork also has the two limits of its [tree](volume-scale-design.md#limits-for-a-whole-tree), bytes and forks (decision 25). On a fork the command refuses them and names the volume that has them. Any volume can have a third setting, also only on the admin port: the most bytes and names that each of its forks may hold, with everything below it. None by default. It is not passed on. All settings are in one section of the manifest (object/manifest.rs), so that they can be read without opening the volume. A build that does not know a setting keeps it. A fork takes size, level and the settings for mkdir from its parent, and the expiry that the parent has for forks; not the parent's own expiry, or its schedule. V4.11 can give another size, level and expiry. Beside them the manifest has the first day on which an unused name expires, and the allowance: bytes and names that the volume holds, those that it has handed out, the names in use, the first portion of the tree, the number of its last "less" and the last one that its parent knows. This item stores, shows and changes them by command; V2.9, V4.13, V4.12 and V4.15 act on them. Merges after V4.6, which changes the same file. Until V2.9 a volume set to `s3`, or to a level that the build does not know, is served at `s3` whatever the option of the node says: that much belongs to this item, so that a setting never promises more than the server keeps. Until V4.13 the command refuses a limit of forks, and until V4.15 one of bytes and the one for each fork, and says why. Until V4.12 no volume is removed.
 
 *Local log*: a scheduled snapshot is a barrier: for the length of one commit, replies of that volume wait for the bucket. With a snapshot every minute on many busy volumes that shows in the latency; measure it here, and give snapshots a record of their own if it is more than 1% of the replies.
+
+*Access*: rights are not among these settings, because a build that does not know a setting keeps it and goes on. They get a section that an old build refuses (5.19).
 
 ### 5.21 Kernel-client crash tests with several volumes per node (M)
 
@@ -1048,6 +1057,7 @@ server/{admin,conn,exec,mod,ops_names,readdir,waiting}.rs, nfs/{ns_exec,slot}.rs
 - `..` at the root of a fork is NOENT. `.volumes` is refused as the name of a volume.
 - The command and the admin call add a name through the owner of the parent; of a live volume they make a snapshot first. Names of forks are not in the junction table.
 - More than 16 ancestors are refused, and the error names V4.9 (detach): each ancestor costs 2 more requests at the first access and keeps its space while a descendant lives. The manifests of the ancestors are read in parallel.
+- If the manifest of an ancestor has a section that this build does not know and must (`TAG_READ_CRITICAL`), the fork is not served either, also at its first use. Otherwise a build without rights would serve forks whose ancestor has a list (K3). Also when that is found later, by following the parent's compaction (V4.4).
 
 Tests with a kernel client: a fork that lives on another node than its home, also in a `mount` command with the whole path; listing opens nothing; a first use while the owner of the parent is down, with the entry in the bucket and without (without: the parent is taken over, then "no such file"); the same with a parent that is closed; 64 first uses on one connection and a read.
 
@@ -1192,6 +1202,8 @@ Lets many nodes serve reads of one volume.
 
 nfs/{cluster,ns_exec,slot}.rs. A read-only slot under its own name, such as /b.ro, with several addresses in fs_locations. Never listed for the writable path.
 
+*Access*: a replica has a record for its own volume and for its lineage, like an owner, so that changed rights reach it ([section 6](access-design.md#6-the-check) of the access design). Test: withdraw a right while the host reads from a replica; until K7 the replica is opened again for that.
+
 ### 7.7 Benchmark trends (M)
 
 Notices regressions; speed is second priority, so it only reports at first.
@@ -1204,6 +1216,8 @@ e2e, bench crate. RustFS with 0 and 80 ms. Median of seven runs.
 
 e2e.yml. Runner images of different versions, plus the Colima kernel.
 
+*Access*: also with `xprtsec=mtls`, for each pair of kernel (6.5 or newer) and ktls-utils that a supported distribution has. The server checks that the certificate really arrives. The document lists the pairs that work, and those that do not.
+
 ### 7.9 Cluster soak (M)
 
 Shows that memory, objects and state stay bounded over days.
@@ -1212,6 +1226,8 @@ e2e/soak.sh. Three nodes at 1.5-2 GiB each with 3,000 volumes each, most of them
 
 *Local log*: half of the volumes at each level. Of the kills, a third start again on the same disk, a third later and a third not at all. The size of the log, the age of the oldest unsaved change and the number of reported losses are samples of the soak; each reported loss must fit to a takeover, and each takeover under load at `local` must have one.
 
+*Access*: one of the two clients mounts with TLS, and its key is changed once a day. The cluster is `closed`. A third host without a right tries all the time, and never gets anything.
+
 ### 7.10 Published limits and architecture update (S)
 
 Users need measured limits, and what was only simulated must be marked.
@@ -1219,6 +1235,8 @@ Users need measured limits, and what was only simulated must be marked.
 docs/architecture.md, README, runbook.
 
 *Local log*: publish the loss that was measured in takeovers (median and worst, in seconds) beside the time that a takeover takes.
+
+*Access*: publish connections, memory and speed with TLS, and the time until a withdrawn right is gone on all nodes.
 
 ### V3.6 Roll a volume back to a snapshot (M)
 
@@ -1264,6 +1282,8 @@ Tests: a crash of the owner, of a home node and of the node that was asked, at e
 
 *Local log*: the call is answered when the checkpoint and the names are in the bucket, at both levels. Manifest 1 has no mark, so the first change in each fork waits for one commit, and a fork that nobody has changed can never be reported as one with a loss.
 
+*Access*: from K8 on a fork for which the call names a host or a group also gets a list of rights for it.
+
 ### V4.12 Checkpoints, forks and volumes that expire (M)
 
 Sandboxes are left behind by the thousand, and nobody deletes them.
@@ -1281,6 +1301,8 @@ Tests: simulated clock; an expired volume that is in use stays; a crash at every
 Lets the parent go while the branch stays.
 
 object/branch.rs. After V4.6 and V5.4: its name under `.branches` goes with the entry, so the branch needs one in the namespace first. The entry goes only when no reader pin from before the detach is left and the delay has passed. Segments that the branch's own snapshots use are copied too. Here the owner of the parent drops the entry without removing the fork, and then deletes the decision object. The branch becomes a tree of its own: the call gives its limits (V4.15), and is refused if they are too small for the copied blocks.
+
+*Access*: from K3 on a fork that has a list of rights, or inherits one, cannot be detached. K8 copies the list and allows it.
 
 ### V4.10 Divide a volume with a branch (M)
 
@@ -1301,6 +1323,8 @@ The one admin token may do everything to every volume. An orchestrator that only
 server/admin.rs, binary, docs/security-decisions.md. After V4.11, V4.12 and V5.4, so that all calls exist. A file `--admin-tokens`, read again on a signal, has one line per token: a name, the SHA-256 of the token, the calls it may make, and the volumes, by a prefix of the name or by uuid. The limits of a tree can be changed only with a token for its first volume. A volume stands for itself and for its forks: the node looks at the lineage in the manifest, which names at most 16 ancestors. A call is checked where it arrives, so the file must be the same on all nodes. Nodes use a secret of their own among each other and pass on the name of the token, for the log. The single token of today goes on and may do everything. Nothing is stored in the bucket.
 
 Tests: every call with a token that lacks it, and one for another volume; a fork of a fork; the answer does not tell whether a volume exists; a token that was taken out stops working after the signal.
+
+*Access*: setting rights (K3) and changing hosts (K2) are calls of their own. A token for a tree may set rights only in that tree. Only one for the whole cluster may change hosts, or the option for volumes without a list. From K6 on a certificate replaces the secret of the nodes.
 
 ### V5.4 Create, rename and remove volumes as admin calls to the owner (M)
 
@@ -1343,3 +1367,99 @@ e2e, docs/agent-sandboxes.md, docs/benchmark.md. After V2.9, V3.6, V4.11, V4.12,
 ### V6.4 Counted requests against the cost table (S)
 
 Tests, volume-scale-design.md. After V6.1 and V6.2. Corrects section 8 of the design where a count differs by more than 20%.
+
+### K1 TLS on the NFS port (M)
+
+Without it a host cannot prove who it is, and everything travels in clear text.
+
+nfs/rpc.rs, new nfs/server/tls.rs, nfs/server/{conn,outbox}.rs, binary, docs/security-decisions.md. After 4.20 and 6.5. Is [section 8](access-design.md#8-tls-in-the-server) of the access design. `--tls-cert` and `--tls-key` switch it on, and both files are read again on a signal. `--require-tls` refuses clear text except from loopback. Today a call with the flavor AUTH_TLS is dropped without an answer (`RpcError::BadAuth`). Without a certificate the server must answer that it does not know this flavor, so that the client gives up at once.
+
+Write the check of the client's certificate by hand, since rustls wants a CA: it checks the signature of the handshake with the key in the certificate, and nothing else. `peer_gone` looks at the raw socket, where a closing client now leaves a message before the end; that must count as gone. Until K4 a machine must mount everything the same way, with TLS or without, or Linux puts both on one connection; the document says so.
+
+Merges into the wave that 6.7 and the gate of M6 rest on: without a certificate nothing may change, in code path and in speed. The gate of M6 is measured without TLS and promises nothing for it.
+
+Tests: a 6.8 client mounts with `tls` and with `mtls`, follows a referral to another node and enters a fork; a server whose name is not in its certificate; a registered certificate with another private key; clear bytes between the answer and the handshake; AUTH_TLS as the second call, and inside TLS; a client that stops in the handshake; a node that is killed or stopped in it; tlshd not running; more than 2^24 replies on one connection, also with a reply that waits; an address taken over by another node; 10,000 connections, with memory, processor time and the time until all are back. If a connection needs more than 100 KB, or a core does less than 1 GB/s, TLS in the kernel (kTLS) becomes an item.
+
+### K2 Hosts and their keys (M)
+
+One key per host, and WireGuard for clients without TLS (owner, decision 26).
+
+New nfs/hosts.rs, object/hosts.rs, nfs/server/admin_hosts.rs and the tool `churnfs-key`; nfs/server/conn.rs; one call in the round of nfs/cluster.rs and one line in object/namespace.rs; binary. After K1, 4.16 and 6.5. Merges last in its wave, since 7.1 changes cluster.rs and V5.4 namespace.rs. Sections [2](access-design.md#2-hosts-and-keys), [3](access-design.md#3-the-table-of-hosts) and [7](access-design.md#7-wireguard-the-fallback) of the access design. Without a table of hosts nothing changes. The gate of M6 does not wait for this item.
+
+- The calls are `host add`, `host change`, `host remove` and `host list`. `host add` refuses a line without `ids` or without `root`. This item stores both; K5 enforces them, and until then the command says so.
+- The node publishes its tunnel address in its session. A referral names the address of the kind that the client came in on.
+- The server refuses to start with a table of hosts together with the data server for pNFS, which gives any block to anybody.
+- `--require-tls` (K1) lets the tunnel through as well.
+- `/status` shows the days left of the server's certificate, and which names of `cluster/members` it lacks.
+
+Tests: a fingerprint is removed while its connection is busy; a second key, files replaced, the first removed, without a mount; one file with key and certificate replaced by a rename during handshakes; a name used again is another host; a table that cannot be read, at the start and later; 10,000 hosts, and 1,000 changes at once make few versions; an address of the tunnel that comes in on another interface; both listeners on port 2049; the interface made again.
+
+### K3 Rights on a volume tree (L)
+
+Rights per tree, which forks inherit (owner, decision 26).
+
+New nfs/rights.rs, nfs/{slot,ns_exec}.rs, nfs/server/{mod,exec,ops_read,ops_write,ops_open,ops_names,admin,admin_hosts}.rs, object/{manifest,namespace}.rs, binary. After K2, V4.7, 4.22 and V3.6. Merges last in its wave, since V3.6 changes slot.rs and V5.6 namespace.rs. Sections [4](access-design.md#4-rights) and [6](access-design.md#6-the-check) of the access design.
+
+- The list is a new section with `TAG_READ_CRITICAL`. The command refuses the first list of a cluster, and `closed`, until every live node says in its session that it enforces them.
+- The section has a version and already the mark "not announced" of K7. A kind of entry or right that the build does not know makes it refuse the volume. So later items change nothing that is stored.
+- An operation asks for the right where it asks `writable()` today. `check_fh` must not look up an inode or a snapshot before the check. `enter_ns` needs the check too; it does not go through `set_fh`.
+- The option `open`, `report` or `closed` is a line with `!` in the control log. A single server reads it from the file `--hosts`.
+- A fork that has a list, or inherits one, cannot be detached (V4.9) until K8. That is looked at again, from the bucket, just before the detach gives up the lineage.
+- Home nodes (4.16) go by the number of the host, or by its field `home`, instead of its address.
+- Who comes in through `anyone` is nobody from this item on, with the squash that is there already. The mark `noroot` counts as unknown until K5, and the command refuses it. It says with each list that `ids` and `root` of hosts are not enforced before K5.
+- Until K7 a list, **also the first one**, holds at once only on the owner of its volume. Each opening of a fork reads the manifests above it anew and puts them into the shared records, which never go back to an older generation. So on other nodes the change holds from the next such opening on, for all forks there, and that can take days. To be sure, restart the other nodes one after the other. What works at once everywhere, except on a node that cannot read the control log or the table: removing a host or a key from the table, and `closed`. The command says so and names the nodes.
+- Until K4 a host without a right can still end opens, locks and client records of others, because state IDs can be guessed and do not belong to a host. It cannot read or write. The command that sets `closed`, and the document, say so.
+
+Tests: forged handles for another tree, a sibling and an ancestor; `/.volumes` with the uuid of a foreign fork and a parent of one's own, used and unused; a stranger causes no opening, no write and no question to an owner; a fork of a fork; a list on a fork; 10,000 open forks and a list that is set on and removed from a volume in the middle changes one record; an old build in the cluster refuses the fork of a volume with a list; a fork without a right, opened through a kernel client; every operation on a barred handle; `closed` with the old junction table and with a namespace volume; `report` names every host and tree that `closed` then refuses; a caller through `anyone` who claims to be root; an entry below `anyone` is refused, and a host that loses its group is nobody; rmdir of a used fork by a host with `rw` on the parent and no right on the fork; a volume above is detached before anybody has a list, then the old parent gets one; an entry of an unknown kind; 250,000 open volumes that inherit one list; the price of a request against the benchmark.
+
+### K4 State belongs to a host (M)
+
+Otherwise a host can use or end the opens and locks of another, and a mount with TLS can end up on a clear connection.
+
+nfs/state.rs and nfs/state/*, nfs/drc.rs, nfs/server/exec.rs. After K2, 6.6 and 7.1. The rule is at the end of [section 8](access-design.md#8-tls-in-the-server) of the access design. Today a client record belongs to a name and the user ID after squashing, so a change of `root` would lock a host out (`CLID_INUSE`). From here on it is the host, and for a caller without one the user ID as sent.
+
+- A record with a host is a new kind of record, in moved state, in the files of 7.1 and in those of 6.6. One without a host fits any host, but only for the grace period or the move in which it is read.
+- When an unknown key is registered, the records of its fingerprint belong to the host, and its files stay open.
+- The hash of a mkdir (V3.7, V4.13) uses the number of the host, and without one the address.
+
+Tests: a state ID, a client ID and a RENEW of another host; a host without a right that guesses state IDs, on a barred handle; a reclaim of another host's lock; every pair of clear, `tls`, `mtls` with an unknown key, `mtls` and tunnel from one machine; a host with open files is registered, and its `root` is changed; moved state from before this item; the crashes and moves of 6.7 again with `mtls`.
+
+### K5 The range of user IDs (M)
+
+A host may claim only its own user IDs (owner, decision 26).
+
+nfs/{hosts,perm}.rs, nfs/server/{conn,mod}.rs, core/engine for a change of the owner, docs/agent-sandboxes.md. After K2 and K3. The cases are the table in [section 5](access-design.md#5-user-ids) of the access design. The range and `root` are applied once per call, beside `squash`; `noroot` when a volume is entered, since one request can touch two volumes. A caller outside the range is marked in the same way as a barred handle. The one difference is GETATTR, which works. At level `local` nothing changes: rights are checked before a record is made.
+
+Tests: each row of that table, also through a kernel client; `tar` and a package manager in the three kinds of containers of [agent-sandboxes.md](agent-sandboxes.md#keys-and-rights); a file with mode 0707 whose group was left out; a range made smaller while files are open and locked; a caller through `anyone` who claims to be root; two hosts with different ranges and one common group.
+
+### K6 TLS for the admin port and between nodes (M)
+
+Tokens, and the secret of the nodes from V4.14, would travel in clear text.
+
+nfs/server/admin.rs, the client of V3.4, docs/security-decisions.md. After K1, K2 and V4.14. Both use the CA of `churnfs-key`. Nodes show each other a certificate for nodes, which replaces the secret. TLS between nodes can be switched on one node at a time; a node that has it still accepts the secret until a setting says no. Loopback without TLS stays.
+
+Tests: a certificate of another CA; the key of a host used as a node; each order of switching on three nodes, with moves meanwhile; the certificate read again during a call.
+
+### K7 Change and withdraw rights while mounted (M)
+
+A key that was lost must stop working soon, on all nodes, without a restart.
+
+nfs/{cluster,rights,hosts}.rs, nfs/state.rs and nfs/state/*, nfs/server/admin_hosts.rs, nfs/log.rs, e2e, the runbook of 5.18. After K3, K4 and K5. Is [section 9](access-design.md#9-changes-while-mounted) of the access design.
+
+- The audit log gets host and volume in each line. New lines, limited in number per minute: an unknown fingerprint, a refused access, a user ID outside the range, each change of hosts and rights with the name of the token.
+- The runbook has: the first host, one more, a new key, a lost key, a lost key of the CA, a new node. And the way from open to closed, in this order: upgrade all nodes; certificate; hosts; mount each host again with TLS, since a mount cannot change; rights on the first volume of each tree; `report` for as long as the rarest job takes; `closed`.
+
+Tests: withdraw with an open file, a lock and unsaved data, at both levels; close and unlock afterwards, and no lock is left when the right comes back; `rw` to `ro` and back; a host removed from the table; each during a takeover; a volume that is being opened meanwhile, held at every step; a node that writes its session but cannot read the control log, or a new table of hosts, answers DELAY after 10 s; one that cannot read one manifest answers DELAY only for the volumes below it; a node that was away for more than a minute marks all its records; the command ends after 20 s and names the node that is missing; 1,000 changed volumes with 200 ms per request do not stop a node; the owner killed between its commit and the control log; another host takes the lock; the mount works again without being made anew.
+
+### K8 Forks with rights of their own, strangers, failover of the tunnel (M)
+
+What is missing before hosts that the operator does not trust can use a cluster.
+
+nfs/server/{admin,conn}.rs, object/branch.rs, nfs/state.rs and nfs/state/*, the example hook of 6.5, e2e. After K7, V4.9 and V4.11. Merges after K7 and before V4.10, which changes branch.rs and the admin calls too.
+
+- A fork for which V4.11 names a host or a group gets a list with only that one, `rw`. The home node writes it into manifest 1, or in the next commit if the fork exists already, and reports the fork as ready only after that.
+- Detaching (V4.9) copies the list and is announced, as [section 4](access-design.md#4-rights) of the access design says. Forks that have a list, or inherit one, can be detached from here on.
+- The limits for strangers in [section 6](access-design.md#6-the-check).
+- The survivor of 6.5 brings up the tunnel of the dead node ([section 7](access-design.md#7-wireguard-the-fallback)).
+
+Tests: two nodes open a new fork at the same moment, and nobody but the named host ever writes; a detach while the list changes, and one without any list, after which the old parent gets one while the fork is open on another node; strangers that use up their share of connections, of client records and of reads, while a known host mounts and works; a client behind WireGuard keeps its mount when its node is killed and another one takes over address and tunnel.
