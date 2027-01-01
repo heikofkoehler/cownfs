@@ -1,19 +1,24 @@
-//! Plan step 2c: compaction of sparse segments. A segment with few live
-//! blocks is rewritten as a smaller sparse copy, the segment table points at
-//! the copy, the old object is retired and later deleted, block numbers
-//! and trees stay as they were, a copy no commit names is cleaned up as
-//! an orphan by the next owner, and a pinned reader keeps reading.
+//! Compaction of sparse segments (item 5.5). The live blocks of segments with
+//! few of them go into a pack, the segment table points at it, the old objects
+//! are deleted later, block numbers and trees stay as they were, a pack that no
+//! commit names is cleaned up by the next owner, and a pinned reader keeps
+//! reading.
 
 mod common;
 mod table_common;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_object::gc::STEPS;
+use churnfs_object::segtable::{Location, ObjectName};
 use churnfs_object::{
-    create_volume, open_replica, open_volume, Bucket, GcPolicy, MemObjectStore, ObjectVolume,
-    VolumeKeys,
+    create_volume, open_replica, open_volume, open_volume_read_only, Bucket, BucketOp, Fault,
+    FaultBucket, GcPolicy, MemObjectStore, ObjectVolume, VolumeKeys,
 };
+use common::live_map::assert_live_map;
 use common::on_each_store;
 use table_common::Table;
 
@@ -65,9 +70,15 @@ fn table(bucket: &dyn Bucket, root: &str, sink: &ObjectVolume) -> Table {
     Table::read(bucket, &keys, &sink.last_manifest())
 }
 
-/// The segments that are in a copy, with its key.
-fn copies(bucket: &dyn Bucket, root: &str, sink: &ObjectVolume) -> Vec<(u64, String)> {
-    table(bucket, root, sink).copies()
+/// The segments that were moved, with the key of their pack and their bytes.
+fn moved(bucket: &dyn Bucket, root: &str, sink: &ObjectVolume) -> Vec<(u64, String, u32)> {
+    table(bucket, root, sink).moved()
+}
+
+/// Compare the table with the trees, and compact.
+fn compact(bucket: Arc<dyn Bucket>, root: &str, sink: &ObjectVolume) -> usize {
+    assert_live_map(bucket, root, "v");
+    sink.compact().unwrap()
 }
 
 fn assert_clean(bucket: Arc<dyn Bucket>, root: &str, vol: &str, sink: &ObjectVolume) {
@@ -85,10 +96,6 @@ fn assert_clean(bucket: Arc<dyn Bucket>, root: &str, vol: &str, sink: &ObjectVol
     );
 }
 
-fn object_len(bucket: &dyn Bucket, key: &str) -> usize {
-    bucket.get(key).unwrap().expect(key).len()
-}
-
 #[test]
 fn sparse_segments_are_compacted_on_each_store() {
     on_each_store("compact", |bucket, root| {
@@ -99,37 +106,40 @@ fn sparse_segments_are_compacted_on_each_store() {
         settle(&mut fs, &sink);
 
         sink.set_gc_policy(compacting());
-        let n = sink.compact().unwrap();
+        let n = compact(bucket(), root, &sink);
         assert!(n >= 2, "{n} segments compacted");
         fs.commit().unwrap();
         let now = table(bucket().as_ref(), root, &sink);
-        assert_eq!(now.copies().len(), n, "{:?}", now.copies());
-        assert_eq!(now.old_places().len(), n, "{:?}", now.old_places());
-        for (_, key) in now.copies() {
-            let len = object_len(bucket().as_ref(), &key);
-            assert!(len < SEG * 3 / 4, "{key} is {len} bytes");
+        assert_eq!(now.moved().len(), n, "{:?}", now.moved());
+        let mut sum = 0;
+        for (segno, key, len) in now.moved() {
+            assert_eq!(key, now.moved()[0].1, "all are in one pack");
+            assert!((len as usize) < SEG * 3 / 4, "{segno} has {len} bytes");
+            sum += len as usize;
         }
+        let pack = bucket().get(&now.moved()[0].1).unwrap().unwrap();
+        assert_eq!(pack.len(), sum);
         let (ino, data) = &files[1];
         assert_eq!(&fs.read(*ino, 0, data.len()).unwrap(), data);
         fs.check().unwrap();
 
-        // The old objects go after the window; the copies stay.
+        // The old objects go after the window; the pack stays.
         settle(&mut fs, &sink);
         let now = table(bucket().as_ref(), root, &sink);
         assert_eq!(now.undeleted(bucket().as_ref()), [""; 0]);
-        assert_eq!(now.copies().len(), n);
+        assert_eq!(now.moved().len(), n);
         assert_clean(bucket(), root, "v", &sink);
         drop(fs);
 
-        // A new owner reads the copies.
+        // A new owner reads the pack.
         let (fs, _) = open_volume(bucket(), root, "v", "n2").unwrap();
         assert_eq!(&fs.read(*ino, 0, data.len()).unwrap(), data);
         fs.check().unwrap();
     });
 }
 
-/// A compacted segment that thins out again is compacted again; the
-/// first copy is retired and deleted like any old object. Overwriting a
+/// A moved segment that thins out again is moved again, and the first pack is
+/// deleted when nothing is left in it. Overwriting a
 /// chunk (copy-on-write) kills its old blocks: every other chunk, then
 /// every fourth, leaves each data segment half, then a quarter, live.
 #[test]
@@ -154,33 +164,34 @@ fn compacted_segments_compact_again() {
     overwrite(&mut fs, |i| i % 2 == 1, 0x40);
     settle(&mut fs, &sink);
     sink.set_gc_policy(compacting());
-    assert!(sink.compact().unwrap() >= 4);
+    assert!(compact(store.clone(), "r", &sink) >= 4);
     fs.commit().unwrap();
     sink.set_gc_policy(GcPolicy::eager());
-    let first = copies(store.as_ref(), "r", &sink);
+    let first = moved(store.as_ref(), "r", &sink);
 
-    // Chunks 0, 4, 8, ...: half of what each copy holds.
+    // Chunks 0, 4, 8, ...: half of what is left of each.
     overwrite(&mut fs, |i| i % 4 == 0, 0x80);
     settle(&mut fs, &sink);
     sink.set_gc_policy(compacting());
-    assert!(sink.compact().unwrap() > 0);
+    assert!(compact(store.clone(), "r", &sink) >= 4);
     fs.commit().unwrap();
     sink.set_gc_policy(GcPolicy::eager());
-    let second = copies(store.as_ref(), "r", &sink);
-    let mut moved = Vec::new();
-    for (segno, old) in &first {
-        let new = second.iter().find(|(s, new)| s == segno && new != old);
-        if let Some((_, new)) = new {
-            assert!(object_len(store.as_ref(), new) < object_len(store.as_ref(), old));
-            moved.push(old);
-        }
+    let second = moved(store.as_ref(), "r", &sink);
+    let now = |segno| second.iter().find(|s| s.0 == segno).unwrap();
+    let (left, went): (Vec<_>, Vec<_>) = first.iter().partition(|s| now(s.0) == *s);
+    assert!(went.len() >= 4, "{first:?} -> {second:?}");
+    for (segno, _, len) in went {
+        assert!(now(*segno).2 < *len, "{first:?} -> {second:?}");
     }
-    assert!(!moved.is_empty(), "{first:?} -> {second:?}");
 
+    // The pack is almost empty then. The next pass takes the rest.
     settle(&mut fs, &sink);
-    for key in &moved {
-        assert_eq!(store.get(key).unwrap(), None, "{key} not deleted");
-    }
+    let old = &first[0].1;
+    assert!(!left.is_empty() && store.get(old).unwrap().is_some());
+    sink.set_gc_policy(compacting());
+    assert_eq!(compact(store.clone(), "r", &sink), left.len());
+    settle(&mut fs, &sink);
+    assert_eq!(store.get(old).unwrap(), None, "{old} not deleted");
     let data = data.clone();
     assert_eq!(fs.read(ino, 0, data.len()).unwrap(), data);
     fs.check().unwrap();
@@ -191,11 +202,11 @@ fn compacted_segments_compact_again() {
     fs.check().unwrap();
 }
 
-/// The owner dies between writing a copy and committing it: the next
-/// owner's orphan sweep finds the copy, its commits delete it, and the
-/// original stays.
+/// The owner dies between the upload of a pack and the commit: the next
+/// owner's search finds the pack, its commits delete it, and the originals
+/// stay.
 #[test]
-fn uncommitted_copy_is_an_orphan_on_each_store() {
+fn uncommitted_pack_is_an_orphan_on_each_store() {
     on_each_store("compact-orphan", |bucket, root| {
         let (mut fs, sink) = create_volume(bucket(), root, "v", "n1", SIZE).unwrap();
         sink.set_gc_policy(GcPolicy::eager());
@@ -203,30 +214,20 @@ fn uncommitted_copy_is_an_orphan_on_each_store() {
         fs.unlink(ROOT_INO, b"a").unwrap();
         settle(&mut fs, &sink);
         sink.set_gc_policy(compacting());
-        assert!(sink.compact().unwrap() > 0);
-        // Housekeeping after the create commit may have compacted a segment
-        // before the policy above turned that off. A copy the last manifest
-        // names is committed, not an orphan.
-        let committed = copies(bucket().as_ref(), root, &sink);
+        assert!(compact(bucket(), root, &sink) > 0);
         let keys = VolumeKeys::new(root, "v").unwrap();
-        let lost: Vec<String> = bucket()
-            .list_after(&keys.copy_root(), None)
-            .unwrap()
-            .into_iter()
-            .filter(|k| committed.iter().all(|(_, c)| c != k))
-            .collect();
-        assert!(!lost.is_empty());
+        let lost = bucket().list_after(&keys.cpack_root(), None).unwrap();
+        assert_eq!(lost.len(), 1);
         drop(fs);
         drop(sink);
 
         let (mut fs, sink) = open_volume(bucket(), root, "v", "n2").unwrap();
         sink.set_gc_policy(GcPolicy::eager());
-        assert_eq!(copies(bucket().as_ref(), root, &sink), committed);
-        assert!(sink.sweep_orphans().unwrap() >= lost.len() as u64);
+        assert_eq!(moved(bucket().as_ref(), root, &sink), []);
+        assert_eq!(sink.sweep_orphans().unwrap(), 1);
+        assert!(bucket().get(&lost[0]).unwrap().is_some(), "not at once");
         settle(&mut fs, &sink);
-        for k in &lost {
-            assert_eq!(bucket().get(k).unwrap(), None, "{k} left behind");
-        }
+        assert_eq!(bucket().get(&lost[0]).unwrap(), None, "left behind");
         let (ino, data) = &files[1];
         assert_eq!(&fs.read(*ino, 0, data.len()).unwrap(), data);
         fs.check().unwrap();
@@ -235,7 +236,7 @@ fn uncommitted_copy_is_an_orphan_on_each_store() {
 }
 
 /// A replica pinned before the compaction keeps reading the old
-/// objects, and reads the copies once it moves on.
+/// objects, and reads the pack once it moves on.
 #[test]
 fn pinned_replica_reads_across_a_compaction() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
@@ -248,7 +249,7 @@ fn pinned_replica_reads_across_a_compaction() {
     let (rfs, replica) = open_replica(store.clone(), "r", "v", "replica-1").unwrap();
     let rfs = Arc::new(Mutex::new(rfs));
     sink.set_gc_policy(compacting());
-    assert!(sink.compact().unwrap() > 0);
+    assert!(compact(store.clone(), "r", &sink) > 0);
     settle(&mut fs, &sink);
     let old = table(store.as_ref(), "r", &sink).old_places();
     assert!(!old.is_empty(), "the pin holds the old objects");
@@ -257,6 +258,24 @@ fn pinned_replica_reads_across_a_compaction() {
         &rfs.lock().unwrap().read(*ino, 0, data.len()).unwrap(),
         data
     );
+
+    // Half of what is left changes, and a second compaction moves the rest
+    // once more. The replica is still at the generation before both.
+    let (ino, before) = (*ino, data);
+    let mut data = before.clone();
+    for off in (0..data.len()).step_by(2 * CHUNK) {
+        data[off..off + CHUNK].fill(0xEE);
+        fs.write(ino, off as u64, &data[off..off + CHUNK]).unwrap();
+    }
+    sink.set_gc_policy(GcPolicy::eager());
+    settle(&mut fs, &sink);
+    let first = moved(store.as_ref(), "r", &sink);
+    sink.set_gc_policy(compacting());
+    assert!(compact(store.clone(), "r", &sink) > 0);
+    settle(&mut fs, &sink);
+    assert_ne!(moved(store.as_ref(), "r", &sink), first);
+    let old = rfs.lock().unwrap().read(ino, 0, data.len()).unwrap();
+    assert!(old == *before);
 
     let target = Arc::clone(&rfs);
     replica
@@ -267,19 +286,16 @@ fn pinned_replica_reads_across_a_compaction() {
     settle(&mut fs, &sink);
     let now = table(store.as_ref(), "r", &sink);
     assert_eq!(now.undeleted(store.as_ref()), [""; 0]);
-    assert_eq!(
-        &rfs.lock().unwrap().read(*ino, 0, data.len()).unwrap(),
-        data
-    );
+    let new = rfs.lock().unwrap().read(ino, 0, data.len()).unwrap();
+    assert!(new == data);
     assert_clean(store.clone(), "r", "v", &sink);
 }
 
-/// A compaction that read the manifest just before a commit applied the
-/// same copy queues it again; the next commit must drop the duplicate
-/// without deleting the copy the manifest now names. (The GC thread and
-/// post-commit housekeeping used to compact at once and hit this.)
+/// A compaction that read the manifest just before a commit moved the same
+/// segments makes a second pack of them; the next commit must drop that one
+/// without deleting the pack the manifest now names.
 #[test]
-fn a_copy_queued_twice_is_not_deleted() {
+fn a_segment_moved_twice_stays_at_the_first_place() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
     sink.set_gc_policy(GcPolicy::eager());
@@ -289,23 +305,396 @@ fn a_copy_queued_twice_is_not_deleted() {
 
     sink.set_gc_policy(compacting());
     let stale = sink.last_manifest().generation;
-    let n = sink.compact().unwrap();
+    let n = compact(store.clone(), "r", &sink);
     assert!(n >= 1, "{n} segments compacted");
     fs.commit().unwrap();
-    let applied = copies(store.as_ref(), "r", &sink);
+    let applied = moved(store.as_ref(), "r", &sink);
     assert_eq!(applied.len(), n);
-    // The same copies again, from the generation before they applied.
+    // The same segments again, from the generation before they moved.
     assert_eq!(sink.compact_as_of(stale).unwrap(), n);
     sink.set_gc_policy(GcPolicy::eager());
     settle(&mut fs, &sink);
-    assert_eq!(copies(store.as_ref(), "r", &sink), applied);
-    for (_, key) in &applied {
-        assert!(store.get(key).unwrap().is_some(), "{key} deleted");
-    }
+    assert_eq!(moved(store.as_ref(), "r", &sink), applied);
     assert_clean(store.clone(), "r", "v", &sink);
     drop(fs);
     let (fs, _) = open_volume(store.clone(), "r", "v", "n2").unwrap();
     let (ino, data) = &files[1];
     assert_eq!(&fs.read(*ino, 0, data.len()).unwrap(), data);
     fs.check().unwrap();
+}
+
+const B: usize = 4096;
+
+/// Blocks that say which file and which version they are of.
+fn blocks(n: usize, salt: u8) -> Vec<u8> {
+    let block = |i| {
+        let mut b = vec![salt; B];
+        b[0] = i as u8;
+        b
+    };
+    (0..n).flat_map(block).collect()
+}
+
+fn write(fs: &mut Fs, name: &str, n: usize, salt: u8) {
+    let found = fs.lookup(ROOT_INO, name.as_bytes()).unwrap();
+    let ino = match found {
+        Some((ino, _)) => ino,
+        None => fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap(),
+    };
+    fs.write(ino, 0, &blocks(n, salt)).unwrap();
+}
+
+/// All files of the root.
+fn read_all(fs: &Fs) -> BTreeMap<String, Vec<u8>> {
+    let names = ["a", "b", "c", "d", "gone", "late", "other"];
+    let read = |name: &&str| {
+        let (ino, _) = fs.lookup(ROOT_INO, name.as_bytes()).unwrap()?;
+        Some((name.to_string(), fs.read(ino, 0, 400 * B).unwrap()))
+    };
+    names.iter().filter_map(read).collect()
+}
+
+/// A volume with three sparse segments, one of which is in the pack of a
+/// commit, and nothing else to do.
+fn three_sparse(bucket: Arc<dyn Bucket>) -> (Fs, Arc<ObjectVolume>) {
+    let (mut fs, sink) = create_volume(bucket, "r", "v", "n1", SIZE).unwrap();
+    sink.wait_gc();
+    sink.set_gc_policy(GcPolicy::eager());
+    for (i, name) in ["a", "b"].into_iter().enumerate() {
+        write(&mut fs, name, 90, 1 + i as u8);
+        fs.commit().unwrap();
+    }
+    // Two short segments of one commit.
+    write(&mut fs, "c", 40, 3);
+    fs.debug_close_segment();
+    write(&mut fs, "d", 30, 4);
+    fs.commit().unwrap();
+    for name in ["a", "b", "c"] {
+        write(&mut fs, name, 30, 9);
+        let (ino, _) = fs.lookup(ROOT_INO, name.as_bytes()).unwrap().unwrap();
+        fs.truncate(ino, 35 * B as u64).unwrap();
+    }
+    fs.commit().unwrap();
+    settle(&mut fs, &sink);
+    (fs, sink)
+}
+
+/// Where the compaction can move a segment out of: one in a pack leaves the
+/// others behind, and the pack goes when the last one left.
+#[test]
+fn a_sparse_segment_leaves_its_pack() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (mut fs, sink) = three_sparse(store.clone());
+    let files = read_all(&fs);
+    let pack_of = |name: &str, fs: &Fs| -> Option<ObjectName> {
+        let (ino, _) = fs.lookup(ROOT_INO, name.as_bytes()).unwrap().unwrap();
+        let block = *fs.debug_extent_blocks(ino).unwrap().last().unwrap();
+        let t = table(store.as_ref(), "r", &sink);
+        match t.segments[&(block / 512)].at {
+            Location::Pack { name, .. } => Some(name),
+            _ => None,
+        }
+    };
+    let pack = pack_of("c", &fs).expect("in a pack");
+    assert!(!pack.of_compaction() && pack_of("d", &fs) == Some(pack));
+    let key = VolumeKeys::new("r", "v").unwrap().pack(&pack);
+
+    sink.set_gc_policy(compacting());
+    assert!(compact(store.clone(), "r", &sink) >= 3);
+    sink.set_gc_policy(GcPolicy::eager());
+    settle(&mut fs, &sink);
+    assert!(pack_of("c", &fs).unwrap().of_compaction());
+    assert_eq!(pack_of("d", &fs), Some(pack), "it was full of live blocks");
+    assert!(store.get(&key).unwrap().is_some());
+
+    // Now half of the other one goes.
+    write(&mut fs, "d", 25, 5);
+    settle(&mut fs, &sink);
+    let files = BTreeMap::from_iter(files.into_iter().map(|(name, mut f)| {
+        if name == "d" {
+            f[..25 * B].copy_from_slice(&blocks(25, 5));
+        }
+        (name, f)
+    }));
+    sink.set_gc_policy(compacting());
+    assert!(compact(store.clone(), "r", &sink) >= 1);
+    sink.set_gc_policy(GcPolicy::eager());
+    settle(&mut fs, &sink);
+    assert!(store.get(&key).unwrap().is_none(), "nothing is in it");
+    assert!(read_all(&fs) == files);
+    assert_clean(store.clone(), "r", "v", &sink);
+    assert_live_map(store, "r", "v");
+}
+
+/// Changes of the volume between the generation that a compaction reads and
+/// the commit that takes its pack. Whatever can move does, and the rest stays
+/// where it is.
+#[test]
+fn changes_while_a_pack_is_made() {
+    type Step = fn(&mut Fs, &ObjectVolume);
+    let free: Step = |fs, _| {
+        let (ino, _) = fs.lookup(ROOT_INO, b"a").unwrap().unwrap();
+        fs.write(ino, 32 * B as u64, &blocks(2, 77)).unwrap();
+    };
+    let kill: Step = |fs, _| {
+        for name in ["a", "b", "c"] {
+            fs.unlink(ROOT_INO, name.as_bytes()).unwrap();
+        }
+    };
+    let snapshot: Step = |fs, _| {
+        fs.snapshot_create(b"s").unwrap();
+        write(fs, "a", 35, 78);
+    };
+    let unsnap: Step = |fs, _| {
+        let id = fs.snapshot_list().unwrap()[0].0;
+        fs.snapshot_delete(id).unwrap();
+    };
+    let nothing: Step = |_, _| ();
+    // (before the generation, between it and the commit)
+    for (i, (before, between)) in [
+        (nothing, free),
+        (nothing, kill),
+        (nothing, snapshot),
+        (snapshot, unsnap),
+        (snapshot, kill),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let (mut fs, sink) = three_sparse(store.clone());
+        // What the old generation needs must stay for the late pass.
+        let keep = |compact_live_percent| GcPolicy {
+            min_delay: Duration::from_secs(3600),
+            manifest_min_age: Duration::from_secs(3600),
+            compact_live_percent,
+            ..GcPolicy::eager()
+        };
+        sink.set_gc_policy(keep(0));
+        before(&mut fs, &sink);
+        settle(&mut fs, &sink);
+        let gen = sink.last_manifest().generation;
+        between(&mut fs, &sink);
+        settle(&mut fs, &sink);
+        let files = read_all(&fs);
+        sink.set_gc_policy(keep(60));
+        assert!(sink.compact_as_of(gen).unwrap() >= 3, "case {i}");
+        fs.commit().unwrap();
+        let now = table(store.as_ref(), "r", &sink);
+        let expect = match i {
+            // The segments of the files died, or that of the old `a`.
+            1 => now.moved().len() < 3,
+            3 => now.moved().len() == 2,
+            _ => now.moved().len() >= 3,
+        };
+        assert!(expect, "case {i}: {:?}", now.moved());
+        assert_live_map(store.clone(), "r", "v");
+        assert!(read_all(&fs) == files, "case {i}");
+        sink.set_gc_policy(GcPolicy::eager());
+        settle(&mut fs, &sink);
+        assert!(read_all(&fs) == files, "case {i}");
+        assert_clean(store.clone(), "r", "v", &sink);
+        drop((fs, sink));
+        let (fs, _) = open_volume(store, "r", "v", "n2").unwrap();
+        assert!(read_all(&fs) == files, "case {i}");
+        fs.check().unwrap();
+    }
+}
+
+/// What happens after a request failed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Then {
+    /// The owner lives and goes on.
+    GoOn,
+    /// Another one takes over.
+    TakeOver,
+    /// Two, one after the other, and the first does nothing. The old owner
+    /// uploads another pack when it has lost the volume.
+    Twice,
+}
+
+/// Each request of a pass, and of the commit after it, fails once: before it
+/// took effect, or after it, or with a reply that says nothing. Nothing is
+/// lost, and nothing stays for ever.
+#[test]
+fn a_fault_at_every_request_of_a_pass() {
+    let ops = [BucketOp::Get, BucketOp::GetRange, BucketOp::PutCreate];
+    let mut hit = BTreeMap::new();
+    for then in [Then::GoOn, Then::TakeOver, Then::Twice] {
+        for op in ops {
+            for fault in [Fault::Before, Fault::After, Fault::Broken] {
+                for n in 1.. {
+                    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+                    let net = Arc::new(FaultBucket::new(store.clone()));
+                    let (fs, sink) = three_sparse(net.clone());
+                    // As a new owner, without anything in the cache.
+                    drop((fs, sink));
+                    let (mut fs, sink) = open_volume(net.clone(), "r", "v", "n2").unwrap();
+                    sink.wait_gc();
+                    sink.set_gc_policy(compacting());
+                    write(&mut fs, "other", 1, 1);
+                    let files = read_all(&fs);
+                    sink.device().set_cache_segments(0);
+                    let first = net.calls(op);
+                    net.fail_nth(op, "", n, fault);
+                    let done = sink.compact();
+                    let committed = fs.commit();
+                    sink.wait_gc();
+                    if net.calls(op) - first < n as u64 {
+                        // There are not that many.
+                        assert!(done.is_ok() && committed.is_ok());
+                        break;
+                    }
+                    *hit.entry((op as usize, then as usize)).or_insert(0) += 1;
+                    net.heal();
+                    let what = format!("{op:?} {n} {fault:?}, {then:?}");
+                    let (mut fs, sink) = match then {
+                        Then::GoOn => (fs, sink),
+                        _ => {
+                            let next = || open_volume(store.clone(), "r", "v", "n3").unwrap();
+                            if then == Then::Twice {
+                                drop(next());
+                                sink.compact().unwrap();
+                            }
+                            drop((fs, sink));
+                            next()
+                        }
+                    };
+                    sink.wait_gc();
+                    sink.set_gc_policy(GcPolicy::eager());
+                    assert_live_map(store.clone(), "r", "v");
+                    let now = read_all(&fs);
+                    let same = |name: &str| now.get(name) == files.get(name);
+                    assert!(["a", "b", "c", "d"].into_iter().all(same), "{what}");
+                    sink.sweep_orphans().unwrap();
+                    settle(&mut fs, &sink);
+                    sink.sweep_orphans().unwrap();
+                    settle(&mut fs, &sink);
+                    assert!(read_all(&fs) == now, "{what}");
+                    assert_live_map(store.clone(), "r", "v");
+                    let keys = VolumeKeys::new("r", "v").unwrap();
+                    let m = sink.last_manifest();
+                    let a = churnfs_object::gc::audit_segments(&store, &keys, &m).unwrap();
+                    assert_eq!((a.missing, a.unreferenced), (vec![], vec![]), "{what}");
+                    assert_eq!((a.pending, a.wrong_packs), (0, vec![]), "{what}");
+                }
+            }
+        }
+    }
+    println!("{hit:?}");
+    assert_eq!(hit.len(), 9, "each kind of request failed: {hit:?}");
+}
+
+/// A pack that a lost owner left is not deleted at once: a reader may have
+/// pinned a generation that used it. It is found by what is in it.
+#[test]
+fn a_pack_found_late_is_kept_for_a_reader() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (mut fs, sink) = three_sparse(store.clone());
+    sink.set_gc_policy(compacting());
+    let n = compact(store.clone(), "r", &sink);
+    assert!(n >= 3);
+    fs.commit().unwrap();
+    sink.set_gc_policy(GcPolicy::eager());
+    // Nothing that is in it dies from now on.
+    fs.snapshot_create(b"s").unwrap();
+    fs.commit().unwrap();
+    let pinned = sink.last_manifest().generation;
+    let files = read_all(&fs);
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let hour = Duration::from_secs(3600);
+    churnfs_object::pins::write_pin(store.as_ref(), &keys, "reader", pinned, hour).unwrap();
+    let used = moved(store.as_ref(), "r", &sink)[0].1.clone();
+    drop((fs, sink));
+
+    // The next owner replaces it before it searches: it is small, and is put
+    // together with others.
+    let (mut fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    sink.wait_gc();
+    sink.set_gc_policy(GcPolicy {
+        min_delay: hour,
+        merge_objects: 2,
+        ..compacting()
+    });
+    for i in 0..8 {
+        write(&mut fs, "other", 1, i);
+        fs.commit().unwrap();
+        sink.wait_gc();
+        sink.compact().unwrap();
+    }
+    let now = moved(store.as_ref(), "r", &sink);
+    assert!(now.iter().all(|m| m.1 != used), "{now:?}");
+    sink.set_gc_policy(GcPolicy::eager());
+    sink.sweep_orphans().unwrap();
+    settle(&mut fs, &sink);
+    assert!(store.get(&used).unwrap().is_some(), "the reader needs it");
+    let (reader, _) = open_volume_read_only(store.clone(), "r", "v", Some(pinned)).unwrap();
+    assert!(read_all(&reader) == files);
+    reader.check().unwrap();
+    drop(reader);
+
+    churnfs_object::pins::remove_pin(store.as_ref(), &keys, "reader").unwrap();
+    sink.look_at_pins().unwrap();
+    settle(&mut fs, &sink);
+    assert!(store.get(&used).unwrap().is_none());
+    assert_clean(store, "r", "v", &sink);
+}
+
+/// An object that is damaged, or gone, is reported and left alone, and the
+/// others move.
+#[test]
+fn a_damaged_object_is_left_alone() {
+    let compact_step = STEPS.iter().position(|s| *s == "compact").unwrap();
+    for gone in [false, true] {
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let (mut fs, sink) = three_sparse(store.clone());
+        let (ino, _) = fs.lookup(ROOT_INO, b"a").unwrap().unwrap();
+        let segno = fs.debug_extent_blocks(ino).unwrap().last().unwrap() / 512;
+        let key = VolumeKeys::new("r", "v").unwrap().segment(1, segno);
+        let good = store.get(&key).unwrap().unwrap();
+        let mut bad = good.clone();
+        bad[100] ^= 1;
+        match gone {
+            true => store.delete(&key).unwrap(),
+            false => store.put(&key, bad.clone()).unwrap(),
+        }
+        sink.set_gc_policy(compacting());
+        assert!(sink.compact().unwrap() >= 2);
+        assert_eq!(sink.stats().gc_errors[compact_step], 1);
+        sink.set_gc_policy(GcPolicy::eager());
+        settle(&mut fs, &sink);
+        let moved = moved(store.as_ref(), "r", &sink);
+        assert!(moved.iter().all(|m| m.0 != segno), "{moved:?}");
+        let t = table(store.as_ref(), "r", &sink);
+        assert_eq!(t.segments[&segno].at, Location::Own { epoch: 1 });
+        // Nobody made it worse.
+        assert!(store.get(&key).unwrap() == (!gone).then_some(bad));
+        store.put(&key, good).unwrap();
+        sink.device().set_cache_segments(0);
+        fs.check().unwrap();
+        assert!(read_all(&fs)["a"].len() == 35 * B);
+    }
+}
+
+/// An orphan that is no pack at all says nothing, so it stays for fsck.
+#[test]
+fn a_pack_that_cannot_be_read_is_left_for_fsck() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (fs, sink) = three_sparse(store.clone());
+    let m = sink.last_manifest();
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let (epoch, gen, n) = (m.epoch as u32, m.generation, ObjectName::COMPACTION + 9);
+    let key = keys.pack(&ObjectName { epoch, gen, n });
+    store.put_create(&key, vec![7; 100]).unwrap();
+    drop((fs, sink));
+    let (mut fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    sink.wait_gc();
+    sink.set_gc_policy(GcPolicy::eager());
+    assert_eq!(sink.sweep_orphans().unwrap(), 0);
+    assert_eq!(sink.stats().gc_errors[0], 1);
+    settle(&mut fs, &sink);
+    assert!(store.get(&key).unwrap().is_some());
+    let m = sink.last_manifest();
+    let a = churnfs_object::gc::audit_segments(&store, &keys, &m).unwrap();
+    assert_eq!(a.unreferenced, [key]);
 }

@@ -4,12 +4,12 @@
 //! ```text
 //! <root>/vol/<vol-id>/manifest/<gen:020>             write-once; the commit point
 //! <root>/vol/<vol-id>/seg/<epoch:08x>/<segno:016x>   write-once; segment of 4 KiB blocks
-//! <root>/vol/<vol-id>/copy/<epoch:08x>/<gen:016x>-<segno:016x>-<n:08x>
-//!                                                    write-once; compacted copy of a segment
 //! <root>/vol/<vol-id>/page/<epoch:08x>/<gen:016x>-<n:08x>
 //!                                                    write-once; page of the segment table
 //! <root>/vol/<vol-id>/pack/<epoch:08x>/<gen:016x>-<n:08x>
 //!                                                    write-once; several segments of one commit
+//! <root>/vol/<vol-id>/cpack/<epoch:08x>/<gen:016x>-<n:08x>
+//!                                                    write-once; segments moved by the compaction
 //! <root>/vol/<vol-id>/pins/<node-id>                 reader pin
 //! <root>/vol/<vol-id>/state/<gen:020>                NFS state for a planned move
 //! <root>/cluster/ns/<gen:020>                        write-once; namespace map
@@ -24,10 +24,16 @@
 //!
 //! Every kind of data object has its own directory per epoch and sorts by
 //! what a commit moves forward: segments by number, the others by `gen`,
-//! the generation they were made from. So what an owner uploaded and never
-//! committed is at the end of each directory. `n` counts up while a volume
-//! is open, and every open has its own epoch: no name is used twice, and a
-//! late delete cannot hit a newer object.
+//! a generation. For a page or a pack that is the one that commits it. For a
+//! pack of the compaction it is the one whose table said what to move: which
+//! commit takes it is not known when it is stored. So what an owner uploaded
+//! and never committed is at the end of each directory, but how the search for
+//! it decides differs, and the two kinds of packs have a directory each.
+//! Bit 31 of `n` says which kind it is ([`ObjectName::of_compaction`]), so the
+//! table needs no other mark.
+//!
+//! `n` counts up while a volume is open, and every open has its own epoch: no
+//! name is used twice, and a late delete cannot hit a newer object.
 
 use std::io;
 
@@ -94,19 +100,10 @@ pub fn parse_gen_name(name: &str) -> Option<u64> {
 
 /// Directories of the data objects of a volume.
 pub const SEG_DIR: &str = "seg";
-pub const COPY_DIR: &str = "copy";
 pub const PAGE_DIR: &str = "page";
 pub const PACK_DIR: &str = "pack";
-
-/// What the key of a compacted copy says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CopyKey {
-    pub epoch: u64,
-    /// The generation the compaction walked.
-    pub gen: u64,
-    pub segno: u64,
-    pub n: u32,
-}
+/// Packs that the compaction made.
+pub const CPACK_DIR: &str = "cpack";
 
 /// A number written with exactly `len` hex digits.
 fn parse_hex(s: &str, len: usize) -> Option<u64> {
@@ -157,40 +154,6 @@ impl VolumeKeys {
         format!("{}/{SEG_DIR}/{epoch:08x}/{segno:016x}", self.base)
     }
 
-    /// Directory of all compacted copies.
-    pub fn copy_root(&self) -> String {
-        format!("{}/{COPY_DIR}", self.base)
-    }
-
-    /// Directory of the compacted copies written under one epoch.
-    pub fn copy_dir(&self, epoch: u64) -> String {
-        format!("{}/{COPY_DIR}/{epoch:08x}", self.base)
-    }
-
-    /// The `n`th compacted copy that the owner of `epoch` writes, of
-    /// segment `segno`, from generation `gen`.
-    pub fn copy(&self, epoch: u64, gen: u64, segno: u64, n: u32) -> String {
-        format!(
-            "{}/{COPY_DIR}/{epoch:08x}/{gen:016x}-{segno:016x}-{n:08x}",
-            self.base
-        )
-    }
-
-    /// The parts of a compacted copy's key, or `None` for anything else.
-    pub fn parse_copy(&self, key: &str) -> Option<CopyKey> {
-        let rest = key.strip_prefix(&self.copy_root())?.strip_prefix('/')?;
-        let (epoch, name) = rest.split_once('/')?;
-        let mut parts = name.split('-');
-        let mut next = |len| parse_hex(parts.next()?, len);
-        let (gen, segno, n) = (next(16)?, next(16)?, next(8)?);
-        parts.next().is_none().then_some(CopyKey {
-            epoch: parse_hex(epoch, 8)?,
-            gen,
-            segno,
-            n: n as u32,
-        })
-    }
-
     /// Directory of all pages of the segment table.
     pub fn page_root(&self) -> String {
         format!("{}/{PAGE_DIR}", self.base)
@@ -205,18 +168,33 @@ impl VolumeKeys {
         self.named(PAGE_DIR, name)
     }
 
-    /// Directory of all packs.
+    /// Directory of all packs that commits made.
     pub fn pack_root(&self) -> String {
         format!("{}/{PACK_DIR}", self.base)
     }
 
-    /// Directory of the packs written under one epoch.
+    /// Directory of those written under one epoch.
     pub fn pack_dir(&self, epoch: u64) -> String {
         format!("{}/{PACK_DIR}/{epoch:08x}", self.base)
     }
 
+    /// Directory of all packs that the compaction made.
+    pub fn cpack_root(&self) -> String {
+        format!("{}/{CPACK_DIR}", self.base)
+    }
+
+    /// Directory of those written under one epoch.
+    pub fn cpack_dir(&self, epoch: u64) -> String {
+        format!("{}/{CPACK_DIR}/{epoch:08x}", self.base)
+    }
+
+    /// The key of a pack of either kind.
     pub fn pack(&self, name: &ObjectName) -> String {
-        self.named(PACK_DIR, name)
+        let dir = match name.of_compaction() {
+            true => CPACK_DIR,
+            false => PACK_DIR,
+        };
+        self.named(dir, name)
     }
 
     fn named(&self, dir: &str, name: &ObjectName) -> String {
@@ -224,14 +202,23 @@ impl VolumeKeys {
         format!("{}/{dir}/{epoch:08x}/{gen:016x}-{n:08x}", self.base)
     }
 
+    /// Everything that the segment table can name is in these.
+    pub fn data_dirs(&self) -> [String; 4] {
+        [SEG_DIR, PAGE_DIR, PACK_DIR, CPACK_DIR].map(|dir| format!("{}/{dir}", self.base))
+    }
+
     /// The name of a table page, or `None` for anything else.
     pub fn parse_page(&self, key: &str) -> Option<ObjectName> {
         Self::parse_named(&self.page_root(), key)
     }
 
-    /// The name of a pack, or `None` for anything else.
+    /// The name of a pack of either kind, or `None` for anything else, also
+    /// for a name in the directory of the other kind.
     pub fn parse_pack(&self, key: &str) -> Option<ObjectName> {
-        Self::parse_named(&self.pack_root(), key)
+        let of = |root: String, compaction| {
+            Self::parse_named(&root, key).filter(|n| n.of_compaction() == compaction)
+        };
+        of(self.pack_root(), false).or_else(|| of(self.cpack_root(), true))
     }
 
     fn parse_named(root: &str, key: &str) -> Option<ObjectName> {
@@ -249,7 +236,6 @@ impl VolumeKeys {
     pub fn location(&self, segno: u64, at: &Location) -> String {
         match at {
             Location::Own { epoch } => self.segment(*epoch as u64, segno),
-            Location::Copy(name) => self.copy_of(segno, name),
             Location::Pack { name, .. } => self.pack(name),
         }
     }
@@ -259,16 +245,12 @@ impl VolumeKeys {
         match what {
             Object::Page(name) => self.page(name),
             Object::Segment { segno, epoch } => self.segment(*epoch as u64, *segno),
-            Object::Copy { segno, name } => self.copy_of(*segno, name),
+            Object::Pack(name) => self.pack(name),
         }
     }
 
-    fn copy_of(&self, segno: u64, name: &ObjectName) -> String {
-        self.copy(name.epoch as u64, name.gen, segno, name.n)
-    }
-
     /// `(epoch, segno)` of a segment key of this volume, or `None` for
-    /// anything else (compacted copies, junk).
+    /// anything else (packs, junk).
     pub fn parse_segment(&self, key: &str) -> Option<(u64, u64)> {
         let rest = key.strip_prefix(&self.seg_root())?.strip_prefix('/')?;
         let (epoch, segno) = rest.split_once('/')?;
@@ -367,62 +349,53 @@ mod tests {
     }
 
     #[test]
-    fn copies_sort_by_generation() {
+    fn segments_have_a_directory_per_epoch() {
         let k = VolumeKeys::new("r", "v").unwrap();
-        let key = k.copy(2, 0x1f, 7, 3);
-        assert_eq!(
-            key,
-            "r/vol/v/copy/00000002/000000000000001f-0000000000000007-00000003"
-        );
-        let parts = CopyKey {
-            epoch: 2,
-            gen: 0x1f,
-            segno: 7,
-            n: 3,
-        };
-        assert_eq!(k.parse_copy(&key), Some(parts));
-        assert!(key < k.copy(2, 0x20, 0, 0));
-        // The start of a listing from a generation on.
-        assert!(format!("{}/{:016x}", k.copy_dir(2), 0x1f) < k.copy(2, 0x1f, 0, 0));
-        assert!(format!("{}/{:016x}", k.copy_dir(2), 0x1f) > k.copy(2, 0x1e, u64::MAX, u32::MAX));
-
+        let key = k.segment(2, 7);
+        assert_eq!(k.location(7, &Location::Own { epoch: 2 }), key);
+        assert_eq!(k.object(&Object::Segment { segno: 7, epoch: 2 }), key);
+        assert_eq!(k.parse_segment(&key), Some((2, 7)));
         let name = ObjectName {
             epoch: 2,
             gen: 0x1f,
             n: 3,
         };
-        assert_eq!(k.location(7, &Location::Copy(name)), key);
-        assert_eq!(k.object(&Object::Copy { segno: 7, name }), key);
-        assert_eq!(k.location(7, &Location::Own { epoch: 2 }), k.segment(2, 7));
-
-        assert_eq!(k.parse_segment(&k.segment(2, 7)), Some((2, 7)));
-        assert_eq!(k.parse_segment(&key), None);
-        assert_eq!(k.parse_copy(&k.segment(2, 7)), None);
-        let other = VolumeKeys::new("r", "w").unwrap();
-        assert_eq!(k.parse_copy(&other.copy(2, 0x1f, 7, 3)), None);
-        for bad in [
-            format!("{key}-00000001"),
-            format!("{key}0"),
-            key.replace("-00000003", ""),
-            key.replace("00000003", "+0000003"),
-            key.replace("copy/00000002", "copy/2"),
-        ] {
-            assert_eq!(k.parse_copy(&bad), None, "{bad}");
-        }
+        assert_eq!(k.parse_segment(&k.pack(&name)), None);
     }
 
+    /// Each kind of pack has its directory, and a name counts only in its own.
     #[test]
     fn packs_are_named_like_pages() {
         let k = VolumeKeys::new("r", "v").unwrap();
         let name = |epoch, gen, n| ObjectName { epoch, gen, n };
-        for one in [name(2, 0x1f, 3), name(u32::MAX, u64::MAX, u32::MAX)] {
+        for (one, dir) in [
+            (name(2, 0x1f, 3), "pack"),
+            (name(u32::MAX, u64::MAX, (1 << 31) - 1), "pack"),
+            (name(2, 0x1f, 1 << 31), "cpack"),
+            (name(u32::MAX, u64::MAX, u32::MAX), "cpack"),
+        ] {
             let key = k.pack(&one);
-            assert_eq!(key, k.page(&one).replace("/page/", "/pack/"));
+            assert_eq!(key, k.page(&one).replace("/page/", &format!("/{dir}/")));
             assert_eq!(k.parse_pack(&key), Some(one));
-            assert!(key.starts_with(&format!("{}/", k.pack_dir(one.epoch as u64))));
+            assert_eq!(one.of_compaction(), dir == "cpack");
+            let at = Location::Pack {
+                no: 9,
+                name: one,
+                offset: 5,
+                len: 6,
+            };
+            assert_eq!(
+                (k.location(7, &at), k.object(&Object::Pack(one))),
+                (key.clone(), key.clone())
+            );
+            let dirs = [k.pack_dir(one.epoch as u64), k.cpack_dir(one.epoch as u64)];
+            let inside = dirs.map(|d| key.starts_with(&format!("{d}/")));
+            assert_eq!(inside, [dir == "pack", dir == "cpack"]);
+            let other = ["cpack", "pack"][(dir == "cpack") as usize];
             for bad in [
                 k.page(&one),
                 k.segment(2, 7),
+                key.replace(&format!("/{dir}/"), &format!("/{other}/")),
                 format!("{key}0"),
                 format!("{key}-00000001"),
                 format!("{key}/0"),
@@ -432,7 +405,12 @@ mod tests {
                 assert_eq!(k.parse_pack(&bad), None, "{bad}");
             }
         }
-        assert!(format!("{}/{:016x}", k.pack_dir(2), 0x1f) < k.pack(&name(2, 0x1f, 0)));
+        // The start of a listing from a generation on.
+        let start = format!("{}/{:016x}", k.pack_dir(2), 0x1f);
+        assert!(start < k.pack(&name(2, 0x1f, 0)));
+        let start = format!("{}/{:016x}", k.cpack_dir(2), 0x1f);
+        assert!(start < k.pack(&name(2, 0x1f, 1 << 31)));
+        assert!(start > k.pack(&name(2, 0x1e, u32::MAX)));
     }
 
     #[test]
@@ -452,7 +430,6 @@ mod tests {
         assert!(format!("{}/{:016x}", k.page_dir(2), 0x1f) > before);
         for bad in [
             k.pack(&one),
-            k.copy(2, 0x1f, 7, 3),
             format!("{key}0"),
             format!("{key}-00000001"),
             key.replace("-00000003", ""),

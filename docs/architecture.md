@@ -275,8 +275,8 @@ of filling the memory.
 All object volumes of a process share one cache of segments and of pages of the
 segment tables, limited by bytes (`--segment-cache-mib`). What was used longest ago goes first. An entry is keyed
 by the volume's uuid, the key of the object it came from and, for a segment in a
-[pack](storage-layout.md#segments), its position there. Segments, packs and
-compacted copies are written once, so an entry is never out of date: a
+[pack](storage-layout.md#segments), its position there. Segments and packs
+are written once, so an entry is never out of date: a
 segment that moves is read under its new key, and a volume that is closed and
 opened again finds its segments. Reads that miss the same segment at the same time
 share one download, also when it fails; the next read tries again.

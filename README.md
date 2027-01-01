@@ -163,7 +163,7 @@ object. What to know when running it:
   commits about once a second. A replica pins the generation it reads, and
   GC keeps every segment and manifest a live pin needs.
 - **Space** comes back by itself, by default after about 90 s: the owner deletes
-  segments without live blocks and compacts those that are mostly dead. The
+  segments without live blocks and puts the blocks of sparse and small ones together. The
   rules, and what `--gc-delay-secs` sets, are in
   [garbage collection](docs/garbage-collection.md#7-object-volumes).
 

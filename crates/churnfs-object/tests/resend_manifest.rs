@@ -201,8 +201,8 @@ fn delete_confirmed_between_attempts() {
     assert_sound(&net, &sink);
 }
 
-/// Copies queued after the attempt wait for the next commit, also a
-/// second copy of a segment the pending manifest already replaces.
+/// A pack queued after the attempt waits for the next commit, and has none of
+/// the segments that the pending manifest already moves.
 #[test]
 fn compaction_queued_between_attempts() {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
@@ -223,40 +223,42 @@ fn compaction_queued_between_attempts() {
         sink.wait_gc();
     }
 
-    // One copy goes into the manifest whose outcome is unknown. Nothing
+    // Some segments go into the manifest whose outcome is unknown. Nothing
     // compacts in the background: no commit succeeds until the policy is
     // eager again.
-    let compacting = |batch| GcPolicy {
+    let compacting = |bytes| GcPolicy {
         compact_live_percent: 60,
-        compact_batch: batch,
+        compact_pack_bytes: bytes,
         ..GcPolicy::eager()
     };
-    sink.set_gc_policy(compacting(1));
-    assert_eq!(sink.compact().unwrap(), 1);
+    sink.set_gc_policy(compacting(3 << 19));
+    let n = sink.compact().unwrap();
+    assert!(n >= 1);
     create(&mut fs, "c");
     lose_manifest(&net);
     assert!(fs.commit().is_err());
-    let copies = |m: Manifest| table(&net, &m).copies();
-    let first = copies(manifest(&net, fs.generation() + 1).unwrap());
-    assert_eq!(first.len(), 1);
-    sink.set_gc_policy(compacting(64));
+    let moved = |m: Manifest| table(&net, &m).moved();
+    let first = moved(manifest(&net, fs.generation() + 1).unwrap());
+    assert_eq!(first.len(), n);
+    sink.set_gc_policy(compacting(8 << 20));
     assert!(sink.compact().unwrap() >= 1);
     sink.set_gc_policy(GcPolicy::eager());
 
     let r = fs.sync_txg();
     assert!(r.is_ok(), "{r:?}, fenced: {}", sink.is_fenced());
-    assert_eq!(copies(sink.last_manifest()), first);
+    assert_eq!(moved(sink.last_manifest()), first);
     create(&mut fs, "d");
     fs.commit().unwrap();
-    let all = copies(sink.last_manifest());
-    assert!(all.len() > 1 && all.contains(&first[0]), "{all:?}");
+    let all = moved(sink.last_manifest());
+    let kept = first.iter().all(|s| all.contains(s));
+    assert!(all.len() > n && kept, "{all:?}");
 
     for _ in 0..6 {
         fs.commit().unwrap();
         sink.wait_gc();
     }
-    assert_eq!(copies(sink.last_manifest()), all);
-    for (_, key) in &all {
+    assert_eq!(moved(sink.last_manifest()), all);
+    for (_, key, _) in &all {
         assert!(net.get(key).unwrap().is_some(), "{key} deleted");
     }
     assert_sound(&net, &sink);

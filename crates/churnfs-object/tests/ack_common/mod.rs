@@ -725,6 +725,8 @@ pub fn gc_policy(eager: bool) -> GcPolicy {
     if eager {
         return GcPolicy {
             compact_live_percent: 50,
+            compact_after: 0,
+            merge_objects: 8,
             ..GcPolicy::eager()
         };
     }

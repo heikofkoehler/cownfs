@@ -664,8 +664,27 @@ fn a_snapshot_keeps_a_pack() {
 /// them without any delay: no read misses a block.
 #[test]
 fn a_reader_during_the_switch() {
+    let (_, sink) = read_during_switches(manual());
+    assert!(sink.stats().packs < 20, "{} packs", sink.stats().packs);
+}
+
+/// Likewise, while the compaction moves segments all the time.
+#[test]
+fn a_reader_while_segments_are_moved() {
+    let (store, sink) = read_during_switches(GcPolicy {
+        compact_live_percent: 90,
+        compact_after: 0,
+        merge_objects: 4,
+        ..manual()
+    });
+    assert!(!table(store.as_ref(), &sink).moved().is_empty());
+}
+
+type Volume = (Arc<dyn Bucket>, Arc<ObjectVolume>);
+
+fn read_during_switches(policy: GcPolicy) -> Volume {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (mut fs, sink) = volume(store.clone(), manual());
+    let (mut fs, sink) = volume(store.clone(), policy);
     sink.device().set_cache_segments(0);
     let dev = Arc::clone(sink.device());
     // Blocks that live through the next commits, with their content.
@@ -713,8 +732,14 @@ fn a_reader_during_the_switch() {
     sink.wait_gc();
     println!("{reads} reads");
     assert!(reads > 1000);
-    assert!(sink.stats().packs < 20, "{} packs", sink.stats().packs);
+    // What the last passes made waits for a commit.
+    sink.set_gc_policy(manual());
+    for _ in 0..6 {
+        fs.commit().unwrap();
+        sink.wait_gc();
+    }
     assert_clean(&store);
+    (store, sink)
 }
 
 /// What small synced writes cost, and how many objects they leave. Run with
@@ -793,7 +818,7 @@ fn costs_of_small_commits() {
             let dir = format!("{}/{dir}", keys().base());
             store.list_after(&dir, None).unwrap().len()
         };
-        let all = ["seg", "pack", "copy", "page", "manifest"].map(|d| (d, count(d)));
+        let all = ["seg", "pack", "cpack", "page", "manifest"].map(|d| (d, count(d)));
         println!(
             "{COMMITS} commits with {} short segments: {all:?}",
             extra + 1

@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::bucket::{Bucket, CreateError, ETag, Fetched, ObjectMeta, ReplaceError};
-use crate::keys::{COPY_DIR, PACK_DIR, PAGE_DIR, SEG_DIR};
+use crate::keys::{CPACK_DIR, PACK_DIR, PAGE_DIR, SEG_DIR};
 
 /// Which connection a call used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,9 +46,10 @@ pub enum Call {
 pub enum Kind {
     Manifest,
     Segment,
-    Copy,
     Page,
     Pack,
+    /// A pack that the compaction made.
+    CompactedPack,
     Pin,
     State,
     Heartbeat,
@@ -83,9 +84,9 @@ pub const CALLS: [&str; 9] = [
 pub const KINDS: [&str; 12] = [
     "manifest",
     "segment",
-    "copy",
     "page",
     "pack",
+    "compacted_pack",
     "pin",
     "state",
     "heartbeat",
@@ -229,9 +230,9 @@ fn kind_of(key: &str) -> Kind {
             "vol" => below.split('/').nth(1).and_then(|dir| match dir {
                 "manifest" => Some(Kind::Manifest),
                 SEG_DIR => Some(Kind::Segment),
-                COPY_DIR => Some(Kind::Copy),
                 PAGE_DIR => Some(Kind::Page),
                 PACK_DIR => Some(Kind::Pack),
+                CPACK_DIR => Some(Kind::CompactedPack),
                 "pins" => Some(Kind::Pin),
                 "state" => Some(Kind::State),
                 _ => None,
@@ -460,11 +461,15 @@ mod tests {
                     (k.seg_root(), Kind::Segment),
                     (k.seg_dir(1), Kind::Segment),
                     (k.segment(1, 2), Kind::Segment),
-                    (k.copy_root(), Kind::Copy),
-                    (k.copy_dir(1), Kind::Copy),
-                    (k.copy(1, 2, 3, 4), Kind::Copy),
                     (format!("{}/{PAGE_DIR}/00000001/1-2", k.base()), Kind::Page),
+                    (k.pack_root(), Kind::Pack),
                     (format!("{}/{PACK_DIR}/00000001/1-2", k.base()), Kind::Pack),
+                    (k.cpack_root(), Kind::CompactedPack),
+                    (k.cpack_dir(1), Kind::CompactedPack),
+                    (
+                        format!("{}/{CPACK_DIR}/00000001/1-2", k.base()),
+                        Kind::CompactedPack,
+                    ),
                     (k.pins_dir(), Kind::Pin),
                     (k.pin("node").unwrap(), Kind::Pin),
                     (k.pin("vol").unwrap(), Kind::Pin),

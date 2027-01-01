@@ -26,18 +26,20 @@ use churnfs_core::volume::{
     tree, RootState, SinkError, VolumeCommit, VolumeMeta, VolumeSink, VolumeState,
 };
 
-use crate::bucket::{CreateError, ETag};
+use crate::bucket::ETag;
 use crate::caslog::EntryTag;
-use crate::gc::{self, Candidate, GcPolicy, Step};
+use crate::gc::{self, GcPolicy, Step};
 use crate::keys::VolumeKeys;
 use crate::liveness::Confirmed;
 use crate::manifest::{CommitError, Manifest, ManifestLog, OldEpoch, Roots, TreeRoot};
 use crate::segment::{segment_bytes, NewPage, PackPlan, SegmentDevice, TableView};
 use crate::segtable::{
     self, Change, Entry, Live, Location, Object, ObjectName, PackEntry, Page, TableError,
-    TableRoot, LIST_HARD, LIST_SOFT, MERGE_BYTES, RETIRED_PER_PAGE,
+    LIST_HARD, LIST_SOFT, MERGE_BYTES, RETIRED_PER_PAGE,
 };
 use crate::Bucket;
+
+mod compact;
 
 /// Highest block number + 1 a segment device accepts. Block numbers
 /// are never reused, so this only has to keep byte offsets in range.
@@ -329,7 +331,6 @@ pub struct ObjectVolume {
     dev: Arc<SegmentDevice>,
     bucket: Arc<dyn Bucket>,
     keys: VolumeKeys,
-    root: String,
     vol: String,
     /// The last manifest this node committed, or (before generation 1
     /// exists) the genesis template. Locked only to read or set it, never
@@ -402,25 +403,6 @@ pub(crate) fn once_a_minute(noted: &mut Option<Instant>) -> bool {
     due
 }
 
-/// A compacted copy of a segment, uploaded, not yet committed.
-#[derive(Debug, Clone)]
-struct Compaction {
-    segno: u64,
-    /// Where the table has the segment now (a commit replaces it by the
-    /// copy).
-    old: Location,
-    name: ObjectName,
-    /// The blocks that the copy holds.
-    holds: Live,
-}
-
-impl Compaction {
-    fn object(&self) -> Object {
-        let (segno, name) = (self.segno, self.name);
-        Object::Copy { segno, name }
-    }
-}
-
 /// How far the search for the uploads of an earlier epoch has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Search {
@@ -483,30 +465,19 @@ struct GcState {
     last_commit: Mutex<Stamp>,
     /// The lowest live reader pin as last read (None: no pins).
     min_pin: Mutex<Option<u64>>,
-    /// The generation a running compaction walks: GC keeps what it
+    /// The generation that a running compaction reads: GC keeps what it
     /// needs, like a reader pin.
     self_pin: Mutex<Option<u64>>,
-    /// Compacted copies uploaded and waiting for the next commit.
-    compactions: Mutex<Vec<Compaction>>,
-    /// Objects that may exist and that no commit names or will name:
-    /// copies of this epoch that were given up, and unknown copies of
-    /// earlier ones. The next commit retires them. A copy is never both here
-    /// and in `compactions`.
+    /// Objects that may exist and that no commit names or will name: packs of
+    /// the compaction that were given up, and unknown ones of earlier epochs.
+    /// The next commit retires them. A pack is never both here and in the
+    /// queue of `compact`.
     to_retire: Mutex<Vec<Object>>,
-    /// Copies named so far, for a new name each time.
-    copies: AtomicU32,
-    /// Table pages named so far, likewise.
+    /// Table pages named so far, for a new name each time.
     pages: AtomicU32,
     /// When a committed merge of the segment table was planned.
     last_merge: Mutex<Instant>,
-    /// Where the next compaction starts to look.
-    sparse_from: Mutex<u64>,
-    /// The last generation that had nothing to compact.
-    nothing_to_compact: Mutex<Option<u64>>,
-    /// Held by a running compaction: the GC thread and post-commit
-    /// housekeeping must not compact at once (they would share
-    /// `self_pin` and queue the same copy twice).
-    compacting: Mutex<()>,
+    compact: compact::State,
     /// For the metrics, like all below. Commits in the log, and attempts
     /// that failed at the manifest.
     commits: AtomicU64,
@@ -543,14 +514,10 @@ impl GcState {
             last_commit: Mutex::new(since),
             min_pin: Mutex::new(None),
             self_pin: Mutex::new(None),
-            compactions: Mutex::new(Vec::new()),
             to_retire: Mutex::new(Vec::new()),
-            copies: AtomicU32::new(0),
             pages: AtomicU32::new(0),
             last_merge: Mutex::new(now),
-            sparse_from: Mutex::new(0),
-            nothing_to_compact: Mutex::new(None),
-            compacting: Mutex::new(()),
+            compact: compact::State::new(),
             commits: AtomicU64::new(0),
             commit_errors: AtomicU64::new(0),
             runs: AtomicU64::new(0),
@@ -646,7 +613,6 @@ impl ObjectVolume {
             dev,
             bucket,
             keys: keys_for(root, vol)?,
-            root: root.to_string(),
             vol: vol.to_string(),
             last: Mutex::new(last),
             created: Mutex::new(created),
@@ -880,7 +846,7 @@ impl ObjectVolume {
 
     pub fn set_gc_policy(&self, policy: GcPolicy) {
         *self.gc.policy.lock().unwrap() = policy;
-        *self.gc.nothing_to_compact.lock().unwrap() = None;
+        self.gc.compact.look_again();
     }
 
     /// Wait for the background work started so far, and for what that starts.
@@ -888,7 +854,10 @@ impl ObjectVolume {
         loop {
             let workers = std::mem::take(&mut *self.gc.workers.lock().unwrap());
             if workers.is_empty() {
-                return;
+                if self.gc.compact.at_rest() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
             for w in workers {
                 let _ = w.join();
@@ -1167,25 +1136,18 @@ impl ObjectVolume {
             }
             gc::delete_or_fail(self.bucket.as_ref(), &lost, &self.gc.single_deletes)?;
             n += lost.len() as u64;
-            let dir = keys.copy_dir(old.epoch);
-            // Sorts before every copy of that generation.
+            let dir = keys.cpack_dir(old.epoch);
+            // Sorts before every pack of that generation.
             let after = format!("{dir}/{:016x}", old.copy_from);
             for k in self.bucket.list_after(&dir, Some(&after))? {
-                let Some(c) = keys.parse_copy(&k).filter(|c| c.epoch == old.epoch) else {
+                let name = keys.parse_pack(&k);
+                let Some(name) = name.filter(|n| n.epoch as u64 == old.epoch) else {
                     continue;
                 };
-                let name = ObjectName {
-                    epoch: c.epoch as u32,
-                    gen: c.gen,
-                    n: c.n,
-                };
-                if place(c.segno)? != Some(Location::Copy(name)) {
+                if !self.is_pack_in_use(table, &name)? {
                     // Perhaps it was committed and replaced since, and a
                     // reader still needs it.
-                    let what = Object::Copy {
-                        segno: c.segno,
-                        name,
-                    };
+                    let what = Object::Pack(name);
                     let mut queue = self.gc.to_retire.lock().unwrap();
                     if !queue.contains(&what) {
                         queue.push(what);
@@ -1230,173 +1192,13 @@ impl ObjectVolume {
     }
 
     /// The pin GC must honour: the lowest reader pin, or the generation a
-    /// running compaction walks.
+    /// running compaction reads.
     fn effective_pin(&self, readers: Option<u64>) -> Option<u64> {
         let own = *self.gc.self_pin.lock().unwrap();
         match (readers, own) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
-    }
-
-    /// Compact sparse segments (plan step 2c): rewrite each segment with
-    /// at most `compact_live_percent`% live blocks as a compacted copy
-    /// holding only the blocks reachable at the last committed
-    /// generation, and queue it for the next commit, which points the
-    /// segment table at it and retires the old object.
-    /// Block numbers, trees and snapshots do not change. Returns how many
-    /// copies were queued.
-    pub fn compact(&self) -> Result<usize, FsError> {
-        let Ok(_running) = self.gc.compacting.try_lock() else {
-            return Ok(0);
-        };
-        if !*self.created.lock().unwrap() {
-            return Ok(0);
-        }
-        // First the pin, then the head: a commit that did not see the pin
-        // then ended before the walk, or it follows the generation walked.
-        let (head, _pin) = loop {
-            let gen = self.head().manifest.generation;
-            let pin = SelfPin::new(&self.gc, gen);
-            compact_hook();
-            let head = self.head();
-            if head.manifest.generation == gen {
-                break (head, pin);
-            }
-        };
-        let m = &head.manifest;
-        if *self.gc.nothing_to_compact.lock().unwrap() == Some(m.generation) {
-            return Ok(0);
-        }
-        let (candidates, complete) = self.choose_segments(m)?;
-        let n = if candidates.is_empty() {
-            0
-        } else {
-            self.compact_at(m, &candidates)?
-        };
-        if n == 0 && complete {
-            *self.gc.nothing_to_compact.lock().unwrap() = Some(m.generation);
-        }
-        Ok(n)
-    }
-
-    /// The segments of `m` to compact in this pass, and whether all were
-    /// looked at.
-    fn choose_segments(&self, m: &Manifest) -> Result<(Vec<Candidate>, bool), FsError> {
-        let policy = self.gc_policy();
-        let mut from = self.gc.sparse_from.lock().unwrap();
-        let (mut chosen, more) = gc::compaction_candidates(m, self.dev.as_ref(), &policy, *from)
-            .map_err(|e| io_err(e.into()))?;
-        {
-            let queued = self.gc.compactions.lock().unwrap();
-            chosen.retain(|c| queued.iter().all(|q| q.segno != c.segno));
-        }
-        let all = *from == 0 && more.is_none();
-        if chosen.len() > policy.compact_batch {
-            // The others have their turn in the next pass.
-            chosen.truncate(policy.compact_batch);
-        } else {
-            *from = more.unwrap_or(0);
-        }
-        Ok((chosen, all))
-    }
-
-    /// Compact as if generation `gen` were the last committed one: the
-    /// view a compaction has when a commit lands while it runs (tests).
-    #[doc(hidden)]
-    pub fn compact_as_of(&self, gen: u64) -> Result<usize, FsError> {
-        let _running = self.gc.compacting.lock().unwrap();
-        let m = self
-            .log
-            .get(gen)
-            .map_err(io_err)?
-            .ok_or(FsError::NotFound)?;
-        let _pin = SelfPin::new(&self.gc, gen);
-        let (candidates, _) = self.choose_segments(&m)?;
-        self.compact_at(&m, &candidates)
-    }
-
-    /// Call with `m` pinned, see [`SelfPin`].
-    fn compact_at(&self, m: &Manifest, candidates: &[Candidate]) -> Result<usize, FsError> {
-        let (fs, _) = open_volume_read_only(
-            Arc::clone(&self.bucket),
-            &self.root,
-            &self.vol,
-            Some(m.generation),
-        )?;
-        let reachable = fs.reachable_block_set()?;
-        drop(fs);
-        let deferred = |b: u64| {
-            m.deferred_free.iter().any(|q| {
-                let next = q.partition_point(|r| r.end <= b);
-                q.get(next).is_some_and(|r| r.contains(&b))
-            })
-        };
-        let sb = m.segment_blocks as u64;
-        let mut n = 0;
-        for &Candidate { segno, entry } in candidates {
-            let epoch = match entry.at {
-                Location::Own { epoch } => Some(epoch as u64),
-                Location::Copy(_) => None,
-                // No candidate: its object holds others too.
-                Location::Pack { .. } => continue,
-            };
-            let key = self.keys.location(segno, &entry.at);
-            let Some(raw) = self.bucket.get(&key).map_err(io_err)? else {
-                continue;
-            };
-            let payload = crate::segment::decode_any(&raw, segno, epoch).map_err(io_err)?;
-            let high = (payload.len() / churnfs_core::BLOCK_SIZE) as u64;
-            let present: Vec<u32> = (0..high)
-                .filter(|i| {
-                    let b = segno * sb + i;
-                    reachable.contains(&b) || deferred(b)
-                })
-                .map(|i| i as u32)
-                .collect();
-            let mut holds = Live::none();
-            present
-                .iter()
-                .for_each(|&i| holds.set(i as u16, i as u16 + 1));
-            // The walk and the table must agree on every block. If they do
-            // not, that is for fsck to report: leave the segment alone.
-            if holds != entry.live {
-                continue;
-            }
-            let obj = crate::segment::encode_sparse(segno, m.epoch, &payload, &present);
-            let copy = Compaction {
-                segno,
-                old: entry.at,
-                name: ObjectName {
-                    epoch: m.epoch as u32,
-                    gen: m.generation,
-                    n: self.gc.copies.fetch_add(1, Ordering::Relaxed),
-                },
-                holds,
-            };
-            let key = self.keys.object(&copy.object());
-            // Every way out of here leaves the copy in `compactions` or in
-            // `to_retire` if the object may exist and is ours.
-            let created = match self.bucket.put_create(&key, obj.clone()) {
-                Err(CreateError::Exists) => match self.bucket.get(&key) {
-                    // A repeated request of our own, whose reply was lost.
-                    Ok(Some(found)) if found == obj => Ok(()),
-                    // Another process with this node ID and epoch wrote it.
-                    // At most one of the two can commit; leave it alone.
-                    Ok(_) => continue,
-                    Err(e) => Err(e),
-                },
-                Err(CreateError::Io(e)) => Err(e),
-                Ok(()) => Ok(()),
-            };
-            if let Err(e) = created {
-                self.gc.to_retire.lock().unwrap().push(copy.object());
-                return Err(io_err(e));
-            }
-            self.gc.compactions.lock().unwrap().push(copy);
-            n += 1;
-        }
-        Ok(n)
     }
 
     /// Trim manifests the policy no longer keeps. Returns how many.
@@ -1429,7 +1231,7 @@ impl ObjectVolume {
 
     /// One housekeeping pass. Each step looks first, without a request,
     /// whether it has anything to do. What fails is tried in the next pass.
-    fn housekeep(&self) {
+    fn housekeep(self: &Arc<Self>) {
         // The next owner does it. What this one uploaded now, nobody would
         // look for after the settling time.
         if self.is_fenced() || self.handed_off() {
@@ -1448,9 +1250,7 @@ impl ObjectVolume {
         if let Err(e) = self.look_at_pins() {
             failed(Step::Pins, &e);
         }
-        if let Err(e) = self.compact() {
-            failed(Step::Compact, &e);
-        }
+        self.compact_after_failure();
     }
 
     /// Is the last housekeeping pass `interval` ago? Then one starts now.
@@ -1513,7 +1313,7 @@ impl ObjectVolume {
         let generation = next.generation;
 
         // In this order: a search queues what it found before it is noted as
-        // done, and a compaction queues its copies before it drops its pin.
+        // done, and a compaction queues its pack before it drops its pin.
         // So one or the other shows them.
         {
             let done = self.gc.searches.lock().unwrap();
@@ -1524,18 +1324,11 @@ impl ObjectVolume {
             }
         }
         let walking = *self.gc.self_pin.lock().unwrap();
-        // A copy of a lower generation is in this manifest: a compaction
-        // that begins later walks `last` or a newer generation.
-        next.copy_from = last.generation.min(walking.unwrap_or(u64::MAX));
         let to_retire = self.gc.to_retire.lock().unwrap().clone();
-        let compactions = self.gc.compactions.lock().unwrap().clone();
+        let waiting = self.gc.compact.queue.lock().unwrap().clone();
 
         let table = Arc::make_mut(&mut next.table);
-        for c in &compactions {
-            if !self.move_segment(table, c)? {
-                table.retire(c.object(), generation, now)?;
-            }
-        }
+        let compactions = self.take_packs(table, &waiting, (generation, now))?;
         for what in &to_retire {
             table.retire(*what, generation, now)?;
         }
@@ -1612,6 +1405,12 @@ impl ObjectVolume {
                 pages.push(NewPage { name, raw, page });
             }
         }
+        // A pack of a lower generation is in this manifest: a compaction that
+        // begins later reads `last` or a newer generation, and those that
+        // have to wait for another commit are counted.
+        let oldest = self.gc.compact.oldest_waiting(&compactions);
+        let oldest = oldest.into_iter().chain(walking).min();
+        next.copy_from = last.generation.min(oldest.unwrap_or(u64::MAX));
         // Another plan for this generation, if this one is given up, must
         // not use the names again.
         self.gc
@@ -1625,37 +1424,12 @@ impl ObjectVolume {
             pages,
             used: Used {
                 to_retire: to_retire.into_iter().collect(),
-                compactions: compactions.iter().map(|c| c.name).collect(),
+                compactions,
                 dead,
                 dead_packs,
                 merged: merges,
             },
         })
-    }
-
-    /// Let `table` have the segment in the copy `c`, unless it died or moved
-    /// since the copy was made.
-    fn move_segment(&self, table: &mut TableRoot, c: &Compaction) -> io::Result<bool> {
-        let Some(e) = table.get(self.dev.as_ref(), c.segno)? else {
-            return Ok(false);
-        };
-        // Blocks only die, so the copy holds all that are live.
-        let held = e.live.words().iter().zip(c.holds.words());
-        let complete = held.into_iter().all(|(live, holds)| live & !holds == 0);
-        if e.at != c.old || e.live.is_none() || !complete {
-            return Ok(false);
-        }
-        let to = Change::Move {
-            segno: c.segno,
-            at: Location::Copy(c.name),
-            held: c.holds.count(),
-        };
-        match table.record(to) {
-            Ok(()) => Ok(true),
-            // Another change of it waits.
-            Err(TableError::Conflict(_)) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
     }
 }
 
@@ -1702,7 +1476,7 @@ impl VolumeSink for Sink {
         let head = me.head();
         let table = &head.manifest.table;
         if deferred_pending
-            || !gc.compactions.lock().unwrap().is_empty()
+            || !gc.compact.queue.lock().unwrap().is_empty()
             || !gc.to_retire.lock().unwrap().is_empty()
             || (table.load() > 0 && gc.merge_is_due(&policy))
         {
@@ -1825,7 +1599,7 @@ impl Sink {
             me.gc.known.lock().unwrap().push((gen, Instant::now()));
             let (gc, used) = (&me.gc, &p.used);
             (gc.to_retire.lock().unwrap()).retain(|o| !used.to_retire.contains(o));
-            (gc.compactions.lock().unwrap()).retain(|c| !used.compactions.contains(&c.name));
+            (gc.compact.queue.lock().unwrap()).retain(|c| !used.compactions.contains(&c.name));
             {
                 let mut done = gc.dead_done.lock().unwrap();
                 used.dead.iter().for_each(|segno| {
@@ -1839,8 +1613,13 @@ impl Sink {
             if used.merged {
                 *gc.last_merge.lock().unwrap() = p.since.at;
             }
+            let freed: u64 = c.delta.freed.iter().map(|r| r.end - r.start).sum();
+            let written: u64 = c.delta.added.iter().map(|a| a.held as u64).sum();
+            let bytes = churnfs_core::BLOCK_SIZE as u64;
+            gc.compact.committed(freed * bytes, written * bytes);
         }
         me.start_collector();
+        me.compact_if_due();
         me.maybe_housekeep();
         Ok(())
     }
@@ -1858,16 +1637,11 @@ fn random_uuid() -> io::Result<[u8; 16]> {
     Ok(uuid)
 }
 
-/// The epochs under which the volume has segments, packs, copies or table
+/// The epochs under which the volume has segments, packs or table
 /// pages (of a create that crashed before its manifest).
 fn upload_epochs(bucket: &dyn Bucket, keys: &VolumeKeys) -> io::Result<BTreeSet<u64>> {
     let mut epochs = BTreeSet::new();
-    for dir in [
-        keys.seg_root(),
-        keys.copy_root(),
-        keys.page_root(),
-        keys.pack_root(),
-    ] {
+    for dir in keys.data_dirs() {
         for key in bucket.list_after(&dir, None)? {
             let epoch = key[dir.len() + 1..].split('/').next();
             epochs.extend(epoch.and_then(|e| u64::from_str_radix(e, 16).ok()));
@@ -2135,8 +1909,8 @@ mod tests {
     use super::*;
     use crate::segment::PackPart;
     use crate::segtable::testing::{at_epoch, merge, table, NoPages};
-    use crate::segtable::{PageRef, PageSource};
-    use crate::{BucketOp, FaultBucket, MemObjectStore};
+    use crate::segtable::{PageRef, PageSource, TableRoot};
+    use crate::{BucketOp, CreateError, FaultBucket, MemObjectStore};
     use churnfs_core::engine::ROOT_INO;
     use churnfs_core::space::{AddedSegment, SpaceDelta, SpaceTotals};
     use std::cell::RefCell;
@@ -2533,25 +2307,162 @@ mod tests {
         }
     }
 
-    /// Such a commit is refused each time, and nothing is lost by it: not
-    /// even the copies of a compaction that wait for the next one.
+    /// A pack of the compaction of generation `gen`, with one block of each of
+    /// these segments. It is not stored.
+    fn compacted(gen: u64, n: u32, parts: &[(u64, Location)]) -> Arc<compact::Compaction> {
+        let n = ObjectName::COMPACTION + n;
+        let parts: Vec<_> = (parts.iter().zip(0..))
+            .map(|(&(segno, old), i)| compact::Part {
+                segno,
+                old,
+                holds: Live::first(512),
+                offset: i * 4200,
+                len: 4200,
+            })
+            .collect();
+        Arc::new(compact::Compaction {
+            name: ObjectName { epoch: 1, gen, n },
+            len: parts.len() as u64 * 4200,
+            parts,
+        })
+    }
+
+    /// A pack that finds no room in the list of changes waits for another
+    /// commit. Its pin is gone, so the manifest itself has to say from which
+    /// generation on packs are not accounted for.
     #[test]
-    fn a_refused_commit_forgets_no_copy() {
+    fn a_pack_that_has_to_wait_is_searched_for() {
+        const SEGMENTS: u64 = 114;
+        const PIECES: u64 = 28_660;
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let (fs, v) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
+        v.wait_gc();
+        drop(fs);
+        let at = at_epoch(1);
+        let all: Vec<_> = (0..SEGMENTS).map(|segno| (segno, at, 512, 512)).collect();
+        let mut m = v.last_manifest();
+        let merged = merge(&table(512, &all), &NoPages, 1, 3);
+        for (name, raw) in &merged.pages {
+            store.put_create(&v.keys.page(name), raw.clone()).unwrap();
+        }
+        (m.generation, m.table) = (9, Arc::new(merged.root));
+        m.next_block = SEGMENTS * 512;
+        m.blocks_in_use = m.next_block;
+        v.dev.set_table(TableView::of(&m));
+        *v.last.lock().unwrap() = Head::new(m.clone(), None);
+
+        let state = state_from_manifest(&m).unwrap();
+        let (mut meta, mut totals) = (state.meta, state.space.totals());
+        meta.generation += 1;
+        totals.in_use -= PIECES;
+        // Every other block of all but the last two segments.
+        let freed = (0..PIECES).map(|i| i * 2..i * 2 + 1).collect();
+        let delta = SpaceDelta {
+            added: Vec::new(),
+            freed,
+        };
+        let c = VolumeCommit {
+            meta,
+            totals,
+            delta,
+        };
+        let packs = [
+            compacted(8, 0, &[(112, at)]),
+            compacted(6, 1, &[(113, at)]),
+            compacted(7, 2, &[(113, at_epoch(5))]),
+        ];
+        *v.gc.compact.queue.lock().unwrap() = packs.to_vec();
+        let p = v.plan(&c).unwrap();
+        // The second does not fit, and the third waits its turn.
+        assert_eq!(p.used.compactions, HashSet::from([packs[0].name]));
+        assert_eq!(p.manifest.copy_from, 6);
+        assert_eq!(v.gc.compact.oldest_waiting(&HashSet::new()), Some(6));
+
+        // With room all go, and the last one is of no use. Neither is one
+        // that lacks a live block.
+        let mut short = Arc::into_inner(compacted(8, 3, &[(111, at)])).unwrap();
+        short.parts[0].holds = Live::first(511);
+        let packs = [&packs[..], &[Arc::new(short)]].concat();
+        *v.gc.compact.queue.lock().unwrap() = packs.clone();
+        let none = VolumeCommit {
+            delta: SpaceDelta::default(),
+            totals: state.space.totals(),
+            ..c
+        };
+        let p = v.plan(&none).unwrap();
+        assert_eq!(p.used.compactions, packs.iter().map(|p| p.name).collect());
+        assert_eq!(p.manifest.copy_from, 9);
+        let table = &p.manifest.table;
+        let retired: Vec<_> = table.tail_records().map(|(_, r)| r.what).collect();
+        assert_eq!(retired, [2, 3].map(|i| Object::Pack(packs[i].name)));
+        for (i, segno) in [(0, 112), (1, 113)] {
+            let at = table.locate(v.dev.as_ref(), segno).unwrap().unwrap();
+            assert!(matches!(at, Location::Pack { name, .. } if name == packs[i].name));
+        }
+    }
+
+    /// Sparse segments for which there is no credit stay, and the volume does
+    /// not look for them again and again. Changes earn the credit for them.
+    #[test]
+    fn without_credit_a_volume_rests() {
+        let store = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
+        let (mut fs, v) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
+        v.wait_gc();
+        v.set_gc_policy(GcPolicy {
+            orphan_scan_interval: HOUR,
+            compact_live_percent: 50,
+            compact_after: 0,
+            ..GcPolicy::eager()
+        });
+        let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        v.gc.compact.set_credit(0);
+        fs.write(ino, 0, &[1; 100 * 4096]).unwrap();
+        fs.commit().unwrap();
+        v.wait_gc();
+        for i in 0..8 {
+            if i == 1 {
+                fs.write(ino, 0, &[2; 70 * 4096]).unwrap();
+            }
+            v.gc.compact.set_credit(0);
+            fs.mark_txg_dirty();
+            fs.commit().unwrap();
+            v.gc.compact.set_credit(0);
+            v.wait_gc();
+        }
+        let sums = v.last_manifest().table.segment_sums();
+        assert!(sums.sparsest.is_some_and(|s| s <= 500), "{sums:?}");
+        let gets = || store.calls(BucketOp::Get) + store.calls(BucketOp::GetRange);
+        let before = gets();
+        for _ in 0..50 {
+            fs.commit().unwrap();
+            v.compact_if_due();
+            v.housekeep();
+            v.wait_gc();
+        }
+        assert_eq!(gets(), before);
+        assert_eq!(v.compact().unwrap(), 0);
+
+        v.gc.compact.set_credit(1 << 20);
+        for i in 0..4 {
+            change(&mut fs, i).unwrap();
+            v.wait_gc();
+        }
+        let table = v.last_manifest().table;
+        assert!(table.pack_sums().entries > 0, "nothing was compacted");
+        fs.check().unwrap();
+    }
+
+    /// Such a commit is refused each time, and nothing is lost by it: not
+    /// even the packs of a compaction that wait for the next one.
+    #[test]
+    fn a_refused_commit_forgets_no_pack() {
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
         let (mut fs, v) = create_volume(store, "r", "v", "n", 1 << 20).unwrap();
         change(&mut fs, 0).unwrap();
-        let copy = Compaction {
-            segno: 0,
-            // Not where the segment is, so the copy is of no use.
-            old: at_epoch(9),
-            name: ObjectName {
-                epoch: 1,
-                gen: 2,
-                n: 0,
-            },
-            holds: Live::first(1),
-        };
-        v.gc.compactions.lock().unwrap().push(copy.clone());
+        // Not where the segment is, so the pack is of no use.
+        let pack = compacted(2, 0, &[(0, at_epoch(9))]);
+        let waiting = || v.gc.compact.queue.lock().unwrap().len();
+        v.gc.compact.queue.lock().unwrap().push(pack.clone());
         fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
         let p = fs.prepare_sync().unwrap().unwrap();
         let mut c = p.volume_commit().unwrap().clone();
@@ -2560,7 +2471,7 @@ mod tests {
         for _ in 0..2 {
             let r = Sink(Arc::clone(&v)).commit(&c);
             assert!(matches!(r, Err(SinkError::Io(_))), "{r:?}");
-            assert_eq!(v.gc.compactions.lock().unwrap().len(), 1);
+            assert_eq!(waiting(), 1);
             assert!(v.gc.to_retire.lock().unwrap().is_empty());
         }
         assert_eq!(v.last_manifest(), before);
@@ -2568,10 +2479,10 @@ mod tests {
         fs.write_sync(&p).unwrap();
         assert!(fs.finish_sync(p).unwrap());
         assert_eq!(v.last_manifest().generation, before.generation + 1);
-        assert!(v.gc.compactions.lock().unwrap().is_empty());
+        assert_eq!(waiting(), 0);
         let m = v.last_manifest();
         let mut retired = m.table.tail_records().map(|(_, r)| r.what);
-        assert_eq!(retired.next(), Some(copy.object()));
+        assert_eq!(retired.next(), Some(Object::Pack(pack.name)));
     }
 
     /// The last manifest of `v` with generation `gen` and table `t`.
@@ -2639,7 +2550,7 @@ mod tests {
         *v.gc.self_pin.lock().unwrap() = Some(5);
         crate::pins::write_pin(store.as_ref(), &v.keys, "reader", 6, HOUR).unwrap();
         v.collect();
-        assert_eq!(left(), all, "a compaction that walks generation 5");
+        assert_eq!(left(), all, "a compaction that reads generation 5");
         *v.gc.self_pin.lock().unwrap() = None;
         v.collect();
         assert_eq!((left(), waiting()), ([false, false, true, true], Some(7)));
@@ -3005,9 +2916,9 @@ mod tests {
     }
 
     /// A commit that lands when a compaction has set its pin and not yet
-    /// looked at the head: the compaction walks what it has pinned.
+    /// looked at the head: the compaction goes by what it has pinned.
     #[test]
-    fn a_compaction_walks_the_generation_it_pinned() {
+    fn a_compaction_reads_the_generation_it_pinned() {
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
         let (mut fs, v) = create_volume(store, "r", "v", "n", 1 << 20).unwrap();
         v.set_gc_policy(GcPolicy {
@@ -3046,14 +2957,14 @@ mod tests {
         assert!(v.compact().unwrap() > 0);
         assert_eq!(*seen.borrow(), [before, before + 1]);
         assert_eq!(*v.gc.self_pin.lock().unwrap(), None);
-        for c in v.gc.compactions.lock().unwrap().iter() {
+        for c in v.gc.compact.queue.lock().unwrap().iter() {
             assert_eq!(c.name.gen, before + 1);
         }
         fs.borrow_mut().commit().unwrap();
         let m = v.last_manifest();
         let mut places = (0..m.next_block / 512)
             .filter_map(|segno| m.table.locate(v.dev.as_ref(), segno).unwrap());
-        assert!(places.any(|at| matches!(at, Location::Copy(_))));
+        assert!(places.any(|at| matches!(at, Location::Pack { name, .. } if name.of_compaction())));
         assert_eq!(m.copy_from, before + 1);
         fs.borrow().check().unwrap();
     }

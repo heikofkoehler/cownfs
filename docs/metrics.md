@@ -22,11 +22,12 @@ zero with the process, those of a volume when the node takes the volume over.
   reads of other sessions, which never repeats a request; `data` is everything else.
 - `op`: `put_create`, `put`, `put_if_match`, `get`, `get_range`, `head`,
   `list`, `delete`, `delete_many`.
-- `kind`: what the key names: `manifest`, `segment`, `copy`, `page`, `pack`,
-  `pin`, `state`, `heartbeat`, `members`, `namespace`, `control`, `other`.
+- `kind`: what the key names: `manifest`, `segment`, `page`, `pack`,
+  `compacted_pack`, `pin`, `state`, `heartbeat`, `members`, `namespace`, `control`, `other`.
   `heartbeat` is a [session or a claim](storage-layout.md#sessions-and-claims).
   `page` is the [segment table](storage-layout.md#the-segment-table), and `pack` an
   object with [several short segments](storage-layout.md#segments).
+  `compacted_pack` is one that the [compaction](garbage-collection.md#compaction) made.
 - `result`: `refused` is a conditional write that found another object. That is
   a normal answer. A read of a missing object is `ok`.
 - `direction`: `up` is object content sent, also by calls that were refused or
@@ -113,7 +114,7 @@ writes its session once per round:
 
 ```promql
 sum by (instance) (
-  increase(churnfs_s3_calls_total{kind!~"manifest|segment|copy|page|pack"}[10m])
+  increase(churnfs_s3_calls_total{kind!~"manifest|segment|page|pack|compacted_pack"}[10m])
   or increase(churnfs_s3_calls_total{kind="manifest",op!="put_create"}[10m]) )
 / sum by (instance) (
   increase(churnfs_s3_calls_total{kind="heartbeat",op=~"put|put_if_match",result="ok"}[10m]) )

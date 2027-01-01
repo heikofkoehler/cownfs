@@ -585,13 +585,14 @@ Let S be a snapshot of P with boundary `B0`.
 ### Compaction
 
 P may compact a segment that branches read. The blocks of S are live in P, so
-they are in the new copy, at the same numbers. Only the object's key changes.
+they are in the new pack, at the same numbers. Only the place of the segment changes.
 
 - The branch does not store keys of inherited segments. It looks them up in the
   segment table of P's newest manifest and remembers them.
 - P keeps a replaced object for the usual delay. If the branch later gets "not
   found", it reads P's newest manifest again and retries. If the segment is still
   missing, that is an **error that names the object**, never zeros.
+- A branch compacts only its own segments: its search starts at its first own number.
 - This works with the paged table and the packs of items 3.16-3.18 and 5.4-5.5:
   the lookup reads one page of P's table. A pack stays while one of its segments
   is live.
