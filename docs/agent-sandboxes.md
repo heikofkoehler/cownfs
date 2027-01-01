@@ -123,7 +123,7 @@ as it cannot reach the NFS port (see [Mounting](#mounting)).
 **Planned (items 3.33 to 3.39).** By default fsync returns when the change is in a log on
 the disk of the server. About a second later it is in the bucket. So:
 
-- A server that crashes and starts again on its disk loses nothing.
+- A server that crashes and is back on its disk within about 15 seconds loses nothing.
 - If another node takes over, a busy workspace goes back to where it was a second or two
   before. Files of those seconds are gone, although fsync had succeeded. Return to the
   last checkpoint, or start the sandbox again: a process that runs on does not learn that

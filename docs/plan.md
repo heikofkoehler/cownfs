@@ -372,7 +372,7 @@ the volumes switched off where there are more than 4,000.
 | No request at rest. After a takeover from a broken session at most 8 per volume, spread over an hour, plus the deletes; after a clean end none, unless garbage is due | 14 to 25 per volume in the first half hour | 4.19 |
 | No step of a request or of a round takes longer with 250,000 volumes than with 1 | 105 ms for each change that starts at the root; the beat grows to 8 MB and must be sent every 2 s | 4.13, 4.16 |
 | `/metrics` has the same size with any number of volumes | 370 MB | 4.21 |
-| A clean stop sends requests only for volumes with unsaved data | so already, but it starts a thread for each volume, and one failed commit makes it look like a crash for all | 4.21, V2.1 |
+| A clean stop sends requests only for volumes with unsaved data or with the mark of the local log (changed in the last minute). 10,000 of them take under 30 s at 80 ms per request (estimate) | so already, but it starts a thread for each volume, and one failed commit makes it look like a crash for all | 4.21, V2.1 |
 | One million open files, 500 bytes each; 10,000 connections, 100 KB each | 460 bytes; 85 KB, and up to 2 MB after a large request; each OPEN looks at all others | 4.4, 4.20 |
 
 In the PR checks: 10,000 volumes on the in-memory store, counted threads, requests
@@ -383,7 +383,8 @@ in 5.22 and 250,000 in V6.2, there with a server limited to 10 GiB and a budget 
 ### Replies from the local log
 
 Level `local`, items 3.33 to 3.39. The figures and how they were chosen are in the
-[local log design](local-log-design.md#9-to-be-measured); all are estimates until 3.28.
+[local log design](local-log-design.md#9-to-be-measured); all are estimates until 3.28,
+V2.7 and 4.17 measure them.
 
 | Target | In memory | RustFS and Colima |
 |---|---|---|
@@ -464,6 +465,7 @@ All rows run again in 5.22 on the final format.
 - Extended attributes in the trees: when NFS clients can set them. Until then the limit is documented.
 - Delegations: a client that makes many files at level `s3`, or on a slow disk, is too slow. With a write delegation the Linux client need not send a COMMIT when it closes a file. It needs calls from the server to the client.
 - A copy of the local log on a second node before the reply: a user wants both fast replies and no loss at a failover. It costs a network round trip, and the two nodes must agree who may replay.
+- The local log for image files: somebody needs many small files on a single server without a bucket.
 - Opens and locks in the local log, so that a crash and restart needs no grace period: 7.1 shows that the grace period matters after crashes too.
 - A taker that waits longer for an owner with records in its log (an option, off): clusters that lose power as a whole lose too much.
 - A tail that may not be replayed opened as a branch, to look at what was lost: somebody needed the files of a lost tail.

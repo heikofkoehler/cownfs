@@ -1,10 +1,11 @@
 # The local log: fast replies, S3 by choice
 
-Date: 2027-01-01. Status: accepted in principle by the owner on the same day
-([decision 20](plan.md#owner-decisions)). **Nothing of it is built.** Items 3.33 to 3.39
-and V2.9 of the [plan](plan.md) build it; notes for each are in
-[plan-items.md](plan-items.md). "Today" is the code on the branch of item 3.27, read on
-that day. Figures marked *est.* are estimates.
+Date: 2027-01-01. Status: the owner decided the promise on the same day
+([decision 20](plan.md#owner-decisions)): `local` is the default, and the loss at a
+failover is accepted. How it is built is a proposal that was reviewed, not decided.
+**Nothing of it is built.** Items 3.33 to 3.39 and V2.9 of the [plan](plan.md) build it;
+notes for each are in [plan-items.md](plan-items.md). "Today" is the code on the branch of
+item 3.27, read on that day. Figures marked *est.* are estimates.
 
 ## 1. The promise
 
@@ -12,21 +13,23 @@ Each volume has a **level**. `local` is the default, also in a cluster. `s3` is 
 
 - **`local`**: a change is confirmed once it is in a log on the disk of the server. About
   a second later it is in the bucket.
-- **`s3`**: a change is confirmed once it is in the bucket, as since item 3.27.
+- **`s3`**: a change is confirmed once it is in the bucket, as item 3.27 builds it (wave 9).
 
 "Change" means what fsync, a synced write, or a change of a name or attribute has
 confirmed. Unsynced writes are never promised, as with any NFS server.
 
 | What happens | `local` | `s3` |
 |---|---|---|
-| The server process crashes and starts again on its disk | Nothing is lost | Nothing is lost |
-| The machine loses power and comes back before another node has opened the volume | Nothing is lost | Nothing is lost |
+| The process crashes, or the machine loses power, and it is back on its disk before another node has opened the volume | Nothing is lost | Nothing is lost |
 | Another node takes the volume over after a crash | **The last moments are lost**: usually a second or two of work, never more than 10 seconds of it | Nothing is lost |
 | The node is paused or cut off, and another one takes over | The same loss | Nothing is lost |
-| The disk of the server is lost | As for a takeover | Nothing is lost |
-| Clean stop (if the bucket answers), planned move, idle close | Nothing is lost | Nothing is lost |
+| The disk of the server is lost, or the log on it is damaged or an old copy | As for a takeover | Nothing is lost |
+| Clean stop (if the bucket takes the last changes within 30 s), planned move, idle close | Nothing is lost | Nothing is lost |
 | The bucket does not answer | Clients wait after about 10 s (section 5) | Clients wait |
 | The bucket is lost | The volume is lost. The log holds only the last moments | The volume is lost |
+
+In a cluster other nodes may take over after 15 s. A process is back sooner, a machine that
+reboots usually is not. So count a reboot without a clean stop as a takeover.
 
 What is lost is always the end. The volume is then exactly as it was at one earlier
 moment, all files together. A database whose files are all in one volume finds them as
@@ -61,12 +64,14 @@ both.
 **Records.** Every change goes through `Fs::change`. It gets a record: the kind, the
 arguments, and what the first run decided:
 
-- the time it used, in place of the clock;
+- the time it used, in place of the clock. A change reads the clock once (today a SETATTR
+  with a size reads it twice), and replay raises the highest time issued to it;
 - the first change value, and the next one after it;
 - the number of the new inode.
 
 Replay runs the same function with these values instead of new ones, and compares the
-next change value at the end. Permissions, locks and share modes were checked before, and
+next change value at the end. Each record must begin with the change value at which the one
+before it ended. Permissions, locks and share modes were checked before, and
 are not in the record. Opens and locks are not logged: clients reclaim them in the grace
 period, as after any restart.
 
@@ -83,22 +88,24 @@ period, as after any restart.
 5. *A change without a record is a **barrier***. The log only gets a line that says so, and
    replay ends there. Whatever comes after it is confirmed only once a commit with it is
    in the bucket. Snapshots, extended attributes and everything new are barriers until
-   somebody writes a record for them. So a forgotten kind makes the server slower, never
-   wrong.
-6. *If the result differs, stop.* The volume is not served, its records stay, and the log
-   says why. An operator may accept the loss.
+   somebody writes a record for them. An operation that failed but left something
+   changed, such as a write that ran out of space halfway, is one too. So a forgotten kind
+   makes the server slower, never wrong.
+6. *If the result differs, stop.* The volume is not served, its records stay, and the
+   server says why. An operator may accept the loss.
 
 **Data of writes is in the log too**, also of large ones and of unsynced ones. Uploading it
 first would make an fsync as slow as the bucket, and leaving it out would break "the end
 is lost, nothing else". The price is one more local write for each byte. Data that nobody
 waits for is written once a volume has 1 MiB of it, so that a COMMIT finds little left to
-do.
+do. On a slow disk the log can limit large writes, which 3.28 measures. If it does, such
+data can stay in the buffer longer: a commit drops it from there.
 
 **Order.** A record is put into the buffer of its volume under the write lock of the
 filesystem, so the order of records is the order of changes. Each has the next number of
-its volume, `seq`. A reply waits until all records up to the newest one are on the disk.
-So whatever a client saw in the volume before is safe with its own change, as in 3.27.
-There is no order between volumes.
+its volume, `seq`, which never goes back within an epoch. A reply waits until all records
+up to the newest one are on the disk. So whatever a client saw in the volume before is
+safe with its own change, as in 3.27. There is no order between volumes.
 
 The lock is held for the copy into the buffer, never for a write or a sync.
 
@@ -132,34 +139,55 @@ multiple of 4 KiB. In it, records are grouped by volume: uuid, epoch, first `seq
 frame of a segment also says where the last valid frame before it ended. Segments are
 filled with zeros when they are made and used again later, so that a sync need not write
 file sizes or block maps. The segment number in the checksum tells old content from new.
+After a segment or a `tail-…` file was made or renamed, the directory is synced before any
+reply rests on it and before what it replaces is free. A `tail-…` file is synced first.
 
 **Trimming.** In memory there is, for each volume with records that are not in the bucket,
 the oldest segment that it needs. A segment that nobody needs is used again. After a
-commit a note "volume, up to `seq`" goes along with the next frame, without a sync of its
-own. A volume commits about once a second, so segments are free after seconds.
+commit a note "volume, epoch, up to `seq`" goes along with the next frame, without a sync
+of its own. It covers that epoch up to `seq` and all earlier epochs. A takeover manifest
+gets no note, because the replay is not in it. A volume commits about once a second, so
+segments are free after seconds.
 
 **A slow volume does not pin the log.** If the records of one volume are what keeps the
 oldest segment and the log is half full, they are copied into a file of its own, `tail-…`.
 After that the segments are free. An outage of the whole bucket does not get there: then
 all volumes wait (section 5).
 
-**After a restart** the process reads the segments in order. It syncs what it has read, since
-after a crash of the process alone that may only be in the page cache. Then it writes into
-a new segment, never behind a torn frame. Its index has one entry for each volume with
-records that no note covers, not for each open volume.
+**After a restart** the process takes the lock, continues its session (section 4), and only
+then reads the log. Reading 8 GiB can take longer than the 15 s after which others may take
+the volumes. It syncs the segments and then reads them past the page cache (`O_DIRECT`; on
+macOS `F_NOCACHE`). After a crash of the process alone a frame may be in memory only, and
+after a failed sync the system can show a frame that the disk does not have (from memory).
+Then it writes into a new segment, never behind a torn frame.
+
+It reads the log once. The index holds the places of the records that no note covers, so
+each volume reads only its own. Volumes without such records cost nothing.
 
 - *Torn end:* an invalid frame with nothing valid behind it, or where the next segment says
-  that the log ended. Its sync never ended, so it was not confirmed. It is dropped.
-- *Damage:* any other invalid frame, or a missing segment. Confirmed records may be gone.
-  Each volume is replayed up to its first gap; one that needs records behind it is handled
-  as in rule 6.
+  that the log ended. Normally its sync never ended, so it was not confirmed. It is
+  dropped. One case looks the same: the disk lost or damaged a frame that was synced after
+  the last beat. Then up to about 2 s of changes are lost without a report. That takes a
+  disk that breaks its promise and a crash in the same moment.
+- *Damage:* any other invalid frame, or a missing segment.
+- *Old copy:* the log ends before the place up to which it was synced at the last beat of
+  the session (section 4). The machine was set back, or the disk lost synced data. If that
+  beat is gone or names another log, this is assumed.
+
+**A damaged log or an old copy gets a new log ID first.** Confirmed records may be gone,
+and a volume that lacks only its last ones shows no gap. With the new ID, every volume that
+has the mark of the old one counts as one that may have lost changes (section 5), also if
+it is opened a week later. What can be read is still replayed in this run, each volume up
+to its first gap. Once every volume in the index has stored its replay, the segments from
+before the new ID are wiped and the directory is synced. Until then a further start finds
+the damage again and reports it again, which is safe.
 
 **Limits and failures:**
 
 | Case | What happens |
 |---|---|
 | The log reaches `--log-size` (default 8 GiB, at most a tenth of the disk), or the disk is full | Replies wait for the bucket until segments are free |
-| A write or a sync fails | The log is given up until the next start: after a failed sync nobody knows what is on the disk. All volumes with the mark (section 4) commit without it, and replies wait for the bucket. `/healthz` and a metric say so |
+| A write or a sync fails | The log is given up until the next start: after a failed sync nobody knows what is on the disk. All volumes with the mark (section 4) commit without it, and replies wait for the bucket. A metric, `/status` and the text of `/healthz` say so. Its status stays 200: the node serves correctly, only slower, and a restart does not repair a disk |
 | A sync takes longer than 1 s | The volumes that wait commit to the bucket as well |
 
 **Sync.** Linux: `fdatasync`. macOS: `F_FULLFSYNC`, because `fsync` there leaves data in
@@ -173,40 +201,52 @@ refuses a directory for the log on tmpfs, on a network filesystem (`flock` and s
 reliable there) and on the overlay of a container (gone with the container), unless
 `--log-dir-may-vanish` is given. Without a usable directory it starts all the same, and
 serves every volume as `s3`. It says so at the start, in a metric and on the admin port.
-So a missing volume mount makes a container slow, not unsafe.
+
+The check cannot see every directory that vanishes: an anonymous volume of Docker and an
+`emptyDir` of Kubernetes look like a disk. So the server image (5.16, 3.37) gets no default
+directory, and whoever gives `--log-dir` there says that it lasts. An `emptyDir` survives
+a restart of the container; a deleted pod counts as a lost disk.
 
 ## 4. Who may replay
 
-**The mark.** The manifest gets a section `log`: log ID, the epoch since which the volume
-has been using it, `seq`, and the time of the commit. It means: *this log may hold more*.
+**The mark.** The manifest gets a section `log`: log ID, the epoch whose records count,
+`seq`, and the time of the commit. It means: *this log may hold more*.
 A manifest without it is the whole truth.
 
-1. **A change is confirmed by the log only if every manifest that may be the newest has the
-   mark of this log.** So the first change after a rest waits for a commit that sets the
-   mark (about two requests). The ones after it do not.
+1. **A change is confirmed by the log only if every manifest that may be the newest has
+   the mark of this log with the present epoch.** So the first change after a rest waits
+   for a commit that sets the mark (about two requests). The ones after it do not.
 2. After a minute without a change, a commit clears the mark: one more PUT for each time of
    work. While it is under way, changes wait for the commit after it.
 3. A volume at rest, a closed one and one that was only read have no mark. So a crash
    concerns only volumes that changed in the last minute, and everybody can see which.
 
 **The one rule for replay:** a record is replayed if the newest manifest has the mark with
-the ID of this log, the record's epoch is not below the one in the mark, and its `seq` is
-the next one. Every other record is not.
+the ID of this log and the epoch of this record, and its `seq` is the next one. Every other
+record is not. The only exception is the run that found its log damaged or old: it replays
+by the old ID.
 
 - *Another owner:* its takeover manifest has no mark, or its own. The old log never fits
   again, also if the volume comes back later: the mark then has a newer epoch.
 - *A rollback (V3.6):* its commit says that the log is used up to the newest `seq`.
-- *The same owner again:* the takeover manifest keeps the mark as it is, because replay has
-  not been stored yet. A second crash replays the records of both epochs, in the order of
-  `seq`.
+- *The same owner again:* the takeover manifest has a new epoch but keeps the mark as it is,
+  because the replay has not been stored yet. The first commit after the replay sets the
+  mark to the new epoch, and until it is stored the log confirms nothing (point 1). So a
+  second crash replays the same records again, and what two processes wrote is never mixed.
+  Without this, records behind a barrier, which were never confirmed, could follow
+  confirmed ones of the next process.
 
 **Is it the same node with the same disk?** A node that restarts today waits 15 s, because
-it cannot tell a dead process from a paused one ([liveness.rs](../crates/churnfs-object/src/liveness.rs)).
-With the log it can. The session object gets two more words:
+it cannot tell a dead process from a paused one
+([liveness.rs](../crates/churnfs-object/src/liveness.rs)). With the log it can. The
+session object gets four more words:
 
 - `lock`: the log ID, the boot ID of the machine (Linux `boot_id`, macOS
   `kern.bootsessionuuid`), and device and inode of the file `lock`;
-- `run`: a random number for each process.
+- `run`: a random number for each process;
+- `synced`: the place up to which the log is synced, one segment number and one position
+  per node. Until a new process has checked the log, its beats repeat the place it found;
+- `unclean`: volumes of this session may have been left with changes that no manifest has.
 
 A process that holds the lock on a file with the same identity, in the same boot, knows
 that the process before it is gone: the system gives a lock up only when its holder has
@@ -218,7 +258,15 @@ proof, and the process waits.
 take the volumes meanwhile. That makes no request per volume. Without the proof it
 watches the session for 15 s first, as today, and then continues it in the same way, which
 is as safe as breaking it. A process that finds another `run` in its session has lost it.
-If another node has broken the session by then, the new process begins a new one.
+If the session has ended by then, `stopped` or `broken`, it is never continued: the new
+process begins a new one. Its log may still be replayed, since the mark names the log and
+not the session.
+
+A continued session says `unclean` from its first beat on and never takes that back. The
+process before it crashed, and the new one does not know all volumes which that one had
+changed. So a later `stopped` frees the volumes at once, but takers skip numbers (section
+5) and search for orphans as after a crash. The next start after a clean stop has a new
+session without the word.
 
 Late requests of the dead process do no harm: a beat names a version that is gone, a
 manifest loses or wins its place as in any takeover, and segments have the old epoch.
@@ -233,20 +281,21 @@ period, as after any start.
 `tail-…`, and a line in the log and a metric say so. Such files stay for 7 days, up to
 1 GiB in all. A tool lists the operations in them. Nothing applies them by itself.
 
-Never run a copy of a machine that was made while a node ran on it: both have the same
-identity. The runbook (5.18) says so.
+Never run a copy of a machine beside the original: both have the same identity. The
+runbook (5.18) says so.
 
 ## 5. Failover
 
 The new owner continues from the newest manifest. It does not look for the log.
 
 **What must skip ahead.** The old owner may have shown numbers that no manifest knows. This
-is so at level `s3` too: other clients see a change before it is stored.
+is so at level `s3` too: other clients see a change before it is stored. So a missing mark
+does not prove that nothing must be skipped.
 
 | | Today | With the log |
 |---|---|---|
 | Change attribute | Skips 2³⁰ at each takeover (`CHANGE_STEP`), and no more than that are used without a commit | Enough. Values in records lie below the skip |
-| Inode number. It is also the generation in the handle | **No skip: a fault.** The next owner gives a lost file's number, and so its handle, to another file | Skip 2²⁰ after an owner that did not end cleanly. No more new files than that without a commit: further ones get `DELAY` |
+| Inode number. It is also the generation in the handle | **No skip: a fault.** The next owner gives a lost file's number, and so its handle, to another file | Skip 2²⁰, unless the newest manifest is known to be the last word of its owner (3.33). No more new files than that without a commit: further ones get `DELAY` |
 | Snapshot number, 32 bits in the handle | No skip, and a snapshot can be seen before it is stored | Skip 64, with the same limit |
 | Block numbers | Repeated, but each epoch has its own keys, and caches use the key | Enough. Segments of the lost end are orphans, and the search after an epoch finds them |
 | Time stamps | Never before the newest one in the manifest | Enough: clients compare the change attribute |
@@ -258,7 +307,8 @@ The step for inodes is the same after a restart on the same node. Replay uses th
 in the records; new files start above the skip.
 
 **Locks.** Whoever holds a lock believes that what it wrote is there. After a takeover that
-may have lost changes, the new owner refuses to give locks back (`NFS4ERR_NO_GRACE`). Linux
+may have lost changes, the new owner refuses to give locks back (`NFS4ERR_NO_GRACE`). So
+does every owner after it, until one of them has completed a grace period. Linux
 then fails reads and writes under such a lock with an error (from memory, to be tested in
 4.11). Opens are given back, because refusing them does not stop a client: it opens the
 file again by name.
@@ -289,11 +339,15 @@ does not, because a busy volume would then be away longer after each real crash,
 owner accepted the loss. The backlog has such a wait, for clusters that lose power as a
 whole.
 
-**The new owner says what happened.** Its takeover manifest gets a section `loss` if the
-one before had the mark of another log: when, from which node, and up to which time changes
-were kept. It stays until the next loss or until an operator clears it. The admin port
-shows it, a metric counts it. It says "may have lost": only the old log knows whether
-there was more.
+**The owner says what happened.** Its takeover manifest gets a section `loss` if the one
+before had a mark and this owner has no sound log with that ID: it is the log of another
+node, there is none here, or it was damaged or old (section 3). If an operator accepts a
+difference (rule 6), the next commit has the section. It says when, from which node, and up
+to which time changes were kept. Its word `open` is cleared by one commit when the
+first complete grace period has ended, also if nothing else has changed. Until then locks
+are refused, and another loss keeps the earlier time. The section stays until the next loss or until an operator clears it. The admin port
+shows it, a metric counts it. It says "may have lost": only the old log knows whether there
+was more.
 
 ## 6. What needs the bucket before it is answered
 
@@ -306,16 +360,17 @@ there was more.
 | Rollback | **Yes**, one commit; the gate is closed until it is stored |
 | Planned move, a volume that follows its host | **Yes**: the last commit, without the mark |
 | Idle close ("released") | **Yes**, without the mark |
-| Clean stop | **Yes**: one commit for each volume with the mark, a few at a time. Volumes at rest need none. `stopped` may be said although some failed: their manifests still have the mark, and their records stay in the log for this node's return |
+| Clean stop | **Yes**, within the 30 s of 4.21: first the volumes with changes that are not in the bucket, then those that only have the mark, as many at once as openings (256 at first). Volumes at rest need none. `stopped` is said only if no confirmed change is in the log alone. Otherwise the session just ends: this node continues it if it is back within 15 s, and after that others take the volumes as after a crash. A mark that could not be cleared does not prevent `stopped`; the next owner then reports a loss that was none |
 | Giving up the memory of a volume at rest (V2.8) | Only without the mark, so nothing is in the log alone |
 | Change of the level | **Yes**, see below |
 | Backup, read-only replicas, `churnfs-fsck` | They read the bucket, and so may lack the last second. For a backup with everything that was confirmed, make a snapshot first. fsck says if the mark is set |
 | Names of volumes (V5.4) | **Yes.** Volumes that hold the namespace are always `s3`: a lost removal would leave a name without a volume |
 
-**Changing the level.** To `s3`: the setting and everything before it are stored first, then
-the call is answered, and from then on each reply waits for the bucket. To `local`: the
-manifest with the mark is stored first. So a crash at any point finds a volume whose
-manifest says what was promised.
+**Changing the level.** To `s3`: first the log stops confirming replies of this volume. Then
+one commit stores the setting with everything before it and without the mark. Then the call
+is answered. If that commit fails, the volume goes on waiting for the bucket. To `local`:
+the manifest with the setting and the mark is stored first, and only then does the log
+confirm replies. So a crash at any point finds a manifest that says what was promised.
 
 **`--metadata-sync off`** (3.27) goes away for volumes in a bucket: a third, weaker promise
 that no setting names. It stays for image files.
@@ -326,6 +381,10 @@ An image is on the local disk already, and its commit is a few syncs of that dis
 confirmed change survives a crash of the process and of the machine, as at `local`, and is
 lost with the disk. There is no level to choose, and the log is not used: replay would need
 space that a full image does not have.
+
+So an image does not get faster. One client unpacks 18 files per second into an image
+(measured for 3.27 on a Mac), which is 37 minutes for 40,000. Whoever makes many small files
+uses a volume in a bucket.
 
 ## 8. Rejected
 
@@ -342,7 +401,9 @@ space that a full image does not have.
 
 ## 9. To be measured
 
-First targets, all *est.* Item 3.28 measures them and names the disk.
+First targets, all *est.* Item 3.28 measures the rows for one volume and names the disk. The
+requests of a constant writer are measured with V2.7, the rows for 2,500 and 250,000 volumes
+and the restart with a full log in 4.17.
 
 | What | Target |
 |---|---|
@@ -350,9 +411,11 @@ First targets, all *est.* Item 3.28 measures them and names the disk.
 | 64 clients unpack | at least 1,677 files/s, what 3.27 measured with a bucket without delay |
 | One small change alone | the time of a sync and 0.5 ms |
 | Small changes beside a client that writes at full speed | at most the time of two frames of 8 MiB |
+| One client writes 10 GB and syncs once | at least 80% of the speed at `s3` on the same machine. Also measured on a disk with 125 MB/s, without a target |
 | Age of the oldest unsaved change, 20 ms per request | under 2 s in 99% of samples |
 | Requests to the bucket of one constant writer | at most 2 PUT/s, as without clients that wait |
 | Restart with 2,500 volumes in the log, 20 ms per request | all served 10 s after the start of the process |
+| Restart with a full log (8 GiB) on a disk with 125 MB/s | the session goes on within 2 s, no volume is lost to another node, all are served within 3 minutes |
 | Log on the disk | at most twice what is not in the bucket, and 256 MiB |
 | 250,000 open volumes, 1% busy | the same syncs per second as with 2,500 volumes |
 
@@ -371,8 +434,10 @@ the rest. The process, the machine or the disk fails at every write, sync and re
   compared.
 - Takeover: it equals the model at the moment of the last stored commit, and the lost
   changes were confirmed within 10 s.
-- A second and a third crash during replay. A full volume with deletes before the crash. A
-  barrier between two changes. A change of the level, a rollback, a clearing of the mark.
+- A second and a third crash during replay. A crash with a barrier and records behind it,
+  a restart, one confirmed change, a second crash. An operation that fails halfway. A full
+  volume with deletes before the crash. A barrier between two changes. A change of the
+  level, a rollback, a clearing of the mark.
 
 **B. Nothing stands for two things.** A ledger over all owners and runs notes every pair that
 a client could have seen: handle and file, handle with change value and content, snapshot
@@ -380,7 +445,8 @@ handle and snapshot, object key and content. No pair may come twice with somethi
 must fail with a step of 0.
 
 **C. No foreign log is replayed.** All orders of: crash, restart, takeover by another node,
-return of the volume by a planned move, second crash, copy of the log directory, and a late
+return of the volume by a planned move, second crash, copy of the log directory, a log
+directory set back to an earlier state, a session that had said `stopped`, and a late
 manifest or beat of the dead process. The model of sessions
 ([model.rs](../crates/churnfs-object/src/liveness/model.rs)) gets "continue with proof" and
 "continue after 15 s", and must still show that no two processes serve.
@@ -389,9 +455,13 @@ manifest or beat of the dead process. The model of sessions
 reply is never sent after the lease is over. The acknowledgement check (p75) runs at both
 levels and judges each kind of failure by the table in section 1.
 
-**E. The file.** Each byte of a log is changed or cut; recovery finds the torn end or reports
-damage, and never takes a wrong record. Old content of a used segment is never read as new.
-The decoder is fuzzed (5.15).
+**E. The file.** Each byte of a log is changed or cut; recovery finds the torn end or
+reports damage, and never takes a wrong record. If the damaged frame held the last records
+of a volume and lies before the place that the last beat named, that volume reports a loss.
+After a damaged log was replayed and stored, a second restart reports none. A failed sync followed by a crash of the process
+and a power cut leaves no gap before a confirmed record. A power cut comes between the
+making or renaming of a file and the sync of the directory. Old content of a used segment
+is never read as new. The decoder is fuzzed (5.15).
 
 **F. With kernel clients** (5.21, 6.7): kill and restart, power cut of the VM, a takeover with
 loss while programs write, append and hold locks. This shows what programs really see, and
