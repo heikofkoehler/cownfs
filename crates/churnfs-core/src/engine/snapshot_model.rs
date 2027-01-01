@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::snapshots::{SnapInfo, WRONG_LIMIT};
+use super::dead_lists::{LIMITS, T_DEAD};
+use super::snapshots::{SnapInfo, WRONG, WRONG_LIMIT};
 use super::*;
 use crate::space::{BumpSpace, SpaceTotals};
 use crate::volume::{SinkError, VolumeCommit, VolumeMeta, VolumeSink, VolumeState};
@@ -122,18 +123,20 @@ impl VolumeSink for Store {
 impl Store {
     /// As after a crash: a new owner opens what the last commit says.
     fn open(self: &Arc<Self>) -> Fs {
-        let state = {
-            let s = &mut *self.0.lock().unwrap();
-            let (meta, t) = s.last.clone().expect("a commit");
-            s.buffered.clear();
-            s.sealed = t.next_block;
-            s.blocks.retain(|n, _| *n < t.next_block);
-            s.next = Answer::Good;
-            let space = BumpSpace::restore(SEGMENT, t.logical_size, t.next_block, t.in_use);
-            let space = space.unwrap();
-            VolumeState { meta, space }
-        };
+        let state = self.state();
         Fs::open_volume(self.clone(), Some(self.clone()), &state).unwrap()
+    }
+
+    fn state(&self) -> VolumeState {
+        let s = &mut *self.0.lock().unwrap();
+        let (meta, t) = s.last.clone().expect("a commit");
+        s.buffered.clear();
+        s.sealed = t.next_block;
+        s.blocks.retain(|n, _| *n < t.next_block);
+        s.next = Answer::Good;
+        let space = BumpSpace::restore(SEGMENT, t.logical_size, t.next_block, t.in_use);
+        let space = space.unwrap();
+        VolumeState { meta, space }
     }
 
     fn generation(&self) -> u64 {
@@ -154,7 +157,6 @@ type Files = BTreeMap<Vec<u8>, Vec<u8>>;
 struct Copy {
     files: Files,
     info: SnapInfo,
-    closing: bool,
 }
 
 /// Everything a volume holds.
@@ -198,6 +200,8 @@ enum Rule {
     Previous,
     /// Blocks that no commit has yet are never pinned.
     NotOfThisCommit,
+    /// One of these.
+    Other(Wrong),
 }
 
 struct Model {
@@ -209,10 +213,13 @@ struct Model {
     rule: Rule,
     /// Where the blocks begin that no commit has.
     uncommitted: u64,
+    /// As they were.
+    limits: (usize, u64),
 }
 
 impl Model {
-    fn new(rule: Rule) -> Self {
+    /// A batch of a deletion takes so many rows, and frees so many blocks.
+    fn new(rule: Rule, rows: usize, blocks: u64) -> Self {
         let (store, fs) = volume();
         let mut m = Model {
             store,
@@ -221,6 +228,7 @@ impl Model {
             staged: HashMap::new(),
             rule,
             uncommitted: 0,
+            limits: LIMITS.replace((rows, blocks)),
         };
         m.staged(m.fs.generation());
         m
@@ -232,8 +240,12 @@ impl Model {
     }
 
     fn set_rule(&self) {
+        WRONG.set(match self.rule {
+            Rule::Other(wrong) => Some(wrong),
+            _ => None,
+        });
         WRONG_LIMIT.set(match self.rule {
-            Rule::Right => u64::MAX,
+            Rule::Right | Rule::Other(_) => u64::MAX,
             Rule::NotOfThisCommit => self.uncommitted,
             Rule::Previous => {
                 let before = self.now.snaps.values().rev().nth(1);
@@ -273,6 +285,22 @@ impl Model {
         assert!(self.finish());
     }
 
+    /// Commit until no deletion is left and no block waits to be freed.
+    fn commit_all(&mut self) {
+        loop {
+            let more = self.fs.snapshot_work().unwrap();
+            self.fs.mark_txg_dirty();
+            self.commit();
+            let waiting = self.fs.deferred_queue_depth();
+            if !more && waiting == (0, 0) {
+                break;
+            }
+        }
+        // That commit released the last ones, and this one stores it.
+        self.fs.mark_txg_dirty();
+        self.commit();
+    }
+
     fn crash(&mut self) {
         // The old one first: it must not write any more.
         self.fs = self.store.open();
@@ -287,11 +315,7 @@ impl Model {
         let info = counted(&self.fs, space.next_block().next_multiple_of(SEGMENT));
         let id = self.fs.snapshot_create(b"s").unwrap();
         let files = self.now.files.clone();
-        let copy = Copy {
-            files,
-            info,
-            closing: false,
-        };
+        let copy = Copy { files, info };
         self.now.snaps.insert(id, copy);
         id
     }
@@ -299,6 +323,71 @@ impl Model {
     fn delete(&mut self, id: u64) {
         self.fs.snapshot_delete(id).unwrap();
         self.now.snaps.remove(&id).unwrap();
+        // It is gone at once.
+        let gone = self.fs.snapshot_lookup(id, ROOT_INO, b"a");
+        assert!(matches!(gone, Err(FsError::NotFound)));
+        let again = self.fs.snapshot_delete(id);
+        assert!(matches!(again, Err(FsError::NotFound)));
+    }
+
+    /// What item V3.6 will do: the volume is what snapshot `id` has, and the
+    /// younger ones are gone. That needs only the dead lists and the numbers
+    /// of the blocks, as few as `batch` in one commit, and may crash anywhere.
+    fn go_back(&mut self, id: u64, batch: usize) {
+        self.commit_all();
+        let fs = &mut self.fs;
+        let info = fs.snapshot_info(id).unwrap();
+        let (inodes, dirs, extents) = fs.snap_trees(id).unwrap();
+        fs.inodes = inodes.counted(info.nodes[0]);
+        fs.dirs = dirs.counted(info.nodes[1]);
+        fs.extents = extents.counted(info.nodes[2]);
+        fs.quota_usage = info.usage.iter().copied().collect();
+        let copy = self.now.snaps[&id].clone();
+        self.now.files = copy.files;
+        for younger in self.now.snaps.split_off(&(id + 1)).into_keys() {
+            fs.remove_records(younger).unwrap();
+        }
+        // The blocks on its list are in use again. Those on the lists of the
+        // younger ones are so too, or were given out after the snapshot.
+        let row = |snap, n| DeadKey {
+            snap,
+            gen: n,
+            from: n,
+        };
+        let dead = fs.dead.get_mut().unwrap().as_mut().unwrap();
+        let (first, last) = (row(id, 0), row(u64::MAX, u64::MAX));
+        dead.remove_range(&first, &last, |_| ()).unwrap();
+        let boundary = info.boundary;
+        fs.set_newest(Newest { id, boundary });
+        // The books on the snapshots are younger too, and stay.
+        let books = |fs: &Fs| -> BTreeSet<u64> {
+            let dead = fs.dead.lock().unwrap();
+            let dead = dead.as_ref().unwrap().verify().unwrap();
+            let snaps = fs.snaps.verify().unwrap();
+            snaps.iter().chain(&dead).map(|id| id.idx).collect()
+        };
+        let (mut from, end) = (boundary, fs.volume_space().unwrap().next_block());
+        loop {
+            self.commit();
+            self.crash();
+            let (keep, fs) = (books(&self.fs), &mut self.fs);
+            let mut sh = fs.shared.lock().unwrap();
+            let mut waiting: BTreeSet<u64> = sh.pending_free.iter().flatten().copied().collect();
+            // The open has released these, and no commit has that yet.
+            let (_, released) = sh.space.bump().unwrap().changes();
+            waiting.extend(released.freed.into_iter().flatten());
+            let live = self.store.0.lock().unwrap().live.clone();
+            let free = |b: &&u64| !keep.contains(b) && !waiting.contains(b);
+            let free = live.range(from..end).filter(free).take(batch);
+            let free: Vec<u64> = free.copied().collect();
+            let Some(last) = free.last() else { break };
+            from = last + 1;
+            sh.pending_free[0].extend(free);
+            drop(sh);
+            fs.mark_txg_dirty();
+        }
+        self.commit_all();
+        self.check_all();
     }
 
     fn ino(&self, name: &[u8]) -> u64 {
@@ -354,11 +443,7 @@ impl Model {
             let name = String::from_utf8_lossy(name);
             assert!(got == *want, "{name} in snapshot {id}");
         }
-        let info = SnapInfo {
-            closing: copy.closing,
-            ..copy.info.clone()
-        };
-        assert_eq!(fs.snapshot_info(id).unwrap(), info);
+        assert_eq!(fs.snapshot_info(id).unwrap(), copy.info);
     }
 
     fn check_all(&self) {
@@ -368,8 +453,7 @@ impl Model {
         }
         let listed = self.fs.snapshot_list().unwrap();
         let listed: Vec<u64> = listed.into_iter().map(|(id, _)| id).collect();
-        let open = self.now.snaps.iter().filter(|(_, s)| !s.closing);
-        assert!(open.map(|(id, _)| id).eq(&listed));
+        assert!(self.now.snaps.keys().eq(&listed));
         self.fs.check().unwrap();
     }
 
@@ -378,10 +462,7 @@ impl Model {
         for id in self.now.snaps.keys().copied().collect::<Vec<_>>() {
             self.delete(id);
         }
-        for _ in 0..4 {
-            self.fs.mark_txg_dirty();
-            self.commit();
-        }
+        self.commit_all();
         self.check_all();
         let live = self.fs.reachable_block_set().unwrap();
         let stored = self.store.0.lock().unwrap();
@@ -395,6 +476,8 @@ impl Model {
 impl Drop for Model {
     fn drop(&mut self) {
         WRONG_LIMIT.set(u64::MAX);
+        WRONG.set(None);
+        LIMITS.set(self.limits);
     }
 }
 
@@ -406,7 +489,8 @@ fn random_steps(seed: u64, steps: usize, rule: Rule) {
         x ^= x << 17;
         (x >> 8) as usize % n
     };
-    let mut m = Model::new(rule);
+    let (rows, blocks) = ([1, 3, 20][rnd(3)], [2, 9, 100][rnd(3)]);
+    let mut m = Model::new(rule, rows, blocks);
     for step in 0..steps {
         m.set_rule();
         let names: Vec<Vec<u8>> = m.now.files.keys().cloned().collect();
@@ -414,7 +498,7 @@ fn random_steps(seed: u64, steps: usize, rule: Rule) {
         let name = format!("{}", (b'a' + rnd(6) as u8) as char).into_bytes();
         let snaps: Vec<u64> = m.now.snaps.keys().copied().collect();
         let mut all = false;
-        match (rnd(32), old) {
+        match (rnd(42), old) {
             (0..=10, _) => {
                 let at = rnd(14 * B) / [1, B][rnd(2)] * [1, B][rnd(2)] % (14 * B);
                 let len = [1, 100, B, 3 * B, 6 * B + 7][rnd(5)];
@@ -430,9 +514,33 @@ fn random_steps(seed: u64, steps: usize, rule: Rule) {
             (15..=18, _) if snaps.len() < 7 => drop(m.snapshot()),
             (19..=21, _) if !snaps.is_empty() => m.delete(snaps[rnd(snaps.len())]),
             (22, _) if !snaps.is_empty() => {
-                let id = snaps[rnd(snaps.len())];
-                m.fs.debug_set_snapshot_closing(id).unwrap();
-                m.now.snaps.get_mut(&id).unwrap().closing = true;
+                // Several at once, in any order.
+                for id in snaps.iter().cycle().skip(rnd(7)).take(snaps.len()) {
+                    if rnd(3) > 0 {
+                        m.delete(*id);
+                    }
+                }
+            }
+            (29..=34, _) => drop(m.fs.snapshot_work().unwrap()),
+            (35, _) => names.iter().for_each(|name| m.remove(name)),
+            (36, _) if snaps.len() < 6 => {
+                m.snapshot();
+                m.snapshot();
+            }
+            // What is removed here goes on one list, and the boundary of the
+            // snapshot before is in the middle of it.
+            (38 | 39, _) if snaps.len() < 6 => {
+                m.write(b"y", 0, &[1; B]);
+                let at = m.fs.volume_space().unwrap().next_block() % SEGMENT;
+                m.write(b"y", B, &vec![2; (SEGMENT - at) as usize * B]);
+                m.snapshot();
+                m.write(b"z", 0, &[3; 5 * B]);
+                m.snapshot();
+                m.remove(b"y");
+                m.remove(b"z");
+            }
+            (37, _) if !snaps.is_empty() && rnd(4) == 0 && rule == Rule::Right => {
+                m.go_back(snaps[rnd(snaps.len())], [1, 10, 1000][rnd(3)]);
             }
             (23 | 24, _) => m.stage(),
             (25, _) => drop(m.finish()),
@@ -521,7 +629,21 @@ fn random_orders_against_whole_copies_nightly() {
 /// Otherwise the test above would say little.
 #[test]
 fn the_model_finds_a_wrong_rule() {
-    for rule in [Rule::Previous, Rule::NotOfThisCommit] {
+    let others = [
+        Wrong::NextNewer,
+        Wrong::Closing,
+        Wrong::Oldest,
+        Wrong::NotCut,
+        Wrong::FiledLate,
+        Wrong::ForgetsDirty,
+        Wrong::ForgetsLeft,
+        Wrong::InPlace,
+    ];
+    let others = others.map(Rule::Other);
+    for rule in [Rule::Previous, Rule::NotOfThisCommit]
+        .into_iter()
+        .chain(others)
+    {
         let fails = |seed: &u64| {
             let run = || random_steps(*seed, 100, rule);
             std::panic::catch_unwind(run).is_err()
@@ -530,4 +652,129 @@ fn the_model_finds_a_wrong_rule() {
         println!("{rule:?}: found by {found} of 20 seeds");
         assert!(found > 0, "{rule:?}");
     }
+}
+
+/// A crash after each commit of the deletion of a snapshot. Whoever goes on
+/// ends with what a volume has that never had the snapshot.
+#[test]
+fn a_deletion_survives_a_crash_at_every_commit() {
+    const ROWS: usize = 50;
+    const FREE: u64 = 64;
+    let run = |snapshot: bool| {
+        let mut m = Model::new(Rule::Right, ROWS, FREE);
+        let data = vec![1; 3 * ROWS * 2 * B];
+        m.write(b"scattered", 0, &data);
+        m.write(b"large", 0, &vec![2; (3 * FREE + 7) as usize * B]);
+        m.commit();
+        let id = snapshot.then(|| m.snapshot());
+        for i in 0..3 * ROWS {
+            m.write(b"scattered", 2 * i * B, &[3; B]);
+        }
+        m.remove(b"large");
+        m.commit();
+        (m, id)
+    };
+    let space = |m: &mut Model| {
+        m.commit_all();
+        m.crash();
+        m.commit_all();
+        m.check_all();
+        let live = m.fs.reachable_block_set().unwrap();
+        assert_eq!(m.store.0.lock().unwrap().live.len(), live.len());
+        live.len()
+    };
+    let without = space(&mut run(false).0);
+    let (mut m, id) = run(true);
+    m.delete(id.unwrap());
+    m.commit();
+    let mut commits = 0;
+    while m.fs.has_snapshot_work() {
+        m.crash();
+        m.fs.snapshot_work().unwrap();
+        // Lost, and done again.
+        m.crash();
+        assert!(m.fs.has_snapshot_work());
+        m.fs.snapshot_work().unwrap();
+        m.commit();
+        m.check_all();
+        commits += 1;
+    }
+    assert!(commits >= 6, "{commits} commits");
+    // And the empty tree of the dead lists.
+    assert_eq!(space(&mut m), without + 1);
+}
+
+/// What is on the lists is the next commit's: no step of a client waits for
+/// them, and a volume without snapshots has none.
+#[test]
+fn there_are_no_lists_without_snapshots() {
+    let mut m = Model::new(Rule::Right, 10, 10);
+    m.write(b"a", 0, &[1; 20 * B]);
+    m.commit();
+    m.write(b"a", 0, &[2; 9 * B]);
+    m.remove(b"a");
+    m.commit();
+    assert!(m.fs.dead.lock().unwrap().is_none());
+    let roots = |m: &Model| {
+        let stored = m.store.0.lock().unwrap();
+        stored.last.as_ref().unwrap().0.roots.len()
+    };
+    assert_eq!(roots(&m), 4);
+    m.snapshot();
+    m.commit();
+    assert_eq!(roots(&m), 5);
+    assert!(2 * T_DEAD - 1 <= crate::store::max_keys_per_node(24, 8));
+}
+
+/// The numbers of snapshots wait for a commit, as those of files do.
+#[test]
+fn snapshot_numbers_wait_for_a_commit() {
+    let (store, mut fs) = volume();
+    let names = |fs: &Fs| fs.snapshot_list().unwrap().len() as u64;
+    for _ in 0..crate::volume::SNAP_STEP {
+        fs.snapshot_create(b"s").unwrap();
+    }
+    let changes = fs.change_count();
+    for _ in 0..2 {
+        let full = fs.snapshot_create(b"s");
+        assert!(matches!(full, Err(FsError::Later(_))), "{full:?}");
+    }
+    assert_eq!(fs.change_count(), changes);
+    assert!(fs.ticket_for_state().is_some(), "a commit was asked for");
+    fs.commit().unwrap();
+    fs.snapshot_create(b"s").unwrap();
+    fs.commit().unwrap();
+    assert_eq!(names(&fs), crate::volume::SNAP_STEP + 1);
+    drop(fs);
+    assert_eq!(names(&store.open()), crate::volume::SNAP_STEP + 1);
+}
+
+/// Whoever does not know the work that is left must not change the volume.
+#[test]
+fn unknown_work_refuses_a_writer() {
+    let mut m = Model::new(Rule::Right, 10, 10);
+    m.snapshot();
+    let row = DeadKey {
+        snap: 1 << 63 | 2 << 56,
+        gen: 1,
+        from: 0,
+    };
+    let fs = &mut m.fs;
+    let dead = fs.dead.get_mut().unwrap().as_mut().unwrap();
+    dead.insert(row, 0).unwrap();
+    fs.mark_txg_dirty();
+    m.commit();
+    let state = m.store.state();
+    let open = |sink| Fs::open_volume(m.store.clone(), sink, &state);
+    let refused = open(Some(m.store.clone()));
+    let refused = refused.err().expect("refused").to_string();
+    assert!(refused.contains("unfinished work of kind 0x2"), "{refused}");
+    assert_eq!(open(None).unwrap().snapshot_list().unwrap().len(), 1);
+    // And one with snapshots from before there were lists.
+    let mut old = state.clone();
+    old.meta.roots.pop();
+    let sink = Some(m.store.clone() as Arc<dyn VolumeSink>);
+    let refused = Fs::open_volume(m.store.clone(), sink, &old).err();
+    let refused = refused.expect("refused").to_string();
+    assert!(refused.contains("made by an older test build"), "{refused}");
 }

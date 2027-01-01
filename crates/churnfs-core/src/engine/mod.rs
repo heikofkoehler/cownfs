@@ -20,12 +20,13 @@ use crate::health::{is_outage, PatientDevice, StoreHealth};
 use crate::store::{self, BlockArena, BlockCodec, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 pub use crate::txg::TxgCoord;
-use crate::volume::now_nanos;
+use crate::volume::{now_nanos, INODE_STEP, SNAP_STEP};
 use crate::wanted;
 use crate::BLOCK_SIZE;
 
 mod check;
 mod commit;
+mod dead_lists;
 mod dirs;
 mod files;
 #[cfg(test)]
@@ -36,6 +37,8 @@ mod snapshots;
 
 pub use check::CheckReport;
 pub use commit::CommitHandle;
+use dead_lists::{DeadKey, DeadTree};
+pub(crate) use snapshots::{wrong, Fate, Newest, Wrong};
 
 pub const ROOT_INO: u64 = 1;
 
@@ -81,13 +84,16 @@ pub type SnapTree = BTree<u64, SnapRecord, BlockArena<u64, SnapRecord>, T_SNAP>;
 /// can need, so that their height is looked up only below.
 const SHORT: u64 = 1024;
 
-/// Levels of the four trees.
+/// Levels of the trees.
 #[derive(Clone, Copy)]
 struct Heights {
     inodes: u64,
     dirs: u64,
     extents: u64,
     snaps: u64,
+    /// 0 if there is no such tree: in an image, and in a volume that never
+    /// had a snapshot.
+    dead: u64,
     /// Snapshots have companion records (see [`snapshots::SnapInfo`]).
     companions: bool,
 }
@@ -99,6 +105,7 @@ struct Ahead {
     dirs: Vec<Step<DirKey, DirEnt>>,
     extents: Vec<Step<ExtentKey, Extent>>,
     snaps: Vec<Step<u64, SnapRecord>>,
+    dead: Vec<Step<DeadKey, u64>>,
 }
 
 impl Ahead {
@@ -174,7 +181,9 @@ impl Change {
             // The record, and the others all in one place behind it.
             Change::SnapshotCreate(0) => insert(h.snaps),
             Change::SnapshotCreate(more) => {
-                insert(h.snaps) + insert(h.snaps + 1) + 2 * more / T_SNAP as u64
+                // And maybe the first node of the dead lists.
+                let lists = (h.dead == 0) as u64;
+                insert(h.snaps) + insert(h.snaps + 1) + 2 * more / T_SNAP as u64 + lists
             }
             // The directory's inode is stored, the other one removed.
             Change::Unlink => remove(h.dirs) + remove(h.extents) + h.inodes + remove(h.inodes),
@@ -182,14 +191,17 @@ impl Change {
             // With a new last block.
             Change::Truncate => h.inodes + remove(h.extents) + 1 + h.extents,
             Change::Setattr => h.inodes,
-            Change::SnapshotDelete => remove(h.snaps) * (1 + h.companions as u64),
+            // It marks the snapshot and adds a row of work.
+            Change::SnapshotDelete if h.companions => h.snaps + insert(h.dead),
+            Change::SnapshotDelete => remove(h.snaps),
         }
     }
 
     /// The free blocks it must leave, so that a full disk can always be
     /// emptied. Whatever adds something leaves enough to take something away;
     /// that in turn leaves enough to delete a snapshot, the only way out once
-    /// snapshots hold everything. Counted for trees one level higher, since
+    /// snapshots hold everything. (An object volume can always do that, and
+    /// uses these blocks for the rows of the dead lists.) Counted for trees one level higher, since
     /// this change may make them grow.
     fn leaves(self, h: Heights) -> u64 {
         let up = Heights {
@@ -197,6 +209,7 @@ impl Change {
             dirs: h.dirs + 1,
             extents: h.extents + 1,
             snaps: h.snaps + 1,
+            dead: h.dead + 1,
             ..h
         };
         let snapshot = Change::SnapshotDelete.blocks(up);
@@ -277,6 +290,9 @@ pub enum FsError {
     /// followed by commit would overwrite the new holder's generation.
     /// N12: re-acquiring on a fenced Fs is unsafe.
     Fenced,
+    /// Nothing was changed: numbers or values run out until the next commit.
+    /// Try again after it, without the lock.
+    Later(&'static str),
     /// A change failed halfway with a storage error, so the state in memory
     /// is part old and part new. Nothing more is committed; the caller must
     /// reopen, which finds the last committed state.
@@ -312,6 +328,7 @@ impl std::fmt::Display for FsError {
             FsError::FileTooBig => write!(f, "file too large"),
             FsError::BitmapCorrupt => write!(f, "bitmap CRC mismatch"),
             FsError::Fenced => write!(f, "fenced: lease lost to another node"),
+            FsError::Later(s) => write!(f, "{s} wait for a commit"),
             FsError::HalfApplied(s) => {
                 write!(f, "a change failed halfway ({s}); reopen the filesystem")
             }
@@ -629,8 +646,25 @@ pub struct Fs {
     dirs: DirTree,
     extents: ExtentTree,
     snaps: SnapTree,
+    /// Object volume: the blocks that only snapshots have (see
+    /// [`dead_lists`]). There from the first snapshot on. Locked because a
+    /// stage adds to it; it is the first lock then, before those of a tree.
+    dead: Mutex<Option<DeadTree>>,
+    /// Object volume: the snapshots that are being deleted, in the order in
+    /// which that is done.
+    closing: Vec<u64>,
+    /// That does not go on before the next open (see [`Fs::snapshot_work`]).
+    deletion_stopped: bool,
     next_inode: u64,
     next_snap: u64,
+    /// The first file number that may not be given out yet: an owner that
+    /// crashes may have given out all below (see [`Fs::next_inode_number`]).
+    inode_limit: u64,
+    /// The same for snapshots.
+    snap_limit: u64,
+    /// Image: file handles with its numbers are given out (see
+    /// [`Fs::numbers_go_out`]).
+    numbers_out: bool,
     /// The data blocks that snapshots need. They stay allocated when the
     /// live tree frees them, and return to `pending_free` once no snapshot
     /// (and not the live tree) references them. Only in memory.
@@ -880,13 +914,10 @@ impl Fs {
             &crate::lease::LeaseState::empty(),
         )
         .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
-        let shared = Arc::new(Mutex::new(Shared {
-            dev: Arc::clone(&dev),
-            space: crate::space::SpaceMap::Bitmap(bitmap),
-            pending_free: [Vec::new(), Vec::new()],
-            last_gen: std::collections::HashMap::new(),
-            fault_point: None,
-        }));
+        let shared = Arc::new(Mutex::new(Shared::new(
+            Arc::clone(&dev),
+            crate::space::SpaceMap::Bitmap(bitmap),
+        )));
 
         let (ia, iroot) = BlockArena::new_tree(Arc::clone(&shared), T_INODE)?;
         let (da, droot) = BlockArena::new_tree(Arc::clone(&shared), T_DIR)?;
@@ -940,9 +971,13 @@ impl Fs {
         // fewer than one is issued per nanosecond, so they are above those
         // of every earlier open.
         let snaps_change = now_nanos();
-        let pinned = match shared.lock().unwrap().space.bump() {
-            Some(_) => snapshots::Pinned::Below(0),
-            None => snapshots::Pinned::Blocks(None),
+        let (pinned, inode_limit, snap_limit) = match shared.lock().unwrap().space.bump() {
+            Some(_) => (
+                snapshots::Pinned::Below(Newest::default()),
+                next_inode.saturating_add(INODE_STEP),
+                next_snap.saturating_add(SNAP_STEP),
+            ),
+            None => (snapshots::Pinned::Blocks(None), u64::MAX, u64::MAX),
         };
         Fs {
             shared,
@@ -958,8 +993,14 @@ impl Fs {
             dirs,
             extents,
             snaps,
+            dead: Mutex::new(None),
+            closing: Vec::new(),
+            deletion_stopped: false,
             next_inode,
             next_snap,
+            inode_limit,
+            snap_limit,
+            numbers_out: false,
             pinned,
             txg: Arc::new(TxgCoord::new()),
             quotas: std::collections::HashMap::new(),
@@ -1130,8 +1171,13 @@ impl Fs {
         has_bitmap_crcs: bool,
         read_only: bool,
     ) -> Result<Self, FsError> {
-        let next_inode = sb.next_inode;
-        let next_snap = sb.next_snap;
+        let (mut next_inode, mut next_snap) = (sb.next_inode, sb.next_snap);
+        let numbers_out = sb.compat & superblock::COMPAT_NUMBERS_OUT != 0;
+        if numbers_out && !read_only {
+            // A server did not stop cleanly: skip what it may have given out.
+            next_inode = next_inode.saturating_add(INODE_STEP);
+            next_snap = next_snap.saturating_add(SNAP_STEP);
+        }
         let (mut bitmap, deferred) = Self::load_bitmap(dev.as_ref(), &sb, active_slot)?;
         // S4: attach the device to the paged bitmap for transparent paging.
         // (load_bitmap set area_start; we add the device here.)
@@ -1155,13 +1201,10 @@ impl Fs {
                 .clear(b)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
         }
-        let shared = Arc::new(Mutex::new(Shared {
-            dev: Arc::clone(&dev),
-            space: crate::space::SpaceMap::Bitmap(bitmap),
-            pending_free: [Vec::new(), Vec::new()],
-            last_gen: std::collections::HashMap::new(),
-            fault_point: None,
-        }));
+        let shared = Arc::new(Mutex::new(Shared::new(
+            Arc::clone(&dev),
+            crate::space::SpaceMap::Bitmap(bitmap),
+        )));
 
         let (inodes, dirs, extents, snaps) = Self::open_trees(&shared, &sb)?;
 
@@ -1190,6 +1233,7 @@ impl Fs {
         fs.image_path = path.map(|p| p.to_path_buf());
         fs.lease_block = lease_block;
         fs.read_only = read_only;
+        fs.numbers_out = numbers_out;
         fs.active_slot = active_slot;
         fs.has_bitmap_crcs = has_bitmap_crcs;
         // S3: `pinned` is built on first use (ensure_pinned). No
@@ -1230,7 +1274,7 @@ impl Fs {
         let ea: Arc<BlockArena<ExtentKey, Extent>> =
             Arc::new(BlockArena::new(Arc::clone(&shared), T_EXTENT));
         let sa: Arc<BlockArena<u64, SnapRecord>> =
-            Arc::new(BlockArena::new(Arc::clone(&shared), T_SNAP));
+            Arc::new(BlockArena::new(Arc::clone(&shared), T_SNAP).apart_from_snapshots());
 
         let inodes = InodeTree::open(
             Arc::clone(&ia),
@@ -1268,8 +1312,9 @@ impl Fs {
         // nodes go stale once a node is shared with a snapshot (committed
         // blocks are never rewritten), so with any snapshot present the
         // refcounts are rebuilt from the graph: otherwise a later CoW frees
-        // nodes a snapshot still references.
-        let snap_records = if sb.snap_len > 0 {
+        // nodes a snapshot still references. A volume does not count them.
+        let volume = shared.lock().unwrap().space.bump().is_some();
+        let snap_records = if sb.snap_len > 0 && !volume {
             snapshots::snap_records(&snaps)?
         } else {
             Vec::new()
@@ -1310,15 +1355,12 @@ impl Fs {
             let n_inodes = ia.rebuild_refcounts(&inode_roots)?;
             let n_dirs = da.rebuild_refcounts(&dir_roots)?;
             let n_extents = ea.rebuild_refcounts(&extent_roots)?;
-            let volume = shared.lock().unwrap().space.bump().is_some();
-            if !sb.has_live_counts || volume {
+            if !sb.has_live_counts {
                 // Seed each arena's live-node count from the walk; without
                 // this the first take/free after reopen underflows it.
                 ia.set_live(n_inodes);
                 da.set_live(n_dirs);
                 ea.set_live(n_extents);
-            }
-            if !sb.has_live_counts {
                 sa.set_live(snaps.count_reachable()?);
             }
         }
@@ -1379,20 +1421,18 @@ impl Fs {
     ) -> Result<Self, FsError> {
         let patient = PatientDevice::new(dev, Some(Arc::clone(&sink)));
         let dev: Arc<dyn BlockDevice> = patient.clone();
-        let shared = Arc::new(Mutex::new(Shared {
-            dev: Arc::clone(&dev),
-            space: crate::space::SpaceMap::Bump(crate::space::BumpSpace::new(
+        let shared = Arc::new(Mutex::new(Shared::new(
+            Arc::clone(&dev),
+            crate::space::SpaceMap::Bump(crate::space::BumpSpace::new(
                 segment_blocks,
                 logical_size,
             )),
-            pending_free: [Vec::new(), Vec::new()],
-            last_gen: std::collections::HashMap::new(),
-            fault_point: None,
-        }));
+        )));
         let (ia, iroot) = BlockArena::new_tree(Arc::clone(&shared), T_INODE)?;
         let (da, droot) = BlockArena::new_tree(Arc::clone(&shared), T_DIR)?;
         let (ea, eroot) = BlockArena::new_tree(Arc::clone(&shared), T_EXTENT)?;
-        let (sa, sroot) = BlockArena::new_tree(Arc::clone(&shared), T_SNAP)?;
+        let sa = BlockArena::new(Arc::clone(&shared), T_SNAP).apart_from_snapshots();
+        let (sa, sroot) = sa.with_root()?;
         let mut sb = Superblock::blank(logical_size, 0, 0);
         sb.uuid = uuid;
         let mut fs = Fs::assemble(
@@ -1432,6 +1472,12 @@ impl Fs {
         if let (Some((id, _)), true) = (unknown, sink.is_some()) {
             return Err(FsError::IncompatibleFeature(format!("tree {id}")));
         }
+        let snapshots = meta.root(tree::SNAPS).is_some_and(|r| r.len > 0);
+        if sink.is_some() && snapshots && meta.root(tree::DEAD).is_none() {
+            return Err(FsError::IncompatibleFeature(
+                "snapshots without dead lists, made by an older test build".into(),
+            ));
+        }
         let root = |id| {
             meta.root(id)
                 .ok_or_else(|| FsError::Invalid(format!("the volume has no root of tree {id}")))
@@ -1448,13 +1494,9 @@ impl Fs {
         let patient = PatientDevice::new(dev, sink.clone());
         let dev: Arc<dyn BlockDevice> = patient.clone();
         let totals = space.totals();
-        let shared = Arc::new(Mutex::new(Shared {
-            dev: Arc::clone(&dev),
-            space: crate::space::SpaceMap::Bump(space),
-            pending_free: [Vec::new(), deferred],
-            last_gen: std::collections::HashMap::new(),
-            fault_point: None,
-        }));
+        let mut shared = Shared::new(Arc::clone(&dev), crate::space::SpaceMap::Bump(space));
+        shared.pending_free[1] = deferred;
+        let shared = Arc::new(Mutex::new(shared));
         let mut sb = Superblock::blank(totals.logical_size, 0, 0);
         sb.uuid = meta.uuid;
         sb.generation = meta.generation;
@@ -1489,8 +1531,17 @@ impl Fs {
             e.counted(sb.live_extents),
             s.counted(sb.live_snaps),
         );
+        let dead = meta.root(tree::DEAD).map(|r| {
+            let arena = BlockArena::new(Arc::clone(&shared), dead_lists::T_DEAD);
+            let (idx, gen) = (r.block, r.gen);
+            arena.set_live(r.live_nodes as usize);
+            let arena = Arc::new(arena.apart_from_snapshots());
+            DeadTree::open(arena, NodeId { idx, gen }, r.len as usize).counted(r.live_nodes)
+        });
         let mut fs = Fs::assemble(shared, dev, sb, trees, meta.next_inode, meta.next_snap);
-        fs.pinned = snapshots::Pinned::Below(fs.newest_boundary()?);
+        fs.dead = Mutex::new(dead);
+        fs.closing = fs.open_work(sink.is_some())?;
+        fs.set_newest(fs.newest_snapshot()?);
         fs.read_only = sink.is_none();
         fs.volume = sink;
         fs.patient = Some(patient);
@@ -1591,6 +1642,15 @@ impl Fs {
         self.snaps_change
     }
 
+    /// A change that fails after its first step (tests).
+    #[doc(hidden)]
+    pub fn debug_fail_halfway(&mut self) -> Result<(), FsError> {
+        self.change(|fs| {
+            fs.changes += 1;
+            Err(FsError::Corrupt("made to fail halfway".into()))
+        })
+    }
+
     /// Say up to which change value the log would let us go on (tests).
     #[doc(hidden)]
     pub fn debug_set_change_landed(&mut self, landed: u64) {
@@ -1621,6 +1681,9 @@ impl Fs {
         self.dirs.store_handle().set_cache_cap(n);
         self.extents.store_handle().set_cache_cap(n);
         self.snaps.store_handle().set_cache_cap(n);
+        if let Some(dead) = &*self.dead.lock().unwrap() {
+            dead.store_handle().set_cache_cap(n);
+        }
     }
 
     /// Promote a read-only Fs to writable (standby failover, §4.3 step 4).
@@ -1635,7 +1698,7 @@ impl Fs {
         if !self.read_only {
             return Ok(());
         }
-        let new = match &self.image_path {
+        let mut new = match &self.image_path {
             Some(p) => Self::open(p)?,
             None => Self::open_on(Arc::clone(&self.dev))?,
         };
@@ -1644,6 +1707,7 @@ impl Fs {
         }
         // Still read-only if it has a feature this version does not know.
         new.check_writable()?;
+        new.numbers_go_out()?;
         self.replace_with(new);
         Ok(())
     }
@@ -1726,12 +1790,68 @@ impl Fs {
         self.alloc_block()
     }
 
+    /// A number for a new file. [`Fs::next_inode`] moves on only when it is
+    /// used. Call this before the first change.
+    ///
+    /// The next owner starts [`INODE_STEP`] above the newest manifest, so no
+    /// number from there on may be given out. At the limit this asks for a
+    /// commit, after which there are more.
+    fn next_inode_number(&self) -> Result<u64, FsError> {
+        if self.next_inode >= self.inode_limit {
+            self.mark_txg_dirty();
+            return Err(FsError::Later("file numbers"));
+        }
+        Ok(self.next_inode)
+    }
+
+    /// Use up file numbers as if `n` files had been made, or as many as there
+    /// are before the next commit (tests).
+    #[doc(hidden)]
+    pub fn debug_use_numbers(&mut self, n: u64) -> Result<std::ops::Range<u64>, FsError> {
+        self.check_writable()?;
+        let from = self.next_inode_number()?;
+        self.next_inode = self.inode_limit.min(from.saturating_add(n));
+        self.mark_txg_dirty();
+        Ok(from..self.next_inode)
+    }
+
+    /// Commit that file handles of this image are given out from now on, so
+    /// that the next open skips the numbers that a crash takes back. Call this
+    /// before the first client is served. A volume does without: every owner
+    /// begins with a manifest.
+    pub fn numbers_go_out(&mut self) -> Result<(), FsError> {
+        if self.volume.is_some() || self.read_only {
+            return Ok(());
+        }
+        self.numbers_out = true;
+        // Also if the mark was there: this open has skipped numbers, and the
+        // next one must begin above them.
+        self.mark_txg_dirty();
+        self.commit()
+    }
+
+    /// The last commit of a server that stops cleanly. No file can be made
+    /// after it, so the next open of an image skips nothing.
+    pub fn numbers_are_stored(&mut self) -> Result<(), FsError> {
+        if self.numbers_out {
+            self.numbers_out = false;
+            self.inode_limit = 0;
+            self.snap_limit = 0;
+            self.mark_txg_dirty();
+        }
+        self.commit()
+    }
+
     fn heights(&self) -> Result<Heights, FsError> {
         Ok(Heights {
             inodes: self.inodes.height()?,
             dirs: self.dirs.height()?,
             extents: self.extents.height()?,
             snaps: self.snaps.height()?,
+            dead: match &*self.dead.lock().unwrap() {
+                Some(dead) => dead.height()?,
+                None => 0,
+            },
             companions: self.volume.is_some(),
         })
     }
@@ -1779,16 +1899,26 @@ impl Fs {
     /// listed wait for the store.
     fn foresee(&self, ahead: Ahead) -> Result<(), FsError> {
         if wanted::is_noting() {
-            self.keep_nodes(true);
-            self.inodes.foresee(&ahead.inodes)?;
-            self.dirs.foresee(&ahead.dirs)?;
-            self.extents.foresee(&ahead.extents)?;
-            self.snaps.foresee(&ahead.snaps)?;
+            self.read_steps(&ahead)?;
             if self.free_block_count() <= 2 * SHORT {
                 self.heights()?;
             }
         }
         wanted::settle().map_err(|e| FsError::Store(StoreError::Io(e)))
+    }
+
+    /// Read the tree nodes of `ahead`, and keep them in memory until
+    /// [`Self::keep_nodes`] is called with false.
+    fn read_steps(&self, ahead: &Ahead) -> Result<(), FsError> {
+        self.keep_nodes(true);
+        self.inodes.foresee(&ahead.inodes)?;
+        self.dirs.foresee(&ahead.dirs)?;
+        self.extents.foresee(&ahead.extents)?;
+        self.snaps.foresee(&ahead.snaps)?;
+        if let Some(dead) = &*self.dead.lock().unwrap() {
+            dead.foresee(&ahead.dead)?;
+        }
+        Ok(())
     }
 
     /// See [`BlockArena::keep_nodes`].
@@ -1797,23 +1927,32 @@ impl Fs {
         self.dirs.store_handle().keep_nodes(keep);
         self.extents.store_handle().keep_nodes(keep);
         self.snaps.store_handle().keep_nodes(keep);
+        if let Some(dead) = &*self.dead.lock().unwrap() {
+            dead.store_handle().keep_nodes(keep);
+        }
     }
 
     /// Free a data block. Deferred like metadata frees: the bitmap bit is
     /// cleared at commit, so the block cannot be reallocated while the
-    /// committed generation still references it. Blocks pinned by a
-    /// snapshot keep their bit set until the last pinning snapshot is
-    /// deleted (see `snapshot_delete`).
+    /// committed generation still references it. In an image a block that a
+    /// snapshot has keeps its bit until the last such snapshot is deleted
+    /// (see `do_snapshot_delete`); an object volume puts it on a list.
     fn free_block(&mut self, blk: u64) -> Result<(), FsError> {
-        if self.is_pinned(blk)? {
-            // Pinned by a snapshot: keep the bit set. The block is
-            // reclaimed in `snapshot_delete` when the last pinning
-            // snapshot goes away.
-        } else {
-            self.changes += 1;
-            self.shared.lock().unwrap().pending_free[0].push(blk);
-        }
+        self.ensure_pinned()?;
+        self.let_go(vec![blk]);
         Ok(())
+    }
+
+    /// The live tree has these data blocks no more. Call `ensure_pinned`
+    /// before.
+    fn let_go(&mut self, mut blocks: Vec<u64>) {
+        let mut shared = self.shared.lock().unwrap();
+        if matches!(self.pinned, snapshots::Pinned::Blocks(_)) {
+            blocks.retain(|b| !self.pinned.holds(*b));
+        }
+        self.changes += blocks.len() as u64;
+        // Of an image `newest` is not set, so all these are free.
+        blocks.into_iter().for_each(|b| shared.let_go(b));
     }
 
     fn read_block(&self, blk: u64, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), FsError> {
@@ -1872,7 +2011,8 @@ mod tests {
         drop(primary);
 
         standby.promote().unwrap();
-        assert_eq!(standby.generation(), gen);
+        // One commit before it serves (see `numbers_go_out`).
+        assert_eq!(standby.generation(), gen + 1);
         assert!(matches!(Fs::open(&path), Err(FsError::Locked(_))));
         let ino = standby.create(ROOT_INO, b"new", 0o644, 0, 0).unwrap();
         standby.write(ino, 0, &[9; 5000]).unwrap();
@@ -2003,6 +2143,100 @@ mod tests {
         fn commit(&self, _: &crate::volume::VolumeCommit) -> Result<(), crate::volume::SinkError> {
             Ok(())
         }
+    }
+
+    /// At the limit nothing is changed, and a commit makes room.
+    #[test]
+    fn file_numbers_wait_for_a_commit() {
+        let mut fs = test_volume(1 << 16);
+        let first = fs.create(ROOT_INO, b"first", 0o644, 0, 0).unwrap();
+        // A commit on its way, and then as many files as there may be.
+        let staged = fs.prepare_sync().unwrap().unwrap();
+        let used = fs.debug_use_numbers(2 * INODE_STEP).unwrap();
+        assert_eq!(used, first + 1..ROOT_INO + 1 + INODE_STEP);
+        let full = |fs: &mut Fs| {
+            let (changes, names) = (fs.change_count(), fs.roots());
+            let attrs = SetAttrs::default();
+            for made in [
+                fs.create(ROOT_INO, b"f", 0o644, 0, 0),
+                fs.mkdir(ROOT_INO, b"d", 0o755, 0, 0),
+                fs.symlink(ROOT_INO, b"s", b"to", 0, 0),
+                fs.create_with(ROOT_INO, b"w", 0o644, 0, 0, &attrs),
+            ] {
+                assert!(matches!(made, Err(FsError::Later(_))), "{made:?}");
+            }
+            // What needs no number goes on.
+            assert!(matches!(
+                fs.create(ROOT_INO, b"first", 0o644, 0, 0),
+                Err(FsError::AlreadyExists)
+            ));
+            assert_eq!((fs.change_count(), fs.roots()), (changes, names));
+            assert!(fs.txg().is_dirty(), "a commit was asked for");
+        };
+        full(&mut fs);
+        // That one had only the first file.
+        fs.write_sync(&staged).unwrap();
+        fs.finish_sync(staged).unwrap();
+        let used = fs.debug_use_numbers(2 * INODE_STEP).unwrap();
+        assert_eq!(used.end, first + 1 + INODE_STEP);
+        full(&mut fs);
+        fs.commit().unwrap();
+        let next = fs.symlink(ROOT_INO, b"s", b"to", 0, 0).unwrap();
+        assert_eq!(next, used.end);
+        fs.check().unwrap();
+    }
+
+    /// An image that a server had open skips the numbers that it may have
+    /// given out and never stored. Programs without clients skip nothing.
+    #[test]
+    fn an_image_skips_numbers_only_after_a_crash() {
+        let (mut fs, path) = test_fs(512);
+        let create = |fs: &mut Fs, name: &[u8]| fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
+        // A tool that fails before its commit gave nobody a handle.
+        let lost = create(&mut fs, b"lost");
+        drop(fs);
+        let mut fs = Fs::open(&path).unwrap();
+        assert_eq!(create(&mut fs, b"a"), lost);
+        assert!(fs.debug_use_numbers(INODE_STEP).is_ok());
+        assert!(fs.debug_use_numbers(INODE_STEP).is_ok(), "no limit");
+        fs.commit().unwrap();
+
+        // Servers that die without a commit, one after the other.
+        let mut last = create(&mut fs, b"b");
+        for name in [b"x", b"y", b"z"] {
+            fs.numbers_go_out().unwrap();
+            last = last.max(fs.debug_use_numbers(2 * INODE_STEP).unwrap().end - 1);
+            assert!(fs.debug_use_numbers(1).is_err());
+            drop(fs);
+            fs = Fs::open(&path).unwrap();
+            let new = create(&mut fs, name);
+            assert_eq!(new, last + 1);
+        }
+        // A standby that takes over is such an open too.
+        fs.numbers_go_out().unwrap();
+        let mut standby = Fs::open_read_only(&path).unwrap();
+        let given = fs.debug_use_numbers(9).unwrap();
+        drop(fs);
+        standby.promote().unwrap();
+        fs = standby;
+        let new = create(&mut fs, b"d");
+        assert!(new >= given.end);
+        assert!(fs.debug_use_numbers(2 * INODE_STEP).is_ok());
+        assert!(fs.debug_use_numbers(1).is_err(), "it serves");
+
+        // A clean stop, with a commit on its way.
+        fs.commit().unwrap();
+        let last = create(&mut fs, b"e");
+        fs.commit_async().unwrap();
+        fs.numbers_are_stored().unwrap();
+        let late = fs.create(ROOT_INO, b"late", 0o644, 0, 0);
+        assert!(matches!(late, Err(FsError::Later(_))), "{late:?}");
+        drop(fs);
+        let mut fs = Fs::open(&path).unwrap();
+        assert_eq!(create(&mut fs, b"f"), last + 1);
+        fs.check().unwrap();
+        drop(fs);
+        remove_image(&path);
     }
 
     /// Block numbers of a volume are never reused, so remembering their

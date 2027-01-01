@@ -526,6 +526,12 @@ fn main() {
         }
     }
 
+    // From here on clients get file handles.
+    if let Err(e) = fs.numbers_go_out() {
+        eprintln!("error: commit to {}: {e}", positional[0]);
+        std::process::exit(1);
+    }
+
     eprintln!(
         "serving {} on {addr}{}{}",
         positional[0],

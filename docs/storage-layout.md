@@ -52,7 +52,8 @@ CRC32C.
 
 ## The trees
 
-A volume has four B-trees. Their roots are in the superblock or the manifest.
+A volume has four B-trees, and an object volume with snapshots a fifth. Their roots
+are in the superblock or the manifest.
 
 | Tree | Key | Value | Entries |
 |---|---|---|---|
@@ -60,6 +61,7 @@ A volume has four B-trees. Their roots are in the superblock or the manifest.
 | Directory | inode of the directory (8), name (256, filled up with zeros) | inode number (8), type (1), zeros (7) | one per name, also for `.` and `..` |
 | Extent | inode number (8), number of the 4 KiB block in the file (8) | block number (8), length in blocks (4), checksum of the data (4) | one per stored 4 KiB block |
 | Snapshot | snapshot number (8) | [snapshot record](#snapshots) (124 bytes) | one per snapshot; in an object volume also one or more [companions](#companion-records) |
+| [Dead lists](#dead-lists) | snapshot number (8), generation (8), first block (8) | end, the block after the last one (8) | one per run of blocks that a commit let go of; only in an object volume that has or had a snapshot |
 
 ### A tree node
 
@@ -152,8 +154,8 @@ Blocks a snapshot needs are kept when the live files let go of them. In an
 **image file** it is not stored which blocks those are: it is worked out in memory
 by walking the extent trees of the snapshots, so creating one takes longer the more
 blocks the volume holds. In an **object volume** the companion records have a
-boundary that [decides it](architecture.md#snapshots-of-an-object-volume).
-Schedules and `.snapshots` are described in
+boundary that [decides it](architecture.md#snapshots-of-an-object-volume), and
+[dead lists](#dead-lists) have the blocks that only snapshots keep. Schedules and `.snapshots` are described in
 [snapshot-schedules.md](snapshot-schedules.md).
 
 #### Companion records
@@ -165,7 +167,7 @@ the part (24 bits). Part 0, all little-endian:
 | Bytes | Field |
 |---|---|
 | 0 | version (2), now 1 |
-| 2 | flags (2). Bit 0: the snapshot is being removed. It is not listed any more, but its blocks are still kept |
+| 2 | flags (2). Bit 0: the snapshot is being removed. It is not listed any more, and the dead lists have a row of work for it |
 | 4 | number of parts that follow (4) |
 | 8 | boundary (8): all blocks of the snapshot have lower numbers, and all given out later have not. The first number of a segment |
 | 16, 24, 32 | nodes of its inode, directory and extent tree (8 each) |
@@ -180,6 +182,26 @@ more for every 10 users.
 
 A volume with another version or an unknown flag does not open. Nor does one whose
 newest snapshot has no part 0: that is damage.
+
+#### Dead lists
+
+Only in object volumes: tree 5, made together with the first snapshot and kept after
+the last one. All numbers in a row are little-endian; rows are ordered by snapshot,
+then generation, then block. There are two kinds:
+
+| Snapshot number in the key | Meaning |
+|---|---|
+| below 2⁶² | The blocks from the first one up to the end left the live files and trees in the commit with this generation, and this snapshot is the newest that has them. All of them lie below its boundary, and no block is in two rows |
+| bit 63 set | Work that is not finished. Bits 56 to 62 are its kind, and the other bits are 0. Kind 1: the snapshot whose number is in the place of the generation is being removed; first block and end are 0 |
+
+Kind 2 is reserved for the way back to a snapshot (V3.6): release what was given out
+from the block in the place of the generation on, up to the end. A build refuses to
+write to a volume with a kind it does not know, but reads it. The numbers from 2⁶² to
+2⁶³ are not used. What the lists are for, and why no block is missing in them, is in
+[architecture.md](architecture.md#deleting-a-snapshot).
+
+The generation stands before the block so that a commit adds its rows side by side.
+Blocks are let go of in any order: sorted by block, each would change another node.
 
 ### Quota
 
@@ -251,8 +273,11 @@ reported as an error, and the older slot is not tried.
 | 1024 | quota usage: tag `QUOTA`, number of users, then uid (4) and blocks (8) each, checksum. With more than 200 users it says "count again" instead |
 
 An unknown *incompatible* bit: the image is not opened. An unknown *read-only
-compatible* bit: it is opened read-only. Of the compatible bits four are in use
-(node counts, quota usage, free blocks, bitmap by page).
+compatible* bit: it is opened read-only. Of the compatible bits five are in use:
+node counts, quota usage, free blocks, bitmap by page, and bit 4, "a server gives out
+file handles". The last one is set while a server runs, and after one that did not
+stop cleanly. Then files and snapshots may have had higher numbers than the
+superblock says, and [the next one skips them](architecture.md#who-owns-a-volume).
 
 ### Bitmaps and freed blocks
 
@@ -430,10 +455,10 @@ overlap nor touch, a number has its shortest form, and no block is in both lists
 anything else is refused as damage.
 
 Trees 1 to 4 are the inodes, directories, extents and snapshots, and always in
-section 3. Number 5 is reserved for the blocks that only snapshots use
-([item 5.2](plan-items.md)); no build writes section 15 yet. A volume with a tree
-that a build does not know, or with another version of this section, opens
-read-only.
+section 3. Number 5 are the [dead lists](#dead-lists); a volume that never had a
+snapshot has no section 15. A volume with a tree that a build does not know, or with
+another version of this section, opens read-only. So does one that has snapshots and
+no dead lists: a test build from before them made it.
 
 ### The segment table
 
@@ -568,7 +593,6 @@ stored. These steps change what this document describes:
 | Item | What changes |
 |---|---|
 | [V2.1](plan-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
-| [5.2](plan-items.md#52-snapshots-2-of-3-dead-lists-and-deletion-f-m) | What a snapshot alone keeps is stored in lists |
 | [5.6](plan-items.md#56-separate-segments-for-metadata-and-data-m) | Tree nodes and file data go into separate segments |
 | [5.7](plan-items.md#57-directory-records-with-a-name-hash-m) | Directory entries with a hash of the name, 72 bytes instead of 280 |
 | [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | One extent for up to 16 blocks |

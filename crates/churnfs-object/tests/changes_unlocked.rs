@@ -348,6 +348,10 @@ fn many_snapshots_need_few_fetches() {
     for n in 0..300 {
         fs.snapshot_create(format!("s{n}").as_bytes()).unwrap();
         write(&mut fs, n * 13).unwrap();
+        if n % 50 == 49 {
+            // For the next snapshot numbers.
+            fs.commit().unwrap();
+        }
     }
     fs.commit().unwrap();
     sink.wait_gc();

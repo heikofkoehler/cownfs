@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use churnfs_core::engine::{FaultPoint, Fs, FsError, PreparedCommit, ROOT_INO};
-use churnfs_core::volume::VolumeCommit;
+use churnfs_core::volume::{VolumeCommit, INODE_STEP, SNAP_STEP};
 use churnfs_object::segtable::{
     Change, Entry, Live, Location, ObjectName, Page, PageRef, PageSource, Stamp, TableError,
     TableRoot, MERGE_BYTES,
@@ -275,6 +275,7 @@ impl Run {
     fn stage(&mut self) -> Arc<PreparedCommit> {
         // There is something to commit in any case.
         self.fs.mark_txg_dirty();
+        self.fs.snapshot_work().unwrap();
         let p = self.fs.prepare_sync().unwrap().unwrap();
         self.staged = std::mem::take(&mut self.open);
         p
@@ -403,6 +404,9 @@ impl Run {
     /// Commit until nothing is deferred. Then the manifest and the files
     /// depend only on the changes that were made.
     fn end(mut self) -> (Manifest, Vec<(String, u64, Vec<u8>)>) {
+        while self.fs.has_snapshot_work() {
+            self.cycle(Nothing, 0);
+        }
         for _ in 0..4 {
             self.cycle(Nothing, 0);
         }
@@ -457,8 +461,12 @@ fn the_changes_add_up_whatever_goes_wrong() {
             assert!(run.moved > 0 || seed % 2 == 0);
             run.end()
         };
-        let (a, files_a) = run(true);
+        let (mut a, mut files_a) = run(true);
         let (b, files_b) = run(false);
+        // Each of the takeovers skips numbers.
+        files_a.iter_mut().for_each(|f| f.1 %= INODE_STEP);
+        a.next_inode -= 12 * INODE_STEP;
+        a.next_snap -= 12 * SNAP_STEP;
         assert_eq!(files_a, files_b, "seed {seed}");
         let tree = |r: &churnfs_object::manifest::TreeRoot| (r.len, r.live_nodes);
         let roots = |m: &Manifest| {
@@ -466,7 +474,10 @@ fn the_changes_add_up_whatever_goes_wrong() {
             [&r.inodes, &r.dirs, &r.extents, &r.snaps].map(tree)
         };
         assert_eq!(roots(&a), roots(&b), "seed {seed}");
-        assert_eq!(a.blocks_in_use, b.blocks_in_use, "seed {seed}");
+        // The dead lists have a row for each run of blocks that a commit let
+        // go, so they depend on the commits.
+        let blocks = |m: &Manifest| m.blocks_in_use - m.roots.more[0].1.live_nodes;
+        assert_eq!(blocks(&a), blocks(&b), "seed {seed}");
         assert_eq!(a.quota_usage, b.quota_usage, "seed {seed}");
         assert_eq!(
             (a.next_inode, a.next_snap, a.logical_size_blocks),

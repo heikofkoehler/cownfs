@@ -810,7 +810,7 @@ fn start_last_commit(slot: Arc<VolumeSlot>, end: Instant) -> mpsc::Receiver<Resu
             let Ok(mut fs) = slot.fs.write() else {
                 break Err(std::io::Error::other("a request crashed in a change").into());
             };
-            let result = fs.commit();
+            let result = fs.numbers_are_stored();
             drop(fs);
             match &result {
                 Err(e) if e.is_outage() && Instant::now() < end => {

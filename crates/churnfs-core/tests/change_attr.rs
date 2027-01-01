@@ -397,7 +397,7 @@ fn values_stay_within_a_step_of_the_log() {
     fs.debug_set_change_landed(fs.change_counter() - CHANGE_STEP + 1000);
     let before = fs.getattr(f).unwrap();
     let e = fs.write(f, 0, b"two").unwrap_err();
-    assert!(matches!(e, FsError::Store(_)), "{e:?}");
+    assert!(matches!(e, FsError::Later(_)), "{e:?}");
     assert_eq!(fs.getattr(f).unwrap(), before);
     assert_eq!(fs.read(f, 0, 9).unwrap(), b"one");
     // Nothing is half applied: a commit makes room.

@@ -63,6 +63,14 @@ use crate::space::{BumpSpace, SpaceDelta, SpaceTotals};
 /// value again that a lost owner gave to a client for a change that is gone.
 pub const CHANGE_STEP: u64 = 1 << 30;
 
+/// The same for the numbers of files. File handles name them, and clients keep
+/// handles of files that were never committed: with a number that comes twice
+/// such a handle leads to another file.
+pub const INODE_STEP: u64 = 1 << 20;
+
+/// The same for the numbers of snapshots.
+pub const SNAP_STEP: u64 = 64;
+
 /// The clock in nanoseconds since the epoch, as change values start at it.
 pub fn now_nanos() -> u64 {
     SystemTime::now()
@@ -93,13 +101,18 @@ pub mod tree {
     pub const DIRS: TreeId = 2;
     pub const EXTENTS: TreeId = 3;
     pub const SNAPS: TreeId = 4;
-    /// Reserved for the blocks that only snapshots use (item 5.2 of
-    /// `docs/plan-items.md`). Not written yet.
+    /// The blocks that only snapshots have. There from the first snapshot on.
     pub const DEAD: TreeId = 5;
 }
 
 /// The trees this build maintains. It may not change a volume with others.
-pub const TREES: &[TreeId] = &[tree::INODES, tree::DIRS, tree::EXTENTS, tree::SNAPS];
+pub const TREES: &[TreeId] = &[
+    tree::INODES,
+    tree::DIRS,
+    tree::EXTENTS,
+    tree::SNAPS,
+    tree::DEAD,
+];
 
 /// What the engine persists of an object volume, apart from the space map.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +121,8 @@ pub struct VolumeMeta {
     pub uuid: [u8; 16],
     /// Ascending by tree.
     pub roots: Vec<(TreeId, RootState)>,
+    /// The owner may give out [`INODE_STEP`] numbers from here on before its
+    /// next commit is in the log.
     pub next_inode: u64,
     pub next_snap: u64,
     /// `[0]` freed in this generation, `[1]` in earlier ones. Each ascending;

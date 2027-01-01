@@ -557,13 +557,9 @@ mod tests {
     }
 
     fn arena_on(dev: Arc<PatientDevice>, t: usize) -> (Arc<BlockArena<u64, u64>>, NodeId) {
-        let shared = Arc::new(Mutex::new(Shared {
-            dev,
-            space: crate::space::SpaceMap::Bump(crate::space::BumpSpace::new(512, 1 << 20)),
-            pending_free: [Vec::new(), Vec::new()],
-            last_gen: HashMap::new(),
-            fault_point: None,
-        }));
+        let space = crate::space::BumpSpace::new(512, 1 << 20);
+        let shared = Shared::new(dev, crate::space::SpaceMap::Bump(space));
+        let shared = Arc::new(Mutex::new(shared));
         BlockArena::new_tree(shared, t).unwrap()
     }
 

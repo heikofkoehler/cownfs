@@ -44,6 +44,8 @@ pub mod manifest;
 pub mod mem;
 pub mod metered;
 pub mod namespace;
+#[cfg(test)]
+mod numbers_model;
 pub mod pins;
 pub mod replica;
 #[cfg(feature = "s3")]

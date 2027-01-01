@@ -299,6 +299,79 @@ fn one_manifest_cannot_be_read_missing() {
     one_manifest_cannot_be_read(Spoil::Missing);
 }
 
+/// A client has handles that the owner made and never committed: of a new file,
+/// and of a file in a new snapshot. After a takeover they must not lead to a
+/// file or a snapshot that the next owner makes.
+#[test]
+fn a_handle_that_was_never_committed_leads_to_no_other_file() {
+    let mut rig = Rig::new(RigOptions {
+        volumes: 1,
+        nodes: 2,
+        ..RigOptions::default()
+    });
+    let uuid = rig.vols[0].uuid;
+    let (owner, epoch) = rig.owners()["va"].clone();
+    let snapshot = |rig: &Rig, owner: &str, name: &[u8]| {
+        let slot = rig.node(owner).shared.slots.all().remove(0);
+        let id = slot.fs.write().unwrap().snapshot_create(name).unwrap();
+        id as u32
+    };
+    let (mut one, mut two) = (rig.connect(0), rig.connect(0));
+    let id = establish_client(&mut one, b"one");
+    let old = common::create_file(&mut one, &uuid, id, ROOT_INO, b"old", 0o644);
+    one.check_ok(b"write", synced_write(&uuid, old, 1));
+
+    // The owner commits nothing from here on.
+    rig.line(&owner).hold(&rig.manifests("va"));
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ROOT_INO);
+    ops.open_create(id, b"x", 3, b"x", 0o644);
+    one.send(b"create", 0, ops.finish());
+    let mut x = None;
+    rig.until("the other client sees the file", |_| {
+        x = two.lookup_fh(&uuid, ROOT_INO, b"x").ok();
+        x.is_some()
+    });
+    let x = x.unwrap();
+    assert_ne!(x.gen, 0, "a handle that is checked");
+    let in_snapshot = nfs4::SnapFileHandle {
+        fs_uuid: uuid,
+        snap_id: snapshot(&rig, &owner, b"first"),
+        inode: old,
+    };
+    let handles = [x.to_bytes(), in_snapshot.to_bytes()];
+    let read = |c: &mut NfsClient, fh: &[u8]| {
+        let mut w = churnfs_nfs::xdr::Writer::new();
+        w.opaque(fh);
+        let mut ops = Ops::new();
+        ops.putfh_raw(&w.into_bytes());
+        ops.read(0, 8);
+        let (status, mut replies) = c.call(b"read", ops);
+        (status, replies.pop())
+    };
+    for fh in &handles {
+        assert_eq!(read(&mut two, fh).0, NFS4_OK);
+    }
+
+    rig.until("the commit is sent", |r| r.line(&owner).is_held());
+    rig.kill(&[&owner]);
+    rig.line(&owner).let_go(Fate::Lost);
+    rig.until_taken("va", epoch);
+    let (owner, _) = rig.owners()["va"].clone();
+
+    let (mut one, mut two) = (rig.connect(0), rig.connect(0));
+    let id = establish_client(&mut one, b"one");
+    assert!(two.lookup_fh(&uuid, ROOT_INO, b"x").is_err());
+    let y = common::create_file(&mut one, &uuid, id, ROOT_INO, b"y", 0o644);
+    for ino in [y, old] {
+        one.check_ok(b"write", synced_write(&uuid, ino, 2));
+    }
+    snapshot(&rig, &owner, b"second");
+    let read = handles.map(|fh| read(&mut two, &fh));
+    let status = [read[0].0, read[1].0];
+    assert_eq!(status, [nfs4::NFS4ERR_STALE; 2], "{read:?}");
+}
+
 /// An owner that is alive has what it needs in memory. It looks for its last
 /// manifest only after a commit that took so long that the manifest may have
 /// been trimmed (half of `manifest_min_age`), and gives up if it is not there.

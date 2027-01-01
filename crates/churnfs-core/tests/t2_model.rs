@@ -47,6 +47,7 @@ fn disc(e: &FsError) -> &'static str {
         FsError::IncompatibleFeature(_) => "IncompatibleFeature",
         FsError::ReadOnly => "ReadOnly",
         FsError::Locked(_) => "Locked",
+        FsError::Later(_) => "Later",
     }
 }
 

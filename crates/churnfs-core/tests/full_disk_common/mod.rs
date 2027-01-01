@@ -13,6 +13,9 @@ const BLK: u64 = BLOCK_SIZE as u64;
 
 /// Commit until all that was freed can be used again.
 fn commits(fs: &mut Fs) {
+    while fs.snapshot_work().unwrap() {
+        fs.commit().unwrap();
+    }
     for _ in 0..3 {
         fs.mark_txg_dirty();
         fs.commit().unwrap();
@@ -32,7 +35,16 @@ fn done<T>(r: Result<T, FsError>) -> bool {
 fn until_full(fs: &mut Fs, mut op: impl FnMut(&mut Fs, u64) -> Result<(), FsError>) {
     let mut i = 0;
     for _ in 0..4 {
-        while done(op(fs, i)) {
+        loop {
+            let r = op(fs, i);
+            if matches!(r, Err(FsError::Later(_))) {
+                // The numbers of snapshots wait for a commit.
+                fs.commit().unwrap();
+                continue;
+            }
+            if !done(r) {
+                break;
+            }
             i += 1;
             assert!(i < 1_000_000, "never full");
         }
