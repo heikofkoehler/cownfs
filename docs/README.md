@@ -41,6 +41,7 @@ are described in [e2e](../e2e/README.md).
 | [plan-items.md](plan-items.md) | Notes for whoever implements an item of the plan |
 | [volume-scale-design.md](volume-scale-design.md) | Accepted design for millions of volumes, with snapshots and branches in under a second: the reasons, and what each step has to prove |
 | [local-log-design.md](local-log-design.md) | Design for fast replies, not built yet: fsync returns once the change is in a log on the server's disk. What survives which failure, and why |
+| [access-design.md](access-design.md) | Design for access by key, not built yet: one key per host, rights per volume tree, limited user IDs. What it protects and what not |
 
 ## What came before
 
