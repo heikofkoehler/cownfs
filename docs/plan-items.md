@@ -520,7 +520,7 @@ As built: the rule and why it is right are in [architecture.md](architecture.md#
 - Each B-tree counts its nodes (`BTree::nodes`), so the manifest holds those of the live trees alone. How many nodes only snapshots have is still found by the walk at open, which 5.3 removes.
 - Deletion finds the blocks to free in `blocks_only_in` (engine/snapshots.rs); 5.2 replaces this function.
 - Two snapshots in one commit can leave a segment with one block between them, since the record of the first is written after its boundary.
-- Tests: core/engine/snapshot_model.rs compares random orders with whole copies and full reachability, and shows that it finds two wrong rules; object/tests/snapshot_boundary.rs does it with new owners, compaction and GC.
+- Tests: core/engine/snapshot_model.rs compares random orders with whole copies and full reachability, and shows that it finds two wrong rules; object/tests/snapshot_boundary.rs does it with new owners, compaction and GC. Both also run nightly with new seeds; `CHURNFS_SNAPSHOT_SEED` repeats one.
 
 ### 5.2 Snapshots (2 of 3): dead lists and deletion **F** (M)
 

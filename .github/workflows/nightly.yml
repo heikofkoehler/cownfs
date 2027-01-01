@@ -145,6 +145,34 @@ jobs:
             ack.log
             ack-server.log
 
+  snapshots:
+    name: Snapshots against whole copies (random orders)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      # New random seeds every night. A failure prints its seed; to replay
+      # it, set CHURNFS_SNAPSHOT_SEED.
+      - name: Engine (10 min), then volumes with new owners and GC (10 min)
+        shell: bash   # sets pipefail: tee must not hide a test failure
+        env:
+          CHURNFS_SNAPSHOT_SECS: 600
+        run: |
+          cargo test --release -p churnfs-core --lib random_orders_against_whole_copies_nightly \
+            -- --ignored --nocapture 2>&1 | tee snapshots.log
+          cargo test --release -p churnfs-object --test snapshot_boundary \
+            snapshots_against_whole_copies_nightly \
+            -- --ignored --nocapture 2>&1 | tee -a snapshots.log
+          for what in "the engine" volumes; do
+            if ! grep -qE "snapshot model: [1-9][0-9]* seeds of $what checked" snapshots.log; then
+              echo "::error::the snapshot model checked 0 seeds of $what"
+              exit 1
+            fi
+          done
+
   chaos:
     name: T7 chaos (1h SIGKILL loop)
     runs-on: ubuntu-latest

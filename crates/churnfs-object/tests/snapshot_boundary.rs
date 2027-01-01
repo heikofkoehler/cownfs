@@ -4,11 +4,13 @@
 //! `engine::snapshots::Pinned`; random orders of single steps, with a check of
 //! every block, are in `churnfs-core`, engine/snapshot_model.rs.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_object::sparse_mem::{generated, SparseMemStore};
@@ -18,6 +20,9 @@ use churnfs_object::{
 };
 
 const B: usize = 4096;
+/// What a commit creates: its blocks, in segments or packs of them, and the
+/// manifest.
+const PARTS: [&[&str]; 2] = [&["/seg/", "/pack/"], &["/manifest/"]];
 const SEGMENT: u64 = 512;
 
 // -- what a snapshot costs ---------------------------------------------------
@@ -592,9 +597,11 @@ fn model(seed: u64, steps: usize) -> usize {
                     for next in [1, 2] {
                         stored.insert(fs.generation() + next, now.clone());
                     }
-                    let part = ["/seg/", "/manifest/"][rng.below(2)];
+                    let parts = PARTS[rng.below(2)];
                     let fault = [Fault::Broken, Fault::After][rng.below(2)];
-                    net.fail_nth(BucketOp::PutCreate, part, 1, fault);
+                    for part in parts {
+                        net.fail_nth(BucketOp::PutCreate, part, 1, fault);
+                    }
                     let _ = fs.commit();
                     net.heal();
                 }
@@ -609,8 +616,9 @@ fn model(seed: u64, steps: usize) -> usize {
             }
             _ => {
                 if rng.below(4) == 0 {
-                    let part = ["/seg/", "/manifest/"][rng.below(2)];
-                    net.fail_nth(BucketOp::PutCreate, part, 1, Fault::Broken);
+                    for part in PARTS[rng.below(2)] {
+                        net.fail_nth(BucketOp::PutCreate, part, 1, Fault::Broken);
+                    }
                 }
                 while fs.commit().is_err() {
                     net.heal();
@@ -640,7 +648,10 @@ fn model(seed: u64, steps: usize) -> usize {
     let stored: usize = inner
         .object_keys()
         .iter()
-        .filter(|k| k.contains("/seg/") || k.contains("/copy/"))
+        .filter(|k| {
+            let blocks = ["/seg/", "/pack/", "/copy/"];
+            blocks.iter().any(|dir| k.contains(dir))
+        })
         .map(|k| inner.get(k).unwrap().unwrap().len())
         .sum();
     let most = blocks * B * 100 / 90 + 200 * B;
@@ -648,13 +659,15 @@ fn model(seed: u64, steps: usize) -> usize {
     compacted
 }
 
-fn models(seeds: std::ops::Range<u64>, steps: usize) {
+/// Run the seeds for which `more` is true. Returns their number.
+fn models(first: u64, steps: usize, more: impl Fn(u64) -> bool + Sync) -> u64 {
+    let (more, run) = (&more, &AtomicU64::new(0));
     let compacted: usize = std::thread::scope(|s| {
-        let parts = (0..4).map(|part| {
-            let seeds = seeds.clone().filter(move |seed| seed % 4 == part);
+        let parts = (first..first + 4).map(|from| {
             s.spawn(move || {
                 let mut compacted = 0;
-                for seed in seeds {
+                for seed in (from..).step_by(4).take_while(|seed| more(*seed)) {
+                    run.fetch_add(1, SeqCst);
                     let run = || model(seed, steps);
                     compacted += std::panic::catch_unwind(run).unwrap_or_else(|e| {
                         eprintln!("seed {seed}, {steps} steps");
@@ -669,15 +682,28 @@ fn models(seeds: std::ops::Range<u64>, steps: usize) {
     });
     println!("{compacted} segments compacted");
     assert!(compacted > 20, "{compacted}");
+    run.load(SeqCst)
 }
 
 #[test]
 fn snapshots_against_whole_copies() {
-    models(0..40, 60);
+    models(0, 60, |seed| seed < 40);
 }
 
+/// New random seeds for CHURNFS_SNAPSHOT_SECS seconds (default 60), or only the
+/// one in CHURNFS_SNAPSHOT_SEED.
 #[test]
-#[ignore = "takes minutes; run by hand"]
-fn snapshots_against_whole_copies_for_long() {
-    models(1000..1400, 200);
+#[ignore = "nightly"]
+fn snapshots_against_whole_copies_nightly() {
+    let env = |name| Some(std::env::var(name).ok()?.parse::<u64>().expect(name));
+    if let Some(seed) = env("CHURNFS_SNAPSHOT_SEED") {
+        model(seed, 200);
+        return;
+    }
+    let limit = Duration::from_secs(env("CHURNFS_SNAPSHOT_SECS").unwrap_or(60));
+    let first = RandomState::new().build_hasher().finish() >> 32;
+    println!("snapshot model: seeds from {first}");
+    let begin = Instant::now();
+    let n = models(first, 200, |_| begin.elapsed() < limit);
+    println!("snapshot model: {n} seeds of volumes checked");
 }

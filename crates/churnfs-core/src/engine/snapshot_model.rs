@@ -5,9 +5,13 @@
 //! compaction and garbage collection are in `churnfs-object`,
 //! `tests/snapshot_boundary.rs`.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasher, Hasher};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::snapshots::{SnapInfo, WRONG_LIMIT};
 use super::*;
@@ -472,12 +476,14 @@ fn random_steps(seed: u64, steps: usize, rule: Rule) {
     m.check_all();
 }
 
-fn seeds(range: std::ops::Range<u64>, steps: usize) {
+/// Run the seeds for which `more` is true. Returns their number.
+fn seeds(first: u64, steps: usize, more: impl Fn(u64) -> bool + Sync) -> u64 {
+    let (more, run) = (&more, &AtomicU64::new(0));
     std::thread::scope(|s| {
-        for part in 0..4 {
-            let range = range.clone();
+        for from in first..first + 4 {
             s.spawn(move || {
-                for seed in range.filter(|seed| seed % 4 == part) {
+                for seed in (from..).step_by(4).take_while(|seed| more(*seed)) {
+                    run.fetch_add(1, SeqCst);
                     let run = || random_steps(seed, steps, Rule::Right);
                     if let Err(e) = std::panic::catch_unwind(run) {
                         eprintln!("seed {seed}, {steps} steps");
@@ -487,17 +493,29 @@ fn seeds(range: std::ops::Range<u64>, steps: usize) {
             });
         }
     });
+    run.load(SeqCst)
 }
 
 #[test]
 fn random_orders_against_whole_copies() {
-    seeds(0..200, 100);
+    seeds(0, 100, |seed| seed < 200);
 }
 
+/// New random seeds for CHURNFS_SNAPSHOT_SECS seconds (default 60), or only the
+/// one in CHURNFS_SNAPSHOT_SEED.
 #[test]
-#[ignore = "takes minutes; run by hand"]
-fn random_orders_against_whole_copies_for_long() {
-    seeds(1000..6000, 300);
+#[ignore = "nightly"]
+fn random_orders_against_whole_copies_nightly() {
+    let env = |name| Some(std::env::var(name).ok()?.parse::<u64>().expect(name));
+    if let Some(seed) = env("CHURNFS_SNAPSHOT_SEED") {
+        return random_steps(seed, 300, Rule::Right);
+    }
+    let limit = Duration::from_secs(env("CHURNFS_SNAPSHOT_SECS").unwrap_or(60));
+    let first = RandomState::new().build_hasher().finish() >> 32;
+    println!("snapshot model: seeds from {first}");
+    let begin = Instant::now();
+    let n = seeds(first, 300, |_| begin.elapsed() < limit);
+    println!("snapshot model: {n} seeds of the engine checked");
 }
 
 /// Otherwise the test above would say little.
