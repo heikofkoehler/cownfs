@@ -2289,7 +2289,9 @@ mod tests {
             secs: 0,
             n: 0,
         };
-        let merged = table(512, &all).merge_to(&NoPages, at, 0, usize::MAX).unwrap();
+        let merged = table(512, &all)
+            .merge_to(&NoPages, at, 0, usize::MAX)
+            .unwrap();
         for (name, raw) in merged.pages {
             store.put_create(&keys.page(&name), raw).unwrap();
         }
