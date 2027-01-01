@@ -1,54 +1,86 @@
 <!doctype html>
+<!-- Written by docs/slides/architecture/build.py. Change the slides there. -->
 <html lang="en">
+<head>
 <meta charset="utf-8">
-<title>ChurnFS architecture</title>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600;700&display=swap">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChurnFS architecture in 15 slides</title>
+<meta name="description" content="How ChurnFS works: the crash-safe copy-on-write engine, the NFSv4.0 server, object storage and the cluster, in 15 slides with notes.">
+<meta property="og:title" content="ChurnFS architecture">
+<meta property="og:description" content="The crash-safe engine, the NFSv4.0 server, object storage and the cluster, in 15 slides with notes.">
+<meta property="og:type" content="website">
+<meta name="theme-color" content="#FDEFCF">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anybody:wdth,wght@50..150,100..900&amp;family=Red+Hat+Text:wght@400..700&amp;display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600;700&amp;display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&amp;display=swap">
+<link rel="stylesheet" href="page.css">
 <style>
-section { padding:112px 128px; background:#FBF7EC; color:#1B2838; font-family:'IBM Plex Sans', Arial, sans-serif; }
-section.dark { background:#1B2838; color:#FBF7EC; }
-section.butter { background:#F2C14E; color:#1B2838; }
-h1 { margin:0; font-size:132px; line-height:1.05; font-weight:700; letter-spacing:-2px; }
-h2 { margin:0; font-size:56px; line-height:1.12; font-weight:700; width:1560px; }
-h3 { margin:0; font-size:32px; line-height:1.2; font-weight:600; }
-p { margin:0; font-size:28px; line-height:1.38; }
-.eyebrow { font-family:'JetBrains Mono', 'Courier New', monospace; font-size:24px; font-weight:700; color:#1F5FA8; margin:0 0 16px; }
-.dark .eyebrow { color:#F2C14E; }
-.butter .eyebrow { color:#1B2838; }
-.mono { font-family:'JetBrains Mono', 'Courier New', monospace; font-size:24px; }
-.small { font-size:24px; line-height:1.35; }
-.stage { position:absolute; left:128px; top:300px; width:1664px; height:648px; }
-.bx { position:absolute; box-sizing:border-box; padding:24px 28px; border-radius:10px; background:#EFE5CC; }
-.bx p { margin-top:8px; font-size:28px; line-height:1.3; }
-.fine .bx p { font-size:24px; }
-.bx p.mono { font-size:24px; line-height:1.4; }
-.ink { background:#1B2838; color:#FBF7EC; }
-.blue { background:#1F5FA8; color:#FBF7EC; }
-.gold { background:#F2C14E; color:#1B2838; }
-.ghost { background:#FBF7EC; border:3px dashed #8A8472; }
-.lb { position:absolute; margin:0; font-size:24px; line-height:1.3; }
-.draw { position:absolute; left:0; top:0; }
-table { border-collapse:collapse; width:1664px; }
-th { text-align:left; font-size:24px; font-weight:600; color:#1F5FA8; padding:12px 24px 12px 0; border-bottom:3px solid #1B2838; }
-td { font-size:28px; line-height:1.35; padding:18px 24px 18px 0; border-bottom:1px solid #CFC4A6; vertical-align:top; }
-.step { animation:arrive .4s ease-out both; }
-.d1 { animation-delay:.15s; } .d2 { animation-delay:.3s; } .d3 { animation-delay:.45s; }
+.slide section { padding:112px 128px; background:#FBF7EC; color:#1B2838; font-family:'IBM Plex Sans', Arial, sans-serif; }
+.slide section.dark { background:#1B2838; color:#FBF7EC; }
+.slide section.butter { background:#F2C14E; color:#1B2838; }
+.slide h1 { margin:0; font-size:132px; line-height:1.05; font-weight:700; letter-spacing:-2px; }
+.slide h2 { margin:0; font-size:56px; line-height:1.12; font-weight:700; width:1560px; }
+.slide h3 { margin:0; font-size:32px; line-height:1.2; font-weight:600; }
+.slide p { margin:0; font-size:28px; line-height:1.38; }
+.slide .eyebrow { font-family:'JetBrains Mono', 'Courier New', monospace; font-size:24px; font-weight:700; color:#1F5FA8; margin:0 0 16px; }
+.slide .dark .eyebrow { color:#F2C14E; }
+.slide .butter .eyebrow { color:#1B2838; }
+.slide .mono { font-family:'JetBrains Mono', 'Courier New', monospace; font-size:24px; }
+.slide .small { font-size:24px; line-height:1.35; }
+.slide .stage { position:absolute; left:128px; top:300px; width:1664px; height:648px; }
+.slide .bx { position:absolute; box-sizing:border-box; padding:24px 28px; border-radius:10px; background:#EFE5CC; }
+.slide .bx p { margin-top:8px; font-size:28px; line-height:1.3; }
+.slide .fine .bx p { font-size:24px; }
+.slide .bx p.mono { font-size:24px; line-height:1.4; }
+.slide .ink { background:#1B2838; color:#FBF7EC; }
+.slide .blue { background:#1F5FA8; color:#FBF7EC; }
+.slide .gold { background:#F2C14E; color:#1B2838; }
+.slide .ghost { background:#FBF7EC; border:3px dashed #8A8472; }
+.slide .lb { position:absolute; margin:0; font-size:24px; line-height:1.3; }
+.slide .draw { position:absolute; left:0; top:0; }
+.slide table { border-collapse:collapse; width:1664px; }
+.slide th { text-align:left; font-size:24px; font-weight:600; color:#1F5FA8; padding:12px 24px 12px 0; border-bottom:3px solid #1B2838; }
+.slide td { font-size:28px; line-height:1.35; padding:18px 24px 18px 0; border-bottom:1px solid #CFC4A6; vertical-align:top; }
+.slide .step { animation:arrive .4s ease-out both; }
+.slide .d1 { animation-delay:.15s; }.slide .d2 { animation-delay:.3s; }.slide .d3 { animation-delay:.45s; }
 @keyframes arrive { from { opacity:0; transform:translateY(16px); } }
-
-/* Only for this page: the slides one below the other, as wide as the window. */
-body { margin:0; background:#555; }
-section { position:relative; width:1920px; height:1080px; box-sizing:border-box; overflow:hidden; margin-bottom:24px; }
-aside { display:none; }
 </style>
-<section id="cover" class="butter">
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="wordmark" href="../">ChurnFS</a>
+    <nav class="nav" aria-label="Main">
+      <a class="navlink" href="../">Home</a>
+      <a class="navlink" href="https://github.com/heikofkoehler/churnfs/blob/main/docs/architecture.md">Full document</a>
+      <a class="navlink" href="https://github.com/heikofkoehler/churnfs">GitHub</a>
+    </nav>
+  </div>
+  <div class="wrap intro">
+    <h1 class="title">Architecture in 15 slides</h1>
+    <p class="lede">How the engine commits, what the NFS server remembers, how the same engine runs on object storage, and how a cluster gives each volume one writer.</p>
+    <p class="lede"><button class="btn" id="present" type="button" hidden>Present full screen</button></p>
+  </div>
+</header>
+<main class="wrap deck">
+<figure class="item" id="cover">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 1 of 15"><div class="slide">
+<section class="butter">
 <p class="eyebrow">ChurnFS architecture</p>
 <div style="position:absolute;left:128px;top:300px;width:1664px">
 <h1>One writer,<br>many volumes,<br>no journal</h1>
 </div>
 <p style="position:absolute;left:128px;top:850px;width:1664px;font-size:36px">A copy-on-write filesystem, served over NFSv4.0, stored in an image file or an S3 bucket</p>
-<aside>Four areas, from the disk upwards: how the engine commits, what the NFS server has to remember, how the same engine runs on object storage, and how a cluster gives each volume exactly one writer. The thread through all of them: every state change that matters is one atomic step.</aside>
 </section>
-<section id="system" class="fine">
+</div></div>
+<figcaption class="notes"><a class="number" href="#cover" aria-label="Link to slide 1">1</a><p class="note">Four areas, from the disk upwards: how the engine commits, what the NFS server has to remember, how the same engine runs on object storage, and how a cluster gives each volume exactly one writer. The thread through all of them: every state change that matters is one atomic step.</p></figcaption>
+</figure>
+<figure class="item" id="system">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 2 of 15"><div class="slide">
+<section class="fine">
 <p class="eyebrow">Overview</p>
 <h2>One engine, two kinds of storage</h2>
 <div class="stage">
@@ -66,9 +98,13 @@ aside { display:none; }
 <p><b>4. Cluster.</b> Every volume has one writer, and can move to another node.</p>
 </div>
 </div>
-<aside>The engine and its trees are the same on both backends. Only three things differ: where blocks go, how space is allocated, and what makes a commit durable. A volume is one filesystem with its own trees, snapshots and commits, and one server at a time may write to it.</aside>
 </section>
-<section id="cow" class="fine">
+</div></div>
+<figcaption class="notes"><a class="number" href="#system" aria-label="Link to slide 2">2</a><p class="note">The engine and its trees are the same on both backends. Only three things differ: where blocks go, how space is allocated, and what makes a commit durable. A volume is one filesystem with its own trees, snapshots and commits, and one server at a time may write to it.</p></figcaption>
+</figure>
+<figure class="item" id="cow">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 3 of 15"><div class="slide">
+<section class="fine">
 <p class="eyebrow">1 · Crash-safe engine</p>
 <h2>A change copies one path, and the old tree stays whole</h2>
 <div class="stage">
@@ -88,9 +124,13 @@ aside { display:none; }
 <h3>Delayed reuse</h3><p style="margin:8px 0 0">In an image, a freed block waits two commits, so the older superblock stays usable too.</p>
 </div>
 </div>
-<aside>Everything is 4 KiB blocks, file data and tree nodes alike. A volume has four B-trees: inodes, directories, extents and snapshots. Creating a snapshot copies no data, but today it still reads the whole extent tree, so it takes longer the more data the volume holds. Constant-time snapshots are planned.</aside>
 </section>
-<section id="superblock">
+</div></div>
+<figcaption class="notes"><a class="number" href="#cow" aria-label="Link to slide 3">3</a><p class="note">Everything is 4 KiB blocks, file data and tree nodes alike. A volume has four B-trees: inodes, directories, extents and snapshots. Creating a snapshot copies no data, but today it still reads the whole extent tree, so it takes longer the more data the volume holds. Constant-time snapshots are planned.</p></figcaption>
+</figure>
+<figure class="item" id="superblock">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 4 of 15"><div class="slide">
+<section>
 <p class="eyebrow">1 · Crash-safe engine</p>
 <h2>A commit counts when one superblock slot is on disk</h2>
 <div class="stage" style="top:290px;height:690px">
@@ -106,9 +146,13 @@ aside { display:none; }
 <tr><td>After step 4</td><td>41, valid</td><td>42, valid</td><td>Commit 42, the higher one</td></tr>
 </table>
 </div>
-<aside>The superblock holds the four tree roots and a generation number, and has its own checksum. Commits write the two slots in turn. On opening, the valid slot with the higher generation counts. Each slot has its own full bitmap with checksums, so falling back to the older slot also falls back to the matching free-space map.</aside>
 </section>
-<section id="checksums">
+</div></div>
+<figcaption class="notes"><a class="number" href="#superblock" aria-label="Link to slide 4">4</a><p class="note">The superblock holds the four tree roots and a generation number, and has its own checksum. Commits write the two slots in turn. On opening, the valid slot with the higher generation counts. Each slot has its own full bitmap with checksums, so falling back to the older slot also falls back to the matching free-space map.</p></figcaption>
+</figure>
+<figure class="item" id="checksums">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 5 of 15"><div class="slide">
+<section>
 <p class="eyebrow">1 · Crash-safe engine</p>
 <h2>A damaged block is an error, never wrong data</h2>
 <table style="margin-top:56px">
@@ -119,9 +163,13 @@ aside { display:none; }
 <tr><td><b>Segment object</b></td><td>CRC32C in its trailer, with its number and epoch</td><td>A damaged or wrong object from the store</td></tr>
 </table>
 <p style="position:absolute;left:128px;top:860px;width:1500px;font-size:32px"><b>The client gets an I/O error. The checks run on every read from storage.</b></p>
-<aside>Precise wording matters if somebody asks: the checksum of a data block is stored in the parent, that is in the extent entry. A tree node carries its checksum itself, and the parent stores the generation it expects. Together both detect a stale node, which a checksum in the node alone would not.</aside>
 </section>
-<section id="nfsstate" class="fine">
+</div></div>
+<figcaption class="notes"><a class="number" href="#checksums" aria-label="Link to slide 5">5</a><p class="note">The checksum of a data block is stored in the parent, that is in the extent entry. A tree node carries its checksum itself, and the parent stores the generation it expects. Together both detect a stale node, which a checksum in the node alone would not.</p></figcaption>
+</figure>
+<figure class="item" id="nfsstate">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 6 of 15"><div class="slide">
+<section class="fine">
 <p class="eyebrow">2 · NFSv4.0 server</p>
 <h2>The server tracks opens and locks, under a lease</h2>
 <div class="stage">
@@ -136,9 +184,13 @@ aside { display:none; }
 <h3>64 buckets</h3><p style="margin:8px 0 0">State is split by client ID. Only the check for conflicts takes one lock for all.</p>
 </div>
 </div>
-<aside>RPC, XDR and the protocol are hand-written. Two properties are worth pointing out. State IDs contain a random number for each server start, so an ID from before a restart can never be taken for a new one. And while the store does not answer, no lease ends: an outage of S3 must not cost a client its locks.</aside>
 </section>
-<section id="grace">
+</div></div>
+<figcaption class="notes"><a class="number" href="#nfsstate" aria-label="Link to slide 6">6</a><p class="note">RPC, XDR and the protocol are hand-written. Two properties are worth pointing out. State IDs contain a random number for each server start, so an ID from before a restart can never be taken for a new one. And while the store does not answer, no lease ends: an outage of S3 must not cost a client its locks.</p></figcaption>
+</figure>
+<figure class="item" id="grace">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 7 of 15"><div class="slide">
+<section>
 <p class="eyebrow">2 · NFSv4.0 server</p>
 <h2>After a crash, clients have 90 seconds to reclaim</h2>
 <div class="stage">
@@ -154,9 +206,13 @@ aside { display:none; }
 <div class="bx" style="left:1136px;top:220px;width:528px;height:250px"><h3>A client with unsaved writes</h3><p>Sees a new write verifier and sends again every write that no COMMIT had confirmed.</p></div>
 <p style="position:absolute;left:0;top:520px;width:1560px;font-size:32px"><b>A planned move needs none of this: opens and locks travel with the volume.</b></p>
 </div>
-<aside>A server that crashed has lost its table of opens and locks; only the clients still know. The grace period gives them the first word. The write verifier is a random number that is new for each start and each takeover. It is what makes an UNSTABLE write safe: the client keeps the data until a COMMIT returns the same number.</aside>
 </section>
-<section id="segments">
+</div></div>
+<figcaption class="notes"><a class="number" href="#grace" aria-label="Link to slide 7">7</a><p class="note">A server that crashed has lost its table of opens and locks; only the clients still know. The grace period gives them the first word. The write verifier is a random number that is new for each start and each takeover. It is what makes an UNSTABLE write safe: the client keeps the data until a COMMIT returns the same number.</p></figcaption>
+</figure>
+<figure class="item" id="segments">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 8 of 15"><div class="slide">
+<section>
 <p class="eyebrow">3 · Object storage</p>
 <h2>512 blocks become one object, written once</h2>
 <div class="stage">
@@ -169,9 +225,13 @@ aside { display:none; }
 <div style="position:absolute;left:1164px;top:250px;width:500px"><h3>The engine does not notice</h3><p style="margin-top:10px">Trees, snapshots and checksums are the same as in an image file.</p></div>
 <div class="bx gold" style="left:0;top:500px;width:1664px;height:100px;padding:28px"><h3>In exchange, space comes back only when a whole object can go.</h3></div>
 </div>
-<aside>The example: block 1563 is in segment 1563 divided by 512, which is 3, at position 27. A commit closes its last segment even if only a few blocks are in it, so many segments are small. Compaction rewrites sparse segments: it copies the blocks still in use when at most a quarter of them are, and at least 64 blocks are saved.</aside>
 </section>
-<section id="manifest">
+</div></div>
+<figcaption class="notes"><a class="number" href="#segments" aria-label="Link to slide 8">8</a><p class="note">The example: block 1563 is in segment 1563 divided by 512, which is 3, at position 27. A commit closes its last segment even if only a few blocks are in it, so many segments are small. Compaction rewrites sparse segments: it copies the blocks still in use when at most a quarter of them are, and at least 64 blocks are saved.</p></figcaption>
+</figure>
+<figure class="item" id="manifest">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 9 of 15"><div class="slide">
+<section>
 <p class="eyebrow">3 · Object storage</p>
 <h2>Creating the next manifest is the commit</h2>
 <div class="stage" style="top:280px;height:690px">
@@ -187,9 +247,13 @@ aside { display:none; }
 </table>
 <p class="small" style="position:absolute;left:0;top:590px;width:1600px">A one-file commit writes about 2.6 KB of pages and manifest, at 500,000 and at 5 million segments. Before the paged table: 6 MB.</p>
 </div>
-<aside>The same idea as the superblock: everything new is written first, and one atomic step makes it count. Here the atomic step is a conditional PUT: the object is created only if it does not exist. The store itself therefore decides between two writers, without a lock service. The figures come from the scale test with a synthetic segment table, not from 10 TiB of real data.</aside>
 </section>
-<section id="gc">
+</div></div>
+<figcaption class="notes"><a class="number" href="#manifest" aria-label="Link to slide 9">9</a><p class="note">The same idea as the superblock: everything new is written first, and one atomic step makes it count. Here the atomic step is a conditional PUT: the object is created only if it does not exist. The store itself therefore decides between two writers, without a lock service. The figures come from the scale test with a synthetic segment table, not from 10 TiB of real data.</p></figcaption>
+</figure>
+<figure class="item" id="gc">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 10 of 15"><div class="slide">
+<section>
 <p class="eyebrow">3 · Object storage</p>
 <h2>Garbage collection waits for the slowest reader</h2>
 <div class="stage" style="top:280px;height:690px">
@@ -204,9 +268,13 @@ aside { display:none; }
 <div class="bx gold" style="left:1136px;top:360px;width:528px;height:170px"><h3>No pin below it</h3><p>Here the pin at 102 keeps segment 3</p></div>
 <p style="position:absolute;left:0;top:572px;width:1600px">A pin lasts 5 minutes and is renewed long before. <b>A pin that cannot be read protects everything</b>.</p>
 </div>
-<aside>A read-only server writes a pin object naming the lowest generation it still reads. Old manifests stay as well: the newest 16, those younger than ten minutes, and all that a pin needs. Uploads that a crashed owner never committed are found by listing its epoch, twice: after one minute and after thirty. If a commit ever frees a block that is free already, the volume stops committing and deleting, because the table could no longer say what is garbage.</aside>
 </section>
-<section id="namespace">
+</div></div>
+<figcaption class="notes"><a class="number" href="#gc" aria-label="Link to slide 10">10</a><p class="note">A read-only server writes a pin object naming the lowest generation it still reads. Old manifests stay as well: the newest 16, those younger than ten minutes, and all that a pin needs. Uploads that a crashed owner never committed are found by listing its epoch, twice: after one minute and after thirty. If a commit ever frees a block that is free already, the volume stops committing and deleting, because the table could no longer say what is garbage.</p></figcaption>
+</figure>
+<figure class="item" id="namespace">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 11 of 15"><div class="slide">
+<section>
 <p class="eyebrow">4 · Cluster</p>
 <h2>A client mounts any node and is referred to the one that owns the volume</h2>
 <div class="stage" style="top:340px">
@@ -220,9 +288,13 @@ aside { display:none; }
 <div class="bx ghost" style="left:624px;top:410px;width:416px;height:150px"><h3>Node 3</h3><p>Spare, ready to take over</p></div>
 <div class="bx" style="left:1184px;top:50px;width:480px;height:510px"><h3>One bucket</h3><p class="mono" style="margin-top:24px">cluster/ns</p><p style="margin-top:0">The names under the root</p><p class="mono" style="margin-top:18px">cluster/ctl</p><p style="margin-top:0">Which node gets which volume</p><p class="mono" style="margin-top:18px">cluster/nodes</p><p style="margin-top:0">Heartbeats</p><p class="mono" style="margin-top:18px">vol/a, vol/b</p><p style="margin-top:0">Manifests and segments</p></div>
 </div>
-<aside>The root belongs to no volume. Every node builds it from the junction table in the bucket. For a volume it does not own, a node answers NFS4ERR_MOVED, and fs_locations names the owner. The Linux client follows by itself, and data never passes through a second node. What a node knows about other owners is only a hint: if it is out of date, the next node refers the client again.</aside>
 </section>
-<section id="fencing">
+</div></div>
+<figcaption class="notes"><a class="number" href="#namespace" aria-label="Link to slide 11">11</a><p class="note">The root belongs to no volume. Every node builds it from the junction table in the bucket. For a volume it does not own, a node answers NFS4ERR_MOVED, and fs_locations names the owner. The Linux client follows by itself, and data never passes through a second node. What a node knows about other owners is only a hint: if it is out of date, the next node refers the client again.</p></figcaption>
+</figure>
+<figure class="item" id="fencing">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 12 of 15"><div class="slide">
+<section>
 <p class="eyebrow">4 · Cluster</p>
 <h2>The manifest log decides who owns a volume, and time keeps reads safe</h2>
 <div class="stage" style="top:350px">
@@ -237,9 +309,13 @@ aside { display:none; }
 <div class="bx gold" style="left:0;top:370px;width:812px;height:245px"><h3>Writes: fenced by the log</h3><p>The new owner creates the next manifest with a new epoch. Only one node can. The old owner’s next commit finds the entry taken, and the node exits.</p></div>
 <div class="bx" style="left:852px;top:370px;width:812px;height:245px"><h3>Reads: fenced by time</h3><p>An owner serves only within 10 s of its last successful check. A taker waits until the old heartbeat has stood still for 15 s. Clocks need not agree.</p></div>
 </div>
-<aside>Two different dangers. A late write is impossible, because the store lets only one node create the next manifest. A late read is the subtle one: an old owner could answer from memory. So it must check every two seconds, and stops by itself ten seconds after the last success. The new owner waits out that time plus a margin of five. If the old owner says it stopped, or named its successor, nobody waits. Both sides measure elapsed time on their own clock.</aside>
 </section>
-<section id="handoff">
+</div></div>
+<figcaption class="notes"><a class="number" href="#fencing" aria-label="Link to slide 12">12</a><p class="note">Two different dangers. A late write is impossible, because the store lets only one node create the next manifest. A late read is the subtle one: an old owner could answer from memory. So it must check every two seconds, and stops by itself ten seconds after the last success. The new owner waits out that time plus a margin of five. If the old owner says it stopped, or named its successor, nobody waits. Both sides measure elapsed time on their own clock.</p></figcaption>
+</figure>
+<figure class="item" id="handoff">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 13 of 15"><div class="slide">
+<section>
 <p class="eyebrow">4 · Cluster</p>
 <h2>In a planned move, opens and locks travel with the volume</h2>
 <div class="stage" style="top:290px;height:690px">
@@ -255,9 +331,13 @@ aside { display:none; }
 <tr><td><b>Confirmed changes</b></td><td>All kept</td><td>All kept that were confirmed as stored</td></tr>
 </table>
 </div>
-<aside>A change is either in the last commit or it is refused, so the client repeats it at the new owner. An open or lock that comes too late to be handed over is not confirmed. Naming the successor in the manifest is what makes waiting unnecessary: the old owner has given up the volume in the same log that decides ownership. One honest limit: it is not guaranteed yet that a mounted Linux client follows every move without an error.</aside>
 </section>
-<section id="controller" class="dark">
+</div></div>
+<figcaption class="notes"><a class="number" href="#handoff" aria-label="Link to slide 13">13</a><p class="note">A change is either in the last commit or it is refused, so the client repeats it at the new owner. An open or lock that comes too late to be handed over is not confirmed. Naming the successor in the manifest is what makes waiting unnecessary: the old owner has given up the volume in the same log that decides ownership. One honest limit: it is not guaranteed yet that a mounted Linux client follows every move without an error.</p></figcaption>
+</figure>
+<figure class="item" id="controller">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 14 of 15"><div class="slide">
+<section class="dark">
 <p class="eyebrow">4 · Cluster</p>
 <h2>The controller decides where a volume should be. The log decides where it is.</h2>
 <div class="stage" style="top:350px;height:600px">
@@ -266,9 +346,13 @@ aside { display:none; }
 <div class="bx" style="left:1136px;top:0;width:528px;height:300px;background:#2A3B50"><h3 style="color:#F2C14E">What it cannot break</h3><p>It is not on the data path. A wrong assignment can delay a volume, but never give it two writers.</p></div>
 <p style="position:absolute;left:0;top:370px;width:1560px;font-size:36px;line-height:1.35">At rest, a node makes 5 small requests every 2 seconds, and 2 more if it owns a volume, however large the cluster is.</p>
 </div>
-<aside>The controller also lists and reads all heartbeats, so its own cost grows with the number of nodes, one read per node and round. Today it assigns every volume. In the planned design the node that is asked for a free volume opens it itself, and the controller watches only nodes.</aside>
 </section>
-<section id="limits">
+</div></div>
+<figcaption class="notes"><a class="number" href="#controller" aria-label="Link to slide 14">14</a><p class="note">The controller also lists and reads all heartbeats, so its own cost grows with the number of nodes, one read per node and round. Today it assigns every volume. In the planned design the node that is asked for a free volume opens it itself, and the controller watches only nodes.</p></figcaption>
+</figure>
+<figure class="item" id="limits">
+<div class="frame" tabindex="0" role="group" aria-label="Slide 15 of 15"><div class="slide">
+<section>
 <p class="eyebrow">Today and next</p>
 <h2>The commit path is ready for large volumes. The cluster is not yet ready for many.</h2>
 <table style="margin-top:44px">
@@ -281,12 +365,12 @@ aside { display:none; }
 <tr><td><b>After a crash</b></td><td>A client may have to remount</td><td>It resumes without an error</td></tr>
 </table>
 <p class="small" style="position:absolute;left:128px;top:930px;width:1660px">Not tested yet: real AWS S3, and macOS clients with a cluster. The stored format may still change, and only test data is in it.</p>
-<aside>The goal is millions of volumes in one namespace, each snapshotted or branched in under a second. The planned column is an accepted design, not code. The order of work is in docs/plan.md, and the design behind it in docs/volume-scale-design.md.</aside>
 </section>
-<script>
-const fit = () => document.querySelectorAll('section').forEach(
-  s => s.style.zoom = document.documentElement.clientWidth / 1920);
-addEventListener('resize', fit);
-fit();
-</script>
+</div></div>
+<figcaption class="notes"><a class="number" href="#limits" aria-label="Link to slide 15">15</a><p class="note">The goal is millions of volumes in one namespace, each snapshotted or branched in under a second. The planned column is an accepted design, not code. The order of work is in docs/plan.md, and the design behind it in docs/volume-scale-design.md.</p></figcaption>
+</figure>
+</main>
+<footer class="wrap foot"><a class="navlink" href="../">Back to the ChurnFS home page</a></footer>
+<script src="page.js"></script>
+</body>
 </html>

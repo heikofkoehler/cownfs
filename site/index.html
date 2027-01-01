@@ -27,6 +27,7 @@
       <a class="navlink" href="#today">Status</a>
       <a class="navlink" href="#storage">Storage</a>
       <a class="navlink" href="#start">Quick start</a>
+      <a class="navlink" href="architecture/">Architecture</a>
       <a class="navlink" href="https://github.com/heikofkoehler/churnfs">GitHub</a>
     </nav>
   </div>
@@ -172,7 +173,7 @@
         <p class="small">Only the changed block and its parents are copied. The original volume never sees the change.</p>
       </li>
     </ol>
-    <p class="body">Commits work the same way: the volume switches to a new root in one step. There is no journal to replay, and after a crash the last commit is still there. Every block has a checksum, verified when it is read from storage.</p>
+    <p class="body">Commits work the same way: the volume switches to a new root in one step. There is no journal to replay, and after a crash the last commit is still there. Every block has a checksum, verified when it is read from storage. <a class="link" href="architecture/">See the architecture in 15 slides</a></p>
   </div>
 </section>
 
@@ -342,7 +343,7 @@ sudo mount -t nfs -o vers=4.0,tcp,port=2049,resvport \
       <p class="small">Open source under the <a class="link" href="https://github.com/heikofkoehler/churnfs/blob/main/LICENSE">Apache 2.0 license</a>.</p>
     </div>
     <nav class="footnav" aria-label="Documentation">
-      <a class="navlink" href="https://github.com/heikofkoehler/churnfs/blob/main/docs/architecture.md">Architecture</a>
+      <a class="navlink" href="https://github.com/heikofkoehler/churnfs/blob/main/docs/architecture.md">Architecture document</a>
       <a class="navlink" href="https://github.com/heikofkoehler/churnfs/blob/main/docs/security-decisions.md">Security decisions</a>
       <a class="navlink" href="https://github.com/heikofkoehler/churnfs/blob/main/docs/snapshot-schedules.md">Snapshot schedules</a>
       <a class="navlink" href="https://github.com/heikofkoehler/churnfs/issues">Issues</a>
