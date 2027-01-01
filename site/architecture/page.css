@@ -1,0 +1,40 @@
+/* The page around the slides. The slides bring their own styles, all below .slide. */
+:root { --cream: #FDEFCF; --paper: #FFFDF8; --ink: #1E293B; --copper: #B84E1E; }
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+
+body { margin: 0; background: var(--paper); color: var(--ink); font-family: 'Red Hat Text', 'Helvetica Neue', Arial, sans-serif; font-size: 1.0625rem; line-height: 1.55; }
+a:focus-visible, button:focus-visible, .frame:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+.wrap { max-width: 75rem; margin: 0 auto; padding: 0 clamp(1.25rem, 4vw, 3rem); }
+.top { background: var(--cream); }
+.bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 2rem; padding-top: 1rem; }
+.wordmark { display: inline-flex; align-items: center; min-height: 44px; font-family: Anybody, 'Arial Black', sans-serif; font-stretch: 125%; font-weight: 800; font-size: 1.375rem; color: inherit; text-decoration: none; }
+.nav { display: flex; flex-wrap: wrap; gap: 0 1.5rem; }
+.navlink { display: inline-flex; align-items: center; min-height: 44px; color: inherit; font-weight: 500; text-decoration: none; text-underline-offset: 0.25em; }
+.navlink:hover { text-decoration: underline; text-decoration-thickness: 3px; }
+.intro { padding-top: 2rem; padding-bottom: 2.5rem; }
+.title { margin: 0; font-family: Anybody, 'Arial Black', sans-serif; font-stretch: 125%; font-weight: 800; font-size: clamp(1.875rem, 4.4vw, 3.5rem); line-height: 1.05; letter-spacing: -0.02em; }
+.lede { margin: 1.25rem 0 0; max-width: 42rem; font-size: 1.125rem; line-height: 1.5; text-wrap: pretty; }
+.btn { min-height: 52px; padding: 0 1.5rem; border-radius: 6px; border: 2px solid var(--ink); background: var(--copper); color: var(--paper); font: inherit; font-weight: 600; cursor: pointer; }
+.btn:hover { background: #963C12; }
+.btn[hidden] { display: none; }
+
+.deck { padding-top: 3rem; padding-bottom: 2rem; }
+.item { margin: 0 0 4rem; scroll-margin-top: 1.5rem; }
+/* On a narrow screen a slide keeps a readable size and scrolls sideways. */
+.frame { overflow-x: auto; border: 2px solid var(--ink); border-radius: 8px; }
+.slide { --s: .5; position: relative; width: calc(1920px * var(--s)); height: calc(1080px * var(--s)); overflow: hidden; }
+.slide > section { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; box-sizing: border-box; overflow: hidden; transform: scale(var(--s)); transform-origin: 0 0; }
+body:not(.presenting) .slide .step { animation: none; }
+.notes { display: flex; gap: 1rem; margin-top: 1rem; }
+.number { flex: 0 0 2rem; color: var(--copper); font-weight: 700; text-underline-offset: 0.2em; }
+.note { margin: 0; max-width: 46rem; text-wrap: pretty; }
+.foot { padding-bottom: 2rem; }
+
+/* Full screen: one slide at a time. */
+.presenting .deck { position: fixed; inset: 0; z-index: 1; max-width: none; padding: 0; display: flex; align-items: center; justify-content: center; background: #000; cursor: pointer; }
+.presenting { overflow: hidden; }
+.presenting .item { display: none; margin: 0; }
+.presenting .item.now { display: block; }
+.presenting .frame { border: 0; border-radius: 0; overflow: hidden; outline: 0; }
+.presenting .notes { display: none; }
+@media (prefers-reduced-motion: reduce) { .slide .step { animation: none !important; } }

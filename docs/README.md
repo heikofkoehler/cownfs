@@ -11,7 +11,7 @@ Each fact has one home; the other documents link to it.
 | Document | What is in it |
 |---|---|
 | [architecture.md](architecture.md) | Server, storage backends and cluster as they work today, with the rules they keep, timings and limits |
-| [slides/architecture](slides/architecture/) | The architecture as 15 slides. Open `index.html` in a browser; after a change to a slide, run `build.py`. Speaker notes are in the `<aside>` of each slide |
+| [slides/architecture](slides/architecture/) | The architecture as 15 slides with notes, shown on the [website](https://heikofkoehler.github.io/churnfs/architecture/). After a change to a slide, run `build.py`: it writes `site/architecture/index.html` |
 | [storage-layout.md](storage-layout.md) | How a file is stored: trees, image file, every object in the bucket, what a write and a commit write |
 | [garbage-collection.md](garbage-collection.md) | How the space of deleted and overwritten data is freed |
 | [shared-object-design.md](shared-object-design.md) | The reasons behind object volumes and the cluster: fault model, crash handling, POSIX rules |

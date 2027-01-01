@@ -9,5 +9,5 @@
 <tr><td><b>Segment object</b></td><td>CRC32C in its trailer, with its number and epoch</td><td>A damaged or wrong object from the store</td></tr>
 </table>
 <p style="position:absolute;left:128px;top:860px;width:1500px;font-size:32px"><b>The client gets an I/O error. The checks run on every read from storage.</b></p>
-<aside>Precise wording matters if somebody asks: the checksum of a data block is stored in the parent, that is in the extent entry. A tree node carries its checksum itself, and the parent stores the generation it expects. Together both detect a stale node, which a checksum in the node alone would not.</aside>
+<aside>The checksum of a data block is stored in the parent, that is in the extent entry. A tree node carries its checksum itself, and the parent stores the generation it expects. Together both detect a stale node, which a checksum in the node alone would not.</aside>
 </section>
