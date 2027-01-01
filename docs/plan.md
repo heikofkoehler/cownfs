@@ -211,7 +211,8 @@ key is written twice. The acknowledged-change check covers create, open with
 create, remove, rename, link and setattr, and loses nothing over 20 consecutive
 seeds with kills and takeovers. A two-minute outage causes no application
 error, no lost lock and nothing applied twice. Unpacking 80,000 small files
-completes and is measured. Requests per node and round are the same for 3 and
+by 64 parallel clients completes and is measured; one client alone would need about
+11 hours since 3.27, so it unpacks fewer ([3.28](plan-items.md#328-m3-measurement-on-rustfs-s)). Requests per node and round are the same for 3 and
 1,000 volumes in the cluster, for 1 and 100 volumes owned, and for 3 and 50
 nodes, apart from the controller's one request per node. With 500,000 live segments a
 one-file commit uploads under 200 KB. Open needs the same number of requests at

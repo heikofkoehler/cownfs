@@ -291,6 +291,7 @@ The rules as built are in [architecture.md](architecture.md#what-a-reply-stands-
 Left open:
 
 - One client that makes files one after the other is as slow as the commits. Only a log that is faster than a commit, or delegations of directories, would change that.
+- An OPEN with CREATE of a file that was stored long ago waits for a commit if anybody has changes that are not durable, such as unsynced data of another client. To wait for that file only, `Fs::ticket_for_state` would have to know for each inode and name in which commit it last changed.
 - A change that is sent again to the next owner after a crash can fail although it was made; see 6.6.
 - NFSv4.1 sessions still wait on the thread of their connection.
 - After an error of a broken disk, an OPEN that joined an open of the same owner leaves the state ID one step further than the client knows. That matters once 6.4 refuses old ones.
@@ -300,6 +301,13 @@ Left open:
 Replaces the AWS gate and gives the baseline for 5.22.
 
 e2e only, docs/benchmark.md. 80,000 small files at 0 and 80 ms per request; two-minute outage; suites three times in a row; write-once audit through bucket versioning if RustFS supports it, else its request log.
+
+From 3.27: unpacking now takes three commits per file, one after the other. By the [numbers measured at 100 ms](benchmark.md#files-made-with-durable-replies), one client makes about 2 files/s at 80 ms, so 80,000 files take about 11 hours, and the e2e job ends after 45 minutes. `--metadata-sync off` leaves one commit per file, which is still about 4 hours. So measure two things, and write the setting next to each number, since 5.22 compares with them (all times are calculated):
+
+- **All 80,000 files with 64 unpackers at once**, default setting, at 0 and 80 ms: about 11 minutes at 80 ms. Each needs a part of the files and a user of its own, since a client sends the OPENs of one user one after the other.
+- **One unpacker with 1,000 files**, at 0 and 80 ms, with the setting on (about 9 minutes at 80 ms) and off (about 3).
+
+At 0 ms the time of RustFS for a PUT decides, which nobody has measured: 5 ms would be 40 minutes for all files with one client. Try 1,000 files first. Open question for the owner: is about half a second per file for one client at 80 ms good enough for the trial, or is a faster way needed first (see what 3.27 left open)?
 
 ### 3.29 Test store for very large volumes (M)
 
@@ -661,7 +669,7 @@ e2e. Testing 5: kill, pause, cut from the store, kill the controller, with two o
 
 The draft measured only before most format changes. A bad page or record size found later would need a migration.
 
-object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28. A clean streaming check on aged volumes with snapshots. Decides whether 5.9 and 5.10 stay. A miss is fixed before 5.19. Also: creating a snapshot and a branch at two sizes, and opening a branch.
+object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28, with the same number of clients and the same `--metadata-sync`; the one million files need many clients at once too. A clean streaming check on aged volumes with snapshots. Decides whether 5.9 and 5.10 stay. A miss is fixed before 5.19. Also: creating a snapshot and a branch at two sizes, and opening a branch.
 
 ### 5.23 Remove etcd (M)
 

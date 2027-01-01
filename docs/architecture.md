@@ -178,7 +178,7 @@ session.
 
 | Reply without an error | What it says |
 |---|---|
-| CREATE, REMOVE, RENAME, LINK, SETATTR, OPEN with CREATE | The change is durable. An OPEN with CREATE that finds the file waits too, if what it found is not durable yet; else it costs no commit |
+| CREATE, REMOVE, RENAME, LINK, SETATTR, OPEN with CREATE | The change is durable. An OPEN with CREATE that finds the file waits too, if anything in the volume is not durable yet (see below); else it costs no commit |
 | COMMIT, WRITE with `FILE_SYNC` or `DATA_SYNC` | The data is durable, and every earlier change of the volume too |
 | WRITE with `UNSTABLE` | The data is in memory, until a COMMIT |
 | Anything else | Nothing about durability |
@@ -207,6 +207,11 @@ What the first row means for clients:
   owner has the files, but not the [replies](#server-churnfs-nfs) of the one before. REMOVE
   and RENAME then get `NOENT`; CREATE, LINK and OPEN with `GUARDED` get `EXIST`. An
   exclusive create succeeds, because its verifier is stored with the file in one commit.
+
+An OPEN with CREATE that finds the file cannot tell who made it or when. So it asks for a commit, and waits for it, whenever
+the volume has changes that are not durable, also those of other clients to other files.
+That commit has all unsynced data of the volume, up to 256 MiB by default. So
+`echo >> log` can be slow next to a client that writes a lot.
 
 The price is time. A client that makes one change after the other waits for a commit
 each time, but all clients share the commits
