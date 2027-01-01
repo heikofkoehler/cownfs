@@ -751,7 +751,7 @@ that maps directories to servers. Nothing moves by itself there. See
 - [volume-scale-design.md](volume-scale-design.md): the accepted design for
   millions of volumes, constant-time snapshots and branches, not built yet
 - [local-log-design.md](local-log-design.md): the design for replies from
-  a log on the server's disk, not built yet
+  a log on the server's disk. The file is built, nothing uses it yet
 - [garbage-collection.md](garbage-collection.md): how space is freed
 - [security-decisions.md](security-decisions.md): permissions, export rules,
   admin port

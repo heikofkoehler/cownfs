@@ -521,6 +521,7 @@ The tests of a crate are in its `tests/` directory.
 | `liveness`, `namespace` | The lease of a node, and takeover; names of the volumes, placement on nodes |
 | `split` | Copies a directory into a new volume |
 | `segtable` | Table of the segments in pages: where they are, what is live, what may be deleted |
+| `local_log` | A log on the node's own disk, so that many changes share one sync. Nothing uses it yet |
 | `metered` | Counts requests to the store for `/metrics` |
 | `mem`, `sparse_mem`, `fault` | Stores for tests |
 

@@ -16,6 +16,12 @@ path = "../crates/churnfs-core"
 [dependencies.churnfs-nfs]
 path = "../crates/churnfs-nfs"
 
+# The feature has the simulated disk. Without it a release program does not.
+[dependencies.churnfs-object]
+path = "../crates/churnfs-object"
+default-features = false
+features = ["sparse-mem"]
+
 [[bin]]
 name = "fuzz_rpc_frame"
 path = "fuzz_targets/fuzz_rpc_frame.rs"
@@ -50,5 +56,11 @@ doc = false
 [[bin]]
 name = "fuzz_backup"
 path = "fuzz_targets/fuzz_backup.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_local_log"
+path = "fuzz_targets/fuzz_local_log.rs"
 test = false
 doc = false

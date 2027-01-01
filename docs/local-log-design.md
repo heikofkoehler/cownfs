@@ -3,9 +3,10 @@
 Date: 2027-01-01. Status: the owner decided the promise on the same day
 ([decision 20](plan.md#owner-decisions)): `local` is the default, and the loss at a
 failover is accepted. How it is built is a proposal that was reviewed, not decided.
-**Nothing of it is built.** Items 3.33 to 3.39 and V2.9 of the [plan](plan.md) build it;
-notes for each are in [plan-items.md](plan-items.md). "Today" is the code on the branch of
-item 3.27, read on that day. Figures marked *est.* are estimates.
+**The file is built (3.34: section 3 without the `tail-…` files), but nothing uses it yet.**
+Items 3.33 to 3.39 and V2.9 of the [plan](plan.md) build the rest; notes for each are in
+[plan-items.md](plan-items.md). "Today" is the code on the branch of item 3.27, read on that
+day. Figures marked *est.* are estimates.
 
 ## 1. The promise
 
@@ -127,23 +128,40 @@ second at best. One thread writes it.
 one **frame**, syncs, and tells all who waited. What arrives meanwhile goes into the next
 frame. There is no pause to gather more. Only one frame is under way at a time. A frame
 has at most 8 MiB, and 1 MiB per volume while others wait, so a large write does not hold
-up small ones for long. Volumes without a waiter cost nothing: they are in no list.
+up small ones for long. Volumes without a waiter cost nothing: they are in no list. Records
+that nobody can wait for yet stay in memory, at most 64 MiB for the node. Above that the
+bucket confirms.
+
+**A gap.** The log does not get every change: it may be full, or a change is a barrier. It
+confirms nothing behind such a gap until the bucket has the changes before it. Nothing is
+kept for a volume whose changes are all in the bucket, so the log cannot see by itself that
+a change is missing. The caller therefore says with each record up to which `seq` the
+bucket has everything. Without that, the first change after a barrier could be confirmed
+and then not be replayed.
 
 **Files**, in the directory `--log-dir`, mode 0700, since the log holds file data: `id` with
 the **log ID** (16 random bytes, made with the directory); `lock`, held with `flock` as long
 as the process lives; segments `log-<n>` of 64 MiB, where `n` rises and never comes back;
-and `tail-<volume>-<epoch>` with the records of one volume (below).
+`spare`, the next segment while it is made; and `tail-<volume>-<epoch>` with the records of
+one volume (below). The directory itself is locked too: a removed `lock` file would
+otherwise let a second process in.
 
-A frame has a tag, the segment number, its place, its length and a CRC32C, and starts at a
-multiple of 4 KiB. In it, records are grouped by volume: uuid, epoch, first `seq`. The first
-frame of a segment also says where the last valid frame before it ended. Segments are
-filled with zeros when they are made and used again later, so that a sync need not write
-file sizes or block maps. The segment number in the checksum tells old content from new.
-After a segment or a `tail-…` file was made or renamed, the directory is synced before any
-reply rests on it and before what it replaces is free. A `tail-…` file is synced first.
+A frame starts at a multiple of 4 KiB. It says to which log it belongs (the ID), where it is,
+where the valid frame before it ended, and which segment was the oldest one still needed.
+Its records are grouped by volume, and a CRC32C covers everything. The layout is in
+[storage-layout.md](storage-layout.md#the-local-log). The ID is a secret of the directory,
+so file data that a client chose can never pass for a frame. The segment number tells old
+content from new.
+
+Segments are filled with zeros when they are made and used again later, so that a sync need
+not write file sizes or block maps. **A segment has its full length and its name, both
+synced, before the first frame is written to it.** From then on a sync of the file is
+enough. A `tail-…` file is synced in the same way before what it replaces is free.
 
 **Trimming.** In memory there is, for each volume with records that are not in the bucket,
-the oldest segment that it needs. A segment that nobody needs is used again. After a
+the oldest segment that it needs. Segments become free from the low end only, and only
+after a **synced** frame names a higher one as the oldest. Otherwise a power cut could
+leave a log whose newest frame calls for a segment that is already overwritten. After a
 commit a note "volume, epoch, up to `seq`" goes along with the next frame, without a sync
 of its own. It covers that epoch up to `seq` and all earlier epochs. A takeover manifest
 gets no note, because the replay is not in it. A volume commits about once a second, so
@@ -161,6 +179,11 @@ macOS `F_NOCACHE`). After a crash of the process alone a frame may be in memory 
 after a failed sync the system can show a frame that the disk does not have (from memory).
 Then it writes into a new segment, never behind a torn frame.
 
+`F_NOCACHE` may still return what is in the cache. That does no harm. Such a frame was
+never confirmed, and its records are the next changes of their volumes. They are stored in
+the bucket before the log confirms anything new. If the frame is gone at the next start, the
+segment behind it names an end that is not there, and the log counts as damaged.
+
 It reads the log once. The index holds the places of the records that no note covers, so
 each volume reads only its own. Volumes without such records cost nothing.
 
@@ -169,10 +192,21 @@ each volume reads only its own. Volumes without such records cost nothing.
   dropped. One case looks the same: the disk lost or damaged a frame that was synced after
   the last beat. Then up to about 2 s of changes are lost without a report. That takes a
   disk that breaks its promise and a crash in the same moment.
-- *Damage:* any other invalid frame, or a missing segment.
+- *Damage:* any other invalid frame, a missing segment, one with another length, a part that
+  cannot be read, or a file `id` that is missing or damaged. Behind an invalid frame every
+  4 KiB are searched for a valid one. The chain of ends finds the rest.
 - *Old copy:* the log ends before the place up to which it was synced at the last beat of
   the session (section 4). The machine was set back, or the disk lost synced data. If that
-  beat is gone or names another log, this is assumed.
+  beat is gone or names another log, this is assumed, unless the log is empty or was closed
+  cleanly. Then it gets a new ID all the same, and no volume has lost anything.
+
+**A clean end.** If no volume needs a record when the server stops, the file `id` says so and
+names the place where the log ended. The word is taken back before the next frame is
+written. If the log ends elsewhere than `id` says, one of them is an old copy.
+
+**Another format.** The file `id` has the version of the log and decides. A start with another
+version is refused while the log may hold records: "stop the old build cleanly first". A
+version in a frame does not decide, since a damaged byte must not look like another build.
 
 **A damaged log or an old copy gets a new log ID first.** Confirmed records may be gone,
 and a volume that lacks only its last ones shows no gap. With the new ID, every volume that
@@ -183,24 +217,28 @@ to its first gap.
 The file `id` keeps the earlier IDs, and is synced with them before the new one is used. As
 long as it has any, a further start treats the log as damaged, whatever it finds, and
 replays by all of these IDs. Once no volume needs a record from before the new ID (its
-replay is stored, or its records were moved to a `tail-…` file or dropped), the old segments
-are deleted, lowest first, the directory is synced, and then `id` is written with the new ID
-alone. A volume whose replay was refused does not hold this up: its records are moved as
-well.
+replay is stored, or its records were moved to a `tail-…` file or dropped), a frame is synced
+that names a segment of the new ID as the oldest. Then `id` is written with the new ID
+alone. The old segments need not be deleted: no start looks below the oldest one. A volume
+whose replay was refused does not hold this up: its records are moved as well. If the file
+`id` was damaged, the earlier IDs are taken from the segments.
 
 **Limits and failures:**
 
 | Case | What happens |
 |---|---|
-| The log reaches `--log-size` (default 8 GiB, at most a tenth of the disk), or the disk is full | Replies wait for the bucket until segments are free |
-| A write or a sync fails | The log is given up until the next start: after a failed sync nobody knows what is on the disk. All volumes with the mark (section 4) commit without it, and replies wait for the bucket. A metric, `/status` and the text of `/healthz` say so. Its status stays 200: the node serves correctly, only slower, and a restart does not repair a disk |
+| The log reaches `--log-size` (default 8 GiB, at most a tenth of the disk), or the disk is full | Replies wait for the bucket until segments are free. A frame goes into blocks that the segment has already. On a filesystem that copies at each write (btrfs, APFS with snapshots) it can lack space too, and then the next row applies |
+| The write or the sync of a frame fails | The log is given up until the next start: after a failed sync nobody knows what is on the disk. All volumes with the mark (section 4) commit without it, and replies wait for the bucket. A metric, `/status` and the text of `/healthz` say so. Its status stays 200: the node serves correctly, only slower, and a restart does not repair a disk |
 | A sync takes longer than 1 s | The volumes that wait commit to the bucket as well |
 
 **Sync.** Linux: `fdatasync`. macOS: `F_FULLFSYNC`, because `fsync` there leaves data in
 the cache of the drive. Measured on 2027-01-01 on the internal SSD of a MacBook Pro
 (M5 Max, in other use, medians of 300 overwrites each, 40 for 8 MiB): `F_FULLFSYNC` 3.1 ms
 with 4 KiB, 3.0 ms with 64 KiB, 5.0 ms with 8 MiB; `fsync` 0.02 ms; `F_BARRIERFSYNC`
-0.17 ms, which keeps the order but may lose the end. Linux was not measured.
+0.17 ms, which keeps the order but may lose the end. The log as built, with each write:
+3.1, 3.1 and 6.0 ms. In the VM of Colima on the same machine `fdatasync` took 0.08 ms with
+4 KiB. That is too fast for a disk, so this VM probably does not pass the sync on. No other
+Linux was measured.
 
 **No disk that lasts.** The default directory is `/var/lib/churnfs/<node id>`. The server
 refuses a directory for the log on tmpfs, on a network filesystem (`flock` and sync are not

@@ -1,0 +1,570 @@
+//! The log of a node on its own disk: one file after the other with the
+//! changes of all its volumes, so that many replies share one sync.
+//!
+//! Nothing uses it yet; items 3.35 to 3.38 of `docs/plan-items.md` do. Why it
+//! is built like this is in `docs/local-log-design.md`, the layout of its files
+//! in `docs/storage-layout.md`.
+//!
+//! It knows volumes, epochs, `seq` and bytes, not what the bytes mean. Each
+//! volume counts its changes: `seq` goes up by one with each, within an epoch.
+//! A change that the log does not get leaves a gap, and nothing behind a gap is
+//! ever reported as safe, until the bucket has the changes up to there.
+//!
+//! **What "safe" rests on.** [`Outcome::SafeTo`] is sent after the frame with
+//! the records was written and its file synced. The file had its full length,
+//! filled with zeros, and its name before that, both synced. Nothing is ever
+//! written after a failed write or sync, and nothing behind a frame that may be
+//! torn. `recover.rs` says how the end of the log is told from damage.
+//!
+//! **Threads.** One writer for the process, and a helper that lives only while
+//! it fills a new segment. One mutex guards all bookkeeping. It is held to copy
+//! a record or to take a batch, never during a write, a sync or a call of
+//! [`LogNotify`], so callers may hold the lock of their volume.
+
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+mod disk;
+mod frame;
+#[cfg(any(test, feature = "sparse-mem"))]
+pub mod fuzz;
+mod recover;
+#[cfg(any(test, feature = "sparse-mem"))]
+pub mod sim;
+mod state;
+#[cfg(test)]
+mod tests;
+mod writer;
+
+pub use disk::{AlignedBuf, Disk, DiskFile, LockIdentity};
+use frame::{IdFile, Ids};
+pub use recover::{Found, Recovered, Verdict};
+use state::{State, Stop};
+
+/// Random, made with the directory and again after damage. It is also a secret:
+/// without it nobody can write something into a file that looks like a frame.
+pub type LogId = [u8; 16];
+/// The uuid of a volume.
+pub type VolumeId = [u8; 16];
+
+/// A place in the log: the end of a frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Place {
+    pub segno: u64,
+    pub pos: u32,
+}
+
+/// What the last beat of this node's session said about its log. The caller
+/// gets it from the session object.
+#[derive(Clone, Copy, Debug)]
+pub struct LastBeat {
+    pub log: LogId,
+    pub synced: Place,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogOptions {
+    /// Most bytes of segments. At least 256 MiB are used.
+    pub size: u64,
+    /// Allow a disk that may be gone with the machine or the container.
+    pub may_vanish: bool,
+}
+
+impl Default for LogOptions {
+    fn default() -> Self {
+        LogOptions {
+            size: 8 << 30,
+            may_vanish: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum OpenError {
+    /// Another process has this log.
+    Locked,
+    /// The directory may be gone after a restart, or cannot be synced.
+    NoDiskThatLasts(String),
+    /// The log was written by another build and still has records. Stop that
+    /// build cleanly first.
+    OtherVersion {
+        found: u16,
+    },
+    /// Damaged at every one of several thousand starts.
+    TooOftenDamaged,
+    Io(io::Error),
+}
+
+impl From<io::Error> for OpenError {
+    fn from(e: io::Error) -> Self {
+        OpenError::Io(e)
+    }
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::Locked => write!(f, "another process uses this directory"),
+            OpenError::NoDiskThatLasts(why) => {
+                write!(
+                    f,
+                    "the directory may not outlast the machine or the container: {why}"
+                )
+            }
+            OpenError::OtherVersion { found } => write!(
+                f,
+                "the log has version {found} and records that may be needed, this build writes \
+                 version {}: stop the old build cleanly first",
+                frame::VERSION
+            ),
+            OpenError::TooOftenDamaged => write!(f, "the log was damaged at each of many starts"),
+            OpenError::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+/// What became of the records of one volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Every change of the epoch up to this one survives a power cut, on this
+    /// disk or in the bucket.
+    SafeTo(u64),
+    /// The log will not confirm what was asked for. The change is not lost:
+    /// the bucket has to confirm it.
+    Refused(Why),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// A change before this one, or this one, is not in the log.
+    Gap,
+    /// The log has its full size, the disk is full, or too much waits in memory.
+    Full,
+    /// A write or a sync failed, or the log is closed. It stays so until the
+    /// next start.
+    GivenUp,
+    /// The volume has a newer epoch.
+    OldEpoch,
+    /// The record is longer than 4 MiB.
+    TooLarge,
+}
+
+/// Hears what became of records. There is one for the process, not one for each
+/// volume.
+pub trait LogNotify: Send + Sync {
+    /// Called from the writer thread without a lock. It must not wait, since
+    /// all volumes wait for this thread, and must not panic.
+    fn logged(&self, volume: VolumeId, epoch: u64, what: Outcome);
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogStatus {
+    /// Files of the log, and how many of them hold something that is needed.
+    pub segments: usize,
+    pub needed: usize,
+    pub bytes_on_disk: u64,
+    /// Since the start.
+    pub frames: u64,
+    pub syncs: u64,
+    pub bytes_written: u64,
+    /// Records that are in memory only.
+    pub bytes_waiting: usize,
+    /// Volumes with something in the log or on its way there.
+    pub volumes: usize,
+    /// Why the log confirms nothing at the moment.
+    pub not_used: Option<String>,
+}
+
+/// Limits. Only tests have others than [`Sizes::real`].
+#[derive(Clone, Copy, Debug)]
+struct Sizes {
+    segment: u32,
+    /// Largest frame with everything in it.
+    frame: usize,
+    /// Of a frame for one volume while others wait.
+    share: usize,
+    record: usize,
+    /// Records of a volume that nobody waits for are written from here on.
+    idle: usize,
+    /// All records in memory.
+    waiting: usize,
+    /// Notes in one frame.
+    notes: usize,
+    /// Most files, and below how many none is deleted.
+    files: usize,
+    keep: usize,
+}
+
+impl Sizes {
+    fn real(log: u64) -> Sizes {
+        const MIB: usize = 1 << 20;
+        let segment = 64 * MIB as u32;
+        Sizes {
+            segment,
+            frame: 8 * MIB,
+            share: MIB,
+            record: 4 * MIB,
+            idle: MIB,
+            waiting: 64 * MIB,
+            notes: MIB / frame::NOTE,
+            files: (log / u64::from(segment)).clamp(4, 1 << 20) as usize,
+            keep: 4,
+        }
+    }
+}
+
+/// The locked directory. The lock is held until this, or the [`LocalLog`] made
+/// from it, is gone.
+pub struct LogDir {
+    disk: Arc<dyn Disk>,
+    identity: LockIdentity,
+    ids: Ids,
+    /// The file `id` was made just now, so nobody has used this ID.
+    fresh: bool,
+    sizes: Sizes,
+}
+
+impl LogDir {
+    /// Locks the directory, and makes it if there is none. Reads no segment, so
+    /// the caller can go on with its session before the log is read.
+    pub fn lock(dir: &Path, options: &LogOptions) -> Result<LogDir, OpenError> {
+        let real = disk::RealDisk::lock(dir, options.may_vanish)?;
+        let (ids, fresh) = Self::read_ids(&real, || real.sync_parents())?;
+        Ok(LogDir {
+            identity: real.identity(ids.ids[0])?,
+            disk: Arc::new(real),
+            ids,
+            fresh,
+            sizes: Sizes::real(options.size),
+        })
+    }
+
+    /// On a disk of a test.
+    #[cfg(any(test, feature = "sparse-mem"))]
+    pub fn on(disk: Arc<dyn Disk>, options: &LogOptions) -> Result<LogDir, OpenError> {
+        Self::with_sizes(disk, Sizes::real(options.size))
+    }
+
+    #[cfg(any(test, feature = "sparse-mem"))]
+    fn with_sizes(disk: Arc<dyn Disk>, sizes: Sizes) -> Result<LogDir, OpenError> {
+        let (ids, fresh) = Self::read_ids(&*disk, || Ok(()))?;
+        let identity = LockIdentity {
+            log: ids.ids[0],
+            boot: "test".into(),
+            dev: 0,
+            ino: 0,
+        };
+        Ok(LogDir {
+            disk,
+            identity,
+            ids,
+            fresh,
+            sizes,
+        })
+    }
+
+    /// Reads the file `id`, and writes one if there is none that can be read.
+    fn read_ids(
+        disk: &dyn Disk,
+        new_dir: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(Ids, bool), OpenError> {
+        let found = match disk.open(ID) {
+            Ok(file) => {
+                let mut buf = AlignedBuf::new(frame::padded(frame::MAX_ID_FILE + 1));
+                // A sector that cannot be read is damage like any other.
+                let n = file.read_past_cache(0, &mut buf).unwrap_or(0);
+                Some(Ids::decode(&buf[..n]))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let new = disk::random_id()?;
+        let unused = Some(Place::default());
+        let ids = match found {
+            Some(IdFile::Ids(ids)) => return Ok((ids, false)),
+            Some(IdFile::OtherVersion {
+                found,
+                empty: false,
+            }) => return Err(OpenError::OtherVersion { found }),
+            Some(IdFile::OtherVersion { empty: true, .. }) => Ids {
+                closed: unused,
+                ids: vec![new],
+            },
+            None if !disk.list()?.iter().any(|n| segment_of(n).is_some()) => Ids {
+                closed: unused,
+                ids: vec![new],
+            },
+            // The file was there before the first segment was.
+            None | Some(IdFile::Damaged) => Ids {
+                closed: None,
+                ids: vec![new, frame::UNKNOWN],
+            },
+        };
+        new_dir()?;
+        write_ids(disk, &ids)?;
+        Ok((ids, true))
+    }
+
+    pub fn identity(&self) -> &LockIdentity {
+        &self.identity
+    }
+
+    /// Reads the log and starts its writer. `last` is the last beat of the
+    /// session that used this log, if there is one. This can take a minute if the log
+    /// is full and the disk slow.
+    ///
+    /// The log has a new ID afterwards if records may be missing
+    /// ([`Verdict`]): the session has to be told.
+    pub fn recover(
+        self,
+        last: Option<LastBeat>,
+        notify: Arc<dyn LogNotify>,
+    ) -> Result<(LocalLog, Recovered), OpenError> {
+        let (mut writer, recovered) = recover::recover(self, last, notify)?;
+        let core = writer.core.clone();
+        writer.prepare();
+        let thread = std::thread::Builder::new()
+            .name("local-log".into())
+            .spawn(move || writer.run())?;
+        Ok((
+            LocalLog {
+                core,
+                thread: Mutex::new(Some(thread)),
+            },
+            recovered,
+        ))
+    }
+}
+
+const ID: &str = "id";
+const ID_NEW: &str = "id.new";
+const SPARE: &str = "spare";
+
+fn segment_name(segno: u64) -> String {
+    format!("log-{segno:016x}")
+}
+
+/// The number in the name of a segment. Numbers that no log reaches are not ours.
+fn segment_of(name: &str) -> Option<u64> {
+    let segno = u64::from_str_radix(name.strip_prefix("log-")?, 16).ok()?;
+    (segno < 1 << 62 && segment_name(segno) == name).then_some(segno)
+}
+
+/// Replaces the file `id`. A crash leaves the old or the new one.
+fn write_ids(disk: &dyn Disk, ids: &Ids) -> io::Result<()> {
+    remove_if_there(disk, ID_NEW)?;
+    let file = disk.create(ID_NEW)?;
+    file.write_at(0, &ids.encode())?;
+    file.sync()?;
+    disk.rename(ID_NEW, ID)?;
+    disk.sync_dir()
+}
+
+fn remove_if_there(disk: &dyn Disk, name: &str) -> io::Result<()> {
+    match disk.remove(name) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The running log. Dropping it is like a crash, [`LocalLog::close`] is a clean
+/// end.
+pub struct LocalLog {
+    core: Arc<Core>,
+    thread: Mutex<Option<JoinHandle<io::Result<()>>>>,
+}
+
+impl LocalLog {
+    /// Goes into the mark of each manifest and into the session.
+    pub fn id(&self) -> LogId {
+        self.core.state().id
+    }
+
+    /// Takes change `seq` of a volume. Copies `record` and returns; never waits
+    /// for the disk. So it can be called under the lock of the volume, which is
+    /// what gives the records their order.
+    ///
+    /// `stored` is the newest `seq` of this epoch of which the caller knows that
+    /// it is in the bucket, or the one before the first change of the epoch.
+    /// The log keeps nothing for a volume that has all its changes in the
+    /// bucket, so it cannot know by itself whether there was a change before
+    /// this one that it did not get.
+    ///
+    /// An error is no fault. It means that the log does not have the change,
+    /// and refuses this and all later ones until `stored` or [`committed`]
+    /// (Self::committed) covers it.
+    pub fn append(
+        &self,
+        volume: VolumeId,
+        epoch: u64,
+        seq: u64,
+        stored: u64,
+        record: &[u8],
+    ) -> Result<(), Why> {
+        self.core
+            .with(|st| st.append(&volume, epoch, seq, stored, record))
+    }
+
+    /// Somebody waits for change `seq`. The answer is returned if it is known.
+    /// With `None` it comes through [`LogNotify`]: one or more `SafeTo` until one
+    /// reaches `seq`, or one `Refused`, which ends all waiting for this volume.
+    #[must_use = "with an answer here none comes later"]
+    pub fn want(&self, volume: VolumeId, epoch: u64, seq: u64) -> Option<Outcome> {
+        let now = self.core.disk.now();
+        self.core.with(|st| st.want(&volume, epoch, seq, now))
+    }
+
+    /// The bucket has all changes of this epoch up to `up_to`, and nothing of an
+    /// earlier epoch is needed any more. Their records are dropped.
+    ///
+    /// Never call this for a takeover manifest: changes that were replayed are
+    /// not in it, and the log may be the only place that has them.
+    pub fn committed(&self, volume: VolumeId, epoch: u64, up_to: u64) {
+        self.core.with(|st| st.cover(&volume, epoch, up_to));
+    }
+
+    /// The records that recovery has found for this volume are not needed any
+    /// more: they may not be replayed, or were put somewhere else. Those of a
+    /// newer epoch stay.
+    pub fn release(&self, volume: VolumeId) {
+        self.core.with(|st| {
+            if let Some(epoch) = st.volumes.get(&volume).and_then(|v| v.recovered) {
+                st.cover(&volume, epoch, u64::MAX);
+            }
+        });
+    }
+
+    /// The place up to which everything is synced, for the beat of the session.
+    /// Right after a start it is the end that was found.
+    pub fn synced(&self) -> Place {
+        self.core.state().synced
+    }
+
+    /// For how long the disk has been busy with what somebody waits for.
+    pub fn sync_running(&self) -> Option<Duration> {
+        let since = self.core.state().busy?;
+        Some(self.core.disk.now().saturating_sub(since))
+    }
+
+    pub fn status(&self) -> LogStatus {
+        let st = self.core.state();
+        LogStatus {
+            needed: st.need.len(),
+            bytes_waiting: st.waiting,
+            volumes: st.volumes.len(),
+            not_used: st
+                .out
+                .clone()
+                .or_else(|| st.full.as_ref().map(|f| f.why.clone())),
+            ..st.status.clone()
+        }
+    }
+
+    /// Hands over the records that recovery has found, in order, from `from_seq`
+    /// on and up to the first gap, or until `each` returns false. Returns the
+    /// last `seq` that `each` got. An error means that the disk does not give
+    /// back any more what it gave at the start.
+    pub fn read(
+        &self,
+        volume: VolumeId,
+        log: LogId,
+        epoch: u64,
+        from_seq: u64,
+        each: &mut dyn FnMut(u64, &[u8]) -> bool,
+    ) -> io::Result<Option<u64>> {
+        recover::read(&self.core, volume, log, epoch, from_seq, each)
+    }
+
+    /// Writes what somebody waits for and ends the writer. If no volume needs a
+    /// record any more, the log says so, and a build with another format can
+    /// take the directory. The lock is free once this is dropped.
+    pub fn close(&self) -> io::Result<()> {
+        self.end(Stop::Close)
+    }
+
+    fn end(&self, how: Stop) -> io::Result<()> {
+        let Some(thread) = self.thread.lock().unwrap().take() else {
+            return Ok(());
+        };
+        self.core.state().stop = how;
+        self.core.wake.notify_one();
+        thread
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the log thread panicked")))
+    }
+}
+
+impl Drop for LocalLog {
+    fn drop(&mut self) {
+        let _ = self.end(Stop::Now);
+    }
+}
+
+/// Shared by the callers and the writer.
+struct Core {
+    /// Holds the lock on the directory: so it is held until the writer and its
+    /// helper are gone, whatever becomes of the [`LocalLog`].
+    disk: Arc<dyn Disk>,
+    notify: Arc<dyn LogNotify>,
+    sizes: Sizes,
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+impl Core {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    /// Changes the state, and wakes the writer if that made work for it.
+    fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        let mut st = self.state();
+        let before = st.work;
+        let r = f(&mut st);
+        let wake = st.work && !before;
+        drop(st);
+        if wake {
+            self.wake.notify_one();
+        }
+        r
+    }
+}
+
+/// Rules that tests switch off one at a time, to see that they would notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wrong {
+    /// Records are reported although the name of their file is not safe.
+    NoDirSync,
+    /// The zeros of a new segment, and so its length, are not synced.
+    ZerosNotSynced,
+    /// The writer goes on after a failed sync.
+    WriteOn,
+    /// A segment is used again before a synced frame says that it may be.
+    ReuseEarly,
+    /// After a start the writer goes on behind a torn frame.
+    SameSegment,
+    /// Earlier log IDs are forgotten while their segments are still needed.
+    IdFirst,
+    /// Nobody looks for frames behind an invalid one.
+    NoSearch,
+}
+
+#[cfg(not(test))]
+fn wrong(_: Wrong) -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static WRONG: std::cell::Cell<Option<Wrong>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn wrong(rule: Wrong) -> bool {
+    WRONG.get() == Some(rule)
+}
