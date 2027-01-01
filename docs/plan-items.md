@@ -471,17 +471,11 @@ An item that repairs something removes its lines from the lists. The lines with 
 
 ### 4.4 Open state (1 of 2): records and indexes (M)
 
-Every OPEN scans all opens under one global lock today.
+*Merged.*
 
-nfs/state.rs split into state/{clients,opens,log}.rs. Uses the FileKey from 4.12. Map from state ID to record, per-file entries, conflict lock per file. Sequence number per owner. Raise the format number of the move blob and state log. PS-10.
+Every OPEN looked at all opens under one lock, and an owner could have one file open only.
 
-Density (decision 17): one million opens in 250,000 volumes, in at most 500 bytes each. An OPEN takes 2.4 ms with a million others today, under the one lock, so a node does about 400 per second. All records of a volume must be found without a look at the others (4.10 exports them, V2.3 asks whether there are any, 4.14 drops them), so keep them in an entry per volume, and keep no empty entry. The key (client, owner) replaces the first file of an owner when it opens a second one; that is a fault and ends here.
-
-From wave 5: replaying an `OpenDowngrade` record does not raise the sequence number of the open's state ID, as the server does. A CLOSE that follows in the log then finds nothing, and the open stays. Affects `--state-wal` and a standby. Test: open, downgrade, close, replay; nothing is left.
-
-From 4.18: share modes of two owners of one client are not compared. Client A opens f with DENY_WRITE; an OPEN of f by another owner of A with UNCHECKED4 and size 0 succeeds and empties it.
-
-From 3.27: an OPEN that fails or is refused gives its open back (`forget_open`). That searches all opens, and writes to `--state-wal`, on the thread that settles the replies of all connections. With the map it needs no search; keep the write off that thread.
+nfs/state/{mod,clients,opens,log}.rs, nfs/state_{log,wal}.rs, cluster.rs. How it works is in [v40-state-partitioning.md](v40-state-partitioning.md#41-shard-the-statemanager-itself). Records of opens are found by state ID, by volume and file, and by client; one sequence number for each owner. `has_opens(volume)` and `opens_of(volume)` are for 4.10, 4.14 and V2.3. The state log, `--state-wal` and the state a move hands over have version 2. Nightly: a million opens in 250,000 volumes.
 
 ### 4.5 Open state (2 of 2): order of checks and sequence step (M)
 
@@ -493,6 +487,8 @@ From wave 5: an OPEN can also be refused late because its client expired meanwhi
 
 From 4.18: an OPEN that the share modes of another client refuse no longer empties the file, but the check (`check_share`) and the entry in the open state are two steps. Another OPEN with DENY_WRITE can come in between: then the file is empty and the answer is DENIED.
 
+From 4.4: CLOSE and OPEN_DOWNGRADE accept every sequence number ahead of the owner's (`StateManager::step`), because steps that fail do not count yet, and OPEN accepts any. Count every step that RFC 7530 §9.1.7 counts, then accept the next number only, and answer a repeated OPEN with the first answer. Two things depend on today's rule: a repeated OPEN raises the state ID, so that `forget_open` of the first one does not take it away, and the test client sends 1 with every OPEN. Keep the 128 owners without an open.
+
 Also, found on 2027-01-01 by reading: CREATE, OPEN with create, LINK and RENAME accept the name `.snapshots`. The file is made, but LOOKUP of that name always leads to the snapshots, so nobody can open it again. Refuse the name with EXIST in every live directory, and `.branches` in the root of a volume, which decision 21 needs. REMOVE and RENAME away from these names must go on to work, so that what exists can be rescued. Test both.
 
 ### 4.6 Lock state (1 of 2): range table (M)
@@ -502,6 +498,8 @@ An owner needs several ranges.
 New nfs/state/locks.rs with a per-byte model test. Indexed per file. PS-11.
 
 From wave 5: replaying an `Unlock` record removes a lock only if offset and length are the same as the lock's. The server removes the whole lock of that state ID, so after LOCK 0–10 and LOCKU of the whole file the lock is still there after a replay (`--state-wal`) and on a standby. Replay has to do the same range operation as `unlock()`. Test: that sequence, then replay.
+
+From 4.4: the order of locks is at the top of nfs/state/mod.rs. `conflict`, the lock for the check of byte-range locks, and the scans of all buckets in `lock()` and `find_lock_key()` end here: give locks a table by file like `Opens`, with the same rules (bucket of the client first, a change goes to the log before the shard is released). Another record of a lock needs another version of the records.
 
 ### 4.7 Lock state (2 of 2): operations and reclaim (M)
 
@@ -525,6 +523,8 @@ A client that only streams can lose its locks.
 
 nfs/nfs4.rs, state/clients.rs, server/{ops_read,ops_write}.rs. PS-13. One index lookup per request, so it follows 4.4.
 
+From 4.4: `find_open` gives the client of a state ID in under 0.2 µs, with the locks of one client and two small tables.
+
 ### 4.10 Grace period, write verifier and moved state per volume (M)
 
 One takeover must not block opens on the node's other volumes. A shared verifier could hide lost writes.
@@ -534,6 +534,8 @@ nfs/state/*, nfs/{cluster,slot}.rs, layouts.rs. New verifier for each acquisitio
 From 4.2: `StateManager` keeps the generations of the IDs that came by a move (`adopted`) for the whole process, and such an ID that it does not know is EXPIRED. With several volumes that is wrong in one case: node A moves one volume to B and crashes, and B takes over a second one. Clients of the second one have IDs of the same generation and would get EXPIRED, so they would not reclaim. Keep the generations per volume.
 
 Density (decision 17): there is one grace period per process today (`grace_until`), and every takeover starts it again, so a node that takes volume after volume never leaves it. A move exports the state of the whole process: 95 MB with 1.2 million records.
+
+From 4.4: `opens_of(volume)` gives the opens of one volume without a look at others. `state_of` in cluster.rs filters the export of the whole process by volume, and `decode_state` refuses a blob with a file of another one. If the last step of an owner was a CLOSE, the next owner does not know it, and a repetition gets `EXPIRED`.
 
 While a volume is in its grace period its state is incomplete: "no open and no lock" then only means that nobody has reclaimed yet. So it is neither closed nor given up in that time, and if it is moved or its node stops, the state says so and the next owner runs a full grace period. `hand_off` does not look at this today, and the successor skips the grace period; a lock is lost then.
 

@@ -333,7 +333,7 @@ fn snapshot_open_read_succeeds() {
     ops.lookup(b".snapshots");
     ops.lookup(b"snap1");
     ops.lookup(b"data.txt");
-    ops.close(1, &stateid);
+    ops.close(2, &stateid);
     c.check_ok(b"snap-close", ops);
     let _ = std::fs::remove_file(&img);
 }

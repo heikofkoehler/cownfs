@@ -195,7 +195,7 @@ fn macos_snapshot_session() {
     // CLOSE.
     let mut ops = Ops::new();
     ops.putfh_raw(&foo_fh);
-    ops.close(1, &stateid);
+    ops.close(2, &stateid);
     c.check_ok(b"macos-cat-close", ops);
 
     let _ = std::fs::remove_file(&img);

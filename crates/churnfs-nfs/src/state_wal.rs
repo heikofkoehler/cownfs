@@ -6,174 +6,422 @@
 //! forcing clients through reclaim: the storm becomes a local disk read.
 //!
 //! File format (all integers big-endian):
-//! - Header (24 bytes): magic `b"CWAL"` (4) + version `1` (1) +
+//! - Header (24 bytes): magic `b"CWAL"` (4) + [`STATE_VERSION`] (1) +
 //!   `u32 server_id` + `u32 boot_gen` + 11 reserved bytes. The two numbers
 //!   say which process began the file, nothing else: the records hold the
 //!   whole IDs, and a process that replays them issues its own.
 //! - Then, repeatedly: `u64 seq` + `u32 len` + `len` bytes (encoded
-//!   [`StateLogRecord`]).
+//!   [`StateLogRecord`]) + `u32` CRC32C of all before it.
 //!
-//! The WAL is fsynced after every append. State mutation rate is low
-//! (opens/closes/locks, not data I/O), so the fsync cost is acceptable
-//! for the durability it buys.
+//! One thread writes the file. It takes all records that wait, in the order
+//! of the log, and syncs them together; a request waits for the sync of its
+//! record before it is answered. So at a crash only the end of the file can be
+//! torn, and nobody was told of what is there.
 
-use crate::state::{StateLogRecord, StateManager};
+use crate::state::{StateLogRecord, StateManager, STATE_VERSION};
+use churnfs_core::checksum::checksum32;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
 
 const WAL_MAGIC: &[u8; 4] = b"CWAL";
-const WAL_VERSION: u8 = 1;
 const WAL_HEADER_LEN: usize = 24;
+
+fn invalid(what: String) -> std::io::Error {
+    std::io::Error::new(ErrorKind::InvalidData, what)
+}
 
 /// Persistent write-ahead log for state mutations.
 pub struct StateWal {
     file: File,
 }
 
+/// What [`StateWal::replay`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Replayed {
+    pub records: usize,
+    /// Bytes at the end that are no whole record. They are cut off.
+    pub torn: u64,
+}
+
 impl StateWal {
-    /// Open (or create) the WAL at `path`. If the file exists and has a
-    /// valid header, the header is verified; the file is positioned for
-    /// appending. Returns the (server_id, boot_gen) from the header, or
-    /// None if the file was newly created.
+    /// Open (or create) the WAL at `path`. Returns the (server_id, boot_gen)
+    /// from the header, or None if the file has no header yet. The file is as
+    /// it was if this fails, for example because of another version.
     pub fn open(path: &Path) -> std::io::Result<(Self, Option<(u32, u32)>)> {
-        let existed = path.exists();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path)?;
-        if existed && file.metadata()?.len() >= WAL_HEADER_LEN as u64 {
-            // Existing WAL: read and verify the header.
-            file.seek(SeekFrom::Start(0))?;
-            let mut hdr = [0u8; WAL_HEADER_LEN];
-            file.read_exact(&mut hdr)?;
-            if &hdr[0..4] != WAL_MAGIC {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "bad WAL magic",
-                ));
-            }
-            if hdr[4] != WAL_VERSION {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "unsupported WAL version",
-                ));
-            }
-            let server_id = u32::from_be_bytes(hdr[5..9].try_into().unwrap());
-            let boot_gen = u32::from_be_bytes(hdr[9..13].try_into().unwrap());
-            // Position for appending.
-            file.seek(SeekFrom::End(0))?;
-            Ok((Self { file }, Some((server_id, boot_gen))))
-        } else {
-            // New WAL: header will be written on first append (once we know
-            // the server_id/boot_gen).
-            Ok((Self { file }, None))
+        if file.metadata()?.len() < WAL_HEADER_LEN as u64 {
+            // New WAL: the caller writes the header, see write_header().
+            return Ok((Self { file }, None));
         }
+        let mut hdr = [0u8; WAL_HEADER_LEN];
+        file.read_exact(&mut hdr)?;
+        if &hdr[0..4] != WAL_MAGIC {
+            return Err(invalid("not a state WAL".into()));
+        }
+        if hdr[4] != STATE_VERSION {
+            return Err(invalid(format!(
+                "open state of version {}, this build reads {STATE_VERSION}: \
+                 delete the file or start the build that wrote it",
+                hdr[4]
+            )));
+        }
+        let server_id = u32::from_be_bytes(hdr[5..9].try_into().unwrap());
+        let boot_gen = u32::from_be_bytes(hdr[9..13].try_into().unwrap());
+        Ok((Self { file }, Some((server_id, boot_gen))))
     }
 
-    /// Write the header (for a new WAL). Must be called before any append
-    /// if the WAL was newly created.
+    /// Write the header (for a new WAL). Must be called before any record is
+    /// written if the WAL was newly created.
     pub fn write_header(&mut self, server_id: u32, boot_gen: u32) -> std::io::Result<()> {
         let mut hdr = [0u8; WAL_HEADER_LEN];
         hdr[0..4].copy_from_slice(WAL_MAGIC);
-        hdr[4] = WAL_VERSION;
+        hdr[4] = STATE_VERSION;
         hdr[5..9].copy_from_slice(&server_id.to_be_bytes());
         hdr[9..13].copy_from_slice(&boot_gen.to_be_bytes());
+        self.file.set_len(0)?;
         self.file.seek(SeekFrom::Start(0))?;
         self.file.write_all(&hdr)?;
-        self.file.sync_all()?;
-        self.file.seek(SeekFrom::End(0))?;
-        Ok(())
+        self.file.sync_all()
     }
 
-    /// Append a record with its sequence number. Fsynced before returning.
-    pub fn append(&mut self, seq: u64, record: &StateLogRecord) -> std::io::Result<()> {
-        let encoded = record.encode();
-        self.file.write_all(&seq.to_be_bytes())?;
-        self.file.write_all(&(encoded.len() as u32).to_be_bytes())?;
-        self.file.write_all(&encoded)?;
-        self.file.sync_all()?;
-        Ok(())
-    }
-
-    /// Replay the WAL into `state`. Returns the number of records applied.
-    /// The WAL does not name the volume its files are in: `volume` does.
-    pub fn replay(path: &Path, state: &StateManager, volume: [u8; 16]) -> std::io::Result<usize> {
-        let mut file = File::open(path)?;
-        let len = file.metadata()?.len();
-        if len < WAL_HEADER_LEN as u64 {
-            return Ok(0);
+    /// Replay a WAL that has a header into `state`. What follows the last
+    /// whole record is cut off, so that new records come right after it.
+    pub fn replay(&mut self, state: &StateManager) -> std::io::Result<Replayed> {
+        let len = self.file.metadata()?.len();
+        let mut good = WAL_HEADER_LEN as u64;
+        self.file.seek(SeekFrom::Start(good))?;
+        let mut from = BufReader::new(&self.file);
+        let mut records = 0;
+        while let Some(frame) = read_frame(&mut from, len - good)? {
+            let body = &frame[FRAME_HEAD..frame.len() - 4];
+            match StateLogRecord::decode(body) {
+                Some((record, used)) if used == body.len() => state.apply_record(&record),
+                _ => return Err(invalid(format!("no state record at byte {good}"))),
+            }
+            records += 1;
+            good += frame.len() as u64;
         }
-        // Skip header.
-        file.seek(SeekFrom::Start(WAL_HEADER_LEN as u64))?;
-        let mut count = 0;
+        drop(from);
+        let torn = len - good;
+        if torn > 0 {
+            self.file.set_len(good)?;
+            self.file.sync_all()?;
+        }
+        self.file.seek(SeekFrom::Start(good))?;
+        Ok(Replayed { records, torn })
+    }
+}
+
+/// Number and length of a record.
+const FRAME_HEAD: usize = 12;
+
+fn write_frame(out: &mut Vec<u8>, seq: u64, record: &StateLogRecord) {
+    let start = out.len();
+    let body = record.encode();
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    let sum = checksum32(&out[start..]);
+    out.extend_from_slice(&sum.to_be_bytes());
+}
+
+/// The next record with all around it, of `left` bytes. None if they do not
+/// begin with a whole one.
+fn read_frame(from: &mut impl Read, left: u64) -> std::io::Result<Option<Vec<u8>>> {
+    if left < FRAME_HEAD as u64 {
+        return Ok(None);
+    }
+    let mut frame = vec![0; FRAME_HEAD];
+    from.read_exact(&mut frame)?;
+    let len = u32::from_be_bytes(frame[8..].try_into().unwrap()) as u64 + 4;
+    if left - (FRAME_HEAD as u64) < len {
+        return Ok(None);
+    }
+    frame.resize(FRAME_HEAD + len as usize, 0);
+    from.read_exact(&mut frame[FRAME_HEAD..])?;
+    let (content, sum) = frame.split_at(frame.len() - 4);
+    Ok((checksum32(content).to_be_bytes() == *sum).then_some(frame))
+}
+
+/// Records on their way to the file. Its lock is taken last and never held
+/// while the file is written.
+pub(crate) struct WalQueue {
+    queue: Mutex<Queue>,
+    /// For the writer: there is something to do.
+    work: Condvar,
+    /// For the requests: more is stored.
+    stored: Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    frames: Vec<u8>,
+    /// The newest record in `frames`, or before if that is empty.
+    newest: u64,
+    /// All up to this one are in the file.
+    stored: u64,
+    /// The writer has ended after an error.
+    failed: bool,
+    closed: bool,
+    #[cfg(test)]
+    syncs: u64,
+}
+
+impl WalQueue {
+    /// Called in the order of `seq`.
+    pub(crate) fn push(&self, seq: u64, record: &StateLogRecord) {
+        let mut q = self.queue.lock().unwrap();
+        if !q.failed {
+            write_frame(&mut q.frames, seq, record);
+            q.newest = seq;
+            self.work.notify_one();
+        }
+    }
+
+    /// Returns once the record `seq` is in the file, or the WAL has failed: a
+    /// server without it goes on like one that never had it.
+    pub(crate) fn wait(&self, seq: u64) {
+        let waits = |q: &mut Queue| !q.failed && q.stored < seq;
+        let q = self.queue.lock().unwrap();
+        drop(self.stored.wait_while(q, waits).unwrap());
+    }
+
+    fn write(&self, mut file: File) {
         loop {
-            let mut seq_buf = [0u8; 8];
-            match file.read_exact(&mut seq_buf) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(e),
+            let idle = |q: &mut Queue| q.frames.is_empty() && !q.closed;
+            let q = self.queue.lock().unwrap();
+            let mut q = self.work.wait_while(q, idle).unwrap();
+            if q.frames.is_empty() {
+                return;
             }
-            let mut len_buf = [0u8; 4];
-            file.read_exact(&mut len_buf)?;
-            let rec_len = u32::from_be_bytes(len_buf) as usize;
-            let mut rec_buf = vec![0u8; rec_len];
-            file.read_exact(&mut rec_buf)?;
-            if let Some((record, _)) = StateLogRecord::decode(&rec_buf, volume) {
-                state.apply_record(&record);
-                count += 1;
+            let (frames, newest) = (std::mem::take(&mut q.frames), q.newest);
+            drop(q);
+            let written = file.write_all(&frames).and_then(|()| file.sync_all());
+            if written.is_err() {
+                // From here on the file misses changes. Replayed, it would
+                // bring back what is closed and take the IDs of later opens
+                // for expired. Empty, it makes the clients reclaim.
+                let emptied = file.set_len(0).and_then(|()| file.sync_all());
+                let then = match emptied {
+                    Ok(()) => "after a restart clients reclaim what they hold",
+                    Err(_) => "delete the file before the next start",
+                };
+                let e = written.as_ref().unwrap_err();
+                eprintln!("state WAL write failed: {e}; it is not used any more, {then}");
             }
-            // Silently skip undecodable records (torn tail write).
+            let mut q = self.queue.lock().unwrap();
+            #[cfg(test)]
+            {
+                q.syncs += 1;
+            }
+            q.failed = written.is_err();
+            if q.failed {
+                q.frames = Vec::new();
+            } else {
+                q.stored = newest;
+            }
+            self.stored.notify_all();
+            if q.failed {
+                return;
+            }
         }
-        Ok(count)
     }
 
-    /// Truncate the WAL (after a successful replay, or when the operator
-    /// wants a clean slate). The header is preserved.
-    pub fn truncate(path: &Path) -> std::io::Result<()> {
-        let file = OpenOptions::new().write(true).open(path)?;
-        file.set_len(WAL_HEADER_LEN as u64)?;
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn syncs(&self) -> u64 {
+        self.queue.lock().unwrap().syncs
+    }
+}
+
+/// The thread that writes the WAL. Dropped, it stores what still waits.
+pub(crate) struct WalWriter {
+    queue: Arc<WalQueue>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WalWriter {
+    pub(crate) fn start(wal: StateWal) -> Self {
+        let queue = Arc::new(WalQueue {
+            queue: Mutex::default(),
+            work: Condvar::new(),
+            stored: Condvar::new(),
+        });
+        let writes = Arc::clone(&queue);
+        let thread = std::thread::spawn(move || writes.write(wal.file));
+        WalWriter {
+            queue,
+            thread: Some(thread),
+        }
+    }
+
+    pub(crate) fn queue(&self) -> &Arc<WalQueue> {
+        &self.queue
+    }
+}
+
+impl Drop for WalWriter {
+    fn drop(&mut self) {
+        self.queue.queue.lock().unwrap().closed = true;
+        self.queue.work.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::StateManager;
+    use crate::slot::FileKey;
+    use std::path::PathBuf;
+
+    fn path(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("wal-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn file(volume: u8, ino: u64) -> FileKey {
+        let volume = [volume; 16];
+        FileKey { volume, ino }
+    }
+
+    /// A server that writes the WAL at `path`, with a client.
+    fn server(path: &Path) -> (StateManager, u64) {
+        let (mut wal, existing) = StateWal::open(path).unwrap();
+        assert_eq!(existing, None);
+        let sm = StateManager::new();
+        wal.write_header(sm.server_id(), sm.boot_gen()).unwrap();
+        sm.set_wal(wal);
+        let (cid, confirm) = sm.setclientid([1; 8], b"c".to_vec(), 0).unwrap();
+        sm.confirm(cid, confirm, 0).unwrap();
+        (sm, cid)
+    }
+
+    fn open(sm: &StateManager, cid: u64, n: u32, f: FileKey) -> crate::nfs4::StateId {
+        let o = sm.open(n, cid, b"o".to_vec(), f, 3, 0, false);
+        o.unwrap().stateid
+    }
+
+    fn replay(path: &Path) -> (StateManager, StateWal, Replayed) {
+        let (mut wal, existing) = StateWal::open(path).unwrap();
+        assert!(existing.is_some());
+        let sm = StateManager::new();
+        let got = wal.replay(&sm).unwrap();
+        (sm, wal, got)
+    }
+
+    /// Two volumes in one file. Cut anywhere in the last record, all before it
+    /// is there, and what the next process writes comes after that.
+    #[test]
+    fn a_torn_end_is_cut_off() {
+        let path = path("torn");
+        let (sm, cid) = server(&path);
+        open(&sm, cid, 1, file(7, 1));
+        open(&sm, cid, 2, file(8, 1));
+        let before = std::fs::metadata(&path).unwrap().len();
+        let last = open(&sm, cid, 3, file(8, 2));
+        drop(sm);
+        let all = std::fs::read(&path).unwrap();
+        for len in before..=all.len() as u64 {
+            std::fs::write(&path, &all[..len as usize]).unwrap();
+            let (sm, wal, got) = replay(&path);
+            let whole = len == all.len() as u64;
+            let torn = if whole { 0 } else { len - before };
+            let records = 3 + whole as usize;
+            assert_eq!(got, Replayed { records, torn });
+            assert_eq!(sm.opens_of(&[7; 16]).len(), 1);
+            assert_eq!(sm.opens_of(&[8; 16]).len(), 1 + whole as usize);
+            sm.set_wal(wal);
+            open(&sm, cid, 4, file(9, 1));
+            drop(sm);
+            let (sm, _, got) = replay(&path);
+            assert_eq!((got.records, got.torn), (records + 1, 0));
+            assert_eq!(sm.opens_of(&[9; 16]).len(), 1);
+            assert_eq!(sm.find_open(&last).is_some(), whole);
+        }
+        // A changed byte, as in a page that was not stored.
+        let mut bad = all.clone();
+        bad[before as usize + 20] ^= 1;
+        std::fs::write(&path, &bad).unwrap();
+        assert_eq!(replay(&path).2.records, 3);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
-    fn wal_roundtrip() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("churnfs-wal-test-{}.wal", std::process::id()));
+    fn another_version_is_refused_and_left_alone() {
+        let path = path("version");
+        let mut old = b"CWAL\x01\0\0\0\x07\0\0\0\x08".to_vec();
+        old.resize(60, 3);
+        std::fs::write(&path, &old).unwrap();
+        let e = StateWal::open(&path).err().unwrap().to_string();
+        assert_eq!(
+            e,
+            "open state of version 1, this build reads 2: \
+             delete the file or start the build that wrote it"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        std::fs::write(&path, [9; 60]).unwrap();
+        let e = StateWal::open(&path).err().unwrap().to_string();
+        assert_eq!(e, "not a state WAL");
         let _ = std::fs::remove_file(&path);
+    }
 
-        // Write.
-        let (mut wal, existing) = StateWal::open(&path).unwrap();
-        assert!(existing.is_none());
-        wal.write_header(42, 1234).unwrap();
-        let sm = StateManager::with_server_id(42);
-        // (boot_gen is random; we just need the records to round-trip.)
-        let rec = StateLogRecord::ClientConfirmed {
-            clientid: 0x1234,
-            verifier: [7u8; 8],
-            name: b"test-client".to_vec(),
-        };
-        wal.append(1, &rec).unwrap();
-        drop(wal);
-
-        // Reopen and verify header.
-        let (_wal2, existing) = StateWal::open(&path).unwrap();
-        assert_eq!(existing, Some((42, 1234)));
-
-        // Replay into a fresh StateManager.
-        let sm2 = StateManager::with_server_id(42);
-        let n = StateWal::replay(&path, &sm2, [9; 16]).unwrap();
-        assert_eq!(n, 1);
-        assert_eq!(sm2.client_count(), 1);
-
+    /// Requests that wait at the same time share a sync, and each finds its
+    /// record in the file when it returns.
+    #[test]
+    fn requests_share_a_sync() {
+        let path = path("group");
+        let (sm, cid) = server(&path);
+        let first = sm.wal_syncs();
+        let sm = Arc::new(sm);
+        let threads: Vec<_> = (0..100u32)
+            .map(|t| {
+                let (sm, path) = (Arc::clone(&sm), path.clone());
+                std::thread::spawn(move || {
+                    for i in 0..5u64 {
+                        let f = file(t as u8, i);
+                        let owner = t.to_be_bytes().to_vec();
+                        let o = sm.open(i as u32, cid, owner, f, 3, 0, false).unwrap();
+                        let stored = std::fs::read(&path).unwrap();
+                        let other = o.stateid.other;
+                        assert!(stored.windows(12).any(|w| w == other));
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let syncs = sm.wal_syncs() - first;
+        println!("{syncs} syncs for 500 records");
+        assert!(syncs < 400, "{syncs} syncs for 500 records");
+        drop(sm);
+        assert_eq!(replay(&path).2.records, 501);
         let _ = std::fs::remove_file(&path);
-        let _ = sm;
+    }
+
+    /// A write fails: the server goes on without the WAL, and does not make its
+    /// requests wait.
+    #[test]
+    fn a_failed_write_ends_the_wal() {
+        let path = path("failed");
+        std::fs::write(&path, b"").unwrap();
+        let sm = StateManager::new();
+        // Not open for writing.
+        sm.set_wal(StateWal {
+            file: File::open(&path).unwrap(),
+        });
+        let (cid, confirm) = sm.setclientid([1; 8], b"c".to_vec(), 0).unwrap();
+        sm.confirm(cid, confirm, 0).unwrap();
+        let id = open(&sm, cid, 1, file(1, 1));
+        sm.close(&id, 2).unwrap();
+        assert_eq!(sm.wal_syncs(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 }

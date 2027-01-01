@@ -424,6 +424,13 @@ fn main() {
             },
         });
     }
+    // Before the volume is opened: a file of another version ends the server,
+    // which would look like a crash to the next owner.
+    let state_wal = state_wal_path.map(|path| {
+        let (wal, existing) = churnfs_nfs::state_wal::StateWal::open(std::path::Path::new(&path))
+            .unwrap_or_else(|e| state_wal_error(&path, &e));
+        (path, wal, existing)
+    });
     let image = std::path::Path::new(positional[0]);
     let volume_uri = if churnfs_object::VolumeUri::is_volume_uri(positional[0]) {
         Some(
@@ -651,23 +658,19 @@ fn main() {
     // Persistent state WAL (§4.4 step 6). If the WAL exists, replay it: its
     // IDs stay valid beside those this process issues. Otherwise write a
     // fresh header.
-    if let Some(wal_path) = state_wal_path {
-        let wal_path = std::path::PathBuf::from(wal_path);
-        let (mut wal, existing) =
-            churnfs_nfs::state_wal::StateWal::open(&wal_path).expect("open state WAL");
-        match existing {
-            Some(_) => {
-                let volume = shared.slot().uuid();
-                let n = churnfs_nfs::state_wal::StateWal::replay(&wal_path, &shared.state, volume)
-                    .expect("replay state WAL");
-                eprintln!("state WAL replayed: {n} records");
-            }
-            None => {
-                wal.write_header(shared.state.server_id(), shared.state.boot_gen())
-                    .expect("write WAL header");
-                eprintln!("state WAL initialized at {}", wal_path.display());
-            }
-        }
+    if let Some((path, mut wal, existing)) = state_wal {
+        let ready = match existing {
+            Some(_) => wal.replay(&shared.state).map(|got| {
+                eprintln!("state WAL replayed: {} records", got.records);
+                if got.torn > 0 {
+                    eprintln!("state WAL: {} bytes at its end were torn", got.torn);
+                }
+            }),
+            None => wal
+                .write_header(shared.state.server_id(), shared.state.boot_gen())
+                .map(|()| eprintln!("state WAL initialized at {path}")),
+        };
+        ready.unwrap_or_else(|e| state_wal_error(&path, &e));
         shared.state.set_wal(wal);
     }
     // RFC 7530 §8.4: every (re)start enters the grace period so clients can
@@ -718,10 +721,9 @@ fn main() {
     if let Some(primary) = tail_state {
         let tail_state = shared.state.clone();
         let promote_shared = shared.clone();
-        let volume = shared.slot().uuid();
         eprintln!("tailing state log from {primary}");
         std::thread::spawn(move || {
-            churnfs_nfs::state_log::tail_forever(&primary, tail_state, 1, volume, move || {
+            churnfs_nfs::state_log::tail_forever(&primary, tail_state, 1, move || {
                 if promote_on_loss {
                     eprintln!("promoting to primary!");
                     if let Err(e) = promote_shared.promote() {
@@ -906,6 +908,11 @@ fn open_object_volume(
             std::process::exit(1);
         }
     }
+}
+
+fn state_wal_error(path: &str, e: &std::io::Error) -> ! {
+    eprintln!("error: state WAL {path}: {e}");
+    std::process::exit(1)
 }
 
 /// Exit when a change fails halfway, before anyone reads the half-applied

@@ -25,7 +25,7 @@ are [below](#milestones-in-detail).
 | **M1** | Commit engine correct | Seven nights with random faults lose nothing | before 1 | Merged. 2 of 7 nights |
 | **M2** | Users are separated | The permission matrix matches ext4 | before 1 | Reached |
 | **M3** | Correct on S3, with bounded cost | Kills and takeovers lose nothing that the [level of the volume](local-log-design.md#1-the-promise) promises to keep; the cost of a commit and of a node does not grow with the volume or the cluster | 1–15 | Waves 1–9 merged, 10 next |
-| **M4** | Client state is right, and a volume is open only while it is used | One node holds 250,000 open volumes, 1% of them busy, and serves files from closed ones | 2, 6–21 | Items 4.1, 4.2, 4.3, 4.12 and 4.18 merged |
+| **M4** | Client state is right, and a volume is open only while it is used | One node holds 250,000 open volumes, 1% of them busy, and serves files from closed ones | 2, 6–21 | Items 4.1 to 4.4, 4.12 and 4.18 merged |
 | **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Items 5.1, 5.4 and 5.17 merged |
 | **M6** | Rely on failover | A mounted client resumes without an error in 20 of 20 crashes at level `s3` and 20 of 20 moves; at `local` a crash loses no more than promised | 22–25 | Open |
 | **M7** | Millions of volumes, production | A 72-hour soak loses nothing that was promised; one million volumes exist on RustFS; a host without a right gets nothing | 24–31 | Open |
@@ -396,7 +396,7 @@ the volumes switched off where there are more than 4,000.
 | No step of a request or of a round takes longer with 250,000 volumes than with 1 | 105 ms for each change that starts at the root; the beat grows to 8 MB and must be sent every 2 s | 4.13, 4.16 |
 | `/metrics` has the same size with any number of volumes | 370 MB | 4.21 |
 | A clean stop sends requests only for volumes with unsaved data or with the mark of the local log (changed in the last minute). 10,000 of them take under 30 s at 80 ms per request (estimate) | so already, but it starts a thread for each volume, and one failed commit makes it look like a crash for all | 4.21, V2.1 |
-| One million open files, 500 bytes each; 10,000 connections, 100 KB each | 460 bytes; 85 KB, and up to 2 MB after a large request; each OPEN looks at all others | 4.4, 4.20 |
+| One million open files, 500 bytes each; 10,000 connections, 100 KB each | 250 bytes, and an OPEN costs the same with them; 85 KB, and up to 2 MB after a large request | 4.4, 4.20 |
 
 In the PR checks: 10,000 volumes on the in-memory store, counted threads, requests
 and bytes, in under a minute. Nightly: 250,000. On RustFS: 10,000 in 4.17, 50,000
