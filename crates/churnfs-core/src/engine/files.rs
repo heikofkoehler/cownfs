@@ -2,18 +2,22 @@
 //! and extended attributes.
 
 use super::{
-    check_new_size, write_end, Change, Extent, ExtentKey, ExtentTree, Fs, FsError, Inode, SetAttrs,
-    FTYPE_FILE, FTYPE_SYMLINK, KNOWN_INODE_FLAGS, ROOT_INO, XATTR_FILE,
+    check_new_size, write_end, Ahead, Change, Extent, ExtentKey, ExtentTree, Fs, FsError, Inode,
+    SetAttrs, FTYPE_FILE, FTYPE_SYMLINK, KNOWN_INODE_FLAGS, ROOT_INO, SHORT, XATTR_FILE,
 };
 use crate::block::BlockDevice;
+use crate::btree::Step;
 use crate::checksum::checksum32;
 use crate::store::StoreError;
 use crate::wanted::is_wanted;
-use crate::BLOCK_SIZE;
+use crate::{Block, BLOCK_SIZE};
 use std::collections::HashMap;
 
 /// A block to be replaced: its place, what it is now, and the new content.
-type Tail = (ExtentKey, Extent, Box<[u8; BLOCK_SIZE]>);
+type Tail = (ExtentKey, Extent, Box<Block>);
+
+/// A file block that a write covers in part, and its old content.
+type Edge = (u64, Box<Block>);
 
 /// Files with readahead state, at most.
 const READAHEAD_INODES: usize = 10_000;
@@ -353,10 +357,13 @@ impl Fs {
         let ino = match file {
             Some((ino, _)) => ino,
             // Hidden from NFS readdir.
-            None => self.mknode(ROOT_INO, XATTR_FILE, FTYPE_FILE, 0o600, 0, 0)?,
+            None => {
+                let attrs = SetAttrs::default();
+                self.mknode(ROOT_INO, XATTR_FILE, FTYPE_FILE, 0o600, 0, 0, &attrs)?
+            }
         };
         self.truncate_raw(ino, 0)?;
-        self.write_raw(ino, 0, &buf)?;
+        self.write_raw(ino, 0, &buf, None)?;
         Ok(())
     }
 
@@ -431,6 +438,10 @@ impl Fs {
         let mut inode = self.getattr_mut(ino)?;
         // Together with the new size, if there is one: that was counted.
         self.check_space(Change::Setattr)?;
+        self.foresee(Ahead {
+            inodes: vec![Step::Put(ino)],
+            ..Default::default()
+        })?;
         if let Some(m) = attrs.mode {
             inode.mode = m & 0o7777;
         }
@@ -541,10 +552,28 @@ impl Fs {
     /// symlink or directory returns `NotFile` (POSIX has no write-to-symlink;
     /// `open(O_WRONLY)` follows the link). `symlink()` uses `write_raw()`.
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<(), FsError> {
-        self.change(|fs| fs.do_write(ino, offset, data))
+        self.write_as(ino, offset, data, None)
     }
 
-    fn do_write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<(), FsError> {
+    /// Write, and set the mode if there is one. A write that is refused
+    /// leaves the mode alone.
+    pub fn write_as(
+        &mut self,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+        mode: Option<u32>,
+    ) -> Result<(), FsError> {
+        self.change(|fs| fs.do_write(ino, offset, data, mode))
+    }
+
+    fn do_write(
+        &mut self,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+        mode: Option<u32>,
+    ) -> Result<(), FsError> {
         if data.is_empty() {
             return Ok(());
         }
@@ -552,12 +581,18 @@ impl Fs {
         if inode.ftype != FTYPE_FILE {
             return Err(FsError::NotFile);
         }
-        self.write_raw(ino, offset, data)
+        self.write_raw(ino, offset, data, mode)
     }
 
     /// Write without the file-type check (for symlink creation and the
     /// xattr backing file).
-    pub(super) fn write_raw(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<(), FsError> {
+    pub(super) fn write_raw(
+        &mut self,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+        mode: Option<u32>,
+    ) -> Result<(), FsError> {
         if data.is_empty() {
             return Ok(());
         }
@@ -570,8 +605,19 @@ impl Fs {
         if new_blocks > old_blocks {
             self.check_quota(inode.uid, new_blocks - old_blocks)?;
         }
+        // S3: the lazy pinned set decides which blocks change in place.
+        self.ensure_pinned()?;
+        let edges = self.read_edges(ino, offset, end)?;
+        self.foresee(Ahead {
+            inodes: vec![Step::Put(ino)],
+            extents: self.steps_of_write(ino, offset, end, inode.size),
+            ..Default::default()
+        })?;
+        if let Some(m) = mode {
+            inode.mode = m & 0o7777;
+        }
         let mut done = 0;
-        let written = self.write_blocks(ino, offset, data, &mut done);
+        let written = self.write_blocks(ino, offset, data, &edges, &mut done);
         // P9: track dirty bytes for backpressure.
         self.dirty_bytes
             .fetch_add(done as u64, std::sync::atomic::Ordering::Relaxed);
@@ -601,6 +647,62 @@ impl Fs {
         Ok(())
     }
 
+    /// The first and the last file block of a write to `offset..end`, with
+    /// what they hold now, if it covers only a part of them and they are
+    /// there. The other blocks are overwritten as a whole.
+    fn read_edges(&self, ino: u64, offset: u64, end: u64) -> Result<Vec<Edge>, FsError> {
+        let size = BLOCK_SIZE as u64;
+        let (first, last) = (offset / size, (end - 1) / size);
+        let in_part = |off: &u64| offset > off * size || end < (off + 1) * size;
+        // Read both, also if the first must be fetched: then so is the last.
+        let old: Vec<_> = (first..=last)
+            .step_by((last - first).max(1) as usize)
+            .filter(in_part)
+            .map(|off| Ok((off, self.read_extent(ExtentKey { ino, off })?)))
+            .collect();
+        let there = |r: Result<(u64, Option<_>), FsError>| match r {
+            Ok((off, old)) => old.map(|(_, buf)| Ok((off, buf))),
+            Err(e) => Some(Err(e)),
+        };
+        old.into_iter().filter_map(there).collect()
+    }
+
+    /// The extent `key` and the block it points to.
+    fn read_extent(&self, key: ExtentKey) -> Result<Option<(Extent, Box<Block>)>, FsError> {
+        let Some(ext) = self.extents.get(&key)? else {
+            return Ok(None);
+        };
+        let mut buf = Box::new([0u8; BLOCK_SIZE]);
+        self.read_block(ext.blk, &mut buf)?;
+        Ok(Some((ext, buf)))
+    }
+
+    /// What a write to `offset..end` does to the extents of a file of `size`
+    /// bytes.
+    fn steps_of_write(
+        &self,
+        ino: u64,
+        offset: u64,
+        end: u64,
+        size: u64,
+    ) -> Vec<Step<ExtentKey, Extent>> {
+        let key = |off| ExtentKey { ino, off };
+        let (first, last) = (offset / BLOCK_SIZE as u64, (end - 1) / BLOCK_SIZE as u64);
+        let mut steps = vec![Step::PutRange(key(first), key(last))];
+        if self.free_block_count() <= SHORT + 2 * (last - first) {
+            // The space may run out, see `end_partial_write`.
+            let any = Extent {
+                blk: 0,
+                len: 1,
+                cksum: 0,
+            };
+            steps.extend((first..=last).map(|off| Step::Insert(key(off), any.clone())));
+            let beyond = size.div_ceil(BLOCK_SIZE as u64);
+            steps.push(Step::RemoveRange(key(beyond), key(u64::MAX)));
+        }
+        steps
+    }
+
     /// Write the blocks of a write, without the inode. `done` counts the
     /// bytes that are in place, also after an error.
     fn write_blocks(
@@ -608,6 +710,7 @@ impl Fs {
         ino: u64,
         offset: u64,
         data: &[u8],
+        edges: &[Edge],
         done: &mut usize,
     ) -> Result<(), FsError> {
         let mut last_blk: Option<u64> = None;
@@ -622,14 +725,9 @@ impl Fs {
             // A3: in-place overwrite if the block was allocated in the current
             // txg (not yet committed, so no crash-safety issue) and is not
             // pinned by a snapshot. Otherwise CoW (allocate new).
-            // S3: ensure the lazy pinned set is built before checking.
-            self.ensure_pinned()?;
-            let pinned = self.snapshot_pinned.as_ref().unwrap();
-            // Read the old block before the first change.
-            let mut buf = [0u8; BLOCK_SIZE];
-            if let Some(ext) = &old {
-                self.read_block(ext.blk, &mut buf)?;
-            }
+            let pinned = self.snapshot_pinned.as_deref().unwrap_or_default();
+            let edge = edges.iter().find(|(off, _)| *off == blk_off);
+            let mut buf = edge.map_or([0u8; BLOCK_SIZE], |(_, old)| **old);
             buf[in_blk..in_blk + n].copy_from_slice(&data[pos..pos + n]);
             match old {
                 Some(ext)
@@ -796,6 +894,18 @@ impl Fs {
             }
             self.check_space(Change::Setattr)?;
         }
+        let mut extents = Vec::new();
+        if size < old_size {
+            let key = |off| ExtentKey { ino, off };
+            let first = size.div_ceil(BLOCK_SIZE as u64);
+            extents.push(Step::RemoveRange(key(first), key(u64::MAX)));
+        }
+        extents.extend(tail.iter().map(|(key, ..)| Step::Put(key.clone())));
+        self.foresee(Ahead {
+            inodes: vec![Step::Put(ino)],
+            extents,
+            ..Default::default()
+        })?;
         inode.size = size; // holes read as zeros
         let now = self.now();
         inode.mtime = now;
@@ -830,13 +940,10 @@ impl Fs {
         if in_blk == 0 {
             return Ok(None);
         }
-        let Some(ext) = self.extents.get(&key)? else {
-            return Ok(None);
-        };
-        let mut buf = Box::new([0u8; BLOCK_SIZE]);
-        self.read_block(ext.blk, &mut buf)?;
-        buf[in_blk..].fill(0);
-        Ok(Some((key, ext, buf)))
+        Ok(self.read_extent(key.clone())?.map(|(ext, mut buf)| {
+            buf[in_blk..].fill(0);
+            (key, ext, buf)
+        }))
     }
 }
 

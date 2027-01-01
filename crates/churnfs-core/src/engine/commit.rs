@@ -16,6 +16,7 @@ use crate::txg::TxgCoord;
 use crate::volume::{
     tree, RootState, SinkError, VolumeCommit, VolumeMeta, VolumeSink, CHANGE_STEP,
 };
+use crate::wanted::Wanted;
 use crate::BLOCK_SIZE;
 
 impl Fs {
@@ -637,6 +638,26 @@ impl Fs {
             }
         }
         r
+    }
+
+    /// Run `f`, which makes one change, without waiting for the object store:
+    /// None if blocks are missing. Then nothing was changed. The caller lets
+    /// go of its lock, calls [`Wanted::fetch`], and tries again from the start.
+    ///
+    /// Each operation on files and directories reads what it needs before its
+    /// first change. If `f` makes two, the second may wait. Snapshots and
+    /// extended attributes do not work in here.
+    pub fn try_change<T>(
+        &mut self,
+        wanted: &mut Wanted,
+        f: impl FnOnce(&mut Fs) -> T,
+    ) -> Option<T> {
+        if self.volume.is_none() {
+            return Some(f(self)); // an image has no store to wait for
+        }
+        let done = wanted.without_store(|| f(self));
+        self.keep_nodes(false);
+        wanted.is_empty().then_some(done)
     }
 
     /// The next owner of a volume starts [`CHANGE_STEP`] above the newest

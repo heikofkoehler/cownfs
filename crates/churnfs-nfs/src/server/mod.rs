@@ -161,6 +161,10 @@ fn fs_to_nfs(e: FsError) -> u32 {
 /// waits under the lock, so that it ends.
 const LOOKS: usize = 64;
 
+/// The same for a request that changes something. It needs more for a large
+/// file to delete: each time gets a limited number of blocks.
+const CHANGES: usize = 128;
+
 /// Server state shared across all connections: the served volume and the
 /// NFSv4 client/open/lock table (leases, open owners, byte-range locks).
 /// `cfh`/`saved_fh` stay per-connection inside [`Session`].
@@ -748,6 +752,47 @@ impl Session {
         f(&slot.fs.read().unwrap())
     }
 
+    /// Run `f`, which makes one change, without making others wait for the
+    /// object store: what is not in memory is fetched without the lock, and
+    /// then `f` runs again from the start. All it checks and changes is of
+    /// one moment, that of its last run.
+    ///
+    /// So until its change has succeeded `f` leaves no trace outside of the
+    /// filesystem: it takes nothing from a lease or a limit, writes no log
+    /// line and sets no variable. What it finds is in its result.
+    fn change<T>(&self, f: impl FnMut(&mut Fs) -> Result<T, u32>) -> Result<T, u32> {
+        self.change_times(CHANGES, f)
+    }
+
+    fn change_times<T>(
+        &self,
+        tries: usize,
+        mut f: impl FnMut(&mut Fs) -> Result<T, u32>,
+    ) -> Result<T, u32> {
+        let mut wanted = Wanted::default();
+        let mut large = None;
+        for _ in 0..tries {
+            let done = self.fs_mut().try_change(&mut wanted, &mut f);
+            if let Some(result) = done {
+                if wanted.late() > 0 {
+                    self.shared.metrics.change_under_lock();
+                }
+                return result;
+            }
+            if wanted.is_large() && large.is_none() {
+                large = Some(self.slot().large_change());
+            }
+            if wanted.is_full() {
+                break;
+            }
+            self.shared.metrics.change_again();
+            let fetched = wanted.fetch();
+            fetched.map_err(|e| fs_to_nfs(FsError::Store(StoreError::Io(e))))?;
+        }
+        self.shared.metrics.change_under_lock();
+        wanted.at_hand(|| f(&mut self.fs_mut()))
+    }
+
     fn fs_mut(&self) -> RwLockWriteGuard<'_, Fs> {
         self.slot().fs.write().unwrap()
     }
@@ -902,15 +947,22 @@ impl Session {
         Ok(inode)
     }
 
-    /// Before the data of a program changes, take away the rights of its
-    /// owner and group. Root may change it and keep them.
-    fn drop_setid(&self, fs: &mut Fs, ino: u64, inode: &Inode) -> Result<(), u32> {
+    /// The new mode of a program whose data changes, if that takes away the
+    /// rights of its owner and group. Root may change it and keep them.
+    fn without_setid(&self, inode: &Inode) -> Option<u32> {
         let mode = perm::strip_setid(inode.mode, &self.cred, inode.gid);
-        if self.cred.uid == 0 || inode.ftype != FTYPE_FILE || mode == inode.mode {
+        let drops = self.cred.uid != 0 && inode.ftype == FTYPE_FILE && mode != inode.mode;
+        drops.then_some(mode)
+    }
+
+    /// Store that mode before the data changes.
+    fn drop_setid(&self, fs: &mut Fs, ino: u64, inode: &Inode) -> Result<(), u32> {
+        let mode = self.without_setid(inode);
+        if mode.is_none() {
             return Ok(());
         }
         let attrs = SetAttrs {
-            mode: Some(mode),
+            mode,
             ..Default::default()
         };
         fs.setattr(ino, &attrs).map_err(fs_to_nfs)

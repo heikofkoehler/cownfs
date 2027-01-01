@@ -7,12 +7,12 @@
 //! same volume. A node without a volume has no slot.
 //!
 //! Lock order: the table of [`Slots`] is a leaf, never held while a slot is
-//! used; then one `VolumeSlot::fs`, then what is inside the `Fs`. Nobody
-//! locks the `fs` of two slots.
+//! used; then [`VolumeSlot::large_change`], then one `VolumeSlot::fs`, then
+//! what is inside the `Fs`. Nobody locks the `fs` of two slots.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
@@ -46,6 +46,8 @@ pub struct VolumeSlot {
     pub(crate) txg_interval_ms: Arc<AtomicU64>,
     /// The commit that the background thread tries now.
     commit: Mutex<CommitTry>,
+    /// See [`Self::large_change`].
+    pub(crate) large: Mutex<()>,
 }
 
 /// A commit that takes longer than this is taken for an outage, although no
@@ -81,7 +83,14 @@ impl VolumeSlot {
             stopping: AtomicBool::new(false),
             txg_interval_ms,
             commit: Mutex::default(),
+            large: Mutex::default(),
         }
+    }
+
+    /// For a change that fetches very many blocks: only one at a time in each
+    /// volume has them in memory. Never ask for this with the lock of `fs`.
+    pub(crate) fn large_change(&self) -> MutexGuard<'_, ()> {
+        self.large.lock().unwrap()
     }
 
     pub fn uuid(&self) -> [u8; 16] {

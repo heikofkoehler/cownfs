@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use churnfs_core::engine::{Fs, FsError, SetAttrs, ROOT_INO};
+use churnfs_core::wanted::Wanted;
 
 /// A stored filesystem made by [`populate`], and the faults of its store.
 pub trait Rig {
@@ -179,13 +180,18 @@ fn same(got: &[String], want: &[String], ctx: &str) {
 
 /// Run `op` with its 1st, 2nd, ... storage call failing, until one run
 /// makes fewer calls than that.
-pub fn sweep(rig: &mut dyn Rig, name: &str, op: Op) -> Seen {
+pub fn sweep(rig: &mut dyn Rig, name: &str, op: impl Fn(&mut Fs) -> Result<(), FsError>) -> Seen {
     sweep_some(rig, name, op, |n| n + 1)
 }
 
 /// The same for an operation of very many calls: after the call `n` the
 /// next one to fail is `next(n)`.
-fn sweep_some(rig: &mut dyn Rig, name: &str, op: Op, next: fn(usize) -> usize) -> Seen {
+fn sweep_some(
+    rig: &mut dyn Rig,
+    name: &str,
+    op: impl Fn(&mut Fs) -> Result<(), FsError>,
+    next: fn(usize) -> usize,
+) -> Seen {
     drop(rig.open());
     let old = stored(rig, name);
     let mut fs = rig.open();
@@ -256,12 +262,18 @@ pub fn populate_many_extents(fs: &mut Fs) {
 
 /// Sweep one of [`MANY_EXTENTS`] on a filesystem of [`populate_many_extents`].
 /// These make many calls: from the 30th on, every fifth fails.
-pub fn sweep_many_extents(rig: &mut dyn Rig, i: usize) -> Seen {
+/// `run` does the change.
+pub fn sweep_many_extents(
+    rig: &mut dyn Rig,
+    i: usize,
+    run: fn(&mut Fs, Op) -> Result<(), FsError>,
+) -> Seen {
     let (name, op) = MANY_EXTENTS[i];
-    sweep_some(rig, name, op, |n| if n < 30 { n + 1 } else { n + 5 })
+    let next = |n| if n < 30 { n + 1 } else { n + 5 };
+    sweep_some(rig, name, |fs| run(fs, op), next)
 }
 
-const MANY_EXTENTS: &[(&str, Op)] = &[
+pub const MANY_EXTENTS: &[(&str, Op)] = &[
     ("unlink of many extents", |fs| fs.unlink(ROOT_INO, b"steps")),
     ("truncate of many extents", |fs| {
         let f = dir(fs, b"steps")?;
@@ -356,6 +368,32 @@ pub const OPS: &[(&str, Op)] = &[
     ("snapshot_create", |fs| fs.snapshot_create(b"s2").map(drop)),
     ("snapshot_delete", |fs| fs.snapshot_delete(1)),
 ];
+
+/// As the server does it: no change waits for the store under the lock.
+pub fn unlocked(fs: &mut Fs, op: Op) -> Result<(), FsError> {
+    let mut wanted = Wanted::default();
+    for _ in 0..64 {
+        if let Some(r) = fs.try_change(&mut wanted, op) {
+            assert_eq!(wanted.late(), 0, "waited under the lock");
+            return r;
+        }
+        wanted
+            .fetch()
+            .map_err(|e| FsError::Store(churnfs_core::store::StoreError::Io(e)))?;
+    }
+    panic!("no end after 64 fetches");
+}
+
+/// The [`OPS`] on files and directories.
+pub fn file_ops() -> impl Iterator<Item = &'static (&'static str, Op)> {
+    let other = [
+        "setxattr",
+        "removexattr",
+        "snapshot_create",
+        "snapshot_delete",
+    ];
+    OPS.iter().filter(move |(name, _)| !other.contains(name))
+}
 
 /// The [`OPS`] with an index of `part` modulo `parts`: the tests split
 /// them to run in parallel.

@@ -10,7 +10,7 @@ mod common;
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::nfs4::*;
 use common::{
-    av_string, av_u32, establish_client, spawn_server_with_quotas, NfsClient, Ops, Reply,
+    av_string, av_u32, av_u64, establish_client, spawn_server_with_quotas, NfsClient, Ops, Reply,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -119,5 +119,37 @@ fn quota_wire_other_uid_unaffected() {
     ops.write(0, FILE_SYNC4, &vec![7u8; 50 * 4096]);
     c.check_ok(b"write-no-quota-uid", ops);
 
+    let _ = std::fs::remove_file(&img);
+}
+
+/// The size in an OPEN that creates a file counts before there is a file.
+#[test]
+fn a_refused_create_leaves_no_file() {
+    let img = test_image();
+    let srv = spawn_server_with_quotas(&img, &[(1000, 10)]);
+    let mut c = NfsClient::connect(&srv.addr);
+    let id = establish_client(&mut c, b"quota-wire3");
+    let open = |blocks: u64| {
+        let mut ops = Ops::new();
+        ops.putfh(&srv.uuid, ROOT_INO);
+        let attrs = [
+            (FATTR4_SIZE, av_u64(blocks * 4096)),
+            (FATTR4_OWNER, av_string(b"1000")),
+        ];
+        ops.open(id, b"o", 3, OPEN4_CREATE, GUARDED4, &attrs, 0, b"new");
+        ops
+    };
+    assert_eq!(c.call(b"too large", open(10)).0, NFS4ERR_DQUOT);
+    let mut lookup = Ops::new();
+    lookup.putfh(&srv.uuid, ROOT_INO);
+    lookup.lookup(b"new");
+    assert_eq!(c.call(b"lookup", lookup).0, NFS4ERR_NOENT);
+    // The same request with a size that fits, and all of it is charged.
+    c.check_ok(b"fits", open(9));
+    let slot = srv.shared.slot();
+    let fs = slot.fs.read().unwrap();
+    let (ino, _) = fs.lookup(ROOT_INO, b"new").unwrap().unwrap();
+    assert_eq!(fs.getattr(ino).unwrap().size, 9 * 4096);
+    assert_eq!(fs.quota_usage(1000), 10);
     let _ = std::fs::remove_file(&img);
 }

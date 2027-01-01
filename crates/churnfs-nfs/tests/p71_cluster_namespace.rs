@@ -9,6 +9,8 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "../../churnfs-object/tests/halfway_common/mod.rs"]
+mod halfway;
 
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -181,9 +183,7 @@ fn read_file(addr: &SocketAddr, uuid: &[u8; 16], name: &[u8]) -> Vec<u8> {
 fn half_applied_hook_survives_the_takeover() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let (mut fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, "va", "mkfs", 4096).unwrap();
-    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
-    fs.write(ino, 4096, &[1; 4096]).unwrap();
-    fs.commit().unwrap();
+    let snapshot = halfway::prepare(&mut fs);
     drop(fs);
     let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
     ns.add(&bucket, ROOT, "a", "va").unwrap();
@@ -197,14 +197,7 @@ fn half_applied_hook_survives_the_takeover() {
 
     let slot = n1.shared.slot();
     let mut fs = slot.fs.write().unwrap();
-    // Have every tree cached, so that only file data is still read.
-    assert_eq!(fs.read(ino, 4096, 1).unwrap(), [1]);
-    assert!(fs.snapshot_list().unwrap().is_empty());
-    let mut faults = churnfs_core::block::FaultInjector::new();
-    faults.fail_reads = true;
-    fs.set_device_faults(faults);
-    // Writes the first block, then fails to read the second.
-    assert!(fs.write(ino, 0, &[2; 4096 + 5]).is_err());
+    halfway::fail(&mut fs, snapshot);
     drop(fs);
     assert_eq!(failed.lock().unwrap().len(), 1);
     n1.stop();

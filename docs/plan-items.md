@@ -220,11 +220,15 @@ From 3.17: a read of a cached block takes the lock of the segment cache, which a
 
 ### 3.22 No store reads under the filesystem lock (2 of 2): changes (M)
 
-Random writes beyond the cached metadata fall to roughly 20 per second at 50 ms per GET.
+*Merged.*
 
-core/engine/{files,dirs}.rs, core/btree.rs, server/{ops_write,ops_names}.rs. Load every node a change needs before its first step, so 'need block' never appears halfway. A miss after the first step falls back to waiting. Rerun the every-nth-read failure tests of M1.
+Random writes beyond the cached metadata fell to roughly 20 per second at 50 ms per GET (estimated).
 
-From 3.21: `Wanted::without_store` also fits the reads that a change makes before its first step; the run that finds all of them must go on with the change under the same hold of the lock. But inside it a later miss is an error too, and `Fs::change` takes an error after the first step for a change that is half done. So the mode has to end at the first step, and the fetched blocks must stay usable after it. Not built, since nothing needed it. A WRITE of whole blocks still reads the old ones. The first look of OPEN is left here as well. Also open: a block costs its whole segment (up to 2 MiB) until 5.4, and the memory of all fetches together has no limit until 4.15.
+core/{wanted,btree,store}.rs, core/engine/{mod,commit,files,dirs}.rs, server/{mod,ops_write,ops_names,ops_open}.rs, slot.rs. How it works: [architecture.md](architecture.md#reads-and-the-lock). Tests: with 2 s GETs or during an outage, nobody else waits for a cold change (p92); random operations on two volumes, one of them cold, with failing reads, a full disk and others that change things between two runs (`changes_unlocked.rs`).
+
+`Fs::foresee` runs the steps of an operation on a `Trial` of each tree, which reads what the operation will read and allocates nothing. An operation that gets another step on a tree needs it in its list too; the tests then find a read after the first step. Extended attributes and snapshots have no such list, and no NFS request needs one.
+
+Left open: a block costs its whole segment (up to 2 MiB) until 5.4, and the memory of all fetches together has no limit until 4.15. `check_share` of an OPEN that truncates and the entry of its open are two steps until 4.5.
 
 ### 3.23 Remember replies across reconnects (M)
 
@@ -569,6 +573,8 @@ core/engine/{files,commit}.rs. Move the inode to an orphan list in one commit, f
 From 3.31: `BTree::remove_range` changes only a few tree nodes, but reads every node that it drops, and its caller keeps the numbers of all freed blocks in memory. Clients still get NFS4ERR_NOSPC while freed blocks wait for the second commit. Files that lost their name before 3.31 are reported by check() and not repaired: `churnfs-fsck --reclaim` does not free their blocks, since the extent tree still refers to them.
 
 From 3.18: a commit frees at least as many pieces as the one before queued, so at 64,000 scattered blocks per commit nothing piles up, and no commit frees more than about 68,000 pieces. Until this item limits what a commit queues, a second large deletion right after a first one frees the first in a single commit. The limit counts pieces and not pages of the segment table, although the pages are what a merge costs: a file of 100 GiB whose blocks alternate with live ones has 13 million pieces and takes some 460 commits with about 13 MB of ranges each on average, 6 GB in all (calculated). Better limit the pages that are touched, or keep the ranges out of the manifest.
+
+From 3.22: with batches of limited size a delete never needs more blocks than one request may fetch. Then `MAX_BLOCKS` in wanted.rs, `Wanted::is_full` and the lock for large changes in slot.rs (`large_change`) go away.
 
 ### 5.12 Streaming check (M)
 

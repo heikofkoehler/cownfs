@@ -7,6 +7,8 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "../../churnfs-object/tests/halfway_common/mod.rs"]
+mod halfway;
 
 use std::collections::HashMap;
 use std::io;
@@ -15,7 +17,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use churnfs_core::block::FaultInjector;
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4::{FATTR4_MODE, FATTR4_SIZE, NFS4ERR_DELAY, UNSTABLE4};
@@ -590,17 +591,10 @@ fn fenced_during_the_manifest_create() {
 /// commit, which is older. Nothing newer is written.
 #[test]
 fn half_applied_change_during_an_upload() {
-    let r = Rig::new(2);
-    let (a, b) = (r.inos[0], r.inos[1]);
+    let r = Rig::new(1);
+    let a = r.inos[0];
     let slot = r.srv.shared.slot();
-    {
-        let mut fs = slot.fs.write().unwrap();
-        fs.truncate(b, 0).unwrap();
-        fs.write(b, 4096, &[1; 4096]).unwrap();
-        fs.commit().unwrap();
-        // Have every tree cached, so that only file data is still read.
-        assert!(fs.snapshot_list().unwrap().is_empty());
-    }
+    let snapshot = halfway::prepare(&mut slot.fs.write().unwrap());
     let ticket = AtomicU64::new(0);
     let gen = r.staged(MANIFEST, |fs| {
         fs.write(a, 0, b"staged").unwrap();
@@ -608,28 +602,20 @@ fn half_applied_change_during_an_upload() {
     });
     let coord = slot.fs.read().unwrap().txg();
     let failed = start(move || {
-        let mut fs = slot.fs.write().unwrap();
-        let mut faults = FaultInjector::new();
-        faults.fail_reads = true;
-        fs.set_device_faults(faults);
-        // Writes the first block, then fails to read the second.
-        let failed = fs.write(b, 0, &[2; 4096 + 5]).is_err();
-        fs.clear_device_faults();
-        failed
+        halfway::fail(&mut slot.fs.write().unwrap(), snapshot);
     });
-    assert_eq!(failed.recv_timeout(TIMEOUT), Ok(true));
+    assert_eq!(failed.recv_timeout(TIMEOUT), Ok(()));
     assert_ne!(mkdir_status(&mut r.client(), &r.srv.uuid, b"d"), 0);
     r.store.open();
     wait_until("the staged commit is finished", || {
         coord.synced() >= ticket.load(SeqCst)
     });
-    assert_ne!(commit_status(&mut r.client(), &r.srv.uuid, b), 0);
+    assert_ne!(commit_status(&mut r.client(), &r.srv.uuid, a), 0);
     std::thread::sleep(Duration::from_millis(100)); // several cycles
     assert_eq!(r.sink.last_manifest().generation, gen);
     let stored = r.stored(None);
     assert_eq!(stored.read(a, 0, 6).unwrap(), b"staged");
-    let old = [[0; 4096], [1; 4096]].concat();
-    assert_eq!(stored.read(b, 0, 3 * 4096).unwrap(), old);
+    assert_eq!(stored.snapshot_list().unwrap().len(), 2);
 }
 
 // -- together with commits under the write lock -----------------------------

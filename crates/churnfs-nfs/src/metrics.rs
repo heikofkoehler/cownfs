@@ -32,6 +32,8 @@ pub struct Metrics {
     ops: [OpMetrics; OP_SLOTS + 1],
     reads_again: AtomicU64,
     reads_under_lock: AtomicU64,
+    changes_again: AtomicU64,
+    changes_under_lock: AtomicU64,
     start: Instant,
 }
 
@@ -41,6 +43,8 @@ impl Metrics {
             ops: std::array::from_fn(|_| OpMetrics::default()),
             reads_again: AtomicU64::new(0),
             reads_under_lock: AtomicU64::new(0),
+            changes_again: AtomicU64::new(0),
+            changes_under_lock: AtomicU64::new(0),
             start: Instant::now(),
         })
     }
@@ -64,6 +68,16 @@ impl Metrics {
     /// A request did that too often and waits for the store under the lock.
     pub fn read_under_lock(&self) {
         self.reads_under_lock.fetch_add(1, Relaxed);
+    }
+
+    /// As [`Self::read_again`], for a request that changes something.
+    pub fn change_again(&self) {
+        self.changes_again.fetch_add(1, Relaxed);
+    }
+
+    /// As [`Self::read_under_lock`], for a request that changes something.
+    pub fn change_under_lock(&self) {
+        self.changes_under_lock.fetch_add(1, Relaxed);
     }
 
     /// Count, errors and microseconds of each operation seen, by name:
@@ -114,6 +128,16 @@ impl Metrics {
                 "churnfs_reads_under_lock_total",
                 "Requests that waited for the store under the lock of the volume",
                 &self.reads_under_lock,
+            ),
+            (
+                "churnfs_changes_again_total",
+                "Times a change got blocks from the store and started again",
+                &self.changes_again,
+            ),
+            (
+                "churnfs_changes_under_lock_total",
+                "Changes that waited for the store under the lock of the volume",
+                &self.changes_under_lock,
             ),
         ] {
             head(&mut out, name, "counter", help);

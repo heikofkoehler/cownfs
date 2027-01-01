@@ -175,9 +175,10 @@ a commit are stored in each is described in
 
 Each volume has one lock: requests that read hold it together, a change holds it
 alone. A reader that waited for the store under it would stop everybody, since a
-waiting change also keeps out the readers behind it. So READ, READDIR, LOOKUP,
-LOOKUPP, GETATTR, READLINK, ACCESS, the check of a filehandle and the reads in
-`.snapshots` never wait for the store there (`Session::look`):
+waiting change also keeps out the readers behind it; a change that waited would
+stop them too. So no request waits for the store there, neither one that reads
+(`Session::look`) nor one that changes something (`Session::change`), apart from
+the exceptions below:
 
 1. Under the lock the request takes what is in memory and notes each block that is
    not. Something missing does not end a walk over a tree or a read of several
@@ -185,8 +186,7 @@ LOOKUPP, GETATTR, READLINK, ACCESS, the check of a filehandle and the reads in
 2. Without the lock it fetches these blocks, 8 at a time.
 3. It starts again from the beginning, now with the fetched blocks at hand.
 
-Changes still read under the lock, and so does the first look of OPEN (item 3.22
-of the [plan](plan.md)). Image files read their local file there on purpose.
+Image files read their local file under the lock on purpose.
 
 **Why a fetched block is never an outdated one.** The result comes from the last
 run alone, all of it under one hold of the lock, so it is the state of one moment.
@@ -213,8 +213,37 @@ is safe because the content behind a number a root reaches does not change any m
 it, so each run gets at least one block further. Usually that takes one
 round for each level of the trees and one for the data. Only if others
 change what it reads all the time can it take longer. After 64 rounds the request
-waits under the lock, as all did before. [Two counters](metrics.md#server) show
-the rounds and these requests.
+waits under the lock. [Counters](metrics.md#server) show the rounds and these
+requests.
+
+**Changes** (WRITE, SETATTR, CREATE, OPEN, REMOVE, RENAME, LINK) follow the same
+steps, and more:
+
+- *All reads come before the first step.* A change first goes through the tree
+  nodes that it is about to touch, including those next to them that it may merge
+  with, without changing anything (`Fs::foresee`). Only if nothing is missing does
+  it begin (`wanted::settle`). So a missing block never leaves half a change.
+- *The last run decides and changes under one hold of the lock.* Permissions, share
+  reservations, quotas, free space and names are looked up again in every run, so
+  nothing can come between a check and the change. Of earlier runs only the content
+  of blocks is left, and that is not outdated for the reasons above. A run that is
+  repeated, refused or given up leaves nothing behind.
+- *After the first step a missing block is waited for* under the lock, or the change
+  would be half done. That happens only if the look ahead forgot a block, which
+  costs time but not correctness, and is counted.
+- *It ends*: after 128 rounds the change waits under the lock.
+- *A WRITE reads old data* only for the blocks that it covers in part, at most two.
+- *Large deletes and truncations* read all tree nodes of what they drop: one for
+  every 41 to 83 pieces (extents) of a file. A round notes at most 1,024 blocks
+  (4 MiB). Of the changes of a volume that need more than that in all, only one at a
+  time goes on. Beyond 32,768 blocks (128 MiB) the rest is read under the lock, until
+  item 5.11 of the [plan](plan.md) deletes in batches.
+- *The first change that frees data after a volume with snapshots was opened*
+  reads the extent trees of all snapshots, to learn which blocks they hold. All
+  trees are read side by side, so 300 snapshots need about as many rounds as 30.
+  The same limits apply as to large deletes, until item 5.1 needs no such list.
+
+LAYOUTCOMMIT, which only clients with pNFS layouts send, still reads under the lock.
 
 #### When the store does not answer
 
@@ -231,7 +260,7 @@ deleted blocks come back only with the commits after the outage.
 |---|---|
 | Changes nothing (READ, GETATTR, LOOKUP, READDIR, ...) | Answered if what it needs is in memory. Else `NFS4ERR_DELAY` for its first operation, and the client sends it again. After a change in the same compound it waits instead, without [the lock](#reads-and-the-lock) |
 | WRITE with `FILE_SYNC` or `DATA_SYNC`, COMMIT | Waits until a commit has its data. The commit is repeated until it succeeds, with pauses of 0.1 to 5 s |
-| Another change (CREATE, RENAME, OPEN, ...) | Its reads wait. It is never left half done while the node owns the volume. It holds the lock of the volume meanwhile, so all other requests for this volume wait too |
+| Another change (CREATE, RENAME, OPEN, ...) | Its reads wait, without [the lock](#reads-and-the-lock), so others go on. It is never left half done while the node owns the volume |
 
 A wait has no time limit of its own. It ends without the change when
 
