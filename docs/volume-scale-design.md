@@ -660,14 +660,14 @@ volume is a snapshot, through the owner, and then a branch of it.
 | Branch of an open volume | + 2 for the snapshot's commit = 10, plus dirty data | 0.2-0.5 s |
 | Branch of a closed volume | + 4 to open it (tree roots in parallel) = 14 | 0.3-0.7 s |
 
+With the 80 ms of injected delay that the plan uses in its tests, the last case
+takes about 1.1 s. It meets "less than a second" only with less delay, or if the
+junction is written while the volume opens. The size of the volume plays no part.
+
 **Checkpoint and fork.** One call makes a snapshot and N branches of it (V4.11). Each
 branch is created by a home node of the host that will use it, which names its own
 session in manifest 1 and keeps the volume open. So the first access needs no
 takeover. All N names go into one change of the namespace.
-
-With the 80 ms of injected delay that the plan uses in its tests, the last case
-takes about 1.1 s. It meets "less than a second" only with less delay, or if the
-junction is written while the volume opens. The size of the volume plays no part.
 
 ### Removing volumes and branches
 

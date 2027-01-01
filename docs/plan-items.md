@@ -743,15 +743,15 @@ docs/object-operations.md, fsck, object/gc.rs. The AWS policy examples are marke
 
 After this, a format change needs a migration.
 
-Tests and docs. Merges only after 5.22 passes. Stop all, upgrade, start. A stored volume, logs and heartbeat of the frozen version must open in every later build. No format item may merge after this without migration code. No **F** step may be missing (owner, 2026-12-30). The stored volumes include a released one, one released with a successor, one with snapshots, a branch and its parent, and one with a junction inode.
+Tests and docs. Merges only after 5.22 passes. Stop all, upgrade, start. A stored volume, logs and heartbeat of the frozen version must open in every later build. No format item may merge after this without migration code. No **F** step may be missing (owner, 2026-12-30). The stored volumes include a released one, one released with a successor, one with snapshots, one with a durability level and an expiry, a branch and its parent, and one with a junction inode.
 
 ### 5.20 Settings per volume: snapshot policy, durability, expiry **F** (M)
 
 Is V3.5. Safe only after 5.1 to 5.3, and after V2.2 and V3.4.
 
-nfs/snapshot_sched.rs, nfs/slot.rs, binary. The policy is stored in the volume, with a default for the cluster, instead of a server flag. With 250,000 open volumes the scheduler keeps a queue by due time. A volume enters it with the first change after its last snapshot, or when its oldest snapshot expires; an unchanged one is not in it. The scheduler works on open volumes only, while their gate is open, with spread start times, and skips a volume that did not change. A closed volume is never opened for it; a snapshot that was due is made at the next open, before the first write.
+nfs/snapshot_sched.rs, nfs/slot.rs, object/manifest.rs, binary. The policy is stored in the volume, with a default for the cluster, instead of a server flag. With 250,000 open volumes the scheduler keeps a queue by due time. A volume enters it with the first change after its last snapshot, or when its oldest snapshot expires; an unchanged one is not in it. The scheduler works on open volumes only, while their gate is open, with spread start times, and skips a volume that did not change. A closed volume is never opened for it; a snapshot that was due is made at the next open, before the first write.
 
-The same place in the volume holds two more settings, so that they come before the freeze (5.19): the durability level (V2.9) and an expiry of the volume (V4.12). The record of a snapshot gets an expiry too. This item stores them, shows them and inherits none of them to a branch; V2.9 and V4.12 act on them. Until then a volume with a level or an expiry that the build does not act on is served with full durability and never removed.
+The same place in the volume holds two more settings, so that they come before the freeze (5.19): the durability level (V2.9) and an expiry of the volume (V4.12). The record of a snapshot gets an expiry too. All settings are in one section of the manifest (object/manifest.rs), so that a branch gets its own in manifest 1 and they can be read without opening the volume. A build that does not know a setting keeps it. A branch inherits none, but the call that makes it can give some (V4.11). This item stores and shows them; V2.9 and V4.12 act on them. Merges after V4.6, which changes the same file. Until then a volume with a level or an expiry that the build does not act on is served with full durability and never removed.
 
 ### 5.21 Kernel-client crash tests with several volumes per node (M)
 
@@ -798,6 +798,8 @@ object/{manifest,volume,segment}.rs, core/{space,volume}.rs. After 3.17, 5.1, 5.
 The parent moves segments, the branch must find them.
 
 object/{segment,volume}.rs. After V4.3 and 5.5. The branch looks up inherited segments in the table of the parent's newest manifest. On "not found" it reads that manifest again and retries once; then it is an error.
+
+A process keeps one copy of a parent's manifest and table pages for all its branches, not one per branch. Test: the first read in 100 branches of one snapshot on one node makes the requests to the parent's prefix only once.
 
 ### V4.5 Branches: create one from a snapshot (M)
 
@@ -939,7 +941,11 @@ docs/architecture.md, README, runbook.
 
 ### V4.7 Branch command and admin call; branch of a live volume (S)
 
-nfs/server/admin.rs, binary. After V4.5, V4.6 and V3.4, and no longer after V5.4: until then the name goes into the present table, as in V4.5. That table carries about 10,000 names and is rewritten with each change, so several names that are asked for together go into one change. V5.4 moves the names into namespace volumes without a change to the command. A branch of a live volume is a snapshot through the owner, then a branch of it.
+nfs/server/admin.rs, nfs/ns_exec.rs, binary. After V4.5, V4.6 and V3.4, and no longer after V5.4: until then the name goes into the present table, as in V4.5. That table carries about 10,000 names and is rewritten with each change, so several names that are asked for together go into one change. V5.4 moves the names into namespace volumes without a change to the command. A branch of a live volume is a snapshot through the owner, then a branch of it.
+
+A LOOKUP of an unknown name at the root first looks once for a newer table, one look at a time per node for all that wait, and only then answers NOENT. Otherwise a new branch is visible only after up to 2 s.
+
+A branch with more than 16 ancestors is refused, and the error names V4.9 (detach): each ancestor costs 2 more requests at the first access and keeps its space while a descendant lives. The manifests of the ancestors are read in parallel.
 
 ### V2.9 Durability level per volume (M)
 
@@ -965,7 +971,7 @@ Tests: p75 and p96 with the level as a parameter; with `checkpoint`, kills at ra
 
 An agent that went wrong returns to its last checkpoint without a new mount.
 
-core/engine/snapshots.rs, nfs/{slot,server/admin}.rs, snapshot binary. After 5.3, V3.4 and V4.6. Object volumes only. One commit: the roots of the snapshot become the live trees. Everything written since then is dead: blocks above the snapshot's boundary that no other snapshot holds, and the dead list of that snapshot is dropped. The next block number, the next inode number and the change counter do **not** go back, or a handle or a cached page of a client could stand for another content. Later snapshots must go first: refuse if there are any, or remove them if the caller says so; one with a branch cannot go.
+core/engine/snapshots.rs, nfs/{slot,server/admin}.rs, snapshot binary. After 5.3, V3.4 and V4.6. Object volumes only. One commit: the roots of the snapshot become the live trees. Everything written since then is dead: blocks above the snapshot's boundary that no other snapshot holds, and the dead list of that snapshot is dropped. The next block number, the next inode number and the change counter do **not** go back, or a handle or a cached page of a client could stand for another content. Later snapshots must go first: refuse if there are any, or remove them if the caller says so; one with a branch cannot go, and then the caller forks the older checkpoint instead. Frees that wait for a later commit, and blocks of open segments above the boundary, are dropped with it, or they are released twice. Space in use and quotas come from the record of the snapshot (5.1). This is the least necessary of the sandbox items, since a fork does the same under a new path.
 
 Opens and locks refer to files that may be gone. Refuse if there are any, or drop them if the caller says so, and always take a new write verifier. Clients keep cached names and pages for some seconds; the kernel test shows what they see, and the documentation says to drop the caches or to mount again.
 
@@ -975,9 +981,9 @@ Tests: the model of 5.2 with rollbacks against full reachability; a crash at eve
 
 Forking a sandbox into several is one step for its user, but a snapshot, N branches and N first accesses here. Each first access alone takes up to 9 requests, and the client repeats a DELAY with growing pauses.
 
-nfs/server/admin.rs, nfs/slot.rs, object/{branch,volume}.rs, binary. After V4.7, V2.2 and 4.16. The caller names the volume, the N new names and for each the host that will use it, as an address or a group. The owner makes one snapshot. For each branch, a home node of its host (decision 18) is told to create it. That node writes manifest 1 with its own session as the owner and keeps the volume open, so there is no takeover, and the first access finds it served. The steps of V4.5 stay in their order for each branch; the branches run side by side, within the node's limit for openings. All names go into the table in one change, after the branches are there.
+nfs/server/admin.rs, nfs/slot.rs, object/{branch,volume}.rs, binary. After V4.7, V2.2 and 4.16. The caller names the volume, the N new names and for each the host that will use it, as an address or a group. For all of them it may give a durability level, an expiry and a size. They are written into manifest 1. The size is the limit that a volume has already (`logical_size_blocks`), so a runaway sandbox gets NOSPC instead of filling the bucket. Without a size a branch has that of its parent. The owner makes one snapshot. For each branch, a home node of its host (decision 18) is told to create it. That node writes manifest 1 with its own session as the owner and keeps the volume open, so there is no takeover, and the first access finds it served. The steps of V4.5 stay in their order for each branch; the branches run side by side, within the node's limit for openings. All names go into the table in one change, after the branches are there.
 
-The answer lists each branch with its address and state; some may fail while others work. An ID chosen by the caller makes a retry return the same branches. N is at most 1,000 per call. A branch that was created and never named is a case for V4.6 and 7.2.
+The answer lists each branch with its address and state; some may fail while others work. An ID chosen by the caller makes a retry return the same branches: the uuid of each is derived from that ID and the branch's name, so a retry meets the same manifest 1, also on another node. N is at most 1,000 per call. A branch that was created and never named is a case for V4.6 and 7.2.
 
 Tests: a crash of the owner, of a home node and of the node that was asked, at every request; a takeover of a branch in its first epoch runs a grace period if it names a session; two calls with the same ID.
 
@@ -1037,7 +1043,7 @@ object tests. After V5.7. Tree nodes are generated from their block number, as i
 
 Shows that checkpoint, fork, placement and expiry work together for the use they were made for.
 
-e2e, docs/agent-sandboxes.md, docs/benchmark.md. After V2.9, V3.6, V4.11 and V4.12. On RustFS with 20 ms of added delay and a kernel client: 1,000 sandboxes as branches of one image, mounted on three client hosts and given to processes in containers, 1% of them busy. Measured: unpacking a project of 40,000 files in one sandbox; checkpoint and fork of a busy sandbox into 10 and 100, from the call to the first file read through the mount; rollback; the number of NFS nodes that each host talks to; memory of client and server. Then everything expires and the bucket is back at its size, but for the image.
+e2e, docs/agent-sandboxes.md, docs/benchmark.md. After V2.9, V3.6, V4.11 and V4.12. On RustFS with 20 ms of added delay and a kernel client: 1,000 sandboxes as branches of one image, mounted on three client hosts and given to processes in containers, 1% of them busy. Measured: unpacking a project of 40,000 files in one sandbox; checkpoint and fork of a busy sandbox into 10 and 100, from the call to the first file read through the mount; rollback; the number of NFS nodes that each host talks to; memory of client and server. Each case is repeated 20 times. Also 5,000 idle workspaces mounted on one host: memory of the client, time to start one more container, and how long a cold read in one sandbox holds up the others. Then everything expires and the bucket is back at its size, but for the image.
 
 ### V6.4 Counted requests against the cost table (S)
 

@@ -359,11 +359,11 @@ added delay per request.
 
 | Target | Item |
 |---|---|
-| Checkpoint and fork of a busy sandbox into 10: 99% of the forks can be read through the mount within 1 s of the call. Into 100: within 3 s | V4.11 |
+| Checkpoint and fork of a busy sandbox into 10: 99% of the forks can be read through the mount within 1 s of the call. Into 100: within 3 s, if 32 processes open them at the same time | V4.11 |
 | One client unpacks 40,000 small files in under 5 minutes, at level `checkpoint` | V2.9 |
 | Roll back to the last checkpoint in under 1 s, whatever was written since | V3.6 |
 | 1,000 sandboxes of three hosts: each host talks to its home nodes and the node it mounted through | 4.16, 4.22 |
-| Expired sandboxes and their objects are gone two days later | V4.12 |
+| Expired sandboxes without forks are out of the namespace within a day, and their objects are gone within three. Each generation of forks adds up to a day | V4.12 |
 
 ### One volume
 

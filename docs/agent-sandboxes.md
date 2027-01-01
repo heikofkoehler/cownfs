@@ -12,7 +12,8 @@ snapshot in a cluster cannot be made. The items are in the
 
 | Sandbox | ChurnFS |
 |---|---|
-| Image with tools and dependencies | One volume with a snapshot |
+| Tools and large dependencies | One volume per host, read-only |
+| Start of a workspace | A volume with a snapshot |
 | Workspace | A branch of that snapshot: a volume of its own that shares unchanged data |
 | Checkpoint | A snapshot of the workspace |
 | Fork | A branch of a checkpoint |
@@ -21,7 +22,13 @@ snapshot in a cluster cannot be made. The items are in the
 
 Take checkpoints as snapshots, and make a branch only for a fork. A branch of a
 branch of a branch has to look up blocks in each ancestor, so its first access is
-slower with every generation.
+slower with every generation. The ancestors also keep their space until the last fork
+is gone, even if they expired. More than 16 generations are refused.
+
+Put into the workspace only what the sandbox changes. The Linux client caches files
+per volume: the same file in 1,000 branches is loaded and kept 1,000 times. Keep tools
+and large dependencies on a volume that all sandboxes of a host read, for example one
+branch of the image per host, mounted read-only or as the lower layer of an overlay.
 
 ## Mounting
 
@@ -34,7 +41,12 @@ slower with every generation.
   ([security-decisions.md](security-decisions.md)).
 - **Sandboxes of one host share a connection to each node**, and requests on one
   connection run one after the other. A read that waits for the store delays the
-  others. Mount with `nconnect=4` or more.
+  others. Mounting with `nconnect=4` helps, but it also multiplies the connections of
+  each node by four, which counts towards its limit.
+- **Each workspace is a mount of its own on the host.** Linux allows 100,000 mounts per
+  mount namespace by default (`fs.mount-max`), and each new container first copies the
+  list, so give a container only its own workspace. A virtual machine needs the
+  directory handed in, for example with virtiofs.
 
 ## Checkpoint
 
@@ -43,6 +55,13 @@ slower with every generation.
 2. Run `sync -f <workspace>` on the host. The Linux client holds unsaved writes, and a
    snapshot on the server cannot contain what it has not seen.
 3. Make the snapshot.
+
+Checkpoints keep deleted data, and it counts towards the size of the volume. A full
+workspace gets space again only when old checkpoints go, so give them an expiry
+(V4.12).
+
+If a later checkpoint has a fork, the volume cannot be rolled back. Fork the older
+checkpoint instead; this always works.
 
 ChurnFS saves files, not processes. Save memory with the tool that runs the sandbox,
 at the same moment.
