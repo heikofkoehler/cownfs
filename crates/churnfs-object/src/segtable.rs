@@ -1,6 +1,5 @@
 //! Paged segment table: where each segment of a volume is stored, which of
-//! its blocks are live, and what may be deleted. Not used yet; commits,
-//! open and garbage collection move to it in later steps.
+//! its blocks are live, and what may be deleted.
 //!
 //! # Structure
 //!
@@ -177,11 +176,29 @@ impl fmt::Display for TableError {
     }
 }
 
-impl std::error::Error for TableError {}
+impl std::error::Error for TableError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<io::Error> for TableError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
+    }
+}
+
+impl From<TableError> for io::Error {
+    /// An error of the store stays as it is, so an outage is still known as
+    /// one.
+    fn from(e: TableError) -> Self {
+        match e {
+            TableError::Io(e) => e,
+            e => Self::new(io::ErrorKind::InvalidData, e),
+        }
     }
 }
 
@@ -246,6 +263,11 @@ impl Live {
 
     pub fn is_none(&self) -> bool {
         self.0 == [0; 8]
+    }
+
+    /// Bit `i % 64` of word `i / 64` stands for block `i`.
+    pub fn words(&self) -> &[u64; 8] {
+        &self.0
     }
 
     pub fn blocks(&self) -> impl Iterator<Item = u16> + '_ {
@@ -450,6 +472,32 @@ pub struct Retired {
     /// The first generation that does not need it.
     pub gen: u64,
     pub secs: u64,
+}
+
+/// An object that a table names, see [`TableRoot::objects`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Named {
+    /// The place of a segment that is not dead.
+    Live {
+        segno: u64,
+        at: Location,
+    },
+    /// The place of a dead segment.
+    Dead {
+        segno: u64,
+        at: Location,
+    },
+    /// The place from which a waiting change moves a segment. It is not
+    /// retired yet, and older generations still read it.
+    Replaced {
+        segno: u64,
+        at: Location,
+    },
+    Pack(ObjectName),
+    /// An object of the retired list that is not deleted.
+    Retired(Object),
+    /// A page of the table itself.
+    Page(PageRef),
 }
 
 /// What an index page knows about the pages below it.
@@ -1107,8 +1155,9 @@ impl Page {
         Ok(page)
     }
 
-    /// Everything but the comparison with a reference.
-    fn parse(raw: &[u8]) -> Result<Self> {
+    /// Everything but the comparison with a reference: for a page that this
+    /// process has just made.
+    pub(crate) fn parse(raw: &[u8]) -> Result<Self> {
         let mut h = R(raw);
         if h.u64()? != PAGE_MAGIC {
             return corrupt("not a table page");
@@ -1493,6 +1542,10 @@ impl TableRoot {
         }
     }
 
+    pub fn seg_blocks(&self) -> u16 {
+        self.seg_blocks
+    }
+
     pub fn first_own(&self) -> u64 {
         self.first_own
     }
@@ -1505,6 +1558,11 @@ impl TableRoot {
     /// it.
     pub fn segment_sums(&self) -> Sums {
         self.segments.root.map_or_else(Sums::default, |r| r.sums)
+    }
+
+    /// How many segments are not dead, with those that wait to be added.
+    pub fn segments(&self) -> u64 {
+        self.segment_sums().entries + self.changes.adds.len() as u64
     }
 
     pub fn pack_sums(&self) -> Sums {
@@ -1539,12 +1597,18 @@ impl TableRoot {
         self.changes.weight()
     }
 
-    fn tree(&self, kind: Kind) -> &Tree {
+    pub fn tree(&self, kind: Kind) -> &Tree {
         match kind {
             Kind::Segments => &self.segments,
             Kind::Packs => &self.packs,
             Kind::Retired => &self.retired,
         }
+    }
+
+    /// The places that waiting changes give to new and to moved segments.
+    pub fn waiting_places(&self) -> impl Iterator<Item = (u64, Location)> + '_ {
+        let adds = self.changes.adds.iter().map(|(&no, e)| (no, e.at));
+        adds.chain(self.changes.moves.iter().map(|(&no, m)| (no, m.0)))
     }
 
     fn max_segno(&self) -> u64 {
@@ -1793,27 +1857,143 @@ impl TableRoot {
         if segno >= self.max_segno() || c.drops.overlap(segno, segno + 1).is_some() {
             return Ok(None);
         }
+        let Some(mut e) = self.merged(src, segno)? else {
+            return Ok(None);
+        };
+        self.bring_up_to_date(segno, &mut e)?;
+        Ok(Some(e))
+    }
+
+    /// Where a segment is stored, with the changes that wait. Unlike
+    /// [`Self::get`] it does not look at the blocks they free: one that
+    /// contradicts the table must stop commits, not reads.
+    pub fn locate(&self, src: &dyn PageSource, segno: u64) -> Result<Option<Location>> {
+        let c = &self.changes;
+        if let Some(e) = c.adds.get(&segno) {
+            return Ok(Some(e.at));
+        }
+        if let Some((at, _)) = c.moves.get(&segno) {
+            return Ok(Some(*at));
+        }
+        if segno >= self.max_segno() || c.drops.overlap(segno, segno + 1).is_some() {
+            return Ok(None);
+        }
+        Ok(self.merged(src, segno)?.map(|e| e.at))
+    }
+
+    /// The entry of a segment as the pages have it.
+    fn merged(&self, src: &dyn PageSource, segno: u64) -> Result<Option<Entry>> {
         let Some(page) = self.leaf(src, Kind::Segments, segno)? else {
             return Ok(None);
         };
         let Body::Segments(entries) = &page.body else {
             return corrupt("a page of another kind");
         };
-        let Some(mut e) = entries.get(&((segno % PAGE_ENTRIES) as u8)).copied() else {
-            return Ok(None);
-        };
+        Ok(entries.get(&((segno % PAGE_ENTRIES) as u8)).copied())
+    }
+
+    /// Apply the move and the freed blocks that wait for a merged entry.
+    /// Returns how many blocks it frees.
+    fn bring_up_to_date(&self, segno: u64, e: &mut Entry) -> Result<u64> {
+        let c = &self.changes;
         if let Some(&(at, held)) = c.moves.get(&segno) {
             (e.at, e.held) = (at, held);
         }
         let n = self.seg_blocks as u64;
         let first = segno * n;
-        let mut at = first;
+        let (mut at, mut freed) = (first, 0);
         while let Some(from) = c.frees.overlap(at, first + n) {
             let end = *c.frees.0.range(..=from).next_back().unwrap().1;
             at = end.min(first + n);
             free(&mut e.live, self.seg_blocks, segno, from, at)?;
+            freed += at - from;
         }
-        Ok(Some(e))
+        Ok(freed)
+    }
+
+    /// Visit every segment that is not dead, with the changes that wait.
+    /// Reads all pages of segments.
+    pub fn live_maps(
+        &self,
+        src: &dyn PageSource,
+        visit: &mut dyn FnMut(u64, &Entry),
+    ) -> Result<()> {
+        let c = &self.changes;
+        let (mut result, mut freed) = (Ok(()), 0);
+        self.walk(src, Kind::Segments, 0, &|_| true, &mut |page| {
+            for (segno, e) in page.segments().filter(|(_, e)| e.dead.is_none()) {
+                let mut e = *e;
+                match self.bring_up_to_date(segno, &mut e) {
+                    Ok(n) => freed += n,
+                    Err(e) => {
+                        result = Err(e);
+                        return false;
+                    }
+                }
+                visit(segno, &e);
+            }
+            true
+        })?;
+        result?;
+        c.adds.iter().for_each(|(&segno, e)| visit(segno, e));
+        // Without a parent every freed block is one of a segment that is
+        // here and not dead.
+        let all: u64 = c.frees.0.iter().map(|(from, to)| to - from).sum();
+        if self.first_own == 0 && freed != all {
+            return conflict("blocks are freed in a segment that is dead or does not exist");
+        }
+        Ok(())
+    }
+
+    /// Visit every object that this table names. An object may be named more
+    /// than once. Reads all pages, except below those for which `visit`
+    /// returns false; for other objects its result has no meaning.
+    pub fn objects(
+        &self,
+        src: &dyn PageSource,
+        visit: &mut dyn FnMut(Named) -> bool,
+    ) -> Result<()> {
+        let c = &self.changes;
+        for kind in [Kind::Segments, Kind::Packs, Kind::Retired] {
+            let tree = self.tree(kind);
+            let mut todo: Vec<(u8, u64, PageRef)> = Vec::new();
+            todo.extend(tree.root.map(|r| (tree.depth, 0, r)));
+            while let Some((level, first, r)) = todo.pop() {
+                if !visit(Named::Page(r)) {
+                    continue;
+                }
+                let page = self.fetch(src, kind, level, first, &r)?;
+                todo.extend(page.children().map(|(first, r)| (level - 1, first, *r)));
+                for (segno, e) in page.segments() {
+                    let at = e.at;
+                    if c.moves.contains_key(&segno) {
+                        visit(Named::Replaced { segno, at });
+                    } else if e.dead.is_none() {
+                        visit(Named::Live { segno, at });
+                    } else if c.drops.overlap(segno, segno + 1).is_none() {
+                        visit(Named::Dead { segno, at });
+                    }
+                }
+                for (no, p) in page.packs() {
+                    if c.pack_drops.overlap(no, no + 1).is_none() {
+                        visit(Named::Pack(p.name));
+                    }
+                }
+                for (_, r) in page.retired().filter(|r| r.0 >= self.retired_from) {
+                    visit(Named::Retired(r.what));
+                }
+            }
+        }
+        for (segno, at) in self.waiting_places() {
+            visit(Named::Live { segno, at });
+        }
+        for p in c.packs.values() {
+            visit(Named::Pack(p.name));
+        }
+        for (_, r) in self.tail_records().filter(|r| r.0 >= self.retired_from) {
+            visit(Named::Retired(r.what));
+        }
+        Ok(())
     }
 
     /// Visit all pages at level 0 from the one that covers `from` on, in
@@ -1975,7 +2155,7 @@ impl TableRoot {
             for level in (new.depth + 1..=old.depth).rev() {
                 if let Some(r) = theirs {
                     let page = older.fetch(src, kind, level, 0, &r)?;
-                    theirs = page.children().get(&0).copied();
+                    theirs = page.index().get(&0).copied();
                 }
             }
             let mut todo: Vec<(u8, u64, PageRef, Option<PageRef>)> = Vec::new();
@@ -1993,13 +2173,13 @@ impl TableRoot {
                     Some(t) => Some(older.fetch(src, kind, level, first, &t)?),
                     None => None,
                 };
-                for (&slot, child) in page.children() {
+                for (&slot, child) in page.index() {
                     let first = kind.child(level, first, slot).expect("checked by decode");
                     let other = if level == old.depth + 1 {
                         // The new tree is higher: the old root is a child.
                         old.root.filter(|_| first == 0)
                     } else {
-                        (theirs_page.as_ref()).and_then(|p| p.children().get(&slot).copied())
+                        (theirs_page.as_ref()).and_then(|p| p.index().get(&slot).copied())
                     };
                     todo.push((level - 1, first, *child, other));
                 }
@@ -2033,6 +2213,27 @@ impl TableRoot {
     /// Records of the retired list that are not deleted.
     pub fn retired_len(&self) -> u64 {
         self.retired_end() - self.retired_from
+    }
+
+    /// The number of the first record that is not deleted. A number never
+    /// stands for another record later.
+    pub fn retired_from(&self) -> u64 {
+        self.retired_from
+    }
+
+    /// The records that are not in a page, with their numbers.
+    pub fn tail_records(&self) -> impl Iterator<Item = (u64, &Retired)> {
+        (self.tail.iter().enumerate()).map(|(i, r)| (self.tail_first + i as u64, r))
+    }
+
+    /// Add an object that no entry names (any more) to the retired list.
+    /// `gen` is the generation that this change is for.
+    pub fn retire(&mut self, what: Object, gen: u64, secs: u64) -> Result<()> {
+        if self.tail.last().is_some_and(|r| r.gen > gen) {
+            return conflict(format!("{what:?} is retired in the past generation {gen}"));
+        }
+        self.tail.push(Retired { what, gen, secs });
+        Ok(())
     }
 
     /// The oldest objects of the retired list that no generation from
@@ -2324,7 +2525,58 @@ fn sparse_to(at_most: u16) -> impl Fn(&Sums) -> bool {
 }
 
 impl Page {
-    fn children(&self) -> &BTreeMap<u8, PageRef> {
+    /// Memory that this page takes, about.
+    pub fn memory(&self) -> usize {
+        // The nodes of a map are between half full and full.
+        fn map<T>(items: &BTreeMap<u8, T>) -> usize {
+            items.len() * (std::mem::size_of::<T>() + 1) * 3 / 2
+        }
+        let body = match &self.body {
+            Body::Index(c) => map(c),
+            Body::Segments(c) => map(c),
+            Body::Packs(c) => map(c),
+            Body::Retired(l) => l.len() * std::mem::size_of::<Retired>(),
+        };
+        std::mem::size_of::<Self>() + body
+    }
+
+    /// The pages below an index page, with their first numbers.
+    pub fn children(&self) -> impl Iterator<Item = (u64, &PageRef)> {
+        self.index().iter().map(|(&slot, r)| {
+            let first = self.kind.child(self.level, self.first, slot);
+            (first.expect("checked by decode"), r)
+        })
+    }
+
+    pub fn segments(&self) -> impl Iterator<Item = (u64, &Entry)> {
+        static NONE: BTreeMap<u8, Entry> = BTreeMap::new();
+        let entries = match &self.body {
+            Body::Segments(e) => e,
+            _ => &NONE,
+        };
+        (entries.iter()).map(|(&slot, e)| (self.first + slot as u64, e))
+    }
+
+    pub fn packs(&self) -> impl Iterator<Item = (u64, &PackEntry)> {
+        static NONE: BTreeMap<u8, PackEntry> = BTreeMap::new();
+        let packs = match &self.body {
+            Body::Packs(p) => p,
+            _ => &NONE,
+        };
+        (packs.iter()).map(|(&slot, p)| (self.first + slot as u64, p))
+    }
+
+    /// Records of the retired list, the first with the number `first` of
+    /// the page.
+    pub fn retired(&self) -> impl Iterator<Item = (u64, &Retired)> {
+        let list: &[Retired] = match &self.body {
+            Body::Retired(l) => l,
+            _ => &[],
+        };
+        (list.iter().enumerate()).map(|(i, r)| (self.first + i as u64, r))
+    }
+
+    fn index(&self) -> &BTreeMap<u8, PageRef> {
         static NONE: BTreeMap<u8, PageRef> = BTreeMap::new();
         match &self.body {
             Body::Index(c) => c,
@@ -2428,7 +2680,7 @@ impl Merge<'_> {
             return Ok(tree.root);
         }
         let parent = self.old_index(kind, level + 1, kind.first(level + 1, first))?;
-        Ok(parent.and_then(|p| p.children().get(&kind.slot(level + 1, first)).copied()))
+        Ok(parent.and_then(|p| p.index().get(&kind.slot(level + 1, first)).copied()))
     }
 
     fn old_index(&mut self, kind: Kind, level: u8, first: u64) -> Result<Option<Arc<Page>>> {
@@ -2713,7 +2965,7 @@ impl Merge<'_> {
             for (first, new) in parents {
                 let page = self.old_index(kind, level, first)?;
                 let old_ref = self.old_ref(kind, level, first)?;
-                let mut children = page.map_or_else(BTreeMap::new, |p| p.children().clone());
+                let mut children = page.map_or_else(BTreeMap::new, |p| p.index().clone());
                 for (slot, r) in new {
                     match r {
                         Some(r) => children.insert(slot, r),
@@ -2821,6 +3073,52 @@ fn end_pack(no: u64, p: &mut PackEntry, at: Stamp) -> Result<()> {
         secs: at.secs,
     });
     Ok(())
+}
+
+/// Tables for the tests of this crate.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// Segments stored at `at` with `held` blocks each, of which the first
+    /// `live` are live: all in the list, none in a page.
+    pub fn table(seg_blocks: u16, segments: &[(u64, Location, u16, u16)]) -> TableRoot {
+        let mut t = TableRoot::new(seg_blocks, 0);
+        for &(segno, at, held, live) in segments {
+            let entry = Entry {
+                held,
+                live: Live::first(live),
+                at,
+                dead: None,
+            };
+            t.record(Change::Add { segno, entry }).unwrap();
+        }
+        t
+    }
+
+    pub fn at_epoch(epoch: u32) -> Location {
+        Location::Own { epoch }
+    }
+
+    /// For tables that have no pages.
+    pub struct NoPages;
+
+    impl PageSource for NoPages {
+        fn page(&self, r: &PageRef) -> Result<Arc<Page>> {
+            corrupt(format!("page {:?} is not expected", r.name))
+        }
+    }
+
+    /// `t` with all changes in pages, made for generation `gen`.
+    pub fn merge(t: &TableRoot, src: &dyn PageSource, epoch: u32, gen: u64) -> Merged {
+        let at = Stamp {
+            epoch,
+            gen,
+            secs: 1_700_000_000 + gen,
+            n: 0,
+        };
+        t.merge_to(src, at, 0, usize::MAX).unwrap()
+    }
 }
 
 #[cfg(test)]
@@ -3493,6 +3791,7 @@ mod tests {
                 _ => {
                     let raw = self.t.encode();
                     assert_eq!(TableRoot::decode(&raw).unwrap(), self.t);
+                    self.survey();
                 }
             }
             for no in [self.some_segment(), Some(self.r.below(self.next + 1))] {
@@ -3505,10 +3804,64 @@ mod tests {
             let got = e.map(|e| (e.live, e.held, e.at));
             let want = self.segs.get(&no).map(|s| (s.bits(), s.held, s.at));
             assert_eq!(got, want, "segment {no}");
+            let at = self.t.locate(&self.s, no).unwrap();
+            assert_eq!(at, want.map(|w| w.2), "segment {no}");
+        }
+
+        /// The walks over everything, also with changes that wait.
+        fn survey(&self) {
+            let (mut pages, mut places, mut packs) = (BTreeSet::new(), BTreeMap::new(), 0);
+            let mut replaced = Vec::new();
+            let mut visit = |named| {
+                match named {
+                    Named::Page(r) => assert!(pages.insert(r.name)),
+                    Named::Retired(Object::Page(name)) => assert!(pages.insert(name)),
+                    Named::Retired(what) => replaced.push(what),
+                    Named::Live { segno, at } | Named::Dead { segno, at } => {
+                        assert_eq!(places.insert(segno, at), None);
+                        if matches!(named, Named::Dead { .. }) {
+                            assert!(self.segs[&segno].is_dead());
+                        }
+                    }
+                    Named::Replaced { segno, at } => match at {
+                        Location::Own { epoch } => replaced.push(Object::Segment { segno, epoch }),
+                        Location::Copy(name) => replaced.push(Object::Copy { segno, name }),
+                        Location::Pack { .. } => {}
+                    },
+                    Named::Pack(name) => {
+                        assert!(self.packs.values().any(|p| p.0 == name));
+                        packs += 1;
+                    }
+                }
+                true
+            };
+            self.t.objects(&self.s, &mut visit).unwrap();
+            assert_eq!(pages, self.pages);
+            assert!(places.iter().eq(self
+                .segs
+                .iter()
+                .map(|(no, s)| (no, &s.at))
+                .collect::<BTreeMap<_, _>>()));
+            assert_eq!(packs, self.packs.len());
+            let sorted = |list: &[Object]| {
+                let mut names: Vec<String> = list.iter().map(|o| format!("{o:?}")).collect();
+                names.sort();
+                names
+            };
+            assert_eq!(sorted(&replaced), sorted(&self.replaced));
+
+            let mut live = BTreeMap::new();
+            let mut visit = |no, e: &Entry| assert_eq!(live.insert(no, e.live), None);
+            self.t.live_maps(&self.s, &mut visit).unwrap();
+            for (no, s) in &self.segs {
+                assert_eq!(live.remove(no).unwrap_or(Live::none()), s.bits(), "{no}");
+            }
+            assert!(live.is_empty());
         }
 
         /// Merge everything and compare all of it.
         fn finish(&mut self) {
+            self.survey();
             while self.t.load() > 0 {
                 self.merge(0, ALL);
             }
@@ -3601,7 +3954,7 @@ mod tests {
         let mut todo: Vec<PageRef> = tree.root.into_iter().collect();
         while let Some(r) = todo.pop() {
             assert!(used.insert(r.name));
-            todo.extend(s.page(&r).unwrap().children().values());
+            todo.extend(s.page(&r).unwrap().index().values());
         }
     }
 
@@ -3682,6 +4035,62 @@ mod tests {
         t.record(free_range(1030, 1)).unwrap();
         let e = t.merge_to(&s, stamp(10, 0), 0, ALL).unwrap_err();
         assert_eq!(block_of(e), 1030);
+    }
+
+    /// The place of a segment is known even if its freed blocks are wrong;
+    /// everything that counts blocks fails.
+    #[test]
+    fn a_contradiction_does_not_hide_a_segment() {
+        let s = Store::default();
+        let mut t = TableRoot::new(512, 0);
+        t.record(add(0, own(9))).unwrap();
+        t.record(add(2, own(9))).unwrap();
+        t.record(free_range(3, 1)).unwrap();
+        let t = drain(&t, &s, 1);
+        for block in [3, 9, 512] {
+            let mut t = t.clone();
+            t.record(free_range(block, 1)).unwrap();
+            let at = Some(Location::Own { epoch: 3 });
+            assert_eq!(t.locate(&s, 0).unwrap(), at);
+            t.live_maps(&s, &mut |_, _| ()).unwrap_err();
+            let e = t.merge_to(&s, stamp(2, 0), 0, ALL).unwrap_err();
+            assert_eq!(block_of(e), block);
+        }
+    }
+
+    #[test]
+    fn the_retired_list_takes_objects_of_the_caller() {
+        let s = Store::default();
+        let mut t = TableRoot::new(512, 0);
+        let what = |n| Object::Copy {
+            segno: 1,
+            name: name(1, n),
+        };
+        (0..300).for_each(|n| t.retire(what(n), 5, 50).unwrap());
+        assert!(matches!(
+            t.retire(what(300), 4, 60),
+            Err(TableError::Conflict(_))
+        ));
+        assert_eq!((t.retired_from(), t.retired_len(), t.load()), (0, 300, 0));
+        // Also a merge without changes moves full pages out of the root.
+        let mut t = drain(&t, &s, 5);
+        assert_eq!((t.tail.len(), t.retired_len()), (44, 300));
+        assert_eq!(t.next_retired(&s, 5, ALL).unwrap(), []);
+        let list = t.next_retired(&s, 6, ALL).unwrap();
+        assert!(list.iter().map(|r| r.what).eq((0..300).map(what)));
+        t.drop_retired(299).unwrap();
+        assert_eq!((t.retired_from(), t.retired_len()), (299, 1));
+        assert_eq!(t.next_retired(&s, 6, ALL).unwrap(), list[299..]);
+    }
+
+    #[test]
+    fn errors_of_the_store_stay_what_they_are() {
+        let e: io::Error = TableError::Io(io::ErrorKind::TimedOut.into()).into();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(e.get_ref().is_none());
+        let e: io::Error = TableError::FreeOfFree { block: 7 }.into();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("block 7"));
     }
 
     #[test]

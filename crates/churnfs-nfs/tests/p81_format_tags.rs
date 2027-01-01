@@ -81,6 +81,10 @@ fn object_volume_tags() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let (mut fs, sink) =
         churnfs_object::create_volume(Arc::clone(&bucket), "r", "v", "n", 1 << 16).unwrap();
+    sink.set_gc_policy(churnfs_object::GcPolicy {
+        merge_after: Duration::ZERO,
+        ..Default::default()
+    });
     // A segment with many blocks, of which few stay in use.
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs.write(ino, 0, &[7; 100 * 4096]).unwrap();
@@ -98,6 +102,11 @@ fn object_volume_tags() {
     assert!(!manifests.is_empty());
     for m in &manifests {
         assert_eq!(head(m), b"cowmfst1", "{m}");
+    }
+    let pages = bucket.list_after(&keys.page_root(), None).unwrap();
+    assert!(!pages.is_empty());
+    for p in &pages {
+        assert_eq!(head(p), b"cowtbl01", "{p}");
     }
     // Compaction also runs in the background: the copy may exist already or
     // be on its way. The original stays until its delete delay is over.

@@ -56,13 +56,13 @@ fn failed_garbage_collection_is_counted() {
     assert_eq!(v.stats().gc_runs, 2);
     assert!(store.get(&orphan).unwrap().is_none());
 
-    // A delete that fails stays on the list. No more passes, which would
+    // An object that is not deleted stays on the list. No more passes, which would
     // repeat it.
     v.set_gc_policy(GcPolicy {
         orphan_scan_interval: HOUR,
         ..GcPolicy::eager()
     });
-    net.fail_nth(BucketOp::Delete, "/seg/", 1, Fault::Before);
+    net.fail_nth(BucketOp::Delete, "/page/", 1, Fault::Before);
     for i in 0.. {
         assert!(i < 50, "nothing was deleted");
         change(&mut fs, &format!("d{i}")).unwrap();
@@ -71,11 +71,18 @@ fn failed_garbage_collection_is_counted() {
             break;
         }
     }
-    assert_eq!((errors(&v, "delete"), v.stats().deletes_pending), (1, 1));
-    assert_eq!(v.stats().commit_errors, 0);
-    change(&mut fs, "e").unwrap();
-    v.wait_gc();
-    assert_eq!(v.stats().deletes_pending, 0);
+    assert_eq!((errors(&v, "delete"), v.stats().commit_errors), (1, 0));
+    assert!(v.stats().deletes_pending > 0);
+    for _ in 0..12 {
+        fs.commit().unwrap();
+        v.wait_gc();
+    }
+    let s = v.stats();
+    assert_eq!(
+        (s.deletes_pending, s.dead_segments, s.table_changes),
+        (0, 0, 0)
+    );
+    assert_eq!(errors(&v, "delete"), 1);
     fs.check().unwrap();
 }
 

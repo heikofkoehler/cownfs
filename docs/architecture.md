@@ -63,6 +63,14 @@ Metrics, `/healthz` and the admin calls that move volumes are on a
 separate port, 127.0.0.1 by default. [metrics.md](metrics.md) lists the metrics
 and what to watch.
 
+An operation that the server cannot run fails alone: those before it in the
+COMPOUND have run, those behind it have not. The error is `NFS4ERR_OP_ILLEGAL`
+for a number that is not defined, `NFS4ERR_NOTSUPP` for DELEGPURGE, DELEGRETURN,
+LOCKT, NVERIFY, OPENATTR, OPEN_CONFIRM, PUTPUBFH, VERIFY and RELEASE_LOCKOWNER,
+and `NFS4ERR_BADXDR` for arguments that cannot be read. Another minor version
+than 0, more than 64 operations or bytes behind the last one fail the COMPOUND
+as a whole, and nothing of it runs.
+
 Limits protect the server from its clients. All but the number of connections
 are off unless a flag sets them, and all work with `--cluster`:
 
@@ -116,7 +124,10 @@ change stays with its commit until the manifest is stored, so each freed block
 counts once ([volume.rs](../crates/churnfs-core/src/volume.rs) has the reasons).
 Before a manifest is sent, the change is checked against the one before it. If
 they contradict each other, the volume commits nothing more, because objects are
-deleted by these counts. The manifest itself still lists all segments.
+deleted by what these changes add up to. They go into the
+[segment table](storage-layout.md#the-segment-table). A commit writes only the pages
+of the table that it changes, and an open reads the manifest alone. Pages are read
+when a segment is looked up. So neither gets slower as the volume grows.
 
 What waits for a commit is limited to 256 MiB for each volume: written data, and
 one block of 4 KiB for each changed tree node (which takes up to twice as much
@@ -124,8 +135,8 @@ memory). Above that, a request that changes the volume gets `NFS4ERR_DELAY`
 until a commit is through, so a slow or hanging store stops the writers instead
 of filling the memory.
 
-All object volumes of a process share one cache of segments, limited by bytes
-(`--segment-cache-mib`). What was used longest ago goes first. An entry is keyed
+All object volumes of a process share one cache of segments and of pages of the
+segment tables, limited by bytes (`--segment-cache-mib`). What was used longest ago goes first. An entry is keyed
 by the volume's uuid and the key of the object it came from. Both the segments and
 their compacted copies are written once, so an entry is never out of date: a
 segment that moves is read under its new key, and a volume that is closed and
@@ -162,9 +173,7 @@ A wait has no time limit of its own. It ends without the change when
 - the client closes the connection: the thread of a waiting WRITE or COMMIT ends
   within about a second. One that waits inside another change, or for the lock,
   goes on until the store answers;
-- the server stops. Requests have 30 s to end, the last commit another 30 s. If
-  the store does not answer by then, the server logs that uncommitted changes
-  are lost and exits with status 1.
+- the server stops, see [below](#stopping-a-server).
 
 A waiting request occupies the thread of its connection, so at most as many wait
 as there may be connections.
@@ -188,6 +197,28 @@ knows. A WRITE or COMMIT that is stored is always confirmed.
 `NFS4ERR_DELAY` and the client repeats it at the new owner. An open or a lock
 that was made too late to be handed over is not confirmed: the connection is
 closed.
+
+### Stopping a server
+
+On SIGTERM or SIGINT, or if it cannot accept connections any more, a server
+
+1. accepts no more connections; a cluster node takes no more part in moves and
+   takeovers;
+2. closes every connection that waits for a request, and each of the others after
+   the reply to the request it runs. Requests that have arrived but not begun are
+   not run. This may take 30 s, but only a request that hangs needs that long;
+3. stops confirming changes, except those that are durable already;
+4. makes the last commit, for which it has another 30 s;
+5. writes a last heartbeat that says `stopped`, so that the next owner need not
+   wait, and exits with status 0.
+
+So every change that a client was told of is in the last commit. If that commit
+fails, the server logs that what was not committed is lost and exits with status 1,
+without the last heartbeat: a taker then waits as after a crash. A listener that
+broke also gives status 1 and no last heartbeat, after a last commit. A
+client that got no reply sends its request again to the next server, which may
+answer a repeated CREATE or REMOVE with an error, because it does not know the
+first one.
 
 ## Global namespace
 
@@ -413,9 +444,8 @@ never trims; the logs then grow until one runs longer.
 
 ### Planned: millions of volumes
 
-Nothing in this section works yet. Only the code of the paged segment table
-exists, which will keep small commits small on large volumes, and nothing uses
-it.
+Nothing in this section works yet, except that a commit on a large volume costs as
+much as on a small one.
 
 The goal is millions, later billions, of volumes in one namespace, each
 snapshotted or branched in under a second. The present cluster cannot reach

@@ -22,6 +22,7 @@ fn error_codes_match_rfc() {
     assert_eq!(NFS4ERR_NAMETOOLONG, 63);
     assert_eq!(NFS4ERR_DQUOT, 69);
     assert_eq!(NFS4ERR_STALE, 70);
+    assert_eq!(NFS4ERR_BADHANDLE, 10001);
     assert_eq!(NFS4ERR_BAD_COOKIE, 10003);
     assert_eq!(NFS4ERR_NOTSUPP, 10004);
     assert_eq!(NFS4ERR_TOOSMALL, 10005);
@@ -35,10 +36,12 @@ fn error_codes_match_rfc() {
     assert_eq!(NFS4ERR_RESOURCE, 10018);
     assert_eq!(NFS4ERR_MOVED, 10019);
     assert_eq!(NFS4ERR_NOFILEHANDLE, 10020);
+    assert_eq!(NFS4ERR_MINOR_VERS_MISMATCH, 10021);
     assert_eq!(NFS4ERR_STALE_CLIENTID, 10022);
     assert_eq!(NFS4ERR_BAD_STATEID, 10025);
     assert_eq!(NFS4ERR_BAD_SEQID, 10026);
     assert_eq!(NFS4ERR_RESTOREFH, 10030);
+    assert_eq!(NFS4ERR_ATTRNOTSUPP, 10032);
     assert_eq!(NFS4ERR_NO_GRACE, 10033);
     assert_eq!(NFS4ERR_BADXDR, 10036);
     assert_eq!(NFS4ERR_OPENMODE, 10038);
@@ -53,6 +56,7 @@ fn v41_error_codes_match_rfc() {
     assert_eq!(NFS4ERR_BADSESSION, 10052);
     assert_eq!(NFS4ERR_BADSLOT, 10053);
     assert_eq!(NFS4ERR_RECALLCONFLICT, 10061);
+    assert_eq!(NFS4ERR_UNKNOWN_LAYOUTTYPE, 10062);
     assert_eq!(NFS4ERR_SEQ_MISORDERED, 10063);
 }
 
@@ -62,16 +66,23 @@ fn op_codes_match_rfc() {
     assert_eq!(OP_CLOSE, 4);
     assert_eq!(OP_COMMIT, 5);
     assert_eq!(OP_CREATE, 6);
+    assert_eq!(OP_DELEGPURGE, 7);
+    assert_eq!(OP_DELEGRETURN, 8);
     assert_eq!(OP_GETATTR, 9);
     assert_eq!(OP_GETFH, 10);
     assert_eq!(OP_LINK, 11);
     assert_eq!(OP_LOCK, 12);
+    assert_eq!(OP_LOCKT, 13);
     assert_eq!(OP_LOCKU, 14);
     assert_eq!(OP_LOOKUP, 15);
     assert_eq!(OP_LOOKUPP, 16);
+    assert_eq!(OP_NVERIFY, 17);
     assert_eq!(OP_OPEN, 18);
+    assert_eq!(OP_OPENATTR, 19);
+    assert_eq!(OP_OPEN_CONFIRM, 20);
     assert_eq!(OP_OPEN_DOWNGRADE, 21);
     assert_eq!(OP_PUTFH, 22);
+    assert_eq!(OP_PUTPUBFH, 23);
     assert_eq!(OP_PUTROOTFH, 24);
     assert_eq!(OP_READ, 25);
     assert_eq!(OP_READDIR, 26);
@@ -84,7 +95,9 @@ fn op_codes_match_rfc() {
     assert_eq!(OP_SETATTR, 34);
     assert_eq!(OP_SETCLIENTID, 35);
     assert_eq!(OP_SETCLIENTID_CONFIRM, 36);
+    assert_eq!(OP_VERIFY, 37);
     assert_eq!(OP_WRITE, 38);
+    assert_eq!(OP_RELEASE_LOCKOWNER, 39);
     assert_eq!(OP_ILLEGAL, 10044);
 }
 

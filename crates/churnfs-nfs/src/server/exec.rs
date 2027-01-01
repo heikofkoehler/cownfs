@@ -14,8 +14,8 @@ use crate::nfs4::{
     NFS4ERR_ROFS, NFS4ERR_SEQ_FALSE_RETRY, NFS4ERR_SEQ_MISORDERED, NFS4ERR_STALE_CLIENTID, NFS4_OK,
     OPEN4_CREATE, OP_COMMIT, OP_CREATE, OP_CREATE_SESSION, OP_DESTROY_CLIENTID, OP_DESTROY_SESSION,
     OP_EXCHANGE_ID, OP_GETFH, OP_ILLEGAL, OP_LINK, OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_PUTROOTFH,
-    OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH, OP_SAVEFH, OP_SEQUENCE, OP_SETCLIENTID,
-    OP_SETCLIENTID_CONFIRM, OP_WRITE,
+    OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH, OP_SAVEFH, OP_SEQUENCE, OP_SETATTR,
+    OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE,
 };
 use crate::state::{OPEN4_SHARE_ACCESS_WRITE, OPEN4_SHARE_DENY_READ};
 use crate::throttle::Limit;
@@ -146,7 +146,9 @@ impl Session {
             // or `Fs::check_writable` refused it. Opens and locks are copied
             // for the new owner once the gate is closed: what came later is
             // not in there.
-            self.close |= fenced || slot.unconfirmed() || (locks && !slot.serving());
+            // Nor is what came after the last commit of a server that stops.
+            self.close |=
+                fenced || slot.unconfirmed() || slot.stopping() || (locks && !slot.serving());
         }
     }
 
@@ -429,6 +431,10 @@ impl Session {
             }
             Op::Secinfo(name) => self.op_secinfo(name),
             Op::Illegal => OpResult::err(OP_ILLEGAL, NFS4ERR_OP_ILLEGAL),
+            Op::Bad { opnum, status } => match *opnum {
+                OP_SETATTR => Self::setattr_err(*status),
+                n => OpResult::err(n, *status),
+            },
             Op::Rename { old, new } => {
                 if !self.writable() {
                     return OpResult::err(OP_RENAME, NFS4ERR_ROFS);

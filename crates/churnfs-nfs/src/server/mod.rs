@@ -193,6 +193,8 @@ pub struct Shared {
     pub throttle: Arc<crate::throttle::Throttle>,
     /// Connections served at a time; more are closed at once. 0: no limit.
     pub max_connections: usize,
+    /// How long requests that run may take to end when the server stops.
+    pub drain_limit: std::time::Duration,
     /// How long the last commit may take when the server stops.
     pub last_commit_limit: std::time::Duration,
     /// The connections counted against `max_connections`.
@@ -210,6 +212,9 @@ pub struct Shared {
     /// Cluster mode: `POST /move?volume=<v>&to=<node>` on the admin port
     /// reassigns a volume. None: the endpoint answers 404.
     pub admin_move: Option<MoveFn>,
+    /// Called when the server begins to stop. Cluster mode: the node takes
+    /// no volume any more.
+    pub on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Bearer token every POST on the admin port needs. None: POST only on
     /// a loopback address.
     pub admin_token: Option<String>,
@@ -297,11 +302,13 @@ impl Shared {
                 crate::throttle::ThrottleConfig::default(),
             )),
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            drain_limit: std::time::Duration::from_secs(30),
             last_commit_limit: std::time::Duration::from_secs(30),
             connections: Arc::default(),
             admin_handoff: None,
             cluster: None,
             admin_move: None,
+            on_stop: None,
             admin_token: None,
             exports: Arc::default(),
         };

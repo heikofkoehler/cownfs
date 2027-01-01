@@ -293,6 +293,12 @@ impl ClusterAgent {
             let me = weak.upgrade().ok_or("node is shutting down")?;
             me.request_move(vol, to)
         }));
+        let weak = Arc::downgrade(&me);
+        shared.on_stop = Some(Arc::new(move || {
+            if let Some(me) = weak.upgrade() {
+                me.stop();
+            }
+        }));
         Ok(me)
     }
 
@@ -313,7 +319,13 @@ impl ClusterAgent {
             .map(|o| o.volume.clone())
     }
 
-    /// True once the node released or lost its volume.
+    /// No more rounds, and no new volume: the server stops. The heartbeat
+    /// goes on until the last commit is made.
+    pub fn stop(&self) {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// True once the node released or lost its volume, or stops.
     pub fn is_done(&self) -> bool {
         self.done.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -541,6 +553,14 @@ impl ClusterAgent {
         // Only now can a request reach the volume: the grace period is on.
         if let Err(slot) = self.shared.slots.insert(Arc::clone(&slot)) {
             slot.close_gate();
+            if self.is_done() {
+                // The volume belongs to this session, whose last heartbeat
+                // will say that it has stopped. So others need not wait.
+                (self.events)(AgentEvent::Note(format!(
+                    "volume {vol} not served: this node stops"
+                )));
+                return Ok(());
+            }
             return Err(std::io::Error::other(format!(
                 "volume {vol} not served: this node still serves another one"
             )));

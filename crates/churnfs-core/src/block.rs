@@ -65,6 +65,14 @@ pub trait BlockDevice: Send + Sync {
         Ok(())
     }
 
+    /// Visit the live blocks of every segment in the table of the newest
+    /// committed generation (bit `i % 64` of word `i / 64` stands for block
+    /// `i`), and return that generation. `None`: the device has no table. An
+    /// error comes before the first visit.
+    fn committed_live(&self, _visit: &mut dyn FnMut(u64, &[u64; 8])) -> io::Result<Option<u64>> {
+        Ok(None)
+    }
+
     /// Take an exclusive advisory lock (flock semantics). Serializes
     /// lease acquire/renew/release across processes on one host.
     fn lock_exclusive(&self) -> io::Result<()> {
@@ -116,6 +124,9 @@ impl<D: BlockDevice> BlockDevice for std::sync::Arc<D> {
     }
     fn sync(&self) -> io::Result<()> {
         (**self).sync()
+    }
+    fn committed_live(&self, visit: &mut dyn FnMut(u64, &[u64; 8])) -> io::Result<Option<u64>> {
+        (**self).committed_live(visit)
     }
 }
 

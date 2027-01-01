@@ -19,7 +19,7 @@
 //! does not know a section must do:
 //!
 //! - [`TAG_READ_CRITICAL`]: refuse to decode (the tree cannot be read
-//!   correctly without it, e.g. a segment override table).
+//!   correctly without it, e.g. the segment table).
 //! - [`TAG_WRITE_CRITICAL`]: decode for reading, but refuse to write
 //!   the next manifest ([`Manifest::writable`] is false), because a
 //!   writer would drop the section.
@@ -36,6 +36,7 @@ use churnfs_core::volume::{now_nanos, tree, TreeId, CHANGE_STEP, TREES};
 use crate::bucket::ETag;
 use crate::caslog::{CasError, CasLog, EntryTag};
 use crate::keys::{validate_id, VolumeKeys};
+use crate::segtable::{TableRoot, MAX_SEG_BLOCKS};
 use crate::Bucket;
 
 pub const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"cowmfst1");
@@ -50,18 +51,25 @@ pub const TAG_WRITE_CRITICAL: u16 = 0x4000;
 const TAG_CORE: u16 = 1 | TAG_READ_CRITICAL;
 const TAG_OWNER: u16 = 2 | TAG_READ_CRITICAL;
 const TAG_ROOTS: u16 = 3 | TAG_READ_CRITICAL;
-const TAG_EPOCHS: u16 = 4 | TAG_READ_CRITICAL;
-const TAG_OVERRIDES: u16 = 5 | TAG_READ_CRITICAL;
-const TAG_SEG_LIVE: u16 = 6 | TAG_WRITE_CRITICAL;
 const TAG_DEFERRED_FREE: u16 = 7 | TAG_WRITE_CRITICAL;
-const TAG_GC_INTENT: u16 = 8 | TAG_WRITE_CRITICAL;
 const TAG_QUOTA: u16 = 9 | TAG_WRITE_CRITICAL;
 const TAG_SUCCESSOR: u16 = 10 | TAG_WRITE_CRITICAL;
-const TAG_DEAD_SEGMENTS: u16 = 11 | TAG_WRITE_CRITICAL;
-const TAG_RETIRED: u16 = 12 | TAG_WRITE_CRITICAL;
-const TAG_COMPACTED: u16 = 13 | TAG_WRITE_CRITICAL;
 const TAG_HOUSEKEEPING: u16 = 14 | TAG_WRITE_CRITICAL;
 const TAG_MORE_ROOTS: u16 = 15 | TAG_WRITE_CRITICAL;
+const TAG_TABLE: u16 = 16 | TAG_READ_CRITICAL;
+
+/// Sections of builds before the segment table. Never use their numbers
+/// again: 4 epoch ranges, 5 overrides, 6 live blocks per segment, 8 deletion
+/// list, 11 dead segments, 12 retired objects, 13 compacted copies.
+const DROPPED_TAGS: [u16; 7] = [
+    4 | TAG_READ_CRITICAL,
+    5 | TAG_READ_CRITICAL,
+    6 | TAG_WRITE_CRITICAL,
+    8 | TAG_WRITE_CRITICAL,
+    11 | TAG_WRITE_CRITICAL,
+    12 | TAG_WRITE_CRITICAL,
+    13 | TAG_WRITE_CRITICAL,
+];
 
 const MORE_ROOTS_VERSION: u16 = 1;
 
@@ -88,52 +96,6 @@ pub struct Roots {
     /// Trees that came later, ascending. A build that does not know one of
     /// them ([`TREES`]) can read the volume but not change it.
     pub more: Vec<(TreeId, TreeRoot)>,
-}
-
-/// Segments from `first_segno` up to the next range's start were
-/// written under ownership epoch `epoch`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EpochRange {
-    pub first_segno: u64,
-    pub epoch: u64,
-}
-
-/// Segment `segno` has been rewritten (compacted) to object `key`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SegOverride {
-    pub segno: u64,
-    pub key: String,
-}
-
-/// Objects the owner has committed to delete, and the generation in
-/// which that decision was committed (see "Readers and garbage
-/// collection"). A restarted owner resumes the list.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GcIntent {
-    pub decided_gen: u64,
-    pub keys: Vec<String>,
-}
-
-/// A segment with no live blocks, waiting for its deletion to become
-/// safe (see [`crate::gc`]). `died_gen` is the first generation whose
-/// manifest has no live block in it; older generations may still
-/// reference it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeadSegment {
-    pub segno: u64,
-    pub died_gen: u64,
-    /// Wall-clock seconds when it died (for the GC delay).
-    pub died_secs: u64,
-}
-
-/// An object superseded by compaction: older generations may still
-/// read it, so it goes through the same GC rule as a dead segment.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RetiredKey {
-    pub key: String,
-    /// The first generation that no longer references it.
-    pub retired_gen: u64,
-    pub retired_secs: u64,
 }
 
 /// An earlier ownership epoch that may have left uploads which no commit
@@ -179,26 +141,15 @@ pub struct Manifest {
     /// Bump allocator: the next unused block number. Never decreases.
     pub next_block: u64,
     pub segment_blocks: u32,
-    /// Sorted by `first_segno`, strictly increasing; epochs never decrease.
-    pub epoch_ranges: Vec<EpochRange>,
-    /// (segno, live blocks); segments not listed have none.
-    pub seg_live: Vec<(u64, u32)>,
-    /// Sorted by segno, unique.
-    pub overrides: Vec<SegOverride>,
+    /// Where each segment is, which blocks of it are live, and what may be
+    /// deleted.
+    pub table: Arc<TableRoot>,
     /// Two-generation deferred-free queue (R3): `[0]` freed in this
     /// generation, `[1]` in the previous one.
     pub deferred_free: [Vec<u64>; 2],
-    pub gc_intent: GcIntent,
-    /// Sorted by segno, unique; none of them has live blocks.
-    pub dead_segments: Vec<DeadSegment>,
-    /// Objects replaced by compaction, waiting for GC.
-    pub retired: Vec<RetiredKey>,
-    /// (segno, blocks) of each compacted copy an override names: how
-    /// many blocks it holds, so a copy is compacted again only once
-    /// enough of those died. Sorted by segno, unique.
-    pub compacted: Vec<(u64, u32)>,
     /// Every copy that this epoch uploaded from a generation below this one
-    /// is an override, retired, in the deletion list, or deleted.
+    /// is named by the table, as the place of a segment or as retired, or is
+    /// deleted.
     pub copy_from: u64,
     /// Earlier epochs whose abandoned uploads were not searched for the
     /// last time. Sorted by epoch, unique, all below `epoch`. A takeover
@@ -237,17 +188,8 @@ impl Manifest {
             next_snap: 0,
             next_block: 0,
             segment_blocks: DEFAULT_SEGMENT_BLOCKS,
-            epoch_ranges: vec![EpochRange {
-                first_segno: 0,
-                epoch: 1,
-            }],
-            seg_live: Vec::new(),
-            overrides: Vec::new(),
+            table: Arc::new(TableRoot::new(DEFAULT_SEGMENT_BLOCKS as u16, 0)),
             deferred_free: [Vec::new(), Vec::new()],
-            gc_intent: GcIntent::default(),
-            dead_segments: Vec::new(),
-            retired: Vec::new(),
-            compacted: Vec::new(),
             copy_from: 0,
             old_epochs: Vec::new(),
             ts_high_water_ns: 0,
@@ -305,32 +247,7 @@ impl Manifest {
             m.old_epochs.remove(i.unwrap_or(0));
         }
         m.copy_from = m.generation;
-        match m.epoch_ranges.last_mut() {
-            Some(last) if last.first_segno == first_segno => last.epoch = m.epoch,
-            _ => m.epoch_ranges.push(EpochRange {
-                first_segno,
-                epoch: m.epoch,
-            }),
-        }
         m
-    }
-
-    /// The epoch segment `segno` was written under.
-    pub fn epoch_of_segment(&self, segno: u64) -> Option<u64> {
-        let i = self
-            .epoch_ranges
-            .partition_point(|r| r.first_segno <= segno);
-        i.checked_sub(1).map(|i| self.epoch_ranges[i].epoch)
-    }
-
-    /// The object key holding segment `segno`: an override if the
-    /// segment was compacted, else the key derived from its epoch.
-    pub fn segment_key(&self, keys: &VolumeKeys, segno: u64) -> Option<String> {
-        if let Ok(i) = self.overrides.binary_search_by_key(&segno, |o| o.segno) {
-            return Some(self.overrides[i].key.clone());
-        }
-        self.epoch_of_segment(segno)
-            .map(|epoch| keys.segment(epoch, segno))
     }
 
     /// Check the invariants a single manifest must hold.
@@ -340,32 +257,29 @@ impl Manifest {
         if let Some(s) = &self.successor {
             validate_id("successor", s).map_err(|e| e.to_string())?;
         }
-        if self.segment_blocks == 0 {
-            return Err("segment_blocks is 0".into());
+        if self.segment_blocks == 0 || self.segment_blocks > MAX_SEG_BLOCKS as u32 {
+            return Err(format!("segment_blocks is {}", self.segment_blocks));
         }
         if self.epoch == 0 {
             return Err("epoch is 0".into());
         }
-        let ranges = &self.epoch_ranges;
-        if ranges.first().map(|r| r.first_segno) != Some(0) {
-            return Err("epoch ranges must start at segment 0".into());
+        // The names of pages, copies and segments have 32 bits for it.
+        if self.epoch > u32::MAX as u64 {
+            return Err(format!("epoch {} is above the highest", self.epoch));
         }
-        for w in ranges.windows(2) {
-            if w[1].first_segno <= w[0].first_segno || w[1].epoch < w[0].epoch {
-                return Err(format!("epoch ranges out of order at {:?}", w[1]));
-            }
+        if self.table.seg_blocks() as u32 != self.segment_blocks {
+            return Err(format!(
+                "the segment table is for segments of {} blocks",
+                self.table.seg_blocks()
+            ));
         }
-        let last = ranges.last().unwrap();
-        if last.epoch != self.epoch {
-            return Err("newest epoch range is not the manifest's epoch".into());
-        }
-        if last.first_segno.saturating_mul(self.segment_blocks as u64) > self.next_block {
-            return Err("newest epoch range starts past next_block".into());
-        }
-        for w in self.overrides.windows(2) {
-            if w[1].segno <= w[0].segno {
-                return Err(format!("override table out of order at {}", w[1].segno));
-            }
+        let live = self.table.live_blocks();
+        // A branch frees blocks of its parent, which are not in its table.
+        if self.table.first_own() == 0 && live != self.blocks_in_use {
+            return Err(format!(
+                "{live} live blocks in the segment table, but {} in use",
+                self.blocks_in_use
+            ));
         }
         // The first four have their own fields.
         let mut before = tree::SNAPS;
@@ -374,30 +288,6 @@ impl Manifest {
                 return Err(format!("root of tree {id} out of order"));
             }
             before = id;
-        }
-        for w in self.seg_live.windows(2) {
-            if w[1].0 <= w[0].0 {
-                return Err(format!("segment live counts out of order at {}", w[1].0));
-            }
-        }
-        for w in self.dead_segments.windows(2) {
-            if w[1].segno <= w[0].segno {
-                return Err(format!("dead segments out of order at {}", w[1].segno));
-            }
-        }
-        for w in self.compacted.windows(2) {
-            if w[1].0 <= w[0].0 {
-                return Err(format!("compacted copies out of order at {}", w[1].0));
-            }
-        }
-        for &(segno, _) in &self.compacted {
-            if self
-                .overrides
-                .binary_search_by_key(&segno, |o| o.segno)
-                .is_err()
-            {
-                return Err(format!("compacted segment {segno} has no override"));
-            }
         }
         if self.copy_from > self.generation {
             return Err("copies are accounted for up to a future generation".into());
@@ -419,26 +309,6 @@ impl Manifest {
         {
             return Err("an old epoch is not below the manifest's epoch".into());
         }
-        for r in &self.retired {
-            if r.retired_gen > self.generation {
-                return Err(format!("{} retired in a future generation", r.key));
-            }
-            if self.overrides.iter().any(|o| o.key == r.key) {
-                return Err(format!("{} is retired but still an override", r.key));
-            }
-        }
-        for d in &self.dead_segments {
-            if d.died_gen > self.generation {
-                return Err(format!("segment {} died in a future generation", d.segno));
-            }
-            if self
-                .seg_live
-                .binary_search_by_key(&d.segno, |l| l.0)
-                .is_ok()
-            {
-                return Err(format!("dead segment {} has live blocks", d.segno));
-            }
-        }
         Ok(())
     }
 
@@ -457,9 +327,13 @@ impl Manifest {
         if self.segment_blocks != prev.segment_blocks {
             return Err("segment size changed".into());
         }
+        if self.table.first_own() != prev.table.first_own() {
+            return Err("the first own segment changed".into());
+        }
         let monotonic = [
             ("epoch", prev.epoch, self.epoch),
             ("next_block", prev.next_block, self.next_block),
+            ("next_pack", prev.table.next_pack(), self.table.next_pack()),
             (
                 "ts_high_water_ns",
                 prev.ts_high_water_ns,
@@ -536,79 +410,13 @@ impl Manifest {
             section(&mut body, TAG_MORE_ROOTS, s)?;
         }
 
-        let mut s = W::default();
-        s.u32(self.epoch_ranges.len() as u32);
-        for r in &self.epoch_ranges {
-            s.u64(r.first_segno);
-            s.u64(r.epoch);
-        }
-        section(&mut body, TAG_EPOCHS, s)?;
-
-        if !self.overrides.is_empty() {
-            let mut s = W::default();
-            s.u32(self.overrides.len() as u32);
-            for o in &self.overrides {
-                s.u64(o.segno);
-                s.str(&o.key);
-            }
-            section(&mut body, TAG_OVERRIDES, s)?;
-        }
-
-        let mut s = W::default();
-        s.u32(self.seg_live.len() as u32);
-        for &(segno, live) in &self.seg_live {
-            s.u64(segno);
-            s.u32(live);
-        }
-        section(&mut body, TAG_SEG_LIVE, s)?;
+        section(&mut body, TAG_TABLE, W(self.table.encode()))?;
 
         let mut s = W::default();
         for q in &self.deferred_free {
             s.u64s(q);
         }
         section(&mut body, TAG_DEFERRED_FREE, s)?;
-
-        if !self.gc_intent.keys.is_empty() {
-            let mut s = W::default();
-            s.u64(self.gc_intent.decided_gen);
-            s.u32(self.gc_intent.keys.len() as u32);
-            for k in &self.gc_intent.keys {
-                s.str(k);
-            }
-            section(&mut body, TAG_GC_INTENT, s)?;
-        }
-
-        if !self.dead_segments.is_empty() {
-            let mut s = W::default();
-            s.u32(self.dead_segments.len() as u32);
-            for d in &self.dead_segments {
-                s.u64(d.segno);
-                s.u64(d.died_gen);
-                s.u64(d.died_secs);
-            }
-            section(&mut body, TAG_DEAD_SEGMENTS, s)?;
-        }
-
-        if !self.retired.is_empty() {
-            let mut s = W::default();
-            s.u32(self.retired.len() as u32);
-            for r in &self.retired {
-                s.str(&r.key);
-                s.u64(r.retired_gen);
-                s.u64(r.retired_secs);
-            }
-            section(&mut body, TAG_RETIRED, s)?;
-        }
-
-        if !self.compacted.is_empty() {
-            let mut s = W::default();
-            s.u32(self.compacted.len() as u32);
-            for &(segno, blocks) in &self.compacted {
-                s.u64(segno);
-                s.u32(blocks);
-            }
-            section(&mut body, TAG_COMPACTED, s)?;
-        }
 
         let mut s = W::default();
         s.u64(self.copy_from);
@@ -675,8 +483,7 @@ impl Manifest {
         }
 
         let mut m = Manifest::genesis("x", "x", [0; 16], 0);
-        m.epoch_ranges.clear();
-        let (mut core, mut owner, mut roots, mut epochs) = (false, false, false, false);
+        let (mut core, mut owner, mut roots, mut table) = (false, false, false, false);
         let mut seen: Vec<u16> = Vec::new();
         let mut r = R::new(body);
         while !r.is_empty() {
@@ -687,6 +494,9 @@ impl Manifest {
                 return Err(bad(&format!("duplicate manifest section {tag:#06x}")));
             }
             seen.push(tag);
+            if DROPPED_TAGS.contains(&tag) {
+                return Err(bad(NO_TABLE));
+            }
             let mut s = R::new(payload);
             match tag {
                 TAG_CORE => {
@@ -736,40 +546,13 @@ impl Manifest {
                         m.roots.more.push((id, s.root()?));
                     }
                 }
-                TAG_EPOCHS => {
-                    let n = s.count(16)?;
-                    for _ in 0..n {
-                        m.epoch_ranges.push(EpochRange {
-                            first_segno: s.u64()?,
-                            epoch: s.u64()?,
-                        });
-                    }
-                    epochs = true;
-                }
-                TAG_OVERRIDES => {
-                    let n = s.count(12)?;
-                    for _ in 0..n {
-                        m.overrides.push(SegOverride {
-                            segno: s.u64()?,
-                            key: s.str()?,
-                        });
-                    }
-                }
-                TAG_SEG_LIVE => {
-                    let n = s.count(12)?;
-                    for _ in 0..n {
-                        m.seg_live.push((s.u64()?, s.u32()?));
-                    }
+                TAG_TABLE => {
+                    m.table = Arc::new(TableRoot::decode(payload)?);
+                    table = true;
+                    continue;
                 }
                 TAG_DEFERRED_FREE => {
                     m.deferred_free = [s.u64s()?, s.u64s()?];
-                }
-                TAG_GC_INTENT => {
-                    m.gc_intent.decided_gen = s.u64()?;
-                    let n = s.count(4)?;
-                    for _ in 0..n {
-                        m.gc_intent.keys.push(s.str()?);
-                    }
                 }
                 TAG_QUOTA => {
                     let n = s.count(12)?;
@@ -779,22 +562,6 @@ impl Manifest {
                 }
                 TAG_SUCCESSOR => {
                     m.successor = Some(s.str()?);
-                }
-                TAG_RETIRED => {
-                    let n = s.count(20)?;
-                    for _ in 0..n {
-                        m.retired.push(RetiredKey {
-                            key: s.str()?,
-                            retired_gen: s.u64()?,
-                            retired_secs: s.u64()?,
-                        });
-                    }
-                }
-                TAG_COMPACTED => {
-                    let n = s.count(12)?;
-                    for _ in 0..n {
-                        m.compacted.push((s.u64()?, s.u32()?));
-                    }
                 }
                 TAG_HOUSEKEEPING => {
                     m.copy_from = s.u64()?;
@@ -807,16 +574,6 @@ impl Manifest {
                             last_gen: s.u64()?,
                             ended_secs: s.u64()?,
                             searched: s.u32()? != 0,
-                        });
-                    }
-                }
-                TAG_DEAD_SEGMENTS => {
-                    let n = s.count(24)?;
-                    for _ in 0..n {
-                        m.dead_segments.push(DeadSegment {
-                            segno: s.u64()?,
-                            died_gen: s.u64()?,
-                            died_secs: s.u64()?,
                         });
                     }
                 }
@@ -837,13 +594,19 @@ impl Manifest {
                 )));
             }
         }
-        if !(core && owner && roots && epochs) {
+        if !table {
+            return Err(bad(NO_TABLE));
+        }
+        if !(core && owner && roots) {
             return Err(bad("manifest is missing a required section"));
         }
         m.validate().map_err(|e| bad(&e))?;
         Ok(m)
     }
 }
+
+const NO_TABLE: &str =
+    "manifest of an older build without a segment table; create the volume again";
 
 fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
@@ -1171,6 +934,8 @@ impl ManifestLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::segtable::testing::{at_epoch, merge, table, NoPages};
+    use crate::segtable::{Change, Location, Object, ObjectName};
     use crate::MemObjectStore;
 
     thread_local! {
@@ -1217,6 +982,31 @@ mod tests {
         assert_eq!(log.head(0).unwrap().unwrap(), next);
     }
 
+    /// Segments 0 (moved, 12 live blocks), 3 (510), 9 (1) and the dead one
+    /// 4. The list has a move and freed blocks, the rest is in a page.
+    fn some_table() -> TableRoot {
+        let segments = [
+            (0, at_epoch(1), 512, 12),
+            (3, at_epoch(1), 512, 512),
+            (4, at_epoch(2), 9, 0),
+            (9, at_epoch(3), 1, 1),
+        ];
+        let mut t = merge(&table(512, &segments), &NoPages, 3, 40).root;
+        let name = ObjectName {
+            epoch: 3,
+            gen: 39,
+            n: 7,
+        };
+        let at = Location::Copy(name);
+        let (segno, held) = (0, 12);
+        t.record(Change::Move { segno, at, held }).unwrap();
+        let (block, len) = (3 * 512 + 8, 2);
+        t.record(Change::Free { block, len }).unwrap();
+        let replaced = Object::Segment { segno: 1, epoch: 1 };
+        t.retire(replaced, 41, 1_700_000_002).unwrap();
+        t
+    }
+
     fn full() -> Manifest {
         let mut m = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);
         m.generation = 42;
@@ -1249,26 +1039,7 @@ mod tests {
         m.next_inode = 77;
         m.next_snap = 2;
         m.next_block = 5000;
-        m.epoch_ranges = vec![
-            EpochRange {
-                first_segno: 0,
-                epoch: 1,
-            },
-            EpochRange {
-                first_segno: 4,
-                epoch: 2,
-            },
-            EpochRange {
-                first_segno: 8,
-                epoch: 3,
-            },
-        ];
-        m.seg_live = vec![(0, 12), (3, 512), (9, 1)];
-        m.overrides = vec![SegOverride {
-            segno: 0,
-            key: "vol/vol-7/seg/c/0".into(),
-        }];
-        m.compacted = vec![(0, 12)];
+        m.table = Arc::new(some_table());
         m.copy_from = 39;
         m.old_epochs = vec![
             OldEpoch {
@@ -1289,31 +1060,10 @@ mod tests {
             },
         ];
         m.deferred_free = [vec![1, 2, 3], vec![9]];
-        m.gc_intent = GcIntent {
-            decided_gen: 40,
-            keys: vec!["a".into(), "b".into()],
-        };
-        m.dead_segments = vec![
-            DeadSegment {
-                segno: 1,
-                died_gen: 41,
-                died_secs: 1_700_000_000,
-            },
-            DeadSegment {
-                segno: 2,
-                died_gen: 40,
-                died_secs: 1_700_000_001,
-            },
-        ];
-        m.retired = vec![RetiredKey {
-            key: "vol/vol-7/seg/00000001/0000000000000000".into(),
-            retired_gen: 30,
-            retired_secs: 1_700_000_002,
-        }];
         m.ts_high_water_ns = 1_700_000_000_000_000_000;
         m.change_counter = 12345;
-        m.blocks_in_use = 4000;
-        m.quota_usage = vec![(0, 10), (1000, 3990)];
+        m.blocks_in_use = 523;
+        m.quota_usage = vec![(0, 10), (1000, 513)];
         m.successor = Some("node-b".into());
         m
     }
@@ -1330,7 +1080,7 @@ mod tests {
     #[test]
     fn more_roots_change_nothing_for_others() {
         let genesis = Manifest::genesis("v", "n", [1; 16], 10);
-        for (m, len, sum) in [(genesis, 340, 0xe350_3f32), (full(), 803, 0x212e_c35f)] {
+        for (m, len, sum) in [(genesis, 339, 0x3bc0_c473), (full(), 552, 0xb547_14df)] {
             let raw = m.encode();
             assert_eq!((raw.len(), checksum(&raw)), (len, sum));
         }
@@ -1433,19 +1183,17 @@ mod tests {
     #[test]
     fn validate_rejects_inconsistent_manifests() {
         let mut m = full();
-        m.epoch_ranges[1].first_segno = 0;
-        assert!(m.validate().is_err());
-        let mut m = full();
-        m.epoch = 9;
-        assert!(
-            m.validate().is_err(),
-            "last range must carry the manifest epoch"
-        );
+        m.blocks_in_use += 1;
+        assert!(m.validate().is_err(), "the table has fewer live blocks");
+        for (blocks, table_for) in [(0, 512), (513, 512), (256, 512), (512, 256)] {
+            let mut m = Manifest::genesis("v", "n", [1; 16], 10);
+            m.validate().unwrap();
+            m.segment_blocks = blocks;
+            m.table = Arc::new(TableRoot::new(table_for, 0));
+            assert!(m.validate().is_err(), "{blocks} blocks per segment");
+        }
         let mut m = full();
         m.owner = "bad/owner".into();
-        assert!(m.validate().is_err());
-        let mut m = full();
-        m.seg_live = vec![(3, 1), (3, 2)];
         assert!(m.validate().is_err());
         let mut m = full();
         m.old_epochs.reverse();
@@ -1490,18 +1238,11 @@ mod tests {
         assert_eq!((t.owner.as_str(), t.session), ("node-c", 0));
         assert_eq!(m.takeover_by("node-c", 7).session, 7);
         assert_eq!(t.next_block, 10 * 512);
-        assert_eq!(
-            t.epoch_ranges.last(),
-            Some(&EpochRange {
-                first_segno: 10,
-                epoch: 4
-            })
-        );
         assert_eq!(t.successor, None);
         assert_eq!(t.roots, m.roots);
         t.validate().unwrap();
         t.check_follows(&m).unwrap();
-        // Old segments keep their epochs; overrides win.
+        assert_eq!(t.table, m.table);
         // What epoch 3 may have left is searched from its boundary on.
         assert_eq!(t.old_epochs[..2], m.old_epochs);
         assert_eq!(
@@ -1516,23 +1257,8 @@ mod tests {
             }
         );
         assert_eq!(t.copy_from, 43);
-        assert_eq!(t.epoch_of_segment(5), Some(2));
-        assert_eq!(t.epoch_of_segment(9), Some(3));
-        assert_eq!(t.epoch_of_segment(10), Some(4));
-        let keys = VolumeKeys::new("", "vol-7").unwrap();
-        assert_eq!(t.segment_key(&keys, 0).unwrap(), "vol/vol-7/seg/c/0");
-        assert_eq!(t.segment_key(&keys, 9).unwrap(), keys.segment(3, 9));
-        // Takeover of a manifest with no blocks written since its own
-        // epoch began reuses that range instead of adding an empty one.
         let tt = t.takeover("node-d");
-        assert_eq!(tt.epoch_ranges.len(), t.epoch_ranges.len());
-        assert_eq!(
-            tt.epoch_ranges.last(),
-            Some(&EpochRange {
-                first_segno: 10,
-                epoch: 5
-            })
-        );
+        assert_eq!(tt.next_block, t.next_block);
         tt.validate().unwrap();
         // Epoch 4 may still have uploaded something.
         assert_eq!(
@@ -1583,6 +1309,54 @@ mod tests {
         assert!(cut(3).to_string().contains("truncated"));
     }
 
+    /// The names of objects have 32 bits for the epoch.
+    #[test]
+    fn epochs_end_at_32_bits() {
+        let store = Arc::new(MemObjectStore::new());
+        let log = ManifestLog::in_bucket(store.clone(), &VolumeKeys::new("r", "vol-7").unwrap());
+        let mut m = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);
+        m.epoch = u32::MAX as u64;
+        log.create(&m).unwrap();
+        let e = log.take_over("node-b").unwrap_err();
+        assert!(e.to_string().contains("above the highest"), "{e}");
+        assert_eq!(log.head(0).unwrap().unwrap(), m, "nothing was sent");
+        log.commit(&m, &m.next()).unwrap();
+    }
+
+    /// Written by commit 26e48c4, the last one before the segment table: a
+    /// volume with a file and two owners.
+    const NO_TABLE_YET: &str = "\
+        636f776d667374310100000000000000af010000000000004f9c77ee0000000001805c000000030000000000\
+        000002000000000000002179eb271c6024de4e82ce952c1dcca8030000000000000001000000000000000004\
+        0000000000000002000000349b40d579f6183435138cd579f618000001000000000006000000000000000280\
+        13000000020000006e3201000000760000000000000000038070000000000200000000000001000000020000\
+        0000000000010000000000000001020000000000000100000003000000000000000100000000000000020000\
+        0000000000010000000000000000000000010000000000000003000000000000000100000000000000000000\
+        0001000000000000000480240000000200000000000000000000000100000000000000020000000000000002\
+        0000000000000006401c00000002000000000000000000000004000000010000000000000002000000074018\
+        0000000200000000000000000000000100000000000000000000000e40380000000300000000000000010000\
+        00010000000000000002000000000000000100000000000000020000000000000092e2366b00000000000000\
+        0009401000000001000000000000000100000000000000";
+
+    #[test]
+    fn an_old_manifest_is_refused() {
+        let hex = NO_TABLE_YET.as_bytes().chunks(2);
+        let digits = hex.map(|h| std::str::from_utf8(h).unwrap());
+        let raw: Vec<u8> = (digits.map(|h| u8::from_str_radix(h, 16).unwrap())).collect();
+        let said = |raw: &[u8]| Manifest::decode(raw).unwrap_err().to_string();
+        assert!(said(&raw).contains(NO_TABLE));
+        // Neither with a table beside it, nor without the old sections.
+        let table = TableRoot::new(512, 0).encode();
+        let both = with_extra_section(&raw, TAG_TABLE, &table);
+        assert!(said(&both).contains(NO_TABLE));
+        let known = |tag, p: &[u8]| (!DROPPED_TAGS.contains(&tag)).then(|| p.to_vec());
+        assert!(said(&map_sections(&raw, known)).contains(NO_TABLE));
+        for tag in DROPPED_TAGS {
+            let one = with_extra_section(&full().encode(), tag, b"");
+            assert!(said(&one).contains(NO_TABLE), "section {tag:#x}");
+        }
+    }
+
     /// A manifest written before the section existed.
     #[test]
     fn housekeeping_section_may_be_missing() {
@@ -1617,6 +1391,25 @@ mod tests {
     }
 
     #[test]
+    fn a_table_does_not_go_back() {
+        let mut m = Manifest::genesis("v", "n", [1; 16], 10);
+        let table = Arc::make_mut(&mut m.table);
+        let name = ObjectName {
+            epoch: 1,
+            gen: 1,
+            n: 0,
+        };
+        let (no, len) = (0, 100);
+        table.record(Change::Pack { no, name, len }).unwrap();
+        m.next().check_follows(&m).unwrap();
+        for first_own in [0, 1] {
+            let mut n = m.next();
+            n.table = Arc::new(TableRoot::new(512, first_own));
+            assert!(n.check_follows(&m).is_err(), "{first_own}");
+        }
+    }
+
+    #[test]
     fn log_commit_and_fence() {
         let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
         let keys = VolumeKeys::new("r", "vol-1").unwrap();
@@ -1634,7 +1427,7 @@ mod tests {
         assert!(matches!(log.create(&other), Err(CommitError::Fenced)));
 
         let mut g2 = g1.next();
-        g2.next_block = 10;
+        g2.next_inode += 1;
         log.commit(&g1, &g2).unwrap();
         assert_eq!(log.head(0).unwrap().unwrap(), g2);
 

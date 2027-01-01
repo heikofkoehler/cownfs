@@ -226,6 +226,14 @@ impl BlockDevice for PatientDevice {
     fn sync(&self) -> io::Result<()> {
         self.dev.sync()
     }
+    fn committed_live(&self, visit: &mut dyn FnMut(u64, &[u64; 8])) -> io::Result<Option<u64>> {
+        let mut generation = None;
+        self.read(|| {
+            generation = self.dev.committed_live(visit)?;
+            Ok(())
+        })?;
+        Ok(generation)
+    }
     fn lock_exclusive(&self) -> io::Result<()> {
         self.dev.lock_exclusive()
     }

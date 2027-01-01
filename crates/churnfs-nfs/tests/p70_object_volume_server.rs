@@ -14,8 +14,11 @@ mod common;
 
 use common::free_port;
 
-use std::net::{SocketAddr, TcpStream};
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::ROOT_INO;
@@ -87,10 +90,16 @@ impl Server {
 
     /// Start without waiting for it to listen (a taker may wait first).
     fn spawn(uri: &str, node: &str, extra: &[&str]) -> Self {
+        Self::spawn_at(&endpoint(), uri, node, extra)
+    }
+
+    /// [`Self::spawn`], with the store at `store`.
+    fn spawn_at(store: &str, uri: &str, node: &str, extra: &[&str]) -> Self {
         let port = free_port();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let mut cmd = with_env(Command::new(env!("CARGO_BIN_EXE_churnfs-server")));
         let child = cmd
+            .env("AWS_ENDPOINT_URL", store)
             .args(["--node-id", node, "--grace-period-secs", "0"])
             .args(extra)
             .arg(uri)
@@ -303,7 +312,9 @@ fn fsck_deletes_what_an_earlier_owner_left() {
         assert_eq!(out.status.code(), Some(code), "{text}");
         text
     };
-    assert!(fsck(&[], 0).contains("unreferenced=2\n"));
+    let text = fsck(&[], 0);
+    assert!(text.contains("unreferenced=2\n"), "{text}");
+    assert!(text.contains("\ntable: pages="), "{text}");
     let text = fsck(&["--orphans"], 0);
     for k in [&old, &new] {
         assert!(text.contains(&format!("unreferenced: {k}\n")), "{text}");
@@ -316,8 +327,12 @@ fn fsck_deletes_what_an_earlier_owner_left() {
     store.put_create(&old, vec![7; 100]).unwrap();
     let log = churnfs_object::ManifestLog::in_bucket(store.clone(), &keys);
     let m = log.head(0).unwrap().unwrap();
-    let live = m.segment_key(&keys, m.seg_live[0].0).unwrap();
-    store.delete(&live).unwrap();
+    let dev = churnfs_object::SegmentDevice::read_only(store.clone(), keys.clone(), &m).unwrap();
+    let mut live = None;
+    let mut each = |segno, _: &churnfs_object::segtable::Entry| live = Some(segno);
+    m.table.live_maps(&dev, &mut each).unwrap();
+    let place = m.table.locate(&dev, live.unwrap()).unwrap().unwrap();
+    store.delete(&keys.location(live.unwrap(), &place)).unwrap();
     let text = fsck(&["--delete-orphans", "--delay-secs", "0"], 1);
     assert!(!text.contains("deleting"), "{text}");
     assert!(store.get(&old).unwrap().is_some());
@@ -419,11 +434,12 @@ fn standby_takes_over_after_the_owner_dies() {
     // The commit shows that b served. Without one c could not tell whether
     // b had waited for a, and would wait itself.
     write_file(&mut cb, &uuid, b"after", &data);
-    drop(cb);
 
-    // A clean stop: b's final heartbeat lets c in at once.
+    // A clean stop: b's final heartbeat lets c in at once. A client that
+    // stays connected does not delay it.
     b.terminate();
-    assert_eq!(b.wait_exit(20), Some(0), "clean stop");
+    assert_eq!(b.wait_exit(5), Some(0), "clean stop");
+    drop(cb);
     let start = Instant::now();
     let c = Server::start_with(&uri, "node-c", FAST);
     assert!(
@@ -433,6 +449,97 @@ fn standby_takes_over_after_the_owner_dies() {
     let mut cc = NfsClient::connect(&c.addr);
     let ino = lookup_ino(&mut cc, &uuid, b"before");
     assert_eq!(cc.read_all(&uuid, ino, data.len() as u64), data);
+}
+
+/// Passes connections on to the store, until it is cut.
+struct Way {
+    addr: SocketAddr,
+    cut: Arc<AtomicBool>,
+}
+
+impl Way {
+    fn to_the_store() -> Way {
+        let store = endpoint().trim_start_matches("http://").to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cut = Arc::new(AtomicBool::new(false));
+        let is_cut = Arc::clone(&cut);
+        std::thread::spawn(move || {
+            for from in listener.incoming().flatten() {
+                let Ok(to) = TcpStream::connect(&store) else {
+                    continue;
+                };
+                for (mut from, mut to) in [
+                    (from.try_clone().unwrap(), to.try_clone().unwrap()),
+                    (to, from),
+                ] {
+                    let is_cut = Arc::clone(&is_cut);
+                    std::thread::spawn(move || {
+                        let mut buf = [0; 65536];
+                        while let Ok(n @ 1..) = from.read(&mut buf) {
+                            if is_cut.load(SeqCst) || to.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = from.shutdown(Shutdown::Both);
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+            }
+        });
+        Way { addr, cut }
+    }
+}
+
+/// The store is away when the server stops, so its last commit fails. It says
+/// so, and other nodes must not take it for one that stopped cleanly.
+#[test]
+fn a_failed_last_commit_is_not_a_clean_stop() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = format!("p70f-{}-{nanos}", std::process::id());
+    let uri = format!("s3://{}/{root}/vol1", bucket());
+    if !store_available(&uri) {
+        return;
+    }
+    let way = Way::to_the_store();
+    let extra = [FAST, &["--txg-interval-ms", "3600000"]].concat();
+    let store = format!("http://{}", way.addr);
+    let mut a = Server::spawn_at(&store, &uri, "node-a", &extra);
+    assert!(a.wait_listening(30), "node-a did not start");
+    let mut c = NfsClient::connect(&a.addr);
+    let uuid = root_uuid(&mut c);
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ROOT_INO);
+    ops.create_dir(b"lost", 0o755);
+    c.check_ok(b"mkdir", ops);
+
+    way.cut.store(true, SeqCst);
+    a.terminate();
+    // The last commit is tried for 30 s.
+    assert_eq!(a.wait_exit(45), Some(1), "a lost change is no clean stop");
+    let store = S3Bucket::connect(
+        &endpoint(),
+        &bucket(),
+        "us-east-1",
+        "minioadmin",
+        "minioadmin",
+    )
+    .unwrap();
+    let raw = churnfs_object::liveness::read_heartbeat(&store, &root, "node-a")
+        .unwrap()
+        .expect("a heartbeat");
+    let beat = churnfs_object::liveness::Heartbeat::decode(&raw).unwrap();
+    assert!(!beat.stopped, "node-a said that it stopped cleanly");
+    let start = Instant::now();
+    let mut b = Server::spawn(&uri, "node-b", FAST);
+    assert!(b.wait_listening(20), "b never took over");
+    assert!(
+        start.elapsed() >= Duration::from_millis(1500),
+        "b did not wait for T"
+    );
 }
 
 /// POST to the admin endpoint; (status line, body).

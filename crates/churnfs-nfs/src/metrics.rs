@@ -179,14 +179,14 @@ const PER_VOLUME: [PerVolume; 15] = [
     (
         "churnfs_volume_live_segments",
         "gauge",
-        "Segments with live blocks",
+        "Segments that are not known to be dead",
         |s| Some(s.live_segments as f64),
     ),
     (
-        "churnfs_volume_overrides",
+        "churnfs_volume_table_changes",
         "gauge",
-        "Segments replaced by a compacted copy",
-        |s| Some(s.overrides as f64),
+        "Changes that wait for a page of the segment table",
+        |s| Some(s.table_changes as f64),
     ),
     (
         "churnfs_volume_dead_segments",
@@ -197,7 +197,7 @@ const PER_VOLUME: [PerVolume; 15] = [
     (
         "churnfs_volume_deletes_pending",
         "gauge",
-        "Objects on the deletion list and not yet deleted",
+        "Replaced objects that wait for the delay or a reader",
         |s| Some(s.deletes_pending as f64),
     ),
     (

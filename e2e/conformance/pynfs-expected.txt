@@ -1,0 +1,189 @@
+# pynfs: the tests that fail, and why. Form: see compare.py. The names are the
+# codes of its tests; run "testserver.py --showcodes" for the full list.
+# at least 410
+
+# Clients
+CID2a both 4.2 another user may take over the client ID of a client with open files
+CID4a both 4.2 no unconfirmed record beside the confirmed one
+CID4b both 4.2 no unconfirmed record beside the confirmed one
+CID4c both 4.2 no unconfirmed record beside the confirmed one
+CID4d both 4.2 no unconfirmed record beside the confirmed one
+CID4e both 4.2 no unconfirmed record beside the confirmed one
+RENEW2 both 4.2 an unknown client ID is EXPIRED, not STALE_CLIENTID
+
+# Open state
+OPEN18 both 4.4 share modes are not checked between owners of one client
+OPEN21 both 4.4 share modes are not checked between owners of one client
+OPEN22 both 4.4 share modes are not checked between owners of one client
+OPEN25 both 4.4 share modes are not checked between owners of one client
+OPEN26 both 4.4 share modes are not checked between owners of one client
+OPEN30 both 4.4 the sequence number belongs to the open file, not to the owner
+OPEN31 both 4.4 the sequence number belongs to the open file, not to the owner
+OPEN20 both 4.4 the sequence number belongs to the open file, not to the owner
+LOCK8b both 4.4 the sequence number belongs to the open file, not to the owner
+CLOSE10 both 4.4 a repeated CLOSE is EXPIRED instead of the first answer
+CLOSE12 both 4.4 a repeated CLOSE is EXPIRED instead of the first answer
+OPDG2 both 4.4 OPEN_DOWNGRADE to a mode that was never opened is accepted
+OPDG3 both 4.4 OPEN_DOWNGRADE to a mode that was never opened is accepted
+
+# Locks
+LOCK4 both 4.7 a write lock is given on a file that is open for reading only
+LOCK8a both 4.7 a second LOCK with the state ID of the first is EXPIRED
+LOCK9a both 4.7 a second LOCK with the state ID of the first is EXPIRED
+LOCK16 both 4.7 a second LOCK with the state ID of the first is EXPIRED
+LOCK17 both 4.7 a second LOCK with the state ID of the first is EXPIRED
+LKU6b both 4.7 a second LOCK with the state ID of the first is EXPIRED
+RPLY5 both 4.7 a second LOCK with the state ID of the first is EXPIRED
+RPLY6 both 4.7 a second LOCK with the state ID of the first is EXPIRED
+LOCK9b both 4.7 an old, bad or stale state ID gets another error
+LOCK9c both 4.7 an old, bad or stale state ID gets another error
+LOCK11 both 4.7 an old, bad or stale state ID gets another error
+LOCK12a both 4.7 an old, bad or stale state ID gets another error
+LOCK12b both 4.7 an old, bad or stale state ID gets another error
+LOCK10 both 4.7 the client ID in LOCK is not checked
+LKU3 both 4.7 LOCKU accepts a range of length 0 or past the end
+LKU4 both 4.7 LOCKU accepts a range of length 0 or past the end
+LOCK1 both 4.8 no LOCKT
+LKT1 both 4.8 no LOCKT
+LKT2a both 4.8 no LOCKT
+LKT2d both 4.8 no LOCKT
+LKT3 both 4.8 no LOCKT
+LKT4 both 4.8 no LOCKT
+LKT6 both 4.8 no LOCKT
+LKT7 both 4.8 no LOCKT
+LKT8 both 4.8 no LOCKT
+LKT9 both 4.8 no LOCKT
+LKTOVER both 4.8 no LOCKT
+RLOWN1 both 4.8 no RELEASE_LOCKOWNER
+RLOWN2 both 4.8 no RELEASE_LOCKOWNER
+RLOWN3 both 4.8 no RELEASE_LOCKOWNER
+
+# State IDs
+RD10 both 6.4 READ, WRITE and SETATTR ignore the state ID and the open mode
+RD11 both 6.4 READ, WRITE and SETATTR ignore the state ID and the open mode
+WRT8 both 6.4 READ, WRITE and SETATTR ignore the state ID and the open mode
+WRT11 both 6.4 READ, WRITE and SETATTR ignore the state ID and the open mode
+WRT12 both 6.4 READ, WRITE and SETATTR ignore the state ID and the open mode
+SATT3d both 6.4 READ, WRITE and SETATTR ignore the state ID and the open mode
+SATT4 both 6.4 READ, WRITE and SETATTR ignore the state ID and the open mode
+OPEN23 both 6.4 READ and WRITE ignore the share modes of others
+OPEN27 both 6.4 READ and WRITE ignore the share modes of others
+WRT9 both 6.4 READ and WRITE ignore the share modes of others
+CLOSE4 both 6.4 bad, old and stale state IDs are not told apart
+CLOSE5 both 6.4 bad, old and stale state IDs are not told apart
+CLOSE6 both 6.4 bad, old and stale state IDs are not told apart
+OPDG5 both 6.4 bad, old and stale state IDs are not told apart
+OPDG6 both 6.4 bad, old and stale state IDs are not told apart
+OPDG7 both 6.4 bad, old and stale state IDs are not told apart
+LKU7 both 6.4 bad, old and stale state IDs are not told apart
+LKU8 both 6.4 bad, old and stale state IDs are not told apart
+LKU9 both 6.4 bad, old and stale state IDs are not told apart
+
+# Left out on purpose, or waiting for a need (backlog in docs/plan.md)
+ACL0 both - no ACLs, see docs/security-decisions.md
+OPCF1 both - no OPEN_CONFIRM, the server never asks for it
+OPCF2 both - no OPEN_CONFIRM, the server never asks for it
+OPCF4 both - no OPEN_CONFIRM, the server never asks for it
+OPCF5 both - no OPEN_CONFIRM, the server never asks for it
+OPCF6 both - no OPEN_CONFIRM, the server never asks for it
+RPLY12 both - only a warning: OPEN does not ask for OPEN_CONFIRM
+RPLY13 both - only a warning: OPEN does not ask for OPEN_CONFIRM
+VF1a both - no VERIFY
+VF1d both - no VERIFY
+VF1r both - no VERIFY
+VF2a both - no VERIFY
+VF2d both - no VERIFY
+VF2r both - no VERIFY
+VF3a both - no VERIFY
+VF3d both - no VERIFY
+VF3r both - no VERIFY
+VF4 both - no VERIFY
+VF5a both - no VERIFY
+VF5d both - no VERIFY
+VF5r both - no VERIFY
+VF7a both - no VERIFY
+VF7d both - no VERIFY
+VF7r both - no VERIFY
+NVF1a both - no NVERIFY
+NVF1d both - no NVERIFY
+NVF1r both - no NVERIFY
+NVF2a both - no NVERIFY
+NVF2d both - no NVERIFY
+NVF2r both - no NVERIFY
+NVF3a both - no NVERIFY
+NVF3d both - no NVERIFY
+NVF3r both - no NVERIFY
+NVF4 both - no NVERIFY
+NVF5a both - no NVERIFY
+NVF5d both - no NVERIFY
+NVF5r both - no NVERIFY
+NVF7a both - no NVERIFY
+NVF7d both - no NVERIFY
+NVF7r both - no NVERIFY
+SEC3 both - SECINFO answers for a name that does not exist, or macOS clients give up
+
+# Requests that destroy data
+RNM12 both 4.18 RENAME of a directory over a file, or a file over an empty directory, removes the target
+RNM14 both 4.18 RENAME of a directory over a file, or a file over an empty directory, removes the target
+OPEN2 both 4.18 OPEN with UNCHECKED4 sets any size on a file that exists, not only 0
+
+# Faults no item covers yet
+RNM20 both open RENAME of a file over its own hard link removes a name
+RNM21 both open CLOSE is STALE after RENAME has removed the open file
+RNM7 both open RENAME looks for the old name before it checks the new one
+RM8 both open a directory that is not empty is refused with NOTSUPP, not NOTEMPTY
+RNM16 both open a directory that is not empty is refused with NOTSUPP, not NOTEMPTY
+RNM17 both open a directory that is not empty is refused with NOTSUPP, not NOTEMPTY
+pynfs:cleanup both open follows from RM8: pynfs removes a tree by the error NOTEMPTY
+OPEN7a both open OPEN of a directory or symlink succeeds
+OPEN7d both open OPEN of a directory or symlink succeeds
+RPLY3 both open OPEN of a directory or symlink succeeds
+MKSOCK both open no sockets, FIFOs and devices
+MKFIFO both open no sockets, FIFOs and devices
+MKBLK both open no sockets, FIFOs and devices
+MKCHAR both open no sockets, FIFOs and devices
+LOOKSOCK both open no sockets, FIFOs and devices
+LOOKFIFO both open no sockets, FIFOs and devices
+LOOKBLK both open no sockets, FIFOs and devices
+LOOKCHAR both open no sockets, FIFOs and devices
+SATT16 both open no sockets, FIFOs and devices
+SATT17 both open no sockets, FIFOs and devices
+CLOSE7 both open no error without a current filehandle
+LKU5 both open no error without a current filehandle
+OPDG8 both open no error without a current filehandle
+SVFH1 both open no error without a current filehandle
+SEC4 both open no error without a current filehandle
+ACC2a both open ACCESS reports bits as supported that were not asked for
+ACC2d both open ACCESS reports bits as supported that were not asked for
+ACC2r both open ACCESS reports bits as supported that were not asked for
+SEC2 both open SECINFO accepts a file as the directory and an empty name
+SEC5 both open SECINFO accepts a file as the directory and an empty name
+CMT2a both open COMMIT of a directory or symlink succeeds
+CMT2d both open COMMIT of a directory or symlink succeeds
+GATT4a both open GETATTR with an attribute number above 255 is BADXDR
+GATT4d both open GETATTR with an attribute number above 255 is BADXDR
+GATT4r both open GETATTR with an attribute number above 255 is BADXDR
+GATT3a both open reading a write-only attribute is no error
+GATT3d both open reading a write-only attribute is no error
+GATT3r both open reading a write-only attribute is no error
+GATT11i both open reading a write-only attribute is no error
+GATT11j both open reading a write-only attribute is no error
+RDDR9 both open reading a write-only attribute is no error
+GATT5a both open the type is returned without being asked for
+GATT5d both open the type is returned without being asked for
+GATT5r both open the type is returned without being asked for
+RDDR2 both open the type is returned without being asked for
+RDDR4 both open the type is returned without being asked for
+RDDR8 both open READDIR ignores a maxcount that is too small
+SATT6d both open setting a read-only attribute is NOTSUPP, not INVAL
+SATT6r both open setting a read-only attribute is NOTSUPP, not INVAL
+SATT8 both open data behind the last attribute is ignored
+SATT10 both open SETATTR accepts 10^9 nanoseconds
+SATT12a both open another error than expected for a wrong file type
+LINK1d both open another error than expected for a wrong file type
+WRT6d both open another error than expected for a wrong file type
+LOOK5a both open another error than expected for a wrong file type
+LOOK8 both open LOOKUP accepts the name '.'
+LOOKP3 both open LOOKUPP at the root stays there instead of NOENT
+WRT18 both open only a warning: times are stored in whole seconds
+PUB1 both open no PUTPUBFH

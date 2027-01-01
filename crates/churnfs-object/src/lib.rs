@@ -71,7 +71,7 @@ pub use replica::{open_replica, ReadReplica};
 #[cfg(feature = "s3")]
 pub use s3::{Limits, S3Bucket, S3ObjectDevice};
 pub use segcache::{process_cache, set_process_cache, SegmentCache, SegmentCacheStats};
-pub use segment::{SegmentDevice, SegmentMap};
+pub use segment::{SegmentDevice, TableView};
 pub use uri::VolumeUri;
 pub use volume::{
     create_volume, open_volume, open_volume_as, open_volume_at, open_volume_read_only,

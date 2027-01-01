@@ -1,7 +1,9 @@
 //! Operations that read: GETATTR, READ, READLINK, ACCESS and the read
 //! side of layouts.
 
-use churnfs_core::engine::{Fs, Inode, FTYPE_DIR, FTYPE_SYMLINK, ROOT_INO};
+use churnfs_core::engine::{
+    Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, MAX_FILE_SIZE, ROOT_INO,
+};
 
 use super::{fs_to_nfs, Fh, Session};
 use crate::nfs4::{
@@ -60,7 +62,15 @@ impl Session {
             return OpResult::err(OP_LAYOUTGET, st);
         }
         // Cap the layout length at 1 MiB per LAYOUTGET in v1.
-        let length = length.min(1024 * 1024).max(minlength.min(1024 * 1024));
+        let minlength = minlength.min(1024 * 1024);
+        let length = length
+            .min(1024 * 1024)
+            .max(minlength)
+            .min(MAX_FILE_SIZE.saturating_sub(offset));
+        // Nothing left below the largest file size, or less than needed.
+        if length == 0 || length < minlength {
+            return OpResult::err(OP_LAYOUTGET, fs_to_nfs(FsError::FileTooBig));
+        }
         let layout = self.shared.layouts.lock().unwrap().layout_get(
             sessionid,
             self.key(ino),
@@ -244,8 +254,14 @@ impl Session {
             Ok(fh) => fh,
             Err(r) => return r,
         };
-        // A symlink gives its target here too, not only with READLINK.
-        let read = self.read_file(&self.fs(), fh, offset, count.min(1024 * 1024) as usize);
+        let read = {
+            let fs = self.fs();
+            Self::inode_of(&fs, fh).and_then(|inode| match inode.ftype {
+                FTYPE_FILE => self.read_file(&fs, fh, offset, count.min(1024 * 1024) as usize),
+                FTYPE_DIR => Err(NFS4ERR_ISDIR),
+                _ => Err(NFS4ERR_INVAL),
+            })
+        };
         let (data, size) = match read {
             Ok(r) => r,
             Err(st) => return OpResult::err(OP_READ, st),

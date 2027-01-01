@@ -1,10 +1,10 @@
-//! Cache of decoded segments, limited by bytes and shared by all volumes of
-//! a process.
+//! Cache of decoded segments and pages of segment tables, limited by bytes
+//! and shared by all volumes of a process.
 //!
-//! An entry never goes stale: segments and their compacted copies are
-//! written once, so one [`CacheKey`] has one content for ever. A segment that
-//! moves gets a new key, and the entry under the old one ages out. So nothing
-//! is removed when a volume closes or its segment map changes.
+//! An entry never goes stale: segments, their compacted copies and table
+//! pages are written once, so one [`CacheKey`] has one content for ever. A
+//! segment that moves gets a new key, and the entry under the old one ages
+//! out. So nothing is removed when a volume closes or its table changes.
 //!
 //! Concurrent misses of one key share one download, also when it fails. No
 //! lock is held while downloading.
@@ -14,6 +14,8 @@ use std::fmt::{self, Write};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+
+use crate::segtable::Page;
 
 /// Counted for each entry on top of its data: key, maps and allocations.
 pub const ENTRY_COST: u64 = 128;
@@ -30,8 +32,23 @@ pub struct CacheKey {
     pub offset: u64,
 }
 
+/// The content of an entry.
+#[derive(Debug, Clone)]
+pub enum Cached {
+    /// The blocks of a segment.
+    Bytes(Arc<Vec<u8>>),
+    /// A page of a segment table.
+    Page(Arc<Page>),
+}
+
+impl From<Vec<u8>> for Cached {
+    fn from(data: Vec<u8>) -> Self {
+        Self::Bytes(Arc::new(data))
+    }
+}
+
 struct Entry {
-    data: Arc<Vec<u8>>,
+    data: Cached,
     tick: u64,
 }
 
@@ -47,22 +64,26 @@ struct Inner {
     flights: HashMap<CacheKey, Arc<Flight>>,
 }
 
-fn cost(data: &[u8]) -> u64 {
-    data.len() as u64 + ENTRY_COST
+fn cost(data: &Cached) -> u64 {
+    let bytes = match data {
+        Cached::Bytes(b) => b.len(),
+        Cached::Page(p) => p.memory(),
+    };
+    bytes as u64 + ENTRY_COST
 }
 
 impl Inner {
-    fn get(&mut self, key: &CacheKey) -> Option<Arc<Vec<u8>>> {
+    fn get(&mut self, key: &CacheKey) -> Option<Cached> {
         let entry = self.map.get_mut(key)?;
         self.tick += 1;
         let key = self.by_age.remove(&entry.tick).expect("every entry is in");
         entry.tick = self.tick;
         self.by_age.insert(self.tick, key);
-        Some(Arc::clone(&entry.data))
+        Some(entry.data.clone())
     }
 
     /// Returns how many entries had to go.
-    fn insert(&mut self, key: CacheKey, data: Arc<Vec<u8>>) -> u64 {
+    fn insert(&mut self, key: CacheKey, data: Cached) -> u64 {
         if cost(&data) > self.budget {
             return 0;
         }
@@ -116,7 +137,7 @@ impl std::error::Error for SharedError {
     }
 }
 
-type Loaded = Option<Arc<Vec<u8>>>;
+type Loaded = Option<Cached>;
 type Outcome = Result<Loaded, SharedError>;
 
 fn hand_out(outcome: Outcome) -> io::Result<Loaded> {
@@ -161,7 +182,7 @@ impl Drop for Lead<'_> {
             let mut inner = lock(&self.cache.inner);
             if let Ok(Some(data)) = &outcome {
                 self.cache
-                    .count_evicted(inner.insert(self.key.clone(), Arc::clone(data)));
+                    .count_evicted(inner.insert(self.key.clone(), data.clone()));
             }
             inner.flights.remove(self.key);
         }
@@ -229,8 +250,15 @@ impl SegmentCache {
 
     /// Put in what the caller has just stored under `key`. More than the
     /// budget is not kept.
-    pub fn insert(&self, key: CacheKey, data: Arc<Vec<u8>>) {
+    pub fn insert(&self, key: CacheKey, data: Cached) {
         self.count_evicted(lock(&self.inner).insert(key, data));
+    }
+
+    /// The content of `key` if it is here.
+    pub fn get(&self, key: &CacheKey) -> Loaded {
+        let found = lock(&self.inner).get(key);
+        self.hits.fetch_add(found.is_some() as u64, Relaxed);
+        found
     }
 
     /// The content of `key`, from `load` if it is not here. Of callers that
@@ -239,7 +267,7 @@ impl SegmentCache {
     pub fn get_or_load(
         &self,
         key: &CacheKey,
-        load: impl FnOnce() -> io::Result<Option<Vec<u8>>>,
+        load: impl FnOnce() -> io::Result<Loaded>,
     ) -> io::Result<Loaded> {
         let mut inner = lock(&self.inner);
         if let Some(data) = inner.get(key) {
@@ -262,9 +290,7 @@ impl SegmentCache {
             flight,
             outcome: None,
         };
-        let outcome = load()
-            .map(|data| data.map(Arc::new))
-            .map_err(|e| SharedError(Arc::new(e)));
+        let outcome = load().map_err(|e| SharedError(Arc::new(e)));
         lead.outcome = Some(outcome.clone());
         drop(lead);
         hand_out(outcome)
@@ -346,8 +372,15 @@ mod tests {
         }
     }
 
-    fn data(len: usize) -> Arc<Vec<u8>> {
-        Arc::new(vec![7; len])
+    fn data(len: usize) -> Cached {
+        vec![7; len].into()
+    }
+
+    fn bytes(found: Loaded) -> Vec<u8> {
+        match found {
+            Some(Cached::Bytes(b)) => b.to_vec(),
+            other => panic!("{other:?}"),
+        }
     }
 
     fn held(c: &SegmentCache, k: &CacheKey) -> bool {
@@ -377,7 +410,7 @@ mod tests {
 
     #[test]
     fn the_least_recently_used_goes_first() {
-        let c = SegmentCache::new(3 * cost(&[0; 100]));
+        let c = SegmentCache::new(3 * cost(&data(100)));
         let k: Vec<_> = (0..5).map(|i| key(i % 2, &format!("o{i}"))).collect();
         for k in &k[..3] {
             c.insert(k.clone(), data(100));
@@ -418,8 +451,10 @@ mod tests {
         c.set_budget(0);
         check(&c);
         assert_eq!(c.stats().bytes, 0);
-        let got = c.get_or_load(&key(1, "a"), || Ok(Some(vec![1]))).unwrap();
-        assert_eq!(*got.unwrap(), [1], "returned, though not kept");
+        let got = c
+            .get_or_load(&key(1, "a"), || Ok(Some(vec![1].into())))
+            .unwrap();
+        assert_eq!(bytes(got), [1], "returned, though not kept");
         c.insert(key(1, "empty"), data(0));
         assert_eq!(c.stats().bytes, 0);
         check(&c);
@@ -428,7 +463,7 @@ mod tests {
     #[test]
     fn eviction_removes_only_what_it_must() {
         const N: u64 = 100_000;
-        let c = SegmentCache::new(N * cost(&[0; 1]));
+        let c = SegmentCache::new(N * cost(&data(1)));
         for i in 0..N {
             c.insert(key(1, &i.to_string()), data(1));
         }
@@ -476,8 +511,8 @@ mod tests {
             }
         });
         assert_eq!((c.stats().misses, c.stats().joined), (1, 15));
-        let got = c.get_or_load(&k, || Ok(Some(vec![5]))).unwrap();
-        assert_eq!(*got.unwrap(), [5]);
+        let got = c.get_or_load(&k, || Ok(Some(vec![5].into()))).unwrap();
+        assert_eq!(bytes(got), [5]);
         // An error of the system wraps nothing, so it is found itself.
         let e = c
             .get_or_load(&key(1, "b"), || Err(io::Error::from_raw_os_error(2)))
@@ -509,7 +544,10 @@ mod tests {
         let got: Vec<_> = (0..4).map(|_| rx.recv_timeout(limit).unwrap()).collect();
         assert_eq!(got.iter().filter(|r| r.is_err()).count(), 1, "the loader");
         assert_eq!(got.iter().flatten().filter(|r| r.is_err()).count(), 3);
-        assert!(c.get_or_load(&k, || Ok(Some(vec![1]))).unwrap().is_some());
+        assert!(c
+            .get_or_load(&k, || Ok(Some(vec![1].into())))
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -530,7 +568,7 @@ mod tests {
             wait_started.recv().unwrap();
             c.get_or_load(&key(1, "here"), || panic!("it is there"))
                 .unwrap();
-            c.get_or_load(&key(1, "other"), || Ok(Some(vec![2])))
+            c.get_or_load(&key(1, "other"), || Ok(Some(vec![2].into())))
                 .unwrap();
             c.insert(key(1, "new"), data(1));
             end.send(()).unwrap();
@@ -543,7 +581,7 @@ mod tests {
         let c = SegmentCache::new(1000);
         let k = key(1, "a");
         for _ in 0..3 {
-            c.get_or_load(&k, || Ok(Some(vec![0; 72]))).unwrap();
+            c.get_or_load(&k, || Ok(Some(vec![0; 72].into()))).unwrap();
         }
         c.set_budget(100);
         let mut text = String::new();

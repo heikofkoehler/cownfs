@@ -36,8 +36,13 @@ impl Session {
         if !self.writable() {
             return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_ROFS);
         }
-        if let Err(e) = write_end(offset, length as usize) {
-            return OpResult::err(OP_LAYOUTCOMMIT, fs_to_nfs(e));
+        let end = match write_end(offset, usize::try_from(length).unwrap_or(usize::MAX)) {
+            Ok(end) => end,
+            Err(e) => return OpResult::err(OP_LAYOUTCOMMIT, fs_to_nfs(e)),
+        };
+        // Every block must begin inside the range.
+        if blocks.len() as u64 > length.div_ceil(4096) {
+            return OpResult::err(OP_LAYOUTCOMMIT, NFS4ERR_INVAL);
         }
         // The commit must fall inside an outstanding, non-recalled layout.
         {
@@ -71,10 +76,7 @@ impl Session {
             }
             // Only write the in-range tail of the last block.
             let off = offset + (i as u64) * 4096;
-            let mut chunk = &data[..];
-            if off + 4096 > offset + length {
-                chunk = &chunk[..(offset + length - off) as usize];
-            }
+            let chunk = &data[..(end - off).min(4096) as usize];
             if i == 0 {
                 if let Err(st) = self.drop_setid(&mut fs, ino, &inode) {
                     return OpResult::err(OP_LAYOUTCOMMIT, st);

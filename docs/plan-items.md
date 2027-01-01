@@ -164,6 +164,8 @@ New object/segtable.rs, not wired in. Start with a small model run that chooses 
 
 ### 3.17 Paged segment table (2 of 3): use it in commits, open and replicas (M)
 
+*Merged.*
+
 Commit and open cost then follow the change, not the volume.
 
 object/{manifest,volume,gc,segment,replica}.rs, core/{space,volume}.rs, core/engine/commit.rs, fsck. This item owns all of these files in its wave. Open reads the manifest only. Pages load on demand into a cache with a byte budget. Changed pages upload with the segments, before the manifest. Superseded pages follow the retired-object rule. Old manifests are refused with a clear message. Rerun the crash-at-every-PUT, GC and pin suites. Test: requests at open, and CPU and memory per commit, are equal at 1,000 and 5 million segments.
@@ -178,9 +180,13 @@ From 3.30: a commit has what `TableRoot::record` takes. Each entry of `added` is
 
 Deleting 1 TiB would otherwise upload hundreds of GB of manifests.
 
-object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, freed blocks as ranges. Each manifest lists only what its own commit retired. An object retired at generation R is deleted when all older manifests are gone and the delay and reader pins allow it, and manifest R is trimmed only after that; otherwise ten commits per second would grow the retired list without limit. At most 4,096 segments per deletion intent, stored by number. DeleteObjects with a few requests in parallel. When idle, merge waiting changes with at most one commit every 30 s. Test: 10,000 commits with a reader pin leave the manifest size flat.
+object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, freed blocks as ranges. Each manifest lists only what its own commit retired. An object retired at generation R is deleted when all older manifests are gone and the delay and reader pins allow it, and manifest R is trimmed only after that; otherwise ten commits per second would grow the retired list without limit. DeleteObjects with a few requests in parallel. When idle, merge waiting changes with at most one commit every 30 s. Test: 10,000 commits with a reader pin leave the manifest size flat.
 
 From 3.16: the retired list spills into pages of the table itself, so a manifest need not be kept until its own list is worked off. The merge puts a moved segment's old object on that list. Hold a deletion back while `TableRoot::load` is high. A busy volume needs no extra merges for changes on old pages: a quarter of each merge goes to the pages in turn. Until such a page is merged, a wrong release there is not found.
+
+From 3.17: there is no deletion intent any more. The collector works from the table of the last commit, deletes one object per request, 16 at a time, and at most 1,024 dead segments and 1,024 retired objects per pass, and the next commit drops the records. Left: requests with many keys, the two lists of freed blocks in the manifest, `merge_after` (30 s) as the pace of an idle volume, and trimming as part of the rule for retired objects. A volume needs 8 to 16 commits after its last change until nothing waits any more.
+
+Also from 3.17, for the deletion that is to be held back: one commit that frees a block in each of very many old segments is not bounded. Measured on the table alone with 5 million segments: with 30,000 such segments one merge writes 751 pages and needs 9 MB of memory; with 100,000 it is 29,263 pages (15 MB) and 316 MB; with 400,000 it is 73,042 pages (38 MB), 792 MB and 1.6 s of CPU, before any upload. So a commit should free blocks in at most about 30,000 segments (`LIST_HARD`). Deleting one very large fragmented file can exceed that until 5.11 splits it.
 
 ### 3.19 Change attribute that moves on every change; flags word in the inode (M)
 
@@ -194,6 +200,8 @@ From 3.5: a write that runs out of space leaves blocks beyond the file size. Del
 
 ### 3.20 Clean stop without the 30 s wait (S)
 
+*Merged.*
+
 Every later cluster test restarts nodes.
 
 server/{mod,conn}.rs, cluster.rs, binary. The connection loop also checks the stop flag. After the drain, close the gate, commit, then write the stopped heartbeat only if the commit succeeded. Test with a client that streams requests through SIGTERM.
@@ -203,6 +211,8 @@ server/{mod,conn}.rs, cluster.rs, binary. The connection loop also checks the st
 One cold read plus one waiting writer stops the whole volume.
 
 core/{store,btree}.rs, core/engine/files.rs, server/ops_read.rs. A cache miss returns 'need block N'; the caller drops the lock, fetches and retries. Table pages needed for a location are fetched the same way. Test: with a 2 s GET delay, others are delayed at most 300 ms.
+
+From 3.17: a read of a cached block takes the lock of the segment cache, which all volumes share, once, and a second time for about one in 16 table pages on its way (`RecentPages` in segment.rs). Measured with `SegmentDevice::read_block` on random blocks of 5,000 small segments, all cached, release build: about 1.5 million reads per second with one thread and 740,000 with 8 together, against 2.1 million and 920,000 with the list of all segments in memory. In volumes with more than some 10,000 segments the lowest page is often not among the recent ones, which costs one more use of the lock.
 
 ### 3.22 No store reads under the filesystem lock (2 of 2): changes (M)
 
@@ -231,6 +241,8 @@ From 3.13: the pauses of `sync_cycle` during an outage stay as they are; only th
 If a Linux host uses one connection, one wait for S3 stops the whole host, lease renewal included.
 
 server/{conn,commit_loop}.rs. Execution stays in order. The finished reply is queued with its commit ticket and the reader takes the next request. At most 64 waiting replies per connection. If the commit fails for good, send no reply and close the connection. From 3.13: `TxgCoord::wait_for` with no time is one look at a ticket, `Session::close` ends a request without a reply, and a waiting reply needs a `Hold` so that leases last. 3.3 checks whether nconnect would be a substitute.
+
+From 3.20: a connection that is ended by a stop (`ConnStats::drain`) must send its queued replies first, and it must still read `slot.stopping()` after the change and before the reply is queued.
 
 From wave 5: a RENEW behind several waiting writes on one connection waits for one commit each. It still counts if it comes after the end of the lease, unless a request of another client has removed the state meanwhile: one that needs its locks, a SETCLIENTID, or any from a client in the same of the 64 buckets. The same goes for requests that wait for the filesystem lock during a long commit of the snapshot scheduler or of a move that failed: they take no `Hold`. Test: 5 synced writes, then RENEW, commits of 9 s, a lease of 30 s, and a second client that sends SETCLIENTID and asks for the lock.
 
@@ -304,6 +316,8 @@ nfs/bin/*, mkfs, fsck, bench, core/superblock.rs, core/engine/{mod,commit}.rs. A
 
 ### 4.1 Correct errors for unknown operations (S)
 
+*Merged.*
+
 One unknown operation fails the whole request today.
 
 nfs/nfs4.rs, server/exec.rs. PS-06. READ of a symlink becomes an error.
@@ -318,9 +332,13 @@ nfs/state.rs. PS-15 with the review fix: a pending record beside the confirmed o
 
 ### 4.3 pynfs and pjdfstest baselines, image file against bucket (M)
 
+*Merged.*
+
 Size the gaps before the state rewrite.
 
-e2e only. Expected-failure lists with a reason and an owning item. Nightly.
+e2e only. Expected-failure lists with a reason and an owning item. Nightly. Described in [e2e/README.md](../e2e/README.md#conformance-runs).
+
+An item that repairs something removes its lines from the lists. The lines with `open` belong to no item yet, see [Unplanned work](plan.md#unplanned-work).
 
 ### 4.4 Open state (1 of 2): records and indexes (M)
 
@@ -328,17 +346,23 @@ Every OPEN scans all opens under one global lock today.
 
 nfs/state.rs split into state/{clients,opens,log}.rs. Uses the FileKey from 4.12. Map from state ID to record, per-file entries, conflict lock per file. Sequence number per owner. Raise the format number of the move blob and state log. PS-10.
 
+From wave 5: replaying an `OpenDowngrade` record does not raise the sequence number of the open's state ID, as the server does. A CLOSE that follows in the log then finds nothing, and the open stays. Affects `--state-wal` and a standby. Test: open, downgrade, close, replay; nothing is left.
+
 ### 4.5 Open state (2 of 2): order of checks and sequence step (M)
 
 A refused OPEN must not have changed the file.
 
 server/{ops_open,exec}.rs. Checks before truncate or create. The sequence step sits where the result is produced, also for errors raised by the namespace layer or a closed gate.
 
+From wave 5: an OPEN can also be refused late because its client expired meanwhile. By then it may have created or truncated the file.
+
 ### 4.6 Lock state (1 of 2): range table (M)
 
 An owner needs several ranges.
 
 New nfs/state/locks.rs with a per-byte model test. Indexed per file. PS-11.
+
+From wave 5: replaying an `Unlock` record removes a lock only if offset and length are the same as the lock's. The server removes the whole lock of that state ID, so after LOCK 0–10 and LOCKU of the whole file the lock is still there after a replay (`--state-wal`) and on a standby. Replay has to do the same range operation as `unlock()`. Test: that sequence, then replay.
 
 ### 4.7 Lock state (2 of 2): operations and reclaim (M)
 
@@ -351,6 +375,8 @@ nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and exis
 SQLite uses F_GETLK, and lock owners pile up otherwise.
 
 nfs/nfs4.rs, state/locks.rs, ns_exec.rs pass-through.
+
+From 4.1: `Op::decode_args` refuses both with `NFS4ERR_NOTSUPP`. `UNSUPPORTED` in p90_unknown_ops.rs and the list in [architecture.md](architecture.md) name them.
 
 ### 4.9 Reads and writes renew the lease (M)
 
@@ -409,6 +435,12 @@ object/namespace.rs, nfs/cluster.rs. After V2.2. The node that is asked for a fr
 Shows that the M4 targets hold together.
 
 nfs/tests/scale_cluster.rs, e2e. 50 simulated nodes with 1,000 volumes, all open. V6.1 repeats it with a million. In Colima: one node with 64 small volumes at a 4 GiB limit, then four nodes with 40 volumes at 1.5 GiB each.
+
+### 4.18 RENAME and OPEN must not destroy what they meet (S)
+
+Correctness. Three requests that the server must refuse, or carry out in part, lose data when a client does not check first. Found by 4.3.
+
+core/engine/dirs.rs, server/ops_open.rs. `do_rename` does not compare the types of the two names: a directory renamed over a file removes the file, and a file renamed over an empty directory removes the directory. RFC 7530 wants EXIST in both cases, and nothing changed. Check before the first change; the engine's other callers then have the check too. OPEN with UNCHECKED4 on a file that exists sets any size it is given and so cuts the file; only size 0 counts there, every other attribute is ignored. Tests: both renames live and after a commit, with the target still readable through its old handle; OPEN with sizes 0, below and above the present one. Then remove RNM12, RNM14 and OPEN2 from `pynfs-expected.txt`.
 
 ### V2.1 "Released" manifest on a clean close **F** (S)
 
@@ -477,6 +509,8 @@ Compaction needs several GB of memory at 1 TiB today and never merges segments.
 object/{volume,gc}.rs. Take live blocks from merged table pages; the index names the sparsest ones. Merge short and sparse segments into packs of up to 8 MiB. Budget in bytes that follows the garbage rate. Replaces the override table. The present check by tree walk goes away, so these replace it: the double-release error of 3.16; the replaced object is kept for its full delay; and in tests, nightly runs and the soak, the live map is compared with full reachability, snapshots and deferred frees included, before each round. Test: 40,000 one-file commits end in under 1,000 objects.
 
 From 3.16: compaction keeps segment numbers, so a volume that is overwritten at random for long ends with several times as many entries as it has full segments: about 7 per 2 MiB of live data by calculation, if all blocks are equally likely.
+
+From 3.17: the walk still runs for each round. A short segment, as each small commit makes one, keeps the `sparsest` value of its page low although nothing is gained by a copy, so each search reads that page again.
 
 ### 5.6 Separate segments for metadata and data (M)
 

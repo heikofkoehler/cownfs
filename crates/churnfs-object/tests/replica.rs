@@ -4,6 +4,7 @@
 //! reads; an expired pin does not hold GC back.
 
 mod common;
+mod table_common;
 
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +14,7 @@ use churnfs_object::{
     create_volume, open_replica, Bucket, GcPolicy, MemObjectStore, ObjectVolume, VolumeKeys,
 };
 use common::on_each_store;
+use table_common::Table;
 
 const SIZE: u64 = 1 << 20;
 const SEG: usize = 512 * 4096;
@@ -26,6 +28,11 @@ fn settle(fs: &mut Fs, sink: &ObjectVolume) {
         fs.commit().unwrap();
         sink.wait_gc();
     }
+}
+
+fn table(bucket: &dyn Bucket, root: &str, sink: &ObjectVolume) -> Table {
+    let keys = VolumeKeys::new(root, "v").unwrap();
+    Table::read(bucket, &keys, &sink.last_manifest())
 }
 
 /// The replica's served `Fs`, swappable like the server's.
@@ -78,9 +85,13 @@ fn pinned_reader_keeps_its_segments_on_each_store() {
         // The replica still reads the whole file: its segments stayed.
         // (A fresh replica Fs has no cache, so every read hits the store.)
         assert_eq!(rfs.lock().unwrap().read(ino, 0, data.len()).unwrap(), data);
-        let m = sink.last_manifest();
-        assert!(m.dead_segments.len() >= 3, "{:?}", m.dead_segments);
-        assert!(m.gc_intent.keys.is_empty());
+        let dead = table(bucket().as_ref(), root, &sink).dead();
+        assert!(dead.len() >= 3, "{dead:?}");
+        let keys = VolumeKeys::new(root, "v").unwrap();
+        for segno in dead {
+            let key = keys.segment(1, segno);
+            assert!(bucket().get(&key).unwrap().is_some(), "{key} deleted");
+        }
 
         // The replica moves on; the owner may delete now.
         let target = Arc::clone(&rfs);
@@ -91,11 +102,10 @@ fn pinned_reader_keeps_its_segments_on_each_store() {
         // As the next housekeeping pass does.
         sink.look_at_pins().unwrap();
         settle(&mut fs, &sink);
-        assert!(sink.last_manifest().dead_segments.is_empty());
+        assert_eq!(table(bucket().as_ref(), root, &sink).dead(), [0; 0]);
         assert_eq!(rfs.lock().unwrap().lookup(ROOT_INO, b"f").unwrap(), None);
-        let keys = VolumeKeys::new(root, "v").unwrap();
-        let a = churnfs_object::gc::audit_segments(bucket().as_ref(), &keys, &sink.last_manifest())
-            .unwrap();
+        let a = churnfs_object::gc::audit_segments(&bucket(), &keys, &sink.last_manifest());
+        let a = a.unwrap();
         assert!(a.missing.is_empty() && a.unreferenced.is_empty(), "{a:?}");
 
         // Dropping the replica removes its pin.
@@ -149,5 +159,5 @@ fn an_expired_pin_does_not_hold_gc() {
         .unwrap();
     fs.unlink(ROOT_INO, b"f").unwrap();
     settle(&mut fs, &sink);
-    assert!(sink.last_manifest().dead_segments.is_empty());
+    assert_eq!(table(store.as_ref(), "r", &sink).dead(), [0; 0]);
 }

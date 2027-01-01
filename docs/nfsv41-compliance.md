@@ -5,7 +5,7 @@ Scope: churnfs server's NFSv4.1 (RFC 5661) implementation
 Status: **Prototype — a real v4.1 client cannot use it. No further work is planned.**
 
 The server accepts only requests that say minor version 0. A request with minor
-version 1, which is what a v4.1 client sends, gets an error (`SERVERFAULT`)
+version 1, which is what a v4.1 client sends, gets `NFS4ERR_MINOR_VERS_MISMATCH`
 before any operation is looked at. The operations below are reachable only from
 our own test client, which sends them as v4.0 requests. So clients have to mount
 with `vers=4.0`. No kernel v4.1 client was tested.

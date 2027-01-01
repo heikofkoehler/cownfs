@@ -1,15 +1,18 @@
 //! churnfs-fsck: validate superblock slots, walk all four trees
 //! (checksums, key order, link resolvability), and reconcile every
-//! reachable block against the active bitmap area (exit 1 on any error).
+//! reachable block against the active bitmap area (exit 1 on any error, 2 on
+//! a wrong argument).
 //!
 //! Given `s3://bucket/[root/]volume`, checks an object volume instead:
-//! the newest manifest (or `--generation N`), its trees, and its
-//! per-segment live counts. It takes no ownership and writes nothing.
+//! the newest manifest (or `--generation N`), its trees, and its table of
+//! live blocks. It takes no ownership and writes nothing. Exit 3 means that
+//! the volume changed too fast to be checked.
 //! `--orphans` prints the objects that this manifest does not name.
 //! `--delete-orphans` deletes those that no commit can ever name (see
 //! `churnfs_object::gc::delete_orphans`); the volume may be in use.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use churnfs_core::block::FileDevice;
@@ -158,17 +161,22 @@ fn main() {
 }
 
 fn print_trees(rep: &churnfs_core::engine::CheckReport) {
-    println!(
+    trees(rep).iter().for_each(|line| println!("{line}"));
+}
+
+fn trees(rep: &churnfs_core::engine::CheckReport) -> Vec<String> {
+    let mut out = vec![format!(
         "trees OK: meta_blocks={} data_blocks={} allocated_blocks={}",
         rep.meta_blocks, rep.data_blocks, rep.allocated_blocks,
-    );
+    )];
     if let Some(ino) = rep.foreign_inodes.first() {
-        println!(
+        out.push(format!(
             "WARNING: {} inodes (the first is {ino}) have flags this version does not know; \
              a newer version made them, and this one cannot write here",
             rep.foreign_inodes.len()
-        );
+        ));
     }
+    out
 }
 
 /// What to do with objects that the manifest does not name.
@@ -178,6 +186,13 @@ enum Orphans {
     Print,
     Delete,
 }
+
+/// How often a check starts over with a newer generation. It sets no pin, so
+/// GC may delete what the one it reads needs.
+const STARTS_OVER: usize = 3;
+
+/// The exit code if the volume changed during every attempt.
+const OVERTAKEN: i32 = 3;
 
 /// Check an object volume; returns the exit code.
 fn check_volume(uri: &str, generation: Option<u64>, orphans: Orphans, delay: Duration) -> i32 {
@@ -195,76 +210,46 @@ fn check_volume(uri: &str, generation: Option<u64>, orphans: Orphans, delay: Dur
             return 1;
         }
     };
-    let (fs, m) = match churnfs_object::open_volume_read_only(
-        bucket.clone(),
-        &parsed.root,
-        &parsed.volume,
-        generation,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            println!("OPEN FAILED: {e}");
-            return 1;
-        }
-    };
-    println!(
-        "manifest: generation={} epoch={} owner={} uuid={} next_block={} blocks_in_use={} logical_size={} segments_live={}",
-        m.generation,
-        m.epoch,
-        m.owner,
-        hex_uuid(&m.uuid),
-        m.next_block,
-        m.blocks_in_use,
-        m.logical_size_blocks,
-        m.seg_live.len(),
-    );
-    println!(
-        "gc: dead_segments={} deletion_list={}",
-        m.dead_segments.len(),
-        m.gc_intent.keys.len(),
-    );
+    check_in_bucket(bucket, &parsed, generation, orphans, delay)
+}
+
+fn check_in_bucket(
+    bucket: Arc<dyn churnfs_object::Bucket>,
+    parsed: &churnfs_object::VolumeUri,
+    generation: Option<u64>,
+    orphans: Orphans,
+    delay: Duration,
+) -> i32 {
     let keys = churnfs_object::VolumeKeys::new(&parsed.root, &parsed.volume).expect("parsed");
-    let mut healthy = true;
-    // The log: retained generations are contiguous, each names its own
-    // generation, epochs never decrease (one manifest per generation is
-    // what conditional create guarantees; this checks what it left).
-    match check_log(&bucket, &keys) {
-        Ok(line) => println!("{line}"),
-        Err(e) => {
-            println!("MANIFEST LOG BROKEN: {e}");
-            healthy = false;
+    let log = churnfs_object::ManifestLog::in_bucket(bucket.clone(), &keys);
+    let mut healthy = false;
+    for turn in 0..=STARTS_OVER {
+        let mut out = Vec::new();
+        let checked = check_generation(&bucket, parsed, &keys, generation, orphans, &mut out);
+        healthy = checked.is_ok();
+        let overtaken = || match checked {
+            Ok(()) | Err(None) => false,
+            Err(Some(gen)) => log
+                .head(gen)
+                .is_ok_and(|h| h.is_some_and(|h| h.generation > gen)),
+        };
+        let overtaken = generation.is_none() && overtaken();
+        if overtaken && turn < STARTS_OVER {
+            eprintln!("the volume has a newer generation: starting over");
+            continue;
         }
-    }
-    match churnfs_object::gc::audit_segments(bucket.as_ref(), &keys, &m) {
-        Ok(a) => {
+        out.iter().for_each(|line| println!("{line}"));
+        if overtaken {
             println!(
-                "segments: objects={} live={} pending_gc={} unreferenced={}",
-                a.objects,
-                a.live,
-                a.pending,
-                a.unreferenced.len(),
+                "NOT CHECKED: the volume changed during every attempt, so this says nothing \
+                 about damage; try again when it is less busy"
             );
-            if orphans == Orphans::Print {
-                for key in &a.unreferenced {
-                    println!("unreferenced: {key}");
-                }
+            if orphans == Orphans::Delete {
+                println!("NOTHING DELETED");
             }
-            if !a.missing.is_empty() {
-                println!("MISSING SEGMENTS: {:?}", a.missing);
-                healthy = false;
-            }
+            return OVERTAKEN;
         }
-        Err(e) => {
-            println!("SEGMENT LISTING FAILED: {e}");
-            healthy = false;
-        }
-    }
-    match fs.check() {
-        Ok(rep) => print_trees(&rep),
-        Err(e) => {
-            println!("CHECK FAILED: {e}");
-            healthy = false;
-        }
+        break;
     }
     if orphans == Orphans::Delete {
         // Whatever is wrong with a damaged volume, its objects may still
@@ -273,9 +258,8 @@ fn check_volume(uri: &str, generation: Option<u64>, orphans: Orphans, delay: Dur
             println!("NOTHING DELETED: the volume is damaged");
             return 1;
         }
-        let log = churnfs_object::ManifestLog::in_bucket(bucket.clone(), &keys);
         let report = |key: &str| println!("deleting {key}");
-        match churnfs_object::gc::delete_orphans(bucket.as_ref(), &log, &keys, delay, report) {
+        match churnfs_object::gc::delete_orphans(&bucket, &log, &keys, delay, report) {
             Ok(n) => println!("deleted {n} orphans"),
             Err(e) => {
                 println!("DELETING ORPHANS FAILED: {e}");
@@ -286,9 +270,102 @@ fn check_volume(uri: &str, generation: Option<u64>, orphans: Orphans, delay: Dur
     i32::from(!healthy)
 }
 
+/// Check one generation of a volume. `out` gets the report. An error names
+/// the generation, if it could be read.
+fn check_generation(
+    bucket: &Arc<dyn churnfs_object::Bucket>,
+    parsed: &churnfs_object::VolumeUri,
+    keys: &churnfs_object::VolumeKeys,
+    generation: Option<u64>,
+    orphans: Orphans,
+    out: &mut Vec<String>,
+) -> Result<(), Option<u64>> {
+    let (fs, m) = match churnfs_object::open_volume_read_only(
+        bucket.clone(),
+        &parsed.root,
+        &parsed.volume,
+        generation,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            out.push(format!("OPEN FAILED: {e}"));
+            return Err(None);
+        }
+    };
+    let sums = m.table.segment_sums();
+    out.push(format!(
+        "manifest: generation={} epoch={} owner={} uuid={} next_block={} blocks_in_use={} logical_size={} segments_live={}",
+        m.generation,
+        m.epoch,
+        m.owner,
+        hex_uuid(&m.uuid),
+        m.next_block,
+        m.blocks_in_use,
+        m.logical_size_blocks,
+        m.table.segments(),
+    ));
+    out.push(format!(
+        "gc: dead_segments={} deletion_list={}",
+        sums.dead,
+        m.table.retired_len(),
+    ));
+    let mut healthy = true;
+    // The log: retained generations are contiguous, each names its own
+    // generation, epochs never decrease (one manifest per generation is
+    // what conditional create guarantees; this checks what it left).
+    match check_log(bucket, keys) {
+        Ok(line) => out.push(line),
+        Err(e) => {
+            out.push(format!("MANIFEST LOG BROKEN: {e}"));
+            healthy = false;
+        }
+    }
+    match churnfs_object::gc::audit_segments(bucket, keys, &m) {
+        Ok(a) => {
+            out.push(format!(
+                "segments: objects={} live={} pending_gc={} unreferenced={}",
+                a.objects,
+                a.live,
+                a.pending,
+                a.unreferenced.len(),
+            ));
+            out.push(format!(
+                "table: pages={} waiting={} retired={}",
+                a.pages,
+                m.table.load(),
+                m.table.retired_len(),
+            ));
+            if orphans == Orphans::Print {
+                let named = a.unreferenced.iter();
+                out.extend(named.map(|key| format!("unreferenced: {key}")));
+            }
+            if !a.missing.is_empty() {
+                out.push(format!("MISSING SEGMENTS: {:?}", a.missing));
+                healthy = false;
+            }
+        }
+        Err(e) => {
+            out.push(format!("SEGMENT CHECK FAILED: {e}"));
+            healthy = false;
+        }
+    }
+    match fs.check() {
+        Ok(rep) => out.extend(trees(&rep)),
+        Err(e) => {
+            out.push(format!("CHECK FAILED: {e}"));
+            healthy = false;
+        }
+    }
+    if healthy {
+        Ok(())
+    } else {
+        Err(Some(m.generation))
+    }
+}
+
 /// Walk the retained manifests of a volume.
 fn check_log(
-    bucket: &std::sync::Arc<dyn churnfs_object::Bucket>,
+    bucket: &Arc<dyn churnfs_object::Bucket>,
     keys: &churnfs_object::VolumeKeys,
 ) -> Result<String, String> {
     let log = churnfs_object::ManifestLog::in_bucket(bucket.clone(), keys);
@@ -320,4 +397,76 @@ fn check_log(
     Ok(format!(
         "log: generations={first}..{last} epochs_up_to={epoch} takeovers_retained={takeovers} OK"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::sync::Mutex;
+
+    use churnfs_core::engine::{Fs, ROOT_INO};
+    use churnfs_object::{create_volume, Bucket, CreateError, MemObjectStore, VolumeUri};
+
+    /// The store of a volume whose owner commits whenever somebody lists the
+    /// segments. The first `failures` of these listings fail.
+    struct Busy {
+        store: Arc<MemObjectStore>,
+        owner: Mutex<Option<Fs>>,
+        failures: Mutex<usize>,
+    }
+
+    impl Bucket for Busy {
+        fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+            self.store.put_create(key, data)
+        }
+        fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+            self.store.get(key)
+        }
+        fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+            self.store.get_range(key, start, len)
+        }
+        fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
+            if dir.contains("/seg") {
+                if let Some(fs) = &mut *self.owner.lock().unwrap() {
+                    let name = self.store.object_keys().len().to_string();
+                    fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
+                    fs.commit().unwrap();
+                }
+                let mut left = self.failures.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    return Err(io::Error::other("injected"));
+                }
+            }
+            self.store.list_after(dir, after)
+        }
+        fn delete(&self, key: &str) -> io::Result<()> {
+            self.store.delete(key)
+        }
+        fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+            self.store.put(key, data)
+        }
+    }
+
+    fn check(busy: bool, failures: usize, orphans: Orphans) -> i32 {
+        let store = Arc::new(MemObjectStore::new());
+        let (fs, _sink) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
+        let bucket = Arc::new(Busy {
+            store,
+            owner: Mutex::new(busy.then_some(fs)),
+            failures: Mutex::new(failures),
+        });
+        let uri = VolumeUri::parse("s3://b/r/v").unwrap();
+        check_in_bucket(bucket, &uri, None, orphans, Duration::ZERO)
+    }
+
+    #[test]
+    fn a_busy_volume_is_not_called_damaged() {
+        assert_eq!(check(false, 0, Orphans::Count), 0);
+        assert_eq!(check(false, 1, Orphans::Count), 1, "nobody overtook it");
+        assert_eq!(check(true, STARTS_OVER, Orphans::Count), 0);
+        assert_eq!(check(true, STARTS_OVER + 1, Orphans::Count), OVERTAKEN);
+        assert_eq!(check(true, STARTS_OVER + 1, Orphans::Delete), OVERTAKEN);
+    }
 }

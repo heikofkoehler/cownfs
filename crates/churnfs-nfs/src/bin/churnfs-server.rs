@@ -213,7 +213,8 @@ fn main() {
         })
         .collect();
     // --gc-delay-secs <s>: object volumes only; GC delays (default 60s
-    // for segments, 600s for manifests). For tests.
+    // for segments, 600s for manifests) and the time until changes move
+    // to the pages of the segment table (default 30s). For tests.
     let gc_delay_arg = args
         .iter()
         .position(|a| a == "--gc-delay-secs")
@@ -795,10 +796,16 @@ fn main() {
     }
     // Stopped serving and committed: takers need not wait for us.
     if let Some((_, lease)) = owned {
-        match lease.stop() {
-            Ok(()) => eprintln!("heartbeat: stopped"),
-            Err(e) => eprintln!("heartbeat: final beat failed: {e}"),
-        }
+        last_beat(&lease);
+    }
+}
+
+/// Tell other nodes that this one has stopped, so that they need not wait.
+/// Only after a last commit that succeeded.
+fn last_beat(lease: &churnfs_object::NodeLease) {
+    match lease.stop() {
+        Ok(()) => eprintln!("heartbeat: stopped"),
+        Err(e) => eprintln!("heartbeat: final beat failed: {e}"),
     }
 }
 
@@ -876,6 +883,7 @@ fn open_object_volume(
                     settle_delay: d,
                     orphan_scan_interval: d,
                     manifest_min_age: d,
+                    merge_after: d,
                     ..churnfs_object::GcPolicy::default()
                 });
                 eprintln!("gc delay {secs}s");
@@ -1126,6 +1134,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
             settle_delay: d,
             orphan_scan_interval: d,
             manifest_min_age: d,
+            merge_after: d,
             ..churnfs_object::GcPolicy::default()
         }
     });
@@ -1230,7 +1239,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         eprintln!("server error: {e:?}");
         std::process::exit(1);
     }
-    let _ = agent.lease().stop();
+    last_beat(agent.lease());
     std::process::exit(0);
 }
 

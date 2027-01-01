@@ -95,9 +95,9 @@ The manifest replaces the dual superblock slots and the lease block. Each one
 holds all there is to know about the volume, so only the newest is needed to open
 it. Its sections are listed in [storage-layout.md](storage-layout.md#the-manifest).
 
-The lists per segment make the manifest grow with the volume. A table in pages is to
-replace them ([volume-scale-design.md](volume-scale-design.md), section 7). Its
-module, `segtable.rs`, exists but is not used yet.
+What is known of each segment is not in the manifest, or it would grow with the
+volume. It is in a [table of pages](storage-layout.md#the-segment-table), of which the
+manifest has the root.
 
 Finding the head: LIST `manifest/` starting after the last known
 generation. S3 listing is strongly consistent. An owner does not list any more
@@ -158,8 +158,9 @@ The only hazard is GC deleting an object a reader still needs.
   generation where it died; and a minimum delay has passed. The
   existing two-generation deferred-free window (R3) carries over. The
   values are in [garbage-collection.md](garbage-collection.md#7-object-volumes).
-- **Crash safety**: the owner records the deletion list in a manifest
-  before deleting, then deletes; a restart resumes the list.
+- **Crash safety**: the owner deletes only what a committed segment table has as
+  dead or replaced, and takes it out of the table after that. So a restart, or
+  another owner, finds the same objects again; a second delete does no harm.
 - **Replaced owners**: a delete is not protected by a conditional
   write, so a replaced owner might still be deleting. That is safe:
   block numbers are never reused, so anything dead in a committed
@@ -185,7 +186,7 @@ Instead, block numbers stay stable. The owner rewrites the segment as
 a smaller sparse object (a header listing which block offsets are
 present, then only the live blocks) under a new key, which is never used
 again, and records
-`segno → new key` in the manifest's override table. Tree pointers and
+the new key of the segment in the segment table. Tree pointers and
 snapshots are untouched. The old object is deleted through the normal
 GC rule.
 
@@ -260,8 +261,8 @@ What survives:
 - **Crash during commit.** Segments were uploaded but the manifest was
   not created: the commit never happened. The segments are orphans
   under the old epoch and the new owner's GC deletes them.
-- **Crash during GC.** The deletion list is in a manifest, so the new
-  owner resumes it.
+- **Crash during GC.** What may be deleted is in the committed segment table, so
+  the new owner goes on.
 
 ### The owner is slow or partitioned, not dead
 
@@ -492,8 +493,8 @@ or removes.
 The `users` mode of the e2e suite runs the same operations on ext4 and on
 churnfs through a kernel client, on an image file and on object volumes, and
 compares the results. The test `p87_change_attr.rs` checks the change
-attribute. A complete POSIX test suite such as pjdfstest is planned (item 4.3
-of the [plan](plan-items.md)).
+attribute. pjdfstest and pynfs run nightly
+([e2e/README.md](../e2e/README.md#conformance-runs)).
 
 ## Where metadata lives
 

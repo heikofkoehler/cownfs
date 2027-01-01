@@ -3,19 +3,17 @@
 //!
 //! Three kinds of garbage:
 //!
-//! - **Dead segments**: no live block in a committed manifest. Block
-//!   numbers are never reused, so a segment that is dead in generation
-//!   `d` stays dead in every later one; only readers of generations
-//!   before `d` may still need it. The owner records it in the
-//!   manifest's `dead_segments` with `d` and the time, and once
-//!   [`GcPolicy::min_generations`] generations and
-//!   [`GcPolicy::min_delay`] have passed, moves its key into the
-//!   manifest's `gc_intent`. After that manifest commits, the keys are
-//!   deleted; a key leaves the intent only in a commit after its delete
-//!   succeeded, so a restarted owner (or a new one) resumes the list.
-//! - **Orphans**: segments and compacted copies uploaded but never
-//!   committed (a crash between upload and manifest, or a replaced owner
-//!   still uploading). See below.
+//! - **Dead segments and retired objects**: what a committed generation
+//!   needed and later ones do not. The segment table
+//!   ([`crate::segtable`]) records them with the first generation `d` that
+//!   does not need them, and the time: a segment without live blocks is
+//!   dead, and a replaced page of the table or the old object of a segment
+//!   that moved is retired. Block numbers and names are never reused, so
+//!   what is dead or retired stays that way, and only readers of
+//!   generations before `d` may still need it. See "Deleting" below.
+//! - **Orphans**: segments, compacted copies and table pages uploaded but
+//!   never committed (a crash between upload and manifest, or a replaced
+//!   owner still uploading). See below.
 //! - **Old manifests**: generations more than [`GcPolicy::keep_manifests`]
 //!   behind the head and older than [`GcPolicy::manifest_min_age`] are
 //!   trimmed, lowest first. A stalled owner that resumes after its next
@@ -27,9 +25,23 @@
 //!   if the last one was that long ago: the newest manifest is never
 //!   trimmed.
 //!
-//! Pins (step 2b, [`crate::pins`]): a segment that died in generation
-//! `d` is kept while a live pin names a generation below `d`, and no
-//! manifest at or above the lowest pin is trimmed.
+//! # Deleting
+//!
+//! Only the owner deletes, in the background, and only what the table of its
+//! last *committed* generation has as dead or retired: no list of keys is
+//! needed for a restarted or a new owner to go on. An object may go once
+//!
+//! - [`GcPolicy::min_generations`] generations exist from `d` on,
+//! - no live pin ([`crate::pins`]) and no running compaction is at a
+//!   generation below `d`. The pins are read right before the deletes,
+//! - `d` is [`GcPolicy::min_delay`] ago, by the time in the record and by
+//!   the monotonic clock of this owner, which starts when it takes the
+//!   volume over. So a wrong wall clock cannot shorten the delay.
+//!
+//! The next commit after that takes what is deleted out of the table. If it
+//! never comes, the next owner deletes once more, which does no harm.
+//!
+//! No manifest at or above the lowest pin is trimmed.
 //!
 //! # Orphans
 //!
@@ -39,12 +51,19 @@
 //! readers open committed manifests only. The manifest lists the earlier
 //! epochs that may have left something (`old_epochs`), each with its last
 //! committed segment boundary and the generation from which on its copies
-//! are not accounted for, so that a search lists only that part.
+//! are not accounted for, so that a search lists only that part. For table
+//! pages it is what comes after the last committed generation.
+//!
+//! What is found is compared with the table of the head. Segments and pages
+//! are deleted at once. A copy is retired instead: it may have been committed
+//! and replaced since, and then a pinned reader can still need it. Retired
+//! twice is harmless.
 //!
 //! Each epoch is searched twice, counted from its end: once after
 //! [`GcPolicy::min_delay`], and once after [`GcPolicy::settle_delay`] for
 //! uploads that were still under way. The next commit notes the first search
-//! and drops the epoch after the second one. The list goes from owner to
+//! and drops the epoch after the second one. If an owner ends before that
+//! commit, the next one repeats the search. The list goes from owner to
 //! owner with the time each epoch ended, so the searches get done also if no
 //! owner stays that long. It holds at most
 //! [`crate::manifest::MAX_OLD_EPOCHS`] epochs. What is left of an epoch
@@ -52,21 +71,24 @@
 //! slept, only costs space; `churnfs-fsck --delete-orphans` finds it
 //! ([`delete_orphans`]).
 //!
-//! An owner deletes copies of its *own* epoch only through the deletion
-//! list of a commit that does not name them. Names are never used twice, so
-//! no later commit can name them either.
+//! An owner deletes copies of its *own* epoch only after a commit that
+//! retired them. Names are never used twice, so no later commit can name
+//! them.
 //!
 //! # Cost at rest
 //!
 //! A housekeeping pass sends requests only if there is something to do: no
 //! object is listed because it exists.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::keys::VolumeKeys;
-use crate::manifest::{DeadSegment, GcIntent, Manifest, ManifestLog};
+use crate::manifest::{Manifest, ManifestLog};
+use crate::segment::{is_missing_page, SegmentDevice};
+use crate::segtable::{Entry, Named, PageSource, TableError};
 use crate::Bucket;
 
 /// When garbage may be deleted.
@@ -95,10 +117,14 @@ pub struct GcPolicy {
     /// (0 turns compaction off).
     pub compact_live_percent: u32,
     /// Blocks that a compaction must save at least. A copy costs an upload,
-    /// a delete, a commit and an entry in every later manifest.
+    /// a delete and a commit.
     pub compact_min_saving: u32,
     /// Segments compacted per round.
     pub compact_batch: usize,
+    /// Changes of the segment table wait at most about this long for a page,
+    /// also if they are few and the volume is idle. Only then is a segment
+    /// dead.
+    pub merge_after: Duration,
 }
 
 impl Default for GcPolicy {
@@ -114,6 +140,7 @@ impl Default for GcPolicy {
             compact_live_percent: 25,
             compact_min_saving: 64,
             compact_batch: 8,
+            merge_after: Duration::from_secs(30),
         }
     }
 }
@@ -133,6 +160,7 @@ impl GcPolicy {
             compact_live_percent: 0,
             compact_min_saving: 1,
             compact_batch: 64,
+            merge_after: Duration::ZERO,
         }
     }
 }
@@ -147,7 +175,7 @@ pub(crate) enum Step {
     /// Reading the reader pins.
     Pins,
     Compact,
-    /// Deleting one object of the deletion list.
+    /// Deleting dead segments and retired objects.
     Delete,
 }
 
@@ -161,107 +189,18 @@ pub(crate) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Fill in `next`'s GC bookkeeping, given the manifest it follows.
-///
-/// - Segments that died since `prev` join `dead_segments`.
-/// - `gc_intent` keeps the keys of `prev`'s intent whose delete has not
-///   been confirmed (`deleted`), plus the dead segments that became
-///   deletable, which leave `dead_segments`. `min_pin` is the lowest
-///   generation a live reader holds.
-pub fn plan_commit(
-    prev: &Manifest,
-    next: &mut Manifest,
-    keys: &VolumeKeys,
-    policy: &GcPolicy,
-    now_secs: u64,
-    deleted: &HashSet<String>,
-    min_pin: Option<u64>,
-) {
-    let sb = next.segment_blocks as u64;
-    let live: HashSet<u64> = next.seg_live.iter().map(|&(s, _)| s).collect();
-    let mut dead: Vec<DeadSegment> = prev
-        .dead_segments
-        .iter()
-        .copied()
-        .filter(|d| !live.contains(&d.segno))
-        .collect();
-    let known: HashSet<u64> = dead.iter().map(|d| d.segno).collect();
-    // Segments that could have died: live in prev, or written since.
-    let written_since = prev.next_block / sb..next.next_block.div_ceil(sb);
-    let candidates: BTreeSet<u64> = prev
-        .seg_live
-        .iter()
-        .map(|&(s, _)| s)
-        .chain(written_since)
-        .collect();
-    for segno in candidates {
-        if !live.contains(&segno) && !known.contains(&segno) {
-            dead.push(DeadSegment {
-                segno,
-                died_gen: next.generation,
-                died_secs: now_secs,
-            });
-        }
-    }
-    dead.sort_unstable_by_key(|d| d.segno);
+/// Objects deleted per pass, of dead segments and of retired objects each,
+/// and entries that a pass of the compaction looks at.
+pub(crate) const PER_PASS: usize = 1024;
 
-    let mut intent: Vec<String> = prev
-        .gc_intent
-        .keys
-        .iter()
-        .filter(|k| !deleted.contains(*k))
-        .cloned()
-        .collect();
-    let mut decided_gen = prev.gc_intent.decided_gen;
-    let min_delay = policy.min_delay.as_secs();
-    let ripe = |gen: u64, secs: u64| {
-        gen + policy.min_generations.max(2) <= next.generation
-            && now_secs.saturating_sub(secs) >= min_delay
-            && min_pin.is_none_or(|p| p >= gen)
-    };
-    let mut gone_overrides = HashSet::new();
-    dead.retain(|d| {
-        let ripe = ripe(d.died_gen, d.died_secs);
-        if ripe {
-            if let Some(key) = next.segment_key(keys, d.segno) {
-                intent.push(key);
-                decided_gen = next.generation;
-            }
-            gone_overrides.insert(d.segno);
-        }
-        !ripe
-    });
-    next.dead_segments = dead;
-    next.overrides
-        .retain(|o| !gone_overrides.contains(&o.segno));
-    next.compacted.retain(|c| !gone_overrides.contains(&c.0));
-    let retired = std::mem::take(&mut next.retired);
-    for r in retired {
-        if ripe(r.retired_gen, r.retired_secs) {
-            intent.push(r.key);
-            decided_gen = next.generation;
-        } else {
-            next.retired.push(r);
-        }
-    }
-    next.gc_intent = if intent.is_empty() {
-        GcIntent::default()
-    } else {
-        GcIntent {
-            decided_gen,
-            keys: intent,
-        }
-    };
-}
+/// Deletes under way at once in a pass.
+pub(crate) const DELETE_CONCURRENCY: usize = 16;
 
-/// A segment that may be worth compacting.
+/// A segment that is worth compacting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidate {
     pub segno: u64,
-    pub live: u32,
-    /// Is it known how many blocks its object holds? If not, it counted as
-    /// full: ask, then decide with [`GcPolicy::gains`].
-    pub sure: bool,
+    pub entry: Entry,
 }
 
 impl GcPolicy {
@@ -271,114 +210,36 @@ impl GcPolicy {
         live as u64 * 100 <= held as u64 * self.compact_live_percent as u64
             && held.saturating_sub(live) >= self.compact_min_saving
     }
+
+    /// Generations below which something must have become garbage to be
+    /// deleted while `head` is the newest one, if nobody pins it.
+    pub(crate) fn garbage_before(&self, head: u64) -> u64 {
+        (head + 1).saturating_sub(self.min_generations.max(2))
+    }
 }
 
-/// Segments of `m` that may be worth compacting: sealed, with live blocks,
-/// few enough of them live. Sparsest first. `sizes` is how many blocks the
-/// objects hold that the owner has asked for.
+/// Segments of `m` from number `from` on that are worth compacting, sparsest
+/// first, and the number to go on with if there are more to look at. Reads
+/// only pages of the table that have sparse segments.
 pub fn compaction_candidates(
     m: &Manifest,
+    src: &dyn PageSource,
     policy: &GcPolicy,
-    sizes: &HashMap<u64, u32>,
-) -> Vec<Candidate> {
+    from: u64,
+) -> Result<(Vec<Candidate>, Option<u64>), TableError> {
     if policy.compact_live_percent == 0 {
-        return Vec::new();
+        return Ok((Vec::new(), None));
     }
-    let sealed = m.next_block / m.segment_blocks as u64;
-    let mut c: Vec<Candidate> = m
-        .seg_live
-        .iter()
-        .filter_map(|&(segno, live)| {
-            let held = match m.compacted.binary_search_by_key(&segno, |c| c.0) {
-                Ok(i) => Some(m.compacted[i].1),
-                Err(_) => sizes.get(&segno).copied(),
-            };
-            let gains = policy.gains(live, held.unwrap_or(m.segment_blocks));
-            (segno < sealed && gains).then_some(Candidate {
-                segno,
-                live,
-                sure: held.is_some(),
-            })
-        })
+    let most = m.segment_blocks as u64 * policy.compact_live_percent.min(100) as u64 / 100;
+    let found = m.table.next_sparse(src, from, most as u16, PER_PASS)?;
+    let more = (found.len() == PER_PASS).then(|| found[PER_PASS - 1].0 + 1);
+    let live = |e: &Entry| e.live.count() as u32;
+    let mut c: Vec<Candidate> = (found.into_iter())
+        .filter(|(_, e)| policy.gains(live(e), e.held as u32))
+        .map(|(segno, entry)| Candidate { segno, entry })
         .collect();
-    c.sort_by_key(|c| (c.live, c.segno));
-    c
-}
-
-/// Does an idle volume need a commit to make GC progress? `min_pin` as
-/// last seen: a segment a reader holds waits for the pin to move.
-pub fn has_ripe_work(
-    last: &Manifest,
-    policy: &GcPolicy,
-    now_secs: u64,
-    deleted: &HashSet<String>,
-    min_pin: Option<u64>,
-) -> bool {
-    let min_delay = policy.min_delay.as_secs();
-    let due = |gen: u64, secs: u64| {
-        now_secs.saturating_sub(secs) >= min_delay && min_pin.is_none_or(|p| p >= gen)
-    };
-    last.dead_segments
-        .iter()
-        .any(|d| due(d.died_gen, d.died_secs))
-        || last
-            .retired
-            .iter()
-            .any(|r| due(r.retired_gen, r.retired_secs))
-        || last.gc_intent.keys.iter().any(|k| deleted.contains(k))
-}
-
-/// The keys in `listing` that owners before `m`'s abandoned, `m` being the
-/// newest manifest and its owner the caller: segments of older epochs at
-/// numbers the epoch map gives to another epoch, and compacted copies of
-/// older epochs, unless `m` names them as an override, retired or to be
-/// deleted. Keys of the owner's epoch and of newer ones are never among
-/// them, nor is any key with an unknown form.
-pub fn orphans<'a>(
-    m: &'a Manifest,
-    keys: &'a VolumeKeys,
-    listing: &'a [String],
-) -> impl Iterator<Item = &'a String> + 'a {
-    let named = named_keys(m);
-    listing.iter().filter(move |k| {
-        if named.contains(k.as_str()) {
-            return false;
-        }
-        if let Some(c) = keys.parse_copy(k) {
-            return c.epoch < m.epoch;
-        }
-        let Some((epoch, segno)) = keys.parse_segment(k) else {
-            return false;
-        };
-        epoch < m.epoch && m.epoch_of_segment(segno) != Some(epoch)
-    })
-}
-
-/// The keys that `m` holds as such.
-fn named_keys(m: &Manifest) -> HashSet<&str> {
-    let overrides = m.overrides.iter().map(|o| &o.key);
-    let retired = m.retired.iter().map(|r| &r.key);
-    overrides
-        .chain(retired)
-        .chain(&m.gc_intent.keys)
-        .map(String::as_str)
-        .collect()
-}
-
-/// Those of `candidates` that `m` does not name in any way: not as a live
-/// or a dead segment, a compacted copy, a replaced object or one to be
-/// deleted.
-pub fn unnamed(m: &Manifest, keys: &VolumeKeys, mut candidates: Vec<String>) -> Vec<String> {
-    let named = named_keys(m);
-    candidates.retain(|k| {
-        let segment = keys.parse_segment(k).is_some_and(|(_, segno)| {
-            let live = m.seg_live.binary_search_by_key(&segno, |l| l.0).is_ok();
-            let dead = m.dead_segments.binary_search_by_key(&segno, |d| d.segno);
-            (live || dead.is_ok()) && m.segment_key(keys, segno).as_ref() == Some(k)
-        });
-        !segment && !named.contains(k.as_str())
-    });
-    candidates
+    c.sort_by_key(|c| (c.entry.live.count(), c.segno));
+    Ok((c, more))
 }
 
 /// A number in 0..1 that differs between volumes and from one `turn` to the
@@ -413,55 +274,65 @@ pub fn trim_bound(
     by_count.min(by_age).min(min_pin.unwrap_or(u64::MAX))
 }
 
-/// The bucket's segment objects against a manifest (fsck, tests).
+/// The objects in the bucket against a manifest (fsck, tests).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SegmentAudit {
     /// Segments and compacted copies in the bucket.
     pub objects: usize,
-    /// Segments with live blocks.
+    /// Pages of the segment table in the bucket.
+    pub pages: usize,
+    /// Segments that are not dead.
     pub live: usize,
-    /// Live segments whose object is missing: data loss.
+    /// Those of them whose object is missing: data loss.
     pub missing: Vec<u64>,
-    /// Objects waiting for GC (dead segments and the deletion list).
+    /// Objects waiting for GC: dead segments, and retired or replaced
+    /// objects.
     pub pending: usize,
-    /// Objects the manifest does not account for: orphans, or segments
-    /// the owner uploaded after this manifest.
+    /// Objects the manifest does not account for: orphans, or what the
+    /// owner uploaded after this manifest.
     pub unreferenced: Vec<String>,
 }
 
-/// Every segment and compacted copy of the volume.
+/// Every segment, compacted copy and table page of the volume.
 fn list_objects(bucket: &dyn Bucket, keys: &VolumeKeys) -> io::Result<Vec<String>> {
     let mut all = bucket.list_after(&keys.seg_root(), None)?;
     all.extend(bucket.list_after(&keys.copy_root(), None)?);
+    all.extend(bucket.list_after(&keys.page_root(), None)?);
     Ok(all)
 }
 
 /// Delete what earlier owners left behind and the searches after a takeover
-/// did not find. Lists all objects of the volume, so only on demand (fsck).
-/// The volume may be in use.
+/// did not find. Lists all objects of the volume and reads its whole table,
+/// so only on demand (fsck). The volume may be in use.
 ///
 /// Deletes a key only if
-/// - it is a segment or copy of an epoch below the newest manifest's: no
-///   commit of that epoch can follow, and later commits name an object of
-///   an older epoch only if the one before did,
+/// - it is a segment, a copy or a table page of an epoch below the newest
+///   manifest's: no commit of that epoch can follow, and later commits name
+///   an object of an older epoch only if the one before did,
 /// - no retained manifest names it, so no reader can need it,
 /// - it was there `delay` ago already.
 ///
+/// If a page of the newest table cannot be read, nothing is deleted. One
+/// that is missing in an older table was collected: then no reader needs
+/// that generation any more.
+///
 /// `report` is called before each delete. Returns how many were deleted.
 pub fn delete_orphans(
-    bucket: &dyn Bucket,
+    bucket: &Arc<dyn Bucket>,
     log: &ManifestLog,
     keys: &VolumeKeys,
     delay: Duration,
     mut report: impl FnMut(&str),
 ) -> io::Result<u64> {
-    let before: HashSet<String> = list_objects(bucket, keys)?.into_iter().collect();
+    let before: HashSet<String> = list_objects(bucket.as_ref(), keys)?.into_iter().collect();
     std::thread::sleep(delay);
-    let mut found = list_objects(bucket, keys)?;
+    let mut found: HashSet<String> = list_objects(bucket.as_ref(), keys)?.into_iter().collect();
     found.retain(|k| before.contains(k));
     drop(before);
+    let mut newest = None;
+    // Most generations share most of their pages.
+    let mut seen = HashSet::new();
     // After the listings: what an owner uploaded since is not in them.
-    let mut epoch = None;
     for gen in log.generations(0)?.into_iter().rev() {
         // One that was trimmed meanwhile has no readers left.
         let Some(m) = log.get(gen)? else { continue };
@@ -472,17 +343,33 @@ pub fn delete_orphans(
             )));
         }
         // The newest one comes first.
-        let epoch = *epoch.get_or_insert(m.epoch);
-        found.retain(|k| {
-            let of = keys.parse_segment(k).map(|(e, _)| e);
-            of.or(keys.parse_copy(k).map(|c| c.epoch))
-                .is_some_and(|e| e < epoch)
-        });
-        found = unnamed(&m, keys, found);
+        let newest = *newest.get_or_insert((gen, m.epoch));
+        if newest.0 == gen {
+            found.retain(|k| {
+                let page = || keys.parse_page(k).map(|p| p.epoch as u64);
+                (keys.parse_segment(k).map(|(e, _)| e))
+                    .or_else(|| keys.parse_copy(k).map(|c| c.epoch))
+                    .or_else(page)
+                    .is_some_and(|e| e < newest.1)
+            });
+        }
+        let dev = SegmentDevice::read_only(Arc::clone(bucket), keys.clone(), &m)?;
+        m.table.objects(&dev, &mut |named| {
+            found.remove(&named_key(keys, &named));
+            let Named::Page(r) = named else { return true };
+            if !seen.insert(r.name) {
+                return false;
+            }
+            // Any other error comes again when the walk reads the page.
+            let gone = |e| matches!(e, TableError::Io(e) if is_missing_page(&e));
+            newest.0 == gen || !dev.page(&r).is_err_and(gone)
+        })?;
     }
-    if epoch.is_none() {
+    if newest.is_none() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no manifest"));
     }
+    let mut found: Vec<String> = found.into_iter().collect();
+    found.sort();
     for k in &found {
         report(k);
         bucket.delete(k)?;
@@ -490,198 +377,159 @@ pub fn delete_orphans(
     Ok(found.len() as u64)
 }
 
+fn named_key(keys: &VolumeKeys, named: &Named) -> String {
+    match named {
+        Named::Live { segno, at } | Named::Dead { segno, at } | Named::Replaced { segno, at } => {
+            keys.location(*segno, at)
+        }
+        Named::Pack(name) => keys.pack(name),
+        Named::Retired(what) => keys.object(what),
+        Named::Page(r) => keys.page(&r.name),
+    }
+}
+
+/// Compare the bucket with `m`. Reads its whole table; a page that is
+/// missing or damaged is an error.
 pub fn audit_segments(
-    bucket: &dyn Bucket,
+    bucket: &Arc<dyn Bucket>,
     keys: &VolumeKeys,
     m: &Manifest,
 ) -> io::Result<SegmentAudit> {
-    let listing: HashSet<String> = list_objects(bucket, keys)?.into_iter().collect();
+    let mut left: HashSet<String> = list_objects(bucket.as_ref(), keys)?.into_iter().collect();
+    let pages = left.iter().filter(|k| keys.parse_page(k).is_some()).count();
     let mut audit = SegmentAudit {
-        objects: listing.len(),
-        live: m.seg_live.len(),
+        objects: left.len() - pages,
+        pages,
         ..Default::default()
     };
-    let mut accounted: HashSet<String> = HashSet::new();
-    for &(segno, _) in &m.seg_live {
-        match m.segment_key(keys, segno) {
-            Some(k) if listing.contains(&k) => {
-                accounted.insert(k);
+    let dev = SegmentDevice::read_only(Arc::clone(bucket), keys.clone(), m)?;
+    let mut waiting = HashSet::new();
+    m.table.objects(&dev, &mut |named| {
+        let key = named_key(keys, &named);
+        match named {
+            Named::Live { segno, .. } => {
+                audit.live += 1;
+                if !left.remove(&key) {
+                    audit.missing.push(segno);
+                }
             }
-            _ => audit.missing.push(segno),
+            Named::Page(_) => {
+                left.remove(&key);
+            }
+            Named::Dead { .. } | Named::Replaced { .. } | Named::Pack(_) | Named::Retired(_) => {
+                waiting.insert(key);
+            }
         }
-    }
-    let pending = m
-        .dead_segments
-        .iter()
-        .filter_map(|d| m.segment_key(keys, d.segno))
-        .chain(m.retired.iter().map(|r| r.key.clone()))
-        .chain(m.gc_intent.keys.iter().cloned());
-    for k in pending {
-        if listing.contains(&k) && accounted.insert(k) {
-            audit.pending += 1;
-        }
-    }
-    let mut unref: Vec<String> = listing.difference(&accounted).cloned().collect();
-    unref.sort();
-    audit.unreferenced = unref;
+        true
+    })?;
+    audit.missing.sort_unstable();
+    audit.pending = waiting.iter().filter(|k| left.remove(*k)).count();
+    audit.unreferenced = left.into_iter().collect();
+    audit.unreferenced.sort();
     Ok(audit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::segtable::testing::{at_epoch, merge, table, NoPages};
+    use crate::segtable::{Change, Location, Object, ObjectName};
+    use crate::MemObjectStore;
 
     fn keys() -> VolumeKeys {
         VolumeKeys::new("r", "v").unwrap()
     }
 
-    fn base() -> Manifest {
+    fn name(epoch: u32, gen: u64, n: u32) -> ObjectName {
+        ObjectName { epoch, gen, n }
+    }
+
+    /// Everything that a table can name is waited for or live; the rest is
+    /// not referenced. Only objects of older epochs are deleted.
+    #[test]
+    fn what_no_part_of_the_manifest_names_is_unreferenced() {
+        let k = keys();
+        let mem = Arc::new(MemObjectStore::new());
+        let store: Arc<dyn Bucket> = mem.clone();
         let mut m = Manifest::genesis("v", "n", [1; 16], 1 << 20);
-        m.segment_blocks = 4;
-        m
-    }
-
-    #[test]
-    fn dead_segments_ripen_after_generations_and_delay() {
-        let k = keys();
-        let policy = GcPolicy {
-            min_delay: Duration::from_secs(10),
-            ..GcPolicy::eager()
-        };
-        let mut prev = base();
-        prev.generation = 5;
-        prev.next_block = 12;
-        prev.seg_live = vec![(0, 4), (1, 2), (2, 1)];
-        let mut next = prev.next();
-        next.next_block = 16;
-        next.seg_live = vec![(0, 4), (2, 1)]; // 1 died, 3 written and freed
-        plan_commit(&prev, &mut next, &k, &policy, 100, &HashSet::new(), None);
-        let dead: Vec<u64> = next.dead_segments.iter().map(|d| d.segno).collect();
-        assert_eq!(dead, vec![1, 3]);
-        assert!(next.gc_intent.keys.is_empty());
-        next.validate().unwrap();
-
-        // Two generations later but too early: nothing.
-        let mut a = next.next();
-        plan_commit(&next, &mut a, &k, &policy, 105, &HashSet::new(), None);
-        let mut b = a.next();
-        plan_commit(&a, &mut b, &k, &policy, 105, &HashSet::new(), None);
-        assert!(b.gc_intent.keys.is_empty());
-        assert!(has_ripe_work(&b, &policy, 110, &HashSet::new(), None));
-        assert!(!has_ripe_work(&b, &policy, 105, &HashSet::new(), None));
-        // After the delay: both go to the intent and leave the dead list.
-        let mut c = b.next();
-        plan_commit(&b, &mut c, &k, &policy, 110, &HashSet::new(), None);
-        assert!(c.dead_segments.is_empty());
-        assert_eq!(c.gc_intent.keys, vec![k.segment(1, 1), k.segment(1, 3)]);
-        assert_eq!(c.gc_intent.decided_gen, c.generation);
-        // Unconfirmed deletes stay in the intent; confirmed ones leave.
-        let mut d = c.next();
-        let done: HashSet<String> = [k.segment(1, 1)].into_iter().collect();
-        plan_commit(&c, &mut d, &k, &policy, 111, &done, None);
-        assert_eq!(d.gc_intent.keys, vec![k.segment(1, 3)]);
-        assert!(has_ripe_work(
-            &d,
-            &policy,
-            111,
-            &[k.segment(1, 3)].into_iter().collect(),
-            None
-        ));
-    }
-
-    #[test]
-    fn a_pin_holds_segments_that_died_after_it() {
-        let k = keys();
-        let policy = GcPolicy::eager();
-        let mut prev = base();
-        prev.generation = 5;
-        prev.next_block = 8;
-        prev.seg_live = vec![(0, 4), (1, 4)];
-        let mut next = prev.next();
-        next.seg_live = vec![(0, 4)]; // segment 1 dies in generation 6
-        plan_commit(&prev, &mut next, &k, &policy, 0, &HashSet::new(), Some(5));
-        let mut gen = next;
-        for _ in 0..3 {
-            let mut n = gen.next();
-            plan_commit(&gen, &mut n, &k, &policy, 0, &HashSet::new(), Some(5));
-            gen = n;
+        let old = Location::Copy(name(1, 1, 0));
+        let segments = [
+            (0, at_epoch(1), 512, 4),
+            (1, old, 512, 1),
+            (2, at_epoch(1), 512, 0),
+            (3, at_epoch(1), 512, 3),
+        ];
+        let merged = merge(&table(512, &segments), &NoPages, 1, 1);
+        let mut named = Vec::new();
+        for (page, raw) in &merged.pages {
+            store.put_create(&k.page(page), raw.clone()).unwrap();
+            named.push(k.page(page));
         }
-        assert!(gen.gc_intent.keys.is_empty(), "pinned at 5 < 6");
-        assert!(!has_ripe_work(&gen, &policy, 0, &HashSet::new(), Some(5)));
-        let mut n = gen.next();
-        plan_commit(&gen, &mut n, &k, &policy, 0, &HashSet::new(), Some(6));
-        assert_eq!(n.gc_intent.keys, vec![k.segment(1, 1)]);
-    }
+        let mut t = merged.root;
+        let at = Location::Copy(name(1, 1, 7));
+        let (segno, held) = (3, 3);
+        t.record(Change::Move { segno, at, held }).unwrap();
+        for what in [
+            Object::Segment { segno: 1, epoch: 1 },
+            Object::Page(name(1, 1, 90)),
+        ] {
+            t.retire(what, 1, 0).unwrap();
+            named.push(k.object(&what));
+        }
+        (m.table, m.blocks_in_use, m.next_block) = (Arc::new(t), 8, 4 * 512);
+        m.epoch = 2;
+        let log = ManifestLog::in_bucket(store.clone(), &k);
+        log.create(&m).unwrap();
 
-    #[test]
-    fn orphans_are_other_epochs_the_map_does_not_use() {
-        let k = keys();
-        let mut m = base();
-        m.next_block = 40;
-        m = m.takeover("n2"); // epoch 2 from segno 10
-        m.overrides = vec![crate::manifest::SegOverride {
-            segno: 1,
-            key: k.copy(1, 5, 1, 0),
-        }];
-        m.retired = vec![crate::manifest::RetiredKey {
-            key: k.copy(1, 4, 1, 0),
-            retired_gen: 1,
-            retired_secs: 0,
-        }];
-        m.gc_intent.keys = vec![k.segment(1, 12), k.copy(1, 3, 1, 0)];
-        let listing = vec![
-            k.segment(1, 0),  // referenced
-            k.segment(1, 10), // old owner wrote past the takeover point
-            k.segment(2, 11), // our own epoch
-            k.segment(3, 12), // a newer owner's
-            k.segment(0, 3),  // a crashed create below the first epoch
-            k.segment(1, 12), // to be deleted already
-            "r/vol/v/seg/junk".to_string(),
-            k.copy(1, 5, 1, 0), // override target
-            k.copy(1, 4, 1, 0), // retired
-            k.copy(1, 3, 1, 0), // to be deleted already
-            k.copy(1, 5, 1, 1), // never committed
-            k.copy(2, 5, 1, 1), // our own epoch
-            k.copy(3, 5, 1, 1), // a newer owner's
+        named.extend([0, 2, 3].map(|segno| k.segment(1, segno)));
+        named.extend([k.location(1, &old), k.location(3, &at)]);
+        let orphans = [
+            k.copy(1, 1, 1, 1),
+            k.page(&name(1, 1, 91)),
+            k.segment(0, 0),
+            k.segment(1, 4),
         ];
-        let got: Vec<&String> = orphans(&m, &k, &listing).collect();
+        let not_yet = [
+            k.copy(2, 1, 1, 0),
+            k.page(&name(2, 1, 0)),
+            k.segment(2, 4),
+            k.segment(3, 4),
+        ];
+        let pages = [&named[..], &orphans, &not_yet].concat();
+        let pages = pages.iter().filter(|key| k.parse_page(key).is_some());
+        let pages = pages.count();
+        for key in [&named[..], &orphans, &not_yet].concat() {
+            let _ = store.put_create(&key, vec![1]);
+        }
+        let mut unreferenced = [orphans.clone(), not_yet].concat();
+        unreferenced.sort();
+        let want = SegmentAudit {
+            objects: named.len() + 8 - pages,
+            pages,
+            live: 3,
+            missing: vec![],
+            // Segment 2, the old place of 3, and what is retired.
+            pending: 4,
+            unreferenced,
+        };
+        assert_eq!(audit_segments(&store, &k, &m).unwrap(), want);
+
+        let mut deleted = Vec::new();
+        let report = |key: &str| deleted.push(key.to_string());
         assert_eq!(
-            got,
-            [&k.segment(1, 10), &k.segment(0, 3), &k.copy(1, 5, 1, 1)]
+            delete_orphans(&store, &log, &k, Duration::ZERO, report).unwrap(),
+            4
         );
-    }
-
-    #[test]
-    fn unnamed_keeps_only_what_no_part_of_the_manifest_names() {
-        let k = keys();
-        let mut m = base();
-        m.next_block = 20;
-        m.seg_live = vec![(0, 4), (1, 1)];
-        m.dead_segments = vec![DeadSegment {
-            segno: 2,
-            died_gen: 1,
-            died_secs: 0,
-        }];
-        m.overrides = vec![crate::manifest::SegOverride {
-            segno: 1,
-            key: k.copy(1, 1, 1, 0),
-        }];
-        m.retired = vec![crate::manifest::RetiredKey {
-            key: k.segment(1, 1),
-            retired_gen: 1,
-            retired_secs: 0,
-        }];
-        m.gc_intent.keys = vec![k.segment(1, 3)];
-        let named = [
-            k.segment(1, 0),
-            k.segment(1, 1),
-            k.segment(1, 2),
-            k.segment(1, 3),
-            k.copy(1, 1, 1, 0),
-        ];
-        let not = [k.segment(1, 4), k.segment(0, 0), k.copy(1, 1, 1, 1)];
-        let all = [&named[..], &not[..]].concat();
-        assert_eq!(unnamed(&m, &k, all), not);
+        assert_eq!(deleted, orphans);
+        store.delete(&k.location(3, &at)).unwrap();
+        assert_eq!(audit_segments(&store, &k, &m).unwrap().missing, [3]);
+        // Without the table nobody knows what is an orphan.
+        store.put_create(&orphans[2], vec![1]).unwrap();
+        store.delete(&named[0]).unwrap();
+        audit_segments(&store, &k, &m).unwrap_err();
+        let before = mem.object_keys();
+        delete_orphans(&store, &log, &k, Duration::ZERO, |_| ()).unwrap_err();
+        assert_eq!(mem.object_keys(), before);
     }
 
     #[test]
@@ -700,28 +548,42 @@ mod tests {
         ] {
             assert_eq!(policy.gains(live, held), yes, "{live} of {held}");
         }
-        let mut m = base();
-        m.segment_blocks = 512;
-        m.next_block = 4 * 512 + 1;
-        m.seg_live = vec![(0, 20), (1, 10), (2, 10), (3, 200), (4, 1)];
-        m.compacted = vec![(2, 12)];
-        let sure = |segno, live, sure| Candidate { segno, live, sure };
-        let mut sizes = HashMap::new();
+        let mut m = Manifest::genesis("v", "n", [1; 16], 1 << 20);
+        let at = at_epoch(1);
+        let segments = [
+            (0, at, 100, 20),
+            (1, at, 30, 10),
+            (2, Location::Copy(name(1, 1, 0)), 12, 10),
+            (3, at, 512, 200),
+            (4, at, 512, 1),
+            (5, at, 512, 0),
+        ];
+        // Decided by what is in pages.
+        m.table = Arc::new(table(512, &segments));
+        let none = (Vec::new(), None);
         assert_eq!(
-            compaction_candidates(&m, &policy, &sizes),
-            [sure(1, 10, false), sure(0, 20, false)]
+            compaction_candidates(&m, &NoPages, &policy, 0).unwrap(),
+            none
         );
-        sizes.insert(1, 30);
-        sizes.insert(0, 100);
-        assert_eq!(
-            compaction_candidates(&m, &policy, &sizes),
-            [sure(0, 20, true)]
-        );
+        let k = keys();
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let merged = merge(&m.table, &NoPages, 1, 1);
+        for (page, raw) in merged.pages {
+            store.put_create(&k.page(&page), raw).unwrap();
+        }
+        m.table = Arc::new(merged.root);
+        let dev = SegmentDevice::read_only(store, k, &m).unwrap();
+        let of = |from| {
+            let (found, more) = compaction_candidates(&m, &dev, &policy, from).unwrap();
+            (found.iter().map(|c| c.segno).collect::<Vec<_>>(), more)
+        };
+        assert_eq!(of(0), (vec![4, 0], None), "the sparsest first");
+        assert_eq!(of(1), (vec![4], None));
         let off = GcPolicy {
             compact_live_percent: 0,
             ..policy
         };
-        assert_eq!(compaction_candidates(&m, &off, &sizes), []);
+        assert_eq!(compaction_candidates(&m, &dev, &off, 0).unwrap(), none);
     }
 
     #[test]

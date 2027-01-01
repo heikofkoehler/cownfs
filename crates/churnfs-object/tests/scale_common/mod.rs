@@ -75,7 +75,7 @@ fn classify(root: &str, key: &str) -> (Kind, Option<String>) {
         ["vol", id, dir, ..] => {
             let kind = match dir {
                 "manifest" => Kind::Manifest,
-                "seg" | "copy" => Kind::Segment,
+                "seg" | "copy" | "page" => Kind::Segment,
                 "pins" => Kind::Pins,
                 "state" => Kind::State,
                 _ => Kind::Other,

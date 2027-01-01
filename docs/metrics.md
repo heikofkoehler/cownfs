@@ -24,8 +24,8 @@ zero with the process, those of a volume when the node takes the volume over.
   `list`, `delete`, `delete_many`.
 - `kind`: what the key names: `manifest`, `segment`, `copy`, `page`, `pack`,
   `pin`, `state`, `heartbeat`, `members`, `namespace`, `control`, `other`.
-  `page` and `pack` stay at zero until volumes have a paged segment table and
-  packs.
+  `page` is the [segment table](storage-layout.md#the-segment-table). `pack` stays at
+  zero until there are packs.
 - `result`: `refused` is a conditional write that found another object. That is
   a normal answer. A read of a missing object is `ok`.
 - `direction`: `up` is object content sent, also by calls that were refused or
@@ -51,7 +51,7 @@ none.
 
 | Name | Type | For |
 |---|---|---|
-| `churnfs_segment_cache_hits_total` | counter | reads from a cached segment. A read of several blocks counts once for each segment it touches |
+| `churnfs_segment_cache_hits_total` | counter | reads from a cached segment. A read of several blocks counts once for each segment it touches. Pages of the segment table count too, but most uses of a page do not ask the cache |
 | `churnfs_segment_cache_misses_total` | counter | downloads started, also those that failed |
 | `churnfs_segment_cache_joined_total` | counter | misses that waited for the download of another read |
 | `churnfs_segment_cache_evictions_total` | counter | segments removed to stay in the budget. If it rises as fast as the misses, the budget (`--segment-cache-mib`) is too small for what is read |
@@ -68,9 +68,10 @@ away. Image files and read replicas have none.
 | `churnfs_volume_commits_total` | counter | commits per second; 3.28 |
 | `churnfs_volume_commit_errors_total` | counter | attempts that failed at the upload or at the manifest: alert |
 | `churnfs_volume_manifest_bytes` | gauge | the manifest must stay small; 3.18 |
-| `churnfs_volume_live_segments`, `churnfs_volume_overrides` | gauge | size of the volume, effect of compaction; 5.5 |
-| `churnfs_volume_dead_segments` | gauge | segments without live blocks that wait for the GC delay or a reader's pin; 3.18 |
-| `churnfs_volume_deletes_pending` | gauge | objects on the deletion list and not yet deleted: space that does not come back; 3.18 |
+| `churnfs_volume_live_segments` | gauge | size of the volume; 5.5 |
+| `churnfs_volume_table_changes` | gauge | changes of the segment table that are in the manifest and in no page yet. Normal is up to about 4,096. If it stays near 32,768, more is freed than each commit can move to pages |
+| `churnfs_volume_dead_segments` | gauge | segments without live blocks that wait for the GC delay or a reader's pin. Those of the last 30 s are not in it yet; 3.18 |
+| `churnfs_volume_deletes_pending` | gauge | replaced objects (table pages, and what compaction replaced) that are not deleted yet: space that does not come back; 3.18 |
 | `churnfs_volume_uploads_pending`, `churnfs_volume_buffered_bytes` | gauge | what waits in memory during an outage; 3.28 |
 | `churnfs_volume_seconds_since_commit` | gauge | an idle volume, or one that cannot commit (compare the errors) |
 | `churnfs_volume_seconds_since_confirmed` | gauge | time since the node last confirmed that it owns the volume. At `--stale-ms` (default 10 s) it stops serving; 4.17. Missing without that limit |
