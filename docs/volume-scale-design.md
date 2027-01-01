@@ -2,7 +2,7 @@
 
 Date: 2026-12-30. Status: accepted by the owner on the same day (decisions 9 to 15
 of the [plan](plan.md#owner-decisions)). Changed on 2027-01-01 for hundreds of
-thousands of volumes per node (decision 17). Of the steps in
+thousands of volumes per node and for home nodes (decisions 17 and 18). Of the steps in
 [section 9](#9-what-each-step-proves), V1.1, V1.2, V1.3 and V1.5 are merged.
 Everything else is planned: closed volumes, snapshots in cluster mode, branches and
 namespace volumes do not exist yet.
@@ -111,7 +111,8 @@ is, at no cost, until someone asks for it.
 An open volume is **busy** or **at rest**. After 5 minutes without a request it
 gives up its trees and caches and keeps its manifest, its owner and the opens and
 locks of its clients (V2.8). That leaves about 9 KB. Going back needs no request
-for the volume itself and under 0.1 ms, and then 1 to 3 GETs for the first file.
+(one GET if the manifest was too large to keep) and under 0.1 ms, and then 1 to 3
+GETs for the first file.
 
 ### Ownership check: options
 
@@ -228,13 +229,14 @@ in-memory store. The targets, and today's values, are in the
 - **So are lists and loops over all volumes.** The list in the session object would
   have 8 MB and be written every 2 s. Every change that starts at the root looks at
   every volume, which takes 105 ms. `/metrics` would have 370 MB. Items 4.13, 4.16
-  and 4.19 remove them.
+  and 4.21 remove them.
 - **A stop must not touch each volume.** The session that says `stopped` frees them
   all with one PUT. A "released" manifest is only for a volume that closes while its
   node goes on.
 - **A crash concerns many.** Opening a volume elsewhere takes about 9 requests, so
   2 million for all. Only volumes that are asked for are opened, a node limits how
-  many it opens at once, and those with a waiting client come first.
+  many it opens at once, and those with a waiting client come first. One watcher per
+  silent session serves all volumes that wait for it (V2.2).
 
 ### Garbage of closed volumes
 
@@ -242,12 +244,14 @@ A closed volume can leave garbage: dead segments whose delay has not passed, or
 uploads of a crashed owner.
 
 - On close, an owner with unfinished work writes a small marker
-  `cluster/due/<day>/<volume>`. A volume without unfinished work writes none.
+  `cluster/due/<day>/<volume>`. A volume without unfinished work writes none. A clean
+  stop closes no volume; the node writes one object per day,
+  `cluster/due/<day>/<node>-<session>`, with the list of its volumes that have some.
 - Once a day the controller lists the days that are due and hands the volumes to
   nodes with room. They open the volume, clean up and close it.
-- The search for orphaned uploads runs after a takeover from a session that was
-  broken, never on a timer. Item 3.14 limits it to the keys above the last
-  committed segment.
+- The search for orphaned uploads runs once for each epoch that did not end cleanly,
+  30 to 90 minutes after its end, whoever owns the volume then (4.19). Item 3.14
+  limits it to the keys above the last committed segment.
 - Garbage of a volume whose owner crashed and which nobody opens again stays
   until then. The controller writes no marker for it, because it does not know
   which volumes the session held. A slow audit (one LIST page per second walks a
@@ -378,13 +382,41 @@ volume it has to place. It still places one volume per node.
 1. A client reaches a volume through some node. That node reads the volume's
    newest manifest, or uses what it remembers from a short time ago.
 2. The volume has a live owner: answer with a referral to it.
-3. It is free and this node is below its limits: open it here.
-4. It is free and this node is full: refer the client to the least loaded node,
-   which opens it.
+3. It is free and this node is a home node of the client's host (below), below its
+   limits and not clearly fuller than the others: open it here.
+4. Otherwise refer the client to the home node with the fewest open volumes, which
+   opens it.
 5. It belongs to a session that is not broken yet: `NFS4ERR_DELAY`.
 
 Two nodes may try to open the same volume. The conditional create of the takeover
 manifest picks one, as today; the other refers its client to the winner.
+
+**Home nodes.** Any node can serve any volume, but a host that runs the NFS client
+and uses thousands of volumes should not need a connection to every node
+(decision 18). With `H` hosts and `N` nodes that would be `H × N` connections and as
+many client records.
+
+- Every node ranks the live nodes for a host by a hash of the host's address and the
+  node ID. The first three are the host's home nodes, and its volumes open there. A
+  node then has about `3 × H / N` connections, for example 300 instead of 10,000
+  with 10,000 hosts and 100 nodes. Nothing is stored per host, and a node that comes
+  or goes changes the set of few hosts.
+- If all three are full, the next one in the ranking follows.
+- After a crash a host loses about a third of its volumes, and they open on its other
+  home nodes. Each host has a different set, so the load of a dead node spreads over
+  many others. Fixed groups of nodes would put all of it on the rest of one group.
+- **A volume follows its host** (4.22). When a container moves, its volumes are still
+  open on a home node of the old host. If nobody else uses them, the owner gives them
+  up, and a home node of the new host opens them. Otherwise the full mesh would come
+  back slowly.
+- A volume that several hosts write has one owner, so some of them need a connection
+  outside their home nodes. Hosts that share much can be put into a group with common
+  home nodes. Hosts behind one NAT address look like one host and need such a group
+  too. For a common image, give each host a branch of its own, or read-only
+  replicas (7.6).
+
+Rejected: every node passes requests on to the owner. The host would need one
+connection, but each request two hops, and the nodes would form the full mesh.
 
 **What is left for the controller** is all proportional to nodes:
 
@@ -405,9 +437,8 @@ through the control log as today. Volumes stay served meanwhile; only breaking
 other dead sessions waits.
 
 **After a crash** nothing is reassigned. The dead node's session is broken after
-about 15 s, and each volume opens where it is next asked for. Clients that stay
-on one node will bring all their volumes there, up to its limit; the rest are
-referred on.
+about 15 s, and each volume opens when it is next asked for, on a home node of the
+host that asks.
 
 **Addresses.** A mounted client calls the address it knows. An address per volume
 that moves with it (decision 8, item 6.5) means millions of addresses. An address
@@ -752,7 +783,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 | V2.1 "Released" manifest on a clean close **F** | Another node opens the volume without waiting and without reading a session. A crash at every PUT of the close leaves a volume that can be opened, with all acknowledged data |
 | V2.2 Open on demand | A node opens a volume assigned to it when it is first asked for, and none before. A first access makes at most 9 requests. A slow open does not delay another volume on the same connection |
 | V2.3 Close when idle, and at the limit | One node with a limit of 1,000 open volumes serves a file from each of 10,000 closed ones. After they closed, it makes no request for them and its memory is within 10% of the start. A volume with an open file or a lock stays open. A lost answer to the "released" PUT never leaves two nodes serving. A kernel client with an old handle continues without an error |
-| V2.4 Placement by request, limits, drain (4.16) | Simulator: 250,000 volumes asked for through one node with a limit of 100,000 end up spread over 10 nodes, none above its limit. The session object has the same size with 1 and 100,000 volumes. After a node is killed only volumes that are asked for are opened. A drained node ends with none. The controller makes one LIST per round and no request per volume |
+| V2.4 Placement by request, limits, drain (4.16) | Simulator: 250,000 volumes of 100 hosts, all asked for through one node, end up spread over 10 nodes, none with more than 25% above the average, and each host uses 3 nodes. 1,000 volumes that change hosts do not change that (4.22). The session object has the same size with 1 and 100,000 volumes. After a node is killed only volumes that are asked for are opened. A drained node ends with none. The controller makes one LIST per round and no request per volume |
 | V2.5 Listing never opens a volume | `ls -l` with a kernel client on 1,000 junctions opens none; reading a file behind one opens one |
 | V2.6 Due markers and cleaning of closed volumes | Garbage of a closed volume is gone after its due day. A volume without garbage gets no request in 30 simulated days. A crash in between leaves the marker |
 | V2.7 Commit interval per volume | A constant writer without COMMIT makes at most 2 PUT/s; a waiting client is not delayed by the interval |
@@ -799,7 +830,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 
 | Step | Done when |
 |---|---|
-| V6.1 Cluster simulation: 50 nodes, 1 million volumes, 250,000 open, 100,000 of them on one node | Requests per node equal those with 1,000 volumes. A killed node's open volumes are served again within 30 s of being asked for |
+| V6.1 Cluster simulation: 50 nodes, 1 million volumes, 250,000 open, 100,000 of them on one node | Requests per node equal those with 1,000 volumes. 25,000 volumes of a killed node, asked for at once, are served within 30 s |
 | V6.2 One million real volumes on RustFS | Branched from one image; 1,000 chosen at random are opened, written, snapshotted and closed. One node holds 250,000 open for an hour while 1% are used. A full check is clean |
 | V6.3 A billion names in a generated store | Finding a volume by path makes at most 2 more requests than with a million |
 | V6.4 Counted requests against section 8 | Each row of "Proposed" is within 20% of the count, or the table is corrected |
@@ -840,6 +871,7 @@ not been tested.
   missing object are refused, and of several writers one wins.
 - The behaviour of the Linux client for `stat` on a junction and for nested
   referrals. Both are from memory.
+- Whether the Linux client closes its connection to a node that it no longer uses.
 - All times and costs marked est., and the prices.
 - How 250,000 open volumes behave on Linux and with a real store. The measurement
   ran on macOS and in memory. V6.2 does it on RustFS, whose single disk says little

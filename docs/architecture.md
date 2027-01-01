@@ -629,7 +629,7 @@ The accepted design changes this:
 | Volumes per node | One, always open | Hundreds of thousands open at once, most of them at rest. One that nobody uses closes. A closed volume is only objects in the bucket and causes no requests |
 | Ownership check | Per volume | One lease per node covers all its open volumes; the manifest log still decides who owns a volume |
 | Namespace | One junction table, one level | Made of ChurnFS volumes: a junction is a directory entry, at any depth |
-| Placement | The controller assigns every volume | The node that is asked for a free volume opens it, or refers the client if it is full. The controller watches nodes, not volumes |
+| Placement | The controller assigns every volume | A volume opens on one of a few home nodes of the host that asks for it, so a host does not need a connection to every node. The controller watches nodes, not volumes |
 | Snapshots | Refused in a cluster; cost grows with the volume | One commit, whatever the size |
 | Branches | None; a split copies the data | A new volume that starts from a snapshot and shares its segments |
 
