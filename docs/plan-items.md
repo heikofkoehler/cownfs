@@ -368,6 +368,8 @@ Every OPEN scans all opens under one global lock today.
 
 nfs/state.rs split into state/{clients,opens,log}.rs. Uses the FileKey from 4.12. Map from state ID to record, per-file entries, conflict lock per file. Sequence number per owner. Raise the format number of the move blob and state log. PS-10.
 
+Density (decision 17): one million opens in 250,000 volumes, in at most 500 bytes each. An OPEN takes 2.4 ms with a million others today, under the one lock, so a node does about 400 per second. All records of a volume must be found without a look at the others (4.10 exports them, V2.3 asks whether there are any, 4.14 drops them), so keep them in an entry per volume, and keep no empty entry. The key (client, owner) replaces the first file of an owner when it opens a second one; that is a fault and ends here.
+
 From wave 5: replaying an `OpenDowngrade` record does not raise the sequence number of the open's state ID, as the server does. A CLOSE that follows in the log then finds nothing, and the open stays. Affects `--state-wal` and a standby. Test: open, downgrade, close, replay; nothing is left.
 
 From 4.18: share modes of two owners of one client are not compared. Client A opens f with DENY_WRITE; an OPEN of f by another owner of A with UNCHECKED4 and size 0 succeeds and empties it.
@@ -420,11 +422,17 @@ nfs/state/*, nfs/{cluster,slot}.rs, layouts.rs. New verifier for each acquisitio
 
 From 4.2: `StateManager` keeps the generations of the IDs that came by a move (`adopted`) for the whole process, and such an ID that it does not know is EXPIRED. With several volumes that is wrong in one case: node A moves one volume to B and crashes, and B takes over a second one. Clients of the second one have IDs of the same generation and would get EXPIRED, so they would not reclaim. Keep the generations per volume.
 
+Density (decision 17): there is one grace period per process today (`grace_until`), and every takeover starts it again, so a node that takes volume after volume never leaves it. A move exports the state of the whole process: 95 MB with 1.2 million records.
+
+While a volume is in its grace period its state is incomplete: "no open and no lock" then only means that nobody has reclaimed yet. So it is neither closed nor given up in that time, and if it is moved or its node stops, the state says so and the next owner runs a full grace period. `hand_off` does not look at this today, and the successor skips the grace period; a lock is lost then.
+
 ### 4.11 Kernel-client lock tests (S)
 
 The project's own client shares the server's assumptions.
 
 e2e/client. Two files, two ranges, F_GETLK, SQLite from two clients, a stream longer than the lease.
+
+Also questions about the Linux client on which 4.16, 4.22 and 6.5 rest, and which today's referrals can answer: does it follow a referral for a volume it has mounted, with and without an open file? Does it close its connection to a node once it has no volume there any more, and after how long? How many referrals in a row does it follow?
 
 ### 4.12 Volume slots (1 of 2): one slot type for all modes. Runs in wave 2 (M)
 
@@ -440,7 +448,9 @@ The namespace layer picks the slot at PUTFH and at a junction.
 
 nfs/ns_exec.rs, server/exec.rs. Directly after 4.10. RENAME and LINK between slots give XDEV. Behind --max-volumes with default 1. Test: same inode number in two volumes, one gate closed while the other serves.
 
-From 3.10: a request that starts at the root and changes something looks at every volume of the node to see whether it holds too many uncommitted changes (`Session::hold_back`). Decide this at the junction instead.
+From 3.10: a request that starts at the root and changes something looks at every volume of the node to see whether it holds too many uncommitted changes (`Session::hold_back`). Decide this at the junction instead. With 250,000 volumes this look takes 105 ms, in every such request.
+
+Density (decision 17): `Slots::only` and everything that uses it goes (exec.rs, mod.rs, admin.rs). `Agent::act` takes one volume per round, which for 250,000 would take six days. Take many at once, within a limit for the node (start with 256), and first those that a client waits for.
 
 ### 4.14 Losing or moving one volume does not end the process (M)
 
@@ -448,23 +458,41 @@ One bad volume must not take the others down.
 
 nfs/{cluster,slot}.rs, binary. Close the gate, drop Fs, state, threads and cache, update the heartbeat. A half-applied change reopens the volume under a new epoch and verifier. Exit the process if the teardown exceeds its time limit.
 
+Density (decision 17): an exit now takes away up to 250,000 volumes, so it is the last resort, and the reason goes into the log and a metric. `StoreHealth` is one per process: a single volume that waits for the store keeps the leases of all clients alive. Keep those of clients that have an open or a lock in the volume, or a request that waits for it (their RENEW may wait behind that request).
+
 ### 4.15 Process-wide budgets for cache, dirty data, uploads and background work (M)
 
-Each volume may take about 670 MiB and several threads today.
+Each volume may take about 670 MiB today. With 250,000 open volumes the busy 1% decide how much memory a node needs, not the idle ones.
 
-core/store.rs, object/{segment,volume}.rs, server/commit_loop.rs. One budget for tree nodes and table pages, one dirty-byte limit, one upload pool with a fair share per volume, one scheduler instead of a commit and a GC thread per volume.
+core/store.rs, object/{segment,segcache,volume}.rs. After 4.19, which has the one scheduler. One budget for tree nodes and table pages of all volumes (today 10,000 nodes in each of four arenas per volume), one limit for unsaved bytes (today 256 MiB per volume) with a smaller one per volume, so that one writer cannot stop the others, and one upload pool with a fair share per volume (today 16 threads each). A segment buffer grows with its content: today the first 4 KiB write allocates 2 MiB, which is 5 GB for 2,500 volumes. The segment cache has one lock for the whole process; split it.
 
-### 4.16 Placement by request, limits, drain (M)
+Done when: 2,500 volumes that write and read at the same time stay within the budget, 1,000 and 2,500 need the same memory, and a small write to one volume is not slower than twice its time alone while another fills the budget. Counting memory must be exact enough for that: compare the count with what the allocator says.
+
+The budget is 8 GiB by default. Tests set it lower: 4 GiB on RustFS in Colima, 2 GiB on the GitHub runner.
+
+### 4.16 Placement by request, home nodes, limits, drain (L)
 
 Is V2.4. A dead node's volumes spread over the survivors, and the controller has no work per volume.
 
-object/namespace.rs, nfs/cluster.rs. After V2.2. The node that is asked for a free volume opens it, if it is below --max-volumes, which now counts open volumes. Otherwise it refers the client to the least loaded node of cluster/members. The conditional create of the takeover manifest decides between two nodes. The map from volume to node in the control log goes; only drains, moves and volumes tied to certain nodes are stored. Heartbeats stop listing volumes. The controller finds beats with one LIST per 1,000 nodes, by ETag, and reads address and load of each session every 30 s. No automatic rebalancing. The default stays 1 until 4.17 passes, then 64. All nodes must run the new version first.
+object/namespace.rs, nfs/{cluster,ns_exec}.rs, server/admin.rs. After V2.2 and V3.4. A client is referred only to a node that already has the volume. The node that is asked at a junction for a free volume chooses one of the home nodes of the client's host (below). If that is another node, it tells that node to open the volume (with the call of V3.4), answers DELAY, and refers the client once the manifest names the new owner. The node that is told does not look at its own table: it opens the volume, or says that it is full or draining, and then the next one is asked. So nodes that see different versions of `cluster/members` cannot send a client in circles, which Linux gives up after a few referrals; they only choose differently for a few seconds.
 
-### 4.17 Scale test of the cluster (S)
+A request with a filehandle of a free volume is different: it comes from a client that has the volume mounted here. This node opens it, home node or not, unless it is full or draining. Then it lets a home node open it and refers the client there, as at a junction. Whether Linux follows a referral for a mounted volume is open until 4.11.
 
-Shows that the M4 targets hold together.
+--max-volumes now counts open volumes. The conditional create of the takeover manifest decides between two nodes. The map from volume to node in the control log goes; only drains, moves and volumes tied to certain nodes are stored. Heartbeats stop listing volumes. The controller finds beats with one LIST per 1,000 nodes, by ETag, and reads address and load of each session every 30 s. No automatic rebalancing. The default stays 1 until 4.17 passes, then 10,000. It is never above what ran on RustFS: 50,000 after 5.22 and 250,000 after V6.2 (decision 17); the simulator alone does not raise it. It is less if the memory limit of the process is too small. All nodes must run the new version first. This changes stored objects of the cluster (session, control log), so it must merge before 5.19.
 
-nfs/tests/scale_cluster.rs, e2e. 50 simulated nodes with 1,000 volumes, all open. V6.1 repeats it with a million. In Colima: one node with 64 small volumes at a 4 GiB limit, then four nodes with 40 volumes at 1.5 GiB each.
+Home nodes (decision 18): a host that uses thousands of volumes must not end up with a connection to every node. Each node ranks the nodes of `cluster/members` for a host by a hash of the host and the node ID (rendezvous hashing), and the first three (an option) are its home nodes. So all nodes get the same answer, nothing is stored per host, and a new or lost node changes the set of few hosts. The host is the source address of its connection, or the group that an address range belongs to: for hosts that share many volumes, and for hosts behind one NAT address. Groups are lines in the control log (`cluster/ctl`), written by an admin command; a node that does not know such a line must keep it. Of the home nodes, those with at most 10% plus 100 open volumes more than the emptiest one are candidates, by the numbers in `cluster/members`, and a hash of the volume's uuid picks one of them. So a burst does not all go to one node while the table is up to 30 s old. Draining nodes are left out. A node is full at --max-volumes, or when unsaved data has been above 80% of its limit for a minute; a full cache does not count, since a cache is always full in the end. The node publishes this in its session. Only when all three are full does the next one in the ranking follow. Never refer to the least loaded node of the whole cluster: that spreads the volumes of each host over all nodes.
+
+A volume with a live owner stays where it is, and the client is referred there, also if that is not a home node. 4.22 brings such volumes back.
+
+Density (decision 17): `vols=` in the session object is 8 MB with 250,000 volumes. It is sent every 2 s, in a PUT that may take 2 s, and after a clean stop every taker reads it again for each volume. So no node may hold more than about 1,000 volumes before this item. A taker reads the session of a dead node once, and remembers that it has ended, which is final (on a store without `If-Match` only once `judge` says so). The controller reads no list of volumes either (`namespace.rs`). A node remembers where 10,000 volumes of other nodes are (`ns_exec.rs`); with a million volumes in use that is too few: give it a limit in bytes.
+
+### 4.17 Scale test of a node and of the cluster (M)
+
+Shows that the M4 targets hold together, and decides the default of `--max-volumes`.
+
+nfs/tests/{density,scale_cluster}.rs, e2e. The [density table](plan.md#density) in full: one process with 250,000 open volumes and one million opens on the in-memory store, 1% of the volumes busy, compared with 1,000; then a stop, a kill and a takeover by 10 nodes. Ten simulated nodes with 250,000 open volumes, 100,000 of them on one. Home nodes: 10,000 hosts on 100 nodes, and 100 hosts with 2,500 volumes each on ten, before and after a crash, a drain and 1,000 volumes that move to other hosts. Also with hosts of very different size: if the largest has 20% of all volumes, no node is more than 25% above the average on ten nodes. A host with more than that puts a third of its volumes on each of its home nodes; 7.10 says so. Also with nodes that see different versions of the table: no client is referred more than twice. V6.1 repeats it with a million volumes. In Colima: one node with 10,000 small volumes, branches of one image (V4.5), at a 4 GiB limit, then four nodes with 1,000 volumes each at 1.5 GiB. Constant writers are measured as well: how many a node carries is a result, not a target. So is the time a cold read in one volume holds up the other volumes of the same client, which share its connection. Merges last in its wave.
+
+Until V5.6 all names are in one table, so the test writes it once for all volumes. Creating this many volumes one by one is no target before V5.4. If a target is missed, the default of `--max-volumes` is what was reached, and the plan says so.
 
 ### 4.18 RENAME and OPEN must not destroy what they meet (S)
 
@@ -474,25 +502,80 @@ Correctness. Three requests that the server must refuse, or carry out in part, l
 
 core/engine/dirs.rs, server/ops_open.rs. `do_rename` does not compare the types of the two names: a directory renamed over a file removes the file, and a file renamed over an empty directory removes the directory. RFC 7530 wants EXIST in both cases, and nothing changed. Check before the first change; the engine's other callers then have the check too. OPEN with UNCHECKED4 on a file that exists sets any size it is given and so cuts the file; only size 0 counts there, every other attribute is ignored. Tests: both renames live and after a commit, with the target still readable through its old handle; OPEN with sizes 0, below and above the present one. Then remove RNM12, RNM14 and OPEN2 from `pynfs-expected.txt`.
 
+### 4.19 No thread, timer or loop per volume (M)
+
+A node is to hold 250,000 open volumes (decision 17). Each has two threads today: 4,000 idle volumes keep 7.5 cores busy, and macOS refuses the threads of 10,000.
+
+server/commit_loop.rs, object/{volume,gc,manifest,liveness}.rs. Before 4.13, since it also works with one volume. A small, fixed number of threads serves all volumes. A volume enters a queue when it has something to do: the first change after a commit, a waiting client, garbage that becomes due, a commit or a move whose outcome is unknown. It enters the queue before the change is answered, under the lock of the filesystem. Without that nobody looks at it. A volume whose store call hangs takes one of the threads, so commits need more threads than can hang at once, or calls that do not block one; say which, and test it with many hanging volumes. The number of commits that can run at once must be at least commits per second times the length of a commit: 25 for the busy volumes of the density table at 50 ms per PUT, and 250 if each commits once a second. What the commit loop promises must not change: a commit begins when a client waits (3.24), one commit at a time per volume, errors reach the clients that wait, a stop makes the last commit. This is safety-critical code.
+
+Also per volume:
+
+- After a takeover a volume makes a commit after 30 s, although nobody changed it (`wants_commit`): 250,000 of them in half a minute. That commit has a purpose: only a merged table shows which segments are dead, and they are deleted two generations later. So make it if the waiting list frees at least one segment's worth of blocks, or if garbage lacks only generations. What is only bookkeeping (a smaller list, a search that was done) waits for the next change. Test: unlink a large file, crash, take over, no further change; the objects go.
+- It looks for orphans two or three times. With the commit that makes 14 to 25 requests for each volume, 3.5 to 6 million in half an hour. Look once per epoch, at a random time 30 to 90 minutes after its end, not before `settle_delay`. This goes by the entries in `old_epochs`, not by the last session: an entry stays until its search is done, whoever owns the volume meanwhile. A takeover adds no entry if the owner ended cleanly and left nothing uploaded and uncommitted; today it always adds one, and after 64 the oldest is dropped without a search. A broken session, or one whose object is gone, always adds one. A stop therefore counts copies of a compaction and failed uploads as unsaved data. A volume that closes before its search writes a due marker (V2.6).
+
+Brings the density test (nfs/tests/density.rs): 10,000 open volumes in the PR checks, 250,000 nightly; threads, requests in 10 minutes at rest (simulated time if possible) and bytes per volume, compared with 100. A server holds one volume until 4.13, so the test fills the table through a hidden function (`insert_another` is for unit tests only today). Later items extend it.
+
+### 4.20 10,000 connections (S)
+
+All volumes that a host uses on a node share one connection, and a host uses few nodes (decision 18): 10,000 hosts with three home nodes each are 300 connections per node in a cluster of 100, and about 100 more from hosts that only mounted through it, if they mount by a name that leads to all nodes. In a cluster of four they are 7,500 to 10,000. The limit is 4,096 today, and the plan had 2,000.
+
+nfs/server/conn.rs, nfs/rpc.rs. Each connection keeps its thread: 85 KB each, of which 64 KB are a buffer on the stack. After a request of 1 MiB it keeps 2 MB until it closes, which is 12 to 21 GB for 10,000: give large buffers back after use, or share them. Raise the default limit to 20,000, since a node that takes over an address (6.5) gets the clients of two nodes. If each volume has a host of its own, connections are the limit, at about 10,000 volumes per node; 7.10 publishes that. Test: 10,000 connections that each sent 1 MiB once, in under 100 KB each, also on Linux; a RENEW on each within the lease. An event loop stays in the backlog.
+
+### 4.21 Stop, metrics and log without a loop over the volumes (S)
+
+What 4.19 leaves: a stop starts a thread for each volume, and `/metrics` has 370 MB with 250,000 (decision 17).
+
+server/{conn,admin}.rs, nfs/metrics.rs, object/liveness.rs, binary, docs/metrics.md, docs/storage-layout.md. After 4.19.
+
+- `conn.rs` starts a thread for each volume at a stop, and a refused thread is a panic. Commit only volumes with unsaved data, with a limited number at once. The 30 s limit stays; say in the log how many volumes were left.
+- Today one failed last commit keeps the session from saying `stopped`, so that all 250,000 volumes look like after a crash. Say `stopped` also then, once no volume is served and no commit is sent any more: nothing that was confirmed as durable is lost, and the conditional create of a takeover settles a manifest that arrives late. The session then also says that not all volumes were clean, and takers search for orphans as after a crash. Exit with an error all the same.
+- About 18 series per volume in `/metrics`: 370 MB. Keep sums and the busiest few volumes; details of one volume come from the admin port on request.
+- A line in the log for each volume in an outage or a takeover: one line with a number and some examples.
+
+### 4.22 A volume follows its host (M)
+
+Without it, a host slowly gets connections to all nodes: each time a container moves to another host, its volumes are still open on a home node of the old one (decision 18).
+
+nfs/{cluster,ns_exec,slot}.rs, server/admin.rs, binary. After 4.16, V2.1 and V3.4. The node that is asked at a junction for a volume whose live owner is not a home node of the host, whether it is a home node itself or not, asks that owner to give it up to a home node that it names. The owner first closes the gate and lets the running requests end. It agrees if all of this holds:
+
+- no client has an open or a lock, and the grace period is over;
+- nothing is unsaved, as in V2.8;
+- no other host has used the volume for 10 seconds;
+- the volume did not come to it in this way in the last 10 minutes. This keeps a volume that two hosts share from going back and forth.
+
+Then it closes the volume with a "released" manifest that names the new node. Otherwise it opens the gate again. The client gets DELAY meanwhile, and its connection does not wait for the answer. If the 10 seconds are the only reason against it, which is usual when a container restarts on another host, the client gets DELAY until they are over or the other host uses the volume again.
+
+In every other case, also without an answer within a second, the client is referred to the owner as before, and stays there until it mounts the volume again. After a crash of the old host that is so until its lease has ended. Moving such a volume later, with its opens, needs a client that follows a referral for a mounted volume (4.11). Count these cases in a metric. A limit per node on such moves.
+
+Also an admin command that prints the home nodes of a host: a host that mounts through one of them needs no further connection.
+
+Tests: 1,000 volumes change hosts and the hosts still use only their home nodes; a container that starts on another host 5 and 15 seconds after it stopped; two hosts use one volume in turn and it does not move back and forth; a volume in its grace period is not given up; an OPEN at the same moment is not lost; the owner dies, or its answer is lost, in between. With a kernel client: the old host still has the volume mounted, and uses it again. If it gets an error instead of following the referral, 4.22 stays off by default until that is solved.
+
 ### V2.1 "Released" manifest on a clean close **F** (S)
 
 The next owner need not wait or look at a session.
 
-object/{manifest,volume,liveness}.rs. After 3.11. Stop serving the volume first, then commit the manifest. After a lost answer the volume stays stopped and the identical manifest is sent again until the result is known, as cancel_handoff does. A clean stop (3.20) uses it too. Test lost answers as well as crashes.
+object/{manifest,volume,liveness}.rs. After 3.11. Stop serving the volume first, then commit the manifest. After a lost answer the volume stays stopped and the identical manifest is sent again until the result is known, as cancel_handoff does. Only for a volume that closes while its node goes on. A clean stop of the node (3.20) writes none for a volume without unsaved data: the session that says `stopped` frees all at once, with one PUT instead of 250,000. Test lost answers as well as crashes.
+
+A released manifest may name a successor (4.22). That is only a hint: any node may take the volume at once, so that nothing is stuck if the named node dies. A released volume had no open and no lock, and its grace period was over. So the next owner runs no grace period, nor does the first owner of a volume that is still in its first epoch, as mkfs or the creation of a branch wrote it. Today each would get one, and the first OPEN after every idle close would wait for it. `Free::NoSession` alone is not enough: it also comes up when a tool wrote the newest manifest after a planned move that nobody took, or after the older manifests were trimmed. Then a grace period is needed. `owner_of` must stop at a released manifest as it does at one with a successor; otherwise a tool's manifest on top of it makes the next owner wait for a node that is alive. Test it. After `stopped` one is needed until 7.1. Test: an OPEN that creates a file right after the open of a released volume.
 
 ### V2.2 Open on demand (M)
 
 A volume costs nothing until someone uses it.
 
-nfs/{slot,cluster,ns_exec}.rs. After 4.13 and 4.14. The first request answers DELAY and the open runs in the background. Until 4.16 a node opens only volumes assigned to it.
+nfs/{slot,cluster,ns_exec}.rs, object/liveness.rs. After 4.13 and 4.14. The first request answers DELAY and the open runs in the background. Until 4.16 a node opens only volumes assigned to it.
 
 From 3.26: the check before a takeover opens the volume, and the takeover opens it again. Up to the first lookup that makes 10 requests for a small volume and 15 for one with 20,000 files (`requests_of_a_takeover`); the target is 9. So take over with what the check has read (manifest, table pages, tree nodes), if the generation is still the same.
+
+Density (decision 17): the number of volumes that a node opens at the same time has a limit, and one that waits for a silent owner must not use up a place. After a crash clients ask for many at once. Each client gets a fair share of the places, so that a `find` over all volumes does not hold up others.
+
+A node watches a silent session once, not once per volume: one watcher per session, and all volumes of that owner wait for it, without a thread and without requests. Today each waiting takeover reads the manifest and the session every second, which for 25,000 volumes is a million requests until the session is broken. Afterwards each volume reads its manifest once more.
 
 ### V2.3 Close when idle, and at the limit (M)
 
 Without it, "several volumes per node" means a fixed set.
 
-nfs/{slot,cluster}.rs, object/volume.rs. After V2.1, V2.2 and 4.15. Idle for 5 minutes, no open or lock, nothing dirty. At the limit, close the volume unused for longest that meets the same conditions. Handles stay valid.
+nfs/{slot,cluster}.rs, object/volume.rs. After V2.1, V2.2 and 4.15. Idle for an hour (an option), no open or lock, nothing dirty, and its grace period is over. Close the gate first, let the requests that hold the volume end, and only then look for opens, locks and unsaved data; if there are any, open the gate again. Otherwise an OPEN that was just granted is lost. At rest a volume costs 9 KB, but closing and opening it costs about 10 requests, so the time is long; its memory is freed much earlier (V2.8). Find the volumes that are due without a look at all of them, for example with a list in the order of the last use. At the limit, close the volume unused for longest that meets the same conditions. Handles stay valid.
 
 ### V2.5 Listing never opens a volume (S)
 
@@ -500,11 +583,33 @@ nfs/{slot,cluster}.rs, object/volume.rs. After V2.1, V2.2 and 4.15. Idle for 5 m
 
 nfs/ns_exec.rs, e2e. After V2.2. Mostly a kernel-client test: it settles whether Linux follows a junction for a plain stat.
 
+### V2.7 Commit interval per volume (S)
+
+A volume under constant writing costs about $260 a month at ten commits per second (estimate).
+
+server/commit_loop.rs. After 3.24. Up to one second when no client waits (decision 14). Before the gate of M4, because 2,500 busy volumes that commit ten times a second would make 50,000 PUTs per second.
+
+From 3.24: the interval counts only for changes that nobody waits for. But it also limits how long waiting clients gather for a commit, which an interval below 10 ms cuts short. The cost above holds only while no client waits: with synced writes the length of a commit and the gap of 10 ms are the only limits on the rate. Measured with one client in a loop: 86 commits per second on a store without delay, about 18 at 20 ms per request, which is about $470 a month.
+
+### V2.8 Free the memory of a volume at rest (S)
+
+Without it, a node that reads 5,000 files in each of its volumes keeps 8 MB for each.
+
+nfs/slot.rs, core/engine/mod.rs, object/volume.rs. After 4.15 and V2.3; merges last in its wave, because V2.6 and V3.4 change the same files. A volume without a request for 5 minutes and without unsaved data gives up its filesystem (trees, caches, pages of the table), and keeps its manifest, its ownership and the opens and locks of its clients. So it works for volumes with open files too, which V2.3 cannot close. The next request opens the filesystem again from the manifest: no request to the store and under 0.1 ms, then 1 to 3 GETs for the first file. A filesystem that is used must not be dropped under a request, and a change must not be made in one that was given up.
+
+"Without unsaved data" means all of these, checked under the write lock of the filesystem: no dirty node or byte, no open ticket, no commit in flight, no manifest whose outcome is unknown, no move under way, and the filesystem has not failed. Otherwise unstable writes are lost while the write verifier stays the same, so that no client sends them again. What is not in the manifest is set again on reopening, in one place for `make_slot` and for this: quotas, limit for unsaved bytes, hook for half-applied changes, health.
+
+About 9 KB are left of a small volume at rest. The manifest can be larger: it holds up to 32,768 changes of the segment table. If it takes more than 8 KB in memory, drop it too and keep only its number and ETag; going back then costs one GET.
+
+Tests: a lost answer to the last manifest, then rest, then a COMMIT; a quota that still holds after a rest; an open file and a lock that survive it. Done when: after 10,000 volumes have been used, each with 4,096 changes in its table, resident memory on Linux is back within 20% of what it was before.
+
 ### V2.6 Due markers and cleaning of closed volumes (M)
 
 A closed volume can leave garbage behind.
 
 object/{gc,volume,keys}.rs, nfs/cluster.rs. After V2.3; extends 3.14. On close, an owner with unfinished work writes cluster/due/<day>/<volume>. The controller hands out due volumes once a day.
+
+Density (decision 17): a clean stop closes no volume, so before `stopped` the node writes one object per day, `cluster/due/<day>/<node>-<session>`, that lists its volumes with unfinished work, not one object for each. Both forms must exist before the freeze (5.19).
 
 ## M5. Snapshots and branches, format measured and frozen, then the trial
 
@@ -636,13 +741,13 @@ docs/object-operations.md, fsck, object/gc.rs. The AWS policy examples are marke
 
 After this, a format change needs a migration.
 
-Tests and docs. Merges only after 5.22 passes. Stop all, upgrade, start. A stored volume, logs and heartbeat of the frozen version must open in every later build. No format item may merge after this without migration code. No **F** step may be missing (owner, 2026-12-30). The stored volumes include a released one, one with snapshots, a branch and its parent, and one with a junction inode.
+Tests and docs. Merges only after 5.22 passes. Stop all, upgrade, start. A stored volume, logs and heartbeat of the frozen version must open in every later build. No format item may merge after this without migration code. No **F** step may be missing (owner, 2026-12-30). The stored volumes include a released one, one released with a successor, one with snapshots, a branch and its parent, and one with a junction inode.
 
 ### 5.20 Snapshot policy per volume, catch-up at open **F** (S)
 
 Is V3.5. Safe only after 5.1 to 5.3, and after V2.2 and V3.4.
 
-nfs/snapshot_sched.rs, nfs/slot.rs, binary. The policy is stored in the volume, with a default for the cluster, instead of a server flag. The scheduler works on open volumes only, while their gate is open, with spread start times, and skips a volume that did not change. A closed volume is never opened for it; a snapshot that was due is made at the next open, before the first write.
+nfs/snapshot_sched.rs, nfs/slot.rs, binary. The policy is stored in the volume, with a default for the cluster, instead of a server flag. With 250,000 open volumes the scheduler keeps a queue by due time. A volume enters it with the first change after its last snapshot, or when its oldest snapshot expires; an unchanged one is not in it. The scheduler works on open volumes only, while their gate is open, with spread start times, and skips a volume that did not change. A closed volume is never opened for it; a snapshot that was due is made at the next open, before the first write.
 
 ### 5.21 Kernel-client crash tests with several volumes per node (M)
 
@@ -654,7 +759,7 @@ e2e. Testing 5: kill, pause, cut from the store, kill the controller, with two o
 
 The draft measured only before most format changes. A bad page or record size found later would need a migration.
 
-object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28. A clean streaming check on aged volumes with snapshots. Decides whether 5.9 and 5.10 stay. A miss is fixed before 5.19. Also: creating a snapshot and a branch at two sizes, and opening a branch.
+object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28. A clean streaming check on aged volumes with snapshots. Decides whether 5.9 and 5.10 stay. A miss is fixed before 5.19. Also: creating a snapshot and a branch at two sizes, and opening a branch. And the density run of 4.17 with 50,000 open volumes on RustFS, so that a surprise comes before the freeze.
 
 ### 5.23 Remove etcd (M)
 
@@ -720,7 +825,7 @@ core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. After 3.19. The uuid 
 
 A supervisor and an operator need to see a node that stopped serving.
 
-server/admin.rs. Storage-ops 12. Per volume in the reply; one unserved volume makes the node not ready, but the document says not to restart on it.
+server/admin.rs. Storage-ops 12. The reply has numbers and some examples, not a line for each of 250,000 volumes. The node is not ready if its lease, the store or its queues fail, or if more than 1% of its volumes, and at least one of them, are not served; the document says not to restart on that. A single unserved volume is a metric, and the admin port answers for a volume by name.
 
 ### 6.2 Refuse conflicting lock reclaims (M)
 
@@ -750,11 +855,13 @@ A mounted client otherwise keeps calling a dead address. An address per volume, 
 
 nfs/cluster.rs, object/namespace.rs, example hook. Each node has an address of its own. After its session is broken, a surviving node takes the address over and opens the volumes its new clients ask for, or refers them to others. The server listens on all addresses. Giving up an address starts when the node stops serving, uses no store call, and must finish within the margin or the process exits. After a pause, check the session and release before answering.
 
+Density (decisions 17 and 18): the survivor may already be near its limits for volumes and connections. It opens what its new clients ask for by filehandle, and refers them only at a junction, or when it is full or draining. Test with two nodes that are both 80% full. Whether a client follows a referral for a volume it has mounted is known from 4.11. If not, a dead node's hosts all stay with one survivor; then give each node several addresses, which different survivors take over.
+
 ### 6.6 Record which clients held state (M)
 
 Ends the grace period early for volumes nobody used, which matters when one node returns many volumes.
 
-New nfs/state/clients_log.rs, object/keys.rs. One small object per volume, many clients per PUT; a client's first open waits for its batch. Refuses reclaims from unlisted clients. A missing or unreadable record means unknown: full grace period and no refusals. End early only if a record written under the previous owner's epoch exists and is empty. Test: upgrade from the frozen format with a client that holds a lock.
+New nfs/state/clients_log.rs, object/keys.rs. One small object per volume, many clients per PUT; a client's first open waits for its batch. Refuses reclaims from unlisted clients. A session says whether its process writes such records. If it does, and there is no record of any epoch, nobody held state, so that a volume without opens costs no request. For that, an owner that starts a grace period, or gets state by a move, writes a record with the clients it knows of and the mark "grace not over" or "state unknown" before it serves, and if there was no record, before its takeover manifest, with a conditional create (a record left by a node that lost the takeover only costs a full grace period), and replaces or deletes it when the grace period ends. A record with such a mark, or one of an epoch before the previous owner's, means a full grace period; clients that it names may reclaim, and nobody is refused if the state was unknown. An unreadable record, or a session that does not say it, means unknown: full grace period and no refusals. End early only if a record written under the previous owner's epoch is empty and has no mark, or if there is no record in the sense above. Test two crashes in a row, the second during the grace period. Test: upgrade from the frozen format with a client that holds a lock.
 
 ### 6.7 Hard-mounted client through moves and crashes (M)
 
@@ -781,6 +888,8 @@ object and nfs tests, nightly.yml. Testing 13 with compaction, packs, snapshots,
 A rolling restart of nodes with many volumes would otherwise put all of them in grace.
 
 nfs/cluster.rs, nfs/slot.rs. Delete the stored state if the hand-off commit fails.
+
+Density (decision 17): not one object and one commit for each volume. The node writes the state of all its volumes into a few objects under its session, sorted by volume and with an index, and names them in the session object as an additional word, which older readers skip. Then it writes `stopped`. 1.2 million records are about 95 MB. A taker reads only the part of its volume. If the state is missing, or the volume was still in its grace period, a grace period follows as before.
 
 ### 7.2 Retiring a node, removing broken volumes, slow audit (M)
 
@@ -816,21 +925,13 @@ e2e.yml. Runner images of different versions, plus the Colima kernel.
 
 Shows that memory, objects and state stay bounded over days.
 
-e2e/soak.sh. Three nodes at 1.5-2 GiB each, 12 volumes, two mounted clients, a kill, pause or move every hour. Samples memory, threads, objects, table and manifest size. Compares the live map with reachability. Fails if a container was killed for memory.
+e2e/soak.sh. Three nodes at 1.5-2 GiB each with 3,000 volumes each, most of them at rest, some opening and closing all the time; two mounted clients; a kill, pause or move every hour. Samples memory, threads, objects, table and manifest size. Compares the live map with reachability. Fails if a container was killed for memory.
 
 ### 7.10 Published limits and architecture update (S)
 
 Users need measured limits, and what was only simulated must be marked.
 
 docs/architecture.md, README, runbook.
-
-### V2.7 Commit interval per volume (S)
-
-A volume under constant writing costs about $260 a month at ten commits per second (estimate).
-
-server/commit_loop.rs. After 3.24. Up to one second when no client waits (decision 14).
-
-From 3.24: the interval counts only for changes that nobody waits for. But it also limits how long waiting clients gather for a commit, which an interval below 10 ms cuts short. The cost above holds only while no client waits: with synced writes the length of a commit and the gap of 10 ms are the only limits on the rate. Measured with one client in a loop: 86 commits per second on a store without delay, about 18 at 20 ms per request, which is about $470 a month.
 
 ### V4.7 Branch command and admin call; branch of a live volume (S)
 
@@ -868,13 +969,13 @@ object/namespace.rs, admin tool. After V5.5. This is the one migration the trial
 
 server/readdir.rs, tests. After 7.3 and 5.8.
 
-### V6.1 Cluster simulation: 50 nodes, 1 million volumes, 1% open (M)
+### V6.1 Cluster simulation: 50 nodes, 1 million volumes, 250,000 open (M)
 
-nfs/tests/scale_cluster.rs. After 4.16 and V5.5. Extends 4.17.
+nfs/tests/scale_cluster.rs. After 4.16 and V5.5. Extends 4.17. 100,000 of the open volumes are on one node, and 25,000 of them, asked for at once after it was killed, are served within 30 s.
 
 ### V6.2 One million real volumes on RustFS (M)
 
-e2e. After V4.7 and V5.7. All are branches of one image, so the disk holds little data but several million small objects. Check first how RustFS and the 200 GiB disk take 100,000.
+e2e. After V4.7 and V5.7. All are branches of one image, so the disk holds little data but several million small objects. Check first how RustFS and the 200 GiB disk take 100,000. Then one node holds 250,000 of them open for an hour while 1% are used (decision 17). That is the only run of the full density against a real store, so its numbers go into 7.10 and into the default of --max-volumes. The server gets 10 GiB of the VM's 16 and a budget of 4 GiB for busy volumes. If RustFS needs more than the rest, use a larger Colima profile; that means stopping the present one, where the owner has other containers, so ask first.
 
 ### V6.3 A billion names in a generated store (S)
 
