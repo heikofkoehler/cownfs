@@ -332,7 +332,7 @@ fn paused_between_the_read_and_the_beat() {
     let (_fs, p0, _) = acquire(&store, "r", &old);
     gate.hold(|op, key| op == BucketOp::Put && key.contains("/session/"));
     std::thread::scope(|s| {
-        s.spawn(|| old.round());
+        let round = s.spawn(|| old.round());
         gate.next(LONG).unwrap();
         let ((_fs, q, why), _lease) = taker(&store, "r", "q", &p0).wait();
         assert_eq!(why, Free::Broken);
@@ -341,6 +341,8 @@ fn paused_between_the_read_and_the_beat() {
         while !old.is_replaced() {
             assert!(!p0.serving() && Instant::now() < end);
         }
+        // It has stopped serving by now, and marks its volumes next.
+        round.join().unwrap();
         assert_eq!(session_of(&store, "r", &old).state, SessionState::Live);
         assert!(p0.is_fenced() && is_confirmed(&q));
     });
