@@ -43,6 +43,11 @@ pub struct Rig {
 
 impl Rig {
     pub fn new() -> Rig {
+        Self::with(|_| ())
+    }
+
+    /// What `more` adds is not in memory either.
+    pub fn with(more: impl FnOnce(&mut Fs)) -> Rig {
         let store = Arc::new(MemObjectStore::new());
         let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 18).unwrap();
         let cold = fs.mkdir(ROOT_INO, b"cold", 0o755, 0, 0).unwrap();
@@ -65,6 +70,7 @@ impl Rig {
         fs.snapshot_create(b"s").unwrap();
         fs.commit().unwrap();
         assert!(sink.stats().packs > 0);
+        more(&mut fs);
         // Later and so in another segment.
         let warm_dir = fs.mkdir(ROOT_INO, b"warm", 0o755, 0, 0).unwrap();
         let warm = fs.create(warm_dir, b"w", 0o644, 0, 0).unwrap();

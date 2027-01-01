@@ -769,13 +769,14 @@ core/engine/{snapshots,files}.rs. Object volumes only: block numbers are never r
 
 As built: the rule and why it is right are in [architecture.md](architecture.md#snapshots-of-an-object-volume), the companion records in [storage-layout.md](storage-layout.md#companion-records). Manifests have version 2; volumes of version 1 are refused and not converted. Notes for what comes next:
 
-- `Fs::snapshot_info` returns all that a branch starts from. The closing mark is read everywhere, but only a test sets it (V4.6).
-- Each B-tree counts its nodes (`BTree::nodes`), so the manifest holds those of the live trees alone. How many nodes only snapshots have is still found by the walk at open, which 5.3 removes.
-- Deletion finds the blocks to free in `blocks_only_in` (engine/snapshots.rs); 5.2 replaces this function.
+- `Fs::snapshot_info` returns all that a branch starts from.
+- Each B-tree counts its nodes (`BTree::nodes`), so the manifest holds those of the live trees alone. Since 5.2 nobody counts the nodes that only snapshots have.
 - Two snapshots in one commit can leave a segment with one block between them, since the record of the first is written after its boundary.
 - Tests: core/engine/snapshot_model.rs compares random orders with whole copies and full reachability, and shows that it finds two wrong rules; object/tests/snapshot_boundary.rs does it with new owners, compaction and GC. Both also run nightly with new seeds; `CHURNFS_SNAPSHOT_SEED` repeats one.
 
 ### 5.2 Snapshots (2 of 3): dead lists and deletion **F** (M)
+
+*Built.*
 
 Deletion cost follows what changed, not the volume.
 
@@ -785,11 +786,23 @@ For V3.6 (roll back to a snapshot): the list of the newest snapshot must be sepa
 
 From 3.30: the root is tree 5, `tree::DEAD` in core/volume.rs. Adding it to `TREES` makes a build maintain it, and such a volume is read-only for every older build. The engine must open a volume that has no such root yet.
 
+As built: how it works and why it is right is in [architecture.md](architecture.md#deleting-a-snapshot), the rows in [storage-layout.md](storage-layout.md#dead-lists), the code in core/engine/dead_lists.rs. The key has the generation between snapshot and block. Notes for what comes next:
+
+- `Newest::fate` (engine/snapshots.rs) is the one place that decides whether a block that leaves the live volume is free or goes on a list, for data and tree nodes. `Batch::of` decides the same for the rows of a deleted snapshot. V4.3 changes these two.
+- V3.6: the list of a snapshot is the prefix of its number, so it can be dropped as a whole. What lies above the boundary is released by work of kind 2, which finds the nodes of the two trees that stay by walking them; they are small. The model does a rollback this way (`go_back` in snapshot_model.rs).
+- V4.3 to V4.6: rows have plain block numbers. A fork starts with no tree 5 and knows its first own block B0, so `block < B0` says that a block is inherited. Such a block may be on a list of the fork, but when its row is worked on, or `fate` says it is free, the fork lowers its count of inherited blocks instead of freeing it. A run is cut at B0 as it is at a boundary. Searches for snapshots end below 2⁶², since V4.5 puts its entries above.
+- V4.6: the closing mark hides a snapshot, and a row of work removes it. Whoever keeps one because of its forks refuses before `begin_deletion`.
+- A volume with snapshots from a build before this one is refused for writing.
+- 4.19: each volume that deletes takes up to half the time of its commits. Nothing limits how many do so on a node.
+- Tests: snapshot_model.rs compares random orders with full reachability after each commit, and shows that it finds the wrong neighbour and eight other wrong rules, each with a switch; a deletion is also crashed at every commit.
+
 ### 5.3 Snapshots (3 of 3): same rule for tree nodes; constant-time open (M)
 
 Failover with a snapshot walks the whole volume today.
 
 core/{store,btree}.rs, core/engine/mod.rs. No reference counts on object volumes. A node is changed in place only if it is new in the open transaction and above the newest boundary. Test: open needs a constant number of GETs. Is V3.3. Opening on demand (V2.2) needs it.
+
+From 5.2: dead lists need the rule for tree nodes too, so an object volume already has no counts and no walk at open. Left for this item: remove what the counts leave behind in `Shared` and `BlockArena` for volumes, and the test that an open needs the same number of GETs with 0 and 100 snapshots, at 1 and 100 GiB.
 
 ### 5.4 Packed segments (1 of 2): read path and small commits (M)
 

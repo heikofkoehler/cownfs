@@ -15,6 +15,7 @@ use crate::bitmap::Bitmap;
 use crate::block::BlockDevice;
 use crate::btree::{Node, NodeId, NodeStore};
 use crate::checksum::checksum;
+use crate::engine::{wrong, Fate, Newest, Wrong};
 use crate::BLOCK_SIZE;
 
 /// Errors from the storage layer.
@@ -130,6 +131,14 @@ pub struct Shared {
     /// move [0] (freed in N) to [1], clear [0]. A volume frees only a part of
     /// a long [1]; what is left stays at its end, in front of which [0] goes.
     pub pending_free: [Vec<u64>; 2],
+    /// Object volume: the newest snapshot that is not being deleted. It
+    /// decides what becomes of a block that the live tree lets go, and
+    /// whether a tree node may still change in place.
+    pub(crate) newest: Newest,
+    /// Object volume: blocks that left the live tree and that a snapshot
+    /// still has, as (snapshot, block). The next stage puts them on the list
+    /// of that snapshot, see [`crate::engine::Fs::snapshot_delete`].
+    pub(crate) left: Vec<(u64, u64)>,
     /// Last generation used for each block (in-memory). When a block is
     /// reallocated, the generation is bumped from this map (not just from
     /// disk, which may have unflushed stale data). Prevents stale NodeId
@@ -141,6 +150,26 @@ pub struct Shared {
 }
 
 impl Shared {
+    pub fn new(dev: Arc<dyn BlockDevice>, space: crate::space::SpaceMap) -> Self {
+        Shared {
+            dev,
+            space,
+            pending_free: Default::default(),
+            newest: Newest::default(),
+            left: Vec::new(),
+            last_gen: HashMap::new(),
+            fault_point: None,
+        }
+    }
+
+    /// The live tree of an object volume has `block` no more.
+    pub(crate) fn let_go(&mut self, block: u64) {
+        match self.newest.fate(block) {
+            Fate::Free => self.pending_free[0].push(block),
+            Fate::List(snapshot) => self.left.push((snapshot, block)),
+        }
+    }
+
     /// The free-space bitmap. Only file images have one; the callers
     /// are the bitmap persistence, open and check paths, which object
     /// volumes do not take.
@@ -360,10 +389,14 @@ pub struct BlockArena<K, V> {
     /// `lock_loaded` re-applies it on every load. Rebuilt on open by
     /// [`BlockArena::rebuild_refcounts`] (on-disk values are stale).
     rc_override: Mutex<HashMap<u64, u32>>,
-    /// Count the references of a node that is not in memory without loading
-    /// it. In object volumes, where each child of a copied node would be a
-    /// GET. An image loads it, which also finds a damaged one.
-    lazy_counts: bool,
+    /// Of an object volume. References are not counted there, and every count
+    /// stays 1: the block number of a node says whether a snapshot has it
+    /// ([`Newest`]).
+    volume: bool,
+    /// Of an object volume: no snapshot ever has nodes of this tree, and it
+    /// must be able to change when the volume is full. See
+    /// [`Self::apart_from_snapshots`].
+    apart: bool,
     /// Counts changes to the nodes and their refcounts, so that the
     /// engine can tell whether a failed operation changed anything.
     /// Loading, evicting and flushing nodes are not changes.
@@ -392,7 +425,7 @@ impl<K, V> BlockArena<K, V> {
             "degree {t} does not fit: max {}",
             max_keys_per_node(K::SIZE, V::SIZE)
         );
-        let (dev, lazy_counts) = {
+        let (dev, volume) = {
             let sh = shared.lock().unwrap();
             (sh.dev.clone(), sh.space.bump().is_some())
         };
@@ -403,12 +436,20 @@ impl<K, V> BlockArena<K, V> {
             clock: AtomicU64::new(0),
             alloc_count: AtomicU64::new(0),
             rc_override: Mutex::new(HashMap::new()),
-            lazy_counts,
+            volume,
+            apart: false,
             changes: AtomicU64::new(0),
             cache_cap: AtomicUsize::new(MAX_CACHE_NODES),
             keep: AtomicBool::new(false),
             dirty: AtomicU64::new(0),
         }
+    }
+
+    /// The arena of a tree that keeps the books on snapshots. In an image
+    /// that changes nothing.
+    pub(crate) fn apart_from_snapshots(mut self) -> Self {
+        self.apart = true;
+        self
     }
 
     /// See the field.
@@ -495,34 +536,23 @@ impl<K, V> BlockArena<K, V> {
         ov.get(&block).copied().unwrap_or(1)
     }
 
-    /// Add `by` to the refcount of node `id` if that needs no load: false if
-    /// the node is in memory, if it would be freed, or in an image. The
-    /// caller then loads it.
-    fn count_unloaded(&self, id: NodeId, by: i32) -> bool {
-        if !self.lazy_counts {
-            return false;
-        }
-        // Held to the end, so that a load sees the old or the new count.
-        // Lock order: cache, then rc_override.
-        let cache = self.cache.write().unwrap();
-        let count = self.stored_count(id.idx).saturating_add_signed(by);
-        if cache.contains_key(&id.idx) || count == 0 {
-            return false;
-        }
-        self.set_rc_override(id.idx, count);
-        self.changed();
-        true
-    }
-
     /// Allocate a fresh empty root and return the arena in an `Arc`.
     pub fn new_tree(shared: Arc<Mutex<Shared>>, t: usize) -> Result<(Arc<Self>, NodeId), StoreError>
     where
         K: BlockCodec + Ord + Clone,
         V: BlockCodec + Clone,
     {
-        let arena = Self::new(shared, t);
-        let root = arena.alloc(Node::leaf())?;
-        Ok((Arc::new(arena), root))
+        Self::new(shared, t).with_root()
+    }
+
+    /// The same for an arena that has no nodes yet.
+    pub(crate) fn with_root(self) -> Result<(Arc<Self>, NodeId), StoreError>
+    where
+        K: BlockCodec + Ord + Clone,
+        V: BlockCodec + Clone,
+    {
+        let root = self.alloc(Node::leaf())?;
+        Ok((Arc::new(self), root))
     }
 
     /// Check that the cached node `e` is the one `id` names, and record a use.
@@ -821,18 +851,27 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
     }
 
     fn is_committed(&self, id: NodeId) -> Result<bool, StoreError> {
-        Ok(self.load(id)?.1)
+        // A snapshot has the nodes below its boundary, also one that no commit
+        // has yet.
+        let snapshot = self.volume && !self.apart && {
+            let newest = self.shared.lock().unwrap().newest;
+            newest.fate(id.idx) != Fate::Free && !wrong(Wrong::InPlace)
+        };
+        Ok(snapshot || self.load(id)?.1)
     }
 
     fn alloc(&self, node: Node<K, V>) -> Result<NodeId, StoreError> {
         debug_assert_eq!(node.refcount, 1);
         let (block, gen) = {
             let mut shared = self.shared.lock().unwrap();
-            let block = shared
-                .space
-                .alloc()
-                .map_err(StoreError::Io)?
-                .ok_or(StoreError::NoSpace)?;
+            let block = match shared.space.bump_mut().filter(|_| self.apart) {
+                Some(bump) => bump.alloc_beyond(),
+                None => shared
+                    .space
+                    .alloc()
+                    .map_err(StoreError::Io)?
+                    .ok_or(StoreError::NoSpace)?,
+            };
             // Generation: bump from the in-memory last_gen (authoritative for
             // unflushed blocks) or from disk (for blocks not in memory).
             // This prevents stale NodeId aliasing when a block is freed and
@@ -903,7 +942,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
     }
 
     fn inc_ref(&self, id: NodeId) -> Result<(), StoreError> {
-        if self.count_unloaded(id, 1) {
+        if self.volume {
             return Ok(());
         }
         let mut cache = self.lock_loaded(id)?;
@@ -920,12 +959,12 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
     }
 
     fn dec_ref(&self, id: NodeId) -> Result<(), StoreError> {
+        if self.volume {
+            return Ok(());
+        }
         // Iterative post-order release.
         let mut stack = vec![id];
         while let Some(nid) = stack.pop() {
-            if self.count_unloaded(nid, -1) {
-                continue;
-            }
             // Decrement; if it hits zero, extract children (without holding
             // the lock across the recursive frees below).
             let children = {
@@ -948,6 +987,35 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
                 self.free_block(nid.idx);
             }
         }
+        Ok(())
+    }
+
+    fn counts_references(&self) -> bool {
+        !self.volume
+    }
+
+    fn let_go(&self, id: NodeId) -> Result<(), StoreError> {
+        if !self.volume {
+            return self.dec_ref(id);
+        }
+        let listed = {
+            let mut shared = self.shared.lock().unwrap();
+            let listed = !self.apart && shared.newest.fate(id.idx) != Fate::Free;
+            match listed {
+                true => shared.let_go(id.idx),
+                false => shared.pending_free[0].push(id.idx),
+            }
+            listed
+        };
+        // One that a snapshot has may not be written yet: the next flush
+        // does that, as for the nodes that stay.
+        if !listed || wrong(Wrong::ForgetsDirty) {
+            if let Some(mut e) = self.cache.write().unwrap().remove(&id.idx) {
+                self.not_dirty(&mut e);
+            }
+        }
+        self.alloc_count.fetch_sub(1, Ordering::Relaxed);
+        self.changed();
         Ok(())
     }
 
@@ -1059,13 +1127,10 @@ mod tests {
             bitmap.flush_dirty().unwrap();
             bitmap.mark_all_clean();
             TestDevice {
-                shared: Arc::new(Mutex::new(Shared {
-                    dev: Arc::clone(&dev),
-                    space: crate::space::SpaceMap::Bitmap(bitmap),
-                    pending_free: [Vec::new(), Vec::new()],
-                    last_gen: HashMap::new(),
-                    fault_point: None,
-                })),
+                shared: Arc::new(Mutex::new(Shared::new(
+                    Arc::clone(&dev),
+                    crate::space::SpaceMap::Bitmap(bitmap),
+                ))),
                 path,
             }
         }
@@ -1358,62 +1423,86 @@ mod tests {
         }
     }
 
-    /// The same changes with counts that load the node and with counts that do
-    /// not: every node, number and refcount is the same.
-    fn lazy_and_eager<const T: usize>(seed: u64) {
-        let run = |lazy: bool| {
-            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-            let mut rnd = move |n: u64| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                (x >> 8) % n
-            };
-            let td = TestDevice::new(20_000);
-            let mut a = BlockArena::<u64, u64>::new(Arc::clone(&td.shared), T);
-            a.lazy_counts = lazy;
-            a.set_cache_cap(1);
-            let a = Arc::new(a);
-            let root = a.alloc(Node::leaf()).unwrap();
-            let mut t = BTree::<u64, u64, _, T>::open(Arc::clone(&a), root, 0);
-            let mut model = BTreeMap::new();
-            let mut snaps: Vec<Version<T>> = Vec::new();
-            let mut log = Vec::new();
-            for step in 0..400 {
-                let k = rnd(300);
-                match rnd(20) {
-                    0..=9 => assert_eq!(t.insert(k, step).unwrap(), model.insert(k, step)),
-                    10..=13 => assert_eq!(t.remove(&k).unwrap(), model.remove(&k)),
-                    14 => {
-                        t.remove_range(&k, &(k + 20), |_| ()).unwrap();
-                        model.retain(|m, _| !(k..=k + 20).contains(m));
-                    }
-                    15 if snaps.len() < 4 => snaps.push((t.snapshot(), model.clone())),
-                    16 if !snaps.is_empty() => drop(snaps.remove(rnd(snaps.len() as u64) as usize)),
-                    _ => drop(a.flush().unwrap()),
-                }
-                if step % 20 == 0 {
-                    check_versions::<T>(&a, &snaps, t.root_id(), &model);
-                }
-                let counts: BTreeMap<u64, u32> =
-                    a.rc_override.lock().unwrap().clone().into_iter().collect();
-                assert!(counts.values().all(|&rc| rc > 1));
-                let freed = td.shared.lock().unwrap().pending_free[0].clone();
-                log.push((t.root_id(), a.live(), counts, freed));
-            }
-            check_versions::<T>(&a, &snaps, t.root_id(), &model);
-            drop(snaps);
-            check_versions::<T>(&a, &[], t.root_id(), &model);
-            log
+    /// A tree of an object volume, whose nodes have no counts: each one that
+    /// the live tree has no more is free, or is on the list of the newest
+    /// snapshot that has it, once.
+    fn nodes_get_on_the_right_list<const T: usize>(seed: u64) {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 8) % n
         };
-        assert!(run(true) == run(false), "seed {seed}");
+        let td = TestDevice::new(20_000);
+        let space = crate::space::BumpSpace::new(16, 20_000);
+        let shared = Shared::new(
+            Arc::clone(&td.shared.lock().unwrap().dev),
+            crate::space::SpaceMap::Bump(space),
+        );
+        let shared = Arc::new(Mutex::new(shared));
+        let (a, root) = BlockArena::<u64, u64>::new_tree(Arc::clone(&shared), T).unwrap();
+        a.set_cache_cap(1);
+        let mut t = BTree::<u64, u64, _, T>::open(Arc::clone(&a), root, 0).counted(1);
+        let mut model = BTreeMap::new();
+        let mut snaps: Vec<(Newest, NodeId, BTreeMap<u64, u64>)> = Vec::new();
+        for step in 0..400 {
+            let k = rnd(300);
+            match rnd(20) {
+                0..=10 => assert_eq!(t.insert(k, step).unwrap(), model.insert(k, step)),
+                11..=14 => assert_eq!(t.remove(&k).unwrap(), model.remove(&k)),
+                15 => {
+                    t.remove_range(&k, &(k + 20), |_| ()).unwrap();
+                    model.retain(|m, _| !(k..=k + 20).contains(m));
+                }
+                16 => {
+                    let mut sh = shared.lock().unwrap();
+                    let boundary = sh.space.bump_mut().unwrap().seal();
+                    let id = snaps.len() as u64 + 1;
+                    sh.newest = Newest { id, boundary };
+                    snaps.push((sh.newest, t.root_id(), model.clone()));
+                }
+                _ => drop(a.flush().unwrap()),
+            }
+            if step % 20 != 0 {
+                continue;
+            }
+            t.verify().unwrap();
+            assert!(t.to_sorted_vec().unwrap().iter().copied().eq(model.clone()));
+            let mut has = HashMap::new();
+            for (snap, root, model) in &snaps {
+                let old = BTree::<u64, u64, _, T>::open(Arc::clone(&a), *root, 0);
+                let ids = old.verify().unwrap();
+                has.extend(ids.iter().map(|id| (id.idx, snap.id)));
+                let old = old.to_sorted_vec().unwrap();
+                assert!(old.iter().copied().eq(model.clone()), "snapshot {snap:?}");
+            }
+            let live = t.verify().unwrap();
+            assert_eq!(a.live(), live.len());
+            assert_eq!(t.nodes(), Some(live.len() as u64));
+            has.retain(|b, _| live.iter().all(|id| id.idx != *b));
+            let sh = shared.lock().unwrap();
+            let mut left: Vec<(u64, u64)> = has.into_iter().map(|(b, id)| (id, b)).collect();
+            let mut listed = sh.left.clone();
+            left.sort();
+            listed.sort();
+            assert_eq!(listed, left, "seed {seed}, step {step}");
+            let mut all: Vec<u64> = sh.pending_free[0].clone();
+            all.extend(listed.iter().map(|(_, b)| *b));
+            all.extend(live.iter().map(|id| id.idx));
+            let n = all.len() as u64;
+            all.sort();
+            all.dedup();
+            assert_eq!(all.len() as u64, n, "a block is at two places");
+            assert_eq!(n, sh.space.bump().unwrap().in_use());
+        }
     }
 
     #[test]
-    fn a_count_needs_no_load() {
-        for seed in 0..20 {
-            lazy_and_eager::<2>(seed);
-            lazy_and_eager::<3>(seed);
+    fn a_tree_without_counts_says_which_nodes_it_lets_go() {
+        for seed in 0..30 {
+            nodes_get_on_the_right_list::<2>(seed);
+            nodes_get_on_the_right_list::<3>(seed);
         }
     }
 

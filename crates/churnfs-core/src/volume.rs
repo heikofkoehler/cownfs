@@ -101,13 +101,18 @@ pub mod tree {
     pub const DIRS: TreeId = 2;
     pub const EXTENTS: TreeId = 3;
     pub const SNAPS: TreeId = 4;
-    /// Reserved for the blocks that only snapshots use (item 5.2 of
-    /// `docs/plan-items.md`). Not written yet.
+    /// The blocks that only snapshots have. There from the first snapshot on.
     pub const DEAD: TreeId = 5;
 }
 
 /// The trees this build maintains. It may not change a volume with others.
-pub const TREES: &[TreeId] = &[tree::INODES, tree::DIRS, tree::EXTENTS, tree::SNAPS];
+pub const TREES: &[TreeId] = &[
+    tree::INODES,
+    tree::DIRS,
+    tree::EXTENTS,
+    tree::SNAPS,
+    tree::DEAD,
+];
 
 /// What the engine persists of an object volume, apart from the space map.
 #[derive(Debug, Clone, PartialEq, Eq)]

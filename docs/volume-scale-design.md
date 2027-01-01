@@ -504,10 +504,9 @@ today's method.
 - So the list of a snapshot holds the blocks it needs and its successor does not.
   Deleting a snapshot goes through its own list only: blocks at or above the
   boundary of the previous snapshot are free, the rest move to the **previous**
-  snapshot's list. This runs in steps of bounded size, each its own commit. (Item
-  5.2 hands the rest to the *next* snapshot. That is right only if freed blocks
-  are filed the way ZFS does it. The two choices must match, or a block that a
-  snapshot needs is freed.)
+  snapshot's list. This runs in steps of bounded size, each its own commit. (ZFS
+  hands the rest to the *next* snapshot, which is right only with its way of filing
+  freed blocks. The two choices must match, or a block that a snapshot needs is freed.)
 
 A snapshot is then one record and one commit. The commit first has to upload what
 clients have written and not yet committed. That upload must not hold the
@@ -1144,7 +1143,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 | Step | Done when |
 |---|---|
 | V3.1 Create by block number **F** (5.1, done) | Creating uploads the same bytes in the same number of requests with 1,000 and 10 million extents |
-| V3.2 Dead lists and deletion in steps **F** (5.2) | After 10,000 random operations with snapshots, the live map equals full reachability. Deletion resumes after a crash at every commit |
+| V3.2 Dead lists and deletion in steps **F** (5.2, done) | After 10,000 random operations with snapshots, the live map equals full reachability. Deletion resumes after a crash at every commit |
 | V3.3 Tree nodes by the same rule (5.3) | Opening makes the same number of requests with 0 and 100 snapshots, at 1 and 100 GiB |
 | V3.4 Create, list and delete through the cluster **F** | Called on a node that does not own the volume, a snapshot appears in `.snapshots` of a mounted client. A repeated call with the same ID makes no second one, also after a takeover |
 | V3.5 Policy per volume, catch-up at open **F** (5.20) | Simulated clock: a volume closed for 30 days gets no request; when opened, the due snapshot exists before the first write; an unchanged volume gets no new snapshot |

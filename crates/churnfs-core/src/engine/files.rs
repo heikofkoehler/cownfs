@@ -854,20 +854,14 @@ impl Fs {
     /// change of the operation.
     pub(super) fn remove_extents_from(&mut self, ino: u64, first: u64) -> Result<(), FsError> {
         self.ensure_pinned()?;
-        let pinned = &self.pinned;
-        let mut free = Vec::new();
+        let mut gone = Vec::new();
         let (lo, hi) = (
             ExtentKey { ino, off: first },
             ExtentKey { ino, off: u64::MAX },
         );
-        // A block that a snapshot pins is freed with the last snapshot.
-        self.extents.remove_range(&lo, &hi, |ext| {
-            if !pinned.holds(ext.blk) {
-                free.push(ext.blk);
-            }
-        })?;
-        self.changes += free.len() as u64;
-        self.shared.lock().unwrap().pending_free[0].append(&mut free);
+        self.extents
+            .remove_range(&lo, &hi, |ext| gone.push(ext.blk))?;
+        self.let_go(gone);
         Ok(())
     }
 

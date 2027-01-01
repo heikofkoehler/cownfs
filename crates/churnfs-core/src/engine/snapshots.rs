@@ -9,21 +9,17 @@ use super::{
     SnapTree, FTYPE_DIR, ROOT_INO, XATTR_FILE,
 };
 use crate::btree::{NodeId, Step};
-use crate::store::{BlockCodec, StoreError};
+use crate::store::BlockCodec;
 use crate::superblock;
-use crate::wanted::is_wanted;
+use crate::wanted::is_noting;
 
 /// Which data blocks the snapshots need.
 pub(super) enum Pinned {
     /// Of an image, which uses block numbers again: these, ascending. None
     /// until they are first needed; then the trees of all snapshots are read.
     Blocks(Option<Vec<u64>>),
-    /// Of an object volume: of the live blocks, exactly those below this
-    /// number, the boundary of the newest snapshot (0 without one). A number
-    /// is never given out twice, and a block that has left the live tree does
-    /// not come back to it. So a live block below it was live when that
-    /// snapshot was made, and any other is younger than all snapshots.
-    Below(u64),
+    /// Of an object volume: [`Newest::fate`] says it.
+    Below(Newest),
 }
 
 impl Pinned {
@@ -32,18 +28,88 @@ impl Pinned {
         match self {
             Pinned::Blocks(Some(blocks)) => blocks.binary_search(&blk).is_ok(),
             Pinned::Blocks(None) => true,
-            #[cfg(not(test))]
-            Pinned::Below(boundary) => blk < *boundary,
-            #[cfg(test)]
-            Pinned::Below(boundary) => blk < (*boundary).min(WRONG_LIMIT.get()),
+            Pinned::Below(newest) => newest.fate(blk) != Fate::Free,
         }
     }
 }
 
-// A lower boundary for this thread, to see that the tests notice.
+/// A snapshot of an object volume: the newest one that is not being deleted,
+/// or the newest such one before another. 0 and 0 if there is none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Newest {
+    pub id: u64,
+    /// See [`SnapInfo::boundary`].
+    pub boundary: u64,
+}
+
+/// What becomes of a block that the live tree lets go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fate {
+    /// Nobody else has it.
+    Free,
+    /// This snapshot is the newest one that has it, so it goes on its list.
+    List(u64),
+}
+
+impl Newest {
+    /// Of the live blocks, the newest snapshot has exactly those below its
+    /// boundary. A number is never given out twice, and a block that has left
+    /// the live tree does not come back to it. So a live block below it was
+    /// live when that snapshot was made, and any other is younger than all
+    /// snapshots. (A snapshot that is being deleted does not count: what only
+    /// it has is free.)
+    ///
+    /// The one place that decides this, for file data and for tree nodes.
+    pub fn fate(&self, block: u64) -> Fate {
+        #[cfg(test)]
+        let block = match block < WRONG_LIMIT.get() {
+            true => block,
+            false => u64::MAX,
+        };
+        match block < self.boundary {
+            true => Fate::List(self.id),
+            false => Fate::Free,
+        }
+    }
+}
+
+/// A rule of this file or of the dead lists that a test switches off, to see
+/// that the tests notice.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wrong {
+    /// A list goes to the next newer snapshot, to one that is being deleted
+    /// too, or to the oldest.
+    NextNewer,
+    Closing,
+    Oldest,
+    /// It goes there as a whole.
+    NotCut,
+    /// Blocks get on a list one commit after they left the live tree.
+    FiledLate,
+    /// A node that only a snapshot has is forgotten before it is written.
+    ForgetsDirty,
+    /// A snapshot is gone before the last blocks are on its list.
+    ForgetsLeft,
+    /// A node that a snapshot has changes in place.
+    InPlace,
+}
+
+#[cfg(not(test))]
+pub(crate) const fn wrong(_: Wrong) -> bool {
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn wrong(rule: Wrong) -> bool {
+    WRONG.get() == Some(rule)
+}
+
+// A lower boundary for this thread, and a wrong rule.
 #[cfg(test)]
 thread_local! {
     pub(super) static WRONG_LIMIT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+    pub(super) static WRONG: std::cell::Cell<Option<Wrong>> = const { std::cell::Cell::new(None) };
 }
 
 /// Companion records have this bit in their key, so they come after the
@@ -53,6 +119,9 @@ const COMPANIONS: u64 = 1 << 63;
 const PART_BITS: u32 = 24;
 const MAX_SNAP_ID: u64 = (1 << (63 - PART_BITS)) - 1;
 const MAX_PART: u64 = (1 << PART_BITS) - 1;
+/// The records of snapshots are below this. Between here and the companions
+/// is room for the branches of a volume.
+const SNAPS_END: u64 = 1 << 62;
 
 const INFO_VERSION: u16 = 1;
 const INFO_CLOSING: u16 = 1;
@@ -83,6 +152,14 @@ pub struct SnapInfo {
     pub time_high_water: u64,
     /// Blocks used by each user that has any, ascending.
     pub usage: Vec<(u32, u64)>,
+}
+
+/// The first companion record of a snapshot that is being deleted from now on.
+fn closing(rec: &SnapRecord) -> SnapRecord {
+    let mut raw = [0; SnapRecord::SIZE];
+    rec.encode(&mut raw);
+    raw[2..4].copy_from_slice(&INFO_CLOSING.to_le_bytes());
+    SnapRecord::decode(&raw)
 }
 
 impl SnapInfo {
@@ -191,42 +268,23 @@ fn damaged(id: u64, what: &str) -> FsError {
     FsError::Corrupt(format!("snapshot {id}: {what}"))
 }
 
-/// The records of the snapshots in `tree`, without their companions.
+/// The records of the snapshots in `tree`, without their companions. In an
+/// object volume also of those that are being deleted.
 pub(super) fn snap_records(tree: &SnapTree) -> Result<Vec<(u64, SnapRecord)>, FsError> {
-    Ok(tree.range(&0, &(COMPANIONS - 1))?)
-}
-
-/// `f` of each snapshot. Goes on after one that has to be fetched first, to
-/// name what the others miss, or each would cost a round trip for every level
-/// of its tree.
-fn for_each_snapshot(
-    ids: impl Iterator<Item = u64>,
-    mut f: impl FnMut(u64) -> Result<(), FsError>,
-) -> Result<(), FsError> {
-    let mut missing = Ok(());
-    for id in ids {
-        match f(id) {
-            Err(FsError::Store(StoreError::Io(e))) if is_wanted(&e) => {
-                missing = Err(StoreError::Io(e).into());
-            }
-            r => r?,
-        }
-    }
-    missing
+    Ok(tree.range(&0, &(SNAPS_END - 1))?)
 }
 
 impl Fs {
-    /// The data blocks of all snapshots but `except`, ascending.
+    /// Of an image: the data blocks of all snapshots but `except`, ascending.
     fn snapshot_blocks(&self, except: Option<u64>) -> Result<Vec<u64>, FsError> {
         let mut blocks = Vec::new();
         let ids = snap_records(&self.snaps)?.into_iter().map(|(id, _)| id);
-        for_each_snapshot(ids.filter(|id| Some(*id) != except), |id| {
+        for id in ids.filter(|id| Some(*id) != except) {
             let (_, _, extents) = self.snap_trees(id)?;
             for (_, ext) in extents.to_sorted_vec()? {
                 blocks.extend(ext.blk..ext.blk + ext.len as u64);
             }
-            Ok(())
-        })?;
+        }
         blocks.sort_unstable();
         blocks.dedup();
         Ok(blocks)
@@ -242,15 +300,12 @@ impl Fs {
         Ok(())
     }
 
-    /// Check if a block is pinned by a snapshot.
-    pub(super) fn is_pinned(&mut self, blk: u64) -> Result<bool, FsError> {
-        self.ensure_pinned()?;
-        Ok(self.pinned.holds(blk))
-    }
-
     fn snap_record(&self, id: u64) -> Result<SnapRecord, FsError> {
+        // One that is being deleted is gone for everybody else. Its trees
+        // must not be read: their blocks become free.
         let found = match id {
-            COMPANIONS.. => None,
+            SNAPS_END.. => None,
+            _ if self.closing.contains(&id) => None,
             _ => self.snaps.get(&id)?,
         };
         found.ok_or(FsError::NotFound)
@@ -269,30 +324,68 @@ impl Fs {
             return Err(FsError::Invalid("not an object volume".into()));
         }
         self.snap_record(id)?;
+        self.stored_info(id)
+    }
+
+    /// The same for one that may be being deleted.
+    pub(super) fn stored_info(&self, id: u64) -> Result<SnapInfo, FsError> {
         let records = self
             .snaps
             .range(&companion(id, 0), &companion(id, MAX_PART))?;
         SnapInfo::from_records(id, &records)
     }
 
-    /// The boundary of the newest snapshot of an object volume, 0 without
-    /// one. Reads one path of the tree, or two.
-    pub(super) fn newest_boundary(&self) -> Result<u64, FsError> {
-        self.newest_boundary_before(COMPANIONS)
+    /// The newest snapshot of an object volume that is not being deleted.
+    pub(super) fn newest_snapshot(&self) -> Result<Newest, FsError> {
+        self.newest_before(SNAPS_END)
     }
 
-    fn newest_boundary_before(&self, id: u64) -> Result<u64, FsError> {
+    /// The same among those before `id`. Reads one path of the tree, or two.
+    pub(super) fn newest_before(&self, id: u64) -> Result<Newest, FsError> {
+        let mut before = id;
         if self.snaps.is_empty() {
-            return Ok(0);
+            return Ok(Newest::default());
         }
-        let Some(newest) = self.snaps.last_before(&id)? else {
-            return Ok(0);
+        while let Some(id) = self.snaps.last_before(&before)? {
+            if !self.closing.contains(&id) || wrong(Wrong::Closing) {
+                let boundary = self.snap_head(id)?.boundary;
+                if Some(boundary) > self.next_boundary() {
+                    return Err(damaged(id, "its boundary is beyond the allocator"));
+                }
+                return Ok(Newest { id, boundary });
+            }
+            before = id;
+        }
+        Ok(Newest::default())
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn wrong_neighbour(&self, _: u64) -> Result<Option<Newest>, FsError> {
+        Ok(None)
+    }
+
+    /// Who gets the list of `id` instead of the right one.
+    #[cfg(test)]
+    pub(super) fn wrong_neighbour(&self, id: u64) -> Result<Option<Newest>, FsError> {
+        let ids = snap_records(&self.snaps)?.into_iter().map(|(id, _)| id);
+        let mut ids = ids.filter(|other| *other != id && !self.closing.contains(other));
+        let other = match WRONG.get() {
+            Some(Wrong::NextNewer) => ids.find(|other| *other > id),
+            Some(Wrong::Oldest) => ids.next(),
+            _ => None,
         };
-        let boundary = self.snap_head(newest)?.boundary;
-        if Some(boundary) > self.next_boundary() {
-            return Err(damaged(newest, "its boundary is beyond the allocator"));
-        }
-        Ok(boundary)
+        other
+            .map(|id| {
+                let boundary = self.snap_head(id)?.boundary;
+                Ok(Newest { id, boundary })
+            })
+            .transpose()
+    }
+
+    /// From here on `newest` decides what becomes of a live block.
+    pub(super) fn set_newest(&mut self, newest: Newest) {
+        self.pinned = Pinned::Below(newest);
+        self.shared.lock().unwrap().newest = newest;
     }
 
     /// The boundary of a snapshot made now, None in an image.
@@ -316,18 +409,6 @@ impl Fs {
             time_high_water: self.timestamp_high_water(),
             usage,
         }
-    }
-
-    /// Mark a snapshot as one that is being removed (tests).
-    #[doc(hidden)]
-    pub fn debug_set_snapshot_closing(&mut self, id: u64) -> Result<(), FsError> {
-        self.change(|fs| {
-            let mut info = fs.snapshot_info(id)?;
-            info.closing = true;
-            let (key, first) = info.to_records(id)?.swap_remove(0);
-            fs.snaps.replace(&key, first)?;
-            Ok(())
-        })
     }
 
     /// Block numbers changed since `old` roots were captured.
@@ -551,6 +632,11 @@ impl Fs {
             return Err(FsError::BadName);
         }
         let id = self.next_snap;
+        if id >= self.snap_limit {
+            // As in `next_inode_number`.
+            self.mark_txg_dirty();
+            return Err(FsError::Later("snapshot numbers"));
+        }
         // Read what is needed before the first change: of an image all
         // extents, to pin the data blocks below.
         self.ensure_pinned()?;
@@ -573,6 +659,9 @@ impl Fs {
         self.snaps.get(&id)?;
         if let Some((last, _)) = companions.last() {
             self.snaps.get(last)?;
+        }
+        if boundary.is_some() {
+            self.make_lists()?;
         }
         // What is given out from here on is in another segment than what the
         // snapshot has, and not below its boundary.
@@ -616,7 +705,10 @@ impl Fs {
         // Pin the snapshot's data blocks: the live tree may overwrite
         // them, but they must not be reallocated until this snapshot dies.
         match &mut self.pinned {
-            Pinned::Below(b) => *b = boundary.expect("an object volume"),
+            Pinned::Below(_) => {
+                let boundary = boundary.expect("an object volume");
+                self.set_newest(Newest { id, boundary });
+            }
             Pinned::Blocks(pinned) => {
                 let pinned = pinned.as_mut().expect("built above");
                 for (_, ext) in extents {
@@ -634,12 +726,63 @@ impl Fs {
         Ok(id)
     }
 
-    /// Delete a snapshot, releasing its roots. Blocks exclusive to the
-    /// snapshot are reclaimed (their bitmap bits clear at the next
-    /// commit); blocks still shared with the live trees just lose one
-    /// reference.
+    /// Delete a snapshot. From here on nobody finds it.
+    ///
+    /// Of an image the blocks that only it has are free with the next
+    /// commits. An object volume does a few steps here, whatever the snapshot
+    /// has, and the next commits do the rest ([`Fs::snapshot_work`]).
     pub fn snapshot_delete(&mut self, snap_id: u64) -> Result<(), FsError> {
-        self.change(|fs| fs.do_snapshot_delete(snap_id))
+        let done = self.change(|fs| match fs.volume_kind() {
+            true => fs.begin_deletion(snap_id),
+            false => fs.do_snapshot_delete(snap_id),
+        });
+        self.keep_nodes(false);
+        done
+    }
+
+    /// Takes no space that it could miss (see `BumpSpace::alloc_beyond`).
+    fn begin_deletion(&mut self, id: u64) -> Result<(), FsError> {
+        let found = self.snap_record(id).map(drop);
+        let key = companion(id, 0);
+        let first = self.snaps.get(&key)?;
+        found?;
+        let first = first.ok_or_else(|| damaged(id, "it has no companion record"))?;
+        SnapInfo::from_first(id, &first)?;
+        let was_newest = self.shared.lock().unwrap().newest.id == id;
+        let newest = match was_newest {
+            true => Some(self.newest_before(id)?),
+            false => None,
+        };
+        let ahead = Ahead {
+            snaps: vec![Step::Put(key)],
+            dead: vec![Self::work_step(id)],
+            ..Default::default()
+        };
+        if !is_noting() {
+            self.read_steps(&ahead)?;
+        }
+        self.foresee(ahead)?;
+        self.snaps.replace(&key, closing(&first))?;
+        self.add_work(id)?;
+        if let Some(newest) = newest {
+            self.set_newest(newest);
+        }
+        self.snaps_change = self.next_change();
+        Ok(())
+    }
+
+    /// The steps of [`Self::remove_records`].
+    pub(super) fn record_steps(id: u64) -> Vec<Step<u64, SnapRecord>> {
+        let (first, last) = (companion(id, 0), companion(id, MAX_PART));
+        vec![Step::Remove(id), Step::RemoveRange(first, last)]
+    }
+
+    /// The last step of a deletion in an object volume.
+    pub(super) fn remove_records(&mut self, id: u64) -> Result<(), FsError> {
+        self.snaps.remove(&id)?;
+        let (first, last) = (companion(id, 0), companion(id, MAX_PART));
+        self.snaps.remove_range(&first, &last, |_| ())?;
+        Ok(())
     }
 
     fn do_snapshot_delete(&mut self, snap_id: u64) -> Result<(), FsError> {
@@ -647,53 +790,18 @@ impl Fs {
         self.snap_record(snap_id)?;
         let others = self.snapshot_blocks(Some(snap_id))?;
         let unused = self.blocks_only_in(snap_id, &others)?;
-        let volume = self.volume_kind();
-        let pinned = if volume {
-            // Of the newest one that is left. The live blocks between two
-            // boundaries are only in the younger snapshot of the two.
-            let newest = self.snaps.last_before(&COMPANIONS)?;
-            let end = if newest == Some(snap_id) {
-                snap_id
-            } else {
-                COMPANIONS
-            };
-            Pinned::Below(self.newest_boundary_before(end)?)
-        } else {
-            Pinned::Blocks(Some(others))
-        };
         self.check_space(Change::SnapshotDelete)?;
-        let (first, last) = (companion(snap_id, 0), companion(snap_id, MAX_PART));
-        let mut snaps = vec![Step::Remove(snap_id)];
-        snaps.extend(volume.then_some(Step::RemoveRange(first, last)));
-        self.foresee(Ahead {
-            snaps,
-            ..Default::default()
-        })?;
-
         let rec = self.snaps.remove(&snap_id)?.ok_or(FsError::NotFound)?;
-        if volume {
-            self.snaps.remove_range(&first, &last, |_| ())?;
-        }
-        let ids = [
-            NodeId {
-                idx: rec.roots[0],
-                gen: rec.root_gens[0],
-            },
-            NodeId {
-                idx: rec.roots[1],
-                gen: rec.root_gens[1],
-            },
-            NodeId {
-                idx: rec.roots[2],
-                gen: rec.root_gens[2],
-            },
-        ];
+        let ids = [0, 1, 2].map(|i| NodeId {
+            idx: rec.roots[i],
+            gen: rec.root_gens[i],
+        });
 
         self.inodes.release(ids[0])?;
         self.dirs.release(ids[1])?;
         self.extents.release(ids[2])?;
         self.snaps_change = self.next_change();
-        self.pinned = pinned;
+        self.pinned = Pinned::Blocks(Some(others));
         self.changes += unused.len() as u64;
         self.shared.lock().unwrap().pending_free[0].extend(unused);
         Ok(())
@@ -719,14 +827,8 @@ impl Fs {
     /// being removed.
     pub fn snapshot_list(&self) -> Result<Vec<(u64, Vec<u8>)>, FsError> {
         let mut records = snap_records(&self.snaps)?;
-        if self.volume_kind() {
-            let mut closing = HashSet::new();
-            for_each_snapshot(records.iter().map(|(id, _)| *id), |id| {
-                if self.snap_head(id)?.closing {
-                    closing.insert(id);
-                }
-                Ok(())
-            })?;
+        if !self.closing.is_empty() {
+            let closing: HashSet<u64> = self.closing.iter().copied().collect();
             records.retain(|(id, _)| !closing.contains(id));
         }
         Ok(records
@@ -1206,9 +1308,9 @@ mod tests {
         fs.check().unwrap();
         fs.snaps.remove(&companion(id, 0)).unwrap();
         for e in [
-            fs.newest_boundary().unwrap_err(),
+            fs.newest_snapshot().unwrap_err(),
             fs.snapshot_info(id).unwrap_err(),
-            fs.snapshot_list().unwrap_err(),
+            fs.snapshot_delete(id).unwrap_err(),
             fs.check().unwrap_err(),
         ] {
             assert!(matches!(e, FsError::Corrupt(_)), "{e:?}");

@@ -24,7 +24,7 @@ goal, not a measurement:
 |---|---|---|
 | Volumes | Millions, then billions, in one namespace | One volume per node |
 | Namespace | Every volume reachable from any node | Works, with one level of names under the root |
-| Snapshots | Under a second for any volume | On object storage creating one is a single commit, whatever the size; deleting one still takes longer the more data the volume holds. Not available in a cluster yet |
+| Snapshots | Under a second for any volume | On object storage creating one is a single commit, whatever the size, and deleting one costs what changed since the one before. Not available in a cluster yet |
 | Branches | Under a second, sharing unchanged blocks | Not built. You can split a directory into a new volume, which copies its data |
 
 [Website](https://heikofkoehler.github.io/churnfs/) ·

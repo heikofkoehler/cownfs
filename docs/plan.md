@@ -510,7 +510,7 @@ Known and open, but in no item and no wave. Most of it was left over by
 **Image files**
 
 - Creating a snapshot reads the whole extent tree. Items 5.1 to 5.3 change that for
-  object volumes only (5.1 is built: creation does not depend on the size there).
+  object volumes only (5.1 and 5.2 are built: neither creation nor deletion depends on the size there).
 - Overwriting blocks in place that no snapshot shares. The owner approved it on
   2026-10-05 for blocks at least two commits old; it is not built. It needs a log
   to be safe in a crash

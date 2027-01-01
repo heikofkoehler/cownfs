@@ -353,9 +353,9 @@ steps, and more:
   (4 MiB). Of the changes of a volume that need more than that in all, only one at a
   time goes on. Beyond 32,768 blocks (128 MiB) the rest is read under the lock, until
   item 5.11 of the [plan](plan.md) deletes in batches.
-- *Deleting a snapshot* walks its extent tree, those of all other snapshots and the
-  live one, under the lock. Item 5.2 changes that. Creating one reads a path of the
-  tree of snapshots at most.
+- *Creating or deleting a snapshot* reads a path of the tree of snapshots and one of
+  the dead lists at most. What a deletion does later, it does in
+  [batches](#deleting-a-snapshot).
 
 LAYOUTCOMMIT, which only clients with pNFS layouts send, still reads under the lock.
 
@@ -365,8 +365,8 @@ Each snapshot stores a **boundary**: the next free block number when it was made
 rounded up to the start of a segment. From then on new blocks go into the next
 segment. The rule for a live data block: **it belongs to a snapshot exactly if its
 number is below the boundary of the newest one.** Such a block is not overwritten in
-place, and not freed when the live files let go of it. So a snapshot needs no list of
-its blocks, neither stored nor in memory, and no walk: it shares the three roots and
+place, and not freed when the live files let go of it. So creating a snapshot needs no
+list of its blocks, neither stored nor in memory, and no walk: it shares the three roots and
 writes two records or a few more ([format](storage-layout.md#companion-records)).
 It makes no request but for a path of its tree, and is stored by the next commit.
 
@@ -390,14 +390,78 @@ What follows from it:
   owner goes on after the last stored number, which is not below a stored boundary.
 - *Compaction* moves blocks to other objects, but keeps their numbers.
 - *Deleting the newest snapshot* lowers the boundary to that of the one before.
-  Deleting another one leaves it. What only the deleted one had is found by walking
-  the trees, and freed.
+  Deleting another one leaves it.
 
-The rule covers file data. Tree nodes still have a count of the trees that share
-them, which is worked out when a volume with snapshots is opened (until item 5.3).
+The rule covers file data and the nodes of the inode, directory and extent trees. A node
+may change in place only if it is in no commit yet and not below the boundary. The trees
+of snapshots and of dead lists are in no snapshot, so their nodes are free as soon as
+the live volume lets go of them.
 
 The scheduler holds the lock while it makes and deletes snapshots, and waits for the
 commit without it, like a client.
+
+#### Deleting a snapshot
+
+A block that leaves the live files or trees is free at once if no snapshot has it.
+Otherwise the next commit puts it on the [dead list](storage-layout.md#dead-lists) of the
+**newest** snapshot that has it. So the list of a snapshot is what it has and nobody
+younger. To delete a snapshot, its list is gone through: what lies below the
+boundary of the **next older** snapshot goes on that one's list, and the rest is free. Its
+trees are not read, so this costs what changed, whatever the size of the volume.
+
+Why no block is freed that somebody needs, and none is kept for ever (S1, S2, ... are
+the snapshots from old to new, b1 <= b2 <= ... their boundaries, p the number of a block):
+
+- Si has block p exactly if p was live when Si was made, and then p < bi. All
+  snapshots made between the birth of p and the commit that let it go have it, so they
+  are neighbours. At the moment the live volume lets go of p, the newest snapshot Sn has it
+  exactly if p < bn. If not, nobody does, and p is free. If so, p goes on the list of Sn.
+- Si is deleted. A block on its list is in no younger snapshot and not live. S(i-1) has
+  it exactly if p < b(i-1), since S(i-1) is older than the moment p was let go of. If
+  not, nobody has it, as all the others are older still. If so, S(i-1) is now the newest
+  that has it. Giving it to the next *younger* one would be wrong: that one does not
+  have it, and would free it when S(i-1) still needs it.
+- Blocks on the lists of other snapshots stay there: their newest snapshot is still the
+  same.
+- So each block that is not live and that a snapshot has is on exactly one list, and
+  each list ends with the deletion of its snapshot. `check` compares this.
+
+Each commit does one **batch**: at most 4,096 rows, and at most 262,144 blocks (1 GiB) to
+free. What a batch does, blocks freed, rows moved and, in the last one, the records of the
+snapshot, is in one manifest. Therefore:
+
+- *After a crash or a takeover* the rows that are left are those that are not done. A
+  row of work says which snapshots are being removed, and the next writable open goes on.
+- *Several deletions at once* are done one after the other. Those not finished are stepped
+  over in the search for the next older one, so no row moves to a list that goes too. If the
+  neighbour is deleted between two batches, the next batch uses the one before it. Rows that it
+  has got already are then handled with its own list.
+- *Snapshots in one commit* may have the same boundary. Then the older one gets everything.
+- *What is let go of since the last commit* is not in the tree yet. A snapshot goes only
+  when that is filed too.
+- *Compaction* moves blocks, but not their numbers.
+- *Readers of older generations* are safe as with any freed block: it waits for two
+  commits, and its segment for the [delay](garbage-collection.md) of the collection.
+
+The snapshot is gone for clients as soon as the call returns, and its number is never given
+out again. The commits follow by themselves, the next one 0.1 s after the last or after as
+long as that one took. Each batch reads its rows without [the lock](#reads-and-the-lock) and holds it
+only to apply them. That took at most 3 ms (release build, in memory). While two full batches of freed
+blocks wait for their commits, no more are freed. There is no thread or timer for
+it: the one that commits does it, and a volume without a deletion does nothing.
+
+Deleting and filing take blocks beyond the size of the volume if need be, so both work
+when it is full. If a list cannot be read because it is damaged, the deletion stops until
+the volume is opened again, with a line in the log, and commits go on.
+
+What it costs: a snapshot of 1 TiB that nobody shares goes in about 1,024 commits if it is in
+large runs. If every block was overwritten alone, at random, a commit frees only 16 MiB,
+and 1 TiB takes 65,536 commits, which is hours. A row moves once for each older neighbour
+that is deleted later, so deleting many snapshots at once is cheaper than one after the
+other from the newest.
+
+Image files reuse block numbers and have no lists. There, deleting a snapshot walks the trees
+under the lock.
 
 #### When the store does not answer
 

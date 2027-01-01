@@ -73,6 +73,9 @@ impl Rig {
         if cold {
             sink.device().set_cache_segments(0);
             fs.set_node_cache_cap(1);
+        } else {
+            // Reads everything.
+            fs.check().unwrap();
         }
         let uuid = fs.uuid();
         let shared = Shared::new_volume(fs, sink.clone());

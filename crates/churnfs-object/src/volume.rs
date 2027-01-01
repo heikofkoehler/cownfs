@@ -2938,7 +2938,7 @@ mod tests {
         change(&mut fs, 0).unwrap();
         let last = v.last_manifest();
         let mut next = last.next();
-        next.roots.more = vec![(tree::DEAD, last.roots.snaps)];
+        next.roots.more = vec![(900, last.roots.snaps)];
         v.log.commit(&last, &next).unwrap();
 
         let (ro, m) = open_volume_read_only(store.clone(), "r", "v", None).unwrap();

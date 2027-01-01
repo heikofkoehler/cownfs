@@ -26,6 +26,7 @@ use crate::BLOCK_SIZE;
 
 mod check;
 mod commit;
+mod dead_lists;
 mod dirs;
 mod files;
 #[cfg(test)]
@@ -36,6 +37,8 @@ mod snapshots;
 
 pub use check::CheckReport;
 pub use commit::CommitHandle;
+use dead_lists::{DeadKey, DeadTree};
+pub(crate) use snapshots::{wrong, Fate, Newest, Wrong};
 
 pub const ROOT_INO: u64 = 1;
 
@@ -81,13 +84,16 @@ pub type SnapTree = BTree<u64, SnapRecord, BlockArena<u64, SnapRecord>, T_SNAP>;
 /// can need, so that their height is looked up only below.
 const SHORT: u64 = 1024;
 
-/// Levels of the four trees.
+/// Levels of the trees.
 #[derive(Clone, Copy)]
 struct Heights {
     inodes: u64,
     dirs: u64,
     extents: u64,
     snaps: u64,
+    /// 0 if there is no such tree: in an image, and in a volume that never
+    /// had a snapshot.
+    dead: u64,
     /// Snapshots have companion records (see [`snapshots::SnapInfo`]).
     companions: bool,
 }
@@ -99,6 +105,7 @@ struct Ahead {
     dirs: Vec<Step<DirKey, DirEnt>>,
     extents: Vec<Step<ExtentKey, Extent>>,
     snaps: Vec<Step<u64, SnapRecord>>,
+    dead: Vec<Step<DeadKey, u64>>,
 }
 
 impl Ahead {
@@ -174,7 +181,9 @@ impl Change {
             // The record, and the others all in one place behind it.
             Change::SnapshotCreate(0) => insert(h.snaps),
             Change::SnapshotCreate(more) => {
-                insert(h.snaps) + insert(h.snaps + 1) + 2 * more / T_SNAP as u64
+                // And maybe the first node of the dead lists.
+                let lists = (h.dead == 0) as u64;
+                insert(h.snaps) + insert(h.snaps + 1) + 2 * more / T_SNAP as u64 + lists
             }
             // The directory's inode is stored, the other one removed.
             Change::Unlink => remove(h.dirs) + remove(h.extents) + h.inodes + remove(h.inodes),
@@ -182,14 +191,17 @@ impl Change {
             // With a new last block.
             Change::Truncate => h.inodes + remove(h.extents) + 1 + h.extents,
             Change::Setattr => h.inodes,
-            Change::SnapshotDelete => remove(h.snaps) * (1 + h.companions as u64),
+            // It marks the snapshot and adds a row of work.
+            Change::SnapshotDelete if h.companions => h.snaps + insert(h.dead),
+            Change::SnapshotDelete => remove(h.snaps),
         }
     }
 
     /// The free blocks it must leave, so that a full disk can always be
     /// emptied. Whatever adds something leaves enough to take something away;
     /// that in turn leaves enough to delete a snapshot, the only way out once
-    /// snapshots hold everything. Counted for trees one level higher, since
+    /// snapshots hold everything. (An object volume can always do that, and
+    /// uses these blocks for the rows of the dead lists.) Counted for trees one level higher, since
     /// this change may make them grow.
     fn leaves(self, h: Heights) -> u64 {
         let up = Heights {
@@ -197,6 +209,7 @@ impl Change {
             dirs: h.dirs + 1,
             extents: h.extents + 1,
             snaps: h.snaps + 1,
+            dead: h.dead + 1,
             ..h
         };
         let snapshot = Change::SnapshotDelete.blocks(up);
@@ -633,11 +646,22 @@ pub struct Fs {
     dirs: DirTree,
     extents: ExtentTree,
     snaps: SnapTree,
+    /// Object volume: the blocks that only snapshots have (see
+    /// [`dead_lists`]). There from the first snapshot on. Locked because a
+    /// stage adds to it; it is the first lock then, before those of a tree.
+    dead: Mutex<Option<DeadTree>>,
+    /// Object volume: the snapshots that are being deleted, in the order in
+    /// which that is done.
+    closing: Vec<u64>,
+    /// That does not go on before the next open (see [`Fs::snapshot_work`]).
+    deletion_stopped: bool,
     next_inode: u64,
     next_snap: u64,
     /// The first file number that may not be given out yet: an owner that
     /// crashes may have given out all below (see [`Fs::next_inode_number`]).
     inode_limit: u64,
+    /// The same for snapshots.
+    snap_limit: u64,
     /// Image: file handles with its numbers are given out (see
     /// [`Fs::numbers_go_out`]).
     numbers_out: bool,
@@ -890,13 +914,10 @@ impl Fs {
             &crate::lease::LeaseState::empty(),
         )
         .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
-        let shared = Arc::new(Mutex::new(Shared {
-            dev: Arc::clone(&dev),
-            space: crate::space::SpaceMap::Bitmap(bitmap),
-            pending_free: [Vec::new(), Vec::new()],
-            last_gen: std::collections::HashMap::new(),
-            fault_point: None,
-        }));
+        let shared = Arc::new(Mutex::new(Shared::new(
+            Arc::clone(&dev),
+            crate::space::SpaceMap::Bitmap(bitmap),
+        )));
 
         let (ia, iroot) = BlockArena::new_tree(Arc::clone(&shared), T_INODE)?;
         let (da, droot) = BlockArena::new_tree(Arc::clone(&shared), T_DIR)?;
@@ -950,12 +971,13 @@ impl Fs {
         // fewer than one is issued per nanosecond, so they are above those
         // of every earlier open.
         let snaps_change = now_nanos();
-        let (pinned, inode_limit) = match shared.lock().unwrap().space.bump() {
+        let (pinned, inode_limit, snap_limit) = match shared.lock().unwrap().space.bump() {
             Some(_) => (
-                snapshots::Pinned::Below(0),
+                snapshots::Pinned::Below(Newest::default()),
                 next_inode.saturating_add(INODE_STEP),
+                next_snap.saturating_add(SNAP_STEP),
             ),
-            None => (snapshots::Pinned::Blocks(None), u64::MAX),
+            None => (snapshots::Pinned::Blocks(None), u64::MAX, u64::MAX),
         };
         Fs {
             shared,
@@ -971,9 +993,13 @@ impl Fs {
             dirs,
             extents,
             snaps,
+            dead: Mutex::new(None),
+            closing: Vec::new(),
+            deletion_stopped: false,
             next_inode,
             next_snap,
             inode_limit,
+            snap_limit,
             numbers_out: false,
             pinned,
             txg: Arc::new(TxgCoord::new()),
@@ -1175,13 +1201,10 @@ impl Fs {
                 .clear(b)
                 .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
         }
-        let shared = Arc::new(Mutex::new(Shared {
-            dev: Arc::clone(&dev),
-            space: crate::space::SpaceMap::Bitmap(bitmap),
-            pending_free: [Vec::new(), Vec::new()],
-            last_gen: std::collections::HashMap::new(),
-            fault_point: None,
-        }));
+        let shared = Arc::new(Mutex::new(Shared::new(
+            Arc::clone(&dev),
+            crate::space::SpaceMap::Bitmap(bitmap),
+        )));
 
         let (inodes, dirs, extents, snaps) = Self::open_trees(&shared, &sb)?;
 
@@ -1251,7 +1274,7 @@ impl Fs {
         let ea: Arc<BlockArena<ExtentKey, Extent>> =
             Arc::new(BlockArena::new(Arc::clone(&shared), T_EXTENT));
         let sa: Arc<BlockArena<u64, SnapRecord>> =
-            Arc::new(BlockArena::new(Arc::clone(&shared), T_SNAP));
+            Arc::new(BlockArena::new(Arc::clone(&shared), T_SNAP).apart_from_snapshots());
 
         let inodes = InodeTree::open(
             Arc::clone(&ia),
@@ -1289,8 +1312,9 @@ impl Fs {
         // nodes go stale once a node is shared with a snapshot (committed
         // blocks are never rewritten), so with any snapshot present the
         // refcounts are rebuilt from the graph: otherwise a later CoW frees
-        // nodes a snapshot still references.
-        let snap_records = if sb.snap_len > 0 {
+        // nodes a snapshot still references. A volume does not count them.
+        let volume = shared.lock().unwrap().space.bump().is_some();
+        let snap_records = if sb.snap_len > 0 && !volume {
             snapshots::snap_records(&snaps)?
         } else {
             Vec::new()
@@ -1331,15 +1355,12 @@ impl Fs {
             let n_inodes = ia.rebuild_refcounts(&inode_roots)?;
             let n_dirs = da.rebuild_refcounts(&dir_roots)?;
             let n_extents = ea.rebuild_refcounts(&extent_roots)?;
-            let volume = shared.lock().unwrap().space.bump().is_some();
-            if !sb.has_live_counts || volume {
+            if !sb.has_live_counts {
                 // Seed each arena's live-node count from the walk; without
                 // this the first take/free after reopen underflows it.
                 ia.set_live(n_inodes);
                 da.set_live(n_dirs);
                 ea.set_live(n_extents);
-            }
-            if !sb.has_live_counts {
                 sa.set_live(snaps.count_reachable()?);
             }
         }
@@ -1400,20 +1421,18 @@ impl Fs {
     ) -> Result<Self, FsError> {
         let patient = PatientDevice::new(dev, Some(Arc::clone(&sink)));
         let dev: Arc<dyn BlockDevice> = patient.clone();
-        let shared = Arc::new(Mutex::new(Shared {
-            dev: Arc::clone(&dev),
-            space: crate::space::SpaceMap::Bump(crate::space::BumpSpace::new(
+        let shared = Arc::new(Mutex::new(Shared::new(
+            Arc::clone(&dev),
+            crate::space::SpaceMap::Bump(crate::space::BumpSpace::new(
                 segment_blocks,
                 logical_size,
             )),
-            pending_free: [Vec::new(), Vec::new()],
-            last_gen: std::collections::HashMap::new(),
-            fault_point: None,
-        }));
+        )));
         let (ia, iroot) = BlockArena::new_tree(Arc::clone(&shared), T_INODE)?;
         let (da, droot) = BlockArena::new_tree(Arc::clone(&shared), T_DIR)?;
         let (ea, eroot) = BlockArena::new_tree(Arc::clone(&shared), T_EXTENT)?;
-        let (sa, sroot) = BlockArena::new_tree(Arc::clone(&shared), T_SNAP)?;
+        let sa = BlockArena::new(Arc::clone(&shared), T_SNAP).apart_from_snapshots();
+        let (sa, sroot) = sa.with_root()?;
         let mut sb = Superblock::blank(logical_size, 0, 0);
         sb.uuid = uuid;
         let mut fs = Fs::assemble(
@@ -1453,6 +1472,12 @@ impl Fs {
         if let (Some((id, _)), true) = (unknown, sink.is_some()) {
             return Err(FsError::IncompatibleFeature(format!("tree {id}")));
         }
+        let snapshots = meta.root(tree::SNAPS).is_some_and(|r| r.len > 0);
+        if sink.is_some() && snapshots && meta.root(tree::DEAD).is_none() {
+            return Err(FsError::IncompatibleFeature(
+                "snapshots without dead lists, made by an older test build".into(),
+            ));
+        }
         let root = |id| {
             meta.root(id)
                 .ok_or_else(|| FsError::Invalid(format!("the volume has no root of tree {id}")))
@@ -1469,13 +1494,9 @@ impl Fs {
         let patient = PatientDevice::new(dev, sink.clone());
         let dev: Arc<dyn BlockDevice> = patient.clone();
         let totals = space.totals();
-        let shared = Arc::new(Mutex::new(Shared {
-            dev: Arc::clone(&dev),
-            space: crate::space::SpaceMap::Bump(space),
-            pending_free: [Vec::new(), deferred],
-            last_gen: std::collections::HashMap::new(),
-            fault_point: None,
-        }));
+        let mut shared = Shared::new(Arc::clone(&dev), crate::space::SpaceMap::Bump(space));
+        shared.pending_free[1] = deferred;
+        let shared = Arc::new(Mutex::new(shared));
         let mut sb = Superblock::blank(totals.logical_size, 0, 0);
         sb.uuid = meta.uuid;
         sb.generation = meta.generation;
@@ -1510,8 +1531,17 @@ impl Fs {
             e.counted(sb.live_extents),
             s.counted(sb.live_snaps),
         );
+        let dead = meta.root(tree::DEAD).map(|r| {
+            let arena = BlockArena::new(Arc::clone(&shared), dead_lists::T_DEAD);
+            let (idx, gen) = (r.block, r.gen);
+            arena.set_live(r.live_nodes as usize);
+            let arena = Arc::new(arena.apart_from_snapshots());
+            DeadTree::open(arena, NodeId { idx, gen }, r.len as usize).counted(r.live_nodes)
+        });
         let mut fs = Fs::assemble(shared, dev, sb, trees, meta.next_inode, meta.next_snap);
-        fs.pinned = snapshots::Pinned::Below(fs.newest_boundary()?);
+        fs.dead = Mutex::new(dead);
+        fs.closing = fs.open_work(sink.is_some())?;
+        fs.set_newest(fs.newest_snapshot()?);
         fs.read_only = sink.is_none();
         fs.volume = sink;
         fs.patient = Some(patient);
@@ -1612,6 +1642,15 @@ impl Fs {
         self.snaps_change
     }
 
+    /// A change that fails after its first step (tests).
+    #[doc(hidden)]
+    pub fn debug_fail_halfway(&mut self) -> Result<(), FsError> {
+        self.change(|fs| {
+            fs.changes += 1;
+            Err(FsError::Corrupt("made to fail halfway".into()))
+        })
+    }
+
     /// Say up to which change value the log would let us go on (tests).
     #[doc(hidden)]
     pub fn debug_set_change_landed(&mut self, landed: u64) {
@@ -1642,6 +1681,9 @@ impl Fs {
         self.dirs.store_handle().set_cache_cap(n);
         self.extents.store_handle().set_cache_cap(n);
         self.snaps.store_handle().set_cache_cap(n);
+        if let Some(dead) = &*self.dead.lock().unwrap() {
+            dead.store_handle().set_cache_cap(n);
+        }
     }
 
     /// Promote a read-only Fs to writable (standby failover, §4.3 step 4).
@@ -1794,6 +1836,7 @@ impl Fs {
         if self.numbers_out {
             self.numbers_out = false;
             self.inode_limit = 0;
+            self.snap_limit = 0;
             self.mark_txg_dirty();
         }
         self.commit()
@@ -1805,6 +1848,10 @@ impl Fs {
             dirs: self.dirs.height()?,
             extents: self.extents.height()?,
             snaps: self.snaps.height()?,
+            dead: match &*self.dead.lock().unwrap() {
+                Some(dead) => dead.height()?,
+                None => 0,
+            },
             companions: self.volume.is_some(),
         })
     }
@@ -1852,16 +1899,26 @@ impl Fs {
     /// listed wait for the store.
     fn foresee(&self, ahead: Ahead) -> Result<(), FsError> {
         if wanted::is_noting() {
-            self.keep_nodes(true);
-            self.inodes.foresee(&ahead.inodes)?;
-            self.dirs.foresee(&ahead.dirs)?;
-            self.extents.foresee(&ahead.extents)?;
-            self.snaps.foresee(&ahead.snaps)?;
+            self.read_steps(&ahead)?;
             if self.free_block_count() <= 2 * SHORT {
                 self.heights()?;
             }
         }
         wanted::settle().map_err(|e| FsError::Store(StoreError::Io(e)))
+    }
+
+    /// Read the tree nodes of `ahead`, and keep them in memory until
+    /// [`Self::keep_nodes`] is called with false.
+    fn read_steps(&self, ahead: &Ahead) -> Result<(), FsError> {
+        self.keep_nodes(true);
+        self.inodes.foresee(&ahead.inodes)?;
+        self.dirs.foresee(&ahead.dirs)?;
+        self.extents.foresee(&ahead.extents)?;
+        self.snaps.foresee(&ahead.snaps)?;
+        if let Some(dead) = &*self.dead.lock().unwrap() {
+            dead.foresee(&ahead.dead)?;
+        }
+        Ok(())
     }
 
     /// See [`BlockArena::keep_nodes`].
@@ -1870,23 +1927,32 @@ impl Fs {
         self.dirs.store_handle().keep_nodes(keep);
         self.extents.store_handle().keep_nodes(keep);
         self.snaps.store_handle().keep_nodes(keep);
+        if let Some(dead) = &*self.dead.lock().unwrap() {
+            dead.store_handle().keep_nodes(keep);
+        }
     }
 
     /// Free a data block. Deferred like metadata frees: the bitmap bit is
     /// cleared at commit, so the block cannot be reallocated while the
-    /// committed generation still references it. Blocks pinned by a
-    /// snapshot keep their bit set until the last pinning snapshot is
-    /// deleted (see `snapshot_delete`).
+    /// committed generation still references it. In an image a block that a
+    /// snapshot has keeps its bit until the last such snapshot is deleted
+    /// (see `do_snapshot_delete`); an object volume puts it on a list.
     fn free_block(&mut self, blk: u64) -> Result<(), FsError> {
-        if self.is_pinned(blk)? {
-            // Pinned by a snapshot: keep the bit set. The block is
-            // reclaimed in `snapshot_delete` when the last pinning
-            // snapshot goes away.
-        } else {
-            self.changes += 1;
-            self.shared.lock().unwrap().pending_free[0].push(blk);
-        }
+        self.ensure_pinned()?;
+        self.let_go(vec![blk]);
         Ok(())
+    }
+
+    /// The live tree has these data blocks no more. Call `ensure_pinned`
+    /// before.
+    fn let_go(&mut self, mut blocks: Vec<u64>) {
+        let mut shared = self.shared.lock().unwrap();
+        if matches!(self.pinned, snapshots::Pinned::Blocks(_)) {
+            blocks.retain(|b| !self.pinned.holds(*b));
+        }
+        self.changes += blocks.len() as u64;
+        // Of an image `newest` is not set, so all these are free.
+        blocks.into_iter().for_each(|b| shared.let_go(b));
     }
 
     fn read_block(&self, blk: u64, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), FsError> {

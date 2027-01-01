@@ -26,7 +26,7 @@ struct World {
     snaps: Vec<Range<u64>>,
     /// Names, and how often what happened.
     made: u64,
-    seen: [u64; STEPS],
+    seen: [u64; STEPS + 1],
 }
 
 const STEPS: usize = 10;
@@ -52,7 +52,7 @@ impl World {
             files: Vec::new(),
             snaps: Vec::new(),
             made: 0,
-            seen: [0; STEPS],
+            seen: [0; STEPS + 1],
         }
     }
 
@@ -72,11 +72,15 @@ impl World {
             0 | 1 => (fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0)).map(|n| n..n + 1),
             2 => fs.debug_use_numbers(1 + self.below(most)),
             _ => {
-                return match fs.snapshot_create(name.as_bytes()) {
-                    Ok(id) => note(&mut self.snaps, id..id + 1),
-                    Err(FsError::Fenced) => {}
-                    Err(e) => panic!("{e}"),
+                for _ in 0..1 + self.below(SNAP_STEP) {
+                    match fs.snapshot_create(name.as_bytes()) {
+                        Ok(id) => note(&mut self.snaps, id..id + 1),
+                        Err(FsError::Later(_)) => self.seen[STEPS] += 1,
+                        Err(FsError::Fenced) => {}
+                        Err(e) => panic!("{e}"),
+                    }
                 }
+                return;
             }
         };
         match got {
@@ -168,8 +172,8 @@ impl World {
     }
 }
 
-fn run(seeds: u64, steps: usize) -> [u64; STEPS] {
-    let mut seen = [0; STEPS];
+fn run(seeds: u64, steps: usize) -> [u64; STEPS + 1] {
+    let mut seen = [0; STEPS + 1];
     for seed in 0..seeds {
         let mut w = World::new(seed);
         (0..steps).for_each(|_| w.step());
@@ -182,7 +186,6 @@ fn run(seeds: u64, steps: usize) -> [u64; STEPS] {
 fn no_number_is_given_out_twice() {
     let seen = run(30, 120);
     assert!(seen.iter().all(|n| *n > 10), "{seen:?}");
-    const { assert!(SNAP_STEP > 1) };
 }
 
 #[test]

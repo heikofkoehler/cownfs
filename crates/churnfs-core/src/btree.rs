@@ -66,6 +66,16 @@ pub trait NodeStore<K, V> {
     /// Decrement a node's reference count, freeing it (and, recursively,
     /// unreachable children) when it reaches zero.
     fn dec_ref(&self, id: NodeId) -> Result<(), StoreError>;
+    /// Do references count? If not, [`Self::inc_ref`] and [`Self::dec_ref`]
+    /// do nothing, a node is never found with more than one, and the tree
+    /// calls [`Self::let_go`] for each node that it has no more.
+    fn counts_references(&self) -> bool {
+        true
+    }
+    /// The tree has this node no more. Of its children nothing is said.
+    fn let_go(&self, id: NodeId) -> Result<(), StoreError> {
+        self.dec_ref(id)
+    }
     /// Persist dirty state. No-op for in-memory stores.
     /// Returns true if any dirty state was actually written.
     ///
@@ -271,7 +281,7 @@ impl<K: Clone, V: Clone> NodeStore<K, V> for MemArena<K, V> {
 
 /// Returns an id for a node the caller may mutate: the node itself if its
 /// refcount is 1, otherwise a fresh copy sharing children (their refcounts
-/// bumped) with the old node dereferenced.
+/// bumped), and the tree lets go of the old node.
 fn ensure_unique<K: Clone, V: Clone, S: NodeStore<K, V>>(
     a: &S,
     id: NodeId,
@@ -299,7 +309,7 @@ fn ensure_unique<K: Clone, V: Clone, S: NodeStore<K, V>>(
     for c in children {
         a.inc_ref(c)?;
     }
-    a.dec_ref(id)?;
+    a.let_go(id)?;
     Ok(new_id)
 }
 
@@ -836,7 +846,7 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
         if shrink {
             let new_root = a.get(self.root)?.children[0];
             a.inc_ref(new_root)?;
-            a.dec_ref(self.root)?; // frees old root, balancing the inc above
+            a.let_go(self.root)?; // frees old root, balancing the inc above
             self.root = new_root;
             *grown -= 1;
         }
@@ -1032,9 +1042,12 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
         let mut removed = gone.len();
         let mut grown = formed.len() as i64 - apart.len() as i64;
         gone.iter().for_each(&mut each);
+        let counted = a.counts_references();
+        let mut lost: Vec<NodeId> = Vec::new();
         let mut subtrees: Vec<NodeId> = dropped.iter().map(|&(id, _)| id).collect();
         while let Some(id) = subtrees.pop() {
             let n = a.get(id)?;
+            lost.extend((!counted).then_some(id));
             removed += n.vals.len();
             grown -= 1;
             n.vals.iter().for_each(&mut each);
@@ -1045,13 +1058,16 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
         for id in shared {
             a.inc_ref(id)?;
         }
+        for id in lost {
+            a.let_go(id)?;
+        }
         for (id, _) in dropped.into_iter().filter(|(_, ours)| *ours) {
             a.dec_ref(id)?;
         }
         // Below a node that is not ours the parent keeps its reference.
         for (id, ours, parent) in apart {
-            if parent && !ours {
-                a.dec_ref(id)?;
+            if !ours && (parent || !counted) {
+                a.let_go(id)?;
             }
         }
         for (id, node) in formed {
@@ -1140,6 +1156,17 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
             left: limit,
             // It cannot know how many of them it needs.
             misses: FETCHES,
+            ..Scan::all(Some(lo), Some(hi))
+        };
+        scan.run(&*self.store, self.root)
+    }
+
+    /// The first `limit` entries within `[lo, hi]`, for a caller that wants
+    /// them all: names every node that the walk misses at once.
+    pub fn first_in(&self, lo: &K, hi: &K, limit: usize) -> Result<Vec<(K, V)>, StoreError> {
+        let scan = Scan {
+            left: limit,
+            misses: limit.div_ceil(T - 1) + 1,
             ..Scan::all(Some(lo), Some(hi))
         };
         scan.run(&*self.store, self.root)

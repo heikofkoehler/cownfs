@@ -899,6 +899,9 @@ mod tests {
                 clear(&mut fs, a);
                 clear(&mut fs, b);
                 if round % 20 == 0 {
+                    while fs.snapshot_work().unwrap() {
+                        fs.commit().unwrap();
+                    }
                     fs.commit().unwrap();
                     fs.check().unwrap_or_else(|e| panic!("{ctx}: {e}"));
                 }

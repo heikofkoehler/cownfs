@@ -249,16 +249,19 @@ impl BumpSpace {
     }
 
     pub fn alloc(&mut self) -> Option<u64> {
-        if self.in_use >= self.logical_size {
-            return None;
-        }
+        (self.in_use < self.logical_size).then(|| self.alloc_beyond())
+    }
+
+    /// [`Self::alloc`], also in a full volume: for what must be written down
+    /// before anything can become free.
+    pub fn alloc_beyond(&mut self) -> u64 {
         let b = self.next_block;
         self.next_block += 1;
         self.in_use += 1;
         let segno = b / self.segment_blocks;
         let held = (b % self.segment_blocks + 1) as u32;
         self.delta.alloc(segno, held);
-        Some(b)
+        b
     }
 
     pub fn alloc_at(&mut self, block: u64) -> bool {

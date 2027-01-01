@@ -76,6 +76,7 @@ fn all(fs: &Fs) -> impl PartialEq {
         fs.dirs.to_sorted_vec().unwrap(),
         fs.extents.to_sorted_vec().unwrap(),
         fs.snaps.to_sorted_vec().unwrap(),
+        fs.closing.clone(),
     );
     let next = (fs.next_inode, fs.next_snap, fs.snaps_change);
     let other = (fs.quota_usage.clone(), fs.xattrs.clone());
@@ -167,7 +168,11 @@ fn sweep(volume: bool, extents: u64, snapshots: u32, committed: bool) {
         fs.ensure_pinned().unwrap();
         fs.ensure_xattrs().unwrap();
         let h = fs.heights().unwrap();
-        let asks = change.blocks(h) + change.leaves(h);
+        let asks = match change {
+            // It takes what it needs beyond the size of the volume.
+            Change::SnapshotDelete if volume => 0,
+            _ => change.blocks(h) + change.leaves(h),
+        };
         let rest = fill(&fs, asks + 1);
         let (before, changes) = (all(&fs), fs.change_count());
         for free in 0..=asks {
@@ -371,6 +376,7 @@ fn no_tree_is_so_high_that_a_change_needs_more_than_short() {
         dirs: highest(T_DIR),
         extents: highest(T_EXTENT),
         snaps: highest(T_SNAP),
+        dead: highest(dead_lists::T_DEAD),
         companions: true,
     };
     let write = 5 * h.extents + h.inodes + 2;

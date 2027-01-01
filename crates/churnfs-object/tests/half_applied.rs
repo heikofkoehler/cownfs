@@ -95,8 +95,66 @@ fn rename_over_a_file_with_every_get_failing() {
 fn sweep_part(part: usize) {
     let mut v = Volume::new();
     for (name, op) in common::part(part, 4) {
-        check(name, common::sweep(&mut v, name, *op));
+        let seen = common::sweep(&mut v, name, *op);
+        if name.starts_with("snapshot") {
+            // They read everything before their first step.
+            assert!(seen.harmless > 0, "{name}: {seen:?}");
+            assert_eq!((seen.failed, seen.succeeded), (0, 0), "{name}: {seen:?}");
+        } else {
+            check(name, seen);
+        }
     }
+}
+
+/// A batch of the deletion of a snapshot. Whatever it cannot read, the commit
+/// that it belongs to goes on, and it does not end half done.
+#[test]
+fn the_deletion_of_a_snapshot_with_every_get_failing() {
+    let populate = |fs: &mut Fs| {
+        common::populate(fs);
+        for i in 0..200u64 {
+            let big = common::ino(fs, common::BIG).unwrap();
+            fs.write(big, i * 37 % 200 * 4096, &[i as u8; 10]).unwrap();
+        }
+    };
+    let mut v = Volume::with(populate);
+    let open = |v: &Volume| open_volume(v.net.clone(), "r", "v", "n2").unwrap();
+    let mut stopped = 0;
+    for n in 1.. {
+        // The first commit has no batch.
+        let mut fs = v.open();
+        fs.snapshot_delete(1).unwrap();
+        fs.sync_txg().unwrap();
+        drop(fs);
+        let (mut fs, sink) = open(&v);
+        sink.wait_gc();
+        fs.set_node_cache_cap(1);
+        sink.device().set_cache_segments(0);
+        v.arm(n);
+        while fs.snapshot_work().unwrap() {
+            // What fails in a stage is done again.
+            if fs.sync_txg().is_err() {
+                fs.sync_txg().unwrap();
+            }
+        }
+        let enough = v.calls() < n;
+        v.net.heal();
+        fs.commit().unwrap();
+        fs.check().unwrap();
+        drop(fs);
+        let (mut fs, _sink) = open(&v);
+        assert_eq!(fs.snapshot_list().unwrap(), []);
+        stopped += fs.has_snapshot_work() as usize;
+        while fs.snapshot_work().unwrap() {
+            fs.commit().unwrap();
+        }
+        fs.commit().unwrap();
+        fs.check().unwrap();
+        if enough {
+            break;
+        }
+    }
+    assert!(stopped > 0);
 }
 
 #[test]
