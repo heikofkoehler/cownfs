@@ -885,8 +885,8 @@ below it. That of the first volume is the limit. Each owner looks at its own num
 If that holds in every volume, and no fork has more than its parent has handed to it, the sum over
 the tree is never above the limit. So data and new names never exceed the limit, not even for a
 moment. Two exceptions: a limit that is lowered (below), and the tree blocks that a deletion or a
-rename writes anew before its commit frees the old ones, at most a few MiB for each volume that is
-full.
+rename writes anew before its commit frees the old ones, at most what the
+changes of one commit write anew.
 
 **Portions.** The sizes are first values, to be measured in V4.15.
 
@@ -899,8 +899,8 @@ full.
 - "What a volume uses" means its own blocks and what it has handed out. So one that only has forks
   asks for enough for them.
 - A volume asks its parent for more **before** it runs out: when less than an eighth of what it uses
-  is left, or half a first portion. It asks for as much as it uses, up to four first portions, and
-  later for a quarter of what it uses. The parent gives at most an eighth of what it has left, so
+  is left, or half a first portion. It asks for as much as it uses, but at least one first
+  portion and up to four, and later for a quarter of what it uses. The parent gives at most an eighth of what it has left, so
   that portions get smaller towards the end, but at least 1 MiB, and never the blocks that its own
   trees need. Growing to 1 TiB takes about 50 calls.
 - Names: none at first, since most forks are never forked. Then 4, then as many as are in use. Each
@@ -908,7 +908,9 @@ full.
 - It gives back what it does not need: when more is unused than it uses, plus one first portion. Then
   it keeps a quarter of what it uses, but at least one first portion, so that it does not ask again at
   once. A commit that frees blocks sees that; no timer looks for it. Closing, moving and stopping give
-  nothing back. For names the same holds, with 4 in place of a first portion.
+  nothing back. For names the same holds, with 4 in place of a first portion. The first portions that
+  came with names not used yet do not count as unused here. They go back together with those names, in
+  the same "less".
 - When an entry goes, everything that the fork had is back in the parent, in the same commit.
 
 **Who writes first.** A fork must never hold more than its parent has recorded. Two things are
@@ -927,7 +929,9 @@ twice, late or in the wrong order.
 An answer carries the number of its call, and the fork ignores one with another number than its
 present one. Otherwise a late "more" would undo a "less". Every answer that gives or confirms
 something, also to a repeated call, waits until a manifest with that entry is in the bucket, not only
-in the memory of the parent.
+in the memory of the parent. "Later" and "full" come at once and confirm nothing: after them the fork
+does not note that its parent knows of its last "less". In a request for several volumes the quick
+answers may wait for the others.
 
 | Case | Result |
 |---|---|
