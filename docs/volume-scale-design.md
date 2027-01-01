@@ -755,9 +755,9 @@ detaches them. The rest follows from that and is our judgement:
 - The same holds for a fork with forks of its own, by `rmdir`, by an admin call and by expiry.
 - A name that was never used counts as a fork, until it is removed or expires.
 
-Without forks, the owner commits the *closing* mark, in one step with the look at its entries,
-also those that are only in the log. From then on it takes no new names. Then a due marker, and the
-junction goes, if it has one. Then comes the "deleted" manifest. The segments go once no reader pin
+Without forks, a due marker comes first; for a volume that is not closing it does nothing. Then the
+owner commits the *closing* mark, in one step with the look at its entries, also those that are only
+in the log. From then on it takes no new names. The junction goes, if it has one. Then comes the "deleted" manifest. The segments go once no reader pin
 is left, then the entry in its parent, and the last manifest a day after the parent's manifest
 without the entry is in the bucket.
 
@@ -863,7 +863,8 @@ operator sets two limits on that first volume, on the admin port: bytes, and num
 needs, once, however many forks share it. Trees of names and extents are made of blocks too. Garbage
 that waits for its deletion does not count, nor does a second copy that compaction makes, nor
 manifests and tables. So the bucket holds more than the limit says, at worst about four times as
-much, since a segment is cleaned only when a quarter of it or less is in use. A block counts in the
+much, since a segment is cleaned only when a quarter of it or less is in use. To that comes what was
+overwritten or deleted during the GC delay, or while a reader has a pin. A block counts in the
 volume that wrote it. So nobody has to find out who shares what. **What counts as a fork:** every
 entry, used or not, whoever made it.
 
@@ -882,15 +883,21 @@ below it. That of the first volume is the limit. Each owner looks at its own num
 > allowance. That holds for bytes and for names.
 
 If that holds in every volume, and no fork has more than its parent has handed to it, the sum over
-the tree is never above the limit. So the limit is never exceeded, not even for a moment. The only
-exception is a limit that is lowered (below).
+the tree is never above the limit. So data and new names never exceed the limit, not even for a
+moment. Two exceptions: a limit that is lowered (below), and the tree blocks that a deletion or a
+rename writes anew before its commit frees the old ones, at most a few MiB for each volume that is
+full.
 
 **Portions.** The sizes are first values, to be measured in V4.15.
 
 - **The first portion comes with the entry**, so a fork that writes little never asks anybody, and
   a first use costs no request more. It is 16 MiB, or a quarter of the limit of bytes divided by the
-  limit of forks if that is less, in whole MiB. So names that nobody uses hold at most a quarter of
-  the bytes.
+  limit of forks if that is less, in whole MiB, and never less than 1. So the command refuses limits
+  with less than 4 MiB for each allowed fork, and names that nobody uses hold at most a quarter of
+  the bytes. Only if a limit was lowered or the tree is nearly full can an entry hold none; the fork
+  then asks with its first change.
+- "What a volume uses" means its own blocks and what it has handed out. So one that only has forks
+  asks for enough for them.
 - A volume asks its parent for more **before** it runs out: when less than an eighth of what it uses
   is left, or half a first portion. It asks for as much as it uses, up to four first portions, and
   later for a quarter of what it uses. The parent gives at most an eighth of what it has left, so
@@ -898,9 +905,10 @@ exception is a limit that is lowered (below).
   trees need. Growing to 1 TiB takes about 50 calls.
 - Names: none at first, since most forks are never forked. Then 4, then as many as are in use. Each
   brings its first portion of bytes with it.
-- It gives back what it does not need: when more is unused than it uses, plus two first portions.
-  Then it keeps a quarter of what it uses. A commit that frees blocks sees that; no timer looks for
-  it. A volume also gives back before it closes, but for one first portion.
+- It gives back what it does not need: when more is unused than it uses, plus one first portion. Then
+  it keeps a quarter of what it uses, but at least one first portion, so that it does not ask again at
+  once. A commit that frees blocks sees that; no timer looks for it. Closing, moving and stopping give
+  nothing back. For names the same holds, with 4 in place of a first portion.
 - When an entry goes, everything that the fork had is back in the parent, in the same commit.
 
 **Who writes first.** A fork must never hold more than its parent has recorded. Two things are
@@ -909,17 +917,23 @@ stored: in the entry what was handed out, in the fork's manifest what it holds, 
 | | First | Then |
 |---|---|---|
 | More | The parent commits the new total into the entry. **It answers only when that is in the bucket**, also at level `local` | The fork uses it, and stores its new total with its next commit |
-| Less | The fork commits the smaller total, with the next number | It tells its parent, which lowers the entry. The fork stores with a later commit that the parent knows |
+| Less | The fork keeps to the smaller total **from the moment it decides**, and commits it with the next number. It makes no call with that number before the commit is known to be in the bucket | It tells its parent, which lowers the entry and **answers when that is in the bucket**. The fork stores with a later commit that the parent knows |
 
 Each call has the uuid of the fork, what it holds, what it wants, and the number of its last "less".
 With a higher number than in the entry, the parent first sets the entry to what the fork holds. With
 the same number it only raises the entry. A call with a smaller number is ignored. So calls may come
 twice, late or in the wrong order.
 
+An answer carries the number of its call, and the fork ignores one with another number than its
+present one. Otherwise a late "more" would undo a "less". Every answer that gives or confirms
+something, also to a repeated call, waits until a manifest with that entry is in the bucket, not only
+in the memory of the parent.
+
 | Case | Result |
 |---|---|
 | The parent crashes before its commit | It never answered. The fork asks again |
-| The answer is lost | The fork asks again, and the parent has recorded it already: no commit |
+| The parent crashes after it lowered an entry in memory | It has not answered, so the fork tells it again |
+| The answer is lost | The fork asks again. If the entry is in the bucket already, that takes no commit |
 | The fork crashes after the answer | Its manifest has the smaller total, the entry the larger one. That is safe. The difference is used with the next call, and is back at the latest when the entry goes |
 | The fork restarts and replays its log | Replay never refuses. If it uses more than its manifest allows, it asks at once, and the parent has recorded it already |
 | The fork crashes between its commit and the call | Its next owner sees that the parent has not been told, and tells it |
@@ -931,10 +945,12 @@ What the parent hands out needs no record in the local log and is no barrier: if
 has used it.
 
 **If the parent has too little** it gives what it has and asks its own parent. Nobody waits in a
-chain of calls: the answer is "so much", "later" or "the tree is full", and only the first volume
-says the last. The call is repeated after one second, then less often, up to 15 s. One queue per
-node holds the volumes that ask, and each has one call under way. Calls that arrive at a parent
-together share a commit.
+chain of calls: the answer is "so much", "later" or "full". Only the first volume says "full", or a
+parent whose limit for each fork is reached (below). The call is repeated after 0.1 s, then after
+twice as long each time, up to 15 s. One queue per node holds the volumes that ask. The node sends
+what they want from one owner together, up to 1,000 in a request, and has one such request under way
+for each owner. So 1,000 forks do not need 1,000 connections to the admin port, which takes 64. Calls
+that arrive at a parent together share a commit.
 
 **If the parent's owner is away**, the fork goes on with what it has. Then its writes wait, as for
 any volume that is being opened; they do not fail. A parent without an owner is opened, which takes
@@ -944,18 +960,18 @@ about 10 requests.
 
 | | |
 |---|---|
-| The tree is full | DQUOT, "Disk quota exceeded", for a write or a new fork. Reading, deleting and renaming go on: as today, data stops while there are blocks left for the trees |
+| The tree is full | DQUOT, "Disk quota exceeded", for a write or a new fork. Reading, deleting and renaming go on: as today, data stops while there are blocks left for the trees. They also go on in a volume that is over its allowance, for example after a limit was lowered |
 | The volume has reached its size | NOSPC, "No space left on device", as today. So the error tells which limit it is |
 | More is on its way | The request is put aside, then DELAY |
 | `df` | The size of the volume, and as available the smaller of what is left of it and of the tree. What the tree has left is known from the last answer of the parent, so it can be old. `df` causes no request |
 
-After "the tree is full" a volume asks again with the next write, but at most once in 10 s.
+After "full" a volume asks again with the next write, but at most once in 10 s.
 
 **What can be lost to portions.** A volume holds at most about as much unused as it uses, usually an
 eighth to a quarter. Names that nobody has used hold up to a quarter of the limit. So the tree can be
 full for one fork while others have a part that they do not use. In a bad case, with most names
 unused and much deleted just before, only about a third of the limit is really in use (est.).
-Nobody takes that part away from the others. It comes back when they delete, close, are
+Nobody takes that part away from the others. It comes back when they delete, are
 removed or expire. An operator sees on the first volume how much is used there, how much is handed
 out and how much is left. What the forks really use is not known without asking them all.
 
@@ -974,20 +990,28 @@ back. Until then forks can use up what they hold, so the tree can grow to what w
 - Removal and expiry: with the entry. The bytes of a removed fork are free for the tree when its
   entry goes.
 
-**Cost.** 1,000 forks that grow at the same time make 1,000 calls to one node, and a few commits
-there. A million forks that stay below their first portion make none. In memory and in the manifest
+**Cost.** 1,000 forks that grow at the same time make one request from each node that has some of
+them, and a few commits of the parent. A million forks that stay below half their first portion make
+none. In memory and in the manifest
 it is about 40 bytes per volume.
 
 **Everything made from one image is one tree.** So its limits hold for all workspaces together, and
 one of them without good will can take what the others need. Images for each group of users keep them
-apart.
+apart, or the next limit.
 
-**If nothing is set** ([decision 22](plan.md#owner-decisions)): 10,000 forks, and ten
-times the size of the first volume in bytes. Workspaces of an image and their forks all count, so 100
-would be reached on the first day, while the entries of 10,000 take about 1.5 MB. Without a limit of
-bytes, 10,000 forks could grow to 10,000 times the size. Ten times follows what somebody chose as
-the size of the volume, which a fixed number would not, and leaves each fork 16 MiB at once from a
-volume of 64 GiB on.
+**A smaller limit for each fork.** An operator can set on a volume how much each of its forks may hold
+at most, in bytes and in names, with everything below it. The owner of the volume keeps to it when it
+hands out, so the fork needs no field and no check. On an image it bounds each host or workspace, on
+the fork of a host each workspace there. It holds for forks that an agent makes with mkdir as well. A
+fork at this limit gets the same error as in a full tree. This is our addition to decision 25.
+
+**If nothing is set** ([decision 22](plan.md#owner-decisions)), a tree may have 10,000 forks, and ten
+times the size of the first volume in bytes, but at least 40 GiB. The 40 GiB are our addition: with
+less, 10,000 forks would not get their first portions. Workspaces of an image and their forks all
+count, so 100 forks would be reached on the first day, while the entries of 10,000 take about 1.5 MB.
+Without a limit of bytes, 10,000 forks could grow to 10,000 times the size. Ten times follows what
+somebody chose as the size of the volume, which a fixed number would not, and leaves each fork 16 MiB
+at once from a volume of 64 GiB on.
 
 **Before the freeze** come the fields: the limits in the settings, the allowance in the manifest, in
 the entry and in the log record of a name. The calls and the rules for portions follow in V4.15.
@@ -1140,7 +1164,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 | V4.11 Checkpoint and fork in one call | The checkpoint and 1,000 names are one commit. With 20 ms of added delay 99% of 10 forks of a busy volume can be read within 1 s of the call. A crash at every request and a retry with the same ID give one checkpoint and one fork for each name |
 | V4.12 Expiry | Simulated clock: an unused volume is gone at most a day after its time, and one in use stays. No request for a volume before its day. A parent of 100,000 used forks looks for unused names with one request for 1,000 of them |
 | V4.13 Fork by mkdir **F** | 1,000 names within the [target](plan.md#agent-sandboxes). After a takeover that lost names, no volume with one of their uuids exists. The names of a volume stop at the limit of its tree |
-| V4.15 Limits for a whole tree | With random forks of forks, writes, deletions, closings, crashes at every step, takeovers at both levels, and calls that are lost, late or repeated, the sum over all volumes never passes a limit, and when all forks are gone the first volume has everything back. A fork below its first portion causes no request to another volume |
+| V4.15 Limits for a whole tree | With random forks of forks, writes, deletions, closings, crashes at every step, takeovers at both levels, and calls and answers that are lost, late or repeated, data and names of all volumes together never pass a limit, and when all forks are gone the first volume has everything back. Files can be deleted in a volume that is over its allowance. 1,000 forks that grow at the same time all get more. A fork below half its first portion causes no request to another volume |
 | V4.14 Admin tokens for some volumes and calls | A token for a volume works for the forks of its forks and for no other volume. Each call is tested with a token that lacks it |
 
 ### Phase 5. The namespace

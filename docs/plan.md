@@ -63,9 +63,9 @@ steps of the two designs that change a stored format.
 | 21 | open | M4, M5; **gate of M4** | V4.8 Check with lineage, kill tests; 5.15 Fuzz decoders; 4.22 A volume follows its host; V2.9 Level per volume; 4.17 Density and cluster scale test |
 | 22 | open | M5, M6 | 5.22 Scale gate on the final format; 5.21 Kernel crash tests, several volumes; V4.7 Forks are found and opened, branch command; 6.2 Conflicting reclaims; 6.3 Check move target |
 | 23 | open | M5, M6; **gate of M5** | 5.19 Format freeze; 6.1 Readiness check; 6.4 Expired state IDs; 6.5 Address per node; V4.13 Fork by mkdir **F** |
-| 24 | open | M6, M7 | 6.6 Which clients held state; 6.7 Hard-mounted client tests; 7.3 Namespace replicas keep caches; V4.15 Limits for a whole tree; V4.11 Checkpoint and fork in one call |
+| 24 | open | M6, M7 | 6.6 Which clients held state; 6.7 Hard-mounted client tests; 7.3 Namespace replicas keep caches; V4.15 Limits for a whole tree |
 | 25 | open | M6, M7; **gate of M6** | 6.8 Slow store and nightly kills; 6.9 Kill tests on an aged volume; 7.1 State across a clean restart; V5.4 Namespace changes as admin calls |
-| 26 | open | M7 | V5.5 Nested namespace volumes; V4.12 Expiry; V4.9 Detach; 7.7 Benchmark trends |
+| 26 | open | M7 | V5.5 Nested namespace volumes; V4.11 Checkpoint and fork in one call; V4.12 Expiry; V4.9 Detach; 7.7 Benchmark trends |
 | 27 | open | M7 | V5.6 Move from the old table; V5.7 A million junctions; V3.6 Roll back to a snapshot; 7.8 Kernel matrix |
 | 28 | open | M7 | 7.2 Retire a node, audit; V6.1 Simulation with 1 million volumes, 250,000 open; V6.3 A billion names; V6.5 Agent sandboxes from end to end; V4.14 Admin tokens for some volumes and calls |
 | 29 | open | M7 | 7.6 Replicas in a cluster; V6.2 One million volumes on RustFS |
@@ -90,7 +90,8 @@ Checkpoints and forks with `mkdir` (decision 21) come as early as their work all
 wave 20, V4.13 in wave 23. Expiry (V4.12) changed places with the rollback (V3.6), since
 agents that cannot clean up reach their limits. The limits for a whole tree (decision 25) are
 in force from V4.15 on, in wave 24; their fields come before the freeze. Until then a volume
-limits only its own forks, and a fork cannot be forked with `mkdir`.
+limits only its own forks, and a fork cannot be forked. V4.11 comes two waves later: it changes
+the same files as V4.15, and both in one wave would hold up the gate of M6.
 
 The separate volume split (once 7.4, 7.5 and 7.11) is dropped (owner,
 2026-12-30). A volume is divided by branching it and removing the other half on
@@ -156,10 +157,10 @@ Until he answers, the items follow the recommendation.
 | 19 | May a volume be less durable, to be faster? | **Yes, per volume** (owner, 2027-01-01), for agent sandboxes. Which levels, and which is the default: decision 20 | M5 |
 | 20 | When is a change confirmed? | **Once it is in a log on the server's own disk** (owner, 2027-01-01). This level, `local`, is the default everywhere, also in a cluster: "We have to accept the loss on failover." S3 is more durable than any local disk, and a volume that wants that for each fsync chooses the level `s3` and pays with latency. Snapshots and planned moves are in the bucket at both levels when they are answered; for forks see decision 21. What each level promises: [local log design](local-log-design.md#1-the-promise) | M3, M5 |
 | 21 | How does an agent make checkpoints and forks? | **With mkdir in the volume, without admin access** (owner, 2027-01-01). `mkdir .snapshots/<snapshot>` is answered once the checkpoint is in the bucket. `mkdir .branches/<snapshot>/<name>` records the name of a fork, with the durability of the volume. The fork becomes a volume of its own when it is first used, and from then on its name is safe in the bucket. Names, not numbers, so that it is clear which subagent has which fork. Several mkdirs are not all or nothing. A checkpoint with forks cannot be deleted. How: [design](volume-scale-design.md#checkpoints-and-forks-through-the-mount) | M5 |
-| 22 | Are forks with mkdir possible before an operator allows them? | **Yes, with defaults** (owner, 2027-01-01). If nothing is set, a tree (decision 25) may have 10,000 forks and ten times the size of its first volume in bytes, and a volume 100 checkpoints. Otherwise mkdir fails for every agent until an operator acts. Reasons for the numbers: [design](volume-scale-design.md#limits-for-a-whole-tree) | M5 |
+| 22 | Are forks with mkdir possible before an operator allows them? | **Yes, with defaults** (owner, 2027-01-01). If nothing is set, a tree (decision 25) may have 10,000 forks and ten times the size of its first volume in bytes, and a volume 100 checkpoints. Our addition: at least 40 GiB, since each fork needs a first portion. Otherwise mkdir fails for every agent until an operator acts. Reasons for the numbers: [design](volume-scale-design.md#limits-for-a-whole-tree) | M5 |
 | 23 | After a takeover that may have lost changes, does a program get its file locks back? | **No** (owner, 2027-01-01): "Yes, refuse the reclaim in that case". Such a program, for example a database, gets an error and must open the file again, instead of writing on top of older data. In every other case clients reclaim their locks in the grace period as usual: after a restart on the same disk, after a move, and at level `s3` (4.10) | M4 |
 | 24 | At which level does the server image run without a directory for the log? | **At `s3`, until it is given one** (owner, 2027-01-01: "Yes, use S3"). A container cannot tell whether its directory lasts. The example deployment gives one (5.16, 3.37) | M3, M5 |
-| 25 | What limits the forks of a volume? | **Two limits that the operator sets** (owner, 2027-01-01): "The max total number of forks should be configurable by the operator. We need 2 limits: 1/ max number of bytes per volume tree 2/ max number of forks inside a tree". A tree is a volume with all its forks and their forks. How: [design](volume-scale-design.md#limits-for-a-whole-tree) | M5, M7 |
+| 25 | What limits the forks of a volume? | **Two limits that the operator sets** (owner, 2027-01-01): "The max total number of forks should be configurable by the operator. We need 2 limits: 1/ max number of bytes per volume tree 2/ max number of forks inside a tree". A tree is a volume with all its forks and their forks. Our reading of bytes: what files and checkpoints still need, shared data once. The bucket can hold up to about four times as much until it is cleaned. Our addition: an operator can also limit what each fork of a volume may hold with everything below it, so that one runaway workspace does not use up the tree. How: [design](volume-scale-design.md#limits-for-a-whole-tree) | M5, M7 |
 
 ## Milestones in detail
 
@@ -425,7 +426,7 @@ added delay per request.
 | One client unpacks 40,000 small files in under 5 minutes, at level `local` on a disk that syncs in 1 ms. At `s3` it takes about 1.8 hours (from 3.27) | 3.37 |
 | Roll back to the last checkpoint in under 1 s, whatever was written since | V3.6 |
 | 1,000 sandboxes of three hosts: each host talks to its home nodes and the node it mounted through | 4.16, 4.22 |
-| The volumes of a tree together never pass its limits of bytes and forks. A fork that stays below its first portion (16 MiB) causes no request to another volume; one that grows to 1 TiB, about 50 calls to its parent | V4.15 |
+| Data and names of all volumes of a tree together never pass its limits; what deletions write anew may, by a few MiB for each full volume. A fork that stays below half its first portion (8 MiB of 16) causes no request to another volume; one that grows to 1 TiB, about 50 calls to its parent | V4.15 |
 | Expired sandboxes without forks are out of the namespace within a day, and their objects are gone within three. Each generation of forks adds up to a day | V4.12 |
 
 ### One volume
@@ -473,7 +474,6 @@ All rows run again in 5.22 on the final format.
 - Local disk cache, parallel execution on one connection: a measured speed need.
 - Merging a branch into its parent, creating empty volumes with mkdir, balancing of busy volumes: a user asks for them.
 - A limit for several trees together, or for the whole cluster: an operator runs many trees and cannot bound the bucket by adding up their limits.
-- A limit for one fork with everything below it, smaller than that of its tree: one workspace took what the others of its image needed. The fork's own owner can check it, so it needs only one more setting.
 - Taking unused allowance back from the other forks when a tree is full: V4.15 measures that much of it stays unused.
 - Extended attributes in the trees: when NFS clients can set them. Until then the limit is documented.
 - Delegations: a client that makes many files at level `s3`, or on a slow disk, is too slow. With a write delegation the Linux client need not send a COMMIT when it closes a file. It needs calls from the server to the client.

@@ -24,7 +24,7 @@ time on this page has been measured for this use.
 Take checkpoints as snapshots, and make a fork only where two agents go on separately. A
 fork of a fork of a fork finds its blocks directly, but its first accesses read the tables
 of each ancestor whose data it uses. The ancestors keep their space until the last
-fork is gone, even if they expired. More than 16 generations are refused.
+fork is gone, even if they should have expired before. More than 16 generations are refused.
 
 Put into the workspace only what the sandbox changes. The Linux client caches files
 per volume: the same file in 1,000 forks is loaded and kept 1,000 times. Keep tools
@@ -100,6 +100,10 @@ home nodes of the host that does. Listing the names makes nothing.
   forks first, or make them independent (V4.9). They never go because their parent does.
 - A fork is a mount of its own. Before you give it to another sandbox with a bind mount, open it
   once on the host: `ls .branches/before-test/agent-1/`.
+- **Other hosts can mount a fork too**, several at once, as they can any volume: through the
+  workspace that they have mounted, or with its full path, `<workspace>/.branches/before-test/agent-1`,
+  in a `mount` command. All of them see the same files. A mounted fork leads only to itself and its
+  own forks, not to the workspace that it was made from.
 - Names have at most 64 bytes, files up to 255.
 - `rmdir` removes a fork that was never used. For one that was used the workspace must allow it,
   since that deletes a volume, and it must not be mounted. Otherwise let it expire (V4.12).
@@ -113,18 +117,20 @@ checkpoints and unused names. It cannot remove checkpoints of a schedule or of t
 
 What it can use up is limited. Each workspace has a number of checkpoints and a size. And an
 operator sets two limits for a whole **tree**, that is a volume with all its forks and their
-forks (V4.15): how many bytes they may use together, where shared data counts once, and how many forks
-there may be. An agent cannot change them. Whether forks are allowed without a setting is
-[not decided](plan.md#owner-decisions) (22).
+forks (V4.15): how many forks there may be, and how many bytes they may use together. Shared data
+counts once, and the bucket itself can hold up to about four times as much until it is cleaned. An
+agent cannot change them. If nothing is set, a tree may have 10,000 forks and ten times the size of
+its first volume, but at least 40 GiB.
 
 - At a limit of the tree a write or `mkdir` fails with "Disk quota exceeded". At the size of the
   workspace it is "No space left on device". Reading and deleting still work.
 - **All workspaces that start from one image are one tree**, and so are the forks of the image for
   each host. Count them all: 10 hosts with 1,000 workspaces each, forked four times, are 50,010
-  forks. The limit of 10,000 that we plan as a default is too small for that, so set a higher one
-  on the image.
-- One workspace can take what is left for the others. Give groups that do not trust each other
-  images of their own.
+  forks. A workspace takes four names at its first fork, then twice as many as it needs, so leave
+  room. The default of 10,000 is too small for that, so set a higher limit on the image, with at least
+  4 MiB for each fork.
+- One workspace can take what is left for the others, unless the operator sets a limit for each fork
+  on the image. Groups that do not trust each other are better off with images of their own.
 - A tree can be full although other workspaces do not use all that they hold: each one holds some
   space in advance.
 

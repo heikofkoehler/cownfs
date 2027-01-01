@@ -370,7 +370,7 @@ was more.
 | Idle close ("released") | **Yes**, without the mark |
 | Clean stop | **Yes**, within the 30 s of 4.21: first the volumes with changes that are not in the bucket, then those that only have the mark, as many at once as openings (256 at first). Volumes at rest need none. `stopped` is said only if no confirmed change is in the log alone. Otherwise the session just ends: this node continues it if it is back within 15 s, and after that others take the volumes as after a crash. A mark that could not be cleared does not prevent `stopped`; the next owner then reports a loss that was none |
 | Giving up the memory of a volume at rest (V2.8) | Only without the mark, so nothing is in the log alone |
-| Change of the level | **Yes**, see below |
+| Change of the level, and of the limits of a tree | **Yes**, for the level see below |
 | Backup, read-only replicas, `churnfs-fsck` | They read the bucket, and so may lack the last second. For a backup with everything that was confirmed, make a snapshot first. fsck says if the mark is set |
 | Names of volumes (V5.4) | **Yes.** Volumes that hold the namespace are always `s3`: a lost removal would leave a name without a volume |
 
