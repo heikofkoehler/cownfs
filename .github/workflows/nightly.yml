@@ -76,6 +76,25 @@ jobs:
             exit 1
           fi
 
+  table-scale:
+    name: Cost of an open and a commit with 5 million segments
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - name: 500,000 and 5 million segments against 1,000
+        shell: bash   # sets pipefail: tee must not hide a test failure
+        run: |
+          cargo test --release -p churnfs-object --test table_scale \
+            an_open_and_a_commit_of_a_large_volume -- --ignored --nocapture 2>&1 | tee table-scale.log
+          if ! grep -qE '^running [1-9][0-9]* tests?' table-scale.log; then
+            echo "::error::the table scale job ran 0 tests"
+            exit 1
+          fi
+
   ack-check:
     name: Acknowledgement check (random faults)
     runs-on: ubuntu-latest

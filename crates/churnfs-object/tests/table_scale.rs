@@ -250,7 +250,7 @@ fn an_open_and_a_commit_do_not_grow() {
 
 /// 10 TiB.
 #[test]
-#[ignore = "builds a table of 5 million segments; run by hand"]
+#[ignore = "builds a table of 5 million segments; nightly"]
 fn an_open_and_a_commit_of_a_large_volume() {
     compare(500_000, 200_000);
     compare(5_000_000, 500_000);

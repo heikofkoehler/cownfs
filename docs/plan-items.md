@@ -182,7 +182,9 @@ object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, 
 
 From 3.16: the retired list spills into pages of the table itself, so a manifest need not be kept until its own list is worked off. The merge puts a moved segment's old object on that list. Hold a deletion back while `TableRoot::load` is high. A busy volume needs no extra merges for changes on old pages: a quarter of each merge goes to the pages in turn. Until such a page is merged, a wrong release there is not found.
 
-From 3.17: there is no deletion intent any more. The collector works from the table of the last commit, deletes one object per request and at most 1,024 dead segments and 1,024 retired objects per pass, and the next commit drops the records. Left: requests with many keys, the two lists of freed blocks in the manifest, `merge_after` (30 s) as the pace of an idle volume, and trimming as part of the rule for retired objects. A volume needs 8 to 16 commits after its last change until nothing waits any more.
+From 3.17: there is no deletion intent any more. The collector works from the table of the last commit, deletes one object per request, 16 at a time, and at most 1,024 dead segments and 1,024 retired objects per pass, and the next commit drops the records. Left: requests with many keys, the two lists of freed blocks in the manifest, `merge_after` (30 s) as the pace of an idle volume, and trimming as part of the rule for retired objects. A volume needs 8 to 16 commits after its last change until nothing waits any more.
+
+Also from 3.17, for the deletion that is to be held back: one commit that frees a block in each of very many old segments is not bounded. Measured on the table alone with 5 million segments: with 30,000 such segments one merge writes 751 pages and needs 9 MB of memory; with 100,000 it is 29,263 pages (15 MB) and 316 MB; with 400,000 it is 73,042 pages (38 MB), 792 MB and 1.6 s of CPU, before any upload. So a commit should free blocks in at most about 30,000 segments (`LIST_HARD`). Deleting one very large fragmented file can exceed that until 5.11 splits it.
 
 ### 3.19 Change attribute that moves on every change; flags word in the inode (M)
 
@@ -205,6 +207,8 @@ server/{mod,conn}.rs, cluster.rs, binary. The connection loop also checks the st
 One cold read plus one waiting writer stops the whole volume.
 
 core/{store,btree}.rs, core/engine/files.rs, server/ops_read.rs. A cache miss returns 'need block N'; the caller drops the lock, fetches and retries. Table pages needed for a location are fetched the same way. Test: with a 2 s GET delay, others are delayed at most 300 ms.
+
+From 3.17: a read of a cached block takes the lock of the segment cache, which all volumes share, once, and a second time for about one in 16 table pages on its way (`RecentPages` in segment.rs). Measured with `SegmentDevice::read_block` on random blocks of 5,000 small segments, all cached, release build: about 1.5 million reads per second with one thread and 740,000 with 8 together, against 2.1 million and 920,000 with the list of all segments in memory. In volumes with more than some 10,000 segments the lowest page is often not among the recent ones, which costs one more use of the lock.
 
 ### 3.22 No store reads under the filesystem lock (2 of 2): changes (M)
 
