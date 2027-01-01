@@ -1202,6 +1202,8 @@ Lets many nodes serve reads of one volume.
 
 nfs/{cluster,ns_exec,slot}.rs. A read-only slot under its own name, such as /b.ro, with several addresses in fs_locations. Never listed for the writable path.
 
+*Access*: a replica has a record for its own volume and for its lineage, like an owner, so that changed rights reach it ([section 6](access-design.md#6-the-check) of the access design). Test: withdraw a right while the host reads from a replica; until K7 the replica is opened again for that.
+
 ### 7.7 Benchmark trends (M)
 
 Notices regressions; speed is second priority, so it only reports at first.
@@ -1280,7 +1282,7 @@ Tests: a crash of the owner, of a home node and of the node that was asked, at e
 
 *Local log*: the call is answered when the checkpoint and the names are in the bucket, at both levels. Manifest 1 has no mark, so the first change in each fork waits for one commit, and a fork that nobody has changed can never be reported as one with a loss.
 
-*Access*: from K3 on a fork for which the call names a host or a group also gets a list of rights for it.
+*Access*: from K8 on a fork for which the call names a host or a group also gets a list of rights for it.
 
 ### V4.12 Checkpoints, forks and volumes that expire (M)
 
@@ -1300,7 +1302,7 @@ Lets the parent go while the branch stays.
 
 object/branch.rs. After V4.6 and V5.4: its name under `.branches` goes with the entry, so the branch needs one in the namespace first. The entry goes only when no reader pin from before the detach is left and the delay has passed. Segments that the branch's own snapshots use are copied too. Here the owner of the parent drops the entry without removing the fork, and then deletes the decision object. The branch becomes a tree of its own: the call gives its limits (V4.15), and is refused if they are too small for the copied blocks.
 
-*Access*: from K3 on the list of rights that decides is copied too.
+*Access*: from K3 on a fork that has a list of rights, or inherits one, cannot be detached. K8 copies the list and allows it.
 
 ### V4.10 Divide a volume with a branch (M)
 
@@ -1382,7 +1384,7 @@ Tests: a 6.8 client mounts with `tls` and with `mtls`, follows a referral to ano
 
 One key per host, and WireGuard for clients without TLS (owner, decision 26).
 
-New nfs/hosts.rs, object/hosts.rs, nfs/server/admin_hosts.rs and the tool `churnfs-key`; nfs/server/conn.rs; one call in the round of nfs/cluster.rs and one line in object/namespace.rs; the example hook of 6.5; binary. After K1, 4.16 and 6.5. Merges last in its wave, since 7.1 changes cluster.rs and V5.4 namespace.rs. Sections [2](access-design.md#2-hosts-and-keys), [3](access-design.md#3-the-table-of-hosts) and [7](access-design.md#7-wireguard-the-fallback) of the access design. Without a table of hosts nothing changes.
+New nfs/hosts.rs, object/hosts.rs, nfs/server/admin_hosts.rs and the tool `churnfs-key`; nfs/server/conn.rs; one call in the round of nfs/cluster.rs and one line in object/namespace.rs; binary. After K1, 4.16 and 6.5. Merges last in its wave, since 7.1 changes cluster.rs and V5.4 namespace.rs. Sections [2](access-design.md#2-hosts-and-keys), [3](access-design.md#3-the-table-of-hosts) and [7](access-design.md#7-wireguard-the-fallback) of the access design. Without a table of hosts nothing changes. The gate of M6 does not wait for this item.
 
 - The calls are `host add`, `host change`, `host remove` and `host list`. `host add` refuses a line without `ids` or without `root`. This item stores both; K5 enforces them, and until then the command says so.
 - The node publishes its tunnel address in its session. A referral names the address of the kind that the client came in on.
@@ -1390,23 +1392,25 @@ New nfs/hosts.rs, object/hosts.rs, nfs/server/admin_hosts.rs and the tool `churn
 - `--require-tls` (K1) lets the tunnel through as well.
 - `/status` shows the days left of the server's certificate, and which names of `cluster/members` it lacks.
 
-Tests: a fingerprint is removed while its connection is busy; a second key, files replaced, the first removed, without a mount; one file with key and certificate replaced by a rename during handshakes; a name used again is another host; a table that cannot be read, at the start and later; 10,000 hosts, and 1,000 changes at once make few versions; an address of the tunnel that comes in on another interface; both listeners on port 2049; the interface made again; a client behind WireGuard keeps its mount when its node is killed and another one takes over address and tunnel.
+Tests: a fingerprint is removed while its connection is busy; a second key, files replaced, the first removed, without a mount; one file with key and certificate replaced by a rename during handshakes; a name used again is another host; a table that cannot be read, at the start and later; 10,000 hosts, and 1,000 changes at once make few versions; an address of the tunnel that comes in on another interface; both listeners on port 2049; the interface made again.
 
 ### K3 Rights on a volume tree (L)
 
 Rights per tree, which forks inherit (owner, decision 26).
 
-New nfs/rights.rs, nfs/{slot,ns_exec}.rs, nfs/server/{mod,exec,ops_read,ops_write,ops_open,ops_names,admin,admin_hosts}.rs, object/{manifest,branch,namespace}.rs, binary. After K2, V4.7, V4.9, V4.11, 4.22 and V3.6. Merges last in its wave, since V3.6 changes slot.rs and V5.6 namespace.rs. Sections [4](access-design.md#4-rights) and [6](access-design.md#6-the-check) of the access design.
+New nfs/rights.rs, nfs/{slot,ns_exec}.rs, nfs/server/{mod,exec,ops_read,ops_write,ops_open,ops_names,admin,admin_hosts}.rs, object/{manifest,namespace}.rs, binary. After K2, V4.7, 4.22 and V3.6. Merges last in its wave, since V3.6 changes slot.rs and V5.6 namespace.rs. Sections [4](access-design.md#4-rights) and [6](access-design.md#6-the-check) of the access design.
 
 - The list is a new section with `TAG_READ_CRITICAL`. The command refuses the first list of a cluster, and `closed`, until every live node says in its session that it enforces them.
+- The section has a version and already the mark "not announced" of K7. A kind of entry or right that the build does not know makes it refuse the volume. So later items change nothing that is stored.
 - An operation asks for the right where it asks `writable()` today. `check_fh` must not look up an inode or a snapshot before the check. `enter_ns` needs the check too; it does not go through `set_fh`.
 - The option `open`, `report` or `closed` is a line with `!` in the control log.
-- A fork for which V4.11 names a host gets a list with only that one, `rw`. The home node writes it into manifest 1, or in the next commit if the fork exists already, and reports the fork as ready only after that.
-- Detaching (V4.9) copies the list as the design says.
+- A fork that has a list, or inherits one, cannot be detached (V4.9) until K8.
 - Home nodes (4.16) go by the number of the host, or by its field `home`, instead of its address.
-- A changed list holds on the owner of its volume at once. On other nodes it holds only from the next opening of a fork on, until K7 is merged. The command says so.
+- Who comes in through `anyone` is nobody from this item on, with the squash that is there already. The mark `noroot` counts as unknown until K5, and the command refuses it. It says with each list that `ids` and `root` of hosts are not enforced before K5.
+- Until K7 a list, **also the first one**, holds at once only on the owner of its volume. Each opening of a fork reads the manifests above it anew and puts them into the shared records, which never go back to an older generation. So on other nodes the change holds from the next such opening on, for all forks there, and that can take days. To be sure, restart the other nodes one after the other. What works at once everywhere, except on a node that cannot read the control log or the table: removing a host or a key from the table, and `closed`. The command says so and names the nodes.
+- Until K4 a host without a right can still end opens, locks and client records of others, because state IDs can be guessed and do not belong to a host. It cannot read or write. The command that sets `closed`, and the document, say so.
 
-Tests: forged handles for another tree, a sibling and an ancestor; `/.volumes` with the uuid of a foreign fork and a parent of one's own, used and unused; a stranger causes no opening, no write and no question to an owner; a fork of a fork; a list on a fork; 10,000 open forks and a list that is set on and removed from a volume in the middle changes one record; an old build in the cluster refuses the fork of a volume with a list; a fork without a right, opened through a kernel client; every operation on a barred handle; `closed` with the old junction table and with a namespace volume; `report` names every host and tree that `closed` then refuses; a detach while the list changes; 250,000 open volumes that inherit one list; the price of a request against the benchmark.
+Tests: forged handles for another tree, a sibling and an ancestor; `/.volumes` with the uuid of a foreign fork and a parent of one's own, used and unused; a stranger causes no opening, no write and no question to an owner; a fork of a fork; a list on a fork; 10,000 open forks and a list that is set on and removed from a volume in the middle changes one record; an old build in the cluster refuses the fork of a volume with a list; a fork without a right, opened through a kernel client; every operation on a barred handle; `closed` with the old junction table and with a namespace volume; `report` names every host and tree that `closed` then refuses; a caller through `anyone` who claims to be root; an entry below `anyone` is refused, and a host that loses its group is nobody; rmdir of a used fork by a host with `rw` on the parent and no right on the fork; a volume above is detached before anybody has a list, then the old parent gets one; an entry of an unknown kind; 250,000 open volumes that inherit one list; the price of a request against the benchmark.
 
 ### K4 State belongs to a host (M)
 
@@ -1418,13 +1422,13 @@ nfs/state.rs and nfs/state/*, nfs/drc.rs, nfs/server/exec.rs. After K2, 6.6 and 
 - When an unknown key is registered, the records of its fingerprint belong to the host, and its files stay open.
 - The hash of a mkdir (V3.7, V4.13) uses the number of the host, and without one the address.
 
-Tests: a state ID, a client ID and a RENEW of another host; a reclaim of another host's lock; every pair of clear, `tls`, `mtls` with an unknown key, `mtls` and tunnel from one machine; a host with open files is registered, and its `root` is changed; moved state from before this item; the crashes and moves of 6.7 again with `mtls`.
+Tests: a state ID, a client ID and a RENEW of another host; a host without a right that guesses state IDs, on a barred handle; a reclaim of another host's lock; every pair of clear, `tls`, `mtls` with an unknown key, `mtls` and tunnel from one machine; a host with open files is registered, and its `root` is changed; moved state from before this item; the crashes and moves of 6.7 again with `mtls`.
 
 ### K5 The range of user IDs (M)
 
 A host may claim only its own user IDs (owner, decision 26).
 
-nfs/{hosts,perm}.rs, nfs/server/{conn,mod}.rs, core/engine for a change of the owner, docs/agent-sandboxes.md. After K2 and K3. The cases are the table in [section 5](access-design.md#5-user-ids) of the access design. The range is applied once per call, beside `squash`, and a caller outside it is marked in the same way as a barred handle. The one difference is GETATTR, which works. At level `local` nothing changes: rights are checked before a record is made.
+nfs/{hosts,perm}.rs, nfs/server/{conn,mod}.rs, core/engine for a change of the owner, docs/agent-sandboxes.md. After K2 and K3. The cases are the table in [section 5](access-design.md#5-user-ids) of the access design. The range and `root` are applied once per call, beside `squash`; `noroot` when a volume is entered, since one request can touch two volumes. A caller outside the range is marked in the same way as a barred handle. The one difference is GETATTR, which works. At level `local` nothing changes: rights are checked before a record is made.
 
 Tests: each row of that table, also through a kernel client; `tar` and a package manager in the three kinds of containers of [agent-sandboxes.md](agent-sandboxes.md#keys-and-rights); a file with mode 0707 whose group was left out; a range made smaller while files are open and locked; a caller through `anyone` who claims to be root; two hosts with different ranges and one common group.
 
@@ -1440,9 +1444,22 @@ Tests: a certificate of another CA; the key of a host used as a node; each order
 
 A key that was lost must stop working soon, on all nodes, without a restart.
 
-nfs/{cluster,rights,hosts}.rs, nfs/state.rs and nfs/state/*, nfs/server/admin_hosts.rs, nfs/log.rs, e2e, the runbook of 5.18. After K3, K4 and K5. Merges before V4.10. Is [section 9](access-design.md#9-changes-while-mounted) of the access design.
+nfs/{cluster,rights,hosts}.rs, nfs/state.rs and nfs/state/*, nfs/server/admin_hosts.rs, nfs/log.rs, e2e, the runbook of 5.18. After K3, K4 and K5. Is [section 9](access-design.md#9-changes-while-mounted) of the access design.
 
 - The audit log gets host and volume in each line. New lines, limited in number per minute: an unknown fingerprint, a refused access, a user ID outside the range, each change of hosts and rights with the name of the token.
 - The runbook has: the first host, one more, a new key, a lost key, a lost key of the CA, a new node. And the way from open to closed, in this order: upgrade all nodes; certificate; hosts; mount each host again with TLS, since a mount cannot change; rights on the first volume of each tree; `report` for as long as the rarest job takes; `closed`.
 
-Tests: withdraw with an open file, a lock and unsaved data, at both levels; close and unlock afterwards, and no lock is left when the right comes back; `rw` to `ro` and back; a host removed from the table; each during a takeover; a volume that is being opened meanwhile, held at every step; a node that writes its session but cannot read the control log, or the one manifest, answers DELAY after 10 s; the owner killed between its commit and the control log; 1,000 volumes changed at once; another host takes the lock; the mount works again without being made anew.
+Tests: withdraw with an open file, a lock and unsaved data, at both levels; close and unlock afterwards, and no lock is left when the right comes back; `rw` to `ro` and back; a host removed from the table; each during a takeover; a volume that is being opened meanwhile, held at every step; a node that writes its session but cannot read the control log, or a new table of hosts, answers DELAY after 10 s; one that cannot read one manifest answers DELAY only for the volumes below it; a node that was away for more than a minute marks all its records; the command ends after 20 s and names the node that is missing; 1,000 changed volumes with 200 ms per request do not stop a node; the owner killed between its commit and the control log; another host takes the lock; the mount works again without being made anew.
+
+### K8 Forks with rights of their own, strangers, failover of the tunnel (M)
+
+What is missing before hosts that the operator does not trust can use a cluster.
+
+nfs/server/{admin,conn}.rs, object/branch.rs, nfs/state.rs and nfs/state/*, the example hook of 6.5, e2e. After K7, V4.9 and V4.11. Merges after K7 and before V4.10, which changes branch.rs and the admin calls too.
+
+- A fork for which V4.11 names a host or a group gets a list with only that one, `rw`. The home node writes it into manifest 1, or in the next commit if the fork exists already, and reports the fork as ready only after that.
+- Detaching (V4.9) copies the list and is announced, as [section 4](access-design.md#4-rights) of the access design says. Forks that have a list, or inherit one, can be detached from here on.
+- The limits for strangers in [section 6](access-design.md#6-the-check).
+- The survivor of 6.5 brings up the tunnel of the dead node ([section 7](access-design.md#7-wireguard-the-fallback)).
+
+Tests: two nodes open a new fork at the same moment, and nobody but the named host ever writes; a detach while the list changes, and one without any list, after which the old parent gets one while the fork is open on another node; strangers that use up their share of connections, of client records and of reads, while a known host mounts and works; a client behind WireGuard keeps its mount when its node is killed and another one takes over address and tunnel.

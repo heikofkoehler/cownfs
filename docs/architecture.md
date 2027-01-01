@@ -416,6 +416,10 @@ deleted blocks come back only with the commits after the outage.
 | WRITE with `FILE_SYNC` or `DATA_SYNC`, COMMIT | Waits until a commit has its data. The commit is repeated until it succeeds, with pauses of 0.1 to 5 s |
 | Another change (CREATE, RENAME, OPEN, ...) | Its reads wait, without [the lock](#reads-and-the-lock), so others go on. It is never left half done while the node owns the volume. The reply waits like that of a COMMIT |
 
+This holds for the first 10 s. After that the server cannot confirm any more that it
+still [owns the volume](#who-owns-a-volume), in a cluster or alone, and every request for
+it gets `NFS4ERR_DELAY`, also a read from memory. A read-only server goes on.
+
 A wait has no time limit of its own. It ends without the change when
 
 - another node has taken the volume over: the client gets `NFS4ERR_DELAY`, or the

@@ -1,14 +1,14 @@
 # Access: a key per host, rights per tree
 
-Date: 2027-01-01. **Nothing of this is built.** Items K1 to K7 of the [plan](plan.md) build it
+Date: 2027-01-01. **Nothing of this is built.** Items K1 to K8 of the [plan](plan.md) build it
 in waves 24 to 30; notes for each are in
 [plan-items.md](plan-items.md#k1-tls-on-the-nfs-port-m).
 
 The owner decided ([decision 26](plan.md#owner-decisions)): TLS client certificates, with
-WireGuard as the fallback; one key per host, which sandboxes never see; rights per volume tree
-that forks inherit; limited user IDs per host; no Kerberos; after the trial. **How all that
-works is a proposal**, reviewed twice, not decided. A tree is a volume with all its forks and
-their forks.
+WireGuard as the fallback; one key per host; rights per volume tree that forks inherit; limited
+user IDs per host; no Kerberos; after the trial. What he agreed to also says that the host
+mounts the volumes and sandboxes never see the key. **How all that works is a proposal**,
+reviewed twice, not decided. A tree is a volume with all its forks and their forks.
 
 Why this way: of its own, NFSv4 offers only Kerberos. RPC-with-TLS (RFC 9289) lies below NFS,
 uses the same port and is in the Linux client. It proves the host, not the user. So the limit
@@ -16,8 +16,9 @@ of user IDs is needed beside it.
 
 ## 1. The promise
 
-It holds for a volume with a list of rights, and for every volume in a `closed` cluster
-(section 4).
+It holds once K1 to K8 are all built, for a volume with a list of rights, and for every volume
+in a `closed` cluster (section 4). **Until then only hosts that the operator trusts may reach
+the port**; what is missing at each step is in the notes of K3.
 
 | Who | What he can do |
 |---|---|
@@ -101,22 +102,26 @@ deletes versions that no kept entry names. 10,000 hosts are about 2 MB (estimate
 **A single server** reads the same text from a file `--hosts`, and again on a signal.
 
 A node that has not read the table yet answers DELAY. A table that cannot be read stops the
-start; later the node keeps the old one and says so.
+start. Later a single server keeps the old one and says so. In a cluster the controller reads a
+new table back before the control log names it, and a node that cannot read it stops serving
+after 10 s, as in section 9 (from K7 on; before, it keeps the old one).
 
 ## 4. Rights
 
 **Where.** A list is in the manifest of its volume, in a section that a build without rights
 refuses. It has at most 32 entries: a host, a group, `*` for every known host, or `anyone`,
 also without a key. Each has `none`, `ro` or `rw`, and may have the mark `noroot`. Lists are
-changed on the admin port only.
+changed on the admin port only, and only where there is a table of hosts.
 
 **Which list.** The nearest volume in the lineage that has one decides. A fork made with mkdir
 has none, so it inherits without a write. A list on a fork replaces what it would inherit, and
 opens neither the volumes above it nor those beside it.
 
 **Which entry.** The one of the host itself, else the most generous of its groups, else `*`.
-The result is never less than `anyone`, because a host can always leave out its key. Who comes
-in through `anyone` without a host is always nobody (UID 65534).
+The command refuses an entry that is less than `anyone`, because a host can always leave out
+its key. A host for which no entry is left, for example since it lost its group, comes in
+through `anyone` too: the result is never less than that. Who comes in through `anyone`, with
+or without a host, is always nobody (UID 65534).
 
 **Without any list** the option of the cluster decides. It is in the control log, not a flag of
 a node:
@@ -131,10 +136,11 @@ a node:
 
 **To separate hosts** that start from one image: put the image at `ro`, and give each host, or
 group of hosts, a fork with a list of its own. The call of V4.11 does that if it names a host
-for a fork. The list is then in the bucket before the fork is reported as ready; until then the
-fork has the rights of the image. To move a workspace, the orchestrator sets its list to the
-new host. With the image at `none` a host cannot pass through its `.branches`, and the fork
-needs a name in the namespace (V5.4).
+for a fork (from K8 on). The list is then in the bucket before the fork is reported as ready;
+until then the fork has the rights of the image. To move a workspace, the orchestrator sets its
+list to the new host. That one mounts it by its name in the namespace or below `/.volumes`,
+since it has no right on the fork of the old host. With the image at `none` a host cannot pass
+through its `.branches`, and the fork needs a name in the namespace (V5.4).
 
 **Other operations:**
 
@@ -143,7 +149,8 @@ needs a name in the namespace (V5.4).
 - Snapshots have the present rights of their volume. A rollback does not change rights.
 - Detaching a fork (V4.9) copies the list that decides and commits it while the lineage is
   still there. Then it reads the original again from the bucket, and repeats the copy if that
-  has changed. Only then it goes on.
+  has changed. Only then it goes on. A detach is announced like a changed list (section 9),
+  also if there was no list to copy.
 - After a restore into another cluster, entries for single hosts match nobody. Groups and `*`
   match the hosts there.
 
@@ -189,9 +196,12 @@ open it (4.16), or asks its owner to give it up (4.22). A barred handle opens no
 stranger cannot make nodes open volumes.
 
 **A fork is reached as `/.volumes/<U>.<P>.<key>`, and only U counts.** P and the key come from
-the client, who can name a parent of his own. If U has a log, its rights come from the lineage
-in its own manifest. If not, they come from P, and only if P has the entry with the uuid U. The
-right on P is checked before the node asks P's owner for anything, opens P or writes an object.
+the client, who can name a parent of his own. If U has a log, the way up goes from volume to
+volume: U's manifest names its parent, the parent's manifest names the next one. The lineage
+that U stores for its data does not count for rights, since a volume above it may have been
+detached meanwhile. It only says which manifests can be read side by side. If U has no log, its
+rights come from P, and only if P has the entry with the uuid U. The right on P is checked
+before the node asks P's owner for anything, opens P or writes an object.
 
 **Inherited lists.** A node keeps one small **record** for each volume in the lineage of its
 open volumes, at most 16 above each, also for those without a list. It has the list or "none",
@@ -202,16 +212,17 @@ hangs below.
 The record is entered **before** the manifest is read. A change marks it as old. A read that
 began before the mark does not count and is repeated, also while a volume is being opened. A
 manifest that the process keeps for another reason (V4.4) does not count either. Otherwise an
-open that runs beside a withdrawal would keep the old right for good. The same holds for the
-copy of a namespace volume that a node follows (7.3).
+open that runs beside a withdrawal would keep the old right for good. The same holds for every
+copy of a volume that a node follows, a namespace volume (7.3) or a read-only replica (7.6): it
+has a record for the volume itself and for its lineage, like an owner.
 
 **Cost.** The session remembers its last results, with the numbers of the table and of the
 rights they came from. A request compares them, which is a few reads of memory. No loop over
 volumes, nothing per volume but the pointer, and no request at rest. The manifests of the
 ancestors are read at the open already (V4.7).
 
-**Strangers.** In a `closed` cluster, connections without a host get at most a quarter of the
-places for connections and client records. Each address has a limit for reads of unknown
+**Strangers** (K8). In a `closed` cluster, connections without a host get at most a quarter of
+the places for connections and client records. Each address has a limit for reads of unknown
 volumes.
 
 ## 7. WireGuard, the fallback
@@ -234,8 +245,8 @@ whose inner address does not belong to the key that sent it. So the address prov
 
 **When a node dies**, the survivor that takes over its outer address (6.5) must also bring up
 its tunnel, with its key, as an interface of its own. On the client the tunnel address belongs
-to that key alone. So every node holds the tunnel keys of all nodes. **Until the test of that
-passes, these clients must mount again after a crash of their node.**
+to that key alone. So every node holds the tunnel keys of all nodes. That is part of K8.
+**Until its test passes, these clients must mount again after a crash of their node.**
 
 Each such host is set up twice: as a peer on every node, and in the table.
 
@@ -264,20 +275,34 @@ the reply cache follow the same rule. So no host can end, use or reclaim the sta
 
 1. The owner commits the new list to the bucket, also at level `local`, with the mark "not
    announced".
-2. The control log gets an entry with up to 1,000 changed volumes and the generation of each,
-   one entry per round. Then the mark goes, with the next commit. If the owner dies in between,
-   the next one announces the list. The same command given again does so too.
-3. Each node marks the records it holds of these volumes as old, and reads their manifests. It
-   writes the number it has reached into its session object, which it writes anyway. A change
-   stays in the log until every live node has reported it.
-4. The command returns when every live node has reported, normally after about 5 s.
+2. The owner tells the controller, which writes one entry per round into the control log, with
+   up to 1,000 changed volumes and the generation of each. Then the mark goes, with the next
+   commit. If the owner dies in between, the next one announces the list. The same command
+   given again does so too.
+3. Each node marks the records it holds of these volumes as old. **From then on no request uses
+   an old record:** requests for the volumes below it get DELAY until the manifest has been
+   read again. The reads run side by side and beside the rounds, first those that a request
+   waits for. The node writes the number of the change into its session object as soon as the
+   marks are set.
+4. A change stays in the log until every live node has reported it, but at most a minute.
+   Changes are numbered, so a node sees that it has missed some. It then marks all its records
+   as old, with one counter.
+5. The command returns when every live node has reported, normally after about 5 s, and
+   otherwise after 20 s. By then a node that has not reported serves nothing, and the command
+   names it. If the bucket was so slow that the entry is not yet 10 s old, the command says
+   that the change is not certain yet.
 
-**A node that cannot follow stops serving.** If its last complete round (log read, every change
-in it taken over) began more than 10 s ago by its own clock, it answers DELAY, as if it had
-lost its session. This holds only in a cluster with a table of hosts. So no node uses
-the old right after at most about 20 s, counted from the command. Requests that began before may
-still end. If the bucket does not take the new list, the command says so, and nothing has
-changed.
+**A node that cannot follow stops serving.** If the last round in which it read the control
+log, and a new table of hosts, and set all marks began more than 10 s ago by its own clock, it
+answers DELAY, as when it cannot confirm its session. Leases do not end meanwhile. The log is
+read over the connection of the beats, so that slow uploads do not hold it up. In an outage of
+the bucket this changes nothing: a node stops after 10 s
+[today too](architecture.md#when-the-store-does-not-answer). New is only that it also stops when beats
+work and the control log or the table cannot be read. A manifest that cannot be read stops only
+the volumes below it. All this holds only in clusters with a table of hosts.
+
+Requests that began before may still end. If the bucket does not take the new list, the command
+says so, and nothing has changed.
 
 **After a withdrawal:**
 
@@ -297,9 +322,11 @@ detached.** To shut a host out everywhere, remove it from the table.
 | The version of ktls-utils does not send the certificate | The host is unknown. [Item 7.8](plan-items.md#78-client-kernel-matrix-s) lists the good versions |
 | A name in a referral is not in the server's certificate | No connection to that node. The server compares its certificate with `cluster/members` and warns |
 | A build without rights in the cluster | It refuses a volume if it, or a volume in its lineage, has a list, and everything once the cluster is `closed` |
-| Bucket away for more than 10 s | DELAY on all nodes. Clients wait |
+| Bucket away for more than 10 s | DELAY on all nodes, as today. Clients wait |
+| Control log cannot be read for more than 10 s | DELAY from that node |
+| The manifest of one volume cannot be read | DELAY for that volume and its forks, where it was marked old or is being opened |
 | Key of a host lost | Remove the fingerprint. Its connections end |
-| Table of hosts damaged | Nodes keep the one they have. A node that starts does not serve |
+| Table of hosts damaged | A single server keeps the one it has. In a cluster nodes answer DELAY after 10 s, until the controller writes a good one. A node that starts does not serve |
 
 ## 11. Before the format freeze
 
@@ -314,18 +341,9 @@ V4.7:
 
 The first list is set only once all live nodes say in their sessions that they enforce lists.
 
-## 12. Tests and figures
+## 12. Figures
 
-The tests are with the items. Those that would find a wrong design:
-
-- A forged handle for another tree, a sibling and an ancestor. The uuid of a foreign fork with
-  a parent of one's own, used and unused.
-- A withdrawal while a volume is being opened, held at each step. A list set on and removed
-  from the middle one of three generations, with 10,000 open forks.
-- Close and unlock after a withdrawal, then the right comes back: no lock is left.
-- Every pair of clear, `tls`, `mtls` with an unknown key, `mtls` and tunnel from one machine:
-  no mount ends up on the connection of another.
-- A node that writes its session object but cannot read the control log.
+The tests are with the items.
 
 | What | Target |
 |---|---|

@@ -58,7 +58,7 @@ that has the image.
 
 ## Keys and rights
 
-**Planned (items K1 to K7, after the trial).** The host mounts with a key of its own and gets rights
+**Planned (items K1 to K8, after the trial).** The host mounts with a key of its own and gets rights
 on volumes, which their forks inherit ([access design](access-design.md)). Sandboxes never see the
 key. They must still not reach the NFS port. That matters most with WireGuard, where
 everything that comes through the tunnel of the host counts as the host.
@@ -151,8 +151,8 @@ its first volume, but at least 40 GiB.
   room. The default of 10,000 is too small for that, so set a higher limit on the image, with at least
   4 MiB for each fork.
 - One workspace can take what is left for the others, unless the operator sets a limit for each fork
-  on the image. Groups that do not trust each other are better off with images of their own, or from K3 on
-  with a fork each that only they have rights on.
+  on the image. Groups that do not trust each other are better off with images of their own, or, once K1 to
+  K8 are built and the cluster is `closed`, with a fork each that only they have rights on.
 - A tree can be full although other workspaces do not use all that they hold: each one holds some
   space in advance.
 

@@ -71,7 +71,7 @@ steps of the two designs that change a stored format.
 | 27 | open | M7 | V5.6 Move from the old table; V5.7 A million junctions; V3.6 Roll back to a snapshot; 7.8 Kernel matrix; K3 Rights on a volume tree |
 | 28 | open | M7 | 7.2 Retire a node, audit; V6.1 Simulation with 1 million volumes, 250,000 open; V6.3 A billion names; V6.5 Agent sandboxes from end to end; V4.14 Admin tokens for some volumes and calls |
 | 29 | open | M7 | 7.6 Replicas in a cluster; V6.2 One million volumes on RustFS; K4 State belongs to a host; K5 Range of user IDs; K6 TLS for the admin port and between nodes |
-| 30 | open | M7 | V4.10 Divide a volume with a branch; V6.4 Requests against the cost table; K7 Change and withdraw rights while mounted |
+| 30 | open | M7 | V4.10 Divide a volume with a branch; V6.4 Requests against the cost table; K7 Change and withdraw rights while mounted; K8 Forks with rights of their own, strangers, failover of the tunnel |
 | 31 | open | M7; **gate of M7** | 7.9 Cluster soak; 7.10 Published limits |
 
 The stored format may change without migration until the freeze in wave 23,
@@ -95,10 +95,10 @@ in force from V4.15 on, in wave 24; their fields come before the freeze. Until t
 limits only its own forks, and a fork cannot be forked. V4.11 comes two waves later: it changes
 the same files as V4.15, and both in one wave would hold up the gate of M6.
 
-Access by key (decision 26) comes after the trial has begun, in waves 24 to 30, in places that were free. No
-other item moves, and nothing of it is stored before the freeze: 4.16, 5.19 and V4.7 only make sure that
-an old build refuses what it cannot enforce. Until K7 is merged, only hosts that the operator trusts may
-reach the port.
+Access by key (decision 26) comes after the trial has begun, in waves 24 to 30, in places that
+were free. No other item moves, and nothing of it is stored before the freeze: 4.16, 5.19 and
+V4.7 only make sure that an old build refuses what it cannot enforce. Until K7 and K8 are merged
+and the cluster is `closed`, only hosts that the operator trusts may reach the port.
 
 The separate volume split (once 7.4, 7.5 and 7.11) is dropped (owner,
 2026-12-30). A volume is divided by branching it and removing the other half on
@@ -167,7 +167,7 @@ decisions 17 to 26 and a new answer to 13. No question is open for him.
 | 23 | After a takeover that may have lost changes, does a program get its file locks back? | **No** (owner, 2027-01-01): "Yes, refuse the reclaim in that case". Such a program, for example a database, gets an error and must open the file again, instead of writing on top of older data. In every other case clients reclaim their locks in the grace period as usual: after a restart on the same disk, after a move, and at level `s3` (4.10) | M4 |
 | 24 | At which level does the server image run without a directory for the log? | **At `s3`, until it is given one** (owner, 2027-01-01: "Yes, use S3"). A container cannot tell whether its directory lasts. The example deployment gives one (5.16, 3.37) | M3, M5 |
 | 25 | What limits the forks of a volume? | **Two limits that the operator sets** (owner, 2027-01-01): "The max total number of forks should be configurable by the operator. We need 2 limits: 1/ max number of bytes per volume tree 2/ max number of forks inside a tree". A tree is a volume with all its forks and their forks. Our reading of bytes: what files and checkpoints still need, shared data once. The bucket can hold up to about four times as much until it is cleaned. Our addition: an operator can also limit what each fork of a volume may hold with everything below it, so that one runaway workspace does not use up the tree. How: [design](volume-scale-design.md#limits-for-a-whole-tree) | M5, M7 |
-| 26 | How does a client prove that it may use a volume? | **With a key for each host** (owner, 2027-01-01): "go with TLS client certificates, WireGuard as the fallback", "go with one key per host", which sandboxes never see, and "go with both, rights per volume tree and limiting user IDs". A key gets read-only or read-write access to certain trees, forks inherit that, and the server limits which user IDs a host may claim. No Kerberos: "to heavy weight and centralized". When: "Yes, after the trial". Our proposals: the limit is a range, and an ID outside it is refused, not mapped; the nearest volume above that has a list decides; volumes without a list stay open until the operator closes the cluster; a right that is withdrawn is gone on all nodes normally after 5 s, at most after about 20 s. How: [access design](access-design.md) | M7 |
+| 26 | How does a client prove that it may use a volume? | **With a key for each host** (owner, 2027-01-01): "go with TLS client certificates, WireGuard as the fallback", "go with one key per host" and "go with both, rights per volume tree and limiting user IDs". What he agreed to with these words: the host mounts the volumes, and sandboxes never see the key. A key gets read-only or read-write access to certain trees, and forks inherit that. The server limits which user IDs a host may claim. No Kerberos: "to heavy weight and centralized". When: "Yes, after the trial". Our proposals: the limit is a range, and an ID outside it is refused, not mapped; the nearest volume above that has a list decides; volumes without a list stay open until the operator closes the cluster; a right that is withdrawn is gone on all nodes normally after 5 s, at most after about 20 s. How: [access design](access-design.md) | M7 |
 
 ## Milestones in detail
 
@@ -334,7 +334,7 @@ hour.
 
 ### M7. Millions of volumes, production
 
-Items: 7.1 to 7.3, 7.6 to 7.10, K1 to K7, V3.6, V4.9 to V4.12, V4.14, V4.15, V5.4 to V5.7, V6.1 to V6.5.
+Items: 7.1 to 7.3, 7.6 to 7.10, K1 to K8, V3.6, V4.9 to V4.12, V4.14, V4.15, V5.4 to V5.7, V6.1 to V6.5.
 
 **Gate (wave 31).** A 72-hour soak on RustFS with a crash at least hourly, half
 of the volumes at each level, loses nothing that was promised, fsck is clean on every volume and memory grows under 5% between hours
@@ -464,7 +464,7 @@ All rows run again in 5.22 on the final format.
 
 | Target | In memory | RustFS and Colima |
 |---|---|---|
-| 10,000 connections per node (4.20), and again with TLS (K1, [figures](access-design.md#12-tests-and-figures)) | the project's own client over loopback | a few kernel clients plus the project's client in containers |
+| 10,000 connections per node (4.20), and again with TLS (K1, [figures](access-design.md#12-figures)) | the project's own client over loopback | a few kernel clients plus the project's client in containers |
 | OPEN and CLOSE with one million other opens, in one volume or in 250,000, at most twice as slow as with none | in-memory store | no |
 | With 100 ms per PUT and 64 connections, the commit rate stays flat and changes per commit grow | in-memory store with delay | Toxiproxy delay |
 | One host with 32 parallel fsync writers shares commits | in-memory store with delay | kernel client with fio |
@@ -499,7 +499,7 @@ All rows run again in 5.22 on the final format.
 - Certificates of the operator's own CA, known by name, with lists of withdrawn ones: hosts come and go too fast to register each key.
 - User IDs mapped for a host, first "all its users are one": a machine whose users cannot have IDs of the cluster, such as a laptop.
 - A root that is root only over files in the range of its host: hosts that each need root share a tree that they may write.
-- A right `fork`, to read a volume and make forks with mkdir that only the own host can use: giving each host a fork of the image (K3) is too much work. Moving such a fork to another host needs an answer first.
+- A right `fork`, to read a volume and make forks with mkdir that only the own host can use: giving each host a fork of the image (K8) is too much work. Moving such a fork to another host needs an answer first.
 - TLS in the kernel (kTLS): K1 misses its numbers.
 - The table of hosts in parts, so that a change does not rewrite it all: more than about 10,000 hosts change in a day.
 - Reclaim for S3 volumes, separate delete credentials, OPEN_CONFIRM, VERIFY, NVERIFY, fatal fsync errors on image files: no trigger yet.
@@ -607,9 +607,9 @@ AWS run.
 18. Checkpoints and forks with mkdir rest on how the Linux client treats a directory with another fsid, and referrals. That was read in its sources (6.8), not tried. 4.11 tries it in wave 17; a surprise there changes V4.5, V4.7 and V4.13.
 19. The limits of a tree (V4.15) rest on two manifests: no fork may hold more than its parent has recorded. A mistake in the order breaks the limit without an error, or loses a part of it for good. What guards against it: one order for more and one for less, a simulation that compares the sum after every step, and the check by `churnfs-fsck`.
 20. TLS for NFS is young in the Linux client (K1). A failed handshake is an error for programs, also on a hard mount, and some versions of ktls-utils do not work with certificates of clients. 7.8 lists the pairs that work. All this was read in the sources, not tried; 4.11 tries two points in wave 17, and a surprise there changes K1.
-21. WireGuard is the way out for clients without TLS, but has no failover until a test in K2 shows one. Such clients mount again after a crash.
+21. WireGuard is the way out for clients without TLS, but has no failover until a test in K8 shows one. Such clients mount again after a crash.
 22. Rights (K3) are inherited through several manifests, and a node keeps what it has read. A mistake in the order of reading and withdrawing leaves an old right in force without an error. What guards against it: a record that is entered before the read, reads that are repeated, a node that stops serving when it cannot follow, and tests that hold an opening at each step (K3, K7).
-23. In an `open` cluster a list protects only its own tree. Somebody who registers hosts and sets lists may think that all is closed. The server says so at each start, `report` shows what is still open, and the runbook leads to `closed` (K7).
+23. In an `open` cluster a list protects only its own tree. Somebody who registers hosts and sets lists may think that all is closed. The server says so at each start, `report` shows what is still open, and the runbook leads to `closed` (K7). Between K3 and K8 parts are missing: the notes of K3 say which, and the commands say it too.
 
 ### Process risks
 
