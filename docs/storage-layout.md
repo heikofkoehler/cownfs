@@ -340,10 +340,6 @@ a restart of the same node. So two owners never write the same key.
 | `nodes/<node>` | text: the [claim](#sessions-and-claims), which session has the node ID | each process, when it starts | overwritten, if unchanged since the last look | never |
 | `members` | text: live nodes with session and load | the controller | overwritten when it changes | never |
 
-With `CHURNFS_ETCD` set, the three logs (`manifest/`, `ns/`, `ctl/`) are kept in
-etcd as `<prefix>/<directory of the log>/<gen>`, where an entry can have at most
-1 MiB. All other objects stay in the bucket.
-
 #### The junction table
 
 ```text
@@ -685,7 +681,6 @@ The order of these steps is in the
 | Reader pins | [object/pins.rs](../crates/churnfs-object/src/pins.rs) |
 | Sessions, claims | [object/liveness.rs](../crates/churnfs-object/src/liveness.rs) |
 | Junctions, assignments, table of nodes | [object/namespace.rs](../crates/churnfs-object/src/namespace.rs) |
-| Logs in etcd | [object/etcd.rs](../crates/churnfs-object/src/etcd.rs) |
 | NFS state in a planned move | [nfs/cluster.rs](../crates/churnfs-nfs/src/cluster.rs) |
 | Log of `--state-wal` | [nfs/state_wal.rs](../crates/churnfs-nfs/src/state_wal.rs) |
 | State and status of a replication | [nfs/bin/churnfs-replicate.rs](../crates/churnfs-nfs/src/bin/churnfs-replicate.rs) |

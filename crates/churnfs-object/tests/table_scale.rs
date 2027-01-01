@@ -24,8 +24,8 @@ use churnfs_object::segtable::{
     LIST_SOFT,
 };
 use churnfs_object::{
-    create_volume, open_volume, Bucket, CreateError, GcPolicy, ManifestLog, MemObjectStore,
-    VolumeKeys,
+    create_volume, open_volume, Bucket, CreateError, ETag, Fetched, GcPolicy, ManifestLog,
+    MemObjectStore, ObjectMeta, VolumeKeys,
 };
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -84,9 +84,9 @@ impl Counted {
 }
 
 impl Bucket for Counted {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
         self.note("create", key, data.len());
-        self.inner.put_create(key, data)
+        self.inner.put_create_etag(key, data)
     }
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
         self.note("get", key, 0);
@@ -104,10 +104,19 @@ impl Bucket for Counted {
         self.note("delete", key, 0);
         self.inner.delete(key)
     }
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+    fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
         self.note("put", key, data.len());
-        self.inner.put(key, data)
+        self.inner.put_etag(key, data)
     }
+    fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
+        self.note("head", key, 0);
+        self.inner.head(key)
+    }
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
+        self.note("get", key, 0);
+        self.inner.get_if_changed(key, known)
+    }
+    churnfs_object::pass_on!(inner: list_meta put_if_match);
 }
 
 struct Pages<'a>(&'a MemObjectStore, &'a VolumeKeys);

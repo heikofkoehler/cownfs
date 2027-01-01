@@ -24,7 +24,9 @@ use churnfs_nfs::nfs4;
 use churnfs_nfs::server::{Shared, PARKED};
 use churnfs_object::liveness::{break_session, read_session, Break, SessionState};
 use churnfs_object::namespace::NamespaceLog;
-use churnfs_object::{create_volume, Bucket, CreateError, MemObjectStore, VolumeKeys};
+use churnfs_object::{
+    create_volume, Bucket, CreateError, ETag, Fetched, MemObjectStore, ObjectMeta, VolumeKeys,
+};
 use common::{establish_client, NfsClient, Ops, Reply};
 use nodes::{config, locations, policy, read_file, rounds, setup, write_file, Node, ROOT};
 
@@ -635,34 +637,33 @@ impl LostHandoff {
 }
 
 impl Bucket for LostHandoff {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
         self.check(key)?;
         let lose = key.starts_with(&self.dir)
             && churnfs_object::Manifest::decode(&data).is_ok_and(|m| m.successor.is_some())
             && self.armed.swap(false, SeqCst);
-        self.inner.put_create(key, data)?;
+        let tag = self.inner.put_create_etag(key, data)?;
         if lose {
             *self.lost.lock().unwrap() = Some(key.to_string());
             return Err(std::io::Error::other("reply lost").into());
         }
-        Ok(())
+        Ok(tag)
     }
     fn get(&self, key: &str) -> std::io::Result<Option<Vec<u8>>> {
         self.check(key)?;
         self.inner.get(key)
     }
-    fn get_range(&self, key: &str, start: u64, len: u64) -> std::io::Result<Option<Vec<u8>>> {
-        self.inner.get_range(key, start, len)
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> std::io::Result<Fetched> {
+        self.check(key)?;
+        self.inner.get_if_changed(key, known)
     }
-    fn list_after(&self, dir: &str, after: Option<&str>) -> std::io::Result<Vec<String>> {
-        self.inner.list_after(dir, after)
+    fn head(&self, key: &str) -> std::io::Result<Option<ObjectMeta>> {
+        self.check(key)?;
+        self.inner.head(key)
     }
-    fn delete(&self, key: &str) -> std::io::Result<()> {
-        self.inner.delete(key)
-    }
-    fn put(&self, key: &str, data: Vec<u8>) -> std::io::Result<()> {
-        self.inner.put(key, data)
-    }
+    churnfs_object::pass_on!(
+        inner: get_range list_after delete list_meta put_etag put_if_match
+    );
 }
 
 /// The outcome of a move's last commit is unknown: the old owner does not

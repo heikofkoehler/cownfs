@@ -5,10 +5,8 @@
 //! wins, and every other writer learns it lost ([`CasError::Exists`]).
 //! The manifest log of a volume and the cluster's namespace and
 //! controller logs are all `CasLog`s (`docs/shared-object-design.md`,
-//! "Where metadata lives").
-//!
-//! [`ObjectCasLog`] keeps one object per entry under a directory of a
-//! [`Bucket`], at `<dir>/<gen:020>`.
+//! "Where metadata lives"). Each entry is one object of a [`Bucket`], at
+//! `<dir>/<gen:020>`.
 //!
 //! [`LogTail`] is for the logs every node polls (namespace and control):
 //! it finds the newest entry without listing, and trims old ones.
@@ -50,53 +48,8 @@ impl From<io::Error> for CasError {
     }
 }
 
-/// What [`CasLog::tag`] says about an entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EntryTag {
-    Missing,
-    /// This log has no ETags. The entry may or may not exist.
-    Unknown,
-    Is(ETag),
-}
-
-pub trait CasLog: Send + Sync {
-    /// Create entry `gen` if absent. `Err(Exists)` means another writer
-    /// won. Appending bytes identical to an existing entry succeeds:
-    /// that is this writer's own earlier attempt whose reply was lost.
-    fn append(&self, gen: u64, bytes: &[u8]) -> Result<(), CasError>;
-
-    /// The newest entry at or after `from`, or `None` if there is none.
-    fn head(&self, from: u64) -> io::Result<Option<(u64, Vec<u8>)>>;
-
-    /// Entry `gen`, or `None` if it does not exist.
-    fn get(&self, gen: u64) -> io::Result<Option<Vec<u8>>>;
-
-    /// The generations at or after `from`, ascending.
-    fn generations(&self, from: u64) -> io::Result<Vec<u64>>;
-
-    /// Delete every entry below `gen`, lowest first, stopping at the
-    /// first failure, so the entries that remain always form a suffix
-    /// of the log. Returns how many were deleted.
-    fn trim_below(&self, gen: u64) -> io::Result<u64>;
-
-    /// [`CasLog::append`] that returns the entry's ETag, if there is one.
-    fn append_tagged(&self, gen: u64, bytes: &[u8]) -> Result<Option<ETag>, CasError> {
-        self.append(gen, bytes).map(|()| None)
-    }
-
-    /// The ETag of entry `gen`, without reading the entry.
-    fn tag(&self, _gen: u64) -> io::Result<EntryTag> {
-        Ok(EntryTag::Unknown)
-    }
-
-    /// [`CasLog::get`] with the ETag of what was read, if there is one.
-    fn get_tagged(&self, gen: u64) -> io::Result<Option<(Vec<u8>, Option<ETag>)>> {
-        Ok(self.get(gen)?.map(|bytes| (bytes, None)))
-    }
-}
-
-/// A [`CasLog`] stored as one object per entry in a [`Bucket`].
-pub struct ObjectCasLog {
+/// A write-once log under a directory of a [`Bucket`].
+pub struct CasLog {
     bucket: Arc<dyn Bucket>,
     dir: String,
 }
@@ -105,7 +58,7 @@ pub struct ObjectCasLog {
 /// before it can be read (a GC racing the reader).
 const HEAD_RETRIES: usize = 8;
 
-impl ObjectCasLog {
+impl CasLog {
     /// Log at `dir` (for a volume: [`crate::keys::VolumeKeys::manifest_dir`]).
     pub fn new(bucket: Arc<dyn Bucket>, dir: impl Into<String>) -> Self {
         Self {
@@ -114,17 +67,74 @@ impl ObjectCasLog {
         }
     }
 
-    pub fn dir(&self) -> &str {
-        &self.dir
-    }
-
     fn key(&self, gen: u64) -> String {
         format!("{}/{}", self.dir, gen_name(gen))
     }
 
-    /// Generations at or after `from`, ascending. Objects in the
+    /// Create entry `gen` if absent, and return its ETag. `Err(Exists)` means
+    /// another writer won. Appending bytes identical to an existing entry
+    /// succeeds: that is this writer's own earlier attempt whose reply was
+    /// lost.
+    pub fn append(&self, gen: u64, bytes: &[u8]) -> Result<ETag, CasError> {
+        let key = self.key(gen);
+        let failed = match self.bucket.put_create_etag(&key, bytes.to_vec()) {
+            Ok(tag) => return Ok(tag),
+            Err(CreateError::Exists) => None,
+            Err(CreateError::Io(e)) => Some(e),
+        };
+        // Either the key exists, or the outcome is unknown. Our own bytes
+        // there mean our create took effect (a client-side retry or a lost
+        // reply); anything else means another writer won. Entries carry the
+        // writer's identity (owner and epoch), so two writers never produce
+        // equal bytes.
+        match self.get_tagged(gen) {
+            Ok(Some((existing, tag))) if existing == bytes => Ok(tag),
+            Ok(Some(_)) => Err(CasError::Exists),
+            Ok(None) => Err(CasError::Io(failed.unwrap_or_else(|| {
+                io::Error::other(format!("{key}: create refused but object missing"))
+            }))),
+            Err(e) => Err(CasError::Io(failed.unwrap_or(e))),
+        }
+    }
+
+    /// The newest entry at or after `from`, or `None` if there is none.
+    pub fn head(&self, from: u64) -> io::Result<Option<(u64, Vec<u8>)>> {
+        for _ in 0..HEAD_RETRIES {
+            let Some(&newest) = self.generations(from)?.last() else {
+                return Ok(None);
+            };
+            if let Some(bytes) = self.get(newest)? {
+                return Ok(Some((newest, bytes)));
+            }
+        }
+        Err(io::Error::other(format!(
+            "{}: newest entry kept vanishing while reading the head",
+            self.dir
+        )))
+    }
+
+    /// Entry `gen`, or `None` if it does not exist.
+    pub fn get(&self, gen: u64) -> io::Result<Option<Vec<u8>>> {
+        self.bucket.get(&self.key(gen))
+    }
+
+    /// [`CasLog::get`] with the ETag of what was read.
+    pub fn get_tagged(&self, gen: u64) -> io::Result<Option<(Vec<u8>, ETag)>> {
+        match self.bucket.get_if_changed(&self.key(gen), None)? {
+            Fetched::Object { data, etag } => Ok(Some((data, etag))),
+            Fetched::Missing => Ok(None),
+            Fetched::Unchanged => Err(io::Error::other("unchanged from no version")),
+        }
+    }
+
+    /// The ETag of entry `gen`, without reading the entry.
+    pub fn tag(&self, gen: u64) -> io::Result<Option<ETag>> {
+        Ok(self.bucket.head(&self.key(gen))?.map(|meta| meta.etag))
+    }
+
+    /// The generations at or after `from`, ascending. Objects in the
     /// directory whose names are not generation numbers are ignored.
-    pub fn list_gens(&self, from: u64) -> io::Result<Vec<u64>> {
+    pub fn generations(&self, from: u64) -> io::Result<Vec<u64>> {
         let after = from.checked_sub(1).map(|g| self.key(g));
         let keys = self.bucket.list_after(&self.dir, after.as_deref())?;
         let prefix_len = self.dir.len() + 1;
@@ -138,105 +148,12 @@ impl ObjectCasLog {
         Ok(gens)
     }
 
-    /// The result of a create of `gen` that did not succeed at once.
-    ///
-    /// Either the key exists, or the outcome is unknown. `found` is what
-    /// was read back: our own bytes there mean our create took effect (a
-    /// client-side retry or a lost reply); anything else means another
-    /// writer won. Entries carry the writer's identity (owner and epoch),
-    /// so two writers never produce equal bytes.
-    fn settle<T>(
-        &self,
-        gen: u64,
-        bytes: &[u8],
-        failed: CreateError,
-        found: io::Result<Option<(Vec<u8>, T)>>,
-    ) -> Result<T, CasError> {
-        let first = match failed {
-            CreateError::Exists => None,
-            CreateError::Io(e) => Some(e),
-        };
-        match found {
-            Ok(Some((existing, tag))) if existing == bytes => Ok(tag),
-            Ok(Some(_)) => Err(CasError::Exists),
-            Ok(None) => Err(CasError::Io(first.unwrap_or_else(|| {
-                let key = self.key(gen);
-                io::Error::other(format!("{key}: create refused but object missing"))
-            }))),
-            Err(e) => Err(CasError::Io(first.unwrap_or(e))),
-        }
-    }
-}
-
-/// The store does not offer a call: use the plain one.
-fn is_unsupported(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::Unsupported
-}
-
-impl CasLog for ObjectCasLog {
-    fn append(&self, gen: u64, bytes: &[u8]) -> Result<(), CasError> {
-        match self.bucket.put_create(&self.key(gen), bytes.to_vec()) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let found = self.get(gen).map(|o| o.map(|b| (b, ())));
-                self.settle(gen, bytes, e, found)
-            }
-        }
-    }
-
-    fn append_tagged(&self, gen: u64, bytes: &[u8]) -> Result<Option<ETag>, CasError> {
-        match self.bucket.put_create_etag(&self.key(gen), bytes.to_vec()) {
-            Ok(tag) => Ok(Some(tag)),
-            Err(CreateError::Io(e)) if is_unsupported(&e) => self.append(gen, bytes).map(|()| None),
-            Err(e) => self.settle(gen, bytes, e, self.get_tagged(gen)),
-        }
-    }
-
-    fn tag(&self, gen: u64) -> io::Result<EntryTag> {
-        match self.bucket.head(&self.key(gen)) {
-            Ok(Some(meta)) => Ok(EntryTag::Is(meta.etag)),
-            Ok(None) => Ok(EntryTag::Missing),
-            Err(e) if is_unsupported(&e) => Ok(EntryTag::Unknown),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn get_tagged(&self, gen: u64) -> io::Result<Option<(Vec<u8>, Option<ETag>)>> {
-        match self.bucket.get_if_changed(&self.key(gen), None) {
-            Ok(Fetched::Object { data, etag }) => Ok(Some((data, Some(etag)))),
-            Ok(Fetched::Missing) => Ok(None),
-            Ok(Fetched::Unchanged) => Err(io::Error::other("unchanged from no version")),
-            Err(e) if is_unsupported(&e) => Ok(self.get(gen)?.map(|bytes| (bytes, None))),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn head(&self, from: u64) -> io::Result<Option<(u64, Vec<u8>)>> {
-        for _ in 0..HEAD_RETRIES {
-            let Some(&newest) = self.list_gens(from)?.last() else {
-                return Ok(None);
-            };
-            if let Some(bytes) = self.bucket.get(&self.key(newest))? {
-                return Ok(Some((newest, bytes)));
-            }
-        }
-        Err(io::Error::other(format!(
-            "{}: newest entry kept vanishing while reading the head",
-            self.dir
-        )))
-    }
-
-    fn get(&self, gen: u64) -> io::Result<Option<Vec<u8>>> {
-        self.bucket.get(&self.key(gen))
-    }
-
-    fn generations(&self, from: u64) -> io::Result<Vec<u64>> {
-        self.list_gens(from)
-    }
-
-    fn trim_below(&self, gen: u64) -> io::Result<u64> {
+    /// Delete every entry below `gen`, lowest first, stopping at the
+    /// first failure, so the entries that remain always form a suffix
+    /// of the log. Returns how many were deleted.
+    pub fn trim_below(&self, gen: u64) -> io::Result<u64> {
         let mut n = 0;
-        for g in self.list_gens(0)?.into_iter().take_while(|&g| g < gen) {
+        for g in self.generations(0)?.into_iter().take_while(|&g| g < gen) {
             self.bucket.delete(&self.key(g))?;
             n += 1;
         }
@@ -297,7 +214,7 @@ const CHECK_EVERY: u32 = 1800;
 ///
 /// May be shared by threads. No lock is held during a request.
 pub struct LogTail {
-    log: Box<dyn CasLog>,
+    log: CasLog,
     keep: Retention,
     last: Mutex<Option<Seen>>,
     /// (generation, when this process first saw it as the newest),
@@ -311,7 +228,7 @@ pub struct LogTail {
 }
 
 impl LogTail {
-    pub fn new(log: Box<dyn CasLog>, keep: Retention) -> Self {
+    pub fn new(log: CasLog, keep: Retention) -> Self {
         Self {
             log,
             keep,
@@ -352,7 +269,7 @@ impl LogTail {
         let done = self
             .log
             .append(gen, bytes)
-            .and_then(|()| self.check_not_reused(prev.as_ref()));
+            .and_then(|_| self.check_not_reused(prev.as_ref()));
         if done.is_err() {
             self.forget();
             return done;
@@ -549,9 +466,9 @@ mod tests {
     use super::*;
     use crate::{BucketOp, Fault, FaultBucket, MemObjectStore};
 
-    fn log() -> (Arc<MemObjectStore>, ObjectCasLog) {
+    fn log() -> (Arc<MemObjectStore>, CasLog) {
         let store = Arc::new(MemObjectStore::new());
-        let log = ObjectCasLog::new(store.clone(), "r/vol/v/manifest");
+        let log = CasLog::new(store.clone(), "r/vol/v/manifest");
         (store, log)
     }
 
@@ -565,7 +482,7 @@ mod tests {
         assert_eq!(log.head(2).unwrap(), Some((2, b"two".to_vec())));
         assert!(log.head(3).unwrap().is_none());
         assert_eq!(log.get(1).unwrap(), Some(b"one".to_vec()));
-        assert_eq!(log.list_gens(0).unwrap(), vec![1, 2]);
+        assert_eq!(log.generations(0).unwrap(), vec![1, 2]);
     }
 
     #[test]
@@ -598,7 +515,7 @@ mod tests {
             .put_create("r/vol/v/manifest-other/00000000000000000099", vec![1])
             .unwrap();
         assert_eq!(log.head(0).unwrap(), Some((10, b"ten".to_vec())));
-        assert_eq!(log.list_gens(4).unwrap(), vec![10]);
+        assert_eq!(log.generations(4).unwrap(), vec![10]);
     }
 
     #[test]
@@ -626,12 +543,21 @@ mod tests {
             Tails(Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new()))))
         }
 
-        fn raw(&self) -> ObjectCasLog {
-            ObjectCasLog::new(self.0.clone(), "r/cluster/ns")
+        fn raw(&self) -> CasLog {
+            CasLog::new(self.0.clone(), "r/cluster/ns")
+        }
+
+        /// The same log through [`AfterGet`].
+        fn hooked(&self, then: &Then) -> CasLog {
+            let store = AfterGet {
+                store: self.0.clone(),
+                then: then.clone(),
+            };
+            CasLog::new(Arc::new(store), "r/cluster/ns")
         }
 
         fn tail(&self, keep: Retention) -> LogTail {
-            LogTail::new(Box::new(self.raw()), keep)
+            LogTail::new(self.raw(), keep)
         }
 
         fn fill(&self, gens: std::ops::RangeInclusive<u64>) {
@@ -687,34 +613,26 @@ mod tests {
         head_is(&a, 10);
     }
 
-    /// A log that runs `then` right after the first reply to `get`.
+    /// A store that runs `then` right after the first reply to `get`.
     struct AfterGet {
-        log: ObjectCasLog,
+        store: Arc<dyn Bucket>,
         then: Then,
     }
 
     type Then = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
-    impl CasLog for AfterGet {
-        fn append(&self, gen: u64, bytes: &[u8]) -> Result<(), CasError> {
-            self.log.append(gen, bytes)
-        }
-        fn head(&self, from: u64) -> io::Result<Option<(u64, Vec<u8>)>> {
-            self.log.head(from)
-        }
-        fn get(&self, gen: u64) -> io::Result<Option<Vec<u8>>> {
-            let r = self.log.get(gen);
+    impl Bucket for AfterGet {
+        fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+            let r = self.store.get(key);
             if let Some(f) = self.then.lock().unwrap().take() {
                 f();
             }
             r
         }
-        fn generations(&self, from: u64) -> io::Result<Vec<u64>> {
-            self.log.generations(from)
-        }
-        fn trim_below(&self, gen: u64) -> io::Result<u64> {
-            self.log.trim_below(gen)
-        }
+        crate::pass_on!(
+            store: get_range list_after delete head list_meta get_if_changed put_create_etag put_etag
+            put_if_match
+        );
     }
 
     /// The next entry may still be there while the one after it is
@@ -724,26 +642,14 @@ mod tests {
         let s = Tails::new();
         s.fill(1..=1);
         let trimmer = s.raw();
-        let a = LogTail::new(
-            Box::new(AfterGet {
-                log: s.raw(),
-                then: Then::default(),
-            }),
-            KEEP,
-        );
-        // Read entry 1 through the raw log's LIST and GET.
+        let a = s.tail(KEEP);
         head_is(&a, 1);
         s.fill(2..=10);
         std::thread::sleep(KEEP.age);
-        let hooked = LogTail::new(
-            Box::new(AfterGet {
-                log: s.raw(),
-                then: Arc::new(Mutex::new(Some(Box::new(move || {
-                    trimmer.trim_below(7).unwrap();
-                })))),
-            }),
-            KEEP,
-        );
+        let then: Then = Arc::new(Mutex::new(Some(Box::new(move || {
+            trimmer.trim_below(7).unwrap();
+        }))));
+        let hooked = LogTail::new(s.hooked(&then), KEEP);
         *hooked.last.lock().unwrap() = a.last.lock().unwrap().clone();
         head_is(&hooked, 10);
     }
@@ -877,7 +783,7 @@ mod tests {
         s.raw().trim_below(21).unwrap();
         s.fill(4..=8);
         assert_eq!(t.trim().unwrap(), 0);
-        assert_eq!(s.raw().list_gens(0).unwrap(), [4, 5, 6, 7, 8]);
+        assert_eq!(s.raw().generations(0).unwrap(), [4, 5, 6, 7, 8]);
         head_is(&t, 8);
         assert_eq!(t.trim().unwrap(), 0);
         // Known for long enough: trimmed as usual, whatever was trimmed
@@ -894,11 +800,7 @@ mod tests {
         let s = Tails::new();
         s.fill(1..=1);
         let then = Then::default();
-        let hook = AfterGet {
-            log: s.raw(),
-            then: then.clone(),
-        };
-        let t = Arc::new(LogTail::new(Box::new(hook), Retention::default()));
+        let t = Arc::new(LogTail::new(s.hooked(&then), Retention::default()));
         head_is(&t, 1);
         s.fill(2..=10);
         s.raw().trim_below(7).unwrap();
@@ -960,7 +862,7 @@ mod tests {
         fail();
         t.trim().unwrap_err();
         head_is(&t, 5);
-        assert_eq!(s.raw().list_gens(0).unwrap(), [3, 4, 5]);
+        assert_eq!(s.raw().generations(0).unwrap(), [3, 4, 5]);
     }
 
     #[test]
@@ -974,7 +876,7 @@ mod tests {
             assert!(matches!(t.append(g, b"x"), Err(CasError::Exists)), "{g}");
         }
         assert!(matches!(t.append(5, b"x"), Err(CasError::Io(_))));
-        assert_eq!(s.raw().list_gens(0).unwrap(), [1, 2, 3]);
+        assert_eq!(s.raw().generations(0).unwrap(), [1, 2, 3]);
         t.append(4, &entry(4)).unwrap();
         head_is(&t, 4);
         assert!(matches!(
@@ -999,14 +901,14 @@ mod tests {
         s.raw().trim_below(7).unwrap();
         assert!(matches!(a.append(2, b"mine"), Err(CasError::Exists)));
         // The stray entry misleads nobody.
-        assert_eq!(s.raw().list_gens(0).unwrap(), [2, 7, 8, 9, 10]);
+        assert_eq!(s.raw().generations(0).unwrap(), [2, 7, 8, 9, 10]);
         head_is(&a, 10);
         head_is(&s.tail(KEEP), 10);
         a.append(11, &entry(11)).unwrap();
         head_is(&a, 11);
         std::thread::sleep(KEEP.age);
         assert_eq!(a.trim().unwrap(), 2);
-        assert_eq!(s.raw().list_gens(0).unwrap(), [8, 9, 10, 11]);
+        assert_eq!(s.raw().generations(0).unwrap(), [8, 9, 10, 11]);
     }
 
     #[test]
@@ -1027,7 +929,7 @@ mod tests {
         s.0.fail_nth(BucketOp::PutCreate, "", 1, Fault::After);
         t.append(1, &entry(1)).unwrap();
         head_is(&t, 1);
-        assert_eq!(s.raw().list_gens(0).unwrap(), [1]);
+        assert_eq!(s.raw().generations(0).unwrap(), [1]);
         s.fill(2..=4);
         let again = s.tail(KEEP);
         again.append(1, &entry(1)).unwrap();
@@ -1057,7 +959,7 @@ mod tests {
         s.0.fail_nth(BucketOp::Get, "", 1, Fault::Before);
         assert!(matches!(t.append(4, &entry(4)), Err(CasError::Io(_))));
         head_is(&t, 4);
-        assert_eq!(s.raw().list_gens(0).unwrap(), [1, 2, 3, 4]);
+        assert_eq!(s.raw().generations(0).unwrap(), [1, 2, 3, 4]);
     }
 
     #[test]
@@ -1072,7 +974,7 @@ mod tests {
         assert_eq!(t.trim().unwrap(), 0);
         s.fill(102..=150);
         assert_eq!(t.trim().unwrap(), 49);
-        let left = s.raw().list_gens(0).unwrap();
+        let left = s.raw().generations(0).unwrap();
         assert_eq!(left, (50..=150).collect::<Vec<_>>());
         head_is(&t, 150);
         head_is(&s.tail(Retention::default()), 150);
@@ -1093,7 +995,7 @@ mod tests {
         assert_eq!(old.trim().unwrap(), 101, "up to 150");
         s.fill(161..=170);
         assert_eq!(old.trim().unwrap(), 0);
-        assert_eq!(s.raw().list_gens(0).unwrap()[0], 151);
+        assert_eq!(s.raw().generations(0).unwrap()[0], 151);
     }
 
     #[test]
@@ -1105,8 +1007,11 @@ mod tests {
         std::thread::sleep(KEEP.age);
         s.0.fail_nth(BucketOp::Delete, "", 3, Fault::Before);
         t.trim().unwrap_err();
-        assert_eq!(s.raw().list_gens(0).unwrap(), (3..=10).collect::<Vec<_>>());
+        assert_eq!(
+            s.raw().generations(0).unwrap(),
+            (3..=10).collect::<Vec<_>>()
+        );
         assert_eq!(t.trim().unwrap(), 4);
-        assert_eq!(s.raw().list_gens(0).unwrap(), [7, 8, 9, 10]);
+        assert_eq!(s.raw().generations(0).unwrap(), [7, 8, 9, 10]);
     }
 }

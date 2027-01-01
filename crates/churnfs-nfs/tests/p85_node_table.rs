@@ -70,9 +70,6 @@ impl Gate {
 }
 
 impl Bucket for Gate {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
-        self.pass(key).put_create(key, data)
-    }
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
         self.pass(key).get(key)
     }
@@ -85,11 +82,14 @@ impl Bucket for Gate {
     fn delete(&self, key: &str) -> io::Result<()> {
         self.pass(key).delete(key)
     }
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-        self.pass(key).put(key, data)
-    }
     fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
         self.pass(key).head(key)
+    }
+    fn list_meta(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<(String, ObjectMeta)>> {
+        self.pass(dir).list_meta(dir, after)
+    }
+    fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
+        self.pass(key).put_etag(key, data)
     }
     fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
         self.pass(key).get_if_changed(key, known)

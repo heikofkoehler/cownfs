@@ -115,19 +115,7 @@ pub(crate) fn copy_error(e: &io::Error) -> io::Error {
     }
 }
 
-/// The error of a call this store does not offer.
-pub(crate) fn unsupported(method: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!("{method} is not supported by this store"),
-    )
-}
-
 /// A flat, strongly consistent key space with conditional create.
-///
-/// The provided methods that deal with ETags fail with `Unsupported`:
-/// a store or wrapper has to implement them. They are not built from the
-/// other calls, because a check followed by a write is not atomic.
 ///
 /// Keys are `/`-separated paths without a leading or trailing `/` and
 /// without empty components (see [`crate::keys`]).
@@ -135,7 +123,9 @@ pub trait Bucket: Send + Sync {
     /// Create `key` with `data` only if no object exists there
     /// (`If-None-Match: *`). Of several concurrent creates of one key,
     /// exactly one succeeds.
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError>;
+    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+        self.put_create_etag(key, data).map(drop)
+    }
 
     /// The whole object, or `None` if it does not exist.
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>>;
@@ -155,34 +145,26 @@ pub trait Bucket: Send + Sync {
     /// Create or overwrite `key`. Only for objects that carry no
     /// filesystem state (reader pins, sessions): everything else is
     /// written once with [`Bucket::put_create`].
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()>;
+    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+        self.put_etag(key, data).map(drop)
+    }
 
     /// ETag and size of `key`, or `None` if it does not exist.
-    fn head(&self, _key: &str) -> io::Result<Option<ObjectMeta>> {
-        Err(unsupported("head"))
-    }
+    fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>>;
 
     /// [`Bucket::list_after`] with the ETag and size of every object: the
     /// same ETag that the other calls return. One changed object among
     /// many shows without a request per object.
-    fn list_meta(&self, _dir: &str, _after: Option<&str>) -> io::Result<Vec<(String, ObjectMeta)>> {
-        Err(unsupported("list_meta"))
-    }
+    fn list_meta(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<(String, ObjectMeta)>>;
 
     /// The whole object with its ETag, unless its ETag is still `known`.
-    fn get_if_changed(&self, _key: &str, _known: Option<&ETag>) -> io::Result<Fetched> {
-        Err(unsupported("get_if_changed"))
-    }
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched>;
 
     /// [`Bucket::put_create`] that returns the ETag of the new object.
-    fn put_create_etag(&self, _key: &str, _data: Vec<u8>) -> Result<ETag, CreateError> {
-        Err(unsupported("put_create_etag").into())
-    }
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError>;
 
     /// [`Bucket::put`] that returns the ETag of the new content.
-    fn put_etag(&self, _key: &str, _data: Vec<u8>) -> io::Result<ETag> {
-        Err(unsupported("put_etag"))
-    }
+    fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag>;
 
     /// Replace `key` only while its ETag is `expected` (`If-Match`).
     /// Returns the ETag of the new content.
@@ -198,22 +180,91 @@ pub trait Bucket: Send + Sync {
     ///    ID plus a counter: equal bytes give equal ETags on S3, so an old
     ///    ETag would become valid again. A session must recognise each of
     ///    its own writes by its ID, not only the last one.
-    /// 5. A store without conditional writes returns `Io` with
-    ///    `Unsupported`. It never checks first and then writes.
-    fn put_if_match(
-        &self,
-        _key: &str,
-        _data: Vec<u8>,
-        _expected: &ETag,
-    ) -> Result<ETag, ReplaceError> {
-        Err(unsupported("put_if_match").into())
-    }
+    fn put_if_match(&self, key: &str, data: Vec<u8>, expected: &ETag)
+        -> Result<ETag, ReplaceError>;
 
     /// Delete many keys: one result per key, in the order of `keys`. A
     /// missing key is `Ok`. After an error the key may be gone or not.
     fn delete_many(&self, keys: &[String]) -> Vec<io::Result<()>> {
         keys.iter().map(|key| self.delete(key)).collect()
     }
+}
+
+/// For test doubles around a store: inside `impl Bucket for X`, the methods
+/// named call the same one of the field `$inner`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! pass_on {
+    (@ get $inner:tt) => {
+        fn get(&self, key: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.$inner.get(key)
+        }
+    };
+    (@ get_range $inner:tt) => {
+        fn get_range(&self, key: &str, at: u64, len: u64) -> std::io::Result<Option<Vec<u8>>> {
+            self.$inner.get_range(key, at, len)
+        }
+    };
+    (@ list_after $inner:tt) => {
+        fn list_after(&self, dir: &str, after: Option<&str>) -> std::io::Result<Vec<String>> {
+            self.$inner.list_after(dir, after)
+        }
+    };
+    (@ delete $inner:tt) => {
+        fn delete(&self, key: &str) -> std::io::Result<()> {
+            self.$inner.delete(key)
+        }
+    };
+    (@ head $inner:tt) => {
+        fn head(&self, key: &str) -> std::io::Result<Option<$crate::ObjectMeta>> {
+            self.$inner.head(key)
+        }
+    };
+    (@ list_meta $inner:tt) => {
+        fn list_meta(
+            &self,
+            dir: &str,
+            after: Option<&str>,
+        ) -> std::io::Result<Vec<(String, $crate::ObjectMeta)>> {
+            self.$inner.list_meta(dir, after)
+        }
+    };
+    (@ get_if_changed $inner:tt) => {
+        fn get_if_changed(
+            &self,
+            key: &str,
+            known: Option<&$crate::ETag>,
+        ) -> std::io::Result<$crate::Fetched> {
+            self.$inner.get_if_changed(key, known)
+        }
+    };
+    (@ put_create_etag $inner:tt) => {
+        fn put_create_etag(
+            &self,
+            key: &str,
+            data: Vec<u8>,
+        ) -> Result<$crate::ETag, $crate::CreateError> {
+            self.$inner.put_create_etag(key, data)
+        }
+    };
+    (@ put_etag $inner:tt) => {
+        fn put_etag(&self, key: &str, data: Vec<u8>) -> std::io::Result<$crate::ETag> {
+            self.$inner.put_etag(key, data)
+        }
+    };
+    (@ put_if_match $inner:tt) => {
+        fn put_if_match(
+            &self,
+            key: &str,
+            data: Vec<u8>,
+            expected: &$crate::ETag,
+        ) -> Result<$crate::ETag, $crate::ReplaceError> {
+            self.$inner.put_if_match(key, data, expected)
+        }
+    };
+    ($inner:tt: $($method:ident)+) => {
+        $($crate::pass_on!(@ $method $inner);)+
+    };
 }
 
 /// True if `key` lies under directory `dir` (or `dir` is the root).
@@ -225,7 +276,6 @@ pub(crate) fn under_dir(key: &str, dir: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MemObjectStore;
 
     #[test]
     fn under_dir_matches_whole_components() {
@@ -233,68 +283,5 @@ mod tests {
         assert!(under_dir("a/b/c", ""));
         assert!(!under_dir("a/bc", "a/b"));
         assert!(!under_dir("a/b", "a/b"));
-    }
-
-    /// A wrapper that knows only the required methods.
-    struct Old(MemObjectStore);
-
-    impl Bucket for Old {
-        fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
-            self.0.put_create(key, data)
-        }
-        fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-            self.0.get(key)
-        }
-        fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-            self.0.get_range(key, start, len)
-        }
-        fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-            self.0.list_after(dir, after)
-        }
-        fn delete(&self, key: &str) -> io::Result<()> {
-            if key == "stuck" {
-                return Err(io::Error::other("stuck"));
-            }
-            self.0.delete(key)
-        }
-        fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-            self.0.put(key, data)
-        }
-    }
-
-    #[test]
-    fn missing_methods_fail_loudly() {
-        let b = Old(MemObjectStore::new());
-        b.put("a", vec![1]).unwrap();
-        let etag = b.0.head("a").unwrap().unwrap().etag;
-        let kinds = [
-            b.head("a").unwrap_err().kind(),
-            b.list_meta("", None).unwrap_err().kind(),
-            b.get_if_changed("a", None).unwrap_err().kind(),
-            b.put_etag("a", vec![2]).unwrap_err().kind(),
-            match b.put_create_etag("b", vec![2]) {
-                Err(CreateError::Io(e)) => e.kind(),
-                other => panic!("{other:?}"),
-            },
-            match b.put_if_match("a", vec![2], &etag) {
-                Err(ReplaceError::Io(e)) => e.kind(),
-                other => panic!("{other:?}"),
-            },
-        ];
-        assert_eq!(kinds, [io::ErrorKind::Unsupported; 6]);
-        assert_eq!(b.0.object_keys(), ["a"]);
-        assert_eq!(b.get("a").unwrap(), Some(vec![1]));
-    }
-
-    #[test]
-    fn delete_many_falls_back_to_delete() {
-        let b = Old(MemObjectStore::new());
-        for key in ["a", "b", "stuck"] {
-            b.put(key, vec![1]).unwrap();
-        }
-        let keys = ["a", "stuck", "missing", "b"].map(String::from);
-        let ok: Vec<bool> = b.delete_many(&keys).iter().map(|r| r.is_ok()).collect();
-        assert_eq!(ok, [true, false, true, true]);
-        assert_eq!(b.0.object_keys(), ["stuck"]);
     }
 }

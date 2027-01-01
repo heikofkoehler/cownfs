@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_object::sparse_mem::{generated, SparseMemStore};
 use churnfs_object::{
-    create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, Fault,
-    FaultBucket, GcPolicy, MemObjectStore, ObjectVolume, VolumeKeys,
+    create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, Fault,
+    FaultBucket, Fetched, GcPolicy, MemObjectStore, ObjectVolume, VolumeKeys,
 };
 use common::live_map::assert_live_map;
 
@@ -42,16 +42,16 @@ impl Counting {
     fn counts(&self) -> [u64; 3] {
         [&self.gets, &self.puts, &self.bytes].map(|n| n.load(SeqCst))
     }
-    fn put(&self, len: usize) {
+    fn count_put(&self, len: usize) {
         self.puts.fetch_add(1, SeqCst);
         self.bytes.fetch_add(len as u64, SeqCst);
     }
 }
 
 impl Bucket for Counting {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
-        self.put(data.len());
-        self.inner.put_create(key, data)
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
+        self.count_put(data.len());
+        self.inner.put_create_etag(key, data)
     }
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
         self.gets.fetch_add(1, SeqCst);
@@ -61,16 +61,15 @@ impl Bucket for Counting {
         self.gets.fetch_add(1, SeqCst);
         self.inner.get_range(key, start, len)
     }
-    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-        self.inner.list_after(dir, after)
+    fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
+        self.count_put(data.len());
+        self.inner.put_etag(key, data)
     }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        self.inner.delete(key)
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
+        self.gets.fetch_add(1, SeqCst);
+        self.inner.get_if_changed(key, known)
     }
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-        self.put(data.len());
-        self.inner.put(key, data)
-    }
+    churnfs_object::pass_on!(inner: list_after delete head list_meta put_if_match);
 }
 
 /// Nothing of the garbage collection may count.

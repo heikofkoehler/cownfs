@@ -18,8 +18,9 @@ use churnfs_object::gc::audit_segments;
 use churnfs_object::pins::{remove_pin, write_pin};
 use churnfs_object::segtable::Kind;
 use churnfs_object::{
-    create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, Fault,
-    FaultBucket, GcPolicy, ManifestLog, MemObjectStore, ObjectVolume, VolumeKeys,
+    create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, Fault,
+    FaultBucket, Fetched, GcPolicy, ManifestLog, MemObjectStore, ObjectMeta, ObjectVolume,
+    VolumeKeys,
 };
 use table_common::{live_blocks, Table};
 
@@ -141,9 +142,9 @@ impl Crash {
 }
 
 impl Bucket for Crash {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
         self.change(BucketOp::PutCreate, key, || {
-            self.inner.put_create(key, data)
+            self.inner.put_create_etag(key, data)
         })
         .map_err(CreateError::Io)?
     }
@@ -173,9 +174,19 @@ impl Bucket for Crash {
         let answer = || done.as_ref().map(|_| ()).map_err(|_| refused());
         keys.iter().map(|_| answer()).collect()
     }
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-        self.change(BucketOp::Put, key, || self.inner.put(key, data))?
+    fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
+        self.change(BucketOp::Put, key, || self.inner.put_etag(key, data))?
     }
+    fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
+        self.alive()?;
+        self.inner.head(key)
+    }
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
+        self.alive()?;
+        self.inner.get_if_changed(key, known)
+    }
+    // Not used here: there is no session.
+    churnfs_object::pass_on!(inner: list_meta put_if_match);
 }
 
 /// What the owner does until it dies: files that come, change and go, so

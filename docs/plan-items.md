@@ -283,7 +283,6 @@ What later items build on:
 - 4.13: the lease covers any number of volumes already; `NodeLease::add_volume` sends no request. A test has 1,000 volumes on one lease. The agent still takes one, but already keeps the pause after a failed takeover per volume.
 - 4.14: a process whose session was broken still exits. It could begin a new session instead.
 - 4.16: the session still lists its volumes, and the controller reads each live session in every round.
-- 5.23: without `If-Match` a taker waits twice, and a beat that is under way for very long can bring a broken session back. Both go with etcd.
 - With role credentials a second store handle fetches its own keys. If the role service fails in the last 5 minutes before they expire, beats stop although the old keys still work.
 
 ### 3.27 Metadata changes are durable before the reply (M)
@@ -628,7 +627,7 @@ Home nodes (decision 18): a host that uses thousands of volumes must not end up 
 
 A volume with a live owner stays where it is, and the client is referred there, also if that is not a home node. 4.22 brings such volumes back.
 
-Density (decision 17): `vols=` in the session object is 8 MB with 250,000 volumes. It is sent every 2 s, in a PUT that may take 2 s, and after a clean stop every taker reads it again for each volume. So no node may hold more than about 1,000 volumes before this item. A taker reads the session of a dead node once, and remembers that it has ended, which is final (on a store without `If-Match` only once `judge` says so). The controller reads no list of volumes either (`namespace.rs`). A node remembers where 10,000 volumes of other nodes are (`ns_exec.rs`); with a million volumes in use that is too few: give it a limit in bytes.
+Density (decision 17): `vols=` in the session object is 8 MB with 250,000 volumes. It is sent every 2 s, in a PUT that may take 2 s, and after a clean stop every taker reads it again for each volume. So no node may hold more than about 1,000 volumes before this item. A taker reads the session of a dead node once, and remembers that it has ended, which is final. The controller reads no list of volumes either (`namespace.rs`). A node remembers where 10,000 volumes of other nodes are (`ns_exec.rs`); with a million volumes in use that is too few: give it a limit in bytes.
 
 *Local log*: a drain ends with no volume that has a mark. The load that a node publishes counts unsaved data, not the size of the log. A node that was killed may be back on its disk within seconds, with its session continued (3.36); so nobody is told to open its volumes before the session is broken, as today. The owner named in the manifest may not answer "full" or "draining" for a volume that it does not have open (3.36): nobody else can free it. It then takes the volume over and gives it up in one commit, without opening it to clients, and names the node that asked. That commit skips the numbers like any takeover (3.33), and says that a grace period is due, as for a volume that is moved during one (4.10). So it is not a "released" manifest in the sense of V2.1. Test: a lock, a crash, the session goes on, another node gets the volume: the lock can be reclaimed, and the handle of a lost file is STALE. If the volume has records in the log, it replays them first.
 

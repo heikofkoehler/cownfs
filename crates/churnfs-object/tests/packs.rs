@@ -16,8 +16,9 @@ use churnfs_object::pins::{remove_pin, write_pin};
 use churnfs_object::segment::{PACK_SEGMENT_BLOCKS, TRAILER_LEN};
 use churnfs_object::segtable::{Location, ObjectName};
 use churnfs_object::{
-    create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, Fault,
-    FaultBucket, GcPolicy, ManifestLog, MemObjectStore, ObjectVolume, SegmentDevice, VolumeKeys,
+    create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, Fault,
+    FaultBucket, Fetched, GcPolicy, ManifestLog, MemObjectStore, ObjectMeta, ObjectVolume,
+    SegmentDevice, VolumeKeys,
 };
 use table_common::Table;
 
@@ -62,9 +63,9 @@ fn kind(key: &str) -> String {
 }
 
 impl Bucket for Log {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
         self.add(BucketOp::PutCreate, key, data.len());
-        self.inner.put_create(key, data)
+        self.inner.put_create_etag(key, data)
     }
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
         let r = self.inner.get(key)?;
@@ -84,10 +85,24 @@ impl Bucket for Log {
         self.add(BucketOp::Delete, key, 0);
         self.inner.delete(key)
     }
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+    fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
         self.add(BucketOp::Put, key, data.len());
-        self.inner.put(key, data)
+        self.inner.put_etag(key, data)
     }
+    fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
+        self.add(BucketOp::Head, key, 0);
+        self.inner.head(key)
+    }
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
+        let r = self.inner.get_if_changed(key, known)?;
+        let len = match &r {
+            Fetched::Object { data, .. } => data.len(),
+            _ => 0,
+        };
+        self.add(BucketOp::Get, key, len);
+        Ok(r)
+    }
+    churnfs_object::pass_on!(inner: list_meta put_if_match);
 }
 
 /// No housekeeping by itself, and every commit writes its changes to pages.
@@ -359,27 +374,15 @@ fn a_retry_sends_the_same_packs() {
 fn a_pack_is_written_once() {
     struct Twice(Arc<dyn Bucket>);
     impl Bucket for Twice {
-        fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+        fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
             if kind(key) == "pack" {
-                self.0.put_create(key, data.clone())?;
+                self.0.put_create_etag(key, data.clone())?;
             }
-            self.0.put_create(key, data)
+            self.0.put_create_etag(key, data)
         }
-        fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-            self.0.get(key)
-        }
-        fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-            self.0.get_range(key, start, len)
-        }
-        fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-            self.0.list_after(dir, after)
-        }
-        fn delete(&self, key: &str) -> io::Result<()> {
-            self.0.delete(key)
-        }
-        fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-            self.0.put(key, data)
-        }
+        churnfs_object::pass_on!(
+            0: get get_range list_after delete head list_meta get_if_changed put_etag put_if_match
+        );
     }
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let (mut fs, sink) = volume(Arc::new(Twice(store.clone())), manual());

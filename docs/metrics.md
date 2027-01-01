@@ -37,13 +37,9 @@ zero with the process, those of a volume when the node takes the volume over.
 What is not in these numbers:
 
 - One call can be more than one request: a listing takes one per 1,000 keys, a
-  `delete_many` one per 1,000 keys, and with `CHURNFS_S3_CONDITIONAL=0` a
-  `put_create` is a HEAD and a PUT. Requests that the S3 client repeats, for
-  example after `503 SlowDown`, show only as a longer call or, in the end, as an
-  error.
-- With `CHURNFS_ETCD` the manifests, the namespace and the controller log do
-  not go to the bucket. Their requests and bytes are not counted.
-  `churnfs_volume_manifest_bytes` is right there too.
+  `delete_many` one per 1,000 keys.
+- Requests that the S3 client repeats, for example after `503 SlowDown`, show only
+  as a longer call or, in the end, as an error.
 
 ## Segment cache
 

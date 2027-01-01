@@ -251,31 +251,30 @@ fn kind_of(key: &str) -> Kind {
     kind
 }
 
-/// How a failed call counts. None: the store does not offer the call, and
-/// nothing was sent.
+/// How a failed call counts.
 trait Failure {
-    fn outcome(&self) -> Option<Outcome>;
+    fn outcome(&self) -> Outcome;
 }
 
 impl Failure for io::Error {
-    fn outcome(&self) -> Option<Outcome> {
-        (self.kind() != io::ErrorKind::Unsupported).then_some(Outcome::Error)
+    fn outcome(&self) -> Outcome {
+        Outcome::Error
     }
 }
 
 impl Failure for CreateError {
-    fn outcome(&self) -> Option<Outcome> {
+    fn outcome(&self) -> Outcome {
         match self {
-            CreateError::Exists => Some(Outcome::Refused),
+            CreateError::Exists => Outcome::Refused,
             CreateError::Io(e) => e.outcome(),
         }
     }
 }
 
 impl Failure for ReplaceError {
-    fn outcome(&self) -> Option<Outcome> {
+    fn outcome(&self) -> Outcome {
         match self {
-            ReplaceError::Stale => Some(Outcome::Refused),
+            ReplaceError::Stale => Outcome::Refused,
             ReplaceError::Io(e) => e.outcome(),
         }
     }
@@ -311,14 +310,12 @@ impl MeteredBucket {
         let res = run(self.inner.as_ref());
         let took = start.elapsed();
         let (outcome, down) = match &res {
-            Ok(v) => (Some(Outcome::Ok), down(v)),
+            Ok(v) => (Outcome::Ok, down(v)),
             Err(e) => (e.outcome(), 0),
         };
-        if let Some(o) = outcome {
-            let (up, down) = (up as u64, down as u64);
-            self.stats
-                .record(self.handle, call, kind_of(key), o, up, down, took);
-        }
+        let (up, down) = (up as u64, down as u64);
+        self.stats
+            .record(self.handle, call, kind_of(key), outcome, up, down, took);
         res
     }
 }
@@ -332,8 +329,8 @@ fn length(data: &Option<Vec<u8>>) -> usize {
 }
 
 /// Every method of the trait is here and calls the same one of `inner`. One
-/// that is left out would take the default of the trait: no conditional
-/// writes, or a request per key.
+/// that is left out would take the default of the trait, for `delete_many` a
+/// request per key.
 impl Bucket for MeteredBucket {
     fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
         let up = data.len();
@@ -575,30 +572,6 @@ mod tests {
         assert!(!text.lines().any(zero), "{text}");
     }
 
-    /// A store with only the required methods.
-    struct Plain(MemObjectStore);
-
-    impl Bucket for Plain {
-        fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
-            self.0.put_create(key, data)
-        }
-        fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-            self.0.get(key)
-        }
-        fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-            self.0.get_range(key, start, len)
-        }
-        fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-            self.0.list_after(dir, after)
-        }
-        fn delete(&self, key: &str) -> io::Result<()> {
-            self.0.delete(key)
-        }
-        fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-            self.0.put(key, data)
-        }
-    }
-
     #[test]
     fn outcomes() {
         let (inner, stats, b) = setup();
@@ -631,16 +604,6 @@ mod tests {
         ] {
             assert_eq!(n(c, Outcome::Error), 1, "{c:?}");
         }
-
-        // What the store does not offer was not sent.
-        let stats = StoreStats::new();
-        let old = Arc::new(Plain(MemObjectStore::new()));
-        let b = MeteredBucket::new(old, stats.clone(), Handle::Liveness);
-        assert!(b.head(KEY).is_err() && b.put_etag(KEY, vec![1]).is_err());
-        assert!(b.put_if_match(KEY, vec![1], &tag).is_err());
-        assert!(b.put_create_etag(KEY, vec![1]).is_err());
-        let mut calls = stats.calls.iter().flatten().flatten().flatten();
-        assert!(calls.all(|n| n.load(Relaxed) == 0));
     }
 
     #[test]

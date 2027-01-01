@@ -20,8 +20,8 @@ use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_object::gc::{audit_segments, MAX_CREDIT};
 use churnfs_object::sparse_mem::{fill_block, SparseMemStore};
 use churnfs_object::{
-    compactions_waiting, create_volume, open_volume, Bucket, BucketOp, CreateError, FaultBucket,
-    GcPolicy, MemObjectStore, ObjectVolume, VolumeKeys,
+    compactions_waiting, create_volume, open_volume, Bucket, BucketOp, CreateError, ETag,
+    FaultBucket, Fetched, GcPolicy, MemObjectStore, ObjectMeta, ObjectVolume, VolumeKeys,
 };
 use common::live_map::assert_live_map;
 
@@ -51,9 +51,9 @@ impl Count {
 }
 
 impl Bucket for Count {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
         self.note("put", key, data.len());
-        self.inner.put_create(key, data)
+        self.inner.put_create_etag(key, data)
     }
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
         let r = self.inner.get(key)?;
@@ -77,10 +77,24 @@ impl Bucket for Count {
         self.note("delete", &keys[0], 0);
         self.inner.delete_many(keys)
     }
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+    fn put_etag(&self, key: &str, data: Vec<u8>) -> io::Result<ETag> {
         self.note("put", key, data.len());
-        self.inner.put(key, data)
+        self.inner.put_etag(key, data)
     }
+    fn head(&self, key: &str) -> io::Result<Option<ObjectMeta>> {
+        self.note("head", key, 0);
+        self.inner.head(key)
+    }
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
+        let r = self.inner.get_if_changed(key, known)?;
+        let len = match &r {
+            Fetched::Object { data, .. } => data.len(),
+            _ => 0,
+        };
+        self.note("get", key, len);
+        Ok(r)
+    }
+    churnfs_object::pass_on!(inner: list_meta put_if_match);
 }
 
 /// The defaults, but for the delays.
@@ -464,30 +478,18 @@ fn two_passes_run_at_once() {
         most: AtomicUsize,
     }
     impl Bucket for Slow {
-        fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+        fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
             if key.contains("/cpack/") {
                 let now = self.now.fetch_add(1, SeqCst) + 1;
                 self.most.fetch_max(now, SeqCst);
                 std::thread::sleep(Duration::from_millis(20));
                 self.now.fetch_sub(1, SeqCst);
             }
-            self.inner.put_create(key, data)
+            self.inner.put_create_etag(key, data)
         }
-        fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-            self.inner.get(key)
-        }
-        fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-            self.inner.get_range(key, start, len)
-        }
-        fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-            self.inner.list_after(dir, after)
-        }
-        fn delete(&self, key: &str) -> io::Result<()> {
-            self.inner.delete(key)
-        }
-        fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-            self.inner.put(key, data)
-        }
+        churnfs_object::pass_on!(
+            inner: get get_range list_after delete head list_meta get_if_changed put_etag put_if_match
+        );
     }
     let store = Arc::new(Slow::default());
     let mut volumes = Vec::new();

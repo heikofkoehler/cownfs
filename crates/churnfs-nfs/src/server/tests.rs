@@ -236,7 +236,6 @@ struct Names(NamespaceLog);
 
 impl Names {
     fn new() -> Self {
-        churnfs_object::set_log_backend(None);
         Self(NamespaceLog::new(Arc::new(MemObjectStore::new()), "r").unwrap())
     }
 

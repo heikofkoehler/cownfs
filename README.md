@@ -222,13 +222,6 @@ at `/NAME` in the shared root.
   port, from the node itself or with a token. The old owner hands the volume
   and its NFS opens and locks to the new one, which serves without a grace
   period (about 2 s).
-- **Logs in etcd**: with `CHURNFS_ETCD=http://host:2379` the manifest,
-  namespace and controller logs live in etcd under `CHURNFS_ETCD_PREFIX`
-  (default `churnfs`). `CHURNFS_S3_CONDITIONAL=0` then writes segments
-  without conditional PUTs, for stores that lack `If-None-Match` or `If-Match`;
-  it needs `CHURNFS_ETCD`. Two processes with one node ID are then found less
-  reliably, and a node that restarts waits longer, also after a clean stop.
-  A volume made with its logs in etcd is not found without etcd.
 - **Split**: `churnfs-mkfs NEWVOL --split-from VOL --path DIR --junction NAME`
   copies `DIR` of a volume into a new volume at `/NAME`. It is a copy, so
   the two volumes share no segments. `DIR` stays where it is, and what is written
@@ -340,7 +333,7 @@ cargo test --workspace
 ```
 
 `p4_parallel_reads_scale` needs 16 cores and fails on smaller hosts by design.
-Tests that need an S3-compatible store or etcd are skipped when none is reachable;
+Tests that need an S3-compatible store are skipped when none is reachable;
 CI runs them on every pull request. How to run them, and the nightly tests (fuzzing,
 loom, kill -9, random faults), is in
 [e2e/README.md](e2e/README.md#tests-without-the-compose-suite).
@@ -355,8 +348,7 @@ Colima), with no host mount privileges needed.
 e2e/run.sh            # server on an image file + two kernel clients
 e2e/run.sh --object   # also a server on a RustFS bucket, and the store tests
 e2e/run.sh --cluster  # also three nodes on one volume: crash, partitions, move
-e2e/run.sh --namespace         # also a cluster namespace of two volumes
-e2e/run.sh --namespace --etcd  # the same with every log in etcd
+e2e/run.sh --namespace  # also a cluster namespace of two volumes
 e2e/run.sh --keep     # leave the stack up; server on localhost:22049
 ```
 
@@ -517,7 +509,7 @@ The tests of a crate are in its `tests/` directory.
 | `bucket`, `s3` | The operations a store must have, and S3 |
 | `uri`, `keys` | `s3://` addresses, and the names of all objects |
 | `volume`, `segment`, `manifest` | An object volume: open, commit, read; its segments and manifests |
-| `caslog`, `etcd` | Logs in which each entry is written once, in the bucket or in etcd |
+| `caslog` | Logs in the bucket in which each entry is written once |
 | `gc`, `pins`, `replica` | Deleting and compacting segments, what readers still need, read-only volumes |
 | `liveness`, `namespace` | The lease of a node, and takeover; names of the volumes, placement on nodes |
 | `split` | Copies a directory into a new volume |
