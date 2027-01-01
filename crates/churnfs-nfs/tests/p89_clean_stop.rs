@@ -17,7 +17,7 @@ use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4::{FILE_SYNC4, NFS4_OK};
 use churnfs_nfs::rpc;
-use churnfs_nfs::server::{serve_concurrent_until, ServerError, Shared, PARKED};
+use churnfs_nfs::server::{serve_concurrent_until, ConnStats, ServerError, Shared, PARKED};
 use churnfs_nfs::xdr::Writer;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
@@ -143,6 +143,16 @@ struct Told {
     written: Vec<u64>,
 }
 
+/// Wait until the server has taken `n` connections. One that it has not taken
+/// when it stops is reset, which is no loss: it has run no request of it.
+fn wait_connected(connections: &ConnStats, n: usize) {
+    let begin = Instant::now();
+    while connections.active() < n {
+        assert!(begin.elapsed() < 4 * SOON, "no connection");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Send request after request, many in one piece, until the server closes the
 /// connection. It must do that between two replies, and without a reset.
 fn stream_requests(addr: SocketAddr, uuid: [u8; 16], file: u64, w: usize) -> Told {
@@ -231,6 +241,7 @@ fn a_client_that_streams_through_the_stop() {
             .enumerate()
             .map(|(w, &file)| std::thread::spawn(move || stream_requests(addr, uuid, file, w)))
             .collect();
+        wait_connected(&connections, files.len());
         std::thread::sleep(Duration::from_millis(100 + round * 7));
         let begin = Instant::now();
         server.stop.store(true, SeqCst);
@@ -639,9 +650,11 @@ fn a_move_during_the_stop_loses_nothing() {
             fs.create(ROOT_INO, b"f", 0o666, 0, 0).unwrap()
         };
         n1.shared.set_txg_interval_ms(5);
+        let connections = Arc::clone(&n1.shared.connections);
         let server = Server::start(n1.shared.clone());
         let addr = server.addr;
         let client = std::thread::spawn(move || stream_requests(addr, uuid, file, 0));
+        wait_connected(&connections, 1);
         std::thread::sleep(Duration::from_millis(50));
 
         n1.agent.request_move("va", "n2").unwrap();
