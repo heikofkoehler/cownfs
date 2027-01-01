@@ -22,8 +22,8 @@ snapshot in a cluster cannot be made. The items are in the
 
 Take checkpoints as snapshots, and make a branch only for a fork. A branch of a
 branch of a branch finds its blocks directly, but its first accesses read the tables
-of each ancestor whose data it uses, and no ancestor can go while it has branches. The ancestors also keep their space until the last fork
-is gone, even if they expired. More than 16 generations are refused.
+of each ancestor whose data it uses. The ancestors keep their space until the last
+fork is gone, even if they expired. More than 16 generations are refused.
 
 Put into the workspace only what the sandbox changes. The Linux client caches files
 per volume: the same file in 1,000 branches is loaded and kept 1,000 times. Keep tools
