@@ -368,13 +368,24 @@ What is left: nothing is skipped only if the newest manifest is known to have ev
 
 ### 3.34 Local log (1 of 5): the file (M)
 
+*Merged.*
+
 One log per node that confirms changes of all its volumes with few syncs.
 
-New object/local_log.rs, with its fuzz target. Nothing uses it yet. [Sections 3](local-log-design.md#3-one-log-per-node) and 4 of the log design: directory and its syncs, ID, lock (not inherited by child processes), segments, frames, one writer thread, torn end, damage and old copy with a new ID, recovery past the page cache into an index by volume, notes with the epoch, sync per system, limits. Its interface knows volumes, epochs, `seq` and bytes, not what the bytes mean. The thread gets its work from a queue of volumes with a waiter. `append` copies and returns; a callback says "safe up to `seq`" or "the log cannot do it". Disk and clock are behind a trait, so that tests can lose what was not synced (names of files too), tear a write at any sector, fail any call, and show after a failed sync data that the disk does not have.
+New object/local_log/, with its fuzz target. Nothing uses it yet. [Sections 3](local-log-design.md#3-one-log-per-node) and 4 of the log design: directory and its syncs, ID, lock (not inherited by child processes), segments, frames, one writer thread, torn end, damage and old copy with a new ID, recovery past the page cache into an index by volume, notes with the epoch, sync per system, limits. Its interface knows volumes, epochs, `seq` and bytes, not what the bytes mean. The thread gets its work from a queue of volumes with a waiter. `append` copies and returns; a callback says "safe up to `seq`" or "the log cannot do it". Disk and clock are behind a trait, so that tests can lose what was not synced (names of files too), tear a write at any sector, fail any call, and show after a failed sync data that the disk does not have.
 
 A frame carries a version. A log of another version with records in it is an error at the start that says "stop the old build cleanly first". After the freeze (5.19) the old version must be read.
 
 Tests: E of the log design; 2,500 writers need no more syncs per second than 25; the log never writes behind a failed sync.
+
+*What the next items use* (details are at the functions in object/local_log/mod.rs):
+
+| Item | Calls |
+|---|---|
+| 3.35 | `append(volume, epoch, seq, stored, record)` under the lock of the volume. `stored` is the newest `seq` that is in the bucket. A barrier takes a `seq` and is not given to the log: the gap refuses everything behind it until `stored` or `committed` is past it. A record has at most 4 MiB |
+| 3.36 | `LogDir::lock`, then `identity` for the proof, then the session goes on, and only then `recover(last beat)`. Each `Found` has the log ID, epoch and `seq` to compare with the mark; `read` hands over its records up to the first gap. `LocalLog::id` can differ from the ID in the last beat: the session must hear of it before any mark names it. The verdict `New` does not mean that nothing was lost: the log may be a copy from before its first record or from after a clean stop, and then confirmed changes are gone. So compare the mark of each volume with the ID after every start, whatever the verdict. Test it with such a copy and a beat that names a newer ID. `release` for records that may not be replayed, `committed` after the first commit that holds the replay, never for the takeover manifest itself |
+| 3.37 | `want` for a waiting client: an answer, or `None` and then `LogNotify::logged` from the thread of the log, which must not block. `SafeTo` says only that the disk has it: mark, lease, barrier and the 10 s are for the caller to check. `sync_running` for the limit of 1 s, `synced` for the beat, `status` for metrics, `close` at a clean stop |
+| 3.38 | Nothing yet says which volumes hold the oldest segment, and `read` gives only what recovery has found. Records written in this run have to be read from the segments. Files named `tail-…` are left alone |
 
 ### 3.35 Local log (2 of 5): records and replay in the engine (M)
 
@@ -419,6 +430,8 @@ Tests: D of the log design; p75 and the e2e ledger at both levels. All present t
 object/local_log.rs, nfs/local_log.rs, new binary churnfs-log. After 3.37; before a node serves several volumes by default (4.17). One volume that cannot upload must not stop the others or fill the disk: move its records to a file of its own when they hold the oldest segment and the log is half full. The same code keeps records that may not be replayed (7 days, 1 GiB). `churnfs-log` lists the volumes, positions and operations of a log that no process holds; it changes nothing. A fair share of each frame for each volume.
 
 Tests: 1,000 volumes of which one never uploads; a restart while records are being moved; a takeover by another node, return of the old one, and its records are listed and not applied; the size of the log stays within its limit for an hour of simulated time.
+
+*From 3.34*: a start keeps 48 bytes for each group that no note covers. A full log of small records (400 bytes for each volume and frame) has about 19 million of them, close to 1 GB (est., from a start with 800 MiB). Measure it with many volumes that cannot upload, and join groups of one volume if it matters.
 
 ### 3.39 Fault tests of the two levels (M)
 

@@ -40,6 +40,7 @@ pub mod fault;
 pub mod gc;
 pub mod keys;
 pub mod liveness;
+pub mod local_log;
 pub mod manifest;
 pub mod mem;
 pub mod metered;

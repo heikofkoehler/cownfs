@@ -15,6 +15,7 @@ an old one wrote. There is no migration: create the volume or image again.
 | Image file | tag `churnfs1`, version 4 | [superblock.rs](../crates/churnfs-core/src/superblock.rs) |
 | Object volume (manifest) | tag `cowmfst1`, version 2 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
 | Backup file | tag `CHURNBKP`, version 1 (full) and 3 (incremental) | [churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs) |
+| Local log | tags `CLOGIDS\0` and `CLOGFRM\0`, version 1 | [local_log/frame.rs](../crates/churnfs-object/src/local_log/frame.rs) |
 
 A complete list of source files is [at the end](#where-each-format-is-defined).
 
@@ -551,6 +552,63 @@ Example, in a new volume (sizes measured with the store used in the tests):
 In a larger volume the trees are deeper: a changed entry then costs one block for
 each level of its tree.
 
+## The local log
+
+Files in a directory of the node, not in the bucket. No server writes them yet (3.35 to
+3.37). How the log works is in
+[local-log-design.md](local-log-design.md#3-one-log-per-node). All numbers are
+little-endian.
+
+| File | What it is |
+|---|---|
+| `id` | The log ID and the earlier ones. Replaced through `id.new` |
+| `lock` | Empty. Locked while a server uses the directory, as is the directory |
+| `log-<16 hex digits>` | A segment of 64 MiB, by its number. The number is never used twice |
+| `spare` | A segment of zeros, for later |
+
+**The file `id`**
+
+| Bytes | Field |
+|---|---|
+| 0–7 | `CLOGIDS\0` |
+| 8–9 | Version, 1 |
+| 10 | 1: no record is needed any more. 0: there may be some |
+| 11 | 0 |
+| 12–15 | Number of IDs, 1 to 4,096 |
+| 16–23, 24–27 | With byte 10 = 1: where the log ended, segment and position. Otherwise 0 |
+| 28–31 | 0 |
+| 32… | The IDs, 16 bytes each, the present one first. 16 zero bytes stand for earlier ones that are not known |
+| last 4 | CRC32C of everything before |
+
+Bytes 0 to 10 and the checksum at the end stay where they are in every later version, so that
+any build can tell whether another one has left records.
+
+**A frame.** It starts at a multiple of 4 KiB and is filled up with zeros to the next one. At
+most 8 MiB.
+
+| Bytes | Field |
+|---|---|
+| 0–7 | `CLOGFRM\0` |
+| 8–9 | Version, 1 |
+| 10–11 | 0 |
+| 12–15 | CRC32C of the frame without the zeros at its end, with 0 in this field |
+| 16–31 | Log ID |
+| 32–39, 40–43 | Where the frame is: number of the segment, position in it |
+| 44–47 | Length without the zeros at the end |
+| 48–55, 56–59 | Where the frame before it ended: segment and position |
+| 60–63 | Number of notes |
+| 64–71 | Lowest segment that was still needed |
+| 72–75 | Number of groups |
+| 76–79 | 0 |
+| 80… | The notes, then the groups |
+
+A note has 32 bytes: volume (16), epoch (8), `seq` (8). It says that nothing of this epoch up
+to this `seq`, and nothing of an earlier epoch, is needed any more.
+
+A group has consecutive records of one volume: volume (16 bytes), epoch (8), `seq` of the
+first record (8), number of records (4), length of the rest (4). Then, for each record, its
+length (4) and its bytes. What is in a record comes with item 3.35.
+
 ## Backup files
 
 `churnfs-backup` copies **images** only, not object volumes. There is no backup
@@ -597,7 +655,7 @@ stored. These steps change what this document describes:
 | [5.7](plan-items.md#57-directory-records-with-a-name-hash-m) | Directory entries with a hash of the name, 72 bytes instead of 280 |
 | [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | One extent for up to 16 blocks |
 | [5.20](plan-items.md#520-settings-per-volume-snapshot-policy-durability-expiry-f-m) | The snapshot schedule, the level (`local` or `s3`), an expiry, limits for checkpoints and for the [tree](volume-scale-design.md#limits-for-a-whole-tree), and the allowance of the volume are stored in the manifest |
-| [3.36](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) | The manifest says which [log on a node's disk](local-log-design.md#4-who-may-replay) may hold newer changes, and since when a takeover may have lost some. The session object names the log. The log itself is a new format, on the local disk |
+| [3.36](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) | The manifest says which [log on a node's disk](local-log-design.md#4-who-may-replay) may hold newer changes, and since when a takeover may have lost some. The session object names the log. The [log itself](#the-local-log) gets its records with 3.35 |
 | [V3.4](plan-items.md#v34-create-list-and-delete-snapshots-through-the-cluster-f-m) | A snapshot records who made it, a hash of the call, an expiry and the number of its forks |
 | [V4.3](plan-items.md#v43-branches-lineage-in-the-manifest-f-m) | A branch names the volume it was made from, and reads its segments |
 | [V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l), [V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m) | The snapshot tree also has the names of forks, and what each may use of the limits of its tree. An object `forks/…` below the parent says whether a fork was used or dropped. A manifest can say "deleted" |
@@ -632,6 +690,7 @@ The order of these steps is in the
 | Log of `--state-wal` | [nfs/state_wal.rs](../crates/churnfs-nfs/src/state_wal.rs) |
 | State and status of a replication | [nfs/bin/churnfs-replicate.rs](../crates/churnfs-nfs/src/bin/churnfs-replicate.rs) |
 | Segment table | [object/segtable.rs](../crates/churnfs-object/src/segtable.rs) |
+| Local log | [object/local_log/frame.rs](../crates/churnfs-object/src/local_log/frame.rs) |
 | Backup file | [nfs/bin/churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs), [nfs/backup_parse.rs](../crates/churnfs-nfs/src/backup_parse.rs) |
 
 `core`, `object` and `nfs` stand for the crates `churnfs-core`, `churnfs-object`

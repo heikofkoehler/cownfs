@@ -846,7 +846,7 @@ that maps directories to servers. Nothing moves by itself there. See
 - [volume-scale-design.md](volume-scale-design.md): the accepted design for
   millions of volumes, constant-time snapshots and branches, not built yet
 - [local-log-design.md](local-log-design.md): the design for replies from
-  a log on the server's disk, not built yet
+  a log on the server's disk. The file is built, nothing uses it yet
 - [access-design.md](access-design.md): the design for a key per host and rights
   per volume, not built yet
 - [garbage-collection.md](garbage-collection.md): how space is freed

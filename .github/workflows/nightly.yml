@@ -19,6 +19,7 @@ jobs:
           - fuzz_superblock
           - fuzz_referral
           - fuzz_backup
+          - fuzz_local_log
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
