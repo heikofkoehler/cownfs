@@ -30,8 +30,9 @@
 //!    large and scattered file. It always releases more pieces than the
 //!    finished commit freed, so never more wait than the largest commit
 //!    freed, and the rest of a large deletion gets less with each commit.
-//!    (After an open up to about twice as many wait, since both queues of
-//!    the manifest are then one.)
+//!    (Each open can add what the last commit freed, since both queues of
+//!    the manifest are then one. Every commit after the first one of an
+//!    owner makes the queue shorter again.)
 //!
 //! # No freed block is lost or freed twice
 //!
