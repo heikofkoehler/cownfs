@@ -8,6 +8,7 @@ use super::{
 use crate::block::BlockDevice;
 use crate::checksum::checksum32;
 use crate::store::StoreError;
+use crate::wanted::is_wanted;
 use crate::BLOCK_SIZE;
 use std::collections::HashMap;
 
@@ -102,6 +103,7 @@ pub(super) fn read_from(
         }
     }
     // Group contiguous physical blocks (skip holes).
+    let mut missing = None;
     let mut i = 0;
     while i < mappings.len() {
         let (fblk, pblk, _cksum) = mappings[i];
@@ -133,7 +135,15 @@ pub(super) fn read_from(
         }
         // Read the run in one syscall.
         let mut buf = vec![0u8; run_len * BLOCK_SIZE];
-        dev.read_blocks(pblk, &mut buf).map_err(StoreError::Io)?;
+        match dev.read_blocks(pblk, &mut buf) {
+            // Go on, so that all that is missing is fetched at once.
+            Err(e) if is_wanted(&e) => {
+                missing = Some(e);
+                i += run_len;
+                continue;
+            }
+            r => r.map_err(StoreError::Io)?,
+        }
         // Verify checksums and copy out.
         for j in 0..run_len {
             let (fblk_j, _, cksum_j) = mappings[i + j];
@@ -162,7 +172,10 @@ pub(super) fn read_from(
         }
         i += run_len;
     }
-    Ok(out)
+    match missing {
+        Some(e) => Err(StoreError::Io(e).into()),
+        None => Ok(out),
+    }
 }
 
 impl Fs {
@@ -448,41 +461,58 @@ impl Fs {
     // -- data ops ----------------------------------------------------------
 
     pub fn read(&self, ino: u64, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
-        let inode = self.getattr(ino)?;
+        self.getattr(ino)?;
+        let ahead = self.plan_read(ino, offset, len);
+        self.read_ahead(ino, offset, len, ahead)
+    }
 
-        // A4: Sequential readahead. If this read starts where the last one
-        // for this inode ended, it's a sequential scan: prefetch ahead.
-        // Start at 64KB, double on each sequential read, cap at 1MB.
-        // Random reads reset the readahead to 0.
+    /// Note a read of `ino` and say how much to read beyond its end. Call
+    /// this once for each request, also if [`Fs::read_ahead`] runs several
+    /// times for it: the second time would look like a jump back.
+    ///
+    /// A4: Sequential readahead. If this read starts where the last one
+    /// for this inode ended, it's a sequential scan: prefetch ahead.
+    /// Start at 64KB, double on each sequential read, cap at 1MB.
+    /// Random reads reset the readahead to 0.
+    pub fn plan_read(&self, ino: u64, offset: u64, len: usize) -> u64 {
         const RA_INITIAL: u64 = 64 * 1024;
         const RA_MAX: u64 = 1024 * 1024;
 
-        let fetch_len = {
-            let mut ra = self.readahead.lock().unwrap();
-            let (last_end, last_ra) = ra.get(ino).unwrap_or((u64::MAX, 0));
-            let new_ra = if offset == last_end {
-                // Sequential: double (or start at initial).
-                if last_ra == 0 {
-                    RA_INITIAL
-                } else {
-                    (last_ra * 2).min(RA_MAX)
-                }
+        let mut ra = self.readahead.lock().unwrap();
+        let (last_end, last_ra) = ra.get(ino).unwrap_or((u64::MAX, 0));
+        let new_ra = if offset == last_end {
+            // Sequential: double (or start at initial).
+            if last_ra == 0 {
+                RA_INITIAL
             } else {
-                // Random access: no readahead.
-                0
-            };
-            // Record the end of the *requested* range (not including
-            // readahead) so the next sequential check is accurate.
-            ra.insert(ino, (offset.saturating_add(len as u64), new_ra));
-            // Extend the fetch to cover readahead, clamped to file size.
-            // read_from() also clamps to inode.size, so this is safe.
-            let max_end = offset
-                .saturating_add(len as u64)
-                .saturating_add(new_ra)
-                .min(inode.size);
-            max_end.saturating_sub(offset) as usize
+                (last_ra * 2).min(RA_MAX)
+            }
+        } else {
+            // Random access: no readahead.
+            0
         };
+        // Record the end of the *requested* range (not including
+        // readahead) so the next sequential check is accurate.
+        ra.insert(ino, (offset.saturating_add(len as u64), new_ra));
+        new_ra
+    }
 
+    /// Read, and `ahead` bytes more, which only go into the caches.
+    pub fn read_ahead(
+        &self,
+        ino: u64,
+        offset: u64,
+        len: usize,
+        ahead: u64,
+    ) -> Result<Vec<u8>, FsError> {
+        let inode = self.getattr(ino)?;
+        // Extend the fetch to cover readahead, clamped to file size.
+        // read_from() also clamps to inode.size, so this is safe.
+        let max_end = offset
+            .saturating_add(len as u64)
+            .saturating_add(ahead)
+            .min(inode.size);
+        let fetch_len = max_end.saturating_sub(offset) as usize;
         let mut data = read_from(
             &self.extents,
             self.dev.as_ref(),

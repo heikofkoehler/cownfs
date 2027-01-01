@@ -4,6 +4,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -53,6 +54,19 @@ pub trait BlockDevice: Send + Sync {
             self.read_block(start + i as u64, blk)?;
         }
         Ok(())
+    }
+
+    /// Like [`BlockDevice::read_blocks`], but never ask a store. The blocks
+    /// that only the store has are added to `missing`, and their part of `buf`
+    /// means nothing. Only blocks that cannot change any more may be named
+    /// there. The default is for devices that have no store behind them.
+    fn read_cached(
+        &self,
+        start: u64,
+        buf: &mut [u8],
+        _missing: &mut Vec<Range<u64>>,
+    ) -> io::Result<()> {
+        self.read_blocks(start, buf)
     }
 
     /// Write several (possibly non-contiguous) blocks. The default loops
@@ -118,6 +132,17 @@ impl<D: BlockDevice> BlockDevice for std::sync::Arc<D> {
     }
     fn read_block(&self, n: u64, buf: &mut Block) -> io::Result<()> {
         (**self).read_block(n, buf)
+    }
+    fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
+        (**self).read_blocks(start, buf)
+    }
+    fn read_cached(
+        &self,
+        start: u64,
+        buf: &mut [u8],
+        missing: &mut Vec<Range<u64>>,
+    ) -> io::Result<()> {
+        (**self).read_cached(start, buf, missing)
     }
     fn write_block(&self, n: u64, buf: &Block) -> io::Result<()> {
         (**self).write_block(n, buf)

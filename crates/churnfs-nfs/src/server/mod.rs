@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLockReadGuard, RwLockWriteGu
 use churnfs_core::engine::{
     Fs, FsError, Inode, OnFailed, FTYPE_DIR, FTYPE_FILE, ROOT_INO, XATTR_FILE,
 };
+use churnfs_core::store::StoreError;
+use churnfs_core::wanted::Wanted;
 use churnfs_object::ObjectVolume;
 
 use crate::exports::ExportRule;
@@ -149,6 +151,12 @@ fn fs_to_nfs(e: FsError) -> u32 {
         FsError::Locked(_) => NFS4ERR_SERVERFAULT,
     }
 }
+
+/// So often a request that only reads runs without waiting for the store under
+/// the lock. Each time it gets at least one block further, and a few times are
+/// enough unless others change what it reads all the time. After that it
+/// waits under the lock, so that it ends.
+const LOOKS: usize = 64;
 
 /// Server state shared across all connections: the served volume and the
 /// NFSv4 client/open/lock table (leases, open owners, byte-range locks).
@@ -669,6 +677,42 @@ impl Session {
         self.slot().fs.read().unwrap()
     }
 
+    /// Run `f` on the filesystem of the current filehandle as
+    /// [`Self::look_in`] does.
+    fn look<T>(&self, f: impl Fn(&Fs) -> Result<T, u32>) -> Result<T, u32> {
+        self.look_in(self.slot(), f)
+    }
+
+    /// Run `f`, which only reads, without making others wait for the object
+    /// store: what is not in memory is fetched without the lock, and then `f`
+    /// runs again from the start. So it must leave no trace, and it may not
+    /// lock the filesystem itself. All it reads is of one moment.
+    fn look_in<T>(&self, slot: &VolumeSlot, f: impl Fn(&Fs) -> Result<T, u32>) -> Result<T, u32> {
+        self.look_times(LOOKS, slot, f)
+    }
+
+    fn look_times<T>(
+        &self,
+        looks: usize,
+        slot: &VolumeSlot,
+        f: impl Fn(&Fs) -> Result<T, u32>,
+    ) -> Result<T, u32> {
+        let mut wanted = Wanted::default();
+        for _ in 0..looks {
+            let fs = slot.fs.read().unwrap();
+            let found = wanted.without_store(|| f(&fs));
+            drop(fs);
+            if wanted.is_empty() {
+                return found;
+            }
+            self.shared.metrics.read_again();
+            let fetched = wanted.fetch();
+            fetched.map_err(|e| fs_to_nfs(FsError::Store(StoreError::Io(e))))?;
+        }
+        self.shared.metrics.read_under_lock();
+        f(&slot.fs.read().unwrap())
+    }
+
     fn fs_mut(&self) -> RwLockWriteGuard<'_, Fs> {
         self.slot().fs.write().unwrap()
     }
@@ -724,17 +768,11 @@ impl Session {
                 // Validate inode generation: reject stale filehandles for
                 // deleted/reused inodes. gen=0 skips validation (old format).
                 if fh.gen != 0 {
-                    let found = slot.fs.read().unwrap().getattr(fh.inode);
-                    match found {
-                        Ok(attr) => {
-                            let ino_gen = attr.gen as u32;
-                            if ino_gen != fh.gen {
-                                return Err(NFS4ERR_STALE);
-                            }
-                        }
-                        Err(FsError::NotFound) => return Err(NFS4ERR_STALE),
-                        Err(e) => return Err(fs_to_nfs(e)),
-                    }
+                    self.look_in(&slot, |fs| match fs.getattr(fh.inode) {
+                        Ok(attr) if attr.gen as u32 == fh.gen => Ok(()),
+                        Ok(_) | Err(FsError::NotFound) => Err(NFS4ERR_STALE),
+                        Err(e) => Err(fs_to_nfs(e)),
+                    })?;
                 }
                 Ok((slot, Fh::Live(fh.inode)))
             }
@@ -746,8 +784,7 @@ impl Session {
                     Ok((slot, Fh::SnapshotsDir))
                 } else {
                     // Verify the snapshot exists.
-                    let snaps = slot.fs.read().unwrap().snapshot_list();
-                    let snaps = snaps.map_err(fs_to_nfs)?;
+                    let snaps = self.look_in(&slot, |fs| fs.snapshot_list().map_err(fs_to_nfs))?;
                     if !snaps.iter().any(|(id, _)| *id as u32 == snap.snap_id) {
                         return Err(NFS4ERR_STALE);
                     }

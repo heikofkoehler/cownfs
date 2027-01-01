@@ -68,6 +68,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -537,12 +538,17 @@ impl SegmentDevice {
 
     /// Where segment `segno` is in the generation of `v`. Those after the
     /// ones it knows can only be uploads of this device for the next commit.
-    fn location(&self, v: &TableView, segno: u64) -> io::Result<Option<Location>> {
+    fn location(
+        &self,
+        pages: &dyn PageSource,
+        v: &TableView,
+        segno: u64,
+    ) -> io::Result<Option<Location>> {
         if segno >= v.end {
             let epoch = self.epoch as u32;
             return Ok(Some(Location::Own { epoch }));
         }
-        Ok(v.table.locate(self, segno)?)
+        Ok(v.table.locate(pages, segno)?)
     }
 
     /// Create `key`, or find that an earlier request of this device did.
@@ -594,7 +600,7 @@ impl SegmentDevice {
 
     fn fetch(&self, segno: u64) -> io::Result<Option<Arc<Vec<u8>>>> {
         self.with_view(|v| {
-            let Some(at) = self.location(v, segno)? else {
+            let Some(at) = self.location(self, v, segno)? else {
                 return Ok(None);
             };
             let epoch = match at {
@@ -641,22 +647,61 @@ impl SegmentDevice {
         (object, key)
     }
 
-    /// Read from byte `off` of segment `segno` on. What was never written is
-    /// zero.
-    fn read_in_segment(&self, segno: u64, off: usize, buf: &mut [u8]) -> io::Result<()> {
-        {
-            let w = self.writes.lock().unwrap();
-            if let Some(sb) = w.open.get(&segno).or_else(|| w.sealed.get(&segno)) {
-                buf.copy_from_slice(&sb.data[off..off + buf.len()]);
-                return Ok(());
-            }
+    /// The content of segment `segno` if nothing has to be asked for it.
+    fn cached(&self, segno: u64) -> io::Result<Option<Arc<Vec<u8>>>> {
+        let at = match self.location(&Resident(self), &self.view(), segno) {
+            Err(e) if e.get_ref().is_some_and(|e| e.is::<NotResident>()) => None,
+            at => at?,
+        };
+        // A segment that the table does not know may be one of a newer table:
+        // `with_view` decides that.
+        let Some(at) = at else {
+            return Ok(None);
+        };
+        let object = self.keys.location(segno, &at);
+        match self.cache().get(&self.cache_key(&object)) {
+            Some(Cached::Bytes(data)) => Ok(Some(data)),
+            None => Ok(None),
+            Some(Cached::Page(_)) => unreachable!("a segment has another key than a page"),
         }
-        let data = self.fetch(segno)?;
-        let there = data.as_deref().and_then(|d| d.get(off..)).unwrap_or(&[]);
-        let len = there.len().min(buf.len());
-        buf[..len].copy_from_slice(&there[..len]);
-        buf[len..].fill(0);
+    }
+
+    /// Call `read(segno, offset, part)` for the part of `buf` in each segment.
+    fn by_segment(
+        &self,
+        start: u64,
+        buf: &mut [u8],
+        mut read: impl FnMut(u64, usize, &mut [u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        assert!(buf.len() % BLOCK_SIZE == 0);
+        let faults = self.faults.lock().unwrap();
+        if faults.as_ref().is_some_and(|f| f.fail_reads) {
+            return Err(io::Error::other("injected EIO on read"));
+        }
+        drop(faults);
+        let (mut n, mut rest) = (start, buf);
+        if let Some(more) = (rest.len() / BLOCK_SIZE).checked_sub(1) {
+            self.check_range(n.saturating_add(more as u64))?;
+        }
+        while !rest.is_empty() {
+            let segno = n / self.segment_blocks;
+            let first = n % self.segment_blocks;
+            let blocks = (self.segment_blocks - first).min((rest.len() / BLOCK_SIZE) as u64);
+            let (part, later) = rest.split_at_mut(blocks as usize * BLOCK_SIZE);
+            read(segno, first as usize * BLOCK_SIZE, part)?;
+            (n, rest) = (n + blocks, later);
+        }
         Ok(())
+    }
+
+    /// Read from byte `off` of segment `segno` on if it is not uploaded yet.
+    fn read_buffered(&self, segno: u64, off: usize, buf: &mut [u8]) -> bool {
+        let w = self.writes.lock().unwrap();
+        let found = w.open.get(&segno).or_else(|| w.sealed.get(&segno));
+        if let Some(sb) = found {
+            buf.copy_from_slice(&sb.data[off..off + buf.len()]);
+        }
+        found.is_some()
     }
 
     fn check_range(&self, n: u64) -> io::Result<()> {
@@ -672,6 +717,46 @@ impl SegmentDevice {
     fn record(&self, op: RecordedOp) {
         if let Some(rec) = self.recorder.lock().unwrap().clone() {
             rec.lock().unwrap().push(op);
+        }
+    }
+}
+
+/// Fill `buf` from byte `off` of a segment on. What was never written is zero.
+fn copy_from(data: Option<&Vec<u8>>, off: usize, buf: &mut [u8]) {
+    let there = data.and_then(|d| d.get(off..)).unwrap_or(&[]);
+    let len = there.len().min(buf.len());
+    buf[..len].copy_from_slice(&there[..len]);
+    buf[len..].fill(0);
+}
+
+/// The table pages that are in memory.
+struct Resident<'a>(&'a SegmentDevice);
+
+/// The error for one that is not.
+#[derive(Debug)]
+struct NotResident;
+
+impl fmt::Display for NotResident {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a page of the segment table must be fetched first")
+    }
+}
+
+impl std::error::Error for NotResident {}
+
+impl PageSource for Resident<'_> {
+    fn page(&self, r: &PageRef) -> Result<Arc<Page>, segtable::TableError> {
+        let dev = self.0;
+        if let Some(page) = dev.recent.get(&r.name) {
+            return Ok(page);
+        }
+        match dev.cache().get(&dev.page_key(r).1) {
+            Some(Cached::Page(page)) => {
+                dev.recent.insert(r.name, &page);
+                Ok(page)
+            }
+            Some(Cached::Bytes(_)) => unreachable!("a page has another key than a segment"),
+            None => Err(io::Error::other(NotResident).into()),
         }
     }
 }
@@ -753,25 +838,36 @@ impl BlockDevice for SegmentDevice {
     /// block: the lock of the cache is shared by all volumes. The cache is
     /// asked for a page of the table only if [`RecentPages`] does not have it.
     fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
-        assert!(buf.len() % BLOCK_SIZE == 0);
-        let faults = self.faults.lock().unwrap();
-        if faults.as_ref().is_some_and(|f| f.fail_reads) {
-            return Err(io::Error::other("injected EIO on read"));
-        }
-        drop(faults);
-        let (mut n, mut rest) = (start, buf);
-        if let Some(more) = (rest.len() / BLOCK_SIZE).checked_sub(1) {
-            self.check_range(n.saturating_add(more as u64))?;
-        }
-        while !rest.is_empty() {
-            let segno = n / self.segment_blocks;
-            let first = n % self.segment_blocks;
-            let blocks = (self.segment_blocks - first).min((rest.len() / BLOCK_SIZE) as u64);
-            let (part, later) = rest.split_at_mut(blocks as usize * BLOCK_SIZE);
-            self.read_in_segment(segno, first as usize * BLOCK_SIZE, part)?;
-            (n, rest) = (n + blocks, later);
-        }
-        Ok(())
+        self.by_segment(start, buf, |segno, off, part| {
+            if !self.read_buffered(segno, off, part) {
+                copy_from(self.fetch(segno)?.as_deref(), off, part);
+            }
+            Ok(())
+        })
+    }
+
+    /// What is missing is never in the write buffer, so it is uploaded and
+    /// stays as it is: the buffer is asked first, and `sync` puts a segment
+    /// into the cache before it takes it out of there.
+    fn read_cached(
+        &self,
+        start: u64,
+        buf: &mut [u8],
+        missing: &mut Vec<Range<u64>>,
+    ) -> io::Result<()> {
+        self.by_segment(start, buf, |segno, off, part| {
+            if self.read_buffered(segno, off, part) {
+                return Ok(());
+            }
+            match self.cached(segno)? {
+                Some(data) => copy_from(Some(&data), off, part),
+                None => {
+                    let first = segno * self.segment_blocks + (off / BLOCK_SIZE) as u64;
+                    missing.push(first..first + (part.len() / BLOCK_SIZE) as u64);
+                }
+            }
+            Ok(())
+        })
     }
 
     fn write_block(&self, n: u64, buf: &Block) -> io::Result<()> {
@@ -1338,6 +1434,58 @@ mod tests {
             .page(&v.table.tree(segtable::Kind::Segments).root.unwrap().name);
         dev.set_table(v);
         (store, bucket, dev, page)
+    }
+
+    /// What is missing for a read of `n` blocks from `start` on.
+    fn missing(dev: &SegmentDevice, start: u64, n: usize) -> (Vec<u8>, Vec<Range<u64>>) {
+        let (mut buf, mut missing) = (vec![0xEE; n * BLOCK_SIZE], Vec::new());
+        dev.read_cached(start, &mut buf, &mut missing).unwrap();
+        (buf, missing)
+    }
+
+    #[test]
+    fn read_cached_asks_nobody() {
+        let (store, bucket, dev, _) = uploaded_paged(3);
+        let gets = || bucket.calls(BucketOp::Get);
+        // Not even for the page of the table.
+        assert_eq!(missing(&dev, 6, 12).1, [6..8, 8..16, 16..18]);
+        assert_eq!(gets(), 0);
+        // Only what is missing, also if the rest is there.
+        assert_eq!(read(&dev, 9), blk(9));
+        let before = gets();
+        let (buf, runs) = missing(&dev, 6, 12);
+        assert_eq!(runs, [6..8, 16..18]);
+        assert_eq!(buf[2 * BLOCK_SIZE..3 * BLOCK_SIZE], blk(8));
+        // The write buffer can still change, so it is never missing.
+        let open = 3 * SB as u64;
+        dev.write_block(open, &blk(77)).unwrap();
+        let (buf, runs) = missing(&dev, open - 1, 2);
+        assert_eq!(runs, [open - 1..open]);
+        assert_eq!(buf[BLOCK_SIZE..], blk(77));
+        // The same errors as from a read.
+        let past = dev.read_cached(1 << 40, &mut [0; BLOCK_SIZE], &mut Vec::new());
+        let same = dev.read_block(1 << 40, &mut [0; BLOCK_SIZE]);
+        let (past, same) = (past.unwrap_err(), same.unwrap_err());
+        assert_eq!(past.to_string(), same.to_string());
+        let mut faults = FaultInjector::default();
+        faults.fail_reads = true;
+        dev.set_faults(faults);
+        let eio = dev.read_cached(9, &mut [0; BLOCK_SIZE], &mut Vec::new());
+        assert!(eio.unwrap_err().to_string().contains("injected"));
+        dev.set_faults(FaultInjector::default());
+        assert_eq!(gets(), before);
+
+        // Compacted and collected after it was missed: the read that follows
+        // goes to the copy.
+        let payload: Vec<u8> = (0..4).flat_map(blk).collect();
+        let copy = dev.keys.location(0, &copy_at(1));
+        let sparse = encode_sparse(0, 1, &payload, &[3]);
+        store.put_create(&copy, sparse).unwrap();
+        dev.set_table(view(2, &[copy_at(1), at_epoch(1), at_epoch(1)]));
+        store.delete(&dev.keys.segment(1, 0)).unwrap();
+        assert_eq!(missing(&dev, 3, 1).1, [3..4]);
+        assert_eq!(read(&dev, 3), blk(3));
+        assert_eq!(missing(&dev, 3, 1), (blk(3).to_vec(), vec![]));
     }
 
     /// Zeros would look like a file with holes, and a commit would store

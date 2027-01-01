@@ -24,3 +24,4 @@ pub mod store;
 pub mod superblock;
 pub mod txg;
 pub mod volume;
+pub mod wanted;

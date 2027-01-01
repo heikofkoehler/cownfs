@@ -42,7 +42,7 @@ impl Session {
         if Self::is_hidden(cfh, name) {
             return OpResult::err(opnum, NFS4ERR_NOENT);
         }
-        let found = self.lookup_in(&self.fs(), cfh, name);
+        let found = self.look(|fs| self.lookup_in(fs, cfh, name));
         match found {
             Ok(Some(child_fh)) => {
                 self.move_fh(child_fh);
@@ -105,7 +105,7 @@ impl Session {
             Some(fh) => fh,
             None => return OpResult::err(opnum, NFS4ERR_NOFILEHANDLE),
         };
-        let parent = self.parent_of(&self.fs(), fh);
+        let parent = self.look(|fs| self.parent_of(fs, fh));
         match parent {
             Ok(parent) => {
                 self.move_fh(parent);

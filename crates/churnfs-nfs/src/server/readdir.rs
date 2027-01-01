@@ -1,14 +1,25 @@
 //! READDIR.
 
-use churnfs_core::engine::ROOT_INO;
+use churnfs_core::engine::{Fs, Inode, ROOT_INO};
 
+use super::ops_read::Space;
 use super::{fs_to_nfs, Fh, Session};
 use crate::nfs4::{
     AttrMask, AttrValues, OpResult, FATTR4_RDATTR_ERROR, NFS4ERR_ACCESS, NFS4ERR_BAD_COOKIE,
-    NFS4ERR_TOOSMALL, OP_READDIR,
+    NFS4ERR_DELAY, NFS4ERR_TOOSMALL, OP_READDIR,
 };
 use crate::perm;
 use crate::xdr::Writer;
+
+/// What [`Session::read_page`] found.
+struct DirPage {
+    /// Without the inode if it was not asked for, or if it is damaged.
+    entries: Vec<(Vec<u8>, Fh, Option<Inode>)>,
+    more: bool,
+    /// The caller may search the directory.
+    search: bool,
+    space: Space,
+}
 
 impl Session {
     /// Attributes of a READDIR entry whose directory the caller may list but
@@ -26,6 +37,74 @@ impl Session {
         })
     }
 
+    /// Entries of `fh` from position `idx` on, which follow the name `after`:
+    /// at most `limit`, with the attributes of those from `start` on.
+    fn read_page(
+        &self,
+        fs: &Fs,
+        fh: Fh,
+        (idx, after): (usize, Option<&[u8]>),
+        start: usize,
+        limit: usize,
+    ) -> Result<DirPage, u32> {
+        // May the caller see more than the names?
+        let search = match fh {
+            Fh::SnapshotsDir => true,
+            _ => {
+                let dir = self.check_dir(fs, fh, perm::R)?;
+                perm::may(&self.cred, &dir, perm::X)
+            }
+        };
+        let (names, more): (Vec<(Vec<u8>, Fh)>, bool) = match fh {
+            Fh::Live(ino) => {
+                let (page, more) = fs.readdir_paged(ino, after, limit).map_err(fs_to_nfs)?;
+                let child = |(name, ino, _)| (name, Fh::Live(ino));
+                (page.into_iter().map(child).collect(), more)
+            }
+            Fh::Snapshot { snap_id, ino } => {
+                let page = fs.snapshot_readdir_paged(snap_id as u64, ino, after, limit);
+                let (page, more) = page.map_err(fs_to_nfs)?;
+                let child = |(name, ino, _)| (name, Fh::Snapshot { snap_id, ino });
+                (page.into_iter().map(child).collect(), more)
+            }
+            Fh::SnapshotsDir => {
+                let snaps = fs.snapshot_list().map_err(fs_to_nfs)?;
+                let more = snaps.len() > idx.saturating_add(limit);
+                let child = |(id, name)| {
+                    let snap_id = id as u32;
+                    let ino = ROOT_INO;
+                    (name, Fh::Snapshot { snap_id, ino })
+                };
+                let page = snaps.into_iter().skip(idx).take(limit).map(child);
+                (page.collect(), more)
+            }
+        };
+        let mut entries = Vec::with_capacity(names.len());
+        for (i, (name, child)) in (idx..).zip(names) {
+            let inode = match search && i >= start {
+                false => None,
+                true => match Self::inode_of(fs, child) {
+                    Ok(inode) => Some(inode),
+                    // Not an entry less because the store is slow.
+                    Err(NFS4ERR_DELAY) => return Err(NFS4ERR_DELAY),
+                    // Also if it must be fetched first, to name the later
+                    // ones too: the page does not count then.
+                    Err(_) => None,
+                },
+            };
+            entries.push((name, child, inode));
+        }
+        Ok(DirPage {
+            entries,
+            more,
+            search,
+            space: Space::of(fs),
+        })
+    }
+
+    /// Cookies are 3-based positions in the directory (1 and 2 are reserved
+    /// per pynfs RDDR10). They stay right while the directory does not
+    /// change: a removed entry moves the later ones.
     pub(super) fn op_readdir(
         &self,
         cookie: u64,
@@ -45,211 +124,72 @@ impl Session {
         if maxcount == 0 {
             return OpResult::err(OP_READDIR, NFS4ERR_TOOSMALL);
         }
-        // Get directory entries based on filehandle type.
-        // Returns (name, child_fh, ftype) for each entry.
-        enum EntryFh {
-            Snap(u32, u64),
-        }
-        // For live directories, page through readdir_paged to avoid
-        // materializing huge directories in memory (C2). Cookies are
-        // 3-based indices (1 and 2 reserved); cookie 0 starts at the
-        // beginning. The B-tree ordering is deterministic, so index-based
-        // cookies are stable across calls.
-        if let Fh::Live(ino) = fh {
-            return self.op_readdir_paged(ino, cookie, maxcount, mask);
-        }
-        // May the caller see more than the names?
-        let mut search = true;
-        let entries: Vec<(Vec<u8>, EntryFh, u8)> = match fh {
-            Fh::Live(_) => unreachable!("handled above"),
-            Fh::SnapshotsDir => {
-                let snaps = match self.fs().snapshot_list() {
-                    Ok(s) => s,
-                    Err(e) => return OpResult::err(OP_READDIR, fs_to_nfs(e)),
-                };
-                snaps
-                    .into_iter()
-                    .map(|(id, name)| (name, EntryFh::Snap(id as u32, ROOT_INO), 2))
-                    .collect()
-            }
-            Fh::Snapshot { snap_id, ino } => {
-                let listed = {
-                    let fs = self.fs();
-                    self.check_dir(&fs, fh, perm::R).and_then(|dir| {
-                        let entries = fs.snapshot_readdir(snap_id as u64, ino);
-                        Ok((dir, entries.map_err(fs_to_nfs)?))
-                    })
-                };
-                let (dir, snap_entries) = match listed {
-                    Ok(l) => l,
-                    Err(st) => return OpResult::err(OP_READDIR, st),
-                };
-                search = perm::may(&self.cred, &dir, perm::X);
-                snap_entries
-                    .into_iter()
-                    .map(|(name, child_ino, typ)| (name, EntryFh::Snap(snap_id, child_ino), typ))
-                    .collect()
-            }
-        };
         // cookie 0 starts at the beginning; otherwise resume after the
-        // entry whose cookie matches. Cookies are 3-based (1 and 2 are
-        // reserved per pynfs RDDR10).
-        let start = if cookie == 0 {
-            0
-        } else {
-            (cookie - 2) as usize
-        };
+        // entry whose cookie matches.
+        let start = cookie.saturating_sub(2) as usize;
+        let max = maxcount.min(1024 * 1024);
         let mut w = Writer::new();
         w.u64(0); // cookieverf (we don't change directories mid-read)
         let mut bytes_used: u32 = 16; // cookieverf + eof flag estimate
-        let max = maxcount.min(1024 * 1024);
         let mut emitted = 0usize;
-        let mut eof = true;
-        for (idx, (name, child_fh, _typ)) in entries.iter().enumerate().skip(start) {
-            let vals = if search {
-                let (attr_ino, inode, fh_for_attr) = match child_fh {
-                    EntryFh::Snap(snap_id, child_ino) => {
-                        let inode = match self.fs().snapshot_getattr(*snap_id as u64, *child_ino) {
-                            Ok(i) => i,
-                            Err(e) if e.is_outage() => {
-                                return OpResult::err(OP_READDIR, fs_to_nfs(e))
-                            }
-                            Err(_) => continue,
-                        };
-                        // Use a synthetic ino for attrs (snap_id in high bits).
-                        (
-                            (*snap_id as u64) << 32 | *child_ino,
-                            inode,
-                            Fh::Snapshot {
-                                snap_id: *snap_id,
-                                ino: *child_ino,
-                            },
-                        )
-                    }
-                };
-                let fh_bytes = self.fh_attr_bytes(&fh_for_attr, &inode);
-                let fa = self.make_file_attrs(attr_ino, &inode, fh_bytes);
-                AttrValues::encode(mask, &fa)
-            } else {
-                match Self::denied_entry_attrs(mask) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                }
-            };
-            // entry: cookie, name, attrs, next-entry flag
-            let mut ew = Writer::new();
-            ew.u64((idx + 3) as u64); // 3-based: 1 and 2 are reserved
-            ew.opaque(name);
-            vals.encode_result(&mut ew);
-            let entry_bytes = ew.bytes().len() as u32 + 4; // + value_follows
-            if bytes_used + entry_bytes > max && emitted > 0 {
-                // Doesn't fit; more entries remain.
-                eof = false;
-                break;
-            }
-            w.u32(1); // value_follows
-            w.raw(ew.bytes());
-            bytes_used += entry_bytes;
-            emitted += 1;
-        }
-        w.u32(0); // no more entries
-        w.bool(eof);
-        OpResult::ok(OP_READDIR, w.into_bytes())
-    }
-
-    /// Paged READDIR for live directories (C2). Uses `Fs::readdir_paged`
-    /// to stream entries without materializing the whole directory.
-    /// Cookies are 3-based positions in the directory. They stay right while
-    /// the directory does not change: a removed entry moves the later ones.
-    fn op_readdir_paged(&self, ino: u64, cookie: u64, maxcount: u32, mask: &AttrMask) -> OpResult {
-        // cookie 0 starts at the beginning; otherwise resume after the
-        // entry whose cookie matches.
-        let start_idx = if cookie == 0 {
-            0
-        } else {
-            (cookie - 2) as usize
-        };
-        let max = maxcount.min(1024 * 1024);
-        let mut w = Writer::new();
-        w.u64(0); // cookieverf
-        let mut bytes_used: u32 = 16;
-        let mut emitted = 0usize;
-        let mut idx = 0usize; // absolute index in the directory
-        let mut start_after: Option<Vec<u8>> = None;
-        let mut eof = false;
-        // Page size: bounded memory per fetch, amortized syscalls.
+        let mut idx = 0usize; // position in the directory
+        let mut after: Option<Vec<u8>> = None;
+        // Entries are read in pages, to avoid materializing huge directories
+        // in memory (C2). One page is of one moment.
         const PAGE: usize = 128;
-        loop {
-            let listed = {
-                let fs = self.fs();
-                self.check_dir(&fs, Fh::Live(ino), perm::R).and_then(|dir| {
-                    let page = fs.readdir_paged(ino, start_after.as_deref(), PAGE);
-                    Ok((dir, page.map_err(fs_to_nfs)?))
-                })
-            };
-            let (dir, (page, has_more)) = match listed {
-                Ok(l) => l,
+        let eof = 'pages: loop {
+            let from = (idx, after.as_deref());
+            // An entry takes at least 32 bytes: read no more inodes than can
+            // fit. Those before `start` are only counted.
+            let fit = (max.saturating_sub(bytes_used) / 32) as usize + 1;
+            let limit = PAGE.min(start.saturating_sub(idx).saturating_add(fit));
+            let page = match self.look(|fs| self.read_page(fs, fh, from, start, limit)) {
+                Ok(p) => p,
                 Err(st) => return OpResult::err(OP_READDIR, st),
             };
-            // May the caller see more than the names?
-            let search = perm::may(&self.cred, &dir, perm::X);
-            if page.is_empty() {
-                eof = true;
-                break;
-            }
-            let mut page_done = false;
-            for (name, child_ino, _typ) in &page {
-                if idx < start_idx {
-                    idx += 1;
+            after = page.entries.last().map(|(name, ..)| name.clone());
+            for (name, child, inode) in page.entries {
+                idx += 1;
+                if idx <= start {
                     continue;
                 }
-                let vals = if search {
-                    let inode = match self.fs().getattr(*child_ino) {
-                        Ok(i) => i,
-                        // Not an entry less because the store is slow.
-                        Err(e) if e.is_outage() => return OpResult::err(OP_READDIR, fs_to_nfs(e)),
-                        Err(_) => {
-                            idx += 1;
-                            continue;
-                        }
-                    };
-                    let fh_for_attr = Fh::Live(*child_ino);
-                    let fh_bytes = self.fh_attr_bytes(&fh_for_attr, &inode);
-                    let fa = self.make_file_attrs(*child_ino, &inode, fh_bytes);
-                    AttrValues::encode(mask, &fa)
-                } else {
-                    match Self::denied_entry_attrs(mask) {
+                let vals = match (inode, page.search) {
+                    (Some(inode), _) => {
+                        let fileid = match child {
+                            // Use a synthetic ino for attrs (snap_id in high bits).
+                            Fh::Snapshot { snap_id, ino } => (snap_id as u64) << 32 | ino,
+                            Fh::Live(ino) => ino,
+                            Fh::SnapshotsDir => unreachable!("it is in no list"),
+                        };
+                        let fh_bytes = self.fh_attr_bytes(&child, &inode);
+                        let fa = self.make_file_attrs(fileid, &inode, fh_bytes, page.space);
+                        AttrValues::encode(mask, &fa)
+                    }
+                    (None, true) => continue,
+                    (None, false) => match Self::denied_entry_attrs(mask) {
                         Ok(v) => v,
                         Err(r) => return r,
-                    }
+                    },
                 };
+                // entry: cookie, name, attrs, next-entry flag
                 let mut ew = Writer::new();
-                ew.u64((idx + 3) as u64); // 3-based: 1 and 2 are reserved
-                ew.opaque(name);
+                ew.u64((idx + 2) as u64);
+                ew.opaque(&name);
                 vals.encode_result(&mut ew);
                 let entry_bytes = ew.bytes().len() as u32 + 4; // + value_follows
                 if bytes_used + entry_bytes > max && emitted > 0 {
                     // Doesn't fit; more entries remain.
-                    eof = false;
-                    page_done = true;
-                    break;
+                    break 'pages false;
                 }
                 w.u32(1); // value_follows
                 w.raw(ew.bytes());
                 bytes_used += entry_bytes;
                 emitted += 1;
-                idx += 1;
             }
-            if page_done {
-                break;
+            if !page.more {
+                break true;
             }
-            // Advance the cursor to the last name in this page.
-            start_after = page.last().map(|(n, _, _)| n.clone());
-            if !has_more {
-                eof = true;
-                break;
-            }
-        }
+        };
         w.u32(0); // no more entries
         w.bool(eof);
         OpResult::ok(OP_READDIR, w.into_bytes())
