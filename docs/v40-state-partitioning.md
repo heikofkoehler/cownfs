@@ -3,7 +3,7 @@
 **Status:** Built: bucketed state, server-qualified ids, grace period, state
 log and WAL, admission control (see §7). Failover to a standby is experimental.
 Not built: drain for rolling upgrades, ordering and jitter during reclaim.
-**Date:** 2026-10-06, last checked against the code on 2026-12-31.
+**Date:** 2026-10-06, last checked against the code on 2027-01-01.
 **Scope:** How `churnfs-server`'s NFSv4.0 client/open/lock state scales from
 ~1K clients per server to a 100M-client fleet. Companion to
 [scaleout.md](scaleout.md) (data path) — this doc is the state path.
@@ -24,7 +24,7 @@ for one server and a few thousand clients.
 - **Reused numbers**: a standby could give out a client ID that the primary had
   given to someone else.
 
-Today the state is in 64 buckets, numbers name the server and its start, clients
+Today the state is in many small tables, numbers name the server and its start, clients
 reclaim in a grace period, and opens and locks are filed by volume and inode. The
 state is still in memory, unless a WAL or a standby keeps a copy.
 
@@ -61,11 +61,36 @@ Consequences, all acceptable:
 
 ### 4.1 Shard the StateManager itself
 
-Built: the single mutex is split into 64 buckets by `hash(clientid)`:
-per-bucket `Mutex` guarding that bucket's clients/opens/locks. The check for
-conflicting opens and locks still looks at all buckets, under a lock of its own.
-Expired leases are removed as requests come in: an operation cleans the bucket of
-its client, SETCLIENTID cleans all of them.
+Built. Each table is split into 64 parts with a lock each:
+
+- **Clients, by client ID.** With a client are its open owners and the list of its
+  opens, so that they go when its lease ends, and its byte-range locks.
+- **Opens, by volume, then by file.** OPEN compares share modes with the other opens of
+  the same file, also with those of other owners of the same client. All opens of a
+  volume are found without a look at others, and a volume or file without opens has
+  no entry.
+- **State IDs.** CLOSE, OPEN_DOWNGRADE and LOCK find the open by its ID.
+
+A million opens in 250,000 volumes by 1,000 clients take 250 bytes each, and an
+OPEN, a CLOSE or a look at an open stays under 0.5 µs (measured 2027-01-01, M-series
+Mac, release build, without the network and the filesystem). Opens of one file are
+looked through one by one: 2 µs for an OPEN with 1,000 others of the same file,
+0.2 ms with 100,000. The check for conflicts of byte-range locks still looks at all
+clients, under a lock of its own (item 4.6 of the [plan](plan-items.md)).
+
+Expired leases are removed as requests come in: an operation cleans the part of
+its client, SETCLIENTID cleans all of them, and an OPEN that an expired client is in
+the way of cleans that one. The opens of a removed client leave the tables one by
+one, so that a client with a million of them stops nobody; until then they count for
+nothing.
+
+**Numbers of an owner.** All steps of an open owner have one sequence number, whatever
+file they are for. OPEN takes any number. For CLOSE and OPEN_DOWNGRADE the number of
+the last step is a repetition if that step was the same operation on the same open,
+and gets the same answer again; every other number that is not ahead gets
+`BAD_SEQID`. Any number ahead is accepted, because the server does not count failed
+steps yet (item 4.5). A client keeps its 128 newest owners without an open, so that a
+repeated last CLOSE is known; that of an older one gets `EXPIRED`.
 
 Memory is bounded by **admission control**: `--max-clients` caps the clients per
 server (default 0 = no limit). At the cap, the server returns `NFS4ERR_DELAY`
@@ -95,14 +120,20 @@ prerequisite for any failover story.
 ### 4.3 State change log (the failover story)
 
 Every state *mutation* — client confirm, open, close, open-downgrade,
-lock, locku — appends a small ordered record (tens of bytes: op type,
-clientid, owner, file, range, stateid) to an in-memory log with
-sequence numbers. The log is kept only with `--state-log-addr`, and holds the
+lock, locku — appends a small ordered record (about 100 bytes: op type,
+clientid, owner, volume and file, range, stateid, number of the owner) to an
+in-memory log with sequence numbers. The log is kept only with `--state-log-addr`, and holds the
 newest million records. Lease *renewals* are deliberately not logged (they're
 derivable from liveness; logging them would be write amplification for
 zero benefit).
 
 The shard standby tails the log over a dedicated TCP stream (`--tail-state`).
+Both sides name the version of the records first (2 today). If they differ, each says
+so once, and the standby stops to follow and is not promoted: it has no state
+that clients could rely on. Update the standby before the primary, and start it
+again after the primary. An old standby (version 1) sees only a primary with nothing
+to say, and connects again every 20 s.
+
 The design is that on primary failure the standby
 promotes with warm state: it takes over the virtual IP / updates DNS and
 serves immediately. Only the unreplicated tail falls back to
@@ -151,7 +182,12 @@ exists). Make it survivable:
   §4.3 log to a file of its own. On restart *without* a standby,
   the server replays the WAL instead of asking clients to reclaim: the storm
   becomes a local disk read. This is the answer for single-server deployments
-  that want a fast restart.
+  that want a fast restart. One thread writes the file and syncs all records that wait
+  together; a request is answered when its record is stored. After a crash, a torn end
+  of the file is cut off. If a write fails, the server says so once, empties the file
+  and goes on without it, so that clients reclaim after the next start. A file of
+  another version stops the start with a message. The file is never compacted:
+  delete it while the server is stopped if it gets too large, and clients reclaim.
 
 ### 4.5 Lock manager
 
@@ -207,14 +243,14 @@ promotion of §4.3, and the drain in the third is not built.
 | Step | State | Tests |
 |---|---|---|
 | IDs that name the server process (§4.2) | Built | `p94_stale_clients`, `p63_failover` |
-| Buckets (§4.1) | Built. Order of locks: names, then bucket; conflict check, then bucket; never the other way | |
+| Tables (§4.1) | Built. The order of locks is at the top of [state/mod.rs](../crates/churnfs-nfs/src/state/mod.rs) | `p97_open_state`, `open_state_scale` |
 | Grace period and reclaim (§4.4) | Built: `--grace-period-secs` | `p62_grace_reclaim`, and the grace step of the [e2e suite](../e2e/README.md) |
 | Log of state changes and a standby that follows it (§4.3) | Built, but promotion is experimental: `--state-log-addr`, `--tail-state`, `--promote-on-primary-loss` | `p63_failover` |
 | Limit on clients (§4.1) | Built: `--max-clients`, `--overflow-addr`. A client the server knows may always come back | `p64_admission` |
-| WAL (§4.4) | Built: `--state-wal`. Every change is synced to the file; the IDs in it stay valid after a restart | `p65_wal`, `p94_stale_clients` |
+| WAL (§4.4) | Built: `--state-wal`. Every change is synced to the file, many with one sync; the IDs in it stay valid after a restart | `p65_wal`, `p94_stale_clients` |
 
 The state of the server is reworked again in M4 of the
-[plan](plan.md) (items 4.4 to 4.10).
+[plan](plan.md) (items 4.5 to 4.10).
 
 ## 8. Open questions
 

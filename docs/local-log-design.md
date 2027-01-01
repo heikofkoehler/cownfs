@@ -401,8 +401,8 @@ uses a volume in a bucket.
 - **Log only what was synced, as ZFS does:** files would come back from different moments.
 - **Ask the old node for its records at a takeover:** if it answered, there would be no
   takeover.
-- **Use `--state-wal`:** it logs opens and locks for image files, syncs each record alone,
-  has no checksums and skips what it cannot read.
+- **Use `--state-wal`:** it logs opens and locks for image files, not what is written to
+  files, and it is never compacted.
 - **A shared disk or a log service:** a second store to run, which is what removing etcd ends.
 - **A copy on a second node before the reply:** would close most of the gap for one network
   round trip. In the backlog, as the owner accepted the loss.
