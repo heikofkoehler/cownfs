@@ -778,6 +778,8 @@ A volume under constant writing costs about $260 a month at ten commits per seco
 
 server/commit_loop.rs. After 3.24. Up to one second when no client waits (decision 14).
 
+From 3.24: the interval counts only for changes that nobody waits for. But it also limits how long waiting clients gather for a commit, which an interval below 10 ms cuts short.
+
 ### V4.7 Branch command and admin call; branch of a live volume (S)
 
 nfs/server/admin.rs, binary. After V4.5, V3.4 and V5.4. A branch of a live volume is a snapshot through the owner, then a branch of it.

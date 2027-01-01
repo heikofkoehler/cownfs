@@ -268,3 +268,115 @@ fn loom_fail_is_final() {
         assert!(txg.wait(late).is_err());
     });
 }
+
+/// T4.9: a ticket wakes the committer, whenever it comes. Without the
+/// time-out (see `TxgCoord::sleep`), so a missed wake-up would hang here.
+#[test]
+fn loom_a_ticket_wakes_the_committer() {
+    loom::model(|| {
+        let txg = Arc::new(TxgCoord::new());
+        let committer = {
+            let txg = Arc::clone(&txg);
+            thread::spawn(move || {
+                assert!(txg.wait_wanted(Duration::from_secs(1)));
+                let t = txg.close();
+                txg.finish(t);
+            })
+        };
+        let id = txg.mark_dirty();
+        txg.wait(id).unwrap();
+        committer.join().unwrap();
+    });
+}
+
+/// T4.10: T4.6 with a committer that begins a cycle only when somebody waits
+/// for one. Two writers, and the first stage may fail: every ticket is
+/// acknowledged, and durable then.
+fn a_wanted_commit_is_enough(fail_first: bool) {
+    loom::model(move || {
+        let w = Arc::new(World {
+            txg: TxgCoord::new(),
+            mem: RwLock::new(false),
+            durable: AtomicBool::new(false),
+        });
+        let committer = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                let (mut flushed, mut fail) = (false, fail_first);
+                while w.txg.synced() < 3 {
+                    assert!(w.txg.wait_wanted(Duration::from_secs(1)));
+                    w.cycle(&mut flushed, std::mem::take(&mut fail));
+                }
+            })
+        };
+        let write = |w: &World| {
+            *w.mem.write().unwrap() = true;
+            let ticket = {
+                let _fs = w.mem.read().unwrap();
+                w.txg.mark_dirty()
+            };
+            w.txg.wait(ticket).unwrap();
+            assert!(w.durable.load(SeqCst), "acknowledged but not durable");
+        };
+        write(&w);
+        write(&w);
+        committer.join().unwrap();
+    });
+}
+
+#[test]
+fn loom_a_wanted_commit_is_enough() {
+    a_wanted_commit_is_enough(false);
+}
+
+#[test]
+fn loom_a_wanted_commit_is_enough_after_failed_stage() {
+    a_wanted_commit_is_enough(true);
+}
+
+/// T4.11: an error is reported while another ticket is taken. Who waited
+/// before gets the error, or the commit that the new ticket asks for.
+#[test]
+fn loom_an_error_and_a_new_ticket() {
+    loom::model(|| {
+        let txg = Arc::new(TxgCoord::new());
+        let first = txg.mark_dirty();
+        let committer = {
+            let txg = Arc::clone(&txg);
+            thread::spawn(move || {
+                txg.set_error("io".to_string());
+                assert!(txg.wait_wanted(Duration::from_secs(1)));
+                let t = txg.close();
+                txg.finish(t);
+            })
+        };
+        let other = {
+            let txg = Arc::clone(&txg);
+            // As a client that sends its request again after an error.
+            thread::spawn(move || while txg.wait(txg.mark_dirty()).is_err() {})
+        };
+        let _ = txg.wait(first);
+        other.join().unwrap();
+        committer.join().unwrap();
+    });
+}
+
+/// T4.12: a ticket that is taken while a commit is written asks for the next
+/// one; one that the commit covers does not.
+#[test]
+fn loom_a_ticket_during_a_commit_asks_for_another() {
+    loom::model(|| {
+        let txg = Arc::new(TxgCoord::new());
+        txg.mark_dirty();
+        let t = txg.close();
+        assert!(!txg.wait_wanted(Duration::ZERO));
+        let late = {
+            let txg = Arc::clone(&txg);
+            thread::spawn(move || txg.mark_dirty())
+        };
+        txg.finish(t);
+        let id = late.join().unwrap();
+        assert!(txg.synced() < id);
+        assert!(txg.wait_wanted(Duration::ZERO));
+    });
+}

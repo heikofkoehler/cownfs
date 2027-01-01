@@ -117,6 +117,9 @@ object. What to know when running it:
 - **Memory**: written data waits in memory for the next commit, at most 256 MiB per
   volume. Reads fetch whole segments into one cache for all volumes of the server
   process, limited by `--segment-cache-mib` (default 512; 0 keeps nothing).
+- **Commits** begin [as soon as a client waits](docs/architecture.md#storage-backends) for
+  one. Changes that nobody waits for are committed every `--txg-interval-ms`
+  (default 100).
 - **Ownership and fencing**: one server at a time may write a volume. If another
   one takes it over, the first is fenced: every later operation fails and
   `churnfs-server` exits with status 3.

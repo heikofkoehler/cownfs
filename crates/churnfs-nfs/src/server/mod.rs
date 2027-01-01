@@ -44,6 +44,7 @@ mod ops_write;
 mod readdir;
 
 pub use admin::{serve_metrics, serve_metrics_until};
+pub use commit_loop::PARKED;
 pub use conn::{
     connections_that_fit, raise_open_files, serve, serve_concurrent, serve_concurrent_until,
     serve_listener, serve_listener_until, ConnStats, DEFAULT_MAX_CONNECTIONS,
@@ -384,8 +385,9 @@ impl Shared {
         self.state.enter_grace_period();
     }
 
-    /// Set the txg sync interval (milliseconds). The background thread
-    /// picks it up on its next loop.
+    /// Set the txg sync interval (milliseconds): the longest wait of a
+    /// change that no client waits for. The background thread sees it within
+    /// a second. See also [`PARKED`].
     pub fn set_txg_interval_ms(&self, ms: u64) {
         self.txg_interval_ms
             .store(ms, std::sync::atomic::Ordering::Relaxed);

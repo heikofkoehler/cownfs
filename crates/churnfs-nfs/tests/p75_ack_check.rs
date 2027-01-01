@@ -117,21 +117,16 @@ fn start(ctx: &Arc<Ctx>, world: &Arc<World>, n: u64, owner: Owner, eager: bool) 
     }
 }
 
-/// While there are no faults and nobody else has the volume, a COMMIT must
-/// succeed, whatever failed before. The clients go on meanwhile.
+/// A COMMIT whose commit fails gets an error. Then, while there are no faults
+/// and nobody else has the volume, it must succeed, whatever failed before.
+/// The clients go on meanwhile.
 fn recovers(run: &Running, dir: u64) {
     let life = &run.life;
     let who = "recovery";
     let _faults = life.faults.lock().unwrap();
     run.net.heal();
-    run.srv
-        .shared
-        .slot()
-        .fs
-        .write()
-        .unwrap()
-        .clear_fault_point();
-    life.ctx.event(life.n, who, "no faults now");
+    let slot = run.srv.shared.slot();
+    slot.fs.write().unwrap().clear_fault_point();
     let mut nfs = NfsClient::connect(&life.addr);
     let mut commit = || {
         let mut ops = Ops::new();
@@ -139,6 +134,29 @@ fn recovers(run: &Running, dir: u64) {
         ops.commit();
         nfs.call(b"commit", ops).0
     };
+    // Most faults are outages, which nobody is told of, and the error of the
+    // others can be gone before the client wakes up: a new ticket of another
+    // client clears it, and the next commit answers both. So the faults that
+    // are drawn may never reach a client; this one is repeated until it does.
+    let told = (0..100).any(|_| {
+        slot.fs
+            .write()
+            .unwrap()
+            .set_fault_point(FaultPoint::AfterFlush);
+        let status = commit();
+        slot.fs.write().unwrap().clear_fault_point();
+        if status != NFS4_OK && status != NFS4ERR_IO {
+            let what = format!("COMMIT with a fault: status {status}");
+            life.ctx.fail(life.n, who, what);
+        }
+        status == NFS4ERR_IO
+    });
+    if !told {
+        life.ctx
+            .fail(life.n, who, "no COMMIT was told of 100 commits that failed");
+    }
+    count(&life.ctx.counters.failed_commits);
+    life.ctx.event(life.n, who, "no faults now");
     // The first one can still get the error of an attempt from before.
     if commit() != NFS4_OK {
         let status = commit();

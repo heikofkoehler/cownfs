@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use churnfs_core::engine::FsError;
 use churnfs_core::health::{Pauses, StoreHealth};
@@ -16,25 +16,97 @@ use crate::slot::VolumeSlot;
 use crate::throttle::Limit;
 use crate::xdr::Writer;
 
-/// The background sync thread of `slot`. It holds a Weak, so it exits when
-/// the slot is dropped. Required: FILE_SYNC4 waits on the txg condvar, which
-/// never fires without this thread.
+/// A sync interval for tests that commit themselves: the background thread
+/// does nothing, also if a client waits. (With `u64::MAX` client requests
+/// commit directly.)
+pub const PARKED: u64 = u64::MAX - 1;
+
+/// The background sync thread of `slot`. It commits as soon as a client
+/// waits for that, and else once per interval. It holds a Weak, so it exits
+/// when the slot is dropped. Required: FILE_SYNC4 waits on the txg condvar,
+/// which never fires without this thread.
 pub(super) fn start_sync_thread(slot: &Arc<VolumeSlot>, health: &Arc<StoreHealth>) {
-    let interval = Arc::clone(&slot.txg_interval_ms);
+    // To notice a dropped slot, a stop, a new interval and a replaced `Fs`.
+    const SLICE: Duration = Duration::from_secs(1);
     let weak = Arc::downgrade(slot);
     let health = Arc::clone(health);
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(interval.load(Ordering::Relaxed)));
-        if !sync_cycle(&weak, &health) {
-            break;
+    std::thread::spawn(move || {
+        let mut pace = Pace::default();
+        let mut since = Instant::now();
+        loop {
+            // Waits without the slot, so that it can be dropped.
+            let (interval, coord) = {
+                let Some(slot) = weak.upgrade().filter(|s| !s.stopping()) else {
+                    return;
+                };
+                let interval = slot.txg_interval_ms.load(Ordering::Relaxed);
+                let coord = slot.fs.read().ok().map(|f| f.txg());
+                (interval, coord)
+            };
+            if interval >= PARKED {
+                std::thread::sleep(Duration::from_millis(100));
+                since = Instant::now();
+                continue;
+            }
+            let interval = Duration::from_millis(interval);
+            let slice = interval.saturating_sub(since.elapsed()).min(SLICE);
+            let wanted = match coord {
+                Some(c) => c.wait_wanted(slice),
+                None => {
+                    // The lock is poisoned; the cycle says so.
+                    std::thread::sleep(slice);
+                    false
+                }
+            };
+            if wanted {
+                std::thread::sleep(pace.gather(Instant::now(), interval));
+            } else if since.elapsed() < interval {
+                continue;
+            }
+            if !sync_cycle(&weak, &health, &mut pace) {
+                return;
+            }
+            since = Instant::now();
         }
     });
+}
+
+/// How long the background thread lets tickets gather once there is one.
+/// After a commit all its clients come back at nearly the same time; the
+/// first one must not get a commit of its own.
+#[derive(Default)]
+struct Pace {
+    /// The last commit: when it began, and how long it took.
+    began: Option<Instant>,
+    took: Duration,
+    /// It ended with an error that the clients were told.
+    failed: bool,
+}
+
+impl Pace {
+    /// Commits begin at least this far apart.
+    const APART: Duration = Duration::from_millis(10);
+    /// No busy loop on a broken disk.
+    const AFTER_ERROR: Duration = Duration::from_millis(100);
+
+    fn gather(&self, now: Instant, interval: Duration) -> Duration {
+        let pause = match self.failed {
+            true => Self::AFTER_ERROR,
+            false => {
+                let next = self.began.map_or(now, |b| b + Self::APART);
+                (self.took / 8)
+                    .clamp(Duration::from_millis(1), Self::APART)
+                    .max(next.saturating_duration_since(now))
+            }
+        };
+        pause.min(interval)
+    }
 }
 
 /// Commit, or report why that is not possible. While the store does not
 /// answer, the commit is repeated without limit and nobody gets an error.
 /// Returns false if there is nothing left to commit for.
-fn sync_cycle(weak: &Weak<VolumeSlot>, health: &Arc<StoreHealth>) -> bool {
+fn sync_cycle(weak: &Weak<VolumeSlot>, health: &Arc<StoreHealth>, pace: &mut Pace) -> bool {
     let mut tries = 0;
     let mut pauses = Pauses::default();
     let mut hold = None;
@@ -47,7 +119,13 @@ fn sync_cycle(weak: &Weak<VolumeSlot>, health: &Arc<StoreHealth>) -> bool {
             return false;
         }
         slot.commit_begins();
+        let began = Instant::now();
         let result = background_commit(&slot);
+        *pace = Pace {
+            began: Some(began),
+            took: began.elapsed(),
+            failed: false,
+        };
         let outage = matches!(&result, Err(e) if e.is_outage());
         slot.commit_ended(outage);
         let Err(e) = result else {
@@ -86,6 +164,7 @@ fn sync_cycle(weak: &Weak<VolumeSlot>, health: &Arc<StoreHealth>) -> bool {
             if let Ok(f) = slot.fs.read() {
                 f.txg().set_error(format!("{e:?}"));
             }
+            pace.failed = true;
             return true;
         }
     }
@@ -243,5 +322,129 @@ impl Session {
         // R2: write verifier.
         w.opaque_fixed(&self.slot().verifier());
         OpResult::ok(OP_COMMIT, w.into_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::placeholder_fs;
+    use crate::slot::Slots;
+    use churnfs_core::engine::Fs;
+    use churnfs_object::MemObjectDevice;
+    use std::sync::atomic::AtomicU64;
+
+    const MS: Duration = Duration::from_millis(1);
+    const HOUR: u64 = 3_600_000;
+
+    #[test]
+    fn tickets_gather_for_a_part_of_a_commit() {
+        let now = Instant::now();
+        let second = MS * 1000;
+        let pace = |ago: u32, took: u32, failed| Pace {
+            began: Some(now - MS * ago),
+            took: MS * took,
+            failed,
+        };
+        // The first commit.
+        assert_eq!(Pace::default().gather(now, second), MS);
+        // A slow one: an eighth of it, at most 10 ms.
+        assert_eq!(pace(40, 40, false).gather(now, second), MS * 5);
+        assert_eq!(pace(900, 900, false).gather(now, second), MS * 10);
+        // A fast one: commits begin 10 ms apart.
+        assert_eq!(pace(2, 1, false).gather(now, second), MS * 8);
+        assert_eq!(pace(20, 1, false).gather(now, second), MS);
+        // After an error, and never longer than the interval.
+        assert_eq!(pace(500, 400, true).gather(now, second), MS * 100);
+        assert_eq!(pace(500, 400, true).gather(now, MS * 2), MS * 2);
+        assert_eq!(pace(1, 1, false).gather(now, MS * 2), MS * 2);
+    }
+
+    /// A slot with a background thread; the thread also holds `health`.
+    fn start(fs: Fs, interval: u64) -> (Arc<VolumeSlot>, Arc<StoreHealth>) {
+        let slot = VolumeSlot::new(fs, None, Arc::new(AtomicU64::new(interval)));
+        let (slot, health) = (Arc::new(slot), Arc::default());
+        start_sync_thread(&slot, &health);
+        assert_eq!(Arc::strong_count(&health), 2);
+        (slot, health)
+    }
+
+    fn ends(health: &Arc<StoreHealth>) {
+        let begin = Instant::now();
+        while Arc::strong_count(health) > 1 {
+            assert!(begin.elapsed() < MS * 3000, "the thread still runs");
+            std::thread::sleep(MS);
+        }
+    }
+
+    fn ticket(slot: &VolumeSlot) -> Synced {
+        let (id, coord) = {
+            let fs = slot.fs.read().unwrap();
+            (fs.mark_txg_dirty(), fs.txg())
+        };
+        coord.wait_for(id, MS * 5000)
+    }
+
+    /// While it waits for an hour, the thread notices everything else.
+    #[test]
+    fn the_wait_for_work_ends_with_its_slot() {
+        let (slot, health) = start(placeholder_fs(), HOUR);
+        assert_eq!(ticket(&slot), Synced::Yes);
+        drop(slot);
+        ends(&health);
+
+        let (slot, health) = start(placeholder_fs(), HOUR);
+        let slots = Slots::default();
+        assert!(slots.insert(Arc::clone(&slot)).is_ok());
+        slots.stop();
+        ends(&health);
+        // Nobody commits for it any more.
+        assert_eq!(slot.fs.read().unwrap().sync_count(), 0);
+    }
+
+    /// The coordinator belongs to the `Fs`, and a reload brings another one.
+    #[test]
+    fn a_ticket_of_a_replaced_fs_is_answered() {
+        let dev = Arc::new(MemObjectDevice::new(1024));
+        let old = Fs::format_on(Arc::clone(&dev) as _, 1024).unwrap();
+        let (slot, _health) = start(old, HOUR);
+        assert_eq!(ticket(&slot), Synced::Yes);
+        assert!(slot.swap_fs(Fs::open_on(dev).unwrap()).is_ok());
+        assert_eq!(ticket(&slot), Synced::Yes);
+    }
+
+    #[test]
+    fn a_parked_thread_leaves_tickets_alone() {
+        let (slot, _health) = start(placeholder_fs(), PARKED);
+        let coord = slot.fs.read().unwrap().txg();
+        let id = slot.fs.read().unwrap().mark_txg_dirty();
+        assert_eq!(coord.wait_for(id, MS * 300), Synced::NotYet);
+        // Whoever plays its role can answer them.
+        slot.fs.write().unwrap().commit().unwrap();
+        assert_eq!(coord.wait_for(id, MS), Synced::Yes);
+        // It comes back with another interval.
+        slot.txg_interval_ms.store(HOUR, Ordering::Relaxed);
+        assert_eq!(ticket(&slot), Synced::Yes);
+    }
+
+    /// A disk that always fails: everyone who waits gets the error, and the
+    /// thread does not try without a pause.
+    #[test]
+    fn a_broken_disk_makes_no_busy_loop() {
+        let mut fs = placeholder_fs();
+        let mut faults = churnfs_core::block::FaultInjector::new();
+        faults.fail_sync = true;
+        fs.set_device_faults(faults);
+        let (slot, _health) = start(fs, HOUR);
+        let begin = Instant::now();
+        for _ in 0..2 {
+            assert!(matches!(ticket(&slot), Synced::Failed(_)));
+        }
+        // Each time three tries with 100 ms behind them, and 100 ms between.
+        assert!(begin.elapsed() >= MS * 700, "{:?}", begin.elapsed());
+        let mut fs = slot.fs.write().unwrap();
+        fs.set_device_faults(churnfs_core::block::FaultInjector::new());
+        drop(fs);
+        assert_eq!(ticket(&slot), Synced::Yes);
     }
 }
