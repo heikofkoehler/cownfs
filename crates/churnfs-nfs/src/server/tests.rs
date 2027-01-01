@@ -591,8 +591,12 @@ fn a_session_in_a_volume_that_moved_away() {
         .unwrap();
         // The placeholder is gone, and no volume is there yet.
         assert!(shared.slots.all().is_empty());
+        // The node can say so once it has read the junctions.
         let mut s = session(&shared);
+        assert_eq!(s.exec(&put(placeholder, ROOT_INO)).status, NFS4ERR_DELAY);
+        agent.round().unwrap();
         assert_eq!(s.exec(&put(placeholder, ROOT_INO)).status, NFS4ERR_STALE);
+        drop(s);
         (shared, agent, released)
     };
     let deadline = Instant::now() + LIMIT;

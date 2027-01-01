@@ -446,6 +446,10 @@ client that still holds handles of a volume that has moved. What a node knows
 about other owners is only a hint: if it is out of date, the node it names
 refers the client again. The rules for ownership below never look at it.
 
+A node that has just started does not know the junctions yet. Until it has read
+them it answers `NFS4ERR_DELAY` for the junctions, the listing of the root and
+the volumes of filehandles, and not that they do not exist.
+
 A client is told to try again (`NFS4ERR_DELAY`) if the owner is not in the
 table, because it never started, stopped or is dead, if its name does not
 resolve, or if the store and the name service do not answer within a second. An
