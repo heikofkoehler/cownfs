@@ -1143,7 +1143,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 
 | Step | Done when |
 |---|---|
-| V3.1 Create by block number **F** (5.1) | Creating uploads the same bytes in the same number of requests with 1,000 and 10 million extents |
+| V3.1 Create by block number **F** (5.1, done) | Creating uploads the same bytes in the same number of requests with 1,000 and 10 million extents |
 | V3.2 Dead lists and deletion in steps **F** (5.2) | After 10,000 random operations with snapshots, the live map equals full reachability. Deletion resumes after a crash at every commit |
 | V3.3 Tree nodes by the same rule (5.3) | Opening makes the same number of requests with 0 and 100 snapshots, at 1 and 100 GiB |
 | V3.4 Create, list and delete through the cluster **F** | Called on a node that does not own the volume, a snapshot appears in `.snapshots` of a mounted client. A repeated call with the same ID makes no second one, also after a takeover |
@@ -1155,7 +1155,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 
 | Step | Done when |
 |---|---|
-| V4.1 Snapshot record with boundary, counts, next inode, usage and closing mark **F** (5.1) | A volume opened read-only at a snapshot reports the same counts and usage as when it was taken, without a walk |
+| V4.1 Snapshot record with boundary, counts, next inode, usage and closing mark **F** (5.1, done) | A volume opened read-only at a snapshot reports the same counts and usage as when it was taken, without a walk |
 | V4.2 A missing segment is an error that names the object | Reading a volume with one deleted segment gives an I/O error and logs the key; a hole still reads as zeros |
 | V4.3 Lineage in the manifest **F** | A manifest of a branch reads the parent's data and writes its own. A build without lineage refuses it. No write or delete goes to the parent's prefix, but for the decision object of V4.5 (checked by the store wrapper) |
 | V4.4 Follow the parent's compaction | The parent compacts every segment and deletes the old objects while a branch reads all files: no error, contents equal |

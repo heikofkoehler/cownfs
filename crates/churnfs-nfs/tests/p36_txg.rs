@@ -136,8 +136,9 @@ fn concurrent_sync_writes_all_succeed() {
 
 /// Stop the background commits: a waiting client starts one at once, and a
 /// fast image would be through with it before the others arrive. Returns the
-/// open txg.
+/// open txg. The files that the clients make first are not what they wait for.
 fn hold_commits(srv: &TestServer) -> u64 {
+    srv.shared.set_metadata_sync(false);
     srv.shared.set_txg_interval_ms(PARKED);
     std::thread::sleep(Duration::from_millis(300));
     srv.shared.slot().fs.read().unwrap().txg().current()

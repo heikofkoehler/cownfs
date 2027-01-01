@@ -32,10 +32,10 @@ use crate::gc::{self, Candidate, GcPolicy, Step};
 use crate::keys::VolumeKeys;
 use crate::liveness::Confirmed;
 use crate::manifest::{CommitError, Manifest, ManifestLog, OldEpoch, Roots, TreeRoot};
-use crate::segment::{NewPage, SegmentDevice, TableView};
+use crate::segment::{segment_bytes, NewPage, PackPlan, SegmentDevice, TableView};
 use crate::segtable::{
-    self, Change, Entry, Live, Location, Object, ObjectName, Page, TableError, TableRoot,
-    LIST_HARD, LIST_SOFT, MERGE_BYTES, RETIRED_PER_PAGE,
+    self, Change, Entry, Live, Location, Object, ObjectName, PackEntry, Page, TableError,
+    TableRoot, LIST_HARD, LIST_SOFT, MERGE_BYTES, RETIRED_PER_PAGE,
 };
 use crate::Bucket;
 
@@ -126,16 +126,33 @@ fn contradiction(what: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
-/// Bring the segment table of `m`, still the last manifest, up to `c`. No
-/// page is read: blocks that are freed but not live are found here only if
-/// the list of changes has their segment, else when it is merged.
-fn change_live(m: &mut Manifest, c: &VolumeCommit) -> io::Result<()> {
+/// Bring the segment table of `m`, still the last manifest, up to `c`, of
+/// which the device put some segments into `packs`. No page is read: blocks
+/// that are freed but not live are found here only if the list of changes has
+/// their segment, else when it is merged.
+fn change_live(m: &mut Manifest, c: &VolumeCommit, packs: &[PackPlan]) -> io::Result<()> {
     let bad = |what| Err(contradiction(what));
     let sb = m.segment_blocks as u64;
     let end = c.totals.next_block;
     let table = Arc::make_mut(&mut m.table);
     let refused = |e: TableError| contradiction(e.to_string());
     let epoch = m.epoch as u32;
+    let mut places = HashMap::new();
+    for p in packs {
+        // A search for what a lost owner left behind goes by the name.
+        if (p.name.epoch, p.name.gen) != (epoch, c.meta.generation) {
+            return bad(format!("{:?} is for another commit", p.name));
+        }
+        let (no, name, len) = (table.next_pack(), p.name, p.bytes());
+        table
+            .record(Change::Pack { no, name, len })
+            .map_err(refused)?;
+        for part in &p.parts {
+            if places.insert(part.segno, p.place(no, part)).is_some() {
+                return bad(format!("segment {} is in two packs", part.segno));
+            }
+        }
+    }
     let mut next = m.next_block.div_ceil(sb);
     for a in &c.delta.added {
         // No block of it can have been there, or the count would grow.
@@ -147,17 +164,25 @@ fn change_live(m: &mut Manifest, c: &VolumeCommit) -> io::Result<()> {
         if a.held == 0 || a.held as u64 > sb || from.saturating_add(a.held as u64) > end {
             return bad(format!("segment {} with {} blocks", a.segno, a.held));
         }
+        let at = places.remove(&a.segno).unwrap_or(Location::Own { epoch });
+        // Blocks at its end may have been freed before they were written.
+        if matches!(at, Location::Pack { len, .. } if len as u64 > segment_bytes(a.held as u64)) {
+            return bad(format!("segment {} is larger in its pack", a.segno));
+        }
         let held = a.held as u16;
         let entry = Entry {
             held,
             live: Live::first(held),
-            at: Location::Own { epoch },
+            at,
             dead: None,
         };
         let segno = a.segno;
         table
             .record(Change::Add { segno, entry })
             .map_err(refused)?;
+    }
+    if let Some(segno) = places.keys().next() {
+        return bad(format!("segment {segno} is in a pack, but not added"));
     }
     let mut last = 0;
     for r in &c.delta.freed {
@@ -179,8 +204,12 @@ fn change_live(m: &mut Manifest, c: &VolumeCommit) -> io::Result<()> {
 /// manifest, or the genesis template): identity and ownership come from
 /// `base`, everything the engine owns from `c`. The segment table is that of
 /// `base` with the change in `c`, so it fails if `c` is not the commit right
-/// after `base`.
-pub fn manifest_from_state(base: &Manifest, c: &VolumeCommit) -> io::Result<Manifest> {
+/// after `base`. `packs` says which new segments share an object.
+pub fn manifest_from_state(
+    base: &Manifest,
+    c: &VolumeCommit,
+    packs: &[PackPlan],
+) -> io::Result<Manifest> {
     // The template has the generation of the manifest that it becomes.
     let template = base.generation == 1 && base.next_block == 0;
     let follows = base.generation + u64::from(!template);
@@ -190,7 +219,7 @@ pub fn manifest_from_state(base: &Manifest, c: &VolumeCommit) -> io::Result<Mani
         return Err(contradiction(format!("generation {g} after {b}")));
     }
     let mut m = base.clone();
-    change_live(&mut m, c)?;
+    change_live(&mut m, c, packs)?;
     m.roots = roots_of(meta)?;
     m.generation = meta.generation;
     m.successor = None;
@@ -344,6 +373,7 @@ struct Used {
     to_retire: HashSet<Object>,
     compactions: HashSet<ObjectName>,
     dead: Vec<u64>,
+    dead_packs: Vec<u64>,
     merged: bool,
 }
 
@@ -406,6 +436,7 @@ enum Search {
 #[derive(Default)]
 struct Garbage {
     dead: Vec<(u64, Entry)>,
+    packs: Vec<(u64, PackEntry)>,
     /// With their numbers, in order.
     retired: Vec<(u64, segtable::Retired)>,
     /// There was no room for more of one of them.
@@ -422,12 +453,15 @@ struct GcState {
     /// Dead segments whose objects are deleted. The next commits take them
     /// out of the table.
     dead_done: Mutex<BTreeSet<u64>>,
+    /// The same for dead packs.
+    packs_done: Mutex<BTreeSet<u64>>,
     /// The store takes no batch deletes, see [`gc::delete_all`].
     single_deletes: AtomicBool,
     /// The objects of the retired list before this record are deleted.
     retired_done_to: AtomicU64,
-    /// Where the collector goes on to look for dead segments.
+    /// Where the collector goes on to look for dead segments and packs.
     dead_from: Mutex<u64>,
+    packs_from: Mutex<u64>,
     /// The oldest generation in which something died that the collector may
     /// not delete before more generations exist.
     waiting: Mutex<Option<u64>>,
@@ -491,9 +525,11 @@ impl GcState {
             opened: now,
             policy: Mutex::new(GcPolicy::default()),
             dead_done: Mutex::default(),
+            packs_done: Mutex::default(),
             single_deletes: AtomicBool::new(false),
             retired_done_to: AtomicU64::new(0),
             dead_from: Mutex::new(0),
+            packs_from: Mutex::new(0),
             waiting: Mutex::new(None),
             collecting: Mutex::new(()),
             collect_again: AtomicBool::new(false),
@@ -552,6 +588,27 @@ impl GcState {
         w.retain(|h| !h.is_finished());
         w.push(std::thread::spawn(f));
     }
+}
+
+/// The next [`gc::DELETE_ROUND`] dead segments or packs. `next(from, limit)`
+/// finds them, and `cursor` says where the last round ended: those at the
+/// front may have to stay for long.
+fn next_round<T>(
+    cursor: &Mutex<u64>,
+    next: impl Fn(u64, usize) -> Result<Vec<(u64, T)>, TableError>,
+) -> Result<Vec<(u64, T)>, TableError> {
+    let from = *cursor.lock().unwrap();
+    let mut dead = next(from, gc::DELETE_ROUND)?;
+    let go_on = match dead.last() {
+        Some(last) if dead.len() == gc::DELETE_ROUND => last.0 + 1,
+        _ => 0,
+    };
+    if go_on == 0 && from > 0 {
+        let more = next(0, gc::DELETE_ROUND - dead.len())?;
+        dead.extend(more.into_iter().take_while(|d| d.0 < from));
+    }
+    *cursor.lock().unwrap() = go_on;
+    Ok(dead)
 }
 
 /// Keeps GC off what a compaction reads, and the commits' `copy_from` at or
@@ -871,14 +928,15 @@ impl ObjectVolume {
         // Before the head: what a commit took from this list, that head has
         // no longer.
         let done = self.gc.dead_done.lock().unwrap().clone();
+        let packs_done = self.gc.packs_done.lock().unwrap().clone();
         // Everything is decided by this one committed generation.
         let head = self.head();
-        let found = match self.find_garbage(&head.manifest, &done) {
+        let found = match self.find_garbage(&head.manifest, &done, &packs_done) {
             Ok(found) => found,
             Err(e) => return failed(Step::Delete, &e),
         };
         *self.gc.waiting.lock().unwrap() = found.waiting;
-        if found.dead.is_empty() && found.retired.is_empty() {
+        if found.dead.is_empty() && found.packs.is_empty() && found.retired.is_empty() {
             return false;
         }
         let pin = match self.refresh_min_pin() {
@@ -888,6 +946,8 @@ impl ObjectVolume {
         let needed = |gen| pin.is_some_and(|p| p < gen);
         let mut dead = found.dead;
         dead.retain(|(_, e)| e.dead.is_some_and(|d| !needed(d.gen)));
+        let mut packs = found.packs;
+        packs.retain(|(_, p)| p.dead.is_some_and(|d| !needed(d.gen)));
         // A segment in a pack has no object of its own.
         let (packed, dead): (Vec<_>, Vec<_>) =
             (dead.into_iter()).partition(|(_, e)| matches!(e.at, Location::Pack { .. }));
@@ -899,7 +959,8 @@ impl ObjectVolume {
         };
 
         let results = delete((dead.iter().map(|(s, e)| self.keys.location(*s, &e.at))).collect());
-        let (asked, mut errors) = (dead.len() + retired.len(), Vec::new());
+        let asked = dead.len() + packs.len() + retired.len();
+        let mut errors = Vec::new();
         {
             let mut done = self.gc.dead_done.lock().unwrap();
             done.extend(packed.iter().map(|(segno, _)| *segno));
@@ -908,6 +969,13 @@ impl ObjectVolume {
                     Ok(()) => drop(done.insert(*segno)),
                     Err(e) => errors.push(e),
                 }
+            }
+        }
+        let results = delete((packs.iter().map(|(_, p)| self.keys.pack(&p.name))).collect());
+        for ((no, _), r) in packs.iter().zip(results) {
+            match r {
+                Ok(()) => drop(self.gc.packs_done.lock().unwrap().insert(*no)),
+                Err(e) => errors.push(e),
             }
         }
         let results = delete(front.map(|(_, r)| self.keys.object(&r.what)).collect());
@@ -933,9 +1001,14 @@ impl ObjectVolume {
     }
 
     /// What the table of `m`, the last commit, has as garbage. Reads no page
-    /// if nothing can be old enough, or all is deleted. `done` are the dead
-    /// segments that are.
-    fn find_garbage(&self, m: &Manifest, done: &BTreeSet<u64>) -> io::Result<Garbage> {
+    /// if nothing can be old enough, or all is deleted. `done` and `packs_done`
+    /// are the dead segments and packs that are.
+    fn find_garbage(
+        &self,
+        m: &Manifest,
+        done: &BTreeSet<u64>,
+        packs_done: &BTreeSet<u64>,
+    ) -> io::Result<Garbage> {
         let (table, src) = (&m.table, self.dev.as_ref());
         let (policy, now) = (self.gc_policy(), gc::now_secs());
         let before = policy.garbage_before(m.generation);
@@ -955,22 +1028,31 @@ impl ObjectVolume {
             if oldest < before && known(oldest) {
                 let died = |e: &Entry| e.dead.expect("asked for dead ones");
                 let next_dead = |from, before, n| table.next_dead_but(src, from, before, n, done);
-                let from = *self.gc.dead_from.lock().unwrap();
-                let mut dead = next_dead(from, before, gc::DELETE_ROUND)?;
-                let next = match dead.last() {
-                    Some(last) if dead.len() == gc::DELETE_ROUND => last.0 + 1,
-                    _ => 0,
-                };
-                if next == 0 && from > 0 {
-                    let more = next_dead(0, before, gc::DELETE_ROUND - dead.len())?;
-                    dead.extend(more.into_iter().take_while(|d| d.0 < from));
-                }
-                *self.gc.dead_from.lock().unwrap() = next;
+                let mut dead =
+                    next_round(&self.gc.dead_from, |from, n| next_dead(from, before, n))?;
                 found.full = dead.len() == gc::DELETE_ROUND;
                 dead.retain(|(_, e)| old(died(e).gen, died(e).secs));
                 found.dead = dead;
                 for (_, e) in next_dead(0, u64::MAX, gc::PER_PASS)? {
                     wait(died(&e).gen);
+                }
+            }
+        }
+
+        let oldest = table.pack_sums().oldest_dead;
+        if let Some(oldest) = oldest.filter(|_| table.dead_packs_but(packs_done) > 0) {
+            wait(oldest);
+            if oldest < before && known(oldest) {
+                let died = |p: &PackEntry| p.dead.expect("asked for dead ones");
+                let next_dead =
+                    |from, before, n| table.next_dead_packs_but(src, from, before, n, packs_done);
+                let mut dead =
+                    next_round(&self.gc.packs_from, |from, n| next_dead(from, before, n))?;
+                found.full |= dead.len() == gc::DELETE_ROUND;
+                dead.retain(|(_, p)| old(died(p).gen, died(p).secs));
+                found.packs = dead;
+                for (_, p) in next_dead(0, u64::MAX, gc::PER_PASS)? {
+                    wait(died(&p).gen);
                 }
             }
         }
@@ -1001,7 +1083,8 @@ impl ObjectVolume {
     fn start_collector(self: &Arc<Self>) {
         let head = self.head();
         let table = &head.manifest.table;
-        if table.segment_sums().dead == 0 && table.retired_len() == 0 {
+        let dead = table.segment_sums().dead + table.pack_sums().dead;
+        if dead == 0 && table.retired_len() == 0 {
             *self.gc.waiting.lock().unwrap() = None;
             return;
         }
@@ -1071,13 +1154,15 @@ impl ObjectVolume {
                     lost.push(k);
                 }
             }
-            // What it never committed is of generations after its last one.
-            let dir = keys.page_dir(old.epoch);
-            let after = format!("{dir}/{:016x}", old.last_gen + 1);
-            for k in self.bucket.list_after(&dir, Some(&after))? {
-                let page = keys.parse_page(&k);
-                if page.is_some_and(|p| p.epoch as u64 == old.epoch && p.gen > old.last_gen) {
-                    lost.push(k);
+            // The pages and packs that it never committed are of generations
+            // after its last one.
+            for dir in [keys.page_dir(old.epoch), keys.pack_dir(old.epoch)] {
+                let after = format!("{dir}/{:016x}", old.last_gen + 1);
+                for k in self.bucket.list_after(&dir, Some(&after))? {
+                    let name = keys.parse_page(&k).or_else(|| keys.parse_pack(&k));
+                    if name.is_some_and(|p| p.epoch as u64 == old.epoch && p.gen > old.last_gen) {
+                        lost.push(k);
+                    }
                 }
             }
             gc::delete_or_fail(self.bucket.as_ref(), &lost, &self.gc.single_deletes)?;
@@ -1250,13 +1335,15 @@ impl ObjectVolume {
         let sb = m.segment_blocks as u64;
         let mut n = 0;
         for &Candidate { segno, entry } in candidates {
+            let epoch = match entry.at {
+                Location::Own { epoch } => Some(epoch as u64),
+                Location::Copy(_) => None,
+                // No candidate: its object holds others too.
+                Location::Pack { .. } => continue,
+            };
             let key = self.keys.location(segno, &entry.at);
             let Some(raw) = self.bucket.get(&key).map_err(io_err)? else {
                 continue;
-            };
-            let epoch = match entry.at {
-                Location::Own { epoch } => Some(epoch as u64),
-                _ => None,
             };
             let payload = crate::segment::decode_any(&raw, segno, epoch).map_err(io_err)?;
             let high = (payload.len() / churnfs_core::BLOCK_SIZE) as u64;
@@ -1419,7 +1506,9 @@ impl ObjectVolume {
         let (now, src) = (gc::now_secs(), self.dev.as_ref());
         let head = self.head();
         let last = &head.manifest;
-        let mut next = manifest_from_state(last, c)?;
+        let sb = last.segment_blocks as u64;
+        let packs = src.packs_for(last.next_block.div_ceil(sb)..c.totals.next_block.div_ceil(sb));
+        let mut next = manifest_from_state(last, c, &packs)?;
         next.successor = self.own.handoff.lock().unwrap().clone();
         let generation = next.generation;
 
@@ -1454,11 +1543,13 @@ impl ObjectVolume {
         // Not if pages are written only for this: those they replace are
         // garbage again, and an idle volume would not come to rest. Half:
         // `wants_commit` counts these records together with the retired ones.
-        let dead = {
+        let (dead, dead_packs) = {
             let done = self.gc.dead_done.lock().unwrap();
-            match table.load() > 0 || done.len() as u64 >= gc::MANY_RECORDS / 2 {
-                true => gc::to_drop(&done),
-                false => Vec::new(),
+            let packs = self.gc.packs_done.lock().unwrap();
+            let records = (done.len() + packs.len()) as u64;
+            match table.load() > 0 || records >= gc::MANY_RECORDS / 2 {
+                true => (gc::to_drop(&done), gc::to_drop(&packs)),
+                false => Default::default(),
             }
         };
         let mut drops = Vec::new();
@@ -1477,6 +1568,22 @@ impl ObjectVolume {
         for r in ranges_of(drops).expect("from a set") {
             let (first, count) = (r.start, r.end - r.start);
             table.record(Change::Drop { first, count })?;
+        }
+        let mut drops = Vec::new();
+        for &no in &dead_packs {
+            match table.get_pack(src, no)? {
+                None => continue,
+                Some(p) if p.dead.is_some() => {}
+                Some(_) => {
+                    let what = format!("pack {no} was deleted, but is not dead");
+                    return Err(contradiction(what));
+                }
+            }
+            drops.push(no);
+        }
+        for r in ranges_of(drops).expect("from a set") {
+            let (first, count) = (r.start, r.end - r.start);
+            table.record(Change::DropPacks { first, count })?;
         }
         let done_to = self.gc.retired_done_to.load(Ordering::SeqCst);
         table.drop_retired(done_to.saturating_sub(table.retired_from()))?;
@@ -1520,6 +1627,7 @@ impl ObjectVolume {
                 to_retire: to_retire.into_iter().collect(),
                 compactions: compactions.iter().map(|c| c.name).collect(),
                 dead,
+                dead_packs,
                 merged: merges,
             },
         })
@@ -1604,6 +1712,7 @@ impl VolumeSink for Sink {
         // unless they are many.
         let done_to = gc.retired_done_to.load(Ordering::SeqCst);
         let records = gc.dead_done.lock().unwrap().len() as u64
+            + gc.packs_done.lock().unwrap().len() as u64
             + done_to.saturating_sub(table.retired_from());
         if records >= gc::MANY_RECORDS {
             return true;
@@ -1722,6 +1831,10 @@ impl Sink {
                 used.dead.iter().for_each(|segno| {
                     done.remove(segno);
                 });
+                let mut done = gc.packs_done.lock().unwrap();
+                used.dead_packs.iter().for_each(|no| {
+                    done.remove(no);
+                });
             }
             if used.merged {
                 *gc.last_merge.lock().unwrap() = p.since.at;
@@ -1745,11 +1858,16 @@ fn random_uuid() -> io::Result<[u8; 16]> {
     Ok(uuid)
 }
 
-/// The epochs under which the volume has segments, copies or table pages
-/// (of a create that crashed before its manifest).
+/// The epochs under which the volume has segments, packs, copies or table
+/// pages (of a create that crashed before its manifest).
 fn upload_epochs(bucket: &dyn Bucket, keys: &VolumeKeys) -> io::Result<BTreeSet<u64>> {
     let mut epochs = BTreeSet::new();
-    for dir in [keys.seg_root(), keys.copy_root(), keys.page_root()] {
+    for dir in [
+        keys.seg_root(),
+        keys.copy_root(),
+        keys.page_root(),
+        keys.pack_root(),
+    ] {
         for key in bucket.list_after(&dir, None)? {
             let epoch = key[dir.len() + 1..].split('/').next();
             epochs.extend(epoch.and_then(|e| u64::from_str_radix(e, 16).ok()));
@@ -1951,6 +2069,9 @@ pub struct VolumeStats {
     /// table.
     pub live_segments: u64,
     pub dead_segments: u64,
+    /// The same for packs, objects that hold several segments.
+    pub packs: u64,
+    pub dead_packs: u64,
     /// Changes that wait for a page of the segment table
     /// ([`TableRoot::load`]).
     pub table_changes: u64,
@@ -1993,6 +2114,8 @@ impl ObjectVolume {
             manifest_bytes: self.log.appended_bytes(),
             live_segments: m.table.segments(),
             dead_segments: m.table.dead_but(&look(&gc.dead_done)),
+            packs: m.table.packs(),
+            dead_packs: m.table.dead_packs_but(&look(&gc.packs_done)),
             table_changes: m.table.load(),
             deletes_pending: (m.table.retired_len())
                 .saturating_sub(done_to.saturating_sub(m.table.retired_from())),
@@ -2010,7 +2133,9 @@ impl ObjectVolume {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::segment::PackPart;
     use crate::segtable::testing::{at_epoch, merge, table, NoPages};
+    use crate::segtable::{PageRef, PageSource};
     use crate::{BucketOp, FaultBucket, MemObjectStore};
     use churnfs_core::engine::ROOT_INO;
     use churnfs_core::space::{AddedSegment, SpaceDelta, SpaceTotals};
@@ -2150,7 +2275,7 @@ mod tests {
             ..TreeRoot::default()
         };
         c.meta.roots.push((tree::DEAD, to_root(&dead)));
-        let m = manifest_from_state(&base, &c).unwrap();
+        let m = manifest_from_state(&base, &c, &[]).unwrap();
         let live = |segno| {
             let e = m.table.get(&NoPages, segno).unwrap();
             e.map(|e| (e.live.count(), e.held))
@@ -2183,7 +2308,7 @@ mod tests {
         };
         let (base, good) = base_and_commit();
         let check = |what: &str, c: &VolumeCommit| {
-            let e = manifest_from_state(&base, c).expect_err(what);
+            let e = manifest_from_state(&base, c, &[]).expect_err(what);
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{what}: {e}");
         };
         for (segno, held) in [(5, 1), (4, 1), (3, 1), (1, 1), (6, 0), (6, 513), (7, 1)] {
@@ -2193,7 +2318,7 @@ mod tests {
         }
         let mut c = good.clone();
         add(&mut c, 6, 512);
-        manifest_from_state(&base, &c).unwrap();
+        manifest_from_state(&base, &c, &[]).unwrap();
 
         let cases: [(&str, Spoil); 9] = [
             ("generation left out", |c| c.meta.generation = 9),
@@ -2218,7 +2343,7 @@ mod tests {
         let mut c = good.clone();
         c.delta.freed.insert(0, 600..601);
         c.totals.in_use -= 1;
-        let m = manifest_from_state(&base, &c).unwrap();
+        let m = manifest_from_state(&base, &c, &[]).unwrap();
         let at = segtable::Stamp {
             epoch: 1,
             gen: 8,
@@ -2234,7 +2359,93 @@ mod tests {
         c.totals.in_use = 20;
         check("generation 8 of a new volume", &c);
         c.meta.generation = 1;
-        manifest_from_state(&genesis, &c).unwrap();
+        manifest_from_state(&genesis, &c, &[]).unwrap();
+    }
+
+    /// The commit of `base_and_commit` with segments 6 to 9 in addition, of
+    /// which 6, 7 and 9 are in a pack.
+    fn with_pack() -> (Manifest, VolumeCommit, PackPlan) {
+        let (base, mut c) = base_and_commit();
+        for (segno, held) in [(6, 3), (7, 2), (8, 512), (9, 1)] {
+            c.delta.added.push(AddedSegment { segno, held });
+            c.totals.in_use += held as u64;
+        }
+        c.totals.next_block = 10 * 512;
+        // All blocks of segment 7 are freed again, one before it was written.
+        c.delta.freed.push(7 * 512..7 * 512 + 2);
+        c.totals.in_use -= 2;
+        let mut offset = 0;
+        let parts = [(6, 3), (7, 1), (9, 1)].map(|(segno, blocks)| {
+            let len = segment_bytes(blocks) as u32;
+            let part = PackPart { segno, offset, len };
+            offset += len as u64;
+            part
+        });
+        let name = ObjectName {
+            epoch: base.epoch as u32,
+            gen: 8,
+            n: 3,
+        };
+        let parts = parts.to_vec();
+        (base, c, PackPlan { name, parts })
+    }
+
+    #[test]
+    fn a_commit_says_which_segments_are_in_a_pack() {
+        let (base, c, plan) = with_pack();
+        let m = manifest_from_state(&base, &c, &[plan.clone()]).unwrap();
+        let at = |segno| m.table.get(&NoPages, segno).unwrap().unwrap().at;
+        let own = Location::Own {
+            epoch: base.epoch as u32,
+        };
+        assert_eq!([5, 8].map(at), [own; 2]);
+        for part in &plan.parts {
+            assert_eq!(at(part.segno), plan.place(0, part));
+        }
+        assert_eq!((m.table.packs(), m.table.next_pack()), (1, 1));
+        // After the merge the pack counts what is live in it.
+        let merged = merge(&m.table, &NoPages, 1, 8);
+        let pages: HashMap<_, _> = merged.pages.iter().cloned().collect();
+        struct Made(HashMap<ObjectName, Vec<u8>>);
+        impl PageSource for Made {
+            fn page(&self, r: &PageRef) -> Result<Arc<Page>, TableError> {
+                Ok(Arc::new(Page::decode(&self.0[&r.name], r)?))
+            }
+        }
+        let pack = merged.root.get_pack(&Made(pages), 0).unwrap().unwrap();
+        let live = plan.parts[0].len as u64 + plan.parts[2].len as u64;
+        assert_eq!((pack.segments, pack.live_bytes), (2, live));
+        assert_eq!((pack.name, pack.len), (plan.name, plan.bytes()));
+    }
+
+    #[test]
+    fn a_plan_that_contradicts_its_commit_is_refused() {
+        let check = |what: &str, spoil: fn(&mut VolumeCommit, &mut Vec<PackPlan>)| {
+            let (base, mut c, plan) = with_pack();
+            let mut plans = vec![plan];
+            spoil(&mut c, &mut plans);
+            let e = manifest_from_state(&base, &c, &plans).expect_err(what);
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{what}: {e}");
+        };
+        check("another generation", |_, p| p[0].name.gen = 9);
+        check("another epoch", |_, p| p[0].name.epoch += 1);
+        check("not added", |_, p| p[0].parts[2].segno = 10);
+        check("an old segment", |_, p| p[0].parts[0].segno = 3);
+        check("not added any more", |c, _| {
+            c.delta.added.pop();
+            c.totals.in_use -= 1;
+        });
+        check("longer than allocated", |_, p| {
+            p[0].parts[2].len = segment_bytes(2) as u32;
+        });
+        check("past the end of the pack", |_, p| {
+            p[0].parts[0].offset = p[0].bytes();
+        });
+        check("in two packs", |_, p| {
+            let mut other = p[0].clone();
+            other.name.n += 1;
+            p.push(other);
+        });
     }
 
     /// Every commit writes 10,000 blocks anew that are anywhere in a volume of

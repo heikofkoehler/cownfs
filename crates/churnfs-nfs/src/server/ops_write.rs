@@ -214,6 +214,11 @@ impl Session {
         });
         match result {
             Ok(()) => {
+                if !attrs.is_empty() {
+                    if let Err(s) = self.sync_names() {
+                        return Self::setattr_err(s);
+                    }
+                }
                 let mut w = Writer::new();
                 // attrset: which attrs were set
                 let mut mask = AttrMask { words: vec![0, 0] };

@@ -9,7 +9,7 @@
 //! <root>/vol/<vol-id>/page/<epoch:08x>/<gen:016x>-<n:08x>
 //!                                                    write-once; page of the segment table
 //! <root>/vol/<vol-id>/pack/<epoch:08x>/<gen:016x>-<n:08x>
-//!                                                    reserved: several segments in one object
+//!                                                    write-once; several segments of one commit
 //! <root>/vol/<vol-id>/pins/<node-id>                 reader pin
 //! <root>/vol/<vol-id>/state/<gen:020>                NFS state for a planned move
 //! <root>/cluster/ns/<gen:020>                        write-once; namespace map
@@ -96,7 +96,6 @@ pub fn parse_gen_name(name: &str) -> Option<u64> {
 pub const SEG_DIR: &str = "seg";
 pub const COPY_DIR: &str = "copy";
 pub const PAGE_DIR: &str = "page";
-/// Not used yet, see the layout above.
 pub const PACK_DIR: &str = "pack";
 
 /// What the key of a compacted copy says.
@@ -206,6 +205,16 @@ impl VolumeKeys {
         self.named(PAGE_DIR, name)
     }
 
+    /// Directory of all packs.
+    pub fn pack_root(&self) -> String {
+        format!("{}/{PACK_DIR}", self.base)
+    }
+
+    /// Directory of the packs written under one epoch.
+    pub fn pack_dir(&self, epoch: u64) -> String {
+        format!("{}/{PACK_DIR}/{epoch:08x}", self.base)
+    }
+
     pub fn pack(&self, name: &ObjectName) -> String {
         self.named(PACK_DIR, name)
     }
@@ -217,7 +226,16 @@ impl VolumeKeys {
 
     /// The name of a table page, or `None` for anything else.
     pub fn parse_page(&self, key: &str) -> Option<ObjectName> {
-        let rest = key.strip_prefix(&self.page_root())?.strip_prefix('/')?;
+        Self::parse_named(&self.page_root(), key)
+    }
+
+    /// The name of a pack, or `None` for anything else.
+    pub fn parse_pack(&self, key: &str) -> Option<ObjectName> {
+        Self::parse_named(&self.pack_root(), key)
+    }
+
+    fn parse_named(root: &str, key: &str) -> Option<ObjectName> {
+        let rest = key.strip_prefix(root)?.strip_prefix('/')?;
         let (epoch, name) = rest.split_once('/')?;
         let (gen, n) = name.split_once('-')?;
         Some(ObjectName {
@@ -391,6 +409,30 @@ mod tests {
         ] {
             assert_eq!(k.parse_copy(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn packs_are_named_like_pages() {
+        let k = VolumeKeys::new("r", "v").unwrap();
+        let name = |epoch, gen, n| ObjectName { epoch, gen, n };
+        for one in [name(2, 0x1f, 3), name(u32::MAX, u64::MAX, u32::MAX)] {
+            let key = k.pack(&one);
+            assert_eq!(key, k.page(&one).replace("/page/", "/pack/"));
+            assert_eq!(k.parse_pack(&key), Some(one));
+            assert!(key.starts_with(&format!("{}/", k.pack_dir(one.epoch as u64))));
+            for bad in [
+                k.page(&one),
+                k.segment(2, 7),
+                format!("{key}0"),
+                format!("{key}-00000001"),
+                format!("{key}/0"),
+                key.replace("vol/v/", "vol/w/"),
+                key[..key.len() - 9].to_string(),
+            ] {
+                assert_eq!(k.parse_pack(&bad), None, "{bad}");
+            }
+        }
+        assert!(format!("{}/{:016x}", k.pack_dir(2), 0x1f) < k.pack(&name(2, 0x1f, 0)));
     }
 
     #[test]

@@ -135,7 +135,7 @@ Correctness. An S3 outage must not cause application errors or lost locks.
 
 server/{commit_loop,ops_read,ops_write}.rs, core/txg.rs, object/s3.rs, state.rs (lease extension). Reads answer DELAY; writes, commits and metadata changes wait until committed or fenced; leases do not expire meanwhile. Corrupt data stays an I/O error. Set the data request limits here (storage-ops 10).
 
-The rule as built is in [architecture.md](architecture.md#when-the-store-does-not-answer). A reply to CREATE, REMOVE, RENAME, LINK or SETATTR is still sent before the change is stored, until 3.27.
+The rule as built is in [architecture.md](architecture.md#when-the-store-does-not-answer).
 
 ### 3.14 Housekeeping cost follows the work, not the stored bytes (S)
 
@@ -263,7 +263,7 @@ The rules as built are in [architecture.md](architecture.md#replies-that-wait). 
 
 Left open:
 
-- A READ, or a change that reads, still keeps its connection while the store does not answer. So does a request that waits for the filesystem lock, during a long commit of the snapshot scheduler or of a move that failed; those take no `Hold`. A RENEW behind them waits too. It still counts if it comes after the end of the lease, unless a request of another client has removed the state meanwhile: one that needs its locks, a SETCLIENTID, or any from a client in the same of the 64 buckets.
+- A READ, or a change that reads, still keeps its connection while the store does not answer. So does a request that waits for the filesystem lock, during a long commit of a move that failed, or while the snapshot scheduler deletes a snapshot; those take no `Hold`. A RENEW behind them waits too. It still counts if it comes after the end of the lease, unless a request of another client has removed the state meanwhile: one that needs its locks, a SETCLIENTID, or any from a client in the same of the 64 buckets.
 - Each connection still has a thread. 2,000 connections with 8 waiting replies each used 4 threads and 8 descriptors more than without, and 64 MB more memory (debug build, macOS).
 - On Linux, 2,000 connections that change one volume at the same moment compete for the lock of its `Fs`, and nearly all the time goes to waking threads: 16,000 unsynced writes took 0.3 s, but 5 to 9 s in the first round (18 cores, release build). Older than this item; with 1,000 connections it is rare.
 
@@ -285,11 +285,19 @@ What later items build on:
 
 ### 3.27 Metadata changes are durable before the reply (M)
 
-Correctness. A crash can undo acknowledged creates and renames today.
+*Merged.*
 
-server/{ops_names,ops_open,commit_loop}.rs, nfs/tests/p75_ack_check.rs, e2e ledger. Durability 6 with the review fix: release the conflict lock before waiting; every successful OPEN with CREATE waits for the open transaction. Last on purpose: needs 3.10, 3.17, 3.23, 3.24 and 3.25. Opt-out flag. Tests: p75 counts every acknowledged CREATE, OPEN with CREATE, REMOVE, RENAME, LINK and SETATTR, with kills and takeovers at random points. When a reply arrives, the newest manifest opened read-only already contains the change. The e2e ledger covers renamed and deleted files. An EXCLUSIVE4 OPEN resent on a new connection; a second client's LOCK during a slow create.
+Correctness. A crash could undo acknowledged creates and renames.
 
-From 3.25: `Session::sync_open_txg` leaves a `waiting::Ticket`, and the reply waits for that without its connection. So a metadata operation calls it at its end, without the lock of the `Fs`, and needs no other way to wait. The next change in the same compound waits for it on the thread of the connection: a compound with several changes should take one ticket, for the last one. An OPEN changes opens too, which are not in a commit; `Unsettled::locks` keeps the check for that.
+The rules as built are in [architecture.md](architecture.md#what-a-reply-stands-for). Tests: nfs/tests/p96_durable_names.rs, p75_ack_check.rs, core/tests/state_ticket.rs, and the e2e ledger with renamed and deleted names.
+
+Left open:
+
+- One client that makes files one after the other is as slow as the commits. The local log changes that (3.37).
+- An OPEN with CREATE of a file that was stored long ago waits for a commit if anybody has changes that are not durable, such as unsynced data of another client. To wait for that file only, `Fs::ticket_for_state` would have to know for each inode and name in which commit it last changed.
+- A change that is sent again to the next owner after a crash can fail although it was made; see 6.6.
+- NFSv4.1 sessions still wait on the thread of their connection.
+- After an error of a broken disk, an OPEN that joined an open of the same owner leaves the state ID one step further than the client knows. That matters once 6.4 refuses old ones.
 
 *Local log*: what this item builds is the level `s3`, and the way to wait that `local` uses too. 3.37 lets the same ticket be settled by the log. So a reply asks only "is this ticket settled?" and never looks at a commit itself. `--metadata-sync off` goes away for volumes in a bucket with 3.37; do not build on it.
 
@@ -298,6 +306,12 @@ From 3.25: `Session::sync_open_txg` leaves a `waiting::Ticket`, and the reply wa
 Replaces the AWS gate and gives the baseline for 5.22. Merges last in its wave, after 3.39 and 4.19.
 
 e2e only, docs/benchmark.md. 80,000 small files at 0 and 80 ms per request; two-minute outage; suites three times in a row; write-once audit through bucket versioning if RustFS supports it, else its request log.
+
+From 3.27: at `s3`, and today at the only level there is, unpacking takes three commits per file, one after the other. By the [numbers measured at 100 ms](benchmark.md#files-made-with-durable-replies), one client makes about 2 files/s at 80 ms, so 80,000 files take about 11 hours, and the e2e job ends after 45 minutes. So at `s3` measure all 80,000 files with 64 unpackers at once, about 11 minutes at 80 ms (calculated), and one unpacker with 1,000 files, about 9 minutes. Write the level next to each number, since 5.22 compares with them. Each unpacker needs a part of the files and a user of its own, since a client sends the OPENs of one user one after the other.
+
+At 0 ms the time of RustFS for a PUT decides, which nobody has measured: 5 ms would be 40 minutes for all files with one client. Try 1,000 files first.
+
+Write down the number of live segments and of objects after the unpack too (`churnfs_volume_live_segments`, or the `segments:` line of fsck). Each change of a name now has its own commit and so its own small object, and nothing merges those before 5.5.
 
 *Local log*: the unpack runs at `local` with one client and with 64, at 0 and 80 ms, and at `s3` with 64. First measure the disk: median and p99 of `fdatasync` for 4 KiB, 64 KiB and 8 MiB in the VM of Colima, and write it beside every figure. Then the rows for one volume in [section 9](local-log-design.md#9-to-be-measured) of the log design, except the requests of a constant writer, which need V2.7. If one client misses 5 minutes for 40,000 files on a disk that syncs in 1 ms, find out which of the three waits per file is more than one sync.
 
@@ -501,6 +515,8 @@ Density (decision 17): there is one grace period per process today (`grace_until
 
 While a volume is in its grace period its state is incomplete: "no open and no lock" then only means that nobody has reclaimed yet. So it is neither closed nor given up in that time, and if it is moved or its node stops, the state says so and the next owner runs a full grace period. `hand_off` does not look at this today, and the successor skips the grace period; a lock is lost then.
 
+From 3.27: an OPEN whose commit fails for good is taken back (`take_opens_back`) by the thread that settles the reply. If a move exports the state just before that, the next owner has an open that no client knows, until the lease ends. Take it back before the export, or leave out opens whose reply still waits.
+
 *Local log*: a volume whose takeover may have lost changes (the section `loss` still says `open`, whoever wrote it) gives opens back in its grace period, but no locks: LOCK with reclaim gets `NFS4ERR_NO_GRACE`. A holder of a lock would otherwise go on with a file that went back in time. When a grace period is complete, one commit clears `open`, also if nothing else has changed. A release or a move after that moment clears it in its own commit. Test: two takeovers, the second inside the grace period of the first; the third owner still refuses the lock of the first. The verifier is new after each replay too: unsynced writes that are in the log are then sent again, which does no harm.
 
 ### 4.11 Kernel-client tests: locks, referrals, mkdir (M)
@@ -609,7 +625,7 @@ server/commit_loop.rs, object/{volume,gc,manifest,liveness}.rs. Before 4.13, sin
 Also per volume:
 
 - After a takeover a volume makes a commit after 30 s, although nobody changed it (`wants_commit`): 250,000 of them in half a minute. That commit has a purpose: only a merged table shows which segments are dead, and they are deleted two generations later. So make it if the waiting list frees at least one segment's worth of blocks, or if garbage lacks only generations. What is only bookkeeping (a smaller list, a search that was done) waits for the next change. Test: unlink a large file, crash, take over, no further change; the objects go.
-- It looks for orphans two or three times. With the commit that makes 14 to 25 requests for each volume, 3.5 to 6 million in half an hour. Look once per epoch, at a random time 30 to 90 minutes after its end, not before `settle_delay`. This goes by the entries in `old_epochs`, not by the last session: an entry stays until its search is done, whoever owns the volume meanwhile. A takeover adds no entry if the owner ended cleanly and left nothing uploaded and uncommitted; today it always adds one, and after 64 the oldest is dropped without a search. A broken session, or one whose object is gone, always adds one. A stop therefore counts copies of a compaction and failed uploads as unsaved data. A volume that closes before its search writes a due marker (V2.6).
+- It looks for orphans two or three times. Each time it lists the pages and, since 5.4, the packs of every old epoch. With the commit that makes 16 to 28 requests for each volume, 4 to 7 million in half an hour (calculated). One search must list both. Look once per epoch, at a random time 30 to 90 minutes after its end, not before `settle_delay`. This goes by the entries in `old_epochs`, not by the last session: an entry stays until its search is done, whoever owns the volume meanwhile. A takeover adds no entry if the owner ended cleanly and left nothing uploaded and uncommitted; today it always adds one, and after 64 the oldest is dropped without a search. A broken session, or one whose object is gone, always adds one. A stop therefore counts copies of a compaction and failed uploads as unsaved data. A volume that closes before its search writes a due marker (V2.6).
 
 Brings the density test (nfs/tests/density.rs): 10,000 open volumes in the PR checks, 250,000 nightly; threads, requests in 10 minutes at rest (simulated time if possible) and bytes per volume, compared with 100. A server holds one volume until 4.13, so the test fills the table through a hidden function (`insert_another` is for unit tests only today). Later items extend it.
 
@@ -629,7 +645,7 @@ server/{conn,admin}.rs, nfs/metrics.rs, object/liveness.rs, binary, docs/metrics
 
 - `conn.rs` starts a thread for each volume at a stop, and a refused thread is a panic. Commit only volumes with unsaved data, with a limited number at once. The 30 s limit stays; say in the log how many volumes were left.
 - Today one failed last commit keeps the session from saying `stopped`, so that all 250,000 volumes look like after a crash. Say `stopped` also then, once no volume is served and no commit is sent any more: nothing that was confirmed as durable is lost, and the conditional create of a takeover settles a manifest that arrives late. The session then also says `unclean`, and takers search for orphans as after a crash. Exit with an error all the same.
-- About 18 series per volume in `/metrics`: 370 MB. Keep sums and the busiest few volumes; details of one volume come from the admin port on request.
+- 21 series per volume in `/metrics`, two of them from 5.4 (`churnfs_volume_packs` and `churnfs_volume_dead_packs`): over 370 MB. Keep sums and the busiest few volumes; details of one volume come from the admin port on request.
 - A line in the log for each volume in an outage or a takeover: one line with a number and some examples.
 
 *Local log*: the second point holds at `s3` only. At `local` a volume with confirmed changes that are only in the log prevents `stopped`: the next owner would lose them, while this node may be back in seconds. Order and number at once are in [section 6](local-log-design.md#6-what-needs-the-bucket-before-it-is-answered) of the log design. If the session says `unclean` (3.36), because volumes were left so or because it was continued after a crash, takers skip numbers (3.33) for every volume of that session, with or without a mark. Metrics of the log are sums and the oldest age; the admin port names the volumes that are behind.
@@ -741,9 +757,19 @@ Tests: p75 with two volumes of different levels on one node; a change of the lev
 
 ### 5.1 Snapshots (1 of 3): decide by block number whether a block is pinned **F** (M)
 
+*Merged.*
+
 With one snapshot of 1 TiB, each freed block scans about 2 GB of memory.
 
 core/engine/{snapshots,files}.rs. Object volumes only: block numbers are never reused, so a live block below the newest snapshot's boundary is pinned. Creating a snapshot closes open segments and records the boundary. Leaves deletion as it is. Is V3.1 with V4.1, **F**. The snapshot record also stores the boundary, live counts, next inode number, usage and a closing mark, since a branch starts from them without a walk.
+
+As built: the rule and why it is right are in [architecture.md](architecture.md#snapshots-of-an-object-volume), the companion records in [storage-layout.md](storage-layout.md#companion-records). Manifests have version 2; volumes of version 1 are refused and not converted. Notes for what comes next:
+
+- `Fs::snapshot_info` returns all that a branch starts from. The closing mark is read everywhere, but only a test sets it (V4.6).
+- Each B-tree counts its nodes (`BTree::nodes`), so the manifest holds those of the live trees alone. How many nodes only snapshots have is still found by the walk at open, which 5.3 removes.
+- Deletion finds the blocks to free in `blocks_only_in` (engine/snapshots.rs); 5.2 replaces this function.
+- Two snapshots in one commit can leave a segment with one block between them, since the record of the first is written after its boundary.
+- Tests: core/engine/snapshot_model.rs compares random orders with whole copies and full reachability, and shows that it finds two wrong rules; object/tests/snapshot_boundary.rs does it with new owners, compaction and GC. Both also run nightly with new seeds; `CHURNFS_SNAPSHOT_SEED` repeats one.
 
 ### 5.2 Snapshots (2 of 3): dead lists and deletion **F** (M)
 
@@ -763,11 +789,17 @@ core/{store,btree}.rs, core/engine/mod.rs. No reference counts on object volumes
 
 ### 5.4 Packed segments (1 of 2): read path and small commits (M)
 
+*Merged.* What a pack is: [storage-layout.md](storage-layout.md#segments); how it is chosen and deleted: the text at the top of object/segment.rs and object/gc.rs.
+
 Each small commit leaves an object of its own today.
 
 object/{segment,volume,gc}.rs. Reads use range GET with the pack offset. All short segments of one commit go into one object. Deletion rule: a pack is retired only by the commit that brings its reference count (3.16) to zero, with that generation and time, and then follows the delay, minimum generations and reader pins. Dead-segment and compaction code never puts a pack key into a deletion intent. Until 5.5 the old compaction skips packed segments. fsck recomputes the counts. Tests: one of several packed segments dies; one is compacted; a reader pinned to an older generation still reads the pack; crash after a pack upload. A pack stays while one of its segments is live, so branches that read it are safe.
 
 From 3.16: a pack takes segments only until it is merged, so record it and all its segments in one commit. A copy that leaves out dead blocks must hold its own map of the blocks it has; the table has only their number.
+
+As built: only segments of at most 64 blocks (256 KiB) go into a pack, and only if one commit has two of them. A commit closes one segment, so today nearly every small commit still makes one object of its own; the gain comes with 5.6, when a commit has a metadata and a data segment. A commit with a snapshot can have two already, since a snapshot closes the open segment. A commit never adds to the pack of an earlier one, so the number of objects per commit stays. Merging them is 5.5. Until then a pack is never rewritten: up to 256 KiB less one block of each segment in it, and up to 1 MiB for the whole pack, can wait for one live block. So 5.5 has to be merged before 5.6, or with it.
+
+For tests: a fault, a delay or a count that is meant for segment data, whatever object has it, goes on `BucketOp::SegmentRead` or `SegmentCreate` of `FaultBucket`, not on keys with `/seg/`. `Fs::debug_close_segment` makes a commit with a pack.
 
 ### 5.5 Packed segments (2 of 2): compaction from the live map (M)
 
@@ -776,6 +808,8 @@ Compaction needs several GB of memory at 1 TiB today and never merges segments.
 object/{volume,gc}.rs. Take live blocks from merged table pages; the index names the sparsest ones. Merge short and sparse segments into packs of up to 8 MiB. Budget in bytes that follows the garbage rate. Replaces the override table. The present check by tree walk goes away, so these replace it: the double-release error of 3.16; the replaced object is kept for its full delay; and in tests, nightly runs and the soak, the live map is compared with full reachability, snapshots and deferred frees included, before each round. Test: 40,000 one-file commits end in under 1,000 objects.
 
 From 3.16: compaction keeps segment numbers, so a volume that is overwritten at random for long ends with several times as many entries as it has full segments: about 7 per 2 MiB of live data by calculation, if all blocks are equally likely.
+
+From 5.4: `compaction_candidates` leaves out segments in packs; the search still finds them, and goes on behind them. A segment that moves out of a pack takes one from its count, which `Change::Move` does already. The names of packs belong to one commit (`gen` is the generation that will name them, and a search for orphans relies on it), so a pack made by compaction needs a name of its own kind, as copies have, or the rule of the copies for orphans: retire, do not delete. Reads, deletion and fsck take packs of any size up to `u32` bytes per segment.
 
 From 3.17: the walk still runs for each round. A short segment, as each small commit makes one, keeps the `sparsest` value of its page low although nothing is gained by a copy, so each search reads that page again.
 
@@ -869,9 +903,19 @@ deploy/, pr.yml. Storage-ops 13. Publishing an image to a registry waits for the
 
 ### 5.17 Crash tests with several volumes in the cluster, in process (S)
 
+*Merged.*
+
 Failover must be tested before one node serves several volumes.
 
 nfs/tests/p71 helpers. Crash, controller crash, unreadable manifest, non-zero grace.
+
+As built: nfs/tests/p95_cluster_crashes.rs, on the helpers in tests/common/nodes.rs. A `Rig` is a cluster that runs by itself on a store in memory. `kill`, `cut`, `heal` and `start` act on a node, `spoiled` on objects, and `Line::hold` stops a node at the create of a manifest. `write_all` starts clients that write into every volume; `Ledger::check` ends the test and compares what was confirmed with what clients and the store have. New crash tests should use them:
+
+- 4.13 and 4.14: raise `RigOptions::volumes_per_node` and pass it on to the server in `Rig::start`. `owners`, `serving` and `until_taken` already work per volume, and `Rig::spares` means nodes without any volume. `Rig::in_grace` asks the whole process until 4.10. `assert_unhurt` takes a lost volume for a lost lease; 4.14 has to tell them apart.
+- 6.x: `Rig::connect` finds the owner as a client does. Locks and reclaims are in `grace_after_a_takeover`.
+- Wait with `Rig::until`, never for a fixed time. Prove that what the test is about happened, and with `Others::went_on` that the other volumes were served meanwhile.
+
+With `GcPolicy::eager`, which the rig uses, an owner reads its last manifest after every commit and gives the volume up if it is gone. By default it does so only after a commit that took over 5 minutes.
 
 *Local log*: this item is in work before the log exists, so its tests are tests of `s3`. Once 3.37 is merged they say so explicitly. Its helpers should take what "nothing lost" means as a parameter, and keep a history of states, since 3.39 compares with an earlier one.
 
@@ -911,7 +955,7 @@ e2e. Testing 5: kill, pause, cut from the store, kill the controller, with two o
 
 The draft measured only before most format changes. A bad page or record size found later would need a migration.
 
-object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28. A clean streaming check on aged volumes with snapshots. Decides whether 5.9 and 5.10 stay. A miss is fixed before 5.19. Also: creating a snapshot and a branch at two sizes, and opening a branch. And the density run of 4.17 with 50,000 open volumes on RustFS, so that a surprise comes before the freeze.
+object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28, at the same level and with the same number of clients; the one million files need many clients at once too. A clean streaming check on aged volumes with snapshots. Decides whether 5.9 and 5.10 stay. A miss is fixed before 5.19. Also: creating a snapshot and a branch at two sizes, and opening a branch. And the density run of 4.17 with 50,000 open volumes on RustFS, so that a surprise comes before the freeze.
 
 *Local log*: the unpack is compared at the level and with the number of clients of 3.28. The takeover of a filled volume runs at `local` under load and reports its loss.
 
@@ -1085,6 +1129,8 @@ Density (decisions 17 and 18): the survivor may already be near its limits for v
 Ends the grace period early for volumes nobody used, which matters when one node returns many volumes.
 
 New nfs/state/clients_log.rs, object/keys.rs. One small object per volume, many clients per PUT; a client's first open waits for its batch. Refuses reclaims from unlisted clients. A session says whether its process writes such records. If it does, and there is no record of any epoch, nobody held state, so that a volume without opens costs no request. For that, an owner that starts a grace period, or gets state by a move, writes a record with the clients it knows of and the mark "grace not over" or "state unknown" before it serves, and if there was no record, before its takeover manifest, with a conditional create (a record left by a node that lost the takeover only costs a full grace period), and replaces or deletes it when the grace period ends. A record with such a mark, or one of an epoch before the previous owner's, means a full grace period; clients that it names may reclaim, and nobody is refused if the state was unknown. An unreadable record, or a session that does not say it, means unknown: full grace period and no refusals. End early only if a record written under the previous owner's epoch is empty and has no mark, or if there is no record in the sense above. Test two crashes in a row, the second during the grace period. Test: upgrade from the frozen format with a client that holds a lock.
+
+From 3.27: a commit could also store the last reply of each client (4.0) or session slot (4.1) to a change that must not run twice. The next owner would then answer a repeated REMOVE or RENAME as the first one did, instead of `NOENT`. It belongs to the format, so decide before 5.19.
 
 *Local log*: this record is for other nodes, so a client's first open waits for the bucket at both levels. Count what that costs a sandbox: one wait for each volume and client, not for each file.
 

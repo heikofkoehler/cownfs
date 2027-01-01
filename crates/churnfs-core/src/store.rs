@@ -1141,7 +1141,7 @@ mod tests {
             let td = TestDevice::new(blocks);
             let arena = td.arena::<u64, u64>(2);
             let root = arena.alloc(Node::leaf()).unwrap();
-            let mut t = crate::btree::BTree::<u64, u64, _, 2>::open(arena, root, 0);
+            let mut t = crate::btree::BTree::<u64, u64, _, 2>::open(arena, root, 0).counted(1);
             let mut n = 0u64;
             let e = loop {
                 match t.insert(n, n * 10) {
@@ -1153,7 +1153,54 @@ mod tests {
             t.verify().unwrap();
             let want: Vec<_> = (0..n).map(|k| (k, k * 10)).collect();
             assert_eq!(t.to_sorted_vec().unwrap(), want, "{blocks} blocks");
+            assert_eq!(t.nodes(), Some(t.reachable_node_count() as u64));
         }
+    }
+
+    /// Changes that stop anywhere for lack of space: the tree still knows how
+    /// many nodes it has.
+    #[test]
+    fn no_space_leaves_the_right_node_count() {
+        let mut stopped = 0;
+        for seed in 0..40u64 {
+            let td = TestDevice::new(2000);
+            let arena = td.arena::<u64, u64>(2);
+            let root = arena.alloc(Node::leaf()).unwrap();
+            let mut t = BTree::<u64, u64, _, 2>::open(arena.clone(), root, 0).counted(1);
+            for k in 0..60 {
+                t.insert(k * (seed + 7) % 61, k).unwrap();
+            }
+            for k in 0..61 {
+                // All nodes are committed and shared now.
+                let _snapshot = t.snapshot();
+                arena.flush().unwrap();
+                for free in 0..40 {
+                    let taken: Vec<u64> = {
+                        let mut sh = td.shared.lock().unwrap();
+                        let n = sh.space.free_count().saturating_sub(free);
+                        (0..n).map(|_| sh.space.alloc().unwrap().unwrap()).collect()
+                    };
+                    let k = (k * 17 + seed) % 61;
+                    let r = match seed % 2 {
+                        0 => t.remove(&k),
+                        _ => t.insert(k + 100, k),
+                    };
+                    let mut sh = td.shared.lock().unwrap();
+                    let freed = std::mem::take(&mut sh.pending_free[0]);
+                    for b in taken.into_iter().chain(freed) {
+                        sh.space.release(b).unwrap();
+                    }
+                    drop(sh);
+                    assert_eq!(t.nodes(), Some(t.reachable_node_count() as u64));
+                    match r {
+                        Ok(_) => break,
+                        Err(StoreError::NoSpace) => stopped += 1,
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            }
+        }
+        assert!(stopped > 1000, "{stopped}");
     }
 
     /// A tree and what is in it.
@@ -1222,7 +1269,7 @@ mod tests {
         let td = TestDevice::new(4000);
         let a = td.arena::<u64, u64>(T);
         let root = a.alloc(Node::leaf()).unwrap();
-        let mut t = BTree::<u64, u64, _, T>::open(Arc::clone(&a), root, 0);
+        let mut t = BTree::<u64, u64, _, T>::open(Arc::clone(&a), root, 0).counted(1);
         let mut model = BTreeMap::new();
         // Changes, commits and snapshots in turns. What a commit frees is not
         // given back: this counts what is allocated.
@@ -1255,7 +1302,7 @@ mod tests {
                 _ => (from, from + rnd(n + 1)),
             };
             let height = check_versions::<T>(&a, &snaps, t.root_id(), &model);
-            let before = (t.root_id(), t.len());
+            let before = (t.root_id(), t.len(), t.nodes());
             // With 0, 1, 2, ... free blocks, until it works.
             for free in 0.. {
                 let (taken, changes) = {
@@ -1280,7 +1327,7 @@ mod tests {
                         sh.space.release(b).unwrap();
                     }
                     drop(sh);
-                    assert_eq!((t.root_id(), t.len()), before);
+                    assert_eq!((t.root_id(), t.len(), t.nodes()), before);
                     check_versions::<T>(&a, &snaps, t.root_id(), &model);
                     continue;
                 }
@@ -1293,6 +1340,7 @@ mod tests {
                 want.sort();
                 assert_eq!(got, want);
                 assert_eq!(t.len(), model.len());
+                assert_eq!(t.nodes(), Some(t.reachable_node_count() as u64));
                 break;
             }
             check_versions::<T>(&a, &snaps, t.root_id(), &model);

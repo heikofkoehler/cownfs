@@ -9,8 +9,7 @@ mod cold;
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::nfs4::{FATTR4_MODE, FATTR4_SIZE, NFS4_OK, OPEN4_CREATE, UNCHECKED4, UNSTABLE4};
-use churnfs_object::BucketOp;
-use cold::{Rig, LEN, SLOW, SOON, TIMEOUT};
+use cold::{Rig, LEN, SOON, TIMEOUT};
 use common::{av_u32, av_u64, establish_client, Ops};
 
 fn counter(r: &Rig, name: &str) -> u64 {
@@ -40,7 +39,7 @@ fn data(r: &Rig) -> Vec<u8> {
 fn a_cold_change_stops_nobody(what: &str, ops: impl FnOnce(&Rig) -> Ops, check: Check) {
     let r = Rig::new();
     let ops = ops(&r);
-    r.net.set_delay(BucketOp::Get, SLOW);
+    r.slow();
     let before = r.gets();
     let answer = r.start(ops);
     r.wait_for_get(before);

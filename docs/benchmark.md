@@ -1,8 +1,8 @@
 # Benchmarks and long runs
 
 What was measured, on which machine, and how to repeat it. Everything here is about
-**image files**; volumes in a bucket have not been measured yet (item 3.28 of the
-[plan](plan.md)). Numbers belong to the code of their date. Take them as orders of
+**image files**, except [one table](#files-made-with-durable-replies); volumes in a real
+bucket have not been measured yet (item 3.28 of the [plan](plan.md)). Numbers belong to the code of their date. Take them as orders of
 magnitude.
 
 ## How to run
@@ -67,10 +67,10 @@ the path) and on a btrfs virtual disk (realistic).
 - **tmpfs variance is high** (e.g. rand_write 28k–119k IOPS across
   runs): this VM's storage and scheduling are noisy. Treat all figures
   as order-of-magnitude, not datasheet values.
-- **The snapshot number holds only for a tiny volume.** It was measured with
-  five 4 KiB files. `snapshot_create` reads the whole extent tree and marks
-  every data block as pinned, so the time grows with the amount of data. It has
-  not been measured on a large volume.
+- **The snapshot number holds only for a tiny image.** It was measured with
+  five 4 KiB files. In an image file `snapshot_create` reads the whole extent tree
+  and marks every data block as pinned, so the time grows with the amount of data.
+  It has not been measured on a large image.
 - **NFS transport overhead is small** relative to commit cost: a clean
   COMMIT round trip is ~25µs on tmpfs; on disk the 24ms is the commit
   itself, not the wire.
@@ -122,6 +122,39 @@ reads):
 Each read still makes its own calls, and looks up the extents of what it reads ahead.
 Fewer calls would need a buffer in the engine that is emptied by writes; that is not
 planned.
+
+## Files made with durable replies
+
+The reply to a change of a name or an attribute waits for a commit
+([why](architecture.md#what-a-reply-stands-for)). Measured on 2027-01-01 on a Mac mini
+that was busy with other work, release build, NFS on loopback, 2 s per line:
+
+```
+CHURNFS_MEASURE_SECS=2 cargo test --release -p churnfs-nfs --test p96_durable_names measure -- --ignored --nocapture
+```
+
+*Make*: OPEN with CREATE and CLOSE. *Tar*: also 4 KiB of data with a COMMIT, and a
+SETATTR, so three commits for each file. The bucket is in memory and each request to it
+takes the time in the first column. *Off* is `--metadata-sync off`.
+
+| Store | Clients | Make: files/s (off) | Tar: files/s (off) | Make: commits/s | Make: requests/s |
+|---|---|---|---|---|---|
+| Image file | 1 | 52 (9,990) | 18 (48) | 52 | - |
+| | 64 | 1,995 (27,027) | 741 (2,095) | 31 | - |
+| | 1,000 | 9,415 (25,726) | 4,666 (6,922) | 17 | - |
+| Bucket, 0 ms | 1 | 535 (12,520) | 185 (466) | 535 | 1,079 |
+| | 64 | 5,297 (39,240) | 1,677 (5,159) | 83 | 166 |
+| | 1,000 | 14,662 (30,018) | 7,404 (8,236) | 37 | 98 |
+| Bucket, 20 ms | 1 | 19 (15,920) | 6.1 (18) | 19 | 39 |
+| | 64 | 968 (39,526) | 338 (933) | 15 | 30 |
+| | 1,000 | 5,761 (24,206) | 2,575 (5,792) | 8.7 | 23 |
+| Bucket, 100 ms | 1 | 4.7 (10,574) | 1.6 (4.7) | 4.7 | 9.4 |
+| | 64 | 282 (41,843) | 94 (279) | 4.4 | 8.8 |
+| | 1,000 | 2,534 (33,023) | 790 (1,860) | 4.0 | 8.8 |
+
+So 10,000 files that one client makes one after the other take about 190 s on this
+disk, and 19 s, 520 s and 2,130 s in a bucket with 0, 20 and 100 ms; 64 clients need 5 s,
+and 2 s, 10 s and 35 s.
 
 ## Long runs
 

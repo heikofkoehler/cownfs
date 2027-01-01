@@ -27,7 +27,7 @@ To solve these challenges, `churnfs` uses a **three-tier space reclamation syste
                                     v
 +-------------------------------------------------------------------------+
 | Tier 2: Snapshot Pinning and B-Tree Refcounting                         |
-| (Retain blocks in snapshot_pinned / Node::refcount; reclaim on delete)  |
+| (Retain blocks by Pinned / Node::refcount; reclaim on delete)           |
 +-------------------------------------------------------------------------+
                                     |
                                     v
@@ -165,28 +165,20 @@ The count is also written to disk, but a committed block is never written again,
   ```
   Only nodes with `refcount == 0` are appended to `pending_free[0]`. Nodes still shared with the live filesystem or other snapshots remain allocated.
 
-### 3.2 File Data Blocks: the `snapshot_pinned` List
+### 3.2 File Data Blocks: `Pinned`
 
-Because file data extents do not store per-block reference counts on disk, the engine keeps a sorted list in memory, `snapshot_pinned: Option<Vec<u64>>`, with every data block that any snapshot refers to:
+File data extents do not store per-block reference counts on disk. Which data blocks the snapshots need is kept in memory, as `Pinned` in `crates/churnfs-core/src/engine/snapshots.rs`. In an **object volume** it is a single number, the [boundary of the newest snapshot](architecture.md#snapshots-of-an-object-volume). In an **image** it is a sorted list of every data block that any snapshot refers to:
 
-1. **Building the list**: opening an image does not build it. The first operation that needs it (freeing a data block, creating a snapshot) calls `rebuild_pinned()`, which reads the extent trees of all snapshots.
-2. **Snapshot creation**: `snapshot_create` reads the whole live extent tree and adds every data block. That is why it takes longer the more data the volume holds.
-3. **Write protection**: when `free_block(blk)` is called during an overwrite or truncation, a block in the list is **not** queued. Its bitmap bit remains `1`.
-4. **Reclamation on snapshot delete**: `snapshot_delete(snap_id)`
-   - collects the data blocks of the snapshot into `deleted_blocks`,
-   - removes the snapshot record and releases its tree nodes,
-   - calls `rebuild_pinned()` for the *remaining* snapshots,
-   - and queues the blocks that neither a remaining snapshot nor the live extent tree refers to (`reclaim_pinned()`):
-     ```rust
-     // crates/churnfs-core/src/engine/snapshots.rs
-     for blk in deleted_blocks {
-         if pinned.binary_search(&blk).is_err() && !live.contains(&blk) {
-             self.changes += 1;
-             self.shared.lock().unwrap().pending_free[0].push(blk);
-         }
-     }
-     ```
-   - Like all freed blocks they can be used again after two commits.
+1. **Building the list**: opening an image does not build it. The first operation that needs it (freeing a data block, creating a snapshot) calls `ensure_pinned()`, which reads the extent trees of all snapshots.
+2. **Snapshot creation**: `snapshot_create` reads the whole live extent tree and adds every data block. That is why it takes longer the more data the image holds.
+
+With both:
+
+- **Write protection**: when `free_block(blk)` is called during an overwrite or truncation, a pinned block is **not** queued. Its bitmap bit remains `1`.
+- **Reclamation on snapshot delete**: `snapshot_delete(snap_id)`
+  - first reads the extent trees: `blocks_only_in()` returns the data blocks that neither a remaining snapshot nor the live tree refers to,
+  - then removes the snapshot record, releases its tree nodes,
+  - and queues these blocks in `pending_free[0]`. Like all freed blocks they can be used again after two commits.
 
 ---
 
@@ -247,7 +239,7 @@ pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
     }
 
     // 2. Mark snapshot metadata trees and snapshot data blocks
-    for (snap_id, _) in self.snapshot_list()? {
+    for (snap_id, _) in snap_records(&self.snaps)? {
         let (inodes, dirs, extents) = self.snap_trees(snap_id)?;
         for ids in [inodes.verify()?, dirs.verify()?, extents.verify()?] {
             reachable.extend(ids.iter().map(|id| id.idx));
@@ -294,7 +286,7 @@ pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
 | **No Overwrite of Committed Data** | Writes go to fresh blocks. Only blocks allocated since the last commit are written again in place. |
 | **No Premature Reallocation** | Freed blocks wait in `pending_free` for two commits, until no superblock slot refers to them. |
 | **Atomic Bitmap Updates** | Each superblock slot has its own bitmap area, so the active generation always has its matching bitmap. |
-| **Snapshot Independence** | Overwriting a file in the live filesystem keeps the data blocks listed in `snapshot_pinned`. |
+| **Snapshot Independence** | Overwriting a file in the live filesystem keeps the data blocks that `Pinned` says a snapshot needs. |
 | **Safe Snapshot Pruning** | Deleting a snapshot only frees blocks that have reference count 0 and are absent from all other snapshots and the live tree. |
 | **Leak Repair** | `churnfs-fsck --reclaim` corrects the bitmap from ground truth (reachability of all live and snapshot trees). |
 
@@ -368,6 +360,10 @@ and why nothing can need what they delete, are in the module text of
   blocks that its object holds are in use and at least 64 blocks are saved, up to 8
   segments in a round and one round at a time. If the blocks found in the trees are not
   exactly those that the segment table has as live, the segment is left alone.
+- A [pack](storage-layout.md#segments) is deleted by the same rule as a segment, once all
+  its segments are dead. Until then the whole object stays, and segments in packs are
+  not compacted before [item 5.5](plan-items.md#55-packed-segments-2-of-2-compaction-from-the-live-map-m).
+  So one block in use can keep a pack of up to 1 MiB.
 - If a commit frees a block that is free already, the table contradicts the volume,
   and it could not say any more what may be deleted. So no commit goes through from then
   on and nothing more is deleted. Reads go on.
@@ -378,8 +374,8 @@ and why nothing can need what they delete, are in the module text of
   that cannot be read protects everything, so that a damaged pin never costs data.
 - What a crashed owner uploaded without a commit is searched for twice, one
   and 30 minutes after its ownership ended, in the part of each older epoch
-  that its commits did not reach. Whoever owns the volume then does it. Segments and
-  pages of the table are deleted then; compacted copies are listed as replaced
+  that its commits did not reach. Whoever owns the volume then does it. Segments, packs
+  and pages of the table are deleted then; compacted copies are listed as replaced
   objects, since a reader may still need one. The
   manifest lists at most 64 older epochs; the rest is left to `churnfs-fsck`.
 - A volume without work sends no requests for housekeeping, however large it is. It
@@ -390,10 +386,11 @@ and why nothing can need what they delete, are in the module text of
 - With `CHURNFS_TRACE_DELETES=1` the server logs every object it deletes.
 
 `churnfs-fsck s3://...` compares the live blocks in the table with all trees, block by
-block, and counts the objects that the newest manifest and its table do not
-name, `--orphans` prints them (on a volume in use they may be new uploads), and
-`--delete-orphans` deletes those that an earlier owner left. It lists all
-objects twice, `--delay-secs` apart (default 60), and may run on a volume in use.
+block, and what the table says of each pack with its segments. It counts the objects
+that the newest manifest and its table do not name, `--orphans` prints them (on a volume
+in use they may be new uploads), and `--delete-orphans` deletes those that an earlier
+owner left. It lists all objects twice, `--delay-secs` apart (default 60), and may run on
+a volume in use.
 A check sets no pin. If the owner deletes what it still reads, it starts over with the
 newest generation, up to three times. If that was not enough, it says `NOT CHECKED`
 and exits with status 3, which says nothing about damage; status 1 means damage, or

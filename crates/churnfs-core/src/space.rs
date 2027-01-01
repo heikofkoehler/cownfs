@@ -350,10 +350,16 @@ impl BumpSpace {
     /// Close the current segment: the next allocation starts at the
     /// next segment boundary. Returns that boundary. Called when a
     /// transaction group closes, so the segments it wrote can be sealed
-    /// and uploaded while the next group allocates in fresh ones.
+    /// and uploaded while the next group allocates in fresh ones, and when a
+    /// snapshot is made. A commit that is staged already does not change.
     pub fn seal(&mut self) -> u64 {
-        self.next_block = self.next_block.div_ceil(self.segment_blocks) * self.segment_blocks;
+        self.next_block = self.boundary();
         self.next_block
+    }
+
+    /// What [`Self::seal`] would return.
+    pub fn boundary(&self) -> u64 {
+        self.next_block.next_multiple_of(self.segment_blocks)
     }
 
     pub fn next_block(&self) -> u64 {

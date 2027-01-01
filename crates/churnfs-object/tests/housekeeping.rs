@@ -391,6 +391,7 @@ fn abandoned_uploads_are_deleted_on_each_store() {
             let dirs = [
                 keys.seg_dir(epoch),
                 keys.page_dir(epoch),
+                keys.pack_dir(epoch),
                 keys.copy_dir(epoch),
             ];
             assert_eq!(calls, dirs.map(|d| (BucketOp::List, d)));
@@ -414,20 +415,22 @@ fn abandoned_uploads_are_deleted_on_each_store() {
 
             // Uploads that were still under way.
             let first_free = last.next_block.div_ceil(last.segment_blocks as u64);
+            let next = ObjectName {
+                epoch: last.epoch as u32,
+                gen: last.generation + 1,
+                n: 99,
+            };
             let late = [
                 keys.segment(last.epoch, first_free + 5),
                 keys.copy(last.epoch, last.generation, 1, 99),
-                keys.page(&ObjectName {
-                    epoch: last.epoch as u32,
-                    gen: last.generation + 1,
-                    n: 99,
-                }),
+                keys.page(&next),
+                keys.pack(&next),
             ];
             for k in &late {
                 store.put_create(k, vec![7; 100]).unwrap();
             }
             sink.set_gc_policy(policy(Duration::ZERO, Duration::ZERO));
-            assert_eq!(sink.sweep_orphans().unwrap(), 3);
+            assert_eq!(sink.sweep_orphans().unwrap(), 4);
             assert_eq!(sink.last_manifest().old_epochs.len(), 1);
             fs.commit().unwrap();
             assert_eq!(sink.last_manifest().old_epochs, []);
@@ -615,6 +618,7 @@ fn a_failed_search_is_repeated() {
         (BucketOp::List, "/seg/"),
         (BucketOp::DeleteMany, "/seg/"),
         (BucketOp::List, "/page/"),
+        (BucketOp::List, "/pack/"),
         (BucketOp::List, "/copy/"),
     ] {
         net.fail_nth(op, part, 1, Fault::Before);
@@ -1334,9 +1338,14 @@ fn nothing_needed_is_ever_deleted() {
                     };
                     let file = model.entry(name).or_default();
                     let at = rng.below(file.len() as u64 + 1) as usize;
-                    let len = (1 + rng.below(120) as usize).min(400 - at);
+                    // Short ones with a segment for each make packs.
+                    let most = [20, 20, 120][rng.below(3) as usize];
+                    let len = (1 + rng.below(most) as usize).min(400 - at);
                     let new = data(len, step);
                     fs.write(ino, (at * BLOCK) as u64, &new).unwrap();
+                    if most == 20 {
+                        fs.debug_close_segment();
+                    }
                     file.resize(file.len().max(at + len), (0, 0));
                     for (i, b) in file[at..at + len].iter_mut().enumerate() {
                         *b = (step, i);
@@ -1389,12 +1398,13 @@ fn nothing_needed_is_ever_deleted() {
                     let (op, part) = [
                         (BucketOp::PutCreate, "/manifest/"),
                         (BucketOp::PutCreate, "/seg/"),
+                        (BucketOp::PutCreate, "/pack/"),
                         (BucketOp::PutCreate, "/copy/"),
                         (BucketOp::PutCreate, "/page/"),
                         (BucketOp::Delete, ""),
                         (BucketOp::DeleteMany, ""),
                         (BucketOp::List, ""),
-                    ][rng.below(7) as usize];
+                    ][rng.below(8) as usize];
                     let fault = [Fault::Before, Fault::After][rng.below(2) as usize];
                     net.fail_nth(op, part, 1 + rng.below(3) as usize, fault);
                     if part == "/manifest/" {
@@ -1437,12 +1447,14 @@ fn nothing_needed_is_ever_deleted() {
         fs.check().unwrap();
         let a = audit_segments(&store, &log_of(&store, "r").0, &m).unwrap();
         assert_eq!((a.missing, a.unreferenced), (vec![], vec![]), "seed {seed}");
+        assert_eq!(a.wrong_packs, [""; 0], "seed {seed}");
+        let packs = watch.count(BucketOp::PutCreate, "/pack/");
         // Also those of the passes in the background, which may come first.
         let compacted = watch.count(BucketOp::PutCreate, "/copy/");
         println!(
-            "seed {seed}: {owners} takeovers, {compacted} copies, {swept} swept, \
-             {failed} failed commits, {read} pins"
+            "seed {seed}: {owners} takeovers, {packs} packs, {compacted} copies, {swept} \
+             swept, {failed} failed commits, {read} pins"
         );
-        assert!(owners > 5 && compacted > 5 && failed > 5 && read > 5);
+        assert!(owners > 5 && packs > 20 && compacted > 5 && failed > 5 && read > 5);
     }
 }

@@ -216,6 +216,8 @@ grace() {
 
 # Records: rec-<n> holds "<tag> <n> <random>"; the ledger line is
 # "<n> <sha256 of the content>", written only after fsync succeeded.
+# "<n> renamed" and "<n> deleted" are changes of names that returned without
+# an error: old-<n> became new-<n>, and gone-<n> went. Nothing is fsynced there.
 ledger() {
   local tag=$1 secs=$2 D="$BASE/ledger/$1" L="/ledger/$1" n=0 fails=0
   mkdir -p "$D" || { log "mkdir failed"; exit 1; }
@@ -227,12 +229,16 @@ ledger() {
     if timeout -k 2 15 dd of="$D/rec-$n" conv=fsync status=none <<<"$body" 2>/dev/null; then
       echo "$n $(sha256sum <<<"$body" | cut -d' ' -f1)" >> "$L"
       fails=0
+      timeout -k 2 15 bash -c 'touch "$1/old-$2" && mv "$1/old-$2" "$1/new-$2"' - "$D" "$n" 2>/dev/null \
+        && echo "$n renamed" >> "$L"
+      timeout -k 2 15 bash -c 'touch "$1/gone-$2" && rm "$1/gone-$2"' - "$D" "$n" 2>/dev/null \
+        && echo "$n deleted" >> "$L"
     else
       fails=$((fails + 1))
       (( fails >= 3 )) && break   # the server is gone
     fi
   done
-  log "ledger $tag: $(wc -l < "$L") records acknowledged of $n attempted"
+  log "ledger $tag: $(wc -l < "$L") changes acknowledged, $n rounds"
   umount -l "$MNT" 2>/dev/null || true
   [[ -s "$L" ]]; exit $?
 }
@@ -242,9 +248,13 @@ ledger_verify() {
   [[ -s "$L" ]] || { fail "ledger $tag is empty"; finish; }
   while read -r i sum; do
     n=$((n + 1))
-    [[ "$(sha256sum < "$D/rec-$i" 2>/dev/null | cut -d' ' -f1)" == "$sum" ]] || { bad=$((bad + 1)); log "record $i lost"; }
+    case "$sum" in
+      renamed) [[ -e "$D/new-$i" && ! -e "$D/old-$i" ]] ;;
+      deleted) [[ -d "$D" && ! -e "$D/gone-$i" ]] ;;
+      *) [[ "$(sha256sum < "$D/rec-$i" 2>/dev/null | cut -d' ' -f1)" == "$sum" ]] ;;
+    esac || { bad=$((bad + 1)); log "record $i lost: $sum"; }
   done < "$L"
-  check "all $n acknowledged records of ledger $tag present ($bad lost)" test "$bad" -eq 0
+  check "all $n acknowledged changes of ledger $tag present ($bad lost)" test "$bad" -eq 0
 }
 
 # The namespace root lists exactly the given junctions, and each is the

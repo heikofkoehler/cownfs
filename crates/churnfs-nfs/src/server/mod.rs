@@ -220,6 +220,8 @@ pub struct Shared {
     settler: Arc<waiting::Settler>,
     /// txg sync interval in milliseconds (atomic so the sync thread sees updates).
     txg_interval_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// See [`Shared::set_metadata_sync`].
+    metadata_sync: Arc<std::sync::atomic::AtomicBool>,
     /// Object volumes: `POST /handoff?to=<node>` on the metrics port
     /// starts a planned move (plan step 3b). Returns a message or an
     /// error. None: the endpoint answers 404.
@@ -306,6 +308,7 @@ impl Shared {
             slots: Arc::default(),
             on_half_applied: Arc::default(),
             txg_interval_ms: Arc::new(std::sync::atomic::AtomicU64::new(100)),
+            metadata_sync: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             state: Arc::new(StateManager::new()),
             sessions: Arc::new(Mutex::new(crate::sessions::SessionTable::new())),
             layouts: Arc::new(Mutex::new(crate::layouts::LayoutTable::new())),
@@ -411,6 +414,14 @@ impl Shared {
     pub fn set_txg_interval_ms(&self, ms: u64) {
         self.txg_interval_ms
             .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the reply to a change of names or attributes waits until the
+    /// change is durable. It does unless this turns it off: then a crash takes
+    /// back what was confirmed since the last commit.
+    pub fn set_metadata_sync(&self, on: bool) {
+        self.metadata_sync
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Set the server id in the stateids this server issues

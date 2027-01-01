@@ -6,8 +6,9 @@ use std::time::Instant;
 use churnfs_core::engine::ROOT_INO;
 use churnfs_core::health::patiently;
 
+use super::commit_loop::changes_names;
 use super::conn::only_reads;
-use super::waiting::{Unsettled, Verdict};
+use super::waiting::{Ticket, Unsettled, Verdict};
 use super::{fs_to_nfs, lock_recover, Fh, Session};
 use crate::nfs4::{
     Compound, FileHandle, Op, OpResult, SnapFileHandle, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT,
@@ -85,7 +86,9 @@ impl Session {
     ///
     /// Operations that only read go on while an earlier one waits for its
     /// commit. One that changes something does not begin before that, so that
-    /// it does not run if the earlier one fails.
+    /// it does not run if the earlier one fails. Changes of names and
+    /// attributes that follow each other in one volume wait together: if their
+    /// commit fails, the results end with the first of them.
     fn run_each(&mut self, ops: &[Op], out: &mut Vec<OpResult>) {
         self.changed = false;
         self.settled = false;
@@ -94,7 +97,8 @@ impl Session {
         let (mut done, mut locks) = (false, false);
         for op in ops {
             let reads = only_reads(op);
-            if let Some(t) = self.pending.as_ref().filter(|_| !reads) {
+            let joins = self.joins(op);
+            if let Some(t) = self.pending.as_ref().filter(|_| !reads && !joins) {
                 let (opnum, at, only, start) = (t.opnum, t.at, t.only, t.start);
                 self.kept_out = false;
                 let synced = self.settle();
@@ -111,6 +115,9 @@ impl Session {
                     break;
                 }
             }
+            // The changes before this one that it joins. Until the two are put
+            // together, exactly one of `before` and `pending` has each.
+            let before = self.pending.take_if(|_| joins);
             let start = Instant::now();
             self.kept_out = false;
             let res = if self.changed || !reads {
@@ -124,13 +131,25 @@ impl Session {
             let failed = res.status != NFS4_OK;
             match &mut self.pending {
                 // This operation ends with its ticket.
-                Some(t) if !reads => {
+                Some(t) if !reads && before.is_none() => {
                     (t.opnum, t.at, t.start) = (res.opnum, out.len(), start);
                 }
                 _ => {
                     let metrics = &self.shared.metrics;
                     metrics.record(res.opnum, start.elapsed(), failed);
                 }
+            }
+            if let Some(mut before) = before {
+                match self.pending.take() {
+                    Some(t) if Arc::ptr_eq(&t.coord, &before.coord) => before.join(t),
+                    // The filesystem was replaced, so that no ticket stands
+                    // for both. No reply: the client asks again.
+                    Some(_) => self.close = true,
+                    // It failed, or has nothing to wait for. What came before
+                    // it still waits.
+                    None => {}
+                }
+                self.pending = Some(before);
             }
             if !self.changed && res.status == NFS4ERR_DELAY && (reads || self.kept_out) {
                 self.refused = true;
@@ -145,6 +164,13 @@ impl Session {
             locks |= changes_locks(op);
         }
         self.check_owner(done, locks, out);
+    }
+
+    /// Does `op` go on without waiting for the changes before it, so that they
+    /// share a commit?
+    fn joins(&self, op: &Op) -> bool {
+        let here = |t: &Ticket| self.slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &t.slot));
+        changes_names(op) && self.pending.as_ref().is_some_and(|t| t.names && here(t))
     }
 
     /// The gate was open when the compound began. It may have closed since,
@@ -176,7 +202,10 @@ impl Session {
         match verdict {
             Verdict::Send(None) => {}
             Verdict::Send(Some(status)) => what.cut(status, out),
-            Verdict::Delay => self.refused = true,
+            Verdict::Delay => {
+                what.refuse();
+                self.refused = true;
+            }
             _ => self.close = true,
         }
     }

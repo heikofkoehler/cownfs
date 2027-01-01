@@ -21,6 +21,7 @@ use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4::{FATTR4_MODE, FATTR4_SIZE, NFS4ERR_DELAY, UNSTABLE4};
 use churnfs_nfs::server::{Shared, PARKED};
+use churnfs_nfs::snapshot_sched::SnapshotPolicy;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, CreateError, GcPolicy,
@@ -256,6 +257,8 @@ fn exists(fs: &Fs, name: &str) -> bool {
 /// While the upload stands still, every kind of request is answered.
 fn requests_go_on(part: &'static str) {
     let r = Rig::new(2);
+    // So that one client can go on with its next change.
+    r.srv.shared.set_metadata_sync(false);
     let (a, b) = (r.inos[0], r.inos[1]);
     r.staged(part, |fs| {
         fs.write(a, 0, b"staged").unwrap();
@@ -288,11 +291,53 @@ fn requests_go_on_while_the_manifest_is_created() {
     requests_go_on(MANIFEST);
 }
 
+/// A snapshot of the scheduler is stored by a commit like any other: while
+/// that stands still, clients are answered, and the scheduler is not.
+#[test]
+fn requests_go_on_while_a_scheduled_snapshot_is_committed() {
+    let r = Rig::new(2);
+    let (a, b) = (r.inos[0], r.inos[1]);
+    let slot = r.srv.shared.slot();
+    slot.fs.write().unwrap().write(a, 0, b"old").unwrap();
+    let mut c = r.client();
+    assert_eq!(commit_status(&mut c, &r.srv.uuid, a), 0);
+
+    r.store.close(MANIFEST);
+    let pass = start(move || {
+        let policy = SnapshotPolicy::parse("hourly:3").unwrap();
+        policy.run_on(&slot, std::time::SystemTime::now())
+    });
+    r.store.wait_for_upload();
+    let (addr, uuid) = (r.srv.addr, r.srv.uuid);
+    let answers = start(move || {
+        let mut c = NfsClient::connect(&addr);
+        assert_eq!(write_status(&mut c, &uuid, a, b"new"), 0);
+        assert_eq!(write_status(&mut c, &uuid, b, b"more"), 0);
+        c.getattr(&uuid, b, &[FATTR4_SIZE]).unwrap();
+        c.read_all(&uuid, a, 3)
+    });
+    let got = answers.recv_timeout(TIMEOUT);
+    let early = pass.recv_timeout(Duration::from_millis(100));
+    // Before the checks: a server that hangs could not be shut down.
+    r.store.open();
+    assert_eq!(got.expect("requests waited for the commit"), b"new");
+    assert!(early.is_err(), "done before the commit: {early:?}");
+    let events = pass.recv_timeout(TIMEOUT).expect("the pass ends").unwrap();
+    assert_eq!(events.len(), 1);
+    // It is stored, and without what came later.
+    let fs = r.stored(None);
+    let (id, _) = fs.snapshot_list().unwrap()[0];
+    assert_eq!(fs.snapshot_read(id, a, 0, 9).unwrap(), b"old");
+    assert_eq!(fs.snapshot_read(id, b, 0, 9).unwrap(), b"");
+}
+
 /// While the upload stands still, what clients change in the trees is limited
 /// like written data. A refused request has not run, and goes through later.
 #[test]
 fn metadata_changes_are_limited_during_an_upload() {
     let r = Rig::new(2);
+    // So that one client can go on with its next change.
+    r.srv.shared.set_metadata_sync(false);
     let (a, uuid) = (r.inos[0], r.srv.uuid);
     r.staged(SEGMENT, |fs| {
         fs.write(a, 0, b"staged").unwrap();
@@ -427,6 +472,8 @@ fn commit_during_an_upload_waits_for_the_next_commit() {
 fn changes_stay_out(part: &'static str) {
     const LEN: usize = 5 * 4096;
     let r = Rig::new(3);
+    // So that one client can go on with its next change.
+    r.srv.shared.set_metadata_sync(false);
     let (a, b, c) = (r.inos[0], r.inos[1], r.inos[2]);
     let gen = r.staged(part, |fs| {
         for ino in [a, b, c] {

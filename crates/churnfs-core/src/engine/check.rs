@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use super::snapshots::{snap_records, Pinned};
 use super::{
     DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree, SnapTree, FTYPE_DIR,
     KNOWN_INODE_FLAGS, ROOT_INO,
@@ -98,7 +99,7 @@ impl Fs {
             set.insert(id.idx);
         }
         // Snapshot-pinned trees and their data blocks.
-        for (_sid, rec) in sv.to_sorted_vec()? {
+        for (_sid, rec) in snap_records(&sv)? {
             let pinned = [
                 (rec.roots[0], rec.root_gens[0], 0u8),
                 (rec.roots[1], rec.root_gens[1], 1u8),
@@ -322,25 +323,54 @@ impl Fs {
     pub fn check(&self) -> Result<CheckReport, FsError> {
         use std::collections::HashSet;
 
+        let volume = self.volume_kind();
         let mut reachable: HashSet<u64> = HashSet::new();
-        for ids in [
-            self.inodes.verify()?,
-            self.dirs.verify()?,
-            self.extents.verify()?,
-            self.snaps.verify()?,
+        for (name, nodes, ids) in [
+            ("inodes", self.inodes.nodes(), self.inodes.verify()?),
+            ("names", self.dirs.nodes(), self.dirs.verify()?),
+            ("extents", self.extents.nodes(), self.extents.verify()?),
+            ("snapshots", self.snaps.nodes(), self.snaps.verify()?),
         ] {
+            if volume && nodes != Some(ids.len() as u64) {
+                let what = format!("the tree of {name} has {} nodes, not {nodes:?}", ids.len());
+                return Err(FsError::Invalid(what));
+            }
             reachable.extend(ids.iter().map(|id| id.idx));
         }
         // Snapshot trees: each snapshot's roots must verify, and their
         // blocks join the reachable set.
         let mut snap_data: Vec<u64> = Vec::new();
         let mut foreign_inodes = Default::default();
-        for (snap_id, _) in self.snapshot_list()? {
+        // Of an object volume: the boundary of the last snapshot, where its
+        // blocks begin in `snap_data`, and all records.
+        let (mut boundary, mut newest, mut records) = (0, 0, 0);
+        for (snap_id, _) in snap_records(&self.snaps)? {
             let (inodes, dirs, extents) = self.snap_trees(snap_id)?;
-            for ids in [inodes.verify()?, dirs.verify()?, extents.verify()?] {
-                reachable.extend(ids.iter().map(|id| id.idx));
-            }
+            let nodes = [inodes.verify()?, dirs.verify()?, extents.verify()?];
+            reachable.extend(nodes.iter().flatten().map(|id| id.idx));
             let extents = extents.to_sorted_vec()?;
+            if volume {
+                let info = self.snapshot_info(snap_id)?;
+                let bad =
+                    |what: String| Err(FsError::Invalid(format!("snapshot {snap_id}: {what}")));
+                let found = [0, 1, 2].map(|i| nodes[i].len() as u64);
+                if info.nodes != found || info.data_blocks != extents.len() as u64 {
+                    let found = format!("{found:?} nodes and {} blocks", extents.len());
+                    return bad(format!("it has {found}, and its record says {info:?}"));
+                }
+                if info.boundary < boundary {
+                    let what = format!("its boundary {} is below {boundary}", info.boundary);
+                    return bad(format!("{what} of the one before"));
+                }
+                boundary = info.boundary;
+                let used = nodes.iter().flatten().map(|id| id.idx);
+                let used = used.chain(extents.iter().map(|(_, ext)| ext.blk));
+                if let Some(b) = used.max().filter(|b| *b >= boundary) {
+                    return bad(format!("block {b} is not below its boundary {boundary}"));
+                }
+                newest = snap_data.len();
+                records += 2 + info.usage.len().div_ceil(10);
+            }
             self.check_inodes(&inodes, &dirs, &extents, Some(snap_id), &mut foreign_inodes)?;
             for (_, ext) in extents {
                 // Shared with the live tree or other snapshots is normal.
@@ -348,6 +378,17 @@ impl Fs {
                     snap_data.push(b);
                 }
             }
+        }
+        if volume && self.snaps.len() != records {
+            let what = format!("{} records, and {records} belong to one", self.snaps.len());
+            return Err(FsError::Invalid(format!(
+                "the tree of snapshots has {what}"
+            )));
+        }
+        if volume && !matches!(self.pinned, Pinned::Below(b) if b == boundary) {
+            return Err(FsError::Invalid(
+                "not the boundary of the newest snapshot".into(),
+            ));
         }
         let meta_blocks = reachable.len() as u64;
 
@@ -368,6 +409,22 @@ impl Fs {
                 data_blocks += 1;
             }
         }
+        // The rule that decides what is pinned (see `Pinned::Below`).
+        if volume {
+            let held: HashSet<u64> = snap_data[newest..].iter().copied().collect();
+            let live = self
+                .extents
+                .to_sorted_vec()?
+                .into_iter()
+                .map(|(_, ext)| ext.blk);
+            let wrong = |b: &u64| *b < boundary && !held.contains(b);
+            if let Some(b) = live.into_iter().find(wrong) {
+                return Err(FsError::Invalid(format!(
+                    "block {b} is below the newest snapshot's boundary {boundary}, \
+                     and it is not in the snapshot"
+                )));
+            }
+        }
         // Snapshot data blocks join the reachable set after the live
         // duplicate check (sharing with live is expected under CoW).
         for b in snap_data {
@@ -381,7 +438,7 @@ impl Fs {
             foreign_inodes,
         };
         // Object volume: compare the live blocks that it has recorded instead.
-        if self.volume_kind() {
+        if volume {
             return self.check_volume_space(&reachable, report);
         }
 
@@ -450,7 +507,7 @@ impl Fs {
         ] {
             reachable.extend(ids.iter().map(|id| id.idx));
         }
-        for (snap_id, _) in self.snapshot_list()? {
+        for (snap_id, _) in snap_records(&self.snaps)? {
             let (inodes, dirs, extents) = self.snap_trees(snap_id)?;
             for ids in [inodes.verify()?, dirs.verify()?, extents.verify()?] {
                 reachable.extend(ids.iter().map(|id| id.idx));
