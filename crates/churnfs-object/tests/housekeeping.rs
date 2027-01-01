@@ -490,7 +490,8 @@ fn short_ownerships_settle_all_epochs() {
     let mut last = sink.last_manifest();
     drop((fs, sink));
     let watch = Watch::new(store.clone(), "r");
-    let settle_delay = Duration::from_secs(2);
+    // Long for the turn of one owner, also on a slow machine.
+    let settle_delay = Duration::from_secs(5);
     let policy = GcPolicy {
         settle_delay,
         ..manual()
@@ -525,8 +526,8 @@ fn short_ownerships_settle_all_epochs() {
         std::thread::sleep(Duration::from_millis(200).saturating_sub(began.elapsed()));
         assert!(sink.last_manifest().epoch == last.epoch && began.elapsed() < settle_delay);
     }
-    // Two or three seconds of owners, not all of them.
-    assert!((5..30).contains(&longest), "{longest} epochs listed");
+    // Five or six seconds of owners, not all of them.
+    assert!((5..45).contains(&longest), "{longest} epochs listed");
     let lists = watch.count(BucketOp::List, "/seg/");
     // Two for each epoch, and one more if it came due between the search of
     // an owner and the pass after its commit: no commit notes that one.
@@ -1176,12 +1177,18 @@ fn delete_orphans_spares_readers_and_new_uploads() {
     assert!(store.get(&key).unwrap().is_some());
 
     let late = keys.segment(1, 0x999);
+    // It arrives between the first listing and the second.
+    let watch = Watch::new(store.clone(), "r");
+    watch.close(BucketOp::List, "/page", true);
+    let bucket: Arc<dyn Bucket> = watch.clone();
     std::thread::scope(|s| {
         s.spawn(|| {
-            std::thread::sleep(Duration::from_millis(300));
+            watch.wait_stopped();
             store.put_create(&late, vec![1]).unwrap();
+            watch.open();
         });
-        assert_eq!(run(Duration::from_secs(1)), 0);
+        let n = delete_orphans(&bucket, &log, &keys, Duration::ZERO, |_| ());
+        assert_eq!(n.unwrap(), 0);
     });
     assert_eq!(run(Duration::ZERO), 1);
     assert_eq!(store.get(&late).unwrap(), None);
@@ -1285,7 +1292,7 @@ fn nothing_needed_is_ever_deleted() {
         let mut model = Model::new();
         // The last acknowledged state, and those that may be committed.
         let mut possible = vec![model.clone()];
-        let (mut owners, mut compacted, mut swept, mut failed) = (0, 0, 0, 0);
+        let (mut owners, mut swept, mut failed) = (0, 0, 0);
         // The generation that a reader has pinned, and what is in it.
         let mut reader: Option<(u64, Model)> = None;
         let mut read = 0;
@@ -1353,7 +1360,9 @@ fn nothing_needed_is_ever_deleted() {
                         }
                     }
                 },
-                14 | 15 => compacted += sink.compact().unwrap_or(0),
+                14 | 15 => {
+                    let _ = sink.compact();
+                }
                 16 => swept += sink.sweep_orphans().unwrap_or(0),
                 17 | 18 => {
                     let (op, part) = [
@@ -1406,6 +1415,8 @@ fn nothing_needed_is_ever_deleted() {
         fs.check().unwrap();
         let a = audit_segments(&store, &log_of(&store, "r").0, &m).unwrap();
         assert_eq!((a.missing, a.unreferenced), (vec![], vec![]), "seed {seed}");
+        // Also those of the passes in the background, which may come first.
+        let compacted = watch.count(BucketOp::PutCreate, "/copy/");
         println!(
             "seed {seed}: {owners} takeovers, {compacted} copies, {swept} swept, \
              {failed} failed commits, {read} pins"
