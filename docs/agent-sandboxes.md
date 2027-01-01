@@ -6,7 +6,8 @@ serve them.
 
 **Status: planned.** Today a node serves one volume, there are no branches, and a
 snapshot in a cluster cannot be made. The items are in the
-[plan](plan.md#agent-sandboxes). No time on this page has been measured for this use.
+[plan](plan.md#agent-sandboxes); checkpoints and forks with `mkdir` are V3.7 and V4.13. No
+time on this page has been measured for this use.
 
 ## The model
 
@@ -14,27 +15,33 @@ snapshot in a cluster cannot be made. The items are in the
 |---|---|
 | Tools and large dependencies | One volume per host, read-only |
 | Start of a workspace | A volume with a snapshot |
-| Workspace | A branch of that snapshot: a volume of its own that shares unchanged data |
-| Checkpoint | A snapshot of the workspace |
-| Fork | A branch of a checkpoint |
+| Workspace | A fork of that snapshot: a volume of its own that shares unchanged data |
+| Checkpoint | A snapshot of the workspace: `mkdir .snapshots/<name>` |
+| Fork | A fork of a checkpoint: `mkdir .branches/<checkpoint>/<name>` |
 | Go back | Roll the volume back to a checkpoint (V3.6) |
 | Clean up | The volume expires (V4.12) |
 
-Take checkpoints as snapshots, and make a branch only for a fork. A branch of a
-branch of a branch finds its blocks directly, but its first accesses read the tables
+Take checkpoints as snapshots, and make a fork only where two agents go on separately. A
+fork of a fork of a fork finds its blocks directly, but its first accesses read the tables
 of each ancestor whose data it uses. The ancestors keep their space until the last
 fork is gone, even if they expired. More than 16 generations are refused.
 
 Put into the workspace only what the sandbox changes. The Linux client caches files
-per volume: the same file in 1,000 branches is loaded and kept 1,000 times. Keep tools
+per volume: the same file in 1,000 forks is loaded and kept 1,000 times. Keep tools
 and large dependencies on a volume that all sandboxes of a host read, for example one
-branch of the image per host, mounted read-only or as the lower layer of an overlay.
+fork of the image per host, mounted read-only or as the lower layer of an overlay.
+
+If many hosts start workspaces from one image, give each host, or each group of hosts, a
+fork of the image, and fork that one. Otherwise every host needs a connection to the node
+that has the image.
 
 ## Mounting
 
 - **Mount on the host, not in each sandbox**, and give each sandbox only its own
-  directory, for example with a bind mount. All sandboxes of a host then share its
-  connections; a mount per sandbox would use one each, and a node has a
+  workspace, for example with a bind mount. Give it the **root** of the volume, not a
+  directory in it: only there do `mkdir` for checkpoints and forks work, and from a
+  directory it could read the whole volume through `.snapshots`. All sandboxes of a host
+  then share its connections; a mount per sandbox would use one each, and a node has a
   [limit](architecture.md).
 - **A sandbox must not reach the NFS port itself.** With AUTH_SYS the server believes
   the user ID that a client sends, so code in a sandbox could claim another one
@@ -54,23 +61,62 @@ branch of the image per host, mounted read-only or as the lower layer of an over
    memory.
 2. Run `sync -f <workspace>` on the host. The Linux client holds unsaved writes, and a
    snapshot on the server cannot contain what it has not seen.
-3. Make the snapshot.
+3. In the root of the workspace: `mkdir .snapshots/before-test`. When the command returns,
+   the checkpoint is in the bucket.
+
+Use a new name each time. If `mkdir` was cut off by a failure, try the same name again:
+"File exists" then means that it is there. After a failover the first `mkdir` may already say
+so about its own checkpoint or fork. Names have at most 64 bytes, and must not begin
+like those of a schedule (`daily-`). `rmdir` removes a checkpoint that was made with `mkdir`.
 
 Checkpoints keep deleted data, and it counts towards the size of the volume. A full
 workspace gets space again only when old checkpoints go, so give them an expiry
 (V4.12).
 
-If a later checkpoint has a fork, the volume cannot be rolled back. Fork the older
-checkpoint instead; this always works.
+If a later checkpoint has a fork, also one that was never used, the volume cannot be rolled
+back. Fork the older checkpoint instead; this always works.
 
 ChurnFS saves files, not processes. Save memory with the tool that runs the sandbox,
 at the same moment.
 
 ## Fork
 
-A fork is a new volume under a new path. Files that a process has open still lead to
-the old volume, so a forked process must be given the new path as its workspace
-before it runs on.
+```
+mkdir .branches/before-test/agent-1 .branches/before-test/agent-2
+```
+
+Each name is a writable volume that starts with the files of the checkpoint. More names can
+follow at any time. `.branches/<checkpoint>` is there for every checkpoint. `mkdir` only
+records the name; the volume is made when a program first opens the directory, on a server
+near the host that does. Listing the names makes nothing.
+
+- **A name that was never used can be lost** if its server fails in the first seconds, at the
+  level `local`. Make it again; there was nothing in it. A fork that was used keeps its name.
+- Several names are not all or nothing. After an error run the command again with `mkdir -p`.
+- Another host that has looked for a name before may not see it for up to a minute.
+- One host makes names one after the other. At `s3` 1,000 take about 45 seconds (estimate). The
+  call of V4.11 makes them at once.
+- A checkpoint with forks cannot be deleted. What happens to a workspace with forks that is
+  removed is [not decided](plan.md#owner-decisions) (13).
+- A fork is a mount of its own. Before you give it to another sandbox with a bind mount, open it
+  once on the host: `ls .branches/before-test/agent-1/`.
+- Names have at most 64 bytes, files up to 255.
+- `rmdir` removes a fork that was never used. For one that was used the workspace must allow it,
+  since that deletes a volume, and it must not be mounted. Otherwise let it expire (V4.12).
+- Files that a process has open still lead to the old volume. Give a forked process the new path
+  as its workspace before it runs on.
+
+## What an agent can do
+
+Who may write in the root of a workspace may make checkpoints and forks of it, and remove its own
+checkpoints and unused names. It cannot remove checkpoints of a schedule or of the operator. Limits
+hold for each workspace: checkpoints, and forks with a number for each generation. Whether forks are
+allowed without a setting is [not decided](plan.md#owner-decisions) (22). Each fork can grow to the
+size of its parent unless a smaller size is set, so the bucket is bounded by the number of names
+times the size.
+
+An agent sees the forks of its own workspace, not those beside or above it. That holds only as long
+as it cannot reach the NFS port (see [Mounting](#mounting)).
 
 ## Durability
 
@@ -82,8 +128,8 @@ the disk of the server. About a second later it is in the bucket. So:
   before. Files of those seconds are gone, although fsync had succeeded. Return to the
   last checkpoint, or start the sandbox again: a process that runs on does not learn that
   its files are older.
-- **A checkpoint is in the bucket when the call returns**, and so is a fork. Neither is ever
-  lost with a node.
+- **A checkpoint is in the bucket when `mkdir` returns**, and so is a fork from its first use on.
+  Neither is ever lost with a node.
 
 A workspace that cannot accept that is set to the level `s3`. Then nothing confirmed is
 lost, and one client that unpacks a project writes about 6 files per second at 20 ms per

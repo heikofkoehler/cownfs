@@ -451,11 +451,13 @@ From 4.18: share modes of two owners of one client are not compared. Client A op
 
 A refused OPEN must not have changed the file.
 
-server/{ops_open,exec}.rs. Checks before truncate or create. The sequence step sits where the result is produced, also for errors raised by the namespace layer or a closed gate.
+server/{ops_open,ops_names,exec,mod}.rs. Checks before truncate or create. The sequence step sits where the result is produced, also for errors raised by the namespace layer or a closed gate.
 
 From wave 5: an OPEN can also be refused late because its client expired meanwhile. By then it may have created or truncated the file.
 
 From 4.18: an OPEN that the share modes of another client refuse no longer empties the file, but the check (`check_share`) and the entry in the open state are two steps. Another OPEN with DENY_WRITE can come in between: then the file is empty and the answer is DENIED.
+
+Also, found on 2027-01-01 by reading: CREATE, OPEN with create, LINK and RENAME accept the name `.snapshots`. The file is made, but LOOKUP of that name always leads to the snapshots, so nobody can open it again. Refuse the name with EXIST in every live directory, and `.branches` in the root of a volume, which decision 21 needs. REMOVE and RENAME away from these names must go on to work, so that what exists can be rescued. Test both.
 
 ### 4.6 Lock state (1 of 2): range table (M)
 
@@ -501,13 +503,22 @@ While a volume is in its grace period its state is incomplete: "no open and no l
 
 *Local log*: a volume whose takeover may have lost changes (the section `loss` was written by this takeover) gives opens back in its grace period, but no locks: LOCK with reclaim gets `NFS4ERR_NO_GRACE`. A holder of a lock would otherwise go on with a file that went back in time. The verifier is new after each replay too: unsynced writes that are in the log are then sent again, which does no harm.
 
-### 4.11 Kernel-client lock tests (S)
+### 4.11 Kernel-client tests: locks, referrals, mkdir (M)
 
 The project's own client shares the server's assumptions.
 
 e2e/client. Two files, two ranges, F_GETLK, SQLite from two clients, a stream longer than the lease.
 
 Also questions about the Linux client on which 4.16, 4.22 and 6.5 rest, and which today's referrals can answer: does it follow a referral for a volume it has mounted, with and without an open file? Does it close its connection to a node once it has no volume there any more, and after how long? How many referrals in a row does it follow?
+
+Also the questions on which checkpoints and forks by mkdir rest ([design](volume-scale-design.md#checkpoints-and-forks-through-the-mount)). An answer can change V4.5, which therefore merges after this item. What today's server cannot answer, a small fake server does:
+
+- mkdir answers with a handle and another fsid than the directory has. Does the first `cd` look the name up again and follow the referral?
+- A referral with the root `/` and a path that has nothing to do with the one of the client, from a mounted volume and in a `mount` command with the whole path.
+- A fork is made and entered on host A, then host B adds a name beside it. From memory, Linux then drops the directory on A once and unmounts what is on it. What happens to a shell in there, and to a bind mount of it?
+- After a takeover of an address, is a CREATE sent again with the same number? And with which one after DELAY?
+- Which tools open a fork by accident (`ls -l`, `du`, `find`, `cp -a`), and what do `mkdir -m` and `install -d` do?
+- Does the mount appear when a program in a container opens the fork, and can it be given to another container?
 
 *Local log*: what does a program see that holds a lock when the reclaim is refused, and what does one see that only has the file open when the file is gone or shorter? The log design assumes an error for the first (from memory).
 
@@ -557,7 +568,7 @@ The budget is 8 GiB by default. Tests set it lower: 4 GiB on RustFS in Colima, 2
 
 Is V2.4. A dead node's volumes spread over the survivors, and the controller has no work per volume.
 
-object/namespace.rs, nfs/{cluster,ns_exec}.rs, server/admin.rs. After V2.2 and V3.4. A client is referred only to a node that already has the volume. The node that is asked at a junction for a free volume chooses one of the home nodes of the client's host (below). If that is another node, it tells that node to open the volume (with the call of V3.4), answers DELAY, and refers the client once the manifest names the new owner. The node that is told does not look at its own table: it opens the volume, or says that it is full or draining, and then the next one is asked. So nodes that see different versions of `cluster/members` cannot send a client in circles, which Linux gives up after a few referrals; they only choose differently for a few seconds.
+object/namespace.rs, nfs/{cluster,ns_exec}.rs, server/admin.rs. After V2.2 and V3.4. A client is referred only to a node that already has the volume. The exception is a fork that was never used: the client goes to a home node, which opens it (V4.7). The node that is asked at a junction for a free volume chooses one of the home nodes of the client's host (below). If that is another node, it tells that node to open the volume (with the call of V3.4), answers DELAY, and refers the client once the manifest names the new owner. The node that is told does not look at its own table: it opens the volume, or says that it is full or draining, and then the next one is asked. So nodes that see different versions of `cluster/members` cannot send a client in circles, which Linux gives up after a few referrals; they only choose differently for a few seconds.
 
 A request with a filehandle of a free volume is different: it comes from a client that has the volume mounted here. This node opens it, home node or not, unless it is full or draining. Then it lets a home node open it and refers the client there, as at a junction. Whether Linux follows a referral for a mounted volume is open until 4.11.
 
@@ -838,6 +849,8 @@ object/backup.rs, binary. Into an empty prefix under a new uuid. Test between tw
 
 *Local log*: a restored volume has a new uuid and no mark, so no log on any node fits it.
 
+Fork entries (V4.5) in the restored volume lead to the forks of the original. So the restore takes them out before the volume is used, in batches, and touches neither those forks nor their decision objects. Test: a restored volume with entries, and the forks of the original still work.
+
 ### 5.15 Fuzz the object decoders (S)
 
 New formats arrive in 3.16 to 5.11.
@@ -874,7 +887,7 @@ docs/object-operations.md, fsck, object/gc.rs. The AWS policy examples are marke
 
 After this, a format change needs a migration.
 
-Tests and docs. Merges only after 5.22 passes. Stop all, upgrade, start. A stored volume, logs and heartbeat of the frozen version must open in every later build. No format item may merge after this without migration code. No **F** step may be missing (owner, 2026-12-30). The stored volumes include a released one, one released with a successor, one with snapshots, one with a level and an expiry, one with the mark of a log together with that log directory, one that reports a loss, a branch and its parent, and one with a junction inode.
+Tests and docs. Merges only after 5.22 passes. Stop all, upgrade, start. A stored volume, logs and heartbeat of the frozen version must open in every later build. No format item may merge after this without migration code. No **F** step may be missing (owner, 2026-12-30). The stored volumes include a released one, one released with a successor, one with snapshots, one with a level and an expiry, one with the mark of a log together with that log directory, one that reports a loss, and one with a junction inode. For forks: a parent with one name that was never used, one that is used, one that is being removed, and a slot that became free; the used fork; a checkpoint made by mkdir; a volume with all settings of 5.20; and a log with the record of a new name.
 
 ### 5.20 Settings per volume: snapshot policy, durability, expiry **F** (M)
 
@@ -882,7 +895,7 @@ Is V3.5. Safe only after 5.1 to 5.3, and after V2.2 and V3.4.
 
 nfs/snapshot_sched.rs, nfs/slot.rs, object/manifest.rs, binary. The policy is stored in the volume, with a default for the cluster, instead of a server flag. With 250,000 open volumes the scheduler keeps a queue by due time. A volume enters it with the first change after its last snapshot, or when its oldest snapshot expires; an unchanged one is not in it. The scheduler works on open volumes only, while their gate is open, with spread start times, and skips a volume that did not change. A closed volume is never opened for it; a snapshot that was due is made at the next open, before the first write.
 
-The same place in the volume holds two more settings, so that they come before the freeze (5.19): the level, `local` or `s3` (V2.9) and an expiry of the volume (V4.12). The record of a snapshot gets an expiry too. All settings are in one section of the manifest (object/manifest.rs), so that a branch gets its own in manifest 1 and they can be read without opening the volume. A build that does not know a setting keeps it. A branch inherits none, but the call that makes it can give some (V4.11). This item stores, shows and changes them by command; V2.9 and V4.12 act on them. Merges after V4.6, which changes the same file. Until V2.9 a volume set to `s3`, or to a level that the build does not know, is served at `s3` whatever the option of the node says: that much belongs to this item, so that a setting never promises more than the server keeps. Until V4.12 no volume is removed.
+The same place in the volume holds two more settings, so that they come before the freeze (5.19): the level, `local` or `s3` (V2.9) and an expiry of the volume (V4.12). The record of a snapshot gets an expiry too. And for what is made with mkdir ([design](volume-scale-design.md#checkpoints-and-forks-through-the-mount)): the number of checkpoints, `forks` (a list with one number per generation, at most four), the size and the expiry of new forks, and whether rmdir may remove a used fork. All settings are in one section of the manifest (object/manifest.rs), so that they can be read without opening the volume. A build that does not know a setting keeps it. A fork takes size, level and limits from its parent, `forks` without its first number, and the expiry that the parent has for forks; not the parent's own expiry, or its schedule. V4.11 can give others. Beside them the manifest has the number of names in use and the first day on which an unused name expires. This item stores, shows and changes them by command; V2.9, V4.13 and V4.12 act on them. Merges after V4.6, which changes the same file. Until V2.9 a volume set to `s3`, or to a level that the build does not know, is served at `s3` whatever the option of the node says: that much belongs to this item, so that a setting never promises more than the server keeps. Until V4.12 no volume is removed.
 
 *Local log*: a scheduled snapshot is a barrier: for the length of one commit, replies of that volume wait for the bucket. With a snapshot every minute on many busy volumes that shows in the latency; measure it here, and give snapshots a record of their own if it is more than 1% of the replies.
 
@@ -910,13 +923,27 @@ Delete object/etcd.rs and tests/etcd.rs. `open_log`, `open_log_within` and `set_
 
 A server or tool that finds `CHURNFS_ETCD`, or `CHURNFS_S3_CONDITIONAL=0`, must refuse to start and say why. Ignoring it would make an operator's volume look empty or missing. Test: each binary that opens a bucket refuses both settings; `git grep -i etcd` finds only that refusal and those three documents; a store that ignores `If-None-Match` is refused. `base64` and `serde_json` leave crates/churnfs-object/Cargo.toml, if nothing else uses them by then.
 
-### V3.4 Create, list and delete snapshots through the cluster (M)
+### V3.4 Create, list and delete snapshots through the cluster **F** (M)
 
 On an object volume a snapshot cannot be made or deleted by hand today: churnfs-snapshot opens a path only.
 
 nfs/server/admin.rs, nfs/slot.rs, core/engine/snapshots.rs, snapshot binary. After 5.1 and 5.2. Any node accepts the call, with the token of /move, and forwards it to the owner. The caller chooses an ID, so a retry makes no second snapshot.
 
+The snapshot gets in the free bytes of its first companion record (5.1): who made it (schedule, admin, mkdir), the user ID, a hash of the call or of the caller's ID, an expiry, the number of its forks, and the change value of its directory below `.branches`. All of it now, because V3.7 and V4.5 need it and the format freezes.
+
 *Local log*: the call is answered when the commit with the snapshot is in the bucket, at both levels. Everything confirmed before the call is in it. While that commit is under way, later changes of the volume wait for it (a barrier), so a client sees one reply that is slower. Test: call, answer, kill the owner and its disk; the snapshot is there and complete.
+
+### V3.7 Checkpoint by mkdir (M)
+
+An agent in a sandbox cannot use the admin port, but it can run `mkdir .snapshots/before-test` (decision 21).
+
+server/{mod,ops_names}.rs, e2e. After V3.4 and 4.5. Names, errors and rights are in the [design](volume-scale-design.md#checkpoints-and-forks-through-the-mount). CREATE calls the function of V3.4, and the reply waits for the bucket at both levels, without holding up its connection. The change value of the directory goes with the reply, before and after. rmdir removes a checkpoint that mkdir made, and no other. Until V4.13 the limits are fixed: 100 checkpoints, one per second, 10 at once, counted without a timer.
+
+The hash of the call must not use the random key of the reply cache (`drc.rs`), which is lost with the process. It counts for ten minutes. Until V4.7 a CREATE that gets DELAY after a failover may end with "File exists" for its own checkpoint.
+
+Also repairs `check_fh`: it loads the list of all snapshots for every handle into one. Look the record up instead.
+
+Tests: a kernel client makes, reads and removes one; `mkdir -p`; a name that was looked up before it existed; every error; a kill at each request of the commit, then the same call again; a checkpoint of a busy volume does not delay a read on the same connection.
 
 ### V4.2 A missing segment is an error that names the object (S)
 
@@ -930,7 +957,7 @@ From 3.21: a request fetches blocks without the lock (`Session::look`), so a blo
 
 A branch reads its parent's segments and never writes or deletes them.
 
-object/{manifest,volume,segment}.rs, core/{space,volume}.rs. After 3.17, 5.1, 5.4 and V4.2. Blocks below the snapshot's boundary are in the parent, the rest in the branch; each range names its volume, so a branch of a branch reads without a chain. The format must also allow an inherited number to be located in the branch itself, which V4.9 needs. Freeing an inherited block only lowers a counter. The segment cache is keyed by the volume that wrote the segment. Read-critical tag, so an old build refuses it.
+object/{manifest,volume,segment}.rs, core/{space,volume}.rs. After 3.17, 5.1, 5.4 and V4.2. Blocks below the snapshot's boundary are in the parent, the rest in the branch; each range names its volume, so a branch of a branch reads without a chain. The format must also allow an inherited number to be located in the branch itself, which V4.9 needs, and the entry of the direct parent has the key of the fork entry (V4.5). Freeing an inherited block only lowers a counter. The segment cache is keyed by the volume that wrote the segment. Read-critical tag, so an old build refuses it.
 
 ### V4.4 Branches: follow the parent's compaction (M)
 
@@ -940,21 +967,63 @@ object/{segment,volume}.rs. After V4.3 and 5.5. The branch looks up inherited se
 
 A process keeps one copy of a parent's manifest and table pages for all its branches, not one per branch. Test: the first read in 100 branches of one snapshot on one node makes the requests to the parent's prefix only once.
 
-### V4.5 Branches: create one from a snapshot (M)
+### V4.5 Branches: fork entry and first use **F** (L)
 
-New object/branch.rs, object/keys.rs. After V4.3. Order: child record under the parent, then read the parent's newest manifest, then manifest 1 of the branch, then read the child record again, then the junction. The order carries the safety; do not make these steps parallel. Until V5.4 the junction goes into the present table.
+A name that costs one record, and becomes a volume when somebody uses it.
 
-*Local log*: a branch starts from a snapshot in the bucket, so it never needs the log of its parent's owner. It takes over neither mark nor `loss` from the parent. Its level comes from the caller, otherwise from the node.
+New object/branch.rs, object/keys.rs, core/engine/snapshots.rs. After V4.3, 3.35 and 5.7 (secret key for the hash of names). The [entry](volume-scale-design.md#recording-a-fork) and the [first use](volume-scale-design.md#first-use-of-a-fork) are in the design. The order of its steps carries the safety; do not make them parallel. A volume with entries has a tag that older builds refuse.
 
-### V4.6 Branches: closing, child records, settling, removing volumes **F** (M)
+- Fields of an entry, 124 bytes: version and flags 3, name 65, uuid 16, hash of the call 8, time 8, user ID 4, size and expiry 8, reserved 12. A flag says whether it counts towards the limit of names; that and nothing else is taken off when it goes.
+- Everything that looks for snapshots must end below bit 62: `snap_records`, `snap_record`, `newest_boundary`, and the search for the newest one in `snapshot_delete`. Test each with entries present.
+- Slots: the search wraps at the end of the snapshot's range. A slot that becomes free leaves a marker if the next one is in use; otherwise the markers directly before it go too. A new name takes a marker's slot only after the search has reached an empty one. Names and markers fill at most a quarter.
+- The engine has "add" and "remove" for entries. Until V4.13 they have no record in the local log and are a barrier.
+
+Tests: names with the same slot, added and removed in random order, against a model; the last slot of a snapshot; two nodes at the same first use; a crash at every request.
+
+*Local log*: a fork starts from a snapshot and an entry in the bucket, so it never needs the log of its parent's owner. It takes over neither mark nor `loss` from the parent. Its level comes from the call, otherwise from the parent; if the parent has none, from the node.
+
+### V4.6 Branches: removing forks, snapshots and volumes **F** (M)
 
 A wrong order here deletes data that a branch needs.
 
-object/{branch,gc,manifest,volume}.rs. After V4.5 and V2.6. Commit "closing" or "deleted" first, then list the children. Settling an abandoned child record lists the branch's log before and after the mark, because a living branch trims its manifest 1. "Deleted" and "abandoned" manifests carry a read-critical tag. Test all orders, with a branch whose log was trimmed and a creator that slept for two days.
+object/{branch,gc,manifest,volume}.rs. After V4.5 and V2.6. The [order](volume-scale-design.md#removing-forks-snapshots-and-volumes) is in the design. A "deleted" manifest carries a read-critical tag. Whoever opens a branch whose newest manifest is number 1 checks the entry first. The search for orphans of 4.19 covers `forks/`. Test all orders, with a creator that slept for two days, an unknown outcome of the decision object, and a remover that had lost the volume.
+
+A volume with forks is hidden when it is removed (decision 13), or refused, as we recommend: that is open. Only this depends on it: whether removal stops with the number of forks, or takes the volume out of the namespace and leaves a due marker for the rest.
+
+### V4.7 Forks are found and opened; command and admin call (L)
+
+Without it nobody can reach a fork.
+
+server/{admin,conn,exec,mod,ops_names,readdir,waiting}.rs, nfs/{ns_exec,slot}.rs, binary. After V4.6, V3.4, V2.2 and 4.16. Not in cluster.rs, which 6.3 changes in the same wave. `.branches`, the referral and its path are in the [design](volume-scale-design.md#checkpoints-and-forks-through-the-mount).
+
+- A request that needs a volume which is being opened is put aside, and runs again from its first operation once the volume is served. So its connection goes on. That holds for the first use, and for a CREATE that arrives during an opening. It counts towards the 64 replies that may wait per connection. Beyond that, and after 5 s, the answer is DELAY. Everything in the compound before it must be reading.
+- The location is the last owner that the node knows, otherwise a home node. A referral and the answer to mkdir carry the fsid of the fork and a `mounted_on_fileid` of its own (the key of the entry): Linux tells directories without a handle apart only by that.
+- A node that finds the decision object `dropped`, or no entry, tells the owner of the parent.
+- `..` at the root of a fork is NOENT. `.volumes` is refused as the name of a volume.
+- The command and the admin call add a name through the owner of the parent; of a live volume they make a snapshot first. Names of forks are not in the junction table.
+- More than 16 ancestors are refused, and the error names V4.9 (detach): each ancestor costs 2 more requests at the first access and keeps its space while a descendant lives. The manifests of the ancestors are read in parallel.
+
+Tests with a kernel client: a fork that lives on another node than its home, also in a `mount` command with the whole path; listing opens nothing; a first use while the owner of the parent is down, with the entry in the bucket and without; 64 first uses on one connection and a read.
+
+*Local log*: a fork of a live volume contains everything that was confirmed before the call, since its snapshot waits for the bucket (V3.4). A first use needs the entry in the bucket: the owner commits once for all that wait.
 
 ### V4.8 Branches: check with lineage, and kill tests (M)
 
-fsck, core/engine/check.rs, object tests, nightly.yml. After V4.6 and 5.12. Before the freeze, because a mistake in the lineage found later would need a migration.
+fsck, core/engine/check.rs, object tests, nightly.yml. After V4.6 and 5.12. Before the freeze, because a mistake in the lineage found later would need a migration. The check of a branch reads its one entry in the parent. The check of a parent compares its entries with one listing of `forks/`; to look into each fork as well costs a request for each, and needs an option.
+
+### V4.13 Fork by mkdir **F** (M)
+
+`mkdir .branches/before-test/agent-7` gives agent 7 a writable volume that starts at that checkpoint (decision 21).
+
+server/{mod,ops_names}.rs, core/engine/{snapshots,record}.rs, e2e. After V3.7, V4.7, 5.20 and 3.35. Merges before 5.19, because of the log record. CREATE adds an entry and nothing else; what it answers is in the [design](volume-scale-design.md#checkpoints-and-forks-through-the-mount).
+
+- The entry gets a record in the local log, with its uuid and its slot. So at `local` mkdir waits for the log only. A build that meets a kind of record it does not know refuses the volume and keeps the records.
+- The limits of 5.20 apply, for checkpoints too. An owner counts only its own names. The sum is computed without overflow. A limit that is lowered removes nothing; new names get DQUOT. Replay counts, but never refuses.
+- Without a setting a volume may have 100 checkpoints and `100,10` forks. Whether forks are on by default is open (decision 22); it changes this one value.
+- rmdir of a fork that was never used removes it (V4.6). One that was used is PERM until V4.12.
+- The change value of the directory is stored with the snapshot (V3.4), so that opening the parent again does not move it.
+
+Tests: 1,000 mkdirs from one kernel client at both levels, and 100 from each of three hosts at once; first use on another host than the one that made the name; mkdir, a kill of the owner before the commit, mkdir again: no volume with the first uuid exists; rmdir against the first use; limits over four generations, and replay at the limit.
 
 ### V5.1 The volume ID is the uuid **F** (S)
 
@@ -964,7 +1033,7 @@ object/{keys,namespace,uri}.rs, mkfs. Names live in the junction table only, so 
 
 ### V5.2 Junction as an inode type, home in the manifest **F** (S)
 
-core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. After 3.19. The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. Only the format and the engine; V5.4 uses it.
+core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. After 3.19. The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. A fork without a junction has none. Only the format and the engine; V5.4 uses it.
 
 ## M6. Rely on failover
 
@@ -1058,7 +1127,7 @@ Density (decision 17): not one object and one commit for each volume. The node w
 
 Broken volumes and old node IDs cannot be removed safely today.
 
-New binary, object/namespace.rs, act() in cluster.rs. Nodes, forget, and removing a volume that does not open. Adding, renaming and removing volumes is V5.4. Forget refuses while a session of the node is not broken. The audit walks all volume prefixes slowly and lists volumes without a name, child records without a branch, and garbage of crashed owners.
+New binary, object/namespace.rs, act() in cluster.rs. Nodes, forget, and removing a volume that does not open. Adding, renaming and removing volumes is V5.4. Forget refuses while a session of the node is not broken. The audit walks all volume prefixes slowly and lists volumes without a name and garbage of crashed owners. It also finds forks that were made and have no entry: their log has manifest 1 only, which the listing shows. Only for these it reads the manifest and the entry in the parent, and removes the fork if the entry is gone and the manifest is older than a day. So it makes no request per volume beyond the listing.
 
 ### 7.3 Every node follows namespace volumes; replicas keep their caches (M)
 
@@ -1100,21 +1169,11 @@ docs/architecture.md, README, runbook.
 
 *Local log*: publish the loss that was measured in takeovers (median and worst, in seconds) beside the time that a takeover takes.
 
-### V4.7 Branch command and admin call; branch of a live volume (S)
-
-nfs/server/admin.rs, nfs/ns_exec.rs, binary. After V4.5, V4.6 and V3.4, and no longer after V5.4: until then the name goes into the present table, as in V4.5. That table carries about 10,000 names and is rewritten with each change, so several names that are asked for together go into one change. V5.4 moves the names into namespace volumes without a change to the command. A branch of a live volume is a snapshot through the owner, then a branch of it.
-
-A LOOKUP of an unknown name at the root first looks once for a newer table, one look at a time per node for all that wait, and only then answers NOENT. Otherwise a new branch is visible only after up to 2 s.
-
-A branch with more than 16 ancestors is refused, and the error names V4.9 (detach): each ancestor costs 2 more requests at the first access and keeps its space while a descendant lives. The manifests of the ancestors are read in parallel.
-
-*Local log*: a branch of a live volume contains everything that was confirmed before the call, since its snapshot waits for the bucket (V3.4).
-
 ### V3.6 Roll a volume back to a snapshot (M)
 
 An agent that went wrong returns to its last checkpoint without a new mount.
 
-core/engine/snapshots.rs, nfs/{slot,server/admin}.rs, snapshot binary. After 5.3, V3.4 and V4.6. Object volumes only. One commit: the roots of the snapshot for inodes, names and extents become the live trees, with its counts and usage, and its dead list is dropped. What the three old live trees used above the boundary is dead. The trees of snapshots and of dead lists do not go back: their nodes also lie above the boundary and stay live, even the record of this snapshot. Blocks that already wait as freed must not be freed again. The dead blocks are released in later commits of limited size (5.11), and go on after a crash. The next block, inode and snapshot numbers and the change counter do **not** go back, or a handle or a cached page of a client could stand for another content. Later snapshots must go first: refuse if there are any, or remove them if the caller says so; one with a branch cannot go, and then the caller forks the older checkpoint instead. Blocks of open segments above the boundary are dropped with it. This is the least necessary of the sandbox items, since a fork does the same under a new path.
+core/engine/snapshots.rs, nfs/{slot,server/admin}.rs, snapshot binary. After 5.3, V3.4 and V4.6. Object volumes only. One commit: the roots of the snapshot for inodes, names and extents become the live trees, with its counts and usage, and its dead list is dropped. What the three old live trees used above the boundary is dead. The trees of snapshots and of dead lists do not go back: their nodes also lie above the boundary and stay live, even the record of this snapshot. Blocks that already wait as freed must not be freed again. The dead blocks are released in later commits of limited size (5.11), and go on after a crash. The next block, inode and snapshot numbers and the change counter do **not** go back, or a handle or a cached page of a client could stand for another content. Later snapshots must go first: refuse if there are any, or remove them if the caller says so; one with a fork cannot go, also if that was never used, and then the caller forks the older checkpoint instead. Blocks of open segments above the boundary are dropped with it. This is the least necessary of the sandbox items, since a fork does the same under a new path.
 
 Opens and locks refer to files that may be gone. Close the gate first and let the running requests end. Refuse during the grace period. Refuse if there are any opens or locks, or drop them if the caller says so. Keep the write verifier: a new one makes clients send their unstable writes of the abandoned state again, into the files as they were rolled back. Pages that a client has not sent yet arrive later all the same, so the processes must be stopped before a rollback that drops opens. Clients keep cached names and pages for some seconds; the kernel test shows what they see, and the documentation says to drop the caches or to mount again.
 
@@ -1124,35 +1183,41 @@ Tests: the model of 5.2 with rollbacks against full reachability; a crash at eve
 
 ### V4.11 Checkpoint and fork in one call (M)
 
-Forking a sandbox into several is one step for its user, but a snapshot, N branches and N first accesses here. Each first access alone takes up to 9 requests, and the client repeats a DELAY with growing pauses.
+mkdir makes forks one after the other, at level `s3` about 20 per second, and needs a mount. An orchestrator wants a checkpoint and its forks at once.
 
-nfs/server/admin.rs, nfs/slot.rs, object/{branch,volume}.rs, binary. After V4.7, V2.2 and 4.16. The caller names the volume, the N new names and for each the host that will use it, as an address or a group. For all of them it may give a level, an expiry and a size. They are written into manifest 1. The size is the limit that a volume has already (`logical_size_blocks`), so a runaway sandbox gets NOSPC instead of filling the bucket. Without a size a branch has that of its parent. The owner makes one snapshot. For each branch, a home node of its host (decision 18) is told to create it. That node writes manifest 1 with its own session as the owner and keeps the volume open, so there is no takeover, and the first access finds it served. The steps of V4.5 stay in their order for each branch; the branches run side by side, within the node's limit for openings. All names go into the table in one change, after the branches are there.
+nfs/server/admin.rs, nfs/slot.rs, binary. After V4.7, V4.13, V2.2 and 4.16. The caller names the volume, the checkpoint and up to 1,000 new names. The owner makes the snapshot and the entries in one commit, the same entries as with mkdir (V4.13), and they appear under `.branches/<snapshot>`. For all of them the caller may give a level, an expiry and a size, which are in the entry and go into manifest 1. The size is the limit that a volume has already (`logical_size_blocks`), so a runaway sandbox gets NOSPC instead of filling the bucket. These names do not count towards the limits of mkdir.
 
-The answer lists each branch with its address and state; some may fail while others work. An ID chosen by the caller makes a retry return the same branches: the uuid of each is derived from that ID, the uuid of the volume and the branch's name, so a retry meets the same manifest 1, also on another node. N is at most 1,000 per call. If a name cannot be added, the branch is removed again. After a crash, a retry with the same ID adds the names; without one, the branch and its hold on the snapshot stay until the audit of 7.2 reports it.
+With a host for a name, as an address or a group, a home node of it (decision 18) uses the fork at once and keeps it open, so the first access finds it served. These run side by side, within the node's limit for openings. The answer lists each fork with its uuid, address and state; some may not be open yet.
 
-Tests: a crash of the owner, of a home node and of the node that was asked, at every request; a takeover of a branch in its first epoch runs a grace period if it names a session; two calls with the same ID.
+An ID chosen by the caller makes a retry return the same checkpoint and names: its hash is in the records (V3.4, V4.5). The call also removes names that were never used, many side by side.
 
-*Local log*: the call is answered when the snapshot, the branches and the names are in the bucket. Manifest 1 has no mark, so the first change in each fork waits for one commit, and a fork that nobody has changed can never be reported as one with a loss.
+Tests: a crash of the owner, of a home node and of the node that was asked, at every request; a takeover of a fork in its first epoch runs a grace period if it names a session; two calls with the same ID; 1,000 names used at once from three hosts.
 
-### V4.12 Checkpoints and volumes that expire (S)
+*Local log*: the call is answered when the checkpoint and the names are in the bucket, at both levels. Manifest 1 has no mark, so the first change in each fork waits for one commit, and a fork that nobody has changed can never be reported as one with a loss.
+
+### V4.12 Checkpoints, forks and volumes that expire (M)
 
 Sandboxes are left behind by the thousand, and nobody deletes them.
 
-object/{gc,keys}.rs, nfs/{cluster,snapshot_sched}.rs, server/admin.rs. After 5.20, V2.6, V4.6 and V5.4. A volume can expire at a time, or after a time without use; a snapshot at a time. Nothing loops over volumes: when the setting is made, a marker goes to `cluster/due/<day>/<volume>` (V2.6). On that day a node opens the volume, looks at the setting and the last use, and removes it by the rules of V4.6 or writes the next marker. So it goes up to a day late. If the volume has an owner, the owner does this. Last use is stored when the volume closes, and opening it for this check does not count as use. If the last owner did not close it (a crash, or a clean stop of the node), the last use is not known: then the whole time starts again at this check. One that is in use does not expire. V2.6 uses the same key for unfinished work, so whoever handles a marker does both, and writes the next marker before it deletes this one. A volume with branches is hidden until they are gone. The default is never. Removal writes one line to the log with the name, the ID and the reason.
+object/{gc,keys}.rs, nfs/{cluster,snapshot_sched}.rs, server/{admin,ops_names}.rs. After 5.20, V2.6, V4.6, V4.13 and V5.4. A volume can expire at a time, or after a time without use; a snapshot at a time. Nothing loops over volumes: when the setting is made, a marker goes to `cluster/due/<day>/<volume>` (V2.6). On that day a node opens the volume, looks at the setting and the last use, and removes it by the rules of V4.6 or writes the next marker. So it goes up to a day late. If the volume has an owner, the owner does this. Last use is stored when the volume closes, and opening it for this check does not count as use. If the last owner did not close it (a crash, or a clean stop of the node), the last use is not known: then the whole time starts again at this check. One that is in use does not expire. V2.6 uses the same key for unfinished work, so whoever handles a marker does both, and writes the next marker before it deletes this one. The default is never. Removal writes one line to the log with the name, the ID and the reason.
 
-Tests: simulated clock; an expired volume that is in use stays; a crash at every step leaves the volume or its removal, and the marker.
+A checkpoint with forks stays until they are gone. So does a volume with forks; whether it keeps its name until then, which we recommend, or is hidden depends on decision 13, as in V4.6. Each generation adds up to a day.
+
+Names that were never used expire too. The manifest of the parent has the first day on which one does, and its due marker leads there. On that day, not before, the owner goes through the entries in batches, beside one listing of `forks/`, which is in the same order and shows which were used. When a used fork expires, whoever removes it asks the owner of the parent to drop the entry, and deletes the fork's own marker last. rmdir of a used fork does the same, if the volume allows it.
+
+Tests: simulated clock; an expired volume that is in use stays; a crash at every step leaves the volume or its removal, and the marker; 100,000 used forks and one unused name that expires, with the requests counted.
 
 ### V4.9 Detach a branch (M)
 
 Lets the parent go while the branch stays.
 
-object/branch.rs. After V4.6. The child record goes only when no reader pin from before the detach is left and the delay has passed. Segments that the branch's own snapshots use are copied too.
+object/branch.rs. After V4.6 and V5.4: its name under `.branches` goes with the entry, so the branch needs one in the namespace first. The entry goes only when no reader pin from before the detach is left and the delay has passed. Segments that the branch's own snapshots use are copied too.
 
 ### V4.10 Divide a volume with a branch (M)
 
 Replaces the separate volume split. A branch gives the second volume at once; what is missing is a switch that loses no write.
 
-core/engine/{files,dirs}.rs, server/{ops_write,ops_open,ops_names}.rs, object/branch.rs, admin call. After V4.7, V4.9 and V5.4. To give a directory a volume of its own: set the 'frozen' inode flag of 3.19 on it through a commit; branch the volume; add the name of the branch; then clear the flag and remove everything else in the branch, and remove the directory in the old volume, in batches (5.11). Every owner enforces the flag on the whole directory tree, with DELAY until the new name exists and a read-only error after it, so it survives a crash or move of the volume. The step reached is recorded in the volume, and another run continues there. Undo is allowed only while the new name does not exist.
+core/engine/{files,dirs}.rs, server/{ops_write,ops_open,ops_names}.rs, object/branch.rs, admin call. After V4.7, V4.9 and V5.4. To give a directory a volume of its own: set the 'frozen' inode flag of 3.19 on it through a commit; branch the volume; give the branch a name in the namespace (V5.4); then clear the flag and remove everything else in the branch, and remove the directory in the old volume, in batches (5.11). Every owner enforces the flag on the whole directory tree, with DELAY until the new name exists and a read-only error after it, so it survives a crash or move of the volume. The step reached is recorded in the volume, and another run continues there. Undo is allowed only while the new name does not exist.
 
 Rules: hard links that cross the directory boundary refuse the call before it starts and cannot be created during it; open files keep reading, their writes wait, and are refused after the switch; locks are not carried over, so the runbook tells clients to reopen. The space of the removed halves is free only after V4.9. Remove `churnfs-mkfs --split-from`, which copies, once this works.
 
@@ -1160,9 +1225,17 @@ Test: under a constant writer, crash the tool, crash the source and move it at e
 
 *Local log*: the steps that switch the names are commits in the bucket at both levels. Run the test at `s3`, and at `local` with the source starting again on its disk.
 
+### V4.14 Admin tokens for some volumes and calls (M)
+
+The one admin token may do everything to every volume. An orchestrator that only makes checkpoints and forks should not hold it.
+
+server/admin.rs, binary, docs/security-decisions.md. After V4.11, V4.12 and V5.4, so that all calls exist. A file `--admin-tokens`, read again on a signal, has one line per token: a name, the SHA-256 of the token, the calls it may make, and the volumes, by a prefix of the name or by uuid. A volume stands for itself and for its forks: the node looks at the lineage in the manifest, which names at most 16 ancestors. A call is checked where it arrives, so the file must be the same on all nodes. Nodes use a secret of their own among each other and pass on the name of the token, for the log. The single token of today goes on and may do everything. Nothing is stored in the bucket.
+
+Tests: every call with a token that lacks it, and one for another volume; a fork of a fork; the answer does not tell whether a volume exists; a token that was taken out stops working after the signal.
+
 ### V5.4 Create, rename and remove volumes as admin calls to the owner (M)
 
-nfs/server/admin.rs, object/namespace.rs, core/engine/dirs.rs, mkfs. After V5.2 and 7.3. Namespace volumes are read-only over NFS. Changes that arrive together share a commit. The volume is written before its name.
+nfs/server/admin.rs, object/namespace.rs, core/engine/dirs.rs, mkfs. After V5.2 and 7.3. Namespace volumes are read-only over NFS. Changes that arrive together share a commit. The volume is written before its name. A fork can get a name here too; the one under `.branches` stays. Removing a volume with forks: see V4.6.
 
 *Local log*: namespace volumes are always `s3`. An answered removal or creation that is lost at a takeover would leave a name without a volume, or a volume without a name.
 
@@ -1184,7 +1257,7 @@ nfs/tests/scale_cluster.rs. After 4.16 and V5.5. Extends 4.17. 100,000 of the op
 
 ### V6.2 One million real volumes on RustFS (M)
 
-e2e. After V4.7 and V5.7. All are branches of one image, so the disk holds little data but several million small objects. Check first how RustFS and the 200 GiB disk take 100,000. Then one node holds 250,000 of them open for an hour while 1% are used (decision 17). That is the only run of the full density against a real store, so its numbers go into 7.10 and into the default of --max-volumes. The server gets 10 GiB of the VM's 16 and a budget of 4 GiB for busy volumes. If RustFS needs more than the rest, use a larger Colima profile; that means stopping the present one, where the owner has other containers, so ask first.
+e2e. After V4.11 and V5.7. All are branches of one image, made with calls of V4.11, so the disk holds little data but several million small objects. Check first how RustFS and the 200 GiB disk take 100,000. Then one node holds 250,000 of them open for an hour while 1% are used (decision 17). That is the only run of the full density against a real store, so its numbers go into 7.10 and into the default of --max-volumes. The server gets 10 GiB of the VM's 16 and a budget of 4 GiB for busy volumes. If RustFS needs more than the rest, use a larger Colima profile; that means stopping the present one, where the owner has other containers, so ask first.
 
 ### V6.3 A billion names in a generated store (S)
 
@@ -1194,7 +1267,7 @@ object tests. After V5.7. Tree nodes are generated from their block number, as i
 
 Shows that checkpoint, fork, placement and expiry work together for the use they were made for.
 
-e2e, docs/agent-sandboxes.md, docs/benchmark.md. After V2.9, V3.6, V4.11 and V4.12. On RustFS with 20 ms of added delay and a kernel client: 1,000 sandboxes as branches of one image, mounted on three client hosts and given to processes in containers, 1% of them busy. Measured: unpacking a project of 40,000 files in one sandbox; checkpoint and fork of a busy sandbox into 10 and 100, from the call to the first file read through the mount; rollback; the number of NFS nodes that each host talks to; memory of client and server. Each case is repeated 20 times. Also 5,000 idle workspaces mounted on one host: memory of the client, time to start one more container, and how long a cold read in one sandbox holds up the others. Then everything expires and the bucket is back at its size, but for the image.
+e2e, docs/agent-sandboxes.md, docs/benchmark.md. After V2.9, V3.6, V4.11, V4.12 and V4.13. On RustFS with 20 ms of added delay and a kernel client: 1,000 sandboxes as branches of one image, mounted on three client hosts and given to processes in containers, 1% of them busy. Measured: unpacking a project of 40,000 files in one sandbox; checkpoint and fork of a busy sandbox into 10 and 100, from the call to the first file read through the mount, by the call and with mkdir in a container that has only the root of its workspace; 1,000 names with mkdir, compared with 1,000 round trips and syncs of the log one after the other, in the same run; rollback; the number of NFS nodes that each host talks to; memory of client and server. Each case is repeated 20 times. Also 5,000 idle workspaces mounted on one host: memory of the client, time to start one more container, and how long a cold read in one sandbox holds up the others. A program that makes checkpoints and forks without end stops at the limits, and its host stays usable. Then everything expires and the bucket is back at its size, but for the image.
 
 *Local log*: the workspaces are at `local`. Measure also a crash of a node under load: how many sandboxes went back, by how many seconds, and that each one can return to its last checkpoint. Say which disk the nodes have.
 

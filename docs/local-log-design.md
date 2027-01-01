@@ -301,7 +301,8 @@ there was more.
 |---|---|
 | fsync, names, attributes | No, at `local` |
 | Snapshot, checkpoint | **Yes.** The answer means that the snapshot and everything confirmed before it are in the bucket |
-| Branch, fork | **Yes.** Another node makes it and sees the bucket only. The first change in it waits for the mark |
+| Name of a fork | No, at `local` (V4.13). Until it has a record it is a barrier. A name that a takeover loses was never used |
+| First use of a fork | **Yes**, its name must be in the bucket: another node opens it and sees the bucket only. If the name is not there yet, the owner commits. The first change in the fork waits for the mark |
 | Rollback | **Yes**, one commit; the gate is closed until it is stored |
 | Planned move, a volume that follows its host | **Yes**: the last commit, without the mark |
 | Idle close ("released") | **Yes**, without the mark |

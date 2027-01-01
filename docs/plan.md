@@ -27,7 +27,7 @@ are [below](#milestones-in-detail).
 | **M4** | Client state is right, and a volume is open only while it is used | One node holds 250,000 open volumes, 1% of them busy, and serves files from closed ones | 2, 6–21 | Items 4.1, 4.2, 4.3, 4.12 and 4.18 merged |
 | **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Open |
 | **M6** | Rely on failover | A mounted client resumes without an error in 20 of 20 crashes at level `s3` and 20 of 20 moves; at `local` a crash loses no more than promised | 22–25 | Open |
-| **M7** | Millions of volumes, production | A 72-hour soak loses nothing that was promised; one million volumes exist on RustFS | 22, 24–31 | Open |
+| **M7** | Millions of volumes, production | A 72-hour soak loses nothing that was promised; one million volumes exist on RustFS | 24–31 | Open |
 
 ### All waves
 
@@ -56,31 +56,35 @@ steps of the two designs that change a stored format.
 | 14 | open | M3, M4, M5; **gate of M3** | 3.39 Fault tests of the two levels; 3.28 M3 measurement; 4.19 No thread, timer or loop per volume; 4.9 Lease renewal; 5.9 Extents 1 of 2 |
 | 15 | open | M3, M4, M5 | 3.38 Local log 5 of 5: many volumes; 4.13 Volume slots 2 of 2; V2.7 Commit interval; 5.10 Extents 2 of 2; V4.3 Lineage **F** |
 | 16 | open | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F** |
-| 17 | open | M4, M5 | 4.15 Process-wide budgets; V2.2 Open on demand; 4.11 Kernel lock tests; 5.12 Streaming check; V4.5 Create a branch |
+| 17 | open | M4, M5 | 4.15 Process-wide budgets; V2.2 Open on demand; 4.11 Kernel tests: locks, referrals, mkdir; 5.12 Streaming check; V4.5 Fork entry and first use **F** |
 | 18 | open | M4, M5 | V2.3 Close when idle; 4.21 Stop, metrics, log without a loop over volumes; 5.8 READDIR by hash; 5.13 Backup and verify; 5.18 Runbook, fsck names objects |
-| 19 | open | M4, M5 | V2.8 Free the memory of volumes at rest; V2.6 Due markers; V3.4 Snapshots through the cluster; V2.5 Listing opens nothing; 5.14 Restore |
-| 20 | open | M4, M5 | V4.6 Closing, child records, removal **F**; 5.20 Settings per volume **F**; 4.16 Placement by request, home nodes; 4.20 10,000 connections |
+| 19 | open | M4, M5 | V2.8 Free the memory of volumes at rest; V2.6 Due markers; V3.4 Snapshots through the cluster **F**; V2.5 Listing opens nothing; 5.14 Restore |
+| 20 | open | M4, M5 | V4.6 Removing forks, snapshots and volumes **F**; 5.20 Settings per volume **F**; 4.16 Placement by request, home nodes; 4.20 10,000 connections; V3.7 Checkpoint by mkdir |
 | 21 | open | M4, M5; **gate of M4** | V4.8 Check with lineage, kill tests; 5.15 Fuzz decoders; 4.22 A volume follows its host; V2.9 Level per volume; 4.17 Density and cluster scale test |
-| 22 | open | M5, M6, M7 | 5.22 Scale gate on the final format; 5.21 Kernel crash tests, several volumes; V4.7 Branch command; 6.2 Conflicting reclaims; 6.3 Check move target |
-| 23 | open | M5, M6; **gate of M5** | 5.19 Format freeze; 6.1 Readiness check; 6.4 Expired state IDs; 6.5 Address per node |
+| 22 | open | M5, M6 | 5.22 Scale gate on the final format; 5.21 Kernel crash tests, several volumes; V4.7 Forks are found and opened, branch command; 6.2 Conflicting reclaims; 6.3 Check move target |
+| 23 | open | M5, M6; **gate of M5** | 5.19 Format freeze; 6.1 Readiness check; 6.4 Expired state IDs; 6.5 Address per node; V4.13 Fork by mkdir **F** |
 | 24 | open | M6, M7 | 6.6 Which clients held state; 6.7 Hard-mounted client tests; 7.3 Namespace replicas keep caches; V4.11 Checkpoint and fork in one call |
 | 25 | open | M6, M7; **gate of M6** | 6.8 Slow store and nightly kills; 6.9 Kill tests on an aged volume; 7.1 State across a clean restart; V5.4 Namespace changes as admin calls |
-| 26 | open | M7 | V5.5 Nested namespace volumes; V3.6 Roll back to a snapshot; V4.9 Detach; 7.7 Benchmark trends |
-| 27 | open | M7 | V5.6 Move from the old table; V5.7 A million junctions; V4.12 Expiry; 7.8 Kernel matrix |
-| 28 | open | M7 | 7.2 Retire a node, audit; V6.1 Simulation with 1 million volumes, 250,000 open; V6.3 A billion names; V6.5 Agent sandboxes from end to end |
+| 26 | open | M7 | V5.5 Nested namespace volumes; V4.12 Expiry; V4.9 Detach; 7.7 Benchmark trends |
+| 27 | open | M7 | V5.6 Move from the old table; V5.7 A million junctions; V3.6 Roll back to a snapshot; 7.8 Kernel matrix |
+| 28 | open | M7 | 7.2 Retire a node, audit; V6.1 Simulation with 1 million volumes, 250,000 open; V6.3 A billion names; V6.5 Agent sandboxes from end to end; V4.14 Admin tokens for some volumes and calls |
 | 29 | open | M7 | 7.6 Replicas in a cluster; V6.2 One million volumes on RustFS |
 | 30 | open | M7 | V4.10 Divide a volume with a branch; V6.4 Requests against the cost table |
 | 31 | open | M7; **gate of M7** | 7.9 Cluster soak; 7.10 Published limits |
 
 The stored format may change without migration until the freeze in wave 23,
-because only test data exists. All ten **F** items (ten steps of the volume scale
+because only test data exists. All thirteen **F** items (thirteen steps of the volume scale
 design and the mark of the local log) come before it, and so does the work they rest
-on. The junction table is the one exception: the trial uses it, and V5.6 moves its few
+on. In wave 23 V4.13 merges before 5.19. The junction table is the one exception: the trial uses it, and V5.6 moves its few
 lines into the new namespace later.
 
 The gate of M3 moved from wave 10 to 14 (2027-01-01), behind the local log: it measures
 small files, and would otherwise judge a default that is replaced right after it. Item
 3.38 follows in wave 15, since it matters only once a node serves several volumes.
+
+Checkpoints and forks with `mkdir` (decision 21) come as early as their work allows: V3.7 in
+wave 20, V4.13 in wave 23. Expiry (V4.12) changed places with the rollback (V3.6), since
+agents that cannot clean up reach their limits.
 
 The separate volume split (once 7.4, 7.5 and 7.11) is dropped (owner,
 2026-12-30). A volume is divided by branching it and removing the other half on
@@ -120,7 +124,8 @@ any of them. On 2026-12-30 the owner chose RustFS in place of AWS for all tests,
 so decision 2 no longer blocks anything, and asked for scalability first, which
 settles decision 9. The owner answered decisions 10 to 14, which come from the
 volume scale design, on the same day, decision 16 on 2026-12-31, and decisions 17
-to 20 on 2027-01-01.
+to 21 on 2027-01-01. Two questions are open for him: decision 22, and a change of
+decision 13.
 
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
@@ -136,14 +141,16 @@ to 20 on 2027-01-01.
 | 10 | Do the format steps of the volume scale design land before the format freeze? | **Yes** (owner, 2026-12-30). The trial starts later, and its data never needs a migration for them | M5 |
 | 11 | Is the namespace made of volumes, or a separate table? | **Volumes** (owner, 2026-12-30). A junction is a directory entry; V5.2 stores it | M5 |
 | 12 | May a snapshot schedule skip closed volumes and catch up when they open? | Yes. The contents are the same, only the time of creation differs | M5 |
-| 13 | What happens on deleting a volume that has branches? | It is hidden, and its space stays in use until the last branch is gone or detached | M5 |
+| 13 | What happens on deleting a volume that has branches? | It is hidden, and its space stays in use until the last branch is gone or detached. **Open, for the owner:** we recommend to refuse instead, and to say how many branches there are. Since decision 21 forks live under the path of their volume, and would lose it | M5 |
 | 14 | Up to one second between commits when no client waits? | Yes. It lowers the cost of a volume under constant writing by a factor of ten. At `local` it is also about what a failover loses | M4 |
 | 15 | Is a separate volume split needed? | **No** (owner, 2026-12-30). Volumes are divided with branches | M7 |
 | 16 | May the logs still live in etcd? | **No** (owner, 2026-12-31). Both S3 and RustFS support logs in the bucket. etcd is removed completely before the format freeze, without a transition (5.23) | M5 |
 | 17 | How many volumes does one node serve? | **Hundreds of thousands** (owner, 2027-01-01; before, the plan said 64). Taken as volumes that are open at the same time, since a closed one belongs to no node: 250,000, of which 1% are busy. Memory limits the busy ones, not a count | M4 |
 | 18 | Does a client host use all nodes? | **No, a small subset** (owner, 2027-01-01). Any node can serve any volume, but a host has a few home nodes, three by default, and its volumes open there (4.16, 4.22). Volumes that hosts share stay with one owner, so these may need a connection more | M4 |
 | 19 | May a volume be less durable, to be faster? | **Yes, per volume** (owner, 2027-01-01), for agent sandboxes. Which levels, and which is the default: decision 20 | M5 |
-| 20 | When is a change confirmed? | **Once it is in a log on the server's own disk** (owner, 2027-01-01). This level, `local`, is the default everywhere, also in a cluster: "We have to accept the loss on failover." S3 is more durable than any local disk, and a volume that wants that for each fsync chooses the level `s3` and pays with latency. Snapshots, branches and planned moves are in the bucket at both levels when they are answered. What each level promises: [local log design](local-log-design.md#1-the-promise) | M3, M5 |
+| 20 | When is a change confirmed? | **Once it is in a log on the server's own disk** (owner, 2027-01-01). This level, `local`, is the default everywhere, also in a cluster: "We have to accept the loss on failover." S3 is more durable than any local disk, and a volume that wants that for each fsync chooses the level `s3` and pays with latency. Snapshots and planned moves are in the bucket at both levels when they are answered; for forks see decision 21. What each level promises: [local log design](local-log-design.md#1-the-promise) | M3, M5 |
+| 21 | How does an agent make checkpoints and forks? | **With mkdir in the volume, without admin access** (owner, 2027-01-01). `mkdir .snapshots/<snapshot>` is answered once the checkpoint is in the bucket. `mkdir .branches/<snapshot>/<name>` records the name of a fork, with the durability of the volume. The fork becomes a volume of its own when it is first used, and from then on its name is safe in the bucket. Names, not numbers, so that it is clear which subagent has which fork. Several mkdirs are not all or nothing. A checkpoint with forks cannot be deleted. How: [design](volume-scale-design.md#checkpoints-and-forks-through-the-mount) | M5 |
+| 22 | Are forks with mkdir possible before an operator allows them? | **Open, for the owner.** Recommended: yes, with built-in limits for each volume: 100 checkpoints and 100 forks, 10 for each of these forks, and none below. Otherwise mkdir fails for every agent until an operator acts. A name costs next to nothing until it is used | M5 |
 
 ## Milestones in detail
 
@@ -266,16 +273,16 @@ through.
 
 ### M5. Snapshots and branches, format measured and frozen, then the trial
 
-Items: 5.1 to 5.23, V3.4, V4.2 to V4.6, V4.8, V5.1, V5.2.
+Items: 5.1 to 5.23, V3.4, V3.7, V4.2 to V4.8, V4.13, V5.1, V5.2.
 
 **Gate (wave 23).** Go only if M3 and M4 are done and no open bug loses or
 exposes data; 5.22 passed; a restore from a second store matches every
 checksum; the crash suite passes 20 consecutive seeded runs in which each volume keeps the
 promise of its level, with both levels on each node;
 the streaming check is clean on aged volumes with snapshots and branches; the
-stored volumes open. Every **F** step is merged. No order of creating a branch,
-deleting its snapshot, compacting the parent and crashing deletes a segment that a
-branch uses.
+stored volumes open. Every **F** step is merged. No order of first using a fork,
+removing its name or its snapshot, compacting the parent and crashing deletes a segment that a
+fork uses. An agent makes checkpoints and forks with mkdir from a container.
 
 **Trial limits:** at most 100 GiB and one million files per volume, and at most
 8 open volumes per node set by --max-volumes (far below decision 17 on purpose: the
@@ -306,7 +313,7 @@ hour.
 
 ### M7. Millions of volumes, production
 
-Items: 7.1 to 7.3, 7.6 to 7.10, V3.6, V4.7, V4.9 to V4.12, V5.4 to V5.7, V6.1 to V6.5.
+Items: 7.1 to 7.3, 7.6 to 7.10, V3.6, V4.9 to V4.12, V4.14, V5.4 to V5.7, V6.1 to V6.5.
 
 **Gate (wave 31).** A 72-hour soak on RustFS with a crash at least hourly, half
 of the volumes at each level, loses nothing that was promised, fsck is clean on every volume and memory grows under 5% between hours
@@ -389,7 +396,7 @@ Level `local`, items 3.33 to 3.39. The figures and how they were chosen are in t
 | Target | In memory | RustFS and Colima |
 |---|---|---|
 | Creating a snapshot: same bytes and requests at 1,000 and 10 million extents | large-volume store | time on the filled volume |
-| Branch from a snapshot: at most 8 requests one after the other, equal at 1 GiB and 1 TiB | large-volume store | 100 branches of a mounted 50 GB volume, each under 1 s with 20 ms of added delay |
+| First use of a fork: at most 12 requests one after the other for the first fork of a parent on a node, 5 for the next ones, equal at 1 GiB and 1 TiB | large-volume store | 100 forks of a mounted 50 GB volume, each under 1 s with 20 ms of added delay |
 | 1 million volumes on 50 nodes, 250,000 open: requests per node as with 1,000 volumes | simulator | 1 million real volumes, branched from one image |
 | 1 billion names: a path is found with at most 2 more requests than with 1 million | generated store | no |
 
@@ -402,6 +409,9 @@ added delay per request.
 | Target | Item |
 |---|---|
 | Checkpoint and fork of a busy sandbox into 10: 99% of the forks can be read through the mount within 1 s of the call. Into 100: within 3 s, if 32 processes open them at the same time | V4.11 |
+| Checkpoint with mkdir of a volume with little unsaved data: 99% within 0.5 s | V3.7 |
+| 1,000 names of forks with mkdir from one host at level `local`: at most 1.5 times as long as 1,000 round trips and syncs of the log one after the other, measured in the same run. That is about 1.5 s where both together take 1 ms | V4.13 |
+| First use of a fork: 99% within 1 s, from three hosts with 32 at the same time each. 1,000 at once from one host: within 3 s | V4.7 |
 | One client unpacks 40,000 small files in under 5 minutes, at level `local` on a disk that syncs in 1 ms. At `s3` it takes about 1.8 hours (from 3.27) | 3.37 |
 | Roll back to the last checkpoint in under 1 s, whatever was written since | V3.6 |
 | 1,000 sandboxes of three hosts: each host talks to its home nodes and the node it mounted through | 4.16, 4.22 |
@@ -450,14 +460,14 @@ All rows run again in 5.22 on the final format.
 - Event-loop server: a node needs more than about 10,000 connections, which 4.20 reaches with a thread each, or 4.17 finds that a cold read in one volume holds up the other volumes of the same client for more than 300 ms.
 - One-PUT commits: V6.4 shows that small commits dominate the cost.
 - Local disk cache, parallel execution on one connection: a measured speed need.
-- Merging a branch into its parent, quotas across volumes, creating volumes with mkdir, balancing of busy volumes: a user asks for them.
+- Merging a branch into its parent, quotas across volumes, creating empty volumes with mkdir, balancing of busy volumes: a user asks for them.
 - Extended attributes in the trees: when NFS clients can set them. Until then the limit is documented.
 - Delegations: a client that makes many files at level `s3`, or on a slow disk, is too slow. With a write delegation the Linux client need not send a COMMIT when it closes a file. It needs calls from the server to the client.
 - A copy of the local log on a second node before the reply: a user wants both fast replies and no loss at a failover. It costs a network round trip, and the two nodes must agree who may replay.
 - Opens and locks in the local log, so that a crash and restart needs no grace period: 7.1 shows that the grace period matters after crashes too.
 - A taker that waits longer for an owner with records in its log (an option, off): clusters that lose power as a whole lose too much.
 - A tail that may not be replayed opened as a branch, to look at what was lost: somebody needed the files of a lost tail.
-- A driver for Kubernetes (CSI) that makes, forks and removes volumes: a user wants to run ChurnFS there. It would use the calls of V4.11 and V4.12.
+- A driver for Kubernetes (CSI) that makes, forks and removes volumes: a user wants to run ChurnFS there. It would use the calls of V4.11 and V4.12, with a token of V4.14.
 - Reclaim for S3 volumes, separate delete credentials, OPEN_CONFIRM, VERIFY, NVERIFY, fatal fsync errors on image files: no trigger yet.
 
 ## Unplanned work
@@ -526,7 +536,7 @@ Known and open, but in no item and no wave. Most of it was left over by
 
 ## What only the owner can do
 
-Starting real data in M5, publishing an image to a registry, the runbook
+Answering decision 22 and the question in decision 13, starting real data in M5, publishing an image to a registry, the runbook
 exercise by another person, keeping the Mac awake for the 72-hour soak, and any
 AWS run.
 
@@ -548,11 +558,11 @@ AWS run.
 3. Volume slots (4.12-4.16). With 250,000 volumes in a process, a crash or a wrong exit takes all of them away until other nodes have opened them. Exiting the process clears all old state today; that safety goes away. Mitigation: exit if a slot cannot be torn down in time, a new verifier and epoch per acquisition, and a default of 1 until the scale test passes.
 4. One lease per node (3.26) covers all its volumes. It rests on the conditional replace of the store: either the owner's beat or the break of its session succeeds, never both. If that fails, two owners can serve reads for a short time. A test runs all orders. A failed beat affects every volume of the node, which can be 250,000. Processes from before and after 3.26 must not run together: stop all, then start ([storage-layout.md](storage-layout.md#sessions-and-claims)).
 5. A moved client that the target already knows under another ID (4.10). How the Linux 4.0 client behaves is not known here. If it fails, such a move uses a grace period instead of handed-over state.
-6. The trial waits for about seventeen format pull requests, the work under them, and a scale gate. The freeze moved from wave 17 to 23 for branches and closed volumes (decision 10). The gain is that real data never needs a migration for them. If the trial becomes urgent, 5.6 and 5.9/5.10 could wait, at the price of a migration later.
+6. The trial waits for about twenty format pull requests, the work under them, and a scale gate. The freeze moved from wave 17 to 23 for branches and closed volumes (decision 10). The gain is that real data never needs a migration for them. If the trial becomes urgent, 5.6 and 5.9/5.10 could wait, at the price of a migration later.
 7. Random overwrites on volumes near 10 TiB write 3 to 4 KB of table per changed block, in about 740 to 1,120 small objects per commit of 1,000 blocks, by the model in 3.16. This is accepted, since speed is second.
 8. The controller is the only watcher of all sessions. If it dies together with another node, detection of the second takes up to 15 s longer.
 9. Dividing a volume does not carry locks over, and clients must reopen files at the new path. Space is freed only once the branch is detached. Both are limits of the first version, not faults.
-10. Branches (V4.3-V4.6) let a volume read segments that another one owns. A wrong order between creating a branch and deleting its snapshot deletes data that a branch needs. The rules are in section 6 of the volume scale design; V4.6 tests all orders and V4.8 kills nodes at random, both before the freeze.
+10. Branches (V4.3-V4.7) let a volume read segments that another one owns. A wrong order between the first use of a fork and the removal of its name or snapshot deletes data that the fork needs. The rules are in section 6 of the volume scale design; V4.6 tests all orders and V4.8 kills nodes at random, both before the freeze.
 11. Closed volumes (V2.1-V2.3) have no owner. A lost answer to the "released" manifest must keep the volume stopped until the result is known, or two nodes serve it.
 12. Density (decision 17). When a node with 250,000 volumes dies, other nodes send about 9 requests for each one that is asked for, 2 million in all, at perhaps $4 (estimate). S3 slows down a bucket whose load rises that fast; RustFS cannot show this. The nodes therefore limit how many volumes they open at once, and those that clients wait for come first. Smaller nodes lose less at a time: the limit per node can be set.
 13. Several items build on today's two threads per volume until 4.19 replaces them in wave 14. A new thread or timer per volume in the waves before must be avoided.
@@ -560,6 +570,7 @@ AWS run.
 15. The local log (3.33-3.39) is a second way to confirm a change and a second way to recover. A record that replays differently, or a log that is replayed over the work of another owner, damages a volume without an error. What guards against it: one rule for replay, which reads only the manifest; a comparison of every replayed change with its record; kinds without a record wait for the bucket; and the tests of 3.39 before the gate of M3.
 16. With level `local` a takeover by mistake loses confirmed data, where it cost only time before (decision 20). Long pauses of a virtual machine or a laptop are the likely cause. The crash tests count takeovers that nobody wanted, and 6.8 measures them.
 17. Whoever reads only "fsync returned" expects more than `local` gives after a failover. The README, the runbook (5.18) and the output of the command that makes a volume must say it.
+18. Checkpoints and forks with mkdir rest on how the Linux client treats a directory with another fsid, and referrals. That was read in its sources (6.8), not tried. 4.11 tries it in wave 17; a surprise there changes V4.5, V4.7 and V4.13.
 
 ### Process risks
 
@@ -573,7 +584,7 @@ AWS run.
 
 - Survey figures were spot-checked in the code, not measured. Its prices and latencies are assumptions.
 - Whether RustFS supports versioning as needed. The write-once audit of 3.28 needs it, or the request log instead.
-- How the Linux client treats a plain stat of a junction, and nested referrals; V2.5 and V5.5 check it.
+- How the Linux client treats a plain stat of a junction, and nested referrals; 4.11, V2.5 and V5.5 check it.
 
 Checked since then:
 
