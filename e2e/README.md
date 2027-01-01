@@ -46,6 +46,7 @@ Tests that need no kernel client are described
 | `client/users-differences.txt` | Where churnfs may differ from ext4 in the `users` mode, each with its reason |
 | `client-shell.sh` | Starts a server if needed and opens a shell in a client with it mounted |
 | `ns-init.sh` | Makes the namespace volumes `vol1` at `/a` and `vol2` at `/b` |
+| `conformance.sh`, `conformance/` | pynfs and pjdfstest, see [below](#conformance-runs) |
 
 ## Services
 
@@ -299,6 +300,48 @@ Steps with `--namespace`:
 6. **etcd** (with `--etcd`): the manifests are in etcd and the bucket holds no
    manifest, namespace or controller objects.
 7. **Invariants**: `churnfs-fsck` passes on all three volumes with the log OK.
+
+## Conformance runs
+
+`e2e/conformance.sh` is separate from `run.sh`, with a Compose project of its
+own. It runs two public test programs, each against a server on an image file
+and one on an object volume on RustFS. Every one of the four combinations gets
+a new volume, and `churnfs-fsck` checks it afterwards.
+
+- **pynfs** speaks NFSv4.0 to the server itself. About 23 minutes for each
+  server, because eight tests wait for a lease to run out.
+- **pjdfstest** checks POSIX behaviour through the Linux kernel client, so its
+  results include what that client does itself. About 3 minutes for each.
+
+```sh
+e2e/conformance.sh                       # all four combinations
+e2e/conformance.sh --pjdfstest --image   # one of them
+```
+
+Both programs are fetched at a pinned commit and built in containers
+(`conformance/Dockerfile`). The runs are nightly and on demand in the
+Conformance workflow (`.github/workflows/conformance.yml`); they are not a PR
+check. The results are in `conformance/results/`, which git ignores.
+
+**The lists of expected failures**, `conformance/pynfs-expected.txt` and
+`conformance/pjdfstest-expected.txt`, have the reason and the item of
+[the plan](../docs/plan.md) for each test. A test that fails and is not listed
+fails the run, and so does a listed one that passes: a change that repairs
+something takes the lines out. `conformance/compare.py` describes the form and
+all rules. To get a list that fits the results of a run, with `TODO` where a
+reason has to be written:
+
+```sh
+cd e2e/conformance
+python3 compare.py --update pjdfstest-expected.txt image < results/pjdfstest-image/results.tsv
+```
+
+A listed test hides every other fault it would find: nothing else in these runs
+notices that READDIR leaves out the third name of a directory, because RDDR4,
+the only test that reads a large one, is listed.
+
+Not covered: NFSv4.1, Kerberos, delegations, reclaim after a restart, cluster
+mode, a takeover during a run, and other kernels than the one it runs on.
 
 ## Memory limits
 

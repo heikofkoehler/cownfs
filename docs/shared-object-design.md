@@ -493,8 +493,8 @@ or removes.
 The `users` mode of the e2e suite runs the same operations on ext4 and on
 churnfs through a kernel client, on an image file and on object volumes, and
 compares the results. The test `p87_change_attr.rs` checks the change
-attribute. A complete POSIX test suite such as pjdfstest is planned (item 4.3
-of the [plan](plan-items.md)).
+attribute. pjdfstest and pynfs run nightly
+([e2e/README.md](../e2e/README.md#conformance-runs)).
 
 ## Where metadata lives
 

@@ -328,7 +328,9 @@ nfs/state.rs. PS-15 with the review fix: a pending record beside the confirmed o
 
 Size the gaps before the state rewrite.
 
-e2e only. Expected-failure lists with a reason and an owning item. Nightly.
+e2e only. Expected-failure lists with a reason and an owning item. Nightly. Described in [e2e/README.md](../e2e/README.md#conformance-runs).
+
+An item that repairs something removes its lines from the lists. The lines with `open` belong to no item yet, see [Unplanned work](plan.md#unplanned-work).
 
 ### 4.4 Open state (1 of 2): records and indexes (M)
 
@@ -419,6 +421,12 @@ object/namespace.rs, nfs/cluster.rs. After V2.2. The node that is asked for a fr
 Shows that the M4 targets hold together.
 
 nfs/tests/scale_cluster.rs, e2e. 50 simulated nodes with 1,000 volumes, all open. V6.1 repeats it with a million. In Colima: one node with 64 small volumes at a 4 GiB limit, then four nodes with 40 volumes at 1.5 GiB each.
+
+### 4.18 RENAME and OPEN must not destroy what they meet (S)
+
+Correctness. Three requests that the server must refuse, or carry out in part, lose data when a client does not check first. Found by 4.3.
+
+core/engine/dirs.rs, server/ops_open.rs. `do_rename` does not compare the types of the two names: a directory renamed over a file removes the file, and a file renamed over an empty directory removes the directory. RFC 7530 wants EXIST in both cases, and nothing changed. Check before the first change; the engine's other callers then have the check too. OPEN with UNCHECKED4 on a file that exists sets any size it is given and so cuts the file; only size 0 counts there, every other attribute is ignored. Tests: both renames live and after a commit, with the target still readable through its old handle; OPEN with sizes 0, below and above the present one. Then remove RNM12, RNM14 and OPEN2 from `pynfs-expected.txt`.
 
 ### V2.1 "Released" manifest on a clean close **F** (S)
 

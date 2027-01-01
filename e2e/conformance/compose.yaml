@@ -1,0 +1,85 @@
+# The conformance runs: pynfs and pjdfstest against a server on an image file
+# and one on an object volume. Driven by ../conformance.sh. A project of its
+# own, so it does not touch the stack of ../compose.yaml; COMPOSE_PROJECT_NAME
+# gives a second stack its own names and images.
+name: churnfs-conformance
+
+# Limits as in ../compose.yaml: a leak must fail the run, not make it slow.
+x-server-memory: &server-memory { mem_limit: 1536m, memswap_limit: 1536m }
+x-small-memory: &small-memory { mem_limit: 512m, memswap_limit: 512m }
+
+services:
+  # Every combination gets a new volume: CHURNFS_RUN is in both names.
+  image: &server
+    <<: *server-memory
+    build:
+      context: ../..
+      dockerfile: e2e/Dockerfile
+      target: server
+    image: ${COMPOSE_PROJECT_NAME}-server
+    # Without a grace period, or the first opens wait it out.
+    command: ["--grace-period-secs", "0"]
+    environment:
+      CHURNFS_IMAGE: /data/conformance-${CHURNFS_RUN:-0}.img
+      CHURNFS_SIZE: 1G
+    volumes:
+      - data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3049/healthz"]
+      interval: 1s
+      retries: 60
+    restart: "no"
+    profiles: [image]
+
+  object:
+    <<: *server
+    # A short GC delay, so that objects are deleted during the run.
+    command: ["--grace-period-secs", "0", "--gc-delay-secs", "2"]
+    depends_on: { rustfs-init: { condition: service_completed_successfully } }
+    environment:
+      CHURNFS_IMAGE: s3://churnfs-test/conformance-${CHURNFS_RUN:-0}/vol1
+      CHURNFS_SIZE: 1G
+      AWS_ENDPOINT_URL: http://rustfs:9000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_REGION: us-east-1
+    profiles: [object]
+
+  rustfs:
+    <<: *server-memory
+    image: rustfs/rustfs:1.0.7       # as in ../compose.yaml
+    environment:
+      RUSTFS_ACCESS_KEY: minioadmin
+      RUSTFS_SECRET_KEY: minioadmin
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health || wget -qO- http://127.0.0.1:9000/health"]
+      interval: 1s
+      retries: 60
+    profiles: [object]
+
+  rustfs-init:
+    <<: *small-memory
+    image: curlimages/curl:8.24.0
+    depends_on: { rustfs: { condition: service_healthy } }
+    command: ["-fsS", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", "minioadmin:minioadmin",
+              "-X", "PUT", "http://rustfs:9000/churnfs-test"]
+    profiles: [object]
+
+  # The programs, started with `compose run`. CHURNFS_SERVER is image or object.
+  pynfs:
+    <<: *small-memory
+    build: { context: ., target: pynfs }
+    image: ${COMPOSE_PROJECT_NAME}-pynfs
+    environment: { CHURNFS_SERVER: "${CHURNFS_SERVER:-image}" }
+    profiles: [client]
+
+  pjdfstest:
+    <<: *small-memory
+    build: { context: ., target: pjdfstest }
+    image: ${COMPOSE_PROJECT_NAME}-pjdfstest
+    privileged: true            # kernel mount(2)
+    environment: { CHURNFS_SERVER: "${CHURNFS_SERVER:-image}" }
+    profiles: [client]
+
+volumes:
+  data:

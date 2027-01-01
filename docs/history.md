@@ -14,7 +14,7 @@ git show f11c9ce:docs/<name>
 
 | Document | What it was | Outcome |
 |---|---|---|
-| `architecture-plan.md` | The first design: a copy-on-write filesystem in an image file, served over NFSv4.0. Phases P0 to P7 | Built, with [differences](#the-first-design). The checks with pynfs were never run (item 4.3 of the plan) |
+| `architecture-plan.md` | The first design: a copy-on-write filesystem in an image file, served over NFSv4.0. Phases P0 to P7 | Built, with [differences](#the-first-design). The checks with pynfs came later, with item 4.3 of the plan |
 | `object-storage.md` | Prototype of 2026-11-11: an image kept in a bucket, one object per 4 KiB block | Replaced by object volumes. Its code, `MemObjectDevice` and `S3ObjectDevice`, serves tests only |
 | `shared-object-plan.md` | How object volumes and the cluster were to be built, [phases 1a to 5c](#phases-of-the-object-volumes) | All merged. The reasons are in [shared-object-design.md](shared-object-design.md) |
 | `horizontal-scaling-plan.md` | Several servers for image files: replicas, shards, referrals, pNFS | Replicas, shards and referrals are built ([scaleout.md](scaleout.md)); pNFS is given up |
@@ -146,5 +146,5 @@ Comments in the code and names of tests use the item names of `prs-plan-v2.md`:
 | S5 attributes in a tree, S7 event loop | In the backlog |
 | S8 moving a shard | Not for image files |
 | T0 to T4, T7, T9 | Built: crash states, model tests, fuzzing, loom, kill test with a ledger, faults over NFS |
-| T5, T6 | Linux client in `e2e/`; pynfs is item 4.3, benchmark trends are item 7.7 |
+| T5, T6 | Linux client in `e2e/`; pynfs in `e2e/conformance.sh` (item 4.3), benchmark trends are item 7.7 |
 | T8, T10 | CI in part; tests still named by phase |
