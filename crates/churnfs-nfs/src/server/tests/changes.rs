@@ -135,11 +135,27 @@ impl Cold {
     }
 
     fn client(&self, n: u8) -> u64 {
-        let state = &self.shared.state;
-        let (clientid, _) = state.setclientid([n; 8], vec![n]).unwrap();
-        assert!(state.confirm(clientid, [n; 8]));
-        clientid
+        register(&self.shared, n)
     }
+}
+
+/// A new client, registered as real ones are.
+fn register(shared: &Shared, n: u8) -> u64 {
+    let mut s = session(shared);
+    let r = s.exec(&Op::SetClientId {
+        verifier: [n; 8],
+        client_name: vec![n],
+        callback_prog: 0,
+        netid: String::new(),
+        addr: String::new(),
+    });
+    assert_eq!(r.status, NFS4_OK);
+    let mut r = Reader::new(&r.body);
+    let clientid = r.u64().unwrap();
+    let verifier = r.opaque_fixed(8).unwrap().try_into().unwrap();
+    let r = s.exec(&Op::SetClientIdConfirm { clientid, verifier });
+    assert_eq!(r.status, NFS4_OK);
+    clientid
 }
 
 fn open(clientid: u64, createmode: u32, name: &[u8], size: Option<u64>) -> Op {
@@ -269,8 +285,7 @@ fn a_truncating_open_meets_a_share_reservation() {
         },
         |shared, fs| {
             let (f, _) = fs.lookup(ROOT_INO, b"f").unwrap().unwrap();
-            let (id, _) = shared.state.setclientid([2; 8], vec![2]).unwrap();
-            assert!(shared.state.confirm(id, [2; 8]));
+            let id = register(shared, 2);
             let key = shared.slot().key(f);
             let deny_write = 2;
             let open = shared.state.open(1, id, vec![2], key, 1, deny_write, false);
