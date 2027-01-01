@@ -216,7 +216,7 @@ fn failover_with_warm_state() {
         );
         let (_, res3) = c.call(b"setclientid-same", ops3);
         match &res3[0] {
-            Reply::ClientId(id) => {
+            Reply::NewClient { id, .. } => {
                 assert_eq!(
                     *id, clientid,
                     "standby reissued a different clientid; warm state missing"

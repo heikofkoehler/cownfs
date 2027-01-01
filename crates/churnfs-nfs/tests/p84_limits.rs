@@ -294,8 +294,8 @@ fn a_connected_standby_gets_new_records_at_once() {
     for seq in 1..=3u64 {
         std::thread::sleep(Duration::from_millis(100));
         let name = seq.to_be_bytes();
-        let (id, _) = state.setclientid(name, name.to_vec()).unwrap();
-        assert!(state.confirm(id, name));
+        let (id, confirm) = state.setclientid(name, name.to_vec(), 0).unwrap();
+        state.confirm(id, confirm, 0).unwrap();
         let changed = Instant::now();
         let mut head = [0u8; 12];
         standby.read_exact(&mut head).expect("no record");

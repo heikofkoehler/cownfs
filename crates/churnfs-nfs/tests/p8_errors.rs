@@ -424,15 +424,15 @@ fn state_error_paths() {
     let mut ops = Ops::new();
     ops.renew(999);
     let (overall, res) = c.call(b"renew-unknown", ops);
-    assert_eq!(overall, NFS4ERR_EXPIRED);
-    assert!(matches!(res[0], Reply::Err(NFS4ERR_EXPIRED)));
+    assert_eq!(overall, NFS4ERR_STALE_CLIENTID);
+    assert!(matches!(res[0], Reply::Err(NFS4ERR_STALE_CLIENTID)));
 
     // Closing a bogus stateid.
     let mut ops = Ops::new();
     ops.close(1, &[0xFFu8; 16]);
     let (overall, res) = c.call(b"close-bogus", ops);
-    assert_eq!(overall, NFS4ERR_EXPIRED);
-    assert!(matches!(res[0], Reply::Err(NFS4ERR_EXPIRED)));
+    assert_eq!(overall, NFS4ERR_BAD_STATEID);
+    assert!(matches!(res[0], Reply::Err(NFS4ERR_BAD_STATEID)));
 }
 
 #[test]

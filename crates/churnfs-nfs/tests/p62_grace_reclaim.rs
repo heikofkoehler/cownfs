@@ -140,10 +140,10 @@ fn reclaim_after_restart() {
     ops.putfh(&uuid, ino);
     ops.open_reclaim(clientid_b, b"owner", 3);
     let (_, res) = c.call(b"reclaim-open", ops);
-    match &res[1] {
-        Reply::Open { .. } => {}
+    let open = match &res[1] {
+        Reply::Open { stateid } => *stateid,
         r => panic!("reclaim open failed: {r:?}"),
-    }
+    };
 
     // Data survived the restart.
     let mut ops = Ops::new();
@@ -169,7 +169,7 @@ fn reclaim_after_restart() {
     // New (non-reclaim) lock during grace -> GRACE.
     let mut ops = Ops::new();
     ops.putfh(&uuid, ino);
-    ops.lock_new_reclaim(clientid_b, 2, 200, 100, &[0u8; 16], b"lockowner2", false);
+    ops.lock_new_reclaim(clientid_b, 2, 200, 100, &open, b"lockowner2", false);
     let (_, res) = c.call(b"new-lock-during-grace", ops);
     expect_op_err(&res, 1, NFS4ERR_GRACE, "new lock during grace");
 

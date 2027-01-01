@@ -6,9 +6,8 @@ use super::{fs_to_nfs, ChangeInfo, CreateAttrs, Fh, Session};
 use crate::nfs4::{
     base_lock_type, AttrMask, NfsError, OpResult, StateId, EXCLUSIVE4, FATTR4_SIZE,
     FATTR4_TIME_ACCESS, FATTR4_TIME_MODIFY, GUARDED4, NFS4ERR_ACCESS, NFS4ERR_DENIED,
-    NFS4ERR_EXIST, NFS4ERR_EXPIRED, NFS4ERR_INVAL, NFS4ERR_ISDIR, NFS4ERR_NOENT, NFS4ERR_NOTSUPP,
-    NFS4ERR_ROFS, NFS4ERR_SERVERFAULT, OPEN4_CREATE, OP_CLOSE, OP_LOCK, OP_LOCKU, OP_OPEN,
-    OP_OPEN_DOWNGRADE,
+    NFS4ERR_EXIST, NFS4ERR_INVAL, NFS4ERR_ISDIR, NFS4ERR_NOENT, NFS4ERR_NOTSUPP, NFS4ERR_ROFS,
+    NFS4ERR_SERVERFAULT, OPEN4_CREATE, OP_CLOSE, OP_LOCK, OP_LOCKU, OP_OPEN, OP_OPEN_DOWNGRADE,
 };
 use crate::perm;
 use crate::state::{OpenRecord, OPEN4_SHARE_ACCESS_WRITE};
@@ -372,7 +371,7 @@ impl Session {
         _open_seqid: u32,
         open_stateid: &StateId,
         _lock_seqid: u32,
-        _lock_stateid: &StateId,
+        lock_stateid: &StateId,
         lock_owner: &(u64, Vec<u8>),
     ) -> OpResult {
         let file_ino = match self.current_live(OP_LOCK) {
@@ -400,11 +399,16 @@ impl Session {
         } else {
             match self.shared.state.find_open(open_stateid) {
                 Some(o) => o.clientid,
-                None if !new_lock_owner => {
-                    // Existing lock owner: find by lock_stateid.
-                    return OpResult::err(OP_LOCK, NFS4ERR_EXPIRED);
+                None => {
+                    // An existing lock owner names its lock instead, which is
+                    // not looked up yet.
+                    let named = if new_lock_owner {
+                        open_stateid
+                    } else {
+                        lock_stateid
+                    };
+                    return OpResult::err(OP_LOCK, self.shared.state.missing_state(named));
                 }
-                None => 1, // Fallback for test.
             }
         };
         let open_st = if new_lock_owner && !reclaim {

@@ -196,7 +196,7 @@ None of them holds file data.
 | `<image>.lock` | every program that opens the image for writing | Empty. The lock on it keeps a second process on the same machine from writing the image |
 | `<image>.repl`, or the file given with `--state` | `churnfs-replicate send` and `drive` | What the replica has: block (8) and generation (4) of the four tree roots, generation of the commit (8), uuid (16), all big-endian. The next `send` sends only what changed since. Without it everything is sent |
 | `<image>.repl.status`, or the `--state` file with the ending `.status` | `churnfs-replicate drive`, after each try | JSON: last success, how far the replica is behind, last error. `churnfs-replicate status` prints it |
-| the file given with `--state-wal` | `churnfs-server` | Log of the opens and locks of NFS clients, so that a restarted server still knows them. A header of 24 bytes with the tag `CWAL`, then one record per change, all big-endian. Not written without the option |
+| the file given with `--state-wal` | `churnfs-server` | Log of the opens and locks of NFS clients, so that a restarted server still knows them. A header of 24 bytes with the tag `CWAL` and the server ID and boot generation of the process that began the file (not used again), then one record per change, all big-endian. Not written without the option |
 
 ### Superblock slots
 

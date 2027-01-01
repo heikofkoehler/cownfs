@@ -22,7 +22,8 @@ use churnfs_nfs::server::{Shared, PARKED};
 use churnfs_object::liveness::Heartbeat;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
-    create_volume, Bucket, ClusterKeys, CreateError, LivenessPolicy, MemObjectStore, VolumeKeys,
+    create_volume, Bucket, ClusterKeys, CreateError, FaultBucket, LivenessPolicy, MemObjectStore,
+    VolumeKeys,
 };
 use common::{establish_client, NfsClient, Ops, Reply};
 
@@ -64,11 +65,15 @@ impl Node {
     }
 
     fn start_with(bucket: &Arc<dyn Bucket>, name: &str, setup: impl FnOnce(&mut Shared)) -> Node {
+        Node::start_as(config(bucket, name), setup)
+    }
+
+    fn start_as(cfg: ClusterConfig, setup: impl FnOnce(&mut Shared)) -> Node {
+        let name = cfg.node.clone();
         let mut shared = Shared::new(placeholder_fs());
         setup(&mut shared);
         let events = Arc::new(Mutex::new(Vec::new()));
         let ev = Arc::clone(&events);
-        let cfg = config(bucket, name);
         let agent = ClusterAgent::new(cfg, &mut shared, move |e| ev.lock().unwrap().push(e))
             .expect("start node");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -80,7 +85,7 @@ impl Node {
             let _ = churnfs_nfs::server::serve_listener_until(listener, &served, &s);
         });
         Node {
-            name: name.into(),
+            name,
             addr,
             agent,
             shared,
@@ -354,6 +359,11 @@ fn namespace_root_referrals_move_and_restart() {
         r => panic!("{r:?}"),
     };
     drop(holder);
+    // It is registered at the third node too, under the same name.
+    let mut holder = NfsClient::connect(&n3.addr);
+    let own_client = establish_client(&mut holder, b"holder");
+    assert_ne!(own_client, held_client);
+    drop(holder);
     let moved = Instant::now();
     n1.agent.request_move("va", "n3").unwrap();
     rounds(&[&n1, &n2, &n3], "va moved to n3", || {
@@ -369,7 +379,8 @@ fn namespace_root_referrals_move_and_restart() {
     let mut holder = NfsClient::connect(&n3.addr);
     let mut ops = Ops::new();
     ops.renew(held_client);
-    holder.check_ok(b"renew moved client", ops);
+    ops.renew(own_client);
+    holder.check_ok(b"renew both clients", ops);
     let mut ops = Ops::new();
     ops.putfh(&ua, held_ino);
     ops.close(1, &held_sid);
@@ -415,6 +426,72 @@ fn namespace_root_referrals_move_and_restart() {
     let _ = (va_node.name.clone(), vb_node.name.clone());
     m2.stop();
     m3.stop();
+}
+
+/// The owner dies. The one that takes over tells its clients that their IDs
+/// are stale, and not that their leases are over, so that they reclaim.
+#[test]
+fn clients_reclaim_after_a_takeover() {
+    let (bucket, ua, _) = setup();
+    let start = |bucket: &Arc<dyn Bucket>, name| {
+        let grace = Duration::from_secs(60);
+        Node::start_as(
+            ClusterConfig {
+                grace,
+                ..config(bucket, name)
+            },
+            |_| {},
+        )
+    };
+    let net = Arc::new(FaultBucket::new(Arc::clone(&bucket)));
+    let n1 = start(&(Arc::clone(&net) as Arc<dyn Bucket>), "n1");
+    rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
+    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    n1.shared.exit_grace_period();
+    let other = start(&bucket, "other");
+    rounds(&[&n1, &other], "vb placed", || {
+        other.agent.owned_volume().is_some()
+    });
+    let mut c = NfsClient::connect(&n1.addr);
+    let old = establish_client(&mut c, b"c");
+    let ino = common::create_file(&mut c, &ua, old, ROOT_INO, b"f", 0o644);
+    let mut ops = Ops::new();
+    ops.putfh(&ua, ROOT_INO);
+    ops.open_nocreate(old, b"o", 3, b"f");
+    let Reply::Open { stateid } = c.check_ok(b"open", ops)[1] else {
+        panic!("no open");
+    };
+    drop(c);
+    // Its commit holds f too.
+    write_file(&n1.addr, &ua, b"g", b"durable");
+
+    net.set_down(true);
+    let n2 = start(&bucket, "n2");
+    rounds(&[&other, &n2], "va taken over", || {
+        n2.agent.owned_volume().as_deref() == Some("va")
+    });
+    assert!(!n2.noted("no grace period"));
+    let mut c = NfsClient::connect(&n2.addr);
+    assert_ne!(establish_client(&mut c, b"d"), old);
+    let status = |c: &mut NfsClient, op: &dyn Fn(&mut Ops)| {
+        let mut ops = Ops::new();
+        ops.putfh(&ua, ino);
+        op(&mut ops);
+        c.call(b"old", ops).0
+    };
+    assert_eq!(
+        status(&mut c, &|o| o.renew(old)),
+        nfs4::NFS4ERR_STALE_CLIENTID
+    );
+    assert_eq!(status(&mut c, &|o| o.close(2, &stateid)), 10023); // STALE_STATEID
+    let new = establish_client(&mut c, b"c");
+    assert_eq!(
+        status(&mut c, &|o| o.open_reclaim(new, b"o", 3)),
+        nfs4::NFS4_OK
+    );
+    for n in [n1, n2, other] {
+        n.stop();
+    }
 }
 
 /// A second process with the ID of a node of the cluster does not join. If the

@@ -2,15 +2,6 @@
 # codes of its tests; run "testserver.py --showcodes" for the full list.
 # at least 410
 
-# Clients
-CID2a both 4.2 another user may take over the client ID of a client with open files
-CID4a both 4.2 no unconfirmed record beside the confirmed one
-CID4b both 4.2 no unconfirmed record beside the confirmed one
-CID4c both 4.2 no unconfirmed record beside the confirmed one
-CID4d both 4.2 no unconfirmed record beside the confirmed one
-CID4e both 4.2 no unconfirmed record beside the confirmed one
-RENEW2 both 4.2 an unknown client ID is EXPIRED, not STALE_CLIENTID
-
 # Open state
 OPEN18 both 4.4 share modes are not checked between owners of one client
 OPEN21 both 4.4 share modes are not checked between owners of one client
@@ -35,11 +26,8 @@ LOCK17 both 4.7 a second LOCK with the state ID of the first is EXPIRED
 LKU6b both 4.7 a second LOCK with the state ID of the first is EXPIRED
 RPLY5 both 4.7 a second LOCK with the state ID of the first is EXPIRED
 RPLY6 both 4.7 a second LOCK with the state ID of the first is EXPIRED
-LOCK9b both 4.7 an old, bad or stale state ID gets another error
-LOCK9c both 4.7 an old, bad or stale state ID gets another error
-LOCK11 both 4.7 an old, bad or stale state ID gets another error
-LOCK12a both 4.7 an old, bad or stale state ID gets another error
-LOCK12b both 4.7 an old, bad or stale state ID gets another error
+LOCK9b both 4.7 an old state ID gets another error
+LOCK9c both 4.7 an old state ID gets another error
 LOCK10 both 4.7 the client ID in LOCK is not checked
 LKU3 both 4.7 LOCKU accepts a range of length 0 or past the end
 LKU4 both 4.7 LOCKU accepts a range of length 0 or past the end
@@ -69,15 +57,9 @@ SATT4 both 6.4 READ, WRITE and SETATTR ignore the state ID and the open mode
 OPEN23 both 6.4 READ and WRITE ignore the share modes of others
 OPEN27 both 6.4 READ and WRITE ignore the share modes of others
 WRT9 both 6.4 READ and WRITE ignore the share modes of others
-CLOSE4 both 6.4 bad, old and stale state IDs are not told apart
-CLOSE5 both 6.4 bad, old and stale state IDs are not told apart
-CLOSE6 both 6.4 bad, old and stale state IDs are not told apart
-OPDG5 both 6.4 bad, old and stale state IDs are not told apart
-OPDG6 both 6.4 bad, old and stale state IDs are not told apart
-OPDG7 both 6.4 bad, old and stale state IDs are not told apart
-LKU7 both 6.4 bad, old and stale state IDs are not told apart
-LKU8 both 6.4 bad, old and stale state IDs are not told apart
-LKU9 both 6.4 bad, old and stale state IDs are not told apart
+CLOSE5 both 6.4 an old state ID is not recognized
+OPDG7 both 6.4 an old state ID is not recognized
+LKU7 both 6.4 an old state ID is not recognized
 
 # Left out on purpose, or waiting for a need (backlog in docs/plan.md)
 ACL0 both - no ACLs, see docs/security-decisions.md

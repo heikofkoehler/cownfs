@@ -43,8 +43,10 @@ pub const NFS4ERR_DENIED: u32 = 10010;
 pub const NFS4ERR_BAD_SEQID: u32 = 10026;
 pub const NFS4ERR_RESTOREFH: u32 = 10030;
 pub const NFS4ERR_STALE: u32 = 70;
+pub const NFS4ERR_CLID_INUSE: u32 = 10017;
 pub const NFS4ERR_MOVED: u32 = 10019;
 pub const NFS4ERR_STALE_CLIENTID: u32 = 10022;
+pub const NFS4ERR_STALE_STATEID: u32 = 10023;
 pub const NFS4ERR_GRACE: u32 = 10013;
 pub const NFS4ERR_NO_GRACE: u32 = 10033;
 pub const NFS4ERR_OP_ILLEGAL: u32 = 10044;
@@ -990,8 +992,8 @@ impl Op {
                             (lock_clientid, owner),
                         )
                     } else {
-                        let ls = r.u32()?;
                         let lst = StateId::decode(r)?;
+                        let ls = r.u32()?;
                         (
                             0,
                             StateId {

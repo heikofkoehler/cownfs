@@ -10,7 +10,7 @@ use super::conn::only_reads;
 use super::{fs_to_nfs, lock_recover, Fh, Session};
 use crate::nfs4::{
     Compound, FileHandle, Op, OpResult, SnapFileHandle, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT,
-    NFS4ERR_DELAY, NFS4ERR_EXPIRED, NFS4ERR_NOFILEHANDLE, NFS4ERR_OP_ILLEGAL, NFS4ERR_RESTOREFH,
+    NFS4ERR_CLID_INUSE, NFS4ERR_DELAY, NFS4ERR_NOFILEHANDLE, NFS4ERR_OP_ILLEGAL, NFS4ERR_RESTOREFH,
     NFS4ERR_ROFS, NFS4ERR_SEQ_FALSE_RETRY, NFS4ERR_SEQ_MISORDERED, NFS4ERR_STALE_CLIENTID, NFS4_OK,
     OPEN4_CREATE, OP_COMMIT, OP_CREATE, OP_CREATE_SESSION, OP_DESTROY_CLIENTID, OP_DESTROY_SESSION,
     OP_EXCHANGE_ID, OP_GETFH, OP_ILLEGAL, OP_LINK, OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_PUTROOTFH,
@@ -655,29 +655,42 @@ impl Session {
     }
 
     fn op_setclientid(&mut self, verifier: [u8; 8], name: &[u8]) -> OpResult {
-        let (clientid, _) = match self.shared.state.setclientid(verifier, name.to_vec()) {
-            Ok(v) => v,
-            Err(code) => return OpResult::err(OP_SETCLIENTID, code),
-        };
+        let state = &self.shared.state;
         let mut w = Writer::new();
-        w.u64(clientid);
-        w.opaque_fixed(&verifier);
-        OpResult::ok(OP_SETCLIENTID, w.into_bytes())
+        let status = match state.setclientid(verifier, name.to_vec(), self.cred.uid) {
+            Ok((clientid, confirm)) => {
+                w.u64(clientid);
+                w.opaque_fixed(&confirm);
+                NFS4_OK
+            }
+            Err(status) => {
+                if status == NFS4ERR_CLID_INUSE {
+                    // The address of the other client, which is not kept.
+                    w.string(b"tcp");
+                    w.string(b"0.0.0.0.0.0");
+                }
+                status
+            }
+        };
+        OpResult {
+            opnum: OP_SETCLIENTID,
+            status,
+            body: w.into_bytes(),
+        }
     }
 
     fn op_setclientid_confirm(&mut self, clientid: u64, verifier: [u8; 8]) -> OpResult {
-        if self.shared.state.confirm(clientid, verifier) {
-            OpResult::ok(OP_SETCLIENTID_CONFIRM, Vec::new())
-        } else {
-            OpResult::err(OP_SETCLIENTID_CONFIRM, NFS4ERR_STALE_CLIENTID)
+        let state = &self.shared.state;
+        match state.confirm(clientid, verifier, self.cred.uid) {
+            Ok(()) => OpResult::ok(OP_SETCLIENTID_CONFIRM, Vec::new()),
+            Err(status) => OpResult::err(OP_SETCLIENTID_CONFIRM, status),
         }
     }
 
     fn op_renew(&mut self, clientid: u64) -> OpResult {
-        if self.shared.state.renew(clientid) {
-            OpResult::ok(OP_RENEW, Vec::new())
-        } else {
-            OpResult::err(OP_RENEW, NFS4ERR_EXPIRED)
+        match self.shared.state.renew(clientid) {
+            Ok(()) => OpResult::ok(OP_RENEW, Vec::new()),
+            Err(status) => OpResult::err(OP_RENEW, status),
         }
     }
 }

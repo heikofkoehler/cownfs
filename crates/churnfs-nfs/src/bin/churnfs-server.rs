@@ -80,11 +80,10 @@ fn main() {
         .position(|a| a == "--node-id")
         .and_then(|i| args.get(i + 1))
         .cloned();
-    // Server id qualifying issued clientids/stateids
+    // Server id in the stateids this server issues
     // (docs/v40-state-partitioning.md §4.2). Explicit --server-id wins;
     // otherwise derive one from --node-id (FNV-1a hash, folded to 32 bits);
-    // otherwise 0 (single-server default). Primary/standby pairs in an HA
-    // setup must use distinct ids — prefer explicit --server-id there.
+    // otherwise 0, for a random one.
     fn fnv1a_64(s: &str) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
         for b in s.bytes() {
@@ -574,7 +573,7 @@ fn main() {
         });
     }
     shared.set_server_id(server_id);
-    eprintln!("server-id {server_id} (qualifies clientids/stateids)");
+    eprintln!("server-id {} (qualifies stateids)", shared.server_id());
     if max_clients > 0 {
         shared.state.set_max_clients(max_clients);
         eprintln!("admission control: max {max_clients} clients");
@@ -620,23 +619,19 @@ fn main() {
         shared.set_overflow_addr(addr.clone());
         eprintln!("admission control overflow -> {addr}");
     }
-    // Persistent state WAL (§4.4 step 6). If the WAL exists, adopt its
-    // identity and replay it; otherwise write a fresh header.
+    // Persistent state WAL (§4.4 step 6). If the WAL exists, replay it: its
+    // IDs stay valid beside those this process issues. Otherwise write a
+    // fresh header.
     if let Some(wal_path) = state_wal_path {
         let wal_path = std::path::PathBuf::from(wal_path);
         let (mut wal, existing) =
             churnfs_nfs::state_wal::StateWal::open(&wal_path).expect("open state WAL");
         match existing {
-            Some((wal_server_id, wal_boot_gen)) => {
-                // Adopt the WAL's identity so replayed stateids stay valid.
-                shared.set_server_id(wal_server_id);
-                shared.state.set_boot_gen(wal_boot_gen);
+            Some(_) => {
                 let volume = shared.slot().uuid();
                 let n = churnfs_nfs::state_wal::StateWal::replay(&wal_path, &shared.state, volume)
                     .expect("replay state WAL");
-                eprintln!(
-                    "state WAL replayed: {n} records (server-id {wal_server_id}, boot_gen {wal_boot_gen})"
-                );
+                eprintln!("state WAL replayed: {n} records");
             }
             None => {
                 wal.write_header(shared.state.server_id(), shared.state.boot_gen())

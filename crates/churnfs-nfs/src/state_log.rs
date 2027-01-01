@@ -8,8 +8,8 @@
 //! Wire protocol (all integers big-endian):
 //! - Standby -> Primary: `u64 from_seq`
 //! - Primary -> Standby: `u8 status` (0 = too far behind, 1 = ok),
-//!   then `u32 server_id` + `u32 boot_gen` (the primary's identity;
-//!   the standby adopts it so it owns the primary's stateids on failover)
+//!   then `u32 server_id` + `u32 boot_gen` of the primary. The standby does
+//!   not use them: the records hold the whole IDs, and it issues its own
 //! - Then, repeatedly: `u64 seq` + `u32 len` + `len` bytes (encoded record).
 //!   The stream stays open; the primary sends new records as they appear.
 
@@ -56,7 +56,6 @@ fn handle_tail(mut stream: TcpStream, state: &Arc<StateManager>) -> std::io::Res
         from_seq = 1;
     }
     stream.write_all(&[1u8])?;
-    // Send the primary's identity so the standby can adopt it.
     stream.write_all(&state.server_id().to_be_bytes())?;
     stream.write_all(&state.boot_gen().to_be_bytes())?;
 
@@ -142,13 +141,8 @@ fn tail_once(
             "standby too far behind; resync required",
         ));
     }
-    // Adopt the primary's identity so we own its stateids on failover.
-    let mut idbuf = [0u8; 8];
-    stream.read_exact(&mut idbuf)?;
-    let server_id = u32::from_be_bytes(idbuf[0..4].try_into().unwrap());
-    let boot_gen = u32::from_be_bytes(idbuf[4..8].try_into().unwrap());
-    state.set_server_id(server_id);
-    state.set_boot_gen(boot_gen);
+    // The server id and boot generation of the primary.
+    stream.read_exact(&mut [0u8; 8])?;
     loop {
         let mut hdr = [0u8; 12];
         match stream.read_exact(&mut hdr) {

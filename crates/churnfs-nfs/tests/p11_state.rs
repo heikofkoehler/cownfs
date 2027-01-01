@@ -145,13 +145,7 @@ fn open_with_unconfirmed_client_is_stale() {
     common::create_file(&mut c, &srv.uuid, id, ROOT_INO, b"f", 0o644);
 
     // Register a second client but never confirm it.
-    let mut ops = Ops::new();
-    ops.setclientid(&[1u8; 8], b"unconfirmed");
-    let res = c.check_ok(b"setclientid", ops);
-    let pending = match &res[0] {
-        Reply::ClientId(id) => *id,
-        r => panic!("{r:?}"),
-    };
+    let (pending, _) = common::register_client(&mut c, &[1u8; 8], b"unconfirmed");
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.open_nocreate(pending, b"o", 3, b"f");
@@ -396,8 +390,8 @@ fn renew_and_client_reincarnation() {
     let mut ops = Ops::new();
     ops.renew(424242);
     let (overall, res) = c.call(b"renew-unknown", ops);
-    assert_eq!(overall, NFS4ERR_EXPIRED);
-    assert!(matches!(res[0], Reply::Err(NFS4ERR_EXPIRED)));
+    assert_eq!(overall, NFS4ERR_STALE_CLIENTID);
+    assert!(matches!(res[0], Reply::Err(NFS4ERR_STALE_CLIENTID)));
 
     let v1 = [0x11u8; 8];
     let v2 = [0x22u8; 8];
@@ -407,22 +401,24 @@ fn renew_and_client_reincarnation() {
     ops.renew(id);
     c.check_ok(b"renew", ops);
 
-    // Same name, new verifier: reincarnation keeps the clientid but drops
-    // confirmation. The old verifier no longer confirms.
+    // Same name, new verifier: a new clientid, which only the verifier of
+    // the reply confirms. The old one is good until then.
+    let (new_id, confirm) = common::register_client(&mut c, &v2, b"cc");
+    assert_ne!(new_id, id);
     let mut ops = Ops::new();
-    ops.setclientid(&v2, b"cc");
-    let res = c.check_ok(b"reincarnate", ops);
-    match &res[0] {
-        Reply::ClientId(new_id) => assert_eq!(*new_id, id),
-        r => panic!("{r:?}"),
-    }
+    ops.renew(id);
+    c.check_ok(b"renew-old", ops);
     let mut ops = Ops::new();
-    ops.confirm(id, &v1);
+    ops.confirm(new_id, &v2);
     let (overall, res) = c.call(b"confirm-old", ops);
     assert_eq!(overall, NFS4ERR_STALE_CLIENTID);
     assert!(matches!(res[0], Reply::Err(NFS4ERR_STALE_CLIENTID)));
 
     let mut ops = Ops::new();
-    ops.confirm(id, &v2);
+    ops.confirm(new_id, &confirm);
     c.check_ok(b"confirm-new", ops);
+    let mut ops = Ops::new();
+    ops.renew(id);
+    let (overall, _) = c.call(b"renew-old", ops);
+    assert_eq!(overall, NFS4ERR_EXPIRED);
 }

@@ -151,7 +151,8 @@ enum R {
     Ok,
     Err(u32),
     Fh(u64),
-    ClientId(u64),
+    /// Client ID and what confirms it.
+    ClientId(u64, [u8; 8]),
     StateId([u8; 16]),
 }
 
@@ -249,8 +250,8 @@ impl Client {
                 }
                 OP_SETCLIENTID => {
                     let cid = r.u64().unwrap();
-                    let _ = r.opaque_fixed(8).unwrap();
-                    out.push(R::ClientId(cid));
+                    let confirm = r.opaque_fixed(8).unwrap();
+                    out.push(R::ClientId(cid, confirm.try_into().unwrap()));
                 }
                 OP_OPEN => {
                     let sid = r.opaque_fixed(16).unwrap();
@@ -320,12 +321,12 @@ fn p6_state_gate() {
     let mut ops = Ops::new();
     ops.setclientid(&v1, b"client1");
     let res = c.call(ops.finish());
-    let cid1 = match res[0] {
-        R::ClientId(id) => id,
+    let (cid1, confirm1) = match res[0] {
+        R::ClientId(id, confirm) => (id, confirm),
         _ => panic!("no clientid: {res:?}"),
     };
     let mut ops = Ops::new();
-    ops.confirm(cid1, &v1);
+    ops.confirm(cid1, &confirm1);
     let res = c.call(ops.finish());
     assert!(matches!(res[0], R::Ok));
 
@@ -334,12 +335,12 @@ fn p6_state_gate() {
     let mut ops = Ops::new();
     ops.setclientid(&v2, b"client2");
     let res = c.call(ops.finish());
-    let cid2 = match res[0] {
-        R::ClientId(id) => id,
+    let (cid2, confirm2) = match res[0] {
+        R::ClientId(id, confirm) => (id, confirm),
         _ => panic!("no clientid: {res:?}"),
     };
     let mut ops = Ops::new();
-    ops.confirm(cid2, &v2);
+    ops.confirm(cid2, &confirm2);
     let res = c.call(ops.finish());
     assert!(matches!(res[0], R::Ok));
 
