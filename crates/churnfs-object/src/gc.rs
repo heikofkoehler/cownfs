@@ -649,8 +649,6 @@ mod tests {
         ObjectName { epoch, gen, n }
     }
 
-    /// What a store that refuses a batch does not get a second time, and what
-    /// it gets instead.
     /// What `check_packs` says about a pack of 100 bytes with segments 7 and
     /// 9, after `spoil`.
     fn checked(
@@ -730,6 +728,8 @@ mod tests {
         }
     }
 
+    /// What a store that refuses a batch does not get a second time, and what
+    /// it gets instead.
     #[test]
     fn a_refused_batch_goes_as_single_deletes() {
         let mem = Arc::new(MemObjectStore::new());
