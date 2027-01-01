@@ -795,7 +795,6 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
                 .alloc()
                 .map_err(StoreError::Io)?
                 .ok_or(StoreError::NoSpace)?;
-            self.changed();
             // Generation: bump from the in-memory last_gen (authoritative for
             // unflushed blocks) or from disk (for blocks not in memory).
             // This prevents stale NodeId aliasing when a block is freed and
@@ -806,7 +805,16 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
                 1
             } else {
                 let mut buf = [0u8; BLOCK_SIZE];
-                let _ = self.dev.read_block(block, &mut buf);
+                if let Err(e) = self.dev.read_block(block, &mut buf) {
+                    // Without the old generation the new one could be the
+                    // same, and an outdated NodeId would pass for a valid
+                    // one. Nothing is changed if the block goes back.
+                    if let Err(e) = shared.space.release(block) {
+                        self.changed();
+                        return Err(StoreError::Io(e));
+                    }
+                    return Err(StoreError::Io(e));
+                }
                 let disk_gen = if u16::from_le_bytes([buf[0], buf[1]]) == NODE_MAGIC {
                     u32::from_le_bytes(buf[8..12].try_into().unwrap())
                 } else {
@@ -817,6 +825,7 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
                 shared.last_gen.insert(block, gen);
                 gen
             };
+            self.changed();
             (block, gen)
         };
         // A reused block starts with the new node's refcount (1).
@@ -1485,6 +1494,72 @@ mod tests {
                 Err(e) => panic!("expected Corrupt, got {e:?}"),
             }
         }
+    }
+
+    /// A device with a sector that cannot be read.
+    struct BadSector {
+        dev: Arc<dyn BlockDevice>,
+        bad: AtomicU64,
+    }
+
+    impl BlockDevice for BadSector {
+        fn block_count(&self) -> u64 {
+            self.dev.block_count()
+        }
+        fn read_block(&self, n: u64, buf: &mut crate::Block) -> io::Result<()> {
+            match n == self.bad.load(Ordering::SeqCst) {
+                true => Err(io::Error::other("bad sector")),
+                false => self.dev.read_block(n, buf),
+            }
+        }
+        fn write_block(&self, n: u64, buf: &crate::Block) -> io::Result<()> {
+            self.dev.write_block(n, buf)
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.dev.sync()
+        }
+    }
+
+    /// The generation of a reused block comes from the old node. If that
+    /// cannot be read, a new node with a guessed one could pass for the old.
+    #[test]
+    fn a_reused_block_that_cannot_be_read_is_an_error() {
+        let td = TestDevice::new(64);
+        let leaf = |k: u64| Node {
+            keys: vec![k],
+            vals: vec![k],
+            children: vec![],
+            refcount: 1,
+        };
+        let arena = td.arena::<u64, u64>(4);
+        let old = arena.alloc(leaf(1)).unwrap();
+        arena.flush().unwrap();
+        drop(arena);
+        // As after a restart: the block is free, and only the device knows
+        // the generation.
+        let inner = td.shared.lock().unwrap().dev.clone();
+        let dev = Arc::new(BadSector {
+            dev: inner,
+            bad: AtomicU64::new(old.idx),
+        });
+        {
+            let mut shared = td.shared.lock().unwrap();
+            shared.dev = dev.clone();
+            shared.last_gen.clear();
+            shared.space.release(old.idx).unwrap();
+        }
+        let free = || td.shared.lock().unwrap().space.free_count();
+        let before = free();
+        let arena = td.arena::<u64, u64>(4);
+        for _ in 0..2 {
+            let r = arena.alloc(leaf(2));
+            assert!(matches!(r, Err(StoreError::Io(_))), "{r:?}");
+            assert_eq!(free(), before);
+        }
+        dev.bad.store(u64::MAX, Ordering::SeqCst);
+        let new = arena.alloc(leaf(2)).unwrap();
+        assert_eq!((new.idx, new.gen), (old.idx, old.gen + 1));
+        assert_eq!(free(), before - 1);
     }
 }
 
