@@ -366,9 +366,6 @@ Known and open, but in no item and no wave. Most of it was left over by
   ([scaleout.md](scaleout.md#known-faults),
   [v40-state-partitioning.md](v40-state-partitioning.md#43-state-change-log-the-failover-story)).
   Both concern image files only. The documents warn; the code is not repaired.
-- A standby and a server that replays its state log can end up with other locks and
-  open files than the server that wrote the log. Three causes are known, in the
-  notes of items [4.4, 4.5 and 4.7](plan-items.md); those items rewrite the code.
 - The faults that pynfs and pjdfstest found and no item covers: the lines with `open`
   in `pynfs-expected.txt` and `pjdfstest-expected.txt`
   ([e2e/README.md](../e2e/README.md#conformance-runs)). Those that can lose data are
@@ -417,8 +414,8 @@ Known and open, but in no item and no wave. Most of it was left over by
 - The corpus of the present fuzz targets is not kept from night to night (item 5.15
   does it for the new ones).
 - Not tested: macOS clients in automated tests; how a kernel client behaves under
-  `--client-ops-per-sec` and the other limits; the 30 s limit for connections at a
-  stop; that the audit log reaches stderr; reading and writing one file at the same
+  `--client-ops-per-sec` and the other limits; a client that does not read its replies
+  during a stop; that the audit log reaches stderr; reading and writing one file at the same
   time; a snapshot of an empty file; reading a snapshot with damaged data; the NFS
   error for every engine error; opening an image with 10 million inodes in time.
 - Many test files are named by the phase that made them (`p42_…`), not by topic.
