@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use crate::nfs4::{
-    Compound, FileHandle, Op, StateId, FATTR4_TYPE, NFS4ERR_BADSESSION, NFS4ERR_DENIED,
-    NFS4ERR_MOVED, NFS4ERR_XDEV, NFS4_OK, UNSTABLE4,
+    Compound, FileHandle, Op, StateId, FATTR4_SIZE, FATTR4_TYPE, NFS4ERR_BADSESSION,
+    NFS4ERR_DENIED, NFS4ERR_MOVED, NFS4ERR_XDEV, NFS4_OK, OPEN4_CREATE, UNCHECKED4, UNSTABLE4,
 };
 use crate::xdr::Reader;
 use churnfs_object::namespace::{Junction, NamespaceLog};
@@ -179,6 +179,39 @@ fn ops_use_the_volume_of_the_handle() {
     assert_eq!(open(x.uuid(), 1), NFS4_OK);
     assert_eq!(open(y.uuid(), 2), NFS4_OK);
     assert_eq!(open(x.uuid(), 3), NFS4ERR_DENIED);
+}
+
+/// The reply to an OPEN of a file that exists names the size only if the
+/// file was emptied.
+#[test]
+fn open_names_the_attributes_it_set() {
+    let (shared, x, _, _) = two_volumes();
+    let (clientid, _) = shared.state.setclientid([1; 8], vec![1]).unwrap();
+    assert!(shared.state.confirm(clientid, [1; 8]));
+    let mut s = session(&shared);
+    for (size, want) in [(2, 0), (1 << 20, 0), (0, 1 << FATTR4_SIZE)] {
+        ok(&mut s, &[put(x.uuid(), ROOT_INO)]);
+        let r = s.exec(&Op::Open {
+            seqid: 1,
+            clientid,
+            owner: b"o".to_vec(),
+            share_access: 3,
+            share_deny: 0,
+            opentype: OPEN4_CREATE,
+            createmode: UNCHECKED4,
+            createattrs: vec![(FATTR4_SIZE, u64::to_be_bytes(size).to_vec())],
+            createverf: [0; 8],
+            claim_type: 0,
+            filename: b"f".to_vec(),
+        });
+        assert_eq!(r.status, NFS4_OK);
+        // After the state ID, the change_info4 and the flags.
+        let attrset = &r.body[16 + 20 + 4..];
+        assert_eq!(
+            attrset[..8],
+            [[0, 0, 0, 2], u32::to_be_bytes(want)].concat()
+        );
+    }
 }
 
 fn junction(name: &str, uuid: [u8; 16]) -> Junction {

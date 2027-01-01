@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc bd3726dc437863b21d11ef2c268b6c121e8a4d37aaeef4ffaab987a59d78e0d2 # shrinks to ops = [Symlink { parent: 0, name: 0, target: 0, uid: 0 }, HardLink { target: 0, parent: 0, name: 25 }]
+cc aa407cdfe336a2c6afa7b6c8631c286061c56ef294369ff1104da8a712912810 # shrinks to ops = [Symlink { parent: 0, name: 199, target: 0, uid: 0 }, CreateDir { parent: 0, name: 250, uid: 0, mode: 0 }, Rename { sp: 20, sn: 39, dp: 32, dn: 26 }]

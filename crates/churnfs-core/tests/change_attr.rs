@@ -331,6 +331,7 @@ fn unknown_flags_stop_all_writing() {
             fs.debug_put_inode(ino, inode).unwrap();
         }
         fs.create(ROOT_INO, b"plain", 0o644, 0, 0).unwrap();
+        fs.mkdir(ROOT_INO, b"plain d", 0o755, 0, 0).unwrap();
         fs.commit().unwrap();
         // Not damage, but worth saying.
         let foreign = fs.check().unwrap().foreign_inodes;
@@ -356,7 +357,7 @@ fn unknown_flags_stop_all_writing() {
             ("rename out", |fs, d, _| fs.rename(d, b"f", ROOT_INO, b"n")),
             ("rename in", |fs, d, _| fs.rename(ROOT_INO, b"plain", d, b"n")),
             ("rename the directory", |fs, _, _| fs.rename(ROOT_INO, b"d", ROOT_INO, b"n")),
-            ("rename over", |fs, _, _| fs.rename(ROOT_INO, b"plain", ROOT_INO, b"empty")),
+            ("rename over", |fs, _, _| fs.rename(ROOT_INO, b"plain d", ROOT_INO, b"empty")),
         ];
         for (name, op) in ops {
             let mut fs = Fs::open_on(disk.copy()).unwrap();

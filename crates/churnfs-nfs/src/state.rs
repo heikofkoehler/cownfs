@@ -1080,6 +1080,49 @@ impl StateManager {
         }
     }
 
+    /// Would an OPEN of `file` conflict with the share modes of other
+    /// clients? For an OPEN that changes the file before [`Self::open`]
+    /// decides. Takes no lock but those of this type, so the caller may hold
+    /// the one of the filesystem.
+    pub fn check_share(
+        &self,
+        clientid: u64,
+        file: FileKey,
+        share_access: u32,
+        share_deny: u32,
+    ) -> Result<(), NfsError> {
+        let _conflict = self.conflict.lock().unwrap();
+        self.no_share_conflict(clientid, file, share_access, share_deny)
+    }
+
+    /// Compares share modes with the existing opens of the same file,
+    /// except those of the same client. Called with the conflict lock held.
+    fn no_share_conflict(
+        &self,
+        clientid: u64,
+        file: FileKey,
+        share_access: u32,
+        share_deny: u32,
+    ) -> Result<(), NfsError> {
+        self.no_conflict(|| {
+            for bucket in &self.buckets {
+                let b = bucket.lock().unwrap();
+                for o in b.opens.values() {
+                    if o.file != file || o.clientid == clientid {
+                        continue;
+                    }
+                    // If existing denies what we want, or we deny what existing has.
+                    let deny_conflict = (o.share_deny & share_access) != 0;
+                    let access_conflict = (share_deny & o.share_access) != 0;
+                    if deny_conflict || access_conflict {
+                        return Some((o.clientid, NfsError::Status(NFS4ERR_DENIED)));
+                    }
+                }
+            }
+            None
+        })
+    }
+
     /// OPEN: create open state. Checks share reservations.
     /// Returns the OpenRecord or an NFS error.
     ///
@@ -1109,25 +1152,7 @@ impl StateManager {
             // Serialize conflict-check+insert vs other open()/lock() calls.
             // Lock ordering: conflict -> bucket.
             let _conflict = self.conflict.lock().unwrap();
-            // Check share conflicts with existing opens on the same file
-            // (excluding our own opens from the same client).
-            self.no_conflict(|| {
-                for bucket in &self.buckets {
-                    let b = bucket.lock().unwrap();
-                    for o in b.opens.values() {
-                        if o.file != file || o.clientid == clientid {
-                            continue;
-                        }
-                        // If existing denies what we want, or we deny what existing has.
-                        let deny_conflict = (o.share_deny & share_access) != 0;
-                        let access_conflict = (share_deny & o.share_access) != 0;
-                        if deny_conflict || access_conflict {
-                            return Some((o.clientid, NfsError::Status(NFS4ERR_DENIED)));
-                        }
-                    }
-                }
-                None
-            })?;
+            self.no_share_conflict(clientid, file, share_access, share_deny)?;
             let mut b = self.buckets[Self::bucket_idx(clientid)].lock().unwrap();
             self.insert_open_in(
                 &mut b,
