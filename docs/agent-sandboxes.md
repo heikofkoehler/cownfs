@@ -154,5 +154,5 @@ A workspace that cannot accept that is set to the level `s3`. Then nothing confi
 lost, and one client that unpacks a project writes about 6 files per second at 20 ms per
 request to the store (measured for item 3.27, in wave 9). At the default level the goal is
 40,000 files in under 5 minutes. What each level promises is in the
-[local log design](local-log-design.md#1-the-promise). Until the log is built, fsync waits
-for the store, and from item 3.27 on so do changes of names and attributes.
+[local log design](local-log-design.md#1-the-promise). Until the log is built, fsync and
+changes of names and attributes wait for the store.

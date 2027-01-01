@@ -713,8 +713,8 @@ never trims; the logs then grow until one runs longer.
 
 ### Planned: millions of volumes
 
-Nothing in this section works yet, except that a commit on a large volume costs as
-much as on a small one.
+Nothing in this section works yet, except that a commit, and making a
+snapshot outside a cluster, cost the same on a large volume as on a small one.
 
 The goal is millions, later billions, of volumes in one namespace, each
 snapshotted or branched in under a second. The present cluster cannot reach
