@@ -7,8 +7,10 @@
 //! child links as `(block, generation)` [`NodeId`]s.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 use crate::store::StoreError;
 use crate::wanted::{is_wanted, FETCHES};
@@ -299,6 +301,94 @@ fn ensure_unique<K: Clone, V: Clone, S: NodeStore<K, V>>(
     }
     a.dec_ref(id)?;
     Ok(new_id)
+}
+
+/// A step of a change, see [`BTree::foresee`].
+pub(crate) enum Step<K, V> {
+    /// Insert the key, or replace its value.
+    Put(K),
+    /// Insert the key if it is not there, and then remove others near it.
+    Insert(K, V),
+    /// The same with any keys from the first to the last one.
+    PutRange(K, K),
+    Remove(K),
+    RemoveRange(K, K),
+}
+
+/// What changes would do to the tree in `base`, which itself stays as it is:
+/// new nodes are only here.
+struct Trial<'a, S, K, V> {
+    base: &'a S,
+    new: Mutex<HashMap<u64, Arc<Node<K, V>>>>,
+    /// Numbers that the base does not use, from the largest down.
+    next: AtomicU64,
+}
+
+impl<S: NodeStore<K, V>, K: Clone, V: Clone> NodeStore<K, V> for Trial<'_, S, K, V> {
+    fn get(&self, id: NodeId) -> Result<Arc<Node<K, V>>, StoreError> {
+        let new = self.new.lock().unwrap().get(&id.idx).cloned();
+        new.map_or_else(|| self.base.get(id), Ok)
+    }
+
+    fn with_mut<R>(
+        &self,
+        id: NodeId,
+        f: impl FnOnce(&mut Node<K, V>) -> R,
+    ) -> Result<R, StoreError> {
+        let mut new = self.new.lock().unwrap();
+        let node = new.get_mut(&id.idx).expect("only new nodes change");
+        Ok(f(Arc::make_mut(node)))
+    }
+
+    fn is_committed(&self, id: NodeId) -> Result<bool, StoreError> {
+        Ok(!self.new.lock().unwrap().contains_key(&id.idx))
+    }
+
+    fn alloc(&self, node: Node<K, V>) -> Result<NodeId, StoreError> {
+        let idx = self.next.fetch_sub(1, Relaxed);
+        self.new.lock().unwrap().insert(idx, Arc::new(node));
+        Ok(NodeId { idx, gen: 0 })
+    }
+
+    fn take(&self, id: NodeId) -> Result<Node<K, V>, StoreError> {
+        let node = self.new.lock().unwrap().remove(&id.idx);
+        let node = node.expect("only new nodes are taken");
+        Ok(Arc::try_unwrap(node).unwrap_or_else(|n| (*n).clone()))
+    }
+
+    fn inc_ref(&self, id: NodeId) -> Result<(), StoreError> {
+        if let Some(node) = self.new.lock().unwrap().get_mut(&id.idx) {
+            Arc::make_mut(node).refcount += 1;
+        }
+        Ok(())
+    }
+
+    /// The base loads a node that it frees. That one was read before in this
+    /// operation: it was copied, or its entries were counted.
+    fn dec_ref(&self, id: NodeId) -> Result<(), StoreError> {
+        let mut new = self.new.lock().unwrap();
+        let mut stack = vec![id.idx];
+        while let Some(idx) = stack.pop() {
+            let Some(node) = new.get_mut(&idx) else {
+                continue;
+            };
+            let node = Arc::make_mut(node);
+            node.refcount -= 1;
+            if node.refcount == 0 {
+                stack.extend(node.children.iter().map(|c| c.idx));
+                new.remove(&idx);
+            }
+        }
+        Ok(())
+    }
+
+    fn live(&self) -> usize {
+        self.new.lock().unwrap().len()
+    }
+
+    fn reachable(&self, _root: NodeId) -> Result<usize, StoreError> {
+        unreachable!("nobody counts the nodes of a trial")
+    }
 }
 
 /// A copy-on-write B-tree. Clone-on-write snapshots share structure with the
@@ -933,6 +1023,61 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
         Ok(removed)
     }
 
+    /// Read every node that the change of a few `steps`, in this order, is
+    /// going to read, and change nothing. A node that only has to be fetched
+    /// ([`crate::wanted`]) is no error here: it was noted, and so are as many
+    /// others as can be known at the same time.
+    pub(crate) fn foresee(&self, steps: &[Step<K, V>]) -> Result<(), StoreError> {
+        // Each step by itself first, so that one that misses something does
+        // not hide what the next one misses.
+        let mut missing = false;
+        for step in steps {
+            let seen = match step {
+                Step::Put(k) | Step::Insert(k, _) | Step::Remove(k) => self.get(k).map(drop),
+                Step::PutRange(lo, hi) | Step::RemoveRange(lo, hi) => self.touch_range(lo, hi),
+            };
+            missing |= only_missing(seen)?;
+        }
+        // An insert reads no more than the way to its key, also after other
+        // inserts. A removal also reads neighbours and moves keys to other
+        // nodes. The same code on a copy finds out which.
+        let removes = |s: &Step<K, V>| matches!(s, Step::Remove(_) | Step::RemoveRange(..));
+        if missing || !steps.iter().any(removes) {
+            return Ok(());
+        }
+        let trial = Trial {
+            base: &*self.store,
+            new: Mutex::default(),
+            next: AtomicU64::new(u64::MAX),
+        };
+        let mut trial = BTree::<K, V, _, T>::open(Arc::new(trial), self.root, self.len);
+        for step in steps {
+            let done = match step {
+                Step::Put(k) => trial.get(k).map(drop),
+                Step::Insert(k, v) => match trial.get(k) {
+                    Ok(None) => trial.insert(k.clone(), v.clone()).map(drop),
+                    found => found.map(drop),
+                },
+                Step::PutRange(lo, hi) => trial.touch_range(lo, hi),
+                Step::Remove(k) => trial.remove(k).map(drop),
+                Step::RemoveRange(lo, hi) => trial.remove_range(lo, hi, |_| ()).map(drop),
+            };
+            if only_missing(done)? {
+                break; // the copy is half changed
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the nodes of [`Self::range`].
+    fn touch_range(&self, lo: &K, hi: &K) -> Result<(), StoreError> {
+        let scan = Scan {
+            keep: false,
+            ..Scan::all(Some(lo), Some(hi))
+        };
+        scan.run(&*self.store, self.root).map(drop)
+    }
+
     /// Sorted contents, for tests and scans.
     pub fn to_sorted_vec(&self) -> Result<Vec<(K, V)>, StoreError> {
         let mut scan = Scan::all(None, None);
@@ -1020,6 +1165,14 @@ impl<K: Clone, V: Clone> Side<K, V> {
     }
 }
 
+/// Is it only that a block must be fetched first?
+fn only_missing(r: Result<(), StoreError>) -> Result<bool, StoreError> {
+    match r {
+        Err(StoreError::Io(e)) if is_wanted(&e) => Ok(true),
+        r => r.map(|()| false),
+    }
+}
+
 /// A walk over the entries in `lo..=hi` in order.
 struct Scan<'a, K, V> {
     lo: Option<&'a K>,
@@ -1032,6 +1185,8 @@ struct Scan<'a, K, V> {
     /// walk goes on only to name more of them: otherwise each would cost its
     /// caller a round trip ([`crate::wanted`]).
     missing: Option<StoreError>,
+    /// Collect the entries in `out`.
+    keep: bool,
     out: Vec<(K, V)>,
 }
 
@@ -1043,6 +1198,7 @@ impl<'a, K: Ord + Clone, V: Clone> Scan<'a, K, V> {
             left: usize::MAX,
             misses: usize::MAX,
             missing: None,
+            keep: true,
             out: Vec::new(),
         }
     }
@@ -1077,7 +1233,9 @@ impl<'a, K: Ord + Clone, V: Clone> Scan<'a, K, V> {
                 break;
             }
             self.left -= 1;
-            self.out.push((n.keys[i].clone(), n.vals[i].clone()));
+            if self.keep {
+                self.out.push((n.keys[i].clone(), n.vals[i].clone()));
+            }
             if !n.is_leaf() {
                 self.visit(a, n.children[i + 1])?;
             }

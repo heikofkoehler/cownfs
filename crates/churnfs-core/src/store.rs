@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 
 use crate::bitmap::Bitmap;
@@ -370,6 +370,8 @@ pub struct BlockArena<K, V> {
     changes: AtomicU64,
     /// Cached nodes to aim for ([`MAX_CACHE_NODES`]; tests lower it).
     cache_cap: AtomicUsize,
+    /// See [`Self::keep_nodes`].
+    keep: AtomicBool,
     /// How many cached nodes are dirty. They stay in memory until a flush.
     dirty: AtomicU64,
 }
@@ -404,6 +406,7 @@ impl<K, V> BlockArena<K, V> {
             lazy_counts,
             changes: AtomicU64::new(0),
             cache_cap: AtomicUsize::new(MAX_CACHE_NODES),
+            keep: AtomicBool::new(false),
             dirty: AtomicU64::new(0),
         }
     }
@@ -435,12 +438,23 @@ impl<K, V> BlockArena<K, V> {
         self.evict_to_cap(&mut self.cache.write().unwrap());
     }
 
+    /// Evict nothing until this is called with false: the steps of a change
+    /// must still find what was read for them before the first one.
+    pub(crate) fn keep_nodes(&self, keep: bool) {
+        if self.keep.swap(keep, Ordering::Relaxed) && !keep {
+            let mut cache = self.cache.write().unwrap();
+            if cache.len() > self.cache_cap.load(Ordering::Relaxed) {
+                self.evict_to_cap(&mut cache);
+            }
+        }
+    }
+
     /// Make room for one more node by evicting the least recently used clean
     /// ones. If all nodes are dirty the cache grows; the next flush cleans
     /// them.
     fn evict_to_cap(&self, cache: &mut Cache<K, V>) {
         let cap = self.cache_cap.load(Ordering::Relaxed);
-        if cache.len() < cap {
+        if cache.len() < cap || self.keep.load(Ordering::Relaxed) {
             return;
         }
         // Evict a few more than needed, so that not every miss has to scan
@@ -1412,6 +1426,21 @@ mod tests {
         // Dropping p2 must not free the child p1 still references.
         b.dec_ref(p2).unwrap();
         assert_eq!(b.get(child).unwrap().refcount, 1);
+    }
+
+    /// Nodes that a change has read stay until it is done.
+    #[test]
+    fn kept_nodes_are_not_evicted() {
+        let td = TestDevice::new(256);
+        let (a, ids) = leaves(&td, 10);
+        a.set_cache_cap(2);
+        a.keep_nodes(true);
+        for id in &ids {
+            a.get(*id).unwrap();
+        }
+        assert_eq!(a.cache.read().unwrap().len(), 10);
+        a.keep_nodes(false);
+        assert!(a.cache.read().unwrap().len() <= 2);
     }
 
     /// `n` committed leaves in the cache of a new arena; leaf i holds key i.

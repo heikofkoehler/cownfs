@@ -1,0 +1,321 @@
+//! Changes that fetch without the lock of the filesystem ("Reads and the lock"
+//! in docs/architecture.md): none asks the store under the lock, one that has
+//! to start again leaves nothing behind, and what it does in the end fits what
+//! others did in between. The loop of the server is in `change`.
+
+use std::fmt::Debug;
+use std::sync::Arc;
+
+use churnfs_core::engine::{Fs, FsError, SetAttrs, FTYPE_DIR, FTYPE_FILE, ROOT_INO};
+use churnfs_core::wanted::Wanted;
+use churnfs_object::{create_volume, BucketOp, Fault, FaultBucket, MemObjectStore, ObjectVolume};
+
+const BLOCK: u64 = 4096;
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 8) % n
+    }
+}
+
+/// As the server does it. `between` runs without the lock, before each fetch.
+/// None: a fetch failed, and the request is given up. Returns the number of
+/// fetches too.
+fn change<T>(
+    fs: &mut Fs,
+    net: &FaultBucket,
+    f: impl Fn(&mut Fs) -> Result<T, FsError>,
+    mut between: impl FnMut(&mut Fs),
+) -> (Option<Result<T, FsError>>, usize) {
+    let mut wanted = Wanted::default();
+    for fetches in 0..128 {
+        let before = net.calls(BucketOp::Get);
+        let done = fs.try_change(&mut wanted, &f);
+        let asked = net.calls(BucketOp::Get) - before;
+        assert_eq!(asked, 0, "asked the store under the lock");
+        if let Some(r) = done {
+            assert_eq!(wanted.late(), 0);
+            return (Some(r), fetches);
+        }
+        between(fs);
+        if wanted.fetch().is_err() {
+            return (None, fetches);
+        }
+    }
+    panic!("no end after 128 fetches");
+}
+
+/// One request. Names are looked up in the same step, as the server does.
+#[derive(Debug, Clone)]
+enum Op {
+    Create(u64, u64, Option<u64>),
+    Mkdir(u64, u64),
+    Symlink(u64, u64, usize),
+    Link((u64, u64), (u64, u64)),
+    Remove(u64, u64),
+    Rename((u64, u64), (u64, u64)),
+    Write((u64, u64), u64, usize, Option<u32>),
+    Resize((u64, u64), u64, Option<u32>),
+    Chmod((u64, u64), u32),
+}
+
+fn random_op(rng: &mut Rng) -> Op {
+    let mut entry = || (rng.below(5), rng.below(40));
+    let (from, to) = (entry(), entry());
+    // Most offsets are far apart, so that the extents fill several levels.
+    let block = match rng.below(3) {
+        0 => rng.below(30),
+        _ => rng.below(1 << 20),
+    };
+    let offset = block * BLOCK + [0, 0, 9, 4000][rng.below(4) as usize];
+    let mode = (rng.below(3) == 0).then(|| rng.below(0o1000) as u32);
+    match rng.below(40) {
+        0..=3 => Op::Create(from.0, from.1, mode.map(|m| m as u64 * 999)),
+        4 | 5 => Op::Mkdir(from.0, from.1),
+        6 => Op::Symlink(from.0, from.1, 1 + rng.below(9000) as usize),
+        7 | 8 => Op::Link(from, to),
+        9..=11 => Op::Remove(from.0, from.1),
+        12..=15 => Op::Rename(from, to),
+        16..=33 => {
+            let blocks = [1, 1, 3, 40][rng.below(4) as usize] * BLOCK as usize;
+            let len = blocks - [0, 0, 100][rng.below(3) as usize];
+            Op::Write(from, offset, len, mode)
+        }
+        34..=36 => Op::Resize(from, offset, mode),
+        _ => Op::Chmod(from, rng.below(0o1000) as u32),
+    }
+}
+
+/// The directories are the root and those with the names 1 to 4 in it. As in
+/// the server, something else with such a name is refused.
+fn dir(fs: &Fs, d: u64) -> Result<u64, FsError> {
+    if d == 0 {
+        return Ok(ROOT_INO);
+    }
+    match fs.lookup(ROOT_INO, format!("n{d}").as_bytes())? {
+        Some((ino, FTYPE_DIR)) => Ok(ino),
+        Some(_) => Err(FsError::NotDir),
+        None => Err(FsError::NotFound),
+    }
+}
+
+fn apply(fs: &mut Fs, op: &Op) -> Result<u64, FsError> {
+    // Long names, so that the directories fill several levels.
+    let name = |n: u64| match n {
+        1..=4 => format!("n{n}").into_bytes(),
+        _ => format!("n{n}-{}", "x".repeat(100)).into_bytes(),
+    };
+    let find = |fs: &Fs, (d, n): (u64, u64)| {
+        let found = fs.lookup(dir(fs, d)?, &name(n))?;
+        found.ok_or(FsError::NotFound)
+    };
+    match op {
+        Op::Create(d, n, size) => {
+            let attrs = SetAttrs {
+                size: *size,
+                mtime: size.map(|s| s / 2),
+                ..Default::default()
+            };
+            fs.create_with(dir(fs, *d)?, &name(*n), 0o644, *n as u32 % 3, 0, &attrs)
+        }
+        Op::Mkdir(d, n) => fs.mkdir(dir(fs, *d)?, &name(*n), 0o755, 1, 0),
+        Op::Symlink(d, n, len) => fs.symlink(dir(fs, *d)?, &name(*n), &vec![b't'; *len], 2, 0),
+        Op::Link(from, (d, n)) => {
+            let ino = find(fs, *from)?.0;
+            fs.link(ino, dir(fs, *d)?, &name(*n)).map(|()| ino)
+        }
+        Op::Remove(d, n) => {
+            let (ino, typ) = find(fs, (*d, *n))?;
+            match typ {
+                FTYPE_DIR => fs.rmdir(dir(fs, *d)?, &name(*n)),
+                _ => fs.unlink(dir(fs, *d)?, &name(*n)),
+            }
+            .map(|()| ino)
+        }
+        Op::Rename((sd, sn), (dd, dn)) => fs
+            .rename(dir(fs, *sd)?, &name(*sn), dir(fs, *dd)?, &name(*dn))
+            .map(|()| 0),
+        Op::Write(f, offset, len, mode) => {
+            let ino = find(fs, *f)?.0;
+            let data = vec![(*offset / BLOCK) as u8 | 1; *len];
+            fs.write_as(ino, *offset, &data, *mode).map(|()| ino)
+        }
+        Op::Resize(f, size, mode) => {
+            let attrs = SetAttrs {
+                size: Some(*size),
+                mode: *mode,
+                ..Default::default()
+            };
+            let ino = find(fs, *f)?.0;
+            fs.setattr(ino, &attrs).map(|()| ino)
+        }
+        Op::Chmod(f, mode) => {
+            let attrs = SetAttrs {
+                mode: Some(*mode),
+                uid: Some(*mode % 3),
+                ..Default::default()
+            };
+            let ino = find(fs, *f)?.0;
+            fs.setattr(ino, &attrs).map(|()| ino)
+        }
+    }
+}
+
+/// Name, inode, size, owner and links, number of blocks, checksum of the data.
+type Entry = (Vec<u8>, u64, u64, (u32, u32, u32, u32, u64), usize, u32);
+
+/// All that a client can see, but the times.
+fn all(fs: &Fs) -> Vec<Entry> {
+    let mut out = Vec::new();
+    let mut dirs = vec![ROOT_INO];
+    while let Some(d) = dirs.pop() {
+        for (name, ino, typ) in fs.readdir(d).unwrap() {
+            let i = fs.getattr(ino).unwrap();
+            let blocks = match typ {
+                FTYPE_FILE => fs.debug_extent_blocks(ino).unwrap(),
+                _ => Vec::new(),
+            };
+            // The start and the end; the rest is mostly holes.
+            let ends = [0, i.size.saturating_sub(100_000)];
+            let data = ends.map(|at| match typ {
+                FTYPE_FILE => fs.read(ino, at, 100_000).unwrap(),
+                _ => Vec::new(),
+            });
+            let sum = churnfs_core::checksum::checksum32(&data.concat());
+            let owner = (i.mode, i.uid, i.gid, i.nlink, i.parent);
+            out.push((name, ino, i.size, owner, blocks.len(), sum));
+            if typ == FTYPE_DIR {
+                dirs.push(ino);
+            }
+        }
+    }
+    out
+}
+
+fn volume(blocks: u64) -> (Fs, Arc<FaultBucket>, Arc<ObjectVolume>) {
+    let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
+    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", blocks).unwrap();
+    for uid in 0..3 {
+        fs.set_quota(uid, 1 << 21).unwrap();
+    }
+    // Trees of several levels: many names, and files of many extents.
+    for d in 1..=4 {
+        apply(&mut fs, &Op::Mkdir(0, d)).unwrap();
+    }
+    for (d, n) in (0..5).flat_map(|d| (5..30).map(move |n| (d, n))) {
+        apply(&mut fs, &Op::Create(d, n, None)).unwrap();
+    }
+    for i in 0..4000 {
+        let file = (i % 5, 5 + i % 3);
+        let write = Op::Write(file, (i * 7919 % 4001) * 3 * BLOCK, 10, None);
+        apply(&mut fs, &write).unwrap();
+    }
+    fs.commit().unwrap();
+    sink.wait_gc();
+    (fs, net, sink)
+}
+
+/// The same requests to a volume of which nothing stays in memory, without
+/// waiting under the lock, and to one as before. Between two tries others may
+/// change things, and some requests are given up. Returns the most fetches of one request, and how many were
+/// refused for lack of space.
+fn model(seed: u64, blocks: u64, steps: usize) -> (usize, usize) {
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let (mut cold, net, sink) = volume(blocks);
+    let (mut warm, _net, warm_sink) = volume(blocks);
+    cold.set_node_cache_cap(1);
+    sink.device().set_cache_segments(0);
+    let (mut most, mut refused, mut failed) = (0, 0, 0);
+    for step in 0..steps {
+        let op = match blocks < 1 << 20 && rng.below(6) == 0 {
+            // Fill it up again.
+            true => Op::Write((0, 5), rng.below(1 << 30), 150 * BLOCK as usize, None),
+            false => random_op(&mut rng),
+        };
+        let ctx = |op: &Op| format!("seed {seed}, step {step}, {op:?}");
+        if rng.below(4) == 0 {
+            let nth = 1 + rng.below(20) as usize;
+            net.fail_nth(BucketOp::Get, "/seg/", nth, Fault::Broken);
+        }
+        let mut given_up = 0;
+        let (got, fetches) = change(
+            &mut cold,
+            &net,
+            |fs| apply(fs, &op),
+            |fs| {
+                if rng.below(4) > 0 {
+                    return;
+                }
+                // Another request is served first.
+                let other = random_op(&mut rng);
+                let (got, _) = change(fs, &net, |fs| apply(fs, &other), |_| ());
+                // One that is given up has changed nothing.
+                given_up += got.is_none() as usize;
+                let want = got.as_ref().map(|_| apply(&mut warm, &other));
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "{}", ctx(&other));
+            },
+        );
+        net.heal();
+        failed += given_up + got.is_none() as usize;
+        let want = got.as_ref().map(|_| apply(&mut warm, &op));
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "{}", ctx(&op));
+        most = most.max(fetches);
+        refused += matches!(got, Some(Err(FsError::NoSpace))) as usize;
+        match rng.below(40) {
+            0..=9 => {
+                for (fs, sink) in [(&mut cold, &sink), (&mut warm, &warm_sink)] {
+                    fs.commit().unwrap();
+                    sink.wait_gc();
+                }
+            }
+            10 => {
+                for fs in [&mut cold, &mut warm] {
+                    match fs.snapshot_list().unwrap().as_slice() {
+                        [] | [_] => drop(fs.snapshot_create(b"s")),
+                        [(id, _), ..] => fs.snapshot_delete(*id).unwrap(),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(cold.free_block_count(), warm.free_block_count());
+    assert!(all(&cold) == all(&warm), "seed {seed}");
+    cold.check().unwrap();
+    warm.check().unwrap();
+    let extents = |fs: &Fs| -> usize { all(fs).iter().map(|f| f.4).sum() };
+    eprintln!(
+        "seed {seed}: {most} fetches, {refused} refused, {failed} given up, {} extents",
+        extents(&cold)
+    );
+    assert!(failed > 20, "{failed} given up");
+    (most, refused)
+}
+
+fn models(seeds: std::ops::Range<u64>, blocks: u64, steps: usize) -> Vec<(usize, usize)> {
+    std::thread::scope(|s| {
+        let run = |seed| s.spawn(move || model(seed, blocks, steps));
+        let all: Vec<_> = seeds.map(run).collect();
+        all.into_iter().map(|m| m.join().unwrap()).collect()
+    })
+}
+
+#[test]
+fn no_change_asks_the_store_under_the_lock() {
+    for (most, _) in models(0..4, 1 << 20, 500) {
+        assert!((4..=40).contains(&most), "{most} fetches");
+    }
+}
+
+/// A write that runs out of space halfway cleans up after itself.
+#[test]
+fn a_full_disk_asks_no_store_under_the_lock() {
+    for (_, refused) in models(10..14, 5500, 300) {
+        assert!(refused > 5, "{refused} refused");
+    }
+}

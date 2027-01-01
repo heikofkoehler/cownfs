@@ -193,16 +193,22 @@ fn every_change_with_every_write_failing() {
 #[test]
 fn unlink_of_many_extents_with_reads_failing() {
     let mut img = Image::with(false, common::populate_many_extents);
-    check("unlink", common::sweep_many_extents(&mut img, 0));
+    check(
+        "unlink",
+        common::sweep_many_extents(&mut img, 0, |fs, op| op(fs)),
+    );
 }
 
 #[test]
 fn truncate_of_many_extents_with_reads_and_writes_failing() {
     let mut img = Image::with(false, common::populate_many_extents);
-    check("truncate", common::sweep_many_extents(&mut img, 1));
+    check(
+        "truncate",
+        common::sweep_many_extents(&mut img, 1, |fs, op| op(fs)),
+    );
     // The only write is the new last block.
     let mut img = Image::with(true, common::populate_many_extents);
-    let seen = common::sweep_many_extents(&mut img, 1);
+    let seen = common::sweep_many_extents(&mut img, 1, |fs, op| op(fs));
     assert!(seen.failed == 1 && seen.harmless == 0, "{seen:?}");
 }
 

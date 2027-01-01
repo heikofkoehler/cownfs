@@ -1,11 +1,15 @@
-//! Reads of an object volume that wait for the store without the lock of the
-//! filesystem. `docs/architecture.md`, "Reads and the lock", says why what
+//! Requests to an object volume that wait for the store without the lock of
+//! the filesystem. `docs/architecture.md`, "Reads and the lock", says why what
 //! they find is right.
 //!
 //! Under the lock a request runs inside [`Wanted::without_store`]. There a
 //! read takes what is in memory and never asks the store: it notes the blocks
 //! that are missing and fails. The caller lets go of the lock, calls
 //! [`Wanted::fetch`], and runs the request again from the start.
+//!
+//! A change calls [`settle`] directly before its first step. If anything is
+//! missing, that fails too, and nothing was changed. If not, the run goes on
+//! to its end: a read then takes what was fetched, or waits for the store.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -21,11 +25,24 @@ use crate::{Block, BLOCK_SIZE};
 /// Reads at the same time for one request.
 pub(crate) const FETCHES: usize = 8;
 
+/// Blocks that one try notes, at most. What else is missing is left to the
+/// next one.
+const MAX_ROUND: usize = 1024;
+
+/// Blocks that are fetched for one request, at most (128 MiB).
+const MAX_BLOCKS: usize = 32 * MAX_ROUND;
+
 /// What a request needs from the store, and what was fetched for it.
 #[derive(Default)]
 pub struct Wanted {
-    /// Noted by the last try.
+    /// Noted by the last try, and how many blocks that are.
     missing: Vec<Range<u64>>,
+    noted: usize,
+    /// The change has begun, or no more is fetched ahead: nothing is noted,
+    /// and a read waits for the store.
+    settled: bool,
+    /// Reads that did wait.
+    late: usize,
     /// Nobody else can take them out, so each try gets further.
     have: HashMap<u64, Box<Block>>,
     /// The device that the two above belong to. Another one, for example of
@@ -54,11 +71,39 @@ pub fn is_wanted(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|e| e.is::<Noted>())
 }
 
+/// Call this directly before the first step of a change. An error says that
+/// blocks are missing. After `Ok` no read of this run fails for that reason.
+pub(crate) fn settle() -> io::Result<()> {
+    ASKING.with_borrow_mut(|w| match w {
+        Some(w) if !w.is_empty() => Err(io::Error::other(Noted)),
+        Some(w) => {
+            w.settled = true;
+            Ok(())
+        }
+        None => Ok(()),
+    })
+}
+
+/// Would a read of this thread note what is missing?
+pub(crate) fn is_noting() -> bool {
+    ASKING.with_borrow(|w| w.as_ref().is_some_and(|w| !w.settled))
+}
+
 impl Wanted {
-    /// Run `f`, in which reads of this thread never ask the store. What it
-    /// returns counts only if [`Self::is_empty`] holds afterwards, so it must
-    /// not change anything.
+    /// Run `f`, in which reads of this thread never ask the store, up to
+    /// [`settle`]. What it returns counts only if [`Self::is_empty`] holds
+    /// afterwards, so it must not change anything before that.
     pub fn without_store<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        self.run(false, f)
+    }
+
+    /// Run `f`, in which reads of this thread take what was fetched, and wait
+    /// for the store if it is not enough.
+    pub fn at_hand<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        self.run(true, f)
+    }
+
+    fn run<T>(&mut self, settled: bool, f: impl FnOnce() -> T) -> T {
         /// Also after a panic.
         struct Leave<'a>(&'a mut Wanted, Option<Wanted>);
         impl Drop for Leave<'_> {
@@ -69,6 +114,8 @@ impl Wanted {
             }
         }
         self.missing.clear();
+        self.noted = 0;
+        self.settled = settled;
         let before = ASKING.replace(Some(std::mem::take(self)));
         let _leave = Leave(self, before);
         f()
@@ -79,11 +126,27 @@ impl Wanted {
         self.missing.is_empty()
     }
 
+    /// Will more be fetched than one try can note?
+    pub fn is_large(&self) -> bool {
+        self.have.len() + self.noted > MAX_ROUND
+    }
+
+    /// Would [`Self::fetch`] get more than one request may have?
+    pub fn is_full(&self) -> bool {
+        self.have.len() + self.noted > MAX_BLOCKS
+    }
+
+    /// Reads that asked the store although the change had begun.
+    pub fn late(&self) -> usize {
+        self.late
+    }
+
     /// Get the blocks that the last try missed. Call this without any lock of
     /// the filesystem. In an outage it waits for a caller inside
     /// [`patiently`], as every read does.
     pub fn fetch(&mut self) -> io::Result<()> {
         let runs = merged(std::mem::take(&mut self.missing));
+        self.noted = 0;
         let Some(dev) = &self.dev else {
             return Ok(());
         };
@@ -134,19 +197,37 @@ impl Wanted {
         result
     }
 
-    /// Read from memory, and note what is not there.
-    fn read(&mut self, dev: &PatientDevice, start: u64, buf: &mut [u8]) -> io::Result<()> {
+    /// Read from memory, and note what is not there. None: the caller has to
+    /// ask the store.
+    fn read(&mut self, dev: &PatientDevice, start: u64, buf: &mut [u8]) -> Option<io::Result<()>> {
         let same = |d: &Arc<PatientDevice>| std::ptr::eq(&**d, dev);
         if !self.dev.as_ref().is_none_or(same) {
-            *self = Self::default();
+            *self = Self {
+                settled: self.settled,
+                late: self.late,
+                ..Self::default()
+            };
         }
-        let noted = self.missing.len();
+        let before = self.missing.len();
         let r = self.read_all(dev, start, buf);
-        if self.missing.len() == noted {
-            return r;
+        if self.missing.len() == before {
+            return Some(r);
+        }
+        if self.settled {
+            self.missing.clear();
+            self.late += 1;
+            return None;
+        }
+        let more: usize = (self.missing[before..].iter())
+            .map(|r| (r.end - r.start) as usize)
+            .sum();
+        if before > 0 && self.noted + more > MAX_ROUND {
+            self.missing.truncate(before);
+        } else {
+            self.noted += more;
         }
         self.dev.get_or_insert_with(|| dev.shared());
-        r.and(Err(io::Error::other(Noted)))
+        Some(r.and(Err(io::Error::other(Noted))))
     }
 
     fn read_all(&mut self, dev: &PatientDevice, start: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -171,9 +252,10 @@ impl Wanted {
     }
 }
 
-/// The answer to a read of `dev` inside [`Wanted::without_store`], else None.
+/// The answer to a read of `dev` if the store must not be asked, or need not
+/// be because of a [`Wanted`], else None.
 pub(crate) fn read(dev: &PatientDevice, start: u64, buf: &mut [u8]) -> Option<io::Result<()>> {
-    ASKING.with_borrow_mut(|w| Some(w.as_mut()?.read(dev, start, buf)))
+    ASKING.with_borrow_mut(|w| w.as_mut()?.read(dev, start, buf))
 }
 
 /// Each block once. Runs that only touch stay apart: they are mostly in
@@ -197,7 +279,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::btree::{BTree, NodeStore};
+    use crate::btree::{BTree, NodeId, NodeStore, Step};
     use crate::health::{is_outage, unavailable, StoreHealth};
     use crate::store::{BlockArena, Shared, StoreError};
 
@@ -207,6 +289,8 @@ mod tests {
         blocks: Mutex<HashMap<u64, Block>>,
         memory: Mutex<HashSet<u64>>,
         down: AtomicBool,
+        /// A read takes no time.
+        quick: AtomicBool,
         /// Reads that asked the store, and how many did so at the same time.
         asked: AtomicUsize,
         now: AtomicUsize,
@@ -240,7 +324,9 @@ mod tests {
                 }
                 let now = self.now.fetch_add(1, Relaxed) + 1;
                 self.most.fetch_max(now, Relaxed);
-                std::thread::sleep(Duration::from_millis(5));
+                if !self.quick.load(Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 self.now.fetch_sub(1, Relaxed);
             }
             *buf = self.blocks.lock().unwrap()[&n];
@@ -399,6 +485,185 @@ mod tests {
         assert_eq!(w.without_store(|| tags(&dev, 0, 20)).unwrap().len(), 20);
     }
 
+    /// A change goes on only if nothing is missing, and then no read fails.
+    #[test]
+    fn a_change_settles_or_stops() {
+        let (tiers, dev) = device();
+        tiers.put(1, 1, false);
+        tiers.put(2, 2, false);
+        settle().unwrap();
+        let mut w = Wanted::default();
+        w.without_store(|| {
+            assert!(is_noting());
+            tags(&dev, 1, 1).unwrap_err();
+            // Also if nobody looked at the error.
+            assert!(is_wanted(&settle().unwrap_err()));
+            tags(&dev, 2, 1).unwrap_err();
+        });
+        assert!(!w.is_empty());
+        assert_eq!(tiers.asked(), 0);
+        w.fetch().unwrap();
+        tiers.put(3, 3, false);
+        w.without_store(|| {
+            assert_eq!(tags(&dev, 1, 2).unwrap(), [1, 2]);
+            settle().unwrap();
+            assert!(!is_noting());
+            assert_eq!(tags(&dev, 1, 2).unwrap(), [1, 2]);
+            assert_eq!(tiers.asked(), 2);
+            assert_eq!(tags(&dev, 1, 3).unwrap(), [1, 2, 3]);
+            settle().unwrap();
+        });
+        // It waited, which is only slow.
+        assert!(w.is_empty());
+        assert_eq!(w.late(), 1);
+        let asked = tiers.asked();
+        assert_eq!(w.at_hand(|| tags(&dev, 2, 1)).unwrap(), [2]);
+        assert_eq!(tiers.asked(), asked);
+        assert_eq!(w.at_hand(|| tags(&dev, 3, 1)).unwrap(), [3]);
+        assert_eq!((w.late(), tiers.asked()), (2, asked + 1));
+    }
+
+    #[test]
+    fn one_try_notes_a_limited_number_of_blocks() {
+        let (tiers, dev) = device();
+        tiers.quick.store(true, Relaxed);
+        let n = MAX_ROUND + 10;
+        (0..n as u64).for_each(|n| tiers.put(n, n as u8, false));
+        let mut w = Wanted::default();
+        let look = |w: &mut Wanted| {
+            w.without_store(|| (0..n as u64).filter(|n| tags(&dev, *n, 1).is_err()).count())
+        };
+        assert_eq!(look(&mut w), n);
+        assert!(!w.is_large());
+        w.fetch().unwrap();
+        assert_eq!(tiers.asked(), MAX_ROUND);
+        assert_eq!(look(&mut w), 10);
+        assert!(w.is_large() && !w.is_full());
+        w.fetch().unwrap();
+        assert_eq!(look(&mut w), 0);
+        // One read may be larger than that, or it would never succeed.
+        let mut w = Wanted::default();
+        w.without_store(|| tags(&dev, 0, n)).unwrap_err();
+        w.fetch().unwrap();
+        assert_eq!(w.without_store(|| tags(&dev, 0, n)).unwrap().len(), n);
+    }
+
+    fn arena_on(dev: Arc<PatientDevice>, t: usize) -> (Arc<BlockArena<u64, u64>>, NodeId) {
+        let shared = Arc::new(Mutex::new(Shared {
+            dev,
+            space: crate::space::SpaceMap::Bump(crate::space::BumpSpace::new(512, 1 << 20)),
+            pending_free: [Vec::new(), Vec::new()],
+            last_gen: HashMap::new(),
+            fault_point: None,
+        }));
+        BlockArena::new_tree(shared, t).unwrap()
+    }
+
+    /// Random changes of a tree that is not in memory: what they read was
+    /// read by `foresee`, which changes nothing itself.
+    fn changes_read_what_was_foreseen<const T: usize>(seed: u64) {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 8) % n
+        };
+        let (tiers, dev) = device();
+        tiers.quick.store(true, Relaxed);
+        let (arena, root) = arena_on(dev, T);
+        let mut tree = BTree::<u64, u64, _, T>::open(arena.clone(), root, 0);
+        for _ in 0..400 {
+            tree.insert(rnd(500), 0).unwrap();
+        }
+        let mut snaps = Vec::new();
+        for round in 0..150 {
+            match rnd(6) {
+                0 if snaps.len() < 3 => snaps.push(tree.snapshot()),
+                1 if !snaps.is_empty() => drop(snaps.remove(0)),
+                _ => {}
+            }
+            // What was not flushed stays in memory.
+            if rnd(3) > 0 {
+                arena.flush().unwrap();
+                tiers.memory.lock().unwrap().clear();
+            }
+            arena.set_cache_cap(1);
+            let steps: Vec<Step<u64, u64>> = (0..1 + rnd(4))
+                .map(|_| {
+                    let k = rnd(500);
+                    match rnd(8) {
+                        0 | 1 => Step::Put(k),
+                        2 => Step::PutRange(k, k + rnd(10)),
+                        3 => Step::Insert(k, round),
+                        4 => Step::RemoveRange(k, k + rnd(60)),
+                        _ => Step::Remove(k),
+                    }
+                })
+                .collect();
+            let before = (tree.root_id(), tree.len(), arena.changes(), arena.live());
+            let mut w = Wanted::default();
+            for fetches in 0.. {
+                assert!(fetches < 40, "seed {seed}, round {round}: no end");
+                w.without_store(|| {
+                    arena.keep_nodes(true);
+                    tree.foresee(&steps).unwrap();
+                });
+                if w.is_empty() {
+                    break;
+                }
+                arena.keep_nodes(false);
+                w.fetch().unwrap();
+            }
+            let now = (tree.root_id(), tree.len(), arena.changes(), arena.live());
+            assert_eq!(before, now, "foresee changed something");
+            let asked = tiers.asked();
+            w.at_hand(|| {
+                // As the engine does it.
+                let put = |tree: &mut BTree<_, _, _, T>, k| match tree.get(&k).unwrap() {
+                    Some(_) => tree.replace(&k, round).unwrap(),
+                    None => tree.insert(k, round).unwrap(),
+                };
+                for step in &steps {
+                    match step {
+                        Step::Put(k) | Step::Insert(k, _) => _ = put(&mut tree, *k),
+                        Step::PutRange(lo, hi) => {
+                            for k in *lo..=*hi {
+                                put(&mut tree, k);
+                            }
+                        }
+                        Step::Remove(k) => _ = tree.remove(k).unwrap(),
+                        Step::RemoveRange(lo, hi) => {
+                            tree.remove_range(lo, hi, |_| ()).unwrap();
+                        }
+                    }
+                }
+            });
+            // Keys that are put before a removal may split a node, so only
+            // then may a read be missed.
+            let removes = |s: &Step<_, _>| matches!(s, Step::Remove(_) | Step::RemoveRange(..));
+            let last = steps.iter().rposition(removes).unwrap_or(0);
+            let exact = !steps[..last]
+                .iter()
+                .any(|s| matches!(s, Step::Put(_) | Step::PutRange(..)));
+            if exact {
+                assert_eq!(w.late(), 0, "seed {seed}, round {round}");
+                assert_eq!(tiers.asked(), asked);
+            }
+            arena.keep_nodes(false);
+        }
+        tree.verify().unwrap();
+    }
+
+    #[test]
+    fn a_change_reads_only_what_was_foreseen() {
+        for seed in 0..20 {
+            changes_read_what_was_foreseen::<2>(seed);
+            changes_read_what_was_foreseen::<3>(seed);
+            changes_read_what_was_foreseen::<7>(seed);
+        }
+    }
+
     type Tree = BTree<u64, u64, BlockArena<u64, u64>, 3>;
 
     /// A walk over a tree that is not in memory takes one fetch for each
@@ -407,14 +672,7 @@ mod tests {
     #[test]
     fn a_walk_names_all_that_is_missing() {
         let (tiers, dev) = device();
-        let shared = Arc::new(Mutex::new(Shared {
-            dev,
-            space: crate::space::SpaceMap::Bump(crate::space::BumpSpace::new(512, 1 << 20)),
-            pending_free: [Vec::new(), Vec::new()],
-            last_gen: HashMap::new(),
-            fault_point: None,
-        }));
-        let (arena, root) = BlockArena::new_tree(shared, 3).unwrap();
+        let (arena, root) = arena_on(dev, 3);
         let mut tree = Tree::open(arena.clone(), root, 0);
         for k in 0..1000 {
             tree.insert(k, k * 2).unwrap();

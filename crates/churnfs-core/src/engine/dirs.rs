@@ -1,9 +1,10 @@
 //! Names: lookup, create, link, unlink, rename and readdir.
 
 use super::{
-    Change, DirEnt, DirKey, DirTree, Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK,
-    ROOT_INO, XATTR_FILE,
+    check_new_size, Ahead, Change, DirEnt, DirKey, DirTree, ExtentKey, Fs, FsError, Inode,
+    SetAttrs, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO, XATTR_FILE,
 };
+use crate::btree::Step;
 use crate::BLOCK_SIZE;
 
 impl Fs {
@@ -57,6 +58,8 @@ impl Fs {
             .map(|e| (e.ino, e.typ)))
     }
 
+    /// Of `attrs` the size and the times count.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn mknode(
         &mut self,
         parent: u64,
@@ -65,6 +68,7 @@ impl Fs {
         mode: u32,
         uid: u32,
         gid: u32,
+        attrs: &SetAttrs,
     ) -> Result<u64, FsError> {
         let mut p = self.getattr_mut(parent)?;
         if p.ftype != FTYPE_DIR {
@@ -74,10 +78,23 @@ impl Fs {
         if self.dirs.get(&key)?.is_some() {
             return Err(FsError::AlreadyExists);
         }
-        // Quota: a new inode charges 1 block.
-        self.check_quota(uid, 1)?;
+        let size = attrs.size.unwrap_or(0);
+        check_new_size(0, size)?;
+        // Quota: a new inode charges 1 block, and its size like any other.
+        let blocks = Self::blocks_for_size(size);
+        self.check_quota(uid, blocks)?;
         self.check_space(Change::Names)?;
         let ino = self.next_inode;
+        let mut dirs = vec![Step::Put(key.clone())];
+        if ftype == FTYPE_DIR {
+            dirs.push(Step::Put(DirKey::new(ino, b".")?));
+            dirs.push(Step::Put(DirKey::new(ino, b"..")?));
+        }
+        self.foresee(Ahead {
+            inodes: vec![Step::Put(parent), Step::Put(ino)],
+            dirs,
+            ..Default::default()
+        })?;
         self.next_inode += 1;
         let now = self.now();
         self.touch_dir(parent, &mut p, now)?;
@@ -86,9 +103,9 @@ impl Fs {
             uid,
             gid,
             nlink: if ftype == FTYPE_DIR { 2 } else { 1 },
-            size: 0,
-            atime: now,
-            mtime: now,
+            size,
+            atime: attrs.atime.unwrap_or(now),
+            mtime: attrs.mtime.unwrap_or(now),
             ctime: now,
             gen: ino,
             ftype,
@@ -115,7 +132,7 @@ impl Fs {
                 },
             )?;
         }
-        self.add_usage(uid, 1);
+        self.add_usage(uid, blocks);
         Ok(ino)
     }
 
@@ -143,7 +160,21 @@ impl Fs {
         uid: u32,
         gid: u32,
     ) -> Result<u64, FsError> {
-        self.change(|fs| fs.mknode(parent, name, FTYPE_FILE, mode, uid, gid))
+        self.create_with(parent, name, mode, uid, gid, &SetAttrs::default())
+    }
+
+    /// Create a file with the size and the times in `attrs`, or nothing. The
+    /// mode and the owner in there do not count.
+    pub fn create_with(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        attrs: &SetAttrs,
+    ) -> Result<u64, FsError> {
+        self.change(|fs| fs.mknode(parent, name, FTYPE_FILE, mode, uid, gid, attrs))
     }
 
     pub fn mkdir(
@@ -154,7 +185,8 @@ impl Fs {
         uid: u32,
         gid: u32,
     ) -> Result<u64, FsError> {
-        self.change(|fs| fs.mknode(parent, name, FTYPE_DIR, mode, uid, gid))
+        let attrs = SetAttrs::default();
+        self.change(|fs| fs.mknode(parent, name, FTYPE_DIR, mode, uid, gid, &attrs))
     }
 
     pub fn symlink(
@@ -191,9 +223,19 @@ impl Fs {
         }
         self.check_quota(uid, Self::blocks_for_size(target.len() as u64))?;
         // The same goes for the space.
-        self.check_space(Change::Symlink(target.len().div_ceil(BLOCK_SIZE) as u64))?;
-        let ino = self.mknode(parent, name, FTYPE_SYMLINK, 0o777, uid, gid)?;
-        self.write_raw(ino, 0, target)?;
+        let blocks = target.len().div_ceil(BLOCK_SIZE) as u64;
+        self.check_space(Change::Symlink(blocks))?;
+        let ino = self.next_inode;
+        let block = |off| ExtentKey { ino, off };
+        self.ensure_pinned()?;
+        self.foresee(Ahead {
+            inodes: vec![Step::Put(parent), Step::Put(ino)],
+            dirs: vec![Step::Put(key)],
+            extents: vec![Step::PutRange(block(0), block(blocks))],
+        })?;
+        let attrs = SetAttrs::default();
+        let ino = self.mknode(parent, name, FTYPE_SYMLINK, 0o777, uid, gid, &attrs)?;
+        self.write_raw(ino, 0, target, None)?;
         Ok(ino)
     }
 
@@ -222,6 +264,13 @@ impl Fs {
         let mut inode = self.getattr_mut(ent.ino)?;
         self.ensure_pinned()?;
         self.check_space(Change::Unlink)?;
+        let mut ahead = Ahead {
+            inodes: vec![Step::Put(ent.ino), Step::Put(parent)],
+            dirs: vec![Step::Remove(key.clone())],
+            ..Default::default()
+        };
+        ahead.drop_link(ent.ino, &inode);
+        self.foresee(ahead)?;
         let now = self.now();
         self.touch(ent.ino, &mut inode, now)?;
         self.touch_dir(parent, &mut p, now)?;
@@ -245,6 +294,11 @@ impl Fs {
         }
         let mut p = self.getattr_mut(parent)?;
         self.check_space(Change::Names)?;
+        self.foresee(Ahead {
+            inodes: vec![Step::Put(target), Step::Put(parent)],
+            dirs: vec![Step::Put(key.clone())],
+            ..Default::default()
+        })?;
         let now = self.now();
         self.touch(target, &mut inode, now)?;
         self.touch_dir(parent, &mut p, now)?;
@@ -281,6 +335,13 @@ impl Fs {
         let mut p = self.getattr_mut(parent)?;
         let mut victim = self.getattr_mut(ent.ino)?;
         self.check_space(Change::Rmdir)?;
+        let mut ahead = Ahead {
+            inodes: vec![Step::Put(ent.ino), Step::Put(parent)],
+            ..Default::default()
+        };
+        ahead.drop_dir(ent.ino)?;
+        ahead.dirs.push(Step::Remove(key.clone()));
+        self.foresee(ahead)?;
         let now = self.now();
         self.touch(ent.ino, &mut victim, now)?;
         self.touch_dir(parent, &mut p, now)?;
@@ -374,6 +435,25 @@ impl Fs {
             Some(_) => Change::RenameOver,
             None => Change::Names,
         })?;
+        // In the order of the steps below.
+        let mut ahead = Ahead {
+            inodes: vec![Step::Put(ent.ino), Step::Put(sp), Step::Put(dp)],
+            ..Default::default()
+        };
+        if let Some((ino, inode)) = &victim {
+            ahead.inodes.push(Step::Put(*ino));
+            match inode.ftype {
+                FTYPE_DIR => ahead.drop_dir(*ino)?,
+                _ => ahead.drop_link(*ino, inode),
+            }
+        }
+        ahead.inodes.push(Step::Put(ent.ino));
+        ahead.dirs.push(Step::Remove(skey.clone()));
+        ahead.dirs.push(Step::Put(dkey.clone()));
+        if ent.typ == FTYPE_DIR {
+            ahead.dirs.push(Step::Put(DirKey::new(ent.ino, b"..")?));
+        }
+        self.foresee(ahead)?;
         let now = self.now();
         if let Some((ino, inode)) = &mut victim {
             self.touch(*ino, inode, now)?;
