@@ -4,6 +4,7 @@
 //!
 //! What a crash would leave is checked with a read-only open of the store.
 
+use std::ops::Range;
 use std::sync::{Arc, RwLock};
 
 use churnfs_core::block::FaultInjector;
@@ -267,8 +268,9 @@ fn v8_free_after_stage_is_deferred_two_generations() {
 
     fs.commit().unwrap();
     let [newest, older] = sink.last_manifest().deferred_free;
-    assert!(newest.contains(&blk), "{blk} not in {newest:?}");
-    assert!(!older.contains(&blk), "{blk} in {older:?}");
+    let has = |q: &[Range<u64>]| q.iter().any(|r| r.contains(&blk));
+    assert!(has(&newest), "{blk} not in {newest:?}");
+    assert!(!has(&older), "{blk} in {older:?}");
     stored(&store);
 }
 

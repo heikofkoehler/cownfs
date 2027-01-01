@@ -122,18 +122,11 @@ NVF7d both - no NVERIFY
 NVF7r both - no NVERIFY
 SEC3 both - SECINFO answers for a name that does not exist, or macOS clients give up
 
-# Requests that destroy data
-RNM12 both 4.18 RENAME of a directory over a file, or a file over an empty directory, removes the target
-RNM14 both 4.18 RENAME of a directory over a file, or a file over an empty directory, removes the target
-OPEN2 both 4.18 OPEN with UNCHECKED4 sets any size on a file that exists, not only 0
-
 # Faults no item covers yet
-RNM20 both open RENAME of a file over its own hard link removes a name
 RNM21 both open CLOSE is STALE after RENAME has removed the open file
 RNM7 both open RENAME looks for the old name before it checks the new one
 RM8 both open a directory that is not empty is refused with NOTSUPP, not NOTEMPTY
 RNM16 both open a directory that is not empty is refused with NOTSUPP, not NOTEMPTY
-RNM17 both open a directory that is not empty is refused with NOTSUPP, not NOTEMPTY
 pynfs:cleanup both open follows from RM8: pynfs removes a tree by the error NOTEMPTY
 OPEN7a both open OPEN of a directory or symlink succeeds
 OPEN7d both open OPEN of a directory or symlink succeeds

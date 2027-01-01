@@ -19,7 +19,7 @@ use churnfs_core::block::FaultInjector;
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4::{FATTR4_MODE, FATTR4_SIZE, NFS4ERR_DELAY, UNSTABLE4};
-use churnfs_nfs::server::Shared;
+use churnfs_nfs::server::{Shared, PARKED};
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, CreateError, GcPolicy,
@@ -721,7 +721,7 @@ fn assert_all_there(fs: &Fs, names: &[String]) {
 /// The policy deletes at once, and a reader without a pin would lose
 /// segments that are replaced while it reads.
 fn settle(shared: &Shared, volume: &ObjectVolume) {
-    shared.set_txg_interval_ms(3_600_000);
+    shared.set_txg_interval_ms(PARKED);
     let mut gen = 0;
     wait_until("commits come to rest", || {
         let last = std::mem::replace(&mut gen, volume.last_manifest().generation);

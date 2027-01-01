@@ -11,13 +11,16 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_core::BLOCK_SIZE;
+use churnfs_object::gc::audit_segments;
+use churnfs_object::pins::{remove_pin, write_pin};
 use churnfs_object::segtable::{
-    Change, Entry, Live, Location, Page, PageRef, PageSource, Stamp, TableError, LIST_SOFT,
+    Change, Entry, Live, Location, Page, PageRef, PageSource, Stamp, TableError, LIST_HARD,
+    LIST_SOFT,
 };
 use churnfs_object::{
     create_volume, open_volume, Bucket, CreateError, GcPolicy, ManifestLog, MemObjectStore,
@@ -125,8 +128,10 @@ struct Cost {
     commit_peak: usize,
 }
 
-/// A volume with one file and `segments` more segments, each partly live.
-fn measure(segments: u64, seed: u64) -> Cost {
+/// A volume with one file and `segments` more segments of which `live` are
+/// the live blocks. `freed` blocks at the start of each are freed since the
+/// commit before the last one.
+fn made_up(segments: u64, live: impl Fn(u64) -> Live, freed: u64) -> Arc<MemObjectStore> {
     let mem = Arc::new(MemObjectStore::new());
     let keys = VolumeKeys::new("r", "v").unwrap();
     {
@@ -145,8 +150,10 @@ fn measure(segments: u64, seed: u64) -> Cost {
     let start = Instant::now();
     let mut n = 0;
     for segno in first..first + segments {
-        let mut live = Live::none();
-        live.set(0, 100 + (segno.wrapping_mul(seed) % 412) as u16);
+        let live = live(segno);
+        if freed > 0 {
+            m.deferred_free[1].push(segno * 512..segno * 512 + freed);
+        }
         m.blocks_in_use += live.count() as u64;
         let (held, dead) = (512, None);
         let at = Location::Own { epoch: 1 };
@@ -180,7 +187,17 @@ fn measure(segments: u64, seed: u64) -> Cost {
     m.table = Arc::new(table);
     log.commit(&last, &m).unwrap();
     println!("{segments} segments made in {:.1?}", start.elapsed());
+    mem
+}
 
+/// What an open and a commit cost with `segments` segments, each partly live.
+fn measure(segments: u64, seed: u64) -> Cost {
+    let live = |segno: u64| {
+        let mut live = Live::none();
+        live.set(0, 100 + (segno.wrapping_mul(seed) % 412) as u16);
+        live
+    };
+    let mem = made_up(segments, live, 0);
     let store = Arc::new(Counted {
         inner: mem,
         calls: Mutex::default(),
@@ -242,16 +259,130 @@ fn compare(large: u64, limit: usize) {
     assert!(large.commit_peak < 2 * small.commit_peak + limit);
 }
 
-/// One test, so that no other one allocates at the same time.
+/// No other test allocates at the same time.
+static ONE: Mutex<()> = Mutex::new(());
+
+fn alone() -> MutexGuard<'static, ()> {
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn an_open_and_a_commit_do_not_grow() {
+    let _one = alone();
     compare(100_000, 200_000);
+}
+
+fn eager() -> GcPolicy {
+    GcPolicy {
+        orphan_scan_interval: HOUR,
+        ..GcPolicy::eager()
+    }
+}
+
+/// A large file was deleted that had one block in each of many segments.
+/// Every commit takes a part of it into the table, and no commit is large.
+#[test]
+fn a_commit_frees_in_few_segments() {
+    let _one = alone();
+    const SEGMENTS: u64 = 100_000;
+    for reopen in [false, true] {
+        let mem = made_up(SEGMENTS, |_| Live::first(1), 1);
+        let store = Arc::new(Counted {
+            inner: mem.clone(),
+            calls: Mutex::default(),
+        });
+        let (mut fs, mut sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+        sink.set_gc_policy(eager());
+        let pages_sent = || {
+            let (calls, bytes) = store.take();
+            let pages = calls.iter().filter(|c| *c == "create page").count();
+            println!("  {pages} pages, {bytes} bytes with the manifest");
+            pages
+        };
+        store.take();
+        fs.create(ROOT_INO, b"g", 0o644, 0, 0).unwrap();
+        let (mut commits, mut largest) = (0, 0);
+        while fs.deferred_queue_depth() != (0, 0) || commits < 3 {
+            fs.commit().unwrap();
+            sink.wait_gc();
+            commits += 1;
+            assert!(commits < 60, "{:?} wait", fs.deferred_queue_depth());
+            assert!(sink.last_manifest().table.weight() <= LIST_HARD);
+            largest = largest.max(pages_sent());
+            if reopen && commits == 4 {
+                assert!(fs.deferred_queue_depth().1 > 10_000);
+                drop((fs, sink));
+                (fs, sink) = open_volume(store.clone(), "r", "v", "n3").unwrap();
+                sink.set_gc_policy(eager());
+            }
+        }
+        // There are more than 1,500.
+        assert!(largest < 200, "{largest} pages in one commit");
+        // The last ones.
+        for _ in 0..40 {
+            fs.commit().unwrap();
+            sink.wait_gc();
+            assert!(pages_sent() < 200);
+        }
+        fs.check().unwrap();
+        let m = sink.last_manifest();
+        assert!(m.deferred_free.iter().all(Vec::is_empty));
+        assert!(m.table.segments() < 20, "{} segments", m.table.segments());
+        assert_eq!(sink.stats().dead_segments, 0);
+    }
+}
+
+/// A reader holds all garbage of ten thousand commits back. The manifest does
+/// not grow with it. When the reader is gone, all of it goes.
+#[test]
+fn a_pinned_manifest_stays_flat() {
+    let _one = alone();
+    let mem: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    let (mut fs, sink) = create_volume(mem.clone(), "r", "v", "n1", 1 << 30).unwrap();
+    sink.set_gc_policy(eager());
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    fs.write(ino, 0, &[1; 20 * BLOCK_SIZE]).unwrap();
+    fs.commit().unwrap();
+    let gen = sink.last_manifest().generation;
+    write_pin(mem.as_ref(), &keys, "reader", gen, HOUR).unwrap();
+    let mut size = Vec::new();
+    for i in 1..=10_000u64 {
+        let at = i % 20 * BLOCK_SIZE as u64;
+        fs.write(ino, at, &[i as u8; BLOCK_SIZE]).unwrap();
+        fs.commit().unwrap();
+        sink.wait_gc();
+        if i % 1000 == 0 || i % 1000 > 980 {
+            size.push((i, sink.last_manifest().encode().len()));
+        }
+    }
+    let most = |from, to| {
+        let of = size.iter().filter(|(i, _)| (from..=to).contains(i));
+        of.map(|(_, n)| *n).max().unwrap()
+    };
+    let (early, late) = (most(1, 1000), most(9001, 10_000));
+    println!("{early} bytes after 1,000 commits, {late} after 10,000");
+    assert!(late * 10 <= early * 11, "{early}, {late}");
+    let audit = audit_segments(&mem, &keys, &sink.last_manifest()).unwrap();
+    assert!(audit.pending > 10_000, "{audit:?}");
+
+    remove_pin(mem.as_ref(), &keys, "reader").unwrap();
+    sink.collect();
+    for _ in 0..40 {
+        fs.commit().unwrap();
+        sink.wait_gc();
+    }
+    let audit = audit_segments(&mem, &keys, &sink.last_manifest()).unwrap();
+    assert!(audit.objects < 50, "{audit:?}");
+    assert_eq!((audit.pending, audit.unreferenced), (0, vec![]));
+    fs.check().unwrap();
 }
 
 /// 10 TiB.
 #[test]
 #[ignore = "builds a table of 5 million segments; nightly"]
 fn an_open_and_a_commit_of_a_large_volume() {
+    let _one = alone();
     compare(500_000, 200_000);
     compare(5_000_000, 500_000);
 }

@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 pub struct TxgCoord {
     state: Mutex<TxgInner>,
     cv: Condvar,
+    /// For the committer, which waits for [`TxgInner::wanted`]. Apart from
+    /// `cv`, so that a ticket does not wake everyone who waits for a commit.
+    work: Condvar,
 }
 
 #[derive(Debug)]
@@ -37,6 +40,9 @@ struct TxgInner {
     /// The open txg needs a commit even if the next flush finds nothing: a
     /// ticket was taken, or an earlier stage failed after its flush.
     dirty: bool,
+    /// A ticket was taken that no closed txg covers, and whoever holds it
+    /// was not told of an error since. Implies `dirty`.
+    wanted: bool,
     /// If sync failed, the error. Waiters wake with this error.
     /// Cleared on the next successful sync.
     error: Option<String>,
@@ -88,11 +94,13 @@ impl TxgCoord {
                 current: 1,
                 synced: 0,
                 dirty: false,
+                wanted: false,
                 error: None,
                 syncing: None,
                 failed: false,
             }),
             cv: Condvar::new(),
+            work: Condvar::new(),
         }
     }
 
@@ -119,20 +127,44 @@ impl TxgCoord {
             if now != Synced::NotYet || left.is_zero() {
                 return now;
             }
-            s = self.sleep(s, left);
+            s = Self::sleep(&self.cv, s, left);
+        }
+    }
+
+    /// For the committer: does somebody wait for a commit that has not
+    /// begun? Waits for that, but at most `slice`. True until the next
+    /// [`Self::close`] or error.
+    pub fn wait_wanted(&self, slice: Duration) -> bool {
+        // None: later than the clock can say.
+        let end = Instant::now().checked_add(slice);
+        let mut s = self.state.lock().unwrap();
+        loop {
+            let left = end.map_or(slice, |e| e.saturating_duration_since(Instant::now()));
+            if s.wanted || left.is_zero() {
+                return s.wanted;
+            }
+            s = Self::sleep(&self.work, s, left);
         }
     }
 
     #[cfg(not(loom))]
-    fn sleep<'a>(&self, s: MutexGuard<'a, TxgInner>, left: Duration) -> MutexGuard<'a, TxgInner> {
-        self.cv.wait_timeout(s, left).unwrap().0
+    fn sleep<'a>(
+        cv: &Condvar,
+        s: MutexGuard<'a, TxgInner>,
+        left: Duration,
+    ) -> MutexGuard<'a, TxgInner> {
+        cv.wait_timeout(s, left).unwrap().0
     }
 
     /// loom has no time: its models show that no wake-up is missed, so the
     /// time-out is never needed for that.
     #[cfg(loom)]
-    fn sleep<'a>(&self, s: MutexGuard<'a, TxgInner>, _: Duration) -> MutexGuard<'a, TxgInner> {
-        self.cv.wait(s).unwrap()
+    fn sleep<'a>(
+        cv: &Condvar,
+        s: MutexGuard<'a, TxgInner>,
+        _: Duration,
+    ) -> MutexGuard<'a, TxgInner> {
+        cv.wait(s).unwrap()
     }
 
     /// The open txg's id. It rises whenever a commit is staged or a waiter
@@ -143,10 +175,12 @@ impl TxgCoord {
         self.state.lock().unwrap().current
     }
 
-    /// Record a sync error and wake all waiters.
+    /// Record a sync error and wake all waiters. They get the error, unless
+    /// a later ticket clears it first; that one asks for a commit again.
     pub fn set_error(&self, e: String) {
         let mut s = self.state.lock().unwrap();
         s.error = Some(e);
+        s.wanted = false;
         self.cv.notify_all();
     }
 
@@ -157,6 +191,7 @@ impl TxgCoord {
         let mut s = self.state.lock().unwrap();
         s.error = Some(e);
         s.failed = true;
+        s.wanted = false;
         self.cv.notify_all();
     }
 
@@ -171,11 +206,14 @@ impl TxgCoord {
         self.state.lock().unwrap().clear_error();
     }
 
-    /// Mark the open txg dirty and return a fresh id to wait for.
+    /// Mark the open txg dirty and return a fresh id to wait for. Wakes the
+    /// committer.
     #[doc(hidden)]
     pub fn mark_dirty(&self) -> u64 {
         let mut t = self.state.lock().unwrap();
         t.dirty = true;
+        t.wanted = true;
+        self.work.notify_all();
         // T9: new transaction, old errors are stale. A persistent failure
         // will set the error again on the next background attempt.
         t.clear_error();
@@ -209,6 +247,7 @@ impl TxgCoord {
         t.syncing = Some(closed);
         t.current += 1;
         t.dirty = false;
+        t.wanted = false;
         closed
     }
 

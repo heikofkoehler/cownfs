@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4;
-use churnfs_nfs::server::Shared;
+use churnfs_nfs::server::{Shared, PARKED};
 use churnfs_object::liveness::Heartbeat;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
@@ -579,8 +579,8 @@ fn move_after_a_failed_upload(newer_file: bool) {
     let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
     ns.add(&bucket, ROOT, "a", "va").unwrap();
     let n1 = Node::start(&bucket, "n1");
-    // The test plays the background sync thread; let that one go to sleep.
-    n1.shared.set_txg_interval_ms(3_600_000);
+    // The test plays the background sync thread; stop that one.
+    n1.shared.set_txg_interval_ms(PARKED);
     std::thread::sleep(Duration::from_millis(300));
     rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
     let n2 = Node::start(&bucket, "n2");
@@ -712,7 +712,7 @@ fn move_with_an_unknown_outcome(background: bool) {
     ns.add(&bucket, ROOT, "a", "va").unwrap();
     let n1 = Node::start(&bucket, "n1");
     if !background {
-        n1.shared.set_txg_interval_ms(3_600_000);
+        n1.shared.set_txg_interval_ms(PARKED);
         std::thread::sleep(Duration::from_millis(300));
     }
     rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());

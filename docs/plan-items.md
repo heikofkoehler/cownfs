@@ -178,15 +178,17 @@ From 3.30: a commit has what `TableRoot::record` takes. Each entry of `added` is
 
 ### 3.18 Paged segment table (3 of 3): dead segments, freed blocks and batch deletes (M)
 
+*Merged.*
+
 Deleting 1 TiB would otherwise upload hundreds of GB of manifests.
 
 object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, freed blocks as ranges. Each manifest lists only what its own commit retired. An object retired at generation R is deleted when all older manifests are gone and the delay and reader pins allow it, and manifest R is trimmed only after that; otherwise ten commits per second would grow the retired list without limit. DeleteObjects with a few requests in parallel. When idle, merge waiting changes with at most one commit every 30 s. Test: 10,000 commits with a reader pin leave the manifest size flat.
 
 From 3.16: the retired list spills into pages of the table itself, so a manifest need not be kept until its own list is worked off. The merge puts a moved segment's old object on that list. Hold a deletion back while `TableRoot::load` is high. A busy volume needs no extra merges for changes on old pages: a quarter of each merge goes to the pages in turn. Until such a page is merged, a wrong release there is not found.
 
-From 3.17: there is no deletion intent any more. The collector works from the table of the last commit, deletes one object per request, 16 at a time, and at most 1,024 dead segments and 1,024 retired objects per pass, and the next commit drops the records. Left: requests with many keys, the two lists of freed blocks in the manifest, `merge_after` (30 s) as the pace of an idle volume, and trimming as part of the rule for retired objects. A volume needs 8 to 16 commits after its last change until nothing waits any more.
+From 3.17: there is no deletion intent any more. The collector works from the table of the last commit. Measured on the table alone with 5 million segments, for one commit that frees a block in each of very many old segments: with 30,000 such segments one merge writes 751 pages and needs 9 MB of memory; with 100,000 it is 29,263 pages (15 MB) and 316 MB; with 400,000 it is 73,042 pages (38 MB), 792 MB and 1.6 s of CPU, before any upload.
 
-Also from 3.17, for the deletion that is to be held back: one commit that frees a block in each of very many old segments is not bounded. Measured on the table alone with 5 million segments: with 30,000 such segments one merge writes 751 pages and needs 9 MB of memory; with 100,000 it is 29,263 pages (15 MB) and 316 MB; with 400,000 it is 73,042 pages (38 MB), 792 MB and 1.6 s of CPU, before any upload. So a commit should free blocks in at most about 30,000 segments (`LIST_HARD`). Deleting one very large fragmented file can exceed that until 5.11 splits it.
+As built: `VolumeSink::room` bounds the pieces (runs of blocks within one segment) that one commit frees, so that a large deletion does not fill the list of waiting changes up to `LIST_HARD`; what has no room waits in the second queue of freed blocks. But each commit frees at least as many pieces as the one before queued, and 4,096 more. So while one owner works, this queue, counted in pieces, is never longer than the largest commit made it, whatever the load. Each open can add what the last commit freed, because both queues are then joined; every commit after the first one of an owner makes the queue shorter again while it is longer than that. It grows only over many owners in a row that each end after a few commits, if the last commit of each freed more than an open releases (28,672 pieces less the table changes that wait, at least 4,096). Above `LIST_HARD` the merge then takes as many pages as it needs, as it did before this limit: about 230 per commit for 10,000 random blocks each in a volume of 200 GiB. Manifests are still deleted one by one: a stalled owner concludes from its last generation still being there that nobody took the next one. Left for 5.11: the numbers of freed blocks are in memory one by one (8 bytes each) and are sorted when a commit is staged, under the lock that lets reads through; and their ranges are in every manifest until they are released, not in pages.
 
 ### 3.19 Change attribute that moves on every change; flags word in the inode (M)
 
@@ -208,9 +210,11 @@ server/{mod,conn}.rs, cluster.rs, binary. The connection loop also checks the st
 
 ### 3.21 No store reads under the filesystem lock (1 of 2): reads (M)
 
+*Merged.*
+
 One cold read plus one waiting writer stops the whole volume.
 
-core/{store,btree}.rs, core/engine/files.rs, server/ops_read.rs. A cache miss returns 'need block N'; the caller drops the lock, fetches and retries. Table pages needed for a location are fetched the same way. Test: with a 2 s GET delay, others are delayed at most 300 ms.
+core/{wanted,health,btree}.rs, object/segment.rs, server/{mod,ops_read,ops_names,readdir,exec}.rs. How it works: [architecture.md](architecture.md#reads-and-the-lock). Test: with a 2 s GET delay, nobody else waits for the cold read (p91).
 
 From 3.17: a read of a cached block takes the lock of the segment cache, which all volumes share, once, and a second time for about one in 16 table pages on its way (`RecentPages` in segment.rs). Measured with `SegmentDevice::read_block` on random blocks of 5,000 small segments, all cached, release build: about 1.5 million reads per second with one thread and 740,000 with 8 together, against 2.1 million and 920,000 with the list of all segments in memory. In volumes with more than some 10,000 segments the lowest page is often not among the recent ones, which costs one more use of the lock.
 
@@ -220,7 +224,11 @@ Random writes beyond the cached metadata fall to roughly 20 per second at 50 ms 
 
 core/engine/{files,dirs}.rs, core/btree.rs, server/{ops_write,ops_names}.rs. Load every node a change needs before its first step, so 'need block' never appears halfway. A miss after the first step falls back to waiting. Rerun the every-nth-read failure tests of M1.
 
+From 3.21: `Wanted::without_store` also fits the reads that a change makes before its first step; the run that finds all of them must go on with the change under the same hold of the lock. But inside it a later miss is an error too, and `Fs::change` takes an error after the first step for a change that is half done. So the mode has to end at the first step, and the fetched blocks must stay usable after it. Not built, since nothing needed it. A WRITE of whole blocks still reads the old ones. The first look of OPEN is left here as well. Also open: a block costs its whole segment (up to 2 MiB) until 5.4, and the memory of all fetches together has no limit until 4.15.
+
 ### 3.23 Remember replies across reconnects (M)
+
+*Merged.*
 
 Correctness. A resent rename must not fail falsely once replies wait for S3.
 
@@ -229,6 +237,8 @@ New nfs/drc.rs, server/conn.rs. Key: client address without port, xid, and a che
 From 3.13: a request that ended with `Session::close` or `refused` must not be remembered.
 
 ### 3.24 Commit as soon as a client waits (S)
+
+*Merged.*
 
 Removes up to 100 ms per durable operation.
 
@@ -247,6 +257,8 @@ From 3.20: a connection that is ended by a stop (`ConnStats::drain`) must send i
 From wave 5: a RENEW behind several waiting writes on one connection waits for one commit each. It still counts if it comes after the end of the lease, unless a request of another client has removed the state meanwhile: one that needs its locks, a SETCLIENTID, or any from a client in the same of the 64 buckets. The same goes for requests that wait for the filesystem lock during a long commit of the snapshot scheduler or of a move that failed: they take no `Hold`. Test: 5 synced writes, then RENEW, commits of 9 s, a lease of 30 s, and a second client that sends SETCLIENTID and asks for the lock.
 
 From 3.3: Linux 6.8.0 opens four connections with `vers=4.0,nconnect=4` and sends requests on all of them ([e2e](../e2e/README.md#observations)). Clients that mount without it still use one.
+
+From 3.23: the right to run a request (`drc::Claim`) can move to another thread, and `finish` takes the finished bytes. So a queued reply keeps its claim until its ticket is settled, and is remembered only then. Until this item a change that ran, but whose client did not come back within 5 s, is forgotten; if the client repeats it later, it runs on top of the first one. `Session::nobody_waits` decides that, and asks for the claim in the session.
 
 ### 3.26 Takeover through one lease per node: check the volume first, wait once (L)
 
@@ -348,6 +360,8 @@ nfs/state.rs split into state/{clients,opens,log}.rs. Uses the FileKey from 4.12
 
 From wave 5: replaying an `OpenDowngrade` record does not raise the sequence number of the open's state ID, as the server does. A CLOSE that follows in the log then finds nothing, and the open stays. Affects `--state-wal` and a standby. Test: open, downgrade, close, replay; nothing is left.
 
+From 4.18: share modes of two owners of one client are not compared. Client A opens f with DENY_WRITE; an OPEN of f by another owner of A with UNCHECKED4 and size 0 succeeds and empties it.
+
 ### 4.5 Open state (2 of 2): order of checks and sequence step (M)
 
 A refused OPEN must not have changed the file.
@@ -355,6 +369,8 @@ A refused OPEN must not have changed the file.
 server/{ops_open,exec}.rs. Checks before truncate or create. The sequence step sits where the result is produced, also for errors raised by the namespace layer or a closed gate.
 
 From wave 5: an OPEN can also be refused late because its client expired meanwhile. By then it may have created or truncated the file.
+
+From 4.18: an OPEN that the share modes of another client refuse no longer empties the file, but the check (`check_share`) and the entry in the open state are two steps. Another OPEN with DENY_WRITE can come in between: then the file is empty and the answer is DENIED.
 
 ### 4.6 Lock state (1 of 2): range table (M)
 
@@ -437,6 +453,8 @@ Shows that the M4 targets hold together.
 nfs/tests/scale_cluster.rs, e2e. 50 simulated nodes with 1,000 volumes, all open. V6.1 repeats it with a million. In Colima: one node with 64 small volumes at a 4 GiB limit, then four nodes with 40 volumes at 1.5 GiB each.
 
 ### 4.18 RENAME and OPEN must not destroy what they meet (S)
+
+*Merged.*
 
 Correctness. Three requests that the server must refuse, or carry out in part, lose data when a client does not check first. Found by 4.3.
 
@@ -550,6 +568,8 @@ core/engine/{files,commit}.rs. Move the inode to an orphan list in one commit, f
 
 From 3.31: `BTree::remove_range` changes only a few tree nodes, but reads every node that it drops, and its caller keeps the numbers of all freed blocks in memory. Clients still get NFS4ERR_NOSPC while freed blocks wait for the second commit. Files that lost their name before 3.31 are reported by check() and not repaired: `churnfs-fsck --reclaim` does not free their blocks, since the extent tree still refers to them.
 
+From 3.18: a commit frees at least as many pieces as the one before queued, so at 64,000 scattered blocks per commit nothing piles up, and no commit frees more than about 68,000 pieces. Until this item limits what a commit queues, a second large deletion right after a first one frees the first in a single commit. The limit counts pieces and not pages of the segment table, although the pages are what a merge costs: a file of 100 GiB whose blocks alternate with live ones has 13 million pieces and takes some 460 commits with about 13 MB of ranges each on average, 6 GB in all (calculated). Better limit the pages that are touched, or keep the ranges out of the manifest.
+
 ### 5.12 Streaming check (M)
 
 fsck needs about 14 GB of memory per TiB today, and every crash test and restore runs it.
@@ -618,6 +638,14 @@ The draft measured only before most format changes. A bad page or record size fo
 
 object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28. A clean streaming check on aged volumes with snapshots. Decides whether 5.9 and 5.10 stay. A miss is fixed before 5.19. Also: creating a snapshot and a branch at two sizes, and opening a branch.
 
+### 5.23 Remove etcd (M)
+
+Decided by the owner on 2026-12-31: both S3 and RustFS support logs in the bucket, and a second home for the logs is one more format to freeze and to test. It goes completely, without a transition: no deprecated option, and no tool that moves a volume out of etcd. Only test data exists.
+
+Delete object/etcd.rs and tests/etcd.rs. `open_log`, `open_log_within` and `set_log_backend` are there, but manifest.rs and namespace.rs also open the logs in the bucket through them: move what is left to caslog.rs, without a choice of backend. `CHURNFS_S3_CONDITIONAL=0` (s3.rs, uri.rs) goes too, since it only makes sense with etcd. Nothing notices today that a store ignores or rejects `If-None-Match`; without etcd such a store cannot be used at all, so each process that writes to the bucket checks it once when it starts, with a small object of its own, and refuses a store that lets a second create through or replaces an object whose ETag is outdated (`If-Match`, which the heartbeats need). The fallback for stores without ETag or `If-Match` (`plain` in liveness.rs, in namespace.rs and caslog.rs, `EntryTag::Unknown` in volume.rs, the stores `NoIfMatch` and `Plain` in tests/ownership.rs) goes as well, as far as 3.26 has not removed it. Also the etcd branches in object/{lib,volume}.rs, the time limit per step that only etcd needs, the comment in nfs/cluster.rs, p73, scale_common, and the calls of `set_log_backend(None)` in tests. Then the etcd service, its wait step, variables and `--test etcd` in pr.yml, the profile `namespace-etcd` in e2e.yml, `--etcd` in e2e/run.sh and client-shell.sh, the service in compose.yaml with what the test service and `ns` need of it, and every mention in README.md, e2e/README.md and docs/, also those that name only `CHURNFS_S3_CONDITIONAL` (architecture.md, metrics.md), except in history.md, plan.md and plan-items.md.
+
+A server or tool that finds `CHURNFS_ETCD`, or `CHURNFS_S3_CONDITIONAL=0`, must refuse to start and say why. Ignoring it would make an operator's volume look empty or missing. Test: each binary that opens a bucket refuses both settings; `git grep -i etcd` finds only that refusal and those three documents; a store that ignores `If-None-Match` is refused. `base64` and `serde_json` leave crates/churnfs-object/Cargo.toml, if nothing else uses them by then.
+
 ### V3.4 Create, list and delete snapshots through the cluster (M)
 
 On an object volume a snapshot cannot be made or deleted by hand today: churnfs-snapshot opens a path only.
@@ -629,6 +657,8 @@ nfs/server/admin.rs, nfs/slot.rs, core/engine/snapshots.rs, snapshot binary. Aft
 The segment device returns zeros for a missing object today. The checksum then fails and hides the cause. Branches make this case possible in normal operation.
 
 object/segment.rs. A hole still reads as zeros.
+
+From 3.21: a request fetches blocks without the lock (`Session::look`), so a block can be freed and its segment deleted before it is fetched. That gives zeros today, which nobody uses. Once it is an error, the request must not end with it, but run again first and fail only if it still wants the same block.
 
 ### V4.3 Branches: lineage in the manifest **F** (M)
 
@@ -691,6 +721,8 @@ nfs/cluster.rs. The target must be live and below its volume limit; checked agai
 A client that lost its lock can still overwrite the new holder's data.
 
 nfs/state/*, server/{ops_read,ops_write}.rs. PS-14. Keep a bounded record of removed clients to tell EXPIRED from BAD_STATEID. Ships in count-only mode first and is switched on in 6.7.
+
+From 4.18, both reproduced: SETATTR with size 0 and a made-up state ID empties the file, and WRITE and SETATTR of the size ignore the DENY_WRITE of another client.
 
 ### 6.5 Address per node that a survivor takes over (M)
 
@@ -777,6 +809,8 @@ docs/architecture.md, README, runbook.
 A volume under constant writing costs about $260 a month at ten commits per second (estimate).
 
 server/commit_loop.rs. After 3.24. Up to one second when no client waits (decision 14).
+
+From 3.24: the interval counts only for changes that nobody waits for. But it also limits how long waiting clients gather for a commit, which an interval below 10 ms cuts short. The cost above holds only while no client waits: with synced writes the length of a commit and the gap of 10 ms are the only limits on the rate. Measured with one client in a loop: 86 commits per second on a store without delay, about 18 at 20 ms per request, which is about $470 a month.
 
 ### V4.7 Branch command and admin call; branch of a live volume (S)
 

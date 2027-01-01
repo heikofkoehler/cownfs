@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::store::StoreError;
+use crate::wanted::{is_wanted, FETCHES};
 
 /// Generational node reference.
 ///
@@ -934,27 +935,26 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
 
     /// Sorted contents, for tests and scans.
     pub fn to_sorted_vec(&self) -> Result<Vec<(K, V)>, StoreError> {
-        let a = &*self.store;
-        let mut out = Vec::with_capacity(self.len);
-        collect(&*a, self.root, &mut out)?;
-        Ok(out)
+        let mut scan = Scan::all(None, None);
+        scan.out.reserve(self.len);
+        scan.run(&*self.store, self.root)
     }
 
     /// Sorted contents within `[lo, hi]`, for scans (e.g. readdir).
     pub fn range(&self, lo: &K, hi: &K) -> Result<Vec<(K, V)>, StoreError> {
-        let a = &*self.store;
-        let mut out = Vec::new();
-        collect_range(&*a, self.root, lo, hi, &mut out, usize::MAX)?;
-        Ok(out)
+        Scan::all(Some(lo), Some(hi)).run(&*self.store, self.root)
     }
 
     /// Range with a limit on the number of entries returned.
     /// For C2: cursor-based readdir without materializing huge dirs.
     pub fn range_limit(&self, lo: &K, hi: &K, limit: usize) -> Result<Vec<(K, V)>, StoreError> {
-        let a = &*self.store;
-        let mut out = Vec::new();
-        collect_range(&*a, self.root, lo, hi, &mut out, limit)?;
-        Ok(out)
+        let scan = Scan {
+            left: limit,
+            // It cannot know how many of them it needs.
+            misses: FETCHES,
+            ..Scan::all(Some(lo), Some(hi))
+        };
+        scan.run(&*self.store, self.root)
     }
 
     /// Largest key, if any.
@@ -1020,63 +1020,70 @@ impl<K: Clone, V: Clone> Side<K, V> {
     }
 }
 
-fn collect<K: Clone, V: Clone, S: NodeStore<K, V>>(
-    a: &S,
-    id: NodeId,
-    out: &mut Vec<(K, V)>,
-) -> Result<(), StoreError> {
-    let n = a.get(id)?;
-    let keys = n.keys.clone();
-    let vals = n.vals.clone();
-    let children = n.children.clone();
-    let leaf = n.is_leaf();
-    for i in 0..keys.len() {
-        if !leaf {
-            collect(a, children[i], out)?;
-        }
-        out.push((keys[i].clone(), vals[i].clone()));
-    }
-    if !leaf {
-        collect(
-            a,
-            *children.last().expect("internal node has children"),
-            out,
-        )?;
-    }
-    Ok(())
+/// A walk over the entries in `lo..=hi` in order.
+struct Scan<'a, K, V> {
+    lo: Option<&'a K>,
+    hi: Option<&'a K>,
+    /// Entries it may still return.
+    left: usize,
+    /// Nodes it may still find missing.
+    misses: usize,
+    /// What the last of these said. The result is not complete then, and the
+    /// walk goes on only to name more of them: otherwise each would cost its
+    /// caller a round trip ([`crate::wanted`]).
+    missing: Option<StoreError>,
+    out: Vec<(K, V)>,
 }
 
-fn collect_range<K: Ord + Clone, V: Clone, S: NodeStore<K, V>>(
-    a: &S,
-    id: NodeId,
-    lo: &K,
-    hi: &K,
-    out: &mut Vec<(K, V)>,
-    limit: usize,
-) -> Result<(), StoreError> {
-    if out.len() >= limit {
-        return Ok(());
-    }
-    let n = a.get(id)?;
-    let keys = n.keys.clone();
-    let vals = n.vals.clone();
-    let children = n.children.clone();
-    let leaf = n.is_leaf();
-    let start = keys.partition_point(|k| k < lo);
-    let end = keys.partition_point(|k| k <= hi);
-    if !leaf {
-        collect_range(a, children[start], lo, hi, out, limit)?;
-    }
-    for i in start..end {
-        if out.len() >= limit {
-            break;
-        }
-        out.push((keys[i].clone(), vals[i].clone()));
-        if !leaf {
-            collect_range(a, children[i + 1], lo, hi, out, limit)?;
+impl<'a, K: Ord + Clone, V: Clone> Scan<'a, K, V> {
+    fn all(lo: Option<&'a K>, hi: Option<&'a K>) -> Self {
+        Scan {
+            lo,
+            hi,
+            left: usize::MAX,
+            misses: usize::MAX,
+            missing: None,
+            out: Vec::new(),
         }
     }
-    Ok(())
+
+    fn run<S: NodeStore<K, V>>(mut self, a: &S, root: NodeId) -> Result<Vec<(K, V)>, StoreError> {
+        self.visit(a, root)?;
+        self.missing.map_or(Ok(self.out), Err)
+    }
+
+    fn visit<S: NodeStore<K, V>>(&mut self, a: &S, id: NodeId) -> Result<(), StoreError> {
+        if self.left == 0 || self.misses == 0 {
+            return Ok(());
+        }
+        let n = match a.get(id) {
+            Err(StoreError::Io(e)) if is_wanted(&e) => {
+                self.misses -= 1;
+                self.missing = Some(StoreError::Io(e));
+                return Ok(());
+            }
+            n => n?,
+        };
+        let start = self.lo.map_or(0, |lo| n.keys.partition_point(|k| k < lo));
+        let end = match self.hi {
+            Some(hi) => n.keys.partition_point(|k| k <= hi),
+            None => n.keys.len(),
+        };
+        if !n.is_leaf() {
+            self.visit(a, n.children[start])?;
+        }
+        for i in start..end {
+            if self.left == 0 {
+                break;
+            }
+            self.left -= 1;
+            self.out.push((n.keys[i].clone(), n.vals[i].clone()));
+            if !n.is_leaf() {
+                self.visit(a, n.children[i + 1])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Splits the full child `parent.children[i]`. Parent must be unique.

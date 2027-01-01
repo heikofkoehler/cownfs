@@ -22,7 +22,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
-use churnfs_nfs::server::Shared;
+use churnfs_nfs::server::{Shared, PARKED};
 use churnfs_object::namespace::{ControlLog, Junction, NamespaceLog};
 use churnfs_object::{
     create_volume, set_log_backend, Bucket, BucketOp, GcPolicy, LivenessPolicy, VolumeKeys,
@@ -145,7 +145,7 @@ impl Sim {
             let events = Arc::new(Mutex::new(Vec::new()));
             let ev = Arc::clone(&events);
             let mut shared = Shared::new(placeholder_fs());
-            shared.set_txg_interval_ms(HOUR.as_millis() as u64);
+            shared.set_txg_interval_ms(PARKED);
             let cfg = ClusterConfig {
                 bucket: bucket.clone(),
                 liveness_bucket: None,

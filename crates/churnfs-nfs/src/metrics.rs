@@ -4,6 +4,7 @@
 //! what each number is for. The calls to the object store are counted in
 //! [`churnfs_object::metered`].
 
+use crate::drc::ReplyCache;
 use crate::server::{op_name, ConnStats};
 use crate::slot::VolumeSlot;
 use crate::throttle::Throttle;
@@ -29,6 +30,8 @@ struct OpMetrics {
 pub struct Metrics {
     /// By operation number, so that counting takes no lock.
     ops: [OpMetrics; OP_SLOTS + 1],
+    reads_again: AtomicU64,
+    reads_under_lock: AtomicU64,
     start: Instant,
 }
 
@@ -36,6 +39,8 @@ impl Metrics {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             ops: std::array::from_fn(|_| OpMetrics::default()),
+            reads_again: AtomicU64::new(0),
+            reads_under_lock: AtomicU64::new(0),
             start: Instant::now(),
         })
     }
@@ -49,6 +54,16 @@ impl Metrics {
         }
         m.total_micros
             .fetch_add(duration.as_micros() as u64, Relaxed);
+    }
+
+    /// A request let go of the volume's lock to get blocks from the store.
+    pub fn read_again(&self) {
+        self.reads_again.fetch_add(1, Relaxed);
+    }
+
+    /// A request did that too often and waits for the store under the lock.
+    pub fn read_under_lock(&self) {
+        self.reads_under_lock.fetch_add(1, Relaxed);
     }
 
     /// Count, errors and microseconds of each operation seen, by name:
@@ -88,6 +103,21 @@ impl Metrics {
             for (op, seen) in &ops {
                 out.push_str(&format!("{name}{{op=\"{op}\"}} {}\n", seen[i]));
             }
+        }
+        for (name, help, n) in [
+            (
+                "churnfs_reads_again_total",
+                "Times a request got blocks from the store and started again",
+                &self.reads_again,
+            ),
+            (
+                "churnfs_reads_under_lock_total",
+                "Requests that waited for the store under the lock of the volume",
+                &self.reads_under_lock,
+            ),
+        ] {
+            head(&mut out, name, "counter", help);
+            out.push_str(&format!("{name} {}\n", n.load(Relaxed)));
         }
         head(&mut out, "churnfs_uptime_seconds", "gauge", "Server uptime");
         out.push_str(&format!(
@@ -136,6 +166,24 @@ pub fn render_waits(health: &StoreHealth, out: &mut String) {
         "Commits and requests that wait because the store does not answer",
     );
     out.push_str(&format!("{name} {}\n", health.waits()));
+}
+
+/// The duplicate request cache.
+pub fn render_drc(drc: &ReplyCache, out: &mut String) {
+    let n = drc.numbers();
+    let name = "churnfs_drc_replies_total";
+    let help = "Repeated requests that got the reply of the first one";
+    head(out, name, "counter", help);
+    for (kind, n) in [("done", n.done), ("running", n.running)] {
+        out.push_str(&format!("{name}{{kind=\"{kind}\"}} {n}\n"));
+    }
+    let name = "churnfs_drc_evicted_total";
+    let help = "Remembered replies dropped because of a limit in bytes";
+    head(out, name, "counter", help);
+    out.push_str(&format!("{name} {}\n", n.evicted));
+    let name = "churnfs_drc_bytes";
+    head(out, name, "gauge", "Memory of the remembered replies");
+    out.push_str(&format!("{name} {}\n", n.bytes));
 }
 
 fn head(out: &mut String, name: &str, kind: &str, help: &str) {

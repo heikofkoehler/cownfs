@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::nfs4::{FILE_SYNC4, UNSTABLE4};
+use churnfs_nfs::server::PARKED;
 use churnfs_object::{create_volume, open_volume_read_only, Bucket, GcPolicy, MemObjectStore};
 use common::{NfsClient, Ops, TestServer};
 
@@ -117,14 +118,13 @@ fn sync_count(srv: &TestServer) -> u64 {
     srv.shared.slot().fs.read().unwrap().sync_count()
 }
 
-/// Put the background sync thread to sleep so the test can play its role.
-/// Not u64::MAX: that selects the mode where client ops commit directly.
+/// Stop the background sync thread so the test can play its role.
 fn park(srv: &TestServer) {
-    srv.shared.set_txg_interval_ms(3_600_000);
+    srv.shared.set_txg_interval_ms(PARKED);
     let before = sync_count(srv);
     srv.shared.slot().fs.read().unwrap().mark_txg_dirty();
     // A cycle that ends after the store above is the thread's last one. No
-    // cycle within 2 s: the thread was already asleep.
+    // cycle within 2 s: the thread had already seen it.
     let start = Instant::now();
     while sync_count(srv) == before && start.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(1));

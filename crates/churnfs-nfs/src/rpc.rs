@@ -47,6 +47,12 @@ pub struct Call<'a> {
     pub xid: u32,
     pub proc: u32,
     pub auth: AuthSys,
+    /// The credential as it was sent: its flavor, and its body without the
+    /// stamp of AUTH_SYS. A client may choose that one anew when it sends a
+    /// call again, and it says nothing about the caller.
+    pub cred: (u32, &'a [u8]),
+    /// Everything behind the credential.
+    pub rest: &'a [u8],
     pub params: Reader<'a>,
 }
 
@@ -66,12 +72,18 @@ impl<'a> Call<'a> {
             return Err(RpcError::BadProgram);
         }
         let proc = r.u32()?;
+        let mut raw = r.clone();
         let auth = decode_cred(&mut r)?;
+        let (flavor, body) = (raw.u32()?, raw.opaque()?);
+        let cred = (flavor, &body[if flavor == 1 { 4 } else { 0 }..]);
+        let rest = &buf[buf.len() - r.remaining()..];
         let _ = decode_opaque(&mut r)?; // reply verifier, ignore
         Ok(Call {
             xid,
             proc,
             auth,
+            cred,
+            rest,
             params: r,
         })
     }

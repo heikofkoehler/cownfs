@@ -625,8 +625,7 @@ junction is written while the volume opens. The size of the volume plays no part
 
 A volume must open and commit at a cost that does not follow its size, or opening
 on demand fails for exactly the volumes that matter. The paged segment table (items
-3.16, 3.17 and 3.30) does this; 3.18, deletes in batches, is left. This design adds
-one requirement: a
+3.16 to 3.18 and 3.30) does this. This design adds one requirement: a
 location in the table must be able to name another volume, or the lineage of
 section 6 must sit beside the table. Item 3.16 settled it: the lineage sits beside
 the table. A branch starts with an empty table; numbers below its first own
@@ -654,6 +653,9 @@ the design, not measured. A month has 30 days.
 | One heartbeat | 1 PUT per 2 s | $6.50 a month |
 | One more open idle volume, on its owner alone | 2 GET per 2 s, 2-3 LIST per minute | about $1.50-1.70 a month |
 | One volume under constant writing | 10 commits/s with 2 PUT each | about $260 a month |
+
+The last row holds while no client waits for a commit. Since item 3.24 synced writes can
+cause more of them ([V2.7](plan-items.md#v27-commit-interval-per-volume-s)).
 
 The first two rows are what grows as nodes × volumes: each node reads the head
 and the heartbeat of each volume twice per round (section 4).

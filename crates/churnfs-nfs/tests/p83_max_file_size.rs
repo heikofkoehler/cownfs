@@ -156,7 +156,8 @@ fn open_with_a_size_up_to_the_limit() {
         assert_eq!(t.lookup("new"), Err(NOENT), "a file was left behind");
     }
     let f = t.file("old", 0o644);
-    assert_eq!(t.open(UNCHECKED4, "old", MAX + 1), FBIG);
+    // Of a file that exists an OPEN sets no size but 0.
+    assert_eq!(t.open(UNCHECKED4, "old", MAX + 1), OK);
     assert_eq!(t.open(GUARDED4, "old", MAX + 1), EXIST);
     assert_eq!(t.read(f, 0), (b"data".to_vec(), true));
 

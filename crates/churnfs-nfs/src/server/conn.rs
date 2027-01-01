@@ -1,7 +1,6 @@
-//! Connections: listeners, admission by export rule, the duplicate request
-//! cache and the RPC framing around each COMPOUND.
+//! Connections: listeners, admission by export rule, and around each COMPOUND
+//! the RPC framing and the duplicate request cache.
 
-use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
@@ -14,6 +13,7 @@ use churnfs_core::engine::FsError;
 use churnfs_core::health::Pauses;
 
 use super::{ServerError, Session, Shared};
+use crate::drc::Claimed;
 use crate::exports::{self, ExportRule};
 use crate::nfs4::{
     encode_compound, Compound, NfsError, Op, NFS4ERR_BADXDR, NFS4ERR_MINOR_VERS_MISMATCH,
@@ -23,80 +23,13 @@ use crate::perm::Cred;
 use crate::rpc::{self, Call, RecordReader, RpcError};
 use crate::slot::VolumeSlot;
 
-/// Limits of the duplicate request cache of one connection: replies, their
-/// bytes, and for how many later COMPOUNDs a reply is kept. The last one is
-/// there because xids wrap around: on a connection that hardly changes
-/// anything, a reply must not wait for a new request with its xid.
-const DRC_ENTRIES: usize = 32;
-const DRC_BYTES: usize = 256 * 1024;
-const DRC_AGE: u64 = 1 << 16;
-
-/// The duplicate request cache of one connection: the replies to its last
-/// COMPOUNDs that [`must_cache`].
-#[derive(Default)]
-pub(super) struct ReplyCache {
-    /// Oldest first.
-    entries: VecDeque<CachedReply>,
-    /// Bytes of all replies.
-    bytes: usize,
-    /// COMPOUNDs so far.
-    calls: u64,
-}
-
-struct CachedReply {
-    xid: u32,
-    cred: Cred,
-    /// With the record mark.
-    reply: Vec<u8>,
-    /// `calls` when it was put here.
-    at: u64,
-}
-
-impl ReplyCache {
-    /// The reply to an earlier COMPOUND with this xid. The same xid from
-    /// another caller is another call.
-    fn get(&mut self, xid: u32, cred: &Cred) -> Option<Vec<u8>> {
-        self.calls += 1;
-        while self
-            .entries
-            .front()
-            .is_some_and(|e| self.calls - e.at > DRC_AGE)
-        {
-            self.evict();
-        }
-        self.entries
-            .iter()
-            .find(|e| e.xid == xid && e.cred == *cred)
-            .map(|e| e.reply.clone())
-    }
-
-    /// The newest reply always stays, however large: it is the one a client
-    /// is most likely to ask for again.
-    fn put(&mut self, xid: u32, cred: Cred, reply: Vec<u8>) {
-        self.bytes += reply.len();
-        self.entries.push_back(CachedReply {
-            xid,
-            cred,
-            reply,
-            at: self.calls,
-        });
-        while self.entries.len() > 1 && (self.entries.len() > DRC_ENTRIES || self.bytes > DRC_BYTES)
-        {
-            self.evict();
-        }
-    }
-
-    fn evict(&mut self) {
-        if let Some(e) = self.entries.pop_front() {
-            self.bytes -= e.reply.len();
-        }
-    }
-}
-
 /// Whether a repeated `c` must get the first reply again. Not if it changes
-/// nothing: running it once more gives what a new request would get.
+/// nothing: running it once more gives what a new request would get. Nor if it
+/// only commits: that is always right to do again, and an old reply could
+/// confirm data that came later.
 fn must_cache(c: &Compound) -> bool {
-    !c.ops.iter().all(only_reads)
+    let again = |op: &Op| only_reads(op) || matches!(op, Op::Commit { .. });
+    !c.ops.iter().all(again)
 }
 
 /// Does `op` change nothing, so that it may run again? (RENEW only extends
@@ -467,23 +400,26 @@ fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u
     };
     session.export.squash(&mut session.cred);
     let mut params = call.params;
-    let mut cache = false;
     let results = match call.proc {
         crate::rpc::PROC_NULL => rpc::encode_reply(call.xid, &[]),
         crate::rpc::PROC_COMPOUND => {
-            // R5: duplicate request cache. A retransmitted RPC carries the
-            // same xid; return the cached reply instead of re-executing
-            // (non-idempotent ops like CREATE/REMOVE must not run twice).
-            if let Some(cached) = session.drc.get(call.xid, &session.cred) {
-                return cached;
-            }
             // Goes back to the client even if the rest cannot be read.
             let tag = params.clone().string().unwrap_or_default();
             let (overall, payload) = match Compound::decode(&mut params) {
                 Ok(c) => {
+                    if must_cache(&c) {
+                        let id = session.shared.drc.id(call.xid, call.cred, call.rest);
+                        let gone = || session.hung_up();
+                        match session.shared.drc.claim(session.client_ip, id, gone) {
+                            Claimed::Run(claim) => session.claim = Some(claim),
+                            Claimed::Reply(reply) => return reply.to_vec(),
+                            Claimed::GaveUp => {
+                                session.close = true;
+                                return Vec::new();
+                            }
+                        }
+                    }
                     let res = session.run(&c);
-                    // If nothing ran, the reply would only push out others.
-                    cache = !session.refused && !session.close && must_cache(&c);
                     let overall = res
                         .iter()
                         .find(|r| r.status != NFS4_OK)
@@ -526,10 +462,13 @@ fn handle_record(record: &[u8], session: &mut Session, debug_rpc: bool) -> Vec<u
         _ => rpc::encode_reply(call.xid, &[]),
     };
     let framed = rpc::frame_record(&results);
-    // R5: cache the framed COMPOUND reply for duplicate detection.
-    if cache {
-        let cred = session.cred.clone();
-        session.drc.put(call.xid, cred, framed.clone());
+    // Before the reply is sent, since it may get lost. One that says that
+    // nothing ran, or that is not sent, is forgotten: then a repeated request
+    // has to run.
+    if let Some(claim) = session.claim.take() {
+        if !session.refused && !session.close {
+            claim.finish(&framed);
+        }
     }
     framed
 }
@@ -783,59 +722,6 @@ mod tests {
     use super::*;
     use std::io::Error;
 
-    fn put(cache: &mut ReplyCache, xid: u32, len: usize) {
-        assert_eq!(cache.get(xid, &Cred::nobody()), None);
-        cache.put(xid, Cred::nobody(), vec![xid as u8; len]);
-    }
-
-    fn has(cache: &ReplyCache) -> Vec<u32> {
-        let bytes: usize = cache.entries.iter().map(|e| e.reply.len()).sum();
-        assert_eq!(bytes, cache.bytes);
-        cache.entries.iter().map(|e| e.xid).collect()
-    }
-
-    #[test]
-    fn the_reply_cache_is_bounded() {
-        let mut c = ReplyCache::default();
-        for xid in 0..40 {
-            put(&mut c, xid, 100);
-        }
-        assert_eq!(has(&c), (8..40).collect::<Vec<_>>());
-
-        // Three of 100 KiB are too much.
-        for xid in 40..43 {
-            put(&mut c, xid, 100 * 1024);
-        }
-        assert_eq!(has(&c), [41, 42]);
-        // The newest stays, even if it is too large by itself.
-        put(&mut c, 43, 2 * DRC_BYTES);
-        assert_eq!(has(&c), [43]);
-        let reply = c.get(43, &Cred::nobody());
-        assert_eq!(reply.map(|r| r.len()), Some(2 * DRC_BYTES));
-        put(&mut c, 44, 1);
-        assert_eq!(has(&c), [44]);
-    }
-
-    /// Another caller, and a request so much later that the xids may have
-    /// started again, are other requests.
-    #[test]
-    fn a_reply_is_for_the_same_request() {
-        let mut c = ReplyCache::default();
-        put(&mut c, 1, 10);
-        let root = Cred {
-            uid: 0,
-            gid: 0,
-            groups: Vec::new(),
-        };
-        assert_eq!(c.get(1, &root), None);
-        for _ in 0..DRC_AGE - 1 {
-            c.get(2, &root);
-        }
-        assert_eq!(has(&c), [1]);
-        assert_eq!(c.get(1, &Cred::nobody()), None);
-        assert!(has(&c).is_empty());
-    }
-
     #[test]
     fn what_changes_something_is_cached() {
         let fh = || Op::PutRootFh;
@@ -851,7 +737,13 @@ mod tests {
             offset: 0,
             count: 0,
         };
-        assert!(must_cache(&compound(vec![fh(), commit])));
+        let write = Op::Write {
+            offset: 0,
+            stable: 0,
+            data: Vec::new(),
+        };
+        assert!(!must_cache(&compound(vec![fh(), commit.clone()])));
+        assert!(must_cache(&compound(vec![fh(), write, commit])));
     }
 
     #[test]

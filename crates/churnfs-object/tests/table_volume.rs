@@ -7,11 +7,13 @@ mod table_common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_core::health::patiently;
+use churnfs_core::space::ranges_of;
 use churnfs_object::gc::audit_segments;
 use churnfs_object::pins::{remove_pin, write_pin};
 use churnfs_object::segtable::Kind;
@@ -102,6 +104,8 @@ fn assert_clean(bucket: &Arc<dyn Bucket>, sink: &ObjectVolume) {
 struct Crash {
     inner: Arc<dyn Bucket>,
     state: Mutex<CrashState>,
+    /// The store takes batch deletes. It may die after any key of one.
+    batches: bool,
 }
 
 struct CrashState {
@@ -158,6 +162,17 @@ impl Bucket for Crash {
     fn delete(&self, key: &str) -> io::Result<()> {
         self.change(BucketOp::Delete, key, || self.inner.delete(key))?
     }
+    fn delete_many(&self, keys: &[String]) -> Vec<io::Result<()>> {
+        let refused = || io::Error::other("no batches here");
+        let one = |k: &String| self.change(BucketOp::DeleteMany, k, || self.inner.delete(k))?;
+        let done: io::Result<Vec<()>> = match self.batches {
+            true => keys.iter().map(one).collect(),
+            false => Err(refused()),
+        };
+        // There is one reply for all.
+        let answer = || done.as_ref().map(|_| ()).map_err(|_| refused());
+        keys.iter().map(|_| answer()).collect()
+    }
     fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
         self.change(BucketOp::Put, key, || self.inner.put(key, data))?
     }
@@ -211,6 +226,16 @@ fn work(bucket: Arc<dyn Bucket>, committed: &mut Vec<Files>) -> Option<()> {
 /// that is right, and finds everything that the dead one left behind.
 #[test]
 fn crash_after_every_request() {
+    crash_everywhere(true);
+}
+
+/// Likewise, with a store that takes only single deletes.
+#[test]
+fn crash_after_every_request_without_batches() {
+    crash_everywhere(false);
+}
+
+fn crash_everywhere(batches: bool) {
     let mut died = BTreeSet::new();
     for after in [false, true] {
         for k in 0.. {
@@ -232,6 +257,7 @@ fn crash_after_every_request() {
                     after,
                     at: None,
                 }),
+                batches,
             });
             let finished = work(crash.clone(), &mut committed).is_some();
             let Some((op, key)) = crash.state.lock().unwrap().at.clone() else {
@@ -257,11 +283,14 @@ fn crash_after_every_request() {
             assert_eq!(sink.last_manifest().old_epochs, [], "{what}");
         }
     }
-    let ops = ["PutCreate", "Delete"];
-    let kinds = ["manifest", "seg", "page", "copy"];
-    let all: BTreeSet<String> = ops
+    let delete = |kind| match kind != "manifest" && batches {
+        true => "DeleteMany",
+        // Manifests go one by one, the lowest first.
+        false => "Delete",
+    };
+    let all: BTreeSet<String> = ["manifest", "seg", "page", "copy"]
         .iter()
-        .flat_map(|op| kinds.iter().map(move |k| format!("{op} {k}")))
+        .flat_map(|kind| ["PutCreate", delete(*kind)].map(|op| format!("{op} {kind}")))
         .collect();
     assert_eq!(died, all, "every kind of request was the last one");
 }
@@ -402,14 +431,19 @@ fn a_moved_copy_of_an_older_epoch_is_kept_for_readers() {
     assert!(old.iter().any(|k| !now.contains(k)), "{old:?} {now:?}");
 }
 
+/// Add a block to a list of freed ones.
+fn add(list: &mut Vec<Range<u64>>, block: u64) {
+    let blocks = list.iter().cloned().flatten().chain([block]);
+    *list = ranges_of(blocks.collect()).unwrap();
+}
+
 /// The volume frees a block that is not live any more. If the table took
 /// it, it could not say any more what may be deleted. So every commit fails,
 /// no page or manifest is sent, nothing is deleted, and reads go on.
 #[test]
 fn a_double_release_stops_commits() {
-    // The first release waits in the table, or it is in a page, or both come
-    // with one commit.
-    for (merge_after, both) in [(HOUR, false), (Duration::ZERO, false), (HOUR, true)] {
+    // The first release waits in the table, or it is in a page.
+    for merge_after in [HOUR, Duration::ZERO] {
         let mem: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
         let store = Arc::new(FaultBucket::new(mem.clone()));
         let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
@@ -428,34 +462,29 @@ fn a_double_release_stops_commits() {
         sink.wait_gc();
         let last = sink.last_manifest();
         let now = live_blocks(mem.clone(), &keys(), &last);
-        let twice = match both {
-            true => last.deferred_free[1][0],
-            false => *before.difference(&now).last().unwrap(),
-        };
+        let twice = *before.difference(&now).last().unwrap();
         assert_eq!(last.table.load() == 0, merge_after.is_zero());
         let files = read_all(&fs);
         drop((fs, sink));
         // The next commit releases it.
         let mut wrong = last.next();
-        wrong.deferred_free[1].push(twice);
-        wrong.deferred_free[1].sort_unstable();
+        add(&mut wrong.deferred_free[1], twice);
         let log = ManifestLog::in_bucket(mem.clone(), &keys());
         log.commit(&last, &wrong).unwrap();
 
-        let opened = open_volume(store.clone(), "r", "v", "n2");
-        if both {
-            // This is seen without the table.
-            let e = opened.err().unwrap().to_string();
-            assert!(e.contains("free already"), "{e}");
-            continue;
-        }
-        let (mut fs, sink) = opened.unwrap();
+        let (mut fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
         sink.set_gc_policy(policy);
         assert!(read_all(&fs) == files);
         fs.check().unwrap_err();
         // What the last good commits have as garbage may go.
         sink.collect();
-        let deletes = store.calls(BucketOp::Delete);
+        let deletes = || {
+            (
+                store.calls(BucketOp::DeleteMany),
+                store.calls(BucketOp::Delete),
+            )
+        };
+        let before_deletes = deletes();
         let stored = || {
             let dirs = [keys().page_root(), keys().manifest_dir()];
             dirs.map(|d| mem.list_after(&d, None).unwrap())
@@ -469,7 +498,7 @@ fn a_double_release_stops_commits() {
             sink.wait_gc();
         }
         assert_eq!(stored(), before);
-        assert_eq!(store.calls(BucketOp::Delete), deletes);
+        assert_eq!(deletes(), before_deletes);
         let mut seen = read_all(&fs);
         seen.remove("f1");
         assert!(seen == files);
@@ -518,28 +547,55 @@ fn an_idle_volume_comes_to_rest() {
         fs.commit().unwrap();
         sink.wait_gc();
     }
-    let commits = rest(&mut fs, &sink);
-    assert!(commits <= 16, "{commits} commits");
-    assert_eq!(rest(&mut fs, &sink), 0);
-    assert_clean(&mem, &sink);
     let ops = [
-        BucketOp::PutCreate,
-        BucketOp::Get,
-        BucketOp::Delete,
         BucketOp::List,
+        BucketOp::Get,
+        BucketOp::PutCreate,
+        BucketOp::Delete,
+        BucketOp::DeleteMany,
         BucketOp::Head,
     ];
-    let calls = || ops.map(|op| store.calls(op));
-    let before = calls();
-    for _ in 0..10 {
+    let ten_passes = |fs: &mut Fs| {
+        let calls = || ops.map(|op| store.calls(op));
+        let before = calls();
+        for _ in 0..10 {
+            fs.commit().unwrap();
+            sink.collect();
+            sink.look_at_pins().unwrap();
+            sink.sweep_orphans().unwrap();
+            sink.compact().unwrap();
+            sink.wait_gc();
+        }
+        let after = calls();
+        std::array::from_fn(|i| after[i] - before[i])
+    };
+    let commits = rest(&mut fs, &sink);
+    assert!(commits <= 6, "{commits} commits");
+    assert_eq!(rest(&mut fs, &sink), 0);
+    assert_clean(&mem, &sink);
+    assert_eq!(ten_passes(&mut fs), [0; 6]);
+
+    // While a reader has pinned a generation, a pass asks for the pins, for
+    // the collector and for the look for work, and for nothing else.
+    let gen = sink.last_manifest().generation;
+    write_pin(mem.as_ref(), &keys(), "reader", gen, HOUR).unwrap();
+    for round in 0..10 {
+        write(&mut fs, round % 5, 30, 50 + round as u8);
         fs.commit().unwrap();
-        sink.collect();
-        sink.look_at_pins().unwrap();
-        sink.sweep_orphans().unwrap();
-        sink.compact().unwrap();
         sink.wait_gc();
     }
-    assert_eq!(calls(), before);
+    let commits = rest(&mut fs, &sink);
+    assert!(commits <= 6, "{commits} commits with a pin");
+    assert_eq!(rest(&mut fs, &sink), 0);
+    let [lists, gets, others @ ..] = ten_passes(&mut fs);
+    assert!(lists <= 20 && gets <= 20, "{lists}, {gets}");
+    assert_eq!(others, [0; 4]);
+
+    remove_pin(mem.as_ref(), &keys(), "reader").unwrap();
+    let commits = rest(&mut fs, &sink);
+    assert!(commits <= 6, "{commits} commits after the pin");
+    assert_clean(&mem, &sink);
+    assert_eq!(ten_passes(&mut fs), [0; 6]);
 }
 
 /// One live bit is wrong and another one makes up for it, so the number of
@@ -567,11 +623,14 @@ fn a_wrong_block_with_the_right_count_is_found() {
     // there is not.
     let mut wrong = last.next();
     let list = (wrong.deferred_free.iter_mut())
-        .find(|l| l.iter().any(|b| b / 512 == live / 512))
+        .find(|l| l.iter().any(|r| r.start / 512 == live / 512))
         .unwrap();
-    let i = list.iter().position(|b| b / 512 == live / 512).unwrap();
-    list[i] = live;
-    list.sort_unstable();
+    let r = (list.iter_mut())
+        .find(|r| r.start / 512 == live / 512)
+        .unwrap();
+    r.start += 1;
+    list.retain(|r| !r.is_empty());
+    add(list, live);
     let log = ManifestLog::in_bucket(store.clone(), &keys());
     log.commit(&last, &wrong).unwrap();
     let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();

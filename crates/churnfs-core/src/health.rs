@@ -4,13 +4,14 @@
 
 use std::cell::Cell;
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::block::{BlockDevice, FaultInjector, RecordedOp};
 use crate::volume::VolumeSink;
-use crate::Block;
+use crate::{wanted, Block};
 
 /// Marks an error as an outage: the store gave no answer, or one that says
 /// nothing about the data. The same request can succeed later. Only the code
@@ -157,9 +158,16 @@ pub fn patiently<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Is this thread inside [`patiently`]?
+pub(crate) fn is_patient() -> bool {
+    PATIENT.with(|p| p.get()) > 0
+}
+
 /// The device of an object volume, which waits out an outage for callers
-/// inside [`patiently`]. Others get the error.
+/// inside [`patiently`]. Others get the error. Inside
+/// [`crate::wanted::Wanted::without_store`] it does not ask the store at all.
 pub(crate) struct PatientDevice {
+    me: Weak<Self>,
     dev: Arc<dyn BlockDevice>,
     /// None if the volume is open read-only.
     sink: Option<Arc<dyn VolumeSink>>,
@@ -168,11 +176,16 @@ pub(crate) struct PatientDevice {
 
 impl PatientDevice {
     pub(crate) fn new(dev: Arc<dyn BlockDevice>, sink: Option<Arc<dyn VolumeSink>>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             dev,
             sink,
             health: Mutex::default(),
         })
+    }
+
+    pub(crate) fn shared(&self) -> Arc<Self> {
+        self.me.upgrade().expect("somebody reads from it")
     }
 
     pub(crate) fn set_health(&self, health: Arc<StoreHealth>) {
@@ -188,7 +201,7 @@ impl PatientDevice {
         self.sink.as_ref().is_some_and(|s| s.gone()) || self.health().stopping()
     }
 
-    fn read(&self, mut read: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    fn wait_for(&self, mut read: impl FnMut() -> io::Result<()>) -> io::Result<()> {
         let mut pauses = Pauses::default();
         let mut hold = None;
         loop {
@@ -198,7 +211,7 @@ impl PatientDevice {
             };
             let health = self.health();
             health.touch();
-            if PATIENT.with(|p| p.get()) == 0 || self.given_up() {
+            if !is_patient() || self.given_up() {
                 return Err(e);
             }
             hold.get_or_insert_with(|| health.hold());
@@ -212,10 +225,21 @@ impl BlockDevice for PatientDevice {
         self.dev.block_count()
     }
     fn read_block(&self, n: u64, buf: &mut Block) -> io::Result<()> {
-        self.read(|| self.dev.read_block(n, buf))
+        self.read_blocks(n, buf)
     }
     fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.read(|| self.dev.read_blocks(start, buf))
+        match wanted::read(self, start, buf) {
+            Some(done) => done,
+            None => self.wait_for(|| self.dev.read_blocks(start, buf)),
+        }
+    }
+    fn read_cached(
+        &self,
+        start: u64,
+        buf: &mut [u8],
+        missing: &mut Vec<Range<u64>>,
+    ) -> io::Result<()> {
+        self.dev.read_cached(start, buf, missing)
     }
     fn write_block(&self, n: u64, buf: &Block) -> io::Result<()> {
         self.dev.write_block(n, buf)
@@ -228,7 +252,7 @@ impl BlockDevice for PatientDevice {
     }
     fn committed_live(&self, visit: &mut dyn FnMut(u64, &[u64; 8])) -> io::Result<Option<u64>> {
         let mut generation = None;
-        self.read(|| {
+        self.wait_for(|| {
             generation = self.dev.committed_live(visit)?;
             Ok(())
         })?;

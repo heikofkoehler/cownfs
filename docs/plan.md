@@ -7,8 +7,8 @@ branches are in the [volume scale design](volume-scale-design.md); notes for who
 implements an item are in [plan-items.md](plan-items.md). What was built before this
 plan, and earlier plans, are in [history.md](history.md).
 
-**State on 2026-12-31:** the code of M0, M1 and M2 is merged; M0 and M1 still
-need their green nights. Waves 1 to 6 are merged. Wave 7 is next.
+**State on 2027-01-01:** M0 and M2 are reached. The code of M1 is merged, and its
+gate still needs five green nights. Waves 1 to 7 are merged. Wave 8 is next.
 
 ## The plan at a glance
 
@@ -19,11 +19,11 @@ are [below](#milestones-in-detail).
 
 | | Goal | Gate, in short | Waves | State |
 |---|---|---|---|---|
-| **M0** | Stop the known data loss, make CI honest | Each e2e profile is green three nights in a row | before 1 | Merged. 2 of 3 nights |
-| **M1** | Commit engine correct | Seven nights with random faults lose nothing | before 1 | Merged. 1 of 7 nights |
-| **M2** | Users are separated | The permission matrix matches ext4 | before 1 | Merged |
-| **M3** | Correct on S3, with bounded cost | No acknowledged change is lost in kills and takeovers; the cost of a commit and of a node does not grow with the volume or the cluster | 1–10 | Waves 1–6 merged, 7 next |
-| **M4** | Client state is right, and a volume is open only while it is used | One node serves 64 open volumes, and files from 1,000 closed ones | 2, 6–21 | Items 4.1, 4.3 and 4.12 merged |
+| **M0** | Stop the known data loss, make CI honest | Each e2e profile is green three nights in a row | before 1 | Reached on 2027-01-01 |
+| **M1** | Commit engine correct | Seven nights with random faults lose nothing | before 1 | Merged. 2 of 7 nights |
+| **M2** | Users are separated | The permission matrix matches ext4 | before 1 | Reached |
+| **M3** | Correct on S3, with bounded cost | No acknowledged change is lost in kills and takeovers; the cost of a commit and of a node does not grow with the volume or the cluster | 1–10 | Waves 1–7 merged, 8 next |
+| **M4** | Client state is right, and a volume is open only while it is used | One node serves 64 open volumes, and files from 1,000 closed ones | 2, 6–21 | Items 4.1, 4.3, 4.12 and 4.18 merged |
 | **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Open |
 | **M6** | Rely on failover | A mounted client resumes without an error in 20 of 20 crashes and 20 of 20 moves | 21–25 | Open |
 | **M7** | Millions of volumes, production | A 72-hour soak loses nothing; one million volumes exist on RustFS | 24–31 | Open |
@@ -45,11 +45,11 @@ format.
 | 4 | merged | M3 | 3.9 Metrics; 3.11 Node identity, session in the manifest **F**; 3.16 Segment table 1 of 3; 3.19 Change attribute and flags |
 | 5 | merged | M3 | 3.12 Segment cache; 3.13 Outage rule; 3.15 Junction table; 3.30 Commit state as a delta; 3.31 Deletes and renames on a full disk; 3.32 Image tools and checks |
 | 6 | merged | M3, M4 | 3.17 Segment table 2 of 3; 3.20 Clean stop; 4.1 Unknown operations; 4.3 pynfs and pjdfstest baselines |
-| 7 | **next** | M3, M4 | 3.18 Segment table 3 of 3; 3.21 Reads without the lock; 3.23 Shared reply cache; 3.24 Commit when a client waits; 4.18 RENAME and OPEN that destroy data |
-| 8 | open | M3, M4 | 3.22 Changes without store reads under the lock; 3.25 Waiting request frees its connection; 3.26 One lease per node, takeover checks; 4.2 Stale client IDs |
+| 7 | merged | M3, M4 | 3.18 Segment table 3 of 3; 3.21 Reads without the lock; 3.23 Shared reply cache; 3.24 Commit when a client waits; 4.18 RENAME and OPEN that destroy data |
+| 8 | **next** | M3, M4 | 3.22 Changes without store reads under the lock; 3.25 Waiting request frees its connection; 3.26 One lease per node, takeover checks; 4.2 Stale client IDs |
 | 9 | open | M3, M5 | 3.27 Durable metadata; 5.1 Snapshots 1 of 3 **F**; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
 | 10 | open | M3, M4, M5; **gate of M3** | 3.28 M3 measurement; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3 **F**; 5.5 Compaction from the live map |
-| 11 | open | M4, M5 | 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; V4.2 Missing segment is an error |
+| 11 | open | M4, M5 | 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; 5.23 Remove etcd; V4.2 Missing segment is an error |
 | 12 | open | M4, M5 | 4.7 Lock operations; 5.7 Directory records; V2.1 Released manifest **F**; 5.16 Server image and systemd |
 | 13 | open | M4, M5 | 4.10 Grace, verifier and state per volume; 5.6 Metadata and data segments; 5.8 READDIR by hash; V5.1 Volume ID is the uuid **F** |
 | 14 | open | M4, M5 | 4.13 Volume slots 2 of 2; 4.9 Lease renewal; 5.9 Extents 1 of 2; V4.3 Lineage **F** |
@@ -101,7 +101,7 @@ Decisions 1 and 3-9 therefore follow the recommendations; the owner can change
 any of them. On 2026-12-30 the owner chose RustFS in place of AWS for all tests,
 so decision 2 no longer blocks anything, and asked for scalability first, which
 settles decision 9. The owner answered decisions 10 to 14, which come from the
-volume scale design, on the same day.
+volume scale design, on the same day, and decision 16 on 2026-12-31.
 
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
@@ -120,6 +120,7 @@ volume scale design, on the same day.
 | 13 | What happens on deleting a volume that has branches? | It is hidden, and its space stays in use until the last branch is gone or detached | M5 |
 | 14 | Up to one second between commits when no client waits? | Yes. It lowers the cost of a volume under constant writing by a factor of ten | M7 |
 | 15 | Is a separate volume split needed? | **No** (owner, 2026-12-30). Volumes are divided with branches | M7 |
+| 16 | May the logs still live in etcd? | **No** (owner, 2026-12-31). Both S3 and RustFS support logs in the bucket. etcd is removed completely before the format freeze, without a transition (5.23) | M5 |
 
 ## Milestones in detail
 
@@ -132,9 +133,9 @@ problem is marked *reproduced*, it was found by reading code.
 
 ### M0. Stop the known data loss, make CI honest
 
-All items are merged. Of the gate, the three green nights are open: the nightly
-run of [e2e.yml](../.github/workflows/e2e.yml) passed on 2026-12-30 and 12-31, so
-one more is needed.
+Reached: all items are merged, and the nightly run of
+[e2e.yml](../.github/workflows/e2e.yml) passed on 2026-12-30, 12-31 and 2027-01-01.
+One of its profiles, `namespace-etcd`, goes away with etcd in item 5.23.
 
 | Item | Size |
 |---|---|
@@ -159,7 +160,7 @@ files, corruption after a crash.
 
 All items are merged. Of the gate, the seven nights are open. Only nights count in
 which [nightly.yml](../.github/workflows/nightly.yml) ran the acknowledgement check
-and passed: one so far, 2026-12-31, the first with that check.
+and passed: two so far, 2026-12-31 (the first with that check) and 2027-01-01.
 
 | Item | Size |
 |---|---|
@@ -231,7 +232,7 @@ it makes no request for them.
 
 ### M5. Snapshots and branches, format measured and frozen, then the trial
 
-Items: 5.1 to 5.22, V3.4, V4.2 to V4.6, V4.8, V5.1, V5.2.
+Items: 5.1 to 5.23, V3.4, V4.2 to V4.6, V4.8, V5.1, V5.2.
 
 **Gate (wave 23).** Go only if M3 and M4 are done and no open bug loses or
 exposes data; 5.22 passed; a restore from a second store matches every
@@ -368,8 +369,11 @@ Known and open, but in no item and no wave. Most of it was left over by
   Both concern image files only. The documents warn; the code is not repaired.
 - The faults that pynfs and pjdfstest found and no item covers: the lines with `open`
   in `pynfs-expected.txt` and `pjdfstest-expected.txt`
-  ([e2e/README.md](../e2e/README.md#conformance-runs)). Those that can lose data are
-  item 4.18.
+  ([e2e/README.md](../e2e/README.md#conformance-runs)).
+- REMOVE of a file, or RENAME over it, deletes its data at once, although another
+  client has it open: what that client reads or writes next fails (NOENT, and CLOSE is
+  STALE, pynfs RNM21). A client hides this from its own programs by renaming the file
+  first. A repair needs the orphan list of 5.11 and the open files of 4.4.
 
 **Image files**
 
@@ -381,10 +385,6 @@ Known and open, but in no item and no wave. Most of it was left over by
   ([security-decisions.md](security-decisions.md#5-deferred-a3-full-in-place-overwrite)).
 - Quotas count the file size, so holes count and blocks that only a snapshot keeps
   do not. This holds for object volumes too.
-- When a freed block is used again for a tree node, the old block is read to choose
-  the next generation. An error of that read is ignored, so a generation can repeat
-  and an outdated reference can pass for a valid one. Found by reading the code, not
-  reproduced.
 
 **Many clients**
 

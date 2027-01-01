@@ -53,3 +53,36 @@ fn readdir_paged_iterates_all() {
     }
     let _ = std::fs::remove_file(&img);
 }
+
+/// The entry that a page ended with is gone when the next one is read: the
+/// listing goes on behind it.
+#[test]
+fn a_page_after_a_removed_entry() {
+    let img = test_image();
+    let mut fs = Fs::open(&img).unwrap();
+    for i in 0..40 {
+        fs.create(ROOT_INO, format!("f{i:03}").as_bytes(), 0o644, 0, 0)
+            .unwrap();
+    }
+    let snap = fs.snapshot_create(b"s").unwrap();
+    let names = |page: Vec<(Vec<u8>, u64, u8)>| page.into_iter().map(|e| e.0).collect::<Vec<_>>();
+    let all = names(fs.readdir(ROOT_INO).unwrap());
+    let (page, more) = fs.readdir_paged(ROOT_INO, None, 10).unwrap();
+    assert_eq!((names(page), more), (all[..10].to_vec(), true));
+    fs.unlink(ROOT_INO, &all[9]).unwrap();
+    let (page, more) = fs.readdir_paged(ROOT_INO, Some(&all[9]), 10).unwrap();
+    assert_eq!((names(page), more), (all[10..20].to_vec(), true));
+    // The snapshot still has it.
+    let mut found = Vec::new();
+    loop {
+        let after = found.last().map(Vec::as_slice);
+        let (page, more) = fs.snapshot_readdir_paged(snap, ROOT_INO, after, 7).unwrap();
+        found.extend(names(page));
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(found, all);
+    drop(fs);
+    let _ = std::fs::remove_file(&img);
+}

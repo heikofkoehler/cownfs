@@ -67,17 +67,17 @@ away. Image files and read replicas have none.
 | `churnfs_volume_generation` | gauge | progress of a volume |
 | `churnfs_volume_commits_total` | counter | commits per second; 3.28 |
 | `churnfs_volume_commit_errors_total` | counter | attempts that failed at the upload or at the manifest: alert |
-| `churnfs_volume_manifest_bytes` | gauge | the manifest must stay small; 3.18 |
+| `churnfs_volume_manifest_bytes` | gauge | the manifest must stay small |
 | `churnfs_volume_live_segments` | gauge | size of the volume; 5.5 |
-| `churnfs_volume_table_changes` | gauge | changes of the segment table that are in the manifest and in no page yet. Normal is up to about 4,096. If it stays near 32,768, more is freed than each commit can move to pages |
-| `churnfs_volume_dead_segments` | gauge | segments without live blocks that wait for the GC delay or a reader's pin. Those of the last 30 s are not in it yet; 3.18 |
-| `churnfs_volume_deletes_pending` | gauge | replaced objects (table pages, and what compaction replaced) that are not deleted yet: space that does not come back; 3.18 |
+| `churnfs_volume_table_changes` | gauge | changes of the segment table that are in the manifest and in no page yet. Normal is up to about 4,096. If it stays near 32,768, blocks are freed in so many places that every commit has to write many pages |
+| `churnfs_volume_dead_segments` | gauge | segments without live blocks that wait for the GC delay or a reader's pin. Those of the last 30 s are not in it yet, and those whose object is deleted are not in it any more |
+| `churnfs_volume_deletes_pending` | gauge | replaced objects (table pages, and what compaction replaced) that are not deleted yet: space that does not come back |
 | `churnfs_volume_uploads_pending`, `churnfs_volume_buffered_bytes` | gauge | what waits in memory during an outage; 3.28 |
 | `churnfs_volume_seconds_since_commit` | gauge | an idle volume, or one that cannot commit (compare the errors) |
 | `churnfs_volume_seconds_since_confirmed` | gauge | time since the node last confirmed that it owns the volume. At `--stale-ms` (default 10 s) it stops serving; 4.17. Missing without that limit |
 | `churnfs_volume_serving` | gauge | 1 while requests are answered, 0 while clients are told to wait |
 | `churnfs_gc_runs_total` | counter | housekeeping passes |
-| `churnfs_gc_errors_total` | counter | failed steps, by `step`: `orphans`, `trim`, `pins`, `compact`, `delete` (one per object). Each is tried again, and printed at most once a minute |
+| `churnfs_gc_errors_total` | counter | failed steps, by `step`: `orphans`, `trim`, `pins`, `compact`, `delete` (one for each round of up to 8,000 objects, also if many of them fail). Each is tried again, and printed at most once a minute |
 
 ## Server
 
@@ -86,8 +86,13 @@ away. Image files and read replicas have none.
 | `churnfs_op_total`, `churnfs_op_errors`, `churnfs_op_latency_us` | counter | `op` | NFS operations, failed ones, and their time in microseconds. Requests refused before their first operation (limits per client, changes held back) are not in them. A WRITE refused by a limit per file, or because too much is uncommitted, counts as failed |
 | `churnfs_connections` | gauge | | open NFS connections |
 | `churnfs_connections_refused_total` | counter | | connections over the limit |
+| `churnfs_drc_replies_total` | counter | `kind` | repeated requests that got [the reply of the first one](architecture.md#server-churnfs-nfs): `done`, or `running` if they had to wait for it. Clients that lose their connections |
+| `churnfs_drc_bytes` | gauge | | memory of the remembered replies, at most about 64 MiB |
+| `churnfs_drc_evicted_total` | counter | | remembered replies dropped because of a limit in bytes. Busy clients always cause some |
 | `churnfs_throttled_total` | counter | `limit` | requests that a limit refused. `uncommitted`: too many changes of the volume wait for a commit, because the store is slow or does not answer |
 | `churnfs_store_waiting` | gauge | | commits that are repeated because the store does not answer, and requests that wait for it. Above 0: [an outage](architecture.md#when-the-store-does-not-answer), and leases do not end |
+| `churnfs_reads_again_total` | counter | | rounds in which a request let go of the lock of its volume to read from the store, and then started again ([why](architecture.md#reads-and-the-lock)). Much higher than the number of requests that miss the cache: they compete with changes |
+| `churnfs_reads_under_lock_total` | counter | | requests that gave up on that after 64 rounds and waited for the store under the lock, which stops the volume. Normally 0 |
 | `churnfs_uptime_seconds` | gauge | | restarts |
 
 Labels never hold a key, a client, a node or the text of an error, so the number

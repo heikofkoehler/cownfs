@@ -18,8 +18,8 @@ use crate::xdr::Writer;
 enum OpenPlan {
     /// Open this file as it is.
     Open(Fh),
-    /// Set the size of this live file, then open it.
-    Truncate(u64, u64),
+    /// Empty this live file, then open it.
+    Truncate(u64),
     /// Create the file.
     Create(CreateAttrs),
 }
@@ -126,7 +126,7 @@ impl Session {
                 _ => Fh::Live(ino),
             };
             let inode = Self::inode_of(fs, file)?;
-            let mut truncate = None;
+            let mut truncate = false;
             if exclusive {
                 if inode.ftype != FTYPE_FILE
                     || inode.atime != verf_atime
@@ -135,11 +135,10 @@ impl Session {
                     return Err(NFS4ERR_EXIST);
                 }
             } else if create {
-                // UNCHECKED4 on an existing file: createattrs apply as a
-                // SETATTR would. In practice only SIZE (O_TRUNC) matters;
-                // mode/owner are ignored for an existing file.
-                truncate = Self::parse_createattrs(createattrs, true)?.size;
-                if truncate.is_some() {
+                // UNCHECKED4 on an existing file (RFC 7530 §16.16.5): of the
+                // attributes only a size of zero (O_TRUNC) applies.
+                truncate = Self::parse_createattrs(createattrs, true)?.size == Some(0);
+                if truncate {
                     if inode.ftype == FTYPE_DIR {
                         return Err(NFS4ERR_ISDIR);
                     }
@@ -153,11 +152,8 @@ impl Session {
                 return Err(NFS4ERR_ACCESS);
             }
             let plan = match truncate {
-                Some(size) => {
-                    check_new_size(inode.size, size).map_err(fs_to_nfs)?;
-                    OpenPlan::Truncate(ino, size)
-                }
-                None => OpenPlan::Open(file),
+                true => OpenPlan::Truncate(ino),
+                false => OpenPlan::Open(file),
             };
             Ok((plan, dir_change))
         };
@@ -200,10 +196,19 @@ impl Session {
                     let cinfo = ChangeInfo::since(dir_change, &fs, dir_ino)?;
                     Ok((Fh::Live(ino), cinfo))
                 }
-                OpenPlan::Truncate(ino, size) => {
+                OpenPlan::Truncate(ino) => {
+                    // state.open() below decides for good, but an OPEN that
+                    // it refuses must not have cut the file.
+                    let file = self.key(ino);
+                    let state = &self.shared.state;
+                    match state.check_share(clientid, file, share_access, share_deny) {
+                        Ok(()) => {}
+                        Err(NfsError::Status(s)) => return Err(s),
+                        Err(_) => return Err(NFS4ERR_SERVERFAULT),
+                    }
                     let inode = Self::inode_of(&fs, Fh::Live(ino))?;
                     self.drop_setid(&mut fs, ino, &inode)?;
-                    fs.truncate(ino, size).map_err(fs_to_nfs)?;
+                    fs.truncate(ino, 0).map_err(fs_to_nfs)?;
                     attrset.words[0] |= 1 << FATTR4_SIZE;
                     Ok((Fh::Live(ino), unchanged(dir_change)))
                 }

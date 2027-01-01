@@ -17,7 +17,7 @@ use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4::{FILE_SYNC4, NFS4_OK};
 use churnfs_nfs::rpc;
-use churnfs_nfs::server::{serve_concurrent_until, ServerError, Shared};
+use churnfs_nfs::server::{serve_concurrent_until, ServerError, Shared, PARKED};
 use churnfs_nfs::xdr::Writer;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
@@ -283,6 +283,51 @@ fn a_write_that_waits_for_its_commit_is_answered() {
     assert_eq!(fs.read(ino, 0, 4).unwrap(), b"data");
 }
 
+/// The same request on two connections, and the first one still runs when the
+/// stop begins. Both get the reply, or neither does if the store is away.
+#[test]
+fn a_repeated_request_does_not_delay_the_stop() {
+    for away in [false, true] {
+        let store = Arc::new(MemObjectStore::new());
+        let net = Arc::new(FaultBucket::new(store.clone()));
+        let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 18).unwrap();
+        let ino = fs.create(ROOT_INO, b"f", 0o666, 0, 0).unwrap();
+        fs.commit().unwrap();
+        let uuid = fs.uuid();
+        let mut shared = Shared::new_volume(fs, sink);
+        shared.drain_limit = Duration::from_secs(if away { 1 } else { 30 });
+        shared.last_commit_limit = Duration::from_secs(1);
+        let server = Server::start(shared);
+        net.set_delay(BucketOp::PutCreate, Duration::from_millis(700));
+        net.set_down(away);
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, ino);
+        ops.write(0, FILE_SYNC4, b"data");
+        let call = call(1, ops);
+        let mut both: Vec<_> = (0..2)
+            .map(|_| {
+                let mut s = TcpStream::connect(server.addr).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                s.write_all(&call).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                s
+            })
+            .collect();
+        let begin = Instant::now();
+        server.stop.store(true, SeqCst);
+        assert_eq!(server.end().is_err(), away);
+        assert!(begin.elapsed() < SOON, "{:?}", begin.elapsed());
+        for s in &mut both {
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).unwrap();
+            assert_eq!(got.is_empty(), away, "{got:?}");
+        }
+        net.heal();
+        let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+        assert_eq!(fs.read(ino, 0, 4).unwrap().starts_with(b"data"), !away);
+    }
+}
+
 /// If no connection can be accepted any more, what was confirmed is stored
 /// all the same, and the caller learns of the error.
 #[test]
@@ -292,7 +337,7 @@ fn a_broken_listener_loses_nothing() {
     let uuid = fs.uuid();
     let shared = Shared::new_volume(fs, sink);
     // The last commit is the only one.
-    shared.set_txg_interval_ms(3_600_000);
+    shared.set_txg_interval_ms(PARKED);
     std::thread::sleep(Duration::from_millis(300));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (addr, fd) = (listener.local_addr().unwrap(), listener.as_raw_fd());

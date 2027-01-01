@@ -191,7 +191,7 @@ with ext4 behind knfsd:
 - UID 0 may do everything, except execute a file that has no x bit at all.
 - LOOKUP, LOOKUPP and OPEN need x on the directory, READDIR needs r. With r
   but no x a listing shows names only, no attributes.
-- OPEN of an existing file needs r, w or both, as asked for. Setting its size
+- OPEN of an existing file needs r, w or both, as asked for. Emptying it
   in OPEN needs w. A client that wants to keep others from reading (share
   deny) needs w.
 - READ is checked on every call, not only at OPEN: someone who loses the

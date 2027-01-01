@@ -42,7 +42,7 @@ const OPS: [(&str, Change, Op); 27] = [
     ("size and mode", Change::Truncate, |fs| fs.setattr(ino(fs, LARGE[5]), &mode(0o600, Some(MIDDLE)))),
     ("rename over a file", Change::RenameOver, |fs| fs.rename(ROOT_INO, b"small", ROOT_INO, LARGE[6])),
     ("unlink one of two", Change::Unlink, |fs| fs.unlink(ROOT_INO, b"two")),
-    ("rename over the other link", Change::RenameOver, |fs| fs.rename(ROOT_INO, b"three", ROOT_INO, b"four")),
+    ("rename over one of two", Change::RenameOver, |fs| fs.rename(ROOT_INO, b"one", ROOT_INO, b"four")),
     ("rmdir", Change::Rmdir, |fs| fs.rmdir(ROOT_INO, b"empty")),
     ("rename over a directory", Change::RenameOver, |fs| fs.rename(ROOT_INO, b"dir", ROOT_INO, b"empty2")),
     ("grow", Change::Setattr, |fs| fs.truncate(ino(fs, b"f"), 1 << 40)),

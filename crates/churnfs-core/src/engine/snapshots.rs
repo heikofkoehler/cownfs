@@ -1,5 +1,6 @@
 //! Snapshots, the blocks they pin, and incremental replication.
 
+use super::dirs::page_of;
 use super::files::read_from;
 use super::{
     Change, DirKey, DirTree, ExtentTree, Fs, FsError, FsRoots, Inode, InodeTree, SnapRecord,
@@ -461,6 +462,22 @@ impl Fs {
     pub fn snapshot_getattr(&self, snap_id: u64, ino: u64) -> Result<Inode, FsError> {
         let (inodes, _, _) = self.snap_trees(snap_id)?;
         inodes.get(&ino)?.ok_or(FsError::NotFound)
+    }
+
+    /// [`Fs::readdir_paged`] as of a snapshot.
+    pub fn snapshot_readdir_paged(
+        &self,
+        snap_id: u64,
+        dir_ino: u64,
+        start_after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<(Vec<u8>, u64, u8)>, bool), FsError> {
+        let (inodes, dirs, _) = self.snap_trees(snap_id)?;
+        let inode = inodes.get(&dir_ino)?.ok_or(FsError::NotFound)?;
+        if inode.ftype != FTYPE_DIR {
+            return Err(FsError::NotDir);
+        }
+        page_of(&dirs, dir_ino, start_after, limit)
     }
 
     /// List directory entries as of a snapshot.

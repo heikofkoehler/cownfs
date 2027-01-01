@@ -12,7 +12,7 @@
 //! [`FsError::Fenced`] from its next commit, and every later mutation
 //! fails the same way.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use churnfs_core::engine::{Fs, FsError};
-use churnfs_core::space::BumpSpace;
+use churnfs_core::space::{ranges_of, BumpSpace};
 use churnfs_core::store::StoreError;
 use churnfs_core::volume::{
     tree, RootState, SinkError, VolumeCommit, VolumeMeta, VolumeSink, VolumeState,
@@ -28,13 +28,13 @@ use churnfs_core::volume::{
 
 use crate::bucket::{CreateError, ETag};
 use crate::caslog::EntryTag;
-use crate::gc::{self, Candidate, GcPolicy, Step, DELETE_CONCURRENCY};
+use crate::gc::{self, Candidate, GcPolicy, Step};
 use crate::keys::VolumeKeys;
 use crate::manifest::{CommitError, Manifest, ManifestLog, OldEpoch, Roots, TreeRoot};
-use crate::segment::{at_once, NewPage, SegmentDevice, TableView};
+use crate::segment::{NewPage, SegmentDevice, TableView};
 use crate::segtable::{
     self, Change, Entry, Live, Location, Object, ObjectName, Page, TableError, TableRoot,
-    LIST_SOFT, MERGE_BYTES, RETIRED_PER_PAGE,
+    LIST_HARD, LIST_SOFT, MERGE_BYTES, RETIRED_PER_PAGE,
 };
 use crate::Bucket;
 
@@ -393,6 +393,8 @@ struct Garbage {
     dead: Vec<(u64, Entry)>,
     /// With their numbers, in order.
     retired: Vec<(u64, segtable::Retired)>,
+    /// There was no room for more of one of them.
+    full: bool,
     /// See [`GcState::waiting`].
     waiting: Option<u64>,
 }
@@ -402,9 +404,11 @@ struct GcState {
     /// When this node took the volume over.
     opened: Instant,
     policy: Mutex<GcPolicy>,
-    /// Dead segments whose objects are deleted. The next commit takes them
+    /// Dead segments whose objects are deleted. The next commits take them
     /// out of the table.
     dead_done: Mutex<BTreeSet<u64>>,
+    /// The store takes no batch deletes, see [`gc::delete_all`].
+    single_deletes: AtomicBool,
     /// The objects of the retired list before this record are deleted.
     retired_done_to: AtomicU64,
     /// Where the collector goes on to look for dead segments.
@@ -472,6 +476,7 @@ impl GcState {
             opened: now,
             policy: Mutex::new(GcPolicy::default()),
             dead_done: Mutex::default(),
+            single_deletes: AtomicBool::new(false),
             retired_done_to: AtomicU64::new(0),
             dead_from: Mutex::new(0),
             waiting: Mutex::new(None),
@@ -871,7 +876,7 @@ impl ObjectVolume {
                 return;
             };
             if self.gc.collect_again.swap(false, Ordering::SeqCst) {
-                self.collect_once();
+                while self.collect_once() {}
             }
             drop(one);
             if !self.gc.collect_again.load(Ordering::SeqCst) {
@@ -880,66 +885,83 @@ impl ObjectVolume {
         }
     }
 
-    fn collect_once(&self) {
-        let failed = |step, e: &dyn std::fmt::Display| self.gc.failed(&self.vol, step, e);
+    /// One round of deletes. Returns whether there may be more to delete now.
+    fn collect_once(&self) -> bool {
+        let failed = |step, e: &dyn std::fmt::Display| {
+            self.gc.failed(&self.vol, step, e);
+            false
+        };
         if self.is_fenced() || self.handed_off() || !*self.created.lock().unwrap() {
-            return;
+            return false;
         }
+        // Before the head: what a commit took from this list, that head has
+        // no longer.
+        let done = self.gc.dead_done.lock().unwrap().clone();
         // Everything is decided by this one committed generation.
         let head = self.head();
-        let found = match self.find_garbage(&head.manifest) {
+        let found = match self.find_garbage(&head.manifest, &done) {
             Ok(found) => found,
             Err(e) => return failed(Step::Delete, &e),
         };
         *self.gc.waiting.lock().unwrap() = found.waiting;
         if found.dead.is_empty() && found.retired.is_empty() {
-            return;
+            return false;
         }
         let pin = match self.refresh_min_pin() {
             Ok(readers) => self.effective_pin(readers),
             Err(e) => return failed(Step::Pins, &e),
         };
         let needed = |gen| pin.is_some_and(|p| p < gen);
-        // Side by side: one at a time, a volume that is overwritten steadily
-        // would make garbage faster than it is deleted.
         let mut dead = found.dead;
         dead.retain(|(_, e)| e.dead.is_some_and(|d| !needed(d.gen)));
-        for chunk in dead.chunks(DELETE_CONCURRENCY) {
-            let results = at_once(chunk, |(segno, e)| match e.at {
-                // A segment in a pack has no object of its own.
-                Location::Pack { .. } => Ok(()),
-                _ => self.bucket.delete(&self.keys.location(*segno, &e.at)),
-            });
-            for ((segno, _), r) in chunk.iter().zip(results) {
-                match r {
-                    Ok(()) => {
-                        self.gc.dead_done.lock().unwrap().insert(*segno);
-                    }
-                    Err(e) => failed(Step::Delete, &e),
-                }
-            }
-        }
+        // A segment in a pack has no object of its own.
+        let (packed, dead): (Vec<_>, Vec<_>) =
+            (dead.into_iter()).partition(|(_, e)| matches!(e.at, Location::Pack { .. }));
         // Only the front of the list can be taken away.
         let front = found.retired.iter().take_while(|(_, r)| !needed(r.gen));
-        let retired: Vec<_> = front.collect();
-        for chunk in retired.chunks(DELETE_CONCURRENCY) {
-            let results = at_once(chunk, |(_, r)| {
-                self.bucket.delete(&self.keys.object(&r.what))
-            });
-            for ((no, _), r) in chunk.iter().zip(results) {
-                // What is deleted behind a failure is deleted once more in
-                // the next pass.
-                if let Err(e) = r {
-                    return failed(Step::Delete, &e);
+        let retired: Vec<u64> = front.clone().map(|(no, _)| *no).collect();
+        let delete = |keys: Vec<String>| {
+            gc::delete_all(self.bucket.as_ref(), &keys, &self.gc.single_deletes)
+        };
+
+        let results = delete((dead.iter().map(|(s, e)| self.keys.location(*s, &e.at))).collect());
+        let (asked, mut errors) = (dead.len() + retired.len(), Vec::new());
+        {
+            let mut done = self.gc.dead_done.lock().unwrap();
+            done.extend(packed.iter().map(|(segno, _)| *segno));
+            for ((segno, _), r) in dead.iter().zip(results) {
+                match r {
+                    Ok(()) => drop(done.insert(*segno)),
+                    Err(e) => errors.push(e),
                 }
-                self.gc.retired_done_to.store(no + 1, Ordering::SeqCst);
             }
         }
+        let results = delete(front.map(|(_, r)| self.keys.object(&r.what)).collect());
+        // What is deleted behind a failure is deleted once more in the next
+        // pass.
+        let mut in_order = true;
+        for (no, r) in retired.iter().zip(results) {
+            in_order &= r.is_ok();
+            if in_order {
+                self.gc.retired_done_to.store(no + 1, Ordering::SeqCst);
+            }
+            errors.extend(r.err());
+        }
+        if let Some(e) = errors.first() {
+            let n = errors.len();
+            return failed(
+                Step::Delete,
+                &format!("{n} of {asked} objects not deleted: {e}"),
+            );
+        }
+        // Commits take the records away more slowly.
+        found.full && asked + packed.len() > 0 && done.len() < gc::DROP_SEGMENTS
     }
 
     /// What the table of `m`, the last commit, has as garbage. Reads no page
-    /// if nothing can be old enough.
-    fn find_garbage(&self, m: &Manifest) -> io::Result<Garbage> {
+    /// if nothing can be old enough, or all is deleted. `done` are the dead
+    /// segments that are.
+    fn find_garbage(&self, m: &Manifest, done: &BTreeSet<u64>) -> io::Result<Garbage> {
         let (table, src) = (&m.table, self.dev.as_ref());
         let (policy, now) = (self.gc_policy(), gc::now_secs());
         let before = policy.garbage_before(m.generation);
@@ -953,25 +975,27 @@ impl ObjectVolume {
             }
         };
 
-        if let Some(oldest) = table.segment_sums().oldest_dead {
+        let oldest = table.segment_sums().oldest_dead;
+        if let Some(oldest) = oldest.filter(|_| table.dead_but(done) > 0) {
             wait(oldest);
             if oldest < before && known(oldest) {
-                let done = self.gc.dead_done.lock().unwrap().clone();
                 let died = |e: &Entry| e.dead.expect("asked for dead ones");
+                let next_dead = |from, before, n| table.next_dead_but(src, from, before, n, done);
                 let from = *self.gc.dead_from.lock().unwrap();
-                let mut dead = table.next_dead(src, from, before, gc::PER_PASS)?;
+                let mut dead = next_dead(from, before, gc::DELETE_ROUND)?;
                 let next = match dead.last() {
-                    Some(last) if dead.len() == gc::PER_PASS => last.0 + 1,
+                    Some(last) if dead.len() == gc::DELETE_ROUND => last.0 + 1,
                     _ => 0,
                 };
                 if next == 0 && from > 0 {
-                    let more = table.next_dead(src, 0, before, gc::PER_PASS - dead.len())?;
+                    let more = next_dead(0, before, gc::DELETE_ROUND - dead.len())?;
                     dead.extend(more.into_iter().take_while(|d| d.0 < from));
                 }
                 *self.gc.dead_from.lock().unwrap() = next;
-                dead.retain(|(segno, e)| !done.contains(segno) && old(died(e).gen, died(e).secs));
+                found.full = dead.len() == gc::DELETE_ROUND;
+                dead.retain(|(_, e)| old(died(e).gen, died(e).secs));
                 found.dead = dead;
-                for (_, e) in table.next_dead(src, 0, u64::MAX, gc::PER_PASS)? {
+                for (_, e) in next_dead(0, u64::MAX, gc::PER_PASS)? {
                     wait(died(&e).gen);
                 }
             }
@@ -985,12 +1009,14 @@ impl ObjectVolume {
             .is_none_or(|(no, _)| first + done < no);
         if done < table.retired_len() && (!in_page || self.gc.opened.elapsed() >= policy.min_delay)
         {
-            let ripe = table.next_retired(src, before, done as usize + gc::PER_PASS)?;
-            let next = table.next_retired(src, u64::MAX, ripe.len() + 1)?;
-            if let Some(r) = next.get(ripe.len()) {
+            let from = first + done;
+            let ripe = table.next_retired_from(src, from, before, gc::DELETE_ROUND)?;
+            let next = from + ripe.len() as u64;
+            if let Some(r) = table.next_retired_from(src, next, u64::MAX, 1)?.first() {
                 wait(r.gen);
             }
-            let numbered = (first..).zip(ripe).skip(done as usize);
+            found.full |= ripe.len() == gc::DELETE_ROUND;
+            let numbered = (from..).zip(ripe);
             found.retired = numbered.take_while(|(_, r)| old(r.gen, r.secs)).collect();
         }
         Ok(found)
@@ -1054,6 +1080,7 @@ impl ObjectVolume {
         }
         let mut n = 0;
         for (old, search) in due {
+            let mut lost = Vec::new();
             let (keys, table) = (&self.keys, &m.table);
             let place = |segno| table.locate(self.dev.as_ref(), segno);
             let last = old.first_segno.checked_sub(1);
@@ -1067,8 +1094,7 @@ impl ObjectVolume {
                     epoch: epoch as u32,
                 };
                 if epoch == old.epoch && place(segno)? != Some(own) {
-                    self.bucket.delete(&k)?;
-                    n += 1;
+                    lost.push(k);
                 }
             }
             // What it never committed is of generations after its last one.
@@ -1077,10 +1103,11 @@ impl ObjectVolume {
             for k in self.bucket.list_after(&dir, Some(&after))? {
                 let page = keys.parse_page(&k);
                 if page.is_some_and(|p| p.epoch as u64 == old.epoch && p.gen > old.last_gen) {
-                    self.bucket.delete(&k)?;
-                    n += 1;
+                    lost.push(k);
                 }
             }
+            gc::delete_or_fail(self.bucket.as_ref(), &lost, &self.gc.single_deletes)?;
+            n += lost.len() as u64;
             let dir = keys.copy_dir(old.epoch);
             // Sorts before every copy of that generation.
             let after = format!("{dir}/{:016x}", old.copy_from);
@@ -1238,9 +1265,14 @@ impl ObjectVolume {
             &self.vol,
             Some(m.generation),
         )?;
-        let mut keep = fs.reachable_block_set()?;
-        keep.extend(m.deferred_free.iter().flatten().copied());
+        let reachable = fs.reachable_block_set()?;
         drop(fs);
+        let deferred = |b: u64| {
+            m.deferred_free.iter().any(|q| {
+                let next = q.partition_point(|r| r.end <= b);
+                q.get(next).is_some_and(|r| r.contains(&b))
+            })
+        };
         let sb = m.segment_blocks as u64;
         let mut n = 0;
         for &Candidate { segno, entry } in candidates {
@@ -1255,7 +1287,10 @@ impl ObjectVolume {
             let payload = crate::segment::decode_any(&raw, segno, epoch).map_err(io_err)?;
             let high = (payload.len() / churnfs_core::BLOCK_SIZE) as u64;
             let present: Vec<u32> = (0..high)
-                .filter(|i| keep.contains(&(segno * sb + i)))
+                .filter(|i| {
+                    let b = segno * sb + i;
+                    reachable.contains(&b) || deferred(b)
+                })
                 .map(|i| i as u32)
                 .collect();
             let mut holds = Live::none();
@@ -1442,11 +1477,17 @@ impl ObjectVolume {
             table.retire(*what, generation, now)?;
         }
 
-        let dead: Vec<u64> = {
+        // Not if pages are written only for this: those they replace are
+        // garbage again, and an idle volume would not come to rest. Half:
+        // `wants_commit` counts these records together with the retired ones.
+        let dead = {
             let done = self.gc.dead_done.lock().unwrap();
-            done.iter().take(gc::PER_PASS).copied().collect()
+            match table.load() > 0 || done.len() as u64 >= gc::MANY_RECORDS / 2 {
+                true => gc::to_drop(&done),
+                false => Vec::new(),
+            }
         };
-        let mut ranges: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut drops = Vec::new();
         for &segno in &dead {
             match table.get(src, segno)? {
                 // An earlier commit dropped it.
@@ -1457,14 +1498,10 @@ impl ObjectVolume {
                     return Err(contradiction(what));
                 }
             }
-            match ranges.last_entry() {
-                Some(mut r) if r.key() + r.get() == segno => *r.get_mut() += 1,
-                _ => {
-                    ranges.insert(segno, 1);
-                }
-            }
+            drops.push(segno);
         }
-        for (first, count) in ranges {
+        for r in ranges_of(drops).expect("from a set") {
+            let (first, count) = (r.start, r.end - r.start);
             table.record(Change::Drop { first, count })?;
         }
         let done_to = self.gc.retired_done_to.load(Ordering::SeqCst);
@@ -1585,10 +1622,16 @@ impl VolumeSink for Sink {
         if deferred_pending
             || !gc.compactions.lock().unwrap().is_empty()
             || !gc.to_retire.lock().unwrap().is_empty()
-            || !gc.dead_done.lock().unwrap().is_empty()
-            || gc.retired_done_to.load(Ordering::SeqCst) > table.retired_from()
             || (table.load() > 0 && gc.merge_is_due(&policy))
         {
+            return true;
+        }
+        // Records of deleted objects wait for whatever commit comes next,
+        // unless they are many.
+        let done_to = gc.retired_done_to.load(Ordering::SeqCst);
+        let records = gc.dead_done.lock().unwrap().len() as u64
+            + done_to.saturating_sub(table.retired_from());
+        if records >= gc::MANY_RECORDS {
             return true;
         }
         // The first search is noted by whatever commit comes next.
@@ -1603,6 +1646,16 @@ impl VolumeSink for Sink {
         // Not the pins themselves: that is a request (see `look_at_pins`).
         let min_pin = *gc.min_pin.lock().unwrap();
         me.lacks_generations(min_pin)
+    }
+
+    fn room(&self, freed: usize) -> usize {
+        // The rest up to LIST_HARD is for the other changes of a commit.
+        let most = LIST_HARD - LIST_SOFT;
+        let waiting = self.0.head().manifest.table.weight();
+        // Under a steady load of scattered changes the list is always full.
+        // What is freed then has to go into pages with every commit.
+        let least = freed as u64 + LIST_SOFT;
+        most.saturating_sub(waiting).max(least) as usize
     }
 
     fn gone(&self) -> bool {
@@ -1759,6 +1812,7 @@ pub fn create_volume(
     let found = upload_epochs(bucket.as_ref(), &keys).map_err(io_err)?;
     let epoch = found.last().map_or(1, |e| e + 1);
     genesis.epoch = epoch;
+    let ended_secs = gc::now_secs();
     genesis.old_epochs = found
         .iter()
         .map(|&epoch| OldEpoch {
@@ -1766,7 +1820,7 @@ pub fn create_volume(
             first_segno: 0,
             copy_from: 0,
             last_gen: 0,
-            ended_secs: gc::now_secs(),
+            ended_secs,
             searched: false,
         })
         .collect();
@@ -1951,7 +2005,6 @@ impl ObjectVolume {
         let gc = &self.gc;
         let head = Arc::clone(&look(&self.last));
         let m = &head.manifest;
-        let sums = m.table.segment_sums();
         let done_to = gc.retired_done_to.load(Ordering::SeqCst);
         let bounded = look(&self.own.stale_after).is_some();
         let confirmed = *look(&self.own.confirmed);
@@ -1961,7 +2014,7 @@ impl ObjectVolume {
             commit_errors: read(&gc.commit_errors) + self.dev.failed_syncs(),
             manifest_bytes: self.log.appended_bytes(),
             live_segments: m.table.segments(),
-            dead_segments: sums.dead,
+            dead_segments: m.table.dead_but(&look(&gc.dead_done)),
             table_changes: m.table.load(),
             deletes_pending: (m.table.retired_len())
                 .saturating_sub(done_to.saturating_sub(m.table.retired_from())),
@@ -1983,7 +2036,7 @@ impl ObjectVolume {
 mod tests {
     use super::*;
     use crate::segtable::testing::{at_epoch, merge, table, NoPages};
-    use crate::{BucketOp, Fault, FaultBucket, MemObjectStore};
+    use crate::{BucketOp, FaultBucket, MemObjectStore};
     use churnfs_core::engine::ROOT_INO;
     use churnfs_core::space::{AddedSegment, SpaceDelta, SpaceTotals};
     use std::cell::RefCell;
@@ -2209,6 +2262,91 @@ mod tests {
         manifest_from_state(&genesis, &c).unwrap();
     }
 
+    /// Every commit writes 10,000 blocks anew that are anywhere in a volume of
+    /// 200 GiB. So many pieces never fit into the list of waiting changes, and
+    /// still neither the freed blocks that wait nor the manifests get more.
+    /// The engine's part is in churnfs-core/tests/commit_delta.rs.
+    #[test]
+    fn a_steady_load_on_a_large_volume_levels_off() {
+        const SEGMENTS: u64 = 100_000;
+        const BLOCKS: u64 = 10_000;
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let (mut fs, v) = create_volume(store.clone(), "r", "v", "n", 1 << 40).unwrap();
+        change(&mut fs, 0).unwrap();
+        v.wait_gc();
+        drop((fs, v));
+        let keys = VolumeKeys::new("r", "v").unwrap();
+        let log = ManifestLog::in_bucket(store.clone(), &keys);
+        let last = log.head(0).unwrap().unwrap();
+        let mut m = last.next();
+        let first = m.next_block / 512;
+        let all: Vec<_> = (first..first + SEGMENTS)
+            .map(|segno| (segno, at_epoch(1), 512, 512))
+            .collect();
+        // Any pages will do: the few segments before are not looked at.
+        let at = segtable::Stamp {
+            epoch: 1,
+            gen: m.generation,
+            secs: 0,
+            n: 0,
+        };
+        let merged = table(512, &all)
+            .merge_to(&NoPages, at, 0, usize::MAX)
+            .unwrap();
+        for (name, raw) in merged.pages {
+            store.put_create(&keys.page(&name), raw).unwrap();
+        }
+        m.table = Arc::new(merged.root);
+        m.next_block = (first + SEGMENTS) * 512;
+        m.blocks_in_use = SEGMENTS * 512;
+        log.commit(&last, &m).unwrap();
+
+        let (fs, v) = open_volume(store, "r", "v", "n").unwrap();
+        drop(fs);
+        let sink = Sink(Arc::clone(&v));
+        let mut space = state_from_manifest(&m).unwrap().space;
+        let mut meta = state_from_manifest(&v.last_manifest()).unwrap().meta;
+        let (mut older, mut seen) = (Vec::new(), std::collections::HashSet::new());
+        let (mut random, mut sizes) = (1u64, Vec::new());
+        for _ in 0..60 {
+            let mut freed = Vec::new();
+            for _ in 0..BLOCKS {
+                space.alloc().unwrap();
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let b = first * 512 + random % (SEGMENTS * 512);
+                if seen.insert(b) {
+                    freed.push(b);
+                }
+            }
+            space.seal();
+            meta.generation += 1;
+            let ranges = |l: &[u64]| churnfs_core::space::ranges_of(l.to_vec()).unwrap();
+            meta.deferred_free = [ranges(&freed), ranges(&older)];
+            let c = VolumeCommit {
+                meta: meta.clone(),
+                totals: space.totals(),
+                delta: space.take_delta(meta.generation),
+            };
+            sink.commit(&c).unwrap();
+            v.wait_gc();
+            let room = sink.room(space.pieces(&meta.deferred_free[0]));
+            space.release_last(&mut older, room).unwrap();
+            freed.sort_unstable();
+            freed.append(&mut older);
+            older = freed;
+            let m = v.last_manifest();
+            assert!(m.table.weight() <= LIST_HARD);
+            sizes.push((older.len(), m.encode().len()));
+        }
+        let (_, bytes) = sizes[20];
+        for (w, b) in &sizes[20..] {
+            assert!(*w <= BLOCKS as usize, "{w} blocks wait");
+            assert!(*b < bytes * 12 / 10, "{b} bytes, {bytes} before");
+        }
+    }
+
     /// Such a commit is refused each time, and nothing is lost by it: not
     /// even the copies of a compaction that wait for the next one.
     #[test]
@@ -2345,60 +2483,158 @@ mod tests {
         assert_eq!(mem.object_keys(), before);
     }
 
-    /// Deletes run side by side and some fail. What counts as deleted is
-    /// deleted, and of the retired list only what comes before a failure.
-    #[test]
-    fn a_failed_delete_among_others_is_tried_again() {
-        let mem = Arc::new(MemObjectStore::new());
-        let net = Arc::new(FaultBucket::new(mem.clone()));
-        let (_fs, v) = create_volume(net.clone(), "r", "v", "n", 1 << 20).unwrap();
+    /// A store that deletes all but some keys, and notes what it was asked.
+    struct Picky {
+        inner: Arc<MemObjectStore>,
+        keep: Mutex<BTreeSet<String>>,
+        batches: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Bucket for Picky {
+        fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+            self.inner.put_create(key, data)
+        }
+        fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+            self.inner.get(key)
+        }
+        fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+            self.inner.get_range(key, start, len)
+        }
+        fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
+            self.inner.list_after(dir, after)
+        }
+        fn delete(&self, key: &str) -> io::Result<()> {
+            panic!("a single delete of {key}");
+        }
+        fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+            self.inner.put(key, data)
+        }
+        fn delete_many(&self, keys: &[String]) -> Vec<io::Result<()>> {
+            self.batches.lock().unwrap().push(keys.to_vec());
+            let keep = self.keep.lock().unwrap();
+            let one = |k: &String| match keep.contains(k) {
+                true => Err(io::Error::other("kept")),
+                false => self.inner.delete(k),
+            };
+            keys.iter().map(one).collect()
+        }
+    }
+
+    /// A volume of which the last commit has the segments `dead` as dead,
+    /// and those in `retired` in the list of retired objects.
+    fn with_garbage(
+        bucket: Arc<dyn Bucket>,
+        mem: &MemObjectStore,
+        dead: std::ops::Range<u64>,
+        retired: std::ops::Range<u64>,
+    ) -> (Fs, Arc<ObjectVolume>, TableRoot) {
+        let (fs, v) = create_volume(bucket, "r", "v", "n", 1 << 20).unwrap();
         v.wait_gc();
         v.set_gc_policy(GcPolicy::eager());
-        // Segments 1 to 20 are dead, and the objects of 101 to 140 are
-        // retired.
-        let dead = (1..=20).map(|segno| (segno, at_epoch(1), 9, 0));
         let segments: Vec<_> = std::iter::once((0, at_epoch(1), 9, 9))
-            .chain(dead)
+            .chain(dead.clone().map(|segno| (segno, at_epoch(1), 9, 0)))
             .collect();
         let merged = merge(&table(512, &segments), &NoPages, 1, 6);
         for (name, raw) in &merged.pages {
             mem.put_create(&v.keys.page(name), raw.clone()).unwrap();
         }
         let mut t = merged.root;
-        for segno in 101..=140 {
+        for segno in retired.clone() {
             t.retire(Object::Segment { segno, epoch: 1 }, 7, 0).unwrap();
         }
-        let key = |segno| v.keys.segment(1, segno);
-        for segno in (1..=20).chain(101..=140) {
-            mem.put_create(&key(segno), vec![1]).unwrap();
+        for segno in dead.chain(retired) {
+            mem.put_create(&v.keys.segment(1, segno), vec![1]).unwrap();
         }
         *v.gc.known.lock().unwrap() = vec![(1, Instant::now())];
         set_head(&v, 20, &t);
-        let first = t.retired_from();
-        let left = |range: std::ops::RangeInclusive<u64>| -> Vec<u64> {
-            range
-                .filter(|s| mem.object_keys().contains(&key(*s)))
-                .collect()
+        (fs, v, t)
+    }
+
+    #[test]
+    fn thousands_of_dead_segments_go_in_a_few_requests() {
+        let mem = Arc::new(MemObjectStore::new());
+        let net = Arc::new(FaultBucket::new(mem.clone()));
+        let (_fs, v, _) = with_garbage(net.clone(), &mem, 1..3001, 0..0);
+        v.collect();
+        // But for the live one.
+        let mut left = mem.object_keys();
+        left.retain(|k| k.contains("/seg/"));
+        assert_eq!(left, [v.keys.segment(1, 0)]);
+        let calls = [BucketOp::DeleteMany, BucketOp::Delete].map(|op| net.calls(op));
+        assert_eq!(calls, [3, 0]);
+    }
+
+    /// More than one round: all goes in one call, with a look at the pins
+    /// before each round.
+    #[test]
+    fn a_collector_goes_on_while_there_is_more() {
+        let mem = Arc::new(MemObjectStore::new());
+        let net = Arc::new(FaultBucket::new(mem.clone()));
+        let (_fs, v, t) = with_garbage(net.clone(), &mem, 1..9001, 20_000..25_000);
+        let lists = net.calls(BucketOp::List);
+        v.collect();
+        // But for the live one.
+        let mut left = mem.object_keys();
+        left.retain(|k| k.contains("/seg/"));
+        assert_eq!(left, [v.keys.segment(1, 0)]);
+        assert_eq!(net.calls(BucketOp::DeleteMany), 9 + 5);
+        assert_eq!(net.calls(BucketOp::List) - lists, 3);
+        let done_to = v.gc.retired_done_to.load(Ordering::SeqCst);
+        assert_eq!(done_to, t.retired_from() + 5000);
+        let stats = v.stats();
+        assert_eq!((stats.dead_segments, stats.deletes_pending), (0, 0));
+        assert_eq!(*v.gc.waiting.lock().unwrap(), None);
+        // There is nothing more to do, and nothing to ask the store.
+        v.collect();
+        assert_eq!(net.calls(BucketOp::DeleteMany), 9 + 5);
+        assert_eq!(net.calls(BucketOp::List) - lists, 3);
+    }
+
+    /// Deletes run side by side and some fail. What counts as deleted is
+    /// deleted, and of the retired list only what comes before a failure.
+    #[test]
+    fn a_failed_delete_among_others_is_tried_again() {
+        let mem = Arc::new(MemObjectStore::new());
+        let store = Arc::new(Picky {
+            inner: mem.clone(),
+            keep: Mutex::default(),
+            batches: Mutex::default(),
+        });
+        let (_fs, v, t) = with_garbage(store.clone(), &mem, 1..1001, 2001..3001);
+        let key = |segno| v.keys.segment(1, segno);
+        let left = || -> Vec<u64> {
+            let all = mem.object_keys();
+            (1..3001).filter(|s| all.contains(&key(*s))).collect()
         };
-
-        net.fail_nth(BucketOp::Delete, &key(5), 1, Fault::Before);
-        net.fail_nth(BucketOp::Delete, &key(120), 1, Fault::Before);
-        v.collect();
-        assert_eq!(left(1..=20), [5]);
-        let done = v.gc.dead_done.lock().unwrap().clone();
-        assert!(done.into_iter().eq((1..=20).filter(|s| *s != 5)));
-        // The 20th one failed in the second group of 16. The third group was
-        // not begun.
-        let mut behind = vec![120];
-        behind.extend(133..=140);
-        assert_eq!(left(101..=140), behind);
-        let done_to = || v.gc.retired_done_to.load(Ordering::SeqCst) - first;
-        assert_eq!(done_to(), 19);
+        let asked = || -> Vec<Vec<u64>> {
+            let all = std::mem::take(&mut *store.batches.lock().unwrap());
+            let segno = |k: &String| v.keys.parse_segment(k).unwrap().1;
+            (all.iter().map(|b| b.iter().map(segno).collect())).collect()
+        };
+        let done = || {
+            let to = v.gc.retired_done_to.load(Ordering::SeqCst);
+            let dead = v.gc.dead_done.lock().unwrap().clone();
+            (dead.into_iter().collect::<Vec<_>>(), to - t.retired_from())
+        };
+        let kept = [2, 700, 2003, 2700];
+        *store.keep.lock().unwrap() = kept.map(key).into();
 
         v.collect();
-        assert_eq!((left(1..=20), left(101..=140)), (vec![], vec![]));
-        assert_eq!(v.gc.dead_done.lock().unwrap().len(), 20);
-        assert_eq!(done_to(), 40);
+        assert_eq!(asked(), [Vec::from_iter(1..1001), (2001..3001).collect()]);
+        assert_eq!(left(), kept);
+        let good: Vec<u64> = (1..1001).filter(|s| !kept.contains(s)).collect();
+        assert_eq!(done(), (good, 2));
+        // Counted once, and all four are in the message.
+        assert_eq!(v.stats().gc_errors[Step::Delete as usize], 1);
+
+        // Those two again, and of the list all from the first one on.
+        store.keep.lock().unwrap().clear();
+        v.collect();
+        assert_eq!(asked(), [vec![2, 700], (2003..3001).collect()]);
+        assert_eq!(left(), [0; 0]);
+        assert_eq!(done(), ((1..1001).collect(), 1000));
+        v.collect();
+        assert_eq!(asked(), [[0; 0]; 0]);
     }
 
     /// A store that takes its time to delete, and a file that is overwritten
@@ -2413,7 +2649,7 @@ mod tests {
             ..GcPolicy::eager()
         });
         let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
-        net.set_delay(BucketOp::Delete, Duration::from_millis(100));
+        net.set_delay(BucketOp::DeleteMany, Duration::from_millis(100));
         let garbage = || {
             let keys = mem.object_keys();
             let of = |dir: &str| keys.iter().filter(|k| k.contains(dir)).count();
@@ -2455,6 +2691,9 @@ mod tests {
             fs.commit().unwrap();
             v.wait_gc();
         }
+        // Takes out the records of all that was deleted meanwhile.
+        change(&mut fs, 50).unwrap();
+        v.wait_gc();
         assert!(dropped.len() > 5 && numbers.len() > 5);
         // Across the jump to the next number that is a multiple of 256.
         let from = v.last_manifest().table.retired_from();

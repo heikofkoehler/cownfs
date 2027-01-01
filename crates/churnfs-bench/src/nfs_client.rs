@@ -5,6 +5,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use churnfs_nfs::nfs4::{FileHandle, FILE_SYNC4, NFS4_OK, OP_COMMIT, OP_PUTFH, OP_READ, OP_WRITE};
 use churnfs_nfs::rpc::{self, RecordReader};
@@ -79,6 +80,10 @@ pub struct Client {
     xid: u32,
 }
 
+/// Where the xids of the next connection start. Each has its own: the same
+/// request with the same xid would be a repeated one, which is not run.
+static NEXT_XID: AtomicU32 = AtomicU32::new(0x4000);
+
 impl Client {
     pub fn connect(addr: &str) -> Self {
         let mut stream = None;
@@ -94,7 +99,7 @@ impl Client {
         Client {
             stream: stream.expect("connect to bench server"),
             rr: RecordReader::new(),
-            xid: 0x4000,
+            xid: NEXT_XID.fetch_add(1 << 16, Ordering::Relaxed),
         }
     }
 
