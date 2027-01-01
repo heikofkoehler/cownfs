@@ -378,7 +378,7 @@ fn p6_state_gate() {
     let res = c.call(ops.finish());
     assert!(
         matches!(res[1], R::Err(NFS4ERR_SHARE_DENIED)),
-        "expected DENIED, got {res:?}"
+        "expected SHARE_DENIED, got {res:?}"
     );
     println!("Share deny enforced: client2 denied");
 

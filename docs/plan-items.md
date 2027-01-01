@@ -406,6 +406,8 @@ object/{manifest,volume,liveness}.rs and liveness/model.rs, nfs/cluster.rs. Afte
 - Records that may not be replayed: until 3.38 keeps them in a file of their own, they are dropped with a line in the log of the server and a metric. They must not hold a segment. Records of a refused replay (rule 6) are not dropped: until 3.38 they hold their segments.
 - `churnfs-fsck` prints the mark and the loss. `--force-takeover` of a volume with the mark of another log says what it loses and needs a second option.
 
+From 3.34: the verdict `New` does not mean that nothing was lost; the table under [3.34](#334-local-log-1-of-5-the-file-m) says what to compare and how to test it. From 3.33: every start of an object volume skips numbers today, also after a clean stop. Once `unclean` exists, `Manifest::takeover_by` skips nothing if the session says `stopped` and not `unclean`.
+
 The list of volumes in the session stays until 4.16. Tests: C of the log design. The model of sessions must fail if the proof is replaced by "the lock is free" without the boot ID.
 
 ### 3.37 Local log (4 of 5): replies from the log, `local` is the default (M)
@@ -487,9 +489,9 @@ From wave 5: an OPEN can also be refused late because its client expired meanwhi
 
 From 4.18: an OPEN that the share modes of another client refuse no longer empties the file, but the check (`check_share`) and the entry in the open state are two steps. Another OPEN with DENY_WRITE can come in between: then the file is empty and the answer is SHARE_DENIED.
 
-From 4.4: CLOSE and OPEN_DOWNGRADE accept every sequence number ahead of the owner's (`StateManager::step`), because steps that fail do not count yet, and OPEN accepts any. Count every step that RFC 7530 §9.1.7 counts, then accept the next number only, and answer a repeated OPEN with the first answer. Two things depend on today's rule: a repeated OPEN raises the state ID, so that `forget_open` of the first one does not take it away, and the test client sends 1 with every OPEN. Keep the 128 owners without an open. Three tests of pynfs fail since then, because a number far ahead is accepted: CLOSE3, OPDG4 and RPLY11.
+From 4.4: CLOSE and OPEN_DOWNGRADE accept every sequence number ahead of the owner's (`StateManager::step`), because steps that fail do not count yet, and OPEN accepts any. LOCK with a new lock owner is such a step too: its `open_seqid` belongs to the open owner, and `op_lock` ignores it today. It has to count here and not in 4.7, or every CLOSE after a first LOCK is refused. That repairs LOCK8b of pynfs. Count every step that RFC 7530 §9.1.7 counts, then accept the next number only, and answer a repeated OPEN with the first answer. Two things depend on today's rule: a repeated OPEN raises the state ID, so that `forget_open` of the first one does not take it away, and the test client sends 1 with every OPEN. Keep the 128 owners without an open. Three tests of pynfs fail since then, because a number far ahead is accepted: CLOSE3, OPDG4 and RPLY11.
 
-The other tests of pynfs that this item repairs are listed in `e2e/conformance/pynfs-expected.txt`: an owner that opens a file again against its own deny mode (OPEN21, OPEN25), the sequence number of OPEN (OPEN30, OPEN31), and OPEN_DOWNGRADE to a mode that was never opened (OPDG2, OPDG3). Take their lines out.
+The other tests of pynfs that this item repairs are listed in `e2e/conformance/pynfs-expected.txt`: an owner that opens a file again against its own deny mode (OPEN21, OPEN25, OPEN30; RFC 7530 §9.9 makes no exception for the same owner, but p8_errors and p97_open_state expect one today), the sequence number of OPEN (OPEN31), and OPEN_DOWNGRADE to a mode that was never opened (OPDG2, OPDG3). Take their lines out.
 
 Also, found on 2027-01-01 by reading: CREATE, OPEN with create, LINK and RENAME accept the name `.snapshots`. The file is made, but LOOKUP of that name always leads to the snapshots, so nobody can open it again. Refuse the name with EXIST in every live directory, and `.branches` in the root of a volume, which decision 21 needs. REMOVE and RENAME away from these names must go on to work, so that what exists can be rescued. Test both.
 
@@ -511,7 +513,7 @@ nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and exis
 
 From 4.2: LOCK with a state ID that names no open gets the error of `StateManager::missing_state`; the client ID 1 fallback is gone. For an existing lock owner the lock is still not looked up.
 
-From 4.4: LOCK accepts a wrong sequence number of the open owner (LOCK8b of pynfs). The other tests of pynfs that this item repairs are in `e2e/conformance/pynfs-expected.txt`; take their lines out.
+The tests of pynfs that this item repairs are in `e2e/conformance/pynfs-expected.txt`; take their lines out.
 
 ### 4.8 LOCKT and RELEASE_LOCKOWNER (S)
 
@@ -660,6 +662,7 @@ Also per volume:
 
 - After a takeover a volume makes a commit after 30 s, although nobody changed it (`wants_commit`): 250,000 of them in half a minute. That commit has a purpose: only a merged table shows which segments are dead, and they are deleted two generations later. So make it if the waiting list frees at least one segment's worth of blocks, or if garbage lacks only generations. What is only bookkeeping (a smaller list, a search that was done) waits for the next change. Test: unlink a large file, crash, take over, no further change; the objects go.
 - It looks for orphans two or three times. Each time it lists the pages and, since 5.4, the packs of every old epoch. With the commit that makes 16 to 28 requests for each volume, 4 to 7 million in half an hour (calculated). One search must list both. Look once per epoch, at a random time 30 to 90 minutes after its end, not before `settle_delay`. This goes by the entries in `old_epochs`, not by the last session: an entry stays until its search is done, whoever owns the volume meanwhile. A takeover adds no entry if the owner ended cleanly and left nothing uploaded and uncommitted; today it always adds one, and after 64 the oldest is dropped without a search. A broken session, or one whose object is gone, always adds one. A stop therefore counts copies of a compaction and failed uploads as unsaved data. A volume that closes before its search writes a due marker (V2.6).
+- From 5.2: a volume that deletes a snapshot commits again 0.1 s after the last commit, or after as long as that one took, until it is done. Nothing limits how many volumes of a node do so at once. Give these commits a share of the threads, behind those that a client waits for.
 
 Brings the density test (nfs/tests/density.rs): 10,000 open volumes in the PR checks, 250,000 nightly; threads, requests in 10 minutes at rest (simulated time if possible) and bytes per volume, compared with 100. A server holds one volume until 4.13, so the test fills the table through a hidden function (`insert_another` is for unit tests only today). Later items extend it.
 
@@ -1015,6 +1018,8 @@ object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' targ
 
 *Local log*: the unpack is compared at the level and with the number of clients of 3.28. The takeover of a filled volume runs at `local` under load and reports its loss.
 
+From 5.2: also delete a snapshot whose blocks were overwritten one by one at random. A commit frees only 16 MiB of it (4,096 rows), so 1 TiB takes 65,536 commits, which is hours (calculated, not measured). Decide here whether that is enough.
+
 ### 5.23 Remove etcd (M)
 
 Decided by the owner on 2026-12-31: both S3 and RustFS support logs in the bucket, and a second home for the logs is one more format to freeze and to test. It goes completely, without a transition: no deprecated option, and no tool that moves a volume out of etcd. Only test data exists.
@@ -1169,7 +1174,7 @@ A client that lost its lock can still overwrite the new holder's data.
 
 nfs/state/*, server/{ops_read,ops_write}.rs. PS-14. Keep a bounded record of removed clients to tell EXPIRED from BAD_STATEID. Ships in count-only mode first and is switched on in 6.7.
 
-From 4.2: CLOSE, LOCKU, OPEN_DOWNGRADE and LOCK already tell a state ID of another start (STALE) from one whose state is gone here (EXPIRED). An old sequence number (OLD_STATEID) is still accepted.
+From 4.2: CLOSE, LOCKU, OPEN_DOWNGRADE and LOCK already tell a state ID of another start (STALE) from one whose state is gone here (EXPIRED). CLOSE and OPEN_DOWNGRADE refuse an old sequence number with OLD_STATEID since 4.4; READ, WRITE and SETATTR do not look at it.
 
 From 3.27: after an error of a broken disk, an OPEN that joined an open of the same owner leaves the state ID one step further than the client knows. Do not refuse that one as old.
 

@@ -844,7 +844,8 @@ that maps directories to servers. Nothing moves by itself there. See
 - [shared-object-design.md](shared-object-design.md): design of the object
   backend and the cluster, with its fault model
 - [volume-scale-design.md](volume-scale-design.md): the accepted design for
-  millions of volumes, constant-time snapshots and branches, not built yet
+  millions of volumes, constant-time snapshots and branches. Creating and deleting
+  snapshots is built, most of the rest is not
 - [local-log-design.md](local-log-design.md): the design for replies from
   a log on the server's disk. The file is built, nothing uses it yet
 - [access-design.md](access-design.md): the design for a key per host and rights
