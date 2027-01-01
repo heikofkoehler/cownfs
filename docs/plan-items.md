@@ -443,6 +443,8 @@ Density (decision 17): there is one grace period per process today (`grace_until
 
 While a volume is in its grace period its state is incomplete: "no open and no lock" then only means that nobody has reclaimed yet. So it is neither closed nor given up in that time, and if it is moved or its node stops, the state says so and the next owner runs a full grace period. `hand_off` does not look at this today, and the successor skips the grace period; a lock is lost then.
 
+From 3.27: an OPEN whose commit fails for good is taken back (`take_opens_back`) by the thread that settles the reply. If a move exports the state just before that, the next owner has an open that no client knows, until the lease ends. Take it back before the export, or leave out opens whose reply still waits.
+
 ### 4.11 Kernel-client lock tests (S)
 
 The project's own client shares the server's assumptions.
@@ -528,7 +530,7 @@ server/commit_loop.rs, object/{volume,gc,manifest,liveness}.rs. Before 4.13, sin
 Also per volume:
 
 - After a takeover a volume makes a commit after 30 s, although nobody changed it (`wants_commit`): 250,000 of them in half a minute. That commit has a purpose: only a merged table shows which segments are dead, and they are deleted two generations later. So make it if the waiting list frees at least one segment's worth of blocks, or if garbage lacks only generations. What is only bookkeeping (a smaller list, a search that was done) waits for the next change. Test: unlink a large file, crash, take over, no further change; the objects go.
-- It looks for orphans two or three times. With the commit that makes 14 to 25 requests for each volume, 3.5 to 6 million in half an hour. Look once per epoch, at a random time 30 to 90 minutes after its end, not before `settle_delay`. This goes by the entries in `old_epochs`, not by the last session: an entry stays until its search is done, whoever owns the volume meanwhile. A takeover adds no entry if the owner ended cleanly and left nothing uploaded and uncommitted; today it always adds one, and after 64 the oldest is dropped without a search. A broken session, or one whose object is gone, always adds one. A stop therefore counts copies of a compaction and failed uploads as unsaved data. A volume that closes before its search writes a due marker (V2.6).
+- It looks for orphans two or three times. Each time it lists the pages and, since 5.4, the packs of every old epoch. With the commit that makes 16 to 28 requests for each volume, 4 to 7 million in half an hour (calculated). One search must list both. Look once per epoch, at a random time 30 to 90 minutes after its end, not before `settle_delay`. This goes by the entries in `old_epochs`, not by the last session: an entry stays until its search is done, whoever owns the volume meanwhile. A takeover adds no entry if the owner ended cleanly and left nothing uploaded and uncommitted; today it always adds one, and after 64 the oldest is dropped without a search. A broken session, or one whose object is gone, always adds one. A stop therefore counts copies of a compaction and failed uploads as unsaved data. A volume that closes before its search writes a due marker (V2.6).
 
 Brings the density test (nfs/tests/density.rs): 10,000 open volumes in the PR checks, 250,000 nightly; threads, requests in 10 minutes at rest (simulated time if possible) and bytes per volume, compared with 100. A server holds one volume until 4.13, so the test fills the table through a hidden function (`insert_another` is for unit tests only today). Later items extend it.
 
@@ -546,7 +548,7 @@ server/{conn,admin}.rs, nfs/metrics.rs, object/liveness.rs, binary, docs/metrics
 
 - `conn.rs` starts a thread for each volume at a stop, and a refused thread is a panic. Commit only volumes with unsaved data, with a limited number at once. The 30 s limit stays; say in the log how many volumes were left.
 - Today one failed last commit keeps the session from saying `stopped`, so that all 250,000 volumes look like after a crash. Say `stopped` also then, once no volume is served and no commit is sent any more: nothing that was confirmed as durable is lost, and the conditional create of a takeover settles a manifest that arrives late. The session then also says that not all volumes were clean, and takers search for orphans as after a crash. Exit with an error all the same.
-- About 18 series per volume in `/metrics`: 370 MB. Keep sums and the busiest few volumes; details of one volume come from the admin port on request.
+- 21 series per volume in `/metrics`, two of them from 5.4 (`churnfs_volume_packs` and `churnfs_volume_dead_packs`): over 370 MB. Keep sums and the busiest few volumes; details of one volume come from the admin port on request.
 - A line in the log for each volume in an outage or a takeover: one line with a number and some examples.
 
 ### 4.22 A volume follows its host (M)
@@ -670,7 +672,7 @@ object/{segment,volume,gc}.rs. Reads use range GET with the pack offset. All sho
 
 From 3.16: a pack takes segments only until it is merged, so record it and all its segments in one commit. A copy that leaves out dead blocks must hold its own map of the blocks it has; the table has only their number.
 
-As built: only segments of at most 64 blocks (256 KiB) go into a pack, and only if one commit has two of them. A commit closes one segment, so today nearly every small commit still makes one object of its own; the gain comes with 5.6, when a commit has a metadata and a data segment. A commit never adds to the pack of an earlier one, so the number of objects per commit stays. Merging them is 5.5. Until then a pack is never rewritten: up to 256 KiB less one block of each segment in it, and up to 1 MiB for the whole pack, can wait for one live block. So 5.5 has to be merged before 5.6, or with it.
+As built: only segments of at most 64 blocks (256 KiB) go into a pack, and only if one commit has two of them. A commit closes one segment, so today nearly every small commit still makes one object of its own; the gain comes with 5.6, when a commit has a metadata and a data segment. A commit with a snapshot can have two already, since a snapshot closes the open segment. A commit never adds to the pack of an earlier one, so the number of objects per commit stays. Merging them is 5.5. Until then a pack is never rewritten: up to 256 KiB less one block of each segment in it, and up to 1 MiB for the whole pack, can wait for one live block. So 5.5 has to be merged before 5.6, or with it.
 
 For tests: a fault, a delay or a count that is meant for segment data, whatever object has it, goes on `BucketOp::SegmentRead` or `SegmentCreate` of `FaultBucket`, not on keys with `/seg/`. `Fs::debug_close_segment` makes a commit with a pack.
 

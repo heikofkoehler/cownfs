@@ -172,6 +172,8 @@ fn a_server_id_is_a_number() {
             assert!(err.contains("error: --server-id "), "{args:?}: {err}");
         }
     }
+    let (code, err) = server(&["/tmp/never-created.img", "--server-id"]);
+    assert_eq!(code, Some(2), "{err}");
 }
 
 /// A limit the server cannot read ends the start, in both modes.

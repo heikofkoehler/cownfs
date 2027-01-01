@@ -104,7 +104,7 @@ away. Image files and read replicas have none.
 
 Labels never hold a key, a client, a node or the text of an error, so the number
 of series is bounded: at most 648 for `churnfs_s3_calls_total` (about 40 in
-practice), 234 for the histogram and 19 per volume.
+practice), 234 for the histogram and 21 per volume.
 
 ## Formulas
 

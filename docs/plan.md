@@ -335,7 +335,7 @@ the volumes switched off where there are more than 4,000.
 | One that was used is back at 16 KB a few minutes later | keeps up to 8 MB after reading 5,000 files | V2.8 |
 | The busy ones share a fixed budget, 8 GiB by default | no common limit: up to 256 MB of unsaved data and 40,000 tree nodes each, and 2 MB for the first write | 4.15 |
 | Number of threads does not depend on the number of volumes | 2 per volume. 4,000 idle volumes keep 7.5 cores busy; macOS refuses 10,000 | 4.19 |
-| No request at rest. After a takeover from a broken session at most 8 per volume, spread over an hour, plus the deletes; after a clean end none, unless garbage is due | 14 to 25 per volume in the first half hour | 4.19 |
+| No request at rest. After a takeover from a broken session at most 8 per volume, spread over an hour, plus the deletes; after a clean end none, unless garbage is due | 16 to 28 per volume in the first half hour | 4.19 |
 | No step of a request or of a round takes longer with 250,000 volumes than with 1 | 105 ms for each change that starts at the root; the beat grows to 8 MB and must be sent every 2 s | 4.13, 4.16 |
 | `/metrics` has the same size with any number of volumes | 370 MB | 4.21 |
 | A clean stop sends requests only for volumes with unsaved data | so already, but it starts a thread for each volume, and one failed commit makes it look like a crash for all | 4.21, V2.1 |

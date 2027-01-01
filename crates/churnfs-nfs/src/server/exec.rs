@@ -202,7 +202,10 @@ impl Session {
         match verdict {
             Verdict::Send(None) => {}
             Verdict::Send(Some(status)) => what.cut(status, out),
-            Verdict::Delay => self.refused = true,
+            Verdict::Delay => {
+                what.refuse();
+                self.refused = true;
+            }
             _ => self.close = true,
         }
     }

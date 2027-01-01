@@ -97,8 +97,7 @@ fn main() {
     let server_id_arg = args
         .iter()
         .position(|a| a == "--server-id")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
+        .map(|i| args.get(i + 1).cloned().unwrap_or_default());
     let server_id: u32 = server_id_arg
         .as_deref()
         .map(|s| {

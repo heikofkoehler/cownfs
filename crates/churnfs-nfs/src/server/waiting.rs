@@ -166,8 +166,8 @@ impl Unsettled {
             |s: &Arc<VolumeSlot>| !self.locks && durable.is_some_and(|d| Arc::ptr_eq(d, s));
         for slot in self.used.iter().filter(|s| !settled(s)) {
             // The change is not lost yet. In a planned move this is false from
-            // `begin_handoff` on. That is safe because both callers commit
-            // under the same write lock before they end.
+            // `begin_handoff` on. That is safe because both callers have
+            // committed everything before that, under the same write lock.
             if slot.unconfirmed() {
                 return wait(Verdict::WaitForOwner);
             }
@@ -223,6 +223,14 @@ impl Unsettled {
         results.push(OpResult::err(t.opnum, status));
     }
 
+    /// Nothing that counts was done: the client sends the request again, or
+    /// gives up and never closes what it opened.
+    pub(super) fn refuse(&self) {
+        if let Some(t) = &self.ticket {
+            t.take_opens_back();
+        }
+    }
+
     /// Count the operation with the ticket, which ends only now.
     pub(super) fn record(&self, metrics: &Metrics, verdict: Verdict) {
         if let Some(t) = &self.ticket {
@@ -267,6 +275,7 @@ impl Reply {
                 Some(reply)
             }
             Verdict::Delay => {
+                self.what.refuse();
                 let first = OpResult::err(self.results[0].opnum, NFS4ERR_DELAY);
                 debug_assert_eq!(self.results[0].status, NFS4_OK);
                 // Forgotten before it is sent: the repeated request has to run.

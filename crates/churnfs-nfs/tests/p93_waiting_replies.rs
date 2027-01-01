@@ -16,6 +16,7 @@ use churnfs_nfs::nfs4::{
     WRITE_LT,
 };
 use churnfs_nfs::server::Shared;
+use churnfs_nfs::state::StateLogRecord;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, BucketOp, Fault, FaultBucket, GcPolicy,
     MemObjectStore, ObjectVolume,
@@ -683,6 +684,10 @@ fn a_lost_volume_confirms_nothing() {
         assert_eq!((status, replies.len()), (NFS4ERR_DELAY, 1), "{replies:?}");
     }
     assert!(clients[3].receive_any().is_none());
+    // A client that does not ask again would never close what it opened.
+    let records = r.srv.shared.state.export_records();
+    let open = |r: &StateLogRecord| matches!(r, StateLogRecord::Open { .. });
+    assert!(!records.iter().any(open), "{records:?}");
     for name in ["d", "new", "d1", "d2"] {
         let found = other.lookup(ROOT_INO, name.as_bytes()).unwrap();
         assert!(found.is_none(), "{name}");
@@ -735,7 +740,8 @@ fn a_failed_commit_is_the_error_of_its_operation() {
 
 /// A node that has lost its session closes the gate of a volume perhaps before
 /// the volume is marked as fenced. A change that waits is not confirmed then,
-/// since the next owner does not have it.
+/// since the next owner does not have it. Only `false` shows that the gate is
+/// asked: with `true` the ticket of the change decides first.
 #[test]
 fn a_closed_gate_does_not_confirm_a_change() {
     for sync in [false, true] {
