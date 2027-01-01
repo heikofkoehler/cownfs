@@ -205,7 +205,7 @@ impl Session {
                         // state.open() below decides for good, but an OPEN
                         // that it refuses must not have cut the file.
                         state
-                            .check_share(clientid, self.key(ino), share_access, share_deny)
+                            .check_share(clientid, owner, self.key(ino), share_access, share_deny)
                             .map_err(status)?;
                         let inode = Self::inode_of(fs, Fh::Live(ino))?;
                         let attrs = SetAttrs {

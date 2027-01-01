@@ -1,6 +1,9 @@
-//! Clients: SETCLIENTID and its CONFIRM, leases and their end.
+//! Clients: SETCLIENTID and its CONFIRM, leases and their end, and the owners
+//! of opens with their sequence numbers.
 
+use super::opens::Other;
 use super::*;
+use std::collections::{BTreeSet, VecDeque};
 
 /// A confirmed client.
 #[derive(Debug)]
@@ -15,11 +18,164 @@ pub struct ClientRecord {
     /// may register it again.
     pub principal: Option<u32>,
     pub lease_expiry: Instant,
+    pub(super) held: Held,
 }
 
 impl ClientRecord {
     pub(super) fn is_of_another(&self, principal: u32) -> bool {
         self.principal.is_some_and(|p| p != principal)
+    }
+}
+
+/// How many owners without an open a client keeps: the next step of one is
+/// then told from a repetition of its last one.
+const IDLE_OWNERS: usize = 128;
+
+/// The open owners of a client, and which opens it has.
+#[derive(Debug, Default)]
+pub(super) struct Held {
+    by_name: HashMap<Arc<[u8]>, u32>,
+    owners: HashMap<u32, Owner>,
+    next_owner: u32,
+    /// With the number of their owner. The opens themselves are in
+    /// [`Opens`](super::opens::Opens).
+    pub(super) opens: BTreeSet<(u32, Other)>,
+    /// The owners without an open, the one that is so for longest first.
+    idle: VecDeque<u32>,
+}
+
+/// An open owner. Its numbers count the steps of all its opens.
+#[derive(Debug)]
+pub(super) struct Owner {
+    pub(super) name: Arc<[u8]>,
+    /// Of its last step.
+    pub(super) seqid: u32,
+    opens: u32,
+    pub(super) last: Last,
+}
+
+/// The last step of an owner, so that a repetition is known as one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Last {
+    /// Or none yet. A repeated OPEN counts as a new one.
+    Open,
+    Close(Other),
+    Downgrade(Other),
+}
+
+impl Held {
+    pub(super) fn find(&self, name: &[u8]) -> Option<u32> {
+        self.by_name.get(name).copied()
+    }
+
+    /// The number of the owner with this name, which may be new.
+    pub(super) fn find_or_add(&mut self, name: &[u8]) -> u32 {
+        if let Some(no) = self.find(name) {
+            return no;
+        }
+        let no = loop {
+            let no = self.next_owner;
+            self.next_owner = no.wrapping_add(1);
+            if !self.owners.contains_key(&no) {
+                break no;
+            }
+        };
+        let name: Arc<[u8]> = name.into();
+        let owner = Owner {
+            name: Arc::clone(&name),
+            seqid: 0,
+            opens: 0,
+            last: Last::Open,
+        };
+        self.by_name.insert(name, no);
+        self.owners.insert(no, owner);
+        no
+    }
+
+    pub(super) fn owner(&self, no: u32) -> &Owner {
+        &self.owners[&no]
+    }
+
+    /// Whether this owner has the open, or closed it with its last step.
+    pub(super) fn has(&self, no: u32, other: Other) -> bool {
+        let closed = |o: &Owner| o.last == Last::Close(other);
+        self.opens.contains(&(no, other)) || self.owners.get(&no).is_some_and(closed)
+    }
+
+    /// The owner made this step. Returns the closed open whose CLOSE can no
+    /// longer be repeated.
+    pub(super) fn step(&mut self, no: u32, seqid: u32, last: Last) -> Option<Other> {
+        let owner = self.owners.get_mut(&no).expect("a known owner");
+        owner.seqid = seqid;
+        match std::mem::replace(&mut owner.last, last) {
+            before @ Last::Close(other) if before != last => Some(other),
+            _ => None,
+        }
+    }
+
+    /// The owner has a new open.
+    pub(super) fn add(&mut self, no: u32, other: Other) {
+        self.opens.insert((no, other));
+        let owner = self.owners.get_mut(&no).expect("a known owner");
+        owner.opens += 1;
+        if owner.opens == 1 {
+            self.idle.retain(|idle| *idle != no);
+        }
+    }
+
+    /// An open of the owner is gone. Returns the closed open of an owner that
+    /// is forgotten for it.
+    pub(super) fn remove(&mut self, no: u32, other: Other) -> Option<Other> {
+        if !self.opens.remove(&(no, other)) {
+            return None;
+        }
+        let owner = self.owners.get_mut(&no).expect("a known owner");
+        owner.opens -= 1;
+        if owner.opens > 0 {
+            return None;
+        }
+        self.idle.push_back(no);
+        if self.idle.len() <= IDLE_OWNERS {
+            return None;
+        }
+        let oldest = self.idle.pop_front()?;
+        let owner = self.owners.remove(&oldest)?;
+        self.by_name.remove(&owner.name);
+        owner.closed()
+    }
+}
+
+#[cfg(test)]
+impl StateManager {
+    /// What a client holds agrees with the tables of opens. Returns how many
+    /// opens it has, and how many closed ones are kept for a repetition.
+    pub(super) fn check_held(&self, clientid: u64, held: &Held) -> (usize, usize) {
+        let mut opens: HashMap<u32, u32> = HashMap::new();
+        for (no, other) in &held.opens {
+            let o = self.open_record_in(held, other).expect("no such open");
+            assert_eq!((o.clientid, held.find(&o.owner)), (clientid, Some(*no)));
+            *opens.entry(*no).or_default() += 1;
+        }
+        assert_eq!(held.by_name.len(), held.owners.len());
+        assert!(held.idle.len() <= IDLE_OWNERS);
+        for (no, owner) in &held.owners {
+            assert_eq!(held.find(&owner.name), Some(*no));
+            assert_eq!(opens.get(no).copied().unwrap_or(0), owner.opens);
+            let idle = held.idle.iter().filter(|idle| *idle == no).count();
+            assert_eq!(idle, (owner.opens == 0) as usize);
+        }
+        let closed = held.owners.values().filter_map(Owner::closed);
+        (held.opens.len(), closed.count())
+    }
+}
+
+impl Owner {
+    /// The open that it closed with its last step.
+    fn closed(&self) -> Option<Other> {
+        match self.last {
+            Last::Close(other) => Some(other),
+            _ => None,
+        }
     }
 }
 
@@ -105,11 +261,11 @@ impl Names {
 /// state touches exactly one bucket and needs only that bucket's lock.
 pub(super) const NUM_BUCKETS: usize = 64;
 
-/// Per-bucket state: all client/open/lock records for the clientids that
-/// hash to this bucket.
+/// Per-bucket state: all clients and locks for the clientids that hash to
+/// this bucket. Whoever has it locked can rely on the opens of these clients:
+/// they change only with this lock held.
 pub(super) struct Bucket {
     pub(super) clients: HashMap<u64, ClientRecord>,
-    pub(super) opens: HashMap<(u64, Vec<u8>), OpenRecord>,
     pub(super) locks: HashMap<(u64, Vec<u8>), LockRecord>,
 }
 
@@ -117,7 +273,6 @@ impl Bucket {
     pub(super) fn new() -> Self {
         Bucket {
             clients: HashMap::new(),
-            opens: HashMap::new(),
             locks: HashMap::new(),
         }
     }
@@ -126,29 +281,49 @@ impl Bucket {
 impl StateManager {
     /// Remove a client and all its state (helper for apply).
     pub(super) fn remove_client(&self, clientid: u64) {
-        let idx = Self::bucket_idx(clientid);
         let mut names = self.names.lock().unwrap();
-        let mut b = self.buckets[idx].lock().unwrap();
-        Self::forget(&mut names, &mut b, clientid);
+        let mut b = self.bucket(clientid);
+        let held = Self::take_out(&mut names, &mut b, clientid);
+        drop((b, names));
+        self.sweep(clientid, held);
     }
 
-    /// Removes a confirmed client with all it holds from `names` and from `b`,
-    /// its bucket.
-    pub(super) fn forget(names: &mut Names, b: &mut Bucket, clientid: u64) {
-        Self::drop_state(b, clientid);
-        if let Some(c) = b.clients.remove(&clientid) {
-            names.remove_client(clientid, &c.name);
+    /// Removes a confirmed client from `names` and from `b`, its bucket. From
+    /// here on nothing that it holds counts. Its opens are still in the tables,
+    /// and the caller takes them out with [`Self::sweep`] when it has released
+    /// both locks: there may be a million.
+    pub(super) fn take_out(names: &mut Names, b: &mut Bucket, clientid: u64) -> Held {
+        b.locks.retain(|(cid, _), _| *cid != clientid);
+        let Some(c) = b.clients.remove(&clientid) else {
+            return Held::default();
+        };
+        names.remove_client(clientid, &c.name);
+        c.held
+    }
+
+    /// Takes what a client held out of the tables of opens. An OPEN that one
+    /// of them is in the way of may take it out first, see `give_way`.
+    pub(super) fn sweep(&self, clientid: u64, held: Held) {
+        let opens = held.opens.iter().map(|(_, other)| *other);
+        let closed = held.owners.values().filter_map(Owner::closed);
+        for other in opens.chain(closed) {
+            let b = self.bucket(clientid);
+            // It may have come back with the same IDs, by a move or a log.
+            let client = b.clients.get(&clientid);
+            if client.is_none_or(|c| self.opens.named_in(&c.held, &other).is_none()) {
+                self.opens.forget(&other);
+            }
         }
     }
 
     pub(super) fn has_state(b: &Bucket, clientid: u64) -> bool {
-        b.opens.keys().any(|(cid, _)| *cid == clientid)
+        let opens = |c: &ClientRecord| !c.held.opens.is_empty();
+        b.clients.get(&clientid).is_some_and(opens)
             || b.locks.keys().any(|(cid, _)| *cid == clientid)
     }
 
-    pub(super) fn drop_state(b: &mut Bucket, clientid: u64) {
-        b.opens.retain(|(cid, _), _| *cid != clientid);
-        b.locks.retain(|(cid, _), _| *cid != clientid);
+    pub(super) fn bucket(&self, clientid: u64) -> MutexGuard<'_, Bucket> {
+        self.buckets[Self::bucket_idx(clientid)].lock().unwrap()
     }
 
     /// Bucket index for a clientid. The low 32 bits are counted up, so the
@@ -165,31 +340,38 @@ impl StateManager {
     }
 
     /// Reap expired clients in one bucket (and their opens/locks). Returns
-    /// whether there were any. Lock ordering: names -> bucket.
+    /// whether there were any. Called with no lock held but `conflict`.
     pub(super) fn reap_bucket(&self, idx: usize) -> bool {
+        // Nearly always nobody has expired: the lock of all names is not
+        // needed to see that.
+        if self.expired(&self.buckets[idx].lock().unwrap()).is_empty() {
+            return false;
+        }
         let mut names = self.names.lock().unwrap();
         let mut b = self.buckets[idx].lock().unwrap();
+        let expired = self.expired(&b);
+        let mut gone = Vec::with_capacity(expired.len());
+        for &clientid in &expired {
+            gone.push((clientid, Self::take_out(&mut names, &mut b, clientid)));
+            // Nobody waits for this record: lost in a crash, the client is
+            // back until its lease ends again. What others get because it is
+            // gone is in later records.
+            let _ = self.log_append(StateLogRecord::ClientExpired { clientid });
+        }
+        drop((b, names));
+        for (clientid, held) in gone {
+            self.sweep(clientid, held);
+        }
+        !expired.is_empty()
+    }
+
+    fn expired(&self, b: &Bucket) -> Vec<u64> {
         let now = Instant::now();
-        let expired: Vec<u64> = b
-            .clients
-            .iter()
-            .filter(|(_, c)| {
-                c.lease_expiry < now
-                    && self.health.lease_end(c.lease_expiry, now, self.lease()) < now
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in &expired {
-            Self::forget(&mut names, &mut b, *id);
-        }
-        // Log expiries after releasing bucket/names locks.
-        drop(b);
-        drop(names);
-        let any = !expired.is_empty();
-        for id in expired {
-            self.log_append(StateLogRecord::ClientExpired { clientid: id });
-        }
-        any
+        let is_over = |c: &ClientRecord| {
+            c.lease_expiry < now && self.health.lease_end(c.lease_expiry, now, self.lease()) < now
+        };
+        let over = b.clients.iter().filter(|(_, c)| is_over(c));
+        over.map(|(id, _)| *id).collect()
     }
 
     /// Reap expired clients across all buckets, and the registrations that
@@ -215,11 +397,12 @@ impl StateManager {
 
     /// The client is still known when something is stored for it. Nobody
     /// would ever remove what is stored for one that was reaped meanwhile.
-    pub(super) fn still_known(bucket: &Bucket, clientid: u64) -> Result<(), NfsError> {
-        match bucket.clients.contains_key(&clientid) {
-            true => Ok(()),
-            false => Err(NfsError::Status(NFS4ERR_EXPIRED)),
-        }
+    pub(super) fn still_known(
+        bucket: &mut Bucket,
+        clientid: u64,
+    ) -> Result<&mut ClientRecord, NfsError> {
+        let client = bucket.clients.get_mut(&clientid);
+        client.ok_or(NfsError::Status(NFS4ERR_EXPIRED))
     }
 
     pub(super) fn renew_lease_in(&self, bucket: &mut Bucket, clientid: u64) {
@@ -246,7 +429,7 @@ impl StateManager {
         let mut same = None;
         match names.by_name.get(&name).map(|known| known.clients.first()) {
             Some(Some(&id)) => {
-                let b = self.buckets[Self::bucket_idx(id)].lock().unwrap();
+                let b = self.bucket(id);
                 let c = &b.clients[&id];
                 if !c.is_of_another(principal) {
                     // The same start of the client: it keeps its ID. After a
@@ -281,7 +464,7 @@ impl StateManager {
     pub(super) fn new_clientid(&self, names: &Names) -> u64 {
         loop {
             let id = ((self.boot_gen as u64) << 32) | self.client_seq.take() as u64;
-            let b = self.buckets[Self::bucket_idx(id)].lock().unwrap();
+            let b = self.bucket(id);
             if !b.clients.contains_key(&id) && names.pending(id).is_none() {
                 return id;
             }
@@ -302,7 +485,7 @@ impl StateManager {
             }
             _ => {
                 // The repetition of one that worked.
-                let mut b = self.buckets[Self::bucket_idx(clientid)].lock().unwrap();
+                let mut b = self.bucket(clientid);
                 let c = b.clients.get_mut(&clientid);
                 let c = c.filter(|c| c.confirm == Some(confirm));
                 let c = c.ok_or(NFS4ERR_STALE_CLIENTID)?;
@@ -310,6 +493,8 @@ impl StateManager {
                     return Err(NFS4ERR_CLID_INUSE);
                 }
                 c.lease_expiry = lease_expiry;
+                drop((b, names));
+                self.logged_so_far().wait();
                 return Ok(());
             }
         }
@@ -322,7 +507,7 @@ impl StateManager {
         let mut removed = Vec::new();
         if !clients.contains(&clientid) {
             for id in clients {
-                let mut b = self.buckets[Self::bucket_idx(id)].lock().unwrap();
+                let mut b = self.bucket(id);
                 let c = &b.clients[&id];
                 let of_another = c.is_of_another(principal);
                 // Only the first can be: nothing was removed yet.
@@ -330,32 +515,36 @@ impl StateManager {
                     return Err(NFS4ERR_CLID_INUSE);
                 }
                 if of_another || c.verifier != verifier {
-                    Self::forget(&mut names, &mut b, id);
-                    removed.push(id);
+                    removed.push((id, Self::take_out(&mut names, &mut b, id)));
+                    // The record of the new client comes later in the log.
+                    let _ = self.log_append(StateLogRecord::ClientExpired { clientid: id });
                 }
             }
             let known = names.by_name.entry(name.clone()).or_default();
             known.clients.insert(0, clientid);
         }
+        let mut b = self.bucket(clientid);
+        // The same start of the client keeps what it holds.
+        let known = b.clients.remove(&clientid);
         let client = ClientRecord {
             verifier,
             name: name.clone(),
             confirm: Some(confirm),
             principal: Some(principal),
             lease_expiry,
+            held: known.map(|c| c.held).unwrap_or_default(),
         };
-        let mut b = self.buckets[Self::bucket_idx(clientid)].lock().unwrap();
         b.clients.insert(clientid, client);
-        drop(b);
-        drop(names);
-        for clientid in removed {
-            self.log_append(StateLogRecord::ClientExpired { clientid });
-        }
-        self.log_append(StateLogRecord::ClientConfirmed {
+        let logged = self.log_append(StateLogRecord::ClientConfirmed {
             clientid,
             verifier,
             name,
         });
+        drop((b, names));
+        for (id, held) in removed {
+            self.sweep(id, held);
+        }
+        logged.wait();
         Ok(())
     }
 
@@ -381,7 +570,7 @@ impl StateManager {
 
     /// Check if a client has any state (for testing).
     pub fn client_has_state(&self, clientid: u64) -> bool {
-        let b = self.buckets[Self::bucket_idx(clientid)].lock().unwrap();
+        let b = self.bucket(clientid);
         Self::has_state(&b, clientid)
     }
 

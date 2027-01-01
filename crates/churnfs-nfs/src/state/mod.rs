@@ -7,18 +7,37 @@
 //!   that the client reclaims; one whose state was here and is gone is EXPIRED.
 //! - OPEN creates open state with a real stateid; share reservations are enforced.
 //! - LOCK/LOCKU manage byte-range locks with conflict detection.
-//! - Sequence IDs provide replay protection.
+//! - Sequence IDs provide replay protection: one number for all steps of an
+//!   open owner, one for each lock.
 //! - Expired leases reap all client state.
+//!
+//! # Order of locks
+//!
+//! Who holds one of these takes only those after it:
+//!
+//! 1. `conflict`, for byte-range locks only
+//! 2. `names`
+//! 3. the bucket of a client
+//! 4. the shard of the opens of a file
+//! 5. the shard of a state ID
+//! 6. `adopted`
+//! 7. the state log
+//!
+//! Nobody holds two buckets, two shards of files or two shards of state IDs.
+//! A change goes to the state log before its locks are released, so the log
+//! has the order in which things happened to a client and to a file. Nobody
+//! waits for a disk with any of them held.
 
 use crate::nfs4::{
     base_lock_type, LockDenied, NfsError, StateId, NFS4ERR_BAD_SEQID, NFS4ERR_BAD_STATEID,
     NFS4ERR_CLID_INUSE, NFS4ERR_DELAY, NFS4ERR_DENIED, NFS4ERR_EXPIRED, NFS4ERR_GRACE,
-    NFS4ERR_INVAL, NFS4ERR_NO_GRACE, NFS4ERR_STALE_CLIENTID, NFS4ERR_STALE_STATEID, WRITE_LT,
+    NFS4ERR_INVAL, NFS4ERR_NO_GRACE, NFS4ERR_OLD_STATEID, NFS4ERR_STALE_CLIENTID,
+    NFS4ERR_STALE_STATEID, WRITE_LT,
 };
 use crate::slot::FileKey;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use churnfs_core::health::StoreHealth;
@@ -27,11 +46,12 @@ mod clients;
 mod log;
 mod opens;
 
-use clients::{Bucket, Names, NUM_BUCKETS};
+use clients::{Bucket, Held, Last, Names, NUM_BUCKETS};
 use log::StateLog;
+use opens::Opens;
 
 pub use clients::ClientRecord;
-pub use log::StateLogRecord;
+pub use log::{StateLogRecord, STATE_VERSION};
 pub use opens::OpenRecord;
 
 /// Lease duration. Tests set a shorter one with `with_lease`.
@@ -103,13 +123,12 @@ pub struct LockRecord {
 
 pub struct StateManager {
     buckets: [Mutex<Bucket>; NUM_BUCKETS],
+    /// The opens of all clients.
+    opens: Opens,
     /// Confirmed and pending clients by name.
-    /// Lock ordering: names -> bucket. Never acquire in the reverse order.
     names: Mutex<Names>,
-    /// Serializes the conflict-check+insert of open() and lock(), which must
-    /// observe a cross-bucket-consistent view of same-file state to keep
-    /// share/lock conflict detection exact. Lock ordering: conflict ->
-    /// names -> bucket. Never acquire in the reverse order.
+    /// Serializes the conflict-check+insert of lock(), which must observe a
+    /// cross-bucket-consistent view of the locks of a file.
     conflict: Mutex<()>,
     /// Post-restart grace period (RFC 7530 §8.4). While `Some(deadline)` is
     /// in the future, the server accepts reclaim (CLAIM_PREVIOUS / reclaim
@@ -128,22 +147,18 @@ pub struct StateManager {
     client_seq: Counter,
     /// Last 4 bytes of state IDs.
     stateid_seq: Counter,
-    /// Locked alone, or as the last of several.
     adopted: Mutex<Adopted>,
     /// Milliseconds.
     lease_duration: AtomicU64,
     /// Waits for the store: no lease ends during an outage.
     health: Arc<StoreHealth>,
     /// State mutation log (§4.3 step 4). Counts every mutation, and keeps
-    /// them if a standby may tail it. Locked alone, never nested.
+    /// them if a standby may tail it. With `--state-wal`, hands them to it.
     log: Mutex<StateLog>,
     /// Admission control (§4.1 step 5): max registered clients. 0 = unlimited.
     /// At the cap, new SETCLIENTID gets NFS4ERR_DELAY; re-establishment of
     /// known clients is always allowed.
     max_clients: std::sync::atomic::AtomicUsize,
-    /// Persistent state WAL (§4.4 step 6). Appended on every log_append;
-    /// replayed on restart instead of reclaiming. Locked alone, never nested.
-    wal: Mutex<Option<crate::state_wal::StateWal>>,
 }
 
 /// A random number, for what no other start of a server may have.
@@ -192,6 +207,7 @@ impl StateManager {
     fn with_server_id_and_lease(server_id: u32, lease_duration: Duration) -> Self {
         StateManager {
             buckets: std::array::from_fn(|_| Mutex::new(Bucket::new())),
+            opens: Opens::new(),
             names: Mutex::default(),
             conflict: Mutex::new(()),
             grace_until: Mutex::new(None),
@@ -207,7 +223,6 @@ impl StateManager {
             health: Arc::default(),
             log: Mutex::new(StateLog::new()),
             max_clients: std::sync::atomic::AtomicUsize::new(0),
-            wal: Mutex::new(None),
         }
     }
 
@@ -249,18 +264,13 @@ impl StateManager {
                 verifier,
                 name,
             } => {
-                let idx = Self::bucket_idx(*clientid);
                 let mut names = self.names.lock().unwrap();
-                let mut b = self.buckets[idx].lock().unwrap();
+                let mut b = self.bucket(*clientid);
                 let lease_expiry = Instant::now() + self.lease();
+                // Known already: an ID names one start of a client, so there is
+                // nothing else to change.
                 if let Some(c) = b.clients.get_mut(clientid) {
                     c.lease_expiry = lease_expiry;
-                    // Logs of earlier versions: a client that started again
-                    // kept its ID and lost its state.
-                    if c.verifier != *verifier {
-                        c.verifier = *verifier;
-                        Self::drop_state(&mut b, *clientid);
-                    }
                     return;
                 }
                 let client = ClientRecord {
@@ -269,6 +279,7 @@ impl StateManager {
                     confirm: None,
                     principal: None,
                     lease_expiry,
+                    held: Held::default(),
                 };
                 b.clients.insert(*clientid, client);
                 // One that registered here under this name stays the first.
@@ -286,56 +297,22 @@ impl StateManager {
                 share_deny,
                 stateid,
                 seqid,
-            } => {
-                let idx = Self::bucket_idx(*clientid);
-                let mut b = self.buckets[idx].lock().unwrap();
-                if !b.clients.contains_key(clientid) {
-                    return;
-                }
-                b.opens.insert(
-                    (*clientid, owner.clone()),
-                    OpenRecord {
-                        clientid: *clientid,
-                        owner: owner.clone(),
-                        file: *file,
-                        stateid: stateid.clone(),
-                        share_access: *share_access,
-                        share_deny: *share_deny,
-                        seqid: *seqid,
-                    },
-                );
-            }
-            StateLogRecord::Close { stateid } => {
-                // Find and remove the open with this stateid.
-                for bucket in &self.buckets {
-                    let mut b = bucket.lock().unwrap();
-                    if let Some(key) = b
-                        .opens
-                        .iter()
-                        .find(|(_, r)| r.stateid == *stateid)
-                        .map(|(k, _)| k.clone())
-                    {
-                        b.opens.remove(&key);
-                        break;
-                    }
-                }
-            }
+            } => self.apply_open(&OpenRecord {
+                clientid: *clientid,
+                owner: owner.clone(),
+                file: *file,
+                stateid: stateid.clone(),
+                share_access: *share_access,
+                share_deny: *share_deny,
+                seqid: *seqid,
+            }),
+            StateLogRecord::Close { stateid, seqid } => self.apply_close(stateid, *seqid),
             StateLogRecord::OpenDowngrade {
                 stateid,
                 share_access,
                 share_deny,
                 seqid,
-            } => {
-                for bucket in &self.buckets {
-                    let mut b = bucket.lock().unwrap();
-                    if let Some(r) = b.opens.values_mut().find(|r| r.stateid == *stateid) {
-                        r.share_access = *share_access;
-                        r.share_deny = *share_deny;
-                        r.seqid = *seqid;
-                        break;
-                    }
-                }
-            }
+            } => self.apply_downgrade(stateid, *share_access, *share_deny, *seqid),
             StateLogRecord::Lock {
                 clientid,
                 owner,
@@ -346,8 +323,7 @@ impl StateManager {
                 stateid,
                 seqid,
             } => {
-                let idx = Self::bucket_idx(*clientid);
-                let mut b = self.buckets[idx].lock().unwrap();
+                let mut b = self.bucket(*clientid);
                 if !b.clients.contains_key(clientid) {
                     return;
                 }
@@ -559,8 +535,8 @@ impl StateManager {
             if !self.in_grace() {
                 return Err(NfsError::Status(NFS4ERR_NO_GRACE));
             }
-            let mut b = self.buckets[Self::bucket_idx(clientid)].lock().unwrap();
-            Self::still_known(&b, clientid)?;
+            let mut b = self.bucket(clientid);
+            Self::still_known(&mut b, clientid)?;
             let stateid = self.new_stateid();
             let rec = LockRecord {
                 clientid,
@@ -618,8 +594,8 @@ impl StateManager {
                 }
                 None
             })?;
-            let mut b = self.buckets[Self::bucket_idx(clientid)].lock().unwrap();
-            Self::still_known(&b, clientid)?;
+            let mut b = self.bucket(clientid);
+            Self::still_known(&mut b, clientid)?;
             let stateid = self.new_stateid();
             let rec = LockRecord {
                 clientid,
@@ -635,7 +611,7 @@ impl StateManager {
             self.renew_lease_in(&mut b, clientid);
             rec
         };
-        self.log_append(StateLogRecord::Lock {
+        let logged = self.log_append(StateLogRecord::Lock {
             clientid: rec.clientid,
             owner: rec.owner.clone(),
             file: rec.file,
@@ -645,6 +621,7 @@ impl StateManager {
             stateid: rec.stateid.clone(),
             seqid: rec.seqid,
         });
+        logged.wait();
         Ok(rec)
     }
 
@@ -693,12 +670,13 @@ impl StateManager {
                     (sid, true)
                 };
                 if unlocked {
-                    self.log_append(StateLogRecord::Unlock {
+                    let logged = self.log_append(StateLogRecord::Unlock {
                         stateid: stateid.clone(),
                         offset,
                         length,
                         seqid,
                     });
+                    logged.wait();
                 }
                 Ok(sid)
             }
@@ -720,17 +698,7 @@ impl StateManager {
                     verifier: c.verifier,
                     name: c.name.clone(),
                 });
-            }
-            for o in b.opens.values() {
-                rest.push(StateLogRecord::Open {
-                    clientid: o.clientid,
-                    owner: o.owner.clone(),
-                    file: o.file,
-                    share_access: o.share_access,
-                    share_deny: o.share_deny,
-                    stateid: o.stateid.clone(),
-                    seqid: o.seqid,
-                });
+                self.export_opens(&c.held, &mut rest);
             }
             for l in b.locks.values() {
                 rest.push(StateLogRecord::Lock {
@@ -747,6 +715,26 @@ impl StateManager {
         }
         clients.extend(rest);
         clients
+    }
+
+    fn export_opens(&self, held: &Held, out: &mut Vec<StateLogRecord>) {
+        let mut downgraded = Vec::new();
+        for (no, other) in &held.opens {
+            let Some(o) = self.open_record_in(held, other) else {
+                continue;
+            };
+            out.push(o.to_log());
+            // So that the next server knows a repetition of this step.
+            if held.owner(*no).last == Last::Downgrade(*other) {
+                downgraded.push(StateLogRecord::OpenDowngrade {
+                    stateid: o.stateid,
+                    share_access: o.share_access,
+                    share_deny: o.share_deny,
+                    seqid: o.seqid,
+                });
+            }
+        }
+        out.extend(downgraded);
     }
 
     /// Take over state another server exported ([`Self::export_records`]).

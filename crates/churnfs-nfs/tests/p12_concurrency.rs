@@ -258,11 +258,12 @@ fn cross_connection_share_deny() {
     let ida = establish_client(&mut ca, b"deny-a");
     create_file(&mut ca, &srv.uuid, ida, ROOT_INO, b"deny.dat", 0o644);
 
-    // A opens read/write and denies writers.
+    // A opens read/write and denies writers. By the owner that made the file,
+    // which still has it open for writing.
     let deny_write = 3 | (2 << 4);
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
-    ops.open_nocreate(ida, b"oa", deny_write, b"deny.dat");
+    ops.open_nocreate(ida, b"owner", deny_write, b"deny.dat");
     let res = ca.check_ok(b"open-deny", ops);
     let _sa = open_stateid(&res[1]);
 

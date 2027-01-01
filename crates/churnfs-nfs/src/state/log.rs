@@ -1,11 +1,15 @@
 //! The log of state changes: its records, and what a standby reads of it.
 
 use super::*;
+use crate::state_wal::{StateWal, WalQueue, WalWriter};
 
 /// State mutation log record (v40-state-partitioning §4.3, step 4).
 /// Every state *mutation* appends one of these to the in-memory log;
 /// a standby tails the log and applies the records to stay warm.
 /// Lease renewals are deliberately not logged.
+///
+/// Three formats hold these records: the move blob, the file of `--state-wal`
+/// and the stream to a standby. Each says [`STATE_VERSION`].
 #[derive(Debug, Clone)]
 pub enum StateLogRecord {
     ClientConfirmed {
@@ -25,9 +29,13 @@ pub enum StateLogRecord {
         stateid: StateId,
         seqid: u32,
     },
+    /// Also of an open that was taken back: `seqid`, the number of the last step
+    /// of the owner, is then not ahead of the one before.
     Close {
         stateid: StateId,
+        seqid: u32,
     },
+    /// With the state ID after the step.
     OpenDowngrade {
         stateid: StateId,
         share_access: u32,
@@ -56,6 +64,9 @@ pub enum StateLogRecord {
 /// this far behind must resync (not implemented in v1; it errors).
 pub(super) const MAX_LOG_RECORDS: usize = 1_000_000;
 
+/// Version of the encoded records. 1 did not name the volume of a file.
+pub const STATE_VERSION: u8 = 2;
+
 impl StateLogRecord {
     /// Discriminant for the wire format.
     fn tag(&self) -> u8 {
@@ -70,9 +81,17 @@ impl StateLogRecord {
         }
     }
 
-    /// Encode to a byte vector (simple binary format for the tail stream).
-    /// A file is only its inode number: the format does not name the volume
-    /// yet, which is right only while a process serves one.
+    /// The file that an open or a lock is for. The other records name what an
+    /// earlier one has introduced.
+    pub(crate) fn file(&self) -> Option<&FileKey> {
+        match self {
+            StateLogRecord::Open { file, .. } | StateLogRecord::Lock { file, .. } => Some(file),
+            _ => None,
+        }
+    }
+
+    /// Encode to a byte vector, see docs/storage-layout.md. A change of the
+    /// format needs a new [`STATE_VERSION`].
     pub fn encode(&self) -> Vec<u8> {
         fn u64b(out: &mut Vec<u8>, v: u64) {
             out.extend_from_slice(&v.to_be_bytes());
@@ -87,6 +106,10 @@ impl StateLogRecord {
         fn sid(out: &mut Vec<u8>, s: &StateId) {
             out.extend_from_slice(&s.seqid.to_be_bytes());
             out.extend_from_slice(&s.other);
+        }
+        fn file(out: &mut Vec<u8>, f: &FileKey) {
+            out.extend_from_slice(&f.volume);
+            u64b(out, f.ino);
         }
         let mut out = Vec::new();
         out.push(self.tag());
@@ -106,7 +129,7 @@ impl StateLogRecord {
             StateLogRecord::Open {
                 clientid,
                 owner,
-                file,
+                file: f,
                 share_access,
                 share_deny,
                 stateid,
@@ -114,14 +137,15 @@ impl StateLogRecord {
             } => {
                 u64b(&mut out, *clientid);
                 bytes(&mut out, owner);
-                u64b(&mut out, file.ino);
+                file(&mut out, f);
                 u32b(&mut out, *share_access);
                 u32b(&mut out, *share_deny);
                 sid(&mut out, stateid);
                 u32b(&mut out, *seqid);
             }
-            StateLogRecord::Close { stateid } => {
+            StateLogRecord::Close { stateid, seqid } => {
                 sid(&mut out, stateid);
+                u32b(&mut out, *seqid);
             }
             StateLogRecord::OpenDowngrade {
                 stateid,
@@ -137,7 +161,7 @@ impl StateLogRecord {
             StateLogRecord::Lock {
                 clientid,
                 owner,
-                file,
+                file: f,
                 offset,
                 length,
                 locktype,
@@ -146,7 +170,7 @@ impl StateLogRecord {
             } => {
                 u64b(&mut out, *clientid);
                 bytes(&mut out, owner);
-                u64b(&mut out, file.ino);
+                file(&mut out, f);
                 u64b(&mut out, *offset);
                 u64b(&mut out, *length);
                 u32b(&mut out, *locktype);
@@ -168,9 +192,8 @@ impl StateLogRecord {
         out
     }
 
-    /// Decode from a byte slice. `volume`: the volume the files are in.
-    /// Returns (record, bytes_consumed).
-    pub fn decode(buf: &[u8], volume: [u8; 16]) -> Option<(Self, usize)> {
+    /// Decode from a byte slice. Returns (record, bytes_consumed).
+    pub fn decode(buf: &[u8]) -> Option<(Self, usize)> {
         if buf.is_empty() {
             return None;
         }
@@ -211,6 +234,12 @@ impl StateLogRecord {
             *pos += 12;
             Some(StateId { seqid, other })
         };
+        let file = |buf: &[u8], pos: &mut usize| -> Option<FileKey> {
+            let volume = buf.get(*pos..*pos + 16)?.try_into().ok()?;
+            *pos += 16;
+            let ino = u64b(buf, pos)?;
+            Some(FileKey { volume, ino })
+        };
         let rec = match tag {
             1 => {
                 let clientid = u64b(buf, &mut pos)?;
@@ -234,10 +263,7 @@ impl StateLogRecord {
             3 => {
                 let clientid = u64b(buf, &mut pos)?;
                 let owner = bytes(buf, &mut pos)?;
-                let file = FileKey {
-                    volume,
-                    ino: u64b(buf, &mut pos)?,
-                };
+                let file = file(buf, &mut pos)?;
                 let share_access = u32b(buf, &mut pos)?;
                 let share_deny = u32b(buf, &mut pos)?;
                 let stateid = sid(buf, &mut pos)?;
@@ -254,7 +280,8 @@ impl StateLogRecord {
             }
             4 => {
                 let stateid = sid(buf, &mut pos)?;
-                StateLogRecord::Close { stateid }
+                let seqid = u32b(buf, &mut pos)?;
+                StateLogRecord::Close { stateid, seqid }
             }
             5 => {
                 let stateid = sid(buf, &mut pos)?;
@@ -271,10 +298,7 @@ impl StateLogRecord {
             6 => {
                 let clientid = u64b(buf, &mut pos)?;
                 let owner = bytes(buf, &mut pos)?;
-                let file = FileKey {
-                    volume,
-                    ino: u64b(buf, &mut pos)?,
-                };
+                let file = file(buf, &mut pos)?;
                 let offset = u64b(buf, &mut pos)?;
                 let length = u64b(buf, &mut pos)?;
                 let locktype = u32b(buf, &mut pos)?;
@@ -317,6 +341,22 @@ pub(super) struct StateLog {
     pub(super) next_seq: u64,
     /// See [`StateManager::keep_log`].
     pub(super) keep: bool,
+    /// See [`StateManager::set_wal`].
+    wal: Option<WalWriter>,
+}
+
+/// A change that is in the log.
+#[must_use]
+pub(super) struct Logged(Option<(Arc<WalQueue>, u64)>);
+
+impl Logged {
+    /// Returns once the change is in the file of `--state-wal`, if there is
+    /// one. Called with no lock held and before a client hears of the change.
+    pub(super) fn wait(self) {
+        if let Some((wal, seq)) = self.0 {
+            wal.wait(seq);
+        }
+    }
 }
 
 impl StateLog {
@@ -325,21 +365,30 @@ impl StateLog {
             records: std::collections::VecDeque::new(),
             next_seq: 1,
             keep: false,
+            wal: None,
         }
     }
 
-    /// Append a record, returning its sequence number.
-    pub(super) fn append(&mut self, record: &StateLogRecord) -> u64 {
+    pub(super) fn append(&mut self, record: StateLogRecord) -> Logged {
         let seq = self.next_seq;
         self.next_seq += 1;
-        if !self.keep {
-            return seq;
+        let wal = self.wal.as_ref().map(|w| {
+            w.queue().push(seq, &record);
+            (Arc::clone(w.queue()), seq)
+        });
+        if self.keep {
+            self.records.push_back((seq, record));
+            while self.records.len() > MAX_LOG_RECORDS {
+                self.records.pop_front();
+            }
         }
-        self.records.push_back((seq, record.clone()));
-        while self.records.len() > MAX_LOG_RECORDS {
-            self.records.pop_front();
-        }
-        seq
+        Logged(wal)
+    }
+
+    /// The newest change.
+    fn newest(&self) -> Logged {
+        let seq = self.next_seq - 1;
+        Logged(self.wal.as_ref().map(|w| (Arc::clone(w.queue()), seq)))
     }
 
     /// Oldest retained sequence number, or next_seq if empty.
@@ -352,18 +401,23 @@ impl StateLog {
 }
 
 impl StateManager {
-    /// Append a mutation record to the state log. Returns the sequence number.
-    /// Called by the primary on every state mutation; the standby tails these.
-    /// If a persistent WAL is attached (§4.4 step 6), the record is also
-    /// fsynced to the WAL before returning.
-    pub(super) fn log_append(&self, record: StateLogRecord) -> u64 {
-        let seq = self.log.lock().unwrap().append(&record);
-        if let Some(wal) = self.wal.lock().unwrap().as_mut() {
-            if let Err(e) = wal.append(seq, &record) {
-                eprintln!("state WAL append failed: {e}");
-            }
-        }
-        seq
+    /// Appends a change to the state log, which the standby tails and
+    /// `--state-wal` stores. Called with the locks held that made the change.
+    /// What a client is told waits for the result, after they are released.
+    pub(super) fn log_append(&self, record: StateLogRecord) -> Logged {
+        self.log.lock().unwrap().append(record)
+    }
+
+    /// For the answer to a request that comes again: what the first one changed
+    /// is in the log, but perhaps not stored yet.
+    pub(super) fn logged_so_far(&self) -> Logged {
+        self.log.lock().unwrap().newest()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_syncs(&self) -> u64 {
+        let log = self.log.lock().unwrap();
+        log.wal.as_ref().map_or(0, |w| w.queue().syncs())
     }
 
     /// Keep the records of the state log from now on, for a standby to tail.
@@ -398,9 +452,9 @@ impl StateManager {
         self.log.lock().unwrap().oldest_seq()
     }
 
-    /// Attach a persistent state WAL (§4.4 step 6). From this point, every
-    /// log_append is also fsynced to the WAL.
-    pub fn set_wal(&self, wal: crate::state_wal::StateWal) {
-        *self.wal.lock().unwrap() = Some(wal);
+    /// Attach a persistent state WAL (§4.4 step 6): every change from here on
+    /// goes there too. Starts the one thread that writes it.
+    pub fn set_wal(&self, wal: StateWal) {
+        self.log.lock().unwrap().wal = Some(WalWriter::start(wal));
     }
 }

@@ -682,8 +682,7 @@ fn stale_and_expired_ids_are_told_apart() {
 }
 
 /// A log may name an open after its client expired: the two were written by
-/// different threads. Logs of earlier versions give a client that started
-/// again its old ID; what it held was gone.
+/// different threads.
 #[test]
 fn a_replay_leaves_no_state_of_an_earlier_start() {
     let from = StateManager::new();
@@ -700,14 +699,11 @@ fn a_replay_leaves_no_state_of_an_earlier_start() {
     agrees_with_itself(&sm);
     sm.import_records(&records);
     sm.import_records(&records[..1]);
-    assert!(sm.client_has_state(cid));
-    sm.apply_record(&StateLogRecord::ClientConfirmed {
-        clientid: cid,
-        verifier: [2; 8],
-        name: b"x".to_vec(),
-    });
-    assert!(!sm.client_has_state(cid));
-    assert_eq!(sm.setclientid([2; 8], b"x".to_vec(), 0).unwrap().0, cid);
+    assert!(
+        sm.client_has_state(cid),
+        "a client that is known keeps its state"
+    );
+    agrees_with_itself(&sm);
 }
 
 #[test]
@@ -753,22 +749,26 @@ fn a_confirm_leaves_no_open_of_the_earlier_start() {
     }
 }
 
-/// No state without a confirmed client, no name without a record, and
-/// both directions of the index agree.
+/// No state without a confirmed client, no name without a record, and all
+/// tables say the same: names, clients with their owners, files and state IDs.
 fn agrees_with_itself(sm: &StateManager) {
     let names = sm.names.lock().unwrap();
     let mut clients = 0;
+    let (mut opens, mut closed) = (0, 0);
     for (idx, bucket) in sm.buckets.iter().enumerate() {
         let b = bucket.lock().unwrap();
         for (id, c) in &b.clients {
             assert_eq!(StateManager::bucket_idx(*id), idx);
             assert!(names.by_name[&c.name].clients.contains(id));
+            let (o, c) = sm.check_held(*id, &c.held);
+            (opens, closed) = (opens + o, closed + c);
         }
         clients += b.clients.len();
-        for (id, _) in b.opens.keys().chain(b.locks.keys()) {
+        for (id, _) in b.locks.keys() {
             assert!(b.clients.contains_key(id), "state of nobody");
         }
     }
+    assert_eq!(sm.opens.count(), (opens, opens + closed), "opens of nobody");
     let (mut named, mut pending) = (0, 0);
     for (name, known) in &names.by_name {
         assert!(!known.clients.is_empty() || known.pending.is_some());
@@ -1145,46 +1145,715 @@ fn volumes_do_not_conflict() {
         .unwrap();
 }
 
-/// The WAL, the tail stream and the state a move hands over hold these
-/// bytes, written down before records had a [`FileKey`].
+/// The WAL, the tail stream and the state a move hands over hold these bytes.
+/// Other ones need another [`STATE_VERSION`].
 #[test]
-fn record_bytes_do_not_name_the_volume() {
-    let sid = StateId {
+fn record_bytes() {
+    let stateid = StateId {
         seqid: 0x01020304,
         other: *b"abcdefghijkl",
     };
-    let volume = [9; 16];
-    let open = StateLogRecord::Open {
-        clientid: 0x1122334455667788,
-        owner: b"own".to_vec(),
-        file: key(0x99aabbccddeeff00),
-        share_access: 3,
-        share_deny: 2,
-        stateid: sid.clone(),
-        seqid: 5,
+    let clientid = 0x1122334455667788;
+    let file = FileKey {
+        volume: *b"the volume's ID.",
+        ino: 0x99aabbccddeeff00,
     };
-    let lock = StateLogRecord::Lock {
-        clientid: 0x1122334455667788,
-        owner: b"own".to_vec(),
-        file: key(0x99aabbccddeeff00),
-        offset: 16,
-        length: u64::MAX,
-        locktype: 2,
-        stateid: sid,
-        seqid: 5,
-    };
-    let open_bytes: &[u8] = b"\x03\x11\x22\x33\x44\x55\x66\x77\x88\
-        \0\0\0\x03own\x99\xaa\xbb\xcc\xdd\xee\xff\0\
-        \0\0\0\x03\0\0\0\x02\x01\x02\x03\x04abcdefghijkl\0\0\0\x05";
-    let lock_bytes: &[u8] = b"\x06\x11\x22\x33\x44\x55\x66\x77\x88\
-        \0\0\0\x03own\x99\xaa\xbb\xcc\xdd\xee\xff\0\
-        \0\0\0\0\0\0\0\x10\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\x02\
-        \x01\x02\x03\x04abcdefghijkl\0\0\0\x05";
-    for (rec, bytes) in [(open, open_bytes), (lock, lock_bytes)] {
-        assert_eq!(rec.encode(), bytes);
-        // Decoding adds the volume the reader names.
-        let (back, used) = StateLogRecord::decode(bytes, volume).unwrap();
+    let owner = b"own".to_vec();
+    let records: [(StateLogRecord, &[u8]); 7] = [
+        (
+            StateLogRecord::ClientConfirmed {
+                clientid,
+                verifier: *b"verifier",
+                name: b"name".to_vec(),
+            },
+            b"\x01\x11\x22\x33\x44\x55\x66\x77\x88verifier\0\0\0\x04name",
+        ),
+        (
+            StateLogRecord::ClientExpired { clientid },
+            b"\x02\x11\x22\x33\x44\x55\x66\x77\x88",
+        ),
+        (
+            StateLogRecord::Open {
+                clientid,
+                owner: owner.clone(),
+                file,
+                share_access: 3,
+                share_deny: 2,
+                stateid: stateid.clone(),
+                seqid: 5,
+            },
+            b"\x03\x11\x22\x33\x44\x55\x66\x77\x88\0\0\0\x03own\
+              the volume's ID.\x99\xaa\xbb\xcc\xdd\xee\xff\0\
+              \0\0\0\x03\0\0\0\x02\x01\x02\x03\x04abcdefghijkl\0\0\0\x05",
+        ),
+        (
+            StateLogRecord::Close {
+                stateid: stateid.clone(),
+                seqid: 6,
+            },
+            b"\x04\x01\x02\x03\x04abcdefghijkl\0\0\0\x06",
+        ),
+        (
+            StateLogRecord::OpenDowngrade {
+                stateid: stateid.clone(),
+                share_access: 1,
+                share_deny: 0,
+                seqid: 7,
+            },
+            b"\x05\x01\x02\x03\x04abcdefghijkl\0\0\0\x01\0\0\0\0\0\0\0\x07",
+        ),
+        (
+            StateLogRecord::Lock {
+                clientid,
+                owner,
+                file,
+                offset: 16,
+                length: u64::MAX,
+                locktype: 2,
+                stateid: stateid.clone(),
+                seqid: 5,
+            },
+            b"\x06\x11\x22\x33\x44\x55\x66\x77\x88\0\0\0\x03own\
+              the volume's ID.\x99\xaa\xbb\xcc\xdd\xee\xff\0\
+              \0\0\0\0\0\0\0\x10\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\x02\
+              \x01\x02\x03\x04abcdefghijkl\0\0\0\x05",
+        ),
+        (
+            StateLogRecord::Unlock {
+                stateid,
+                offset: 1,
+                length: 2,
+                seqid: 3,
+            },
+            b"\x07\x01\x02\x03\x04abcdefghijkl\
+              \0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x02\0\0\0\x03",
+        ),
+    ];
+    assert_eq!(STATE_VERSION, 2);
+    for (rec, bytes) in records {
+        assert_eq!(rec.encode(), bytes, "{rec:?}");
+        let (back, used) = StateLogRecord::decode(bytes).unwrap();
         assert_eq!(used, bytes.len());
         assert_eq!(format!("{back:?}"), format!("{rec:?}"));
+        for cut in 0..bytes.len() {
+            assert!(StateLogRecord::decode(&bytes[..cut]).is_none());
+        }
     }
+}
+
+// --- Records of opens (item 4.4) ---
+
+/// Applies the log of `from` to a new manager, as a replay and a standby do.
+fn replayed(from: &StateManager) -> StateManager {
+    let sm = StateManager::new();
+    for (_, record) in from.log_since(1).unwrap().0 {
+        sm.apply_record(&record);
+    }
+    sm
+}
+
+/// What is closed in the log stays closed after a replay, also if the state ID
+/// changed before.
+#[test]
+fn a_replayed_log_ends_with_the_same_opens() {
+    let sm = StateManager::new();
+    sm.keep_log();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let open = |n, ino| sm.open(n, cid, b"o".to_vec(), key(ino), 3, 0, false);
+    let a = open(1, 1).unwrap().stateid;
+    let b = open(2, 2).unwrap().stateid;
+    let a = sm.open_downgrade(&a, 3, 1, 0).unwrap();
+    let other = replayed(&sm);
+    let (ours, theirs) = (sm.find_open(&a).unwrap(), other.find_open(&a).unwrap());
+    assert_eq!(format!("{ours:?}"), format!("{theirs:?}"));
+    sm.close(&a, 4).unwrap();
+    let other = replayed(&sm);
+    assert!(other.find_open(&a).is_none() && other.find_open(&b).is_some());
+    sm.close(&b, 5).unwrap();
+    assert!(!replayed(&sm).client_has_state(cid));
+}
+
+/// OPEN_DOWNGRADE changes the state ID that CLOSE then names.
+#[test]
+fn a_replay_closes_what_was_downgraded() {
+    let sm = StateManager::new();
+    sm.keep_log();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let sid = open_one(&sm, cid).unwrap();
+    let sid = sm.open_downgrade(&sid, 2, 1, 0).unwrap();
+    sm.close(&sid, 3).unwrap();
+    assert!(!replayed(&sm).client_has_state(cid));
+}
+
+/// Taking an open back runs on the thread that answers all clients. It costs
+/// the same however many others there are.
+#[test]
+fn taking_an_open_back_does_not_search() {
+    let sm = StateManager::new();
+    let clients: Vec<u64> = (0..200u8).map(|n| client(&sm, [n; 8], vec![n])).collect();
+    let cost = |sm: &StateManager| {
+        let take_back = |i: u64| {
+            let owner = b"back".to_vec();
+            let open = sm.open(1, clients[0], owner, key(1 << 40 | i), 3, 0, false);
+            let id = open.unwrap().stateid;
+            let start = Instant::now();
+            assert!(sm.forget_open(&id));
+            start.elapsed()
+        };
+        (0..200).map(take_back).min().unwrap()
+    };
+    let empty = cost(&sm);
+    // Without the check for conflicts, which is not what this is about.
+    sm.enter_grace_period();
+    for i in 0..100_000u64 {
+        let cid = clients[i as usize % clients.len()];
+        let owner = i.to_be_bytes().to_vec();
+        sm.open(1, cid, owner, key(i), 3, 0, true).unwrap();
+    }
+    sm.exit_grace_period();
+    let full = cost(&sm);
+    let most = empty * 20 + Duration::from_micros(20);
+    assert!(full <= most, "{empty:?} without others, {full:?} with");
+}
+
+/// A file that takes nothing until somebody reads `out`: a pipe that is full.
+#[cfg(unix)]
+struct StuckFile {
+    path: std::path::PathBuf,
+    out: std::fs::File,
+}
+
+#[cfg(unix)]
+impl StuckFile {
+    fn new(name: &str) -> StuckFile {
+        use std::io::Write;
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("churnfs-{name}-{pid}.fifo"));
+        let _ = std::fs::remove_file(&path);
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a path that ends with a zero.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let open = |flags| {
+            let mut o = std::fs::OpenOptions::new();
+            o.read(true).write(true).custom_flags(flags);
+            o.open(&path).unwrap()
+        };
+        let (out, mut fill) = (open(0), open(libc::O_NONBLOCK));
+        for size in [4096, 1] {
+            while fill.write(&vec![0; size]).is_ok() {}
+        }
+        StuckFile { path, out }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StuckFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Nor does it wait for the disk of `--state-wal`, which everybody else would
+/// then wait for too.
+#[cfg(unix)]
+#[test]
+fn taking_an_open_back_does_not_wait_for_the_wal() {
+    use std::io::Read;
+    let sm = Arc::new(StateManager::new());
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let id = open_one(&sm, cid).unwrap();
+    let mut stuck = StuckFile::new("back");
+    sm.set_wal(crate::state_wal::StateWal::open(&stuck.path).unwrap().0);
+    let (tx, done) = std::sync::mpsc::channel();
+    let back = Arc::clone(&sm);
+    std::thread::spawn(move || tx.send(back.forget_open(&id)));
+    let went_back = done.recv_timeout(Duration::from_secs(5));
+    // Lets the file go on.
+    std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while stuck.out.read(&mut buf).is_ok() {}
+    });
+    assert_eq!(went_back, Ok(true));
+    assert!(!sm.client_has_state(cid));
+}
+
+/// The opens of `file`: client, access and deny.
+fn modes(sm: &StateManager, file: FileKey) -> Vec<(u64, u32, u32)> {
+    let opens = sm.opens_of(&file.volume).into_iter();
+    let of_file = opens.filter(|o| o.file == file);
+    of_file
+        .map(|o| (o.clientid, o.share_access, o.share_deny))
+        .collect()
+}
+
+fn exclude_each_other(opens: &[(u64, u32, u32)]) -> bool {
+    let conflict = |a: &(u64, u32, u32), b: &(u64, u32, u32)| a.1 & b.2 != 0 || a.2 & b.1 != 0;
+    let others = |i: usize| opens.iter().skip(i + 1);
+    (0..opens.len()).any(|i| others(i).any(|o| conflict(&opens[i], o)))
+}
+
+/// Clients open, downgrade, close and lose the same file at random. Returns
+/// whether two of them ever had it with modes that exclude each other.
+fn race_for_one_file(sm: &Arc<StateManager>, rounds: u32) -> bool {
+    // What each thread has been granted and not given up yet.
+    let held: Arc<Mutex<HashMap<u8, (u64, u32, u32)>>> = Arc::default();
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start = Arc::new(std::sync::Barrier::new(6));
+    let threads: Vec<_> = (0..6u8)
+        .map(|t| {
+            let (sm, held, broken) = (Arc::clone(sm), Arc::clone(&held), Arc::clone(&broken));
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                let mut seed = 0x9e37_79b9u64 * (t as u64 + 1);
+                let mut rand = move |n: u64| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed % n
+                };
+                let mut cid = client(&sm, [0; 8], vec![t]);
+                let mut n = 0;
+                start.wait();
+                for round in 0..rounds {
+                    if broken.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let (access, deny) = (1 + rand(3) as u32, rand(4) as u32);
+                    n += 1;
+                    let Ok(o) = sm.open(n, cid, b"o".to_vec(), key(1), access, deny, false) else {
+                        continue;
+                    };
+                    let conflict = {
+                        let mut held = held.lock().unwrap();
+                        held.insert(t, (cid, access, deny));
+                        let all: Vec<_> = held.values().copied().collect();
+                        exclude_each_other(&all)
+                    };
+                    if conflict {
+                        broken.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let mut id = o.stateid;
+                    if rand(2) == 0 {
+                        let access = if access == 3 { 1 } else { access };
+                        held.lock().unwrap().insert(t, (cid, access, 0));
+                        n += 1;
+                        id = sm.open_downgrade(&id, n, access, 0).unwrap();
+                    }
+                    // Given up before the others can have it.
+                    held.lock().unwrap().remove(&t);
+                    match rand(8) {
+                        0 => {
+                            expire(&sm, cid);
+                            if rand(2) == 0 {
+                                sm.reap_expired();
+                            }
+                            let verifier = (round as u64 + 1).to_be_bytes();
+                            cid = client(&sm, verifier, vec![t]);
+                        }
+                        1 => assert!(sm.forget_open(&id)),
+                        _ => {
+                            n += 1;
+                            sm.close(&id, n).unwrap();
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    broken.load(Ordering::Relaxed)
+}
+
+/// No open is granted against the modes of another one, and a standby that has
+/// any part of the log never sees two that exclude each other.
+#[test]
+fn a_race_for_a_file_has_one_winner() {
+    let sm = Arc::new(StateManager::new());
+    sm.keep_log();
+    assert!(!race_for_one_file(&sm, 5_000));
+    agrees_with_itself(&sm);
+    let standby = StateManager::new();
+    for (seq, record) in sm.log_since(1).unwrap().0 {
+        standby.apply_record(&record);
+        let opens = modes(&standby, key(1));
+        assert!(!exclude_each_other(&opens), "{seq} {record:?}: {opens:?}");
+    }
+    agrees_with_itself(&standby);
+    let (mut ours, mut theirs) = (modes(&sm, key(1)), modes(&standby, key(1)));
+    ours.sort();
+    theirs.sort();
+    assert_eq!(ours, theirs);
+
+    // The test finds it if the file is released between check and record.
+    let sm = Arc::new(StateManager::new());
+    sm.opens.gap.store(true, Ordering::Relaxed);
+    assert!(race_for_one_file(&sm, 1_000_000));
+}
+
+/// The client that holds a file is removed, but its opens are still in the
+/// tables: they are in nobody's way, and nothing stays of them.
+#[test]
+fn opens_of_a_client_that_is_gone_do_not_count() {
+    let sm = StateManager::new();
+    let (gone, next) = (
+        client(&sm, [1; 8], b"x".to_vec()),
+        client(&sm, [1; 8], b"y".to_vec()),
+    );
+    for i in 0..10 {
+        sm.open(i, gone, vec![i as u8 % 3], key(i as u64), 3, 3, false)
+            .unwrap();
+    }
+    let closed = sm.open(11, gone, b"c".to_vec(), key(99), 3, 3, false);
+    sm.close(&closed.unwrap().stateid, 12).unwrap();
+    let held = {
+        let mut names = sm.names.lock().unwrap();
+        StateManager::take_out(&mut names, &mut sm.bucket(gone), gone)
+    };
+    assert_eq!(sm.opens_of(&key(1).volume).len(), 0);
+    let open = |ino| sm.open(1, next, b"o".to_vec(), key(ino), 3, 3, false);
+    sm.check_share(next, b"o", key(3), 3, 3).unwrap();
+    let a = open(4).unwrap().stateid;
+    sm.sweep(gone, held);
+    agrees_with_itself(&sm);
+    assert_eq!(modes(&sm, key(4)), [(next, 3, 3)]);
+    sm.close(&a, 2).unwrap();
+    assert!(!sm.has_opens(&key(4).volume));
+}
+
+/// A client whose lease is over keeps its open until somebody wants the file.
+#[test]
+fn an_expired_client_gives_way() {
+    let sm = StateManager::new();
+    let (old, new) = (
+        client(&sm, [1; 8], b"x".to_vec()),
+        client(&sm, [1; 8], b"y".to_vec()),
+    );
+    for owner in [b"o1", b"o2"] {
+        sm.open(1, old, owner.to_vec(), key(1), 1, 2, false)
+            .unwrap();
+    }
+    let denied = Err(NfsError::Status(NFS4ERR_DENIED));
+    assert_eq!(sm.check_share(new, b"o", key(1), 2, 0), denied);
+    expire(&sm, old);
+    assert_eq!(sm.check_share(new, b"o", key(1), 2, 0), Ok(()));
+    sm.open(1, new, b"o".to_vec(), key(1), 2, 0, false).unwrap();
+    assert!(!sm.client_has_state(old));
+    agrees_with_itself(&sm);
+}
+
+/// Nothing is kept for a volume without opens, and the opens of one are found
+/// by its ID.
+#[test]
+fn opens_are_found_by_volume() {
+    let sm = StateManager::new();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let file = |volume: u8, ino| FileKey {
+        volume: [volume; 16],
+        ino,
+    };
+    let mut ids = Vec::new();
+    for volume in 0..200u8 {
+        for ino in [0, 5, u64::MAX] {
+            let f = file(volume, ino);
+            let n = ids.len() as u32 + 1;
+            let o = sm.open(n, cid, b"o".to_vec(), f, 3, 0, false).unwrap();
+            ids.push(o.stateid);
+        }
+    }
+    for volume in 0..200u8 {
+        let opens = sm.opens_of(&[volume; 16]);
+        let inos: Vec<u64> = opens.iter().map(|o| o.file.ino).collect();
+        assert_eq!(inos, [0, 5, u64::MAX]);
+        assert!(opens.iter().all(|o| o.file.volume == [volume; 16]));
+    }
+    assert!(!sm.has_opens(&[200; 16]) && sm.opens_of(&[200; 16]).is_empty());
+    for (i, id) in ids.iter().enumerate() {
+        assert!(sm.has_opens(&[(i / 3) as u8; 16]));
+        sm.close(id, 601 + i as u32).unwrap();
+        assert_eq!(sm.has_opens(&[(i / 3) as u8; 16]), i % 3 < 2);
+    }
+    // Only the last CLOSE can come again.
+    assert_eq!(sm.opens.count(), (0, 1));
+    agrees_with_itself(&sm);
+}
+
+/// Of the owners without an open, a client keeps the newest ones, so that the
+/// server knows a repetition of their last CLOSE.
+#[test]
+fn few_idle_owners_are_kept() {
+    let sm = StateManager::new();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let owners = 0..500u32;
+    let close = |id: &StateId| sm.close(id, 2);
+    let ids: Vec<StateId> = owners
+        .map(|i| {
+            let owner = i.to_be_bytes().to_vec();
+            let o = sm.open(1, cid, owner, key(1), 3, 0, false).unwrap();
+            close(&o.stateid).unwrap();
+            o.stateid
+        })
+        .collect();
+    agrees_with_itself(&sm);
+    assert_eq!(sm.opens.count(), (0, 128));
+    for (i, id) in ids.iter().enumerate() {
+        let want = match i < 500 - 128 {
+            true => Err(NfsError::Status(NFS4ERR_EXPIRED)),
+            false => Ok(()),
+        };
+        assert_eq!(close(id), want, "{i}");
+    }
+    expire(&sm, cid);
+    sm.reap_expired();
+    assert_eq!(sm.opens.count(), (0, 0));
+}
+
+/// The numbers of an owner and of a state ID go on after the largest.
+#[test]
+fn sequence_numbers_wrap() {
+    let sm = StateManager::new();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let open = |n| sm.open(n, cid, b"o".to_vec(), key(1), 3, 0, false);
+    let id = open(u32::MAX - 1).unwrap().stateid;
+    let bad = Err(NfsError::Status(NFS4ERR_BAD_SEQID));
+    assert_eq!(sm.close(&id, u32::MAX - 2), bad);
+    let id = sm.open_downgrade(&id, u32::MAX, 1, 0).unwrap();
+    assert_eq!(sm.close(&id, u32::MAX), bad);
+    assert_eq!(sm.close(&id, u32::MAX - 1), bad);
+    sm.close(&id, 0).unwrap();
+    sm.close(&id, 0).unwrap();
+
+    let other = open(1).unwrap().stateid.other;
+    let set = |seqid| {
+        sm.apply_downgrade(&StateId { seqid, other }, 3, 0, 1);
+        StateId { seqid, other }
+    };
+    let last = set(u32::MAX);
+    let first = open(2).unwrap().stateid;
+    // 0 is that of a new open, which may be taken back.
+    assert_eq!(first, StateId { seqid: 1, other });
+    let old = Err(NfsError::Status(NFS4ERR_OLD_STATEID));
+    assert_eq!(sm.close(&last, 3), old);
+    sm.close(&first, 3).unwrap();
+}
+
+/// A planned move: what an owner has open, its number and a step that the
+/// client may repeat are known at the next node.
+#[test]
+fn a_moved_owner_goes_on() {
+    let a = StateManager::new();
+    let cid = client(&a, [1; 8], b"x".to_vec());
+    let open = |n, ino| a.open(n, cid, b"o".to_vec(), key(ino), 3, 0, false);
+    let (x, y, z) = (
+        open(7, 1).unwrap(),
+        open(8, 2).unwrap(),
+        open(9, 3).unwrap(),
+    );
+    let down = a.open_downgrade(&x.stateid, 10, 1, 0).unwrap();
+
+    let b = StateManager::new();
+    b.import_records(&a.export_records());
+    agrees_with_itself(&b);
+    assert_eq!(b.open_downgrade(&x.stateid, 10, 1, 0).unwrap(), down);
+    let bad = Err(NfsError::Status(NFS4ERR_BAD_SEQID));
+    for id in [&down, &y.stateid, &z.stateid] {
+        assert_eq!(b.close(id, 10), bad);
+    }
+    // Once more, with what was done here.
+    b.close(&down, 11).unwrap();
+    let c = StateManager::new();
+    c.import_records(&b.export_records());
+    c.close(&y.stateid, 12).unwrap();
+    c.close(&y.stateid, 12).unwrap();
+    c.close(&z.stateid, 13).unwrap();
+    assert!(!c.client_has_state(cid));
+    agrees_with_itself(&c);
+}
+
+/// Random steps of a few owners against a plain table; the log and a move give
+/// the same at each step.
+#[test]
+fn opens_follow_their_owners() {
+    #[derive(Clone, Debug)]
+    struct Model {
+        owner: usize,
+        ino: u64,
+        id: StateId,
+        access: u32,
+        deny: u32,
+    }
+    let mut seed = 7u64;
+    let mut rand = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for _ in 0..200 {
+        let mut sm = StateManager::new();
+        sm.keep_log();
+        let clients = [1u8, 2].map(|n| client(&sm, [n; 8], vec![n]));
+        // Two owners of each client, with their numbers.
+        let mut numbers = [100u32; 4];
+        let mut opens: Vec<Model> = Vec::new();
+        // The last step, if it can be repeated: owner, number, request, answer.
+        let mut last: [Option<(u32, StateId, Option<(u32, StateId)>)>; 4] = Default::default();
+        for _ in 0..80 {
+            let owner = rand(4) as usize;
+            let (cid, name) = (clients[owner / 2], vec![owner as u8 % 2]);
+            // Failed steps, which the server does not see, leave gaps.
+            let n = numbers[owner] + 1 + rand(3) as u32 / 2;
+            let own: Vec<usize> = (0..opens.len())
+                .filter(|i| opens[*i].owner == owner)
+                .collect();
+            let one = |r: u64| own.get(r as usize % own.len().max(1)).copied();
+            match rand(10) {
+                0..=3 => {
+                    let ino = rand(3);
+                    let (access, deny) = (1 + rand(3) as u32, rand(8).saturating_sub(4) as u32);
+                    let conflict = opens.iter().any(|o| {
+                        let same = o.ino == ino && o.owner != owner;
+                        same && (o.access & deny != 0 || o.deny & access != 0)
+                    });
+                    let check = sm.check_share(cid, &name, key(ino), access, deny);
+                    assert_eq!(check.is_err(), conflict);
+                    let got = sm.open(n, cid, name, key(ino), access, deny, false);
+                    assert_eq!(got.is_err(), conflict);
+                    let Ok(got) = got else { continue };
+                    (numbers[owner], last[owner]) = (n, None);
+                    let same = |o: &&mut Model| o.owner == owner && o.ino == ino;
+                    if let Some(o) = opens.iter_mut().find(same) {
+                        assert_eq!(got.stateid.other, o.id.other);
+                        assert_eq!(got.stateid.seqid, o.id.seqid + 1);
+                        (o.access, o.deny) = (o.access | access, o.deny | deny);
+                        o.id = got.stateid;
+                    } else {
+                        opens.push(Model {
+                            owner,
+                            ino,
+                            id: got.stateid,
+                            access,
+                            deny,
+                        });
+                    }
+                }
+                4 | 5 => {
+                    let Some(i) = one(rand(9)) else { continue };
+                    let o = opens.remove(i);
+                    sm.close(&o.id, n).unwrap();
+                    (numbers[owner], last[owner]) = (n, Some((n, o.id, None)));
+                }
+                6 => {
+                    let Some(i) = one(rand(9)) else { continue };
+                    let o = &mut opens[i];
+                    let access = if o.access == 3 { 2 } else { o.access };
+                    let asked = o.id.clone();
+                    o.id = sm.open_downgrade(&asked, n, access, 0).unwrap();
+                    (o.access, o.deny) = (access, 0);
+                    let answer = (access, o.id.clone());
+                    (numbers[owner], last[owner]) = (n, Some((n, asked, Some(answer))));
+                }
+                7 => {
+                    let Some(i) = one(rand(9)) else { continue };
+                    // Only one that no client knows is ever taken back.
+                    assert!(!sm.forget_open(&StateId {
+                        seqid: 77,
+                        ..opens[i].id.clone()
+                    }));
+                    let o = opens.remove(i);
+                    assert!(sm.forget_open(&o.id));
+                    if last[owner]
+                        .as_ref()
+                        .is_some_and(|l| l.1.other == o.id.other)
+                    {
+                        last[owner] = None;
+                    }
+                }
+                8 => {
+                    let logged = replayed(&sm);
+                    let moved = StateManager::new();
+                    moved.import_records(&sm.export_records());
+                    for next in [&logged, &moved] {
+                        agrees_with_itself(next);
+                        assert_eq!(next.opens_of(&key(1).volume).len(), opens.len());
+                        for o in &opens {
+                            let r = next.find_open(&o.id).expect("lost");
+                            assert_eq!((r.share_access, r.share_deny), (o.access, o.deny));
+                            assert_eq!(r.seqid, numbers[o.owner]);
+                        }
+                    }
+                    if rand(2) == 0 {
+                        // Goes on there, with a log that begins with what came.
+                        // A repeated CLOSE is known from the log only.
+                        let all = sm.export_records();
+                        sm = StateManager::new();
+                        sm.keep_log();
+                        for r in all {
+                            sm.apply_record(&r);
+                            let _ = sm.log_append(r);
+                        }
+                        for l in &mut last {
+                            l.take_if(|l| l.2.is_none());
+                        }
+                    }
+                }
+                _ => {
+                    // The last step again, and a number that is used.
+                    if let Some((n, asked, answer)) = &last[owner] {
+                        match answer {
+                            None => sm.close(asked, *n).unwrap(),
+                            Some((access, id)) => {
+                                let again = sm.open_downgrade(asked, *n, *access, 0);
+                                assert_eq!(again.as_ref(), Ok(id));
+                            }
+                        }
+                    }
+                    if let Some(i) = one(rand(9)) {
+                        let n = numbers[owner] - rand(3) as u32;
+                        let bad = Err(NfsError::Status(NFS4ERR_BAD_SEQID));
+                        assert_eq!(sm.close(&opens[i].id, n), bad);
+                    }
+                }
+            }
+            agrees_with_itself(&sm);
+            assert_eq!(sm.opens_of(&key(1).volume).len(), opens.len());
+        }
+    }
+}
+
+/// A client is removed and comes back with the same IDs, by a log or a move,
+/// before its old opens are out of the tables.
+#[test]
+fn a_client_comes_back_while_its_opens_are_removed() {
+    let sm = StateManager::new();
+    let cid = client(&sm, [1; 8], b"x".to_vec());
+    let open = |n, owner: &[u8], ino| {
+        let o = sm.open(n, cid, owner.to_vec(), key(ino), 3, 0, false);
+        o.unwrap().stateid
+    };
+    let (a, b) = (open(1, b"a", 1), open(1, b"b", 2));
+    let all = sm.export_records();
+    let lost = open(2, b"b", 3);
+    let held = {
+        let mut names = sm.names.lock().unwrap();
+        StateManager::take_out(&mut names, &mut sm.bucket(cid), cid)
+    };
+    // In another order, so that the owners get other numbers.
+    sm.import_records(&all[..1]);
+    assert!(!sm.client_has_state(cid));
+    for id in [&a, &b, &lost] {
+        assert!(sm.find_open(id).is_none());
+        assert_eq!(sm.close(id, 9), Err(NfsError::Status(NFS4ERR_EXPIRED)));
+    }
+    all[1..].iter().rev().for_each(|r| sm.apply_record(r));
+    let new = open(3, b"b", 3);
+    assert_ne!(new.other, lost.other);
+    sm.sweep(cid, held);
+    agrees_with_itself(&sm);
+    assert!(sm.find_open(&lost).is_none());
+    for (n, id) in [(2, &a), (4, &b), (5, &new)] {
+        sm.close(id, n).unwrap();
+    }
+    agrees_with_itself(&sm);
 }
