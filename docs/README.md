@@ -40,6 +40,7 @@ are described in [e2e](../e2e/README.md).
 | [plan.md](plan.md) | **The plan**: milestones M0 to M7, all waves with their state, owner decisions, scale targets, unplanned work, risks |
 | [plan-items.md](plan-items.md) | Notes for whoever implements an item of the plan |
 | [volume-scale-design.md](volume-scale-design.md) | Accepted design for millions of volumes, with snapshots and branches in under a second: the reasons, and what each step has to prove |
+| [local-log-design.md](local-log-design.md) | Accepted design for fast replies: fsync returns once the change is in a log on the server's disk. What survives which failure, and why |
 
 ## What came before
 

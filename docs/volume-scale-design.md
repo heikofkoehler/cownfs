@@ -2,7 +2,8 @@
 
 Date: 2026-12-30. Status: accepted by the owner on the same day (decisions 9 to 15
 of the [plan](plan.md#owner-decisions)). Changed on 2027-01-01 for hundreds of
-thousands of volumes per node and for home nodes (decisions 17 and 18). Of the steps in
+thousands of volumes per node and for home nodes (decisions 17 and 18), and for replies
+from a log on the node's disk (decision 20, [local log design](local-log-design.md)). Of the steps in
 [section 9](#9-what-each-step-proves), V1.1, V1.2, V1.3 and V1.5 are merged.
 Everything else is planned: closed volumes, snapshots in cluster mode, branches and
 namespace volumes do not exist yet.
@@ -233,7 +234,8 @@ in-memory store. The targets, and today's values, are in the
   and 4.21 remove them.
 - **A stop must not touch each volume.** The session that says `stopped` frees them
   all with one PUT. A "released" manifest is only for a volume that closes while its
-  node goes on.
+  node goes on. With the local log a stop also commits the volumes that changed in the
+  last minute.
 - **A crash concerns many.** Opening a volume elsewhere takes about 9 requests, so
   2 million for all. Only volumes that are asked for are opened, a node limits how
   many it opens at once, and those with a waiting client come first. One watcher per
@@ -731,7 +733,8 @@ the design, not measured. A month has 30 days.
 | One volume under constant writing | 10 commits/s with 2 PUT each | about $260 a month |
 
 The last row holds while no client waits for a commit. Since item 3.24 synced writes can
-cause more of them ([V2.7](plan-items.md#v27-commit-interval-per-volume-s)).
+cause more of them ([V2.7](plan-items.md#v27-commit-interval-per-volume-s)). At level `local`
+(decision 20, planned) a client that waits is answered from the log and causes none.
 
 The first two rows are what grows as nodes × volumes: each node reads the head
 and the heartbeat of each volume twice per round (section 4).
@@ -802,7 +805,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 | V2.6 Due markers and cleaning of closed volumes | Garbage of a closed volume is gone after its due day. A volume without garbage gets no request in 30 simulated days. A crash in between leaves the marker |
 | V2.7 Commit interval per volume | A constant writer without COMMIT makes at most 2 PUT/s; a waiting client is not delayed by the interval |
 | V2.8 Free the memory of a volume at rest | After 10,000 volumes were used, memory is back within 20% of what it was before. A client with an open file and a lock continues without an error |
-| V2.9 Durability level per volume | At level `checkpoint` a kill at any point leaves a state the volume had within the limit, every answered snapshot is complete, and no handle of a lost file leads to another one. The default level passes the tests of 3.27 unchanged |
+| V2.9 Level per volume, `local` or `s3` | Two volumes of different levels on one node each keep the promise in the [local log design](local-log-design.md#1-the-promise) through kills, restarts and takeovers. After a volume was set to `s3`, nothing confirmed is lost |
 
 ### Phase 3. Snapshots
 

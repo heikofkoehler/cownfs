@@ -74,7 +74,20 @@ before it runs on.
 
 ## Durability
 
-A volume confirms a change only once it is stored. For one client that unpacks a
-project file after file this is slow: 6 files per second at 20 ms per request to the
-store (measured for item 3.27, in wave 9). Item V2.9 plans a level per volume for data
-that can be made again from the last checkpoint. Full durability stays the default.
+**Planned (items 3.33 to 3.39).** By default fsync returns when the change is in a log on
+the disk of the server. About a second later it is in the bucket. So:
+
+- A server that crashes and starts again on its disk loses nothing.
+- If another node takes over, a busy workspace goes back to where it was a second or two
+  before. Files of those seconds are gone, although fsync had succeeded. Return to the
+  last checkpoint, or start the sandbox again: a process that runs on does not learn that
+  its files are older.
+- **A checkpoint is in the bucket when the call returns**, and so is a fork. Neither is ever
+  lost with a node.
+
+A workspace that cannot accept that is set to the level `s3`. Then nothing confirmed is
+lost, and one client that unpacks a project writes about 6 files per second at 20 ms per
+request to the store (measured for item 3.27, in wave 9). At the default level the goal is
+40,000 files in under 5 minutes. What each level promises is in the
+[local log design](local-log-design.md#1-the-promise). Until the log is built, fsync waits
+for the store, and from item 3.27 on so do changes of names and attributes.
