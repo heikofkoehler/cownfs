@@ -238,7 +238,8 @@ and no thread, and a request takes as long as with one volume. Fencing one leave
 the others serving; a crash takeover of one never returns GRACE on another. With a
 limit of 1,000 open volumes a node serves a file from each of 10,000 closed ones,
 and once they have closed again it makes no request for them. A host with thousands
-of volumes uses its home nodes only.
+of volumes uses only its home nodes and the node it mounted
+through.
 
 ### M5. Snapshots and branches, format measured and frozen, then the trial
 

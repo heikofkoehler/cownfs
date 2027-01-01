@@ -35,7 +35,7 @@ get from here to there.
 | Volumes per node | One, always open, checked every 2 s | Hundreds of thousands open at the same time (decision 17), most of them at rest. A volume nobody uses closes, and is then only objects in the bucket |
 | Ownership check | Per volume | Per node: one heartbeat, written with compare-and-swap, covers all open volumes |
 | Namespace | One flat text object read by every node | The namespace is made of ChurnFS volumes. A junction is a directory entry, at any depth |
-| Placement | A controller assigns every volume, one log for all | A volume is opened by the node that is asked for it. The controller watches nodes, not volumes |
+| Placement | A controller assigns every volume, one log for all | A volume opens on one of a few home nodes of the host that asks for it. The controller watches nodes, not volumes |
 | Snapshots | Refused in cluster mode; cost grows with the volume | One commit, whatever the size; managed per volume through the cluster |
 | Branches | None; a split copies the data | A new volume that starts from a snapshot and shares its segments. Only the volume that wrote a segment may delete it |
 | Idle cost | Grew with nodes × volumes; now fixed per node, plus 2 requests per open volume | Fixed per node, zero per closed volume |
@@ -376,7 +376,7 @@ volume it has to place. It still places one volume per node.
 |---|---|---|
 | A. Split the assignment log by hash; one controller per shard | One entry per volume, also for closed ones | Large state for volumes nobody uses |
 | B. Compute the node from the uuid (consistent hashing) | None | A node joining or leaving moves many volumes; ignores load; still needs exceptions |
-| **C. The node that is asked opens the volume** | None per volume | Fits closed volumes; load follows the clients; needs a rule for full nodes |
+| **C. The node that is asked opens the volume, or has a home node of the host open it** | None per volume | Fits closed volumes; load follows the clients; needs a rule for full nodes |
 
 **Recommended: C.**
 
@@ -394,7 +394,8 @@ Two nodes may try to open the same volume. The conditional create of the takeove
 manifest picks one, as today; the other refers its client to the winner.
 
 A request with a filehandle of a free volume comes from a client that has it mounted
-here. This node then opens it, home node or not, unless it is full.
+here. This node then opens it, home node or not, unless it is full or
+draining.
 
 **Home nodes.** Any node can serve any volume, but a host that runs the NFS client
 and uses thousands of volumes should not need a connection to every node
