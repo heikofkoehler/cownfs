@@ -20,7 +20,7 @@ use crate::health::{is_outage, PatientDevice, StoreHealth};
 use crate::store::{self, BlockArena, BlockCodec, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 pub use crate::txg::TxgCoord;
-use crate::volume::{now_nanos, INODE_STEP, SNAP_STEP};
+use crate::volume::{now_nanos, RootState, INODE_STEP, SNAP_STEP};
 use crate::wanted;
 use crate::BLOCK_SIZE;
 
@@ -611,6 +611,25 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// The tree of an object volume with root `r`. `apart`: no snapshot has nodes
+/// of it, see [`BlockArena::apart_from_snapshots`].
+fn volume_tree<K, V, const T: usize>(
+    shared: &Arc<Mutex<Shared>>,
+    r: &RootState,
+    apart: bool,
+) -> BTree<K, V, BlockArena<K, V>, T>
+where
+    K: BlockCodec + Ord + Clone,
+    V: BlockCodec + Clone,
+{
+    let mut arena = BlockArena::new(Arc::clone(shared), T);
+    if apart {
+        arena = arena.apart_from_snapshots();
+    }
+    let (idx, gen) = (r.block, r.gen);
+    BTree::open(Arc::new(arena), NodeId { idx, gen }, r.len as usize).counted(r.live_nodes)
 }
 
 // ---------------------------------------------------------------------------
@@ -1258,10 +1277,9 @@ impl Fs {
         Ok(fs)
     }
 
-    /// Open the four trees at the roots recorded in `sb`, seeding each
-    /// arena's live-node count (and rebuilding refcounts when snapshots
-    /// share nodes). Shared by image and object-volume opens. For a volume
-    /// the counts in `sb` are those of the live trees alone.
+    /// Open the four trees of an image at the roots recorded in `sb`, seeding
+    /// each arena's live-node count (and rebuilding refcounts when snapshots
+    /// share nodes).
     fn open_trees(
         shared: &Arc<Mutex<Shared>>,
         sb: &Superblock,
@@ -1274,7 +1292,7 @@ impl Fs {
         let ea: Arc<BlockArena<ExtentKey, Extent>> =
             Arc::new(BlockArena::new(Arc::clone(&shared), T_EXTENT));
         let sa: Arc<BlockArena<u64, SnapRecord>> =
-            Arc::new(BlockArena::new(Arc::clone(&shared), T_SNAP).apart_from_snapshots());
+            Arc::new(BlockArena::new(Arc::clone(&shared), T_SNAP));
 
         let inodes = InodeTree::open(
             Arc::clone(&ia),
@@ -1312,9 +1330,8 @@ impl Fs {
         // nodes go stale once a node is shared with a snapshot (committed
         // blocks are never rewritten), so with any snapshot present the
         // refcounts are rebuilt from the graph: otherwise a later CoW frees
-        // nodes a snapshot still references. A volume does not count them.
-        let volume = shared.lock().unwrap().space.bump().is_some();
-        let snap_records = if sb.snap_len > 0 && !volume {
+        // nodes a snapshot still references.
+        let snap_records = if sb.snap_len > 0 {
             snapshots::snap_records(&snaps)?
         } else {
             Vec::new()
@@ -1500,48 +1517,22 @@ impl Fs {
         let mut sb = Superblock::blank(totals.logical_size, 0, 0);
         sb.uuid = meta.uuid;
         sb.generation = meta.generation;
-        let r = root(tree::INODES)?;
-        (
-            sb.inode_root,
-            sb.inode_root_gen,
-            sb.inode_len,
-            sb.live_inodes,
-        ) = (r.block, r.gen, r.len, r.live_nodes);
-        let r = root(tree::DIRS)?;
-        (sb.dir_root, sb.dir_root_gen, sb.dir_len, sb.live_dirs) =
-            (r.block, r.gen, r.len, r.live_nodes);
-        let r = root(tree::EXTENTS)?;
-        (
-            sb.extent_root,
-            sb.extent_root_gen,
-            sb.extent_len,
-            sb.live_extents,
-        ) = (r.block, r.gen, r.len, r.live_nodes);
-        let r = root(tree::SNAPS)?;
-        (sb.snap_root, sb.snap_root_gen, sb.snap_len, sb.live_snaps) =
-            (r.block, r.gen, r.len, r.live_nodes);
         sb.next_inode = meta.next_inode;
         sb.next_snap = meta.next_snap;
-        sb.free_blocks = totals.free_count();
-        sb.has_live_counts = true;
-        let (i, d, e, s) = Self::open_trees(&shared, &sb)?;
+        // No node is read here, whatever the volume has.
         let trees = (
-            i.counted(sb.live_inodes),
-            d.counted(sb.live_dirs),
-            e.counted(sb.live_extents),
-            s.counted(sb.live_snaps),
+            volume_tree(&shared, root(tree::INODES)?, false),
+            volume_tree(&shared, root(tree::DIRS)?, false),
+            volume_tree(&shared, root(tree::EXTENTS)?, false),
+            volume_tree(&shared, root(tree::SNAPS)?, true),
         );
-        let dead = meta.root(tree::DEAD).map(|r| {
-            let arena = BlockArena::new(Arc::clone(&shared), dead_lists::T_DEAD);
-            let (idx, gen) = (r.block, r.gen);
-            arena.set_live(r.live_nodes as usize);
-            let arena = Arc::new(arena.apart_from_snapshots());
-            DeadTree::open(arena, NodeId { idx, gen }, r.len as usize).counted(r.live_nodes)
-        });
+        let dead = meta.root(tree::DEAD).map(|r| volume_tree(&shared, r, true));
         let mut fs = Fs::assemble(shared, dev, sb, trees, meta.next_inode, meta.next_snap);
         fs.dead = Mutex::new(dead);
-        fs.closing = fs.open_work(sink.is_some())?;
-        fs.set_newest(fs.newest_snapshot()?);
+        if meta.snaps.work {
+            fs.closing = fs.open_work(sink.is_some())?;
+        }
+        fs.set_newest(fs.stored_newest(&meta.snaps)?);
         fs.read_only = sink.is_none();
         fs.volume = sink;
         fs.patient = Some(patient);
@@ -2239,10 +2230,10 @@ mod tests {
         remove_image(&path);
     }
 
-    /// Block numbers of a volume are never reused, so remembering their
-    /// generations would only grow for the life of the server.
+    /// Block numbers of a volume are never reused, so its nodes are all of
+    /// generation 1.
     #[test]
-    fn a_volume_keeps_no_block_generations() {
+    fn a_volume_needs_no_block_generations() {
         let mut fs = test_volume(1 << 30);
         let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
         for i in 0..400 {
@@ -2250,7 +2241,6 @@ mod tests {
             fs.commit().unwrap();
         }
         assert!(fs.volume_space().unwrap().next_block() > 100_000);
-        assert_eq!(fs.shared.lock().unwrap().last_gen.len(), 0);
         assert_eq!(fs.roots().extent.gen, 1);
         fs.check().unwrap();
     }

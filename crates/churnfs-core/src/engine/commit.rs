@@ -14,8 +14,8 @@ use crate::store::{BlockArena, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 use crate::txg::TxgCoord;
 use crate::volume::{
-    tree, RootState, SinkError, VolumeCommit, VolumeMeta, VolumeSink, CHANGE_STEP, INODE_STEP,
-    SNAP_STEP,
+    tree, RootState, SinkError, SnapHead, VolumeCommit, VolumeMeta, VolumeSink, CHANGE_STEP,
+    INODE_STEP, SNAP_STEP,
 };
 use crate::wanted::Wanted;
 use crate::BLOCK_SIZE;
@@ -203,6 +203,8 @@ impl Fs {
         let mut quota_usage: Vec<(u32, u64)> =
             self.quota_usage.iter().map(|(&u, &b)| (u, b)).collect();
         quota_usage.sort_unstable();
+        // What decided until now, and what the trees in `roots` say.
+        let newest = self.shared.lock().unwrap().newest;
         Ok(VolumeCommit {
             meta: VolumeMeta {
                 generation,
@@ -214,6 +216,11 @@ impl Fs {
                 ts_high_water_secs: self.timestamp_high_water(),
                 change_counter: self.change_counter(),
                 quota_usage,
+                snaps: SnapHead {
+                    newest: newest.id,
+                    boundary: newest.boundary,
+                    work: !self.closing.is_empty(),
+                },
             },
             totals,
             delta,
@@ -846,19 +853,17 @@ impl Fs {
         if self.numbers_out {
             new_sb.compat |= superblock::COMPAT_NUMBERS_OUT;
         }
-        // S3: persist per-arena live counts so open() skips the O(tree)
-        // reachability walk.
-        new_sb.live_inodes = self.inodes.store_handle().live() as u64;
-        new_sb.live_dirs = self.dirs.store_handle().live() as u64;
-        new_sb.live_extents = self.extents.store_handle().live() as u64;
-        new_sb.live_snaps = self.snaps.store_handle().live() as u64;
-        new_sb.has_live_counts = true;
         let mut quota_usage = std::collections::HashMap::new();
         let volume_commit = if self.volume.is_some() {
-            let c = self.stage_volume(new_sb.generation)?;
-            new_sb.free_blocks = c.totals.free_count();
-            Some(c)
+            Some(self.stage_volume(new_sb.generation)?)
         } else {
+            // S3: persist per-arena live counts so open() skips the O(tree)
+            // reachability walk.
+            new_sb.live_inodes = self.inodes.store_handle().live() as u64;
+            new_sb.live_dirs = self.dirs.store_handle().live() as u64;
+            new_sb.live_extents = self.extents.store_handle().live() as u64;
+            new_sb.live_snaps = self.snaps.store_handle().live() as u64;
+            new_sb.has_live_counts = true;
             // #6: the exact free count of the written area. Unlike the
             // in-memory counter it accounts for deferred-free bits cleared
             // there when the queue did not fit in the padding.

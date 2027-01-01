@@ -831,11 +831,17 @@ As built: how it works and why it is right is in [architecture.md](architecture.
 
 ### 5.3 Snapshots (3 of 3): same rule for tree nodes; constant-time open (M)
 
+*Merged.*
+
 Failover with a snapshot walks the whole volume today.
 
 core/{store,btree}.rs, core/engine/mod.rs. No reference counts on object volumes. A node is changed in place only if it is new in the open transaction and above the newest boundary. Test: open needs a constant number of GETs. Is V3.3. Opening on demand (V2.2) needs it.
 
-From 5.2: dead lists need the rule for tree nodes too, so an object volume already has no counts and no walk at open. Left for this item: remove what the counts leave behind in `Shared` and `BlockArena` for volumes, and the test that an open needs the same number of GETs with 0 and 100 snapshots, at 1 and 100 GiB.
+As built: dead lists needed the rule for tree nodes too, so 5.2 took the counts and the walk away. What was left were two or three GETs for the newest snapshot and the rows of work; both answers are in the manifest now ([section 18](storage-layout.md#the-manifest)). Notes for what comes next:
+
+- `stage_volume` stores `Shared::newest` and whether `Fs::closing` is empty. Whoever changes the newest snapshot (V3.6) calls `set_newest` in the same change, and whoever adds another kind of work (5.11, V3.6) must count it in `SnapHead::work`, or no open looks for its rows.
+- `BlockArena::counts` is None in a volume. `BlockArena::live` is for images only; `BTree::nodes` is for both.
+- Test: object/tests/open_cost.rs, with 1 and 100 MiB in each pull request and 1 and 100 GiB by hand.
 
 ### 5.4 Packed segments (1 of 2): read path and small commits (M)
 

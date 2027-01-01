@@ -440,13 +440,15 @@ number (2), a length (4) and its content.
 | 15 | more roots | trees beyond the first four: version of the section (2) = 1, count (4), then for each, ascending by number, the number of the tree (2) and its root as in section 3: block (8), generation (4), entries (8), nodes (8) | read-only |
 | 16 | segment table | its root pages, and the changes that are in no page yet | does not open |
 | 17 | freed blocks | version of the section (2) = 1, then two lists of ranges: freed by this commit, and by earlier ones. Each list: the number of ranges, then for each the gap to the end of the range before (of the first, its start) and its length | read-only |
+| 18 | snapshots | what an open must know of them: version of the section (2) = 1, number of the newest one that is not being deleted (8), its boundary (8), 1 if the tree of the [dead lists](#dead-lists) has rows of work, else 0 (1). Number and boundary are 0 if there is none | read-only |
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
 Sections 9, 10 and 15 are left out while they are empty. Numbers 4, 5, 6, 8 and 11
 to 13 were lists per segment of earlier builds, and 7 had the freed blocks one by
 one. They are not used again. A manifest with one of them, or without section 16, is
-refused: there is no conversion. The version is 2. Version 1 had neither packs nor
+refused: there is no conversion. So is one without section 18, which a test build from
+before it made. The version is 2. Version 1 had neither packs nor
 [companion records](#companion-records) of snapshots, and is refused too.
 
 The numbers in section 17 have 7 bits per byte, the lowest first, and the highest bit
@@ -544,10 +546,10 @@ Example, in a new volume (sizes measured with the store used in the tests):
 
 | Action | Segment object | Manifest object |
 |---|---|---|
-| `churnfs-mkfs` | 4 blocks (the four trees), 16,416 bytes | generation 1, 344 bytes |
-| a server opens the volume | none | generation 2 with its name, 386 bytes |
-| create a file, write one byte, commit | 4 blocks (data, inode, directory, extent), 16,416 bytes | generation 3, 415 bytes |
-| write that byte again, commit | 3 blocks (data, inode, extent), 12,320 bytes | generation 4, 425 bytes |
+| `churnfs-mkfs` | 4 blocks (the four trees), 16,416 bytes | generation 1, 369 bytes |
+| a server opens the volume | none | generation 2 with its name, 411 bytes |
+| create a file, write one byte, commit | 4 blocks (data, inode, directory, extent), 16,416 bytes | generation 3, 440 bytes |
+| write that byte again, commit | 3 blocks (data, inode, extent), 12,320 bytes | generation 4, 450 bytes |
 
 In a larger volume the trees are deeper: a changed entry then costs one block for
 each level of its tree.

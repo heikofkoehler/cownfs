@@ -98,6 +98,7 @@ pub fn state_from_manifest(m: &Manifest) -> io::Result<VolumeState> {
             ts_high_water_secs: m.ts_high_water_ns.div_ceil(NS_PER_SEC),
             change_counter: m.change_counter,
             quota_usage: m.quota_usage.clone(),
+            snaps: m.snaps,
         },
         space: BumpSpace::restore(
             m.segment_blocks as u64,
@@ -229,6 +230,7 @@ pub fn manifest_from_state(
     m.successor = None;
     m.next_inode = meta.next_inode;
     m.next_snap = meta.next_snap;
+    m.snaps = meta.snaps;
     m.next_block = c.totals.next_block;
     m.deferred_free = meta.deferred_free.clone();
     m.ts_high_water_ns = base

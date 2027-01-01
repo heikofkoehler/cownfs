@@ -114,6 +114,18 @@ pub const TREES: &[TreeId] = &[
     tree::DEAD,
 ];
 
+/// What an open must know of the snapshots without reading their trees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SnapHead {
+    /// The newest snapshot that is not being deleted, and its boundary: what
+    /// decides whether a block that leaves the live trees is free. 0 and 0 if
+    /// there is none.
+    pub newest: u64,
+    pub boundary: u64,
+    /// The tree of the dead lists has rows of unfinished work.
+    pub work: bool,
+}
+
 /// What the engine persists of an object volume, apart from the space map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeMeta {
@@ -137,6 +149,7 @@ pub struct VolumeMeta {
     /// [`CHANGE_STEP`] more before its next commit is in the log.
     pub change_counter: u64,
     pub quota_usage: Vec<(u32, u64)>,
+    pub snaps: SnapHead,
 }
 
 impl VolumeMeta {
