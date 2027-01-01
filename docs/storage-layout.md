@@ -393,7 +393,8 @@ zeros.
 
 A commit does not write a page for each change. Section 16 has up to about 4,096
 changes that wait (32,768 while a deletion frees a lot), and a commit moves them
-to pages when there are more, or when the last time is 30 seconds ago. The exact
+to pages when there are more, or when the last time is 30 seconds ago
+(`--gc-delay-secs` [changes this too](garbage-collection.md#7-object-volumes)). The exact
 encoding, the rules and measured sizes are in the module text of
 [segtable.rs](../crates/churnfs-object/src/segtable.rs).
 

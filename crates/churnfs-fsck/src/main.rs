@@ -1,10 +1,12 @@
 //! churnfs-fsck: validate superblock slots, walk all four trees
 //! (checksums, key order, link resolvability), and reconcile every
-//! reachable block against the active bitmap area (exit 1 on any error).
+//! reachable block against the active bitmap area (exit 1 on any error, 2 on
+//! a wrong argument).
 //!
 //! Given `s3://bucket/[root/]volume`, checks an object volume instead:
 //! the newest manifest (or `--generation N`), its trees, and its table of
-//! live blocks. It takes no ownership and writes nothing.
+//! live blocks. It takes no ownership and writes nothing. Exit 3 means that
+//! the volume changed too fast to be checked.
 //! `--orphans` prints the objects that this manifest does not name.
 //! `--delete-orphans` deletes those that no commit can ever name (see
 //! `churnfs_object::gc::delete_orphans`); the volume may be in use.
@@ -189,6 +191,9 @@ enum Orphans {
 /// GC may delete what the one it reads needs.
 const STARTS_OVER: usize = 3;
 
+/// The exit code if the volume changed during every attempt.
+const OVERTAKEN: i32 = 3;
+
 /// Check an object volume; returns the exit code.
 fn check_volume(uri: &str, generation: Option<u64>, orphans: Orphans, delay: Duration) -> i32 {
     let parsed = match churnfs_object::VolumeUri::parse(uri) {
@@ -205,12 +210,22 @@ fn check_volume(uri: &str, generation: Option<u64>, orphans: Orphans, delay: Dur
             return 1;
         }
     };
+    check_in_bucket(bucket, &parsed, generation, orphans, delay)
+}
+
+fn check_in_bucket(
+    bucket: Arc<dyn churnfs_object::Bucket>,
+    parsed: &churnfs_object::VolumeUri,
+    generation: Option<u64>,
+    orphans: Orphans,
+    delay: Duration,
+) -> i32 {
     let keys = churnfs_object::VolumeKeys::new(&parsed.root, &parsed.volume).expect("parsed");
     let log = churnfs_object::ManifestLog::in_bucket(bucket.clone(), &keys);
     let mut healthy = false;
     for turn in 0..=STARTS_OVER {
         let mut out = Vec::new();
-        let checked = check_generation(&bucket, &parsed, &keys, generation, orphans, &mut out);
+        let checked = check_generation(&bucket, parsed, &keys, generation, orphans, &mut out);
         healthy = checked.is_ok();
         let overtaken = || match checked {
             Ok(()) | Err(None) => false,
@@ -218,11 +233,22 @@ fn check_volume(uri: &str, generation: Option<u64>, orphans: Orphans, delay: Dur
                 .head(gen)
                 .is_ok_and(|h| h.is_some_and(|h| h.generation > gen)),
         };
-        if generation.is_none() && turn < STARTS_OVER && overtaken() {
+        let overtaken = generation.is_none() && overtaken();
+        if overtaken && turn < STARTS_OVER {
             eprintln!("the volume has a newer generation: starting over");
             continue;
         }
         out.iter().for_each(|line| println!("{line}"));
+        if overtaken {
+            println!(
+                "NOT CHECKED: the volume changed during every attempt, so this says nothing \
+                 about damage; try again when it is less busy"
+            );
+            if orphans == Orphans::Delete {
+                println!("NOTHING DELETED");
+            }
+            return OVERTAKEN;
+        }
         break;
     }
     if orphans == Orphans::Delete {
@@ -371,4 +397,76 @@ fn check_log(
     Ok(format!(
         "log: generations={first}..{last} epochs_up_to={epoch} takeovers_retained={takeovers} OK"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::sync::Mutex;
+
+    use churnfs_core::engine::{Fs, ROOT_INO};
+    use churnfs_object::{create_volume, Bucket, CreateError, MemObjectStore, VolumeUri};
+
+    /// The store of a volume whose owner commits whenever somebody lists the
+    /// segments. The first `failures` of these listings fail.
+    struct Busy {
+        store: Arc<MemObjectStore>,
+        owner: Mutex<Option<Fs>>,
+        failures: Mutex<usize>,
+    }
+
+    impl Bucket for Busy {
+        fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+            self.store.put_create(key, data)
+        }
+        fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+            self.store.get(key)
+        }
+        fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+            self.store.get_range(key, start, len)
+        }
+        fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
+            if dir.contains("/seg") {
+                if let Some(fs) = &mut *self.owner.lock().unwrap() {
+                    let name = self.store.object_keys().len().to_string();
+                    fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
+                    fs.commit().unwrap();
+                }
+                let mut left = self.failures.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    return Err(io::Error::other("injected"));
+                }
+            }
+            self.store.list_after(dir, after)
+        }
+        fn delete(&self, key: &str) -> io::Result<()> {
+            self.store.delete(key)
+        }
+        fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+            self.store.put(key, data)
+        }
+    }
+
+    fn check(busy: bool, failures: usize, orphans: Orphans) -> i32 {
+        let store = Arc::new(MemObjectStore::new());
+        let (fs, _sink) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
+        let bucket = Arc::new(Busy {
+            store,
+            owner: Mutex::new(busy.then_some(fs)),
+            failures: Mutex::new(failures),
+        });
+        let uri = VolumeUri::parse("s3://b/r/v").unwrap();
+        check_in_bucket(bucket, &uri, None, orphans, Duration::ZERO)
+    }
+
+    #[test]
+    fn a_busy_volume_is_not_called_damaged() {
+        assert_eq!(check(false, 0, Orphans::Count), 0);
+        assert_eq!(check(false, 1, Orphans::Count), 1, "nobody overtook it");
+        assert_eq!(check(true, STARTS_OVER, Orphans::Count), 0);
+        assert_eq!(check(true, STARTS_OVER + 1, Orphans::Count), OVERTAKEN);
+        assert_eq!(check(true, STARTS_OVER + 1, Orphans::Delete), OVERTAKEN);
+    }
 }

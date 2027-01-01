@@ -142,9 +142,10 @@ object. What to know when running it:
 - **Read replicas**: `--read-only` on an `s3://` volume follows the owner's
   commits about once a second. A replica pins the generation it reads, and
   GC keeps every segment and manifest a live pin needs.
-- **Space** comes back by itself: the owner deletes segments without live blocks
-  after a delay (`--gc-delay-secs`, 60 s) and compacts those that are mostly dead. The
-  rules are in [garbage collection](docs/garbage-collection.md#7-object-volumes).
+- **Space** comes back by itself, by default after about 90 s: the owner deletes
+  segments without live blocks and compacts those that are mostly dead. The
+  rules, and what `--gc-delay-secs` sets, are in
+  [garbage collection](docs/garbage-collection.md#7-object-volumes).
 
 ```sh
 export AWS_ENDPOINT_URL=http://127.0.0.1:9000   # unset for AWS

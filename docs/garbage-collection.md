@@ -347,10 +347,14 @@ and why nothing can need what they delete, are in the module text of
   says which segments are dead and which objects were replaced, and since when. A
   segment is dead only once the change is in a page of the table, which takes up to
   about 30 s. The owner deletes these objects after two generations and a delay,
-  unless a reader's pin holds them. The delay is 60 s (`--gc-delay-secs`), by the time
+  unless a reader's pin holds them. The delay is 60 s, by the time
   in the table and also since this owner has the volume. The next commit takes what
   is deleted out of the table. A new owner finds the same garbage there.
-- One pass deletes at most 1,024 dead segments and 1,024 replaced objects.
+- So space comes back after about 90 s. `--gc-delay-secs` sets both times, the one
+  until the change is in a page and the delay: with it, space comes back after up to
+  twice its value.
+- One pass deletes at most 1,024 dead segments and 1,024 replaced objects, 16 at a
+  time with one request each. At 80 ms per request that is 200 in a second.
 - **Compaction** copies the live blocks of a segment when at most 25% of the
   blocks that its object holds are in use and at least 64 blocks are saved, up to 8
   segments in a round and one round at a time. If the blocks found in the trees are not
@@ -379,3 +383,7 @@ block, and counts the objects that the newest manifest and its table do not
 name, `--orphans` prints them (on a volume in use they may be new uploads), and
 `--delete-orphans` deletes those that an earlier owner left. It lists all
 objects twice, `--delay-secs` apart (default 60), and may run on a volume in use.
+A check sets no pin. If the owner deletes what it still reads, it starts over with the
+newest generation, up to three times. If that was not enough, it says `NOT CHECKED`
+and exits with status 3, which says nothing about damage; status 1 means damage, or
+that the store failed.
