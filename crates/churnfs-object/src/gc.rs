@@ -73,7 +73,7 @@
 //! [`GcPolicy::min_delay`], and once after [`GcPolicy::settle_delay`] for
 //! uploads that were still under way. The next commit notes the first search
 //! and drops the epoch after the second one. If an owner ends before that
-//! commit, the next one repeats the search. The list goes from owner to
+//! commit, the next owner repeats the search. The list goes from owner to
 //! owner with the time each epoch ended, so the searches get done also if no
 //! owner stays that long. It holds at most
 //! [`crate::manifest::MAX_OLD_EPOCHS`] epochs. What is left of an epoch

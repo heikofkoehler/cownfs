@@ -1812,6 +1812,7 @@ pub fn create_volume(
     let found = upload_epochs(bucket.as_ref(), &keys).map_err(io_err)?;
     let epoch = found.last().map_or(1, |e| e + 1);
     genesis.epoch = epoch;
+    let ended_secs = gc::now_secs();
     genesis.old_epochs = found
         .iter()
         .map(|&epoch| OldEpoch {
@@ -1819,7 +1820,7 @@ pub fn create_volume(
             first_segno: 0,
             copy_from: 0,
             last_gen: 0,
-            ended_secs: gc::now_secs(),
+            ended_secs,
             searched: false,
         })
         .collect();
