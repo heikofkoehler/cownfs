@@ -130,8 +130,8 @@ any of them. On 2026-12-30 the owner chose RustFS in place of AWS for all tests,
 so decision 2 no longer blocks anything, and asked for scalability first, which
 settles decision 9. The owner answered decisions 10 to 14, which come from the
 volume scale design, on the same day, decision 16 on 2026-12-31, and on 2027-01-01
-decisions 17 to 21, 24 and 25 and a new answer to 13. Two questions are open for him:
-decision 23, needed before wave 13 (4.10), and decision 22, before wave 23 (V4.13).
+decisions 17 to 21 and 23 to 25 and a new answer to 13. One question is open for him:
+decision 22, needed before wave 23 (V4.13).
 Until he answers, the items follow the recommendation.
 
 | # | Question | Recommendation | Blocks |
@@ -158,7 +158,7 @@ Until he answers, the items follow the recommendation.
 | 20 | When is a change confirmed? | **Once it is in a log on the server's own disk** (owner, 2027-01-01). This level, `local`, is the default everywhere, also in a cluster: "We have to accept the loss on failover." S3 is more durable than any local disk, and a volume that wants that for each fsync chooses the level `s3` and pays with latency. Snapshots and planned moves are in the bucket at both levels when they are answered; for forks see decision 21. What each level promises: [local log design](local-log-design.md#1-the-promise) | M3, M5 |
 | 21 | How does an agent make checkpoints and forks? | **With mkdir in the volume, without admin access** (owner, 2027-01-01). `mkdir .snapshots/<snapshot>` is answered once the checkpoint is in the bucket. `mkdir .branches/<snapshot>/<name>` records the name of a fork, with the durability of the volume. The fork becomes a volume of its own when it is first used, and from then on its name is safe in the bucket. Names, not numbers, so that it is clear which subagent has which fork. Several mkdirs are not all or nothing. A checkpoint with forks cannot be deleted. How: [design](volume-scale-design.md#checkpoints-and-forks-through-the-mount) | M5 |
 | 22 | Are forks with mkdir possible before an operator allows them? | **Open, for the owner.** Recommended: yes. If nothing is set, a tree (decision 25) may have 10,000 forks and ten times the size of its first volume in bytes, and a volume 100 checkpoints. Otherwise mkdir fails for every agent until an operator acts. Reasons for the numbers: [design](volume-scale-design.md#limits-for-a-whole-tree) | M5 |
-| 23 | After a takeover that may have lost changes, does a program get its file locks back? | **Open, for the owner.** Recommended: no. Such a program, for example a database, then gets an error and must be restarted, instead of writing on top of older data (4.10) | M4 |
+| 23 | After a takeover that may have lost changes, does a program get its file locks back? | **No** (owner, 2027-01-01): "Yes, refuse the reclaim in that case". Such a program, for example a database, gets an error and must open the file again, instead of writing on top of older data. In every other case clients reclaim their locks in the grace period as usual: after a restart on the same disk, after a move, and at level `s3` (4.10) | M4 |
 | 24 | At which level does the server image run without a directory for the log? | **At `s3`, until it is given one** (owner, 2027-01-01: "Yes, use S3"). A container cannot tell whether its directory lasts. The example deployment gives one (5.16, 3.37) | M3, M5 |
 | 25 | What limits the forks of a volume? | **Two limits that the operator sets** (owner, 2027-01-01): "The max total number of forks should be configurable by the operator. We need 2 limits: 1/ max number of bytes per volume tree 2/ max number of forks inside a tree". A tree is a volume with all its forks and their forks. How: [design](volume-scale-design.md#limits-for-a-whole-tree) | M5, M7 |
 
@@ -552,7 +552,7 @@ Known and open, but in no item and no wave. Most of it was left over by
 
 ## What only the owner can do
 
-Answering decisions 22 and 23, starting real data in M5, publishing an image to a registry, the runbook
+Answering decision 22, starting real data in M5, publishing an image to a registry, the runbook
 exercise by another person, keeping the Mac awake for the 72-hour soak, and any
 AWS run.
 

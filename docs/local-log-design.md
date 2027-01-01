@@ -314,7 +314,7 @@ in the records; new files start above the skip.
 
 **Locks.** Whoever holds a lock believes that what it wrote is there. After a takeover that
 may have lost changes, the new owner refuses to give locks back (`NFS4ERR_NO_GRACE`;
-open: [decision 23](plan.md#owner-decisions)). So does every owner after it, until one of
+[decision 23](plan.md#owner-decisions)). So does every owner after it, until one of
 them has completed a grace period. Linux then fails reads and writes under such a lock with an error (from memory, to be tested in
 4.11). Opens are given back, because refusing them does not stop a client: it opens the
 file again by name.
