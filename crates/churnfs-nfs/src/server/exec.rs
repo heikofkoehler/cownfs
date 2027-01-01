@@ -311,14 +311,13 @@ impl Session {
             Op::GetFh => match self.cfh {
                 Some(Fh::Live(ino)) => {
                     let mut w = Writer::new();
-                    let found = self.fs().getattr(ino);
-                    let gen = match found {
+                    let gen = match self.look(|fs| fs.getattr(ino).map_err(fs_to_nfs)) {
                         Ok(a) => a.gen as u32,
                         // 0 would be a handle that is never checked.
-                        Err(e) => return OpResult::err(OP_GETFH, fs_to_nfs(e)),
+                        Err(st) => return OpResult::err(OP_GETFH, st),
                     };
                     FileHandle {
-                        fs_uuid: self.fs().uuid(),
+                        fs_uuid: self.slot().uuid(),
                         inode: ino,
                         gen,
                     }
@@ -328,7 +327,7 @@ impl Session {
                 Some(Fh::SnapshotsDir) => {
                     let mut w = Writer::new();
                     SnapFileHandle {
-                        fs_uuid: self.fs().uuid(),
+                        fs_uuid: self.slot().uuid(),
                         snap_id: 0,
                         inode: 0,
                     }
@@ -338,7 +337,7 @@ impl Session {
                 Some(Fh::Snapshot { snap_id, ino }) => {
                     let mut w = Writer::new();
                     SnapFileHandle {
-                        fs_uuid: self.fs().uuid(),
+                        fs_uuid: self.slot().uuid(),
                         snap_id,
                         inode: ino,
                     }

@@ -1,8 +1,8 @@
 //! Names: lookup, create, link, unlink, rename and readdir.
 
 use super::{
-    Change, DirEnt, DirKey, Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO,
-    XATTR_FILE,
+    Change, DirEnt, DirKey, DirTree, Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK,
+    ROOT_INO, XATTR_FILE,
 };
 use crate::BLOCK_SIZE;
 
@@ -445,45 +445,42 @@ impl Fs {
         if inode.ftype != FTYPE_DIR {
             return Err(FsError::NotDir);
         }
-        let (mut lo, hi) = DirKey::range_for(ino);
-        if let Some(name) = start_after {
-            lo = DirKey::new(ino, name)?;
-            // We want entries AFTER lo, so we'll skip the first if it matches.
-        }
-        // Fetch limit+1 to detect has_more. Filter . and .. and .xattrs.
-        // We may need to fetch more if many are filtered; for simplicity,
-        // fetch limit*2+10 and trim.
-        let fetch_limit = limit * 2 + 10;
-        let raw = self.dirs.range_limit(&lo, &hi, fetch_limit)?;
-        let mut out = Vec::new();
-        let mut skipped_first = start_after.is_none();
-        for (k, e) in raw {
-            let name = k.name_bytes();
-            if !skipped_first {
-                // Skip the start_after entry itself.
-                if name == start_after.unwrap() {
-                    skipped_first = true;
-                    continue;
-                }
-                // If we haven't found start_after yet, skip.
-                continue;
-            }
-            if name == b"." || name == b".." {
-                continue;
-            }
-            if ino == ROOT_INO && name == XATTR_FILE {
-                continue;
-            }
-            out.push((name.to_vec(), e.ino, e.typ));
-            if out.len() >= limit {
-                break;
-            }
-        }
-        // has_more: if we hit the limit, there might be more.
-        // This is approximate; the caller uses cookies to page.
-        let has_more = out.len() >= limit;
-        Ok((out, has_more))
+        page_of(&self.dirs, ino, start_after, limit)
     }
+}
+
+/// A page of the directory `ino` in `dirs`, see [`Fs::readdir_paged`].
+pub(super) fn page_of(
+    dirs: &DirTree,
+    ino: u64,
+    start_after: Option<&[u8]>,
+    limit: usize,
+) -> Result<(Vec<(Vec<u8>, u64, u8)>, bool), FsError> {
+    let (mut lo, hi) = DirKey::range_for(ino);
+    if let Some(name) = start_after {
+        lo = DirKey::new(ino, name)?;
+    }
+    // Four of them may not count: `start_after`, which may also be gone by
+    // now, ".", ".." and the xattr backing file.
+    let raw = dirs.range_limit(&lo, &hi, limit + 4)?;
+    let mut out = Vec::new();
+    for (k, e) in raw {
+        let name = k.name_bytes();
+        if Some(name) == start_after || name == b"." || name == b".." {
+            continue;
+        }
+        if ino == ROOT_INO && name == XATTR_FILE {
+            continue;
+        }
+        out.push((name.to_vec(), e.ino, e.typ));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    // has_more: if we hit the limit, there might be more.
+    // This is approximate; the caller uses cookies to page.
+    let has_more = out.len() >= limit;
+    Ok((out, has_more))
 }
 
 #[cfg(test)]

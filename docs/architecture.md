@@ -148,6 +148,51 @@ The README compares the two under
 a commit are stored in each is described in
 [storage-layout.md](storage-layout.md).
 
+#### Reads and the lock
+
+Each volume has one lock: requests that read hold it together, a change holds it
+alone. A reader that waited for the store under it would stop everybody, since a
+waiting change also keeps out the readers behind it. So READ, READDIR, LOOKUP,
+LOOKUPP, GETATTR, READLINK, ACCESS, the check of a filehandle and the reads in
+`.snapshots` never wait for the store there (`Session::look`):
+
+1. Under the lock the request takes what is in memory and notes each block that is
+   not. Something missing does not end a walk over a tree or a read of several
+   blocks at once, so all that can be known of one level is noted together.
+2. Without the lock it fetches these blocks, 8 at a time.
+3. It starts again from the beginning, now with the fetched blocks at hand.
+
+Changes still read under the lock, and so does the first look of OPEN (item 3.22
+of the [plan](plan.md)). Image files read their local file there on purpose.
+
+**Why a fetched block is never an outdated one.** The result comes from the last
+run alone, all of it under one hold of the lock, so it is the state of one moment.
+A fetched block only stands in for a read that this run would make itself, and it
+is used only if the run arrives at its number from the roots of that moment. That
+is safe because the content behind a number a root reaches does not change any more:
+
+- Only a block that is neither in the write buffer nor in the cache counts as
+  missing. So its segment is uploaded, and segments are written once. Blocks that
+  can still be overwritten in place are in the buffer and are read again each time.
+- Block numbers of a volume are never used again. A block that was freed
+  meanwhile is not reached any more, and a changed file has another number.
+- Compaction moves a block but keeps its number and content. A fetch that finds the
+  old object gone looks at the newer segment table. If nothing refers to the block
+  any more and its segment is deleted, the fetch returns zeros, but no run asks for
+  that number again. Checksums are verified as for every read.
+- If a snapshot is deleted meanwhile, the next run does not find it.
+- A replica that changes to a newer generation has another device. What was fetched
+  from the old one is then dropped.
+- If another node takes the volume over, the check before the reply decides, as for
+  every read (below, *Ownership*).
+
+**Why it ends.** What was fetched belongs to the request, and no cache limit evicts
+it, so each run gets at least one block further. Usually that takes one
+round for each level of the trees and one for the data. Only if others
+change what it reads all the time can it take longer. After 64 rounds the request
+waits under the lock, as all did before. [Two counters](metrics.md#server) show
+the rounds and these requests.
+
 #### When the store does not answer
 
 An outage of the bucket is a delay for clients, not an error, and costs nobody a
@@ -161,7 +206,7 @@ deleted blocks come back only with the commits after the outage.
 
 | Request | During an outage |
 |---|---|
-| Changes nothing (READ, GETATTR, LOOKUP, READDIR, ...) | Answered if what it needs is in memory. Else `NFS4ERR_DELAY` for its first operation, and the client sends it again |
+| Changes nothing (READ, GETATTR, LOOKUP, READDIR, ...) | Answered if what it needs is in memory. Else `NFS4ERR_DELAY` for its first operation, and the client sends it again. After a change in the same compound it waits instead, without [the lock](#reads-and-the-lock) |
 | WRITE with `FILE_SYNC` or `DATA_SYNC`, COMMIT | Waits until a commit has its data. The commit is repeated until it succeeds, with pauses of 0.1 to 5 s |
 | Another change (CREATE, RENAME, OPEN, ...) | Its reads wait. It is never left half done while the node owns the volume. It holds the lock of the volume meanwhile, so all other requests for this volume wait too |
 
@@ -171,8 +216,8 @@ A wait has no time limit of its own. It ends without the change when
   connection is closed if the compound had changed something before. It then
   finds the new owner;
 - the client closes the connection: the thread of a waiting WRITE or COMMIT ends
-  within about a second. One that waits inside another change, or for the lock,
-  goes on until the store answers;
+  within about a second. One that waits inside another change, for a read after
+  one, or for the lock goes on until the store answers;
 - the server stops, see [below](#stopping-a-server).
 
 A waiting request occupies the thread of its connection, so at most as many wait

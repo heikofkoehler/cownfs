@@ -210,7 +210,7 @@ server/{mod,conn}.rs, cluster.rs, binary. The connection loop also checks the st
 
 One cold read plus one waiting writer stops the whole volume.
 
-core/{store,btree}.rs, core/engine/files.rs, server/ops_read.rs. A cache miss returns 'need block N'; the caller drops the lock, fetches and retries. Table pages needed for a location are fetched the same way. Test: with a 2 s GET delay, others are delayed at most 300 ms.
+core/{wanted,health,btree}.rs, object/segment.rs, server/{mod,ops_read,ops_names,readdir,exec}.rs. How it works: [architecture.md](architecture.md#reads-and-the-lock). Test: with a 2 s GET delay, nobody else waits for the cold read (p91).
 
 From 3.17: a read of a cached block takes the lock of the segment cache, which all volumes share, once, and a second time for about one in 16 table pages on its way (`RecentPages` in segment.rs). Measured with `SegmentDevice::read_block` on random blocks of 5,000 small segments, all cached, release build: about 1.5 million reads per second with one thread and 740,000 with 8 together, against 2.1 million and 920,000 with the list of all segments in memory. In volumes with more than some 10,000 segments the lowest page is often not among the recent ones, which costs one more use of the lock.
 
@@ -219,6 +219,8 @@ From 3.17: a read of a cached block takes the lock of the segment cache, which a
 Random writes beyond the cached metadata fall to roughly 20 per second at 50 ms per GET.
 
 core/engine/{files,dirs}.rs, core/btree.rs, server/{ops_write,ops_names}.rs. Load every node a change needs before its first step, so 'need block' never appears halfway. A miss after the first step falls back to waiting. Rerun the every-nth-read failure tests of M1.
+
+From 3.21: `Wanted::without_store` also fits the reads that a change makes before its first step; the run that finds all of them must go on with the change under the same hold of the lock. But inside it a later miss is an error too, and `Fs::change` takes an error after the first step for a change that is half done. So the mode has to end at the first step, and the fetched blocks must stay usable after it. Not built, since nothing needed it. A WRITE of whole blocks still reads the old ones. The first look of OPEN is left here as well. Also open: a block costs its whole segment (up to 2 MiB) until 5.4, and the memory of all fetches together has no limit until 4.15.
 
 ### 3.23 Remember replies across reconnects (M)
 
@@ -629,6 +631,8 @@ nfs/server/admin.rs, nfs/slot.rs, core/engine/snapshots.rs, snapshot binary. Aft
 The segment device returns zeros for a missing object today. The checksum then fails and hides the cause. Branches make this case possible in normal operation.
 
 object/segment.rs. A hole still reads as zeros.
+
+From 3.21: a request fetches blocks without the lock (`Session::look`), so a block can be freed and its segment deleted before it is fetched. That gives zeros today, which nobody uses. Once it is an error, the request must not end with it, but run again first and fail only if it still wants the same block.
 
 ### V4.3 Branches: lineage in the manifest **F** (M)
 

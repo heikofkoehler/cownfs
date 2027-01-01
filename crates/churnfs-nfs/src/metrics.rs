@@ -29,6 +29,8 @@ struct OpMetrics {
 pub struct Metrics {
     /// By operation number, so that counting takes no lock.
     ops: [OpMetrics; OP_SLOTS + 1],
+    reads_again: AtomicU64,
+    reads_under_lock: AtomicU64,
     start: Instant,
 }
 
@@ -36,6 +38,8 @@ impl Metrics {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             ops: std::array::from_fn(|_| OpMetrics::default()),
+            reads_again: AtomicU64::new(0),
+            reads_under_lock: AtomicU64::new(0),
             start: Instant::now(),
         })
     }
@@ -49,6 +53,16 @@ impl Metrics {
         }
         m.total_micros
             .fetch_add(duration.as_micros() as u64, Relaxed);
+    }
+
+    /// A request let go of the volume's lock to get blocks from the store.
+    pub fn read_again(&self) {
+        self.reads_again.fetch_add(1, Relaxed);
+    }
+
+    /// A request did that too often and waits for the store under the lock.
+    pub fn read_under_lock(&self) {
+        self.reads_under_lock.fetch_add(1, Relaxed);
     }
 
     /// Count, errors and microseconds of each operation seen, by name:
@@ -88,6 +102,21 @@ impl Metrics {
             for (op, seen) in &ops {
                 out.push_str(&format!("{name}{{op=\"{op}\"}} {}\n", seen[i]));
             }
+        }
+        for (name, help, n) in [
+            (
+                "churnfs_reads_again_total",
+                "Times a request got blocks from the store and started again",
+                &self.reads_again,
+            ),
+            (
+                "churnfs_reads_under_lock_total",
+                "Requests that waited for the store under the lock of the volume",
+                &self.reads_under_lock,
+            ),
+        ] {
+            head(&mut out, name, "counter", help);
+            out.push_str(&format!("{name} {}\n", n.load(Relaxed)));
         }
         head(&mut out, "churnfs_uptime_seconds", "gauge", "Server uptime");
         out.push_str(&format!(

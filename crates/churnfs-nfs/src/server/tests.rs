@@ -621,3 +621,74 @@ fn locks_are_per_volume() {
     assert_eq!(lock(y.uuid(), 2), NFS4_OK);
     assert_eq!(lock(x.uuid(), 3), NFS4ERR_DENIED);
 }
+
+/// A server of a volume with the file "f" of `len` bytes, of which nothing is
+/// in memory.
+fn cold_volume(len: usize) -> (Shared, Arc<churnfs_object::FaultBucket>, u64) {
+    let store = Arc::new(MemObjectStore::new());
+    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 18).unwrap();
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    let data: Vec<u8> = (0..len).map(|i| (i / 4096) as u8).collect();
+    fs.write(ino, 0, &data).unwrap();
+    fs.commit().unwrap();
+    sink.wait_gc();
+    drop((fs, sink));
+    let net = Arc::new(churnfs_object::FaultBucket::new(store));
+    let (fs, sink) = churnfs_object::open_volume(net.clone(), "r", "v", "n1").unwrap();
+    sink.wait_gc();
+    sink.device().set_cache_segments(0);
+    fs.set_node_cache_cap(1);
+    (Shared::new_volume(fs, sink), net, ino)
+}
+
+fn counter(shared: &Shared, name: &str) -> u64 {
+    let text = shared.metrics.render(&shared.connections, &shared.throttle);
+    let line = text.lines().find(|l| l.starts_with(name)).expect(name);
+    line.split(' ').nth(1).unwrap().parse().unwrap()
+}
+
+/// A request that gets nowhere waits under the lock, so that it ends.
+#[test]
+fn the_last_look_is_under_the_lock() {
+    let (shared, net, ino) = cold_volume(5 * 4096);
+    let s = session(&shared);
+    let slot = shared.slot();
+    let counters = || {
+        (
+            counter(&shared, "churnfs_reads_again_total"),
+            counter(&shared, "churnfs_reads_under_lock_total"),
+        )
+    };
+    let read = |fs: &Fs| fs.read(ino, 4 * 4096, 4096).map_err(fs_to_nfs);
+    assert_eq!(s.look_times(1, &slot, read), Ok(vec![4; 4096]));
+    assert_eq!(counters(), (1, 1));
+    // With enough looks nobody waits there.
+    slot.fs.read().unwrap().set_node_cache_cap(1);
+    assert_eq!(s.look_in(&slot, read), Ok(vec![4; 4096]));
+    let (again, under_lock) = counters();
+    assert!((3..10).contains(&again) && under_lock == 1, "{again}");
+    // An outage ends both the same way.
+    net.set_down(true);
+    for looks in [0, 1, LOOKS] {
+        slot.fs.read().unwrap().set_node_cache_cap(1);
+        assert_eq!(s.look_times(looks, &slot, read), Err(NFS4ERR_DELAY));
+    }
+}
+
+/// The looks of one READ count as one read.
+#[test]
+fn readahead_grows_over_cold_reads() {
+    const LEN: usize = 64 * 1024;
+    let (shared, _, ino) = cold_volume(40 * LEN);
+    let mut s = session(&shared);
+    ok(&mut s, &[put(shared.slot().uuid(), ino)]);
+    for i in 0..8 {
+        let again = counter(&shared, "churnfs_reads_again_total");
+        let r = s.op_read((i * LEN) as u64, LEN as u32);
+        assert_eq!(r.status, NFS4_OK);
+        assert!(counter(&shared, "churnfs_reads_again_total") > again);
+    }
+    let slot = shared.slot();
+    let fs = slot.fs.read().unwrap();
+    assert_eq!(fs.plan_read(ino, 8 * LEN as u64, LEN), 1024 * 1024);
+}

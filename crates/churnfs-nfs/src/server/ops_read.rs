@@ -1,6 +1,8 @@
 //! Operations that read: GETATTR, READ, READLINK, ACCESS and the read
 //! side of layouts.
 
+use std::cell::Cell;
+
 use churnfs_core::engine::{
     Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, MAX_FILE_SIZE, ROOT_INO,
 };
@@ -14,6 +16,22 @@ use crate::nfs4::{
 };
 use crate::perm;
 use crate::xdr::Writer;
+
+/// Blocks of a filesystem.
+#[derive(Clone, Copy)]
+pub(super) struct Space {
+    total: u64,
+    free: u64,
+}
+
+impl Space {
+    pub(super) fn of(fs: &Fs) -> Self {
+        Self {
+            total: fs.block_count(),
+            free: fs.free_block_count(),
+        }
+    }
+}
 
 impl Session {
     /// Read one block from the data server, verifying the transport.
@@ -57,7 +75,7 @@ impl Session {
             return OpResult::err(OP_LAYOUTGET, NFS4ERR_ROFS);
         }
         // Every layout is for writing.
-        let allowed = self.check_write(&self.fs(), ino);
+        let allowed = self.look(|fs| self.check_write(fs, ino));
         if let Err(st) = allowed {
             return OpResult::err(OP_LAYOUTGET, st);
         }
@@ -135,7 +153,7 @@ impl Session {
     /// Snapshot objects get snapshot filehandles so clients can PUTFH them
     /// back; a live filehandle here would fail validation with STALE.
     pub(super) fn fh_attr_bytes(&self, fh: &Fh, inode: &Inode) -> Vec<u8> {
-        let fs_uuid = self.fs().uuid();
+        let fs_uuid = self.slot().uuid();
         match fh {
             Fh::Live(ino) => FileHandle {
                 fs_uuid,
@@ -163,15 +181,23 @@ impl Session {
 
     /// Build a `FileAttrs` for the given inode, including filesystem-level
     /// space statistics needed by the REQUIRED/RECOMMENDED GETATTR attrs.
-    pub(super) fn make_file_attrs(&self, ino: u64, inode: &Inode, fh_bytes: Vec<u8>) -> FileAttrs {
+    pub(super) fn make_file_attrs(
+        &self,
+        ino: u64,
+        inode: &Inode,
+        fh_bytes: Vec<u8>,
+        space: Space,
+    ) -> FileAttrs {
         let ftype = match inode.ftype {
             FTYPE_DIR => NF4DIR,
             FTYPE_SYMLINK => NF4LNK,
             _ => NF4REG,
         };
-        let total_blocks = self.fs().block_count();
-        let free_blocks = self.fs().free_block_count();
-        let fs_uuid = self.fs().uuid();
+        let Space {
+            total: total_blocks,
+            free: free_blocks,
+        } = space;
+        let fs_uuid = self.slot().uuid();
         let block_size: u64 = 4096;
         FileAttrs {
             ftype,
@@ -232,9 +258,9 @@ impl Session {
             Ok(fh) => fh,
             Err(r) => return r,
         };
-        let inode = Self::inode_of(&self.fs(), fh);
-        let inode = match inode {
-            Ok(i) => i,
+        let found = self.look(|fs| Ok((Self::inode_of(fs, fh)?, Space::of(fs))));
+        let (inode, space) = match found {
+            Ok(f) => f,
             Err(st) => return OpResult::err(OP_GETATTR, st),
         };
         let ino = match fh {
@@ -242,7 +268,7 @@ impl Session {
             Fh::SnapshotsDir => u64::MAX,
         };
         let fh_bytes = self.fh_attr_bytes(&fh, &inode);
-        let fa = self.make_file_attrs(ino, &inode, fh_bytes);
+        let fa = self.make_file_attrs(ino, &inode, fh_bytes, space);
         let vals = AttrValues::encode(mask, &fa);
         let mut w = Writer::new();
         vals.encode_result(&mut w);
@@ -254,14 +280,13 @@ impl Session {
             Ok(fh) => fh,
             Err(r) => return r,
         };
-        let read = {
-            let fs = self.fs();
-            Self::inode_of(&fs, fh).and_then(|inode| match inode.ftype {
-                FTYPE_FILE => self.read_file(&fs, fh, offset, count.min(1024 * 1024) as usize),
-                FTYPE_DIR => Err(NFS4ERR_ISDIR),
-                _ => Err(NFS4ERR_INVAL),
-            })
-        };
+        let count = count.min(1024 * 1024) as usize;
+        let ahead = Cell::new(None);
+        let read = self.look(|fs| match Self::inode_of(fs, fh)?.ftype {
+            FTYPE_FILE => self.read_file(fs, fh, offset, count, &ahead),
+            FTYPE_DIR => Err(NFS4ERR_ISDIR),
+            _ => Err(NFS4ERR_INVAL),
+        });
         let (data, size) = match read {
             Ok(r) => r,
             Err(st) => return OpResult::err(OP_READ, st),
@@ -276,10 +301,13 @@ impl Session {
     /// READLINK: the target of a symlink, which anyone may read.
     pub(super) fn op_readlink(&self) -> OpResult {
         let target = self.current(OP_READLINK).and_then(|fh| {
-            let fs = self.fs();
-            let read = Self::inode_of(&fs, fh).and_then(|inode| match inode.ftype {
-                FTYPE_SYMLINK => self.read_file(&fs, fh, 0, inode.size as usize),
-                _ => Err(NFS4ERR_INVAL),
+            let ahead = Cell::new(None);
+            let read = self.look(|fs| {
+                let inode = Self::inode_of(fs, fh)?;
+                match inode.ftype {
+                    FTYPE_SYMLINK => self.read_file(fs, fh, 0, inode.size as usize, &ahead),
+                    _ => Err(NFS4ERR_INVAL),
+                }
             });
             read.map_err(|st| OpResult::err(OP_READLINK, st))
         });
@@ -294,8 +322,16 @@ impl Session {
     }
 
     /// Read from a file the caller may read. Returns the data and the file's
-    /// size.
-    fn read_file(&self, fs: &Fs, fh: Fh, offset: u64, len: usize) -> Result<(Vec<u8>, u64), u32> {
+    /// size. `ahead` keeps what [`Fs::plan_read`] said for the next try of
+    /// the same request.
+    fn read_file(
+        &self,
+        fs: &Fs,
+        fh: Fh,
+        offset: u64,
+        len: usize,
+        ahead: &Cell<Option<u64>>,
+    ) -> Result<(Vec<u8>, u64), u32> {
         let inode = Self::inode_of(fs, fh)?;
         if inode.ftype == FTYPE_DIR {
             return Err(NFS4ERR_ISDIR);
@@ -304,7 +340,11 @@ impl Session {
             return Err(NFS4ERR_ACCESS);
         }
         let data = match fh {
-            Fh::Live(ino) => fs.read(ino, offset, len),
+            Fh::Live(ino) => {
+                let plan = || fs.plan_read(ino, offset, len);
+                ahead.set(Some(ahead.get().unwrap_or_else(plan)));
+                fs.read_ahead(ino, offset, len, ahead.get().unwrap_or(0))
+            }
             Fh::Snapshot { snap_id, ino } => fs.snapshot_read(snap_id as u64, ino, offset, len),
             Fh::SnapshotsDir => return Err(NFS4ERR_ISDIR),
         };
@@ -316,8 +356,7 @@ impl Session {
             Ok(fh) => fh,
             Err(r) => return r,
         };
-        let inode = Self::inode_of(&self.fs(), fh);
-        let inode = match inode {
+        let inode = match self.look(|fs| Self::inode_of(fs, fh)) {
             Ok(i) => i,
             Err(st) => return OpResult::err(OP_ACCESS, st),
         };
