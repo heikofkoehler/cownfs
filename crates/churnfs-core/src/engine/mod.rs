@@ -1532,6 +1532,14 @@ impl Fs {
         self.shared.lock().unwrap().space.bump().cloned()
     }
 
+    /// Close the current segment, so that the next commit has one more short
+    /// one. For tests.
+    #[doc(hidden)]
+    pub fn debug_close_segment(&mut self) {
+        let mut sh = self.shared.lock().unwrap();
+        sh.space.bump_mut().expect("an object volume").seal();
+    }
+
     fn not_volume(&self, what: &str) -> Result<(), FsError> {
         if self.volume_kind() {
             return Err(FsError::Invalid(format!(

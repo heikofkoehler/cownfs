@@ -240,7 +240,7 @@ type PerVolume = (
     fn(&VolumeStats) -> Option<f64>,
 );
 
-const PER_VOLUME: [PerVolume; 15] = [
+const PER_VOLUME: [PerVolume; 17] = [
     (
         "churnfs_volume_generation",
         "gauge",
@@ -282,6 +282,18 @@ const PER_VOLUME: [PerVolume; 15] = [
         "gauge",
         "Segments without live blocks that wait for the delay or a reader",
         |s| Some(s.dead_segments as f64),
+    ),
+    (
+        "churnfs_volume_packs",
+        "gauge",
+        "Objects with several segments that are not known to be dead",
+        |s| Some(s.packs as f64),
+    ),
+    (
+        "churnfs_volume_dead_packs",
+        "gauge",
+        "Packs without live segments that wait for the delay or a reader",
+        |s| Some(s.dead_packs as f64),
     ),
     (
         "churnfs_volume_deletes_pending",

@@ -25,8 +25,8 @@ zero with the process, those of a volume when the node takes the volume over.
 - `kind`: what the key names: `manifest`, `segment`, `copy`, `page`, `pack`,
   `pin`, `state`, `heartbeat`, `members`, `namespace`, `control`, `other`.
   `heartbeat` is a [session or a claim](storage-layout.md#sessions-and-claims).
-  `page` is the [segment table](storage-layout.md#the-segment-table). `pack` stays at
-  zero until there are packs.
+  `page` is the [segment table](storage-layout.md#the-segment-table), and `pack` an
+  object with [several short segments](storage-layout.md#segments).
 - `result`: `refused` is a conditional write that found another object. That is
   a normal answer. A read of a missing object is `ok`.
 - `direction`: `up` is object content sent, also by calls that were refused or
@@ -72,6 +72,8 @@ away. Image files and read replicas have none.
 | `churnfs_volume_live_segments` | gauge | size of the volume; 5.5 |
 | `churnfs_volume_table_changes` | gauge | changes of the segment table that are in the manifest and in no page yet. Normal is up to about 4,096. If it stays near 32,768, blocks are freed in so many places that every commit has to write many pages |
 | `churnfs_volume_dead_segments` | gauge | segments without live blocks that wait for the GC delay or a reader's pin. Those of the last 30 s are not in it yet, and those whose object is deleted are not in it any more |
+| `churnfs_volume_packs` | gauge | [packs](storage-layout.md#segments) of the volume, without the dead ones |
+| `churnfs_volume_dead_packs` | gauge | the same as `churnfs_volume_dead_segments` for packs |
 | `churnfs_volume_deletes_pending` | gauge | replaced objects (table pages, and what compaction replaced) that are not deleted yet: space that does not come back |
 | `churnfs_volume_uploads_pending`, `churnfs_volume_buffered_bytes` | gauge | what waits in memory during an outage; 3.28 |
 | `churnfs_volume_seconds_since_commit` | gauge | an idle volume, or one that cannot commit (compare the errors) |

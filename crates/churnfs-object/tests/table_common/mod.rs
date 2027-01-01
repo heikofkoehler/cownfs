@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use churnfs_core::block::BlockDevice;
-use churnfs_object::segtable::{Entry, Kind, Location, Object, Page, Retired};
+use churnfs_object::segtable::{Entry, Kind, Location, Object, PackEntry, Page, Retired};
 use churnfs_object::{Bucket, Manifest, SegmentDevice, VolumeKeys};
 
 pub struct Table {
@@ -15,6 +15,8 @@ pub struct Table {
     /// As the pages have them, at the places that waiting changes give them,
     /// and those that wait to be added.
     pub segments: BTreeMap<u64, Entry>,
+    /// As the pages have them.
+    pub packs: BTreeMap<u64, PackEntry>,
     /// Keys of all pages.
     pub pages: Vec<String>,
     /// The records of the retired list that are not dropped, by number.
@@ -26,6 +28,7 @@ impl Table {
         let mut t = Table {
             keys: keys.clone(),
             segments: BTreeMap::new(),
+            packs: BTreeMap::new(),
             pages: Vec::new(),
             retired: BTreeMap::new(),
         };
@@ -40,7 +43,7 @@ impl Table {
                 todo.extend(page.children().map(|(_, r)| *r));
                 t.segments.extend(page.segments().map(|(no, e)| (no, *e)));
                 t.retired.extend(page.retired().map(|(no, r)| (no, *r)));
-                assert_eq!(page.packs().count(), 0, "nothing makes packs yet");
+                t.packs.extend(page.packs().map(|(no, p)| (no, *p)));
             }
         }
         t.retired
@@ -61,7 +64,27 @@ impl Table {
                 }
             }
         }
+        t.count_packs();
         t
+    }
+
+    /// Every pack knows its segments.
+    fn count_packs(&self) {
+        let mut counts = BTreeMap::<u64, (u32, u64)>::new();
+        for e in self.segments.values().filter(|e| e.dead.is_none()) {
+            if let Location::Pack { no, name, len, .. } = e.at {
+                let c = counts.entry(no).or_default();
+                *c = (c.0 + 1, c.1 + len as u64);
+                if let Some(p) = self.packs.get(&no) {
+                    assert_eq!(p.name, name, "pack {no}");
+                }
+            }
+        }
+        for (no, p) in &self.packs {
+            let count = counts.get(no).copied().unwrap_or_default();
+            assert_eq!((p.segments, p.live_bytes), count, "pack {no}");
+            assert_eq!(p.dead.is_some(), count.0 == 0, "pack {no}");
+        }
     }
 
     pub fn dead(&self) -> Vec<u64> {
@@ -87,10 +110,14 @@ impl Table {
 
     /// Keys of what waits to be deleted.
     pub fn garbage(&self) -> Vec<String> {
-        let dead = self.segments.iter().filter(|(_, e)| e.dead.is_some());
+        // A dead segment in a pack has no object of its own.
+        let own = |e: &Entry| e.dead.is_some() && !matches!(e.at, Location::Pack { .. });
+        let dead = self.segments.iter().filter(|(_, e)| own(e));
         let places = dead.map(|(segno, e)| self.keys.location(*segno, &e.at));
+        let packs = self.packs.values().filter(|p| p.dead.is_some());
+        let packs = packs.map(|p| self.keys.pack(&p.name));
         let retired = self.retired.values().map(|r| self.keys.object(&r.what));
-        places.chain(retired).collect()
+        places.chain(packs).chain(retired).collect()
     }
 
     /// Those of them that are in the bucket. The others are deleted, and

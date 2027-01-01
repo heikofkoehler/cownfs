@@ -6,7 +6,7 @@ mod common;
 
 use std::sync::Arc;
 
-use churnfs_core::engine::Fs;
+use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, Fault, FaultBucket,
     MemObjectStore,
@@ -29,6 +29,14 @@ impl Volume {
         let base = Arc::new(MemObjectStore::new());
         let (mut fs, sink) = create_volume(base.clone(), "r", "v", "n1", 1 << 20).unwrap();
         populate(&mut fs);
+        // The roots of the trees are in a pack, and the rest mostly is not.
+        for name in [b"one", b"two"] {
+            let ino = fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
+            fs.write(ino, 0, b"data").unwrap();
+            fs.debug_close_segment();
+        }
+        fs.commit().unwrap();
+        assert!(sink.stats().packs > 0);
         sink.wait_gc();
         Volume {
             net: Arc::new(FaultBucket::new(base.clone())),
@@ -49,19 +57,19 @@ impl Rig for Volume {
         let (mut fs, sink) = open_volume(self.net.clone(), "r", "v", "n1").unwrap();
         common::set_quotas(&mut fs);
         sink.wait_gc();
-        // Every node and block read is a GET.
+        // Every node and block read is a request.
         fs.set_node_cache_cap(1);
         sink.device().set_cache_segments(0);
         fs
     }
 
     fn arm(&self, n: usize) {
-        self.calls_before.set(self.net.calls(BucketOp::Get));
-        self.net.fail_nth(BucketOp::Get, "/seg/", n, self.fault);
+        self.calls_before.set(self.net.calls(BucketOp::SegmentRead));
+        self.net.fail_nth(BucketOp::SegmentRead, "", n, self.fault);
     }
 
     fn calls(&self) -> usize {
-        (self.net.calls(BucketOp::Get) - self.calls_before.get()) as usize
+        (self.net.calls(BucketOp::SegmentRead) - self.calls_before.get()) as usize
     }
 
     fn reopen(&self) -> Fs {

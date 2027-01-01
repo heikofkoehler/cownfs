@@ -36,9 +36,10 @@ fn change<T>(
 ) -> (Option<Result<T, FsError>>, usize) {
     let mut wanted = Wanted::default();
     for fetches in 0..128 {
-        let before = net.calls(BucketOp::Get);
+        let reads = || net.calls(BucketOp::Get) + net.calls(BucketOp::GetRange);
+        let before = reads();
         let done = fs.try_change(&mut wanted, &f);
-        let asked = net.calls(BucketOp::Get) - before;
+        let asked = reads() - before;
         assert_eq!(asked, 0, "asked the store under the lock");
         if let Some(r) = done {
             assert_eq!(wanted.late(), 0);
@@ -240,9 +241,14 @@ fn model(seed: u64, blocks: u64, steps: usize) -> (usize, usize) {
             false => random_op(&mut rng),
         };
         let ctx = |op: &Op| format!("seed {seed}, step {step}, {op:?}");
+        if step % 3 == 0 {
+            // Commits with several short segments, which go into a pack.
+            cold.debug_close_segment();
+            warm.debug_close_segment();
+        }
         if rng.below(4) == 0 {
             let nth = 1 + rng.below(20) as usize;
-            net.fail_nth(BucketOp::Get, "/seg/", nth, Fault::Broken);
+            net.fail_nth(BucketOp::SegmentRead, "", nth, Fault::Broken);
         }
         let mut given_up = 0;
         let (got, fetches) = change(
@@ -301,6 +307,7 @@ fn model(seed: u64, blocks: u64, steps: usize) -> (usize, usize) {
         extents(&cold)
     );
     assert!(failed > 20, "{failed} given up");
+    assert!(sink.stats().packs > 10, "{} packs", sink.stats().packs);
     (most, refused)
 }
 

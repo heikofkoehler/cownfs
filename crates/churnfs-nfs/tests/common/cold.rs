@@ -56,10 +56,15 @@ impl Rig {
                 file = ino;
                 link = fs.symlink(cold, b"link", b"target", 0, 0).unwrap();
             }
+            if i % 100 == 99 {
+                // Short segments, so they go into a pack.
+                fs.debug_close_segment();
+            }
         }
         fs.mkdir(ROOT_INO, b"empty", 0o755, 0, 0).unwrap();
         fs.snapshot_create(b"s").unwrap();
         fs.commit().unwrap();
+        assert!(sink.stats().packs > 0);
         // Later and so in another segment.
         let warm_dir = fs.mkdir(ROOT_INO, b"warm", 0o755, 0, 0).unwrap();
         let warm = fs.create(warm_dir, b"w", 0o644, 0, 0).unwrap();
@@ -116,7 +121,13 @@ impl Rig {
     }
 
     pub fn gets(&self) -> u64 {
-        self.net.calls(BucketOp::Get)
+        self.net.calls(BucketOp::Get) + self.net.calls(BucketOp::GetRange)
+    }
+
+    /// Each GET takes long from now on.
+    pub fn slow(&self) {
+        self.net.set_delay(BucketOp::Get, SLOW);
+        self.net.set_delay(BucketOp::GetRange, SLOW);
     }
 
     pub fn client(&self) -> NfsClient {

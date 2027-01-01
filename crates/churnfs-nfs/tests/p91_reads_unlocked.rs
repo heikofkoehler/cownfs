@@ -11,13 +11,13 @@ use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::nfs4::{FileHandle, FATTR4_SIZE, NFS4ERR_DELAY, NFS4_OK, UNSTABLE4};
 use churnfs_nfs::xdr::Writer;
 use churnfs_object::{BucketOp, Fault};
-use cold::{Rig, COLD, LEN, SLOW, SOON, TIMEOUT};
+use cold::{Rig, COLD, LEN, SOON, TIMEOUT};
 use common::{Ops, Reply};
 
 fn a_cold_read_stops_nobody(what: &str, ops: impl FnOnce(&Rig) -> Ops) {
     let r = Rig::new();
     let ops = ops(&r);
-    r.net.set_delay(BucketOp::Get, SLOW);
+    r.slow();
     let before = r.gets();
     let answer = r.start(ops);
     r.wait_for_get(before);
@@ -180,7 +180,7 @@ fn a_listing_is_whole_or_an_error() {
     loop {
         forget();
         let before = r.gets();
-        r.net.fail_nth(BucketOp::Get, "/seg/", n, Fault::Before);
+        r.net.fail_nth(BucketOp::SegmentRead, "", n, Fault::Before);
         let (status, replies) = c.call(b"list", list());
         let made = (r.gets() - before) as usize;
         r.net.heal();

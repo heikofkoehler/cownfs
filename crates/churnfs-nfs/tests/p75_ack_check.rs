@@ -110,6 +110,14 @@ fn start(ctx: &Arc<Ctx>, world: &Arc<World>, n: u64, owner: Owner, eager: bool) 
             rng.sleep_up_to(Duration::from_millis(100));
         }
     }));
+    // Some commits get several short segments, which go into a pack.
+    let (l, slot) = (Arc::clone(&life), srv.shared.slot());
+    threads.push(std::thread::spawn(move || {
+        while l.left.load(SeqCst) > 0 && !l.ctx.failed() {
+            slot.fs.write().unwrap().debug_close_segment();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }));
     Running {
         net,
         life,
@@ -172,7 +180,7 @@ fn recovers(run: &Running, dir: u64) {
 /// are fewer than at the engine. No reads of segments fail: a change could
 /// stop halfway, and only the server binary ends then (see p74).
 fn arm(life: &Life, net: &FaultBucket, rng: &mut Rng) -> Option<FaultPoint> {
-    use BucketOp::{Get, PutCreate};
+    use BucketOp::{Get, PutCreate, SegmentCreate};
     use Fault::{After, Before};
     let fail = |op, part, n, fault| {
         let what = format!("{op:?} {part} call {n}: {fault:?}");
@@ -186,8 +194,8 @@ fn arm(life: &Life, net: &FaultBucket, rng: &mut Rng) -> Option<FaultPoint> {
             fail(PutCreate, "/manifest/", 1, After);
             fail(Get, "/manifest/", 1, Before);
         }
-        3 => fail(PutCreate, "/seg/", 1, Before),
-        4 => fail(PutCreate, "/seg/", 1, After),
+        3 => fail(SegmentCreate, "", 1, Before),
+        4 => fail(SegmentCreate, "", 1, After),
         5 => {
             // An outage of three tries.
             for n in 1..=3 {
@@ -505,6 +513,7 @@ fn ack_check_server() {
     if let Some(c) = ack_common::run_fixed(&SERVER, &[1, 2]) {
         assert!(c.failed_commits.load(SeqCst) > 0, "no COMMIT failed");
         assert!(c.fenced.load(SeqCst) > 0, "no client met the new owner");
+        assert!(c.packs.load(SeqCst) > 0, "no commit made a pack");
     }
 }
 

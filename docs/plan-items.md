@@ -658,11 +658,17 @@ core/{store,btree}.rs, core/engine/mod.rs. No reference counts on object volumes
 
 ### 5.4 Packed segments (1 of 2): read path and small commits (M)
 
+*Done.* What a pack is: [storage-layout.md](storage-layout.md#segments); how it is chosen and deleted: the text at the top of object/segment.rs and object/gc.rs.
+
 Each small commit leaves an object of its own today.
 
 object/{segment,volume,gc}.rs. Reads use range GET with the pack offset. All short segments of one commit go into one object. Deletion rule: a pack is retired only by the commit that brings its reference count (3.16) to zero, with that generation and time, and then follows the delay, minimum generations and reader pins. Dead-segment and compaction code never puts a pack key into a deletion intent. Until 5.5 the old compaction skips packed segments. fsck recomputes the counts. Tests: one of several packed segments dies; one is compacted; a reader pinned to an older generation still reads the pack; crash after a pack upload. A pack stays while one of its segments is live, so branches that read it are safe.
 
 From 3.16: a pack takes segments only until it is merged, so record it and all its segments in one commit. A copy that leaves out dead blocks must hold its own map of the blocks it has; the table has only their number.
+
+As built: only segments of at most 64 blocks (256 KiB) go into a pack, and only if one commit has two of them. A commit closes one segment, so today nearly every small commit still makes one object of its own; the gain comes with 5.6, when a commit has a metadata and a data segment. A commit never adds to the pack of an earlier one, so the number of objects per commit stays. Merging them is 5.5. Until then a pack is never rewritten: up to 256 KiB less one block of each segment in it, and up to 1 MiB for the whole pack, can wait for one live block. So 5.5 has to be merged before 5.6, or with it.
+
+For tests: a fault, a delay or a count that is meant for segment data, whatever object has it, goes on `BucketOp::SegmentRead` or `SegmentCreate` of `FaultBucket`, not on keys with `/seg/`. `Fs::debug_close_segment` makes a commit with a pack.
 
 ### 5.5 Packed segments (2 of 2): compaction from the live map (M)
 
@@ -671,6 +677,8 @@ Compaction needs several GB of memory at 1 TiB today and never merges segments.
 object/{volume,gc}.rs. Take live blocks from merged table pages; the index names the sparsest ones. Merge short and sparse segments into packs of up to 8 MiB. Budget in bytes that follows the garbage rate. Replaces the override table. The present check by tree walk goes away, so these replace it: the double-release error of 3.16; the replaced object is kept for its full delay; and in tests, nightly runs and the soak, the live map is compared with full reachability, snapshots and deferred frees included, before each round. Test: 40,000 one-file commits end in under 1,000 objects.
 
 From 3.16: compaction keeps segment numbers, so a volume that is overwritten at random for long ends with several times as many entries as it has full segments: about 7 per 2 MiB of live data by calculation, if all blocks are equally likely.
+
+From 5.4: `compaction_candidates` leaves out segments in packs; the search still finds them, and goes on behind them. A segment that moves out of a pack takes one from its count, which `Change::Move` does already. The names of packs belong to one commit (`gen` is the generation that will name them, and a search for orphans relies on it), so a pack made by compaction needs a name of its own kind, as copies have, or the rule of the copies for orphans: retire, do not delete. Reads, deletion and fsck take packs of any size up to `u32` bytes per segment.
 
 From 3.17: the walk still runs for each round. A short segment, as each small commit makes one, keeps the `sparsest` value of its page low although nothing is gained by a copy, so each search reads that page again.
 

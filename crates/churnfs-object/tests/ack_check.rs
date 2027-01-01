@@ -259,7 +259,7 @@ impl Life {
 
     /// Draw the faults of one commit.
     fn arm(&self, rng: &mut Rng) {
-        use BucketOp::{Get, PutCreate};
+        use BucketOp::{Get, PutCreate, SegmentCreate, SegmentRead};
         use Fault::{After, Before, Broken, Short};
         let mut points = vec![
             FaultPoint::AfterFlush,
@@ -292,7 +292,7 @@ impl Life {
             } else {
                 Short(rng.below(5000) as usize)
             };
-            fail(Get, "/seg/", n, fault);
+            fail(SegmentRead, "", n, fault);
         }
         if rng.one_in(2) {
             return;
@@ -306,12 +306,12 @@ impl Life {
                 fail(PutCreate, "/manifest/", 1, After);
                 fail(Get, "/manifest/", 1, Before);
             }
-            3 => fail(PutCreate, "/seg/", 1, Before),
-            4 => fail(PutCreate, "/seg/", 1, After),
+            3 => fail(SegmentCreate, "", 1, Before),
+            4 => fail(SegmentCreate, "", 1, After),
             5 => {
                 self.reads_fail.store(true, SeqCst);
-                fail(PutCreate, "/seg/", 1, After);
-                fail(Get, "/seg/", 1, Before);
+                fail(SegmentCreate, "", 1, After);
+                fail(SegmentRead, "", 1, Before);
             }
             6 => {
                 self.reads_fail.store(true, SeqCst);
@@ -385,7 +385,10 @@ impl Worker<'_> {
         // the node cache is tiny: concurrent readers could evict each
         // other's nodes and panic.
         let r = apply(&mut fs, life.world.dirs[self.dir], &op);
-        life.ops.fetch_add(1, SeqCst);
+        // Some commits get several short segments, which go into a pack.
+        if life.ops.fetch_add(1, SeqCst) % 8 == 7 && life.net.is_some() {
+            fs.debug_close_segment();
+        }
         match r {
             Ok(()) => {
                 let next = op.apply(track.last());
@@ -607,6 +610,7 @@ fn ack_check_volume() {
         half_applied,
         crashes,
         fenced,
+        packs,
         ..
     } = &c;
     for (name, n) in [
@@ -615,6 +619,7 @@ fn ack_check_volume() {
         ("half-applied stops", half_applied),
         ("crashes", crashes),
         ("fenced workers", fenced),
+        ("packs", packs),
     ] {
         assert!(n.load(SeqCst) > 0, "the seeds covered no {name}");
     }

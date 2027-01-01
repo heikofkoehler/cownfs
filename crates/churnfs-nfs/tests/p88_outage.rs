@@ -22,7 +22,6 @@ use common::{establish_client, NfsClient, Ops, Reply, TestServer};
 
 /// Nothing here takes this long unless it hangs.
 const TIMEOUT: Duration = Duration::from_secs(20);
-const SEGMENT: &str = "/seg/";
 const MANIFEST: &str = "/manifest/";
 const LEN: usize = 3 * 4096;
 
@@ -55,7 +54,11 @@ impl Rig {
             inos.push(ino);
         }
         fs.snapshot_create(b"s").unwrap();
+        // What is above is in a pack with the segment of the next file.
+        fs.debug_close_segment();
+        fs.create(ROOT_INO, b"last", 0o644, 0, 0).unwrap();
         fs.commit().unwrap();
+        assert!(sink.stats().packs > 0);
         sink.wait_gc();
         drop((fs, sink));
 
@@ -571,11 +574,11 @@ fn a_look_up_never_gives_a_wrong_answer() {
         let want = format!("{:?}", c.check_ok(b"want", ops()));
         let mut delayed = 0;
         for n in 1.. {
-            let before = r.net.calls(BucketOp::Get);
+            let before = r.net.calls(BucketOp::SegmentRead);
             r.forget();
-            r.net.fail_nth(BucketOp::Get, SEGMENT, n, Fault::Before);
+            r.net.fail_nth(BucketOp::SegmentRead, "", n, Fault::Before);
             let (status, replies) = c.call(b"look", ops());
-            let made = (r.net.calls(BucketOp::Get) - before) as usize;
+            let made = (r.net.calls(BucketOp::SegmentRead) - before) as usize;
             r.net.heal();
             if status == NFS4ERR_DELAY {
                 assert_eq!(replies.len(), 1, "{what}, GET {n}: {replies:?}");
@@ -599,9 +602,9 @@ fn an_open_can_be_repeated() {
     let mut c = r.client();
     let id = establish_client(&mut c, b"c");
     for n in 1.. {
-        let before = r.net.calls(BucketOp::Get);
+        let before = r.net.calls(BucketOp::SegmentRead);
         r.forget();
-        r.net.fail_nth(BucketOp::Get, SEGMENT, n, Fault::Before);
+        r.net.fail_nth(BucketOp::SegmentRead, "", n, Fault::Before);
         let owner = format!("owner {n}");
         let (status, replies) = patient(&mut c, || {
             let mut ops = r.at(ROOT_INO);
@@ -610,7 +613,7 @@ fn an_open_can_be_repeated() {
             ops
         });
         assert_eq!(status, NFS4_OK, "GET {n}: {replies:?}");
-        let made = (r.net.calls(BucketOp::Get) - before) as usize;
+        let made = (r.net.calls(BucketOp::SegmentRead) - before) as usize;
         r.net.heal();
         if made < n {
             assert!(n > 2);
@@ -626,7 +629,7 @@ fn damage_is_an_error() {
     let mut c = r.client();
     let mut damaged = 0;
     for key in r.store.object_keys() {
-        if key.contains(SEGMENT) {
+        if ["/seg/", "/pack/"].iter().any(|dir| key.contains(dir)) {
             let mut raw = r.store.get(&key).unwrap().unwrap();
             let at = raw.len() / 2;
             raw[at] ^= 0xff;
@@ -649,7 +652,8 @@ fn damage_is_an_error() {
 fn a_read_that_hung_is_not_answered_without_the_volume() {
     let r = Rig::new(1);
     let ops = r.read(0);
-    r.net.set_delay(BucketOp::Get, Duration::from_millis(300));
+    r.net
+        .set_delay(BucketOp::SegmentRead, Duration::from_millis(300));
     let answer = r.start(move |c| c.call(b"read", ops));
     std::thread::sleep(Duration::from_millis(200));
     r.sink.set_stale_bound(Some(Duration::ZERO));
@@ -669,7 +673,8 @@ fn a_change_is_answered_once_the_node_has_the_volume() {
     r.srv.shared.set_metadata_sync(false);
     let mut ops = r.at(ROOT_INO);
     ops.create_dir(b"d", 0o755);
-    r.net.set_delay(BucketOp::Get, Duration::from_millis(300));
+    r.net
+        .set_delay(BucketOp::SegmentRead, Duration::from_millis(300));
     let answer = r.start(move |c| c.call(b"mkdir", ops).0);
     std::thread::sleep(Duration::from_millis(200));
     r.sink.set_stale_bound(Some(Duration::ZERO));
@@ -892,7 +897,8 @@ fn a_lock_after_the_gate_closed_is_not_confirmed() {
         let mut ops = r.at(r.inos[i]);
         ops.lock_new(id, WRITE_LT, 0, u64::MAX, &open, b"lock");
         ops.read(0, LEN as u32);
-        r.net.set_delay(BucketOp::Get, Duration::from_millis(300));
+        r.net
+            .set_delay(BucketOp::SegmentRead, Duration::from_millis(300));
         c.send_raw(b"lock", 0, ops.finish());
         std::thread::sleep(Duration::from_millis(150));
         if close {
