@@ -8,7 +8,7 @@ implements an item are in [plan-items.md](plan-items.md). What was built before 
 plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2026-12-31:** the code of M0, M1 and M2 is merged; M0 and M1 still
-need their green nights. Waves 1 to 5 are merged. Wave 6 is next.
+need their green nights. Waves 1 to 6 are merged. Wave 7 is next.
 
 ## The plan at a glance
 
@@ -19,11 +19,11 @@ are [below](#milestones-in-detail).
 
 | | Goal | Gate, in short | Waves | State |
 |---|---|---|---|---|
-| **M0** | Stop the known data loss, make CI honest | Each e2e profile is green three nights in a row | before 1 | Merged. Open: the three nights |
-| **M1** | Commit engine correct | Seven nights with random faults lose nothing | before 1 | Merged. Open: the seven nights |
+| **M0** | Stop the known data loss, make CI honest | Each e2e profile is green three nights in a row | before 1 | Merged. 2 of 3 nights |
+| **M1** | Commit engine correct | Seven nights with random faults lose nothing | before 1 | Merged. 1 of 7 nights |
 | **M2** | Users are separated | The permission matrix matches ext4 | before 1 | Merged |
-| **M3** | Correct on S3, with bounded cost | No acknowledged change is lost in kills and takeovers; the cost of a commit and of a node does not grow with the volume or the cluster | 1–10 | Waves 1–5 merged, 6 next |
-| **M4** | Client state is right, and a volume is open only while it is used | One node serves 64 open volumes, and files from 1,000 closed ones | 2, 6–21 | Item 4.12 merged |
+| **M3** | Correct on S3, with bounded cost | No acknowledged change is lost in kills and takeovers; the cost of a commit and of a node does not grow with the volume or the cluster | 1–10 | Waves 1–6 merged, 7 next |
+| **M4** | Client state is right, and a volume is open only while it is used | One node serves 64 open volumes, and files from 1,000 closed ones | 2, 6–21 | Items 4.1, 4.3 and 4.12 merged |
 | **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Open |
 | **M6** | Rely on failover | A mounted client resumes without an error in 20 of 20 crashes and 20 of 20 moves | 21–25 | Open |
 | **M7** | Millions of volumes, production | A 72-hour soak loses nothing; one million volumes exist on RustFS | 24–31 | Open |
@@ -44,8 +44,8 @@ format.
 | 3 | merged | M3 | 3.7 Limits and reply cache; 3.8 Table of nodes, owner on demand; 3.10 No lock during upload; 3.14 Housekeeping cost and key layout |
 | 4 | merged | M3 | 3.9 Metrics; 3.11 Node identity, session in the manifest **F**; 3.16 Segment table 1 of 3; 3.19 Change attribute and flags |
 | 5 | merged | M3 | 3.12 Segment cache; 3.13 Outage rule; 3.15 Junction table; 3.30 Commit state as a delta; 3.31 Deletes and renames on a full disk; 3.32 Image tools and checks |
-| 6 | **next** | M3, M4 | 3.17 Segment table 2 of 3; 3.20 Clean stop; 4.1 Unknown operations; 4.3 pynfs and pjdfstest baselines |
-| 7 | open | M3, M4 | 3.18 Segment table 3 of 3; 3.21 Reads without the lock; 3.23 Shared reply cache; 3.24 Commit when a client waits; 4.18 RENAME and OPEN that destroy data |
+| 6 | merged | M3, M4 | 3.17 Segment table 2 of 3; 3.20 Clean stop; 4.1 Unknown operations; 4.3 pynfs and pjdfstest baselines |
+| 7 | **next** | M3, M4 | 3.18 Segment table 3 of 3; 3.21 Reads without the lock; 3.23 Shared reply cache; 3.24 Commit when a client waits; 4.18 RENAME and OPEN that destroy data |
 | 8 | open | M3, M4 | 3.22 Changes without store reads under the lock; 3.25 Waiting request frees its connection; 3.26 One lease per node, takeover checks; 4.2 Stale client IDs |
 | 9 | open | M3, M5 | 3.27 Durable metadata; 5.1 Snapshots 1 of 3 **F**; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
 | 10 | open | M3, M4, M5; **gate of M3** | 3.28 M3 measurement; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3 **F**; 5.5 Compaction from the live map |
@@ -132,7 +132,9 @@ problem is marked *reproduced*, it was found by reading code.
 
 ### M0. Stop the known data loss, make CI honest
 
-All items are merged. Of the gate, the three green nights are open.
+All items are merged. Of the gate, the three green nights are open: the nightly
+run of [e2e.yml](../.github/workflows/e2e.yml) passed on 2026-12-30 and 12-31, so
+one more is needed.
 
 | Item | Size |
 |---|---|
@@ -155,7 +157,9 @@ overlaps: 13 small tests written during planning all fail on `408ec9b`. They
 cover lost data, spurious errors, a healthy owner fencing itself and, on image
 files, corruption after a crash.
 
-All items are merged. Of the gate, the seven nights are open.
+All items are merged. Of the gate, the seven nights are open. Only nights count in
+which [nightly.yml](../.github/workflows/nightly.yml) ran the acknowledgement check
+and passed: one so far, 2026-12-31, the first with that check.
 
 | Item | Size |
 |---|---|
@@ -362,6 +366,9 @@ Known and open, but in no item and no wave. Most of it was left over by
   ([scaleout.md](scaleout.md#known-faults),
   [v40-state-partitioning.md](v40-state-partitioning.md#43-state-change-log-the-failover-story)).
   Both concern image files only. The documents warn; the code is not repaired.
+- A standby and a server that replays its state log can end up with other locks and
+  open files than the server that wrote the log. Three causes are known, in the
+  notes of items [4.4, 4.5 and 4.7](plan-items.md); those items rewrite the code.
 - The faults that pynfs and pjdfstest found and no item covers: the lines with `open`
   in `pynfs-expected.txt` and `pjdfstest-expected.txt`
   ([e2e/README.md](../e2e/README.md#conformance-runs)). Those that can lose data are

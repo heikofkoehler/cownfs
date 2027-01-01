@@ -164,6 +164,8 @@ New object/segtable.rs, not wired in. Start with a small model run that chooses 
 
 ### 3.17 Paged segment table (2 of 3): use it in commits, open and replicas (M)
 
+*Merged.*
+
 Commit and open cost then follow the change, not the volume.
 
 object/{manifest,volume,gc,segment,replica}.rs, core/{space,volume}.rs, core/engine/commit.rs, fsck. This item owns all of these files in its wave. Open reads the manifest only. Pages load on demand into a cache with a byte budget. Changed pages upload with the segments, before the manifest. Superseded pages follow the retired-object rule. Old manifests are refused with a clear message. Rerun the crash-at-every-PUT, GC and pin suites. Test: requests at open, and CPU and memory per commit, are equal at 1,000 and 5 million segments.
@@ -197,6 +199,8 @@ core/engine/{files,dirs}.rs, server/{ops_names,ops_open,ops_read}.rs. PS-08. Bef
 From 3.5: a write that runs out of space leaves blocks beyond the file size. Deleting the file now frees them, but if the file grows first, their content becomes visible. The failed write must remove them.
 
 ### 3.20 Clean stop without the 30 s wait (S)
+
+*Merged.*
 
 Every later cluster test restarts nodes.
 
@@ -312,6 +316,8 @@ nfs/bin/*, mkfs, fsck, bench, core/superblock.rs, core/engine/{mod,commit}.rs. A
 
 ### 4.1 Correct errors for unknown operations (S)
 
+*Merged.*
+
 One unknown operation fails the whole request today.
 
 nfs/nfs4.rs, server/exec.rs. PS-06. READ of a symlink becomes an error.
@@ -326,6 +332,8 @@ nfs/state.rs. PS-15 with the review fix: a pending record beside the confirmed o
 
 ### 4.3 pynfs and pjdfstest baselines, image file against bucket (M)
 
+*Merged.*
+
 Size the gaps before the state rewrite.
 
 e2e only. Expected-failure lists with a reason and an owning item. Nightly. Described in [e2e/README.md](../e2e/README.md#conformance-runs).
@@ -338,11 +346,15 @@ Every OPEN scans all opens under one global lock today.
 
 nfs/state.rs split into state/{clients,opens,log}.rs. Uses the FileKey from 4.12. Map from state ID to record, per-file entries, conflict lock per file. Sequence number per owner. Raise the format number of the move blob and state log. PS-10.
 
+From wave 5: replaying an `OpenDowngrade` record does not raise the sequence number of the open's state ID, as the server does. A CLOSE that follows in the log then finds nothing, and the open stays. Affects `--state-wal` and a standby. Test: open, downgrade, close, replay; nothing is left.
+
 ### 4.5 Open state (2 of 2): order of checks and sequence step (M)
 
 A refused OPEN must not have changed the file.
 
 server/{ops_open,exec}.rs. Checks before truncate or create. The sequence step sits where the result is produced, also for errors raised by the namespace layer or a closed gate.
+
+From wave 5: an OPEN can also be refused late because its client expired meanwhile. By then it may have created or truncated the file.
 
 ### 4.6 Lock state (1 of 2): range table (M)
 
@@ -355,6 +367,8 @@ New nfs/state/locks.rs with a per-byte model test. Indexed per file. PS-11.
 The second range of an owner is lost after a crash today.
 
 nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and existing-owner forms. Remove the client ID 1 fallback. Move test with two ranges.
+
+From wave 5: replaying an `Unlock` record removes a lock only if offset and length are the same as the lock's. The server removes the whole lock of that state ID, so after LOCK 0–10 and LOCKU of the whole file a standby still has the lock. Until the range table exists, compare the state ID only. Test: that sequence, then replay.
 
 ### 4.8 LOCKT and RELEASE_LOCKOWNER (S)
 

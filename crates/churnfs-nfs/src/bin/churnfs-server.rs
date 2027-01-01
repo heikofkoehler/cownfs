@@ -213,7 +213,8 @@ fn main() {
         })
         .collect();
     // --gc-delay-secs <s>: object volumes only; GC delays (default 60s
-    // for segments, 600s for manifests). For tests.
+    // for segments, 600s for manifests) and the time until changes move
+    // to the pages of the segment table (default 30s). For tests.
     let gc_delay_arg = args
         .iter()
         .position(|a| a == "--gc-delay-secs")
