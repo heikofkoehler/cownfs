@@ -546,6 +546,13 @@ mod tests {
         w.without_store(|| tags(&dev, 0, n)).unwrap_err();
         w.fetch().unwrap();
         assert_eq!(w.without_store(|| tags(&dev, 0, n)).unwrap().len(), n);
+        // What was fetched and what is missing count together.
+        let rest = MAX_BLOCKS - n;
+        w.without_store(|| tags(&dev, n as u64, rest)).unwrap_err();
+        assert!(!w.is_full());
+        w.without_store(|| tags(&dev, n as u64, rest + 1))
+            .unwrap_err();
+        assert!(w.is_full());
     }
 
     fn arena_on(dev: Arc<PatientDevice>, t: usize) -> (Arc<BlockArena<u64, u64>>, NodeId) {

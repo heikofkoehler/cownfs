@@ -14,6 +14,8 @@ use crate::xdr::Reader;
 use churnfs_object::namespace::{Junction, NamespaceLog};
 use churnfs_object::{create_volume, Bucket, LivenessPolicy, MemObjectStore};
 
+mod changes;
+
 const LIMIT: Duration = Duration::from_secs(20);
 
 /// A server with the volumes X and Y; both have a file "f", the same inode.
@@ -485,8 +487,9 @@ fn a_replaced_image_gets_its_own_slot() {
     let mut faults = churnfs_core::block::FaultInjector::new();
     faults.fail_reads = true;
     fs.set_device_faults(faults);
-    // Writes the first block, then fails to read the second.
-    assert!(fs.write(ino, 0, &[2; 4096 + 5]).is_err());
+    // Writes the block, then cannot read what was in the block that the new
+    // tree node gets.
+    assert!(fs.write(ino, 0, &[2; 4096]).is_err());
     assert_eq!(failed.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 

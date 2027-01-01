@@ -1,6 +1,6 @@
 //! Operations that change a file: SETATTR, WRITE and LAYOUTCOMMIT.
 
-use churnfs_core::engine::{check_new_size, write_end, Fs, SetAttrs, FTYPE_FILE};
+use churnfs_core::engine::{check_new_size, write_end, SetAttrs, FTYPE_FILE};
 
 use super::{fattr_str, fs_to_nfs, Fh, Session};
 use crate::nfs4::{
@@ -202,16 +202,16 @@ impl Session {
                 _ => return Self::setattr_err(NFS4ERR_NOTSUPP),
             }
         }
-        let mut set = |fs: &mut Fs| {
+        let result = self.change(|fs| {
             // The engine would set mtime and ctime.
             if attrs.is_empty() {
                 return Ok(());
             }
             let inode = Self::inode_of(fs, Fh::Live(ino))?;
+            let mut sa = sa.clone();
             perm::check_setattr(&self.cred, &inode, &mut sa, client_time, server_time)?;
             fs.setattr(ino, &sa).map_err(fs_to_nfs)
-        };
-        let result = set(&mut self.fs_mut());
+        });
         match result {
             Ok(()) => {
                 let mut w = Writer::new();
@@ -240,7 +240,7 @@ impl Session {
         // (and dirs) explicitly with INVAL rather than letting the engine
         // error mapping decide: writing a symlink's bytes would corrupt
         // its target, which POSIX makes unrepresentable.
-        let write = |fs: &mut Fs| {
+        let result = self.change(|fs| {
             let inode = Self::inode_of(fs, Fh::Live(ino))?;
             if inode.ftype != FTYPE_FILE {
                 return Err(NFS4ERR_INVAL);
@@ -248,14 +248,9 @@ impl Session {
             if !perm::may_write(&self.cred, &inode) {
                 return Err(NFS4ERR_ACCESS);
             }
-            if !data.is_empty() {
-                // A refused write must leave the mode alone.
-                write_end(offset, data.len()).map_err(fs_to_nfs)?;
-                self.drop_setid(fs, ino, &inode)?;
-            }
-            fs.write(ino, offset, data).map_err(fs_to_nfs)
-        };
-        let result = write(&mut self.fs_mut());
+            let mode = self.without_setid(&inode);
+            fs.write_as(ino, offset, data, mode).map_err(fs_to_nfs)
+        });
         if let Err(s) = result {
             return OpResult::err(OP_WRITE, s);
         }
