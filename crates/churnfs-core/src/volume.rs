@@ -23,7 +23,11 @@
 //!    any other error the same commit is written again. A
 //!    [`CommitHandle`](crate::engine::CommitHandle) does this step
 //!    without the `Fs`, while others change it.
-//! 3. `finish_sync` publishes the commit and wakes its waiters.
+//! 3. `finish_sync` publishes the commit and wakes its waiters. It also
+//!    releases blocks that the commit before had as freed, as many as the
+//!    next commit has room for ([`VolumeSink::room`]). The others wait, and
+//!    the oldest go first. So a commit stays small after the deletion of a
+//!    large and scattered file.
 //!
 //! # No freed block is lost or freed twice
 //!
@@ -35,13 +39,15 @@
 //! created or not; a new owner goes on with the table and the deferred frees
 //! of the newest one and nothing else.
 //!
-//! The allocator finds a block that is freed twice between two commits. If a
-//! commit is in between, the operation goes through and the sink finds it,
+//! The stage finds a block that is twice among the deferred frees, and the
+//! allocator one that is released twice between two commits. If a commit is in
+//! between, the operation goes through and the sink finds it,
 //! block by block: at once, or in a later commit, when that part of the table
 //! is written. Then no commit succeeds any more, and nothing is deleted.
 
 use std::fmt;
 use std::io;
+use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::space::{BumpSpace, SpaceDelta, SpaceTotals};
@@ -97,8 +103,9 @@ pub struct VolumeMeta {
     pub roots: Vec<(TreeId, RootState)>,
     pub next_inode: u64,
     pub next_snap: u64,
-    /// `[0]` freed in this generation, `[1]` in the previous one.
-    pub deferred_free: [Vec<u64>; 2],
+    /// `[0]` freed in this generation, `[1]` in earlier ones. Each ascending;
+    /// its ranges neither overlap nor touch, and no block is in both.
+    pub deferred_free: [Vec<Range<u64>>; 2],
     /// Highest timestamp (seconds) the volume has issued. Owners never
     /// issue an older one, so mtime and ctime never go backwards across a
     /// takeover.
@@ -174,6 +181,13 @@ pub trait VolumeSink: Send + Sync {
     fn wants_commit(&self, deferred_pending: bool) -> bool {
         let _ = deferred_pending;
         false
+    }
+
+    /// In how many pieces the next commit may free blocks: runs of blocks
+    /// within one segment. At least 1, or freed blocks never come back. Must
+    /// not do I/O.
+    fn room(&self) -> usize {
+        28_672
     }
 
     /// Will no commit of this owner succeed any more, because another node

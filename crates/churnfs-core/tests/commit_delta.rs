@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use churnfs_core::block::BlockDevice;
@@ -55,6 +55,8 @@ struct Log {
     commits: Mutex<Vec<VolumeCommit>>,
     live: Mutex<Live>,
     refuse_seal: AtomicBool,
+    /// If not 0: in how many pieces a commit may free blocks.
+    room: AtomicUsize,
 }
 
 impl VolumeSink for Log {
@@ -80,6 +82,17 @@ impl VolumeSink for Log {
         live.retain(|_, l| *l != [0; 8]);
         self.commits.lock().unwrap().push(c.clone());
         Ok(())
+    }
+
+    fn wants_commit(&self, deferred_pending: bool) -> bool {
+        deferred_pending && self.room.load(SeqCst) > 0
+    }
+
+    fn room(&self) -> usize {
+        match self.room.load(SeqCst) {
+            0 => 28_672,
+            n => n,
+        }
     }
 }
 
@@ -199,13 +212,13 @@ fn a_volume_opens_from_the_sum_of_its_commits() {
     drop(fs);
     let state = |deferred: Option<u64>| {
         let mut meta = last.meta.clone();
-        meta.deferred_free[1].extend(deferred);
+        meta.deferred_free[1].extend(deferred.map(|b| b..b + 1));
         let next = last.totals.next_block;
         let space = BumpSpace::restore(SEG, SIZE, next, log.blocks()).unwrap();
         VolumeState { meta, space }
     };
     // A block that is listed twice would be released twice.
-    let twice = last.meta.deferred_free[0][0];
+    let twice = last.meta.deferred_free[0][0].start;
     let r = Fs::open_volume(disk.clone(), Some(log.clone()), &state(Some(twice)));
     assert!(matches!(r, Err(FsError::Store(_))));
 
@@ -215,9 +228,150 @@ fn a_volume_opens_from_the_sum_of_its_commits() {
     // It has the deferred frees of the last owner too.
     commit(&mut fs, &log);
     let freed: u64 = log.last().delta.freed.iter().map(|r| r.end - r.start).sum();
-    let deferred = last.meta.deferred_free.iter().flatten().count();
+    let deferred = last
+        .meta
+        .deferred_free
+        .iter()
+        .flatten()
+        .cloned()
+        .flatten()
+        .count();
     assert_eq!(freed, deferred as u64);
     fs.check().unwrap();
+}
+
+/// With room for few pieces the queue grows long. Every block that is freed
+/// is released once, the oldest first, and after the second commit without it;
+/// also if commits fail. A new owner does not know which ones are older, and
+/// need not wait: no earlier owner goes on.
+#[test]
+fn a_long_queue_is_released_in_order() {
+    for (room, reopen) in [(1, false), (3, false), (1, true), (3, true)] {
+        let (disk, log, mut fs) = volume();
+        log.room.store(room, SeqCst);
+        let files: Vec<u64> = (0..3)
+            .map(|i| fs.create(ROOT_INO, &[b'a' + i], 0o644, 0, 0).unwrap())
+            .collect();
+        let mut longest = 0;
+        for round in 0..90u64 {
+            let (f, at) = (files[(round % 3) as usize], round * 7 % 40);
+            let data = vec![round as u8; (1 + round as usize % 9) * BLOCK_SIZE];
+            if round < 60 {
+                fs.write(f, at * BLOCK_SIZE as u64, &data).unwrap();
+            }
+            match round % 10 {
+                3 => log.refuse_seal.store(true, SeqCst),
+                6 => fs.set_fault_point(FaultPoint::AfterBitmap),
+                9 if reopen => {
+                    drop(fs);
+                    let last = log.last();
+                    let next = last.totals.next_block;
+                    let space = BumpSpace::restore(SEG, SIZE, next, log.blocks()).unwrap();
+                    let meta = last.meta;
+                    let state = VolumeState { meta, space };
+                    fs = Fs::open_volume(disk.clone(), Some(log.clone()), &state).unwrap();
+                    fs.check().unwrap();
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some(p) = fs.prepare_sync().ok().flatten() {
+                // Freed now, but the commit under way still has it.
+                if round < 60 {
+                    fs.write(f, at * BLOCK_SIZE as u64, &[!data[0]; BLOCK_SIZE])
+                        .unwrap();
+                }
+                fs.write_sync(&p).unwrap();
+                fs.finish_sync(p).unwrap();
+            }
+            fs.check().unwrap();
+            longest = longest.max(fs.deferred_queue_depth().1);
+        }
+        for i in 0.. {
+            if fs.deferred_queue_depth() == (0, 0) {
+                break;
+            }
+            assert!(i < 2000, "the queue does not end");
+            fs.commit().unwrap();
+        }
+        fs.commit().unwrap();
+        fs.check().unwrap();
+        assert!(longest > 60, "{longest}");
+
+        // By block, the generation that had it as freed first.
+        let mut since: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut waiting: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut oldest = 0;
+        for c in log.commits.lock().unwrap().iter() {
+            let gen = c.meta.generation;
+            let mut pieces = 0;
+            let mut before: BTreeMap<u64, u64> = BTreeMap::new();
+            for r in &c.delta.freed {
+                pieces += 1 + (r.end - 1) / SEG - r.start / SEG;
+                for b in r.clone() {
+                    let first = waiting
+                        .remove(&b)
+                        .expect("released once, after it was freed");
+                    let wait = if reopen { 1 } else { 2 };
+                    assert!(
+                        first + wait <= gen,
+                        "{b}: freed in {first}, released in {gen}"
+                    );
+                    *before.entry(first).or_default() += 1;
+                }
+            }
+            // An open releases too.
+            let most = if reopen { 2 * room } else { room };
+            assert!(pieces <= most as u64, "{pieces} pieces");
+            if let Some((&first, _)) = before.first_key_value() {
+                assert!(reopen || first >= oldest, "{first} after {oldest}");
+                oldest = *before.last_key_value().unwrap().0;
+            }
+            let [newer, older] = &c.meta.deferred_free;
+            for b in newer.iter().cloned().flatten() {
+                assert_eq!(since.insert(b, gen), None, "{b} is freed twice");
+                waiting.insert(b, gen);
+            }
+            let listed: u64 = newer.iter().chain(older).map(|r| r.end - r.start).sum();
+            let known = |b: u64| waiting.contains_key(&b);
+            assert!(older.iter().cloned().flatten().all(known));
+            assert_eq!(listed, waiting.len() as u64);
+        }
+        assert_eq!(waiting, BTreeMap::new());
+        assert!(since.len() > 300, "{}", since.len());
+    }
+}
+
+/// The stage finds a block that waits twice, and then hands over nothing.
+#[test]
+fn a_block_that_waits_twice_stops_commits() {
+    let (disk, log, mut fs) = volume();
+    let f = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    for i in 0..4u8 {
+        fs.write(f, 0, &vec![i; 700 * BLOCK_SIZE]).unwrap();
+        commit(&mut fs, &log);
+    }
+    drop(fs);
+    let last = log.last();
+    let space = BumpSpace::restore(SEG, SIZE, last.totals.next_block, log.blocks()).unwrap();
+    let mut meta = last.meta;
+    let twice = meta.deferred_free[0][0].start;
+    meta.deferred_free[0].insert(0, twice..twice + 1);
+    log.room.store(1, SeqCst);
+    let state = VolumeState { meta, space };
+    let mut fs = Fs::open_volume(disk, Some(log.clone()), &state).unwrap();
+    let n = log.commits.lock().unwrap().len();
+    for i in 0..3 {
+        fs.write(f, 0, &[i; BLOCK_SIZE]).unwrap();
+        let changes = fs.volume_space().unwrap().changes().1;
+        let e = fs.commit().unwrap_err();
+        let said = format!("block {twice} was freed twice");
+        assert!(matches!(&e, FsError::Corrupt(m) if *m == said), "{e}");
+        let now = fs.volume_space().unwrap().changes().1;
+        assert!(now.added.len() >= changes.added.len());
+        assert_eq!(now.freed, changes.freed);
+    }
+    assert_eq!(log.commits.lock().unwrap().len(), n);
 }
 
 /// One block that is live but not recorded, and another one the other way

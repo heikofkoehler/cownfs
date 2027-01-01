@@ -7,6 +7,7 @@
 
 mod table_common;
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -123,13 +124,50 @@ fn retry_in_a_later_second() {
     assert_sound(&net, &sink);
 }
 
+/// Both queues of freed blocks are in the manifest. The retry finds its own
+/// one, and every block is still released once.
+#[test]
+fn retry_with_full_queues_of_freed_blocks() {
+    let (net, mut fs, sink) = aged_volume();
+    let files: Vec<u64> = (0..3).map(|i| create(&mut fs, &format!("f{i}"))).collect();
+    // Every other block, so that the ranges are many.
+    let overwrite = |fs: &mut Fs, with: u8| {
+        for &f in &files {
+            for i in (0..60).step_by(2) {
+                fs.write(f, i * 4096, &[with; 4096]).unwrap();
+            }
+        }
+    };
+    for round in 0..6u8 {
+        overwrite(&mut fs, 2 * round);
+        fs.commit().unwrap();
+        overwrite(&mut fs, 2 * round + 1);
+        lose_manifest(&net);
+        assert!(fs.commit().is_err());
+        let landed = manifest(&net, fs.generation() + 1).expect("the create took effect");
+        if round > 0 {
+            let blocks = |q: &Vec<Range<u64>>| q.iter().cloned().flatten().count();
+            assert!(landed.deferred_free.iter().all(|q| blocks(q) >= 90));
+        }
+        create(&mut fs, &format!("meanwhile{round}"));
+        let r = fs.commit();
+        assert!(r.is_ok(), "{r:?}, fenced: {}", sink.is_fenced());
+        assert_eq!(manifest(&net, landed.generation), Some(landed));
+        fs.check().unwrap();
+    }
+    for _ in 0..4 {
+        fs.commit().unwrap();
+    }
+    assert_sound(&net, &sink);
+}
+
 /// A background delete that finishes between the attempts takes its object
 /// out of the next table, but not out of the manifest already sent.
 #[test]
 fn delete_confirmed_between_attempts() {
     let (net, mut fs, sink) = aged_volume();
     sink.set_gc_policy(GcPolicy::eager());
-    net.set_delay(BucketOp::Delete, Duration::from_millis(300));
+    net.set_delay(BucketOp::DeleteMany, Duration::from_millis(300));
     create(&mut fs, "b");
     fs.commit().unwrap();
     let before = sink.last_manifest();
@@ -142,7 +180,7 @@ fn delete_confirmed_between_attempts() {
     let landed = manifest(&net, fs.generation() + 1).expect("the create took effect");
     let named = table(&net, &landed).garbage();
     assert!(waiting.iter().all(|k| named.contains(k)));
-    net.set_delay(BucketOp::Delete, Duration::ZERO);
+    net.set_delay(BucketOp::DeleteMany, Duration::ZERO);
     sink.wait_gc();
     let gone = |k: &&String| net.get(k).unwrap().is_none();
     let deleted: Vec<&String> = waiting.iter().filter(gone).collect();

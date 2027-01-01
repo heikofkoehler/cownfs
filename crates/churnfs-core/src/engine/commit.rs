@@ -9,6 +9,7 @@ use super::{now_secs, CommitParts, FaultPoint, Fs, FsError, OnFailed, PreparedCo
 use crate::block::BlockDevice;
 use crate::btree::{NodeId, NodeStore};
 use crate::health::patiently;
+use crate::space::{in_both, ranges_of};
 use crate::store::{Shared, StoreError};
 use crate::superblock::{self, Superblock};
 use crate::txg::TxgCoord;
@@ -122,6 +123,17 @@ impl Fs {
     /// the allocator, for the next try. After Ok it is only in the result,
     /// which must be put in flight.
     fn stage_volume(&self, generation: u64) -> Result<VolumeCommit, FsError> {
+        // First, since it fails if a block was freed twice. Blocks are freed
+        // with `&mut Fs`, so the queues do not change until the end.
+        let [newer, older] = self.shared.lock().unwrap().pending_free.clone();
+        let twice = |b| FsError::Corrupt(format!("block {b} was freed twice"));
+        let deferred = [
+            ranges_of(newer).map_err(twice)?,
+            ranges_of(older).map_err(twice)?,
+        ];
+        if let Some(b) = in_both(&deferred[0], &deferred[1]) {
+            return Err(twice(b));
+        }
         let root = |id, node: NodeId, len: usize, live: usize| {
             let root = RootState {
                 block: node.idx,
@@ -172,13 +184,12 @@ impl Fs {
         check_fault(&self.shared, FaultPoint::AfterBitmap)?;
         // Nothing can fail after this. Nor did the allocator change since
         // the seal: that needs `&mut Fs`.
-        let (totals, delta, deferred) = {
+        let (totals, delta) = {
             let mut sh = self.shared.lock().unwrap();
             self.volume_released
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            let deferred = sh.pending_free.clone();
             let bump = sh.space.bump_mut().expect("sealed above");
-            (bump.totals(), bump.take_delta(generation), deferred)
+            (bump.totals(), bump.take_delta(generation))
         };
         let mut quota_usage: Vec<(u32, u64)> =
             self.quota_usage.iter().map(|(&u, &b)| (u, b)).collect();
@@ -874,24 +885,48 @@ impl Fs {
         }
         // E1: rotate the deferred-free queue once per slot flip. Blocks in
         // [1] were freed two generations ago; neither slot references them
-        // now, so they can be marked free. Blocks in [0] move to [1], except
+        // now, so they can be marked free: in a volume as many as one commit
+        // may have ([`VolumeSink::room`]). Blocks in [0] move to [1], except
         // those freed after the stage: this commit still uses them.
         {
             let mut sh = self.shared.lock().unwrap();
-            if !sh.pending_free[1].is_empty() {
+            let Shared {
+                space,
+                pending_free: [newer, older],
+                ..
+            } = &mut *sh;
+            if !older.is_empty() {
                 self.volume_released
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
             // Drop a block only once it is released: after an error the
             // commit is still in flight, and the next finish goes on here.
-            while let Some(&b) = sh.pending_free[1].last() {
-                sh.space
-                    .release(b)
-                    .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?;
-                sh.pending_free[1].pop();
+            let io = |e| FsError::Store(StoreError::Io(e));
+            if let Some(sink) = &self.volume {
+                let bump = space.bump_mut().expect("an object volume");
+                bump.release_last(older, sink.room().max(1)).map_err(io)?;
+            } else {
+                while let Some(&b) = older.last() {
+                    space.release(b).map_err(io)?;
+                    older.pop();
+                }
             }
-            let later = sh.pending_free[0].split_off(prepared.freed);
-            sh.pending_free[1] = std::mem::replace(&mut sh.pending_free[0], later);
+            let later = newer.split_off(prepared.freed);
+            let mut freed = std::mem::replace(newer, later);
+            if let Some(c) = &prepared.volume_commit {
+                // The same blocks in order, so that they become few pieces.
+                debug_assert!(
+                    c.meta.deferred_free[0].iter().cloned().flatten().count() == freed.len()
+                );
+                freed.clear();
+                freed.extend(c.meta.deferred_free[0].iter().cloned().flatten());
+            }
+            // What is left is older and goes first the next time. Of an
+            // image nothing is left.
+            if !freed.is_empty() {
+                freed.append(older);
+                *older = freed;
+            }
         }
         if let Some(c) = &prepared.volume_commit {
             // More values may have been issued since it was staged.

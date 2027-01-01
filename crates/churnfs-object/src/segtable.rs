@@ -101,7 +101,7 @@
 //!   the list holds in any case, but merges beyond the budget make commits
 //!   large.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::sync::Arc;
@@ -2036,7 +2036,7 @@ impl TableRoot {
         from: u64,
         limit: usize,
         want: &dyn Fn(&Sums) -> bool,
-        take: &dyn Fn(&Entry) -> bool,
+        take: &dyn Fn(u64, &Entry) -> bool,
     ) -> Result<Vec<(u64, Entry)>> {
         let mut found = Vec::new();
         self.walk(src, Kind::Segments, from, want, &mut |page| {
@@ -2045,7 +2045,7 @@ impl TableRoot {
                     entries
                         .iter()
                         .map(|(&slot, e)| (page.first + slot as u64, *e))
-                        .filter(|(no, e)| *no >= from && take(e))
+                        .filter(|(no, e)| *no >= from && take(*no, e))
                         .filter(|(no, _)| !self.changes.touches(*no, self.seg_blocks)),
                 );
             }
@@ -2092,9 +2092,31 @@ impl TableRoot {
         before: u64,
         limit: usize,
     ) -> Result<Vec<(u64, Entry)>> {
-        self.find_segments(src, from, limit, &dead_before(before), &|e| {
-            e.dead.is_some_and(|d| d.gen < before)
+        self.next_dead_but(src, from, before, limit, &BTreeSet::new())
+    }
+
+    /// [`Self::next_dead`] without the segments in `done`, of which the
+    /// objects are deleted already.
+    pub fn next_dead_but(
+        &self,
+        src: &dyn PageSource,
+        from: u64,
+        before: u64,
+        limit: usize,
+        done: &BTreeSet<u64>,
+    ) -> Result<Vec<(u64, Entry)>> {
+        self.find_segments(src, from, limit, &dead_before(before), &|no, e| {
+            e.dead.is_some_and(|d| d.gen < before) && !done.contains(&no)
         })
+    }
+
+    /// How many dead segments are neither in `done` nor dropped by a change
+    /// that waits. Reads no page.
+    pub fn dead_but(&self, done: &BTreeSet<u64>) -> u64 {
+        let drops = &self.changes.drops;
+        let dropped: u64 = drops.0.iter().map(|(from, to)| to - from).sum();
+        let done = done.iter().filter(|&&s| drops.overlap(s, s + 1).is_none());
+        (self.segment_sums().dead).saturating_sub(dropped + done.count() as u64)
     }
 
     /// Packs without segments, likewise.
@@ -2120,7 +2142,7 @@ impl TableRoot {
         at_most: u16,
         limit: usize,
     ) -> Result<Vec<(u64, Entry)>> {
-        self.find_segments(src, from, limit, &sparse_to(at_most), &|e| {
+        self.find_segments(src, from, limit, &sparse_to(at_most), &|_, e| {
             e.sparse(self.seg_blocks).is_some_and(|s| s <= at_most)
         })
     }
@@ -2245,8 +2267,18 @@ impl TableRoot {
         before: u64,
         limit: usize,
     ) -> Result<Vec<Retired>> {
+        self.next_retired_from(src, self.retired_from, before, limit)
+    }
+
+    /// [`Self::next_retired`] from record number `at` on.
+    pub fn next_retired_from(
+        &self,
+        src: &dyn PageSource,
+        mut at: u64,
+        before: u64,
+        limit: usize,
+    ) -> Result<Vec<Retired>> {
         let mut found: Vec<Retired> = Vec::new();
-        let mut at = self.retired_from;
         while found.len() < limit && at < self.retired_end() {
             let page;
             let records = if at >= self.tail_first {

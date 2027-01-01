@@ -127,7 +127,8 @@ pub struct Shared {
     /// fallback generation.
     ///
     /// `Fs::finish_sync` (for gen N+1): mark [1] (freed in N-1) as free,
-    /// move [0] (freed in N) to [1], clear [0].
+    /// move [0] (freed in N) to [1], clear [0]. A volume frees only a part of
+    /// a long [1]; what is left stays at its end, in front of which [0] goes.
     pub pending_free: [Vec<u64>; 2],
     /// Last generation used for each block (in-memory). When a block is
     /// reallocated, the generation is bumped from this map (not just from

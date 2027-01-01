@@ -27,10 +27,12 @@
 //! Other unknown sections are skipped.
 
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
+use churnfs_core::space::in_both;
 use churnfs_core::volume::{now_nanos, tree, TreeId, CHANGE_STEP, TREES};
 
 use crate::bucket::ETag;
@@ -51,20 +53,21 @@ pub const TAG_WRITE_CRITICAL: u16 = 0x4000;
 const TAG_CORE: u16 = 1 | TAG_READ_CRITICAL;
 const TAG_OWNER: u16 = 2 | TAG_READ_CRITICAL;
 const TAG_ROOTS: u16 = 3 | TAG_READ_CRITICAL;
-const TAG_DEFERRED_FREE: u16 = 7 | TAG_WRITE_CRITICAL;
 const TAG_QUOTA: u16 = 9 | TAG_WRITE_CRITICAL;
 const TAG_SUCCESSOR: u16 = 10 | TAG_WRITE_CRITICAL;
 const TAG_HOUSEKEEPING: u16 = 14 | TAG_WRITE_CRITICAL;
 const TAG_MORE_ROOTS: u16 = 15 | TAG_WRITE_CRITICAL;
 const TAG_TABLE: u16 = 16 | TAG_READ_CRITICAL;
+const TAG_DEFERRED_FREE: u16 = 17 | TAG_WRITE_CRITICAL;
 
-/// Sections of builds before the segment table. Never use their numbers
-/// again: 4 epoch ranges, 5 overrides, 6 live blocks per segment, 8 deletion
-/// list, 11 dead segments, 12 retired objects, 13 compacted copies.
-const DROPPED_TAGS: [u16; 7] = [
+/// Sections of older builds. Never use their numbers again: 4 epoch ranges, 5
+/// overrides, 6 live blocks per segment, 7 deferred frees block by block, 8
+/// deletion list, 11 dead segments, 12 retired objects, 13 compacted copies.
+const DROPPED_TAGS: [u16; 8] = [
     4 | TAG_READ_CRITICAL,
     5 | TAG_READ_CRITICAL,
     6 | TAG_WRITE_CRITICAL,
+    7 | TAG_WRITE_CRITICAL,
     8 | TAG_WRITE_CRITICAL,
     11 | TAG_WRITE_CRITICAL,
     12 | TAG_WRITE_CRITICAL,
@@ -72,6 +75,7 @@ const DROPPED_TAGS: [u16; 7] = [
 ];
 
 const MORE_ROOTS_VERSION: u16 = 1;
+const DEFERRED_FREE_VERSION: u16 = 1;
 
 /// Blocks per segment unless a volume is formatted otherwise (2 MiB).
 pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
@@ -145,8 +149,9 @@ pub struct Manifest {
     /// deleted.
     pub table: Arc<TableRoot>,
     /// Two-generation deferred-free queue (R3): `[0]` freed in this
-    /// generation, `[1]` in the previous one.
-    pub deferred_free: [Vec<u64>; 2],
+    /// generation, `[1]` in earlier ones. Each ascending; its ranges neither
+    /// overlap nor touch, and no block is in both.
+    pub deferred_free: [Vec<Range<u64>>; 2],
     /// Every copy that this epoch uploaded from a generation below this one
     /// is named by the table, as the place of a segment or as retired, or is
     /// deleted.
@@ -281,6 +286,16 @@ impl Manifest {
                 self.blocks_in_use
             ));
         }
+        for q in &self.deferred_free {
+            let apart = q.windows(2).all(|w| w[0].end < w[1].start);
+            let end = q.last().map_or(0, |r| r.end);
+            if !apart || q.iter().any(|r| r.is_empty()) || end > self.next_block {
+                return Err("wrong ranges of freed blocks".into());
+            }
+        }
+        if let Some(b) = in_both(&self.deferred_free[0], &self.deferred_free[1]) {
+            return Err(format!("block {b} was freed twice"));
+        }
         // The first four have their own fields.
         let mut before = tree::SNAPS;
         for &(id, _) in &self.roots.more {
@@ -413,8 +428,9 @@ impl Manifest {
         section(&mut body, TAG_TABLE, W(self.table.encode()))?;
 
         let mut s = W::default();
+        s.bytes(&DEFERRED_FREE_VERSION.to_le_bytes());
         for q in &self.deferred_free {
-            s.u64s(q);
+            s.ranges(q);
         }
         section(&mut body, TAG_DEFERRED_FREE, s)?;
 
@@ -552,7 +568,11 @@ impl Manifest {
                     continue;
                 }
                 TAG_DEFERRED_FREE => {
-                    m.deferred_free = [s.u64s()?, s.u64s()?];
+                    if s.u16()? != DEFERRED_FREE_VERSION {
+                        m.writable = false;
+                        continue;
+                    }
+                    m.deferred_free = [s.ranges()?, s.ranges()?];
                 }
                 TAG_QUOTA => {
                     let n = s.count(12)?;
@@ -662,10 +682,24 @@ impl W {
         self.u64(r.len);
         self.u64(r.live_nodes);
     }
-    fn u64s(&mut self, v: &[u64]) {
-        self.u32(v.len() as u32);
-        for &x in v {
-            self.u64(x);
+    /// 7 bits per byte, the lowest first. All but the last byte have the
+    /// highest bit set.
+    fn var(&mut self, mut v: u64) {
+        while v >= 0x80 {
+            self.0.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        self.0.push(v as u8);
+    }
+    /// The number of ranges, then for each the gap to the one before (of the
+    /// first, its start) and its length.
+    fn ranges(&mut self, q: &[Range<u64>]) {
+        self.var(q.len() as u64);
+        let mut before = 0;
+        for r in q {
+            self.var(r.start - before);
+            self.var(r.end - r.start);
+            before = r.end;
         }
     }
 }
@@ -717,9 +751,41 @@ impl<'a> R<'a> {
             live_nodes: self.u64()?,
         })
     }
-    fn u64s(&mut self) -> io::Result<Vec<u64>> {
-        let n = self.count(8)?;
-        (0..n).map(|_| self.u64()).collect()
+    /// Only the shortest form of a number, so that one state has one encoding.
+    fn var(&mut self) -> io::Result<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.take(1)?[0];
+            let bits = (b & 0x7f) as u64;
+            if bits << shift >> shift != bits || (b == 0 && shift > 0) {
+                break;
+            }
+            v |= bits << shift;
+            if b < 0x80 {
+                return Ok(v);
+            }
+        }
+        Err(bad("wrong number in the manifest"))
+    }
+    fn ranges(&mut self) -> io::Result<Vec<Range<u64>>> {
+        let n = self.var()?;
+        // Each takes two bytes at least.
+        if n > self.0.len() as u64 / 2 {
+            return Err(bad("manifest count exceeds section"));
+        }
+        let mut q: Vec<Range<u64>> = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (gap, len) = (self.var()?, self.var()?);
+            let start = q.last().map_or(0, |r| r.end).checked_add(gap);
+            let end = start.and_then(|s| s.checked_add(len));
+            match (start, end) {
+                (Some(start), Some(end)) if len > 0 && (gap > 0 || q.is_empty()) => {
+                    q.push(start..end)
+                }
+                _ => return Err(bad("wrong ranges of freed blocks")),
+            }
+        }
+        Ok(q)
     }
 }
 
@@ -968,8 +1034,9 @@ mod tests {
         log.create(&first).unwrap();
         let before = store.object_keys();
         let mut next = first.next();
-        next.deferred_free[0] = (0..200).collect();
-        MAX_SECTION.set(1000);
+        next.next_block = 1000;
+        next.deferred_free[0] = (0..400).map(|i| 2 * i..2 * i + 1).collect();
+        MAX_SECTION.set(500);
         let r = log.commit(&first, &next);
         assert!(
             matches!(&r, Err(CommitError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput),
@@ -1059,7 +1126,7 @@ mod tests {
                 searched: false,
             },
         ];
-        m.deferred_free = [vec![1, 2, 3], vec![9]];
+        m.deferred_free = [vec![1..4], vec![9..10]];
         m.ts_high_water_ns = 1_700_000_000_000_000_000;
         m.change_counter = 12345;
         m.blocks_in_use = 523;
@@ -1080,7 +1147,7 @@ mod tests {
     #[test]
     fn more_roots_change_nothing_for_others() {
         let genesis = Manifest::genesis("v", "n", [1; 16], 10);
-        for (m, len, sum) in [(genesis, 339, 0x3bc0_c473), (full(), 552, 0xb547_14df)] {
+        for (m, len, sum) in [(genesis, 335, 0xfa72_0873), (full(), 520, 0xd2b5_5838)] {
             let raw = m.encode();
             assert_eq!((raw.len(), checksum(&raw)), (len, sum));
         }
@@ -1307,6 +1374,91 @@ mod tests {
         };
         assert!(cut(8).to_string().contains("older build without a session"));
         assert!(cut(3).to_string().contains("truncated"));
+    }
+
+    #[test]
+    fn freed_blocks_are_ranges() {
+        let mut m = full();
+        let encoded = |m: &Manifest| {
+            let mut w = W::default();
+            m.deferred_free.iter().for_each(|q| w.ranges(q));
+            w.0
+        };
+        assert_eq!(encoded(&m), [1, 1, 3, 1, 9, 1]);
+        // A million blocks.
+        m.next_block = 1 << 40;
+        let range = |i: u64| (1 << 39) + i * 3000..(1 << 39) + i * 3000 + 500;
+        m.deferred_free = [
+            (0..2000).step_by(2).map(range).collect(),
+            (0..2000).skip(1).step_by(2).map(range).collect(),
+        ];
+        let raw = m.encode();
+        assert!(raw.len() < 20_000, "{} bytes", raw.len());
+        assert_eq!(Manifest::decode(&raw).unwrap(), m);
+        m.deferred_free = [vec![], vec![0..m.next_block]];
+        assert_eq!(Manifest::decode(&m.encode()).unwrap(), m);
+
+        let wrong: [[&[Range<u64>]; 2]; 7] = [
+            [&[1..4, 4..5], &[]],
+            [&[1..4, 3..5], &[]],
+            [&[], &[6..7, 1..4]],
+            [&[2..2], &[]],
+            [&[1..4], &[3..4]],
+            [&[1..9], &[2..3]],
+            [&[], &[4999..5001]],
+        ];
+        for [newer, older] in wrong {
+            let mut m = full();
+            m.deferred_free = [newer.to_vec(), older.to_vec()];
+            assert!(m.validate().is_err(), "{newer:?} {older:?}");
+        }
+    }
+
+    /// One state has one encoding, and nothing else is taken.
+    #[test]
+    fn wrong_ranges_are_refused() {
+        let raw = full().encode();
+        let with = |bytes: &[u8]| {
+            let section = [&DEFERRED_FREE_VERSION.to_le_bytes(), bytes].concat();
+            Manifest::decode(&map_sections(&raw, |tag, p| match tag {
+                TAG_DEFERRED_FREE => Some(section.clone()),
+                _ => Some(p.to_vec()),
+            }))
+        };
+        assert_eq!(with(&[1, 1, 3, 1, 9, 1]).unwrap(), full());
+        // The first range may begin with block 0, and the queues may touch.
+        let m = with(&[2, 0, 1, 1, 3, 1, 1, 1]).unwrap();
+        assert_eq!(m.deferred_free, [vec![0..1, 2..5], vec![1..2]]);
+        let high = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1];
+        let wrong: [&[u8]; 14] = [
+            &[],
+            &[0],
+            &[0, 0, 0],
+            &[2, 1, 3, 0],
+            &[1, 1, 0, 0],          // empty
+            &[2, 1, 3, 0, 1, 0],    // touches the one before
+            &[1, 0x81, 0, 3, 0],    // longer than needed
+            &[0x80, 0, 0],          // likewise
+            &[1, 1, 3, 1, 3, 1],    // in both queues
+            &[1, 0x87, 0x27, 2, 0], // behind the last block
+            &[200, 1, 1, 1],        // more ranges than bytes
+            &[
+                1, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2, 0,
+            ], // 65 bits
+            &[&[1, 1][..], &high, &[0]].concat(), // overflow
+            &[&[2, 1, 1][..], &high, &[1, 0]].concat(),
+        ];
+        for bytes in wrong {
+            let e = with(bytes).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{bytes:?}");
+        }
+        // A form that this build does not know can be read, not replaced.
+        let newer = |tag, p: &[u8]| match tag {
+            TAG_DEFERRED_FREE => Some(b"\x02\0?".to_vec()),
+            _ => Some(p.to_vec()),
+        };
+        let got = Manifest::decode(&map_sections(&raw, newer)).unwrap();
+        assert!(!got.writable && got.deferred_free == [vec![], vec![]]);
     }
 
     /// The names of objects have 32 bits for the epoch.

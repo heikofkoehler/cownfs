@@ -100,6 +100,39 @@ pub struct SpaceDelta {
     pub freed: Vec<Range<u64>>,
 }
 
+/// `blocks`, in any order, as ranges: ascending, and they neither overlap nor
+/// touch. The error is a block that is there twice.
+pub fn ranges_of(mut blocks: Vec<u64>) -> Result<Vec<Range<u64>>, u64> {
+    // Stable, because that is fast for a few ascending runs in a row.
+    blocks.sort();
+    let mut ranges: Vec<Range<u64>> = Vec::new();
+    for b in blocks {
+        match ranges.last_mut() {
+            Some(r) if b < r.end => return Err(b),
+            Some(r) if b == r.end => r.end += 1,
+            _ => ranges.push(b..b + 1),
+        }
+    }
+    Ok(ranges)
+}
+
+/// A block that is in both lists, each in the order of [`ranges_of`].
+pub fn in_both(a: &[Range<u64>], b: &[Range<u64>]) -> Option<u64> {
+    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
+    while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+        let first = x.start.max(y.start);
+        if first < x.end.min(y.end) {
+            return Some(first);
+        }
+        if x.end < y.end {
+            a.next();
+        } else {
+            b.next();
+        }
+    }
+    None
+}
+
 /// The totals of a space map, which a delta does not say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpaceTotals {
@@ -253,6 +286,27 @@ impl BumpSpace {
         }
         self.in_use -= 1;
         self.delta.free(block);
+        Ok(())
+    }
+
+    /// Release blocks from the end of `queue`, at most `room` pieces of them:
+    /// a piece is a run of blocks, listed in ascending order, within one
+    /// segment. A block leaves the queue once it is released, so after an
+    /// error the rest is still there.
+    pub fn release_last(&mut self, queue: &mut Vec<u64>, room: usize) -> io::Result<()> {
+        let (mut pieces, mut last) = (0, None);
+        while let Some(&b) = queue.last() {
+            let joins = last == Some(b + 1) && (b + 1) % self.segment_blocks != 0;
+            if !joins {
+                if pieces == room {
+                    break;
+                }
+                pieces += 1;
+            }
+            self.release(b)?;
+            queue.pop();
+            last = Some(b);
+        }
         Ok(())
     }
 
@@ -444,6 +498,45 @@ mod tests {
         }
         assert_eq!(s, before);
         assert_eq!(s.take_delta(1).freed, [3..6]);
+    }
+
+    #[test]
+    fn blocks_become_ranges() {
+        assert_eq!(ranges_of(vec![]), Ok(vec![]));
+        let blocks = vec![7, 3, 4, 9, 5, 0, 8];
+        assert_eq!(ranges_of(blocks), Ok(vec![0..1, 3..6, 7..10]));
+        assert_eq!(ranges_of(vec![4, 3, 5, 3]), Err(3));
+
+        let both = |a: &[u64], b: &[u64]| {
+            let of = |l: &[u64]| ranges_of(l.to_vec()).unwrap();
+            assert_eq!(in_both(&of(a), &of(b)), in_both(&of(b), &of(a)));
+            in_both(&of(a), &of(b))
+        };
+        assert_eq!(both(&[], &[1]), None);
+        assert_eq!(both(&[1, 2, 5, 6, 9], &[0, 3, 4, 7, 8, 10]), None);
+        assert_eq!(both(&[1, 2, 5, 6, 9], &[0, 3, 4, 6, 7]), Some(6));
+        assert_eq!(both(&[1, 2, 3, 4], &[0, 3]), Some(3));
+    }
+
+    /// A piece ends at a gap and at the end of a segment.
+    #[test]
+    fn a_release_has_a_number_of_pieces() {
+        let space = || {
+            let mut s = BumpSpace::new(4, 100);
+            (0..24).for_each(|i| assert_eq!(s.alloc(), Some(i)));
+            s
+        };
+        let queue = vec![20, 22, 1, 2, 3, 4, 5, 9, 10, 11];
+        for (room, left) in [(0, 10), (1, 7), (2, 5), (3, 2), (4, 1), (5, 0), (9, 0)] {
+            let (mut s, mut q) = (space(), queue.clone());
+            s.release_last(&mut q, room).unwrap();
+            assert_eq!(q, queue[..left], "room for {room}");
+            assert_eq!(s.in_use(), 24 - (10 - left as u64));
+        }
+        // What was released before the error is gone from the queue.
+        let (mut s, mut q) = (space(), vec![6, 99, 8, 9]);
+        s.release_last(&mut q, 9).unwrap_err();
+        assert_eq!((q, s.in_use()), (vec![6, 99], 22));
     }
 
     #[test]

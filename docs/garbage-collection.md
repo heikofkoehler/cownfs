@@ -80,9 +80,9 @@ A freed block stays allocated until neither of the two superblock slots can need
 | Queue | Holds blocks freed | `/status` |
 |---|---|---|
 | `pending_free[0]` | since the last commit | `churnfs_deferred_q0` |
-| `pending_free[1]` | one commit earlier | `churnfs_deferred_q1` |
+| `pending_free[1]` | one commit earlier, on an object volume also before that | `churnfs_deferred_q1` |
 
-So a freed block can be used again after **two** commits. What is freed while a commit is being written stays in the first queue for the next one.
+So a freed block can be used again after **two** commits. What is freed while a commit is being written stays in the first queue for the next one. On an object volume one commit takes only a part of a long second queue ([below](#7-object-volumes)).
 
 ### 2.3 The Commit Pipeline
 
@@ -348,13 +348,20 @@ and why nothing can need what they delete, are in the module text of
   segment is dead only once the change is in a page of the table, which takes up to
   about 30 s. The owner deletes these objects after two generations and a delay,
   unless a reader's pin holds them. The delay is 60 s, by the time
-  in the table and also since this owner has the volume. The next commit takes what
-  is deleted out of the table. A new owner finds the same garbage there.
+  in the table and also since this owner has the volume. The next commit with a
+  change takes what is deleted out of the table. Until then a new owner finds the same
+  garbage there, and deletes it once more, which does no harm.
 - So space comes back after about 90 s. `--gc-delay-secs` sets both times, the one
   until the change is in a page and the delay: with it, space comes back after up to
   twice its value.
-- One pass deletes at most 1,024 dead segments and 1,024 replaced objects, 16 at a
-  time with one request each. At 80 ms per request that is 200 in a second.
+- One request deletes up to 1,000 objects, and 4 of them run at the same time. After
+  at most 4,000 dead segments and 4,000 replaced objects the pins are read again, and
+  it goes on until nothing is left. An object that the reply does not name as deleted
+  counts as not deleted. A store that refuses such requests gets one request per
+  object, 16 at a time.
+- When a large and scattered file is deleted, its blocks are freed over several
+  commits: each takes them in at most about 28,000 segments, and in 4,096 at least. So
+  no commit gets large. An idle volume goes on with such commits by itself.
 - **Compaction** copies the live blocks of a segment when at most 25% of the
   blocks that its object holds are in use and at least 64 blocks are saved, up to 8
   segments in a round and one round at a time. If the blocks found in the trees are not
@@ -373,7 +380,9 @@ and why nothing can need what they delete, are in the module text of
   pages of the table are deleted then; compacted copies are listed as replaced
   objects, since a reader may still need one. The
   manifest lists at most 64 older epochs; the rest is left to `churnfs-fsck`.
-- A volume without work sends no requests for housekeeping, however large it is.
+- A volume without work sends no requests for housekeeping, however large it is. It
+  comes to rest about 4 commits after its last change. While a pin holds garbage back,
+  each pass reads the pins.
 - A step that fails is tried again in the next pass. `/metrics` counts it, and
   shows how many segments and objects wait to be deleted ([metrics.md](metrics.md)).
 - With `CHURNFS_TRACE_DELETES=1` the server logs every object it deletes.

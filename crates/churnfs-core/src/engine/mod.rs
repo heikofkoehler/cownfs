@@ -1390,17 +1390,19 @@ impl Fs {
         // The deferred-free queues hold blocks the committed generation
         // no longer references; release them, as an image open does.
         let mut space = state.space.clone();
-        // That is part of the first commit's delta.
-        for b in meta.deferred_free.iter().flatten() {
-            space.release(*b).map_err(io)?;
-        }
+        // That is part of the first commit's delta, so only as much as one
+        // may have. The older ones come first, from the end.
+        let mut deferred: Vec<u64> =
+            (meta.deferred_free.iter().flatten().cloned().flatten()).collect();
+        let room = sink.as_ref().map_or(usize::MAX, |s| s.room());
+        space.release_last(&mut deferred, room).map_err(io)?;
         let patient = PatientDevice::new(dev, sink.clone());
         let dev: Arc<dyn BlockDevice> = patient.clone();
         let totals = space.totals();
         let shared = Arc::new(Mutex::new(Shared {
             dev: Arc::clone(&dev),
             space: crate::space::SpaceMap::Bump(space),
-            pending_free: [Vec::new(), Vec::new()],
+            pending_free: [Vec::new(), deferred],
             last_gen: std::collections::HashMap::new(),
             fault_point: None,
         }));
