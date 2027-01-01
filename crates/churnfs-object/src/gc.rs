@@ -192,6 +192,9 @@ pub(crate) fn now_secs() -> u64 {
 /// and entries that a pass of the compaction looks at.
 pub(crate) const PER_PASS: usize = 1024;
 
+/// Deletes under way at once in a pass.
+pub(crate) const DELETE_CONCURRENCY: usize = 16;
+
 /// A segment that is worth compacting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidate {
