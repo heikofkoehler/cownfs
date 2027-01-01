@@ -23,7 +23,7 @@ use crate::keys::{COPY_DIR, PACK_DIR, PAGE_DIR, SEG_DIR};
 pub enum Handle {
     /// Data, logs and everything else.
     Data,
-    /// Heartbeats and ownership checks, with short time limits.
+    /// The lease of the process and those of others, with short time limits.
     Liveness,
 }
 
@@ -237,7 +237,7 @@ fn kind_of(key: &str) -> Kind {
                 _ => None,
             }),
             "cluster" => match below.split('/').next() {
-                Some("nodes") => Some(Kind::Heartbeat),
+                Some("nodes" | "session") => Some(Kind::Heartbeat),
                 Some("members") => Some(Kind::Members),
                 Some("ns") => Some(Kind::Namespace),
                 Some("ctl") => Some(Kind::Control),
@@ -480,7 +480,8 @@ mod tests {
             }
             let k = ClusterKeys::new(root).unwrap();
             for (key, kind) in [
-                (k.nodes_dir(), Kind::Heartbeat),
+                (k.sessions_dir(), Kind::Heartbeat),
+                (k.session("vol", 1).unwrap(), Kind::Heartbeat),
                 (k.node("n1").unwrap(), Kind::Heartbeat),
                 (k.node("vol").unwrap(), Kind::Heartbeat),
                 (k.node("cluster").unwrap(), Kind::Heartbeat),

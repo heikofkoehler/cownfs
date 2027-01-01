@@ -19,11 +19,11 @@ use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4;
 use churnfs_nfs::server::Shared;
-use churnfs_object::liveness::Heartbeat;
+use churnfs_object::liveness::{Claim, SessionObject, SessionState};
 use churnfs_object::namespace::{ControlLog, Junction, NamespaceLog};
 use churnfs_object::{
-    create_volume, open_volume, Bucket, CreateError, ETag, FaultBucket, Fetched, LivenessPolicy,
-    MemObjectStore, ObjectMeta, ReplaceError,
+    create_volume, open_volume_as, Bucket, ClusterKeys, CreateError, ETag, FaultBucket, Fetched,
+    LivenessPolicy, MemObjectStore, ObjectMeta, ReplaceError,
 };
 use common::{NfsClient, Ops, Reply};
 
@@ -531,22 +531,29 @@ fn waiting_controller(stale_after: Duration) -> (Arc<MemObjectStore>, Node, Node
     let store = Arc::new(MemObjectStore::new());
     let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
     add_volume(&store, "b");
-    drop(open_volume(Arc::clone(&bucket), ROOT, "vb", "n9").unwrap());
-    let last = Heartbeat {
+    drop(open_volume_as(Arc::clone(&bucket), ROOT, "vb", "n9", 1, None).unwrap());
+    let last = SessionObject {
         node: "n9".into(),
         session: 1,
         seq: 1,
-        stopped: false,
-        volumes: Some(vec!["vb".into()]),
-        guarded: false,
+        state: SessionState::Live,
+        volumes: vec!["vb".into()],
+        by: None,
     };
-    store.put("c/cluster/nodes/n9", last.encode()).unwrap();
+    let claim = Claim {
+        node: "n9".into(),
+        session: 1,
+    };
+    let keys = ClusterKeys::new(ROOT).unwrap();
+    let put = |key: std::io::Result<String>, data| store.put(&key.unwrap(), data).unwrap();
+    put(keys.session("n9", 1), last.encode());
+    put(keys.node("n9"), claim.encode());
     let n1 = Node::start(&store, "n1", stale_after);
     let n2 = Node::start(&store, "n2", stale_after);
     n1.agent.round().unwrap();
     n1.agent.request_move("vb", "n1").unwrap();
     n1.agent.round().unwrap();
-    assert!(n1.noted("waiting for its heartbeat to stop"));
+    assert!(n1.noted("waiting for its session to end"));
     (store, n1, n2)
 }
 
@@ -629,7 +636,7 @@ fn a_new_controller_keeps_the_referrals() {
 }
 
 /// Nobody reaches the store for longer than a node may be silent. When it is
-/// back the controller may read the old heartbeats before their nodes have
+/// back the controller may read the old sessions before their nodes have
 /// beaten again. It must not take them for dead and move their volumes.
 #[test]
 fn an_outage_moves_no_volume() {

@@ -268,17 +268,15 @@ From 3.3: Linux 6.8.0 opens four connections with `vers=4.0,nconnect=4` and send
 
 ### 3.26 Takeover through one lease per node: check the volume first, wait once (L)
 
-Is V1.4. Correctness, and removes the second full wait from crash failover. Removes the ownership check per volume, which would cost 2 requests per open volume and round.
+*Done.* Is V1.4. How it works: [architecture.md](architecture.md#who-a-node-is); why it is safe: the text at the top of object/liveness.rs.
 
-object/{liveness,volume}.rs, nfs/cluster.rs. Each process writes its own object cluster/session/<node>/<session> every round with the conditional replace of 3.2. A beat that succeeded confirms all volumes of the node as of the time it started. The controller breaks a session that stood still for T+margin by replacing exactly the version it watched. Everyone else reads "broken" and need not wait again. An owner whose beat is refused stops serving all volumes and starts a new session. After a lost answer it reads the object back before the next beat. A broken or stopped session object is deleted later; a missing one counts as broken. A planned move still frees a volume through the successor in its manifest.
+What later items build on:
 
-Every node reads the controller's session once per round and takes over the control log if it stands still. Validate the volume on first sight of its head and again if it changes. Per-volume retry with back-off.
-
-Test: all orders of beat, break, takeover, read and write for one owner and one taker. Move and restart tests rerun. Alone in its wave on these files.
-
-From 3.2: read all beats with one `list_meta`, which returns the ETags. With role credentials a second store handle fetches its own keys; if the role service fails in the last 5 minutes before they expire, beats stop although the old keys still work.
-
-From 3.6: a volume that was taken over and never committed to makes the next taker wait up to T+margin even after a clean stop, because its log cannot show whether the last owner served. The session object can: let the clean stop say so.
+- 4.13: the lease covers any number of volumes already; `NodeLease::add_volume` sends no request. A test has 1,000 volumes on one lease. The agent still takes one, but already keeps the pause after a failed takeover per volume.
+- 4.14: a process whose session was broken still exits. It could begin a new session instead.
+- 4.16: the session still lists its volumes, and the controller reads each live session in every round.
+- 5.23: without `If-Match` a taker waits twice, and a beat that is under way for very long can bring a broken session back. Both go with etcd.
+- With role credentials a second store handle fetches its own keys. If the role service fails in the last 5 minutes before they expire, beats stop although the old keys still work.
 
 ### 3.27 Metadata changes are durable before the reply (M)
 
@@ -479,6 +477,8 @@ object/{manifest,volume,liveness}.rs. After 3.11. Stop serving the volume first,
 A volume costs nothing until someone uses it.
 
 nfs/{slot,cluster,ns_exec}.rs. After 4.13 and 4.14. The first request answers DELAY and the open runs in the background. Until 4.16 a node opens only volumes assigned to it.
+
+From 3.26: the check before a takeover opens the volume, and the takeover opens it again. Up to the first lookup that makes 10 requests for a small volume and 15 for one with 20,000 files (`requests_of_a_takeover`); the target is 9. So take over with what the check has read (manifest, table pages, tree nodes), if the generation is still the same.
 
 ### V2.3 Close when idle, and at the limit (M)
 

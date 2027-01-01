@@ -1,25 +1,26 @@
-//! Node heartbeats, the stale-read bound and waiting for a dead owner
-//! (plan step 3a; design "Ownership and fencing" and "Crash handling").
+//! Who may serve a volume: one lease per process, for all its volumes
+//! (design "Ownership and fencing" and "Crash handling").
 //!
 //! Fencing (a replaced owner's next commit fails) needs no clocks. What
 //! it does not cover is reads: a replaced owner could keep answering
 //! from memory. So:
 //!
-//! - Every node overwrites `cluster/nodes/<node>` each heartbeat
-//!   interval. No two beats have the same content (a sequence number), and
-//!   each is sent once, so an old content never comes back. Two processes
-//!   never both beat under one node ID (see below).
-//! - A **liveness round** starts at `t0`, writes the heartbeat, and only
-//!   when that has succeeded checks that each volume the node owns still
-//!   has no newer generation. The volumes that pass count as confirmed at
-//!   `t0`.
-//! - An owner serves a volume only within `T` (`stale_after`) of its
-//!   last confirmation.
-//! - A taker takes a volume over only after the owner's heartbeat has
-//!   not changed for `W` = `T + margin`, measured on the taker's own clock
-//!   from when it first saw that content to when it sent its last read.
-//! - After its takeover manifest the taker reads the heartbeat again. If it
-//!   changed, the taker waits another `W` before it serves.
+//! - Every process has a random **session** and an object of its own,
+//!   `cluster/session/<node>/<session>`. The manifests it writes name the
+//!   session, so a volume belongs to a process and not to a node ID.
+//! - Once per interval it **beats**: it replaces exactly the version of the
+//!   object that it wrote before (`If-Match`) by one with the next sequence
+//!   number. A beat that was stored confirms all volumes of the process, as of
+//!   the time before the beat was sent. That is one request, however many
+//!   volumes there are.
+//! - An owner serves only within `T` (`stale_after`) of such a time.
+//! - Whoever wants a volume of a silent session has to **break** it first:
+//!   watch its object stand still for `W` = `T + margin`, and then replace the
+//!   very version it watched by one that says `broken`. Of a beat and a break
+//!   at most one succeeds.
+//! - A process that stops cleanly writes `stopped` after it stopped serving.
+//! - `broken` and `stopped` are final. Whoever reads one of them, or finds no
+//!   object, takes the volume at once: one wait is enough for all.
 //!
 //! Only clock *rates* matter (the margin absorbs drift), never
 //! synchronized time. The owner looks at the wall clock as well, but only to
@@ -28,142 +29,99 @@
 //!
 //! # Why no two owners serve
 //!
-//! When a node starts to serve an epoch, no owner of an earlier epoch still
-//! serves. Take an owner P that confirms itself with the beat B, and a taker
-//! Q that reads the heartbeat for the last time (J), creates its manifest
-//! (C), and reads the heartbeat again.
+//! 1. Every version of a session object has a content of its own, so its ETag
+//!    never comes back. The owner replaces only its own live version, and a
+//!    breaker only a live one.
+//! 2. An owner serves only until `t0 + T`, where it took `t0` before it sent a
+//!    beat that was stored.
+//! 3. A break succeeds only if the version it replaces is the current one, and
+//!    the breaker saw that at least `W` ago, on its own clock.
+//! 4. A process writes a takeover manifest only after it read that the session
+//!    of the manifest below it has ended. The exception is a planned move: the
+//!    owner stopped serving before it wrote the manifest that names its
+//!    successor.
 //!
-//! - P's check comes after C: it finds Q's manifest, and P is fenced.
-//! - P's check comes before C. B came before the check, so before C too.
-//!   - B came after J: the second read shows it, and Q waits `W` after C.
-//!     P's `t0` is before C, so P has stopped by then.
-//!   - B came before J: J showed content that had not changed for `W`, so B
-//!     is at least that old, and P has stopped.
+//! Let B be the last beat of owner P that was stored, and let the break succeed
+//! at the time b. Broken follows B directly, so the breaker first saw B at b - W
+//! or before, and P sent it before that. P serves until `T` after it sent it,
+//! which is over before b. Any later beat of P is refused. By 4. every takeover
+//! of P's volumes comes after b. The same holds for each owner before P, so
+//! nobody has to look at them, nor wait for a taker that died before it served
+//! more than once: for its own session.
 //!
-//! Each half alone leaves a gap. If the check came before the beat, both
-//! could be on either side of C and of the second read. Without the second
-//! read, Q would not notice a beat between J and C.
+//! Until P has learned that it was replaced it can still commit. The taker then
+//! loses the race for that generation and looks again. Afterwards P is fenced.
 //!
-//! Q may also die between C and serving, before it did its part. The next
-//! taker sees that from the manifests: the newest one is a takeover that
-//! nothing followed. Then it waits `W` from when it first saw that epoch,
-//! unless the heartbeat says that the owner before it has stopped
-//! ([`Waiter::is_settled`]). By then any earlier owner has stopped, because
-//! its last check came before C.
+//! # Lost answers
+//!
+//! A beat without an answer may have been stored, or may still be under way.
+//! The next beat finds out. If it is stored, the one before was not and never
+//! will be, since its `If-Match` names a version that is gone. If it is
+//! refused, the process reads the object. If that is a beat of its own, it
+//! counts as of the time *that* beat began, never as of the read. If it is
+//! anything else, the session is over ([`NodeLease::is_replaced`]), and the
+//! process gives up all its volumes.
 //!
 //! # One process per node ID
 //!
-//! A process has a random **session**. Its heartbeat and the takeover
-//! manifests it writes name the session, so a volume belongs to a process and
-//! not to whoever runs under the same node ID later.
+//! `cluster/nodes/<node>` names the session that has the node ID now: the
+//! **claim**. A process writes it once, when it starts, after the session that
+//! was named there has ended: it stopped, or the new process broke it. If that
+//! session keeps beating, the ID is in use and the start fails. Of two that
+//! start at once, `If-Match` on the claim picks one. Nothing about the
+//! ownership of a volume depends on the claim.
 //!
-//! Every heartbeat replaces exactly the version this process wrote before
-//! (`If-Match`). [`NodeLease::start`] replaces the heartbeat of another
-//! session only if that says `stopped`, or has not changed for `W`; if it
-//! keeps changing, the ID is in use and the start fails. So:
+//! # A missing object
 //!
-//! 1. The object goes from one session to the next only when the earlier one
-//!    has stopped, or has been still for `W`. After that no beat of the
-//!    earlier session can succeed: contents never repeat, so neither do ETags.
-//!    The next round of that process finds the other session, gives up its
-//!    volumes for good and says so ([`NodeLease::is_replaced`]).
-//! 2. A round confirms volumes only as of a time before a beat that replaced
-//!    this session's own version. If the reply of a beat was lost, the next
-//!    round finds that version by its session, and beats again before it
-//!    confirms anything.
-//! 3. A manifest names a session only after a beat of it succeeded, and takers
-//!    read the manifest first. So the heartbeat they then read is from that
-//!    session or from a later one, never from one before it.
-//!
-//! A heartbeat marked `guarded` says that every session which wrote the object
-//! before had stopped serving and cannot write any more. A process may say so
-//! at once if it replaced a heartbeat that was still for `W`, or a stopped one
-//! that said it. A process that found no object cannot know (somebody may have
-//! deleted it while its node ran), and says it `W` after its first beat.
-//!
-//! # When a volume is free
-//!
-//! The manifest names the owner and its session, or session 0 if a tool wrote
-//! it, which never serves. The taker reads the owner's heartbeat. The volume
-//! is free
-//!
-//! - at once if the manifest names this very process, or names this node as
-//!   `successor` (a planned move): the owner stopped serving before it wrote
-//!   that;
-//! - at once if the heartbeat names the session as `stopped`. A process
-//!   writes that after it stopped serving;
-//! - at once if the heartbeat is `guarded` and names another session: by 3.
-//!   that one is later;
-//! - after `W` in which no look at the heartbeat found the session (not
-//!   `guarded`, or no object). The session's last beat came before the first
-//!   of these looks;
-//! - after `W` in which the heartbeat did not change;
-//! - if two beats of the session do not list the volume. The process does not
-//!   hold it. One is not enough: a beat can arrive late, from before the
-//!   process got the volume;
-//! - at once if a tool wrote the manifest and the owner has no heartbeat
-//!   (mkfs), or this node is named.
-//!
-//! A node that restarts judges the process it was before by the same rules.
-//! After a crash it waits `W` before its first beat, and then takes its volume
-//! at once.
-//!
-//! # Two processes with one node ID
-//!
-//! - Both start at once: one creates or replaces the heartbeat. The other sees
-//!   it beat twice and fails.
-//! - One starts while the other runs: the same. It never wrote anything, so
-//!   it cannot stop the first one either.
-//! - A late beat, or a late `stopped`, of a process that was replaced: refused
-//!   by the store. If it arrives before the new process wrote, the new one sees
-//!   a change and starts its wait again.
-//! - A process sleeps, is replaced and wakes up: its confirmation is older
-//!   than `T`, so it serves nothing, and its next beat finds the other session.
-//!   Until its volume is taken over it can still commit; the taker then loses
-//!   the race for that generation and looks again. After that it is fenced.
-//! - Two takeovers under one node name differ by the session, so only one of
-//!   them creates the next manifest.
+//! A process creates its object before anything names its session, and the
+//! controller deletes only what has ended. So a missing object means that the
+//! session is over. Deleting the object of a *running* process by hand lets that
+//! one answer reads for up to `T` beside the next owner of its volumes.
 //!
 //! # A store without `If-Match`
 //!
-//! Then a process reads the heartbeat before it writes, and never claims to be
-//! `guarded`. A beat that was under way can overwrite the one of the next
-//! process. It then finds the other session and gives up, takers find the old
-//! session again, and their `W` starts over. In rare orders both processes give
-//! up.
+//! Then a process reads its object before it writes, and so does a breaker. A
+//! beat that was under way can overwrite `broken`. So takers believe `broken`
+//! only after it stood still for another `W`, and wait twice after a crash.
 //!
-//! What remains there: a taker that polls sees only samples. Two processes
-//! whose reads and writes interleave exactly between its looks could both go
-//! on beating, and it would see only one of them. The reads of the other could
-//! then be stale; no write is lost.
+//! What remains there: a beat that is under way for longer than that. It makes
+//! the session look alive again. The process gives up once it finds that the
+//! beat took longer than `T`; until then its reads can be stale. No write is
+//! lost.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use churnfs_core::engine::{Fs, FsError};
+use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_core::store::StoreError;
 
 use crate::bucket::{CreateError, ETag, Fetched, ReplaceError};
 use crate::keys::{ClusterKeys, VolumeKeys};
 use crate::manifest::{Manifest, ManifestLog};
-use crate::volume::{once_a_minute, open_volume_as, ObjectVolume, Stamp};
+use crate::volume::{
+    once_a_minute, open_volume_as, open_volume_read_only, wrong_format, ObjectVolume, Stamp,
+};
 use crate::Bucket;
 
-const HB_MAGIC: &str = "cowhb1";
+const SESSION_MAGIC: &str = "cowses1";
+const CLAIM_MAGIC: &str = "conode1";
 
-/// How often [`NodeLease::stop`] tries to write its last heartbeat.
+/// How often [`NodeLease::stop`] tries to write its last beat.
 const STOP_TRIES: usize = 3;
 
-/// Timing of heartbeats and takeovers.
+/// How many beats without an answer a process remembers.
+const MAX_UNRESOLVED: usize = 16;
+
+/// Timing of beats and takeovers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivenessPolicy {
-    /// Heartbeat (and liveness round) interval.
+    /// Time between two beats.
     pub interval: Duration,
     /// `T`: an owner serves only this long after its last confirmation.
     pub stale_after: Duration,
-    /// Added to `T` by a taker: clock-rate drift and request latency.
+    /// Added to `T` by a breaker: clock-rate drift and request latency.
     pub margin: Duration,
 }
 
@@ -178,20 +136,19 @@ impl Default for LivenessPolicy {
 }
 
 impl LivenessPolicy {
-    /// How long a taker waits after the owner's heartbeat last changed.
+    /// `W`: how long a session object must stand still before it is broken.
     pub fn takeover_wait(&self) -> Duration {
         self.stale_after + self.margin
     }
 
-    /// The most a request of a liveness round may take. A round that fails
-    /// then leaves time for more rounds before `T` is over.
+    /// The most a beat may take. One that fails then leaves time for more
+    /// before `T` is over.
     fn call_limit(&self) -> Duration {
         self.stale_after / 5
     }
 
-    /// Limits of the store handle for [`NodeLease::start`]. The client must
-    /// not repeat requests: takers rely on every heartbeat being sent once,
-    /// so that an old one cannot come back.
+    /// Limits of the store handle for [`NodeLease::start`]. The client does
+    /// not repeat requests: a beat that failed is followed by a new one.
     #[cfg(feature = "s3")]
     pub fn limits(&self) -> crate::Limits {
         crate::Limits {
@@ -205,137 +162,456 @@ impl LivenessPolicy {
     }
 }
 
-/// One node's heartbeat object.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Heartbeat {
-    pub node: String,
-    /// Random per process, never 0: a restarted node has a new session.
-    pub session: u64,
-    pub seq: u64,
-    /// Written once by a node that stopped cleanly.
-    pub stopped: bool,
-    /// The volumes this session holds (`None` in a heartbeat from
-    /// before the list existed). A live heartbeat that does not list a
-    /// volume its manifest names frees it: that process never got to
-    /// serve it.
-    pub volumes: Option<Vec<String>>,
-    /// Every session that wrote this object before had stopped, or stood
-    /// still for `W`, and cannot write it any more. Only written together
-    /// with a list of volumes.
-    pub guarded: bool,
+fn malformed(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("malformed {what}"))
 }
 
-impl Heartbeat {
-    /// Does it list `vol`? One without a list may hold any volume.
-    fn may_hold(&self, vol: &str) -> bool {
-        self.volumes
-            .as_ref()
-            .is_none_or(|v| v.iter().any(|x| x == vol))
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionState {
+    Live,
+    /// It ended cleanly, after it stopped serving.
+    Stopped,
+    /// Somebody else ended it, after it was silent for `W`.
+    Broken,
+}
 
+impl SessionState {
+    /// Has the session ended? Then the object never changes again.
+    pub fn is_final(self) -> bool {
+        self != SessionState::Live
+    }
+}
+
+/// The content of `cluster/session/<node>/<session>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SessionObject {
+    pub node: String,
+    /// Random per process, never 0.
+    pub session: u64,
+    /// Counts the versions its process wrote.
+    pub seq: u64,
+    pub state: SessionState,
+    /// The volumes it holds: for the controller, which places volumes, and for
+    /// nobody else.
+    pub volumes: Vec<String>,
+    /// Who broke it: a node and its session.
+    pub by: Option<(String, u64)>,
+}
+
+impl SessionObject {
     pub fn encode(&self) -> Vec<u8> {
-        let mut s = format!(
-            "{HB_MAGIC} {} {:016x} {} {}",
-            self.node,
-            self.session,
-            self.seq,
-            if self.stopped { "stopped" } else { "live" }
-        );
-        if let Some(v) = &self.volumes {
-            s.push_str(" vols=");
-            s.push_str(&v.join(","));
-            if self.guarded {
-                s.push_str(" guarded");
-            }
+        let state = match self.state {
+            SessionState::Live => "live",
+            SessionState::Stopped => "stopped",
+            SessionState::Broken => "broken",
+        };
+        let (node, session, seq) = (&self.node, self.session, self.seq);
+        let vols = self.volumes.join(",");
+        let mut s = format!("{SESSION_MAGIC} {node} {session:016x} {seq} {state} vols={vols}");
+        if let Some((node, session)) = &self.by {
+            s.push_str(&format!(" by={node}:{session:016x}"));
         }
         s.push('\n');
         s.into_bytes()
     }
 
+    /// Fields that this version does not know are skipped. A state it does not
+    /// know is an error: nobody can tell then whether the session has ended.
     pub fn decode(raw: &[u8]) -> io::Result<Self> {
-        let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed heartbeat");
+        let bad = || malformed("session object");
         let text = std::str::from_utf8(raw).map_err(|_| bad())?;
         let f: Vec<&str> = text.split_whitespace().collect();
-        if f.len() < 5 || f[0] != HB_MAGIC {
+        let [SESSION_MAGIC, node, session, seq, state, more @ ..] = f.as_slice() else {
             return Err(bad());
-        }
-        let (mut volumes, mut guarded) = (None, false);
-        for field in &f[5..] {
+        };
+        let id = |s: &str| u64::from_str_radix(s, 16).map_err(|_| bad());
+        let (mut volumes, mut by) = (Vec::new(), None);
+        for field in more {
             match field.split_once('=') {
-                Some(("vols", list)) if volumes.is_none() => {
+                Some(("vols", list)) => {
                     let list = list.split(',').filter(|s| !s.is_empty());
-                    volumes = Some(list.map(str::to_string).collect());
+                    volumes = list.map(str::to_string).collect();
                 }
-                Some(("vols", _)) => return Err(bad()),
-                // A later version may say more.
-                Some(_) => {}
-                None if *field == "guarded" && volumes.is_some() => guarded = true,
-                None => return Err(bad()),
+                Some(("by", who)) => {
+                    let (node, session) = who.split_once(':').ok_or_else(bad)?;
+                    by = Some((node.to_string(), id(session)?));
+                }
+                _ => {}
             }
         }
         Ok(Self {
-            node: f[1].to_string(),
-            session: u64::from_str_radix(f[2], 16).map_err(|_| bad())?,
-            seq: f[3].parse().map_err(|_| bad())?,
-            stopped: match f[4] {
-                "live" => false,
-                "stopped" => true,
+            node: node.to_string(),
+            session: id(session)?,
+            seq: seq.parse().map_err(|_| bad())?,
+            state: match *state {
+                "live" => SessionState::Live,
+                "stopped" => SessionState::Stopped,
+                "broken" => SessionState::Broken,
                 _ => return Err(bad()),
             },
             volumes,
-            guarded,
+            by,
         })
     }
 }
 
-/// What a process knows about its heartbeat object.
-#[derive(Default)]
-struct Mine {
-    /// The newest version we know to be ours. The next beat replaces it.
-    last: Option<ETag>,
-    /// From when on the beats say `guarded`.
-    guarded_from: Option<Instant>,
-    /// The store has no conditional writes: read, compare, write.
-    plain: bool,
+/// The content of `cluster/nodes/<node>`: the session that has the node ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    pub node: String,
+    pub session: u64,
 }
 
-/// This node's heartbeat and the liveness rounds of the volumes it owns.
-/// Dropping the last handle stops the background thread (without a
-/// `stopped` heartbeat: that is [`NodeLease::stop`]).
+impl Claim {
+    pub fn encode(&self) -> Vec<u8> {
+        format!("{CLAIM_MAGIC} {} {:016x}\n", self.node, self.session).into_bytes()
+    }
+
+    /// Further fields are skipped.
+    pub fn decode(raw: &[u8]) -> io::Result<Self> {
+        let bad = || malformed("claim of a node id");
+        let text = std::str::from_utf8(raw).map_err(|_| bad())?;
+        let f: Vec<&str> = text.split_whitespace().collect();
+        let [CLAIM_MAGIC, node, session, ..] = f.as_slice() else {
+            return Err(bad());
+        };
+        Ok(Self {
+            node: node.to_string(),
+            session: u64::from_str_radix(session, 16).map_err(|_| bad())?,
+        })
+    }
+}
+
+/// One version of an object, to compare and to replace.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Version {
+    Tag(ETag),
+    /// From a store without ETags: the content.
+    Raw(Vec<u8>),
+}
+
+/// An object as it is now, with its version.
+fn read(bucket: &dyn Bucket, key: &str) -> io::Result<Option<(Vec<u8>, Version)>> {
+    match bucket.get_if_changed(key, None) {
+        Ok(Fetched::Missing) => Ok(None),
+        Ok(Fetched::Object { data, etag }) => Ok(Some((data, Version::Tag(etag)))),
+        Ok(Fetched::Unchanged) => Err(io::Error::other("no answer to an unconditional GET")),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            let data = bucket.get(key)?;
+            Ok(data.map(|data| (data.clone(), Version::Raw(data))))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// A session object that was read: its version, and its content unless that
+/// does not decode. Such a session has not ended.
+pub type FoundSession = (Option<SessionObject>, Version);
+
+/// The object of `session`, or `None` if there is none.
+pub fn read_session(
+    bucket: &dyn Bucket,
+    root: &str,
+    node: &str,
+    session: u64,
+) -> io::Result<Option<FoundSession>> {
+    let found = read(bucket, &ClusterKeys::new(root)?.session(node, session)?)?;
+    Ok(found.map(|(raw, version)| {
+        let object = SessionObject::decode(&raw).ok();
+        let of_key = |o: &SessionObject| o.node == node && o.session == session;
+        (object.filter(of_key), version)
+    }))
+}
+
+/// The session that has `node` now. `Err` inside: the object does not decode.
+pub fn read_claim(
+    bucket: &dyn Bucket,
+    root: &str,
+    node: &str,
+) -> io::Result<Option<(io::Result<Claim>, Version)>> {
+    let found = read(bucket, &ClusterKeys::new(root)?.node(node)?)?;
+    Ok(found.map(|(raw, version)| (Claim::decode(&raw), version)))
+}
+
+/// How long one version of an object has been seen.
+///
+/// Only time in which the object could be read counts. While the store is
+/// down for everybody no process can beat, and the first read after that finds
+/// what was there before: every session gets the full `W` again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Watch {
+    /// None: no read has succeeded yet.
+    version: Option<Version>,
+    /// For how long `version` has been seen unchanged, up to `until`. Never
+    /// more than what has passed.
+    silent: Duration,
+    until: Instant,
+    /// `silent` began again after a time without reads. Not a second time for
+    /// the same version: where reads are always slow, a dead process must be
+    /// found too.
+    excused: bool,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            version: None,
+            silent: Duration::ZERO,
+            until: Instant::now(),
+            excused: false,
+        }
+    }
+}
+
+impl Watch {
+    /// A read sent at `asked` and answered at `now` found `version`. Processes
+    /// beat once per `interval`. Returns whether it is another version than
+    /// the one before.
+    pub fn saw(
+        &mut self,
+        version: Version,
+        asked: Instant,
+        now: Instant,
+        interval: Duration,
+    ) -> bool {
+        if self.version.as_ref() != Some(&version) {
+            let changed = self.version.is_some();
+            *self = Self {
+                version: Some(version),
+                silent: Duration::ZERO,
+                until: now,
+                excused: false,
+            };
+            return changed;
+        }
+        let gap = asked.saturating_duration_since(self.until);
+        if gap > interval * 3 && !self.excused {
+            self.silent = Duration::ZERO;
+            self.excused = true;
+        } else {
+            self.silent += gap.min(interval * 2);
+        }
+        self.until = self.until.max(asked);
+        false
+    }
+
+    /// Has it stood still for `W`?
+    pub fn is_due(&self, policy: &LivenessPolicy) -> bool {
+        self.silent >= policy.takeover_wait()
+    }
+
+    pub fn version(&self) -> Option<&Version> {
+        self.version.as_ref()
+    }
+}
+
+/// What came of [`break_session`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Break {
+    /// The session has ended, by this or before it.
+    Ended(SessionState),
+    /// There is no object: the session has ended too.
+    Missing,
+    /// The session has beaten since.
+    Changed,
+}
+
+/// End `session` of `node`, if its object still is the version `watched`. The
+/// caller has seen that one stand still for `W` ([`Watch::is_due`]), or is an
+/// operator who takes the risk. `by` is the node and session that ask for it.
+/// After an error the session may have ended or not.
+pub fn break_session(
+    bucket: &dyn Bucket,
+    root: &str,
+    node: &str,
+    session: u64,
+    watched: &Version,
+    by: (&str, u64),
+) -> io::Result<Break> {
+    let key = ClusterKeys::new(root)?.session(node, session)?;
+    let broken = SessionObject {
+        node: node.to_string(),
+        session,
+        seq: 0,
+        state: SessionState::Broken,
+        volumes: Vec::new(),
+        by: Some((by.0.to_string(), by.1)),
+    };
+    let sent = match watched {
+        Version::Tag(tag) => bucket.put_if_match(&key, broken.encode(), tag).map(drop),
+        Version::Raw(_) => Err(ReplaceError::Io(io::ErrorKind::Unsupported.into())),
+    };
+    let failed = match sent {
+        Ok(()) => return Ok(Break::Ended(SessionState::Broken)),
+        Err(ReplaceError::Stale) => None,
+        Err(ReplaceError::Io(e)) => Some(e),
+    };
+    // It may have been stored all the same.
+    let now = match read_session(bucket, root, node, session)? {
+        None => return Ok(Break::Missing),
+        Some((Some(o), _)) if o.state.is_final() => return Ok(Break::Ended(o.state)),
+        Some((_, version)) => version,
+    };
+    match failed {
+        None => Ok(Break::Changed),
+        Some(e) if e.kind() == io::ErrorKind::Unsupported => {
+            if now != *watched {
+                return Ok(Break::Changed);
+            }
+            bucket.put(&key, broken.encode())?;
+            Ok(Break::Ended(SessionState::Broken))
+        }
+        Some(e) => Err(e),
+    }
+}
+
+/// Until when a process may serve its volumes, shared with every
+/// [`ObjectVolume`] it owns.
+#[derive(Debug)]
+pub(crate) struct Confirmed {
+    /// Before the newest beat was sent that is known to be stored.
+    at: Mutex<Option<Stamp>>,
+    /// The session is over. Never taken back.
+    over: AtomicBool,
+    stale_after: Duration,
+}
+
+impl Confirmed {
+    pub(crate) fn new(stale_after: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            at: Mutex::new(None),
+            over: AtomicBool::new(false),
+            stale_after,
+        })
+    }
+
+    /// A beat that began at `t0` was stored.
+    pub(crate) fn confirm(&self, t0: Stamp) {
+        let mut at = self.at.lock().unwrap();
+        if at.is_none_or(|prev| prev.is_before(&t0)) {
+            *at = Some(t0);
+        }
+    }
+
+    fn end(&self) {
+        self.over.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn at(&self) -> Option<Stamp> {
+        *self.at.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// May the process serve now?
+    pub(crate) fn holds(&self) -> bool {
+        let over = self.over.load(Ordering::SeqCst);
+        holds_at(self.at(), over, &Stamp::now(), self.stale_after)
+    }
+}
+
+/// May a process serve at `now` that was confirmed as of `at`?
+fn holds_at(at: Option<Stamp>, over: bool, now: &Stamp, stale_after: Duration) -> bool {
+    !over && at.is_some_and(|t| t.is_within_at(now, stale_after))
+}
+
+/// What a process knows about its own session object. Sends no requests, so
+/// that the model test can drive it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct Beats {
+    /// The newest version we know to be ours. The next beat replaces it.
+    last: Option<Version>,
+    /// The sequence number of the newest beat that was sent.
+    seq: u64,
+    /// The number of the newest beat that is known to be stored.
+    stored: u64,
+    /// The beats without a good answer: their number, and when they began.
+    unresolved: Vec<(u64, Stamp)>,
+}
+
+/// What a process found in its own object after a beat was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// An earlier beat was stored, and its answer was lost. It confirms as of
+    /// this time.
+    Beat(Stamp),
+    /// The last one we know of. It confirms nothing new.
+    Same,
+    /// An earlier one, too old to know when it began.
+    Forgotten,
+    /// Our last beat, which says `stopped`.
+    Stopped,
+    /// Broken, deleted, or not ours.
+    Over,
+}
+
+impl Beats {
+    /// A beat begins at `t0`. Returns its sequence number.
+    fn begin(&mut self, t0: Stamp) -> u64 {
+        self.seq += 1;
+        if self.unresolved.len() >= MAX_UNRESOLVED {
+            self.unresolved.remove(0);
+        }
+        self.unresolved.push((self.seq, t0));
+        self.seq
+    }
+
+    /// The beat that began last was stored as `version`. Returns as of when it
+    /// confirms. No earlier one can be stored any more.
+    fn stored(&mut self, version: Version) -> Option<Stamp> {
+        self.last = Some(version);
+        self.stored = self.seq;
+        std::mem::take(&mut self.unresolved).pop().map(|(_, t0)| t0)
+    }
+
+    /// The object as it was read back.
+    fn found(&mut self, found: Option<FoundSession>) -> Found {
+        let Some((Some(object), version)) = found else {
+            return Found::Over;
+        };
+        match object.state {
+            SessionState::Broken => Found::Over,
+            SessionState::Stopped => Found::Stopped,
+            SessionState::Live => {
+                self.last = Some(version);
+                let t0 = self.unresolved.iter().find(|(seq, _)| *seq == object.seq);
+                let found = match t0 {
+                    Some((_, t0)) => Found::Beat(*t0),
+                    None if object.seq == self.stored => Found::Same,
+                    None => Found::Forgotten,
+                };
+                self.stored = object.seq;
+                self.unresolved.retain(|(seq, _)| *seq > object.seq);
+                found
+            }
+        }
+    }
+}
+
+/// This process's session and its beats. Dropping the last handle stops the
+/// background thread (without a last beat: that is [`NodeLease::stop`]).
 pub struct NodeLease {
-    /// For heartbeats and for the checks of the rounds, and nothing else:
-    /// its time limits are short ([`LivenessPolicy::limits`]), too short to
-    /// read a large manifest.
+    /// For beats, and for what a taker reads of other sessions: its time
+    /// limits are short ([`LivenessPolicy::limits`]).
     bucket: Arc<dyn Bucket>,
+    root: String,
     key: String,
     node: String,
     session: u64,
-    seq: AtomicU64,
     policy: LivenessPolicy,
-    mine: Mutex<Mine>,
-    /// Another process has the node ID now, for good.
+    beats: Mutex<Beats>,
+    /// The store has no conditional replace: read, compare, write.
+    plain: AtomicBool,
+    confirmed: Arc<Confirmed>,
+    /// Somebody else ended the session, for good.
     replaced: AtomicBool,
     volumes: Mutex<Vec<Weak<ObjectVolume>>>,
-    /// Volumes this process is taking over: listed in its heartbeat
-    /// from before its takeover commit, so another taker never reads
-    /// the new manifest beside a heartbeat that does not list it.
-    acquiring: Mutex<Vec<String>>,
     stopped: AtomicBool,
     round: Mutex<()>,
-    /// When a failed heartbeat was last reported.
+    /// When a failed beat was last reported.
     noted: Mutex<Option<Instant>>,
-    /// Tests switch off one half of the protection of a takeover, to show
-    /// that both are needed: check the log before the heartbeat, as was done
-    /// once, or do not look at the old owner's heartbeat again.
-    #[cfg(test)]
-    check_first: AtomicBool,
-    #[cfg(test)]
-    look_once: AtomicBool,
 }
 
 impl NodeLease {
-    /// Write the first heartbeat (it must succeed: a node announces
-    /// itself before it takes anything over) and start beating.
+    /// Begin a session, take the node ID, and start beating.
     ///
     /// Waits for `T + margin` if the node's last process did not stop
     /// cleanly. Fails if another process runs under this node ID.
@@ -350,33 +626,43 @@ impl NodeLease {
         node: &str,
         policy: LivenessPolicy,
     ) -> io::Result<Arc<Self>> {
-        let key = ClusterKeys::new(root)?.node(node)?;
-        let mut session = [0u8; 8];
-        {
-            use std::io::Read;
-            std::fs::File::open("/dev/urandom")?.read_exact(&mut session)?;
-        }
-        let lease = Arc::new(Self {
-            bucket,
-            key,
-            node: node.to_string(),
+        let keys = ClusterKeys::new(root)?;
+        let lease = loop {
+            let mut session = [0u8; 8];
+            {
+                use std::io::Read;
+                std::fs::File::open("/dev/urandom")?.read_exact(&mut session)?;
+            }
             // 0 stands for tools.
-            session: u64::from_le_bytes(session).max(1),
-            seq: AtomicU64::new(0),
-            policy,
-            mine: Mutex::default(),
-            replaced: AtomicBool::new(false),
-            volumes: Mutex::new(Vec::new()),
-            acquiring: Mutex::new(Vec::new()),
-            stopped: AtomicBool::new(false),
-            round: Mutex::new(()),
-            noted: Mutex::new(None),
-            #[cfg(test)]
-            check_first: AtomicBool::new(false),
-            #[cfg(test)]
-            look_once: AtomicBool::new(false),
-        });
-        lease.announce()?;
+            let session = u64::from_le_bytes(session).max(1);
+            let lease = Self {
+                bucket: Arc::clone(&bucket),
+                root: root.to_string(),
+                key: keys.session(node, session)?,
+                node: node.to_string(),
+                session,
+                policy: policy.clone(),
+                beats: Mutex::default(),
+                plain: AtomicBool::new(false),
+                confirmed: Confirmed::new(policy.stale_after),
+                replaced: AtomicBool::new(false),
+                volumes: Mutex::new(Vec::new()),
+                stopped: AtomicBool::new(false),
+                round: Mutex::new(()),
+                noted: Mutex::new(None),
+            };
+            let old = lease.wait_for_node_id()?;
+            match lease.begin(old) {
+                Ok(true) => break Arc::new(lease),
+                // Somebody else was faster. With a new session, because nobody
+                // beats for this one while we watch the other.
+                Ok(false) => drop(lease.stop()),
+                Err(e) => {
+                    let _ = lease.stop();
+                    return Err(e);
+                }
+            }
+        };
         let weak = Arc::downgrade(&lease);
         let interval = lease.policy.interval;
         std::thread::spawn(move || loop {
@@ -394,13 +680,13 @@ impl NodeLease {
         &self.node
     }
 
-    /// This process, as its heartbeat and its manifests name it.
+    /// This process, as its session object and its manifests name it.
     pub fn session(&self) -> u64 {
         self.session
     }
 
-    /// Does another process have this node ID now? This one then holds no
-    /// volume any more, and has to exit.
+    /// Did somebody else end this session? The process then holds no volume
+    /// any more, and has to exit.
     pub fn is_replaced(&self) -> bool {
         self.replaced.load(Ordering::SeqCst)
     }
@@ -414,150 +700,199 @@ impl NodeLease {
         self.stopped.load(Ordering::SeqCst)
     }
 
-    /// Get hold of the node's heartbeat object: see the module text.
-    fn announce(&self) -> io::Result<()> {
-        let wait = self.policy.takeover_wait();
-        // The heartbeat of another session, and when we first saw it.
-        let mut watched: Option<(Vec<u8>, Instant)> = None;
-        let mut changed = false;
-        let (mut reads, mut writes) = (Trouble::new(self), Trouble::new(self));
+    /// Wait until the session that has the node ID has ended, and break it if
+    /// it is silent. Returns the version of the claim that we may replace.
+    fn wait_for_node_id(&self) -> io::Result<Option<Version>> {
+        /// Who has the node ID.
+        enum Holder {
+            /// Nobody: this is the claim we may replace.
+            Gone(Option<Version>),
+            /// What we watch is the object of `session`, or the claim itself if
+            /// that does not decode.
+            Live {
+                claim: Version,
+                session: Option<u64>,
+                seen: Version,
+            },
+        }
+        let bucket = self.bucket.as_ref();
+        let look = || {
+            let Some((decoded, claim)) = read_claim(bucket, &self.root, &self.node)? else {
+                return Ok(Holder::Gone(None));
+            };
+            let Ok(decoded) = decoded else {
+                let (seen, session) = (claim.clone(), None);
+                return Ok(Holder::Live {
+                    claim,
+                    session,
+                    seen,
+                });
+            };
+            let session = Some(decoded.session);
+            Ok(
+                match read_session(bucket, &self.root, &self.node, decoded.session)? {
+                    None => Holder::Gone(Some(claim)),
+                    Some((Some(o), _)) if o.state.is_final() => Holder::Gone(Some(claim)),
+                    Some((_, seen)) => Holder::Live {
+                        claim,
+                        session,
+                        seen,
+                    },
+                },
+            )
+        };
+        // The session, and how often it has beaten since we watch it.
+        let mut watched: Option<(Option<u64>, Watch, usize)> = None;
+        let mut trouble = Trouble::new(self);
         loop {
             let asked = Instant::now();
-            let found = match self.read() {
-                Ok(found) => found,
+            let (claim, session, seen) = match look() {
+                Ok(Holder::Gone(claim)) => return Ok(claim),
+                Ok(Holder::Live {
+                    claim,
+                    session,
+                    seen,
+                }) => (claim, session, seen),
                 Err(e) => {
-                    reads.suffer(e)?;
+                    trouble.suffer(e)?;
                     continue;
                 }
             };
-            reads.over();
-            // What we may replace, and whether nobody before us can still
-            // serve.
-            let (old, guarded) = match found {
-                None => (None, false),
-                Some((raw, etag)) => match Heartbeat::decode(&raw).ok() {
-                    // Our write arrived, only the reply was lost.
-                    Some(h) if h.session == self.session => {
-                        self.adopt(etag, h.guarded);
-                        break;
-                    }
-                    Some(h) if h.stopped => (Some(etag), h.guarded),
-                    _ => match &watched {
-                        Some((last, since)) if *last == raw => {
-                            if asked.saturating_duration_since(*since) < wait {
-                                self.pause();
-                                continue;
-                            }
-                            (Some(etag), true)
-                        }
-                        seen => {
-                            // One change can be a last beat that was still
-                            // under way.
-                            if seen.is_some() && std::mem::replace(&mut changed, true) {
-                                return Err(self.in_use());
-                            }
-                            if seen.is_none() {
-                                eprintln!(
-                                    "node {}: an earlier process did not stop cleanly, or still \
-                                     runs; waiting {wait:?} to see",
-                                    self.node
-                                );
-                            }
-                            watched = Some((raw, Instant::now()));
-                            self.pause();
-                            continue;
-                        }
-                    },
-                },
-            };
-            match self.write_first(old, guarded) {
-                Ok(true) => break,
-                // Somebody else was faster.
-                Ok(false) => writes.over(),
-                // It may have arrived, or may still do.
-                Err(e) => writes.suffer(e)?,
+            trouble.over();
+            if watched.as_ref().is_none_or(|(s, ..)| *s != session) {
+                eprintln!(
+                    "node {}: an earlier process did not stop cleanly, or still runs; \
+                     waiting {:?} to see",
+                    self.node,
+                    self.policy.takeover_wait()
+                );
+                watched = Some((session, Watch::default(), 0));
             }
+            let (_, watch, changes) = watched.as_mut().expect("set above");
+            if watch.saw(seen.clone(), asked, Instant::now(), self.policy.interval) {
+                // One change can be a last beat that was still under way.
+                *changes += 1;
+                if *changes > 1 {
+                    return Err(self.in_use());
+                }
+            }
+            if watch.is_due(&self.policy) {
+                let Some(session) = session else {
+                    // What is no claim has no session to break.
+                    return Ok(Some(claim));
+                };
+                let by = (self.node.as_str(), self.session);
+                match break_session(bucket, &self.root, &self.node, session, &seen, by) {
+                    Ok(Break::Changed) => {}
+                    Ok(_) => return Ok(Some(claim)),
+                    Err(e) => trouble.suffer(e)?,
+                }
+            }
+            self.pause();
         }
-        // Once more: if the object was new, only this beat finds out whether
-        // the store has `If-Match`.
+    }
+
+    /// Create our session object, and replace the version `old` of the claim
+    /// by our own. `Ok(false)`: another process has the node ID by now.
+    fn begin(&self, old: Option<Version>) -> io::Result<bool> {
         let mut trouble = Trouble::new(self);
-        while let Err(e) = self.beat() {
+        while let Err(e) = self.create() {
             trouble.suffer(e)?;
         }
-        if !self.mine.lock().unwrap().plain {
-            return Ok(());
+        trouble.over();
+        loop {
+            match self.claim(old.as_ref()) {
+                Ok(true) => break,
+                Ok(false) => return Ok(false),
+                Err(e) => trouble.suffer(e)?,
+            }
         }
-        // Another process may have read the object before we wrote it, and
-        // write after us.
+        trouble.over();
+        // Only now can we know whether the store has `If-Match`, if everything
+        // was new.
+        while let Err(e) = self.beat(SessionState::Live) {
+            trouble.suffer(e)?;
+        }
+        if !self.is_plain() {
+            return Ok(true);
+        }
+        // Another process may have read the claim before we wrote it, and write
+        // after us.
         std::thread::sleep(self.policy.interval.min(self.policy.stale_after));
         loop {
-            match self.read() {
-                Ok(Some((raw, _))) if self.is_mine(&raw) => return Ok(()),
+            match read_claim(self.bucket.as_ref(), &self.root, &self.node) {
+                Ok(Some((Ok(c), _))) if c.session == self.session => return Ok(true),
                 Ok(_) => return Err(self.in_use()),
                 Err(e) => trouble.suffer(e)?,
             }
         }
     }
 
-    /// The first heartbeat: replace the version `old`, or create the object.
-    /// `Ok(false)`: it is not what we have read any more.
-    fn write_first(&self, old: Option<Option<ETag>>, guarded: bool) -> io::Result<bool> {
-        let beat = self.next_beat(false, guarded).encode();
-        let r = match &old {
-            None => match self.bucket.put_create_etag(&self.key, beat) {
-                Err(CreateError::Exists) => return Ok(false),
-                Err(CreateError::Io(e)) => Err(e),
-                Ok(etag) => Ok(etag),
-            },
-            Some(Some(etag)) => match self.bucket.put_if_match(&self.key, beat, etag) {
-                Err(ReplaceError::Stale) => return Ok(false),
-                Err(ReplaceError::Io(e)) => Err(e),
-                Ok(etag) => Ok(etag),
-            },
-            Some(None) => Err(io::ErrorKind::Unsupported.into()),
+    /// The first beat.
+    fn create(&self) -> io::Result<()> {
+        let mut beats = self.beats.lock().unwrap();
+        let object = self.object(beats.begin(Stamp::now()), SessionState::Live);
+        let version = match self.bucket.put_create_etag(&self.key, object.encode()) {
+            Ok(tag) => Version::Tag(tag),
+            // An earlier try was stored, and its answer was lost.
+            Err(CreateError::Exists) => {
+                let found =
+                    read_session(self.bucket.as_ref(), &self.root, &self.node, self.session);
+                return self.accept(beats.found(found?)).map(drop);
+            }
+            Err(CreateError::Io(e)) if e.kind() == io::ErrorKind::Unsupported => {
+                self.plain.store(true, Ordering::SeqCst);
+                self.bucket.put(&self.key, object.encode())?;
+                Version::Raw(object.encode())
+            }
+            Err(CreateError::Io(e)) => return Err(e),
         };
-        match r {
-            Ok(etag) => {
-                self.adopt(Some(etag), guarded);
-                Ok(true)
+        let t0 = beats.stored(version);
+        t0.into_iter().for_each(|t0| self.confirmed.confirm(t0));
+        Ok(())
+    }
+
+    /// Replace the version `old` of the claim, or create it. `Ok(false)`: it
+    /// is not what we have read any more, nor ours.
+    fn claim(&self, old: Option<&Version>) -> io::Result<bool> {
+        let key = ClusterKeys::new(&self.root)?.node(&self.node)?;
+        let ours = Claim {
+            node: self.node.clone(),
+            session: self.session,
+        }
+        .encode();
+        let sent = match old {
+            // The one call every store has.
+            None => match self.bucket.put_create(&key, ours.clone()) {
+                Ok(()) => return Ok(true),
+                Err(CreateError::Exists) => None,
+                Err(CreateError::Io(e)) => Some(e),
+            },
+            Some(Version::Tag(tag)) => match self.bucket.put_if_match(&key, ours.clone(), tag) {
+                Ok(_) => return Ok(true),
+                Err(ReplaceError::Stale) => None,
+                Err(ReplaceError::Io(e)) => Some(e),
+            },
+            Some(Version::Raw(_)) => Some(io::ErrorKind::Unsupported.into()),
+        };
+        let now = read(self.bucket.as_ref(), &key)?;
+        if now.as_ref().is_some_and(|(raw, _)| *raw == ours) {
+            return Ok(true);
+        }
+        match sent {
+            None => Ok(false),
+            Some(_) if now.as_ref().map(|(_, v)| v) != old => Ok(false),
+            Some(e) if e.kind() == io::ErrorKind::Unsupported => {
+                self.plain.store(true, Ordering::SeqCst);
+                self.bucket.put(&key, ours).map(|()| true)
             }
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                self.mine.lock().unwrap().plain = true;
-                let beat = self.next_beat(false, false).encode();
-                self.bucket.put(&self.key, beat).map(|()| true)
-            }
-            Err(e) => Err(e),
+            Some(e) => Err(e),
         }
     }
 
-    /// The version `etag` of the object is our first heartbeat.
-    fn adopt(&self, etag: Option<ETag>, guarded: bool) {
-        let mut mine = self.mine.lock().unwrap();
-        mine.plain |= etag.is_none();
-        mine.last = etag;
-        let now = Instant::now();
-        mine.guarded_from = Some(if guarded {
-            now
-        } else {
-            now + self.policy.takeover_wait()
-        });
-    }
-
-    /// The heartbeat object now, with its ETag if the store has them.
-    fn read(&self) -> io::Result<Option<(Vec<u8>, Option<ETag>)>> {
-        match self.bucket.get_if_changed(&self.key, None) {
-            Ok(Fetched::Missing) => Ok(None),
-            Ok(Fetched::Object { data, etag }) => Ok(Some((data, Some(etag)))),
-            Ok(Fetched::Unchanged) => Err(io::Error::other("no answer to an unconditional GET")),
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                Ok(self.bucket.get(&self.key)?.map(|data| (data, None)))
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    fn is_mine(&self, raw: &[u8]) -> bool {
-        Heartbeat::decode(raw).is_ok_and(|h| h.session == self.session)
+    /// Does the store lack `If-Match`?
+    fn is_plain(&self) -> bool {
+        self.plain.load(Ordering::SeqCst)
     }
 
     fn pause(&self) {
@@ -575,78 +910,122 @@ impl NodeLease {
         )
     }
 
-    /// Write the next heartbeat over our last one. The caller has the round
-    /// lock.
-    fn beat(&self) -> io::Result<()> {
-        if self.is_stopped() {
-            // A live beat now would take back the last one.
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("node {} has stopped", self.node),
-            ));
-        }
-        self.replace(false)
+    fn is_over(&self) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "the session of node {} was ended by another process",
+                self.node
+            ),
+        )
     }
 
-    /// Replace our last heartbeat by the next one, or by the final one.
-    fn replace(&self, stopped: bool) -> io::Result<()> {
+    fn has_stopped(&self) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("node {} has stopped", self.node),
+        )
+    }
+
+    /// Replace our last beat by the next one, or by the final one, and confirm
+    /// what that shows.
+    fn beat(&self, state: SessionState) -> io::Result<()> {
         if self.is_replaced() {
-            return Err(self.in_use());
+            return Err(self.is_over());
         }
-        let mut mine = self.mine.lock().unwrap();
-        for _ in 0..2 {
-            let guarded = mine.guarded_from.is_some_and(|t| Instant::now() >= t);
-            let last = mine.last.clone().filter(|_| !mine.plain);
-            let Some(last) = last else {
-                break;
+        if state == SessionState::Live && self.is_stopped() {
+            // A live beat now would take back the last one.
+            return Err(self.has_stopped());
+        }
+        let bucket = self.bucket.as_ref();
+        let mut beats = self.beats.lock().unwrap();
+        let stops = |found| found == Found::Stopped && state == SessionState::Stopped;
+        for _ in 0..3 {
+            let looked = Stamp::now();
+            let plain = self.is_plain();
+            let last = match beats.last.clone() {
+                Some(Version::Tag(tag)) if !plain => Some(tag),
+                _ => None,
             };
-            let beat = self.next_beat(stopped, guarded).encode();
-            match self.bucket.put_if_match(&self.key, beat, &last) {
-                Ok(etag) => {
-                    mine.last = Some(etag);
+            if last.is_none() {
+                // First look whether the object still is ours.
+                let found =
+                    beats.found(read_session(bucket, &self.root, &self.node, self.session)?);
+                if stops(found) {
+                    return Ok(());
+                }
+                self.accept(found)?;
+            }
+            let object = self.object(beats.begin(Stamp::now()), state).encode();
+            let sent = match &last {
+                Some(tag) => bucket
+                    .put_if_match(&self.key, object, tag)
+                    .map(Version::Tag),
+                None => bucket
+                    .put(&self.key, object.clone())
+                    .map(|()| Version::Raw(object))
+                    .map_err(ReplaceError::Io),
+            };
+            match sent {
+                Ok(version) => {
+                    if last.is_none() && !looked.is_within(self.policy.stale_after) {
+                        // We may have written over `broken`, long after.
+                        return Err(self.lost());
+                    }
+                    let t0 = beats.stored(version);
+                    t0.into_iter().for_each(|t0| self.confirmed.confirm(t0));
                     return Ok(());
                 }
                 Err(ReplaceError::Io(e)) if e.kind() == io::ErrorKind::Unsupported => {
-                    mine.plain = true;
+                    if last.is_none() {
+                        return Err(e);
+                    }
+                    self.plain.store(true, Ordering::SeqCst);
                 }
-                // It may have arrived, or may still do. The next beat finds
+                // It may have been stored, or may still be. The next beat finds
                 // out.
                 Err(ReplaceError::Io(e)) => return Err(e),
-                Err(ReplaceError::Stale) => match self.read()? {
-                    Some((raw, etag)) if self.is_mine(&raw) => {
-                        // An earlier beat arrived and its reply was lost. It
-                        // confirms nothing: beat again.
-                        mine.last = etag;
-                        if stopped && is_stopped(&raw) {
-                            return Ok(());
-                        }
+                Err(ReplaceError::Stale) => {
+                    let found =
+                        beats.found(read_session(bucket, &self.root, &self.node, self.session)?);
+                    if stops(found) {
+                        return Ok(());
                     }
-                    _ => return Err(self.give_up()),
-                },
+                    // Once more, for a confirmation as of now.
+                    self.accept(found)?;
+                }
             }
         }
-        if !mine.plain {
-            return Err(io::Error::other("the heartbeat kept changing"));
-        }
-        match self.read()? {
-            Some((raw, _)) if self.is_mine(&raw) => {
-                let beat = self.next_beat(stopped, false).encode();
-                self.bucket.put(&self.key, beat)
-            }
-            _ => Err(self.give_up()),
-        }
+        Err(io::Error::other("the session object kept changing"))
     }
 
-    /// The object is not ours any more. We cannot confirm anything again.
-    fn give_up(&self) -> io::Error {
+    /// Draw the conclusion from what our object says.
+    fn accept(&self, found: Found) -> io::Result<()> {
+        // Without `If-Match` a beat that was under way for long may have
+        // written over `broken`.
+        let trusted = |t0: &Stamp| !self.is_plain() || t0.is_within(self.policy.stale_after);
+        match found {
+            Found::Beat(t0) if trusted(&t0) => self.confirmed.confirm(t0),
+            Found::Same => {}
+            Found::Forgotten if !self.is_plain() => {}
+            _ => return Err(self.lost()),
+        }
+        Ok(())
+    }
+
+    /// The session is over. We cannot confirm anything again.
+    fn lost(&self) -> io::Error {
+        // First of all, and before anybody hears of it: no more answers.
+        self.confirmed.end();
         if !self.replaced.swap(true, Ordering::SeqCst) {
             eprintln!(
-                "node {}: its heartbeat was replaced or deleted; another process has this node id",
-                self.node
+                "node {}: its session {:016x} was ended by another process, or its object was \
+                 deleted; giving up its volumes",
+                self.node, self.session
             );
         }
         self.fence_all();
-        self.in_use()
+        self.is_over()
     }
 
     fn fence_all(&self) {
@@ -656,149 +1035,72 @@ impl NodeLease {
         }
     }
 
-    /// The next heartbeat. No two have the same content.
-    fn next_beat(&self, stopped: bool, guarded: bool) -> Heartbeat {
-        let volumes = {
-            let v = self.volumes.lock().unwrap();
-            let mut held: Vec<String> = v
-                .iter()
-                .filter_map(Weak::upgrade)
-                .filter(|v| !v.is_fenced())
-                .map(|v| v.vol_id().to_string())
-                .collect();
-            for a in self.acquiring.lock().unwrap().iter() {
-                if !held.contains(a) {
-                    held.push(a.clone());
-                }
-            }
-            held
-        };
-        Heartbeat {
+    /// The content of beat `seq`. No two have the same.
+    fn object(&self, seq: u64, state: SessionState) -> SessionObject {
+        let volumes = self.volumes.lock().unwrap();
+        let held = volumes
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|v| !v.is_fenced());
+        SessionObject {
             node: self.node.clone(),
             session: self.session,
-            seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
-            stopped,
-            volumes: Some(volumes),
-            guarded,
+            seq,
+            state,
+            volumes: held.map(|v| v.vol_id().to_string()).collect(),
+            by: None,
         }
     }
 
-    /// List `vol` in this node's heartbeat while it takes it over (and
-    /// write that heartbeat now), or stop listing it as being acquired.
-    fn set_acquiring(&self, vol: &str, on: bool) -> io::Result<()> {
-        {
-            let mut a = self.acquiring.lock().unwrap();
-            a.retain(|v| v != vol);
-            if on {
-                a.push(vol.to_string());
-            }
-        }
-        if !on {
-            return Ok(());
-        }
-        let _one = self.round.lock().unwrap();
-        self.beat()
-    }
-
-    /// Bound `v`'s stale reads by this lease and confirm it now. It
-    /// serves from the first round that succeeds.
+    /// Bound `v`, whose newest manifest names this session, by this lease. No
+    /// request: what confirms the session confirms `v`, since nobody takes it
+    /// over before the session has ended.
     pub fn add_volume(&self, v: &Arc<ObjectVolume>) {
-        v.set_stale_bound(Some(self.policy.stale_after));
-        v.set_check_log(Arc::clone(&self.bucket), self.policy.call_limit());
+        v.set_lease(Arc::clone(&self.confirmed));
         self.volumes.lock().unwrap().push(Arc::downgrade(v));
-        self.round();
+        if self.is_replaced() {
+            v.mark_fenced();
+        }
     }
 
-    /// One liveness round (the background thread runs one per interval).
-    ///
-    /// First the heartbeat, then the checks, and what they confirm counts
-    /// from before the heartbeat. A taker whose manifest comes after a check
-    /// then finds that heartbeat: see the module text.
+    /// One beat (the background thread sends one per interval).
     pub fn round(&self) {
         let _one = self.round.lock().unwrap();
-        if self.stopped.load(Ordering::SeqCst) {
+        if self.is_stopped() || self.is_replaced() {
             return;
         }
-        if self.is_replaced() {
-            // Also a volume that was added since.
-            self.fence_all();
-            return;
-        }
-        let t0 = Stamp::now();
-        let mut vols: Vec<Arc<ObjectVolume>> = {
-            let mut v = self.volumes.lock().unwrap();
-            v.retain(|w| w.strong_count() > 0);
-            v.iter()
-                .filter_map(Weak::upgrade)
-                .filter(|v| !v.is_fenced())
-                .collect()
-        };
-        let is_ours = |v: &Arc<ObjectVolume>| match v.check_head() {
-            Ok(true) => true,
-            Ok(false) => {
-                v.mark_fenced();
-                false
-            }
-            // Neither confirmed nor lost.
-            Err(e) => {
-                v.report_failed_check(&e);
-                false
-            }
-        };
-        #[cfg(test)]
-        if self.check_first.load(Ordering::SeqCst) {
-            vols.retain(is_ours);
-            if self.beat().is_ok() {
-                vols.iter().for_each(|v| v.confirm(t0));
-            }
-            return;
-        }
-        // Without an answer no check could confirm anything. An unreachable
-        // store then costs one time limit, not one per volume.
-        if let Err(e) = self.beat() {
+        self.volumes
+            .lock()
+            .unwrap()
+            .retain(|w| w.strong_count() > 0);
+        if let Err(e) = self.beat(SessionState::Live) {
             if !self.is_replaced() && once_a_minute(&mut self.noted.lock().unwrap()) {
                 eprintln!(
-                    "node {}: cannot write its heartbeat, and stops serving if that goes on: {e}",
+                    "node {}: cannot write its session object, and stops serving if that goes \
+                     on: {e}",
                     self.node
                 );
             }
-            return;
         }
-        vols.retain(is_ours);
-        vols.iter().for_each(|v| v.confirm(t0));
     }
 
-    /// [`Waiter::is_still_gone`], unless a test switched it off.
-    fn look_again(&self, waiter: &Waiter, found: &Found) -> bool {
-        #[cfg(test)]
-        if self.look_once.load(Ordering::SeqCst) {
-            return true;
-        }
-        waiter.is_still_gone(found)
-    }
-
-    /// Clean stop: no more rounds, then a final `stopped` heartbeat so
-    /// takers need not wait. Call only after the node stopped serving
-    /// and committed its volumes.
-    ///
-    /// It replaces only a heartbeat of this process: it must not declare
-    /// another one stopped.
+    /// Clean stop: no more rounds, then a final `stopped`, so that takers need
+    /// not wait. Call only after the process stopped serving and committed its
+    /// volumes. They are not served any more from here on.
     pub fn stop(&self) -> io::Result<()> {
         let _one = self.round.lock().unwrap();
         self.stopped.store(true, Ordering::SeqCst);
+        // `stopped` must not be true before this is.
+        self.confirmed.end();
         let mut failed = Ok(());
         for _ in 0..STOP_TRIES {
-            failed = self.replace(true);
+            failed = self.beat(SessionState::Stopped);
             if failed.is_ok() || self.is_replaced() {
                 return Ok(());
             }
         }
         failed
     }
-}
-
-fn is_stopped(raw: &[u8]) -> bool {
-    Heartbeat::decode(raw).is_ok_and(|h| h.stopped)
 }
 
 /// Trouble with the store while a node starts. It ends the start only if it
@@ -827,63 +1129,35 @@ impl<'a> Trouble<'a> {
     }
 }
 
-/// Read a node's heartbeat object (raw bytes: any change counts).
-pub fn read_heartbeat(bucket: &dyn Bucket, root: &str, node: &str) -> io::Result<Option<Vec<u8>>> {
-    bucket.get(&ClusterKeys::new(root)?.node(node)?)
-}
-
 /// Why a volume may be taken over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Free {
-    /// The manifest names this process, or a tool wrote it in the name of
-    /// this node.
+    /// This process has it already.
     Ours,
     /// The manifest names this node as successor (a planned move).
     Successor,
-    /// The owner has no heartbeat: a tool, or the object was deleted at
-    /// least `T + margin` ago.
-    NoHeartbeat,
+    /// No manifest names a session: only tools have had it.
+    NoSession,
     /// The owner stopped cleanly.
     Stopped,
-    /// The owner's heartbeat did not change for `T + margin`.
-    Stale,
-    /// The owner is live but does not hold the volume: it never got to serve
-    /// it (it would be fenced at its next liveness round, before serving).
-    NotHeld,
-    /// Another process runs under the owner's node ID (a restart), and the
-    /// one that owned the volume has surely stopped serving.
-    Replaced,
+    /// The owner was silent for `T + margin`, and somebody broke its session.
+    Broken,
+    /// The owner's session object was deleted, a while after the session ended.
+    Missing,
 }
 
 impl Free {
     /// For logs.
     pub fn reason(self) -> &'static str {
         match self {
-            Free::Ours => "restart",
+            Free::Ours => "ours already",
             Free::Successor => "planned move",
-            Free::NoHeartbeat => "owner never beat",
+            Free::NoSession => "no owner yet",
             Free::Stopped => "owner stopped",
-            Free::Stale => "owner's heartbeat went still",
-            Free::NotHeld => "owner does not hold it",
-            Free::Replaced => "an earlier process of the owner has ended",
+            Free::Broken => "owner was silent for too long",
+            Free::Missing => "owner ended long ago",
         }
     }
-}
-
-/// Wait until `vol` may be taken over by `node`; returns the head to
-/// take it over from and why. `note` hears progress (for logs).
-pub fn wait_until_free(
-    bucket: &Arc<dyn Bucket>,
-    root: &str,
-    vol: &str,
-    node: &str,
-    policy: &LivenessPolicy,
-    mut note: impl FnMut(&str),
-) -> Result<(Manifest, Free), FsError> {
-    let mut waiter = Waiter::new(bucket, bucket.as_ref(), root, vol, (node, 0), policy)?;
-    let found = waiter.wait(&mut note, &mut || false)?;
-    let found = found.expect("never cancelled");
-    Ok((found.head, found.why))
 }
 
 fn io_err(e: io::Error) -> FsError {
@@ -900,145 +1174,102 @@ fn is_temporary(e: &io::Error) -> bool {
     )
 }
 
-/// A volume that may be taken over.
-struct Found {
-    /// The manifest to take it over from.
-    head: Manifest,
-    why: Free,
-    /// The heartbeat of the head's owner that was judged. None: there was
-    /// none, or `why` does not depend on it.
-    beat: Option<Vec<u8>>,
+/// What a taker concludes from one look at the owner's session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Free(Free),
+    /// It stood still for `W`: break the version that was watched.
+    Due,
+    Wait,
 }
 
-/// What a waiting taker has seen of one epoch of a volume.
-struct Watch {
-    owner: String,
-    /// The process of `owner` that has the volume. 0: a tool wrote the
-    /// manifest.
-    session: u64,
-    epoch: u64,
-    /// When we first saw this epoch.
-    seen: Instant,
-    /// The owner's heartbeat and when we first saw it with this content.
-    beat: Option<(Vec<u8>, Instant)>,
-    /// Session and sequence number of the owner's heartbeat, if the
-    /// last one we saw does not list the volume.
-    without: Option<(u64, u64)>,
-    /// Since when every look found no heartbeat, or one of a session other
-    /// than `session`.
-    not_named: Option<Instant>,
-    /// The owner before this epoch and its session, if it may still be
-    /// serving.
-    earlier: Option<(String, u64)>,
-    /// We said that we wait for `earlier`.
-    told: bool,
-}
-
-impl Watch {
-    /// Judge the owner by its heartbeat `raw`, asked for at `asked`. The
-    /// manifest that names the owner was read before that.
-    fn judge(
-        &mut self,
-        raw: Option<&[u8]>,
-        asked: Instant,
-        vol: &str,
-        policy: &LivenessPolicy,
-    ) -> Option<Free> {
-        let long =
-            |since: Instant| asked.saturating_duration_since(since) >= policy.takeover_wait();
-        let hb = raw.and_then(|r| Heartbeat::decode(r).ok());
-        let without = hb
-            .as_ref()
-            .filter(|h| !h.stopped && !h.may_hold(vol))
-            .map(|h| (h.session, h.seq));
-        let before = std::mem::replace(&mut self.without, without);
-        if self.session == 0 && raw.is_none() {
-            return Some(Free::NoHeartbeat);
-        }
-        if self.session != 0 {
-            let other = hb.as_ref().is_some_and(|h| h.session != self.session);
-            if other && hb.as_ref().is_some_and(|h| h.guarded) {
-                return Some(Free::Replaced);
-            }
-            if other || raw.is_none() {
-                self.beat = None;
-                let since = *self.not_named.get_or_insert_with(Instant::now);
-                let why = if other {
-                    Free::Replaced
-                } else {
-                    Free::NoHeartbeat
-                };
-                return long(since).then_some(why);
-            }
-            self.not_named = None;
-            if hb.is_some_and(|h| h.stopped) {
-                return Some(Free::Stopped);
-            }
-        }
-        // One is not enough: it could have been sent before this process
-        // got the volume, and arrive only now. The one sent after it lists
-        // the volume.
-        if let (Some((s0, seq0)), Some((s, seq))) = (before, without) {
-            if s == s0 && seq > seq0 {
-                return Some(Free::NotHeld);
-            }
-        }
-        match (&self.beat, raw) {
-            (Some((last, since)), Some(raw)) if last == raw => long(*since).then_some(Free::Stale),
-            _ => {
-                self.beat = raw.map(|raw| (raw.to_vec(), Instant::now()));
-                None
-            }
-        }
+/// Judge the owner of a volume by its session object, which was asked for at
+/// `asked`, after the manifest that names it was read, and arrived at `now`.
+/// `plain`: the store has no `If-Match`.
+fn judge(
+    watch: &mut Watch,
+    found: Option<FoundSession>,
+    (asked, now): (Instant, Instant),
+    plain: bool,
+    policy: &LivenessPolicy,
+) -> Verdict {
+    let Some((object, version)) = found else {
+        return Verdict::Free(Free::Missing);
+    };
+    watch.saw(version, asked, now, policy.interval);
+    let due = watch.is_due(policy);
+    match object.map(|o| o.state) {
+        Some(SessionState::Stopped) => Verdict::Free(Free::Stopped),
+        // A late beat can overwrite it there.
+        Some(SessionState::Broken) if plain && !due => Verdict::Wait,
+        Some(SessionState::Broken) => Verdict::Free(Free::Broken),
+        Some(SessionState::Live) | None if due => Verdict::Due,
+        Some(SessionState::Live) | None => Verdict::Wait,
     }
 }
 
-/// The session `gone` had a heartbeat, or is 0. Does `raw` say that a later
-/// process of its node runs, and that nobody before that one serves?
-fn is_guarded_against(raw: Option<&[u8]>, gone: u64) -> bool {
-    let hb = raw.and_then(|r| Heartbeat::decode(r).ok());
-    gone != 0 && hb.is_some_and(|h| h.guarded && h.session != gone)
+/// What a taker knows about the volume it wants.
+#[derive(Debug, Clone, Default)]
+pub struct Want {
+    /// None: any.
+    pub uuid: Option<[u8; 16]>,
 }
 
-/// Polls a volume until it may be taken over.
+/// The newest manifest of a volume, as a waiting taker has seen it.
+struct Seen {
+    generation: u64,
+    /// The process that may still serve the volume: a node and its session.
+    owner: Option<(String, u64)>,
+    watch: Watch,
+}
+
+enum Look {
+    /// The volume may be taken over from this generation.
+    Free(u64, Free),
+    /// Something has just changed.
+    Again,
+    Wait,
+}
+
+/// Watches a volume until it may be taken over.
 struct Waiter<'a> {
+    bucket: &'a Arc<dyn Bucket>,
     log: ManifestLog,
-    /// For heartbeats.
-    beats: &'a dyn Bucket,
     root: &'a str,
     vol: &'a str,
-    node: &'a str,
-    /// The session that wants the volume.
-    session: u64,
-    policy: &'a LivenessPolicy,
+    want: &'a Want,
+    lease: &'a NodeLease,
+    seen: Option<Seen>,
+    /// The generation that [`Self::can_open`] opened.
+    opened: Option<u64>,
     /// When trouble with the store was last reported.
     noted: Option<Instant>,
 }
 
 impl<'a> Waiter<'a> {
     fn new(
-        bucket: &Arc<dyn Bucket>,
-        beats: &'a dyn Bucket,
+        bucket: &'a Arc<dyn Bucket>,
         root: &'a str,
         vol: &'a str,
-        (node, session): (&'a str, u64),
-        policy: &'a LivenessPolicy,
+        want: &'a Want,
+        lease: &'a NodeLease,
     ) -> Result<Self, FsError> {
         let keys = VolumeKeys::new(root, vol).map_err(io_err)?;
         Ok(Self {
+            bucket,
             log: ManifestLog::in_bucket(Arc::clone(bucket), &keys),
-            beats,
             root,
             vol,
-            node,
-            session,
-            policy,
+            want,
+            lease,
+            seen: None,
+            opened: None,
             noted: None,
         })
     }
 
     fn pause(&self) {
-        std::thread::sleep((self.policy.interval / 2).max(Duration::from_millis(10)));
+        std::thread::sleep((self.lease.policy.interval / 2).max(Duration::from_millis(10)));
     }
 
     /// Report `e` and go on, but not more than once a minute. An error that
@@ -1054,173 +1285,147 @@ impl<'a> Waiter<'a> {
         Ok(())
     }
 
-    /// Wait until the volume is free. `None` once `cancel` says so; it is
-    /// asked between polls.
-    fn wait(
-        &mut self,
-        note: &mut impl FnMut(&str),
-        cancel: &mut impl FnMut() -> bool,
-    ) -> Result<Option<Found>, FsError> {
-        let mut watch = None;
-        loop {
-            match self.look(&mut watch, note) {
-                Ok(Some(found)) => return Ok(Some(found)),
-                Ok(None) => {}
-                Err(e) => self.trouble(e, note)?,
-            }
-            if cancel() {
-                return Ok(None);
-            }
-            self.pause();
-        }
-    }
-
-    /// One look at the volume. `None`: not free yet.
-    fn look(
-        &self,
-        watch: &mut Option<Watch>,
-        note: &mut impl FnMut(&str),
-    ) -> Result<Option<Found>, FsError> {
-        // The manifest first: the heartbeat we read after it is then the one
-        // of the session it names, or a later one.
+    /// The newest manifest. An error if it is not of the volume we want, or if
+    /// this build cannot write it: before anything is written.
+    fn head(&self) -> Result<Manifest, FsError> {
         let head = self.log.head(0).map_err(io_err)?;
         let head = head.ok_or(FsError::NotFound)?;
-        if !watch.as_ref().is_some_and(|w| {
-            (w.epoch, w.session) == (head.epoch, head.session) && w.owner == head.owner
-        }) {
-            let seen = Instant::now();
-            *watch = Some(Watch {
-                owner: head.owner.clone(),
-                session: head.session,
-                epoch: head.epoch,
-                seen,
-                beat: None,
-                without: None,
-                not_named: None,
-                earlier: self.earlier_owner(&head).map_err(io_err)?,
-                told: false,
-            });
-        }
-        let w = watch.as_mut().expect("set above");
-        let ours = head.owner == self.node && [0, self.session].contains(&head.session);
-        let (why, beat) = if ours {
-            (Some(Free::Ours), None)
-        } else if head.successor.as_deref() == Some(self.node) {
-            (Some(Free::Successor), None)
-        } else {
-            let first = w.beat.is_none() && w.not_named.is_none();
-            let asked = Instant::now();
-            let beat = read_heartbeat(self.beats, self.root, &head.owner).map_err(io_err)?;
-            let why = w.judge(beat.as_deref(), asked, self.vol, self.policy);
-            if first && why.is_none() {
-                note(&format!(
-                    "volume {} is owned by '{}': waiting for its heartbeat to stop",
-                    self.vol, head.owner
-                ));
-            }
-            (why, beat)
+        let wrong = |what: &str| {
+            let text = format!("volume {}: {what}", self.vol);
+            Err(io_err(io::Error::new(io::ErrorKind::InvalidData, text)))
         };
-        let Some(why) = why else {
-            return Ok(None);
-        };
-        // A successor was named by an owner that had served.
-        if why != Free::Successor && !self.is_settled(w).map_err(io_err)? {
-            if let (false, Some((earlier, _))) = (w.told, &w.earlier) {
-                note(&format!(
-                    "volume {}: '{}' took it over but may never have served it: \
-                     waiting {:?}, when '{earlier}' has surely stopped",
-                    self.vol,
-                    head.owner,
-                    self.policy.takeover_wait()
-                ));
-                w.told = true;
-            }
-            return Ok(None);
+        if head.volume_id != self.vol {
+            return wrong(&format!("its manifest is of volume {}", head.volume_id));
         }
-        Ok(Some(Found { head, why, beat }))
+        if self.want.uuid.is_some_and(|u| u != head.uuid) {
+            return wrong("uuid does not match the namespace");
+        }
+        if !head.writable {
+            return Err(wrong_format());
+        }
+        Ok(head)
     }
 
-    /// The owner before the epoch of `head`, unless it is certain that the
-    /// taker of this epoch waited until that owner had stopped serving.
-    fn earlier_owner(&self, head: &Manifest) -> io::Result<Option<(String, u64)>> {
-        // Nothing before it: a new volume, or trimmed by an owner that
-        // served.
-        let Some(before) = head.generation.checked_sub(1).filter(|&g| g > 0) else {
-            return Ok(None);
-        };
-        let Some(prev) = self.log.get(before)? else {
-            return Ok(None);
-        };
-        // A process commits only once it serves; one that takes over from
-        // itself has nobody else to wait for; a planned move needs no wait.
-        let waited = prev.epoch == head.epoch
-            || (prev.owner == head.owner && prev.session == head.session)
-            || prev.successor.as_deref() == Some(&head.owner);
-        Ok((!waited).then_some((prev.owner, prev.session)))
-    }
-
-    /// Has every owner before this epoch stopped serving? The one that took
-    /// the volume may have crashed before it knew.
-    fn is_settled(&self, w: &mut Watch) -> io::Result<bool> {
-        let Some((earlier, session)) = &w.earlier else {
+    /// Can generation `gen`, the newest, be opened and its root directory be
+    /// read? Writes nothing. A takeover that fails after its manifest takes the
+    /// volume from its owner, and the next try writes another manifest.
+    /// `Ok(false)`: the owner went on meanwhile and trimmed what we looked at.
+    fn can_open(&mut self, gen: u64) -> Result<bool, FsError> {
+        if self.opened == Some(gen) {
             return Ok(true);
-        };
-        if w.seen.elapsed() < self.policy.takeover_wait() {
-            let raw = read_heartbeat(self.beats, self.root, earlier)?;
-            let stopped = |raw: &[u8]| {
-                Heartbeat::decode(raw).is_ok_and(|h| h.stopped && h.session == *session)
-            };
-            let gone = match raw.as_deref() {
-                None => *session == 0,
-                Some(raw) => stopped(raw) || is_guarded_against(Some(raw), *session),
-            };
-            if !gone {
-                return Ok(false);
-            }
         }
-        w.earlier = None;
-        Ok(true)
+        let bucket = Arc::clone(self.bucket);
+        let opened = open_volume_read_only(bucket, self.root, self.vol, Some(gen));
+        match opened.and_then(|(fs, _)| fs.lookup(ROOT_INO, b"x")) {
+            Ok(_) => {
+                self.opened = Some(gen);
+                Ok(true)
+            }
+            Err(_) if self.head()?.generation != gen => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
-    /// After our takeover manifest: does the owner's heartbeat still say
-    /// what `found` was judged by? If not, or if nobody can tell, that owner
-    /// may have confirmed itself just before our manifest.
-    fn is_still_gone(&self, found: &Found) -> bool {
-        // There is no other owner that could have beaten, or it cannot any
-        // more.
-        let session = found.head.session;
-        if matches!(found.why, Free::Ours | Free::Successor)
-            || is_guarded_against(found.beat.as_deref(), session)
-        {
-            return true;
+    /// Who may still serve the volume whose newest manifest is `head`?
+    fn owner_of(&self, head: &Manifest) -> io::Result<Option<(String, u64)>> {
+        if head.session != 0 {
+            return Ok(Some((head.owner.clone(), head.session)));
         }
-        for _ in 0..3 {
-            let Ok(now) = read_heartbeat(self.beats, self.root, &found.head.owner) else {
-                self.pause();
-                continue;
-            };
-            if now == found.beat || is_guarded_against(now.as_deref(), session) {
-                return true;
+        // A tool wrote it, and did not ask the process that had the volume.
+        let mut older = self.log.generations(0)?;
+        older.retain(|g| *g < head.generation);
+        for gen in older.into_iter().rev() {
+            match self.log.get(gen)? {
+                // It stopped serving before it wrote that.
+                Some(m) if m.successor.is_some() => break,
+                Some(m) if m.session != 0 => return Ok(Some((m.owner, m.session))),
+                _ => {}
             }
-            if found.why != Free::NotHeld {
-                return false;
-            }
-            let decode = |raw: &Option<Vec<u8>>| Heartbeat::decode(raw.as_deref()?).ok();
-            return match (decode(&found.beat), decode(&now)) {
-                (Some(old), Some(new)) => {
-                    new.session == old.session && new.seq > old.seq && !new.may_hold(self.vol)
+        }
+        Ok(None)
+    }
+
+    /// Take the volume over from generation `gen`, which is free.
+    fn take(&self, gen: u64) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
+        let (node, session) = (self.lease.node(), self.lease.session());
+        let bucket = Arc::clone(self.bucket);
+        let (fs, sink) = open_volume_as(bucket, self.root, self.vol, node, session, Some(gen))?;
+        self.lease.add_volume(&sink);
+        Ok((fs, sink))
+    }
+
+    /// One look at the volume, and the next step if its owner is silent.
+    fn look(&mut self, note: &mut impl FnMut(&str)) -> Result<Look, FsError> {
+        // The manifest first. Nobody else can take the volume without writing
+        // another one, and the session it names cannot come back.
+        let head = self.head()?;
+        let gen = head.generation;
+        if self.opened.is_none() && !self.can_open(gen)? {
+            return Ok(Look::Wait);
+        }
+        if self.seen.as_ref().is_none_or(|s| s.generation != gen) {
+            let owner = self.owner_of(&head).map_err(io_err)?;
+            match &mut self.seen {
+                // The owner has committed. That says nothing about its session.
+                Some(s) if s.owner == owner => s.generation = gen,
+                seen => {
+                    *seen = Some(Seen {
+                        generation: gen,
+                        owner,
+                        watch: Watch::default(),
+                    })
                 }
-                _ => false,
-            };
+            }
         }
-        false
+        let lease = self.lease;
+        let free = |why| Ok(Look::Free(gen, why));
+        if head.successor.as_deref() == Some(lease.node()) {
+            return free(Free::Successor);
+        }
+        let seen = self.seen.as_mut().expect("set above");
+        let Some((node, session)) = &seen.owner else {
+            return free(Free::NoSession);
+        };
+        if (node.as_str(), *session) == (lease.node(), lease.session()) {
+            return free(Free::Ours);
+        }
+        let bucket = lease.bucket.as_ref();
+        let first = seen.watch.version().is_none();
+        let asked = Instant::now();
+        let found = read_session(bucket, self.root, node, *session).map_err(io_err)?;
+        let times = (asked, Instant::now());
+        match judge(
+            &mut seen.watch,
+            found,
+            times,
+            lease.is_plain(),
+            &lease.policy,
+        ) {
+            Verdict::Free(why) => free(why),
+            Verdict::Wait => {
+                if first {
+                    note(&format!(
+                        "volume {} is owned by '{node}': waiting for its session to end",
+                        self.vol
+                    ));
+                }
+                Ok(Look::Wait)
+            }
+            Verdict::Due => {
+                let watched = seen.watch.version().expect("seen for W").clone();
+                let by = (lease.node(), lease.session());
+                break_session(bucket, self.root, node, *session, &watched, by).map_err(io_err)?;
+                // Whatever came of it, the next look finds it.
+                Ok(Look::Again)
+            }
+        }
     }
 }
 
 /// Wait until `vol` is free, take it over and bound it by `lease`.
 /// Losing a takeover race to another node means waiting again, now for
-/// the winner. Heartbeats are read through the bucket of `lease`. Fails once
-/// another process has the node ID of `lease`.
+/// the winner. Session objects are read through the bucket of `lease`. Fails
+/// once the session of `lease` is over.
 pub fn acquire_volume(
     bucket: &Arc<dyn Bucket>,
     root: &str,
@@ -1228,227 +1433,131 @@ pub fn acquire_volume(
     lease: &NodeLease,
     note: impl FnMut(&str),
 ) -> Result<(Fs, Arc<ObjectVolume>, Free), FsError> {
-    acquire_volume_unless(bucket, root, vol, lease, note, || false)
+    acquire_volume_unless(bucket, root, vol, &Want::default(), lease, note, || false)
         .map(|r| r.expect("never cancelled"))
 }
 
-/// [`acquire_volume`], giving up (`Ok(None)`) while waiting once
-/// `cancel` says so (the volume was assigned elsewhere meanwhile).
+/// [`acquire_volume`] for a volume as `want` says, giving up (`Ok(None)`) while
+/// waiting once `cancel` says so (the volume was assigned elsewhere meanwhile).
 ///
-/// Once our takeover manifest is committed, `cancel` is not asked any more,
-/// even if the volume has to wait before it is served: giving up then would
-/// leave a volume whose owner is alive and does not serve it.
+/// Once a takeover manifest of ours may be stored, `cancel` is not asked any
+/// more: giving up then would leave a volume whose owner is alive and does not
+/// serve it.
 pub fn acquire_volume_unless(
     bucket: &Arc<dyn Bucket>,
     root: &str,
     vol: &str,
+    want: &Want,
     lease: &NodeLease,
     mut note: impl FnMut(&str),
     mut cancel: impl FnMut() -> bool,
 ) -> Result<Option<(Fs, Arc<ObjectVolume>, Free)>, FsError> {
-    let beats = Arc::clone(&lease.bucket);
-    let policy = lease.policy().clone();
-    let me = (lease.node(), lease.session());
-    let mut waiter = Waiter::new(bucket, beats.as_ref(), root, vol, me, &policy)?;
+    let mut waiter = Waiter::new(bucket, root, vol, want, lease)?;
+    // The generation after which our manifest may be, or may still arrive.
+    let mut sent: Option<u64> = None;
     loop {
         if lease.is_replaced() {
-            return Err(io_err(lease.in_use()));
+            return Err(io_err(lease.is_over()));
         }
-        let mut stop = || lease.is_replaced() || cancel();
-        let Some(found) = waiter.wait(&mut note, &mut stop)? else {
-            if lease.is_replaced() {
-                continue;
-            }
+        if lease.is_stopped() {
+            // Nobody would serve it.
+            return if cancel() {
+                Ok(None)
+            } else {
+                Err(io_err(lease.has_stopped()))
+            };
+        }
+        match waiter.look(&mut note) {
+            Ok(Look::Again) => continue,
+            Ok(Look::Wait) => {}
+            Err(e) => waiter.trouble(e, &mut note)?,
+            Ok(Look::Free(gen, why)) => match waiter.can_open(gen) {
+                // The head has moved on.
+                Ok(false) => continue,
+                Err(e) => waiter.trouble(e, &mut note)?,
+                Ok(true) => match waiter.take(gen) {
+                    Ok((fs, sink)) if !sink.is_fenced() => return Ok(Some((fs, sink, why))),
+                    // Our session has ended meanwhile.
+                    Ok(_) => continue,
+                    Err(FsError::Fenced) => {
+                        let taken = gen + 1;
+                        note(&format!(
+                            "volume {vol}: another node took generation {taken} first"
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        waiter.trouble(e, &mut note)?;
+                        sent = Some(gen);
+                    }
+                },
+            },
+        }
+        // Once another manifest has its place, ours cannot arrive any more.
+        let passed = |g| waiter.seen.as_ref().is_some_and(|s| s.generation > g);
+        if sent.is_none_or(passed) && cancel() {
             return Ok(None);
-        };
-        // Announce the takeover before committing it (see `acquiring`).
-        if let Err(e) = lease.set_acquiring(vol, true) {
-            // Nothing happened yet: look again.
-            let _ = lease.set_acquiring(vol, false);
-            waiter.trouble(io_err(e), &mut note)?;
-            if cancel() {
-                return Ok(None);
-            }
-            waiter.pause();
-            continue;
         }
-        let opened = open_volume_as(
-            Arc::clone(bucket),
-            root,
-            vol,
-            lease.node(),
-            lease.session(),
-            Some(found.head.generation),
-        );
-        let taken = Instant::now();
-        if let Ok((_, sink)) = &opened {
-            if !lease.look_again(&waiter, &found) {
-                // An owner that checked the log before our manifest serves
-                // for less than `T` after it.
-                note(&format!(
-                    "volume {vol}: '{}' was heard of during the takeover; \
-                     serving in {:?}, when it has surely stopped",
-                    found.head.owner,
-                    policy.takeover_wait()
-                ));
-                std::thread::sleep(policy.takeover_wait().saturating_sub(taken.elapsed()));
-            }
-            lease.add_volume(sink);
-        }
-        let _ = lease.set_acquiring(vol, false);
-        match opened {
-            Ok((_, sink)) if sink.is_fenced() => note(&format!(
-                "volume {vol}: another node took it over from us at once"
-            )),
-            Ok((fs, sink)) => return Ok(Some((fs, sink, found.why))),
-            Err(FsError::Fenced) => note(&format!(
-                "volume {vol}: another node took generation {} first",
-                found.head.generation + 1
-            )),
-            Err(e) => return Err(e),
-        }
+        waiter.pause();
     }
 }
 
+/// Take `vol` over now, for an operator who knows that its owner is gone: break
+/// the owner's session without watching it. An owner that runs after all loses
+/// all its volumes with its next beat, and may answer reads until then, for
+/// less than `T`.
+pub fn force_volume(
+    bucket: &Arc<dyn Bucket>,
+    root: &str,
+    vol: &str,
+    lease: &NodeLease,
+) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
+    let want = Want::default();
+    let mut waiter = Waiter::new(bucket, root, vol, &want, lease)?;
+    // A running owner can beat or commit between two of our steps.
+    for _ in 0..FORCE_TRIES {
+        let head = waiter.head()?;
+        let owner = waiter.owner_of(&head).map_err(io_err)?;
+        let ours = (lease.node().to_string(), lease.session());
+        if let Some((node, session)) = owner.filter(|o| *o != ours) {
+            let bucket = lease.bucket.as_ref();
+            let found = read_session(bucket, root, &node, session).map_err(io_err)?;
+            if let Some((object, version)) = found {
+                let ended = object.is_some_and(|o| o.state.is_final());
+                let by = (ours.0.as_str(), ours.1);
+                if !ended {
+                    let done = break_session(bucket, root, &node, session, &version, by);
+                    let changed = done.map_err(io_err)? == Break::Changed;
+                    if lease.is_plain() {
+                        // Look once more, when a beat that was under way is
+                        // there.
+                        std::thread::sleep(lease.policy.stale_after / 2);
+                    }
+                    if changed || lease.is_plain() {
+                        continue;
+                    }
+                }
+            }
+        }
+        if waiter.can_open(head.generation)? {
+            match waiter.take(head.generation) {
+                Err(FsError::Fenced) => {}
+                taken => return taken,
+            }
+        }
+    }
+    Err(FsError::Fenced)
+}
+
+/// How often [`force_volume`] tries.
+const FORCE_TRIES: usize = 10;
+
 #[cfg(test)]
-#[path = "../tests/ownership_common/mod.rs"]
-mod ownership_common;
+mod model;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Each half of the protection alone leaves orders in which both owners
-    /// serve. That both together leave none is shown in tests/ownership.rs.
-    #[test]
-    fn half_of_the_protection_is_not_enough() {
-        type Setup = fn(&NodeLease);
-        let cases: [(&str, Setup); 3] = [
-            ("only the taker looks again", |l| {
-                l.check_first.store(true, Ordering::SeqCst)
-            }),
-            ("only the owner beats first", |l| {
-                l.look_once.store(true, Ordering::SeqCst)
-            }),
-            ("neither", |l| {
-                l.check_first.store(true, Ordering::SeqCst);
-                l.look_once.store(true, Ordering::SeqCst);
-            }),
-        ];
-        std::thread::scope(|s| {
-            for (what, setup) in cases {
-                s.spawn(move || {
-                    let store: Arc<dyn Bucket> = Arc::new(crate::MemObjectStore::new());
-                    let seen = ownership_common::overlaps(&store, "r", "q", &setup);
-                    println!("{what}: {} of 35\n{}", seen.len(), seen.join("\n"));
-                    assert!(!seen.is_empty(), "{what}: no order shows it");
-                });
-            }
-        });
-    }
-
-    #[test]
-    fn not_held_needs_two_beats_of_one_process() {
-        let policy = LivenessPolicy::default();
-        let hb = |session, seq, volumes: Option<&[&str]>| Heartbeat {
-            node: "p".into(),
-            session,
-            seq,
-            stopped: false,
-            volumes: volumes.map(|v| v.iter().map(|x| x.to_string()).collect()),
-            guarded: false,
-        };
-        let none: Option<&[&str]> = Some(&[]);
-        let ours: Option<&[&str]> = Some(&["w", "v"]);
-        let judge = |beats: &[Heartbeat]| {
-            let mut w = watch(1);
-            let mut last = None;
-            for b in beats {
-                assert_eq!(last, None);
-                last = w.judge(Some(&b.encode()), Instant::now(), "v", &policy);
-            }
-            last
-        };
-        let not_held = Some(Free::NotHeld);
-        assert_eq!(judge(&[hb(1, 5, none), hb(1, 6, none)]), not_held);
-        assert_eq!(judge(&[hb(1, 5, none), hb(1, 9, Some(&["w"]))]), not_held);
-        // The same one twice, an older one, another process.
-        assert_eq!(judge(&[hb(1, 5, none), hb(1, 5, none)]), None);
-        assert_eq!(judge(&[hb(1, 5, none), hb(1, 4, none)]), None);
-        assert_eq!(judge(&[hb(1, 5, none), hb(2, 6, none)]), None);
-        // One that lists the volume in between, or has no list.
-        let between = |v| judge(&[hb(1, 5, none), hb(1, 6, v), hb(1, 7, none)]);
-        assert_eq!(between(ours), None);
-        assert_eq!(between(None), None);
-        assert_eq!(judge(&[hb(1, 5, None), hb(1, 6, None)]), None);
-        let mut stopped = hb(1, 5, ours);
-        stopped.stopped = true;
-        assert_eq!(judge(&[stopped.clone()]), Some(Free::Stopped));
-        // Another process stopped, or runs, which may or may not know that
-        // this one has ended.
-        stopped.session = 2;
-        assert_eq!(judge(&[stopped.clone()]), None);
-        stopped.guarded = true;
-        assert_eq!(judge(&[stopped]), Some(Free::Replaced));
-        let mut guarded = hb(2, 1, none);
-        assert_eq!(judge(&[guarded.clone()]), None);
-        guarded.guarded = true;
-        assert_eq!(judge(&[guarded]), Some(Free::Replaced));
-    }
-
-    fn watch(session: u64) -> Watch {
-        Watch {
-            owner: "p".into(),
-            session,
-            epoch: 1,
-            seen: Instant::now(),
-            beat: None,
-            without: None,
-            not_named: None,
-            earlier: None,
-            told: false,
-        }
-    }
-
-    /// Without a word from the session for `W`, one look that finds it
-    /// starts the wait again.
-    #[test]
-    fn a_session_that_is_not_named_has_ended_after_a_while() {
-        let policy = LivenessPolicy {
-            interval: Duration::ZERO,
-            stale_after: Duration::from_secs(1000),
-            margin: Duration::ZERO,
-        };
-        let hb = |session, seq| {
-            let h = Heartbeat {
-                node: "p".into(),
-                session,
-                seq,
-                stopped: false,
-                volumes: Some(vec!["v".into()]),
-                guarded: false,
-            };
-            Some(h.encode())
-        };
-        let start = Instant::now();
-        let judge = |w: &mut Watch, raw: Option<Vec<u8>>, secs| {
-            let asked = start + Duration::from_secs(secs);
-            w.judge(raw.as_deref(), asked, "v", &policy)
-        };
-        let mut w = watch(1);
-        assert_eq!(judge(&mut w, hb(2, 1), 0), None);
-        assert_eq!(judge(&mut w, None, 500), None);
-        assert_eq!(judge(&mut w, hb(3, 2), 1100), Some(Free::Replaced));
-        let mut w = watch(1);
-        assert_eq!(judge(&mut w, None, 0), None);
-        assert_eq!(judge(&mut w, None, 1100), Some(Free::NoHeartbeat));
-        let mut w = watch(1);
-        assert_eq!(judge(&mut w, hb(2, 1), 0), None);
-        assert_eq!(judge(&mut w, hb(1, 7), 500), None);
-        assert_eq!(w.not_named, None);
-        // A tool never serves.
-        assert_eq!(judge(&mut watch(0), None, 0), Some(Free::NoHeartbeat));
-    }
 
     #[test]
     #[cfg(feature = "s3")]
@@ -1490,7 +1599,7 @@ mod tests {
                                 let text = String::from_utf8_lossy(&raw).into_owned();
                                 got.lock()
                                     .unwrap()
-                                    .push(text[text.find(HB_MAGIC).unwrap()..].to_string());
+                                    .push(text[text.find(SESSION_MAGIC).unwrap()..].to_string());
                                 raw.clear();
                                 let _ = conn.write_all(answer.as_bytes());
                             }
@@ -1520,42 +1629,158 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_roundtrip() {
-        for stopped in [false, true] {
-            let h = Heartbeat {
-                node: "node-1".into(),
-                session: 0xdead_beef_0123,
-                seq: 42,
-                stopped,
-                volumes: None,
-                guarded: false,
-            };
-            assert_eq!(Heartbeat::decode(&h.encode()).unwrap(), h);
-            for vols in [vec![], vec!["v1".to_string(), "v2".to_string()]] {
-                for guarded in [false, true] {
-                    let h = Heartbeat {
-                        volumes: Some(vols.clone()),
-                        guarded,
-                        ..h.clone()
+    fn session_object_roundtrip() {
+        for state in [
+            SessionState::Live,
+            SessionState::Stopped,
+            SessionState::Broken,
+        ] {
+            for volumes in [vec![], vec!["v1".to_string(), "v2".to_string()]] {
+                for by in [None, Some(("n2".to_string(), 7))] {
+                    let o = SessionObject {
+                        node: "node-1".into(),
+                        session: 0xdead_beef_0123,
+                        seq: 42,
+                        state,
+                        volumes: volumes.clone(),
+                        by,
                     };
-                    assert_eq!(Heartbeat::decode(&h.encode()).unwrap(), h);
+                    assert_eq!(SessionObject::decode(&o.encode()).unwrap(), o);
                 }
             }
         }
-        let h = Heartbeat::decode(b"cowhb1 n 000000000000000a 2 live vols=v guarded\n").unwrap();
-        assert!(h.guarded && h.session == 10);
-        // A later version may say more.
-        let h = Heartbeat::decode(b"cowhb1 n 1 2 live vols=v guarded load=3 x=\n").unwrap();
-        assert!(h.guarded && h.may_hold("v") && !h.may_hold("w"));
-        let h = Heartbeat::decode(b"cowhb1 n 1 2 stopped load=3\n").unwrap();
-        assert!(h.stopped && h.may_hold("any"));
-        assert!(Heartbeat::decode(b"cowhb1 n 1 2 live vols=v vols=w").is_err());
-        assert!(Heartbeat::decode(b"cowhb1 n 1 2 live guarded vols=v").is_err());
-        assert!(Heartbeat::decode(b"cowhb1 n 1 2 live vols=v guard").is_err());
-        assert!(Heartbeat::decode(b"cowhb1 n 1 2 live vols=v guarded x").is_err());
-        assert!(Heartbeat::decode(b"cowhb1 n 1 2 live v1").is_err());
-        assert!(Heartbeat::decode(b"cowhb1 n 1 2").is_err());
-        assert!(Heartbeat::decode(b"cowhb1 n zz 2 live").is_err());
-        assert!(Heartbeat::decode(b"cowpin1 n 1 2 live").is_err());
+        // A later version may say more, or less.
+        let o = SessionObject::decode(b"cowses1 n a 2 live load=3 x vols=v y=\n").unwrap();
+        assert_eq!((o.session, o.volumes), (10, vec!["v".to_string()]));
+        assert!(SessionObject::decode(b"cowses1 n a 2 stopped").is_ok());
+        // Nobody may take these for a session that has ended.
+        for bad in [
+            "cowses1 n a 2 paused vols=",
+            "cowses2 n a 2 broken vols=",
+            "cowhb1 n a 2 stopped vols=",
+            "cowses1 n zz 2 broken vols=",
+            "cowses1 n a x broken vols=",
+            "cowses1 n a 2",
+            "cowses1 n a 2 broken by=n2",
+            "",
+        ] {
+            assert!(SessionObject::decode(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn claim_roundtrip() {
+        let c = Claim {
+            node: "n".into(),
+            session: 0xab,
+        };
+        assert_eq!(c.encode(), b"conode1 n 00000000000000ab\n");
+        assert_eq!(Claim::decode(&c.encode()).unwrap(), c);
+        assert_eq!(Claim::decode(b"conode1 n ab x=1\n").unwrap(), c);
+        for bad in ["cowhb1 n ab 1 live", "conode1 n", "conode1 n x"] {
+            assert!(Claim::decode(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Where reads are always slow, each has the look of one after an outage.
+    /// A silent session is found all the same.
+    #[test]
+    fn slow_reads_find_a_silent_session() {
+        let policy = LivenessPolicy::default();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut w = Watch::default();
+        let one = || Version::Raw(vec![1]);
+        assert!(!w.saw(one(), start, start, policy.interval));
+        let mut rounds = 0;
+        while !w.is_due(&policy) {
+            rounds += 1;
+            assert!(rounds < 10);
+            assert!(!w.saw(one(), at(rounds * 60), at(rounds * 60), policy.interval));
+        }
+        // One excuse, then two intervals of 2 s for each read.
+        assert_eq!(rounds, 5);
+        let t = at(1000);
+        assert!(w.saw(Version::Raw(vec![2]), t, t, policy.interval));
+        assert!(!w.is_due(&policy));
+    }
+
+    /// A store without `If-Match`: `broken` can still be overwritten.
+    #[test]
+    fn broken_is_final_only_with_if_match() {
+        let policy = LivenessPolicy::default();
+        let start = Instant::now();
+        let look = |w: &mut Watch, state, plain, secs| {
+            let object = SessionObject {
+                node: "p".into(),
+                session: 1,
+                seq: 1,
+                state,
+                volumes: Vec::new(),
+                by: None,
+            };
+            let at = start + Duration::from_secs(secs);
+            let found = Some((Some(object), Version::Raw(vec![state as u8])));
+            judge(w, found, (at, at), plain, &policy)
+        };
+        let broken = SessionState::Broken;
+        let free = Verdict::Free(Free::Broken);
+        assert_eq!(look(&mut Watch::default(), broken, false, 0), free);
+        let mut w = Watch::default();
+        for secs in 0..15 {
+            assert_eq!(look(&mut w, broken, true, secs), Verdict::Wait);
+        }
+        assert_eq!(look(&mut w, broken, true, 15), free);
+        // The process beats again.
+        assert_eq!(look(&mut w, SessionState::Live, true, 16), Verdict::Wait);
+        assert_eq!(look(&mut w, broken, true, 17), Verdict::Wait);
+        let stopped = look(&mut w, SessionState::Stopped, true, 18);
+        assert_eq!(stopped, Verdict::Free(Free::Stopped));
+        // What does not decode has not ended.
+        let mut w = Watch::default();
+        let mut odd = |secs| {
+            let at = start + Duration::from_secs(secs);
+            let found = Some((None, Version::Raw(vec![9])));
+            judge(&mut w, found, (at, at), false, &policy)
+        };
+        assert!((0..15).all(|secs| odd(secs) == Verdict::Wait));
+        assert_eq!(odd(15), Verdict::Due);
+    }
+
+    /// A beat confirms as of its own start, whenever it is found.
+    #[test]
+    fn a_found_beat_confirms_as_of_its_start() {
+        let start = Stamp::now();
+        let at = |secs| start.plus(Duration::from_secs(secs));
+        let live = |seq| {
+            let object = SessionObject {
+                node: "p".into(),
+                session: 1,
+                seq,
+                state: SessionState::Live,
+                volumes: Vec::new(),
+                by: None,
+            };
+            Some((Some(object), Version::Raw(vec![seq as u8])))
+        };
+        let mut b = Beats::default();
+        for secs in 0..3 {
+            assert_eq!(b.begin(at(secs)), secs + 1);
+        }
+        assert_eq!(b.found(live(2)), Found::Beat(at(1)));
+        // Not once more, and the first can never have been stored after it.
+        assert_eq!(b.found(live(2)), Found::Same);
+        assert_eq!(b.found(live(3)), Found::Beat(at(2)));
+        b.begin(at(5));
+        assert_eq!(b.stored(Version::Raw(vec![4])), Some(at(5)));
+        assert!(b.unresolved.is_empty());
+        assert_eq!(b.found(None), Found::Over);
+        // An outage does not fill the memory.
+        for secs in 0..100 {
+            b.begin(at(secs));
+        }
+        assert_eq!(b.unresolved.len(), MAX_UNRESOLVED);
+        assert_eq!(b.found(live(50)), Found::Forgotten);
+        assert_eq!(b.found(live(50)), Found::Same);
     }
 }
