@@ -7,12 +7,13 @@
 //!   needed and later ones do not. The segment table
 //!   ([`crate::segtable`]) records them with the first generation `d` that
 //!   does not need them, and the time: a segment without live blocks is
-//!   dead, and a replaced page of the table or the old object of a segment
-//!   that moved is retired. Block numbers and names are never reused, so
-//!   what is dead or retired stays that way, and only readers of
-//!   generations before `d` may still need it. See "Deleting" below.
-//! - **Orphans**: segments, compacted copies and table pages uploaded but
-//!   never committed (a crash between upload and manifest, or a replaced
+//!   dead, and so is a pack once all its segments are. A replaced page of the
+//!   table or the old object of a segment that moved is retired. Block
+//!   numbers and names are never reused, so what is dead or retired stays
+//!   that way, and only readers of generations before `d` may still need it.
+//!   See "Deleting" below.
+//! - **Orphans**: segments, packs, compacted copies and table pages uploaded
+//!   but never committed (a crash between upload and manifest, or a replaced
 //!   owner still uploading). See below.
 //! - **Old manifests**: generations more than [`GcPolicy::keep_manifests`]
 //!   behind the head and older than [`GcPolicy::manifest_min_age`] are
@@ -43,6 +44,10 @@
 //! reply does not name as deleted is asked for again in a later pass. A store
 //! that refuses batches gets single deletes (`delete_all`).
 //!
+//! A dead segment in a pack has no object of its own: its record goes, and the
+//! pack stays while another segment in it is live. So up to 1 MiB can wait for
+//! one live block, until packs are compacted too (item 5.5 of the plan).
+//!
 //! The next commit after that takes what is deleted out of the table. An idle
 //! volume does not commit for that alone unless much came together; if no
 //! commit comes, the next owner deletes once more, which does no harm.
@@ -62,12 +67,14 @@
 //! epochs that may have left something (`old_epochs`), each with its last
 //! committed segment boundary and the generation from which on its copies
 //! are not accounted for, so that a search lists only that part. For table
-//! pages it is what comes after the last committed generation.
+//! pages and packs it is what comes after the last committed generation: both
+//! are named after the generation that they are made for, and no other commit
+//! takes them.
 //!
-//! What is found is compared with the table of the head. Segments and pages
-//! are deleted at once. A copy is retired instead: it may have been committed
-//! and replaced since, and then a pinned reader can still need it. Retired
-//! twice is harmless.
+//! What is found is compared with the table of the head. Segments, packs and
+//! pages are deleted at once. A copy is retired instead: it may have been
+//! committed and replaced since, and then a pinned reader can still need it.
+//! Retired twice is harmless.
 //!
 //! Each epoch is searched twice, counted from its end: once after
 //! [`GcPolicy::min_delay`], and once after [`GcPolicy::settle_delay`] for
@@ -93,7 +100,7 @@
 //! after its last change, with the records of what is deleted still in its
 //! table.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -102,7 +109,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::keys::VolumeKeys;
 use crate::manifest::{Manifest, ManifestLog};
 use crate::segment::{at_once, is_missing_page, SegmentDevice};
-use crate::segtable::{Entry, Named, PageSource, TableError, PAGE_ENTRIES};
+use crate::segtable::{
+    Entry, Location, Named, ObjectName, PackEntry, PageSource, TableError, PAGE_ENTRIES,
+};
 use crate::Bucket;
 use churnfs_core::health::is_outage;
 
@@ -220,13 +229,14 @@ pub(crate) const DELETE_ROUND: usize = DELETE_KEYS * DELETE_REQUESTS;
 /// Records of deleted objects for which an idle volume commits.
 pub(crate) const MANY_RECORDS: u64 = 8 * DELETE_ROUND as u64;
 
-/// Dead segments that one commit takes out of the table. Each is looked up
-/// before, so the pages count too.
+/// Dead segments that one commit takes out of the table, and as many packs.
+/// Each is looked up before, so the pages count too.
 pub(crate) const DROP_SEGMENTS: usize = 65_536;
 const DROP_RUNS: usize = 1024;
 const DROP_PAGES: usize = 256;
 
-/// The first of the segments in `done`, as many as one commit may drop.
+/// The first of the segments or packs in `done`, as many as one commit may
+/// drop.
 pub(crate) fn to_drop(done: &BTreeSet<u64>) -> Vec<u64> {
     let mut drop: Vec<u64> = Vec::new();
     let (mut runs, mut pages) = (0, 0);
@@ -319,6 +329,9 @@ impl GcPolicy {
 /// Segments of `m` from number `from` on that are worth compacting, sparsest
 /// first, and the number to go on with if there are more to look at. Reads
 /// only pages of the table that have sparse segments.
+///
+/// Segments in packs are left out until packs can be rewritten (item 5.5 of
+/// `docs/plan-items.md`).
 pub fn compaction_candidates(
     m: &Manifest,
     src: &dyn PageSource,
@@ -333,6 +346,7 @@ pub fn compaction_candidates(
     let more = (found.len() == PER_PASS).then(|| found[PER_PASS - 1].0 + 1);
     let live = |e: &Entry| e.live.count() as u32;
     let mut c: Vec<Candidate> = (found.into_iter())
+        .filter(|(_, e)| !matches!(e.at, Location::Pack { .. }))
         .filter(|(_, e)| policy.gains(live(e), e.held as u32))
         .map(|(segno, entry)| Candidate { segno, entry })
         .collect();
@@ -375,27 +389,87 @@ pub fn trim_bound(
 /// The objects in the bucket against a manifest (fsck, tests).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SegmentAudit {
-    /// Segments and compacted copies in the bucket.
+    /// Segments, packs and compacted copies in the bucket.
     pub objects: usize,
+    /// The packs among them.
+    pub packs: usize,
     /// Pages of the segment table in the bucket.
     pub pages: usize,
     /// Segments that are not dead.
     pub live: usize,
     /// Those of them whose object is missing: data loss.
     pub missing: Vec<u64>,
-    /// Objects waiting for GC: dead segments, and retired or replaced
-    /// objects.
+    /// Packs of which the table says something else than what its segments
+    /// say. With a count that is too low, live data may be deleted.
+    pub wrong_packs: Vec<String>,
+    /// Objects waiting for GC: dead segments and packs, and retired or
+    /// replaced objects.
     pub pending: usize,
     /// Objects the manifest does not account for: orphans, or what the
     /// owner uploaded after this manifest.
     pub unreferenced: Vec<String>,
 }
 
-/// Every segment, compacted copy and table page of the volume.
+/// A segment that is not dead, in a pack.
+struct Packed {
+    segno: u64,
+    name: ObjectName,
+    offset: u64,
+    len: u32,
+}
+
+/// Compare the packs of a table with the segments that it says are in them.
+fn check_packs(
+    packs: &BTreeMap<u64, PackEntry>,
+    mut packed: BTreeMap<u64, Vec<Packed>>,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let mut names = BTreeMap::new();
+    for (no, p) in packs {
+        let segments = packed.entry(*no).or_default();
+        let bytes: u64 = segments.iter().map(|s| s.len as u64).sum();
+        let found = (segments.len() as u64, bytes);
+        if found != (p.segments as u64, p.live_bytes) {
+            wrong.push(format!(
+                "pack {no} has {} segments with {} bytes, but the table says {} with {}",
+                found.0, found.1, p.segments, p.live_bytes
+            ));
+        }
+        if p.dead.is_some() && !segments.is_empty() {
+            wrong.push(format!("pack {no} is dead, but has live segments"));
+        }
+        // Deleted with one, the object would be missing for the other.
+        if let Some(other) = names.insert(p.name, no) {
+            wrong.push(format!("packs {other} and {no} are the same object"));
+        }
+        segments.sort_by_key(|s| (s.offset, s.segno));
+        let mut end = 0;
+        for s in segments {
+            let segno = s.segno;
+            if s.name != p.name {
+                wrong.push(format!("segment {segno} has another name for pack {no}"));
+            }
+            if s.offset < end || s.offset + s.len as u64 > p.len {
+                wrong.push(format!(
+                    "segment {segno} overlaps another one in pack {no}, or its end"
+                ));
+            }
+            end = end.max(s.offset + s.len as u64);
+        }
+    }
+    for (no, segments) in packed.iter().filter(|(no, _)| !packs.contains_key(no)) {
+        let segno = segments[0].segno;
+        wrong.push(format!("segment {segno} is in pack {no}, which is unknown"));
+    }
+    wrong
+}
+
+/// Every segment, pack, compacted copy and table page of the volume.
 fn list_objects(bucket: &dyn Bucket, keys: &VolumeKeys) -> io::Result<Vec<String>> {
     let mut all = bucket.list_after(&keys.seg_root(), None)?;
     all.extend(bucket.list_after(&keys.copy_root(), None)?);
     all.extend(bucket.list_after(&keys.page_root(), None)?);
+    all.extend(bucket.list_after(&keys.pack_root(), None)?);
     Ok(all)
 }
 
@@ -404,9 +478,9 @@ fn list_objects(bucket: &dyn Bucket, keys: &VolumeKeys) -> io::Result<Vec<String
 /// so only on demand (fsck). The volume may be in use.
 ///
 /// Deletes a key only if
-/// - it is a segment, a copy or a table page of an epoch below the newest
-///   manifest's: no commit of that epoch can follow, and later commits name
-///   an object of an older epoch only if the one before did,
+/// - it is a segment, a pack, a copy or a table page of an epoch below the
+///   newest manifest's: no commit of that epoch can follow, and later commits
+///   name an object of an older epoch only if the one before did,
 /// - no retained manifest names it, so no reader can need it,
 /// - it was there `delay` ago already.
 ///
@@ -445,10 +519,10 @@ pub fn delete_orphans(
         let newest = *newest.get_or_insert((gen, m.epoch));
         if newest.0 == gen {
             found.retain(|k| {
-                let page = || keys.parse_page(k).map(|p| p.epoch as u64);
+                let named = || keys.parse_page(k).or_else(|| keys.parse_pack(k));
                 (keys.parse_segment(k).map(|(e, _)| e))
                     .or_else(|| keys.parse_copy(k).map(|c| c.epoch))
-                    .or_else(page)
+                    .or_else(|| named().map(|p| p.epoch as u64))
                     .is_some_and(|e| e < newest.1)
             });
         }
@@ -482,7 +556,7 @@ fn named_key(keys: &VolumeKeys, named: &Named) -> String {
         Named::Live { segno, at } | Named::Dead { segno, at } | Named::Replaced { segno, at } => {
             keys.location(*segno, at)
         }
-        Named::Pack(name) => keys.pack(name),
+        Named::Pack { entry, .. } => keys.pack(&entry.name),
         Named::Retired(what) => keys.object(what),
         Named::Page(r) => keys.page(&r.name),
     }
@@ -497,31 +571,62 @@ pub fn audit_segments(
 ) -> io::Result<SegmentAudit> {
     let mut left: HashSet<String> = list_objects(bucket.as_ref(), keys)?.into_iter().collect();
     let pages = left.iter().filter(|k| keys.parse_page(k).is_some()).count();
+    let packs = left.iter().filter(|k| keys.parse_pack(k).is_some()).count();
     let mut audit = SegmentAudit {
         objects: left.len() - pages,
+        packs,
         pages,
         ..Default::default()
     };
     let dev = SegmentDevice::read_only(Arc::clone(bucket), keys.clone(), m)?;
     let mut waiting = HashSet::new();
+    // Several segments have the same pack.
+    let mut live_packs = HashSet::new();
+    let (mut packs, mut packed) = (BTreeMap::new(), BTreeMap::<u64, Vec<Packed>>::new());
     m.table.objects(&dev, &mut |named| {
         let key = named_key(keys, &named);
+        // A segment counts until the change that moves it is merged.
+        if let Named::Live { segno, at } | Named::Replaced { segno, at } = named {
+            if let Location::Pack {
+                no,
+                name,
+                offset,
+                len,
+            } = at
+            {
+                packed.entry(no).or_default().push(Packed {
+                    segno,
+                    name,
+                    offset,
+                    len,
+                });
+            }
+        }
         match named {
-            Named::Live { segno, .. } => {
+            Named::Live { segno, at } => {
                 audit.live += 1;
-                if !left.remove(&key) {
+                if left.remove(&key) {
+                    if matches!(at, Location::Pack { .. }) {
+                        live_packs.insert(key);
+                    }
+                } else if !live_packs.contains(&key) {
                     audit.missing.push(segno);
                 }
             }
             Named::Page(_) => {
                 left.remove(&key);
             }
-            Named::Dead { .. } | Named::Replaced { .. } | Named::Pack(_) | Named::Retired(_) => {
+            Named::Dead { .. } | Named::Replaced { .. } | Named::Retired(_) => {
                 waiting.insert(key);
+            }
+            Named::Pack { no, entry } => {
+                waiting.insert(key);
+                packs.insert(no, entry);
             }
         }
         true
     })?;
+    audit.wrong_packs = check_packs(&packs, packed);
     audit.missing.sort_unstable();
     audit.pending = waiting.iter().filter(|k| left.remove(*k)).count();
     audit.unreferenced = left.into_iter().collect();
@@ -533,7 +638,7 @@ pub fn audit_segments(
 mod tests {
     use super::*;
     use crate::segtable::testing::{at_epoch, merge, table, NoPages};
-    use crate::segtable::{Change, Location, Object, ObjectName};
+    use crate::segtable::{Change, Live, Location, Object, ObjectName, TableRoot};
     use crate::{BucketOp, Fault, FaultBucket, MemObjectStore};
 
     fn keys() -> VolumeKeys {
@@ -546,6 +651,85 @@ mod tests {
 
     /// What a store that refuses a batch does not get a second time, and what
     /// it gets instead.
+    /// What `check_packs` says about a pack of 100 bytes with segments 7 and
+    /// 9, after `spoil`.
+    fn checked(
+        spoil: impl FnOnce(&mut BTreeMap<u64, PackEntry>, &mut BTreeMap<u64, Vec<Packed>>),
+    ) -> String {
+        let name = |n| ObjectName {
+            epoch: 1,
+            gen: 2,
+            n,
+        };
+        let entry = |n, segments, live_bytes| PackEntry {
+            name: name(n),
+            len: 100,
+            segments,
+            live_bytes,
+            dead: None,
+        };
+        let part = |segno, n, offset| Packed {
+            segno,
+            name: name(n),
+            offset,
+            len: 30,
+        };
+        let mut packs = BTreeMap::from([(0, entry(0, 2, 60)), (1, entry(1, 1, 30))]);
+        let mut packed = BTreeMap::from([
+            (0, vec![part(9, 0, 70), part(7, 0, 0)]),
+            (1, vec![part(8, 1, 0)]),
+        ]);
+        spoil(&mut packs, &mut packed);
+        check_packs(&packs, packed).join("; ")
+    }
+
+    #[test]
+    fn packs_are_checked_against_their_segments() {
+        let edit = |f: fn(&mut PackEntry, &mut Vec<Packed>)| {
+            checked(|packs, packed| f(packs.get_mut(&0).unwrap(), packed.get_mut(&0).unwrap()))
+        };
+        assert_eq!(edit(|_, _| ()), "");
+        let dead = Some(crate::segtable::Dead { gen: 3, secs: 0 });
+        assert_eq!(
+            checked(|packs, packed| {
+                let p = packs.get_mut(&0).unwrap();
+                (p.segments, p.live_bytes, p.dead) = (0, 0, dead);
+                packed.remove(&0);
+            }),
+            ""
+        );
+        for (found, want) in [
+            (edit(|p, _| p.segments = 1), "pack 0 has 2 segments with 60"),
+            (edit(|p, _| p.segments = 3), "pack 0 has 2 segments with 60"),
+            (edit(|p, _| p.live_bytes = 61), "the table says 2 with 61"),
+            (edit(|_, s| drop(s.pop())), "pack 0 has 1 segments with 30"),
+            (
+                checked(|packs, _| packs.get_mut(&0).unwrap().dead = dead),
+                "pack 0 is dead, but has live",
+            ),
+            (
+                edit(|_, s| s[0].name.n = 5),
+                "segment 9 has another name for pack 0",
+            ),
+            (edit(|_, s| s[0].offset = 29), "segment 9 overlaps"),
+            (edit(|_, s| s[0].offset = 0), "segment 9 overlaps"),
+            (edit(|_, s| s[0].offset = 71), "segment 9 overlaps"),
+            (
+                checked(|packs, _| packs.retain(|no, _| *no != 0)),
+                "segment 9 is in pack 0, which is unknown",
+            ),
+            (
+                checked(|packs, packed| {
+                    packs.get_mut(&1).unwrap().name.n = 0;
+                    packed.get_mut(&1).unwrap()[0].name.n = 0;
+                }),
+                "packs 0 and 1 are the same object",
+            ),
+        ] {
+            assert!(found.contains(want), "{found:?} without {want:?}");
+        }
+    }
+
     #[test]
     fn a_refused_batch_goes_as_single_deletes() {
         let mem = Arc::new(MemObjectStore::new());
@@ -673,9 +857,11 @@ mod tests {
         unreferenced.sort();
         let want = SegmentAudit {
             objects: named.len() + 8 - pages,
+            packs: 0,
             pages,
             live: 3,
             missing: vec![],
+            wrong_packs: vec![],
             // Segment 2, the old place of 3, and what is retired.
             pending: 4,
             unreferenced,
@@ -752,6 +938,68 @@ mod tests {
             ..policy
         };
         assert_eq!(compaction_candidates(&m, &dev, &off, 0).unwrap(), none);
+    }
+
+    /// More segments in packs than one search looks at do not hide the one
+    /// after them.
+    #[test]
+    fn a_search_goes_on_behind_packs() {
+        let packed = PER_PASS as u64 + 10;
+        let mut table = TableRoot::new(512, 0);
+        let len = crate::segment::segment_bytes(3) as u32;
+        for segno in 0..=packed {
+            let (no, offset) = (segno / 50, segno % 50 * len as u64);
+            let pack = name(1, 1, no as u32);
+            if offset == 0 && segno < packed {
+                let len = 50 * len as u64;
+                let pack = Change::Pack {
+                    no,
+                    name: pack,
+                    len,
+                };
+                table.record(pack).unwrap();
+            }
+            let at = Location::Pack {
+                no,
+                name: pack,
+                offset,
+                len,
+            };
+            let (at, held) = if segno < packed {
+                (at, 3)
+            } else {
+                (at_epoch(1), 400)
+            };
+            let (live, dead) = (Live::first(1), None);
+            let entry = Entry {
+                held,
+                live,
+                at,
+                dead,
+            };
+            table.record(Change::Add { segno, entry }).unwrap();
+        }
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let merged = merge(&table, &NoPages, 1, 1);
+        for (page, raw) in merged.pages {
+            store.put_create(&keys().page(&page), raw).unwrap();
+        }
+        let mut m = Manifest::genesis("v", "n", [1; 16], 1 << 20);
+        m.table = Arc::new(merged.root);
+        let dev = SegmentDevice::read_only(store, keys(), &m).unwrap();
+        // Also those of few blocks are worth it.
+        let eager = GcPolicy {
+            compact_live_percent: 60,
+            ..GcPolicy::eager()
+        };
+        assert!(eager.gains(1, 3));
+        for policy in [GcPolicy::default(), eager] {
+            let search = |from| compaction_candidates(&m, &dev, &policy, from).unwrap();
+            assert_eq!(search(0), (vec![], Some(PER_PASS as u64)));
+            let (found, more) = search(PER_PASS as u64);
+            assert_eq!(found.iter().map(|c| c.segno).collect::<Vec<_>>(), [packed]);
+            assert_eq!(more, None);
+        }
     }
 
     #[test]

@@ -42,7 +42,7 @@ use crate::segtable::{TableRoot, MAX_SEG_BLOCKS};
 use crate::Bucket;
 
 pub const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"cowmfst1");
-pub const MANIFEST_VERSION: u32 = 1;
+pub const MANIFEST_VERSION: u32 = 2;
 const HEADER_LEN: usize = 32;
 
 /// Unknown section with this bit: the manifest cannot be read.
@@ -1132,7 +1132,7 @@ mod tests {
     #[test]
     fn more_roots_change_nothing_for_others() {
         let genesis = Manifest::genesis("v", "n", [1; 16], 10);
-        for (m, len, sum) in [(genesis, 335, 0xfa72_0873), (full(), 520, 0xd2b5_5838)] {
+        for (m, len, sum) in [(genesis, 335, 0x0b5e_02df), (full(), 520, 0x10e9_acc1)] {
             let raw = m.encode();
             assert_eq!((raw.len(), checksum(&raw)), (len, sum));
         }
@@ -1479,8 +1479,11 @@ mod tests {
     fn an_old_manifest_is_refused() {
         let hex = NO_TABLE_YET.as_bytes().chunks(2);
         let digits = hex.map(|h| std::str::from_utf8(h).unwrap());
-        let raw: Vec<u8> = (digits.map(|h| u8::from_str_radix(h, 16).unwrap())).collect();
+        let mut raw: Vec<u8> = (digits.map(|h| u8::from_str_radix(h, 16).unwrap())).collect();
         let said = |raw: &[u8]| Manifest::decode(raw).unwrap_err().to_string();
+        assert!(said(&raw).contains("unsupported manifest version 1"));
+        // Nor do its sections pass under the present version.
+        raw[8..12].copy_from_slice(&MANIFEST_VERSION.to_le_bytes());
         assert!(said(&raw).contains(NO_TABLE));
         // Neither with a table beside it, nor without the old sections.
         let table = TableRoot::new(512, 0).encode();

@@ -368,6 +368,10 @@ and why nothing can need what they delete, are in the module text of
   blocks that its object holds are in use and at least 64 blocks are saved, up to 8
   segments in a round and one round at a time. If the blocks found in the trees are not
   exactly those that the segment table has as live, the segment is left alone.
+- A [pack](storage-layout.md#segments) is deleted by the same rule as a segment, once all
+  its segments are dead. Until then the whole object stays, and segments in packs are
+  not compacted before [item 5.5](plan-items.md#55-packed-segments-2-of-2-compaction-from-the-live-map-m).
+  So one block in use can keep a pack of up to 1 MiB.
 - If a commit frees a block that is free already, the table contradicts the volume,
   and it could not say any more what may be deleted. So no commit goes through from then
   on and nothing more is deleted. Reads go on.
@@ -378,8 +382,8 @@ and why nothing can need what they delete, are in the module text of
   that cannot be read protects everything, so that a damaged pin never costs data.
 - What a crashed owner uploaded without a commit is searched for twice, one
   and 30 minutes after its ownership ended, in the part of each older epoch
-  that its commits did not reach. Whoever owns the volume then does it. Segments and
-  pages of the table are deleted then; compacted copies are listed as replaced
+  that its commits did not reach. Whoever owns the volume then does it. Segments, packs
+  and pages of the table are deleted then; compacted copies are listed as replaced
   objects, since a reader may still need one. The
   manifest lists at most 64 older epochs; the rest is left to `churnfs-fsck`.
 - A volume without work sends no requests for housekeeping, however large it is. It
@@ -390,10 +394,11 @@ and why nothing can need what they delete, are in the module text of
 - With `CHURNFS_TRACE_DELETES=1` the server logs every object it deletes.
 
 `churnfs-fsck s3://...` compares the live blocks in the table with all trees, block by
-block, and counts the objects that the newest manifest and its table do not
-name, `--orphans` prints them (on a volume in use they may be new uploads), and
-`--delete-orphans` deletes those that an earlier owner left. It lists all
-objects twice, `--delay-secs` apart (default 60), and may run on a volume in use.
+block, and what the table says of each pack with its segments. It counts the objects
+that the newest manifest and its table do not name, `--orphans` prints them (on a volume
+in use they may be new uploads), and `--delete-orphans` deletes those that an earlier
+owner left. It lists all objects twice, `--delay-secs` apart (default 60), and may run on
+a volume in use.
 A check sets no pin. If the owner deletes what it still reads, it starts over with the
 newest generation, up to three times. If that was not enough, it says `NOT CHECKED`
 and exits with status 3, which says nothing about damage; status 1 means damage, or

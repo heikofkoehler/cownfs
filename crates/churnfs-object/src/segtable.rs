@@ -493,7 +493,10 @@ pub enum Named {
         segno: u64,
         at: Location,
     },
-    Pack(ObjectName),
+    Pack {
+        no: u64,
+        entry: PackEntry,
+    },
     /// An object of the retired list that is not deleted.
     Retired(Object),
     /// A page of the table itself.
@@ -1554,6 +1557,11 @@ impl TableRoot {
         self.next_pack
     }
 
+    /// How many packs are not dead, with those that wait to be added.
+    pub fn packs(&self) -> u64 {
+        self.pack_sums().entries + self.changes.packs.len() as u64
+    }
+
     /// What the pages say about all segments. Changes that wait are not in
     /// it.
     pub fn segment_sums(&self) -> Sums {
@@ -1864,6 +1872,25 @@ impl TableRoot {
         Ok(Some(e))
     }
 
+    /// The entry of a pack. Changes of the list change its counts only once
+    /// they are merged, but for the segments that came with a new pack.
+    pub fn get_pack(&self, src: &dyn PageSource, no: u64) -> Result<Option<PackEntry>> {
+        let c = &self.changes;
+        if let Some(p) = c.packs.get(&no) {
+            return Ok(Some(*p));
+        }
+        if c.pack_drops.overlap(no, no + 1).is_some() {
+            return Ok(None);
+        }
+        let Some(page) = self.leaf(src, Kind::Packs, no)? else {
+            return Ok(None);
+        };
+        let Body::Packs(entries) = &page.body else {
+            return corrupt("a page of another kind");
+        };
+        Ok(entries.get(&((no % PAGE_ENTRIES) as u8)).copied())
+    }
+
     /// Where a segment is stored, with the changes that wait. Unlike
     /// [`Self::get`] it does not look at the blocks they free: one that
     /// contradicts the table must stop commits, not reads.
@@ -1976,7 +2003,7 @@ impl TableRoot {
                 }
                 for (no, p) in page.packs() {
                     if c.pack_drops.overlap(no, no + 1).is_none() {
-                        visit(Named::Pack(p.name));
+                        visit(Named::Pack { no, entry: *p });
                     }
                 }
                 for (_, r) in page.retired().filter(|r| r.0 >= self.retired_from) {
@@ -1987,8 +2014,8 @@ impl TableRoot {
         for (segno, at) in self.waiting_places() {
             visit(Named::Live { segno, at });
         }
-        for p in c.packs.values() {
-            visit(Named::Pack(p.name));
+        for (&no, p) in &c.packs {
+            visit(Named::Pack { no, entry: *p });
         }
         for (_, r) in self.tail_records().filter(|r| r.0 >= self.retired_from) {
             visit(Named::Retired(r.what));
@@ -2061,7 +2088,7 @@ impl TableRoot {
         from: u64,
         limit: usize,
         want: &dyn Fn(&Sums) -> bool,
-        take: &dyn Fn(&PackEntry) -> bool,
+        take: &dyn Fn(u64, &PackEntry) -> bool,
     ) -> Result<Vec<(u64, PackEntry)>> {
         let mut found = Vec::new();
         self.walk(src, Kind::Packs, from, want, &mut |page| {
@@ -2070,7 +2097,7 @@ impl TableRoot {
                     entries
                         .iter()
                         .map(|(&slot, p)| (page.first + slot as u64, *p))
-                        .filter(|(no, p)| *no >= from && take(p))
+                        .filter(|(no, p)| *no >= from && take(*no, p))
                         .filter(|(no, _)| !self.changes.touches_pack(*no)),
                 );
             }
@@ -2113,10 +2140,7 @@ impl TableRoot {
     /// How many dead segments are neither in `done` nor dropped by a change
     /// that waits. Reads no page.
     pub fn dead_but(&self, done: &BTreeSet<u64>) -> u64 {
-        let drops = &self.changes.drops;
-        let dropped: u64 = drops.0.iter().map(|(from, to)| to - from).sum();
-        let done = done.iter().filter(|&&s| drops.overlap(s, s + 1).is_none());
-        (self.segment_sums().dead).saturating_sub(dropped + done.count() as u64)
+        dead_but(&self.segment_sums(), &self.changes.drops, done)
     }
 
     /// Packs without segments, likewise.
@@ -2127,9 +2151,27 @@ impl TableRoot {
         before: u64,
         limit: usize,
     ) -> Result<Vec<(u64, PackEntry)>> {
-        self.find_packs(src, from, limit, &dead_before(before), &|p| {
-            p.dead.is_some_and(|d| d.gen < before)
+        self.next_dead_packs_but(src, from, before, limit, &BTreeSet::new())
+    }
+
+    /// [`Self::next_dead_packs`] without those in `done`, of which the
+    /// objects are deleted already.
+    pub fn next_dead_packs_but(
+        &self,
+        src: &dyn PageSource,
+        from: u64,
+        before: u64,
+        limit: usize,
+        done: &BTreeSet<u64>,
+    ) -> Result<Vec<(u64, PackEntry)>> {
+        self.find_packs(src, from, limit, &dead_before(before), &|no, p| {
+            p.dead.is_some_and(|d| d.gen < before) && !done.contains(&no)
         })
+    }
+
+    /// [`Self::dead_but`] for packs.
+    pub fn dead_packs_but(&self, done: &BTreeSet<u64>) -> u64 {
+        dead_but(&self.pack_sums(), &self.changes.pack_drops, done)
     }
 
     /// Segments with at most `at_most` live blocks that are worth
@@ -2155,7 +2197,7 @@ impl TableRoot {
         at_most: u16,
         limit: usize,
     ) -> Result<Vec<(u64, PackEntry)>> {
-        self.find_packs(src, from, limit, &sparse_to(at_most), &|p| {
+        self.find_packs(src, from, limit, &sparse_to(at_most), &|_, p| {
             p.sparse().is_some_and(|s| s <= at_most)
         })
     }
@@ -2546,6 +2588,12 @@ impl TableRoot {
 
 fn newer<T>(m: impl Into<String>) -> Result<T> {
     Err(TableError::Newer(m.into()))
+}
+
+fn dead_but(sums: &Sums, drops: &Ranges, done: &BTreeSet<u64>) -> u64 {
+    let dropped: u64 = drops.0.iter().map(|(from, to)| to - from).sum();
+    let done = (done.iter()).filter(|&&no| drops.overlap(no, no + 1).is_none());
+    (sums.dead).saturating_sub(dropped + done.count() as u64)
 }
 
 fn dead_before(before: u64) -> impl Fn(&Sums) -> bool {
@@ -3860,8 +3908,8 @@ mod tests {
                         Location::Copy(name) => replaced.push(Object::Copy { segno, name }),
                         Location::Pack { .. } => {}
                     },
-                    Named::Pack(name) => {
-                        assert!(self.packs.values().any(|p| p.0 == name));
+                    Named::Pack { no, entry } => {
+                        assert_eq!(self.packs[&no], (entry.name, entry.len));
                         packs += 1;
                     }
                 }
