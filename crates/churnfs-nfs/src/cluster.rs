@@ -451,9 +451,11 @@ impl ClusterAgent {
         let assigned = control.and_then(|c| c.volume_of(&self.cfg.node).map(str::to_string));
         // A takeover of another volume gives up when it sees this.
         *self.wanted.lock().unwrap() = assigned.clone();
-        let mut retry = self.retry.lock().unwrap();
-        retry.retain(|vol, _| Some(vol) == assigned.as_ref());
-        drop(retry);
+        let is_ours = |vol: &str| {
+            let node = control.and_then(|c| c.assignments.get(vol));
+            node == Some(&self.cfg.node)
+        };
+        self.retry.lock().unwrap().retain(|vol, _| is_ours(vol));
         let ended = self.collect_acquired();
         // Asked after that: a takeover that has ended is in here.
         let owned = self.owned_volume();
@@ -474,7 +476,7 @@ impl ClusterAgent {
                     return Ok(());
                 };
                 let mut retry = self.retry.lock().unwrap();
-                retry.retain(|_, r| r.uuid == j.uuid);
+                retry.retain(|vol, r| *vol != want || r.uuid == j.uuid);
                 if retry.get(&want).is_some_and(|r| Instant::now() < r.at) {
                     return Ok(());
                 }
@@ -855,6 +857,18 @@ mod tests {
         let at = agent.retry.lock().unwrap()["va"].at;
         agent.round().unwrap();
         assert_eq!(agent.retry.lock().unwrap()["va"].at, at);
+        // With several volumes (4.13) each has a pause of its own.
+        let other = Retry {
+            uuid: [9; 16],
+            at,
+            wait: MAX_RETRY_WAIT,
+            said: String::new(),
+        };
+        agent.retry.lock().unwrap().insert("vb".into(), other);
+        let mut both = agent.ctl.head().unwrap().unwrap();
+        both.assignments.insert("vb".into(), "n1".into());
+        agent.act(&agent.ns.table().unwrap(), Some(&both)).unwrap();
+        assert_eq!(agent.retry.lock().unwrap().len(), 2);
         // It is given to another node and back: that is a new start.
         agent.ctl.reassign("va", "n2").unwrap();
         let head = agent.ctl.head().unwrap();

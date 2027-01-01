@@ -266,7 +266,7 @@ From 3.23: the right to run a request (`drc::Claim`) can move to another thread,
 
 What later items build on:
 
-- 4.13: the lease covers any number of volumes already; `NodeLease::add_volume` sends no request. A test has 1,000 volumes on one lease. The agent still takes one.
+- 4.13: the lease covers any number of volumes already; `NodeLease::add_volume` sends no request. A test has 1,000 volumes on one lease. The agent still takes one, but already keeps the pause after a failed takeover per volume.
 - 4.14: a process whose session was broken still exits. It could begin a new session instead.
 - 4.16: the session still lists its volumes, and the controller reads each live session in every round.
 - 5.23: without `If-Match` a taker waits twice, and a beat that is under way for very long can bring a broken session back. Both go with etcd.
@@ -469,6 +469,8 @@ object/{manifest,volume,liveness}.rs. After 3.11. Stop serving the volume first,
 A volume costs nothing until someone uses it.
 
 nfs/{slot,cluster,ns_exec}.rs. After 4.13 and 4.14. The first request answers DELAY and the open runs in the background. Until 4.16 a node opens only volumes assigned to it.
+
+From 3.26: the check before a takeover opens the volume, and the takeover opens it again. Up to the first lookup that makes 10 requests for a small volume and 15 for one with 20,000 files (`requests_of_a_takeover`); the target is 9. So take over with what the check has read (manifest, table pages, tree nodes), if the generation is still the same.
 
 ### V2.3 Close when idle, and at the limit (M)
 

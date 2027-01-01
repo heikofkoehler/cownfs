@@ -1224,3 +1224,40 @@ fn a_clean_stop_is_written() {
         assert!(!lease.is_replaced());
     });
 }
+
+/// A volume whose owner stopped cleanly, up to the first lookup of a name.
+/// Item V2.2 of docs/plan-items.md wants at most 9 requests.
+#[test]
+fn requests_of_a_takeover() {
+    const OPS: [BucketOp; 7] = [
+        BucketOp::Get,
+        BucketOp::GetRange,
+        BucketOp::Head,
+        BucketOp::List,
+        BucketOp::PutCreate,
+        BucketOp::Put,
+        BucketOp::PutIfMatch,
+    ];
+    for (files, most) in [(10, 10), (20_000, 15)] {
+        let faults = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
+        let store: Arc<dyn Bucket> = faults.clone();
+        new_volume(&store, "r");
+        let old = NodeLease::start(store.clone(), "r", "p", by_hand()).unwrap();
+        let (mut fs, p, _) = acquire(&store, "r", &old);
+        for i in 0..files {
+            let name = format!("f{i}");
+            fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
+        }
+        fs.commit().unwrap();
+        p.wait_gc();
+        old.stop().unwrap();
+
+        let lease = NodeLease::start(store.clone(), "r", "q", by_hand()).unwrap();
+        let calls = || OPS.iter().map(|op| faults.calls(*op)).sum::<u64>();
+        let before = calls();
+        let (fs, _q, _) = acquire(&store, "r", &lease);
+        fs.lookup(ROOT_INO, b"f7").unwrap().unwrap();
+        let requests = calls() - before;
+        assert!(requests <= most, "{requests} requests with {files} files");
+    }
+}
