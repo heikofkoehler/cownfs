@@ -76,7 +76,10 @@ fn stress_open_lock_close_cycles() {
             // OPEN (nocreate).
             let mut ops = Ops::new();
             ops.putfh(&uuid, ROOT_INO);
-            ops.open_nocreate(id, owner.as_bytes(), 3, b"cycle.dat");
+            // Each round has three steps of the open owner.
+            let n = 3 * j as u32 + 1;
+            let owner = owner.as_bytes();
+            ops.open_step(n, id, owner, 3, OPEN4_NOCREATE, 0, &[], 0, b"cycle.dat");
             let res = c.check_ok(b"cycle-open", ops);
             let ost = open_stateid(&res[1]);
 
@@ -86,7 +89,7 @@ fn stress_open_lock_close_cycles() {
             let mut ops = Ops::new();
             ops.putfh(&uuid, ROOT_INO);
             ops.lookup(b"cycle.dat");
-            ops.lock_new(id, WRITE_LT, off, 512, &ost, lock_owner.as_bytes());
+            ops.lock_new(n + 1, id, WRITE_LT, off, 512, &ost, lock_owner.as_bytes());
             let (st, res) = c.call(b"cycle-lock", ops);
             let lst = match st {
                 NFS4_OK => Some(lock_stateid(&res[2])),
@@ -106,9 +109,8 @@ fn stress_open_lock_close_cycles() {
                 );
             }
 
-            // CLOSE. seqid: open used 1, so close uses 2.
             let mut ops = Ops::new();
-            ops.close(2, &ost);
+            ops.close(n + 2, &ost);
             let (st, _) = c.call(b"cycle-close", ops);
             assert!(
                 st == NFS4_OK || st == NFS4ERR_EXPIRED,

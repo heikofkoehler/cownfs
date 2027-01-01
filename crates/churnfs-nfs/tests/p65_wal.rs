@@ -68,19 +68,21 @@ fn wal_replay_restores_state() {
     wait_ready(port);
 
     // Establish client, create and open a file.
+    let open = |c: &mut NfsClient, clientid| {
+        let mut ops = Ops::new();
+        ops.putrootfh();
+        ops.open_step(2, clientid, b"owner", 3, 0, 0, &[], 0, b"w.txt");
+        match &c.check_ok(b"open", ops)[1] {
+            Reply::Open { stateid } => *stateid,
+            r => panic!("open failed: {r:?}"),
+        }
+    };
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let (clientid, stateid, ino) = {
         let mut c = NfsClient::connect(&addr);
         let clientid = establish_client(&mut c, b"wal-client");
         let ino = common::create_file(&mut c, &uuid, clientid, ROOT_INO, b"w.txt", 0o644);
-        let mut ops = Ops::new();
-        ops.putrootfh();
-        ops.open_nocreate(clientid, b"owner", 3, b"w.txt");
-        let res = c.check_ok(b"open", ops);
-        let stateid = match &res[1] {
-            Reply::Open { stateid } => *stateid,
-            r => panic!("open failed: {r:?}"),
-        };
+        let stateid = open(&mut c, clientid);
         (clientid, stateid, ino)
     };
 
@@ -114,10 +116,12 @@ fn wal_replay_restores_state() {
         // Re-establish with same verifier/name -> same clientid.
         let cid2 = establish_client(&mut c, b"wal-client");
         assert_eq!(cid2, clientid, "clientid should survive WAL replay");
+        // The client did not get the reply to its last OPEN.
+        assert_eq!(open(&mut c, clientid), stateid, "a repeated OPEN");
         // Use the old stateid: close the open.
         let mut ops = Ops::new();
         ops.putfh(&uuid, ino);
-        ops.close(2, &stateid);
+        ops.close(3, &stateid);
         let res = c.call(b"close", ops).1;
         match &res[1] {
             Reply::Ok => {}
@@ -156,7 +160,7 @@ fn wal_of_another_version_stops_the_start() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     let want = format!(
-        "error: state WAL {}: open state of version 1, this build reads 2: \
+        "error: state WAL {}: open state of version 1, this build reads 3: \
          delete the file or start the build that wrote it",
         wal.display()
     );

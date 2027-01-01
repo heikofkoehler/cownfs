@@ -156,7 +156,7 @@ fn open(c: &mut NfsClient, r: &Rig, id: u64, i: usize) -> [u8; 16] {
 
 fn lock(r: &Rig, id: u64, i: usize, open: &[u8; 16]) -> Ops {
     let mut ops = r.at(r.inos[i]);
-    ops.lock_new(id, WRITE_LT, 0, u64::MAX, open, b"lock");
+    ops.lock_new(2, id, WRITE_LT, 0, u64::MAX, open, b"lock");
     ops
 }
 

@@ -2,6 +2,7 @@
 //! of opens with their sequence numbers.
 
 use super::opens::Other;
+use super::steps::Last;
 use super::*;
 use std::collections::{BTreeSet, VecDeque};
 
@@ -35,16 +36,20 @@ const IDLE_OWNERS: usize = 128;
 #[derive(Debug, Default)]
 pub(super) struct Held {
     by_name: HashMap<Arc<[u8]>, u32>,
-    owners: HashMap<u32, Owner>,
+    pub(super) owners: HashMap<u32, Owner>,
     next_owner: u32,
     /// With the number of their owner. The opens themselves are in
     /// [`Opens`](super::opens::Opens).
     pub(super) opens: BTreeSet<(u32, Other)>,
     /// The owners without an open, the one that is so for longest first.
     idle: VecDeque<u32>,
+    /// How many owners have a step under way. The client is not removed
+    /// meanwhile because its lease ended.
+    pub(super) busy: u32,
 }
 
-/// An open owner. Its numbers count the steps of all its opens.
+/// An open owner. Its numbers count the steps of all its opens, see
+/// [`super::steps`].
 #[derive(Debug)]
 pub(super) struct Owner {
     pub(super) name: Arc<[u8]>,
@@ -52,15 +57,13 @@ pub(super) struct Owner {
     pub(super) seqid: u32,
     opens: u32,
     pub(super) last: Last,
-}
-
-/// The last step of an owner, so that a repetition is known as one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Last {
-    /// Or none yet. A repeated OPEN counts as a new one.
-    Open,
-    Close(Other),
-    Downgrade(Other),
+    /// It came by a log or a move and has made no step here yet. Steps that
+    /// failed, and some others, are not in a log.
+    pub(super) loose: bool,
+    /// A step is under way.
+    pub(super) busy: bool,
+    /// No step of it has succeeded yet.
+    pub(super) fresh: bool,
 }
 
 impl Held {
@@ -85,7 +88,10 @@ impl Held {
             name: Arc::clone(&name),
             seqid: 0,
             opens: 0,
-            last: Last::Open,
+            last: Last::Failed,
+            loose: false,
+            busy: false,
+            fresh: true,
         };
         self.by_name.insert(name, no);
         self.owners.insert(no, owner);
@@ -96,27 +102,49 @@ impl Held {
         &self.owners[&no]
     }
 
+    pub(super) fn owner_mut(&mut self, no: u32) -> &mut Owner {
+        self.owners.get_mut(&no).expect("a known owner")
+    }
+
     /// Whether this owner has the open, or closed it with its last step.
     pub(super) fn has(&self, no: u32, other: Other) -> bool {
-        let closed = |o: &Owner| o.last == Last::Close(other);
+        let closed = |o: &Owner| o.closed() == Some(other);
         self.opens.contains(&(no, other)) || self.owners.get(&no).is_some_and(closed)
     }
 
-    /// The owner made this step. Returns the closed open whose CLOSE can no
+    /// The last step of this owner. Returns the closed open whose CLOSE can no
     /// longer be repeated.
-    pub(super) fn step(&mut self, no: u32, seqid: u32, last: Last) -> Option<Other> {
-        let owner = self.owners.get_mut(&no).expect("a known owner");
-        owner.seqid = seqid;
-        match std::mem::replace(&mut owner.last, last) {
-            before @ Last::Close(other) if before != last => Some(other),
-            _ => None,
+    pub(super) fn set_last(&mut self, no: u32, seqid: u32, last: Last) -> Option<Other> {
+        let owner = self.owner_mut(no);
+        let before = owner.closed();
+        (owner.seqid, owner.last) = (seqid, last);
+        before.filter(|_| owner.closed() != before)
+    }
+
+    /// What is known of this owner came by a log or a move.
+    pub(super) fn came_from_elsewhere(&mut self, no: u32) {
+        let owner = self.owner_mut(no);
+        (owner.loose, owner.fresh) = (true, false);
+    }
+
+    /// Forgets an owner that no client was told anything about.
+    pub(super) fn forget_unused(&mut self, no: u32) {
+        let unused = |o: &Owner| o.fresh && !o.busy && o.opens == 0;
+        if self.owners.get(&no).is_some_and(unused) {
+            self.forget_owner(no);
         }
+    }
+
+    fn forget_owner(&mut self, no: u32) -> Option<Owner> {
+        let owner = self.owners.remove(&no)?;
+        self.by_name.remove(&owner.name);
+        Some(owner)
     }
 
     /// The owner has a new open.
     pub(super) fn add(&mut self, no: u32, other: Other) {
         self.opens.insert((no, other));
-        let owner = self.owners.get_mut(&no).expect("a known owner");
+        let owner = self.owner_mut(no);
         owner.opens += 1;
         if owner.opens == 1 {
             self.idle.retain(|idle| *idle != no);
@@ -129,19 +157,23 @@ impl Held {
         if !self.opens.remove(&(no, other)) {
             return None;
         }
-        let owner = self.owners.get_mut(&no).expect("a known owner");
+        let owner = self.owner_mut(no);
         owner.opens -= 1;
         if owner.opens > 0 {
+            return None;
+        }
+        if owner.fresh {
+            self.forget_unused(no);
             return None;
         }
         self.idle.push_back(no);
         if self.idle.len() <= IDLE_OWNERS {
             return None;
         }
-        let oldest = self.idle.pop_front()?;
-        let owner = self.owners.remove(&oldest)?;
-        self.by_name.remove(&owner.name);
-        owner.closed()
+        let at_rest = |no: &u32| !self.owners[no].busy;
+        let oldest = self.idle.iter().position(at_rest)?;
+        let oldest = self.idle.remove(oldest)?;
+        self.forget_owner(oldest)?.closed()
     }
 }
 
@@ -162,8 +194,11 @@ impl StateManager {
             assert_eq!(held.find(&owner.name), Some(*no));
             assert_eq!(opens.get(no).copied().unwrap_or(0), owner.opens);
             let idle = held.idle.iter().filter(|idle| *idle == no).count();
-            assert_eq!(idle, (owner.opens == 0) as usize);
+            assert_eq!(idle, (owner.opens == 0 && !owner.fresh) as usize);
+            assert!(!owner.fresh || owner.busy || owner.opens > 0);
         }
+        let busy = held.owners.values().filter(|o| o.busy).count();
+        assert_eq!(held.busy as usize, busy);
         let closed = held.owners.values().filter_map(Owner::closed);
         (held.opens.len(), closed.count())
     }
@@ -305,6 +340,8 @@ impl StateManager {
     /// of them is in the way of may take it out first, see `give_way`.
     pub(super) fn sweep(&self, clientid: u64, held: Held) {
         let opens = held.opens.iter().map(|(_, other)| *other);
+        let busy = held.owners.values().filter(|o| o.busy).count();
+        assert_eq!(held.busy as usize, busy);
         let closed = held.owners.values().filter_map(Owner::closed);
         for other in opens.chain(closed) {
             let b = self.bucket(clientid);
@@ -324,6 +361,12 @@ impl StateManager {
 
     pub(super) fn bucket(&self, clientid: u64) -> MutexGuard<'_, Bucket> {
         self.buckets[Self::bucket_idx(clientid)].lock().unwrap()
+    }
+
+    /// A panic while the state was changed: everybody else who needs it gets
+    /// one too. Not in a drop, where it would end the process.
+    pub(super) fn is_broken(&self) -> bool {
+        std::thread::panicking() && self.buckets.iter().any(Mutex::is_poisoned)
     }
 
     /// Bucket index for a clientid. The low 32 bits are counted up, so the
@@ -368,7 +411,9 @@ impl StateManager {
     fn expired(&self, b: &Bucket) -> Vec<u64> {
         let now = Instant::now();
         let is_over = |c: &ClientRecord| {
-            c.lease_expiry < now && self.health.lease_end(c.lease_expiry, now, self.lease()) < now
+            c.held.busy == 0
+                && c.lease_expiry < now
+                && self.health.lease_end(c.lease_expiry, now, self.lease()) < now
         };
         let over = b.clients.iter().filter(|(_, c)| is_over(c));
         over.map(|(id, _)| *id).collect()

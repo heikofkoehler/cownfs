@@ -5,15 +5,18 @@
 //!   same client and changes nothing for it (RFC 7530 §16.33).
 //! - A client ID or state ID of another start or another server is STALE, so
 //!   that the client reclaims; one whose state was here and is gone is EXPIRED.
-//! - OPEN creates open state with a real stateid; share reservations are enforced.
+//! - OPEN creates open state with a real stateid; share reservations are
+//!   enforced, before the file is changed.
 //! - LOCK/LOCKU manage byte-range locks with conflict detection.
 //! - Sequence IDs provide replay protection: one number for all steps of an
-//!   open owner, one for each lock.
+//!   open owner (see `steps`), one for each lock.
 //! - Expired leases reap all client state.
 //!
 //! # Order of locks
 //!
-//! Who holds one of these takes only those after it:
+//! Who holds one of these takes only those after it. None of them is held while
+//! the filesystem or the store works, and all may be taken with the filesystem
+//! locked.
 //!
 //! 1. `conflict`, for byte-range locks only
 //! 2. `names`
@@ -45,14 +48,17 @@ use churnfs_core::health::StoreHealth;
 mod clients;
 mod log;
 mod opens;
+mod steps;
 
-use clients::{Bucket, Held, Last, Names, NUM_BUCKETS};
+use clients::{Bucket, Held, Names, NUM_BUCKETS};
 use log::StateLog;
 use opens::Opens;
+use steps::Last;
 
 pub use clients::ClientRecord;
 pub use log::{StateLogRecord, STATE_VERSION};
-pub use opens::OpenRecord;
+pub use opens::{Claim, Modes, OpenArgs, OpenRecord, Opened, Reserved};
+pub use steps::{request_id, Answer, Asked, Begun, OpenAnswer, Step, StepOwner};
 
 /// Lease duration. Tests set a shorter one with `with_lease`.
 pub const LEASE_DURATION: Duration = Duration::from_secs(90);
@@ -293,19 +299,19 @@ impl StateManager {
                 clientid,
                 owner,
                 file,
-                share_access,
-                share_deny,
+                modes,
                 stateid,
                 seqid,
-            } => self.apply_open(&OpenRecord {
-                clientid: *clientid,
-                owner: owner.clone(),
-                file: *file,
-                stateid: stateid.clone(),
-                share_access: *share_access,
-                share_deny: *share_deny,
-                seqid: *seqid,
-            }),
+                answer,
+            } => self.apply_open(
+                *clientid,
+                owner,
+                *file,
+                *modes,
+                stateid,
+                *seqid,
+                answer.as_ref(),
+            ),
             StateLogRecord::Close { stateid, seqid } => self.apply_close(stateid, *seqid),
             StateLogRecord::OpenDowngrade {
                 stateid,
@@ -517,10 +523,14 @@ impl StateManager {
     /// open_stateid validation (the server lost the pre-restart stateids).
     /// Non-reclaim locks during grace fail with NFS4ERR_GRACE.
     ///
-    /// Like open(), the conflict check scans all buckets under the conflict
-    /// lock so racing locks observe a consistent view.
+    /// The conflict check scans all buckets under the conflict lock so racing
+    /// locks observe a consistent view.
+    ///
+    /// `step`: that of the open owner, if the lock owner is new.
+    #[allow(clippy::too_many_arguments)]
     pub fn lock(
         &self,
+        mut step: Option<Step>,
         clientid: u64,
         lock_owner: Vec<u8>,
         file: FileKey,
@@ -531,26 +541,14 @@ impl StateManager {
         reclaim: bool,
     ) -> Result<LockRecord, NfsError> {
         self.check_client(clientid)?;
-        let rec = if reclaim {
+        if step.as_ref().is_some_and(|step| step.client != clientid) {
+            return Err(NfsError::Status(NFS4ERR_BAD_STATEID));
+        }
+        let _conflict = if reclaim {
             if !self.in_grace() {
                 return Err(NfsError::Status(NFS4ERR_NO_GRACE));
             }
-            let mut b = self.bucket(clientid);
-            Self::still_known(&mut b, clientid)?;
-            let stateid = self.new_stateid();
-            let rec = LockRecord {
-                clientid,
-                owner: lock_owner.clone(),
-                file,
-                stateid,
-                offset,
-                length,
-                locktype,
-                seqid: 0,
-            };
-            b.locks.insert((clientid, lock_owner), rec.clone());
-            self.renew_lease_in(&mut b, clientid);
-            rec
+            None
         } else {
             if self.in_grace() {
                 return Err(NfsError::Status(NFS4ERR_GRACE));
@@ -561,7 +559,7 @@ impl StateManager {
                     return Err(NfsError::Status(self.missing_state(ost)));
                 }
             }
-            let _conflict = self.conflict.lock().unwrap();
+            let conflict = self.conflict.lock().unwrap();
             // Check for conflicts with existing locks on the same file.
             self.no_conflict(|| {
                 for bucket in &self.buckets {
@@ -594,23 +592,30 @@ impl StateManager {
                 }
                 None
             })?;
-            let mut b = self.bucket(clientid);
-            Self::still_known(&mut b, clientid)?;
-            let stateid = self.new_stateid();
-            let rec = LockRecord {
-                clientid,
-                owner: lock_owner.clone(),
-                file,
-                stateid,
-                offset,
-                length,
-                locktype,
-                seqid: 0,
-            };
-            b.locks.insert((clientid, lock_owner), rec.clone());
-            self.renew_lease_in(&mut b, clientid);
-            rec
+            Some(conflict)
         };
+        let mut b = self.bucket(clientid);
+        let client = Self::still_known(&mut b, clientid)?;
+        let rec = LockRecord {
+            clientid,
+            owner: lock_owner.clone(),
+            file,
+            stateid: self.new_stateid(),
+            offset,
+            length,
+            locktype,
+            seqid: 0,
+        };
+        if let Some(step) = &mut step {
+            if !step.is_of(&client.held) {
+                return Err(NfsError::Status(NFS4ERR_EXPIRED));
+            }
+            let last = |step: &Step| Last::Lock(step.request, rec.stateid.clone());
+            self.end_step(&mut client.held, step.owner, Some(step), last);
+        }
+        client.lease_expiry = Instant::now() + self.lease();
+        b.locks.insert((clientid, lock_owner), rec.clone());
+        drop(b);
         let logged = self.log_append(StateLogRecord::Lock {
             clientid: rec.clientid,
             owner: rec.owner.clone(),
@@ -720,18 +725,19 @@ impl StateManager {
     fn export_opens(&self, held: &Held, out: &mut Vec<StateLogRecord>) {
         let mut downgraded = Vec::new();
         for (no, other) in &held.opens {
-            let Some(o) = self.open_record_in(held, other) else {
-                continue;
-            };
-            out.push(o.to_log());
+            out.extend(self.export_open(held, other));
             // So that the next server knows a repetition of this step.
-            if held.owner(*no).last == Last::Downgrade(*other) {
-                downgraded.push(StateLogRecord::OpenDowngrade {
-                    stateid: o.stateid,
-                    share_access: o.share_access,
-                    share_deny: o.share_deny,
-                    seqid: o.seqid,
-                });
+            let owner = held.owner(*no);
+            match &owner.last {
+                Last::Downgrade(id, access, deny) if id.other == *other => {
+                    downgraded.push(StateLogRecord::OpenDowngrade {
+                        stateid: id.clone(),
+                        share_access: *access,
+                        share_deny: *deny,
+                        seqid: owner.seqid,
+                    });
+                }
+                _ => {}
             }
         }
         out.extend(downgraded);

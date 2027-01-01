@@ -119,6 +119,44 @@ fn session_misordered_rejected() {
     drop(srv);
 }
 
+/// The slots of a session do what the numbers of an owner do in NFSv4.0. Linux
+/// sends 0 in all of them.
+#[test]
+fn owners_have_no_numbers() {
+    let (srv, mut c, _, sid) = setup();
+    // Opens need a client of NFSv4.0 so far.
+    let cid = establish_client(&mut c, b"opens");
+    let mut sequence = 0;
+    let mut call = |op: &dyn Fn(&mut Ops)| {
+        sequence += 1;
+        let mut ops = Ops::new();
+        ops.sequence(&sid, sequence, 0, true);
+        ops.putrootfh();
+        op(&mut ops);
+        let (status, mut res) = c.call(b"step", ops);
+        (status, res.pop().unwrap())
+    };
+    let open = |name: &'static [u8], access| {
+        let create = (OPEN4_CREATE, UNCHECKED4);
+        move |o: &mut Ops| o.open_step(0, cid, b"o", access, create.0, create.1, &[], 0, name)
+    };
+    let id = |reply| match reply {
+        (NFS4_OK, Reply::Open { stateid }) => stateid,
+        r => panic!("{r:?}"),
+    };
+    let (a, b) = (id(call(&open(b"a", 1))), id(call(&open(b"b", 3))));
+    assert_ne!(a, b);
+    // The same again is another OPEN.
+    let twice = id(call(&open(b"b", 3)));
+    assert_eq!((twice[3], &twice[4..]), (1, &b[4..]));
+    assert_eq!(call(&|o| o.open_downgrade(&a, 0, 1, 0)).0, NFS4_OK);
+    assert_eq!(call(&|o| o.close(0, &b)).0, NFS4ERR_OLD_STATEID);
+    assert_eq!(call(&|o| o.close(0, &twice)).0, NFS4_OK);
+    let a = id(call(&open(b"a", 2)));
+    assert_eq!(call(&|o| o.close(0, &a)).0, NFS4_OK);
+    assert!(!srv.shared.state.client_has_state(cid));
+}
+
 #[test]
 fn session_destroy() {
     let (srv, mut c, _cid, sid) = setup();

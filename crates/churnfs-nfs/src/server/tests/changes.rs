@@ -294,8 +294,144 @@ fn a_truncating_open_meets_a_share_reservation() {
         |c, status, fs| {
             assert_eq!(status, NFS4ERR_SHARE_DENIED);
             assert_eq!(fs.read(c.f, 0, 99_999).unwrap(), [7; 3 * 4096]);
+            // Nothing is left of the entry that an earlier try made.
+            let opens = c.shared.state.opens_of(&c.slot.uuid());
+            assert_eq!(opens.len(), 1);
+            assert_eq!(opens[0].owner, [2]);
         },
     );
+}
+
+/// The same with all in memory, where the other OPEN can come at any moment:
+/// the one that is refused has not emptied the file, and one of the two wins.
+#[test]
+fn a_refused_open_has_not_emptied_the_file() {
+    let c = Cold::new();
+    c.slot.fs.read().unwrap().set_node_cache_cap(1 << 20);
+    let ids = [c.client(1), c.client(2)];
+    let start = std::sync::Barrier::new(2);
+    let (mut refused, mut numbers) = ([0; 2], [1; 2]);
+    for round in 0..3_000 {
+        let run = |who: usize| {
+            let empties = open(ids[who], UNCHECKED4, b"f", Some(0));
+            let mut denies = empties.clone();
+            if let Op::Open {
+                share_access,
+                share_deny,
+                opentype,
+                createattrs,
+                ..
+            } = &mut denies
+            {
+                (*share_access, *share_deny, *opentype) = (1, 2, 0);
+                createattrs.clear();
+            }
+            let mut op = [empties, denies][who].clone();
+            if let Op::Open { seqid, .. } = &mut op {
+                *seqid = numbers[who];
+            }
+            let compound = Compound {
+                tag: b"",
+                ops: vec![c.at(ROOT_INO), op],
+            };
+            let mut s = session(&c.shared);
+            start.wait();
+            s.run(&compound).last().unwrap().status
+        };
+        let both = std::thread::scope(|s| {
+            let other = s.spawn(|| run(1));
+            [run(0), other.join().unwrap()]
+        });
+        let size = c.slot.fs.read().unwrap().getattr(c.f).unwrap().size;
+        match both {
+            [NFS4_OK, NFS4ERR_SHARE_DENIED] => assert_eq!(size, 0),
+            [NFS4ERR_SHARE_DENIED, NFS4_OK] => assert_ne!(size, 0, "round {round}"),
+            _ => panic!("{both:?}"),
+        }
+        refused[(both[0] == NFS4_OK) as usize] += 1;
+        numbers = numbers.map(|n| n + 1);
+        for o in c.shared.state.opens_of(&c.slot.uuid()) {
+            let who = (o.clientid == ids[1]) as usize;
+            c.shared.state.close(&o.stateid, numbers[who]).unwrap();
+            numbers[who] += 1;
+        }
+        let mut fs = c.slot.fs.write().unwrap();
+        fs.write(c.f, 0, &[7; 3 * 4096]).unwrap();
+    }
+    assert!(refused.iter().all(|n| *n > 0), "{refused:?}");
+}
+
+/// A move begins while an OPEN is under way, and is given up. Without a reply
+/// the client sends it again, and has the file open once. One that came after
+/// the gate was closed has not begun, so any number is good.
+#[test]
+fn an_open_meets_a_closed_gate() {
+    let c = Cold::new();
+    let id = c.client(1);
+    let ops = || vec![c.at(ROOT_INO), open(id, UNCHECKED4, b"f", None)];
+    let slot = c.slot.clone();
+    c.hook.set(move || {
+        slot.close_gate();
+        Ok(())
+    });
+    let mut s = session(&c.shared);
+    s.cred.uid = 6;
+    let compound = Compound {
+        tag: b"",
+        ops: ops(),
+    };
+    s.run(&compound);
+    assert!(s.close, "the new owner may not know this open");
+    c.hook.set(|| Ok(()));
+    assert_eq!(c.run(6, ops()), NFS4ERR_DELAY);
+    c.slot.open_gate();
+    assert_eq!(c.run(6, ops()), NFS4_OK);
+    let opens = c.shared.state.opens_of(&c.slot.uuid());
+    assert_eq!((opens.len(), opens[0].stateid.seqid), (1, 0));
+    c.slot.close_gate();
+    let mut next = ops();
+    let Some(Op::Open { seqid, .. }) = next.last_mut() else {
+        unreachable!()
+    };
+    *seqid = 2;
+    assert_eq!(c.run(6, next), NFS4ERR_DELAY);
+    c.slot.open_gate();
+    c.shared.state.close(&opens[0].stateid, 2).unwrap();
+}
+
+/// An OPEN that waits for the store when the server stops, as one that gets
+/// NFS4ERR_DELAY: nothing is open, and the same number and the next one run.
+#[test]
+fn an_open_that_waits_when_the_server_stops() {
+    for next in [1, 2] {
+        let c = Cold::new();
+        let id = c.client(1);
+        c.hook.store.set_down(true);
+        let ops = vec![c.at(ROOT_INO), open(id, UNCHECKED4, b"f", Some(0))];
+        let health = c.shared.state.health();
+        std::thread::scope(|s| {
+            let request = s.spawn(|| c.run(6, ops));
+            let begin = Instant::now();
+            while health.waits() == 0 {
+                assert!(begin.elapsed() < LIMIT, "it does not wait");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The same request on another connection does not begin.
+            let ops = vec![c.at(ROOT_INO), open(id, UNCHECKED4, b"f", Some(0))];
+            assert_eq!(c.run(6, ops), NFS4ERR_DELAY);
+            health.stop();
+            assert_eq!(request.join().unwrap(), NFS4ERR_DELAY);
+        });
+        c.hook.store.heal();
+        let state = &c.shared.state;
+        assert!(!state.client_has_state(id));
+        let key = c.slot.key(c.f);
+        state
+            .open(next, id, b"o".to_vec(), key, 3, 0, false)
+            .unwrap();
+        let fs = c.slot.fs.read().unwrap();
+        assert_eq!(fs.getattr(c.f).unwrap().size, 3 * 4096);
+    }
 }
 
 #[test]

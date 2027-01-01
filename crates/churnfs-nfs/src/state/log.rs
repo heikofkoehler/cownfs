@@ -24,10 +24,12 @@ pub enum StateLogRecord {
         clientid: u64,
         owner: Vec<u8>,
         file: FileKey,
-        share_access: u32,
-        share_deny: u32,
+        modes: Modes,
         stateid: StateId,
+        /// Of the last step of the owner.
         seqid: u32,
+        /// If that step was the OPEN of this file.
+        answer: Option<OpenAnswer>,
     },
     /// Also of an open that was taken back: `seqid`, the number of the last step
     /// of the owner, is then not ahead of the one before.
@@ -64,8 +66,9 @@ pub enum StateLogRecord {
 /// this far behind must resync (not implemented in v1; it errors).
 pub(super) const MAX_LOG_RECORDS: usize = 1_000_000;
 
-/// Version of the encoded records. 1 did not name the volume of a file.
-pub const STATE_VERSION: u8 = 2;
+/// Version of the encoded records. 1 did not name the volume of a file, and 2
+/// neither the modes of each OPEN nor its answer.
+pub const STATE_VERSION: u8 = 3;
 
 impl StateLogRecord {
     /// Discriminant for the wire format.
@@ -130,18 +133,28 @@ impl StateLogRecord {
                 clientid,
                 owner,
                 file: f,
-                share_access,
-                share_deny,
+                modes,
                 stateid,
                 seqid,
+                answer,
             } => {
                 u64b(&mut out, *clientid);
                 bytes(&mut out, owner);
                 file(&mut out, f);
-                u32b(&mut out, *share_access);
-                u32b(&mut out, *share_deny);
+                out.extend_from_slice(&modes.0.to_be_bytes());
                 sid(&mut out, stateid);
                 u32b(&mut out, *seqid);
+                out.push(answer.is_some() as u8);
+                if let Some(a) = answer {
+                    u64b(&mut out, a.request);
+                    u64b(&mut out, a.before);
+                    u64b(&mut out, a.after);
+                    out.push(a.atomic as u8);
+                    a.attrset.iter().for_each(|w| u32b(&mut out, *w));
+                    u32b(&mut out, a.snap);
+                    u64b(&mut out, a.ino);
+                    out.push(a.synced as u8);
+                }
             }
             StateLogRecord::Close { stateid, seqid } => {
                 sid(&mut out, stateid);
@@ -240,6 +253,15 @@ impl StateLogRecord {
             let ino = u64b(buf, pos)?;
             Some(FileKey { volume, ino })
         };
+        let flag = |buf: &[u8], pos: &mut usize| -> Option<bool> {
+            let v = match buf.get(*pos)? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            *pos += 1;
+            Some(v)
+        };
         let rec = match tag {
             1 => {
                 let clientid = u64b(buf, &mut pos)?;
@@ -264,18 +286,32 @@ impl StateLogRecord {
                 let clientid = u64b(buf, &mut pos)?;
                 let owner = bytes(buf, &mut pos)?;
                 let file = file(buf, &mut pos)?;
-                let share_access = u32b(buf, &mut pos)?;
-                let share_deny = u32b(buf, &mut pos)?;
+                let modes = buf.get(pos..pos + 2)?.try_into().ok()?;
+                let modes = Modes(u16::from_be_bytes(modes));
+                pos += 2;
                 let stateid = sid(buf, &mut pos)?;
                 let seqid = u32b(buf, &mut pos)?;
+                let answer = match flag(buf, &mut pos)? {
+                    false => None,
+                    true => Some(OpenAnswer {
+                        request: u64b(buf, &mut pos)?,
+                        before: u64b(buf, &mut pos)?,
+                        after: u64b(buf, &mut pos)?,
+                        atomic: flag(buf, &mut pos)?,
+                        attrset: [u32b(buf, &mut pos)?, u32b(buf, &mut pos)?],
+                        snap: u32b(buf, &mut pos)?,
+                        ino: u64b(buf, &mut pos)?,
+                        synced: flag(buf, &mut pos)?,
+                    }),
+                };
                 StateLogRecord::Open {
                     clientid,
                     owner,
                     file,
-                    share_access,
-                    share_deny,
+                    modes,
                     stateid,
                     seqid,
+                    answer,
                 }
             }
             4 => {

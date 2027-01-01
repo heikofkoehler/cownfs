@@ -23,12 +23,13 @@
 
 #![allow(dead_code, unused_imports)]
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use churnfs_core::engine::Fs;
@@ -466,6 +467,15 @@ pub fn av_time(secs: i64) -> Vec<u8> {
 
 // -- op builder ------------------------------------------------------------
 
+/// How many OPENs [`Ops`] has made for an owner of a client.
+fn next_open(clientid: u64, owner: &[u8]) -> u32 {
+    static OPENS: Mutex<BTreeMap<(u64, Vec<u8>), u32>> = Mutex::new(BTreeMap::new());
+    let mut opens = OPENS.lock().unwrap();
+    let n = opens.entry((clientid, owner.to_vec())).or_default();
+    *n += 1;
+    *n
+}
+
 /// Builds the op list of a COMPOUND. Method names mirror the NFSv4 ops;
 /// argument order follows this server's (simplified) wire format.
 pub struct Ops {
@@ -586,7 +596,7 @@ impl Ops {
         filename: &[u8],
     ) {
         self.open_step(
-            1,
+            next_open(clientid, owner),
             clientid,
             owner,
             flags,
@@ -598,7 +608,8 @@ impl Ops {
         );
     }
 
-    /// [`Self::open`] with the sequence number of the owner, which is 1 there.
+    /// [`Self::open`] with the sequence number of the owner. There it is 1, 2,
+    /// 3 and so on, which is right for an owner that makes no other steps.
     #[allow(clippy::too_many_arguments)]
     pub fn open_step(
         &mut self,
@@ -688,7 +699,7 @@ impl Ops {
         verifier: &[u8; 8],
     ) {
         self.w.u32(nfs4::OP_OPEN);
-        self.w.u32(1); // seqid
+        self.w.u32(next_open(clientid, owner)); // seqid
         self.w.u32(flags & 0x3); // share_access
         self.w.u32((flags >> 4) & 0x3); // share_deny
         self.w.u64(clientid);
@@ -967,9 +978,12 @@ impl Ops {
         self.op();
     }
 
-    /// LOCK with a new lock owner (lock_owner4 form).
+    /// LOCK with a new lock owner (lock_owner4 form): a step of the open owner
+    /// with the number `open_seqid`.
+    #[allow(clippy::too_many_arguments)]
     pub fn lock_new(
         &mut self,
+        open_seqid: u32,
         clientid: u64,
         locktype: u32,
         offset: u64,
@@ -978,6 +992,7 @@ impl Ops {
         owner: &[u8],
     ) {
         self.lock_new_reclaim(
+            open_seqid,
             clientid,
             locktype,
             offset,
@@ -1002,8 +1017,10 @@ impl Ops {
     }
 
     /// New-lock-owner LOCK with an explicit reclaim flag (RFC 7530 §8.4).
+    #[allow(clippy::too_many_arguments)]
     pub fn lock_new_reclaim(
         &mut self,
+        open_seqid: u32,
         clientid: u64,
         locktype: u32,
         offset: u64,
@@ -1018,7 +1035,7 @@ impl Ops {
         self.w.u64(offset);
         self.w.u64(length);
         self.w.bool(true); // new lock owner
-        self.w.u32(0); // open seqid
+        self.w.u32(open_seqid);
         self.w.raw(open_stateid);
         self.w.u32(0); // lock seqid
         self.w.u64(clientid); // lock_owner clientid
@@ -1692,6 +1709,23 @@ pub fn create_file(
         Reply::Fh(fh) => fh.inode,
         r => panic!("create_file: unexpected reply {r:?}"),
     }
+}
+
+/// [`create_file`], and the file is closed again: nobody has it open.
+pub fn make_file(c: &mut NfsClient, uuid: &[u8; 16], clientid: u64, name: &[u8], mode: u32) -> u64 {
+    let maker = [b"maker of ", name].concat();
+    let mut ops = Ops::new();
+    ops.putfh(uuid, churnfs_core::engine::ROOT_INO);
+    ops.open_create(clientid, &maker, 3, name, mode);
+    ops.getfh();
+    let res = c.check_ok(b"make_file", ops);
+    let (Reply::Open { stateid }, Reply::Fh(fh)) = (&res[1], &res[2]) else {
+        panic!("make_file: {res:?}");
+    };
+    let mut ops = Ops::new();
+    ops.close(2, stateid);
+    c.check_ok(b"make_file", ops);
+    fh.inode
 }
 
 pub mod cluster;

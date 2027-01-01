@@ -45,7 +45,7 @@ const CASES: &[Case] = &[
     ("GETATTR", |o| o.getattr(&[nfs4::FATTR4_TYPE])),
     ("GETFH", |o| o.getfh()),
     ("LINK", |o| o.link(b"l")),
-    ("LOCK", |o| o.lock_new(1, 2, 0, 10, &[0; 16], b"l")),
+    ("LOCK", |o| o.lock_new(2, 1, 2, 0, 10, &[0; 16], b"l")),
     ("LOOKUP", |o| o.lookup(b"x")),
     ("LOOKUP ..", |o| o.lookup(b"..")),
     ("LOOKUPP", |o| o.lookupp()),

@@ -241,12 +241,17 @@ fn a_resent_change_over_a_new_connection() {
         let first = send(&srv, &call);
         until(op, || ran(&srv, op) > before);
         drop(first);
-        assert_eq!(status(&ask(&srv, &call)), NFS4_OK, "{op}");
+        let first = ask(&srv, &call);
+        assert_eq!(status(&first), NFS4_OK, "{op}");
         assert_eq!(ran(&srv, op), before + 1, "{op}");
-        // With another xid it is a new request, and fails.
+        // With another xid it is a new request, and fails. But an OPEN is
+        // known by the number of its owner too.
         let mut new = call.clone();
         new[4..8].copy_from_slice(&(200 + i as u32).to_be_bytes());
-        assert_ne!(status(&ask(&srv, &new)), NFS4_OK, "{op}");
+        let again = ask(&srv, &new);
+        // The record mark and the xid come before the rest.
+        assert_eq!(again[8..] == first[8..], op == "OPEN", "{op}");
+        assert_eq!(status(&again) == NFS4_OK, op == "OPEN", "{op}");
     }
 }
 

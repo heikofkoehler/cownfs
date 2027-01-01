@@ -12,7 +12,9 @@ use crate::nfs4::{
     NFS4ERR_SERVERFAULT, OPEN4_CREATE, OP_CLOSE, OP_LOCK, OP_LOCKU, OP_OPEN, OP_OPEN_DOWNGRADE,
 };
 use crate::perm;
-use crate::state::{OpenRecord, OPEN4_SHARE_ACCESS_WRITE};
+use crate::state::{
+    Answer, Begun, Claim, OpenAnswer, OpenArgs, Opened, Reserved, Step, OPEN4_SHARE_ACCESS_WRITE,
+};
 use crate::xdr::Writer;
 
 /// What an OPEN by name does, once every check has passed.
@@ -26,9 +28,13 @@ enum OpenPlan {
 }
 
 impl Session {
+    /// Every check comes before the first change, also that of the share modes:
+    /// the entry in the open state is made under the same lock of the
+    /// filesystem, before the file is emptied. So an OPEN that is refused has
+    /// changed nothing, whoever else opens the file meanwhile.
     pub(super) fn op_open(
         &mut self,
-        seqid: u32,
+        begun: Begun<'_>,
         clientid: u64,
         owner: &[u8],
         share_access: u32,
@@ -40,12 +46,15 @@ impl Session {
         claim_type: u32,
         filename: &[u8],
     ) -> OpResult {
-        // P5: support CLAIM_NULL (open by name) with optional CREATE.
-        // P6 will add real share/state management.
+        let step = match begun.step() {
+            Ok(step) => step,
+            Err(Answer::Open(first)) => return self.open_again(first.0, first.1),
+            Err(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
+        };
         // Grace/reclaim (RFC 7530 §8.4): CLAIM_PREVIOUS(1) reclaims a
         // pre-restart open; other non-null claims are unsupported.
         if claim_type == 1 {
-            return self.op_open_reclaim(seqid, clientid, owner, share_access, share_deny);
+            return self.op_open_reclaim(step, clientid, owner, share_access, share_deny);
         }
         if claim_type != 0 {
             return OpResult::err(OP_OPEN, NFS4ERR_NOTSUPP);
@@ -72,14 +81,14 @@ impl Session {
             };
             return OpResult::err(OP_OPEN, status);
         }
-        // An OPEN that state.open() below would refuse must not create or
-        // truncate anything: the client repeats it, and the mode of a file
-        // left behind (0444) could then keep out its own creator.
+        // An OPEN that is refused must not create or truncate anything: the
+        // client repeats it, and the mode of a file left behind (0444) could
+        // then keep out its own creator.
         let status = |e| match e {
             NfsError::Status(s) => s,
             _ => NFS4ERR_SERVERFAULT,
         };
-        let state = &self.shared.state;
+        let state = Arc::clone(&self.shared.state);
         let may_open = || state.check_open(clientid, false).map_err(status);
         if let Err(st) = may_open() {
             return OpResult::err(OP_OPEN, st);
@@ -99,6 +108,9 @@ impl Session {
         // the change attribute of the directory.
         let plan = |fs: &Fs| -> Result<(OpenPlan, u64), u32> {
             let dir_change = self.check_dir(fs, dir, perm::X)?.change;
+            if create && Self::is_taken_name(dir, filename) {
+                return Err(NFS4ERR_EXIST);
+            }
             let found = match dir {
                 Fh::Snapshot { snap_id, ino } => fs.snapshot_lookup(snap_id as u64, ino, filename),
                 Fh::Live(ino) => fs.lookup(ino, filename),
@@ -176,9 +188,23 @@ impl Session {
             after: change,
         };
         let nothing_set = || AttrMask { words: vec![0, 0] };
+        // The entry in the open state. Nobody else hears of it before
+        // `confirm`, and it is gone again if anything fails until then.
+        let reserve = |file, claim| -> Result<Reserved<'_>, u32> {
+            let args = OpenArgs {
+                client: clientid,
+                owner,
+                file: self.key(Self::state_ino(file)?),
+                access: share_access,
+                deny: share_deny,
+                claim,
+            };
+            state.reserve(step.as_ref(), args).map_err(status)
+        };
         let planned = match self.look(&plan) {
             Err(st) => Err(st),
-            Ok((OpenPlan::Open(file), change)) => Ok((file, unchanged(change), nothing_set())),
+            Ok((OpenPlan::Open(file), change)) => reserve(file, Claim::Name)
+                .map(|open| (file, unchanged(change), nothing_set(), open)),
             Ok(_) => self.change(|fs| {
                 may_open()?;
                 let (p, dir_change) = plan(fs)?;
@@ -199,15 +225,17 @@ impl Session {
                             .create_with(dir_ino, filename, mode, uid, gid, &attrs)
                             .map_err(fs_to_nfs)?;
                         let cinfo = ChangeInfo::since(dir_change, fs, dir_ino)?;
-                        Ok((Fh::Live(ino), cinfo, ca.attrset))
+                        let file = Fh::Live(ino);
+                        // The client may have gone since `may_open`.
+                        let open = reserve(file, Claim::Created).inspect_err(|_| {
+                            let _ = fs.unlink(dir_ino, filename);
+                        })?;
+                        Ok((file, cinfo, ca.attrset, open))
                     }
                     OpenPlan::Truncate(ino) => {
-                        // state.open() below decides for good, but an OPEN
-                        // that it refuses must not have cut the file.
-                        state
-                            .check_share(clientid, owner, self.key(ino), share_access, share_deny)
-                            .map_err(status)?;
-                        let inode = Self::inode_of(fs, Fh::Live(ino))?;
+                        let file = Fh::Live(ino);
+                        let open = reserve(file, Claim::Name)?;
+                        let inode = Self::inode_of(fs, file)?;
                         let attrs = SetAttrs {
                             size: Some(0),
                             mode: self.without_setid(&inode),
@@ -216,91 +244,107 @@ impl Session {
                         fs.setattr(ino, &attrs).map_err(fs_to_nfs)?;
                         let mut attrset = nothing_set();
                         attrset.words[0] |= 1 << FATTR4_SIZE;
-                        Ok((Fh::Live(ino), unchanged(dir_change), attrset))
+                        Ok((file, unchanged(dir_change), attrset, open))
                     }
-                    OpenPlan::Open(file) => Ok((file, unchanged(dir_change), nothing_set())),
+                    OpenPlan::Open(file) => {
+                        let open = reserve(file, Claim::Name)?;
+                        Ok((file, unchanged(dir_change), nothing_set(), open))
+                    }
                 }
             }),
         };
-        let (file, cinfo, mut attrset) = match planned {
+        let (file, cinfo, mut attrset, open) = match planned {
             Ok(done) => done,
             Err(st) => return OpResult::err(OP_OPEN, st),
         };
         if exclusive {
             attrset.words[1] |= verf_attrs;
         }
-
-        // Set the current FH to the opened file (snapshot-aware) and record
-        // open state. Snapshot inodes are namespaced into the high bits for
-        // the state table so they can't collide with live inodes.
-        let state_ino = match file {
-            Fh::Snapshot { snap_id, ino } => ((snap_id as u64) << 32) | ino,
-            Fh::Live(ino) => ino,
+        let (snap, ino) = match file {
+            Fh::Snapshot { snap_id, ino } => (snap_id, ino),
+            Fh::Live(ino) => (0, ino),
             Fh::SnapshotsDir => return OpResult::err(OP_OPEN, NFS4ERR_ISDIR),
         };
-        self.move_fh(file);
-        // P6: create real open state with share reservation checking.
-        let open_rec = match self.shared.state.open(
-            seqid,
-            clientid,
-            owner.to_vec(),
-            self.key(state_ino),
-            share_access,
-            share_deny,
-            false,
-        ) {
-            Ok(rec) => rec,
-            Err(NfsError::Status(s)) => return OpResult::err(OP_OPEN, s),
-            Err(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
+        let answer = OpenAnswer {
+            before: cinfo.before,
+            after: cinfo.after,
+            atomic: true,
+            attrset: [attrset.words[0], attrset.words[1]],
+            snap,
+            ino,
+            synced: create,
+            ..OpenAnswer::default()
         };
+        self.move_fh(file);
         // Also if the file was there: what made it may not be durable yet.
         if create {
-            let id = &open_rec.stateid;
-            let synced = self.sync_names();
-            // Merged with an open that the client knows if it counts further.
-            if id.seqid == 0 {
-                match (&synced, &mut self.pending) {
-                    (Err(_), _) => {
-                        self.shared.state.forget_open(id);
-                    }
-                    (Ok(()), Some(t)) => {
-                        t.opened.push((Arc::clone(&self.shared.state), id.clone()));
-                    }
-                    (Ok(()), None) => {}
-                }
-            }
-            if let Err(s) = synced {
+            if let Err(s) = self.sync_names() {
                 return OpResult::err(OP_OPEN, s);
             }
         }
-        Self::encode_open_response(&open_rec, &attrset, Some(cinfo))
+        match open.confirm(step, answer.clone()) {
+            Ok(opened) => self.opened(opened, &answer),
+            Err(e) => OpResult::err(OP_OPEN, status(e)),
+        }
     }
 
-    /// Encode the OPEN response for an open record (shared by the
-    /// CLAIM_NULL and CLAIM_PREVIOUS paths). `attrset` lists the
-    /// createattrs the server applied (for EXCLUSIVE4: the attrs that hold
-    /// the verifier, which the client must overwrite with a SETATTR).
-    ///
-    /// `cinfo` is None if the OPEN did not name a directory.
-    fn encode_open_response(
-        open_rec: &OpenRecord,
-        attrset: &AttrMask,
-        cinfo: Option<ChangeInfo>,
-    ) -> OpResult {
-        let mut w = Writer::new();
-        open_rec.stateid.encode(&mut w);
-        match cinfo {
-            Some(cinfo) => cinfo.encode(&mut w),
-            None => {
-                w.bool(false); // not atomic, so the values say nothing
-                w.u64(0);
-                w.u64(0);
+    /// The inode number of a file in the open state: snapshot inodes are
+    /// namespaced into the high bits so they can't collide with live ones.
+    fn state_ino(file: Fh) -> Result<u64, u32> {
+        match file {
+            Fh::Snapshot { snap_id, ino } => Ok(((snap_id as u64) << 32) | ino),
+            Fh::Live(ino) => Ok(ino),
+            Fh::SnapshotsDir => Err(NFS4ERR_ISDIR),
+        }
+    }
+
+    /// The answer to an OPEN whose open is in the table. If the commit that it
+    /// waits for fails, the open is taken back.
+    fn opened(&mut self, opened: Opened, answer: &OpenAnswer) -> OpResult {
+        let res = Self::encode_open_response(&opened.id, answer);
+        if let (true, Some(t)) = (answer.synced, &mut self.pending) {
+            t.opened.push((Arc::clone(&self.shared.state), opened));
+        }
+        res
+    }
+
+    /// An OPEN that comes again, because its reply was lost or has not been
+    /// sent yet: the answer of the first one, which waits like that did.
+    fn open_again(&mut self, opened: Opened, answer: OpenAnswer) -> OpResult {
+        // The request was the same, so its directory is the current file.
+        if let Err(r) = self.current(OP_OPEN) {
+            return r;
+        }
+        self.move_fh(match answer.snap {
+            0 => Fh::Live(answer.ino),
+            snap_id => Fh::Snapshot {
+                snap_id,
+                ino: answer.ino,
+            },
+        });
+        if answer.synced {
+            if let Err(s) = self.sync_names() {
+                self.shared.state.take_back(&opened);
+                return OpResult::err(OP_OPEN, s);
             }
         }
+        self.opened(opened, &answer)
+    }
+
+    /// Encode the OPEN response. `attrset` lists the createattrs the server
+    /// applied (for EXCLUSIVE4: the attrs that hold the verifier, which the
+    /// client must overwrite with a SETATTR).
+    fn encode_open_response(stateid: &StateId, answer: &OpenAnswer) -> OpResult {
+        let mut w = Writer::new();
+        stateid.encode(&mut w);
+        w.bool(answer.atomic);
+        w.u64(answer.before);
+        w.u64(answer.after);
         // rflags (OPEN4_RESULT_* bits; 0 = nothing special)
         w.u32(0);
         // attrset: bitmap4 of attributes set during create
-        attrset.encode(&mut w);
+        let words = answer.attrset.to_vec();
+        AttrMask { words }.encode(&mut w);
         // delegation type: OPEN_DELEGATE_NONE = 0
         w.u32(0);
         OpResult::ok(OP_OPEN, w.into_bytes())
@@ -311,7 +355,7 @@ impl Session {
     /// already be the file (the client did PUTFH before OPEN).
     fn op_open_reclaim(
         &mut self,
-        seqid: u32,
+        step: Option<Step<'_>>,
         clientid: u64,
         owner: &[u8],
         share_access: u32,
@@ -331,24 +375,37 @@ impl Session {
             Ok(_) => return OpResult::err(OP_OPEN, NFS4ERR_ACCESS),
             Err(st) => return OpResult::err(OP_OPEN, st),
         }
-        let open_rec = match self.shared.state.open(
-            seqid,
-            clientid,
-            owner.to_vec(),
-            self.key(file_ino),
-            share_access,
-            share_deny,
-            true,
-        ) {
-            Ok(rec) => rec,
-            Err(NfsError::Status(s)) => return OpResult::err(OP_OPEN, s),
-            Err(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
+        let args = OpenArgs {
+            client: clientid,
+            owner,
+            file: self.key(file_ino),
+            access: share_access,
+            deny: share_deny,
+            claim: Claim::Previous,
         };
-        Self::encode_open_response(&open_rec, &AttrMask { words: vec![0, 0] }, None)
+        // It names no directory, so there are no change attributes.
+        let answer = OpenAnswer {
+            ino: file_ino,
+            ..OpenAnswer::default()
+        };
+        let state = Arc::clone(&self.shared.state);
+        let opened = state
+            .check_open(clientid, true)
+            .and_then(|()| state.reserve(step.as_ref(), args))
+            .and_then(|open| open.confirm(step, answer.clone()));
+        match opened {
+            Ok(opened) => self.opened(opened, &answer),
+            Err(NfsError::Status(s)) => OpResult::err(OP_OPEN, s),
+            Err(_) => OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
+        }
     }
 
-    pub(super) fn op_close(&mut self, seqid: u32, stateid: &StateId) -> OpResult {
-        match self.shared.state.close(stateid, seqid) {
+    pub(super) fn op_close(&mut self, begun: Begun<'_>, stateid: &StateId) -> OpResult {
+        let closed = match begun.step() {
+            Ok(step) => self.shared.state.do_close(step, stateid),
+            Err(_) => Ok(()),
+        };
+        match closed {
             Ok(()) => {
                 // CLOSE4resok: return the "closed" stateid (all zeros per RFC 7530 §16.2.3)
                 let mut w = Writer::new();
@@ -363,16 +420,18 @@ impl Session {
 
     pub(super) fn op_open_downgrade(
         &mut self,
+        begun: Begun<'_>,
         stateid: &StateId,
-        seqid: u32,
         share_access: u32,
         share_deny: u32,
     ) -> OpResult {
-        match self
-            .shared
-            .state
-            .open_downgrade(stateid, seqid, share_access, share_deny)
-        {
+        let state = &self.shared.state;
+        let done = match begun.step() {
+            Ok(step) => state.do_open_downgrade(step, stateid, share_access, share_deny),
+            Err(Answer::State(first)) => Ok(first),
+            Err(_) => Err(NfsError::Status(NFS4ERR_SERVERFAULT)),
+        };
+        match done {
             Ok(new_stateid) => {
                 let mut w = Writer::new();
                 new_stateid.encode(&mut w);
@@ -386,17 +445,22 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn op_lock(
         &mut self,
+        begun: Begun<'_>,
         locktype: u32,
         reclaim: bool,
         offset: u64,
         length: u64,
         new_lock_owner: bool,
-        _open_seqid: u32,
         open_stateid: &StateId,
         _lock_seqid: u32,
         lock_stateid: &StateId,
         lock_owner: &(u64, Vec<u8>),
     ) -> OpResult {
+        let step = match begun.step() {
+            Ok(step) => step,
+            Err(Answer::State(first)) => return Self::encode_lock_response(&first),
+            Err(_) => return OpResult::err(OP_LOCK, NFS4ERR_SERVERFAULT),
+        };
         let file_ino = match self.current_live(OP_LOCK) {
             Ok(i) => i,
             Err(r) => return r,
@@ -440,6 +504,7 @@ impl Session {
             None
         };
         match self.shared.state.lock(
+            step,
             clientid,
             lock_owner_bytes.to_vec(),
             self.key(file_ino),
@@ -449,11 +514,7 @@ impl Session {
             open_st,
             reclaim,
         ) {
-            Ok(rec) => {
-                let mut w = Writer::new();
-                rec.stateid.encode(&mut w);
-                OpResult::ok(OP_LOCK, w.into_bytes())
-            }
+            Ok(rec) => Self::encode_lock_response(&rec.stateid),
             Err(NfsError::LockDenied(d)) => {
                 let mut w = Writer::new();
                 d.encode(&mut w);
@@ -466,6 +527,12 @@ impl Session {
             Err(NfsError::Status(s)) => OpResult::err(OP_LOCK, s),
             Err(_) => OpResult::err(OP_LOCK, NFS4ERR_SERVERFAULT),
         }
+    }
+
+    fn encode_lock_response(stateid: &StateId) -> OpResult {
+        let mut w = Writer::new();
+        stateid.encode(&mut w);
+        OpResult::ok(OP_LOCK, w.into_bytes())
     }
 
     pub(super) fn op_locku(
