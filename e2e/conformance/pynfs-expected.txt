@@ -2,19 +2,6 @@
 # codes of its tests; run "testserver.py --showcodes" for the full list.
 # at least 410
 
-# Unknown and unsupported operations and attributes
-COMP4 both 4.1 another minor version is SERVERFAULT, not MINOR_VERS_MISMATCH
-COMP5 both 4.1 operation 0 is NOTSUPP, not OP_ILLEGAL
-COMP6 both 4.1 more than 64 operations are BADXDR, not RESOURCE
-GATT9 both 4.1 more than 64 operations are BADXDR, not RESOURCE
-PUTFH2 both 4.1 a handle of the wrong length is BADXDR, not BADHANDLE
-CR12 both 4.1 setting an unsupported attribute is BADXDR, not ATTRNOTSUPP
-OPEN15 both 4.1 setting an unsupported attribute is BADXDR, not ATTRNOTSUPP
-SATT11a both 4.1 setting an unsupported attribute is BADXDR, not ATTRNOTSUPP
-SATT11d both 4.1 setting an unsupported attribute is BADXDR, not ATTRNOTSUPP
-SATT11r both 4.1 setting an unsupported attribute is BADXDR, not ATTRNOTSUPP
-RD7a both 4.1 READ of a symlink returns its target
-
 # Clients
 CID2a both 4.2 another user may take over the client ID of a client with open files
 CID4a both 4.2 no unconfirmed record beside the confirmed one
