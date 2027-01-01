@@ -182,7 +182,7 @@ object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, 
 
 From 3.16: the retired list spills into pages of the table itself, so a manifest need not be kept until its own list is worked off. The merge puts a moved segment's old object on that list. Hold a deletion back while `TableRoot::load` is high. A busy volume needs no extra merges for changes on old pages: a quarter of each merge goes to the pages in turn. Until such a page is merged, a wrong release there is not found.
 
-From 3.17: there is no deletion intent any more. The collector works from the table of the last commit, deletes one object per request and at most 1,024 dead segments and 1,024 retired objects per pass, and the next commit drops the records. Left: requests with many keys, the two lists of freed blocks in the manifest, `merge_after` (30 s) as the pace of an idle volume, and trimming as part of the rule for retired objects. A volume needs about 12 commits after its last change until nothing waits any more.
+From 3.17: there is no deletion intent any more. The collector works from the table of the last commit, deletes one object per request and at most 1,024 dead segments and 1,024 retired objects per pass, and the next commit drops the records. Left: requests with many keys, the two lists of freed blocks in the manifest, `merge_after` (30 s) as the pace of an idle volume, and trimming as part of the rule for retired objects. A volume needs 8 to 16 commits after its last change until nothing waits any more.
 
 ### 3.19 Change attribute that moves on every change; flags word in the inode (M)
 
