@@ -173,7 +173,7 @@ pub fn metrics_port(port: u16) -> u16 {
     port + 1000
 }
 
-fn bind_free() -> TcpListener {
+pub fn bind_free() -> TcpListener {
     // Another process may take the port first: try a few.
     (0..10)
         .find_map(|_| TcpListener::bind(("127.0.0.1", free_port())).ok())
@@ -1048,6 +1048,8 @@ pub struct NfsClient {
     cred: Option<(u32, u32, Vec<u32>)>,
     /// Every change_info4 of the last compound, in order.
     pub changes: Vec<ChangeInfo>,
+    /// The verifier in the last reply to a WRITE or COMMIT.
+    pub verifier: [u8; 8],
 }
 
 /// A change_info4: the directory's change value before and after.
@@ -1074,17 +1076,23 @@ static NEXT_XID: AtomicU32 = AtomicU32::new(0x4000);
 
 impl NfsClient {
     pub fn connect(addr: &SocketAddr) -> Self {
-        let stream = TcpStream::connect(addr).expect("connect to test server");
+        Self::try_connect(addr).expect("connect to test server")
+    }
+
+    /// An error if nobody listens there.
+    pub fn try_connect(addr: &SocketAddr) -> std::io::Result<Self> {
+        let stream = TcpStream::connect(addr)?;
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
             .expect("set read timeout");
-        NfsClient {
+        Ok(NfsClient {
             stream,
             rr: RecordReader::new(),
             xid: NEXT_XID.fetch_add(1 << 16, Ordering::Relaxed),
             cred: Some((0, 0, vec![])),
             changes: Vec::new(),
-        }
+            verifier: [0; 8],
+        })
     }
 
     /// Send the following calls as this user (the default is root).
@@ -1136,7 +1144,7 @@ impl NfsClient {
             .expect("write compound");
         let record = self.read_record();
         self.changes.clear();
-        Self::decode(&record, xid, &mut self.changes)
+        Self::decode(&record, xid, &mut self.changes, &mut self.verifier)
     }
 
     /// Send a COMPOUND with an explicit minor version. Returns the overall
@@ -1148,7 +1156,8 @@ impl NfsClient {
 
     /// Like `call`, or `None` if the server closes the connection instead.
     pub fn try_call(&mut self, tag: &[u8], ops: Ops) -> Option<(u32, Vec<Reply>)> {
-        self.send_raw(tag, 0, ops.finish());
+        // It may have closed it before this request.
+        self.try_send(tag, 0, ops.finish(), self.xid + 1).ok()?;
         self.receive()
     }
 
@@ -1165,6 +1174,10 @@ impl NfsClient {
 
     /// The same with this xid, to repeat a request of another connection.
     pub fn send_with_xid(&mut self, tag: &[u8], minor: u32, ops: Vec<u8>, xid: u32) {
+        self.try_send(tag, minor, ops, xid).expect("write compound");
+    }
+
+    fn try_send(&mut self, tag: &[u8], minor: u32, ops: Vec<u8>, xid: u32) -> std::io::Result<()> {
         self.xid = xid;
         let mut w = Writer::new();
         w.u32(xid);
@@ -1180,9 +1193,7 @@ impl NfsClient {
         w.string(tag);
         w.u32(minor);
         w.raw(&ops);
-        self.stream
-            .write_all(&rpc::frame_record(&w.into_bytes()))
-            .expect("write compound");
+        self.stream.write_all(&rpc::frame_record(&w.into_bytes()))
     }
 
     /// The reply to the last `send_raw`; `None` if the server closed the
@@ -1190,7 +1201,12 @@ impl NfsClient {
     pub fn receive(&mut self) -> Option<(u32, Vec<Reply>)> {
         let record = self.try_read_record()?;
         self.changes.clear();
-        Some(Self::decode(&record, self.xid, &mut self.changes))
+        Some(Self::decode(
+            &record,
+            self.xid,
+            &mut self.changes,
+            &mut self.verifier,
+        ))
     }
 
     /// The next reply, whatever it answers, with its xid.
@@ -1198,7 +1214,7 @@ impl NfsClient {
         let record = self.try_read_record()?;
         self.changes.clear();
         let xid = Reader::new(&record).u32().expect("xid");
-        let (status, replies) = Self::decode(&record, xid, &mut self.changes);
+        let (status, replies) = Self::decode(&record, xid, &mut self.changes, &mut self.verifier);
         Some((xid, status, replies))
     }
 
@@ -1280,7 +1296,12 @@ impl NfsClient {
         assert_eq!(r.u32().expect("accept_stat"), 0);
     }
 
-    fn decode(record: &[u8], xid: u32, changes: &mut Vec<ChangeInfo>) -> (u32, Vec<Reply>) {
+    fn decode(
+        record: &[u8],
+        xid: u32,
+        changes: &mut Vec<ChangeInfo>,
+        verifier: &mut [u8; 8],
+    ) -> (u32, Vec<Reply>) {
         let mut r = Reader::new(record);
         assert_eq!(r.u32().expect("xid"), xid);
         assert_eq!(r.u32().expect("REPLY"), 1);
@@ -1344,12 +1365,12 @@ impl NfsClient {
                 nfs4::OP_WRITE => {
                     let count = r.u32().expect("count");
                     let committed = r.u32().expect("committed");
-                    let _ = r.opaque_fixed(8).expect("verifier");
+                    verifier.copy_from_slice(r.opaque_fixed(8).expect("verifier"));
                     Reply::Written { count, committed }
                 }
                 nfs4::OP_COMMIT => {
                     // RFC 7530 §16.8.2: COMMIT4resok { verifier4 commit_verifier; }
-                    let _ = r.opaque_fixed(8).expect("commit verifier");
+                    verifier.copy_from_slice(r.opaque_fixed(8).expect("commit verifier"));
                     Reply::Ok
                 }
                 nfs4::OP_ACCESS => {

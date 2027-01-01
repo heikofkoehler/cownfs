@@ -247,6 +247,10 @@ through.
 
 Items: 5.1 to 5.23, V3.4, V4.2 to V4.6, V4.8, V5.1, V5.2.
 
+5.17 found one fault and repaired it, *reproduced*: a node that had just started
+told clients that the volumes of the cluster do not exist (NOENT, STALE, an empty
+root), until it had read the junctions.
+
 **Gate (wave 23).** Go only if M3 and M4 are done and no open bug loses or
 exposes data; 5.22 passed; a restore from a second store matches every
 checksum; the crash suite passes 20 consecutive seeded runs with nothing lost;

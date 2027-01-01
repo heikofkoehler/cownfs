@@ -540,6 +540,10 @@ client that still holds handles of a volume that has moved. What a node knows
 about other owners is only a hint: if it is out of date, the node it names
 refers the client again. The rules for ownership below never look at it.
 
+A node that has just started does not know the junctions yet. Until it has read
+them it answers `NFS4ERR_DELAY` for the junctions, the listing of the root and
+the volumes of filehandles, and not that they do not exist.
+
 A client is told to try again (`NFS4ERR_DELAY`) if the owner is not in the
 table, because it never started, stopped or is dead, if its name does not
 resolve, or if the store and the name service do not answer within a second. An
@@ -636,8 +640,8 @@ At rest a node makes 5 small requests per round, however many nodes there are an
 however many volumes it owns. The controller also lists the sessions and reads
 each that has changed, one per live node. It deletes the objects of sessions that
 ended an hour ago. It reads a volume's manifest only to place the volume, and only
-while a node is free. If that fails, the volume waits a minute and the others go
-on.
+while a node is free. If that fails, the volume waits for 30 rounds, at most a
+minute, and the others go on.
 
 A node that cannot take its volume over, for example because the junction names
 another uuid, tries again after 2 s, then after 4 s, and so on up to a minute. It
