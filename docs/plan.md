@@ -312,7 +312,7 @@ These are goals to test for, not results.
 | 25,000 volumes of a dead node, all asked for at once, served in 30 s by 10 survivors; 45 s if the controller dies too. Requests and CPU per volume do not depend on how many the dead node had | simulator, default timings, 20 ms per call, taker not the controller; the ratio at 1,000 and 250,000 without delay | 1,000 volumes on 3 survivors |
 | All 250,000 volumes of a dead node asked for at once: served in 5 minutes, those with a waiting client first, at most 3,500 PUT and LIST per second in the cluster | simulator, 20 ms per call | no |
 | Draining a node with 100,000 open volumes, 1,000 of them busy and 10% with open files: empty in 10 minutes. At most 2 requests on the old owner for a volume without opens, 12 in all with opens; no volume stops for more than 5 s | simulator, 20 ms per call | 1,000 volumes |
-| A host with 10,000 volumes of its own uses 3 nodes and the one it mounted through, also after a crash, a drain and after volumes moved between hosts. 10,000 hosts on 100 nodes: at most 500 connections per node instead of 10,000 | simulator | 4 nodes, 3 kernel clients with 100 volumes each, 2 home nodes |
+| A host with 10,000 volumes of its own uses 3 nodes and the one it mounted through, also after volumes moved between hosts, and one more after a crash, a drain or a rolling restart. 10,000 hosts on 100 nodes, which mount through addresses spread over all nodes: at most 500 connections per node instead of 10,000 | simulator | 4 nodes, 3 kernel clients with 100 volumes each, 2 home nodes |
 | Fencing one volume does not interrupt the others | simulator | kill, pause and cut steps |
 
 ### Density
@@ -492,7 +492,7 @@ AWS run.
 11. Closed volumes (V2.1-V2.3) have no owner. A lost answer to the "released" manifest must keep the volume stopped until the result is known, or two nodes serve it.
 12. Density (decision 17). When a node with 250,000 volumes dies, other nodes send about 9 requests for each one that is asked for, 2 million in all, at perhaps $4 (estimate). S3 slows down a bucket whose load rises that fast; RustFS cannot show this. The nodes therefore limit how many volumes they open at once, and those that clients wait for come first. Smaller nodes lose less at a time: the limit per node can be set.
 13. Several items build on today's two threads per volume until 4.19 replaces them in wave 12. A new thread or timer per volume in the waves before must be avoided.
-14. Home nodes (decision 18) know a host by its address. Hosts behind NAT, or that share many volumes, need a configured group. It is not known yet whether the Linux client drops a connection that it no longer needs (6.7).
+14. Home nodes (decision 18) know a host by its address. Hosts behind NAT, or that share many volumes, need a configured group. It is not known yet whether the Linux client drops a connection that it no longer needs, nor whether it follows a referral for a volume it has mounted (4.11).
 
 ### Process risks
 
