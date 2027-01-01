@@ -11,8 +11,9 @@
 mod common;
 #[path = "../../churnfs-object/tests/halfway_common/mod.rs"]
 mod halfway;
+#[path = "common/nodes.rs"]
+mod nodes;
 
-use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,162 +24,12 @@ use churnfs_nfs::nfs4;
 use churnfs_nfs::server::{Shared, PARKED};
 use churnfs_object::liveness::{break_session, read_session, Break, SessionState};
 use churnfs_object::namespace::NamespaceLog;
-use churnfs_object::{
-    create_volume, Bucket, CreateError, LivenessPolicy, MemObjectStore, VolumeKeys,
-};
+use churnfs_object::{create_volume, Bucket, CreateError, MemObjectStore, VolumeKeys};
 use common::{establish_client, NfsClient, Ops, Reply};
-
-const ROOT: &str = "c";
-
-fn policy() -> LivenessPolicy {
-    LivenessPolicy {
-        interval: Duration::from_millis(50),
-        stale_after: Duration::from_millis(400),
-        margin: Duration::from_millis(200),
-    }
-}
-
-struct Node {
-    name: String,
-    addr: SocketAddr,
-    agent: Arc<ClusterAgent>,
-    shared: Shared,
-    events: Arc<Mutex<Vec<AgentEvent>>>,
-    stop: Arc<AtomicBool>,
-}
-
-fn config(bucket: &Arc<dyn Bucket>, name: &str) -> ClusterConfig {
-    ClusterConfig {
-        bucket: Arc::clone(bucket),
-        liveness_bucket: None,
-        root: ROOT.into(),
-        node: name.into(),
-        liveness: policy(),
-        gc: Some(churnfs_object::GcPolicy::eager()),
-        grace: Duration::ZERO,
-        address_of: Arc::new(|n: &str| format!("addr-{n}")),
-    }
-}
-
-impl Node {
-    fn start(bucket: &Arc<dyn Bucket>, name: &str) -> Node {
-        Node::start_with(bucket, name, |_| {})
-    }
-
-    fn start_with(bucket: &Arc<dyn Bucket>, name: &str, setup: impl FnOnce(&mut Shared)) -> Node {
-        Node::start_as(config(bucket, name), setup)
-    }
-
-    fn start_as(cfg: ClusterConfig, setup: impl FnOnce(&mut Shared)) -> Node {
-        let name = cfg.node.clone();
-        let mut shared = Shared::new(placeholder_fs());
-        setup(&mut shared);
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let ev = Arc::clone(&events);
-        let agent = ClusterAgent::new(cfg, &mut shared, move |e| ev.lock().unwrap().push(e))
-            .expect("start node");
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let s = Arc::clone(&stop);
-        let served = shared.clone();
-        std::thread::spawn(move || {
-            let _ = churnfs_nfs::server::serve_listener_until(listener, &served, &s);
-        });
-        Node {
-            name,
-            addr,
-            agent,
-            shared,
-            events,
-            stop,
-        }
-    }
-
-    fn released(&self) -> bool {
-        self.events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| matches!(e, AgentEvent::Released { .. }))
-    }
-
-    fn fenced(&self) -> bool {
-        self.events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| matches!(e, AgentEvent::Fenced { .. }))
-    }
-
-    fn replaced(&self) -> usize {
-        let events = self.events.lock().unwrap();
-        let replaced = |e: &&AgentEvent| matches!(e, AgentEvent::Replaced);
-        events.iter().filter(replaced).count()
-    }
-
-    fn noted(&self, text: &str) -> bool {
-        self.events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| matches!(e, AgentEvent::Note(m) if m.contains(text)))
-    }
-
-    /// Stop cleanly, as a server process does on SIGTERM.
-    fn stop(self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = self.agent.lease().stop();
-    }
-}
-
-/// Run rounds on every node until `done` holds.
-fn rounds(nodes: &[&Node], what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out: {what}");
-        for n in nodes {
-            n.agent.round().expect("round");
-        }
-        std::thread::sleep(policy().interval);
-    }
-}
-
-fn setup() -> (Arc<dyn Bucket>, [u8; 16], [u8; 16]) {
-    let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let mut uuids = Vec::new();
-    for v in ["va", "vb"] {
-        let (fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, v, "mkfs", 4096).unwrap();
-        uuids.push(fs.uuid());
-    }
-    let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
-    ns.add(&bucket, ROOT, "a", "va").unwrap();
-    ns.add(&bucket, ROOT, "b", "vb").unwrap();
-    (bucket, uuids[0], uuids[1])
-}
+use nodes::{config, locations, policy, read_file, rounds, setup, write_file, Node, ROOT};
 
 fn fsid(attrs: &[(u32, Vec<u8>)]) -> Vec<u8> {
     common::attr_raw(attrs, nfs4::FATTR4_FSID).to_vec()
-}
-
-fn locations(attrs: &[(u32, Vec<u8>)]) -> Vec<(String, String)> {
-    common::cluster::decode_fs_locations(common::attr_raw(attrs, nfs4::FATTR4_FS_LOCATIONS))
-}
-
-fn write_file(addr: &SocketAddr, uuid: &[u8; 16], name: &[u8], data: &[u8]) {
-    let mut c = NfsClient::connect(addr);
-    let clientid = establish_client(&mut c, b"writer");
-    let ino = common::create_file(&mut c, uuid, clientid, ROOT_INO, name, 0o644);
-    let mut ops = Ops::new();
-    ops.putfh(uuid, ino);
-    ops.write(0, nfs4::FILE_SYNC4, data);
-    c.check_ok(b"write", ops);
-}
-
-fn read_file(addr: &SocketAddr, uuid: &[u8; 16], name: &[u8]) -> Vec<u8> {
-    let mut c = NfsClient::connect(addr);
-    let fh = c.lookup_fh(uuid, ROOT_INO, name).expect("lookup");
-    c.read_all(uuid, fh.inode, 1 << 16)
 }
 
 /// The server's exit hook is set before the node has a volume; it must hold
@@ -379,9 +230,7 @@ fn namespace_root_referrals_move_and_restart() {
     holder.check_ok(b"close moved open", ops);
     drop(holder);
     assert!(
-        n3.events.lock().unwrap().iter().any(
-            |e| matches!(e, AgentEvent::Note(m) if m.contains("state records, no grace period"))
-        ),
+        n3.noted("state records, no grace period"),
         "n3 took the state over"
     );
     // n1 (done) now refers a to n3.
@@ -828,11 +677,7 @@ fn move_with_an_unknown_outcome(background: bool) {
         n1.released() && n2.agent.owned_volume().as_deref() == Some("va")
     });
     assert!(n1
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|e| matches!(e, AgentEvent::Released { volume, to } if volume == "va" && to == "n2")));
+        .saw(|e| matches!(e, AgentEvent::Released { volume, to } if volume == "va" && to == "n2")));
     assert_eq!(read_file(&n2.addr, &uuid, b"f3"), b"moved");
     assert!(n2.noted("state records, no grace period"));
     n1.stop();

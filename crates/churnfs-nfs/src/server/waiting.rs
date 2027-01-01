@@ -22,8 +22,9 @@ use super::lock_recover;
 use super::outbox::{Outbox, Place};
 use crate::drc::Claim;
 use crate::metrics::Metrics;
-use crate::nfs4::{OpResult, NFS4ERR_DELAY, NFS4ERR_IO, NFS4_OK};
+use crate::nfs4::{OpResult, StateId, NFS4ERR_DELAY, NFS4ERR_IO, NFS4_OK};
 use crate::slot::VolumeSlot;
+use crate::state::StateManager;
 
 /// How often a wait looks whether it still has a purpose.
 const SLICE: Duration = Duration::from_secs(1);
@@ -31,15 +32,23 @@ const SLICE: Duration = Duration::from_secs(1);
 const OWNER_SLICE: Duration = Duration::from_millis(100);
 
 /// An operation whose data is in the `Fs` and that is good once it is durable.
+/// Or several changes of names and attributes, one after the other.
 pub(super) struct Ticket {
     pub(super) slot: Arc<VolumeSlot>,
     /// The coordinator of the `Fs` that has the data.
     pub(super) coord: Arc<TxgCoord>,
     pub(super) id: u64,
-    /// Nothing in the compound had changed before this operation.
+    /// Nothing in the compound had changed before this operation, and no
+    /// other one has joined it.
     pub(super) only: bool,
-    /// Its number, its place in the results, and when it began. Not known to
-    /// the operation itself, see `Session::run_each`.
+    /// Of `Session::sync_names`: another such operation may join it.
+    pub(super) names: bool,
+    /// The opens that did not exist before. If the commit fails for good, no
+    /// client is told of them.
+    pub(super) opened: Vec<(Arc<StateManager>, StateId)>,
+    /// Its number, its place in the results, and when it began: of the first
+    /// one, if others joined it. Not known to the operation itself, see
+    /// `Session::run_each`.
     pub(super) opnum: u32,
     pub(super) at: usize,
     pub(super) start: Instant,
@@ -66,6 +75,23 @@ impl Ticket {
             // The background thread hit a persistent error (disk failure):
             // report it, don't hang.
             Synced::Failed(_) | Synced::Closed(_) => Fate::Lost(NFS4ERR_IO),
+        }
+    }
+
+    /// Wait for `later` too, a later ticket for the same `Fs`.
+    pub(super) fn join(&mut self, later: Ticket) {
+        debug_assert!(Arc::ptr_eq(&self.coord, &later.coord));
+        // Txgs become durable in their order.
+        self.id = self.id.max(later.id);
+        self.only = false;
+        self.opened.extend(later.opened);
+    }
+
+    /// The operation has an error, so its client does not know what it
+    /// opened and would never close it.
+    pub(super) fn take_opens_back(&self) {
+        for (state, id) in &self.opened {
+            state.forget_open(id);
         }
     }
 
@@ -139,7 +165,9 @@ impl Unsettled {
         let settled =
             |s: &Arc<VolumeSlot>| !self.locks && durable.is_some_and(|d| Arc::ptr_eq(d, s));
         for slot in self.used.iter().filter(|s| !settled(s)) {
-            // The change is not lost yet.
+            // The change is not lost yet. In a planned move this is false from
+            // `begin_handoff` on. That is safe because both callers have
+            // committed everything before that, under the same write lock.
             if slot.unconfirmed() {
                 return wait(Verdict::WaitForOwner);
             }
@@ -190,8 +218,17 @@ impl Unsettled {
     /// The operation with the ticket failed: the results end with it.
     pub(super) fn cut(&self, status: u32, results: &mut Vec<OpResult>) {
         let t = self.ticket.as_ref().expect("its error is the reason");
+        t.take_opens_back();
         results.truncate(t.at);
         results.push(OpResult::err(t.opnum, status));
+    }
+
+    /// Nothing that counts was done: the client sends the request again, or
+    /// gives up and never closes what it opened.
+    pub(super) fn refuse(&self) {
+        if let Some(t) = &self.ticket {
+            t.take_opens_back();
+        }
     }
 
     /// Count the operation with the ticket, which ends only now.
@@ -238,6 +275,7 @@ impl Reply {
                 Some(reply)
             }
             Verdict::Delay => {
+                self.what.refuse();
                 let first = OpResult::err(self.results[0].opnum, NFS4ERR_DELAY);
                 debug_assert_eq!(self.results[0].status, NFS4_OK);
                 // Forgotten before it is sent: the repeated request has to run.

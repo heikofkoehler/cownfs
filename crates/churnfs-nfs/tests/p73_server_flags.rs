@@ -92,6 +92,7 @@ fn cluster_accepts_its_flags() {
         "--gc-delay-secs", "2",
         "--grace-period-secs", "0",
         "--txg-interval-ms", "50",
+        "--metadata-sync", "off",
         "--admin-addr", "127.0.0.1:0",
         "--admin-token-file", token.to_str().unwrap(),
         "--export", "10.0.0.5/32:rw,no_root_squash",
@@ -138,6 +139,41 @@ fn a_node_id_that_does_not_resolve_is_refused() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     let want = "error: node id n1.invalid does not resolve to an address\n";
     assert!(err.contains(want), "{err}");
+}
+
+/// Nobody shall believe by a typo that changes are stored, or that they are not.
+#[test]
+fn metadata_sync_is_on_or_off() {
+    for cluster in [false, true] {
+        for value in [Some("yes"), Some(""), Some("ON"), None] {
+            let mut args = vec!["/tmp/never-created.img", "--metadata-sync"];
+            args.extend(value);
+            if cluster {
+                args.splice(0..1, ["--cluster", "--node-id", "n1", URI]);
+            }
+            let (code, err) = server(&args);
+            assert_eq!(code, Some(2), "{args:?}: {err}");
+            assert!(err.contains("error: --metadata-sync: "), "{args:?}: {err}");
+        }
+    }
+}
+
+/// Two nodes with the same number could take each other's stateids for their own.
+#[test]
+fn a_server_id_is_a_number() {
+    for cluster in [false, true] {
+        for value in ["n1", "-1", "4294967296", ""] {
+            let mut args = vec!["/tmp/never-created.img", "--server-id", value];
+            if cluster {
+                args.splice(0..1, ["--cluster", "--node-id", "n1", URI]);
+            }
+            let (code, err) = server(&args);
+            assert_eq!(code, Some(2), "{args:?}: {err}");
+            assert!(err.contains("error: --server-id "), "{args:?}: {err}");
+        }
+    }
+    let (code, err) = server(&["/tmp/never-created.img", "--server-id"]);
+    assert_eq!(code, Some(2), "{err}");
 }
 
 /// A limit the server cannot read ends the start, in both modes.

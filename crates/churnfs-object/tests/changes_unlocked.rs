@@ -36,9 +36,10 @@ fn change<T>(
 ) -> (Option<Result<T, FsError>>, usize) {
     let mut wanted = Wanted::default();
     for fetches in 0..128 {
-        let before = net.calls(BucketOp::Get);
+        let reads = || net.calls(BucketOp::Get) + net.calls(BucketOp::GetRange);
+        let before = reads();
         let done = fs.try_change(&mut wanted, &f);
-        let asked = net.calls(BucketOp::Get) - before;
+        let asked = reads() - before;
         assert_eq!(asked, 0, "asked the store under the lock");
         if let Some(r) = done {
             assert_eq!(wanted.late(), 0);
@@ -240,9 +241,14 @@ fn model(seed: u64, blocks: u64, steps: usize) -> (usize, usize) {
             false => random_op(&mut rng),
         };
         let ctx = |op: &Op| format!("seed {seed}, step {step}, {op:?}");
+        if step % 3 == 0 {
+            // Commits with several short segments, which go into a pack.
+            cold.debug_close_segment();
+            warm.debug_close_segment();
+        }
         if rng.below(4) == 0 {
             let nth = 1 + rng.below(20) as usize;
-            net.fail_nth(BucketOp::Get, "/seg/", nth, Fault::Broken);
+            net.fail_nth(BucketOp::SegmentRead, "", nth, Fault::Broken);
         }
         let mut given_up = 0;
         let (got, fetches) = change(
@@ -276,11 +282,16 @@ fn model(seed: u64, blocks: u64, steps: usize) -> (usize, usize) {
                 }
             }
             10 => {
-                for fs in [&mut cold, &mut warm] {
-                    match fs.snapshot_list().unwrap().as_slice() {
-                        [] | [_] => drop(fs.snapshot_create(b"s")),
-                        [(id, _), ..] => fs.snapshot_delete(*id).unwrap(),
-                    }
+                let snaps = cold.snapshot_list().unwrap();
+                assert_eq!(warm.snapshot_list().unwrap(), snaps);
+                if let [(id, _), _, ..] = snaps[..] {
+                    cold.snapshot_delete(id).unwrap();
+                    warm.snapshot_delete(id).unwrap();
+                } else {
+                    let create = |fs: &mut Fs| fs.snapshot_create(b"s");
+                    let (got, _) = change(&mut cold, &net, create, |_| ());
+                    let want = Some(create(&mut warm));
+                    assert_eq!(format!("{got:?}"), format!("{want:?}"));
                 }
             }
             _ => {}
@@ -296,6 +307,7 @@ fn model(seed: u64, blocks: u64, steps: usize) -> (usize, usize) {
         extents(&cold)
     );
     assert!(failed > 20, "{failed} given up");
+    assert!(sink.stats().packs > 10, "{} packs", sink.stats().packs);
     (most, refused)
 }
 
@@ -322,8 +334,8 @@ fn a_full_disk_asks_no_store_under_the_lock() {
     }
 }
 
-/// The first overwrite after opening reads the extent trees of all snapshots.
-/// They come side by side: a round trip for each level, not for each snapshot.
+/// Nothing reads the extent trees of the snapshots: an overwrite fetches no
+/// more than without them, and a snapshot only a path of their own tree.
 #[test]
 fn many_snapshots_need_few_fetches() {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
@@ -346,5 +358,11 @@ fn many_snapshots_need_few_fetches() {
     fs.set_node_cache_cap(1);
     let (done, fetches) = change(&mut fs, &net, |fs| write(fs, 7), |_| ());
     done.unwrap().unwrap();
-    assert!(fetches <= 9, "{fetches} fetches");
+    assert!(fetches <= 5, "{fetches} fetches");
+    let create = |fs: &mut Fs| fs.snapshot_create(b"new");
+    let (done, fetches) = change(&mut fs, &net, create, |_| ());
+    done.unwrap().unwrap();
+    assert!((1..=3).contains(&fetches), "{fetches} fetches");
+    // Each snapshot is found by its own records.
+    assert_eq!(fs.snapshot_list().unwrap().len(), 301);
 }

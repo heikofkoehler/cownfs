@@ -50,11 +50,22 @@
 //! do not change. Offsets not present read as zeros, like never-written
 //! blocks: nothing reachable is ever absent.
 //!
+//! # Packs
+//!
+//! If one `sync` has several short segments (of at most
+//! [`PACK_SEGMENT_BLOCKS`]), they go into one object, a pack: their segment
+//! objects as above, one after the other. Which segments are in which pack is
+//! decided once, before the first upload, and kept until the table knows
+//! them. So a retry sends the same bytes under the same names, and a reader
+//! finds them between the upload and the commit. The name has the generation
+//! of the commit that will name the pack.
+//!
 //! # Read path
 //!
 //! A read first checks the write buffer, then the [`SegmentCache`] of whole
 //! segments, which a server shares between its volumes; a miss fetches and
-//! verifies the whole segment (at most 2 MiB with the default size).
+//! verifies the whole segment (at most 2 MiB with the default size), of a
+//! pack only the bytes of that segment (at most 256 KiB and a trailer).
 //! Uploaded segments go into the cache.
 //!
 //! Where a segment is stored is looked up in the table of the last committed
@@ -65,7 +76,7 @@
 //! it, so the read starts over if there is one. If there is none, a missing
 //! page is an error: it would hide data.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::ops::Range;
@@ -89,6 +100,13 @@ pub const SPARSE_TRAILER_LEN: usize = 40;
 
 /// Uploads in flight at once during a `sync`.
 pub const UPLOAD_CONCURRENCY: usize = 16;
+
+/// Most blocks of a segment that goes into a pack (256 KiB). A longer one is
+/// worth compacting on its own, and a segment in a pack cannot be compacted.
+pub const PACK_SEGMENT_BLOCKS: u64 = 64;
+
+/// Most bytes of a pack.
+pub const PACK_BYTES: u64 = 1 << 20;
 
 /// Segments that fit in the cache of a device that shares none (512 MiB at
 /// 2 MiB each).
@@ -340,6 +358,50 @@ struct SegBuf {
     high: u32,
 }
 
+/// Where segments are in a pack that the table does not know yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackPlan {
+    pub name: ObjectName,
+    /// Ascending, without gaps, at least two.
+    pub parts: Vec<PackPart>,
+}
+
+/// One segment of a [`PackPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackPart {
+    pub segno: u64,
+    pub offset: u64,
+    pub len: u32,
+}
+
+impl PackPart {
+    fn end(&self) -> u64 {
+        self.offset + self.len as u64
+    }
+}
+
+impl PackPlan {
+    /// Bytes of the object.
+    pub fn bytes(&self) -> u64 {
+        self.parts.last().map_or(0, PackPart::end)
+    }
+
+    /// The place of a segment in this pack, which has number `no`.
+    pub fn place(&self, no: u64, part: &PackPart) -> Location {
+        Location::Pack {
+            no,
+            name: self.name,
+            offset: part.offset,
+            len: part.len,
+        }
+    }
+}
+
+/// Bytes of the object of a segment with `blocks` blocks.
+pub(crate) fn segment_bytes(blocks: u64) -> u64 {
+    blocks * BLOCK_SIZE as u64 + TRAILER_LEN as u64
+}
+
 #[derive(Default)]
 struct WriteState {
     /// Segments still accepting writes.
@@ -348,6 +410,67 @@ struct WriteState {
     sealed: BTreeMap<u64, SegBuf>,
     /// Every block below this is sealed (a multiple of segment_blocks).
     sealed_below: u64,
+    /// The packs of the next commit, stored or not. They stay until the
+    /// device reads through a table that has their segments.
+    packs: Vec<PackPlan>,
+    /// For every sealed segment below this it is decided whether it goes into
+    /// a pack.
+    planned_to: u64,
+    /// The `n` of the next pack's name. Never used twice.
+    next_pack: u32,
+}
+
+impl WriteState {
+    /// Decide which of the newly sealed segments share an object, for the
+    /// commit after `generation`.
+    fn plan_packs(&mut self, segment_blocks: u64, epoch: u32, generation: u64) {
+        let to = self.sealed_below / segment_blocks;
+        let from = std::mem::replace(&mut self.planned_to, to);
+        // Before the first manifest nothing says which epochs exist.
+        if generation == 0 {
+            return;
+        }
+        let mut packs: Vec<Vec<PackPart>> = Vec::new();
+        for (&segno, b) in self.sealed.range(from..) {
+            let blocks = b.high as u64;
+            if blocks == segment_blocks || blocks > PACK_SEGMENT_BLOCKS {
+                continue;
+            }
+            let len = segment_bytes(blocks) as u32;
+            let last = packs.last_mut().and_then(|p| Some((p.last()?.end(), p)));
+            match last {
+                Some((offset, p)) if offset + len as u64 <= PACK_BYTES => {
+                    p.push(PackPart { segno, offset, len })
+                }
+                _ => packs.push(vec![PackPart {
+                    segno,
+                    offset: 0,
+                    len,
+                }]),
+            }
+        }
+        for parts in packs.into_iter().filter(|p| p.len() > 1) {
+            let name = ObjectName {
+                epoch,
+                gen: generation + 1,
+                n: self.next_pack,
+            };
+            self.next_pack += 1;
+            self.packs.push(PackPlan { name, parts });
+        }
+    }
+}
+
+/// One object to be stored, with the segments in it.
+struct Upload {
+    key: String,
+    parts: Vec<UploadPart>,
+}
+
+struct UploadPart {
+    segno: u64,
+    offset: u64,
+    data: Arc<Vec<u8>>,
 }
 
 /// A cache for one device, with room for `segments` whole segments.
@@ -467,18 +590,33 @@ impl SegmentDevice {
         Arc::clone(&self.cache.read().unwrap())
     }
 
-    fn cache_key(&self, object: &str) -> CacheKey {
+    /// The key of what is at `offset` of an object: 0 but for packs.
+    fn cache_key(&self, object: &str, offset: u64) -> CacheKey {
         CacheKey {
             volume: self.volume,
             object: object.into(),
-            offset: 0,
+            offset,
         }
     }
 
     /// Read through the table of a newer generation from now on. What is
     /// cached stays right: a segment that moved is cached under a new key.
     pub fn set_table(&self, view: TableView) {
+        let end = view.end;
         *self.view.write().unwrap() = Arc::new(view);
+        view_hook();
+        // Only now: a reader that finds the plan gone finds the new table, if
+        // not at once then when it looks again, see `with_view`.
+        let known = |p: &PackPlan| p.parts.iter().all(|s| s.segno < end);
+        self.writes.lock().unwrap().packs.retain(|p| !known(p));
+    }
+
+    /// The packs that hold segments of `segments`, for the commit that adds
+    /// those to the table.
+    pub(crate) fn packs_for(&self, segments: Range<u64>) -> Vec<PackPlan> {
+        let w = self.writes.lock().unwrap();
+        let in_range = |p: &&PackPlan| p.parts.iter().any(|s| segments.contains(&s.segno));
+        w.packs.iter().filter(in_range).cloned().collect()
     }
 
     fn view(&self) -> Arc<TableView> {
@@ -545,10 +683,34 @@ impl SegmentDevice {
         segno: u64,
     ) -> io::Result<Option<Location>> {
         if segno >= v.end {
-            let epoch = self.epoch as u32;
-            return Ok(Some(Location::Own { epoch }));
+            return Ok(Some(self.new_place(segno)));
         }
         Ok(v.table.locate(pages, segno)?)
+    }
+
+    /// Where this device stores a segment that the table does not know. Ask
+    /// only after the view was read: a plan goes when a newer one is there.
+    fn new_place(&self, segno: u64) -> Location {
+        let w = self.writes.lock().unwrap();
+        let in_pack = w.packs.iter().find_map(|p| {
+            let i = p.parts.binary_search_by_key(&segno, |s| s.segno).ok()?;
+            // The commit gives the pack its number. Reads need only the name.
+            Some(p.place(u64::MAX, &p.parts[i]))
+        });
+        in_pack.unwrap_or(Location::Own {
+            epoch: self.epoch as u32,
+        })
+    }
+
+    /// The object at `at`, which holds segment `segno`, and its cache key.
+    fn segment_key(&self, segno: u64, at: &Location) -> (String, CacheKey) {
+        let object = self.keys.location(segno, at);
+        let offset = match at {
+            Location::Pack { offset, .. } => *offset,
+            _ => 0,
+        };
+        let key = self.cache_key(&object, offset);
+        (object, key)
     }
 
     /// Create `key`, or find that an earlier request of this device did.
@@ -571,12 +733,62 @@ impl SegmentDevice {
         }
     }
 
-    /// Upload one sealed segment; idempotent.
-    fn upload(&self, segno: u64, buf: &SegBuf) -> io::Result<Vec<u8>> {
-        let payload = &buf.data[..buf.high as usize * BLOCK_SIZE];
-        let obj = encode_segment(segno, self.epoch, payload);
-        self.create(&self.keys.segment(self.epoch, segno), &obj)?;
-        Ok(payload.to_vec())
+    /// What is sealed and not stored yet, by object. Reads still find it in
+    /// the write buffer, and writes to open segments go on meanwhile.
+    fn uploads(&self) -> Vec<Upload> {
+        let generation = self.view().generation;
+        let mut w = self.writes.lock().unwrap();
+        w.plan_packs(self.segment_blocks, self.epoch as u32, generation);
+        let part = |segno: u64, offset: u64| {
+            let b = &w.sealed[&segno];
+            let data = Arc::new(b.data[..b.high as usize * BLOCK_SIZE].to_vec());
+            UploadPart {
+                segno,
+                offset,
+                data,
+            }
+        };
+        let mut packed = HashSet::new();
+        let mut all = Vec::new();
+        for p in &w.packs {
+            packed.extend(p.parts.iter().map(|s| s.segno));
+            // They leave the buffer together.
+            if w.sealed.contains_key(&p.parts[0].segno) {
+                all.push(Upload {
+                    key: self.keys.pack(&p.name),
+                    parts: p.parts.iter().map(|s| part(s.segno, s.offset)).collect(),
+                });
+            }
+        }
+        for &segno in w.sealed.keys().filter(|s| !packed.contains(s)) {
+            all.push(Upload {
+                key: self.keys.segment(self.epoch, segno),
+                parts: vec![part(segno, 0)],
+            });
+        }
+        all
+    }
+
+    /// Store one object; idempotent.
+    fn upload(&self, u: &Upload) -> io::Result<()> {
+        let encode = |p: &UploadPart| encode_segment(p.segno, self.epoch, &p.data);
+        let obj = match &u.parts[..] {
+            [one] => encode(one),
+            several => several.iter().map(encode).collect::<Vec<_>>().concat(),
+        };
+        self.create(&u.key, &obj)
+    }
+
+    /// `u` is stored: move its segments from the write buffer to the cache.
+    fn uploaded(&self, u: &Upload) {
+        // The cache first: no reader may miss it in both.
+        let cache = self.cache();
+        for p in &u.parts {
+            let key = self.cache_key(&u.key, p.offset);
+            cache.insert(key, Cached::Bytes(Arc::clone(&p.data)));
+        }
+        let mut w = self.writes.lock().unwrap();
+        u.parts.iter().for_each(|p| drop(w.sealed.remove(&p.segno)));
     }
 
     /// Store new table pages; idempotent. After an error any of them may
@@ -593,7 +805,7 @@ impl SegmentDevice {
     /// Keep pages that were just stored, so that nobody has to get them.
     pub(crate) fn cache_pages(&self, pages: &[NewPage]) {
         for p in pages {
-            let key = self.cache_key(&self.keys.page(&p.name));
+            let key = self.cache_key(&self.keys.page(&p.name), 0);
             self.cache().insert(key, Cached::Page(Arc::clone(&p.page)));
         }
     }
@@ -605,11 +817,17 @@ impl SegmentDevice {
             };
             let epoch = match at {
                 Location::Own { epoch } => Some(epoch as u64),
-                _ => None,
+                Location::Pack { name, .. } => Some(name.epoch as u64),
+                Location::Copy(_) => None,
             };
-            let object = self.keys.location(segno, &at);
-            let found = self.cache().get_or_load(&self.cache_key(&object), || {
-                let raw = self.bucket.get(&object)?;
+            let (object, key) = self.segment_key(segno, &at);
+            let found = self.cache().get_or_load(&key, || {
+                let raw = match at {
+                    Location::Pack { offset, len, .. } => {
+                        self.bucket.get_range(&object, offset, len as u64)?
+                    }
+                    _ => self.bucket.get(&object)?,
+                };
                 let data = raw.map(|raw| decode_any(&raw, segno, epoch)).transpose()?;
                 Ok(data.map(Cached::from))
             })?;
@@ -630,6 +848,7 @@ impl SegmentDevice {
     ) -> io::Result<Option<T>> {
         loop {
             let v = self.view();
+            view_hook();
             let found = read(&v);
             let missing = match &found {
                 Ok(found) => found.is_none(),
@@ -643,7 +862,7 @@ impl SegmentDevice {
 
     fn page_key(&self, r: &PageRef) -> (String, CacheKey) {
         let object = self.keys.page(&r.name);
-        let key = self.cache_key(&object);
+        let key = self.cache_key(&object, 0);
         (object, key)
     }
 
@@ -658,8 +877,7 @@ impl SegmentDevice {
         let Some(at) = at else {
             return Ok(None);
         };
-        let object = self.keys.location(segno, &at);
-        match self.cache().get(&self.cache_key(&object)) {
+        match self.cache().get(&self.segment_key(segno, &at).1) {
             Some(Cached::Bytes(data)) => Ok(Some(data)),
             None => Ok(None),
             Some(Cached::Page(_)) => unreachable!("a segment has another key than a page"),
@@ -720,6 +938,14 @@ impl SegmentDevice {
         }
     }
 }
+
+/// Called when a read has the table and did not use it yet, for a test that
+/// lets a commit through there, and when a commit changed the table and not
+/// yet the rest, for one that reads there.
+#[cfg(not(test))]
+fn view_hook() {}
+#[cfg(test)]
+use tests::view_hook;
 
 /// Fill `buf` from byte `off` of a segment on. What was never written is zero.
 fn copy_from(data: Option<&Vec<u8>>, off: usize, buf: &mut [u8]) {
@@ -913,40 +1139,12 @@ impl BlockDevice for SegmentDevice {
         if let Some(ms) = latency_ms {
             std::thread::sleep(std::time::Duration::from_millis(ms));
         }
-        // Take the sealed segments out for the upload; writes to open
-        // segments proceed meanwhile. Reads of a segment in flight
-        // still see it: it is put back below on failure, and the
-        // cache holds it on success.
-        let pending: Vec<(u64, SegBuf)> = {
-            let w = self.writes.lock().unwrap();
-            w.sealed
-                .iter()
-                .map(|(&s, b)| {
-                    (
-                        s,
-                        SegBuf {
-                            data: b.data.clone(),
-                            high: b.high,
-                        },
-                    )
-                })
-                .collect()
-        };
         let mut first_err = None;
-        for chunk in pending.chunks(UPLOAD_CONCURRENCY) {
-            let results = at_once(chunk, |(segno, buf)| self.upload(*segno, buf));
-            for ((segno, _), r) in chunk.iter().zip(results) {
-                let segno = *segno;
+        for chunk in self.uploads().chunks(UPLOAD_CONCURRENCY) {
+            for (u, r) in chunk.iter().zip(at_once(chunk, |u| self.upload(u))) {
                 match r {
-                    Ok(data) => {
-                        // The cache first: no reader may miss it in both.
-                        let key = self.keys.segment(self.epoch, segno);
-                        self.cache().insert(self.cache_key(&key), data.into());
-                        self.writes.lock().unwrap().sealed.remove(&segno);
-                    }
-                    Err(e) => {
-                        first_err.get_or_insert(e);
-                    }
+                    Ok(()) => self.uploaded(u),
+                    Err(e) => drop(first_err.get_or_insert(e)),
                 }
             }
         }
@@ -1006,11 +1204,24 @@ impl BlockDevice for SegmentDevice {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::time::Duration;
 
     use super::*;
     use crate::segtable::testing::{at_epoch, merge, table, NoPages};
+    use crate::segtable::{Change, Entry, Live};
     use crate::{BucketOp, Fault, FaultBucket, MemObjectStore};
+
+    type Hook = Box<dyn FnOnce()>;
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn view_hook() {
+        if let Some(f) = HOOK.take() {
+            f();
+        }
+    }
 
     const SB: u16 = 8; // small segments keep tests readable
     const UUID: [u8; 16] = [1; 16];
@@ -1155,6 +1366,181 @@ mod tests {
         assert!(dev.seal_below(12).is_err(), "seal point must be a boundary");
         dev.seal_below(0).unwrap(); // below current seal: no-op
         assert_eq!(dev.sealed_below(), 8);
+    }
+
+    /// The table `v` with the segments of `plans` and those that have an
+    /// object of their own, as the commit after it makes it.
+    fn committed(v: &TableView, plans: &[PackPlan], end: u64) -> TableView {
+        let mut table = TableRoot::clone(&v.table);
+        let mut places = BTreeMap::new();
+        for p in plans {
+            let (no, name, len) = (table.next_pack(), p.name, p.bytes());
+            table.record(Change::Pack { no, name, len }).unwrap();
+            places.extend(p.parts.iter().map(|s| (s.segno, p.place(no, s))));
+        }
+        for segno in v.end..end {
+            let entry = Entry {
+                held: SB,
+                live: Live::first(SB),
+                at: places.get(&segno).copied().unwrap_or(at_epoch(1)),
+                dead: None,
+            };
+            table.record(Change::Add { segno, entry }).unwrap();
+        }
+        TableView {
+            generation: v.generation + 1,
+            table: Arc::new(table),
+            end,
+        }
+    }
+
+    /// Write `blocks` blocks of segment `segno`.
+    fn fill(dev: &SegmentDevice, segno: u64, blocks: u64) {
+        for i in 0..blocks {
+            let n = segno * SB as u64 + i;
+            dev.write_block(n, &blk(n as u8)).unwrap();
+        }
+    }
+
+    fn pack_name(gen: u64, n: u32) -> ObjectName {
+        ObjectName { epoch: 1, gen, n }
+    }
+
+    #[test]
+    fn short_segments_go_into_packs() {
+        let store = Arc::new(MemObjectStore::new());
+        let keys = VolumeKeys::new("r", "v").unwrap();
+        // Before there is a manifest, all have their own objects.
+        let dev = device(store.clone(), &keys, 1, view(0, &[]));
+        (0..2).for_each(|segno| fill(&dev, segno, 1));
+        dev.seal_below(16).unwrap();
+        dev.sync().unwrap();
+        assert_eq!(
+            store.object_keys(),
+            [keys.segment(1, 0), keys.segment(1, 1)]
+        );
+
+        // Full segments stay alone, and a pack has at most 1 MiB: 36 of 7
+        // blocks each.
+        let first = view(4, &[at_epoch(1); 2]);
+        let dev = device(store.clone(), &keys, 1, first.clone());
+        fill(&dev, 2, 7);
+        fill(&dev, 3, 8);
+        (4..42).for_each(|segno| fill(&dev, segno, 7));
+        dev.seal_below(42 * 8).unwrap();
+        dev.sync().unwrap();
+        let (one, two) = (pack_name(5, 0), pack_name(5, 1));
+        let packs = [keys.pack(&one), keys.pack(&two)];
+        let mut want = [packs.to_vec(), vec![keys.segment(1, 3)]].concat();
+        let old = [keys.segment(1, 0), keys.segment(1, 1)];
+        want.extend(old);
+        want.sort();
+        assert_eq!(store.object_keys(), want);
+        let size = |k| Bucket::get(store.as_ref(), k).unwrap().unwrap().len() as u64;
+        assert_eq!(size(&packs[0]), 36 * segment_bytes(7));
+        assert_eq!(size(&packs[1]), 3 * segment_bytes(7));
+        assert!(size(&packs[0]) + segment_bytes(7) > PACK_BYTES);
+
+        let plans = dev.packs_for(2..42);
+        assert_eq!(plans.iter().map(|p| p.name).collect::<Vec<_>>(), [one, two]);
+        assert_eq!(dev.packs_for(42..50), []);
+        // Each segment in a pack is a whole object.
+        let raw = Bucket::get(store.as_ref(), &packs[0]).unwrap().unwrap();
+        for p in &plans[0].parts {
+            let part = &raw[p.offset as usize..][..p.len as usize];
+            assert_eq!(decode_segment(part, p.segno, Some(1)).unwrap().len(), 28672);
+        }
+        // Before and after the commit, with and without a cache.
+        for cap in [100, 0] {
+            dev.set_cache_segments(cap);
+            (16..42 * 8).for_each(|n| {
+                let want = if n % 8 < 7 || n / 8 == 3 {
+                    blk(n as u8)
+                } else {
+                    [0; BLOCK_SIZE]
+                };
+                assert_eq!(read(&dev, n), want, "block {n}");
+            });
+        }
+        let next = committed(&first, &plans, 42);
+        dev.set_table(next.clone());
+        assert_eq!(dev.packs_for(0..50), []);
+        let reader = device(store.clone(), &keys, 2, next);
+        for dev in [&dev, &reader] {
+            (16..23).for_each(|n| assert_eq!(read(dev, n), blk(n as u8), "block {n}"));
+            assert_eq!(read(dev, 330), blk(330u32 as u8));
+        }
+
+        // The numbers of a later commit go on, with the next generation.
+        fill(&dev, 42, 1);
+        fill(&dev, 43, 1);
+        dev.seal_below(44 * 8).unwrap();
+        dev.sync().unwrap();
+        assert!(store.object_keys().contains(&keys.pack(&pack_name(6, 2))));
+    }
+
+    /// What is sealed after the first try has objects of its own.
+    #[test]
+    fn a_retry_keeps_the_plan() {
+        let store = Arc::new(MemObjectStore::new());
+        let keys = VolumeKeys::new("r", "v").unwrap();
+        let net = Arc::new(FaultBucket::new(store.clone()));
+        let dev = device(net.clone(), &keys, 1, view(1, &[]));
+        dev.set_cache_segments(0);
+        (0..2).for_each(|segno| fill(&dev, segno, 2));
+        dev.seal_below(16).unwrap();
+        net.fail_nth(BucketOp::PutCreate, "/pack/", 1, Fault::Before);
+        dev.sync().unwrap_err();
+        assert_eq!(dev.pending_uploads(), 2);
+        let plans = dev.packs_for(0..2);
+        fill(&dev, 2, 2);
+        dev.seal_below(24).unwrap();
+        // The pack is stored, and nobody hears of it.
+        net.fail_nth(BucketOp::PutCreate, "/pack/", 1, Fault::After);
+        net.fail_nth(BucketOp::Get, "/pack/", 1, Fault::Before);
+        dev.sync().unwrap_err();
+        assert_eq!(dev.pending_uploads(), 2, "the pack");
+        dev.sync().unwrap();
+        assert_eq!(dev.pending_uploads(), 0);
+        assert_eq!(dev.packs_for(0..3), plans);
+        let want = [keys.pack(&pack_name(2, 0)), keys.segment(1, 2)];
+        assert_eq!(store.object_keys(), want);
+        for n in [0, 1, 8, 9, 16, 17] {
+            assert_eq!(read(&dev, n), blk(n as u8), "block {n}");
+        }
+    }
+
+    /// A read that comes while a commit takes its packs from the plans to the
+    /// table finds them in one of both.
+    #[test]
+    fn a_read_while_a_pack_is_committed() {
+        let store = Arc::new(MemObjectStore::new());
+        let keys = VolumeKeys::new("r", "v").unwrap();
+        let first = view(1, &[]);
+        let dev = Arc::new(device(store.clone(), &keys, 1, first.clone()));
+        dev.set_cache_segments(0);
+        (0..2).for_each(|segno| fill(&dev, segno, 2));
+        dev.seal_below(16).unwrap();
+        dev.sync().unwrap();
+        let next = committed(&first, &dev.packs_for(0..2), 2);
+        // Between both steps of the commit.
+        let at = Arc::clone(&dev);
+        HOOK.set(Some(Box::new(move || {
+            assert_eq!(read(&at, 9), blk(9));
+            assert_eq!(read(&at, 1), blk(1));
+        })));
+        dev.set_table(next.clone());
+        assert!(HOOK.take().is_none(), "nobody read");
+
+        // A read with the old table, while the whole commit goes by.
+        (2..4).for_each(|segno| fill(&dev, segno, 2));
+        dev.seal_below(32).unwrap();
+        dev.sync().unwrap();
+        let newest = committed(&next, &dev.packs_for(2..4), 4);
+        let at = Arc::clone(&dev);
+        HOOK.set(Some(Box::new(move || at.set_table(newest))));
+        assert_eq!(read(&dev, 25), blk(25));
+        assert_eq!(dev.packs_for(0..4), []);
     }
 
     #[test]

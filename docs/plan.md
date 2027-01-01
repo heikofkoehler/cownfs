@@ -8,7 +8,7 @@ implements an item are in [plan-items.md](plan-items.md). What was built before 
 plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2027-01-01:** M0 and M2 are reached. The code of M1 is merged, and its
-gate still needs five green nights. Waves 1 to 8 are merged. Wave 9 is next.
+gate still needs five green nights. Waves 1 to 9 are merged. Wave 10 is next.
 
 ## The plan at a glance
 
@@ -22,9 +22,9 @@ are [below](#milestones-in-detail).
 | **M0** | Stop the known data loss, make CI honest | Each e2e profile is green three nights in a row | before 1 | Reached on 2027-01-01 |
 | **M1** | Commit engine correct | Seven nights with random faults lose nothing | before 1 | Merged. 2 of 7 nights |
 | **M2** | Users are separated | The permission matrix matches ext4 | before 1 | Reached |
-| **M3** | Correct on S3, with bounded cost | No acknowledged change is lost in kills and takeovers; the cost of a commit and of a node does not grow with the volume or the cluster | 1–10 | Waves 1–8 merged, 9 next |
+| **M3** | Correct on S3, with bounded cost | No acknowledged change is lost in kills and takeovers; the cost of a commit and of a node does not grow with the volume or the cluster | 1–10 | Waves 1–9 merged, 10 next |
 | **M4** | Client state is right, and a volume is open only while it is used | One node holds 250,000 open volumes, 1% of them busy, and serves files from closed ones | 2, 6–21 | Items 4.1, 4.2, 4.3, 4.12 and 4.18 merged |
-| **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Open |
+| **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Items 5.1, 5.4 and 5.17 merged |
 | **M6** | Rely on failover | A mounted client resumes without an error in 20 of 20 crashes and 20 of 20 moves | 22–25 | Open |
 | **M7** | Millions of volumes, production | A 72-hour soak loses nothing; one million volumes exist on RustFS | 24–31 | Open |
 
@@ -47,8 +47,8 @@ format.
 | 6 | merged | M3, M4 | 3.17 Segment table 2 of 3; 3.20 Clean stop; 4.1 Unknown operations; 4.3 pynfs and pjdfstest baselines |
 | 7 | merged | M3, M4 | 3.18 Segment table 3 of 3; 3.21 Reads without the lock; 3.23 Shared reply cache; 3.24 Commit when a client waits; 4.18 RENAME and OPEN that destroy data |
 | 8 | merged | M3, M4 | 3.22 Changes without store reads under the lock; 3.25 Waiting request frees its connection; 3.26 One lease per node, takeover checks; 4.2 Stale client IDs |
-| 9 | **next** | M3, M5 | 3.27 Durable metadata; 5.1 Snapshots 1 of 3 **F**; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
-| 10 | open | M3, M4, M5; **gate of M3** | 3.28 M3 measurement; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3 **F**; 5.5 Compaction from the live map |
+| 9 | merged | M3, M5 | 3.27 Durable metadata; 5.1 Snapshots 1 of 3 **F**; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
+| 10 | **next** | M3, M4, M5; **gate of M3** | 3.28 M3 measurement; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3 **F**; 5.5 Compaction from the live map |
 | 11 | open | M4, M5 | 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; 5.23 Remove etcd; V4.2 Missing segment is an error |
 | 12 | open | M4, M5 | 4.7 Lock operations; 4.19 No thread, timer or loop per volume; 5.7 Directory records; 5.16 Server image and systemd |
 | 13 | open | M4, M5 | 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; 5.8 READDIR by hash; V5.1 Volume ID is the uuid **F** |
@@ -218,7 +218,8 @@ key is written twice. The acknowledged-change check covers create, open with
 create, remove, rename, link and setattr, and loses nothing over 20 consecutive
 seeds with kills and takeovers. A two-minute outage causes no application
 error, no lost lock and nothing applied twice. Unpacking 80,000 small files
-completes and is measured. Requests per node and round are the same for 3 and
+by 64 parallel clients completes and is measured; one client alone would need about
+11 hours since 3.27, so it unpacks fewer ([3.28](plan-items.md#328-m3-measurement-on-rustfs-s)). Requests per node and round are the same for 3 and
 1,000 volumes in the cluster, for 1 and 100 volumes owned, and for 3 and 50
 nodes, apart from the controller's one request per node. With 500,000 live segments a
 one-file commit uploads under 200 KB. Open needs the same number of requests at
@@ -244,6 +245,10 @@ through.
 ### M5. Snapshots and branches, format measured and frozen, then the trial
 
 Items: 5.1 to 5.23, V3.4, V4.2 to V4.6, V4.8, V5.1, V5.2.
+
+5.17 found one fault and repaired it, *reproduced*: a node that had just started
+told clients that the volumes of the cluster do not exist (NOENT, STALE, an empty
+root), until it had read the junctions.
 
 **Gate (wave 23).** Go only if M3 and M4 are done and no open bug loses or
 exposes data; 5.22 passed; a restore from a second store matches every
@@ -330,7 +335,7 @@ the volumes switched off where there are more than 4,000.
 | One that was used is back at 16 KB a few minutes later | keeps up to 8 MB after reading 5,000 files | V2.8 |
 | The busy ones share a fixed budget, 8 GiB by default | no common limit: up to 256 MB of unsaved data and 40,000 tree nodes each, and 2 MB for the first write | 4.15 |
 | Number of threads does not depend on the number of volumes | 2 per volume. 4,000 idle volumes keep 7.5 cores busy; macOS refuses 10,000 | 4.19 |
-| No request at rest. After a takeover from a broken session at most 8 per volume, spread over an hour, plus the deletes; after a clean end none, unless garbage is due | 14 to 25 per volume in the first half hour | 4.19 |
+| No request at rest. After a takeover from a broken session at most 8 per volume, spread over an hour, plus the deletes; after a clean end none, unless garbage is due | 16 to 28 per volume in the first half hour | 4.19 |
 | No step of a request or of a round takes longer with 250,000 volumes than with 1 | 105 ms for each change that starts at the root; the beat grows to 8 MB and must be sent every 2 s | 4.13, 4.16 |
 | `/metrics` has the same size with any number of volumes | 370 MB | 4.21 |
 | A clean stop sends requests only for volumes with unsaved data | so already, but it starts a thread for each volume, and one failed commit makes it look like a crash for all | 4.21, V2.1 |
@@ -419,7 +424,7 @@ Known and open, but in no item and no wave. Most of it was left over by
 **Image files**
 
 - Creating a snapshot reads the whole extent tree. Items 5.1 to 5.3 change that for
-  object volumes only.
+  object volumes only (5.1 is built: creation does not depend on the size there).
 - Overwriting blocks in place that no snapshot shares. The owner approved it on
   2026-10-05 for blocks at least two commits old; it is not built. It needs a log
   to be safe in a crash

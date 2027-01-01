@@ -135,12 +135,12 @@ impl Fs {
         if let Some(b) = in_both(&deferred[0], &deferred[1]) {
             return Err(twice(b));
         }
-        let root = |id, node: NodeId, len: usize, live: usize| {
+        let root = |id, node: NodeId, len: usize, nodes: Option<u64>| {
             let root = RootState {
                 block: node.idx,
                 gen: node.gen,
                 len: len as u64,
-                live_nodes: live as u64,
+                live_nodes: nodes.expect("a volume counts its nodes"),
             };
             (id, root)
         };
@@ -149,25 +149,25 @@ impl Fs {
                 tree::INODES,
                 self.inodes.root_id(),
                 self.inodes.len(),
-                self.inodes.store_handle().live(),
+                self.inodes.nodes(),
             ),
             root(
                 tree::DIRS,
                 self.dirs.root_id(),
                 self.dirs.len(),
-                self.dirs.store_handle().live(),
+                self.dirs.nodes(),
             ),
             root(
                 tree::EXTENTS,
                 self.extents.root_id(),
                 self.extents.len(),
-                self.extents.store_handle().live(),
+                self.extents.nodes(),
             ),
             root(
                 tree::SNAPS,
                 self.snaps.root_id(),
                 self.snaps.len(),
-                self.snaps.store_handle().live(),
+                self.snaps.nodes(),
             ),
         ];
         let boundary = self
@@ -645,8 +645,10 @@ impl Fs {
     /// go of its lock, calls [`Wanted::fetch`], and tries again from the start.
     ///
     /// Each operation on files and directories reads what it needs before its
-    /// first change. If `f` makes two, the second may wait. Snapshots and
-    /// extended attributes do not work in here.
+    /// first change, and so does [`Fs::snapshot_create`]. If `f` makes two,
+    /// the second may wait, and so may the deletion of a snapshot, which
+    /// also takes time for the size of the volume. Extended attributes do not
+    /// work in here.
     pub fn try_change<T>(
         &mut self,
         wanted: &mut Wanted,
@@ -712,6 +714,31 @@ impl Fs {
     /// commit.
     pub fn mark_txg_dirty(&self) -> u64 {
         self.txg.mark_dirty()
+    }
+
+    /// The newest commit has every change made so far.
+    pub(super) fn all_is_staged(&self) {
+        self.staged_changes.store(self.change_count(), SeqCst);
+    }
+
+    /// The txg to wait for until all that this `Fs` shows now is durable, also
+    /// what others changed. None: it is. The caller's lock on the `Fs` keeps
+    /// out changes and the end of a commit, and the inflight lock the
+    /// beginning of one.
+    pub fn ticket_for_state(&self) -> Option<u64> {
+        if self.read_only {
+            return None;
+        }
+        let inflight = self.commit_parts.inflight.lock().unwrap();
+        // Something changed since the last stage, or that failed. Or a ticket
+        // was taken: the next commit comes soon, and it may be for a reason
+        // that the count does not show. After an error nobody writes the
+        // commit in flight until a new ticket asks for it.
+        let open = self.change_count() != self.staged_changes.load(SeqCst);
+        if open || self.txg.is_dirty() || inflight.is_some() && self.txg.has_error() {
+            return Some(self.txg.mark_dirty());
+        }
+        inflight.as_ref().map(|p| p.txg)
     }
 
     /// Checks before any commit phase that may stage.
@@ -810,6 +837,7 @@ impl Fs {
         };
         // Nothing can fail after this, or the change in `volume_commit`
         // would be lost.
+        self.all_is_staged();
         Ok(Some(PreparedCommit {
             new_sb,
             slot: 1 - self.active_slot,

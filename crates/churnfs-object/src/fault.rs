@@ -29,9 +29,28 @@ pub enum BucketOp {
     Head,
     PutIfMatch,
     DeleteMany,
+    /// Not an operation but every read of segment data, whatever object has
+    /// the segment: a `Get` or `GetRange` of a segment, a copy or a pack.
+    /// Such a call counts under its own name too.
+    SegmentRead,
+    /// The same for the upload of a commit: a `PutCreate` of a segment or a
+    /// pack. Copies are background work and do not count.
+    SegmentCreate,
 }
 
-const OPS: usize = BucketOp::DeleteMany as usize + 1;
+const OPS: usize = BucketOp::SegmentCreate as usize + 1;
+
+/// `SegmentRead` or `SegmentCreate`, if the call is one.
+fn segment_op(op: BucketOp, key: &str) -> Option<BucketOp> {
+    let of = |dirs: &[&str]| dirs.iter().any(|d| key.contains(d));
+    match op {
+        BucketOp::Get | BucketOp::GetRange if of(&["/seg/", "/copy/", "/pack/"]) => {
+            Some(BucketOp::SegmentRead)
+        }
+        BucketOp::PutCreate if of(&["/seg/", "/pack/"]) => Some(BucketOp::SegmentCreate),
+        _ => None,
+    }
+}
 
 /// What goes wrong with a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +62,7 @@ pub enum Fault {
     /// It takes effect, then the reply is lost. After a `DeleteMany`
     /// every key is reported as failed.
     After,
-    /// `Get` and `GetRange` only: it succeeds but returns only the
-    /// first `n` bytes.
+    /// Reads only: it succeeds but returns only the first `n` bytes.
     Short(usize),
 }
 
@@ -100,7 +118,11 @@ impl FaultBucket {
     pub fn fail_nth(&self, op: BucketOp, key_part: &str, n: usize, fault: Fault) {
         assert!(n > 0, "calls are counted from 1");
         assert!(
-            !matches!(fault, Fault::Short(_)) || matches!(op, BucketOp::Get | BucketOp::GetRange),
+            !matches!(fault, Fault::Short(_))
+                || matches!(
+                    op,
+                    BucketOp::Get | BucketOp::GetRange | BucketOp::SegmentRead
+                ),
             "{op:?} returns no bytes to cut short"
         );
         self.state.lock().unwrap().rules.push(Rule {
@@ -132,14 +154,20 @@ impl FaultBucket {
     /// Count a call, delay it, and fail it if it must not reach the
     /// store. Returns the fault left to apply to its reply.
     fn begin(&self, op: BucketOp, key: &str) -> io::Result<Option<Fault>> {
+        let segment = segment_op(op, key);
         // The lock is released before sleeping, so that parallel calls
         // stay parallel.
         let (down, delay, fault) = {
             let mut st = self.state.lock().unwrap();
+            let mut delay = st.delays[op as usize];
             st.calls[op as usize] += 1;
+            if let Some(s) = segment {
+                st.calls[s as usize] += 1;
+                delay = delay.max(st.delays[s as usize]);
+            }
             let mut due = None;
             st.rules.retain_mut(|r| {
-                if r.op != op || !key.contains(&r.key_part) {
+                if (r.op != op && Some(r.op) != segment) || !key.contains(&r.key_part) {
                     return true;
                 }
                 r.left -= 1;
@@ -148,7 +176,7 @@ impl FaultBucket {
                 }
                 r.left > 0
             });
-            (st.down, st.delays[op as usize], due)
+            (st.down, delay, due)
         };
         if !delay.is_zero() {
             std::thread::sleep(delay);
@@ -395,6 +423,44 @@ mod tests {
         assert_eq!(b.get_range("a", 1, 3).unwrap(), Some(vec![2, 3, 4]));
         b.fail_nth(BucketOp::Get, "", 1, Fault::Short(2));
         assert_eq!(b.get("missing").unwrap(), None);
+    }
+
+    #[test]
+    fn segment_data_is_one_kind_of_call() {
+        use BucketOp::{Get, GetRange, PutCreate, SegmentCreate, SegmentRead};
+        let (_, b) = setup();
+        for key in ["v/seg/1", "v/pack/1", "v/copy/1", "v/page/1"] {
+            b.put_create(key, vec![1, 2]).unwrap();
+        }
+        assert_eq!((b.calls(PutCreate), b.calls(SegmentCreate)), (4, 2));
+        b.fail_nth(SegmentCreate, "", 2, Fault::Before);
+        b.put_create("v/copy/2", vec![]).unwrap();
+        b.put_create("v/seg/2", vec![]).unwrap();
+        assert!(b.put_create("v/pack/2", vec![]).is_err());
+
+        for (n, short) in [(1, 0), (2, 1), (3, 2)] {
+            b.fail_nth(SegmentRead, "", n, Fault::Short(1));
+            let found = [
+                b.get("v/page/1").unwrap(),
+                b.get("v/seg/1").unwrap(),
+                b.get_range("v/pack/1", 0, 2).unwrap(),
+                b.get("v/copy/1").unwrap(),
+            ];
+            for (i, data) in found.into_iter().enumerate() {
+                let len = if i == short + 1 { 1 } else { 2 };
+                assert_eq!(data.unwrap().len(), len, "{n}: {i}");
+            }
+        }
+        assert_eq!((b.calls(Get), b.calls(GetRange)), (9, 3));
+        assert_eq!(b.calls(SegmentRead), 9);
+
+        let delay = Duration::from_millis(30);
+        b.set_delay(SegmentRead, delay);
+        let start = Instant::now();
+        b.get_range("v/pack/1", 0, 2).unwrap();
+        assert!(start.elapsed() >= delay);
+        b.set_delay(SegmentRead, Duration::from_secs(3600));
+        b.get("v/page/1").unwrap();
     }
 
     #[test]

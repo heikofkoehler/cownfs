@@ -81,13 +81,14 @@ The keys of all objects are listed in
   is still uploading can never collide with the new owner's segments.
   The manifest holds a short range table (`first segno → epoch`) so a
   reader can derive any segment's key.
-- A read that misses the cache fetches the whole segment. The cache is in
-  memory ([architecture](architecture.md#storage-backends)). Metadata and file
-  data share segments.
-- Planned: reads of parts of a segment with range GETs (item 5.4 of the
-  [plan](plan-items.md)), and separate segments for
-  metadata and file data, because their lifetimes differ and metadata is
-  read far more often (item 5.6).
+- Short segments of one commit share an object, a
+  [pack](storage-layout.md#segments).
+- A read that misses the cache fetches the whole segment, out of a pack with a
+  range GET. The cache is in memory ([architecture](architecture.md#storage-backends)).
+  Metadata and file data share segments.
+- Planned: separate segments for metadata and file data, because their lifetimes
+  differ and metadata is read far more often (item 5.6 of the
+  [plan](plan-items.md)).
 
 ### Manifest
 
@@ -165,7 +166,7 @@ The only hazard is GC deleting an object a reader still needs.
   write, so a replaced owner might still be deleting. That is safe:
   block numbers are never reused, so anything dead in a committed
   manifest stays dead in every later one.
-- **Orphans**: segments and copies uploaded but never committed. No commit
+- **Orphans**: segments, packs and copies uploaded but never committed. No commit
   can name them any more once a new owner has taken over, so the new owner may
   delete them. The manifest lists the older epochs that may have left some,
   each with the point up to which its uploads are accounted for, and with the

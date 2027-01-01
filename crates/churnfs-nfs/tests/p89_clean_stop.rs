@@ -4,6 +4,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -183,7 +184,9 @@ fn stream_requests(addr: SocketAddr, uuid: [u8; 16], file: u64, w: usize) -> Tol
             out.extend(call(n as u32, ops));
         }
         s.write_all(&out).expect("the server closed too early");
-        for n in batch * BATCH..(batch + 1) * BATCH {
+        // In any order.
+        let mut open: HashSet<u64> = (batch * BATCH..(batch + 1) * BATCH).collect();
+        while !open.is_empty() {
             let size = |b: &[u8]| {
                 let head = b.get(..4)?.try_into().unwrap();
                 Some(4 + (u32::from_be_bytes(head) & 0x7fff_ffff) as usize)
@@ -199,7 +202,8 @@ fn stream_requests(addr: SocketAddr, uuid: [u8; 16], file: u64, w: usize) -> Tol
             }
             let reply: Vec<u8> = buf.drain(..size(&buf).unwrap()).collect();
             let word = |at: usize| u32::from_be_bytes(reply[at..at + 4].try_into().unwrap());
-            assert_eq!(word(4), n as u32, "xid");
+            let n = u64::from(word(4));
+            assert!(open.remove(&n), "a reply to nothing: {n}");
             // Behind xid, type, status, verifier (2 words) and accept status.
             if word(28) != NFS4_OK {
                 continue;
@@ -399,8 +403,9 @@ fn a_broken_listener_loses_nothing() {
     let (fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 18).unwrap();
     let uuid = fs.uuid();
     let shared = Shared::new_volume(fs, sink);
-    // The last commit is the only one.
+    // The last commit is the only one, and no reply waits for it.
     shared.set_txg_interval_ms(PARKED);
+    shared.set_metadata_sync(false);
     std::thread::sleep(Duration::from_millis(300));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (addr, fd) = (listener.local_addr().unwrap(), listener.as_raw_fd());

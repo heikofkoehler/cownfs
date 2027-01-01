@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -36,10 +37,13 @@ pub struct ClusterView {
     /// Identifies the namespace root handle (the same on every node).
     pub ns_uuid: [u8; 16],
     table: RwLock<Arc<NsTable>>,
+    /// The table was read once. Until then a name or a volume that is not in
+    /// it may well exist.
+    known: AtomicBool,
     /// None: other nodes' volumes are never referred (tests).
     owners: Option<Arc<Owners>>,
     /// Change attribute of the root: bumped with the junction table.
-    change: std::sync::atomic::AtomicU64,
+    change: AtomicU64,
     started_secs: u64,
 }
 
@@ -407,8 +411,9 @@ impl ClusterView {
         Self {
             ns_uuid,
             table: RwLock::default(),
+            known: AtomicBool::new(false),
             owners: None,
-            change: std::sync::atomic::AtomicU64::new(now),
+            change: AtomicU64::new(now),
             started_secs: now,
         }
     }
@@ -422,15 +427,20 @@ impl ClusterView {
         let mut cur = self.table.write().unwrap();
         let changed = cur.ns().junctions != table.ns().junctions;
         *cur = table;
+        self.known.store(true, Ordering::Release);
         if changed {
-            self.change
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.change.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// The change attribute of the root.
     pub(super) fn change(&self) -> u64 {
-        self.change.load(std::sync::atomic::Ordering::Relaxed)
+        self.change.load(Ordering::Relaxed)
+    }
+
+    /// Has this node read the junctions? One that has just started has not.
+    fn is_known(&self) -> bool {
+        self.known.load(Ordering::Acquire)
     }
 
     pub fn table(&self) -> Arc<NsTable> {
@@ -568,6 +578,9 @@ impl Session {
                     }
                     return None;
                 }
+                if !cl.is_known() {
+                    return Some(OpResult::err(OP_PUTFH, NFS4ERR_DELAY));
+                }
                 if cl.by_uuid(&uuid).is_some() {
                     self.enter_ns(NsFh::Absent(uuid));
                     return Some(OpResult::ok(OP_PUTFH, Vec::new()));
@@ -672,6 +685,9 @@ impl Session {
             Op::Lookup(name) => {
                 if let Err(e) = Self::check_name(name, OP_LOOKUP) {
                     return e;
+                }
+                if !cl.is_known() {
+                    return OpResult::err(OP_LOOKUP, NFS4ERR_DELAY);
                 }
                 let Some(j) = cl.by_name(name) else {
                     return OpResult::err(OP_LOOKUP, NFS4ERR_NOENT);
@@ -818,6 +834,9 @@ impl Session {
         }
         if maxcount == 0 {
             return OpResult::err(OP_READDIR, NFS4ERR_TOOSMALL);
+        }
+        if !cl.is_known() {
+            return OpResult::err(OP_READDIR, NFS4ERR_DELAY);
         }
         let table = cl.table();
         let mut w = Writer::new();

@@ -285,6 +285,8 @@ pub struct Counters {
     pub crashes: AtomicU64,
     /// Workers that ended because their owner was fenced.
     pub fenced: AtomicU64,
+    /// Packs of segments in the store, seen at the end of each owner.
+    pub packs: AtomicU64,
 }
 
 pub fn count(c: &AtomicU64) {
@@ -292,7 +294,7 @@ pub fn count(c: &AtomicU64) {
 }
 
 impl Counters {
-    fn all(&self) -> [&AtomicU64; 9] {
+    fn all(&self) -> [&AtomicU64; 10] {
         [
             &self.scenarios,
             &self.acks,
@@ -303,18 +305,19 @@ impl Counters {
             &self.half_applied,
             &self.crashes,
             &self.fenced,
+            &self.packs,
         ]
     }
 
     /// The summary line; the nightly job looks for it. Fails if fewer than
     /// `min_acks` acknowledgements per scenario were checked.
     fn report(&self, kind: &Kind, min_acks: u64) {
-        let [n, acks, deferred, faults, failed, takeovers, half, crashes, fenced] =
+        let [n, acks, deferred, faults, failed, takeovers, half, crashes, fenced, packs] =
             self.all().map(|c| c.load(SeqCst));
         println!(
             "ack check: {}: {n} scenarios, {acks} acknowledgements checked, {deferred} deferred, \
              {faults} faults drawn, {failed} failed commits, {takeovers} takeovers, {half} half-applied stops, \
-             {crashes} crashes, {fenced} fenced workers",
+             {crashes} crashes, {fenced} fenced workers, {packs} packs",
             kind.name
         );
         assert!(
@@ -655,6 +658,11 @@ impl World {
     /// not have, however late.
     pub fn check_life(&self, ctx: &Ctx, life: u64, bank: usize) {
         self.check_all(ctx, life, Some(bank));
+        if let Store::Volume(store) = &self.store {
+            let keys = store.object_keys();
+            let packs = keys.iter().filter(|k| k.contains("/pack/")).count();
+            ctx.counters.packs.fetch_add(packs as u64, SeqCst);
+        }
     }
 
     /// Check all directories. `ended`: the bank whose owner is gone.

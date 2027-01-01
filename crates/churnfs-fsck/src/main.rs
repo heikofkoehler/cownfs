@@ -305,8 +305,9 @@ fn check_generation(
         m.table.segments(),
     ));
     out.push(format!(
-        "gc: dead_segments={} deletion_list={}",
+        "gc: dead_segments={} dead_packs={} deletion_list={}",
         sums.dead,
+        m.table.pack_sums().dead,
         m.table.retired_len(),
     ));
     let mut healthy = true;
@@ -330,8 +331,9 @@ fn check_generation(
                 a.unreferenced.len(),
             ));
             out.push(format!(
-                "table: pages={} waiting={} retired={}",
+                "table: pages={} packs={} waiting={} retired={}",
                 a.pages,
+                a.packs,
                 m.table.load(),
                 m.table.retired_len(),
             ));
@@ -341,6 +343,10 @@ fn check_generation(
             }
             if !a.missing.is_empty() {
                 out.push(format!("MISSING SEGMENTS: {:?}", a.missing));
+                healthy = false;
+            }
+            for wrong in &a.wrong_packs {
+                out.push(format!("WRONG PACK: {wrong}"));
                 healthy = false;
             }
         }
@@ -406,7 +412,10 @@ mod tests {
     use std::sync::Mutex;
 
     use churnfs_core::engine::{Fs, ROOT_INO};
-    use churnfs_object::{create_volume, Bucket, CreateError, MemObjectStore, VolumeUri};
+    use churnfs_object::segtable::{Change, Entry, Live, Location, TableRoot};
+    use churnfs_object::{
+        create_volume, Bucket, CreateError, ManifestLog, MemObjectStore, VolumeKeys, VolumeUri,
+    };
 
     /// The store of a volume whose owner commits whenever somebody lists the
     /// segments. The first `failures` of these listings fail.
@@ -468,5 +477,69 @@ mod tests {
         assert_eq!(check(true, STARTS_OVER, Orphans::Count), 0);
         assert_eq!(check(true, STARTS_OVER + 1, Orphans::Count), OVERTAKEN);
         assert_eq!(check(true, STARTS_OVER + 1, Orphans::Delete), OVERTAKEN);
+    }
+
+    /// A volume with a pack is fine, and one whose table says that two packs
+    /// are the same object is not.
+    #[test]
+    fn packs_are_checked() {
+        let store = Arc::new(MemObjectStore::new());
+        let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
+        for name in [b"a", b"b"] {
+            let f = fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
+            fs.write(f, 0, &[1; 4096]).unwrap();
+            fs.debug_close_segment();
+        }
+        fs.commit().unwrap();
+        let uri = VolumeUri::parse("s3://b/r/v").unwrap();
+        let bucket: Arc<dyn Bucket> = store.clone();
+        let keys = VolumeKeys::new("r", "v").unwrap();
+        let report = || {
+            let mut out = Vec::new();
+            let r = check_generation(&bucket, &uri, &keys, None, Orphans::Count, &mut out);
+            (r, out.join("\n"))
+        };
+        let (r, out) = report();
+        assert_eq!(r, Ok(()), "{out}");
+        assert!(out.contains(" packs=1 "), "{out}");
+
+        let last = sink.last_manifest();
+        let (_, at) = (last.table.waiting_places().into_iter())
+            .find(|(_, at)| matches!(at, Location::Pack { offset: 0, .. }))
+            .unwrap();
+        let Location::Pack { name, len, .. } = at else {
+            unreachable!()
+        };
+        let mut table = TableRoot::clone(&last.table);
+        let no = table.next_pack();
+        let pack = Change::Pack {
+            no,
+            name,
+            len: len as u64,
+        };
+        table.record(pack).unwrap();
+        let segno = last.next_block / 512;
+        let entry = Entry {
+            held: 512,
+            live: Live::first(1),
+            at: Location::Pack {
+                no,
+                name,
+                offset: 0,
+                len,
+            },
+            dead: None,
+        };
+        table.record(Change::Add { segno, entry }).unwrap();
+        let mut next = last.next();
+        next.next_block = (segno + 1) * 512;
+        next.blocks_in_use += 1;
+        next.table = Arc::new(table);
+        let log = ManifestLog::in_bucket(bucket.clone(), &keys);
+        log.commit(&last, &next).unwrap();
+        let (r, out) = report();
+        assert_eq!(r, Err(Some(next.generation)), "{out}");
+        let wrong = "WRONG PACK: packs 0 and 1 are the same object";
+        assert!(out.contains(wrong), "{out}");
     }
 }

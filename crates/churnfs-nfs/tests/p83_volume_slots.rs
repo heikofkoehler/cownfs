@@ -168,7 +168,8 @@ fn no_filehandle_cluster() {
         ops.getattr(&[nfs4::FATTR4_TYPE]);
         c.call(b"getattr", ops).0
     };
-    assert_eq!(getattr(&placeholder), nfs4::NFS4ERR_STALE);
+    // It has not read yet which volumes there are.
+    assert_eq!(getattr(&placeholder), nfs4::NFS4ERR_DELAY);
     without_a_filehandle(&n.addr);
     while n.agent.owned_volume().is_none() {
         n.agent.round().unwrap();

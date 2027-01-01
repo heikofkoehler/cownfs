@@ -1535,6 +1535,26 @@ impl StateManager {
         }
     }
 
+    /// Take back an open that no client was told of: its OPEN ended with an
+    /// error. Returns false, changing nothing, if it has changed since, for
+    /// example because its owner opened the file again.
+    pub fn forget_open(&self, stateid: &StateId) -> bool {
+        let Some((idx, k)) = self.find_open_key(stateid) else {
+            return false;
+        };
+        {
+            let mut b = self.buckets[idx].lock().unwrap();
+            if b.opens.get(&k).is_none_or(|o| &o.stateid != stateid) {
+                return false;
+            }
+            b.opens.remove(&k);
+        }
+        self.log_append(StateLogRecord::Close {
+            stateid: stateid.clone(),
+        });
+        true
+    }
+
     /// Find an open by stateid. Returns an owned record: with per-bucket
     /// locks there is no single guard that can back a reference.
     pub fn find_open(&self, stateid: &StateId) -> Option<OpenRecord> {
@@ -2340,6 +2360,29 @@ mod tests {
     fn open_one(sm: &StateManager, cid: u64) -> Result<StateId, NfsError> {
         sm.open(1, cid, b"o".to_vec(), key(5), 3, 0, false)
             .map(|o| o.stateid)
+    }
+
+    /// An open whose OPEN failed goes, and the next node does not hear of it
+    /// either. One that its owner uses further stays.
+    #[test]
+    fn an_open_is_forgotten_unless_it_changed() {
+        let sm = StateManager::new();
+        sm.keep_log();
+        let cid = client(&sm, [1; 8], b"x".to_vec());
+        let other = client(&sm, [1; 8], b"y".to_vec());
+        let deny = |cid| sm.open(1, cid, b"o".to_vec(), key(5), 3, 3, false);
+        let sid = open_one(&sm, cid).unwrap();
+        assert!(deny(other).is_err());
+        assert!(sm.forget_open(&sid));
+        assert!(sm.find_open(&sid).is_none());
+        assert!(!sm.forget_open(&sid));
+        let held = deny(other).unwrap().stateid;
+        sm.close(&held, 2).unwrap();
+
+        let sid = open_one(&sm, cid).unwrap();
+        open_one(&sm, cid).unwrap();
+        assert!(!sm.forget_open(&sid));
+        assert!(deny(other).is_err());
     }
 
     /// The same start of a client registers again, for another callback

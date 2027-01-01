@@ -310,18 +310,23 @@ impl Run {
         self.change(n);
         // Background work must not use up a fault.
         self.vol.wait_gc();
-        let fail = |key, n, fault| {
-            self.net.fail_nth(BucketOp::PutCreate, key, n, fault);
+        let fail = |create, read, key, n, fault| {
+            self.net.fail_nth(create, key, n, fault);
             if fault == Fault::After {
                 // Nor can it look what became of the create.
-                self.net.fail_nth(BucketOp::Get, key, 1, Fault::Before);
+                self.net.fail_nth(read, key, 1, Fault::Before);
             }
         };
+        let segment = |n, fault| {
+            let (create, read) = (BucketOp::SegmentCreate, BucketOp::SegmentRead);
+            fail(create, read, "", n, fault)
+        };
+        let manifest = |fault| fail(BucketOp::PutCreate, BucketOp::Get, "/manifest/", 1, fault);
         match trouble {
-            Segment(n, fault) => fail("/seg/", n, fault),
-            Manifest(fault) => fail("/manifest/", 1, fault),
+            Segment(n, fault) => segment(n, fault),
+            Manifest(fault) => manifest(fault),
             TakenUploaded => self.fs.set_fault_point(FaultPoint::AfterSync),
-            TakenLostReply => fail("/manifest/", 1, Fault::After),
+            TakenLostReply => manifest(Fault::After),
             Write(point) => self.fs.set_fault_point(point),
             Dropped => drop(self.fs.commit_handle(&p)),
             _ => {}
