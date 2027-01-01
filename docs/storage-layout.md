@@ -13,7 +13,7 @@ an old one wrote. There is no migration: create the volume or image again.
 | Format | Version today | Defined in |
 |---|---|---|
 | Image file | tag `churnfs1`, version 4 | [superblock.rs](../crates/churnfs-core/src/superblock.rs) |
-| Object volume (manifest) | tag `cowmfst1`, version 1 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
+| Object volume (manifest) | tag `cowmfst1`, version 2 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
 | Backup file | tag `CHURNBKP`, version 1 (full) and 3 (incremental) | [churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs) |
 
 A complete list of source files is [at the end](#where-each-format-is-defined).
