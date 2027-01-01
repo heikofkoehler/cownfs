@@ -13,7 +13,7 @@ an old one wrote. There is no migration: create the volume or image again.
 | Format | Version today | Defined in |
 |---|---|---|
 | Image file | tag `churnfs1`, version 4 | [superblock.rs](../crates/churnfs-core/src/superblock.rs) |
-| Object volume (manifest) | tag `cowmfst1`, version 1 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
+| Object volume (manifest) | tag `cowmfst1`, version 2 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
 | Backup file | tag `CHURNBKP`, version 1 (full) and 3 (incremental) | [churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs) |
 
 A complete list of source files is [at the end](#where-each-format-is-defined).
@@ -59,7 +59,7 @@ A volume has four B-trees. Their roots are in the superblock or the manifest.
 | Inode | inode number (8 bytes) | inode record (128 bytes) | one per file, directory or symlink |
 | Directory | inode of the directory (8), name (256, filled up with zeros) | inode number (8), type (1), zeros (7) | one per name, also for `.` and `..` |
 | Extent | inode number (8), number of the 4 KiB block in the file (8) | block number (8), length in blocks (4), checksum of the data (4) | one per stored 4 KiB block |
-| Snapshot | snapshot number (8) | [snapshot record](#snapshots) (124 bytes) | one per snapshot |
+| Snapshot | snapshot number (8) | [snapshot record](#snapshots) (124 bytes) | one per snapshot; in an object volume also one or more [companions](#companion-records) |
 
 ### A tree node
 
@@ -148,11 +148,38 @@ data and no nodes.
 | 36, 44, 52 | entries in these three trees (8 each) |
 | 60–123 | name, filled up with zeros |
 
-Blocks a snapshot needs are kept when the live files let go
-of them. Which blocks those are is **not stored**: it is worked out in memory by
-walking the extent trees of the snapshots, so creating one takes longer the more
-blocks the volume holds. Item [5.1](plan-items.md#51-snapshots-1-of-3-decide-by-block-number-whether-a-block-is-pinned-f-m) changes this. Schedules and
-`.snapshots` are described in [snapshot-schedules.md](snapshot-schedules.md).
+Blocks a snapshot needs are kept when the live files let go of them. In an
+**image file** it is not stored which blocks those are: it is worked out in memory
+by walking the extent trees of the snapshots, so creating one takes longer the more
+blocks the volume holds. In an **object volume** the companion records have a
+boundary that [decides it](architecture.md#snapshots-of-an-object-volume).
+Schedules and `.snapshots` are described in
+[snapshot-schedules.md](snapshot-schedules.md).
+
+#### Companion records
+
+Only in object volumes: 124 bytes each, in the snapshot tree, behind the records of
+all snapshots. The key has bit 63 set; then come the snapshot number (39 bits) and
+the part (24 bits). Part 0, all little-endian:
+
+| Bytes | Field |
+|---|---|
+| 0 | version (2), now 1 |
+| 2 | flags (2). Bit 0: the snapshot is being removed. It is not listed any more, but its blocks are still kept |
+| 4 | number of parts that follow (4) |
+| 8 | boundary (8): all blocks of the snapshot have lower numbers, and all given out later have not. The first number of a segment |
+| 16, 24, 32 | nodes of its inode, directory and extent tree (8 each) |
+| 40 | data blocks (8) |
+| 48, 56, 64 | next inode number, change counter, latest time stamp (8 each), as in the manifest |
+| 72–123 | zeros |
+
+Each further part has the quota usage of 10 users, sorted by uid: uid (4) and
+blocks (8), then 4 zero bytes. Users without blocks are left out. Places that are
+not used have the uid 2³²−1 and 0 blocks. So a snapshot takes two records, and one
+more for every 10 users.
+
+A volume with another version or an unknown flag does not open. Nor does one whose
+newest snapshot has no part 0: that is damage.
 
 ### Quota
 
@@ -375,7 +402,7 @@ number (2), a length (4) and its content.
 |---|---|---|---|
 | 1 | core | generation, epoch, uuid, next inode, snapshot and block number, blocks per segment, latest time stamp, change counter, size of the volume, blocks in use | does not open |
 | 2 | owner | node, volume name, session of the process | does not open |
-| 3 | roots | the four trees: block, generation, entries, nodes | does not open |
+| 3 | roots | the four trees: block, generation, entries, nodes (without those that only snapshots have) | does not open |
 | 9 | quota | usage per user | read-only |
 | 10 | successor | the next owner in a planned move | read-only |
 | 14 | housekeeping | earlier epochs that may have left uploads behind | read-only |
@@ -534,7 +561,7 @@ stored. These steps change what this document describes:
 | Item | What changes |
 |---|---|
 | [V2.1](plan-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
-| [5.1](plan-items.md#51-snapshots-1-of-3-decide-by-block-number-whether-a-block-is-pinned-f-m), [5.2](plan-items.md#52-snapshots-2-of-3-dead-lists-and-deletion-f-m) | A snapshot records the next free block number, and what it alone keeps is stored in lists |
+| [5.2](plan-items.md#52-snapshots-2-of-3-dead-lists-and-deletion-f-m) | What a snapshot alone keeps is stored in lists |
 | [5.4](plan-items.md#54-packed-segments-1-of-2-read-path-and-small-commits-m) | Short segments of one commit go into one object (`pack/…`) |
 | [5.6](plan-items.md#56-separate-segments-for-metadata-and-data-m) | Tree nodes and file data go into separate segments |
 | [5.7](plan-items.md#57-directory-records-with-a-name-hash-m) | Directory entries with a hash of the name, 72 bytes instead of 280 |

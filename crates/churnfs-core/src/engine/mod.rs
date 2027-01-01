@@ -30,6 +30,8 @@ mod dirs;
 mod files;
 #[cfg(test)]
 mod full_disk;
+#[cfg(test)]
+mod snapshot_model;
 mod snapshots;
 
 pub use check::CheckReport;
@@ -86,6 +88,8 @@ struct Heights {
     dirs: u64,
     extents: u64,
     snaps: u64,
+    /// Snapshots have companion records (see [`snapshots::SnapInfo`]).
+    companions: bool,
 }
 
 /// What a change does to the trees, in this order (see [`Fs::foresee`]).
@@ -94,6 +98,7 @@ struct Ahead {
     inodes: Vec<Step<u64, Inode>>,
     dirs: Vec<Step<DirKey, DirEnt>>,
     extents: Vec<Step<ExtentKey, Extent>>,
+    snaps: Vec<Step<u64, SnapRecord>>,
 }
 
 impl Ahead {
@@ -128,7 +133,8 @@ enum Change {
     /// Write the file of all extended attributes again: its blocks now (None:
     /// there is no such file) and then.
     Xattrs(Option<u64>, u64),
-    SnapshotCreate,
+    /// With so many companion records; 0 in an image.
+    SnapshotCreate(u64),
     // These only take away.
     Unlink,
     Rmdir,
@@ -165,14 +171,18 @@ impl Change {
                 let create = old.map_or(Change::Names.blocks(h), |_| 0);
                 create + h.inodes + remove(h.extents) + write(new)
             }
-            Change::SnapshotCreate => insert(h.snaps),
+            // The record, and the others all in one place behind it.
+            Change::SnapshotCreate(0) => insert(h.snaps),
+            Change::SnapshotCreate(more) => {
+                insert(h.snaps) + insert(h.snaps + 1) + 2 * more / T_SNAP as u64
+            }
             // The directory's inode is stored, the other one removed.
             Change::Unlink => remove(h.dirs) + remove(h.extents) + h.inodes + remove(h.inodes),
             Change::Rmdir => 3 * remove(h.dirs) + h.inodes + remove(h.inodes),
             // With a new last block.
             Change::Truncate => h.inodes + remove(h.extents) + 1 + h.extents,
             Change::Setattr => h.inodes,
-            Change::SnapshotDelete => remove(h.snaps),
+            Change::SnapshotDelete => remove(h.snaps) * (1 + h.companions as u64),
         }
     }
 
@@ -187,6 +197,7 @@ impl Change {
             dirs: h.dirs + 1,
             extents: h.extents + 1,
             snaps: h.snaps + 1,
+            ..h
         };
         let snapshot = Change::SnapshotDelete.blocks(up);
         match self {
@@ -620,14 +631,10 @@ pub struct Fs {
     snaps: SnapTree,
     next_inode: u64,
     next_snap: u64,
-    /// Data blocks referenced by at least one snapshot's extent tree.
-    /// Pinned blocks keep their bitmap bit set even when the live tree
-    /// frees them; they return to `pending_free` once no snapshot (and
-    /// not the live tree) references them. Built from the snapshot records
-    /// when it is first needed (None until then); purely in-memory.
-    /// P2: compact sorted Vec (8 bytes/entry) instead of HashSet (~24 bytes).
-    /// Lookups via binary_search.
-    snapshot_pinned: Option<Vec<u64>>,
+    /// The data blocks that snapshots need. They stay allocated when the
+    /// live tree frees them, and return to `pending_free` once no snapshot
+    /// (and not the live tree) references them. Only in memory.
+    pinned: snapshots::Pinned,
     /// Transaction group coordination. Shared via Arc so the background
     /// sync thread and waiters can coordinate without the Fs lock.
     txg: Arc<TxgCoord>,
@@ -933,6 +940,10 @@ impl Fs {
         // fewer than one is issued per nanosecond, so they are above those
         // of every earlier open.
         let snaps_change = now_nanos();
+        let pinned = match shared.lock().unwrap().space.bump() {
+            Some(_) => snapshots::Pinned::Below(0),
+            None => snapshots::Pinned::Blocks(None),
+        };
         Fs {
             shared,
             dev,
@@ -949,7 +960,7 @@ impl Fs {
             snaps,
             next_inode,
             next_snap,
-            snapshot_pinned: None,
+            pinned,
             txg: Arc::new(TxgCoord::new()),
             quotas: std::collections::HashMap::new(),
             quota_usage: std::collections::HashMap::new(),
@@ -1181,8 +1192,8 @@ impl Fs {
         fs.read_only = read_only;
         fs.active_slot = active_slot;
         fs.has_bitmap_crcs = has_bitmap_crcs;
-        // S3: snapshot_pinned is lazy (None) — rebuilt on first use via
-        // ensure_pinned(). No O(snapshots*extents) walk on the mount path.
+        // S3: `pinned` is built on first use (ensure_pinned). No
+        // O(snapshots*extents) walk on the mount path.
         // S3: quota usage comes from the persisted table when available;
         // otherwise fall back to the O(inodes) rebuild (legacy images,
         // corrupt table, or UID overflow).
@@ -1205,7 +1216,8 @@ impl Fs {
 
     /// Open the four trees at the roots recorded in `sb`, seeding each
     /// arena's live-node count (and rebuilding refcounts when snapshots
-    /// share nodes). Shared by image and object-volume opens.
+    /// share nodes). Shared by image and object-volume opens. For a volume
+    /// the counts in `sb` are those of the live trees alone.
     fn open_trees(
         shared: &Arc<Mutex<Shared>>,
         sb: &Superblock,
@@ -1258,7 +1270,7 @@ impl Fs {
         // refcounts are rebuilt from the graph: otherwise a later CoW frees
         // nodes a snapshot still references.
         let snap_records = if sb.snap_len > 0 {
-            snaps.to_sorted_vec()?
+            snapshots::snap_records(&snaps)?
         } else {
             Vec::new()
         };
@@ -1298,12 +1310,15 @@ impl Fs {
             let n_inodes = ia.rebuild_refcounts(&inode_roots)?;
             let n_dirs = da.rebuild_refcounts(&dir_roots)?;
             let n_extents = ea.rebuild_refcounts(&extent_roots)?;
-            if !sb.has_live_counts {
+            let volume = shared.lock().unwrap().space.bump().is_some();
+            if !sb.has_live_counts || volume {
                 // Seed each arena's live-node count from the walk; without
                 // this the first take/free after reopen underflows it.
                 ia.set_live(n_inodes);
                 da.set_live(n_dirs);
                 ea.set_live(n_extents);
+            }
+            if !sb.has_live_counts {
                 sa.set_live(snaps.count_reachable()?);
             }
         }
@@ -1385,10 +1400,10 @@ impl Fs {
             dev,
             sb,
             (
-                InodeTree::open(ia, iroot, 0),
-                DirTree::open(da, droot, 0),
-                ExtentTree::open(ea, eroot, 0),
-                SnapTree::open(sa, sroot, 0),
+                InodeTree::open(ia, iroot, 0).counted(1),
+                DirTree::open(da, droot, 0).counted(1),
+                ExtentTree::open(ea, eroot, 0).counted(1),
+                SnapTree::open(sa, sroot, 0).counted(1),
             ),
             ROOT_INO + 1,
             1,
@@ -1467,8 +1482,15 @@ impl Fs {
         sb.next_snap = meta.next_snap;
         sb.free_blocks = totals.free_count();
         sb.has_live_counts = true;
-        let trees = Self::open_trees(&shared, &sb)?;
+        let (i, d, e, s) = Self::open_trees(&shared, &sb)?;
+        let trees = (
+            i.counted(sb.live_inodes),
+            d.counted(sb.live_dirs),
+            e.counted(sb.live_extents),
+            s.counted(sb.live_snaps),
+        );
         let mut fs = Fs::assemble(shared, dev, sb, trees, meta.next_inode, meta.next_snap);
+        fs.pinned = snapshots::Pinned::Below(fs.newest_boundary()?);
         fs.read_only = sink.is_none();
         fs.volume = sink;
         fs.patient = Some(patient);
@@ -1702,6 +1724,7 @@ impl Fs {
             dirs: self.dirs.height()?,
             extents: self.extents.height()?,
             snaps: self.snaps.height()?,
+            companions: self.volume.is_some(),
         })
     }
 
@@ -1727,6 +1750,7 @@ impl Fs {
         }
         let data = match change {
             Change::Symlink(blocks) | Change::Xattrs(_, blocks) => blocks,
+            Change::SnapshotCreate(records) => records,
             _ => 0,
         };
         let free = self.free_block_count();
@@ -1751,6 +1775,7 @@ impl Fs {
             self.inodes.foresee(&ahead.inodes)?;
             self.dirs.foresee(&ahead.dirs)?;
             self.extents.foresee(&ahead.extents)?;
+            self.snaps.foresee(&ahead.snaps)?;
             if self.free_block_count() <= 2 * SHORT {
                 self.heights()?;
             }
@@ -1763,6 +1788,7 @@ impl Fs {
         self.inodes.store_handle().keep_nodes(keep);
         self.dirs.store_handle().keep_nodes(keep);
         self.extents.store_handle().keep_nodes(keep);
+        self.snaps.store_handle().keep_nodes(keep);
     }
 
     /// Free a data block. Deferred like metadata frees: the bitmap bit is

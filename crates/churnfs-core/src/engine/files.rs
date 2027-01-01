@@ -605,7 +605,7 @@ impl Fs {
         if new_blocks > old_blocks {
             self.check_quota(inode.uid, new_blocks - old_blocks)?;
         }
-        // S3: the lazy pinned set decides which blocks change in place.
+        // An image's lazy pinned set decides which blocks change in place.
         self.ensure_pinned()?;
         let edges = self.read_edges(ino, offset, end)?;
         self.foresee(Ahead {
@@ -725,14 +725,13 @@ impl Fs {
             // A3: in-place overwrite if the block was allocated in the current
             // txg (not yet committed, so no crash-safety issue) and is not
             // pinned by a snapshot. Otherwise CoW (allocate new).
-            let pinned = self.snapshot_pinned.as_deref().unwrap_or_default();
             let edge = edges.iter().find(|(off, _)| *off == blk_off);
             let mut buf = edge.map_or([0u8; BLOCK_SIZE], |(_, old)| **old);
             buf[in_blk..in_blk + n].copy_from_slice(&data[pos..pos + n]);
             match old {
                 Some(ext)
                     if self.txg_allocated.lock().unwrap().contains(&ext.blk)
-                        && pinned.binary_search(&ext.blk).is_err() =>
+                        && !self.pinned.holds(ext.blk) =>
                 {
                     last_blk = Some(ext.blk);
                     self.rewrite_block(key, ext, &buf)?;
@@ -855,7 +854,7 @@ impl Fs {
     /// change of the operation.
     pub(super) fn remove_extents_from(&mut self, ino: u64, first: u64) -> Result<(), FsError> {
         self.ensure_pinned()?;
-        let pinned = self.snapshot_pinned.as_deref().unwrap_or_default();
+        let pinned = &self.pinned;
         let mut free = Vec::new();
         let (lo, hi) = (
             ExtentKey { ino, off: first },
@@ -863,7 +862,7 @@ impl Fs {
         );
         // A block that a snapshot pins is freed with the last snapshot.
         self.extents.remove_range(&lo, &hi, |ext| {
-            if pinned.binary_search(&ext.blk).is_err() {
+            if !pinned.holds(ext.blk) {
                 free.push(ext.blk);
             }
         })?;

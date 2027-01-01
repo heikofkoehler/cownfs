@@ -27,7 +27,7 @@ To solve these challenges, `churnfs` uses a **three-tier space reclamation syste
                                     v
 +-------------------------------------------------------------------------+
 | Tier 2: Snapshot Pinning and B-Tree Refcounting                         |
-| (Retain blocks in snapshot_pinned / Node::refcount; reclaim on delete)  |
+| (Retain blocks by Pinned / Node::refcount; reclaim on delete)           |
 +-------------------------------------------------------------------------+
                                     |
                                     v
@@ -165,28 +165,20 @@ The count is also written to disk, but a committed block is never written again,
   ```
   Only nodes with `refcount == 0` are appended to `pending_free[0]`. Nodes still shared with the live filesystem or other snapshots remain allocated.
 
-### 3.2 File Data Blocks: the `snapshot_pinned` List
+### 3.2 File Data Blocks: `Pinned`
 
-Because file data extents do not store per-block reference counts on disk, the engine keeps a sorted list in memory, `snapshot_pinned: Option<Vec<u64>>`, with every data block that any snapshot refers to:
+File data extents do not store per-block reference counts on disk. Which data blocks the snapshots need is kept in memory, as `Pinned` in `crates/churnfs-core/src/engine/snapshots.rs`. In an **object volume** it is a single number, the [boundary of the newest snapshot](architecture.md#snapshots-of-an-object-volume). In an **image** it is a sorted list of every data block that any snapshot refers to:
 
-1. **Building the list**: opening an image does not build it. The first operation that needs it (freeing a data block, creating a snapshot) calls `rebuild_pinned()`, which reads the extent trees of all snapshots.
-2. **Snapshot creation**: `snapshot_create` reads the whole live extent tree and adds every data block. That is why it takes longer the more data the volume holds.
-3. **Write protection**: when `free_block(blk)` is called during an overwrite or truncation, a block in the list is **not** queued. Its bitmap bit remains `1`.
-4. **Reclamation on snapshot delete**: `snapshot_delete(snap_id)`
-   - collects the data blocks of the snapshot into `deleted_blocks`,
-   - removes the snapshot record and releases its tree nodes,
-   - calls `rebuild_pinned()` for the *remaining* snapshots,
-   - and queues the blocks that neither a remaining snapshot nor the live extent tree refers to (`reclaim_pinned()`):
-     ```rust
-     // crates/churnfs-core/src/engine/snapshots.rs
-     for blk in deleted_blocks {
-         if pinned.binary_search(&blk).is_err() && !live.contains(&blk) {
-             self.changes += 1;
-             self.shared.lock().unwrap().pending_free[0].push(blk);
-         }
-     }
-     ```
-   - Like all freed blocks they can be used again after two commits.
+1. **Building the list**: opening an image does not build it. The first operation that needs it (freeing a data block, creating a snapshot) calls `ensure_pinned()`, which reads the extent trees of all snapshots.
+2. **Snapshot creation**: `snapshot_create` reads the whole live extent tree and adds every data block. That is why it takes longer the more data the image holds.
+
+With both:
+
+- **Write protection**: when `free_block(blk)` is called during an overwrite or truncation, a pinned block is **not** queued. Its bitmap bit remains `1`.
+- **Reclamation on snapshot delete**: `snapshot_delete(snap_id)`
+  - first reads the extent trees: `blocks_only_in()` returns the data blocks that neither a remaining snapshot nor the live tree refers to,
+  - then removes the snapshot record, releases its tree nodes,
+  - and queues these blocks in `pending_free[0]`. Like all freed blocks they can be used again after two commits.
 
 ---
 
@@ -247,7 +239,7 @@ pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
     }
 
     // 2. Mark snapshot metadata trees and snapshot data blocks
-    for (snap_id, _) in self.snapshot_list()? {
+    for (snap_id, _) in snap_records(&self.snaps)? {
         let (inodes, dirs, extents) = self.snap_trees(snap_id)?;
         for ids in [inodes.verify()?, dirs.verify()?, extents.verify()?] {
             reachable.extend(ids.iter().map(|id| id.idx));
@@ -294,7 +286,7 @@ pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
 | **No Overwrite of Committed Data** | Writes go to fresh blocks. Only blocks allocated since the last commit are written again in place. |
 | **No Premature Reallocation** | Freed blocks wait in `pending_free` for two commits, until no superblock slot refers to them. |
 | **Atomic Bitmap Updates** | Each superblock slot has its own bitmap area, so the active generation always has its matching bitmap. |
-| **Snapshot Independence** | Overwriting a file in the live filesystem keeps the data blocks listed in `snapshot_pinned`. |
+| **Snapshot Independence** | Overwriting a file in the live filesystem keeps the data blocks that `Pinned` says a snapshot needs. |
 | **Safe Snapshot Pruning** | Deleting a snapshot only frees blocks that have reference count 0 and are absent from all other snapshots and the live tree. |
 | **Leak Repair** | `churnfs-fsck --reclaim` corrects the bitmap from ground truth (reachability of all live and snapshot trees). |
 

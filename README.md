@@ -24,7 +24,7 @@ goal, not a measurement:
 |---|---|---|
 | Volumes | Millions, then billions, in one namespace | One volume per node |
 | Namespace | Every volume reachable from any node | Works, with one level of names under the root |
-| Snapshots | Under a second for any volume | They work, but creating one takes longer the more data the volume holds. Not available in a cluster yet |
+| Snapshots | Under a second for any volume | On object storage creating one is a single commit, whatever the size; deleting one still takes longer the more data the volume holds. Not available in a cluster yet |
 | Branches | Under a second, sharing unchanged blocks | Not built. You can split a directory into a new volume, which copies its data |
 
 [Website](https://heikofkoehler.github.io/churnfs/) ·
@@ -462,9 +462,9 @@ Release build on a virtual disk, file backend
 
 - Sequential write: about 80 MiB/s
 - File creation: about 24,000 files/s
-- Snapshot create and delete: about 7 µs on a volume with five 4 KiB files.
-  The time grows with the amount of data, because creating a snapshot walks all
-  extents and marks their blocks; it has not been measured on a large volume
+- Snapshot create and delete: about 7 µs in an image with five 4 KiB files.
+  The time grows with the amount of data, because creating a snapshot of an image
+  walks all extents and marks their blocks; it has not been measured on a large one
 - Commit: about 24 ms, so 4 KiB `FILE_SYNC` writes run at about 40 IOPS
 
 ---

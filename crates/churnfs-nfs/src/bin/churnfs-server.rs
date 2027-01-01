@@ -751,24 +751,13 @@ fn main() {
                         loop {
                             std::thread::sleep(tick);
                             let now = std::time::SystemTime::now();
-                            // Hold the fs lock across schedule + commit so no
-                            // NFS op interleaves between them.
-                            let mut fs = slot.fs.write().unwrap();
-                            let events = match policy.run_once(&mut fs, now) {
+                            let events = match policy.run_on(&slot, now) {
                                 Ok(ev) => ev,
                                 Err(e) => {
-                                    eprintln!("snapshot scheduler: error: {e:?}");
+                                    eprintln!("snapshot scheduler: error: {e}");
                                     continue;
                                 }
                             };
-                            if events.is_empty() {
-                                continue;
-                            }
-                            if let Err(e) = fs.commit() {
-                                eprintln!("snapshot scheduler: commit failed: {e:?}");
-                                continue;
-                            }
-                            drop(fs);
                             for ev in &events {
                                 match ev {
                                     churnfs_nfs::snapshot_sched::SchedEvent::Created {

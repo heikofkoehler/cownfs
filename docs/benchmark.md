@@ -67,10 +67,10 @@ the path) and on a btrfs virtual disk (realistic).
 - **tmpfs variance is high** (e.g. rand_write 28k–119k IOPS across
   runs): this VM's storage and scheduling are noisy. Treat all figures
   as order-of-magnitude, not datasheet values.
-- **The snapshot number holds only for a tiny volume.** It was measured with
-  five 4 KiB files. `snapshot_create` reads the whole extent tree and marks
-  every data block as pinned, so the time grows with the amount of data. It has
-  not been measured on a large volume.
+- **The snapshot number holds only for a tiny image.** It was measured with
+  five 4 KiB files. In an image file `snapshot_create` reads the whole extent tree
+  and marks every data block as pinned, so the time grows with the amount of data.
+  It has not been measured on a large image.
 - **NFS transport overhead is small** relative to commit cost: a clean
   COMMIT round trip is ~25µs on tmpfs; on disk the 24ms is the commit
   itself, not the wire.

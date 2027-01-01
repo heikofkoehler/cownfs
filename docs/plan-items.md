@@ -260,7 +260,7 @@ The rules as built are in [architecture.md](architecture.md#replies-that-wait). 
 
 Left open:
 
-- A READ, or a change that reads, still keeps its connection while the store does not answer. So does a request that waits for the filesystem lock, during a long commit of the snapshot scheduler or of a move that failed; those take no `Hold`. A RENEW behind them waits too. It still counts if it comes after the end of the lease, unless a request of another client has removed the state meanwhile: one that needs its locks, a SETCLIENTID, or any from a client in the same of the 64 buckets.
+- A READ, or a change that reads, still keeps its connection while the store does not answer. So does a request that waits for the filesystem lock, during a long commit of a move that failed, or while the snapshot scheduler deletes a snapshot; those take no `Hold`. A RENEW behind them waits too. It still counts if it comes after the end of the lease, unless a request of another client has removed the state meanwhile: one that needs its locks, a SETCLIENTID, or any from a client in the same of the 64 buckets.
 - Each connection still has a thread. 2,000 connections with 8 waiting replies each used 4 threads and 8 descriptors more than without, and 64 MB more memory (debug build, macOS).
 - On Linux, 2,000 connections that change one volume at the same moment compete for the lock of its `Fs`, and nearly all the time goes to waking threads: 16,000 unsynced writes took 0.3 s, but 5 to 9 s in the first round (18 cores, release build). Older than this item; with 1,000 connections it is rare.
 
@@ -633,6 +633,14 @@ Density (decision 17): a clean stop closes no volume, so before `stopped` the no
 With one snapshot of 1 TiB, each freed block scans about 2 GB of memory.
 
 core/engine/{snapshots,files}.rs. Object volumes only: block numbers are never reused, so a live block below the newest snapshot's boundary is pinned. Creating a snapshot closes open segments and records the boundary. Leaves deletion as it is. Is V3.1 with V4.1, **F**. The snapshot record also stores the boundary, live counts, next inode number, usage and a closing mark, since a branch starts from them without a walk.
+
+As built: the rule and why it is right are in [architecture.md](architecture.md#snapshots-of-an-object-volume), the companion records in [storage-layout.md](storage-layout.md#companion-records). Manifests have version 2; volumes of version 1 are refused and not converted. Notes for what comes next:
+
+- `Fs::snapshot_info` returns all that a branch starts from. The closing mark is read everywhere, but only a test sets it (V4.6).
+- Each B-tree counts its nodes (`BTree::nodes`), so the manifest holds those of the live trees alone. How many nodes only snapshots have is still found by the walk at open, which 5.3 removes.
+- Deletion finds the blocks to free in `blocks_only_in` (engine/snapshots.rs); 5.2 replaces this function.
+- Two snapshots in one commit can leave a segment with one block between them, since the record of the first is written after its boundary.
+- Tests: core/engine/snapshot_model.rs compares random orders with whole copies and full reachability, and shows that it finds two wrong rules; object/tests/snapshot_boundary.rs does it with new owners, compaction and GC. Both also run nightly with new seeds; `CHURNFS_SNAPSHOT_SEED` repeats one.
 
 ### 5.2 Snapshots (2 of 3): dead lists and deletion **F** (M)
 

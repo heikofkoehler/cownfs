@@ -232,6 +232,7 @@ impl Fs {
             inodes: vec![Step::Put(parent), Step::Put(ino)],
             dirs: vec![Step::Put(key)],
             extents: vec![Step::PutRange(block(0), block(blocks))],
+            ..Default::default()
         })?;
         let attrs = SetAttrs::default();
         let ino = self.mknode(parent, name, FTYPE_SYMLINK, 0o777, uid, gid, &attrs)?;
