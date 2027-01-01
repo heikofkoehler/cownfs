@@ -88,6 +88,9 @@ away. Image files and read replicas have none.
 | `churnfs_connections_refused_total` | counter | | connections over the limit |
 | `churnfs_throttled_total` | counter | `limit` | requests that a limit refused. `uncommitted`: too many changes of the volume wait for a commit, because the store is slow or does not answer |
 | `churnfs_store_waiting` | gauge | | commits that are repeated because the store does not answer, and requests that wait for it. Above 0: [an outage](architecture.md#when-the-store-does-not-answer), and leases do not end |
+| `churnfs_drc_replies_total` | counter | `kind` | repeated requests that got [the reply of the first one](architecture.md#server-churnfs-nfs): `done`, or `running` if they had to wait for it. Clients that lose their connections |
+| `churnfs_drc_bytes` | gauge | | memory of the remembered replies, at most about 64 MiB |
+| `churnfs_drc_evicted_total` | counter | | remembered replies dropped because of a limit in bytes. Busy clients always cause some |
 | `churnfs_uptime_seconds` | gauge | | restarts |
 
 Labels never hold a key, a client, a node or the text of an error, so the number

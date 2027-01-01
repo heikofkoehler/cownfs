@@ -88,10 +88,25 @@ RENEW is never delayed by them, so that a client over its limit keeps its lease.
 `/metrics` counts what each limit refuses, except records that are
 too large.
 
-Each connection remembers its last replies (up to 32, and 256 KiB unless the
-newest alone is larger), so that a request sent twice does not run twice.
-Replies to requests that change nothing, such as READ, are not kept: a repeated
-READ is run again.
+**Repeated requests.** A client that loses its connection sends what was not
+answered again, on a new one. The server remembers its replies, so that a change
+does not run twice: a repeated RENAME would fail although the first one worked.
+
+- A request is the same if it comes from the same address (the port does not
+  count) with the same xid, the same credential and the same bytes. So nobody gets
+  the reply to another user.
+- If the first one still runs, the repeated one waits for it and gets its reply.
+  A change whose client is gone waits 5 s longer for that, and as long as
+  necessary once the client is back.
+- Replies are kept for 120 s, up to 256 KiB per address (the newest one even if it
+  is larger) and 64 MiB in all: 1 MiB for each of 64 groups of addresses. In a
+  full group the address with the most bytes loses its oldest.
+- Not remembered: requests that change nothing, such as READ, and those that only
+  COMMIT, which are right to run again; a request that was refused with
+  `NFS4ERR_DELAY` before it changed anything; and one that got no reply, because
+  the server stopped, the volume has another owner or the client did not come back.
+- The memory is that of one process. After a restart, a takeover or a move, a
+  repeated CREATE, REMOVE or RENAME can fail although the first one worked.
 
 An `UNSTABLE` write that no COMMIT followed can be lost in a crash, as in any NFS
 server. Replies to WRITE and COMMIT carry a **write verifier**, a random number that
@@ -170,9 +185,10 @@ A wait has no time limit of its own. It ends without the change when
 - another node has taken the volume over: the client gets `NFS4ERR_DELAY`, or the
   connection is closed if the compound had changed something before. It then
   finds the new owner;
-- the client closes the connection: the thread of a waiting WRITE or COMMIT ends
-  within about a second. One that waits inside another change, or for the lock,
-  goes on until the store answers;
+- the client closes the connection: a waiting COMMIT ends within about a second,
+  and a waiting WRITE after 5 s, unless the client has [sent it
+  again](#server-churnfs-nfs) on another connection. One that waits inside another
+  change, or for the lock, goes on until the store answers;
 - the server stops, see [below](#stopping-a-server).
 
 A waiting request occupies the thread of its connection, so at most as many wait

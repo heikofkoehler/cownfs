@@ -248,6 +248,8 @@ From wave 5: a RENEW behind several waiting writes on one connection waits for o
 
 From 3.3: Linux 6.8.0 opens four connections with `vers=4.0,nconnect=4` and sends requests on all of them ([e2e](../e2e/README.md#observations)). Clients that mount without it still use one.
 
+From 3.23: the right to run a request (`drc::Claim`) can move to another thread, and `finish` takes the finished bytes. So a queued reply keeps its claim until its ticket is settled, and is remembered only then. Until this item a change that ran, but whose client did not come back within 5 s, is forgotten; if the client repeats it later, it runs on top of the first one. `Session::nobody_waits` decides that, and asks for the claim in the session.
+
 ### 3.26 Takeover through one lease per node: check the volume first, wait once (L)
 
 Is V1.4. Correctness, and removes the second full wait from crash failover. Removes the ownership check per volume, which would cost 2 requests per open volume and round.

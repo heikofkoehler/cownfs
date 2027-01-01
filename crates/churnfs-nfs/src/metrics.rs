@@ -4,6 +4,7 @@
 //! what each number is for. The calls to the object store are counted in
 //! [`churnfs_object::metered`].
 
+use crate::drc::ReplyCache;
 use crate::server::{op_name, ConnStats};
 use crate::slot::VolumeSlot;
 use crate::throttle::Throttle;
@@ -136,6 +137,24 @@ pub fn render_waits(health: &StoreHealth, out: &mut String) {
         "Commits and requests that wait because the store does not answer",
     );
     out.push_str(&format!("{name} {}\n", health.waits()));
+}
+
+/// The duplicate request cache.
+pub fn render_drc(drc: &ReplyCache, out: &mut String) {
+    let n = drc.numbers();
+    let name = "churnfs_drc_replies_total";
+    let help = "Repeated requests that got the reply of the first one";
+    head(out, name, "counter", help);
+    for (kind, n) in [("done", n.done), ("running", n.running)] {
+        out.push_str(&format!("{name}{{kind=\"{kind}\"}} {n}\n"));
+    }
+    let name = "churnfs_drc_evicted_total";
+    let help = "Remembered replies dropped because of a limit in bytes";
+    head(out, name, "counter", help);
+    out.push_str(&format!("{name} {}\n", n.evicted));
+    let name = "churnfs_drc_bytes";
+    head(out, name, "gauge", "Memory of the remembered replies");
+    out.push_str(&format!("{name} {}\n", n.bytes));
 }
 
 fn head(out: &mut String, name: &str, kind: &str, help: &str) {

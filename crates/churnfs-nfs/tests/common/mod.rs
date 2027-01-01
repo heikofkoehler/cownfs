@@ -27,7 +27,7 @@ use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -1050,6 +1050,10 @@ impl ChangeInfo {
     }
 }
 
+/// Where the xids of the next connection start. Each has its own: the same
+/// request with the same xid would be a repeated one.
+static NEXT_XID: AtomicU32 = AtomicU32::new(0x4000);
+
 impl NfsClient {
     pub fn connect(addr: &SocketAddr) -> Self {
         let stream = TcpStream::connect(addr).expect("connect to test server");
@@ -1059,7 +1063,7 @@ impl NfsClient {
         NfsClient {
             stream,
             rr: RecordReader::new(),
-            xid: 0x4000,
+            xid: NEXT_XID.fetch_add(1 << 16, Ordering::Relaxed),
             cred: Some((0, 0, vec![])),
             changes: Vec::new(),
         }
