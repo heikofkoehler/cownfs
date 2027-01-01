@@ -208,10 +208,10 @@ What the first row means for clients:
   and RENAME then get `NOENT`; CREATE, LINK and OPEN with `GUARDED` get `EXIST`. An
   exclusive create succeeds, because its verifier is stored with the file in one commit.
 
-An OPEN with CREATE that finds the file cannot tell who made it or when. So it asks for a commit, and waits for it, whenever
-the volume has changes that are not durable, also those of other clients to other files.
-That commit has all unsynced data of the volume, up to 256 MiB by default. So
-`echo >> log` can be slow next to a client that writes a lot.
+An OPEN with CREATE that finds the file cannot tell who made it or when. So it asks for
+a commit, and waits for it, whenever the volume has changes that are not durable, also
+those of other clients to other files. That commit has all unsynced data of the volume,
+up to 256 MiB by default. So `echo >> log` can be slow next to a client that writes a lot.
 
 The price is time. A client that makes one change after the other waits for a commit
 each time, but all clients share the commits

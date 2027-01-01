@@ -157,6 +157,14 @@ impl Rig {
         Rig::serve(store, net, fs, sink)
     }
 
+    /// For tests that count commits: the first one may be planned already, with
+    /// the default interval. Wait until it is over.
+    fn quiet(files: usize) -> Rig {
+        let r = Rig::new(files);
+        std::thread::sleep(MS * 250);
+        r
+    }
+
     /// The node is gone, and another one takes the volume.
     fn next(self, node: &str) -> Rig {
         self.net.cut();
@@ -519,7 +527,7 @@ fn a_change_during_an_upload_waits_for_the_next_commit() {
 /// commit that has it, and causes none.
 #[test]
 fn an_open_finds_a_create_in_flight() {
-    let r = Rig::new(0);
+    let r = Rig::quiet(0);
     let (mut one, mut two) = (r.client(), r.client());
     let a = establish_client(&mut one, b"one");
     let b = establish_client(&mut two, b"two");
@@ -543,7 +551,7 @@ fn an_open_finds_a_create_in_flight() {
 /// changes were made and stored before.
 #[test]
 fn open_of_a_stored_file_costs_nothing() {
-    let r = Rig::new(1);
+    let r = Rig::quiet(1);
     let mut c = r.client();
     let id = establish_client(&mut c, b"c");
     c.check_ok(b"mkdir", r.mkdir("d"));
@@ -559,7 +567,7 @@ fn open_of_a_stored_file_costs_nothing() {
 /// confirm the earlier ones early.
 #[test]
 fn one_commit_for_a_compound() {
-    let r = Rig::new(0);
+    let r = Rig::quiet(0);
     let mut c = r.client();
     let before = r.commits();
     let mut ops = r.mkdir("d");
@@ -618,7 +626,7 @@ fn others_are_not_held_up() {
 /// stores the change.
 #[test]
 fn off_is_the_old_way() {
-    let r = Rig::new(1);
+    let r = Rig::quiet(1);
     r.srv.shared.set_metadata_sync(false);
     let mut c = r.client();
     let id = establish_client(&mut c, b"c");
