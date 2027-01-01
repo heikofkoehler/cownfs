@@ -19,10 +19,10 @@ use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4;
 use churnfs_nfs::server::{Shared, PARKED};
-use churnfs_object::liveness::Heartbeat;
+use churnfs_object::liveness::{break_session, read_session, Break, SessionState};
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
-    create_volume, Bucket, ClusterKeys, CreateError, LivenessPolicy, MemObjectStore, VolumeKeys,
+    create_volume, Bucket, CreateError, LivenessPolicy, MemObjectStore, VolumeKeys,
 };
 use common::{establish_client, NfsClient, Ops, Reply};
 
@@ -440,16 +440,17 @@ fn a_node_id_belongs_to_one_process() {
     assert!(n1.agent.owned_volume().is_some());
 
     for n in [&n2, &n3] {
-        let key = ClusterKeys::new(ROOT).unwrap().node(&n.name).unwrap();
-        let other = Heartbeat {
-            node: n.name.clone(),
-            session: 1,
-            seq: 1,
-            stopped: false,
-            volumes: Some(vec![]),
-            guarded: false,
-        };
-        bucket.put(&key, other.encode()).unwrap();
+        // Somebody took it for dead.
+        let (name, session) = (&n.name, n.agent.lease().session());
+        loop {
+            let found = read_session(bucket.as_ref(), ROOT, name, session).unwrap();
+            let (_, version) = found.unwrap();
+            let by = ("n9", 1);
+            let done = break_session(bucket.as_ref(), ROOT, name, session, &version, by);
+            if done.unwrap() == Break::Ended(SessionState::Broken) {
+                break;
+            }
+        }
         rounds(&[n], "to notice", || n.replaced() > 0);
         n.agent.round().unwrap();
         assert_eq!((n.replaced(), n.fenced()), (1, false), "{}", n.name);

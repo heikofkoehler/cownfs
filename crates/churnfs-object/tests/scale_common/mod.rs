@@ -70,7 +70,7 @@ fn classify(root: &str, key: &str) -> (Kind, Option<String>) {
     match parts[..] {
         ["cluster", "ns", ..] => (Kind::NsLog, None),
         ["cluster", "ctl", ..] => (Kind::CtlLog, None),
-        ["cluster", "nodes", ..] => (Kind::Heartbeat, None),
+        ["cluster", "nodes" | "session", ..] => (Kind::Heartbeat, None),
         ["cluster", "members"] => (Kind::Members, None),
         ["vol", id, dir, ..] => {
             let kind = match dir {

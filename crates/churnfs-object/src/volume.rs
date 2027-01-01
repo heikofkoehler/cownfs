@@ -30,6 +30,7 @@ use crate::bucket::{CreateError, ETag};
 use crate::caslog::EntryTag;
 use crate::gc::{self, Candidate, GcPolicy, Step};
 use crate::keys::VolumeKeys;
+use crate::liveness::Confirmed;
 use crate::manifest::{CommitError, Manifest, ManifestLog, OldEpoch, Roots, TreeRoot};
 use crate::segment::{NewPage, SegmentDevice, TableView};
 use crate::segtable::{
@@ -209,7 +210,7 @@ pub fn manifest_from_state(base: &Manifest, c: &VolumeCommit) -> io::Result<Mani
 
 /// A moment on both clocks: the monotonic one can stand still while the
 /// machine sleeps, the other can be set.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Stamp {
     at: Instant,
     wall: SystemTime,
@@ -227,11 +228,32 @@ impl Stamp {
     /// that says more counts. A wall clock that was set back, by more than
     /// the small steps of time synchronization, makes it uncertain.
     pub(crate) fn is_within(&self, d: Duration) -> bool {
-        let mono = self.at.elapsed();
-        match self.wall.elapsed() {
+        self.is_within_at(&Self::now(), d)
+    }
+
+    pub(crate) fn is_within_at(&self, now: &Stamp, d: Duration) -> bool {
+        let mono = now.at.saturating_duration_since(self.at);
+        match now.wall.duration_since(self.wall) {
             Ok(wall) => mono.max(wall) < d,
             Err(e) => e.duration() <= Duration::from_secs(1) && mono < d,
         }
+    }
+
+    pub(crate) fn is_before(&self, other: &Stamp) -> bool {
+        self.at < other.at
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plus(&self, d: Duration) -> Self {
+        Self {
+            at: self.at + d,
+            wall: self.wall + d,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn instant(&self) -> Instant {
+        self.at
     }
 
     /// The time since then, by the clock that says more.
@@ -275,10 +297,6 @@ const CHECK_TRIES: usize = 8;
 /// The [`VolumeSink`] of one owned volume.
 pub struct ObjectVolume {
     log: ManifestLog,
-    /// The same log through the store handle of the liveness rounds, with
-    /// its short time limits: for requests whose answer is small. None: use
-    /// `log`.
-    check_log: Mutex<Option<Arc<ManifestLog>>>,
     dev: Arc<SegmentDevice>,
     bucket: Arc<dyn Bucket>,
     keys: VolumeKeys,
@@ -332,19 +350,16 @@ struct Used {
 /// What this node knows about holding the volume (plan step 3a).
 #[derive(Default)]
 struct Ownership {
-    /// Another owner committed after us: never serve again.
+    /// Another owner committed after us, or our session is over: never serve
+    /// again.
     fenced: AtomicBool,
-    /// Start of the last liveness round that confirmed we still held the
-    /// log head and published our heartbeat.
-    confirmed: Mutex<Option<Stamp>>,
-    /// Serve only within this of `confirmed` (None: no liveness, always).
-    stale_after: Mutex<Option<Duration>>,
+    /// The lease of the process, which says until when it may serve (None: no
+    /// liveness, always).
+    lease: Mutex<Option<Arc<Confirmed>>>,
     /// A planned move in progress: the next commit names this successor.
     handoff: Mutex<Option<String>>,
     /// The handoff manifest committed: no more commits, never serve.
     handed_off: AtomicBool,
-    /// When a failed check was last reported.
-    noted: Mutex<Option<Instant>>,
 }
 
 /// Is it time to report trouble again that was last reported at `noted`?
@@ -571,7 +586,6 @@ impl ObjectVolume {
         let head = if created { last.manifest.generation } else { 0 };
         Ok(Arc::new(Self {
             log,
-            check_log: Mutex::new(None),
             dev,
             bucket,
             keys: keys_for(root, vol)?,
@@ -593,7 +607,7 @@ impl ObjectVolume {
     }
 
     /// True once this node learned that another owner took the volume
-    /// over (a commit or a liveness round found a newer generation).
+    /// over (a commit found a newer generation), or that its session is over.
     pub fn is_fenced(&self) -> bool {
         self.own.fenced.load(Ordering::SeqCst)
     }
@@ -602,18 +616,16 @@ impl ObjectVolume {
         self.own.fenced.store(true, Ordering::SeqCst);
     }
 
-    /// Bound stale reads (design "Ownership and fencing"): serve only
-    /// within `t` of the last liveness round that confirmed ownership.
-    /// `None` (the default) serves until fenced.
-    pub fn set_stale_bound(&self, t: Option<Duration>) {
-        *self.own.stale_after.lock().unwrap() = t;
+    /// Bound stale reads (design "Ownership and fencing"): serve only as long
+    /// as `lease` holds. Without one (the default) serve until fenced.
+    pub(crate) fn set_lease(&self, lease: Arc<Confirmed>) {
+        *self.own.lease.lock().unwrap() = Some(lease);
     }
 
-    /// Look at the log through `bucket` in [`Self::check_head`], or for at
-    /// most `limit` per step if it is in etcd.
-    pub(crate) fn set_check_log(&self, bucket: Arc<dyn Bucket>, limit: Duration) {
-        let log = ManifestLog::in_bucket_within(bucket, &self.keys, limit);
-        *self.check_log.lock().unwrap() = Some(Arc::new(log));
+    /// For tests: a lease of `t` that nothing ever confirms, or none.
+    #[doc(hidden)]
+    pub fn set_stale_bound(&self, t: Option<Duration>) {
+        *self.own.lease.lock().unwrap() = t.map(Confirmed::new);
     }
 
     /// Start a planned move to `successor` (plan step 3b): stop serving
@@ -669,44 +681,17 @@ impl ObjectVolume {
         if self.is_fenced() || self.handed_off() || self.own.handoff.lock().unwrap().is_some() {
             return false;
         }
-        match *self.own.stale_after.lock().unwrap() {
-            None => true,
-            Some(t) => self
-                .own
-                .confirmed
-                .lock()
-                .unwrap()
-                .is_some_and(|c| c.is_within(t)),
-        }
+        let lease = self.own.lease.lock().unwrap();
+        lease.as_ref().is_none_or(|l| l.holds())
     }
 
     /// Is the node that owned the volume not sure of it, because the last
-    /// round that confirmed it is too old? The next one will tell.
+    /// beat that confirmed it is too old? The next one will tell.
     pub fn unconfirmed(&self) -> bool {
         !self.serving()
             && !self.is_fenced()
             && !self.handed_off()
             && self.own.handoff.lock().unwrap().is_none()
-    }
-
-    /// A liveness round that started at `t0` confirmed ownership.
-    pub(crate) fn confirm(&self, t0: Stamp) {
-        let mut c = self.own.confirmed.lock().unwrap();
-        if c.is_none_or(|prev| prev.at < t0.at) {
-            *c = Some(t0);
-        }
-    }
-
-    /// A liveness round could not tell whether we hold the volume. Clients
-    /// see only delays, so say why.
-    pub(crate) fn report_failed_check(&self, e: &io::Error) {
-        if once_a_minute(&mut self.own.noted.lock().unwrap()) {
-            eprintln!(
-                "volume {}: cannot check that this node still owns it, and stops serving it \
-                 if that goes on: {e}",
-                self.vol
-            );
-        }
     }
 
     /// Does this node still hold the log head? `Ok(false)`: another
@@ -717,15 +702,13 @@ impl ObjectVolume {
         if !*self.created.lock().unwrap() {
             return Ok(true);
         }
-        let log = self.check_log.lock().unwrap().clone();
-        let log = log.as_deref().unwrap_or(&self.log);
         for _ in 0..CHECK_TRIES {
             let start = Stamp::now();
             // In this order, see `pending`: a commit that ends in between
             // shows as a newer `last`.
             let pending = self.pending();
             let last = self.head();
-            if self.is_newest(log, &last, pending.as_deref())? {
+            if self.is_newest(&last, pending.as_deref())? {
                 let mut checked = self.checked.lock().unwrap();
                 if checked.at < start.at {
                     *checked = start;
@@ -748,12 +731,8 @@ impl ObjectVolume {
 
     /// Is `last` the newest manifest in the log, or followed only by our
     /// own `pending`?
-    fn is_newest(
-        &self,
-        log: &ManifestLog,
-        last: &Head,
-        pending: Option<&Pending>,
-    ) -> io::Result<bool> {
+    fn is_newest(&self, last: &Head, pending: Option<&Pending>) -> io::Result<bool> {
+        let log = &self.log;
         let gen = last.manifest.generation;
         let mut newest = gen;
         let found = log.tag(gen + 1)?;
@@ -761,7 +740,7 @@ impl ObjectVolume {
             let Some(p) = pending else {
                 return Ok(false);
             };
-            if !self.is_same(log, &p.manifest, &p.etag, found)? {
+            if !self.is_same(&p.manifest, &p.etag, found)? {
                 return Ok(false);
             }
             // Ours, its reply was lost or is under way. Another owner may
@@ -775,7 +754,7 @@ impl ObjectVolume {
                 return Ok(false);
             }
             newest = gen + 1;
-        } else if !self.is_same(log, &last.manifest, &last.etag, log.tag(gen)?)? {
+        } else if !self.is_same(&last.manifest, &last.etag, log.tag(gen)?)? {
             // Trimming goes lowest first: if our generation is still there,
             // a later one was not committed and trimmed away meanwhile.
             return Ok(false);
@@ -791,7 +770,7 @@ impl ObjectVolume {
         let listed = log.generations(gen)?.last().copied();
         if pending.is_some() && newest == gen && listed == Some(gen + 1) {
             // Perhaps `pending` arrived since we asked for it: compare.
-            return self.is_newest(log, last, pending);
+            return self.is_newest(last, pending);
         }
         Ok(listed == Some(newest))
     }
@@ -802,7 +781,6 @@ impl ObjectVolume {
     /// node could have the same owner and epoch.
     fn is_same(
         &self,
-        log: &ManifestLog,
         ours: &Manifest,
         known: &Mutex<Option<ETag>>,
         found: EntryTag,
@@ -810,12 +788,8 @@ impl ObjectVolume {
         let gen = ours.generation;
         match found {
             EntryTag::Missing => Ok(false),
-            // The log is in etcd: its entries are small, and `log` limits
-            // each step, not the whole call.
-            EntryTag::Unknown => Ok(log.get(gen)?.as_ref() == Some(ours)),
+            EntryTag::Unknown => Ok(self.log.get(gen)?.as_ref() == Some(ours)),
             EntryTag::Is(tag) if known.lock().unwrap().as_ref() == Some(&tag) => Ok(true),
-            // A large manifest can take longer than a request of `log` may,
-            // and would then never be read. So not through `log`.
             EntryTag::Is(_) => match self.log.get_tagged(gen)? {
                 Some((m, tag)) if m == *ours => {
                     *known.lock().unwrap() = tag;
@@ -1904,8 +1878,7 @@ pub fn open_volume_as(
     }
     // Said clearly, and before the volume is taken from its owner.
     if !head.writable && gen.is_none_or(|g| g == head.generation) {
-        let what = "the manifest has sections or trees that this build does not know";
-        return Err(FsError::IncompatibleFeature(what.into()));
+        return Err(wrong_format());
     }
     // With the ETag the first check of the log need not read the manifest.
     let (m, etag) = match gen {
@@ -1934,6 +1907,12 @@ pub fn open_volume_as(
         &state,
     )?;
     Ok((fs, sink))
+}
+
+/// The newest manifest holds something that we would lose by writing the next.
+pub(crate) fn wrong_format() -> FsError {
+    let what = "the manifest has sections or trees that this build does not know";
+    FsError::IncompatibleFeature(what.into())
 }
 
 /// Open a committed generation of `vol_id` read-only: the newest one,
@@ -1983,7 +1962,7 @@ pub struct VolumeStats {
     pub buffered_bytes: u64,
     /// Since the last commit was sent.
     pub since_commit: Duration,
-    /// Since the liveness round that last confirmed the ownership. None:
+    /// Since the beat that last confirmed the ownership began. None:
     /// the volume is served without such a bound.
     pub since_confirmed: Option<Duration>,
     pub serving: bool,
@@ -2006,8 +1985,7 @@ impl ObjectVolume {
         let head = Arc::clone(&look(&self.last));
         let m = &head.manifest;
         let done_to = gc.retired_done_to.load(Ordering::SeqCst);
-        let bounded = look(&self.own.stale_after).is_some();
-        let confirmed = *look(&self.own.confirmed);
+        let lease = look(&self.own.lease).clone();
         VolumeStats {
             generation: m.generation,
             commits: read(&gc.commits),
@@ -2021,10 +1999,7 @@ impl ObjectVolume {
             uploads_pending: self.dev.pending_uploads() as u64,
             buffered_bytes: self.dev.buffered_bytes(),
             since_commit: look(&gc.last_commit).age(),
-            since_confirmed: bounded.then(|| match confirmed {
-                Some(c) => c.age(),
-                None => gc.opened.elapsed(),
-            }),
+            since_confirmed: lease.map(|l| l.at().map_or(gc.opened.elapsed(), |c| c.age())),
             serving: self.serving(),
             gc_runs: read(&gc.runs),
             gc_errors: gc.errors.each_ref().map(read),
@@ -2778,11 +2753,12 @@ mod tests {
     fn a_sleeping_machine_does_not_serve() {
         let store = Arc::new(MemObjectStore::new());
         let (_fs, p) = create_volume(store, "r", "v", "p", 4096).unwrap();
-        p.set_stale_bound(Some(HOUR));
+        let lease = Confirmed::new(HOUR);
+        p.set_lease(Arc::clone(&lease));
         assert!(!p.serving());
-        p.confirm(slept(Stamp::now(), HOUR));
+        lease.confirm(slept(Stamp::now(), HOUR));
         assert!(!p.serving());
-        p.confirm(Stamp::now());
+        lease.confirm(Stamp::now());
         assert!(p.serving());
     }
 

@@ -835,21 +835,6 @@ impl ManifestLog {
         self.appended.load(Relaxed)
     }
 
-    /// [`ManifestLog::in_bucket`] for checks that need an answer in time:
-    /// with the logs in etcd each step of a call takes at most `limit`. In
-    /// the bucket the limits of `bucket` hold.
-    pub(crate) fn in_bucket_within(
-        bucket: Arc<dyn Bucket>,
-        keys: &VolumeKeys,
-        limit: std::time::Duration,
-    ) -> Self {
-        Self::new(crate::etcd::open_log_within(
-            bucket,
-            &keys.manifest_dir(),
-            Some(limit),
-        ))
-    }
-
     /// The manifest log of `keys`' volume, as objects in `bucket`.
     pub fn in_bucket(bucket: Arc<dyn Bucket>, keys: &VolumeKeys) -> Self {
         Self::new(crate::etcd::open_log(bucket, &keys.manifest_dir()))

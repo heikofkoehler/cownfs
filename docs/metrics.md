@@ -18,12 +18,13 @@ zero with the process, those of a volume when the node takes the volume over.
 | `churnfs_s3_bytes_total` | counter | `direction`, `kind` | manifest and table bytes per commit; 3.17, 5.13, 5.22 |
 | `churnfs_s3_call_seconds` | histogram | `handle`, `op`, `le` | a slow store; 3.28 |
 
-- `handle`: `liveness` is the connection for heartbeats and ownership checks,
-  which never repeats a request; `data` is everything else.
+- `handle`: `liveness` is the connection for the beats of the node and for what it
+  reads of other sessions, which never repeats a request; `data` is everything else.
 - `op`: `put_create`, `put`, `put_if_match`, `get`, `get_range`, `head`,
   `list`, `delete`, `delete_many`.
 - `kind`: what the key names: `manifest`, `segment`, `copy`, `page`, `pack`,
   `pin`, `state`, `heartbeat`, `members`, `namespace`, `control`, `other`.
+  `heartbeat` is a [session or a claim](storage-layout.md#sessions-and-claims).
   `page` is the [segment table](storage-layout.md#the-segment-table). `pack` stays at
   zero until there are packs.
 - `result`: `refused` is a conditional write that found another object. That is
@@ -102,7 +103,7 @@ practice), 234 for the histogram and 19 per volume.
 ## Formulas
 
 Requests per round of an idle node, without the uploads of commits. A node
-writes one heartbeat per round:
+writes its session once per round:
 
 ```promql
 sum by (instance) (

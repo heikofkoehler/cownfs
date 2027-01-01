@@ -129,16 +129,16 @@ object. What to know when running it:
   status 1. So give each server its own ID if several run on one host. After a
   crash the node's next process waits `T` + 5 s (see below) before it serves,
   because it cannot tell a dead process from a paused one. After a clean stop
-  it does not wait, unless the stopped process ran for less than that.
-- **Standby and takeover**: each node writes a heartbeat every 2 s. The
-  owner serves only within `T` (10 s) of its last successful liveness check
-  and answers `NFS4ERR_DELAY` otherwise. A second server on the same volume
-  waits as a standby until the owner's heartbeat has been still for
-  `T` + 5 s, then takes over. If it hears of the owner again during the
-  takeover, it waits as long once more before it serves. A standby keeps
-  waiting while the store fails. `--force-takeover` skips the wait for the
-  owner of the volume, but not the wait for an earlier process with the same
-  node ID: a node that crashed is not back sooner with it.
+  it does not wait.
+- **Standby and takeover**: each node writes a sign of life every 2 s, one for
+  all its volumes. It serves only within `T` (10 s) of the last one that
+  succeeded and answers `NFS4ERR_DELAY` otherwise. A second server on the same
+  volume waits as a standby until the owner has been silent for `T` + 5 s, then
+  takes over. A standby keeps waiting while the store fails.
+  `--force-takeover` skips the wait for the owner of the volume
+  ([what it risks](docs/architecture.md#who-owns-a-volume)), but not the wait for
+  an earlier process with the same node ID: a node that crashed is not back
+  sooner with it.
 - **Planned move**: `POST /handoff?to=<node>` on the admin port names a
   successor in the next manifest; that node takes over without waiting and
   the old owner exits 0. From another machine this needs a token, as shown
@@ -182,8 +182,8 @@ may then lose its volume to another node.
 If the bucket does not answer, clients wait and get no errors; the rules are in
 [architecture.md](docs/architecture.md#when-the-store-does-not-answer). Mount
 with `hard`, the default: a `soft` mount gives up by itself. These limits, in
-seconds, decide when a request for data has failed and is made anew. Heartbeats
-and ownership checks have shorter ones of their own:
+seconds, decide when a request for data has failed and is made anew. The signs of
+life of a node have shorter ones of their own:
 
 | Variable | Default | Limit for |
 |---|---|---|
@@ -502,7 +502,7 @@ The tests of a crate are in its `tests/` directory.
 | `volume`, `segment`, `manifest` | An object volume: open, commit, read; its segments and manifests |
 | `caslog`, `etcd` | Logs in which each entry is written once, in the bucket or in etcd |
 | `gc`, `pins`, `replica` | Deleting and compacting segments, what readers still need, read-only volumes |
-| `liveness`, `namespace` | Heartbeats and takeover; names of the volumes, placement on nodes |
+| `liveness`, `namespace` | The lease of a node, and takeover; names of the volumes, placement on nodes |
 | `split` | Copies a directory into a new volume |
 | `segtable` | Table of the segments in pages: where they are, what is live, what may be deleted |
 | `metered` | Counts requests to the store for `/metrics` |

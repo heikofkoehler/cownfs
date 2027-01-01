@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use churnfs_core::block::{BlockDevice, FileDevice};
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::nfs4;
-use churnfs_object::liveness::Heartbeat;
+use churnfs_object::liveness::{Claim, SessionObject, SessionState};
 use churnfs_object::namespace::{Control, Namespace};
 use churnfs_object::pins::Pin;
 use churnfs_object::{Bucket, MemObjectStore, VolumeKeys};
@@ -137,22 +137,41 @@ fn object_volume_tags() {
 
 #[test]
 fn text_record_tags() {
-    let beat = Heartbeat {
+    let beat = SessionObject {
         node: "n".into(),
         session: 1,
         seq: 2,
-        stopped: false,
-        volumes: None,
-        guarded: false,
+        state: SessionState::Live,
+        volumes: vec!["v".into(), "w".into()],
+        by: None,
     };
-    assert_eq!(beat.encode(), b"cowhb1 n 0000000000000001 2 live\n");
-    let beat = Heartbeat {
-        volumes: Some(vec!["v".into(), "w".into()]),
-        guarded: true,
-        ..beat
+    let live = b"cowses1 n 0000000000000001 2 live vols=v,w\n";
+    assert_eq!(beat.encode(), live);
+    let broken = SessionObject {
+        seq: 0,
+        state: SessionState::Broken,
+        volumes: vec![],
+        by: Some(("m".into(), 26)),
+        ..beat.clone()
     };
-    let guarded = b"cowhb1 n 0000000000000001 2 live vols=v,w guarded\n";
-    assert_eq!(beat.encode(), guarded);
+    let text = b"cowses1 n 0000000000000001 0 broken vols= by=m:000000000000001a\n";
+    assert_eq!(broken.encode(), text);
+    let stopped = SessionObject {
+        state: SessionState::Stopped,
+        ..beat.clone()
+    };
+    let text = b"cowses1 n 0000000000000001 2 stopped vols=v,w\n";
+    assert_eq!(stopped.encode(), text);
+    // Later versions may add fields, but not a state: nobody may take a state
+    // that he does not know for the end of the session.
+    let more = b"cowses1 n 0000000000000001 2 live vols=v,w load=7 x\n";
+    assert_eq!(SessionObject::decode(more).unwrap(), beat);
+    assert!(SessionObject::decode(b"cowses1 n 0000000000000001 2 paused vols=\n").is_err());
+    let claim = Claim {
+        node: "n".into(),
+        session: 1,
+    };
+    assert_eq!(claim.encode(), b"conode1 n 0000000000000001\n");
     let pin = Pin {
         node: "n".into(),
         generation: 7,

@@ -63,7 +63,9 @@ pub use etcd::{open_log, set_log_backend, EtcdCasLog, EtcdConfig};
 pub use fault::{BucketOp, Fault, FaultBucket};
 pub use gc::GcPolicy;
 pub use keys::{ClusterKeys, VolumeKeys};
-pub use liveness::{acquire_volume, acquire_volume_unless, LivenessPolicy, NodeLease};
+pub use liveness::{
+    acquire_volume, acquire_volume_unless, force_volume, LivenessPolicy, NodeLease,
+};
 pub use manifest::{CommitError, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};
 pub use metered::{MeteredBucket, StoreStats};

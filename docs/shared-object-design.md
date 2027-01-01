@@ -55,8 +55,8 @@ The keys of all objects are listed in
 
 - Everything that holds filesystem state is **write-once**: manifests, segments,
   compacted copies, and the logs of the namespace and the controller.
-- Only four kinds of objects can be overwritten: the heartbeats, the pins, the table
-  of nodes, and the NFS state that is handed over in a planned move (`state/<gen>`,
+- Only these objects can be overwritten: the sessions and claims of the nodes, the
+  pins, the table of nodes, and the NFS state that is handed over in a planned move (`state/<gen>`,
   when a failed move is tried again). They carry no filesystem state; losing one
   costs availability, never correctness. Without the handed-over state, clients
   reclaim their opens and locks in a grace period. (These objects can be made
@@ -131,8 +131,8 @@ single-digit milliseconds.
 - **Stale reads**: a replaced owner can serve cached reads until it
   notices. To bound this, an owner stops serving a volume if it has not
   confirmed it still holds the log head within a time limit `T`, and a
-  taker waits `T` plus a margin after the old owner's heartbeat stops
-  before taking over. This depends on clock rate, not on synchronized
+  taker waits until the old owner's session has ended: cleanly, or broken by
+  somebody who saw no beat for `T` plus a margin. This depends on clock rate, not on synchronized
   clocks: each side measures elapsed time on its own monotonic clock.
 - **Planned moves**: the old owner flushes, then writes a final
   manifest with `successor` set. The successor takes over immediately,
@@ -218,9 +218,9 @@ GC rule.
   The handle already carries it: `[magic][volume uuid][inode][gen]`;
   the namespace root has a handle of its own.
 - **Controller**: one node holds the controller role, elected through
-  `cluster/ctl/` with the same create-if-absent rule. It watches node
-  heartbeats, writes the table of live nodes, assigns volumes to nodes
-  and triggers takeovers. The other nodes watch only its heartbeat. The
+  `cluster/ctl/` with the same create-if-absent rule. It watches the
+  sessions of the nodes, writes the table of live nodes, assigns volumes to
+  nodes and triggers takeovers. The other nodes watch only its session. The
   controller only decides placement; a wrong or duplicated decision
   cannot break safety, because the manifest log arbitrates.
 - **Failover and NFS state**: NFSv4.0 opens and locks are lost when an
@@ -237,9 +237,10 @@ Nothing is repaired or replayed.
 
 ### Volume owner crashes
 
-1. **Detection.** The node's heartbeat object stops changing. The
+1. **Detection.** The node's session object stops changing. The
    controller notices after `T` plus a margin, measured on its own
-   monotonic clock.
+   monotonic clock, and breaks the session. From then on nobody has to
+   wait for that node.
 2. **Reassignment.** The controller assigns each of the dead node's
    volumes to a live node.
 3. **Takeover.** The new owner reads the newest manifest and creates
@@ -282,13 +283,13 @@ So "resume" and "takeover" are the same operation: create the next
 manifest with `epoch+1`.
 
 The new process cannot know that the old one is dead: it may be paused,
-or run on another host under the same id. So the manifest and the
-heartbeat name the process (a random session), and the new process waits
-like any other taker: it replaces the heartbeat, with `If-Match`, only
-once that says `stopped` or has not changed for `T` plus the margin.
-After that the old process has stopped serving and can never confirm
-itself again, so its volumes are free at once. If the heartbeat keeps
-changing, the id is in use and the new process does not start.
+or run on another host under the same id. So the manifest names the
+process (a random session), and the new process waits like any other
+taker: it goes on only once the old session has stopped, or was broken
+after `T` plus the margin without a beat. After that the old process has
+stopped serving and can never confirm itself again, so its volumes are
+free at once. If the old session keeps beating, the id is in use and the
+new process does not start.
 
 ### Other roles
 
@@ -302,7 +303,7 @@ changing, the id is in use and the new process does not start.
 ### Whole-cluster restart
 
 No controller and no owners are alive. The first node up wins the
-controller log and assigns volumes as nodes register heartbeats. Each
+controller log and assigns volumes as the sessions of the nodes appear. Each
 assigned node takes a new epoch as above. No waiting for `T` is
 needed for a volume whose last owner stopped cleanly. A node that
 crashed waits before it registers again, and its volumes are then free
@@ -358,10 +359,10 @@ be stopped from committing. That part is enforced by the store.
   new. It does not check that the writer was assigned the volume or
   that the tree roots are valid. A buggy node can win a generation and
   commit a bad tree.
-- **Unique node ids.** The store refuses the heartbeats of all but one
-  process of a node id. That the others then stop serving is up to their
-  own timers, as for any replaced owner. A copy of a running virtual
-  machine has the same session: both copies take the heartbeats of the
+- **Unique node ids.** A process does not start while another one beats
+  under its id. That one whose session was broken stops serving is up to
+  its own timer, as for any replaced owner. A copy of a running virtual
+  machine has the same session: both copies take the beats of the
   other for their own.
 
 ### Hardening
@@ -383,11 +384,10 @@ Optional, for deployments that want more:
 
 3. **Versioning or Object Lock** on the manifest prefix, so a bad
    commit or a wrongful delete can be rolled back.
-4. **Validation on takeover** (planned, item 3.26 of the
-   [plan](plan-items.md)). A new owner runs a bounded
-   check of the manifest it inherits (roots readable, checksums match, epoch
-   and generation consistent) before serving. Today it only checks that the
-   manifest itself can be decoded.
+4. **Validation on takeover.** Before a new owner writes its first
+   manifest, it checks the one it inherits: the volume id and the uuid, that
+   it can write the format, and that the root directory can be read. It
+   does not read the other trees.
 
 ### Out of scope
 
@@ -531,7 +531,7 @@ stores without conditional create. With etcd the data objects stay write-once
 with unique names, and only the logs move to etcd.
 
 Requirement: the store must support conditional create (or etcd takes its
-place), and conditional replace for heartbeats. The tests run on RustFS.
+place), and conditional replace for the sessions of the nodes. The tests run on RustFS.
 Other stores, AWS S3 among them, are not tested yet.
 
 ## Limits and risks
@@ -548,10 +548,8 @@ Other stores, AWS S3 among them, are not tested yet.
   been fragile. The e2e suite moves a mounted volume under write load with
   the Linux kernel client. macOS clients are not tested automatically.
 - **Synchronous write latency** (see Commit).
-- **Cost of idle volumes.** The owner confirms that it still holds the head
-  of the log with two HEAD requests per volume and heartbeat interval. So the
-  cost of a node grows with its volumes. Item 3.26 of the
-  [plan](plan-items.md) removes these requests.
+- **One lease for all volumes of a node.** An open idle volume costs no
+  requests of its own, but beats that fail affect all volumes of the node.
 - **Two formats.** Object volumes have no bitmap and no superblock slots.
   Image files keep both; the two formats differ below the tree layer.
 
@@ -572,7 +570,7 @@ The design depends on four store behaviors:
    object as soon as its PUT is acknowledged.
 3. **Range GET** returns exactly the requested bytes.
 4. **Conditional replace**: a PUT with `If-Match` succeeds only if the
-   object still has that ETag. Heartbeats need it.
+   object still has that ETag. Sessions need it.
 
 `crates/churnfs-object/tests/conformance.rs` checks them, through the same client
 that the engine uses, and also that all calls agree on the ETag, that long listings

@@ -1,9 +1,9 @@
-//! Plan step 3a: heartbeats and the stale-read bound. An owner serves
-//! only while its liveness rounds succeed; a taker waits until the
-//! owner's heartbeat has been still for T + margin, and by then the
-//! owner has stopped serving; a cleanly stopped owner, an owner that
-//! never beat and an owner whose node runs a new process need no wait; a
-//! fenced owner learns it from its next round; two takers race and one wins.
+//! Plan step 3a: sessions and the stale-read bound. An owner serves only while
+//! its beats are stored; a taker waits until the owner's session has been still
+//! for T + margin and breaks it, and by then the owner has stopped serving; an
+//! owner that stopped cleanly, or whose session somebody else has broken, needs
+//! no wait; an owner learns from its next beat that its session is over; two
+//! takers race and one wins.
 //! One process per node ID: a second one is refused, and a restarted one
 //! waits until the first has surely ended.
 
@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_object::liveness::{
-    acquire_volume, read_heartbeat, Free, Heartbeat, LivenessPolicy, NodeLease,
+    acquire_volume, read_claim, read_session, Free, LivenessPolicy, NodeLease, SessionObject,
+    SessionState,
 };
 use churnfs_object::{
-    create_volume, open_volume, Bucket, ClusterKeys, FaultBucket, MemObjectStore,
+    create_volume, force_volume, open_volume, Bucket, ClusterKeys, FaultBucket, MemObjectStore,
 };
 use common::on_each_store;
 
@@ -50,13 +51,19 @@ fn change(fs: &mut Fs) {
     fs.commit().unwrap();
 }
 
-/// The heartbeat of `node`.
-fn beat_of(store: &Arc<dyn Bucket>, node: &str) -> Heartbeat {
-    let raw = read_heartbeat(store.as_ref(), "r", node).unwrap();
-    Heartbeat::decode(&raw.expect("no heartbeat")).unwrap()
+/// The object of the session of `lease`.
+fn session_of(store: &Arc<dyn Bucket>, lease: &NodeLease) -> SessionObject {
+    let found = read_session(store.as_ref(), "r", lease.node(), lease.session()).unwrap();
+    found.expect("no session object").0.unwrap()
 }
 
-/// A fresh volume created by "mkfs" (no heartbeat), owned by node `a`.
+/// The session that has the ID of `node`.
+fn claim_of(store: &Arc<dyn Bucket>, root: &str, node: &str) -> u64 {
+    let claim = read_claim(store.as_ref(), root, node).unwrap();
+    claim.expect("no claim").0.unwrap().session
+}
+
+/// A fresh volume created by "mkfs", which has no session.
 fn new_volume(store: &Arc<dyn Bucket>) {
     let (mut fs, _) = create_volume(store.clone(), "r", "v", "mkfs", SIZE).unwrap();
     fs.commit().unwrap();
@@ -70,7 +77,7 @@ fn owner_serves_only_while_rounds_succeed() {
     let bucket: Arc<dyn Bucket> = net.clone();
     let lease = NodeLease::start(bucket.clone(), "r", "a", policy()).unwrap();
     let (_fs, sink, why) = acquire_volume(&bucket, "r", "v", &lease, |_| {}).unwrap();
-    assert_eq!(why, Free::NoHeartbeat, "mkfs never beat");
+    assert_eq!(why, Free::NoSession, "mkfs has none");
     assert!(sink.serving());
 
     // Cut off from the store: it stops serving within T.
@@ -123,8 +130,8 @@ fn taker_waits_until_the_owner_stopped_serving() {
     let (fs_b, sink_b, why, _lease_b) = taker.join().unwrap();
     // The bound: a stopped serving before b took over.
     assert!(!both, "old owner still serving after takeover");
-    assert_eq!(why, Free::Stale);
-    // Counted from a's last heartbeat, usually one interval before. (More on
+    assert_eq!(why, Free::Broken);
+    // Counted from a's last beat, usually one interval before. (More on
     // a busy machine.)
     assert!(took_at - hung_at >= policy().takeover_wait() / 2);
     assert!(sink_b.serving());
@@ -143,21 +150,23 @@ fn clean_stop_and_restart_need_no_wait() {
     let lease_a = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
     let (mut fs_a, _sink_a, _) = acquire_volume(&store, "r", "v", &lease_a, |_| {}).unwrap();
     fs_a.commit().unwrap();
-    // It created its heartbeat, so it cannot know at first whether another
-    // process ran before it.
-    assert!(!beat_of(&store, "a").guarded);
-    wait_for("a guarded heartbeat", Duration::from_secs(5), || {
-        beat_of(&store, "a").guarded
+    wait_for("a beat", Duration::from_secs(5), || {
+        session_of(&store, &lease_a).volumes == ["v"]
     });
+    let first = session_of(&store, &lease_a);
+    assert_eq!(first.state, SessionState::Live);
+    assert_eq!(claim_of(&store, "r", "a"), lease_a.session());
 
     // a stops cleanly and starts again: no wait.
     drop(fs_a);
     lease_a.stop().unwrap();
+    assert_eq!(session_of(&store, &lease_a).state, SessionState::Stopped);
     let start = Instant::now();
     let lease_a2 = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
     let (mut fs_a2, _, why) = acquire_volume(&store, "r", "v", &lease_a2, |_| {}).unwrap();
-    assert_eq!(why, Free::Replaced);
+    assert_eq!(why, Free::Stopped);
     assert!(start.elapsed() < policy().takeover_wait());
+    assert_eq!(claim_of(&store, "r", "a"), lease_a2.session());
 
     // a stops cleanly: b need not wait.
     fs_a2.commit().unwrap();
@@ -171,8 +180,8 @@ fn clean_stop_and_restart_need_no_wait() {
     assert!(sink_b.serving());
 }
 
-/// A crashed node waits before it beats again, and then has its volume at
-/// once.
+/// A crashed node waits before it has its ID again, and then has its volume
+/// at once.
 #[test]
 fn crash_restart_waits() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
@@ -186,10 +195,9 @@ fn crash_restart_waits() {
     let lease = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
     assert!(last.elapsed() >= policy().takeover_wait() - policy().interval);
     assert!(!sink_a.serving(), "the process before still serves");
-    assert!(beat_of(&store, "a").guarded);
     let start = Instant::now();
     let (_fs, sink, why) = acquire_volume(&store, "r", "v", &lease, |_| {}).unwrap();
-    assert_eq!(why, Free::Replaced);
+    assert_eq!(why, Free::Broken);
     assert!(start.elapsed() < policy().takeover_wait());
     assert!(sink.serving());
     assert_eq!(sink.last_manifest().session, lease.session());
@@ -213,8 +221,8 @@ fn duplicate_node_id_is_refused() {
     // The first one has noticed nothing.
     first.round();
     assert!(!first.is_replaced() && sink.serving());
-    let beat = beat_of(&store, "a");
-    assert_eq!((beat.session, beat.stopped), (first.session(), false));
+    assert_eq!(claim_of(&store, "r", "a"), first.session());
+    assert_eq!(session_of(&store, &first).state, SessionState::Live);
     fs.commit().unwrap();
 }
 
@@ -245,8 +253,7 @@ fn two_starts_at_once_one_survives() {
         let won = won.pop().unwrap();
         won.round();
         assert!(!won.is_replaced());
-        let raw = read_heartbeat(store.as_ref(), root, "a").unwrap().unwrap();
-        assert_eq!(Heartbeat::decode(&raw).unwrap().session, won.session());
+        assert_eq!(claim_of(store, root, "a"), won.session());
         won
     };
     on_each_store("twostarts", |connect, root| {
@@ -264,92 +271,101 @@ fn two_starts_at_once_one_survives() {
     });
 }
 
-/// Somebody deletes the heartbeat of a running node.
+/// Somebody deletes the session object of a running node. That ends it: nobody
+/// waits, and the node finds out with its next beat.
 #[test]
-fn deleted_heartbeat() {
+fn deleted_session() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let key = ClusterKeys::new("r").unwrap().node("a").unwrap();
     new_volume(&store);
     // Its rounds come only when the test says so.
     let by_hand = LivenessPolicy {
         interval: Duration::from_secs(3600),
         ..policy()
     };
-    let wait = policy().takeover_wait();
-    let start = || {
-        let lease = NodeLease::start(store.clone(), "r", "a", by_hand.clone()).unwrap();
-        let (mut fs, sink, _) = acquire_volume(&store, "r", "v", &lease, |_| {}).unwrap();
+    for node in ["b", "a"] {
+        let lease_a = NodeLease::start(store.clone(), "r", "a", by_hand.clone()).unwrap();
+        let (mut fs, sink_a, _) = acquire_volume(&store, "r", "v", &lease_a, |_| {}).unwrap();
         change(&mut fs);
+        let keys = ClusterKeys::new("r").unwrap();
+        let key = keys.session("a", lease_a.session()).unwrap();
         store.delete(&key).unwrap();
-        (lease, sink)
-    };
-
-    // The owner serves for the rest of `T`, so a taker waits.
-    let (lease_a, sink_a) = start();
-    let deleted = Instant::now();
-    let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
-    let (mut fs, _sink, why) = acquire_volume(&store, "r", "v", &lease_b, |_| {}).unwrap();
-    assert_eq!(why, Free::NoHeartbeat);
-    assert!(deleted.elapsed() >= wait);
-    assert!(!sink_a.serving());
-    lease_a.round();
-    assert!(lease_a.is_replaced() && sink_a.is_fenced());
-    let e = acquire_volume(&store, "r", "v", &lease_a, |_| {}).err();
-    assert!(e.unwrap().to_string().contains("is in use"));
-    change(&mut fs);
-    drop(fs);
-    lease_b.stop().unwrap();
-
-    // A new process of the node starts at once. Nobody may take that for the
-    // end of the one before, not even after the new one has stopped.
-    for stops in [false, true] {
-        let (lease_a, sink_a) = start();
         let deleted = Instant::now();
-        let new_a = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-        assert!(deleted.elapsed() < wait && !beat_of(&store, "a").guarded);
-        if stops {
-            new_a.stop().unwrap();
-        }
-        let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
-        let (mut fs, _sink, why) = acquire_volume(&store, "r", "v", &lease_b, |_| {}).unwrap();
-        assert_eq!(why, Free::Replaced, "stops: {stops}");
-        assert!(deleted.elapsed() >= wait, "stops: {stops}");
-        assert!(!sink_a.serving());
+        let lease = NodeLease::start(store.clone(), "r", node, policy()).unwrap();
+        let (mut fs, _sink, why) = acquire_volume(&store, "r", "v", &lease, |_| {}).unwrap();
+        assert_eq!(why, Free::Missing);
+        assert!(deleted.elapsed() < policy().takeover_wait());
+        // Not in a later round than this one.
         lease_a.round();
-        assert!(lease_a.is_replaced());
-        lease_a.stop().unwrap();
+        assert!(lease_a.is_replaced() && sink_a.is_fenced());
+        assert!(store.get(&key).unwrap().is_none(), "created again");
+        let e = acquire_volume(&store, "r", "v", &lease_a, |_| {}).err();
+        let e = e.unwrap().to_string();
+        assert!(e.contains("was ended by another process"), "{e}");
         change(&mut fs);
         drop(fs);
-        lease_b.stop().unwrap();
-        drop(new_a);
+        lease.stop().unwrap();
     }
 }
 
-/// A tool wrote the newest manifest. Nobody serves the volume.
+/// A controller deletes the object of a session that ended, though its process
+/// still has a beat under way that creates it. That confirms nothing.
+#[test]
+fn a_session_is_not_created_twice() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let lease = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
+    let keys = ClusterKeys::new("r").unwrap();
+    let key = keys.session("a", lease.session()).unwrap();
+    let first = store.get(&key).unwrap().unwrap();
+    lease.stop().unwrap();
+    store.delete(&key).unwrap();
+    store.put_create(&key, first).unwrap();
+    lease.round();
+    std::thread::sleep(policy().stale_after / 2);
+    new_volume(&store);
+    assert!(acquire_volume(&store, "r", "v", &lease, |_| {}).is_err());
+    // The next process sees a session that does not beat.
+    let start = Instant::now();
+    NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
+    assert!(start.elapsed() >= policy().takeover_wait() - policy().interval);
+}
+
+/// A tool wrote the newest manifest. It never serves, and did not ask the
+/// process that had the volume before.
 #[test]
 fn session_zero() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     new_volume(&store);
     let start = Instant::now();
     let lease = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-    let (mut fs, _, why) = acquire_volume(&store, "r", "v", &lease, |_| {}).unwrap();
-    assert_eq!(why, Free::NoHeartbeat);
+    let (mut fs, old, why) = acquire_volume(&store, "r", "v", &lease, |_| {}).unwrap();
+    assert_eq!(why, Free::NoSession);
     change(&mut fs);
     drop(fs);
     // A tool that used the name of this node.
-    let (mut fs, sink) = open_volume(store.clone(), "r", "v", "a").unwrap();
-    change(&mut fs);
-    assert_eq!(sink.last_manifest().session, 0);
-    drop((fs, sink));
+    let tool = || {
+        let (mut fs, sink) = open_volume(store.clone(), "r", "v", "a").unwrap();
+        change(&mut fs);
+        assert_eq!(sink.last_manifest().session, 0);
+    };
+    tool();
     let (_fs, sink, why) = acquire_volume(&store, "r", "v", &lease, |_| {}).unwrap();
     assert_eq!(why, Free::Ours);
     assert_eq!(sink.last_manifest().session, lease.session());
     assert!(start.elapsed() < policy().takeover_wait());
+
+    // Another node has to wait for the process that may still serve.
+    tool();
+    assert!(old.serving() && sink.serving());
+    let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
+    drop(lease);
+    let (_fs, _, why) = acquire_volume(&store, "r", "v", &lease_b, |_| {}).unwrap();
+    assert_eq!(why, Free::Broken);
+    assert!(!old.serving() && !sink.serving());
 }
 
 /// The owner restarts but is not given its volume back (the controller
-/// placed it elsewhere while it was down): its live heartbeat names a new
-/// process, so the new assignee need not wait for it to stop.
+/// placed it elsewhere while it was down): its new process has broken the old
+/// session, so the new assignee need not wait.
 #[test]
 fn owner_restarted_without_the_volume_frees_it() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
@@ -364,23 +380,191 @@ fn owner_restarted_without_the_volume_frees_it() {
     let start = Instant::now();
     let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
     let (_fs_b, sink_b, why) = acquire_volume(&store, "r", "v", &lease_b, |_| {}).unwrap();
-    assert_eq!(why, Free::Replaced);
+    assert_eq!(why, Free::Broken);
     assert!(start.elapsed() < policy().takeover_wait());
     assert!(sink_b.serving());
 }
 
+/// An operator forces b in without waiting. a is idle (no commit), and learns
+/// it from its next beat. All its volumes are gone then.
 #[test]
 fn round_finds_a_forced_takeover() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     new_volume(&store);
     let lease_a = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
     let (_fs_a, sink_a, _) = acquire_volume(&store, "r", "v", &lease_a, |_| {}).unwrap();
-    // An operator forces b in without waiting; a is idle (no commit).
-    let (_fs_b, _) = open_volume(store.clone(), "r", "v", "b").unwrap();
+    let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
+    let start = Instant::now();
+    let (mut fs_b, sink_b) = force_volume(&store, "r", "v", &lease_b).unwrap();
+    assert!(start.elapsed() < policy().stale_after / 2, "it waited");
+    assert!(sink_b.serving());
     wait_for("a to learn it lost", Duration::from_secs(5), || {
         sink_a.is_fenced()
     });
-    assert!(!sink_a.serving());
+    assert!(!sink_a.serving() && lease_a.is_replaced());
+    let broken = session_of(&store, &lease_a);
+    assert_eq!(broken.state, SessionState::Broken);
+    assert_eq!(broken.by, Some(("b".to_string(), lease_b.session())));
+    change(&mut fs_b);
+    // Our own, and one that nobody has: nothing to break.
+    assert!(force_volume(&store, "r", "v", &lease_b).is_ok());
+    assert!(!lease_b.is_replaced());
+    assert!(matches!(
+        force_volume(&store, "r", "no-such-volume", &lease_b),
+        Err(FsError::NotFound)
+    ));
+}
+
+/// A volume that is added after the session was lost is never served.
+#[test]
+fn a_lost_session_serves_no_new_volume() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    new_volume(&store);
+    let lease = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
+    let keys = ClusterKeys::new("r").unwrap();
+    let key = keys.session("a", lease.session()).unwrap();
+    store.delete(&key).unwrap();
+    lease.round();
+    assert!(lease.is_replaced());
+    let (_fs, sink) = open_volume(store.clone(), "r", "v", "a").unwrap();
+    assert!(sink.serving());
+    lease.add_volume(&sink);
+    assert!(!sink.serving() && sink.is_fenced());
+}
+
+/// Beats that take almost as long as they may, and every second one is lost:
+/// the session goes on, and nobody takes the volume.
+#[test]
+fn slow_and_lost_beats_are_enough() {
+    use churnfs_object::{BucketOp, Fault};
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    new_volume(&store);
+    let policy = LivenessPolicy {
+        interval: Duration::from_millis(200),
+        stale_after: Duration::from_millis(2000),
+        margin: Duration::from_millis(1000),
+    };
+    let net = Arc::new(FaultBucket::new(store.clone()));
+    let bucket: Arc<dyn Bucket> = net.clone();
+    let lease = NodeLease::start(bucket.clone(), "r", "a", policy.clone()).unwrap();
+    let (_fs, sink, _) = acquire_volume(&bucket, "r", "v", &lease, |_| {}).unwrap();
+    let limit = policy.stale_after / 5;
+    net.set_delay(BucketOp::PutIfMatch, limit - Duration::from_millis(10));
+    // One does not reach the store. Of another the answer is lost: the next one
+    // is refused, and sent once more. So that is 5 requests for 4 rounds.
+    let cycles = 5;
+    for n in 0..cycles {
+        net.fail_nth(BucketOp::PutIfMatch, "/session/", 5 * n + 1, Fault::Before);
+        net.fail_nth(BucketOp::PutIfMatch, "/session/", 5 * n + 3, Fault::After);
+    }
+    let taken = std::sync::atomic::AtomicBool::new(false);
+    let calls = net.calls(BucketOp::PutIfMatch);
+    std::thread::scope(|s| {
+        let s2 = store.clone();
+        let (taken, policy) = (&taken, &policy);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        s.spawn(move || {
+            use churnfs_object::liveness::{acquire_volume_unless, Want};
+            let b = NodeLease::start(s2.clone(), "r", "b", policy.clone()).unwrap();
+            let give_up = || stopped.load(std::sync::atomic::Ordering::SeqCst);
+            let want = Want::default();
+            let got = acquire_volume_unless(&s2, "r", "v", &want, &b, |_| {}, give_up);
+            taken.store(got.unwrap().is_some(), std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut served = true;
+        while net.calls(BucketOp::PutIfMatch) < calls + 5 * cycles as u64 {
+            served &= sink.serving();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(served, "stopped serving");
+    });
+    assert!(!taken.into_inner() && !lease.is_replaced());
+}
+
+/// Nobody reaches the store for twice as long as a session may be silent.
+/// Afterwards all have what they had.
+#[test]
+fn an_outage_for_all_ends_no_session() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    new_volume(&store);
+    let net = Arc::new(FaultBucket::new(store.clone()));
+    let bucket: Arc<dyn Bucket> = net.clone();
+    let policy = LivenessPolicy {
+        interval: Duration::from_millis(100),
+        stale_after: Duration::from_millis(1000),
+        margin: Duration::from_millis(500),
+    };
+    let start = |node: &str| NodeLease::start(bucket.clone(), "r", node, policy.clone()).unwrap();
+    let (a, b) = (start("a"), start("b"));
+    let (mut fs, sink, _) = acquire_volume(&bucket, "r", "v", &a, |_| {}).unwrap();
+    change(&mut fs);
+    let generation = sink.last_manifest().generation;
+    let (tx, rx) = mpsc::channel();
+    let (waits, standby) = (bucket.clone(), b.clone());
+    std::thread::spawn(move || {
+        let got = acquire_volume(&waits, "r", "v", &standby, |_| {});
+        let _ = tx.send(got.map(|(_, _, why)| why));
+    });
+    std::thread::sleep(policy.interval * 3);
+    net.set_down(true);
+    std::thread::sleep(policy.takeover_wait() * 2);
+    assert!(!sink.serving());
+    net.set_down(false);
+    wait_for("serving to resume", Duration::from_secs(5), || {
+        sink.serving()
+    });
+    assert!(rx.recv_timeout(policy.takeover_wait()).is_err(), "taken");
+    assert!(!a.is_replaced() && !b.is_replaced());
+    change(&mut fs);
+    assert_eq!(sink.last_manifest().generation, generation + 1);
+    a.stop().unwrap();
+    let why = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    assert_eq!(why, Free::Stopped);
+}
+
+/// One beat per round confirms a thousand volumes, as it does one.
+#[test]
+fn requests_of_a_round_do_not_grow_with_the_volumes() {
+    use churnfs_object::BucketOp;
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let net = Arc::new(FaultBucket::new(store));
+    let bucket: Arc<dyn Bucket> = net.clone();
+    let by_hand = LivenessPolicy {
+        interval: Duration::from_secs(3600),
+        ..policy()
+    };
+    let lease = NodeLease::start(bucket.clone(), "r", "a", by_hand).unwrap();
+    let all = [
+        BucketOp::Put,
+        BucketOp::PutCreate,
+        BucketOp::PutIfMatch,
+        BucketOp::Get,
+        BucketOp::GetRange,
+        BucketOp::Head,
+        BucketOp::List,
+        BucketOp::Delete,
+    ];
+    let calls = || all.map(|op| net.calls(op));
+    let mut open = Vec::new();
+    for count in [1, 1000] {
+        while open.len() < count {
+            let vol = format!("v{}", open.len());
+            let (fs, sink) = create_volume(bucket.clone(), "r", &vol, "a", SIZE).unwrap();
+            sink.wait_gc();
+            lease.add_volume(&sink);
+            open.push((fs, sink));
+        }
+        std::thread::sleep(policy().stale_after);
+        assert!(open.iter().all(|(_, v)| !v.serving()));
+        let before = calls();
+        lease.round();
+        let after = calls();
+        assert!(open.iter().all(|(_, v)| v.serving()));
+        let sent: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        assert_eq!(sent, [0, 0, 1, 0, 0, 0, 0, 0], "{count} volumes");
+    }
 }
 
 #[test]
