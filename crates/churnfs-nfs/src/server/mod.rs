@@ -10,9 +10,11 @@
 //! (returning `Corrupt` instead of panicking) is the primary mechanism to
 //! avoid poisoning; this is defense-in-depth.
 
+use std::cell::Cell;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{
     Fs, FsError, Inode, OnFailed, FTYPE_DIR, FTYPE_FILE, ROOT_INO, XATTR_FILE,
@@ -21,6 +23,7 @@ use churnfs_core::store::StoreError;
 use churnfs_core::wanted::Wanted;
 use churnfs_object::ObjectVolume;
 
+use crate::drc::{Claim, ReplyCache};
 use crate::exports::ExportRule;
 use crate::nfs4::{
     AnyFileHandle, AttrMask, NfsError, OpResult, FATTR4_MODE, NFS4ERR_ACCESS, NFS4ERR_BADNAME,
@@ -54,7 +57,6 @@ pub use conn::{
 pub(crate) use conn::op_name;
 
 use commit_loop::start_sync_thread;
-use conn::ReplyCache;
 
 /// R4: recover from a poisoned mutex instead of panicking.
 /// If a worker thread panicked while holding the lock, log a warning and
@@ -199,6 +201,8 @@ pub struct Shared {
     /// Throttling (per-client and per-file rate limits). Off unless replaced
     /// before serving.
     pub throttle: Arc<crate::throttle::Throttle>,
+    /// The replies to the last changes, for clients that send them again.
+    pub drc: Arc<ReplyCache>,
     /// Connections served at a time; more are closed at once. 0: no limit.
     pub max_connections: usize,
     /// How long requests that run may take to end when the server stops.
@@ -309,6 +313,7 @@ impl Shared {
             throttle: Arc::new(crate::throttle::Throttle::new(
                 crate::throttle::ThrottleConfig::default(),
             )),
+            drc: Arc::default(),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             drain_limit: std::time::Duration::from_secs(30),
             last_commit_limit: std::time::Duration::from_secs(30),
@@ -545,10 +550,16 @@ struct Session {
     kept_out: bool,
     /// The volumes this compound has used.
     used: Vec<Arc<VolumeSlot>>,
-    /// R5: duplicate request cache. A retransmitted RPC (same xid) gets the
-    /// cached reply instead of re-executing non-idempotent ops.
-    drc: ReplyCache,
+    /// The entry of the current RPC in [`Shared::drc`], if it gets one.
+    claim: Option<Claim>,
+    /// When the client was first seen to have closed the connection.
+    gone_since: Cell<Option<Instant>>,
 }
+
+/// How long a change goes on waiting after its client closed the connection.
+/// The client may be back at once and send it again, and then wants to know
+/// how the first one ended.
+const RECONNECT: Duration = Duration::from_secs(5);
 
 /// What a change did to the change attribute of its directory. Both values
 /// are read under the write guard that made the change, so the reply may call
@@ -609,7 +620,8 @@ impl Session {
             settled: false,
             kept_out: false,
             used: Vec::new(),
-            drc: ReplyCache::default(),
+            claim: None,
+            gone_since: Cell::new(None),
         }
     }
 
@@ -646,10 +658,31 @@ impl Session {
         self.used.clear();
     }
 
-    /// Is it pointless to wait on, because the client closed the connection
-    /// or the server stops?
-    fn nobody_waits(&self) -> bool {
+    /// Has the client closed this connection, or does the server stop?
+    fn hung_up(&self) -> bool {
         self.shared.state.health().stopping() || self.peer.is_some_and(conn::peer_gone)
+    }
+
+    /// Is it pointless to wait on, because the server stops, or the client
+    /// closed the connection and does not come back on another one?
+    fn nobody_waits(&self) -> bool {
+        if !self.hung_up() {
+            return false;
+        }
+        // Without an entry, a repeated request does not find this one.
+        let Some(claim) = &self.claim else {
+            return true;
+        };
+        if self.shared.state.health().stopping() {
+            return true;
+        }
+        if claim.others_wait() {
+            self.gone_since.set(None);
+            return false;
+        }
+        let since = self.gone_since.get().unwrap_or_else(Instant::now);
+        self.gone_since.set(Some(since));
+        since.elapsed() >= RECONNECT
     }
 
     /// The volume of the current filehandle. Panics without one: an op must

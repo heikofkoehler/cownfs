@@ -7,6 +7,7 @@
 pub mod backup_parse;
 pub mod cli;
 pub mod cluster;
+pub mod drc;
 pub mod exports;
 pub mod layouts;
 pub mod log;

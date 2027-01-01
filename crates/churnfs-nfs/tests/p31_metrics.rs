@@ -121,6 +121,7 @@ fn check_labels(samples: &BTreeMap<(String, Labels), f64>) {
                 }
                 "op" => CALLS.contains(&v),
                 "handle" => HANDLES.contains(&v),
+                "kind" if name == "churnfs_drc_replies_total" => ["done", "running"].contains(&v),
                 "kind" => KINDS.contains(&v),
                 "result" => OUTCOMES.contains(&v),
                 "direction" => ["up", "down"].contains(&v),

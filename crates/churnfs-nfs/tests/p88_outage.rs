@@ -680,11 +680,13 @@ fn a_change_is_answered_once_the_node_has_the_volume() {
 
 // -- the end of a wait -------------------------------------------------------
 
-/// Nobody waits for a client that closed its connection.
+/// Nobody waits for a client that closed its connection and does not come
+/// back: 5 s for a change, which the client may send again.
 #[test]
 fn a_closed_connection_ends_the_wait() {
     let r = Rig::new(1);
-    r.net.set_delay(BucketOp::PutCreate, Duration::from_secs(5));
+    r.net
+        .set_delay(BucketOp::PutCreate, Duration::from_secs(14));
     let mut c = r.client();
     c.send_raw(b"write", 0, r.write(0, b"data").finish());
     let active = || r.srv.shared.connections.active();
@@ -693,9 +695,13 @@ fn a_closed_connection_ends_the_wait() {
     drop(c);
     let begin = Instant::now();
     while active() > 0 {
-        assert!(begin.elapsed() < Duration::from_secs(2), "still waiting");
+        assert!(begin.elapsed() < Duration::from_secs(8), "still waiting");
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        begin.elapsed() > Duration::from_secs(4),
+        "gave up too early"
+    );
 }
 
 /// A server that stops in an outage ends in time, says that something is
