@@ -559,6 +559,9 @@ The design depends on four store behaviors:
 4. **Conditional replace**: a PUT with `If-Match` succeeds only if the
    object still has that ETag. Sessions need it.
 
+Every process that writes tests 1 and 4
+[when it starts](architecture.md#the-check-of-the-store).
+
 `crates/churnfs-object/tests/conformance.rs` checks them, through the same client
 that the engine uses, and also that all calls agree on the ETag, that long listings
 are complete, and that a batch delete deletes only what it was given. One thing to

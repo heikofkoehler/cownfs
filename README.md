@@ -259,7 +259,10 @@ curl -X POST -H "Authorization: Bearer $(cat /etc/churnfs/admin.token)" \
 
 The store must support conditional create and replace, read-after-write listing
 and range GET. `crates/churnfs-object/tests/conformance.rs` checks these, and
-also HEAD, conditional GET and batch delete. RustFS 1.0.7 passes.
+also HEAD, conditional GET and batch delete. RustFS 1.0.7 passes. `churnfs-mkfs` and
+every server that writes test the conditional calls when they start, and refuse a
+store that ignores them ([how](docs/architecture.md#the-check-of-the-store)). The
+credentials must allow to list, read, write and delete objects.
 
 Not implemented yet:
 
@@ -513,6 +516,7 @@ The tests of a crate are in its `tests/` directory.
 | `gc`, `pins`, `replica` | Deleting and compacting segments, what readers still need, read-only volumes |
 | `liveness`, `namespace` | The lease of a node, and takeover; names of the volumes, placement on nodes |
 | `split` | Copies a directory into a new volume |
+| `store_check` | Tests at the start whether the store honours conditional writes |
 | `segtable` | Table of the segments in pages: where they are, what is live, what may be deleted |
 | `local_log` | A log on the node's own disk, so that many changes share one sync. Nothing uses it yet |
 | `metered` | Counts requests to the store for `/metrics` |

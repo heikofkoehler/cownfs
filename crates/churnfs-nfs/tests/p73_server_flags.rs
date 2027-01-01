@@ -6,6 +6,8 @@
 //! past the flag check stops at once with exit 1, before any connection. So
 //! does one whose own name does not resolve.
 
+#[path = "common/careless_store.rs"]
+mod careless_store;
 #[path = "common/port.rs"]
 mod port;
 
@@ -169,6 +171,40 @@ fn old_settings_are_refused() {
             assert!(err.contains(name), "{mode:?}: {err}");
             assert!(err.contains("Unset it"), "{mode:?} {name}: {err}");
         }
+    }
+}
+
+/// A server that is going to write tests the store before anything else, even
+/// before its session. One that only reads does not.
+#[test]
+fn a_store_that_ignores_conditional_writes_is_refused() {
+    let modes = [
+        &[][..],
+        &["--force-takeover"],
+        &["--cluster", "--node-id", "localhost"],
+        &["--read-only"],
+    ];
+    for mode in modes {
+        let (url, seen) = careless_store::start();
+        let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
+            .args(mode)
+            .args([URI, "127.0.0.1:0"])
+            .env("AWS_ENDPOINT_URL", url)
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .env_remove("AWS_SESSION_TOKEN")
+            .output()
+            .expect("spawn churnfs-server");
+        let err = String::from_utf8_lossy(&out.stderr);
+        // Without the check the next complaint is about the missing volume.
+        assert_eq!(out.status.code(), Some(1), "{mode:?}: {err}");
+        let writes = mode != ["--read-only"];
+        let refused = err.contains("ignores If-None-Match");
+        assert_eq!(refused, writes, "{mode:?}: {err}");
+        let seen = seen.lock().unwrap();
+        let mut puts = seen.iter().filter(|r| r.starts_with("put "));
+        assert!(puts.all(|r| r.contains("/cluster/check/")), "{seen:?}");
+        assert_eq!(seen.iter().any(|r| r.contains("check")), writes, "{mode:?}");
     }
 }
 

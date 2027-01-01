@@ -1621,7 +1621,7 @@ fn keys_for(root: &str, vol_id: &str) -> Result<VolumeKeys, FsError> {
 }
 
 /// A new random volume uuid.
-fn random_uuid() -> io::Result<[u8; 16]> {
+pub(crate) fn random_uuid() -> io::Result<[u8; 16]> {
     use std::io::Read;
     let mut uuid = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut uuid)?;

@@ -762,7 +762,7 @@ logs whose entries are written once.
 
 The three logs need a store that can create an object only if it does not
 exist, and sessions one that replaces an object only if it is still the
-expected version. A store that cannot is not usable.
+expected version. A store that cannot is [refused](#the-check-of-the-store).
 
 Nodes poll the `ns` and `ctl` logs. A node remembers the newest entry and asks
 only for the next number; it lists the log at start, and if it could not look
@@ -778,6 +778,28 @@ Once an hour the controller deletes old entries of these two logs. The newest
 100 always stay, and so does every entry until the controller process has known
 it for a day. A controller that restarts more often than once a day therefore
 never trims; the logs then grow until one runs longer.
+
+### The check of the store
+
+Some stores accept a conditional write and ignore the condition. Nothing would show
+that until two nodes write the same volume. So every process that is going to write,
+`churnfs-mkfs` or a server, tries it before its first write, with a
+[small object](storage-layout.md#keys-of-the-cluster) of its own: it creates it, creates
+it again, replaces it, and replaces it once more with the old ETag. The second and the
+fourth must be refused. That is 6 small requests per start, whatever the number of
+volumes: a listing, four writes and a delete.
+
+- A wrong answer counts if a second try gets the same one. The process then exits with
+  status 1 and names the header that the store ignores.
+- If the store does not answer, it tries again for 15 s (`churnfs-mkfs`) or `T` (a
+  server), and then exits with status 1. If the store refuses the request itself, as
+  without the rights for it, the process exits at once.
+- A process that ends during the check leaves its object. A later one deletes what is
+  more than a day old.
+- `--read-only` and `churnfs-fsck` do not check, as they make no conditional writes.
+
+It does not find a store that breaks its promise only under load, only for large
+objects or only after some time: it runs once, at the start.
 
 ### Limits today
 

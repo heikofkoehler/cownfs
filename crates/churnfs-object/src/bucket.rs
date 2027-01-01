@@ -284,4 +284,29 @@ mod tests {
         assert!(!under_dir("a/bc", "a/b"));
         assert!(!under_dir("a/b", "a/b"));
     }
+
+    #[test]
+    fn delete_many_falls_back_to_delete() {
+        struct Single(crate::MemObjectStore);
+        impl Bucket for Single {
+            fn delete(&self, key: &str) -> io::Result<()> {
+                if key == "stuck" {
+                    return Err(io::Error::other("stuck"));
+                }
+                self.0.delete(key)
+            }
+            crate::pass_on!(
+                0: get get_range list_after head list_meta get_if_changed put_create_etag put_etag
+                put_if_match
+            );
+        }
+        let b = Single(crate::MemObjectStore::new());
+        for key in ["a", "b", "stuck"] {
+            b.put(key, vec![1]).unwrap();
+        }
+        let keys = ["a", "stuck", "missing", "b"].map(String::from);
+        let ok: Vec<bool> = b.delete_many(&keys).iter().map(|r| r.is_ok()).collect();
+        assert_eq!(ok, [true, false, true, true]);
+        assert_eq!(b.0.object_keys(), ["stuck"]);
+    }
 }

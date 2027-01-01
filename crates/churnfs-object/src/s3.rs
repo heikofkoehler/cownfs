@@ -1223,6 +1223,35 @@ mod tests {
         assert_eq!(unescape("&apos;&amp;&lt;&gt;&quot;&x;y&"), "'&<>\"&x;y&");
     }
 
+    /// The check at the start does not wait for a store that refuses the
+    /// request, although a running server would.
+    #[test]
+    fn a_store_without_conditional_writes_is_refused_at_once() {
+        // Where the client knows a status, it has words of its own for it.
+        for (method, status, text) in [
+            ("PUT", "501 Not Implemented", "501 Not Implemented"),
+            ("PUT", "403 Forbidden", "lacked the necessary privileges"),
+            ("PUT", "401 Unauthorized", "lacked valid authentication"),
+            ("GET", "403 Forbidden", "403 Forbidden"),
+            ("GET", "401 Unauthorized", "401 Unauthorized"),
+        ] {
+            let (url, seen) = stub(move |_, request| match request.line.starts_with(method) {
+                true => (status.into(), String::new()),
+                false => ("200 OK".into(), "<ListBucketResult/>".into()),
+            });
+            let bucket = connect_impatient(&url);
+            let patience = Duration::from_secs(3600);
+            let e = crate::check_conditional_writes(&bucket, "r", patience).unwrap_err();
+            let e = e.to_string();
+            assert!(e.contains(text) && !e.contains("so conditional"), "{e}");
+            let seen = seen.lock().unwrap();
+            let mut asked: Vec<_> = seen.iter().map(|r| r.line.clone()).collect();
+            asked.retain(|line| line.starts_with(method));
+            asked.dedup();
+            assert_eq!(asked.len(), 1, "{status}");
+        }
+    }
+
     /// A store that does not take the request may still delete one at a time.
     #[test]
     fn a_refused_batch_is_no_outage() {

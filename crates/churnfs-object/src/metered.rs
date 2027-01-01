@@ -242,6 +242,8 @@ fn kind_of(key: &str) -> Kind {
                 Some("members") => Some(Kind::Members),
                 Some("ns") => Some(Kind::Namespace),
                 Some("ctl") => Some(Kind::Control),
+                // Also if the root has one of the names above.
+                Some("check") => Some(Kind::Other),
                 _ => None,
             },
             _ => None,
@@ -487,6 +489,7 @@ mod tests {
                 (k.node("n1").unwrap(), Kind::Heartbeat),
                 (k.node("vol").unwrap(), Kind::Heartbeat),
                 (k.node("cluster").unwrap(), Kind::Heartbeat),
+                (k.check(1, 2), Kind::Other),
                 (k.members(), Kind::Members),
                 (k.ns_dir(), Kind::Namespace),
                 (format!("{}/1", k.ns_dir()), Kind::Namespace),

@@ -56,6 +56,7 @@ pub mod segtable;
 #[cfg(feature = "sparse-mem")]
 pub mod sparse_mem;
 pub mod split;
+pub mod store_check;
 pub mod uri;
 pub mod volume;
 
@@ -75,6 +76,7 @@ pub use replica::{open_replica, ReadReplica};
 pub use s3::{Limits, S3Bucket, S3ObjectDevice};
 pub use segcache::{process_cache, set_process_cache, SegmentCache, SegmentCacheStats};
 pub use segment::{SegmentDevice, TableView};
+pub use store_check::check_conditional_writes;
 pub use uri::VolumeUri;
 pub use volume::{
     compactions_waiting, create_volume, open_volume, open_volume_as, open_volume_at,
