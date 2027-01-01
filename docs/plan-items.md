@@ -268,7 +268,9 @@ From 3.3: Linux 6.8.0 opens four connections with `vers=4.0,nconnect=4` and send
 
 ### 3.26 Takeover through one lease per node: check the volume first, wait once (L)
 
-*Done.* Is V1.4. How it works: [architecture.md](architecture.md#who-a-node-is); why it is safe: the text at the top of object/liveness.rs.
+*Merged.*
+
+Is V1.4. How it works: [architecture.md](architecture.md#who-a-node-is); why it is safe: the text at the top of object/liveness.rs.
 
 What later items build on:
 

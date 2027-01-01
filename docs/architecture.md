@@ -300,6 +300,8 @@ steps, and more:
 - *The first change that frees data after a volume with snapshots was opened*
   reads the extent trees of all snapshots, to learn which blocks they hold. All
   trees are read side by side, so 300 snapshots need about as many rounds as 30.
+  Each round walks all of these trees in memory under the lock, which takes seconds
+  for 1,000 snapshots of a very fragmented volume.
   The same limits apply as to large deletes, until item 5.1 needs no such list.
 
 LAYOUTCOMMIT, which only clients with pNFS layouts send, still reads under the lock.
