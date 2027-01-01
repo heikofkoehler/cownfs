@@ -26,7 +26,7 @@ are [below](#milestones-in-detail).
 | **M4** | Client state is right, and a volume is open only while it is used | One node holds 250,000 open volumes, 1% of them busy, and serves files from closed ones | 2, 6–21 | Items 4.1, 4.2, 4.3, 4.12 and 4.18 merged |
 | **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Open |
 | **M6** | Rely on failover | A mounted client resumes without an error in 20 of 20 crashes and 20 of 20 moves | 22–25 | Open |
-| **M7** | Millions of volumes, production | A 72-hour soak loses nothing; one million volumes exist on RustFS | 24–31 | Open |
+| **M7** | Millions of volumes, production | A 72-hour soak loses nothing; one million volumes exist on RustFS | 22, 24–31 | Open |
 
 ### All waves
 
@@ -58,15 +58,15 @@ format.
 | 17 | open | M4, M5 | V2.2 Open on demand; V2.7 Commit interval; 5.12 Streaming check; 5.13 Backup and verify; 4.11 Kernel lock tests |
 | 18 | open | M4, M5 | V2.3 Close when idle; 4.20 10,000 connections; 5.14 Restore; 5.18 Runbook, fsck names objects |
 | 19 | open | M4, M5 | V2.8 Free the memory of volumes at rest; V2.6 Due markers; V3.4 Snapshots through the cluster; V2.5 Listing opens nothing |
-| 20 | open | M4, M5 | V4.6 Closing, child records, removal **F**; 5.20 Snapshot policy per volume **F**; 4.16 Placement by request, home nodes |
+| 20 | open | M4, M5 | V4.6 Closing, child records, removal **F**; 5.20 Settings per volume **F**; 4.16 Placement by request, home nodes |
 | 21 | open | M4, M5; **gate of M4** | V4.8 Check with lineage, kill tests; 5.15 Fuzz decoders; 4.22 A volume follows its host; 4.17 Density and cluster scale test |
-| 22 | open | M5, M6 | 5.22 Scale gate on the final format; 5.21 Kernel crash tests, several volumes; 6.1 Readiness check; 6.2 Conflicting reclaims; 6.3 Check move target |
-| 23 | open | M5, M6; **gate of M5** | 5.19 Format freeze; 6.4 Expired state IDs; 6.5 Address per node |
-| 24 | open | M6, M7 | 6.6 Which clients held state; 6.7 Hard-mounted client tests; 7.3 Namespace replicas keep caches |
+| 22 | open | M5, M6, M7 | 5.22 Scale gate on the final format; 5.21 Kernel crash tests, several volumes; V4.7 Branch command; 6.2 Conflicting reclaims; 6.3 Check move target |
+| 23 | open | M5, M6; **gate of M5** | 5.19 Format freeze; 6.1 Readiness check; 6.4 Expired state IDs; 6.5 Address per node |
+| 24 | open | M6, M7 | 6.6 Which clients held state; 6.7 Hard-mounted client tests; 7.3 Namespace replicas keep caches; V4.11 Checkpoint and fork in one call; V2.9 Durability level per volume |
 | 25 | open | M6, M7; **gate of M6** | 6.8 Slow store and nightly kills; 6.9 Kill tests on an aged volume; 7.1 State across a clean restart; V5.4 Namespace changes as admin calls |
-| 26 | open | M7 | V5.5 Nested namespace volumes; V4.7 Branch command; V4.9 Detach; 7.7 Benchmark trends |
-| 27 | open | M7 | V5.6 Move from the old table; V5.7 A million junctions; 7.8 Kernel matrix |
-| 28 | open | M7 | 7.2 Retire a node, audit; V6.1 Simulation with 1 million volumes, 250,000 open; V6.3 A billion names |
+| 26 | open | M7 | V5.5 Nested namespace volumes; V3.6 Roll back to a snapshot; V4.9 Detach; 7.7 Benchmark trends |
+| 27 | open | M7 | V5.6 Move from the old table; V5.7 A million junctions; V4.12 Expiry; 7.8 Kernel matrix |
+| 28 | open | M7 | 7.2 Retire a node, audit; V6.1 Simulation with 1 million volumes, 250,000 open; V6.3 A billion names; V6.5 Agent sandboxes from end to end |
 | 29 | open | M7 | 7.6 Replicas in a cluster; V6.2 One million volumes on RustFS |
 | 30 | open | M7 | V4.10 Divide a volume with a branch; V6.4 Requests against the cost table |
 | 31 | open | M7; **gate of M7** | 7.9 Cluster soak; 7.10 Published limits |
@@ -106,7 +106,7 @@ any of them. On 2026-12-30 the owner chose RustFS in place of AWS for all tests,
 so decision 2 no longer blocks anything, and asked for scalability first, which
 settles decision 9. The owner answered decisions 10 to 14, which come from the
 volume scale design, on the same day, decision 16 on 2026-12-31, and decisions 17
-and 18 on 2027-01-01.
+to 19 on 2027-01-01.
 
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
@@ -128,6 +128,7 @@ and 18 on 2027-01-01.
 | 16 | May the logs still live in etcd? | **No** (owner, 2026-12-31). Both S3 and RustFS support logs in the bucket. etcd is removed completely before the format freeze, without a transition (5.23) | M5 |
 | 17 | How many volumes does one node serve? | **Hundreds of thousands** (owner, 2027-01-01; before, the plan said 64). Taken as volumes that are open at the same time, since a closed one belongs to no node: 250,000, of which 1% are busy. Memory limits the busy ones, not a count | M4 |
 | 18 | Does a client host use all nodes? | **No, a small subset** (owner, 2027-01-01). Any node can serve any volume, but a host has a few home nodes, three by default, and its volumes open there (4.16, 4.22). Volumes that hosts share stay with one owner, so these may need a connection more | M4 |
+| 19 | May a volume be less durable, to be faster? | **Yes, per volume** (owner, 2027-01-01), for agent sandboxes: changes of names may be answered before they are stored, while fsync and checkpoints stay durable. Full durability stays the default. **Open, for the owner:** may a volume also answer fsync early, so that only checkpoints are durable? Without that, one client still unpacks only about 18 files per second at 20 ms per request (V2.9) | M7 |
 
 ## Milestones in detail
 
@@ -276,7 +277,7 @@ hour.
 
 ### M7. Millions of volumes, production
 
-Items: 7.1 to 7.3, 7.6 to 7.10, V4.7, V4.9, V4.10, V5.4 to V5.7, V6.1 to V6.4.
+Items: 7.1 to 7.3, 7.6 to 7.10, V2.9, V3.6, V4.7, V4.9 to V4.12, V5.4 to V5.7, V6.1 to V6.5.
 
 **Gate (wave 31).** A 72-hour soak on RustFS with a crash at least hourly loses
 nothing, fsck is clean on every volume and memory grows under 5% between hours
@@ -350,6 +351,20 @@ in 5.22 and 250,000 in V6.2, there with a server limited to 10 GiB and a budget 
 | 1 million volumes on 50 nodes, 250,000 open: requests per node as with 1,000 volumes | simulator | 1 million real volumes, branched from one image |
 | 1 billion names: a path is found with at most 2 more requests than with 1 million | generated store | no |
 
+### Agent sandboxes
+
+A host runs many sandboxes, each with a workspace on a volume of its own, most of
+them idle ([agent-sandboxes.md](agent-sandboxes.md)). Measured in V6.5, with 20 ms of
+added delay per request.
+
+| Target | Item |
+|---|---|
+| Checkpoint and fork of a busy sandbox into 10: 99% of the forks can be read through the mount within 1 s of the call. Into 100: within 3 s | V4.11 |
+| One client unpacks 40,000 small files in under 5 minutes, at level `checkpoint` | V2.9 |
+| Roll back to the last checkpoint in under 1 s, whatever was written since | V3.6 |
+| 1,000 sandboxes of three hosts: each host talks to its home nodes and the node it mounted through | 4.16, 4.22 |
+| Expired sandboxes and their objects are gone two days later | V4.12 |
+
 ### One volume
 
 All rows run again in 5.22 on the final format.
@@ -395,7 +410,9 @@ All rows run again in 5.22 on the final format.
 - Local disk cache, parallel execution on one connection: a measured speed need.
 - Merging a branch into its parent, quotas across volumes, creating volumes with mkdir, balancing of busy volumes: a user asks for them.
 - Extended attributes in the trees: when NFS clients can set them. Until then the limit is documented.
-- Reclaim and rollback for S3 volumes, separate delete credentials, OPEN_CONFIRM, VERIFY, NVERIFY, fatal fsync errors on image files: no trigger yet.
+- Delegations: full durability is too slow for a client that makes many files (V2.9). With a write delegation the Linux client need not send a COMMIT when it closes a file, and fsync would stay durable. It needs calls from the server to the client.
+- A driver for Kubernetes (CSI) that makes, forks and removes volumes: a user wants to run ChurnFS there. It would use the calls of V4.11 and V4.12.
+- Reclaim for S3 volumes, separate delete credentials, OPEN_CONFIRM, VERIFY, NVERIFY, fatal fsync errors on image files: no trigger yet.
 
 ## Unplanned work
 

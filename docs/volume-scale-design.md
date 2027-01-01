@@ -660,6 +660,11 @@ volume is a snapshot, through the owner, and then a branch of it.
 | Branch of an open volume | + 2 for the snapshot's commit = 10, plus dirty data | 0.2-0.5 s |
 | Branch of a closed volume | + 4 to open it (tree roots in parallel) = 14 | 0.3-0.7 s |
 
+**Checkpoint and fork.** One call makes a snapshot and N branches of it (V4.11). Each
+branch is created by a home node of the host that will use it, which names its own
+session in manifest 1 and keeps the volume open. So the first access needs no
+takeover. All N names go into one change of the namespace.
+
 With the 80 ms of injected delay that the plan uses in its tests, the last case
 takes about 1.1 s. It meets "less than a second" only with less delay, or if the
 junction is written while the volume opens. The size of the volume plays no part.
@@ -797,6 +802,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 | V2.6 Due markers and cleaning of closed volumes | Garbage of a closed volume is gone after its due day. A volume without garbage gets no request in 30 simulated days. A crash in between leaves the marker |
 | V2.7 Commit interval per volume | A constant writer without COMMIT makes at most 2 PUT/s; a waiting client is not delayed by the interval |
 | V2.8 Free the memory of a volume at rest | After 10,000 volumes were used, memory is back within 20% of what it was before. A client with an open file and a lock continues without an error |
+| V2.9 Durability level per volume | At level `checkpoint` a kill at any point leaves a state the volume had within the limit, every answered snapshot is complete, and no handle of a lost file leads to another one. The default level passes the tests of 3.27 unchanged |
 
 ### Phase 3. Snapshots
 
@@ -807,6 +813,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 | V3.3 Tree nodes by the same rule (5.3) | Opening makes the same number of requests with 0 and 100 snapshots, at 1 and 100 GiB |
 | V3.4 Create, list and delete through the cluster | Called on a node that does not own the volume, a snapshot appears in `.snapshots` of a mounted client. A repeated call with the same ID makes no second one |
 | V3.5 Policy per volume, catch-up at open **F** (5.20) | Simulated clock: a volume closed for 30 days gets no request; when opened, the due snapshot exists before the first write; an unchanged volume gets no new snapshot |
+| V3.6 Roll back to a snapshot | One commit, whatever was written since. After random operations with rollbacks the live map equals full reachability. No old handle or cached page stands for other content |
 
 ### Phase 4. Branches
 
@@ -822,6 +829,8 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 | V4.8 Check with lineage, and kill tests | `churnfs-fsck` finds a removed inherited segment, a missing child record and an abandoned one. 20 seeded kill runs with branches, compaction and snapshot deletion lose nothing |
 | V4.9 Detach | After a detach the parent can be deleted and the branch still passes a full read, also for a reader pinned before the detach. A crash at every PUT leaves it attached or detached |
 | V4.10 Divide a volume: freeze a directory, branch, name the branch, remove the other half on each side | Under a constant writer, with a crash and a move at every step, every acknowledged write is in exactly one of the two volumes. Without a crash, writes to the directory pause for under 5 s |
+| V4.11 Checkpoint and fork in one call | With 20 ms of added delay 99% of 10 forks of a busy volume can be read within 1 s of the call. The first access makes no takeover. A crash at every request leaves each branch working, missing, or without a name that the audit reports |
+| V4.12 Expiry | Simulated clock: an unused volume is gone at most a day after its time, and one in use stays. No request for a volume before its day |
 
 ### Phase 5. The namespace
 
@@ -843,6 +852,7 @@ The list of volumes in the session, a part of V1.3, stays until 4.16.
 | V6.2 One million real volumes on RustFS | Branched from one image; 1,000 chosen at random are opened, written, snapshotted and closed. One node holds 250,000 open for an hour while 1% are used. A full check is clean |
 | V6.3 A billion names in a generated store | Finding a volume by path makes at most 2 more requests than with a million |
 | V6.4 Counted requests against section 8 | Each row of "Proposed" is within 20% of the count, or the table is corrected |
+| V6.5 Agent sandboxes | 1,000 sandboxes from one image on RustFS meet the [targets](plan.md#agent-sandboxes) |
 
 **All F steps must merge before the format freeze** (item 5.19). After it, real data
 exists, and each of them needs a migration. All but V3.1, V3.2 and V4.3 are small as

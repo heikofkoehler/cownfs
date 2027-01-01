@@ -539,7 +539,7 @@ stored. These steps change what this document describes:
 | [5.6](plan-items.md#56-separate-segments-for-metadata-and-data-m) | Tree nodes and file data go into separate segments |
 | [5.7](plan-items.md#57-directory-records-with-a-name-hash-m) | Directory entries with a hash of the name, 72 bytes instead of 280 |
 | [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | One extent for up to 16 blocks |
-| [5.20](plan-items.md#520-snapshot-policy-per-volume-catch-up-at-open-f-s) | The snapshot schedule is stored in the volume |
+| [5.20](plan-items.md#520-settings-per-volume-snapshot-policy-durability-expiry-f-m) | The snapshot schedule is stored in the volume |
 | [V4.3](plan-items.md#v43-branches-lineage-in-the-manifest-f-m), [V4.6](plan-items.md#v46-branches-closing-child-records-settling-removing-volumes-f-m) | A branch names the volume it was made from, and reads its segments |
 | [V5.1](plan-items.md#v51-the-volume-id-is-the-uuid-f-s) | The name of a volume in the keys becomes its uuid |
 | [V5.2](plan-items.md#v52-junction-as-an-inode-type-home-in-the-manifest-f-s) | A junction becomes an inode type: a directory entry that leads to another volume |

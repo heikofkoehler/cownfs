@@ -557,7 +557,7 @@ The next owner need not wait or look at a session.
 
 object/{manifest,volume,liveness}.rs. After 3.11. Stop serving the volume first, then commit the manifest. After a lost answer the volume stays stopped and the identical manifest is sent again until the result is known, as cancel_handoff does. Only for a volume that closes while its node goes on. A clean stop of the node (3.20) writes none for a volume without unsaved data: the session that says `stopped` frees all at once, with one PUT instead of 250,000. Test lost answers as well as crashes.
 
-A released manifest may name a successor (4.22). That is only a hint: any node may take the volume at once, so that nothing is stuck if the named node dies. A released volume had no open and no lock, and its grace period was over. So the next owner runs no grace period, nor does the first owner of a volume that is still in its first epoch, as mkfs or the creation of a branch wrote it. Today each would get one, and the first OPEN after every idle close would wait for it. `Free::NoSession` alone is not enough: it also comes up when a tool wrote the newest manifest after a planned move that nobody took, or after the older manifests were trimmed. Then a grace period is needed. `owner_of` must stop at a released manifest as it does at one with a successor; otherwise a tool's manifest on top of it makes the next owner wait for a node that is alive. Test it. After `stopped` one is needed until 7.1. Test: an OPEN that creates a file right after the open of a released volume.
+A released manifest may name a successor (4.22). That is only a hint: any node may take the volume at once, so that nothing is stuck if the named node dies. A released volume had no open and no lock, and its grace period was over. So the next owner runs no grace period, nor does the first owner of a volume that is still in its first epoch, as mkfs or the creation of a branch wrote it, and whose manifest names no session (V4.11 writes one that does). Today each would get one, and the first OPEN after every idle close would wait for it. `Free::NoSession` alone is not enough: it also comes up when a tool wrote the newest manifest after a planned move that nobody took, or after the older manifests were trimmed. Then a grace period is needed. `owner_of` must stop at a released manifest as it does at one with a successor; otherwise a tool's manifest on top of it makes the next owner wait for a node that is alive. Test it. After `stopped` one is needed until 7.1. Test: an OPEN that creates a file right after the open of a released volume.
 
 ### V2.2 Open on demand (M)
 
@@ -624,6 +624,8 @@ core/engine/{snapshots,files}.rs. Object volumes only: block numbers are never r
 Deletion cost follows what changed, not the volume.
 
 core/engine/snapshots.rs. A tree keyed by snapshot and block range, in the root that 3.30 reserved, so no object-crate file changes. A block freed by the live tree goes on the list of the newest snapshot. Deleting a snapshot goes through its own list only: it frees blocks born after the previous snapshot and hands the rest to the **previous** one, not the next, in batches across commits, resumed after a crash. Model test against full reachability. Is V3.2, **F**. The neighbour must match where freed blocks are filed; the other choice frees blocks that a snapshot needs. The model test must fail on it.
+
+For V3.6 (roll back to a snapshot): the list of the newest snapshot must be separable, so that it can be dropped as a whole when the live tree returns to that snapshot. Cover it in the model test.
 
 From 3.30: the root is tree 5, `tree::DEAD` in core/volume.rs. Adding it to `TREES` makes a build maintain it, and such a volume is read-only for every older build. The engine must open a volume that has no such root yet.
 
@@ -743,11 +745,13 @@ After this, a format change needs a migration.
 
 Tests and docs. Merges only after 5.22 passes. Stop all, upgrade, start. A stored volume, logs and heartbeat of the frozen version must open in every later build. No format item may merge after this without migration code. No **F** step may be missing (owner, 2026-12-30). The stored volumes include a released one, one released with a successor, one with snapshots, a branch and its parent, and one with a junction inode.
 
-### 5.20 Snapshot policy per volume, catch-up at open **F** (S)
+### 5.20 Settings per volume: snapshot policy, durability, expiry **F** (M)
 
 Is V3.5. Safe only after 5.1 to 5.3, and after V2.2 and V3.4.
 
 nfs/snapshot_sched.rs, nfs/slot.rs, binary. The policy is stored in the volume, with a default for the cluster, instead of a server flag. With 250,000 open volumes the scheduler keeps a queue by due time. A volume enters it with the first change after its last snapshot, or when its oldest snapshot expires; an unchanged one is not in it. The scheduler works on open volumes only, while their gate is open, with spread start times, and skips a volume that did not change. A closed volume is never opened for it; a snapshot that was due is made at the next open, before the first write.
+
+The same place in the volume holds two more settings, so that they come before the freeze (5.19): the durability level (V2.9) and an expiry of the volume (V4.12). The record of a snapshot gets an expiry too. This item stores them, shows them and inherits none of them to a branch; V2.9 and V4.12 act on them. Until then a volume with a level or an expiry that the build does not act on is served with full durability and never removed.
 
 ### 5.21 Kernel-client crash tests with several volumes per node (M)
 
@@ -935,7 +939,55 @@ docs/architecture.md, README, runbook.
 
 ### V4.7 Branch command and admin call; branch of a live volume (S)
 
-nfs/server/admin.rs, binary. After V4.5, V3.4 and V5.4. A branch of a live volume is a snapshot through the owner, then a branch of it.
+nfs/server/admin.rs, binary. After V4.5, V4.6 and V3.4, and no longer after V5.4: until then the name goes into the present table, as in V4.5. That table carries about 10,000 names and is rewritten with each change, so several names that are asked for together go into one change. V5.4 moves the names into namespace volumes without a change to the command. A branch of a live volume is a snapshot through the owner, then a branch of it.
+
+### V2.9 Durability level per volume (M)
+
+An agent sandbox unpacks a project with one client, file after file, and can be made again from its last checkpoint. With full durability each file waits for three commits.
+
+server/{commit_loop,waiting,ops_names,ops_open,ops_write}.rs, nfs/slot.rs. After 3.27, V2.7 and 5.20. Three levels, full durability by default (decision 19):
+
+| Level | Answered before it is stored | One client, files per second | 40,000 files |
+|---|---|---|---|
+| `full` | nothing but unstable writes | 6 | 1.8 hours |
+| `fsync` | changes of names and attributes, as with `--metadata-sync off` | 18 | 37 minutes |
+| `checkpoint` | also COMMIT and synced writes | about as on a store without delay; to be measured | a few minutes (estimate) |
+
+Measured in 3.27 with 20 ms per request to the store (docs/benchmark.md, *Tar*, from wave 9 on). `fsync` helps little, because the Linux client sends a COMMIT when a file is closed, and the server cannot tell it from an fsync. Only `checkpoint` reaches the target. **`checkpoint` breaks a promise of NFS and needs the owner's yes**; without it this item has two levels.
+
+What `checkpoint` means, and the docs must say it in these words: fsync does not protect data on this volume. After a crash of the node the volume is as it was at some moment within the last seconds, consistent in itself, and applications are not told. Only a snapshot, a branch and a planned move or stop are durable when they are answered. The interval of V2.7 applies, one second by default, and the limit for unsaved bytes stays. If the store does not answer, the window grows, so stop taking changes when the oldest unsaved one is 30 seconds old.
+
+A COMMIT returns the write verifier of the slot, as always. The client has dropped its copy by then, so a new verifier after a crash does not bring the data back. Files made in the lost seconds are STALE for the client. An inode number or generation that a client has seen must not be given to another file after the crash: today both come from the last manifest, so skip ahead at a takeover of such a volume, and the same for the change counter.
+
+Tests: p75 and p96 with the level as a parameter; with `checkpoint`, kills at random points leave a state that the volume really had, not older than the limit, and every answered snapshot is complete; a file made after the takeover never answers to the handle of a lost one.
+
+### V3.6 Roll a volume back to a snapshot (M)
+
+An agent that went wrong returns to its last checkpoint without a new mount.
+
+core/engine/snapshots.rs, nfs/{slot,server/admin}.rs, snapshot binary. After 5.3, V3.4 and V4.6. Object volumes only. One commit: the roots of the snapshot become the live trees. Everything written since then is dead: blocks above the snapshot's boundary that no other snapshot holds, and the dead list of that snapshot is dropped. The next block number, the next inode number and the change counter do **not** go back, or a handle or a cached page of a client could stand for another content. Later snapshots must go first: refuse if there are any, or remove them if the caller says so; one with a branch cannot go.
+
+Opens and locks refer to files that may be gone. Refuse if there are any, or drop them if the caller says so, and always take a new write verifier. Clients keep cached names and pages for some seconds; the kernel test shows what they see, and the documentation says to drop the caches or to mount again.
+
+Tests: the model of 5.2 with rollbacks against full reachability; a crash at every request; a client with an old handle gets the old content or STALE, never another file.
+
+### V4.11 Checkpoint and fork in one call (M)
+
+Forking a sandbox into several is one step for its user, but a snapshot, N branches and N first accesses here. Each first access alone takes up to 9 requests, and the client repeats a DELAY with growing pauses.
+
+nfs/server/admin.rs, nfs/slot.rs, object/{branch,volume}.rs, binary. After V4.7, V2.2 and 4.16. The caller names the volume, the N new names and for each the host that will use it, as an address or a group. The owner makes one snapshot. For each branch, a home node of its host (decision 18) is told to create it. That node writes manifest 1 with its own session as the owner and keeps the volume open, so there is no takeover, and the first access finds it served. The steps of V4.5 stay in their order for each branch; the branches run side by side, within the node's limit for openings. All names go into the table in one change, after the branches are there.
+
+The answer lists each branch with its address and state; some may fail while others work. An ID chosen by the caller makes a retry return the same branches. N is at most 1,000 per call. A branch that was created and never named is a case for V4.6 and 7.2.
+
+Tests: a crash of the owner, of a home node and of the node that was asked, at every request; a takeover of a branch in its first epoch runs a grace period if it names a session; two calls with the same ID.
+
+### V4.12 Checkpoints and volumes that expire (S)
+
+Sandboxes are left behind by the thousand, and nobody deletes them.
+
+object/{gc,keys}.rs, nfs/{cluster,snapshot_sched}.rs, server/admin.rs. After 5.20, V2.6, V4.6 and V5.4. A volume can expire at a time, or after a time without use; a snapshot at a time. Nothing loops over volumes: when the setting is made, a marker goes to `cluster/due/<day>/<volume>` (V2.6). On that day a node opens the volume, looks at the setting and the last use, and removes it by the rules of V4.6 or writes the next marker. So it goes up to a day late. Last use is stored when the volume closes; one that is open and in use does not expire. A volume with branches is hidden until they are gone. The default is never. Removal writes one line to the log with the name, the ID and the reason.
+
+Tests: simulated clock; an expired volume that is in use stays; a crash at every step leaves the volume or its removal, and the marker.
 
 ### V4.9 Detach a branch (M)
 
@@ -980,6 +1032,12 @@ e2e. After V4.7 and V5.7. All are branches of one image, so the disk holds littl
 ### V6.3 A billion names in a generated store (S)
 
 object tests. After V5.7. Tree nodes are generated from their block number, as in 3.29.
+
+### V6.5 Agent sandboxes from end to end (M)
+
+Shows that checkpoint, fork, placement and expiry work together for the use they were made for.
+
+e2e, docs/agent-sandboxes.md, docs/benchmark.md. After V2.9, V3.6, V4.11 and V4.12. On RustFS with 20 ms of added delay and a kernel client: 1,000 sandboxes as branches of one image, mounted on three client hosts and given to processes in containers, 1% of them busy. Measured: unpacking a project of 40,000 files in one sandbox; checkpoint and fork of a busy sandbox into 10 and 100, from the call to the first file read through the mount; rollback; the number of NFS nodes that each host talks to; memory of client and server. Then everything expires and the bucket is back at its size, but for the image.
 
 ### V6.4 Counted requests against the cost table (S)
 

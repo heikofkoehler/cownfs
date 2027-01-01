@@ -24,6 +24,7 @@ Each fact has one home; the other documents link to it.
 |---|---|
 | [snapshot-schedules.md](snapshot-schedules.md) | Automatic snapshots, how long they are kept, and `.snapshots` |
 | [security-decisions.md](security-decisions.md) | What the server protects against and what not: permissions, export rules, admin port |
+| [agent-sandboxes.md](agent-sandboxes.md) | Workspaces for many agent sandboxes: how to mount, checkpoint and fork. Mostly planned |
 | [metrics.md](metrics.md) | Every number that `/metrics` returns |
 | [scaleout.md](scaleout.md) | Several servers for image files: read replicas, shards, referrals, and their known faults |
 | [benchmark.md](benchmark.md) | Benchmarks and long runs: results, and how to repeat them |
