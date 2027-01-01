@@ -22,8 +22,7 @@ use churnfs_nfs::server::{Shared, PARKED};
 use churnfs_object::liveness::Heartbeat;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
-    create_volume, Bucket, ClusterKeys, CreateError, FaultBucket, LivenessPolicy, MemObjectStore,
-    VolumeKeys,
+    create_volume, Bucket, ClusterKeys, CreateError, LivenessPolicy, MemObjectStore, VolumeKeys,
 };
 use common::{establish_client, NfsClient, Ops, Reply};
 
@@ -443,7 +442,7 @@ fn clients_reclaim_after_a_takeover() {
             |_| {},
         )
     };
-    let net = Arc::new(FaultBucket::new(Arc::clone(&bucket)));
+    let net = Arc::new(churnfs_object::FaultBucket::new(Arc::clone(&bucket)));
     let n1 = start(&(Arc::clone(&net) as Arc<dyn Bucket>), "n1");
     rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
     assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
