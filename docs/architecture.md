@@ -652,7 +652,7 @@ that maps directories to servers. Nothing moves by itself there. See
   backend and the cluster, with its fault model
 - [volume-scale-design.md](volume-scale-design.md): the accepted design for
   millions of volumes, constant-time snapshots and branches, not built yet
-- [local-log-design.md](local-log-design.md): the accepted design for replies from
+- [local-log-design.md](local-log-design.md): the design for replies from
   a log on the server's disk, not built yet
 - [garbage-collection.md](garbage-collection.md): how space is freed
 - [security-decisions.md](security-decisions.md): permissions, export rules,
