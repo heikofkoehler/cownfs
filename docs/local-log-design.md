@@ -301,8 +301,8 @@ does not prove that nothing must be skipped.
 | | Today | With the log |
 |---|---|---|
 | Change attribute | Skips 2³⁰ at each takeover (`CHANGE_STEP`), and no more than that are used without a commit | Enough. Values in records lie below the skip |
-| Inode number. It is also the generation in the handle | **No skip: a fault.** The next owner gives a lost file's number, and so its handle, to another file | Skip 2²⁰, unless the newest manifest is known to be the last word of its owner (3.33). No more new files than that without a commit: further ones get `DELAY` |
-| Snapshot number, 32 bits in the handle | No skip, and a snapshot can be seen before it is stored | Skip 64, with the same limit |
+| Inode number. It is also the generation in the handle | Skips 2²⁰ (`INODE_STEP`), unless the newest manifest names a successor. No more new files than that without a commit: further ones get `DELAY` | Enough. Also no skip after a clean stop (3.36, 4.21) |
+| Snapshot number, 32 bits in the handle | Skips 64 (`SNAP_STEP`) | Enough |
 | Block numbers | Repeated, but each epoch has its own keys, and caches use the key | Enough. Segments of the lost end are orphans, and the search after an epoch finds them |
 | Time stamps | Never before the newest one in the manifest | Enough: clients compare the change attribute |
 | Write verifier | New for each start and takeover | Enough: clients send unsynced writes again. What was confirmed is not sent again |

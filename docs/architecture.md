@@ -604,6 +604,29 @@ Before a node takes a volume, it checks that the volume has the uuid of the
 junction, that this version of the program can write it, and that its root can be
 read. If not, it writes nothing, and the owner goes on.
 
+**Numbers skip ahead.** Clients see a new file before it is stored, and keep its
+handle, which has the number of the file. If the owner dies before the commit, the
+next one must not give that number to another file, or the old handle leads there.
+
+- An owner gives out at most 2²⁰ file numbers beyond the newest manifest that it
+  knows to be stored. At the limit a create gets `NFS4ERR_DELAY` before anything is
+  changed, and a commit is asked for. After it there are more. While the store
+  does not answer, the client waits.
+- Each takeover writes a manifest with the file number 2²⁰ and the snapshot number
+  64 higher. A restart on the same node is a takeover too, also after a clean
+  stop. So whatever the owner before gave out is below, also if it never committed,
+  lost the answer to its last commit, or still runs.
+- After a planned move nothing is skipped. The manifest that names a successor is
+  the last thing its owner did, and since then it refuses changes, so that manifest
+  has every number, whoever takes the volume.
+- An image takes nothing over. Before its server answers the first client it sets a
+  bit in the superblock, and the last commit of a clean stop clears it. Who opens an
+  image for writing and finds the bit skips as much. Programs without clients never
+  set it.
+
+The price is numbers: 4,096 takeovers bring a volume above 2³², and programs of 32
+bits fail with such a file number.
+
 With `--force-takeover` a server breaks the session of the owner without watching
 it. Use it only when the owner is surely gone: else that process loses all its
 volumes, and may answer reads for up to 10 s beside the new owner.

@@ -60,6 +60,10 @@ pub const COMPAT_PERSISTED_COUNTS: u64 = 1 << 0; // S3: per-arena live counts
 pub const COMPAT_QUOTA_TABLE: u64 = 1 << 1; // S3: persisted quota usage table
 pub const COMPAT_FREE_BLOCKS: u64 = 1 << 2; // S4: persisted free_blocks counter
 pub const COMPAT_PAGED_BITMAP: u64 = 1 << 3; // S4: per-slot bitmap areas
+/// A server gives out file handles, so numbers of files above `next_inode` may
+/// be in use. The next writable open skips them. Not in a new image.
+pub const COMPAT_NUMBERS_OUT: u64 = 1 << 4;
+/// What every image of this build has.
 pub const KNOWN_COMPAT: u64 =
     COMPAT_PERSISTED_COUNTS | COMPAT_QUOTA_TABLE | COMPAT_FREE_BLOCKS | COMPAT_PAGED_BITMAP;
 pub const KNOWN_RO_COMPAT: u64 = 0;

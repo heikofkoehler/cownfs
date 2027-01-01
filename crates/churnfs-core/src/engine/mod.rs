@@ -20,7 +20,7 @@ use crate::health::{is_outage, PatientDevice, StoreHealth};
 use crate::store::{self, BlockArena, BlockCodec, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 pub use crate::txg::TxgCoord;
-use crate::volume::now_nanos;
+use crate::volume::{now_nanos, INODE_STEP, SNAP_STEP};
 use crate::wanted;
 use crate::BLOCK_SIZE;
 
@@ -277,6 +277,9 @@ pub enum FsError {
     /// followed by commit would overwrite the new holder's generation.
     /// N12: re-acquiring on a fenced Fs is unsafe.
     Fenced,
+    /// Nothing was changed: numbers or values run out until the next commit.
+    /// Try again after it, without the lock.
+    Later(&'static str),
     /// A change failed halfway with a storage error, so the state in memory
     /// is part old and part new. Nothing more is committed; the caller must
     /// reopen, which finds the last committed state.
@@ -312,6 +315,7 @@ impl std::fmt::Display for FsError {
             FsError::FileTooBig => write!(f, "file too large"),
             FsError::BitmapCorrupt => write!(f, "bitmap CRC mismatch"),
             FsError::Fenced => write!(f, "fenced: lease lost to another node"),
+            FsError::Later(s) => write!(f, "{s} wait for a commit"),
             FsError::HalfApplied(s) => {
                 write!(f, "a change failed halfway ({s}); reopen the filesystem")
             }
@@ -631,6 +635,12 @@ pub struct Fs {
     snaps: SnapTree,
     next_inode: u64,
     next_snap: u64,
+    /// The first file number that may not be given out yet: an owner that
+    /// crashes may have given out all below (see [`Fs::next_inode_number`]).
+    inode_limit: u64,
+    /// Image: file handles with its numbers are given out (see
+    /// [`Fs::numbers_go_out`]).
+    numbers_out: bool,
     /// The data blocks that snapshots need. They stay allocated when the
     /// live tree frees them, and return to `pending_free` once no snapshot
     /// (and not the live tree) references them. Only in memory.
@@ -940,9 +950,12 @@ impl Fs {
         // fewer than one is issued per nanosecond, so they are above those
         // of every earlier open.
         let snaps_change = now_nanos();
-        let pinned = match shared.lock().unwrap().space.bump() {
-            Some(_) => snapshots::Pinned::Below(0),
-            None => snapshots::Pinned::Blocks(None),
+        let (pinned, inode_limit) = match shared.lock().unwrap().space.bump() {
+            Some(_) => (
+                snapshots::Pinned::Below(0),
+                next_inode.saturating_add(INODE_STEP),
+            ),
+            None => (snapshots::Pinned::Blocks(None), u64::MAX),
         };
         Fs {
             shared,
@@ -960,6 +973,8 @@ impl Fs {
             snaps,
             next_inode,
             next_snap,
+            inode_limit,
+            numbers_out: false,
             pinned,
             txg: Arc::new(TxgCoord::new()),
             quotas: std::collections::HashMap::new(),
@@ -1130,8 +1145,13 @@ impl Fs {
         has_bitmap_crcs: bool,
         read_only: bool,
     ) -> Result<Self, FsError> {
-        let next_inode = sb.next_inode;
-        let next_snap = sb.next_snap;
+        let (mut next_inode, mut next_snap) = (sb.next_inode, sb.next_snap);
+        let numbers_out = sb.compat & superblock::COMPAT_NUMBERS_OUT != 0;
+        if numbers_out && !read_only {
+            // A server did not stop cleanly: skip what it may have given out.
+            next_inode = next_inode.saturating_add(INODE_STEP);
+            next_snap = next_snap.saturating_add(SNAP_STEP);
+        }
         let (mut bitmap, deferred) = Self::load_bitmap(dev.as_ref(), &sb, active_slot)?;
         // S4: attach the device to the paged bitmap for transparent paging.
         // (load_bitmap set area_start; we add the device here.)
@@ -1190,6 +1210,7 @@ impl Fs {
         fs.image_path = path.map(|p| p.to_path_buf());
         fs.lease_block = lease_block;
         fs.read_only = read_only;
+        fs.numbers_out = numbers_out;
         fs.active_slot = active_slot;
         fs.has_bitmap_crcs = has_bitmap_crcs;
         // S3: `pinned` is built on first use (ensure_pinned). No
@@ -1635,7 +1656,7 @@ impl Fs {
         if !self.read_only {
             return Ok(());
         }
-        let new = match &self.image_path {
+        let mut new = match &self.image_path {
             Some(p) => Self::open(p)?,
             None => Self::open_on(Arc::clone(&self.dev))?,
         };
@@ -1644,6 +1665,7 @@ impl Fs {
         }
         // Still read-only if it has a feature this version does not know.
         new.check_writable()?;
+        new.numbers_go_out()?;
         self.replace_with(new);
         Ok(())
     }
@@ -1724,6 +1746,57 @@ impl Fs {
             }
         }
         self.alloc_block()
+    }
+
+    /// A number for a new file. [`Fs::next_inode`] moves on only when it is
+    /// used. Call this before the first change.
+    ///
+    /// The next owner starts [`INODE_STEP`] above the newest manifest, so no
+    /// number from there on may be given out. At the limit this asks for a
+    /// commit, after which there are more.
+    fn next_inode_number(&self) -> Result<u64, FsError> {
+        if self.next_inode >= self.inode_limit {
+            self.mark_txg_dirty();
+            return Err(FsError::Later("file numbers"));
+        }
+        Ok(self.next_inode)
+    }
+
+    /// Use up file numbers as if `n` files had been made, or as many as there
+    /// are before the next commit (tests).
+    #[doc(hidden)]
+    pub fn debug_use_numbers(&mut self, n: u64) -> Result<std::ops::Range<u64>, FsError> {
+        self.check_writable()?;
+        let from = self.next_inode_number()?;
+        self.next_inode = self.inode_limit.min(from.saturating_add(n));
+        self.mark_txg_dirty();
+        Ok(from..self.next_inode)
+    }
+
+    /// Commit that file handles of this image are given out from now on, so
+    /// that the next open skips the numbers that a crash takes back. Call this
+    /// before the first client is served. A volume does without: every owner
+    /// begins with a manifest.
+    pub fn numbers_go_out(&mut self) -> Result<(), FsError> {
+        if self.volume.is_some() || self.read_only {
+            return Ok(());
+        }
+        self.numbers_out = true;
+        // Also if the mark was there: this open has skipped numbers, and the
+        // next one must begin above them.
+        self.mark_txg_dirty();
+        self.commit()
+    }
+
+    /// The last commit of a server that stops cleanly. No file can be made
+    /// after it, so the next open of an image skips nothing.
+    pub fn numbers_are_stored(&mut self) -> Result<(), FsError> {
+        if self.numbers_out {
+            self.numbers_out = false;
+            self.inode_limit = 0;
+            self.mark_txg_dirty();
+        }
+        self.commit()
     }
 
     fn heights(&self) -> Result<Heights, FsError> {
@@ -1872,7 +1945,8 @@ mod tests {
         drop(primary);
 
         standby.promote().unwrap();
-        assert_eq!(standby.generation(), gen);
+        // One commit before it serves (see `numbers_go_out`).
+        assert_eq!(standby.generation(), gen + 1);
         assert!(matches!(Fs::open(&path), Err(FsError::Locked(_))));
         let ino = standby.create(ROOT_INO, b"new", 0o644, 0, 0).unwrap();
         standby.write(ino, 0, &[9; 5000]).unwrap();
@@ -2003,6 +2077,100 @@ mod tests {
         fn commit(&self, _: &crate::volume::VolumeCommit) -> Result<(), crate::volume::SinkError> {
             Ok(())
         }
+    }
+
+    /// At the limit nothing is changed, and a commit makes room.
+    #[test]
+    fn file_numbers_wait_for_a_commit() {
+        let mut fs = test_volume(1 << 16);
+        let first = fs.create(ROOT_INO, b"first", 0o644, 0, 0).unwrap();
+        // A commit on its way, and then as many files as there may be.
+        let staged = fs.prepare_sync().unwrap().unwrap();
+        let used = fs.debug_use_numbers(2 * INODE_STEP).unwrap();
+        assert_eq!(used, first + 1..ROOT_INO + 1 + INODE_STEP);
+        let full = |fs: &mut Fs| {
+            let (changes, names) = (fs.change_count(), fs.roots());
+            let attrs = SetAttrs::default();
+            for made in [
+                fs.create(ROOT_INO, b"f", 0o644, 0, 0),
+                fs.mkdir(ROOT_INO, b"d", 0o755, 0, 0),
+                fs.symlink(ROOT_INO, b"s", b"to", 0, 0),
+                fs.create_with(ROOT_INO, b"w", 0o644, 0, 0, &attrs),
+            ] {
+                assert!(matches!(made, Err(FsError::Later(_))), "{made:?}");
+            }
+            // What needs no number goes on.
+            assert!(matches!(
+                fs.create(ROOT_INO, b"first", 0o644, 0, 0),
+                Err(FsError::AlreadyExists)
+            ));
+            assert_eq!((fs.change_count(), fs.roots()), (changes, names));
+            assert!(fs.txg().is_dirty(), "a commit was asked for");
+        };
+        full(&mut fs);
+        // That one had only the first file.
+        fs.write_sync(&staged).unwrap();
+        fs.finish_sync(staged).unwrap();
+        let used = fs.debug_use_numbers(2 * INODE_STEP).unwrap();
+        assert_eq!(used.end, first + 1 + INODE_STEP);
+        full(&mut fs);
+        fs.commit().unwrap();
+        let next = fs.symlink(ROOT_INO, b"s", b"to", 0, 0).unwrap();
+        assert_eq!(next, used.end);
+        fs.check().unwrap();
+    }
+
+    /// An image that a server had open skips the numbers that it may have
+    /// given out and never stored. Programs without clients skip nothing.
+    #[test]
+    fn an_image_skips_numbers_only_after_a_crash() {
+        let (mut fs, path) = test_fs(512);
+        let create = |fs: &mut Fs, name: &[u8]| fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
+        // A tool that fails before its commit gave nobody a handle.
+        let lost = create(&mut fs, b"lost");
+        drop(fs);
+        let mut fs = Fs::open(&path).unwrap();
+        assert_eq!(create(&mut fs, b"a"), lost);
+        assert!(fs.debug_use_numbers(INODE_STEP).is_ok());
+        assert!(fs.debug_use_numbers(INODE_STEP).is_ok(), "no limit");
+        fs.commit().unwrap();
+
+        // Servers that die without a commit, one after the other.
+        let mut last = create(&mut fs, b"b");
+        for name in [b"x", b"y", b"z"] {
+            fs.numbers_go_out().unwrap();
+            last = last.max(fs.debug_use_numbers(2 * INODE_STEP).unwrap().end - 1);
+            assert!(fs.debug_use_numbers(1).is_err());
+            drop(fs);
+            fs = Fs::open(&path).unwrap();
+            let new = create(&mut fs, name);
+            assert_eq!(new, last + 1);
+        }
+        // A standby that takes over is such an open too.
+        fs.numbers_go_out().unwrap();
+        let mut standby = Fs::open_read_only(&path).unwrap();
+        let given = fs.debug_use_numbers(9).unwrap();
+        drop(fs);
+        standby.promote().unwrap();
+        fs = standby;
+        let new = create(&mut fs, b"d");
+        assert!(new >= given.end);
+        assert!(fs.debug_use_numbers(2 * INODE_STEP).is_ok());
+        assert!(fs.debug_use_numbers(1).is_err(), "it serves");
+
+        // A clean stop, with a commit on its way.
+        fs.commit().unwrap();
+        let last = create(&mut fs, b"e");
+        fs.commit_async().unwrap();
+        fs.numbers_are_stored().unwrap();
+        let late = fs.create(ROOT_INO, b"late", 0o644, 0, 0);
+        assert!(matches!(late, Err(FsError::Later(_))), "{late:?}");
+        drop(fs);
+        let mut fs = Fs::open(&path).unwrap();
+        assert_eq!(create(&mut fs, b"f"), last + 1);
+        fs.check().unwrap();
+        drop(fs);
+        remove_image(&path);
     }
 
     /// Block numbers of a volume are never reused, so remembering their

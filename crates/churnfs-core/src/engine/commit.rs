@@ -14,7 +14,7 @@ use crate::store::{Shared, StoreError};
 use crate::superblock::{self, Superblock};
 use crate::txg::TxgCoord;
 use crate::volume::{
-    tree, RootState, SinkError, VolumeCommit, VolumeMeta, VolumeSink, CHANGE_STEP,
+    tree, RootState, SinkError, VolumeCommit, VolumeMeta, VolumeSink, CHANGE_STEP, INODE_STEP,
 };
 use crate::wanted::Wanted;
 use crate::BLOCK_SIZE;
@@ -667,9 +667,8 @@ impl Fs {
     fn check_change_values(&self) -> Result<(), FsError> {
         let end = self.change_landed.saturating_add(CHANGE_STEP - (1 << 20));
         if self.volume.is_some() && self.change_counter() >= end {
-            return Err(FsError::Store(StoreError::Io(std::io::Error::other(
-                "too many changes without a commit",
-            ))));
+            self.mark_txg_dirty();
+            return Err(FsError::Later("change values"));
         }
         Ok(())
     }
@@ -813,6 +812,10 @@ impl Fs {
         let mut new_sb = self.sb.clone();
         new_sb.generation += 1;
         self.fill_roots(&mut new_sb);
+        new_sb.compat &= !superblock::COMPAT_NUMBERS_OUT;
+        if self.numbers_out {
+            new_sb.compat |= superblock::COMPAT_NUMBERS_OUT;
+        }
         // S3: persist per-arena live counts so open() skips the O(tree)
         // reachability walk.
         new_sb.live_inodes = self.inodes.store_handle().live() as u64;
@@ -983,6 +986,10 @@ impl Fs {
         if let Some(c) = &prepared.volume_commit {
             // More values may have been issued since it was staged.
             self.change_landed = c.meta.change_counter;
+        }
+        if self.volume.is_some() || self.numbers_out {
+            // Of the numbers too.
+            self.inode_limit = prepared.new_sb.next_inode.saturating_add(INODE_STEP);
         }
         self.active_slot = prepared.slot;
         self.sb = prepared.new_sb.clone();

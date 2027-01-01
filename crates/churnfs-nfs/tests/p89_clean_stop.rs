@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex};
@@ -15,6 +16,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::volume::INODE_STEP;
 use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4::{FILE_SYNC4, NFS4_OK};
 use churnfs_nfs::rpc;
@@ -64,33 +66,28 @@ impl Drop for Kill {
     }
 }
 
-/// Clients that have mounted a volume and do nothing, or that sent half of a
-/// request, do not delay the end of the process.
-#[test]
-fn an_idle_client_does_not_delay_the_stop() {
-    let img = std::env::temp_dir().join(format!("p89-{}.img", std::process::id()));
-    let _ = std::fs::remove_file(&img);
-    drop(Fs::format(&img, 4096).unwrap());
+/// A server process of an image that answers.
+fn serve_image(img: &Path) -> (Kill, SocketAddr) {
     let addr: SocketAddr = format!("127.0.0.1:{}", common::free_port())
         .parse()
         .unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
         .args(["--grace-period-secs", "0"])
-        .arg(&img)
+        .arg(img)
         .arg(addr.to_string())
         .spawn()
         .unwrap();
-    let mut server = Kill(child);
+    let server = Kill(child);
     let begin = Instant::now();
     while TcpStream::connect(addr).is_err() {
         assert!(begin.elapsed() < Duration::from_secs(20), "no server");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let mut idle: Vec<_> = (0..3).map(|_| NfsClient::connect(&addr)).collect();
-    idle.iter_mut().for_each(|c| c.rpc_null());
-    let mut half = TcpStream::connect(addr).unwrap();
-    half.write_all(&[0x80, 0, 0, 100, 1, 2, 3]).unwrap();
+    (server, addr)
+}
 
+/// Ask the process to stop, and wait until it has.
+fn end_process(mut server: Kill) {
     let begin = Instant::now();
     let pid = server.0.id().to_string();
     let _ = Command::new("kill").args(["-TERM", &pid]).status();
@@ -102,6 +99,45 @@ fn an_idle_client_does_not_delay_the_stop() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(status.code(), Some(0));
+}
+
+/// A server that is killed may have given out handles of files that it never
+/// stored. After a clean stop the numbers go on without a gap.
+#[test]
+fn an_image_skips_file_numbers_after_a_kill() {
+    let img = std::env::temp_dir().join(format!("p89-numbers-{}.img", std::process::id()));
+    let _ = std::fs::remove_file(&img);
+    drop(Fs::format(&img, 4096).unwrap());
+    let next = |name: &[u8]| {
+        let mut fs = Fs::open(&img).unwrap();
+        let ino = fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
+        fs.commit().unwrap();
+        ino
+    };
+    let first = next(b"a");
+    let (server, _) = serve_image(&img);
+    end_process(server);
+    assert_eq!(next(b"b"), first + 1);
+    let (server, _) = serve_image(&img);
+    drop(server); // it is killed
+    assert_eq!(next(b"c"), first + 2 + INODE_STEP);
+    let _ = std::fs::remove_file(&img);
+}
+
+/// Clients that have mounted a volume and do nothing, or that sent half of a
+/// request, do not delay the end of the process.
+#[test]
+fn an_idle_client_does_not_delay_the_stop() {
+    let img = std::env::temp_dir().join(format!("p89-{}.img", std::process::id()));
+    let _ = std::fs::remove_file(&img);
+    drop(Fs::format(&img, 4096).unwrap());
+    let (server, addr) = serve_image(&img);
+    let mut idle: Vec<_> = (0..3).map(|_| NfsClient::connect(&addr)).collect();
+    idle.iter_mut().for_each(|c| c.rpc_null());
+    let mut half = TcpStream::connect(addr).unwrap();
+    half.write_all(&[0x80, 0, 0, 100, 1, 2, 3]).unwrap();
+
+    end_process(server);
     drop(idle);
     let _ = std::fs::remove_file(&img);
 }

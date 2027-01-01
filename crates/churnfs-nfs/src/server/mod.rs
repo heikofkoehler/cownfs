@@ -147,6 +147,8 @@ fn fs_to_nfs(e: FsError) -> u32 {
         FsError::Fenced => NFS4ERR_DELAY,
         // The server binary exits before anyone sees this one.
         FsError::HalfApplied(_) => NFS4ERR_SERVERFAULT,
+        // The client shall ask again. A commit is on its way.
+        FsError::Later(_) => NFS4ERR_DELAY,
         // A flag this version does not know: it may read, not write.
         FsError::IncompatibleFeature(_) => NFS4ERR_ROFS,
         FsError::ReadOnly => NFS4ERR_ROFS,

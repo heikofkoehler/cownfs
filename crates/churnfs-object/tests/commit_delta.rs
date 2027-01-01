@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use churnfs_core::engine::{FaultPoint, Fs, FsError, PreparedCommit, ROOT_INO};
-use churnfs_core::volume::VolumeCommit;
+use churnfs_core::volume::{VolumeCommit, INODE_STEP, SNAP_STEP};
 use churnfs_object::segtable::{
     Change, Entry, Live, Location, ObjectName, Page, PageRef, PageSource, Stamp, TableError,
     TableRoot, MERGE_BYTES,
@@ -457,8 +457,12 @@ fn the_changes_add_up_whatever_goes_wrong() {
             assert!(run.moved > 0 || seed % 2 == 0);
             run.end()
         };
-        let (a, files_a) = run(true);
+        let (mut a, mut files_a) = run(true);
         let (b, files_b) = run(false);
+        // Each of the takeovers skips numbers.
+        files_a.iter_mut().for_each(|f| f.1 %= INODE_STEP);
+        a.next_inode -= 12 * INODE_STEP;
+        a.next_snap -= 12 * SNAP_STEP;
         assert_eq!(files_a, files_b, "seed {seed}");
         let tree = |r: &churnfs_object::manifest::TreeRoot| (r.len, r.live_nodes);
         let roots = |m: &Manifest| {

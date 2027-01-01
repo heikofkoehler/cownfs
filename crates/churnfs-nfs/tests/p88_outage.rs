@@ -465,6 +465,50 @@ fn a_lost_reply_and_an_outage_make_one_generation() {
     assert_eq!(r.stop().read(ino, 0, 4).unwrap(), b"data");
 }
 
+/// An owner may give out a limited number of files between two commits. Then a
+/// client that makes one waits for the commit, however long that takes, and
+/// sees no error.
+#[test]
+fn a_new_file_waits_for_a_number() {
+    let r = Rig::with(1, false);
+    let use_all = || {
+        let slot = r.srv.shared.slot();
+        let mut fs = slot.fs.write().unwrap();
+        fs.debug_use_numbers(u64::MAX).unwrap()
+    };
+    let (root, uuid) = (ROOT_INO, r.srv.uuid);
+    let make = move |name: &'static [u8]| {
+        let mut ops = at(&uuid, root);
+        ops.create_dir(name, 0o755);
+        ops
+    };
+    let patient = move |c: &mut NfsClient, name| loop {
+        let (status, replies) = c.call(b"create", make(name));
+        assert!(matches!(replies[0], Reply::Ok), "{replies:?}");
+        if status != NFS4ERR_DELAY {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // The next commit is under way at once.
+    use_all();
+    assert_eq!(patient(&mut r.client(), b"one"), NFS4_OK);
+
+    r.net.set_down(true);
+    use_all();
+    let mut c = r.client();
+    assert_eq!(c.call(b"two", make(b"two")).0, NFS4ERR_DELAY);
+    let answer = r.start(move |c| patient(c, b"two"));
+    assert!(answer.recv_timeout(Duration::from_secs(1)).is_err());
+    r.net.heal();
+    assert_eq!(get(&answer, TIMEOUT, "CREATE"), NFS4_OK);
+    drop(c);
+    let fs = r.stop();
+    for name in [b"one", b"two"] {
+        assert!(fs.lookup(ROOT_INO, name).unwrap().is_some());
+    }
+}
+
 /// Another node takes the volume over during the outage.
 #[test]
 fn a_new_owner_ends_the_wait() {

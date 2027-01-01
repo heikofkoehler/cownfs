@@ -355,9 +355,11 @@ nfs/bin/*, mkfs, fsck, bench, core/superblock.rs, core/engine/{mod,commit}.rs. A
 
 ### 3.33 Numbers skip ahead at a takeover (S)
 
-Correctness, at every level. Two files can have the same handle today: an owner gives out inode number N, another client sees the file, the owner dies before the commit, and the next owner gives N to another file. `gen` is the number itself, so the old handle leads to the new file. Found while the log was designed, by reading `mknode` and `takeover_by`; not reproduced.
+Correctness, at every level. Two files could have the same handle: an owner gives out inode number N, another client sees the file, the owner dies before the commit, and the next owner gives N to another file. `gen` is the number itself, so the old handle leads to the new file. A test in nfs/tests/p95_cluster_crashes.rs showed it, also for the number of a snapshot.
 
-object/manifest.rs, core/engine/{mod,dirs}.rs. Like `CHANGE_STEP`: each takeover raises `next_inode` by 2^20 and `next_snap` by 64. No more new files than that are made without a stored commit; then a create gets DELAY and asks for a commit. 5.2, in the same wave, adds the limit for snapshots, because that is in snapshots.rs. Small steps on purpose: programs of 32 bits fail with a file ID above 2^32, and a snapshot number has 32 bits in the handle. Nothing is skipped only if the newest manifest is known to have every number. Three things prove that: it is a released one (V2.1), it names a successor, or the session of its owner says `stopped` and not `unclean` (3.36, 4.21). The mark of the local log is no such proof: a volume at `s3` has none. Images take nothing over; an image that was not closed cleanly skips too. Test first, on the old code: create, look up from a second client, kill before the commit, take over, create, then use the old handle. It must be STALE.
+object/manifest.rs, core/engine/{mod,dirs}.rs. How it works: [architecture.md](architecture.md#who-owns-a-volume). 5.2, in the same wave, adds the limit for snapshots, because that is in snapshots.rs. Small steps on purpose: programs of 32 bits fail with a file ID above 2^32, and a snapshot number has 32 bits in the handle.
+
+What is left: nothing is skipped only if the newest manifest is known to have every number. Three things prove that: it names a successor (built), it is a released one (V2.1), or the session of its owner says `stopped` and not `unclean` (3.36, 4.21). Today `stopped` alone is no proof, since a server says it also after a last commit that failed. The mark of the local log is none either: a volume at `s3` has none. The condition is in `Manifest::takeover_by`.
 
 ### 3.34 Local log (1 of 5): the file (M)
 

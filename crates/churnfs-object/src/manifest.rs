@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
 use churnfs_core::space::in_both;
-use churnfs_core::volume::{now_nanos, tree, TreeId, CHANGE_STEP, TREES};
+use churnfs_core::volume::{now_nanos, tree, TreeId, CHANGE_STEP, INODE_STEP, SNAP_STEP, TREES};
 
 use crate::bucket::ETag;
 use crate::caslog::{CasError, CasLog, EntryTag};
@@ -178,6 +178,20 @@ pub struct Manifest {
     pub writable: bool,
 }
 
+/// A rule for the numbers of this thread that must be found wrong.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WrongSkip {
+    No,
+    Nothing,
+    NotForTheSameNode,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WRONG_SKIP: std::cell::Cell<WrongSkip> = const { std::cell::Cell::new(WrongSkip::No) };
+}
+
 impl Manifest {
     /// Generation 1 of a fresh volume, owned by `owner` with epoch 1.
     pub fn genesis(volume_id: &str, owner: &str, uuid: [u8; 16], logical_size_blocks: u64) -> Self {
@@ -236,6 +250,21 @@ impl Manifest {
             .change_counter
             .saturating_add(CHANGE_STEP)
             .max(now_nanos());
+        // The same for the numbers of files and snapshots, which are in file
+        // handles. Not after a planned move: a manifest with a successor is
+        // the last thing its owner did, so it has them all, whoever comes next.
+        #[cfg(not(test))]
+        let (inodes, skip) = (INODE_STEP, self.successor.is_none());
+        #[cfg(test)]
+        let (inodes, skip) = match WRONG_SKIP.get() {
+            WrongSkip::No => (INODE_STEP, self.successor.is_none()),
+            WrongSkip::Nothing => (0, true),
+            WrongSkip::NotForTheSameNode => (INODE_STEP, self.owner != owner),
+        };
+        if skip {
+            m.next_inode = m.next_inode.saturating_add(inodes);
+            m.next_snap = m.next_snap.saturating_add(SNAP_STEP);
+        }
         let first_segno = self.next_block.div_ceil(self.segment_blocks as u64);
         m.next_block = first_segno * self.segment_blocks as u64;
         m.old_epochs.push(OldEpoch {
@@ -1296,6 +1325,10 @@ mod tests {
         assert_eq!(t.roots, m.roots);
         t.validate().unwrap();
         t.check_follows(&m).unwrap();
+        // The owner before handed it off and gave out no more numbers.
+        let numbers = |m: &Manifest| (m.next_inode, m.next_snap);
+        assert_eq!(m.successor.as_deref(), Some("node-b"));
+        assert_eq!(numbers(&t), numbers(&m));
         assert_eq!(t.table, m.table);
         // What epoch 3 may have left is searched from its boundary on.
         assert_eq!(t.old_epochs[..2], m.old_epochs);
@@ -1313,6 +1346,8 @@ mod tests {
         assert_eq!(t.copy_from, 43);
         let tt = t.takeover("node-d");
         assert_eq!(tt.next_block, t.next_block);
+        let skipped = (t.next_inode + INODE_STEP, t.next_snap + SNAP_STEP);
+        assert_eq!(numbers(&tt), skipped);
         tt.validate().unwrap();
         // Epoch 4 may still have uploaded something.
         assert_eq!(

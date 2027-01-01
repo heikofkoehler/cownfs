@@ -251,8 +251,11 @@ reported as an error, and the older slot is not tried.
 | 1024 | quota usage: tag `QUOTA`, number of users, then uid (4) and blocks (8) each, checksum. With more than 200 users it says "count again" instead |
 
 An unknown *incompatible* bit: the image is not opened. An unknown *read-only
-compatible* bit: it is opened read-only. Of the compatible bits four are in use
-(node counts, quota usage, free blocks, bitmap by page).
+compatible* bit: it is opened read-only. Of the compatible bits five are in use:
+node counts, quota usage, free blocks, bitmap by page, and bit 4, "a server gives out
+file handles". The last one is set while a server runs, and after one that did not
+stop cleanly. Then files and snapshots may have had higher numbers than the
+superblock says, and [the next one skips them](architecture.md#who-owns-a-volume).
 
 ### Bitmaps and freed blocks
 
