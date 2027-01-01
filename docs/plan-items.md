@@ -178,6 +178,8 @@ From 3.30: a commit has what `TableRoot::record` takes. Each entry of `added` is
 
 ### 3.18 Paged segment table (3 of 3): dead segments, freed blocks and batch deletes (M)
 
+*Merged.*
+
 Deleting 1 TiB would otherwise upload hundreds of GB of manifests.
 
 object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, freed blocks as ranges. Each manifest lists only what its own commit retired. An object retired at generation R is deleted when all older manifests are gone and the delay and reader pins allow it, and manifest R is trimmed only after that; otherwise ten commits per second would grow the retired list without limit. DeleteObjects with a few requests in parallel. When idle, merge waiting changes with at most one commit every 30 s. Test: 10,000 commits with a reader pin leave the manifest size flat.
@@ -186,7 +188,7 @@ From 3.16: the retired list spills into pages of the table itself, so a manifest
 
 From 3.17: there is no deletion intent any more. The collector works from the table of the last commit. Measured on the table alone with 5 million segments, for one commit that frees a block in each of very many old segments: with 30,000 such segments one merge writes 751 pages and needs 9 MB of memory; with 100,000 it is 29,263 pages (15 MB) and 316 MB; with 400,000 it is 73,042 pages (38 MB), 792 MB and 1.6 s of CPU, before any upload.
 
-As built: `VolumeSink::room` bounds the pieces (runs of blocks within one segment) that one commit frees, so that a large deletion does not fill the list of waiting changes up to `LIST_HARD`; what has no room waits in the second queue of freed blocks. But each commit frees at least as many pieces as the one before queued, and 4,096 more. So this queue is never longer than the largest commit made it, whatever the load. Above `LIST_HARD` the merge then takes as many pages as it needs, as it did before this limit: about 230 per commit for 10,000 random blocks each in a volume of 200 GiB. Manifests are still deleted one by one: a stalled owner concludes from its last generation still being there that nobody took the next one. Left for 5.11: the numbers of freed blocks are in memory one by one (8 bytes each) and are sorted when a commit is staged, under the lock that lets reads through; and their ranges are in every manifest until they are released, not in pages.
+As built: `VolumeSink::room` bounds the pieces (runs of blocks within one segment) that one commit frees, so that a large deletion does not fill the list of waiting changes up to `LIST_HARD`; what has no room waits in the second queue of freed blocks. But each commit frees at least as many pieces as the one before queued, and 4,096 more. So this queue is never longer than the largest commit made it, whatever the load. Only after an open can it be about twice as long, because both queues are then joined; it gets shorter with every commit. Above `LIST_HARD` the merge then takes as many pages as it needs, as it did before this limit: about 230 per commit for 10,000 random blocks each in a volume of 200 GiB. Manifests are still deleted one by one: a stalled owner concludes from its last generation still being there that nobody took the next one. Left for 5.11: the numbers of freed blocks are in memory one by one (8 bytes each) and are sorted when a commit is staged, under the lock that lets reads through; and their ranges are in every manifest until they are released, not in pages.
 
 ### 3.19 Change attribute that moves on every change; flags word in the inode (M)
 
@@ -208,6 +210,8 @@ server/{mod,conn}.rs, cluster.rs, binary. The connection loop also checks the st
 
 ### 3.21 No store reads under the filesystem lock (1 of 2): reads (M)
 
+*Merged.*
+
 One cold read plus one waiting writer stops the whole volume.
 
 core/{wanted,health,btree}.rs, object/segment.rs, server/{mod,ops_read,ops_names,readdir,exec}.rs. How it works: [architecture.md](architecture.md#reads-and-the-lock). Test: with a 2 s GET delay, nobody else waits for the cold read (p91).
@@ -224,6 +228,8 @@ From 3.21: `Wanted::without_store` also fits the reads that a change makes befor
 
 ### 3.23 Remember replies across reconnects (M)
 
+*Merged.*
+
 Correctness. A resent rename must not fail falsely once replies wait for S3.
 
 New nfs/drc.rs, server/conn.rs. Key: client address without port, xid, and a checksum over the whole RPC call including its credentials, so no user can get another user's reply. In-progress state. Limits in bytes per client and in total. Not carried to another node; document that. Repeat the existing two-user test across two connections.
@@ -231,6 +237,8 @@ New nfs/drc.rs, server/conn.rs. Key: client address without port, xid, and a che
 From 3.13: a request that ended with `Session::close` or `refused` must not be remembered.
 
 ### 3.24 Commit as soon as a client waits (S)
+
+*Merged.*
 
 Removes up to 100 ms per durable operation.
 
@@ -446,6 +454,8 @@ nfs/tests/scale_cluster.rs, e2e. 50 simulated nodes with 1,000 volumes, all open
 
 ### 4.18 RENAME and OPEN must not destroy what they meet (S)
 
+*Merged.*
+
 Correctness. Three requests that the server must refuse, or carry out in part, lose data when a client does not check first. Found by 4.3.
 
 core/engine/dirs.rs, server/ops_open.rs. `do_rename` does not compare the types of the two names: a directory renamed over a file removes the file, and a file renamed over an empty directory removes the directory. RFC 7530 wants EXIST in both cases, and nothing changed. Check before the first change; the engine's other callers then have the check too. OPEN with UNCHECKED4 on a file that exists sets any size it is given and so cuts the file; only size 0 counts there, every other attribute is ignored. Tests: both renames live and after a commit, with the target still readable through its old handle; OPEN with sizes 0, below and above the present one. Then remove RNM12, RNM14 and OPEN2 from `pynfs-expected.txt`.
@@ -627,6 +637,14 @@ e2e. Testing 5: kill, pause, cut from the store, kill the controller, with two o
 The draft measured only before most format changes. A bad page or record size found later would need a migration.
 
 object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28. A clean streaming check on aged volumes with snapshots. Decides whether 5.9 and 5.10 stay. A miss is fixed before 5.19. Also: creating a snapshot and a branch at two sizes, and opening a branch.
+
+### 5.23 Remove etcd (M)
+
+Decided by the owner on 2026-12-31: both S3 and RustFS support logs in the bucket, and a second home for the logs is one more format to freeze and to test. It goes completely, without a transition: no deprecated option, and no tool that moves a volume out of etcd. Only test data exists.
+
+Delete object/etcd.rs and tests/etcd.rs. `open_log`, `open_log_within` and `set_log_backend` are there, but manifest.rs and namespace.rs also open the logs in the bucket through them: move what is left to caslog.rs, without a choice of backend. `CHURNFS_S3_CONDITIONAL=0` (s3.rs, uri.rs) goes too, since it only makes sense with etcd; a store that does not honour conditional writes stays refused. Also the etcd branches in object/{lib,volume}.rs, the time limit per step that only etcd needs, the comment in nfs/cluster.rs, p73 and scale_common. Then the etcd service in pr.yml, the profile `namespace-etcd` in e2e.yml, `--etcd` in e2e/run.sh and client-shell.sh, the service in compose.yaml, and every mention in README.md, e2e/README.md and docs/ except history.md and the decisions in the plan.
+
+A server or tool that finds `CHURNFS_ETCD`, or `CHURNFS_S3_CONDITIONAL=0`, must refuse to start and say why. Ignoring it would make an operator's volume look empty or missing. Test: each binary that opens a bucket refuses both settings; `grep -i etcd` finds only that refusal, history.md, the plan and this note. The dependencies that only etcd used leave Cargo.lock.
 
 ### V3.4 Create, list and delete snapshots through the cluster (M)
 
