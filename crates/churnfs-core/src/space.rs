@@ -289,6 +289,13 @@ impl BumpSpace {
         Ok(())
     }
 
+    /// In how many pieces `release_last` releases `ranges`.
+    pub fn pieces(&self, ranges: &[Range<u64>]) -> usize {
+        let segment = |b: u64| b / self.segment_blocks;
+        let of = |r: &Range<u64>| segment(r.end - 1) - segment(r.start) + 1;
+        ranges.iter().map(of).sum::<u64>() as usize
+    }
+
     /// Release blocks from the end of `queue`, at most `room` pieces of them:
     /// a piece is a run of blocks, listed in ascending order, within one
     /// segment. A block leaves the queue once it is released, so after an
@@ -531,6 +538,8 @@ mod tests {
             let (mut s, mut q) = (space(), queue.clone());
             s.release_last(&mut q, room).unwrap();
             assert_eq!(q, queue[..left], "room for {room}");
+            let released = ranges_of(queue[left..].to_vec()).unwrap();
+            assert_eq!(s.pieces(&released), room.min(5));
             assert_eq!(s.in_use(), 24 - (10 - left as u64));
         }
         // What was released before the error is gone from the queue.

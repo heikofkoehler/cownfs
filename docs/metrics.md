@@ -69,7 +69,7 @@ away. Image files and read replicas have none.
 | `churnfs_volume_commit_errors_total` | counter | attempts that failed at the upload or at the manifest: alert |
 | `churnfs_volume_manifest_bytes` | gauge | the manifest must stay small |
 | `churnfs_volume_live_segments` | gauge | size of the volume; 5.5 |
-| `churnfs_volume_table_changes` | gauge | changes of the segment table that are in the manifest and in no page yet. Normal is up to about 4,096. If it stays near 32,768, more is freed than each commit can move to pages |
+| `churnfs_volume_table_changes` | gauge | changes of the segment table that are in the manifest and in no page yet. Normal is up to about 4,096. If it stays near 32,768, blocks are freed in so many places that every commit has to write many pages |
 | `churnfs_volume_dead_segments` | gauge | segments without live blocks that wait for the GC delay or a reader's pin. Those of the last 30 s are not in it yet, and those whose object is deleted are not in it any more |
 | `churnfs_volume_deletes_pending` | gauge | replaced objects (table pages, and what compaction replaced) that are not deleted yet: space that does not come back |
 | `churnfs_volume_uploads_pending`, `churnfs_volume_buffered_bytes` | gauge | what waits in memory during an outage; 3.28 |

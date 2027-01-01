@@ -360,8 +360,10 @@ and why nothing can need what they delete, are in the module text of
   counts as not deleted. A store that refuses such requests gets one request per
   object, 16 at a time.
 - When a large and scattered file is deleted, its blocks are freed over several
-  commits: each takes them in at most about 28,000 segments, and in 4,096 at least. So
-  no commit gets large. An idle volume goes on with such commits by itself.
+  commits. What counts is pieces: runs of blocks within a segment, so up to 256 in one
+  segment. A commit frees at most about 28,000, or 4,096 more than the commit before it
+  added to those that wait, if that is more. So a single deletion makes no commit large,
+  and a steady load does not pile up. An idle volume goes on with such commits by itself.
 - **Compaction** copies the live blocks of a segment when at most 25% of the
   blocks that its object holds are in use and at least 64 blocks are saved, up to 8
   segments in a round and one round at a time. If the blocks found in the trees are not

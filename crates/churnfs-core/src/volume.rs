@@ -27,7 +27,9 @@
 //!    releases blocks that the commit before had as freed, as many as the
 //!    next commit has room for ([`VolumeSink::room`]). The others wait, and
 //!    the oldest go first. So a commit stays small after the deletion of a
-//!    large and scattered file.
+//!    large and scattered file. It always releases more pieces than the
+//!    finished commit freed, so never more wait than the largest commit
+//!    freed, and the rest of a large deletion gets less with each commit.
 //!
 //! # No freed block is lost or freed twice
 //!
@@ -184,10 +186,11 @@ pub trait VolumeSink: Send + Sync {
     }
 
     /// In how many pieces the next commit may free blocks: runs of blocks
-    /// within one segment. At least 1, or freed blocks never come back. Must
-    /// not do I/O.
-    fn room(&self) -> usize {
-        28_672
+    /// within one segment. The commit that has just finished freed blocks in
+    /// `freed` pieces, which now join those that wait. Must be more than
+    /// that, or under a steady load ever more blocks wait. Must not do I/O.
+    fn room(&self, freed: usize) -> usize {
+        28_672.max(freed + 4096)
     }
 
     /// Will no commit of this owner succeed any more, because another node

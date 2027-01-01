@@ -1394,7 +1394,7 @@ impl Fs {
         // may have. The older ones come first, from the end.
         let mut deferred: Vec<u64> =
             (meta.deferred_free.iter().flatten().cloned().flatten()).collect();
-        let room = sink.as_ref().map_or(usize::MAX, |s| s.room());
+        let room = sink.as_ref().map_or(usize::MAX, |s| s.room(0));
         space.release_last(&mut deferred, room).map_err(io)?;
         let patient = PatientDevice::new(dev, sink.clone());
         let dev: Arc<dyn BlockDevice> = patient.clone();

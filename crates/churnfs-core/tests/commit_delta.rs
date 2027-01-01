@@ -55,7 +55,8 @@ struct Log {
     commits: Mutex<Vec<VolumeCommit>>,
     live: Mutex<Live>,
     refuse_seal: AtomicBool,
-    /// If not 0: in how many pieces a commit may free blocks.
+    /// If not 0: in how many pieces a commit may free blocks. The engine frees
+    /// in more than the commit before had as freed in any case.
     room: AtomicUsize,
 }
 
@@ -88,7 +89,7 @@ impl VolumeSink for Log {
         deferred_pending && self.room.load(SeqCst) > 0
     }
 
-    fn room(&self) -> usize {
+    fn room(&self, _: usize) -> usize {
         match self.room.load(SeqCst) {
             0 => 28_672,
             n => n,
@@ -252,8 +253,16 @@ fn a_long_queue_is_released_in_order() {
         let files: Vec<u64> = (0..3)
             .map(|i| fs.create(ROOT_INO, &[b'a' + i], 0o644, 0, 0).unwrap())
             .collect();
+        for name in [b"x", b"y"] {
+            scattered(&mut fs, name, 150);
+        }
         let mut longest = 0;
         for round in 0..90u64 {
+            match round {
+                15 => fs.unlink(ROOT_INO, b"x").unwrap(),
+                37 => fs.unlink(ROOT_INO, b"y").unwrap(),
+                _ => {}
+            }
             let (f, at) = (files[(round % 3) as usize], round * 7 % 40);
             let data = vec![round as u8; (1 + round as usize % 9) * BLOCK_SIZE];
             if round < 60 {
@@ -301,13 +310,15 @@ fn a_long_queue_is_released_in_order() {
         // By block, the generation that had it as freed first.
         let mut since: BTreeMap<u64, u64> = BTreeMap::new();
         let mut waiting: BTreeMap<u64, u64> = BTreeMap::new();
-        let mut oldest = 0;
+        let (mut oldest, mut freed_last) = (0, 0);
+        let pieces = |l: &[std::ops::Range<u64>]| {
+            let of = |r: &std::ops::Range<u64>| (r.end - 1) / SEG - r.start / SEG + 1;
+            l.iter().map(of).sum::<u64>()
+        };
         for c in log.commits.lock().unwrap().iter() {
             let gen = c.meta.generation;
-            let mut pieces = 0;
             let mut before: BTreeMap<u64, u64> = BTreeMap::new();
             for r in &c.delta.freed {
-                pieces += 1 + (r.end - 1) / SEG - r.start / SEG;
                 for b in r.clone() {
                     let first = waiting
                         .remove(&b)
@@ -320,9 +331,10 @@ fn a_long_queue_is_released_in_order() {
                     *before.entry(first).or_default() += 1;
                 }
             }
-            // An open releases too.
-            let most = if reopen { 2 * room } else { room };
-            assert!(pieces <= most as u64, "{pieces} pieces");
+            // More than the commit before freed, or the queue could only grow.
+            let (released, most) = (pieces(&c.delta.freed), (room as u64).max(freed_last + 1));
+            assert!(released <= most, "{released} pieces, {most} allowed");
+            freed_last = pieces(&c.meta.deferred_free[0]);
             if let Some((&first, _)) = before.first_key_value() {
                 assert!(reopen || first >= oldest, "{first} after {oldest}");
                 oldest = *before.last_key_value().unwrap().0;
@@ -340,6 +352,46 @@ fn a_long_queue_is_released_in_order() {
         assert_eq!(waiting, BTreeMap::new());
         assert!(since.len() > 300, "{}", since.len());
     }
+}
+
+/// A file whose `n` blocks are `n` pieces: between them are those of another.
+fn scattered(fs: &mut Fs, name: &[u8], n: u64) -> u64 {
+    let other = [name, b"-other"].concat();
+    let files = [name, &other].map(|name| fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap());
+    for at in (0..n).map(|i| i * BLOCK_SIZE as u64) {
+        for f in files {
+            fs.write(f, at, &[1; BLOCK_SIZE]).unwrap();
+        }
+    }
+    files[0]
+}
+
+/// Each commit frees blocks in far more pieces than the sink has room for.
+/// The queue does not grow, and what a large deletion left in it gets less.
+#[test]
+fn a_steady_load_does_not_pile_up() {
+    let (_, log, mut fs) = volume();
+    log.room.store(1, SeqCst);
+    let f = scattered(&mut fs, b"f", 200);
+    scattered(&mut fs, b"g", 200);
+    commit(&mut fs, &log);
+    let mut waits = Vec::new();
+    for round in 0..200u64 {
+        for i in 0..40 {
+            let at = (round * 40 + i).pow(3) % 199;
+            fs.write(f, at * BLOCK_SIZE as u64, &[round as u8; BLOCK_SIZE])
+                .unwrap();
+        }
+        if round == 20 {
+            fs.unlink(ROOT_INO, b"g").unwrap();
+        }
+        commit(&mut fs, &log);
+        waits.push(fs.deferred_queue_depth().1);
+    }
+    let most = |rounds: std::ops::Range<usize>| *waits[rounds].iter().max().unwrap();
+    assert!(most(0..20) < 100, "{waits:?}");
+    assert!((200..400).contains(&most(20..50)), "{waits:?}");
+    assert!(most(190..200) < 150, "{waits:?}");
 }
 
 /// The stage finds a block that waits twice, and then hands over nothing.

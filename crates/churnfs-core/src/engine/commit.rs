@@ -904,7 +904,10 @@ impl Fs {
             let io = |e| FsError::Store(StoreError::Io(e));
             if let Some(sink) = &self.volume {
                 let bump = space.bump_mut().expect("an object volume");
-                bump.release_last(older, sink.room().max(1)).map_err(io)?;
+                let freed = (prepared.volume_commit.as_ref())
+                    .map_or(0, |c| bump.pieces(&c.meta.deferred_free[0]));
+                let room = sink.room(freed).max(freed + 1);
+                bump.release_last(older, room).map_err(io)?;
             } else {
                 while let Some(&b) = older.last() {
                     space.release(b).map_err(io)?;

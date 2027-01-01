@@ -1648,11 +1648,14 @@ impl VolumeSink for Sink {
         me.lacks_generations(min_pin)
     }
 
-    fn room(&self) -> usize {
+    fn room(&self, freed: usize) -> usize {
         // The rest up to LIST_HARD is for the other changes of a commit.
         let most = LIST_HARD - LIST_SOFT;
         let waiting = self.0.head().manifest.table.weight();
-        most.saturating_sub(waiting).max(LIST_SOFT) as usize
+        // Under a steady load of scattered changes the list is always full.
+        // What is freed then has to go into pages with every commit.
+        let least = freed as u64 + LIST_SOFT;
+        most.saturating_sub(waiting).max(least) as usize
     }
 
     fn gone(&self) -> bool {
@@ -2256,6 +2259,89 @@ mod tests {
         check("generation 8 of a new volume", &c);
         c.meta.generation = 1;
         manifest_from_state(&genesis, &c).unwrap();
+    }
+
+    /// Every commit writes 10,000 blocks anew that are anywhere in a volume of
+    /// 200 GiB. So many pieces never fit into the list of waiting changes, and
+    /// still neither the freed blocks that wait nor the manifests get more.
+    /// The engine's part is in churnfs-core/tests/commit_delta.rs.
+    #[test]
+    fn a_steady_load_on_a_large_volume_levels_off() {
+        const SEGMENTS: u64 = 100_000;
+        const BLOCKS: u64 = 10_000;
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let (mut fs, v) = create_volume(store.clone(), "r", "v", "n", 1 << 40).unwrap();
+        change(&mut fs, 0).unwrap();
+        v.wait_gc();
+        drop((fs, v));
+        let keys = VolumeKeys::new("r", "v").unwrap();
+        let log = ManifestLog::in_bucket(store.clone(), &keys);
+        let last = log.head(0).unwrap().unwrap();
+        let mut m = last.next();
+        let first = m.next_block / 512;
+        let all: Vec<_> = (first..first + SEGMENTS)
+            .map(|segno| (segno, at_epoch(1), 512, 512))
+            .collect();
+        // Any pages will do: the few segments before are not looked at.
+        let at = segtable::Stamp {
+            epoch: 1,
+            gen: m.generation,
+            secs: 0,
+            n: 0,
+        };
+        let merged = table(512, &all).merge_to(&NoPages, at, 0, usize::MAX).unwrap();
+        for (name, raw) in merged.pages {
+            store.put_create(&keys.page(&name), raw).unwrap();
+        }
+        m.table = Arc::new(merged.root);
+        m.next_block = (first + SEGMENTS) * 512;
+        m.blocks_in_use = SEGMENTS * 512;
+        log.commit(&last, &m).unwrap();
+
+        let (fs, v) = open_volume(store, "r", "v", "n").unwrap();
+        drop(fs);
+        let sink = Sink(Arc::clone(&v));
+        let mut space = state_from_manifest(&m).unwrap().space;
+        let mut meta = state_from_manifest(&v.last_manifest()).unwrap().meta;
+        let (mut older, mut seen) = (Vec::new(), std::collections::HashSet::new());
+        let (mut random, mut sizes) = (1u64, Vec::new());
+        for _ in 0..60 {
+            let mut freed = Vec::new();
+            for _ in 0..BLOCKS {
+                space.alloc().unwrap();
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let b = first * 512 + random % (SEGMENTS * 512);
+                if seen.insert(b) {
+                    freed.push(b);
+                }
+            }
+            space.seal();
+            meta.generation += 1;
+            let ranges = |l: &[u64]| churnfs_core::space::ranges_of(l.to_vec()).unwrap();
+            meta.deferred_free = [ranges(&freed), ranges(&older)];
+            let c = VolumeCommit {
+                meta: meta.clone(),
+                totals: space.totals(),
+                delta: space.take_delta(meta.generation),
+            };
+            sink.commit(&c).unwrap();
+            v.wait_gc();
+            let room = sink.room(space.pieces(&meta.deferred_free[0]));
+            space.release_last(&mut older, room).unwrap();
+            freed.sort_unstable();
+            freed.append(&mut older);
+            older = freed;
+            let m = v.last_manifest();
+            assert!(m.table.weight() <= LIST_HARD);
+            sizes.push((older.len(), m.encode().len()));
+        }
+        let (_, bytes) = sizes[20];
+        for (w, b) in &sizes[20..] {
+            assert!(*w <= BLOCKS as usize, "{w} blocks wait");
+            assert!(*b < bytes * 12 / 10, "{b} bytes, {bytes} before");
+        }
     }
 
     /// Such a commit is refused each time, and nothing is lost by it: not
