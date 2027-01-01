@@ -7,6 +7,7 @@ use loom::sync::{Condvar, Mutex, MutexGuard};
 #[cfg(not(loom))]
 use std::sync::{Condvar, Mutex, MutexGuard};
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Transaction group coordination (ZFS-style txg).
@@ -51,6 +52,17 @@ struct TxgInner {
     /// Nothing more will be staged or written (see [`TxgCoord::fail`]):
     /// `error` stays set.
     failed: bool,
+    /// See [`TxgCoord::on_settle`].
+    hook: Option<Hook>,
+}
+
+#[derive(Clone)]
+struct Hook(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
 }
 
 /// What [`TxgCoord::wait_for`] found.
@@ -98,6 +110,7 @@ impl TxgCoord {
                 error: None,
                 syncing: None,
                 failed: false,
+                hook: None,
             }),
             cv: Condvar::new(),
             work: Condvar::new(),
@@ -114,6 +127,28 @@ impl TxgCoord {
             s = self.cv.wait(s).unwrap();
         }
         Ok(())
+    }
+
+    /// Call `f` after everything that can decide the fate of a ticket, for
+    /// those who do not wait but look ([`Self::wait_for`] with no time). Who
+    /// looks once more after this returned misses nothing. `f` is called
+    /// without the lock of this type, but maybe under the one of the `Fs`. Only
+    /// the first one is ever called.
+    pub fn on_settle(&self, f: impl Fn() + Send + Sync + 'static) {
+        let mut s = self.state.lock().unwrap();
+        if s.hook.is_none() {
+            s.hook = Some(Hook(Arc::new(f)));
+        }
+    }
+
+    /// Let go of the lock, and tell everyone who waits for a ticket.
+    fn settled(&self, s: MutexGuard<'_, TxgInner>) {
+        let hook = s.hook.clone();
+        drop(s);
+        self.cv.notify_all();
+        if let Some(Hook(f)) = hook {
+            f();
+        }
     }
 
     /// Wait until txg `id` is durable or a sync failed, but at most `slice`,
@@ -181,7 +216,7 @@ impl TxgCoord {
         let mut s = self.state.lock().unwrap();
         s.error = Some(e);
         s.wanted = false;
-        self.cv.notify_all();
+        self.settled(s);
     }
 
     /// Record an error that no later commit can clear, and wake all
@@ -192,7 +227,7 @@ impl TxgCoord {
         s.error = Some(e);
         s.failed = true;
         s.wanted = false;
-        self.cv.notify_all();
+        self.settled(s);
     }
 
     /// The error given to [`TxgCoord::fail`], if there was one.
@@ -263,8 +298,7 @@ impl TxgCoord {
         }
         t.synced = t.current;
         t.current += 1;
-        drop(t);
-        self.cv.notify_all();
+        self.settled(t);
         true
     }
 
@@ -277,8 +311,7 @@ impl TxgCoord {
         t.synced = txg;
         t.syncing = None;
         t.clear_error();
-        drop(t);
-        self.cv.notify_all();
+        self.settled(t);
     }
 
     /// The highest durable txg. Only tests and the loom models need it.
