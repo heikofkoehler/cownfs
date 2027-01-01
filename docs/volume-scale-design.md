@@ -625,8 +625,7 @@ junction is written while the volume opens. The size of the volume plays no part
 
 A volume must open and commit at a cost that does not follow its size, or opening
 on demand fails for exactly the volumes that matter. The paged segment table (items
-3.16, 3.17 and 3.30) does this; 3.18, deletes in batches, is left. This design adds
-one requirement: a
+3.16 to 3.18 and 3.30) does this. This design adds one requirement: a
 location in the table must be able to name another volume, or the lineage of
 section 6 must sit beside the table. Item 3.16 settled it: the lineage sits beside
 the table. A branch starts with an empty table; numbers below its first own

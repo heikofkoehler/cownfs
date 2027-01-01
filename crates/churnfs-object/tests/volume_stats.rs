@@ -62,7 +62,7 @@ fn failed_garbage_collection_is_counted() {
         orphan_scan_interval: HOUR,
         ..GcPolicy::eager()
     });
-    net.fail_nth(BucketOp::Delete, "/page/", 1, Fault::Before);
+    net.fail_nth(BucketOp::DeleteMany, "/page/", 1, Fault::Before);
     for i in 0.. {
         assert!(i < 50, "nothing was deleted");
         change(&mut fs, &format!("d{i}")).unwrap();

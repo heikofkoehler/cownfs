@@ -38,8 +38,18 @@
 //!   the monotonic clock of this owner, which starts when it takes the
 //!   volume over. So a wrong wall clock cannot shorten the delay.
 //!
-//! The next commit after that takes what is deleted out of the table. If it
-//! never comes, the next owner deletes once more, which does no harm.
+//! The keys go in batches of `DELETE_KEYS`, `DELETE_REQUESTS` of them at the
+//! same time, and the pins are read again after each `DELETE_ROUND`. What the
+//! reply does not name as deleted is asked for again in a later pass. A store
+//! that refuses batches gets single deletes (`delete_all`).
+//!
+//! The next commit after that takes what is deleted out of the table. An idle
+//! volume does not commit for that alone unless much came together; if no
+//! commit comes, the next owner deletes once more, which does no harm.
+//!
+//! Manifests are still deleted one after the other, the lowest first: a
+//! stalled owner concludes from its last generation still being there that
+//! nobody took the one after it.
 //!
 //! No manifest at or above the lowest pin is trimmed.
 //!
@@ -78,18 +88,23 @@
 //! # Cost at rest
 //!
 //! A housekeeping pass sends requests only if there is something to do: no
-//! object is listed because it exists.
+//! object is listed because it exists. An idle volume commits only to bring
+//! garbage forward that lacks generations, so it comes to rest a few commits
+//! after its last change, with the records of what is deleted still in its
+//! table.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::keys::VolumeKeys;
 use crate::manifest::{Manifest, ManifestLog};
-use crate::segment::{is_missing_page, SegmentDevice};
-use crate::segtable::{Entry, Named, PageSource, TableError};
+use crate::segment::{at_once, is_missing_page, SegmentDevice};
+use crate::segtable::{Entry, Named, PageSource, TableError, PAGE_ENTRIES};
 use crate::Bucket;
+use churnfs_core::health::is_outage;
 
 /// When garbage may be deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,12 +204,95 @@ pub(crate) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Objects deleted per pass, of dead segments and of retired objects each,
-/// and entries that a pass of the compaction looks at.
+/// Entries of the segment table that a pass of the compaction looks at.
 pub(crate) const PER_PASS: usize = 1024;
 
-/// Deletes under way at once in a pass.
-pub(crate) const DELETE_CONCURRENCY: usize = 16;
+/// Keys in one request. S3 takes no more.
+pub(crate) const DELETE_KEYS: usize = 1000;
+
+/// Such requests under way at once.
+pub(crate) const DELETE_REQUESTS: usize = 4;
+
+/// Objects deleted per look at the pins, of dead segments and of retired
+/// objects each.
+pub(crate) const DELETE_ROUND: usize = DELETE_KEYS * DELETE_REQUESTS;
+
+/// Records of deleted objects for which an idle volume commits.
+pub(crate) const MANY_RECORDS: u64 = 8 * DELETE_ROUND as u64;
+
+/// Dead segments that one commit takes out of the table. Each is looked up
+/// before, so the pages count too.
+pub(crate) const DROP_SEGMENTS: usize = 65_536;
+const DROP_RUNS: usize = 1024;
+const DROP_PAGES: usize = 256;
+
+/// The first of the segments in `done`, as many as one commit may drop.
+pub(crate) fn to_drop(done: &BTreeSet<u64>) -> Vec<u64> {
+    let mut drop: Vec<u64> = Vec::new();
+    let (mut runs, mut pages) = (0, 0);
+    for &segno in done.iter().take(DROP_SEGMENTS) {
+        let last = drop.last();
+        runs += last.is_none_or(|l| l + 1 != segno) as usize;
+        pages += last.is_none_or(|l| l / PAGE_ENTRIES != segno / PAGE_ENTRIES) as usize;
+        if runs > DROP_RUNS || pages > DROP_PAGES {
+            break;
+        }
+        drop.push(segno);
+    }
+    drop
+}
+
+/// Single deletes under way at once.
+const DELETE_CONCURRENCY: usize = 16;
+
+/// Delete all `keys`, and say for each whether it is gone.
+///
+/// Side by side: one at a time, a volume that is overwritten steadily would
+/// make garbage faster than it is deleted. If the store refuses a whole
+/// batch, its keys are deleted one by one; if that works, `single` is set and
+/// no batch is tried any more. Not in an outage, which would only see more
+/// requests.
+pub(crate) fn delete_all(
+    bucket: &dyn Bucket,
+    keys: &[String],
+    single: &AtomicBool,
+) -> Vec<io::Result<()>> {
+    let one_by_one = |keys: &[String]| -> Vec<io::Result<()>> {
+        let some = keys.chunks(DELETE_CONCURRENCY);
+        some.flat_map(|c| at_once(c, |k| bucket.delete(k)))
+            .collect()
+    };
+    if single.load(Ordering::Relaxed) {
+        return one_by_one(keys);
+    }
+    let batches: Vec<&[String]> = keys.chunks(DELETE_KEYS).collect();
+    let mut all = Vec::with_capacity(keys.len());
+    for some in batches.chunks(DELETE_REQUESTS) {
+        let results = at_once(some, |batch| bucket.delete_many(batch));
+        for (batch, mut results) in some.iter().zip(results) {
+            let refused =
+                results.iter().all(|r| r.is_err()) && !results[0].as_ref().is_err_and(is_outage);
+            if refused {
+                results = one_by_one(batch);
+                if results.iter().all(|r| r.is_ok()) {
+                    single.store(true, Ordering::Relaxed);
+                }
+            }
+            all.extend(results);
+        }
+    }
+    all
+}
+
+/// [`delete_all`], but stops after a round with a failure and returns it.
+pub(crate) fn delete_or_fail(
+    bucket: &dyn Bucket,
+    keys: &[String],
+    single: &AtomicBool,
+) -> io::Result<()> {
+    (keys.chunks(DELETE_ROUND))
+        .try_for_each(|round| delete_all(bucket, round, single).into_iter().collect())
+}
 
 /// A segment that is worth compacting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,7 +414,8 @@ fn list_objects(bucket: &dyn Bucket, keys: &VolumeKeys) -> io::Result<Vec<String
 /// that is missing in an older table was collected: then no reader needs
 /// that generation any more.
 ///
-/// `report` is called before each delete. Returns how many were deleted.
+/// `report` is called for each key before it is deleted. Returns how many
+/// were deleted.
 pub fn delete_orphans(
     bucket: &Arc<dyn Bucket>,
     log: &ManifestLog,
@@ -370,9 +469,10 @@ pub fn delete_orphans(
     }
     let mut found: Vec<String> = found.into_iter().collect();
     found.sort();
-    for k in &found {
-        report(k);
-        bucket.delete(k)?;
+    let single = AtomicBool::new(false);
+    for round in found.chunks(DELETE_ROUND) {
+        round.iter().for_each(|k| report(k));
+        delete_or_fail(bucket.as_ref(), round, &single)?;
     }
     Ok(found.len() as u64)
 }
@@ -434,7 +534,7 @@ mod tests {
     use super::*;
     use crate::segtable::testing::{at_epoch, merge, table, NoPages};
     use crate::segtable::{Change, Location, Object, ObjectName};
-    use crate::MemObjectStore;
+    use crate::{BucketOp, Fault, FaultBucket, MemObjectStore};
 
     fn keys() -> VolumeKeys {
         VolumeKeys::new("r", "v").unwrap()
@@ -442,6 +542,74 @@ mod tests {
 
     fn name(epoch: u32, gen: u64, n: u32) -> ObjectName {
         ObjectName { epoch, gen, n }
+    }
+
+    /// What a store that refuses a batch does not get a second time, and what
+    /// it gets instead.
+    #[test]
+    fn a_refused_batch_goes_as_single_deletes() {
+        let mem = Arc::new(MemObjectStore::new());
+        let keys: Vec<String> = (0..2500).map(|i| format!("d/{i:05}")).collect();
+        let fill = || {
+            let missing = |k: &&String| mem.get(k).unwrap().is_none();
+            (keys.iter().filter(missing)).for_each(|k| mem.put(k, vec![1]).unwrap());
+        };
+        let failed = |r: Vec<io::Result<()>>| -> Vec<usize> {
+            let r = r.into_iter().enumerate();
+            r.filter_map(|(i, r)| r.err().map(|_| i)).collect()
+        };
+        let run = |faults: &[(BucketOp, &str, Fault)]| {
+            fill();
+            let net = FaultBucket::new(mem.clone());
+            for (op, key, fault) in faults {
+                net.fail_nth(*op, key, 1, *fault);
+            }
+            let single = AtomicBool::new(false);
+            let failed = failed(delete_all(&net, &keys, &single));
+            let calls = [BucketOp::DeleteMany, BucketOp::Delete].map(|op| net.calls(op));
+            let left: Vec<usize> = (0..keys.len())
+                .filter(|&i| mem.get(&keys[i]).unwrap().is_some())
+                .collect();
+            assert_eq!(left, failed);
+            (failed, calls, single.into_inner())
+        };
+        use BucketOp::{Delete, DeleteMany};
+        assert_eq!(run(&[]), (vec![], [3, 0], false));
+        // The second batch is refused.
+        let refuse = (DeleteMany, "d/01500", Fault::Broken);
+        assert_eq!(run(&[refuse]), (vec![], [3, 1000], true));
+        // One of its keys cannot be deleted in any way.
+        let bad = (Delete, "d/01007", Fault::Broken);
+        assert_eq!(run(&[refuse, bad]), (vec![1007], [3, 1000], false));
+        // No answer at all: more requests would not help.
+        let outage = (DeleteMany, "d/01500", Fault::Before);
+        let second = (1000..2000).collect();
+        assert_eq!(run(&[outage]), (second, [3, 0], false));
+
+        // From then on no batch is tried.
+        fill();
+        let net = FaultBucket::new(mem.clone());
+        let single = AtomicBool::new(true);
+        assert!(failed(delete_all(&net, &keys[..40], &single)).is_empty());
+        assert_eq!((net.calls(DeleteMany), net.calls(Delete)), (0, 40));
+        assert!(delete_all(&net, &[], &single).is_empty());
+        assert!(delete_all(&net, &[], &AtomicBool::new(false)).is_empty());
+        assert_eq!((net.calls(DeleteMany), net.calls(Delete)), (0, 40));
+    }
+
+    /// The limits of what one commit takes out of the table.
+    #[test]
+    fn a_commit_drops_a_bounded_part() {
+        let of = |it: &mut dyn Iterator<Item = u64>| to_drop(&it.collect());
+        assert!(of(&mut (5..5)).is_empty());
+        assert!(of(&mut (7..900)).into_iter().eq(7..900));
+        // Pages: the first one has only 54 of these.
+        let page = PAGE_ENTRIES;
+        let want = 10..DROP_PAGES as u64 * page;
+        assert!(of(&mut (10..1 << 20)).into_iter().eq(want));
+        // Runs.
+        let apart = |n: u64| (0..n).map(|i| i * 2);
+        assert!(of(&mut apart(5000)).into_iter().eq(apart(DROP_RUNS as u64)));
     }
 
     /// Everything that a table can name is waited for or live; the rest is

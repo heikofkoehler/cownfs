@@ -94,8 +94,8 @@ fn dead_segments_are_deleted_on_each_store() {
             after + 4 <= before,
             "dead segments were not deleted: {before} -> {after}"
         );
-        let garbage = table(bucket().as_ref(), root, &sink).garbage();
-        assert!(garbage.is_empty(), "{garbage:?}");
+        let now = table(bucket().as_ref(), root, &sink);
+        assert_eq!(now.undeleted(bucket().as_ref()), [""; 0]);
         let (ino, data) = &files[2];
         assert_eq!(&fs.read(*ino, 0, data.len()).unwrap(), data);
         fs.check().unwrap();
@@ -206,7 +206,8 @@ fn garbage_survives_the_owner() {
         assert!(store.get(k).unwrap().is_none(), "{k} not deleted");
     }
     settle(&mut fs, &sink);
-    assert_eq!(table(store.as_ref(), "r", &sink).garbage(), [""; 0]);
+    let now = table(store.as_ref(), "r", &sink);
+    assert_eq!(now.undeleted(store.as_ref()), [""; 0]);
     fs.check().unwrap();
 }
 
@@ -324,7 +325,8 @@ fn snapshots_keep_their_segments() {
     settle(&mut fs, &sink);
     let with_snap = segments(store.as_ref(), "r", "v");
     assert_eq!(fs.snapshot_read(snap, ino, 0, data.len()).unwrap(), data);
-    assert_eq!(table(store.as_ref(), "r", &sink).garbage(), [""; 0]);
+    let now = table(store.as_ref(), "r", &sink);
+    assert_eq!(now.undeleted(store.as_ref()), [""; 0]);
 
     fs.snapshot_delete(snap).unwrap();
     settle(&mut fs, &sink);

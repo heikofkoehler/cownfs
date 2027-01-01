@@ -102,7 +102,8 @@ fn pinned_reader_keeps_its_segments_on_each_store() {
         // As the next housekeeping pass does.
         sink.look_at_pins().unwrap();
         settle(&mut fs, &sink);
-        assert_eq!(table(bucket().as_ref(), root, &sink).dead(), [0; 0]);
+        let now = table(bucket().as_ref(), root, &sink);
+        assert_eq!(now.undeleted(bucket().as_ref()), [""; 0]);
         assert_eq!(rfs.lock().unwrap().lookup(ROOT_INO, b"f").unwrap(), None);
         let a = churnfs_object::gc::audit_segments(&bucket(), &keys, &sink.last_manifest());
         let a = a.unwrap();
@@ -159,5 +160,6 @@ fn an_expired_pin_does_not_hold_gc() {
         .unwrap();
     fs.unlink(ROOT_INO, b"f").unwrap();
     settle(&mut fs, &sink);
-    assert_eq!(table(store.as_ref(), "r", &sink).dead(), [0; 0]);
+    let now = table(store.as_ref(), "r", &sink);
+    assert_eq!(now.undeleted(store.as_ref()), [""; 0]);
 }

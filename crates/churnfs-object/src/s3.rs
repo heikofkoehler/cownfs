@@ -14,10 +14,11 @@
 //! sequential. Fault injection and the operation recorder mirror
 //! [`FileDevice`] / [`MemObjectDevice`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,9 @@ use churnfs_core::{Block, BLOCK_SIZE};
 use futures::future::join_all;
 use futures::{stream, StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
+};
 use object_store::path::Path as ObjPath;
 use object_store::{
     ClientOptions, GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, PutResult,
@@ -384,6 +388,138 @@ fn is_missing(e: &object_store::Error) -> bool {
         || e.to_string().ends_with("(code: NoSuchKey)")
 }
 
+/// Whether the store refused a batch delete as such, and not for now or for
+/// the credentials. It may still take the keys one at a time. The client
+/// passes the status on as text only.
+fn is_refused(e: &object_store::Error) -> bool {
+    let e = e.to_string();
+    let status = e.split("non-2xx status code: ").nth(1);
+    let status = status.and_then(|s| s.get(..3)?.parse::<u16>().ok());
+    let passes = [
+        "ExpiredToken",
+        "InvalidToken",
+        "RequestTimeout",
+        "NoSuchBucket",
+    ]
+    .iter()
+    .any(|code| e.contains(&format!("<Code>{code}</Code>")));
+    !passes && matches!(status, Some(400 | 404..=407 | 409..=428 | 430..=499 | 501))
+}
+
+/// The code that [`CheckedClient`] gives a key without an answer.
+const NO_ANSWER: &str = "NoAnswer";
+
+/// Makes HTTP clients that check the replies to batch deletes: the client of
+/// `object_store` reports a key as deleted unless the reply names it as
+/// failed. A key that the reply does not name at all gets an error here.
+#[derive(Debug)]
+struct CheckDeletes;
+
+impl HttpConnector for CheckDeletes {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        let client = ReqwestConnector::default().connect(options)?;
+        Ok(HttpClient::new(CheckedClient(client)))
+    }
+}
+
+/// See [`CheckDeletes`].
+#[derive(Debug)]
+struct CheckedClient(HttpClient);
+
+impl CheckedClient {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let batch = req.method().as_str() == "POST" && req.uri().query() == Some("delete");
+        let asked = req.body().as_bytes().filter(|_| batch).cloned();
+        let reply = self.0.execute(req).await?;
+        let asked = match &asked {
+            Some(asked) if reply.status().as_u16() == 200 => asked,
+            _ => return Ok(reply),
+        };
+        let (head, body) = reply.into_parts();
+        let body = body.bytes().await?;
+        let more = match (std::str::from_utf8(asked), std::str::from_utf8(&body)) {
+            (Ok(asked), Ok(body)) => name_every_key(asked, body),
+            // The client refuses it.
+            _ => None,
+        };
+        let body = more.map_or(body.into(), |more| more.into());
+        Ok(HttpResponse::from_parts(head, body))
+    }
+}
+
+impl HttpService for CheckedClient {
+    // What `async_trait` makes of an `async fn`.
+    fn call<'a, 'b>(
+        &'a self,
+        req: HttpRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send + 'b>>
+    where
+        'a: 'b,
+        Self: 'b,
+    {
+        Box::pin(self.send(req))
+    }
+}
+
+/// `reply` to the batch delete `asked` with an error for each key that it
+/// does not name. None: it names all, or it is not such a reply.
+fn name_every_key(asked: &str, reply: &str) -> Option<String> {
+    const END: &str = "</DeleteResult>";
+    let named: HashSet<String> = xml_keys(reply).map(unescape).collect();
+    let missing = xml_keys(asked).filter(|key| !named.contains(&unescape(key)));
+    let errors: String = missing
+        .map(|key| {
+            format!(
+                "<Error><Key>{key}</Key><Code>{NO_ANSWER}</Code>\
+                 <Message>the reply does not name this key</Message></Error>"
+            )
+        })
+        .collect();
+    if errors.is_empty() {
+        return None;
+    }
+    if let Some(at) = reply.rfind(END) {
+        return Some([&reply[..at], &errors, &reply[at..]].concat());
+    }
+    let empty = reply.trim_end().strip_suffix("/>")?;
+    (empty.contains("<DeleteResult")).then(|| [empty, ">", &errors, END].concat())
+}
+
+/// The content of all `<Key>` elements, as it is written there.
+fn xml_keys(xml: &str) -> impl Iterator<Item = &str> {
+    let keys = xml.split("<Key>").skip(1);
+    keys.filter_map(|k| Some(k.split_once("</Key>")?.0))
+}
+
+/// Stores write the same key in different ways, such as `&apos;` and `&#39;`.
+fn unescape(text: &str) -> String {
+    let mut parts = text.split('&');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let (name, rest) = part.split_once(';').unwrap_or((part, ""));
+        let number = |n: &str| match n.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => n.parse().ok(),
+        };
+        let c = match name {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => (name.strip_prefix('#').and_then(number)).and_then(char::from_u32),
+        };
+        match c {
+            Some(c) => {
+                out.push(c);
+                out.push_str(rest);
+            }
+            None => out.extend(["&", part]),
+        }
+    }
+    out
+}
+
 fn etag(tag: Option<String>, key: &str) -> io::Result<ETag> {
     tag.map(ETag::new)
         .ok_or_else(|| io::Error::other(format!("{key}: the store sent no ETag")))
@@ -425,9 +561,11 @@ impl S3Bucket {
     }
 
     /// Connect with the settings of `builder` (credentials, retries).
-    /// Conditional writes are enabled whatever it says.
+    /// Conditional writes are enabled whatever it says, and it uses an HTTP
+    /// client that checks the replies to batch deletes.
     pub fn from_builder(builder: AmazonS3Builder) -> io::Result<Self> {
         let store = builder
+            .with_http_connector(CheckDeletes)
             // Create => `If-None-Match: *`, Update => `If-Match: <etag>`.
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .build()
@@ -457,7 +595,8 @@ impl S3Bucket {
 
     /// Wrap an already-built S3 client. It must support `PutMode::Create`
     /// and `PutMode::Update`. Not for the other stores of `object_store`:
-    /// their "already exists" would be taken for a 409.
+    /// their "already exists" would be taken for a 409. A key that the reply
+    /// to a batch delete does not name counts as deleted here.
     pub fn from_store(store: Arc<dyn ObjectStore>) -> Self {
         Self {
             store,
@@ -761,9 +900,10 @@ impl crate::Bucket for S3Bucket {
         }
     }
 
-    /// One DeleteObjects request per 1,000 keys, one after the other. The
-    /// client reports a key as deleted unless the reply names it as failed,
-    /// so this relies on the store to name every failure, as S3 does.
+    /// One DeleteObjects request per 1,000 keys, one after the other. Only a
+    /// key that the reply names as deleted is `Ok`, see [`CheckDeletes`]. If
+    /// the store does not take such requests at all, or its reply says
+    /// nothing about a key, the error is not an outage.
     fn delete_many(&self, keys: &[String]) -> Vec<io::Result<()>> {
         let mut results = Vec::with_capacity(keys.len());
         for batch in keys.chunks(DELETE_BATCH) {
@@ -789,6 +929,7 @@ impl crate::Bucket for S3Bucket {
                 Ok(Ok(answers)) if answers.len() == batch.len() => Ok(answers),
                 // The request as a whole failed, which is one single error.
                 Ok(Ok(answers)) => Err(match answers.into_iter().find_map(Result::err) {
+                    Some(e) if is_refused(&e) => io::Error::other(e),
                     Some(e) => self.error(e),
                     None => io::Error::other("batch delete: answers are missing"),
                 }),
@@ -804,11 +945,16 @@ impl crate::Bucket for S3Bucket {
                     continue;
                 }
             };
+            let silent = format!("(code: {NO_ANSWER})");
+            let error = |e: object_store::Error| match e.to_string().ends_with(&silent) {
+                true => io::Error::other(e),
+                false => self.error(e),
+            };
             // By key: for a key given twice only one answer has the error.
             let failed: HashMap<&String, io::Error> = batch
                 .iter()
                 .zip(answers)
-                .filter_map(|(key, r)| Some((key, self.error(r.err().filter(|e| !is_missing(e))?))))
+                .filter_map(|(key, r)| Some((key, error(r.err().filter(|e| !is_missing(e))?))))
                 .collect();
             results.extend(batch.iter().map(|key| match failed.get(key) {
                 Some(why) => Err(copy_error(why)),
@@ -1092,6 +1238,77 @@ mod tests {
         <Error><Key>k2</Key><Code>NoSuchKey</Code><Message>gone</Message></Error>\
         </DeleteResult>";
 
+    /// The reply of a store that deleted every key it was asked for.
+    fn all_deleted(r: &Request) -> String {
+        let deleted = xml_keys(&r.body).map(|k| format!("<Deleted><Key>{k}</Key></Deleted>"));
+        format!(
+            "<DeleteResult>{}</DeleteResult>",
+            deleted.collect::<String>()
+        )
+    }
+
+    /// Silence about a key is no proof that it is gone.
+    #[test]
+    fn a_key_without_an_answer_is_not_deleted() {
+        let partly = "<?xml version=\"1.0\"?>\n<DeleteResult xmlns=\"x\">\n\
+            <Deleted><VersionId>7</VersionId><Key>k0</Key></Deleted>\
+            <Deleted><Key>k2</Key></Deleted></DeleteResult>\n";
+        for (reply, want) in [
+            (partly, [true, false, true]),
+            ("<DeleteResult></DeleteResult>", [false; 3]),
+            ("<DeleteResult/>", [false; 3]),
+            (
+                "<?xml version=\"1.0\"?><DeleteResult xmlns=\"x\" />\n",
+                [false; 3],
+            ),
+        ] {
+            let (url, _) = stub(move |_, _| ("200 OK".into(), reply.into()));
+            let r = connect(&url).delete_many(&keys(3));
+            let ok: Vec<bool> = r.iter().map(|r| r.is_ok()).collect();
+            assert_eq!(ok, want, "{reply}: {r:?}");
+            for e in r.into_iter().filter_map(Result::err) {
+                assert!(e.to_string().contains("k") && !is_outage(&e), "{e}");
+            }
+        }
+        // The store writes the key in another way.
+        let same = "<DeleteResult><Deleted><Key>a&#39;&#x26;b</Key></Deleted></DeleteResult>";
+        let (url, _) = stub(move |_, _| ("200 OK".into(), same.into()));
+        connect(&url)
+            .delete_many(&["a'&b".into()])
+            .remove(0)
+            .unwrap();
+        assert_eq!(unescape("&apos;&amp;&lt;&gt;&quot;&x;y&"), "'&<>\"&x;y&");
+    }
+
+    /// A store that does not take the request may still delete one at a time.
+    #[test]
+    fn a_refused_batch_is_no_outage() {
+        for (status, body, refused) in [
+            ("400 Bad Request", "", true),
+            ("405 Method Not Allowed", "", true),
+            ("501 Not Implemented", "", true),
+            (
+                "400 Bad Request",
+                "<Error><Code>ExpiredToken</Code></Error>",
+                false,
+            ),
+            ("403 Forbidden", "", false),
+            (
+                "404 Not Found",
+                "<Error><Code>NoSuchBucket</Code></Error>",
+                false,
+            ),
+            ("429 Too Many Requests", "", false),
+            ("503 Slow Down", "", false),
+        ] {
+            let (url, _) = stub(move |_, _| (status.into(), body.into()));
+            for r in connect_impatient(&url).delete_many(&keys(2)) {
+                let e = r.unwrap_err();
+                assert_eq!(!is_outage(&e), refused, "{status} {body}: {e}");
+            }
+        }
+    }
+
     #[test]
     fn delete_many_answers_per_key() {
         let (url, seen) = scripted(&[("200 OK", DELETE_REPLY)]);
@@ -1128,12 +1345,9 @@ mod tests {
     #[test]
     fn delete_many_sends_a_thousand_keys_at_a_time() {
         // The second request fails; the others are not affected.
-        let (url, seen) = stub(|n, _| match n {
+        let (url, seen) = stub(|n, r| match n {
             1 => ("400 Bad Request".into(), String::new()),
-            _ => (
-                "200 OK".into(),
-                "<DeleteResult><Deleted><Key>k</Key></Deleted></DeleteResult>".into(),
-            ),
+            _ => ("200 OK".into(), all_deleted(r)),
         });
         let b = connect(&url);
         assert!(b.delete_many(&[]).is_empty());
@@ -1160,12 +1374,9 @@ mod tests {
         for key in ["other", ""] {
             let body =
                 format!("<DeleteResult><Error><Key>{key}</Key>{FAILED}</Error></DeleteResult>");
-            let (url, _) = stub(move |n, _| match n {
+            let (url, _) = stub(move |n, r| match n {
                 0 => ("200 OK".into(), body.clone()),
-                _ => (
-                    "200 OK".into(),
-                    "<DeleteResult><Deleted><Key>k0</Key></Deleted></DeleteResult>".into(),
-                ),
+                _ => ("200 OK".into(), all_deleted(r)),
             });
             let b = connect(&url);
             let r = b.delete_many(&keys(3));

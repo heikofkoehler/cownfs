@@ -351,18 +351,24 @@ number (2), a length (4) and its content.
 | 1 | core | generation, epoch, uuid, next inode, snapshot and block number, blocks per segment, latest time stamp, change counter, size of the volume, blocks in use | does not open |
 | 2 | owner | node, volume name, session of the process | does not open |
 | 3 | roots | the four trees: block, generation, entries, nodes | does not open |
-| 7 | freed blocks | two lists: freed by this commit, and by the one before | read-only |
 | 9 | quota | usage per user | read-only |
 | 10 | successor | the next owner in a planned move | read-only |
 | 14 | housekeeping | earlier epochs that may have left uploads behind | read-only |
 | 15 | more roots | trees beyond the first four: version of the section (2) = 1, count (4), then for each, ascending by number, the number of the tree (2) and its root as in section 3: block (8), generation (4), entries (8), nodes (8) | read-only |
 | 16 | segment table | its root pages, and the changes that are in no page yet | does not open |
+| 17 | freed blocks | version of the section (2) = 1, then two lists of ranges: freed by this commit, and by earlier ones. Each list: the number of ranges, then for each the gap to the end of the range before (of the first, its start) and its length | read-only |
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
 Sections 9, 10 and 15 are left out while they are empty. Numbers 4, 5, 6, 8 and 11
-to 13 were lists per segment of earlier builds and are not used again. A manifest
-with one of them, or without section 16, is refused: there is no conversion.
+to 13 were lists per segment of earlier builds, and 7 had the freed blocks one by
+one. They are not used again. A manifest with one of them, or without section 16, is
+refused: there is no conversion.
+
+The numbers in section 17 have 7 bits per byte, the lowest first, and the highest bit
+of a byte says that more follow. The ranges of a list are ascending and neither
+overlap nor touch, a number has its shortest form, and no block is in both lists:
+anything else is refused as damage.
 
 Trees 1 to 4 are the inodes, directories, extents and snapshots, and always in
 section 3. Number 5 is reserved for the blocks that only snapshots use
@@ -443,7 +449,7 @@ other slot as it was.
 | 2 | the closed segments, up to 16 at a time | one create per segment |
 | 3 | new pages of the segment table, if changes are moved to pages | one create per page, mostly none |
 | 4 | `manifest/<gen + 1>`, only if it does not exist: **now the commit is durable** | one create |
-| 5 | later, in the background: delete what the segment table has as dead or retired, once it is old enough | one delete per object |
+| 5 | later, in the background: delete what the segment table has as dead or retired, once it is old enough | one delete for up to 1,000 objects |
 
 If step 4 finds the manifest already there, another node has taken the volume
 over, and this one stops serving it. A crash between 2 and 4 leaves segments and
@@ -453,10 +459,10 @@ Example, in a new volume (sizes measured with the store used in the tests):
 
 | Action | Segment object | Manifest object |
 |---|---|---|
-| `churnfs-mkfs` | 4 blocks (the four trees), 16,416 bytes | generation 1, 348 bytes |
-| a server opens the volume | none | generation 2 with its name, 390 bytes |
-| create a file, write one byte, commit | 4 blocks (data, inode, directory, extent), 16,416 bytes | generation 3, 441 bytes |
-| write that byte again, commit | 3 blocks (data, inode, extent), 12,320 bytes | generation 4, 470 bytes |
+| `churnfs-mkfs` | 4 blocks (the four trees), 16,416 bytes | generation 1, 344 bytes |
+| a server opens the volume | none | generation 2 with its name, 386 bytes |
+| create a file, write one byte, commit | 4 blocks (data, inode, directory, extent), 16,416 bytes | generation 3, 415 bytes |
+| write that byte again, commit | 3 blocks (data, inode, extent), 12,320 bytes | generation 4, 425 bytes |
 
 In a larger volume the trees are deeper: a changed entry then costs one block for
 each level of its tree.
@@ -502,7 +508,6 @@ stored. These steps change what this document describes:
 
 | Item | What changes |
 |---|---|
-| [3.18](plan-items.md#318-paged-segment-table-3-of-3-dead-segments-freed-blocks-and-batch-deletes-m) | Freed blocks as ranges in the manifest |
 | [V2.1](plan-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
 | [5.1](plan-items.md#51-snapshots-1-of-3-decide-by-block-number-whether-a-block-is-pinned-f-m), [5.2](plan-items.md#52-snapshots-2-of-3-dead-lists-and-deletion-f-m) | A snapshot records the next free block number, and what it alone keeps is stored in lists |
 | [5.4](plan-items.md#54-packed-segments-1-of-2-read-path-and-small-commits-m) | Short segments of one commit go into one object (`pack/…`) |

@@ -116,7 +116,7 @@ fn sparse_segments_are_compacted_on_each_store() {
         // The old objects go after the window; the copies stay.
         settle(&mut fs, &sink);
         let now = table(bucket().as_ref(), root, &sink);
-        assert!(now.garbage().is_empty(), "{:?}", now.garbage());
+        assert_eq!(now.undeleted(bucket().as_ref()), [""; 0]);
         assert_eq!(now.copies().len(), n);
         assert_clean(bucket(), root, "v", &sink);
         drop(fs);
@@ -265,7 +265,8 @@ fn pinned_replica_reads_across_a_compaction() {
     // As the next housekeeping pass does.
     sink.look_at_pins().unwrap();
     settle(&mut fs, &sink);
-    assert_eq!(table(store.as_ref(), "r", &sink).garbage(), [""; 0]);
+    let now = table(store.as_ref(), "r", &sink);
+    assert_eq!(now.undeleted(store.as_ref()), [""; 0]);
     assert_eq!(
         &rfs.lock().unwrap().read(*ino, 0, data.len()).unwrap(),
         data

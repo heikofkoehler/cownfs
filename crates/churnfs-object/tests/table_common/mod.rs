@@ -93,6 +93,13 @@ impl Table {
         places.chain(retired).collect()
     }
 
+    /// Those of them that are in the bucket. The others are deleted, and
+    /// their records wait for a commit.
+    pub fn undeleted(&self, bucket: &dyn Bucket) -> Vec<String> {
+        let there = |k: &String| bucket.get(k).unwrap().is_some();
+        self.garbage().into_iter().filter(there).collect()
+    }
+
     /// Keys of the retired segments and copies, without the pages.
     pub fn old_places(&self) -> Vec<String> {
         let retired = self.retired.values().map(|r| r.what);

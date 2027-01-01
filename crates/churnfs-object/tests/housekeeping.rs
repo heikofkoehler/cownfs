@@ -187,6 +187,22 @@ impl Bucket for Watch {
             b.delete(key)
         })
     }
+    fn delete_many(&self, keys: &[String]) -> Vec<io::Result<()>> {
+        self.call(BucketOp::DeleteMany, &keys.join("\n"), |b| {
+            let wrong = |k: &&String| self.needed(k);
+            let wrong: Vec<String> = keys.iter().filter(wrong).cloned().collect();
+            let good = |k: &&String| !wrong.contains(k);
+            let good: Vec<String> = keys.iter().filter(good).cloned().collect();
+            let mut done = b.delete_many(&good).into_iter();
+            let results = keys.iter().map(|k| match wrong.contains(k) {
+                true => Err(io::Error::other(format!("{k} is needed"))),
+                false => done.next().unwrap(),
+            });
+            let results = results.collect();
+            self.state.lock().unwrap().wrong.extend(wrong);
+            results
+        })
+    }
     fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
         self.call(BucketOp::Put, key, |b| b.put(key, data))
     }
@@ -596,7 +612,7 @@ fn a_failed_search_is_repeated() {
     sink.wait_gc();
     for (op, part) in [
         (BucketOp::List, "/seg/"),
-        (BucketOp::Delete, "/seg/"),
+        (BucketOp::DeleteMany, "/seg/"),
         (BucketOp::List, "/page/"),
         (BucketOp::List, "/copy/"),
     ] {
@@ -869,7 +885,7 @@ fn a_late_delete_hits_no_new_copy() {
     drop_manifest(&net);
     assert!(fs.commit().is_err());
     assert!(sink.compact().unwrap() > 0);
-    watch.close(BucketOp::Delete, "/copy/", false);
+    watch.close(BucketOp::DeleteMany, "/copy/", false);
     fs.commit().unwrap();
     let mut generations = 0;
     let now = |sink: &ObjectVolume| table(watch.inner.as_ref(), "r", sink);
@@ -976,7 +992,8 @@ fn own_abandoned_copies_are_deleted() {
         for k in &useless {
             assert_eq!(watch.get(k).unwrap(), None, "{k}");
         }
-        assert_eq!(table(watch.as_ref(), "r", &sink).garbage(), [""; 0]);
+        let now = table(watch.as_ref(), "r", &sink);
+        assert_eq!(now.undeleted(watch.as_ref()), [""; 0]);
         let gen = sink.last_manifest().generation;
         fs.commit().unwrap();
         assert_eq!(sink.last_manifest().generation, gen, "no idle commits");
@@ -1027,7 +1044,7 @@ fn failed_deletes_are_repeated_while_idle() {
     sink.wait_gc();
     // Every delete of the commits below fails once.
     for n in 1..=400 {
-        net.fail_nth(BucketOp::Delete, "", n, Fault::Before);
+        net.fail_nth(BucketOp::DeleteMany, "", n, Fault::Before);
     }
     fs.unlink(ROOT_INO, b"f").unwrap();
     settle(&mut fs, &sink);
@@ -1051,7 +1068,8 @@ fn failed_deletes_are_repeated_while_idle() {
 /// the earlier epoch is live data.
 #[test]
 fn a_stale_takeover_deletes_nothing() {
-    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let mem = Arc::new(MemObjectStore::new());
+    let store: Arc<dyn Bucket> = mem.clone();
     let (mut fs, sink, keep) = sparse_volume(store.clone(), "r");
     let head = sink.last_manifest().generation;
     let watch = Watch::new(store.clone(), "r");
@@ -1076,9 +1094,12 @@ fn a_stale_takeover_deletes_nothing() {
     let (_fs2, sink2) = taker.join().unwrap().unwrap();
     assert_eq!(sink2.last_manifest().generation, head + 1);
     sink2.set_gc_policy(manual());
+    let before = mem.object_keys();
     assert_eq!(sink2.sweep_orphans().unwrap(), 0);
+    assert_eq!(watch.count(BucketOp::DeleteMany, ""), 0);
+    // It may ask for what the first owner has deleted already.
     sink2.collect();
-    assert_eq!(watch.count(BucketOp::Delete, ""), 0);
+    assert_eq!(mem.object_keys(), before);
     let want: Vec<u8> = (0..10).flat_map(|i| data(1, i)).collect();
     drop((fs, sink));
     let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
@@ -1362,8 +1383,9 @@ fn nothing_needed_is_ever_deleted() {
                         (BucketOp::PutCreate, "/copy/"),
                         (BucketOp::PutCreate, "/page/"),
                         (BucketOp::Delete, ""),
+                        (BucketOp::DeleteMany, ""),
                         (BucketOp::List, ""),
-                    ][rng.below(6) as usize];
+                    ][rng.below(7) as usize];
                     let fault = [Fault::Before, Fault::After][rng.below(2) as usize];
                     net.fail_nth(op, part, 1 + rng.below(3) as usize, fault);
                     if part == "/manifest/" {
