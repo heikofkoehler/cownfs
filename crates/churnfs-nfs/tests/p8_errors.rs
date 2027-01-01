@@ -9,7 +9,10 @@ mod common;
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::nfs4::*;
-use common::{attr_u32, establish_client, spawn_server, NfsClient, Ops, Reply};
+use common::{
+    attr_u32, attr_u64, av_u32, av_u64, create_file, establish_client, spawn_server, NfsClient,
+    Ops, Reply,
+};
 
 #[test]
 fn getfh_without_cfh_is_nofilehandle() {
@@ -513,4 +516,146 @@ fn write_to_symlink_is_inval_and_target_intact() {
     assert_eq!(overall, NFS4ERR_INVAL);
     assert!(matches!(res[1], Reply::Err(NFS4ERR_INVAL)));
     // The server still serves after the rejected WRITEs.
+}
+
+/// RENAME removes nothing that RFC 7530 (16.26) tells the server to keep.
+#[test]
+fn rename_keeps_what_it_may_not_replace() {
+    let srv = spawn_server(4096);
+    let uuid = srv.uuid;
+    let mut c = NfsClient::connect(&srv.addr);
+    let id = establish_client(&mut c, b"p8-types");
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ROOT_INO);
+    ops.create_dir(b"a", 0o755);
+    ops.putfh(&uuid, ROOT_INO);
+    ops.create_dir(b"b", 0o755);
+    c.check_ok(b"mkdir", ops);
+    let a = c.lookup_fh(&uuid, ROOT_INO, b"a").unwrap().inode;
+    let b = c.lookup_fh(&uuid, ROOT_INO, b"b").unwrap().inode;
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, a);
+    ops.create_dir(b"d", 0o755);
+    c.check_ok(b"mkdir", ops);
+    let d = c.lookup_fh(&uuid, a, b"d").unwrap().inode;
+    let f = create_file(&mut c, &uuid, id, b, b"f", 0o644);
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, f);
+    ops.write(0, FILE_SYNC4, b"keep me");
+    ops.savefh();
+    ops.putfh(&uuid, a);
+    ops.link(b"f2");
+    c.check_ok(b"write and link", ops);
+
+    let change = |c: &mut NfsClient, ino| {
+        let attrs = c.getattr(&uuid, ino, &[FATTR4_CHANGE]).unwrap();
+        attr_u64(&attrs, FATTR4_CHANGE)
+    };
+    let before = [a, b, d, f].map(|ino| change(&mut c, ino));
+    for (from, old, to, new, want) in [
+        (a, &b"d"[..], b, &b"f"[..], NFS4ERR_EXIST),
+        (b, b"f", a, b"d", NFS4ERR_EXIST),
+        // Two names of one file, in two directories.
+        (b, b"f", a, b"f2", NFS4_OK),
+    ] {
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, from);
+        ops.savefh();
+        ops.putfh(&uuid, to);
+        ops.rename(old, new);
+        assert_eq!(c.call(b"rename", ops).0, want);
+        for (dir, name, ino) in [(a, &b"d"[..], d), (b, b"f", f), (a, b"f2", f)] {
+            assert_eq!(c.lookup_fh(&uuid, dir, name).unwrap().inode, ino);
+        }
+        // Through the handle from before.
+        assert_eq!(c.read_all(&uuid, f, 7), b"keep me");
+        assert_eq!([a, b, d, f].map(|ino| change(&mut c, ino)), before);
+    }
+    let links = c.getattr(&uuid, f, &[FATTR4_NUMLINKS]).unwrap();
+    assert_eq!(attr_u32(&links, FATTR4_NUMLINKS), 2);
+    // The directory still takes a file.
+    create_file(&mut c, &uuid, id, d, b"in", 0o644);
+}
+
+/// OPEN with UNCHECKED4 on a file that exists: of the attributes only a size
+/// of zero counts (RFC 7530, 16.16.5).
+#[test]
+fn open_unchecked_sets_no_size_but_zero() {
+    let srv = spawn_server(4096);
+    let uuid = srv.uuid;
+    let mut c = NfsClient::connect(&srv.addr);
+    let id = establish_client(&mut c, b"p8-size");
+    let f = create_file(&mut c, &uuid, id, ROOT_INO, b"f", 0o644);
+    let data = vec![7; 10_000];
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, f);
+    ops.write(0, FILE_SYNC4, &data);
+    c.check_ok(b"write", ops);
+
+    for size in [1, 9_999, 20_000, u64::MAX, 0] {
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, ROOT_INO);
+        let attrs = [(FATTR4_SIZE, av_u64(size)), (FATTR4_MODE, av_u32(0o600))];
+        ops.open(id, b"o", 3, OPEN4_CREATE, UNCHECKED4, &attrs, 0, b"f");
+        c.check_ok(b"open", ops);
+        let attrs = c.getattr(&uuid, f, &[FATTR4_SIZE, FATTR4_MODE]).unwrap();
+        let want = if size == 0 { 0 } else { 10_000 };
+        assert_eq!(attr_u64(&attrs, FATTR4_SIZE), want, "size {size}");
+        assert_eq!(attr_u32(&attrs, FATTR4_MODE), 0o644);
+        assert_eq!(c.read_all(&uuid, f, 20_000), data[..want as usize]);
+    }
+
+    // A new file gets the size it is given.
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ROOT_INO);
+    let attrs = [(FATTR4_SIZE, av_u64(5_000))];
+    ops.open(id, b"o", 3, OPEN4_CREATE, UNCHECKED4, &attrs, 0, b"new");
+    c.check_ok(b"open new", ops);
+    let new = c.lookup_fh(&uuid, ROOT_INO, b"new").unwrap().inode;
+    assert_eq!(c.read_all(&uuid, new, 9_000), [0; 5_000]);
+
+    // What cannot be emptied stays an error.
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, ROOT_INO);
+    ops.create_dir(b"d", 0o755);
+    c.check_ok(b"mkdir", ops);
+    for (name, access, want) in [(&b"d"[..], 3, NFS4ERR_ISDIR), (b"new", 1, NFS4ERR_INVAL)] {
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, ROOT_INO);
+        let attrs = [(FATTR4_SIZE, av_u64(0))];
+        ops.open(id, b"o2", access, OPEN4_CREATE, UNCHECKED4, &attrs, 0, name);
+        assert_eq!(c.call(b"open", ops).0, want);
+    }
+    assert_eq!(c.read_all(&uuid, new, 9_000), [0; 5_000]);
+}
+
+/// An OPEN that the share modes of another client refuse does not empty the
+/// file first.
+#[test]
+fn a_denied_open_does_not_cut_the_file() {
+    let srv = spawn_server(4096);
+    let uuid = srv.uuid;
+    let mut c = NfsClient::connect(&srv.addr);
+    let holder = establish_client(&mut c, b"p8-holder");
+    let other = establish_client(&mut c, b"p8-other");
+    let f = create_file(&mut c, &uuid, holder, ROOT_INO, b"f", 0o644);
+    let mut ops = Ops::new();
+    ops.putfh(&uuid, f);
+    ops.write(0, FILE_SYNC4, b"keep me");
+    // Read and write, and nobody else may write.
+    ops.putfh(&uuid, ROOT_INO);
+    ops.open_nocreate(holder, b"deny", 3 | 2 << 4, b"f");
+    c.check_ok(b"write and deny", ops);
+
+    let mut truncate = |id| {
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, ROOT_INO);
+        let attrs = [(FATTR4_SIZE, av_u64(0))];
+        ops.open(id, b"o", 2, OPEN4_CREATE, UNCHECKED4, &attrs, 0, b"f");
+        let status = c.call(b"open", ops).0;
+        (status, c.read_all(&uuid, f, 100))
+    };
+    assert_eq!(truncate(other), (NFS4ERR_DENIED, b"keep me".to_vec()));
+    // Its own opens are no conflict.
+    assert_eq!(truncate(holder), (NFS4_OK, vec![]));
 }

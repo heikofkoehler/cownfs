@@ -368,8 +368,11 @@ Known and open, but in no item and no wave. Most of it was left over by
   Both concern image files only. The documents warn; the code is not repaired.
 - The faults that pynfs and pjdfstest found and no item covers: the lines with `open`
   in `pynfs-expected.txt` and `pjdfstest-expected.txt`
-  ([e2e/README.md](../e2e/README.md#conformance-runs)). Those that can lose data are
-  item 4.18.
+  ([e2e/README.md](../e2e/README.md#conformance-runs)).
+- REMOVE of a file, or RENAME over it, deletes its data at once, although another
+  client has it open: what that client reads or writes next fails (NOENT, and CLOSE is
+  STALE, pynfs RNM21). A client hides this from its own programs by renaming the file
+  first. A repair needs the orphan list of 5.11 and the open files of 4.4.
 
 **Image files**
 

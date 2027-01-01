@@ -352,6 +352,8 @@ nfs/state.rs split into state/{clients,opens,log}.rs. Uses the FileKey from 4.12
 
 From wave 5: replaying an `OpenDowngrade` record does not raise the sequence number of the open's state ID, as the server does. A CLOSE that follows in the log then finds nothing, and the open stays. Affects `--state-wal` and a standby. Test: open, downgrade, close, replay; nothing is left.
 
+From 4.18: share modes of two owners of one client are not compared. Client A opens f with DENY_WRITE; an OPEN of f by another owner of A with UNCHECKED4 and size 0 succeeds and empties it.
+
 ### 4.5 Open state (2 of 2): order of checks and sequence step (M)
 
 A refused OPEN must not have changed the file.
@@ -359,6 +361,8 @@ A refused OPEN must not have changed the file.
 server/{ops_open,exec}.rs. Checks before truncate or create. The sequence step sits where the result is produced, also for errors raised by the namespace layer or a closed gate.
 
 From wave 5: an OPEN can also be refused late because its client expired meanwhile. By then it may have created or truncated the file.
+
+From 4.18: an OPEN that the share modes of another client refuse no longer empties the file, but the check (`check_share`) and the entry in the open state are two steps. Another OPEN with DENY_WRITE can come in between: then the file is empty and the answer is DENIED.
 
 ### 4.6 Lock state (1 of 2): range table (M)
 
@@ -699,6 +703,8 @@ nfs/cluster.rs. The target must be live and below its volume limit; checked agai
 A client that lost its lock can still overwrite the new holder's data.
 
 nfs/state/*, server/{ops_read,ops_write}.rs. PS-14. Keep a bounded record of removed clients to tell EXPIRED from BAD_STATEID. Ships in count-only mode first and is switched on in 6.7.
+
+From 4.18, both reproduced: SETATTR with size 0 and a made-up state ID empties the file, and WRITE and SETATTR of the size ignore the DENY_WRITE of another client.
 
 ### 6.5 Address per node that a survivor takes over (M)
 

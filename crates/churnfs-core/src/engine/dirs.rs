@@ -343,12 +343,23 @@ impl Fs {
                 cur = self.getattr(cur)?.parent;
             }
         }
+        let existing = self.dirs.get(&dkey)?;
+        if let Some(e) = &existing {
+            // Two names of one file: RFC 7530 (16.26) wants both to stay.
+            if e.ino == ent.ino {
+                return Ok(());
+            }
+            // A directory and something else never replace each other.
+            if (e.typ == FTYPE_DIR) != (ent.typ == FTYPE_DIR) {
+                return Err(FsError::AlreadyExists);
+            }
+        }
         // Look at every inode that changes before the first change.
         let mut from = self.getattr_mut(sp)?;
         let mut to = self.getattr_mut(dp)?;
         let mut moved = self.getattr_mut(ent.ino)?;
         let mut victim = None;
-        if let Some(existing) = self.dirs.get(&dkey)? {
+        if let Some(existing) = existing {
             victim = Some((existing.ino, self.getattr_mut(existing.ino)?));
             if existing.typ == FTYPE_DIR {
                 let (lo, hi) = DirKey::range_for(existing.ino);
@@ -393,8 +404,6 @@ impl Fs {
             },
         )?;
         // The moved inode's parent always changes (single-parent model).
-        // Loaded again: the replaced name may have been a link to it.
-        let mut moved = self.getattr(ent.ino)?;
         moved.parent = dp;
         self.inodes.replace(&ent.ino, moved)?;
         if ent.typ == FTYPE_DIR {
@@ -546,6 +555,104 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// A rename that RFC 7530 refuses, or that has nothing to do, changes
+    /// nothing at all, before and after a commit, and on a full disk.
+    #[test]
+    fn a_rename_keeps_what_it_may_not_replace() {
+        for volume in [false, true] {
+            for committed in [false, true] {
+                let mut fs = in_memory(volume, 2000);
+                let a = fs.mkdir(ROOT_INO, b"a", 0o755, 0, 0).unwrap();
+                let b = fs.mkdir(ROOT_INO, b"b", 0o755, 0, 0).unwrap();
+                let mut n = names(&mut fs, a, b);
+                for dir in [a, b] {
+                    n.inos
+                        .push(fs.symlink(dir, b"sym", b"target", 0, 0).unwrap());
+                }
+                fs.link(n.inos[3], a, b"two again").unwrap();
+                if committed {
+                    fs.commit().unwrap();
+                }
+                let free = fs.free_block_count();
+                let usage = fs.quota_usage(1000);
+                let before: Vec<_> = n.inos.iter().map(|&i| seen(&fs, i)).collect();
+                let refused = [
+                    // A directory over a file and over a symlink.
+                    (a, "d", b, "over"),
+                    (a, "empty", a, "f"),
+                    (a, "d", b, "sym"),
+                    // A file and a symlink over a directory, empty or not.
+                    (a, "f", b, "empty"),
+                    (a, "f", a, "empty"),
+                    (b, "over", a, "d"),
+                    (a, "sym", b, "empty"),
+                ];
+                let nothing = [(a, "two", b, "two"), (a, "two", a, "two again")];
+                for full in [false, true] {
+                    let taken = if full { fill(&fs, 0) } else { Vec::new() };
+                    for (sp, sn, dp, dn) in refused {
+                        let r = fs.rename(sp, sn.as_bytes(), dp, dn.as_bytes());
+                        let eexist = matches!(r, Err(FsError::AlreadyExists));
+                        assert!(eexist, "{sn} over {dn}: {r:?}");
+                    }
+                    for (sp, sn, dp, dn) in nothing {
+                        fs.rename(sp, sn.as_bytes(), dp, dn.as_bytes()).unwrap();
+                    }
+                    give_back(&fs, taken);
+                }
+                let after: Vec<_> = n.inos.iter().map(|&i| seen(&fs, i)).collect();
+                assert_eq!(after, before, "volume {volume}, committed {committed}");
+                assert_eq!(fs.getattr(n.inos[3]).unwrap().nlink, 3);
+                assert_eq!(fs.free_block_count(), free);
+                assert_eq!(fs.quota_usage(1000), usage);
+                fs.check_writable().unwrap();
+                fs.check().unwrap();
+
+                // The directory can still be used, and what may be replaced
+                // still is.
+                let e2 = fs.lookup(b, b"empty").unwrap().unwrap().0;
+                fs.create(e2, b"in", 0o644, 0, 0).unwrap();
+                fs.unlink(e2, b"in").unwrap();
+                fs.rename(a, b"d", b, b"empty").unwrap();
+                fs.rename(a, b"sym", b, b"over").unwrap();
+                fs.commit().unwrap();
+                fs.check().unwrap();
+            }
+        }
+    }
+
+    /// The same after the filesystem was opened again.
+    #[test]
+    fn a_refused_rename_leaves_nothing_behind() {
+        let (mut fs, path) = test_fs(512);
+        let f = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        fs.write(f, 0, b"data").unwrap();
+        fs.link(f, ROOT_INO, b"g").unwrap();
+        let d = fs.mkdir(ROOT_INO, b"d", 0o755, 0, 0).unwrap();
+        for reopen in [false, true] {
+            if reopen {
+                fs.commit().unwrap();
+                drop(fs);
+                fs = Fs::open(&path).unwrap();
+            }
+            for (from, to) in [(b"f", b"d"), (b"d", b"f")] {
+                let r = fs.rename(ROOT_INO, from, ROOT_INO, to);
+                assert!(matches!(r, Err(FsError::AlreadyExists)), "{r:?}");
+            }
+            fs.rename(ROOT_INO, b"f", ROOT_INO, b"g").unwrap();
+        }
+        fs.commit().unwrap();
+        drop(fs);
+        let fs = Fs::open(&path).unwrap();
+        for (name, ino) in [(b"f", f), (b"g", f), (b"d", d)] {
+            assert_eq!(fs.lookup(ROOT_INO, name).unwrap().unwrap().0, ino);
+        }
+        assert_eq!(fs.getattr(f).unwrap().nlink, 2);
+        assert_eq!(fs.read(f, 0, 10).unwrap(), b"data");
+        fs.check().unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
     fn in_memory(volume: bool, blocks: u64) -> Fs {
         match volume {
             true => test_volume(blocks),
@@ -630,7 +737,7 @@ mod tests {
 
     /// Changes of names.
     #[rustfmt::skip]
-    const OPS: [(&str, Op); 14] = [
+    const OPS: [(&str, Op); 13] = [
         ("create", |fs, n| fs.create(n.a, b"new", 0o644, 0, 0).map(drop)),
         ("mkdir", |fs, n| fs.mkdir(n.a, b"new", 0o755, 0, 0).map(drop)),
         ("symlink", |fs, n| fs.symlink(n.a, b"new", b"target", 0, 0).map(drop)),
@@ -643,7 +750,6 @@ mod tests {
         ("move a directory", |fs, n| fs.rename(n.a, b"d", n.b, b"new")),
         ("rename over a file", |fs, n| fs.rename(n.a, b"f", n.b, b"over")),
         ("rename over one of two", |fs, n| fs.rename(n.a, b"f", n.b, b"two")),
-        ("rename over itself", |fs, n| fs.rename(n.a, b"two", n.b, b"two")),
         ("rename over a directory", |fs, n| fs.rename(n.a, b"d", n.b, b"empty")),
     ];
 

@@ -723,8 +723,9 @@ impl Driver {
                 let src_child = self.w.children.get(&(src_p, snm.clone())).copied();
                 let dst_child = self.w.children.get(&(dst_p, dnm.clone())).copied();
                 // Engine order: src BadName, src NotFound, dst BadName,
-                // same-key no-op, dir-into-own-subtree Invalid, dst victim
-                // NotEmpty check, then move.
+                // same-key no-op, dir-into-own-subtree Invalid, no-op for two
+                // names of one file, AlreadyExists for a directory and
+                // something else, dst victim NotEmpty check, then move.
                 let expect: Result<(), &'static str> = if !valid_name(&snm) {
                     Err("BadName")
                 } else if src_child.is_none() {
@@ -738,12 +739,13 @@ impl Driver {
                     if self.w.nodes[&sc].nt == NT::Dir && self.w.is_ancestor_or_self(sc, dst_p) {
                         Err("Invalid")
                     } else if let Some(dc) = dst_child {
-                        if self.w.nodes[&dc].nt == NT::Dir {
-                            if self.w.dir_is_empty(dc) {
-                                Ok(())
-                            } else {
-                                Err("NotEmpty")
-                            }
+                        let is_dir = |ino| self.w.nodes[&ino].nt == NT::Dir;
+                        if dc == sc {
+                            Ok(())
+                        } else if is_dir(dc) != is_dir(sc) {
+                            Err("AlreadyExists")
+                        } else if is_dir(dc) && !self.w.dir_is_empty(dc) {
+                            Err("NotEmpty")
                         } else {
                             Ok(())
                         }
@@ -753,9 +755,9 @@ impl Driver {
                 };
                 let r = check(expect, self.fs.rename(src_p, &snm, dst_p, &dnm), "rename")?;
                 if r.is_some() {
-                    // Fs succeeded: mirror the move. Same-key renames are
-                    // Ok no-ops; they still return Some(()) from check.
-                    if src_p == dst_p && snm == dnm {
+                    // Fs succeeded: mirror the move. Renames to the same file
+                    // are Ok no-ops; they still return Some(()) from check.
+                    if src_child == dst_child {
                         // no-op
                     } else if let Some(sc) = src_child {
                         // Remove any victim at the destination.
