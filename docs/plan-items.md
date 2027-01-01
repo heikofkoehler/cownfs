@@ -307,7 +307,7 @@ From 3.27: unpacking now takes three commits per file, one after the other. By t
 - **All 80,000 files with 64 unpackers at once**, default setting, at 0 and 80 ms: about 11 minutes at 80 ms. Each needs a part of the files and a user of its own, since a client sends the OPENs of one user one after the other.
 - **One unpacker with 1,000 files**, at 0 and 80 ms, with the setting on (about 9 minutes at 80 ms) and off (about 3).
 
-At 0 ms the time of RustFS for a PUT decides, which nobody has measured: 5 ms would be 40 minutes for all files with one client. Try 1,000 files first. The owner decided on 2027-01-01 that half a second per file is too slow: changes are to be confirmed from a log on the server's own disk.
+At 0 ms the time of RustFS for a PUT decides, which nobody has measured: 5 ms would be 40 minutes for all files with one client. Try 1,000 files first. On 2027-01-01 the owner decided that changes are to be confirmed from a log on the server's own disk, which makes one client much faster; the plan for it follows.
 
 Write down the number of live segments and of objects after the unpack too (`churnfs_volume_live_segments`, or the `segments:` line of fsck). Each change of a name now has its own commit and so its own small object, and nothing merges those before 5.5.
 
