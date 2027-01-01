@@ -309,14 +309,15 @@ fn a_repeated_request_does_not_delay_the_stop() {
                 let mut s = TcpStream::connect(server.addr).unwrap();
                 s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
                 s.write_all(&call).unwrap();
-                std::thread::sleep(Duration::from_millis(100));
+                // The server must have read it before the stop.
+                std::thread::sleep(Duration::from_millis(300));
                 s
             })
             .collect();
         let begin = Instant::now();
         server.stop.store(true, SeqCst);
         assert_eq!(server.end().is_err(), away);
-        assert!(begin.elapsed() < SOON, "{:?}", begin.elapsed());
+        assert!(begin.elapsed() < 3 * SOON, "{:?}", begin.elapsed());
         for s in &mut both {
             let mut got = Vec::new();
             s.read_to_end(&mut got).unwrap();

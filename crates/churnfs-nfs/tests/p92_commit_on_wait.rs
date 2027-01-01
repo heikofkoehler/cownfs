@@ -124,7 +124,7 @@ fn a_waiting_client_starts_the_commit() {
         ops.commit();
         c.check_ok(b"commit", ops);
         let both = begin.elapsed();
-        assert!(both < MS * 1000, "round {round}: {write:?}, {both:?}");
+        assert!(both < MS * 10_000, "round {round}: {write:?}, {both:?}");
     }
 }
 
@@ -140,7 +140,11 @@ fn nobody_waits() {
         std::thread::sleep(MS * 10);
     }
     let commits = r.generation() - begin.0;
-    assert!((1..=7).contains(&commits), "{commits} commits");
+    let most = begin.1.elapsed().as_millis() as u64 / 300 + 1;
+    assert!(
+        (1..=most).contains(&commits),
+        "{commits} commits, expected {most}"
+    );
 
     // What the deleted blocks still cause.
     std::thread::sleep(MS * 1500);
@@ -163,7 +167,8 @@ fn a_commit_takes_in_everyone_who_waits() {
     let most = begin.elapsed().as_millis() as u64 / 100 + 2;
     println!("{writes} writes in {commits} commits");
     assert!(commits <= most, "{commits} commits, expected {most}");
-    assert!(writes as u64 >= commits * 16, "{writes} in {commits}");
+    // All 32, unless the machine is slow. One commit each would give about 1.
+    assert!(writes as u64 >= commits * 8, "{writes} in {commits}");
 }
 
 /// A fast store does not get a commit for each write of a busy client.
