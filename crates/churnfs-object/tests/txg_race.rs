@@ -4,10 +4,12 @@
 //!
 //! What a crash would leave is checked with a read-only open of the store.
 
+#[path = "halfway_common/mod.rs"]
+mod halfway;
+
 use std::ops::Range;
 use std::sync::{Arc, RwLock};
 
-use churnfs_core::block::FaultInjector;
 use churnfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, FaultBucket, GcPolicy,
@@ -345,18 +347,11 @@ fn direct_commit_after_a_handle_failed() {
 fn handle_refuses_what_the_fs_refuses() {
     // A change failed halfway before the write began.
     let (store, mut fs, sink) = volume();
-    let ino = create(&mut fs, "b");
-    fs.write(ino, 4096, &[1; 4096]).unwrap();
-    fs.commit().unwrap();
+    let snapshot = halfway::prepare(&mut fs);
     create(&mut fs, "c");
     let p = fs.prepare_sync().unwrap().unwrap();
     let handle = fs.commit_handle(&p).unwrap();
-    let mut faults = FaultInjector::new();
-    faults.fail_reads = true;
-    fs.set_device_faults(faults);
-    // Writes the first block, then fails to read the second.
-    assert!(fs.write(ino, 0, &[2; 4096 + 5]).is_err());
-    fs.clear_device_faults();
+    halfway::fail(&mut fs, snapshot);
     let gen = sink.last_manifest().generation;
     assert!(matches!(handle.write(), Err(FsError::HalfApplied(_))));
     assert_eq!(sink.last_manifest().generation, gen);

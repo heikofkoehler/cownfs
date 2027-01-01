@@ -9,7 +9,7 @@
 
 #[path = "common/mod.rs"]
 mod common;
-#[path = "common/halfway.rs"]
+#[path = "../../churnfs-object/tests/halfway_common/mod.rs"]
 mod halfway;
 
 use std::net::{SocketAddr, TcpListener};
