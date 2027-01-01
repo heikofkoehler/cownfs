@@ -220,11 +220,15 @@ From 3.17: a read of a cached block takes the lock of the segment cache, which a
 
 ### 3.22 No store reads under the filesystem lock (2 of 2): changes (M)
 
-Random writes beyond the cached metadata fall to roughly 20 per second at 50 ms per GET.
+*Merged.*
 
-core/engine/{files,dirs}.rs, core/btree.rs, server/{ops_write,ops_names}.rs. Load every node a change needs before its first step, so 'need block' never appears halfway. A miss after the first step falls back to waiting. Rerun the every-nth-read failure tests of M1.
+Random writes beyond the cached metadata fell to roughly 20 per second at 50 ms per GET (estimated).
 
-From 3.21: `Wanted::without_store` also fits the reads that a change makes before its first step; the run that finds all of them must go on with the change under the same hold of the lock. But inside it a later miss is an error too, and `Fs::change` takes an error after the first step for a change that is half done. So the mode has to end at the first step, and the fetched blocks must stay usable after it. Not built, since nothing needed it. A WRITE of whole blocks still reads the old ones. The first look of OPEN is left here as well. Also open: a block costs its whole segment (up to 2 MiB) until 5.4, and the memory of all fetches together has no limit until 4.15.
+core/{wanted,btree,store}.rs, core/engine/{mod,commit,files,dirs}.rs, server/{mod,ops_write,ops_names,ops_open}.rs, slot.rs. How it works: [architecture.md](architecture.md#reads-and-the-lock). Tests: with 2 s GETs or during an outage, nobody else waits for a cold change (p92); random operations on two volumes, one of them cold, with failing reads, a full disk and others that change things between two runs (`changes_unlocked.rs`).
+
+`Fs::foresee` runs the steps of an operation on a `Trial` of each tree, which reads what the operation will read and allocates nothing. An operation that gets another step on a tree needs it in its list too; the tests then find a read after the first step. Extended attributes and snapshots have no such list, and no NFS request needs one.
+
+Left open: a block costs its whole segment (up to 2 MiB) until 5.4, and the memory of all fetches together has no limit until 4.15. `check_share` of an OPEN that truncates and the entry of its open are two steps until 4.5.
 
 ### 3.23 Remember replies across reconnects (M)
 
@@ -248,37 +252,41 @@ From 3.13: the pauses of `sync_cycle` during an outage stay as they are; only th
 
 ### 3.25 A waiting request does not block its connection (M)
 
-If a Linux host uses one connection, one wait for S3 stops the whole host, lease renewal included.
+*Merged.*
 
-server/{conn,commit_loop}.rs. Execution stays in order. The finished reply is queued with its commit ticket and the reader takes the next request. At most 64 waiting replies per connection. If the commit fails for good, send no reply and close the connection. From 3.13: `TxgCoord::wait_for` with no time is one look at a ticket, `Session::close` ends a request without a reply, and a waiting reply needs a `Hold` so that leases last. 3.3 checks whether nconnect would be a substitute.
+If a Linux host uses one connection, one wait for S3 stopped the whole host, lease renewal included.
 
-From 3.20: a connection that is ended by a stop (`ConnStats::drain`) must send its queued replies first, and it must still read `slot.stopping()` after the change and before the reply is queued.
+The rules as built are in [architecture.md](architecture.md#replies-that-wait). Tests: nfs/tests/p93_*.rs.
 
-From wave 5: a RENEW behind several waiting writes on one connection waits for one commit each. It still counts if it comes after the end of the lease, unless a request of another client has removed the state meanwhile: one that needs its locks, a SETCLIENTID, or any from a client in the same of the 64 buckets. The same goes for requests that wait for the filesystem lock during a long commit of the snapshot scheduler or of a move that failed: they take no `Hold`. Test: 5 synced writes, then RENEW, commits of 9 s, a lease of 30 s, and a second client that sends SETCLIENTID and asks for the lock.
+Left open:
+
+- A READ, or a change that reads, still keeps its connection while the store does not answer. So does a request that waits for the filesystem lock, during a long commit of the snapshot scheduler or of a move that failed; those take no `Hold`. A RENEW behind them waits too. It still counts if it comes after the end of the lease, unless a request of another client has removed the state meanwhile: one that needs its locks, a SETCLIENTID, or any from a client in the same of the 64 buckets.
+- Each connection still has a thread. 2,000 connections with 8 waiting replies each used 4 threads and 8 descriptors more than without, and 64 MB more memory (debug build, macOS).
+- On Linux, 2,000 connections that change one volume at the same moment compete for the lock of its `Fs`, and nearly all the time goes to waking threads: 16,000 unsynced writes took 0.3 s, but 5 to 9 s in the first round (18 cores, release build). Older than this item; with 1,000 connections it is rare.
 
 From 3.3: Linux 6.8.0 opens four connections with `vers=4.0,nconnect=4` and sends requests on all of them ([e2e](../e2e/README.md#observations)). Clients that mount without it still use one.
 
-From 3.23: the right to run a request (`drc::Claim`) can move to another thread, and `finish` takes the finished bytes. So a queued reply keeps its claim until its ticket is settled, and is remembered only then. Until this item a change that ran, but whose client did not come back within 5 s, is forgotten; if the client repeats it later, it runs on top of the first one. `Session::nobody_waits` decides that, and asks for the claim in the session.
-
 ### 3.26 Takeover through one lease per node: check the volume first, wait once (L)
 
-Is V1.4. Correctness, and removes the second full wait from crash failover. Removes the ownership check per volume, which would cost 2 requests per open volume and round.
+*Merged.*
 
-object/{liveness,volume}.rs, nfs/cluster.rs. Each process writes its own object cluster/session/<node>/<session> every round with the conditional replace of 3.2. A beat that succeeded confirms all volumes of the node as of the time it started. The controller breaks a session that stood still for T+margin by replacing exactly the version it watched. Everyone else reads "broken" and need not wait again. An owner whose beat is refused stops serving all volumes and starts a new session. After a lost answer it reads the object back before the next beat. A broken or stopped session object is deleted later; a missing one counts as broken. A planned move still frees a volume through the successor in its manifest.
+Is V1.4. How it works: [architecture.md](architecture.md#who-a-node-is); why it is safe: the text at the top of object/liveness.rs.
 
-Every node reads the controller's session once per round and takes over the control log if it stands still. Validate the volume on first sight of its head and again if it changes. Per-volume retry with back-off.
+What later items build on:
 
-Test: all orders of beat, break, takeover, read and write for one owner and one taker. Move and restart tests rerun. Alone in its wave on these files.
-
-From 3.2: read all beats with one `list_meta`, which returns the ETags. With role credentials a second store handle fetches its own keys; if the role service fails in the last 5 minutes before they expire, beats stop although the old keys still work.
-
-From 3.6: a volume that was taken over and never committed to makes the next taker wait up to T+margin even after a clean stop, because its log cannot show whether the last owner served. The session object can: let the clean stop say so.
+- 4.13: the lease covers any number of volumes already; `NodeLease::add_volume` sends no request. A test has 1,000 volumes on one lease. The agent still takes one, but already keeps the pause after a failed takeover per volume.
+- 4.14: a process whose session was broken still exits. It could begin a new session instead.
+- 4.16: the session still lists its volumes, and the controller reads each live session in every round.
+- 5.23: without `If-Match` a taker waits twice, and a beat that is under way for very long can bring a broken session back. Both go with etcd.
+- With role credentials a second store handle fetches its own keys. If the role service fails in the last 5 minutes before they expire, beats stop although the old keys still work.
 
 ### 3.27 Metadata changes are durable before the reply (M)
 
 Correctness. A crash can undo acknowledged creates and renames today.
 
 server/{ops_names,ops_open,commit_loop}.rs, nfs/tests/p75_ack_check.rs, e2e ledger. Durability 6 with the review fix: release the conflict lock before waiting; every successful OPEN with CREATE waits for the open transaction. Last on purpose: needs 3.10, 3.17, 3.23, 3.24 and 3.25. Opt-out flag. Tests: p75 counts every acknowledged CREATE, OPEN with CREATE, REMOVE, RENAME, LINK and SETATTR, with kills and takeovers at random points. When a reply arrives, the newest manifest opened read-only already contains the change. The e2e ledger covers renamed and deleted files. An EXCLUSIVE4 OPEN resent on a new connection; a second client's LOCK during a slow create.
+
+From 3.25: `Session::sync_open_txg` leaves a `waiting::Ticket`, and the reply waits for that without its connection. So a metadata operation calls it at its end, without the lock of the `Fs`, and needs no other way to wait. The next change in the same compound waits for it on the thread of the connection: a compound with several changes should take one ticket, for the last one. An OPEN changes opens too, which are not in a commit; `Unsettled::locks` keeps the check for that.
 
 ### 3.28 M3 measurement on RustFS (S)
 
@@ -338,6 +346,8 @@ From 3.5, both only with a data server: LAYOUTCOMMIT with more blocks than its l
 
 ### 4.2 Stale client IDs after a restart; IDs never reused (S)
 
+*Merged.*
+
 Without it, clients do not reclaim their locks after a crash.
 
 nfs/state.rs. PS-15 with the review fix: a pending record beside the confirmed one until CONFIRM.
@@ -384,7 +394,9 @@ From wave 5: replaying an `Unlock` record removes a lock only if offset and leng
 
 The second range of an owner is lost after a crash today.
 
-nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and existing-owner forms. Remove the client ID 1 fallback. Move test with two ranges.
+nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and existing-owner forms. Move test with two ranges.
+
+From 4.2: LOCK with a state ID that names no open gets the error of `StateManager::missing_state`; the client ID 1 fallback is gone. For an existing lock owner the lock is still not looked up.
 
 ### 4.8 LOCKT and RELEASE_LOCKOWNER (S)
 
@@ -405,6 +417,8 @@ nfs/nfs4.rs, state/clients.rs, server/{ops_read,ops_write}.rs. PS-13. One index 
 One takeover must not block opens on the node's other volumes. A shared verifier could hide lost writes.
 
 nfs/state/*, nfs/{cluster,slot}.rs, layouts.rs. New verifier for each acquisition. export_records(volume) includes only clients with state there. On import, a client already registered here under another ID keeps both IDs with one lease; RFC 7931 describes migration for 4.0. The kernel test is in 6.7. Moved ahead of 4.8 and 4.9 because serving several volumes waits for it.
+
+From 4.2: `StateManager` keeps the generations of the IDs that came by a move (`adopted`) for the whole process, and such an ID that it does not know is EXPIRED. With several volumes that is wrong in one case: node A moves one volume to B and crashes, and B takes over a second one. Clients of the second one have IDs of the same generation and would get EXPIRED, so they would not reclaim. Keep the generations per volume.
 
 ### 4.11 Kernel-client lock tests (S)
 
@@ -471,6 +485,8 @@ object/{manifest,volume,liveness}.rs. After 3.11. Stop serving the volume first,
 A volume costs nothing until someone uses it.
 
 nfs/{slot,cluster,ns_exec}.rs. After 4.13 and 4.14. The first request answers DELAY and the open runs in the background. Until 4.16 a node opens only volumes assigned to it.
+
+From 3.26: the check before a takeover opens the volume, and the takeover opens it again. Up to the first lookup that makes 10 requests for a small volume and 15 for one with 20,000 files (`requests_of_a_takeover`); the target is 9. So take over with what the check has read (manifest, table pages, tree nodes), if the generation is still the same.
 
 ### V2.3 Close when idle, and at the limit (M)
 
@@ -569,6 +585,8 @@ core/engine/{files,commit}.rs. Move the inode to an orphan list in one commit, f
 From 3.31: `BTree::remove_range` changes only a few tree nodes, but reads every node that it drops, and its caller keeps the numbers of all freed blocks in memory. Clients still get NFS4ERR_NOSPC while freed blocks wait for the second commit. Files that lost their name before 3.31 are reported by check() and not repaired: `churnfs-fsck --reclaim` does not free their blocks, since the extent tree still refers to them.
 
 From 3.18: a commit frees at least as many pieces as the one before queued, so at 64,000 scattered blocks per commit nothing piles up, and no commit frees more than about 68,000 pieces. Until this item limits what a commit queues, a second large deletion right after a first one frees the first in a single commit. The limit counts pieces and not pages of the segment table, although the pages are what a merge costs: a file of 100 GiB whose blocks alternate with live ones has 13 million pieces and takes some 460 commits with about 13 MB of ranges each on average, 6 GB in all (calculated). Better limit the pages that are touched, or keep the ranges out of the manifest.
+
+From 3.22: with batches of limited size a delete never needs more blocks than one request may fetch. Then `MAX_BLOCKS` in wanted.rs, `Wanted::is_full` and the lock for large changes in slot.rs (`large_change`) go away.
 
 ### 5.12 Streaming check (M)
 
@@ -721,6 +739,8 @@ nfs/cluster.rs. The target must be live and below its volume limit; checked agai
 A client that lost its lock can still overwrite the new holder's data.
 
 nfs/state/*, server/{ops_read,ops_write}.rs. PS-14. Keep a bounded record of removed clients to tell EXPIRED from BAD_STATEID. Ships in count-only mode first and is switched on in 6.7.
+
+From 4.2: CLOSE, LOCKU, OPEN_DOWNGRADE and LOCK already tell a state ID of another start (STALE) from one whose state is gone here (EXPIRED). An old sequence number (OLD_STATEID) is still accepted.
 
 From 4.18, both reproduced: SETATTR with size 0 and a made-up state ID empties the file, and WRITE and SETATTR of the size ignore the DENY_WRITE of another client.
 

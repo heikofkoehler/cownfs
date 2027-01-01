@@ -6,12 +6,10 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::FsError;
 use churnfs_core::health::{Pauses, StoreHealth};
-use churnfs_core::txg::Synced;
 
+use super::waiting::{Fate, Ticket};
 use super::{fs_to_nfs, Session};
-use crate::nfs4::{
-    AnyFileHandle, Compound, Op, OpResult, NFS4ERR_DELAY, NFS4ERR_IO, OPEN4_CREATE, OP_COMMIT,
-};
+use crate::nfs4::{AnyFileHandle, Compound, Op, OpResult, NFS4ERR_DELAY, OPEN4_CREATE, OP_COMMIT};
 use crate::slot::VolumeSlot;
 use crate::throttle::Limit;
 use crate::xdr::Writer;
@@ -249,63 +247,95 @@ impl Session {
     /// that was staged after it was taken. One taken during an upload waits
     /// for the next commit, even if this one holds its data.
     ///
-    /// While the store does not answer, this waits: the commit goes on, so
-    /// the answer comes with the end of the outage. The client keeps its
-    /// lease meanwhile; a commit that is only slow must not keep the leases
-    /// of clients that are gone. If the wait has no purpose any more, `close`
-    /// is set.
+    /// On a connection that takes other requests meanwhile, Ok only says that
+    /// the ticket is in `pending`: the results must not be sent before it is
+    /// settled. Else this waits, as [`Self::settle`] says.
     pub(super) fn sync_open_txg(&mut self) -> Result<(), u32> {
         // Ticket and coordinator from the same Fs; never wait holding the Fs
         // lock.
-        let (txg, coord) = {
+        let (id, coord) = {
             let fs = self.fs();
             // A read-only server has no background thread to wait for.
             fs.check_writable().map_err(fs_to_nfs)?;
             (fs.mark_txg_dirty(), fs.txg())
         };
         // Background sync disabled (tests): flush and commit directly.
-        let direct = self.slot().txg_interval_ms.load(Ordering::Relaxed) == u64::MAX;
-        let slice = Duration::from_secs(1);
+        if self.slot().txg_interval_ms.load(Ordering::Relaxed) == u64::MAX {
+            return self.commit_here();
+        }
+        self.pending = Some(Ticket {
+            slot: Arc::clone(self.slot()),
+            coord,
+            id,
+            only: !self.changed,
+            opnum: 0,
+            at: 0,
+            start: Instant::now(),
+        });
+        match self.may_go_on() {
+            true => Ok(()),
+            false => self.settle(),
+        }
+    }
+
+    /// Wait on this thread for the ticket in `pending`. While the store does
+    /// not answer, the commit goes on, so the answer comes with the end of the
+    /// outage. The client keeps its lease meanwhile; a commit that is only
+    /// slow must not keep the leases of clients that are gone. If the wait has
+    /// no purpose any more, `close` is set.
+    pub(super) fn settle(&mut self) -> Result<(), u32> {
+        let Some(ticket) = self.pending.take() else {
+            return Ok(());
+        };
         let mut hold = None;
+        if ticket.fate() == Fate::Open {
+            self.shared.metrics.waited_inline();
+        }
         loop {
-            let synced = if direct {
-                let done = self.fs_mut().commit();
-                match done {
-                    Ok(()) => Synced::Yes,
-                    Err(e) if e.is_outage() => {
-                        std::thread::sleep(slice.min(Duration::from_millis(100)));
-                        Synced::NotYet
-                    }
-                    Err(e) => return Err(fs_to_nfs(e)),
-                }
-            } else {
-                coord.wait_for(txg, slice)
-            };
-            match synced {
-                Synced::Yes => {
+            match ticket.wait() {
+                Fate::Durable => {
                     self.settled = true;
                     return Ok(());
                 }
-                // Another node has the volume, or will soon: it has another
-                // write verifier, so the client sends its data again.
-                _ if self.slot().gone() => {
-                    self.kept_out = true;
-                    return Err(NFS4ERR_DELAY);
+                Fate::Lost(status) => {
+                    self.kept_out = status == NFS4ERR_DELAY;
+                    return Err(status);
                 }
-                Synced::NotYet => {
-                    // A direct commit gets here only in an outage.
-                    if direct || self.slot().store_is_away() {
-                        let health = self.shared.state.health();
-                        hold.get_or_insert_with(|| health.hold());
-                    }
-                    if self.nobody_waits() {
-                        self.close = true;
-                        return Err(NFS4ERR_DELAY);
-                    }
+                Fate::Open => {}
+            }
+            if ticket.slot.store_is_away() {
+                let health = self.shared.state.health();
+                hold.get_or_insert_with(|| health.hold());
+            }
+            if self.nobody_waits() {
+                self.close = true;
+                return Err(NFS4ERR_DELAY);
+            }
+        }
+    }
+
+    fn commit_here(&mut self) -> Result<(), u32> {
+        let mut hold = None;
+        loop {
+            let done = self.fs_mut().commit();
+            match done {
+                Ok(()) => {
+                    self.settled = true;
+                    return Ok(());
                 }
-                // The background thread hit a persistent error (disk
-                // failure): report it, don't hang.
-                Synced::Failed(_) | Synced::Closed(_) => return Err(NFS4ERR_IO),
+                Err(e) if e.is_outage() => {}
+                Err(e) => return Err(fs_to_nfs(e)),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            if self.slot().gone() {
+                self.kept_out = true;
+                return Err(NFS4ERR_DELAY);
+            }
+            let health = self.shared.state.health();
+            hold.get_or_insert_with(|| health.hold());
+            if self.nobody_waits() {
+                self.close = true;
+                return Err(NFS4ERR_DELAY);
             }
         }
     }
@@ -331,6 +361,7 @@ mod tests {
     use crate::cluster::placeholder_fs;
     use crate::slot::Slots;
     use churnfs_core::engine::Fs;
+    use churnfs_core::txg::Synced;
     use churnfs_object::MemObjectDevice;
     use std::sync::atomic::AtomicU64;
 

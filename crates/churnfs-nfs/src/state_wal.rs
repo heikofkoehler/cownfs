@@ -7,7 +7,9 @@
 //!
 //! File format (all integers big-endian):
 //! - Header (24 bytes): magic `b"CWAL"` (4) + version `1` (1) +
-//!   `u32 server_id` + `u32 boot_gen` + 11 reserved bytes.
+//!   `u32 server_id` + `u32 boot_gen` + 11 reserved bytes. The two numbers
+//!   say which process began the file, nothing else: the records hold the
+//!   whole IDs, and a process that replays them issues its own.
 //! - Then, repeatedly: `u64 seq` + `u32 len` + `len` bytes (encoded
 //!   [`StateLogRecord`]).
 //!
@@ -96,8 +98,6 @@ impl StateWal {
     }
 
     /// Replay the WAL into `state`. Returns the number of records applied.
-    /// The caller must have already set the server_id/boot_gen on `state`
-    /// (from the WAL header) so applied records land under the right identity.
     /// The WAL does not name the volume its files are in: `volume` does.
     pub fn replay(path: &Path, state: &StateManager, volume: [u8; 16]) -> std::io::Result<usize> {
         let mut file = File::open(path)?;

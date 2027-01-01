@@ -10,11 +10,9 @@
 //! (returning `Corrupt` instead of panicking) is the primary mechanism to
 //! avoid poisoning; this is defense-in-depth.
 
-use std::cell::Cell;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{
     Fs, FsError, Inode, OnFailed, FTYPE_DIR, FTYPE_FILE, ROOT_INO, XATTR_FILE,
@@ -46,7 +44,9 @@ mod ops_names;
 mod ops_open;
 mod ops_read;
 mod ops_write;
+mod outbox;
 mod readdir;
+mod waiting;
 
 pub use admin::{serve_metrics, serve_metrics_until};
 pub use commit_loop::PARKED;
@@ -161,6 +161,10 @@ fn fs_to_nfs(e: FsError) -> u32 {
 /// waits under the lock, so that it ends.
 const LOOKS: usize = 64;
 
+/// The same for a request that changes something. It needs more for a large
+/// file to delete: each time gets a limited number of blocks.
+const CHANGES: usize = 128;
+
 /// Server state shared across all connections: the served volume and the
 /// NFSv4 client/open/lock table (leases, open owners, byte-range locks).
 /// `cfh`/`saved_fh` stay per-connection inside [`Session`].
@@ -212,6 +216,8 @@ pub struct Shared {
     pub last_commit_limit: std::time::Duration,
     /// The connections counted against `max_connections`.
     pub connections: Arc<ConnStats>,
+    /// Keeps the replies that wait.
+    settler: Arc<waiting::Settler>,
     /// txg sync interval in milliseconds (atomic so the sync thread sees updates).
     txg_interval_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Object volumes: `POST /handoff?to=<node>` on the metrics port
@@ -319,6 +325,7 @@ impl Shared {
             drain_limit: std::time::Duration::from_secs(30),
             last_commit_limit: std::time::Duration::from_secs(30),
             connections: Arc::default(),
+            settler: Arc::default(),
             admin_handoff: None,
             cluster: None,
             admin_move: None,
@@ -406,15 +413,14 @@ impl Shared {
             .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Set the server id used to qualify issued clientids/stateids
-    /// (docs/v40-state-partitioning.md §4.2). Must be called before the
-    /// server accepts clients. Every shard primary (and its standbys)
-    /// needs a distinct id; 0 is the single-server default.
+    /// Set the server id in the stateids this server issues
+    /// (docs/v40-state-partitioning.md §4.2); 0 keeps the random one. Must
+    /// be called before the server accepts clients.
     pub fn set_server_id(&self, server_id: u32) {
         self.state.set_server_id(server_id);
     }
 
-    /// The server id this instance qualifies clientids/stateids with.
+    /// The server id in the stateids of this instance. Never 0.
     pub fn server_id(&self) -> u32 {
         self.state.server_id()
     }
@@ -547,6 +553,11 @@ struct Session {
     changed: bool,
     /// Everything this compound changed is durable.
     settled: bool,
+    /// The last change of this compound was made, and waits for its commit.
+    pending: Option<waiting::Ticket>,
+    /// What the results of the last compound wait for. Only if
+    /// [`Self::may_go_on`].
+    unsettled: Option<waiting::Unsettled>,
     /// The current operation got NFS4ERR_DELAY because of its volume, and did
     /// nothing.
     kept_out: bool,
@@ -554,14 +565,7 @@ struct Session {
     used: Vec<Arc<VolumeSlot>>,
     /// The entry of the current RPC in [`Shared::drc`], if it gets one.
     claim: Option<Claim>,
-    /// When the client was first seen to have closed the connection.
-    gone_since: Cell<Option<Instant>>,
 }
-
-/// How long a change goes on waiting after its client closed the connection.
-/// The client may be back at once and send it again, and then wants to know
-/// how the first one ended.
-const RECONNECT: Duration = Duration::from_secs(5);
 
 /// What a change did to the change attribute of its directory. Both values
 /// are read under the write guard that made the change, so the reply may call
@@ -620,10 +624,11 @@ impl Session {
             close: false,
             changed: false,
             settled: false,
+            pending: None,
+            unsettled: None,
             kept_out: false,
             used: Vec::new(),
             claim: None,
-            gone_since: Cell::new(None),
         }
     }
 
@@ -666,25 +671,21 @@ impl Session {
     }
 
     /// Is it pointless to wait on, because the server stops, or the client
-    /// closed the connection and does not come back on another one?
+    /// closed the connection? It may come back on another one and send the
+    /// request again. If that has an entry, it finds the first one, which has
+    /// to go on then however long the client is away.
     fn nobody_waits(&self) -> bool {
-        if !self.hung_up() {
-            return false;
+        match self.claim {
+            Some(_) => self.shared.state.health().stopping(),
+            None => self.hung_up(),
         }
-        // Without an entry, a repeated request does not find this one.
-        let Some(claim) = &self.claim else {
-            return true;
-        };
-        if self.shared.state.health().stopping() {
-            return true;
-        }
-        if claim.others_wait() {
-            self.gone_since.set(None);
-            return false;
-        }
-        let since = self.gone_since.get().unwrap_or_else(Instant::now);
-        self.gone_since.set(Some(since));
-        since.elapsed() >= RECONNECT
+    }
+
+    /// May this connection take the next request while the reply to this one
+    /// waits? Not in an NFSv4.1 session, whose slot table gets the reply once
+    /// the request has run. A session without a connection is a test.
+    fn may_go_on(&self) -> bool {
+        self.peer.is_some() && self.session41.is_none()
     }
 
     /// The volume of the current filehandle. Panics without one: an op must
@@ -746,6 +747,47 @@ impl Session {
         }
         self.shared.metrics.read_under_lock();
         f(&slot.fs.read().unwrap())
+    }
+
+    /// Run `f`, which makes one change, without making others wait for the
+    /// object store: what is not in memory is fetched without the lock, and
+    /// then `f` runs again from the start. All it checks and changes is of
+    /// one moment, that of its last run.
+    ///
+    /// So until its change has succeeded `f` leaves no trace outside of the
+    /// filesystem: it takes nothing from a lease or a limit, writes no log
+    /// line and sets no variable. What it finds is in its result.
+    fn change<T>(&self, f: impl FnMut(&mut Fs) -> Result<T, u32>) -> Result<T, u32> {
+        self.change_times(CHANGES, f)
+    }
+
+    fn change_times<T>(
+        &self,
+        tries: usize,
+        mut f: impl FnMut(&mut Fs) -> Result<T, u32>,
+    ) -> Result<T, u32> {
+        let mut wanted = Wanted::default();
+        let mut large = None;
+        for _ in 0..tries {
+            let done = self.fs_mut().try_change(&mut wanted, &mut f);
+            if let Some(result) = done {
+                if wanted.late() > 0 {
+                    self.shared.metrics.change_under_lock();
+                }
+                return result;
+            }
+            if wanted.is_large() && large.is_none() {
+                large = Some(self.slot().large_change());
+            }
+            if wanted.is_full() {
+                break;
+            }
+            self.shared.metrics.change_again();
+            let fetched = wanted.fetch();
+            fetched.map_err(|e| fs_to_nfs(FsError::Store(StoreError::Io(e))))?;
+        }
+        self.shared.metrics.change_under_lock();
+        wanted.at_hand(|| f(&mut self.fs_mut()))
     }
 
     fn fs_mut(&self) -> RwLockWriteGuard<'_, Fs> {
@@ -902,15 +944,22 @@ impl Session {
         Ok(inode)
     }
 
-    /// Before the data of a program changes, take away the rights of its
-    /// owner and group. Root may change it and keep them.
-    fn drop_setid(&self, fs: &mut Fs, ino: u64, inode: &Inode) -> Result<(), u32> {
+    /// The new mode of a program whose data changes, if that takes away the
+    /// rights of its owner and group. Root may change it and keep them.
+    fn without_setid(&self, inode: &Inode) -> Option<u32> {
         let mode = perm::strip_setid(inode.mode, &self.cred, inode.gid);
-        if self.cred.uid == 0 || inode.ftype != FTYPE_FILE || mode == inode.mode {
+        let drops = self.cred.uid != 0 && inode.ftype == FTYPE_FILE && mode != inode.mode;
+        drops.then_some(mode)
+    }
+
+    /// Store that mode before the data changes.
+    fn drop_setid(&self, fs: &mut Fs, ino: u64, inode: &Inode) -> Result<(), u32> {
+        let mode = self.without_setid(inode);
+        if mode.is_none() {
             return Ok(());
         }
         let attrs = SetAttrs {
-            mode: Some(mode),
+            mode,
             ..Default::default()
         };
         fs.setattr(ino, &attrs).map_err(fs_to_nfs)

@@ -33,11 +33,13 @@ fn error_codes_match_rfc() {
     assert_eq!(NFS4ERR_EXPIRED, 10011);
     assert_eq!(NFS4ERR_LOCKED, 10012);
     assert_eq!(NFS4ERR_GRACE, 10013);
+    assert_eq!(NFS4ERR_CLID_INUSE, 10017);
     assert_eq!(NFS4ERR_RESOURCE, 10018);
     assert_eq!(NFS4ERR_MOVED, 10019);
     assert_eq!(NFS4ERR_NOFILEHANDLE, 10020);
     assert_eq!(NFS4ERR_MINOR_VERS_MISMATCH, 10021);
     assert_eq!(NFS4ERR_STALE_CLIENTID, 10022);
+    assert_eq!(NFS4ERR_STALE_STATEID, 10023);
     assert_eq!(NFS4ERR_BAD_STATEID, 10025);
     assert_eq!(NFS4ERR_BAD_SEQID, 10026);
     assert_eq!(NFS4ERR_RESTOREFH, 10030);

@@ -139,11 +139,57 @@ fn an_unlink_waits_for_the_store() {
 #[test]
 fn unlink_of_many_extents_with_gets_failing() {
     let mut v = Volume::with(common::populate_many_extents);
-    check("unlink", common::sweep_many_extents(&mut v, 0));
+    check(
+        "unlink",
+        common::sweep_many_extents(&mut v, 0, |fs, op| op(fs)),
+    );
 }
 
 #[test]
 fn truncate_of_many_extents_with_gets_failing() {
     let mut v = Volume::with(common::populate_many_extents);
-    check("truncate", common::sweep_many_extents(&mut v, 1));
+    check(
+        "truncate",
+        common::sweep_many_extents(&mut v, 1, |fs, op| op(fs)),
+    );
+}
+
+/// Without the lock while it waits, a change reads all before its first step.
+/// So a failed read never leaves it half done.
+fn never_half_done(part: usize) {
+    let mut v = Volume::new();
+    for (name, op) in common::file_ops().skip(part).step_by(3) {
+        let seen = common::sweep(&mut v, name, |fs| common::unlocked(fs, *op));
+        assert!(seen.harmless > 0, "{name}: {seen:?}");
+        assert_eq!((seen.failed, seen.succeeded), (0, 0), "{name}: {seen:?}");
+    }
+}
+
+#[test]
+fn a_change_without_the_lock_is_never_half_done_0() {
+    never_half_done(0);
+}
+
+#[test]
+fn a_change_without_the_lock_is_never_half_done_1() {
+    never_half_done(1);
+}
+
+#[test]
+fn a_change_without_the_lock_is_never_half_done_2() {
+    never_half_done(2);
+    let mut v = Volume::new();
+    let rename = |fs: &mut Fs| common::unlocked(fs, common::rename_over_file);
+    let seen = common::sweep(&mut v, "rename", rename);
+    assert_eq!((seen.failed, seen.succeeded), (0, 0), "{seen:?}");
+}
+
+#[test]
+fn a_delete_of_many_extents_is_never_half_done() {
+    let mut v = Volume::with(common::populate_many_extents);
+    for (i, _) in common::MANY_EXTENTS.iter().enumerate() {
+        let seen = common::sweep_many_extents(&mut v, i, common::unlocked);
+        assert!(seen.harmless > 0, "{seen:?}");
+        assert_eq!((seen.failed, seen.succeeded), (0, 0), "{seen:?}");
+    }
 }

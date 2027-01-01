@@ -14,6 +14,8 @@ use crate::xdr::Reader;
 use churnfs_object::namespace::{Junction, NamespaceLog};
 use churnfs_object::{create_volume, Bucket, LivenessPolicy, MemObjectStore};
 
+mod changes;
+
 const LIMIT: Duration = Duration::from_secs(20);
 
 /// A server with the volumes X and Y; both have a file "f", the same inode.
@@ -158,8 +160,7 @@ fn ops_use_the_volume_of_the_handle() {
 
     // Two clients open the same inode number and deny each other everything.
     let mut open = |uuid, n: u8| {
-        let (clientid, _) = shared.state.setclientid([n; 8], vec![n]).unwrap();
-        assert!(shared.state.confirm(clientid, [n; 8]));
+        let clientid = client(&shared, [n; 8], vec![n]);
         ok(&mut s, &[put(uuid, ROOT_INO)]);
         let r = s.exec(&Op::Open {
             seqid: 1,
@@ -181,13 +182,19 @@ fn ops_use_the_volume_of_the_handle() {
     assert_eq!(open(x.uuid(), 3), NFS4ERR_DENIED);
 }
 
+/// A client that is registered and confirmed.
+fn client(shared: &Shared, verifier: [u8; 8], name: Vec<u8>) -> u64 {
+    let (id, confirm) = shared.state.setclientid(verifier, name, 0).unwrap();
+    shared.state.confirm(id, confirm, 0).unwrap();
+    id
+}
+
 /// The reply to an OPEN of a file that exists names the size only if the
 /// file was emptied.
 #[test]
 fn open_names_the_attributes_it_set() {
     let (shared, x, _, _) = two_volumes();
-    let (clientid, _) = shared.state.setclientid([1; 8], vec![1]).unwrap();
-    assert!(shared.state.confirm(clientid, [1; 8]));
+    let clientid = client(&shared, [1; 8], vec![1]);
     let mut s = session(&shared);
     for (size, want) in [(2, 0), (1 << 20, 0), (0, 1 << FATTR4_SIZE)] {
         ok(&mut s, &[put(x.uuid(), ROOT_INO)]);
@@ -485,8 +492,9 @@ fn a_replaced_image_gets_its_own_slot() {
     let mut faults = churnfs_core::block::FaultInjector::new();
     faults.fail_reads = true;
     fs.set_device_faults(faults);
-    // Writes the first block, then fails to read the second.
-    assert!(fs.write(ino, 0, &[2; 4096 + 5]).is_err());
+    // Writes the block, then cannot read what was in the block that the new
+    // tree node gets.
+    assert!(fs.write(ino, 0, &[2; 4096]).is_err());
     assert_eq!(failed.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
@@ -625,8 +633,7 @@ fn locks_are_per_volume() {
     let (shared, x, y, ino) = two_volumes();
     let mut s = session(&shared);
     let mut lock = |uuid, n: u8| {
-        let (clientid, _) = shared.state.setclientid([n; 8], vec![n]).unwrap();
-        assert!(shared.state.confirm(clientid, [n; 8]));
+        let clientid = client(&shared, [n; 8], vec![n]);
         let key = shared.slots.get(&uuid).unwrap().key(ino);
         let state = &shared.state;
         let open = state

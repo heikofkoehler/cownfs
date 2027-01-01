@@ -212,8 +212,26 @@ pub fn frame_record(payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// [`frame_record`] for a reply that several may keep. Copies it once.
+pub fn frame_shared(payload: &[u8]) -> std::sync::Arc<[u8]> {
+    let zeros = std::iter::repeat_n(0, 4 + payload.len());
+    let mut out: std::sync::Arc<[u8]> = zeros.collect();
+    let bytes = std::sync::Arc::get_mut(&mut out).expect("nobody else has it");
+    bytes[..4].copy_from_slice(&((payload.len() as u32) | 0x8000_0000).to_be_bytes());
+    bytes[4..].copy_from_slice(payload);
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn both_ways_to_frame_are_the_same() {
+        for len in [0, 1, 70_000] {
+            let payload = vec![7; len];
+            assert_eq!(*frame_shared(&payload), *frame_record(&payload));
+        }
+    }
+
     use super::*;
 
     #[test]

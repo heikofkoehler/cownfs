@@ -7,12 +7,12 @@
 //! same volume. A node without a volume has no slot.
 //!
 //! Lock order: the table of [`Slots`] is a leaf, never held while a slot is
-//! used; then one `VolumeSlot::fs`, then what is inside the `Fs`. Nobody
-//! locks the `fs` of two slots.
+//! used; then [`VolumeSlot::large_change`], then one `VolumeSlot::fs`, then
+//! what is inside the `Fs`. Nobody locks the `fs` of two slots.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
@@ -46,13 +46,15 @@ pub struct VolumeSlot {
     pub(crate) txg_interval_ms: Arc<AtomicU64>,
     /// The commit that the background thread tries now.
     commit: Mutex<CommitTry>,
+    /// See [`Self::large_change`].
+    pub(crate) large: Mutex<()>,
 }
 
 /// A commit that takes longer than this is taken for an outage, although no
 /// request has failed yet. Clients renew their lease of 90 s after 60 s. So
-/// the lease of one whose RENEW waits has 30 s left. One waiting request can
-/// span two commits: the one that runs and the next. With several on the same
-/// connection it takes longer (plan item 3.25).
+/// the lease of one whose RENEW waits has 30 s left. A RENEW can wait behind a
+/// request that changes something after a synced WRITE, and so spans two
+/// commits: the one that runs and the next.
 const OVERDUE: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
@@ -81,7 +83,14 @@ impl VolumeSlot {
             stopping: AtomicBool::new(false),
             txg_interval_ms,
             commit: Mutex::default(),
+            large: Mutex::default(),
         }
+    }
+
+    /// For a change that fetches very many blocks: only one at a time in each
+    /// volume has them in memory. Never ask for this with the lock of `fs`.
+    pub(crate) fn large_change(&self) -> MutexGuard<'_, ()> {
+        self.large.lock().unwrap()
     }
 
     pub fn uuid(&self) -> [u8; 16] {
@@ -126,9 +135,11 @@ impl VolumeSlot {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// See [`ObjectVolume::unconfirmed`].
+    /// See [`ObjectVolume::unconfirmed`]. Also if the gate is closed: that
+    /// happens when the session of the node is over, perhaps before the volume
+    /// is marked as fenced.
     pub(crate) fn unconfirmed(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst) && self.volume.as_ref().is_some_and(|v| v.unconfirmed())
+        self.volume.as_ref().is_some_and(|v| v.unconfirmed())
     }
 
     /// Will nothing be committed here any more, because another node has the

@@ -1,8 +1,6 @@
 //! A store whose calls a test lets through one by one, and with it every
-//! order in which an owner's liveness round and a takeover can meet.
-//!
-//! Used by tests/ownership.rs, and by the unit tests of src/liveness.rs,
-//! which can switch off parts of the protection.
+//! order in which an owner's beat and a takeover can meet. The same with the
+//! code's decisions only, and every moment in time, is src/liveness/model.rs.
 
 #![allow(dead_code)]
 
@@ -13,10 +11,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, ROOT_INO};
-use churnfs_object::liveness::{acquire_volume, LivenessPolicy, NodeLease};
+use churnfs_object::liveness::{
+    acquire_volume, read_session, LivenessPolicy, NodeLease, SessionObject, SessionState,
+};
 use churnfs_object::{
-    create_volume, Bucket, BucketOp, CreateError, ETag, Fetched, ObjectMeta, ObjectVolume,
-    ReplaceError,
+    create_volume, Bucket, BucketOp, ClusterKeys, CreateError, ETag, Fetched, ObjectMeta,
+    ObjectVolume, ReplaceError,
 };
 
 /// A call held by a [`Gate`].
@@ -273,7 +273,18 @@ impl Bucket for Gate {
     }
 }
 
-/// The operations a heartbeat can be, with and without `If-Match`.
+/// The session object of `lease`.
+pub fn session_of(store: &Arc<dyn Bucket>, root: &str, lease: &NodeLease) -> SessionObject {
+    let found = read_session(store.as_ref(), root, lease.node(), lease.session()).unwrap();
+    found.expect("no session object").0.expect("malformed")
+}
+
+pub fn session_key(root: &str, lease: &NodeLease) -> String {
+    let keys = ClusterKeys::new(root).unwrap();
+    keys.session(lease.node(), lease.session()).unwrap()
+}
+
+/// The operations a beat can be, with and without `If-Match`.
 pub fn is_write(op: BucketOp) -> bool {
     matches!(op, BucketOp::Put | BucketOp::PutIfMatch)
 }
@@ -299,7 +310,7 @@ pub fn by_hand() -> LivenessPolicy {
 
 type Taker = (Fs, Arc<ObjectVolume>, Arc<NodeLease>);
 
-/// The four steps of the owner's round and the three of the taker in every
+/// The four steps of the owner's beat and the three of the taker in every
 /// order: 35.
 pub fn all_orders() -> Vec<String> {
     let mut out = Vec::new();
@@ -316,60 +327,49 @@ pub fn all_orders() -> Vec<String> {
 /// Owner P was silent for `T + margin` and wakes up while Q takes the volume
 /// over. `order` names whose step is next.
 ///
-/// - P's steps are the store calls of one liveness round (a heartbeat and
-///   two requests about the log, in whatever order the code sends them), and
-///   last that the round learns the last answer.
-/// - Q's steps are the last read of P's heartbeat before the takeover, the
-///   takeover manifest, and the read of the heartbeat after it, if any.
-/// - If Q is the next process of the same node (`q_node` is "p"), its steps
-///   are the last read of the heartbeat before it replaces that, the write
-///   that replaces it, and the takeover manifest.
+/// - P's steps: its beat reaches the store; P gets the answer; the store
+///   answers the read that follows if the beat was refused; P gets that.
+///   Without `If-Match` the read comes first, and then the beat.
+/// - Q's steps: the last read of P's session, the break, and the takeover
+///   manifest. Q is another node, or the next process of P's node (`q_node` is
+///   "p"): that one breaks the session before it has one of its own.
 ///
 /// Without `If-Match` a process can find that another one wrote over its
-/// heartbeat although that one had ended, and give up. With it, never.
+/// object, and give up. With it, never.
 ///
-/// Returns what happened if both served at some moment. `setup` may change
-/// both leases.
-pub fn run_order(
-    store: &Arc<dyn Bucket>,
-    root: &str,
-    order: &str,
-    q_node: &str,
-    setup: &(dyn Fn(&NodeLease) + Sync),
-) -> Option<String> {
+/// Returns what happened if both served at some moment.
+pub fn run_order(store: &Arc<dyn Bucket>, root: &str, order: &str, q_node: &str) -> Option<String> {
     let (p_gate, q_gate) = (Gate::new(store.clone()), Gate::new(store.clone()));
     let (p_store, q_store): (Arc<dyn Bucket>, Arc<dyn Bucket>) = (p_gate.clone(), q_gate.clone());
     let (mut fs, _) = create_volume(store.clone(), root, "v", "mkfs", 1 << 20).unwrap();
     fs.commit().unwrap();
     drop(fs);
     let p_lease = NodeLease::start(p_store.clone(), root, "p", by_hand()).unwrap();
-    setup(&p_lease);
     let (mut p_fs, p, _) = acquire_volume(&p_store, root, "v", &p_lease, |_| {}).unwrap();
     let ino = p_fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     p_fs.write(ino, 0, b"old").unwrap();
     p_fs.commit().unwrap();
     p.wait_gc();
 
-    // Q starts to wait. Its second read of P's heartbeat is held until the
-    // wait is over but for one more look.
-    let is_beat = |key: &str| key.ends_with("cluster/nodes/p");
+    // Q reads P's session again and again. Every read, the break and the
+    // manifest wait for us.
     let same_node = q_node == "p";
     let no_tag = ETag::new("x".into());
     let if_match = !matches!(
         store.put_if_match(&format!("{root}/probe"), Vec::new(), &no_tag),
         Err(ReplaceError::Io(_))
     );
-    let beaten = AtomicBool::new(false);
-    q_gate.hold(move |op, key| {
-        if op == BucketOp::PutCreate {
-            return key.contains("/manifest/");
-        }
-        // Once Q has the node's heartbeat, it reads its own.
-        is_beat(key)
-            && match op {
-                BucketOp::Get => !beaten.load(SeqCst),
-                op => same_node && is_write(op) && !beaten.swap(true, SeqCst),
-            }
+    let breaks = match if_match {
+        true => BucketOp::PutIfMatch,
+        false => BucketOp::Put,
+    };
+    let watched = session_key(root, &p_lease);
+    let broke = AtomicBool::new(false);
+    q_gate.hold(move |op, key| match op {
+        BucketOp::PutCreate => key.contains("/manifest/"),
+        // What it reads after the break is no step of its own.
+        BucketOp::Get => key == watched && !broke.load(SeqCst),
+        op => key == watched && op == breaks && !broke.swap(true, SeqCst),
     });
     let (tx, taken) = mpsc::channel();
     std::thread::scope(|s| {
@@ -382,23 +382,28 @@ pub fn run_order(
                 Ok(lease) => lease,
                 Err(e) => return gave_up(&e),
             };
-            setup(&lease);
             match acquire_volume(&q_store, root, "v", &lease, |_| {}) {
                 Ok((fs, sink, _)) => tx.send((fs, sink, lease)).unwrap(),
                 Err(e) => gave_up(&e),
             }
         });
         let long = Duration::from_secs(20);
-        q_gate.pass(&q_gate.next(long).expect("first look"));
+        // Until the next read is the last one, or the break has come already.
         let mut q_call = q_gate.next(long);
-        std::thread::sleep(policy().takeover_wait() + Duration::from_millis(50));
+        let first = Instant::now();
+        while q_call.as_ref().is_some_and(|c| c.op == BucketOp::Get)
+            && first.elapsed() < policy().takeover_wait() + Duration::from_millis(20)
+        {
+            q_gate.pass(&q_call.take().unwrap());
+            q_call = q_gate.next(long);
+        }
         assert!(!p.serving(), "silent for longer than T");
 
         // P wakes up: its round begins before any of the steps.
         p_gate.hold(|_, _| true);
         let round = s.spawn(|| p_lease.round());
         let mut p_call = p_gate.next(long);
-        let mut answered = None;
+        let mut stored = false;
         let mut taker: Option<Taker> = None;
         let mut seen = None;
         let gone = std::cell::Cell::new(false);
@@ -430,55 +435,49 @@ pub fn run_order(
             }
         };
 
-        let (mut p_steps, mut p_beat, mut q_wrote) = (0, false, false);
         for who in order.chars() {
             if who == 'P' {
-                p_steps += 1;
-                // The answer to the last call arrives, and the next call
-                // reaches the store. The last step ends the round.
-                loop {
-                    if let Some(call) = answered.take() {
+                // The store gets the next call, or P its answer.
+                match p_call.take() {
+                    Some(call) if !stored => {
+                        p_gate.serve(&call);
+                        stored = true;
+                        p_call = Some(call);
+                    }
+                    Some(call) => {
                         p_gate.reply(&call);
-                        p_call = None;
+                        stored = false;
                         while p_call.is_none() && !round.is_finished() {
                             p_call = p_gate.next(Duration::from_millis(1));
                         }
                     }
-                    if let Some(call) = p_call.take() {
-                        p_beat |= is_write(call.op);
-                        p_gate.serve(&call);
-                        answered = Some(call);
-                    }
-                    if p_steps < 4 || answered.is_none() {
-                        break;
-                    }
+                    None => {}
                 }
             } else if let Some(call) = q_call.take() {
                 q_gate.pass(&call);
-                let wrote = call.op == BucketOp::PutCreate;
-                if q_wrote {
-                    // The last step. Q may wait now, so do not wait for it.
-                    q_gate.open();
-                } else {
-                    // The next step comes, or Q has the volume.
-                    while q_call.is_none() && taker.is_none() && !gone.get() {
-                        q_call = q_gate.next(Duration::from_millis(1));
-                        look(&mut taker);
-                        // Not the last read yet: it was sent too early.
-                        if let (false, false, Some(c)) = (wrote, p_beat, &q_call) {
-                            if c.op == BucketOp::Get {
-                                q_gate.pass(c);
-                                q_call = None;
-                            }
-                        }
+                let goes_on = match call.op {
+                    // The break comes, unless Q has seen a new beat.
+                    BucketOp::Get => session_of(store, root, &p_lease).seq < 3,
+                    BucketOp::PutCreate => false,
+                    // The manifest comes, unless the break was refused, or Q
+                    // does not trust it yet.
+                    _ => {
+                        let state = session_of(store, root, &p_lease).state;
+                        if_match && state == SessionState::Broken
                     }
-                    if !wrote && q_call.as_ref().is_some_and(|c| c.op == BucketOp::Get) {
-                        // It saw P's new heartbeat and waits again.
-                        q_call = None;
-                        q_gate.open();
+                };
+                if !goes_on {
+                    // Q has the volume, or waits again. Do not wait for it.
+                    q_gate.open();
+                }
+                while goes_on && q_call.is_none() && taker.is_none() && !gone.get() {
+                    q_call = q_gate.next(Duration::from_millis(1));
+                    look(&mut taker);
+                    // Not the last read yet.
+                    if q_call.as_ref().is_some_and(|c| c.op == BucketOp::Get) {
+                        q_gate.pass(&q_call.take().unwrap());
                     }
                 }
-                q_wrote |= wrote;
             }
             look(&mut taker);
         }
@@ -506,17 +505,12 @@ pub fn run_order(
 
 /// Run all orders at once, each on a volume of its own, and return what
 /// went wrong.
-pub fn overlaps(
-    store: &Arc<dyn Bucket>,
-    root: &str,
-    q_node: &str,
-    setup: &(dyn Fn(&NodeLease) + Sync),
-) -> Vec<String> {
+pub fn overlaps(store: &Arc<dyn Bucket>, root: &str, q_node: &str) -> Vec<String> {
     std::thread::scope(|s| {
         let runs: Vec<_> = all_orders()
             .into_iter()
             .map(|order| {
-                s.spawn(move || run_order(store, &format!("{root}/{order}"), &order, q_node, setup))
+                s.spawn(move || run_order(store, &format!("{root}/{order}"), &order, q_node))
             })
             .collect();
         runs.into_iter().filter_map(|r| r.join().unwrap()).collect()

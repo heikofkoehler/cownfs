@@ -75,15 +75,19 @@ shards — the same answer as the data path.
 
 ### 4.2 Server-qualified IDs (failover without aliasing)
 
-- **clientid:** high 32 bits = server id, low 32 bits
-  = local counter. A standby never reissues a live id. The server id comes from
-  `--server-id`, else from a hash of `--node-id`, else it is 0. It is not stored
-  in the image; give each shard its own. With `--cluster` each process draws a
-  random one.
-- **stateid `other`:** embed server id + boot generation (12 bytes are
-  plenty: 4 server id, 4 boot gen, 4 counter). A stateid from a dead
-  primary fails clean with `STALE_STATEID` instead of aliasing a new
-  holder's state.
+- **Boot generation:** 32 random bits, new for each process. It is never taken
+  over from another process, so what makes IDs unique does not depend on options.
+- **clientid:** high 32 bits = boot generation, low 32 bits = local counter that
+  starts at a random number.
+- **stateid `other`:** 4 bytes server id, 4 boot generation, 4 counter, which
+  starts at a random number too. The server id comes from `--server-id`, else from a
+  hash of `--node-id`, else it is random, as always with `--cluster`.
+- A process that gets state from another one (the log of §4.3, the WAL of §4.4, a
+  planned move) keeps the IDs in it and issues new ones of its own.
+
+An ID from a dead primary fails clean with `STALE_CLIENTID` or `STALE_STATEID`
+instead of aliasing a new holder's state. What a client sees is in
+[architecture.md](architecture.md#server-churnfs-nfs).
 
 No protocol change: both fields are opaque bytes on the wire. This is a
 prerequisite for any failover story.
@@ -195,22 +199,22 @@ promotion of §4.3, and the drain in the third is not built.
   already `XDEV`.
 - **No per-renewal persistence.** Write amplification with no benefit.
 - **No global clientid allocator.** Clientids are per-server in v4.0;
-  keep them that way — the server-id prefix gives all the uniqueness
+  keep them that way — the boot generation gives all the uniqueness
   failover needs.
 
 ## 7. What is built
 
 | Step | State | Tests |
 |---|---|---|
-| IDs that name the server (§4.2) | Built. `--server-id`, else a hash of `--node-id` | `p63_failover` |
+| IDs that name the server process (§4.2) | Built | `p94_stale_clients`, `p63_failover` |
 | Buckets (§4.1) | Built. Order of locks: names, then bucket; conflict check, then bucket; never the other way | |
 | Grace period and reclaim (§4.4) | Built: `--grace-period-secs` | `p62_grace_reclaim`, and the grace step of the [e2e suite](../e2e/README.md) |
 | Log of state changes and a standby that follows it (§4.3) | Built, but promotion is experimental: `--state-log-addr`, `--tail-state`, `--promote-on-primary-loss` | `p63_failover` |
 | Limit on clients (§4.1) | Built: `--max-clients`, `--overflow-addr`. A client the server knows may always come back | `p64_admission` |
-| WAL (§4.4) | Built: `--state-wal`. Every change is synced to the file; a restarted server takes over the numbers of the earlier one | `p65_wal` |
+| WAL (§4.4) | Built: `--state-wal`. Every change is synced to the file; the IDs in it stay valid after a restart | `p65_wal`, `p94_stale_clients` |
 
 The state of the server is reworked again in M4 of the
-[plan](plan.md) (items 4.2 and 4.4 to 4.10).
+[plan](plan.md) (items 4.4 to 4.10).
 
 ## 8. Open questions
 

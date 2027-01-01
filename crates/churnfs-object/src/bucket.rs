@@ -48,7 +48,7 @@ impl From<io::Error> for CreateError {
 
 /// Version of an object's content, as the store names it. Compare for
 /// equality only. Equal contents may have equal ETags.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ETag(String);
 
 impl ETag {
@@ -153,7 +153,7 @@ pub trait Bucket: Send + Sync {
     fn delete(&self, key: &str) -> io::Result<()>;
 
     /// Create or overwrite `key`. Only for objects that carry no
-    /// filesystem state (reader pins, heartbeats): everything else is
+    /// filesystem state (reader pins, sessions): everything else is
     /// written once with [`Bucket::put_create`].
     fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()>;
 

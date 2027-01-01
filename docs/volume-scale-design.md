@@ -118,10 +118,10 @@ is, at no cost, until someone asks for it.
 
 - A process start creates a **session**: a random ID and its own object
   `cluster/session/<node>/<session>`. It replaces the heartbeat object. It no
-  longer lists volumes (`liveness.rs:88`).
+  longer lists volumes (until item 4.16 it does, for the controller).
 - The owner rewrites it every 2 s with a **conditional PUT** (`If-Match` on the
-  version it wrote before). The `Bucket` trait has this call since item 3.2, and
-  the heartbeats use it since 3.11. Stores without it use etcd.
+  version it wrote before). The `Bucket` trait has this call since item 3.2. Stores
+  without it use etcd.
 - A beat that started at `t0` and succeeded confirms **all** volumes of the node
   as of `t0`. They may serve reads until `t0 + T`, as today.
 - To take volumes from a node, someone must first **break** its session: watch
@@ -152,8 +152,8 @@ The session only bounds stale *reads*.
 > while the new owner accepted writes. Writes were not at risk. Two changes closed
 > it: the owner checks the head *after* its beat succeeded, and the taker reads
 > the heartbeat once more *after* its takeover manifest and, if it changed, waits
-> a full `T + margin` before serving. The session lease will do the same with
-> less.
+> a full `T + margin` before serving. The session lease (item 3.26) closes it
+> without either.
 
 ### Opening and closing
 
@@ -660,8 +660,8 @@ cause more of them ([V2.7](plan-items.md#v27-commit-interval-per-volume-s)).
 The first two rows are what grows as nodes × volumes: each node reads the head
 and the heartbeat of each volume twice per round (section 4).
 
-**Since then** this growth is gone. `scale_cluster.rs` counts 30 requests per
-round for 3 idle volumes on 4 nodes: 5 per node, 2 per owned volume and one per
+**Since then** this growth is gone. `scale_cluster.rs` counts 24 requests per
+round for 3 idle volumes on 4 nodes: 5 per node, none per volume and one per
 node for the controller. The prices above were not worked out again.
 
 ### Proposed
@@ -702,7 +702,7 @@ the PR checks, unless they name RustFS or the kernel client; those run nightly.
 item of the plan that a step is part of; the others are items of their own. **F**
 marks a step that changes a stored format.
 
-The list of volumes in the heartbeat, a part of V1.3, stays until 4.16.
+The list of volumes in the session, a part of V1.3, stays until 4.16.
 
 ### Phase 1. An idle volume costs nothing
 
@@ -711,7 +711,7 @@ The list of volumes in the heartbeat, a part of V1.3, stays until 4.16.
 | V1.1 Count requests per node and per volume in tests (3.3, merged) | A test asserts today's counts for 3 and 6 volumes on 4 nodes. Later steps lower these numbers in the same test |
 | V1.2 Conditional replace in the store interface (3.2, merged) | Conformance on RustFS: a stale version is refused, a missing object is refused, of two writers one wins; a lost answer is resolved by reading back |
 | V1.3 Session in the takeover manifest; heartbeats without a list of volumes **F** (3.11, merged) | The heartbeat has the same size with 1 and 1,000 volumes. A volume of an earlier process of the same node is not taken before that session stopped or stood still for `T + margin` |
-| V1.4 Session lease: conditional beat, break, no check per volume (3.26) | A test runs all orders of beat, break, takeover, read and write for one owner and one taker: no read is older than an acknowledged write of the new owner. The order described in section 2 fails on the old code. A round makes the same number of requests with 1 and 1,000 open volumes |
+| V1.4 Session lease: conditional beat, break, no check per volume (3.26, done) | A test runs all orders of beat, break, takeover, read and write for one owner and one taker: no read is older than an acknowledged write of the new owner (`liveness/model.rs`; with real calls `no_order_of_a_beat_and_a_takeover_lets_both_serve`). A round makes the same number of requests with 1 and 1,000 open volumes (`requests_of_a_round_do_not_grow_with_the_volumes`) |
 | V1.5 Members table, owner looked up when needed; `publish_owners` and the owner map go (3.8, merged) | Counted requests per round of a node that is not the controller are equal for 3 and 100,000 volumes and for 3 and 50 nodes. The controller still reads per volume to place them, until V2.4 |
 
 ### Phase 2. Open when used, close when not

@@ -71,15 +71,17 @@ and `NFS4ERR_BADXDR` for arguments that cannot be read. Another minor version
 than 0, more than 64 operations or bytes behind the last one fail the COMPOUND
 as a whole, and nothing of it runs.
 
-Limits protect the server from its clients. All but the number of connections
-are off unless a flag sets them, and all work with `--cluster`:
+Limits protect the server from its clients. Those per address or file are off
+unless a flag sets them, and all work with `--cluster`:
 
 | Limit | Default | A request over it |
 |---|---|---|
 | COMPOUNDs per second per client address | off | `NFS4ERR_DELAY` before its first operation, so nothing of it ran; the client sends it again |
 | Written MiB per second per client address | off | the same |
 | Written MiB per second per file | off | `NFS4ERR_DELAY` for the WRITE |
-| WRITEs at a time per file | off | `NFS4ERR_DELAY` for the WRITE |
+| WRITEs at a time per file | off | `NFS4ERR_DELAY` for the WRITE. One that only waits for its commit does not count |
+| [Replies that wait](#replies-that-wait), per connection | 64, or 4 MiB | The next request begins once one of them is sent |
+| Replies that wait, in all | 65,536, and 64 MiB | The request keeps its connection while it waits |
 | Connections | 4096, or fewer if the process may not open that many files | The connection is closed at once |
 | Size of one RPC record | 8 MiB | The connection is closed |
 
@@ -95,16 +97,18 @@ does not run twice: a repeated RENAME would fail although the first one worked.
 - A request is the same if it comes from the same address (the port does not
   count) with the same xid, the same credential and the same bytes. So nobody gets
   the reply to another user.
-- If the first one still runs, the repeated one waits for it and gets its reply.
-  A change whose client is gone waits 5 s longer for that, and as long as
-  necessary once the client is back.
+- If the first one still runs or waits, the repeated one gets its reply once there
+  is one. Its connection takes other requests meanwhile. If the first one ends
+  without a reply, the connection of the repeated one is closed too, so that the
+  client sends it once more.
+- A change goes on if its client is gone, and its reply is remembered.
 - Replies are kept for 120 s, up to 256 KiB per address (the newest one even if it
   is larger) and 64 MiB in all: 1 MiB for each of 64 groups of addresses. In a
   full group the address with the most bytes loses its oldest.
 - Not remembered: requests that change nothing, such as READ, and those that only
   COMMIT, which are right to run again; a request that was refused with
   `NFS4ERR_DELAY` before it changed anything; and one that got no reply, because
-  the server stopped, the volume has another owner or the client did not come back.
+  the server stopped or the volume has another owner.
 - The memory is that of one process. After a restart, a takeover or a move, a
   repeated CREATE, REMOVE or RENAME can fail although the first one worked.
 
@@ -112,6 +116,61 @@ An `UNSTABLE` write that no COMMIT followed can be lost in a crash, as in any NF
 server. Replies to WRITE and COMMIT carry a **write verifier**, a random number that
 is new for each start of the server and each time it takes a volume over. A client
 that sees another number sends its uncommitted writes again.
+
+**Clients after a restart.** The server hands out client IDs and state IDs for
+opens and locks. They contain a random number that is new for each start, so no ID
+comes back. What the server answers to an ID it does not know decides what a
+client does:
+
+| The ID | Answer | The client |
+|---|---|---|
+| comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID` | registers again and reclaims its opens and locks in the grace period |
+| was valid here, and its state is gone: the lease ran out, the file was closed, the client started again | `EXPIRED` | must not reclaim, since somebody else may have its locks by now |
+
+After a planned move, and with `--state-wal`, the new process knows the IDs of the
+earlier one and they stay valid.
+
+A client registers in two steps, SETCLIENTID and SETCLIENTID_CONFIRM. The first
+changes nothing for a client that is already registered: its opens and locks go only
+when the second one confirms that the client has started again. While a client has
+opens or locks, another user cannot register under its name (`CLID_INUSE`). Users
+are told apart by the uid in the request, which AUTH_SYS does not prove. After a
+restart or a move the server does not know who registered a client, until the
+client does it again.
+
+#### Replies that wait
+
+The requests of a connection run one after the other, in the order in which they
+came. But a connection does not wait with a request: if its reply has to wait, the
+connection takes the next one. So replies can come in another order than the
+requests, and the client matches them by xid. A RENEW is answered while writes
+before it wait, and many writes of one connection share a commit.
+
+A reply waits
+
+- for a commit, if a WRITE or COMMIT in it has to be durable;
+- until the node knows that it still has the volume, if the request changed
+  something (see [ownership](#when-the-store-does-not-answer)).
+
+One function decides what becomes of it, `Unsettled::verdict` in
+[waiting.rs](../crates/churnfs-nfs/src/server/waiting.rs): send it, send an error, or
+close the connection. It looks only after the change was made, and again each time it
+said to wait. So a reply whose change was lost in a takeover or came after the last
+commit is never sent. If the commit fails for good, the operation that waited for it
+has the error, and what came after it in the compound is not in the reply. Only
+operations that change nothing run behind one that waits; the next change in the same
+compound begins once the one before it is durable.
+
+Up to 4 threads for the whole process, the *settler*, keep these replies, each thread
+those of its share of the connections. A commit wakes them, and they never wait for a
+client: what one does not take is sent when it reads on
+([outbox.rs](../crates/churnfs-nfs/src/server/outbox.rs)). Before a reply is sent, it is
+remembered for a repeated request. A waiting reply takes about 4 KiB and its results.
+
+These still wait on the thread of their connection, which takes no other request
+meanwhile: a read or a change that needs the store or the lock of its volume, a
+compound that changes something after a synced WRITE, and requests in an NFSv4.1
+session.
 
 ### Storage backends
 
@@ -175,9 +234,10 @@ a commit are stored in each is described in
 
 Each volume has one lock: requests that read hold it together, a change holds it
 alone. A reader that waited for the store under it would stop everybody, since a
-waiting change also keeps out the readers behind it. So READ, READDIR, LOOKUP,
-LOOKUPP, GETATTR, READLINK, ACCESS, the check of a filehandle and the reads in
-`.snapshots` never wait for the store there (`Session::look`):
+waiting change also keeps out the readers behind it; a change that waited would
+stop them too. So no request waits for the store there, neither one that reads
+(`Session::look`) nor one that changes something (`Session::change`), apart from
+the exceptions below:
 
 1. Under the lock the request takes what is in memory and notes each block that is
    not. Something missing does not end a walk over a tree or a read of several
@@ -185,8 +245,7 @@ LOOKUPP, GETATTR, READLINK, ACCESS, the check of a filehandle and the reads in
 2. Without the lock it fetches these blocks, 8 at a time.
 3. It starts again from the beginning, now with the fetched blocks at hand.
 
-Changes still read under the lock, and so does the first look of OPEN (item 3.22
-of the [plan](plan.md)). Image files read their local file there on purpose.
+Image files read their local file under the lock on purpose.
 
 **Why a fetched block is never an outdated one.** The result comes from the last
 run alone, all of it under one hold of the lock, so it is the state of one moment.
@@ -213,8 +272,39 @@ is safe because the content behind a number a root reaches does not change any m
 it, so each run gets at least one block further. Usually that takes one
 round for each level of the trees and one for the data. Only if others
 change what it reads all the time can it take longer. After 64 rounds the request
-waits under the lock, as all did before. [Two counters](metrics.md#server) show
-the rounds and these requests.
+waits under the lock. [Counters](metrics.md#server) show the rounds and these
+requests.
+
+**Changes** (WRITE, SETATTR, CREATE, OPEN, REMOVE, RENAME, LINK) follow the same
+steps, and more:
+
+- *All reads come before the first step.* A change first goes through the tree
+  nodes that it is about to touch, including those next to them that it may merge
+  with, without changing anything (`Fs::foresee`). Only if nothing is missing does
+  it begin (`wanted::settle`). So a missing block never leaves half a change.
+- *The last run decides and changes under one hold of the lock.* Permissions, share
+  reservations, quotas, free space and names are looked up again in every run, so
+  nothing can come between a check and the change. Of earlier runs only the content
+  of blocks is left, and that is not outdated for the reasons above. A run that is
+  repeated, refused or given up leaves nothing behind.
+- *After the first step a missing block is waited for* under the lock, or the change
+  would be half done. That happens only if the look ahead forgot a block, which
+  costs time but not correctness, and is counted.
+- *It ends*: after 128 rounds the change waits under the lock.
+- *A WRITE reads old data* only for the blocks that it covers in part, at most two.
+- *Large deletes and truncations* read all tree nodes of what they drop: one for
+  every 41 to 83 pieces (extents) of a file. A round notes at most 1,024 blocks
+  (4 MiB). Of the changes of a volume that need more than that in all, only one at a
+  time goes on. Beyond 32,768 blocks (128 MiB) the rest is read under the lock, until
+  item 5.11 of the [plan](plan.md) deletes in batches.
+- *The first change that frees data after a volume with snapshots was opened*
+  reads the extent trees of all snapshots, to learn which blocks they hold. All
+  trees are read side by side, so 300 snapshots need about as many rounds as 30.
+  Each round walks all of these trees in memory under the lock, which takes seconds
+  for 1,000 snapshots of a very fragmented volume.
+  The same limits apply as to large deletes, until item 5.1 needs no such list.
+
+LAYOUTCOMMIT, which only clients with pNFS layouts send, still reads under the lock.
 
 #### When the store does not answer
 
@@ -231,21 +321,21 @@ deleted blocks come back only with the commits after the outage.
 |---|---|
 | Changes nothing (READ, GETATTR, LOOKUP, READDIR, ...) | Answered if what it needs is in memory. Else `NFS4ERR_DELAY` for its first operation, and the client sends it again. After a change in the same compound it waits instead, without [the lock](#reads-and-the-lock) |
 | WRITE with `FILE_SYNC` or `DATA_SYNC`, COMMIT | Waits until a commit has its data. The commit is repeated until it succeeds, with pauses of 0.1 to 5 s |
-| Another change (CREATE, RENAME, OPEN, ...) | Its reads wait. It is never left half done while the node owns the volume. It holds the lock of the volume meanwhile, so all other requests for this volume wait too |
+| Another change (CREATE, RENAME, OPEN, ...) | Its reads wait, without [the lock](#reads-and-the-lock), so others go on. It is never left half done while the node owns the volume |
 
 A wait has no time limit of its own. It ends without the change when
 
 - another node has taken the volume over: the client gets `NFS4ERR_DELAY`, or the
   connection is closed if the compound had changed something before. It then
   finds the new owner;
-- the client closes the connection: a waiting COMMIT ends within about a second,
-  and a waiting WRITE after 5 s, unless the client has [sent it
-  again](#server-churnfs-nfs) on another connection. One that waits inside another
-  change, for a read after one, or for the lock goes on until the store answers;
+- the client closes the connection: a waiting COMMIT ends within about a second. A
+  WRITE or another change goes on, since the client may [send it
+  again](#server-churnfs-nfs) on another connection and then gets its reply;
 - the server stops, see [below](#stopping-a-server).
 
-A waiting request occupies the thread of its connection, so at most as many wait
-as there may be connections.
+A request that waits for a commit does [not keep its
+connection](#replies-that-wait). One that waits for a read does, and so do those
+behind it, a RENEW too.
 
 **Leases.** While somebody waits for the store, or a client is delayed because
 ownership is not confirmed, no lease of the node ends, and all last at least one
@@ -274,17 +364,19 @@ On SIGTERM or SIGINT, or if it cannot accept connections any more, a server
 1. accepts no more connections; a cluster node takes no more part in moves and
    takeovers;
 2. closes every connection that waits for a request, and each of the others after
-   the reply to the request it runs. Requests that have arrived but not begun are
-   not run. This may take 30 s, but only a request that hangs needs that long;
-3. stops confirming changes, except those that are durable already;
+   the reply to the request it runs and all that wait. Requests that have arrived
+   but not begun are not run. This may take 30 s, but only a request that hangs
+   needs that long;
+3. stops confirming changes, except those that are durable already: it closes the
+   connections of the replies that still wait;
 4. makes the last commit, for which it has another 30 s;
-5. writes a last heartbeat that says `stopped`, so that the next owner need not
-   wait, and exits with status 0.
+5. ends its [session](#who-a-node-is) with `stopped`, so that the next owner need
+   not wait, and exits with status 0.
 
 So every change that a client was told of is in the last commit. If that commit
 fails, the server logs that what was not committed is lost and exits with status 1,
-without the last heartbeat: a taker then waits as after a crash. A listener that
-broke also gives status 1 and no last heartbeat, after a last commit. A
+without ending its session: a taker then waits as after a crash. A listener that
+broke also gives status 1 and leaves the session, after a last commit. A
 client that got no reply sends its request again to the next server, which may
 answer a repeated CREATE or REMOVE with an error, because it does not know the
 first one.
@@ -303,7 +395,7 @@ flowchart TD
         N3["node 3<br/>spare"]
     end
     subgraph Bucket["One bucket"]
-        Meta[("cluster/<br/>ns: junction table<br/>ctl: assignments<br/>nodes: heartbeats<br/>members: table of nodes")]
+        Meta[("cluster/<br/>ns: junction table<br/>ctl: assignments<br/>session: a lease per node<br/>members: table of nodes")]
         VA[("vol/a<br/>manifests + segments")]
         VB[("vol/b<br/>manifests + segments")]
     end
@@ -321,7 +413,7 @@ flowchart TD
 The root is made up by the server and belongs to no volume. It has one entry,
 a **junction**, per volume: the volume made with `--junction b` appears as
 `/b`. Every node builds the same root from the junction table, a log in the
-bucket. Once per heartbeat interval (2 s) each node looks whether there is a newer
+bucket. Once per round (2 s) each node looks whether there is a newer
 one, and reads it only then; a round without a change costs the same with any number
 of junctions. A listing goes on where it was when junctions are added or removed
 between its pages, also on another node.
@@ -339,7 +431,7 @@ A node finds the owner when a client asks for the volume: it reads the volume's
 newest manifest, which names the owner, and checks that this node is in the
 **table of nodes** (`cluster/members`). It remembers the owner for 5 s. The
 controller writes the table, only when it changes; every node asks once per
-heartbeat interval whether it did.
+round whether it did.
 
 The table names nodes, not addresses. The node that refers a client looks up
 the owner's name itself and never its own, because a machine's own name often
@@ -360,72 +452,76 @@ resolve, or if the store and the name service do not answer within a second. An
 address once found stays in use while the name service fails or hangs, until
 the owner starts again. (A node with only IPv6 addresses must listen on IPv6,
 for example on `[::]:2049`.) A crashed node stays in the table until the
-controller declares it dead, 15 s after its last heartbeat; until then clients
+controller declares it dead, 15 s after its last beat; until then clients
 are still sent to it. Time in which the controller could not reach the store
 does not count, so an outage of the store moves no volume.
 
 ### Who a node is
 
 A node is one process with a node ID (`--node-id`), which has to be a name that
-resolves to its address. Each process draws a random **session** number, and
-its heartbeat and the volumes it takes over name it. A process replaces its
-heartbeat only if it is still the version it wrote before (`If-Match`), so it
-notices at its next round if another process has the ID. It then stops serving
-and exits with status 3.
+resolves to its address. Each process draws a random number, its **session**, and
+has one object in the bucket for it. Once per round it **beats**: it writes that
+object again with the next number. That one request is its lease on all its
+volumes. It replaces only the version that it wrote before (`If-Match`), so it
+notices when somebody else has changed the object.
 
-A process that starts and finds a heartbeat of another one watches it. If that
-says `stopped`, the new process goes on at once. If it stays the same for 15 s,
-the earlier process is gone or has stopped serving, and the new one replaces it.
-If it keeps changing, the ID is in use, and the new process exits with status 1.
-It has written nothing until then, so it does not disturb the first one.
+A session ends in one of two ways, and then for good:
 
-Heartbeats say `guarded` once it is certain that no earlier process with this ID
-serves any more. If a heartbeat was deleted by hand, the next process cannot
-know that at first, and the volumes of the earlier one are not free before 15 s
-have passed.
+- **stopped**: the process stopped cleanly.
+- **broken**: another process watched the object stand still for 15 s, and
+  replaced exactly that version. Either this or the next beat succeeds, never
+  both. A process that finds its session broken stops serving all its volumes and
+  exits with status 3.
 
-A store without `If-Match` (`CHURNFS_S3_CONDITIONAL=0`) gives less: a process
-reads the heartbeat before each write, and a late write can still hide another
-process for a while. No committed data is lost then, but both processes may
-exit. No heartbeat says `guarded`, so it can take 45 s after a crash, and 30 s
-after a clean stop, until the restarted node serves its volume again.
+Another small object, the **claim**, says which session has a node ID now. A
+process that starts reads it. If the session it names has ended, the new process
+goes on at once. If that session stays the same for 15 s, the new process breaks
+it. If it keeps beating, the ID is in use, and the new process exits with status 1.
+It has changed nothing until then, so it does not disturb the first one.
+
+The object of a session that has ended is deleted later, so a missing one counts as
+ended too. Do not delete the object of a running process by hand: its volumes are
+then free at once, and it may answer reads from memory for up to 10 s beside the
+next owner.
 
 ### Who owns a volume
 
 Ownership is decided by the volume's own manifest log, not by a lock service. A
-node takes a volume over by creating the next manifest with its name and a new
-**epoch**. Only one node can create that entry. The old owner's next commit or
-ownership check (every 2 s) then fails: it is **fenced**. The check is small:
-it asks whether there is a next manifest and whether its own still has the same
-ETag, and downloads neither. (With the logs in etcd, which has no ETags, it
-reads its own manifest.)
+node takes a volume over by creating the next manifest with its name, its session
+and a new **epoch**. Only one node can create that entry. The old owner's next
+commit then fails: it is **fenced**.
 
 An old owner could still answer reads from memory before it notices. So an
-owner serves only within 10 s of its last successful check, and a new owner
-first watches the old one's heartbeat until it has been still for 15 s. A
-process that stopped cleanly or named its successor is not waited for, nor one
-whose node runs a new process with a `guarded` heartbeat. Both sides use
-their own clocks for elapsed time; the clocks need not agree.
+owner serves only within 10 s of the start of its last successful beat, and a new
+owner takes a volume only when the session that the newest manifest names has
+ended, or if that manifest names the new owner as successor. Whoever finds a
+session silent for 15 s breaks it, and nobody has to wait for it again. Both sides
+use their own clocks for elapsed time; the clocks need not agree. Why two owners
+never serve at once is written down in
+[liveness.rs](../crates/churnfs-object/src/liveness.rs), and a test
+([model.rs](../crates/churnfs-object/src/liveness/model.rs)) goes through every
+order of the steps.
 
-An old owner may also wake up from a long pause at the very moment of a
-takeover. Two rules keep both from serving:
+Before a node takes a volume, it checks that the volume has the uuid of the
+junction, that this version of the program can write it, and that its root can be
+read. If not, it writes nothing, and the owner goes on.
 
-- The owner writes its heartbeat first and checks the manifest log after that.
-  What it confirms counts from before the heartbeat.
-- The new owner reads the old one's heartbeat once more after its takeover
-  manifest. If it changed, it waits another 15 s before it serves.
+With `--force-takeover` a server breaks the session of the owner without watching
+it. Use it only when the owner is surely gone: else that process loses all its
+volumes, and may answer reads for up to 10 s beside the new owner.
 
-If a new owner dies before it did this, the next one cannot know whether the
-owner before it has stopped. A takeover manifest that no commit followed
-therefore makes the next takeover wait 15 s, also for a node that restarts,
-unless the earlier owner has surely stopped or was never started. This also happens
-when a volume was taken over after a crash and nothing was written since.
+Beats have their own connection to the store, on which a request may take a fifth
+of the 10 s and is not repeated. A slow upload does not hold them up, and an owner
+cut off from the store stops serving after 10 s. If the answer to a beat is lost,
+the next one finds out whether it was stored. Time in which the one that watches
+could not read does not count as silence, so an outage for all ends no session.
 
-Heartbeats and checks have their own connection to the store, on which a request
-may take a fifth of the 10 s and is not repeated. A slow upload does not hold
-them up, and an owner cut off from the store stops serving after 10 s. The rare
-check that must read a whole manifest (a commit's reply was lost) does so on the
-other connection, because a large one can take longer.
+A store without `If-Match` (`CHURNFS_S3_CONDITIONAL=0`) gives less. A process
+reads its object before each beat, and a beat that was under way can overwrite
+`broken`. A taker therefore believes `broken` only after another 15 s, so it takes
+about 30 s after a crash until a volume is served again. If a beat is under way for
+longer than that, the old owner can answer reads from memory until it notices. No
+committed data is lost.
 
 A node that is fenced or has handed its volume over does not keep running: the
 server process exits, with status 3 when fenced and 0 after a move, so no state
@@ -434,22 +530,28 @@ them in both cases; the node then rejoins as a spare.
 
 ### Placement and failover
 
-One node at a time is the **controller**. It watches the heartbeats, keeps the
+One node at a time is the **controller**. It watches the sessions of all nodes,
+breaks those that stood still for 15 s, as a taker would, keeps the
 table of nodes and assigns each volume to a live node. The other nodes watch
-only the controller's heartbeat, to replace it. The role is won the same way as
+only the controller's session, to replace it. The role is won the same way as
 a volume, by creating the next entry of a log. The controller is not on the data
 path, and a wrong assignment can delay a volume but not damage it, because the
 manifest log still decides who owns it.
 
-At rest a node makes 5 small requests per heartbeat interval, and 2 more if it
-owns a volume, however many nodes and volumes there are. The controller also
-lists the heartbeats and reads each of them. It reads a volume's manifest only
-to place the volume, and only while a node is free. If that fails, the volume
-waits a minute and the others go on.
+At rest a node makes 5 small requests per round, however many nodes there are and
+however many volumes it owns. The controller also lists the sessions and reads
+each that has changed, one per live node. It deletes the objects of sessions that
+ended an hour ago. It reads a volume's manifest only to place the volume, and only
+while a node is free. If that fails, the volume waits a minute and the others go
+on.
+
+A node that cannot take its volume over, for example because the junction names
+another uuid, tries again after 2 s, then after 4 s, and so on up to a minute. It
+logs an error again only if it is another one.
 
 | Event | What happens | NFS opens and locks |
 |---|---|---|
-| Owner crashes | If it restarts, it waits 15 s before it joins, and then takes its volume back at once if that is still assigned to it. The controller declares it dead after 15 s. If a node is free then, it gets the volume, waits another 15 s, or until the restarted node is back, and continues from the last commit: at most about 30 s in all | Lost; clients that reach the new owner reclaim them in a grace period |
+| Owner crashes | If it restarts, it waits 15 s before it joins, and then takes its volume back at once if that is still assigned to it. The controller breaks its session after 15 s. If a node is free then, it gets the volume and continues from the last commit: about 20 s in all, calculated, not measured | Lost; clients that reach the new owner reclaim them in a grace period |
 | Planned move (`POST /move`) | The old owner commits, stores its NFS state in the volume and names its successor, which takes over without waiting | Kept |
 | Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first row | Not affected, except on a volume it owned |
 | Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear. After a crash every node first waits 15 s | Lost; clients reclaim them |
@@ -458,8 +560,8 @@ waits a minute and the others go on.
 
 | What | Default | Flag |
 |---|---|---|
-| Heartbeat, ownership check, reading the cluster logs | 2 s | `--heartbeat-ms` |
-| `T`: how long an owner serves after its last successful check | 10 s | `--stale-ms` |
+| Round: the beat, and a look at the cluster logs | 2 s | `--heartbeat-ms` |
+| `T`: how long an owner serves after its last successful beat | 10 s | `--stale-ms` |
 | Margin that a taker waits on top of `T`, for clocks that run at different speeds and slow requests | 5 s | `--stale-margin-ms` |
 | Takeover itself: a few requests to the store | about 1 s expected | |
 | Grace period in which clients reclaim opens and locks | 90 s | `--grace-period-secs` |
@@ -475,9 +577,9 @@ All shared state is in the bucket, below `<root>/cluster/`; the keys are in
 logs whose entries are written once.
 
 The three logs need a store that can create an object only if it does not
-exist, and heartbeats one that replaces an object only if it is still the
+exist, and sessions one that replaces an object only if it is still the
 expected version. For stores that cannot, the logs can live in etcd; everything
-else (segments, heartbeats, the table of nodes, pins, handed-over NFS state)
+else (segments, sessions, the table of nodes, pins, handed-over NFS state)
 stays in the bucket. A volume that was made with its logs in etcd can only be opened
 with etcd.
 

@@ -109,23 +109,26 @@ impl Rig {
     }
 }
 
-/// With an interval of an hour nobody would get an answer without that.
+/// With an interval of an hour nobody would get an answer without that. A commit
+/// loop that only looks once a second would need about that long for the second
+/// commit of each round, so one quick round shows that it is woken, also on a
+/// slow machine.
 #[test]
 fn a_waiting_client_starts_the_commit() {
     let r = Rig::new(1, 3_600_000);
     let mut c = NfsClient::connect(&r.srv.addr);
-    for round in 0..3 {
+    let mut fastest = Duration::MAX;
+    for _ in 0..10 {
         let begin = Instant::now();
         c.check_ok(b"write", r.put(0, FILE_SYNC4, b"synced"));
-        let write = begin.elapsed();
         c.check_ok(b"write", r.put(0, UNSTABLE4, b"unstable"));
         let mut ops = Ops::new();
         ops.putfh(&r.srv.uuid, r.inos[0]);
         ops.commit();
         c.check_ok(b"commit", ops);
-        let both = begin.elapsed();
-        assert!(both < MS * 1000, "round {round}: {write:?}, {both:?}");
+        fastest = fastest.min(begin.elapsed());
     }
+    assert!(fastest < MS * 700, "{fastest:?}");
 }
 
 /// Changes that nobody waits for are committed once per interval, and with
@@ -140,7 +143,11 @@ fn nobody_waits() {
         std::thread::sleep(MS * 10);
     }
     let commits = r.generation() - begin.0;
-    assert!((1..=7).contains(&commits), "{commits} commits");
+    let most = begin.1.elapsed().as_millis() as u64 / 300 + 1;
+    assert!(
+        (1..=most).contains(&commits),
+        "{commits} commits, expected {most}"
+    );
 
     // What the deleted blocks still cause.
     std::thread::sleep(MS * 1500);
@@ -163,7 +170,8 @@ fn a_commit_takes_in_everyone_who_waits() {
     let most = begin.elapsed().as_millis() as u64 / 100 + 2;
     println!("{writes} writes in {commits} commits");
     assert!(commits <= most, "{commits} commits, expected {most}");
-    assert!(writes as u64 >= commits * 16, "{writes} in {commits}");
+    // All 32, unless the machine is slow. One commit each would give about 1.
+    assert!(writes as u64 >= commits * 8, "{writes} in {commits}");
 }
 
 /// A fast store does not get a commit for each write of a busy client.

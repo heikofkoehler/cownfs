@@ -3,7 +3,7 @@
 //! The image may instead be an object volume, `s3://bucket/[root/]volume`
 //! (credentials from the AWS_* environment variables). The server takes
 //! the volume over as `--node-id` (default: the hostname) once it is
-//! free (its owner stopped, or its heartbeat stayed still for the
+//! free (its owner stopped, or showed no sign of life for the
 //! stale-read bound plus a margin), answers only while it can confirm it
 //! still owns the volume, and exits 3 once another node took it over (it
 //! is fenced). Two processes must not run under one node id on one root:
@@ -80,11 +80,10 @@ fn main() {
         .position(|a| a == "--node-id")
         .and_then(|i| args.get(i + 1))
         .cloned();
-    // Server id qualifying issued clientids/stateids
+    // Server id in the stateids this server issues
     // (docs/v40-state-partitioning.md §4.2). Explicit --server-id wins;
     // otherwise derive one from --node-id (FNV-1a hash, folded to 32 bits);
-    // otherwise 0 (single-server default). Primary/standby pairs in an HA
-    // setup must use distinct ids — prefer explicit --server-id there.
+    // otherwise 0, for a random one.
     fn fnv1a_64(s: &str) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
         for b in s.bytes() {
@@ -223,8 +222,8 @@ fn main() {
     let gc_delay_secs: Option<u64> = gc_delay_arg.as_deref().and_then(|s| s.parse().ok());
     // Object volumes: heartbeat interval, stale-read bound T and the
     // takeover margin (defaults 2000 / 10000 / 5000 ms), and
-    // --force-takeover to skip waiting for the current owner's
-    // heartbeat to stop (operators, fencing tests).
+    // --force-takeover to end the session of the current owner without
+    // waiting (operators, fencing tests).
     let ms_arg = |name: &str| -> Option<String> {
         args.iter()
             .position(|a| a == name)
@@ -568,13 +567,13 @@ fn main() {
                     Err(std::sync::TryLockError::Poisoned(_)) => true,
                 };
             if fenced {
-                eprintln!("fenced: another node took the volume over; exiting");
+                eprintln!("fenced: another node took the volume or ended our session; exiting");
                 std::process::exit(3);
             }
         });
     }
     shared.set_server_id(server_id);
-    eprintln!("server-id {server_id} (qualifies clientids/stateids)");
+    eprintln!("server-id {} (qualifies stateids)", shared.server_id());
     if max_clients > 0 {
         shared.state.set_max_clients(max_clients);
         eprintln!("admission control: max {max_clients} clients");
@@ -620,23 +619,19 @@ fn main() {
         shared.set_overflow_addr(addr.clone());
         eprintln!("admission control overflow -> {addr}");
     }
-    // Persistent state WAL (§4.4 step 6). If the WAL exists, adopt its
-    // identity and replay it; otherwise write a fresh header.
+    // Persistent state WAL (§4.4 step 6). If the WAL exists, replay it: its
+    // IDs stay valid beside those this process issues. Otherwise write a
+    // fresh header.
     if let Some(wal_path) = state_wal_path {
         let wal_path = std::path::PathBuf::from(wal_path);
         let (mut wal, existing) =
             churnfs_nfs::state_wal::StateWal::open(&wal_path).expect("open state WAL");
         match existing {
-            Some((wal_server_id, wal_boot_gen)) => {
-                // Adopt the WAL's identity so replayed stateids stay valid.
-                shared.set_server_id(wal_server_id);
-                shared.state.set_boot_gen(wal_boot_gen);
+            Some(_) => {
                 let volume = shared.slot().uuid();
                 let n = churnfs_nfs::state_wal::StateWal::replay(&wal_path, &shared.state, volume)
                     .expect("replay state WAL");
-                eprintln!(
-                    "state WAL replayed: {n} records (server-id {wal_server_id}, boot_gen {wal_boot_gen})"
-                );
+                eprintln!("state WAL replayed: {n} records");
             }
             None => {
                 wal.write_header(shared.state.server_id(), shared.state.boot_gen())
@@ -804,8 +799,8 @@ fn main() {
 /// Only after a last commit that succeeded.
 fn last_beat(lease: &churnfs_object::NodeLease) {
     match lease.stop() {
-        Ok(()) => eprintln!("heartbeat: stopped"),
-        Err(e) => eprintln!("heartbeat: final beat failed: {e}"),
+        Ok(()) => eprintln!("session: stopped"),
+        Err(e) => eprintln!("session: the last beat failed: {e}"),
     }
 }
 
@@ -846,22 +841,17 @@ fn open_object_volume(
             }
         };
     }
-    // Announce this node, then wait until the volume is free: its owner
-    // stopped, its heartbeat went still, or it names us.
+    // Begin a session, then wait until the volume is free: the session of its
+    // owner has ended, or it names us.
     let lease = churnfs_object::uri::connect_with(uri, &liveness.limits())
         .and_then(|b| churnfs_object::NodeLease::start(b, &uri.root, &node, liveness.clone()))
         .unwrap_or_else(|e| {
-            eprintln!("error: heartbeat for '{node}' in {uri}: {e}");
+            eprintln!("error: session of '{node}' in {uri}: {e}");
             std::process::exit(1);
         });
     let acquired = if force_takeover {
-        let session = lease.session();
-        churnfs_object::open_volume_as(bucket, &uri.root, &uri.volume, &node, session, None).map(
-            |(fs, sink)| {
-                lease.add_volume(&sink);
-                (fs, sink, "forced")
-            },
-        )
+        churnfs_object::force_volume(&bucket, &uri.root, &uri.volume, &lease)
+            .map(|(fs, sink)| (fs, sink, "forced"))
     } else {
         churnfs_object::acquire_volume(&bucket, &uri.root, &uri.volume, &lease, |m| {
             eprintln!("{m}")
@@ -900,7 +890,7 @@ fn open_object_volume(
 
 /// Exit when a change fails halfway, before anyone reads the half-applied
 /// state: the next start reopens the last committed state. This is a crash,
-/// not a clean stop, so the heartbeat is not stopped either. It holds for
+/// not a clean stop, so the session is not stopped either. It holds for
 /// volumes and generations that come later too.
 fn exit_on_half_applied(shared: &server::Shared) {
     shared.set_on_half_applied(std::sync::Arc::new(|e: &str| {
@@ -1215,7 +1205,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
                 std::process::exit(3);
             }
             AgentEvent::Replaced => {
-                eprintln!("another process runs as node {id}; exiting");
+                eprintln!("another process ended the session of node {id}; exiting");
                 std::process::exit(3);
             }
         }

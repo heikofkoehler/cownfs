@@ -7,7 +7,9 @@ use super::{
     SnapTree, FTYPE_DIR, ROOT_INO, XATTR_FILE,
 };
 use crate::btree::NodeId;
+use crate::store::StoreError;
 use crate::superblock;
+use crate::wanted::is_wanted;
 
 impl Fs {
     /// Build the snapshot-pinned data-block set from the snapshot records
@@ -15,13 +17,29 @@ impl Fs {
     /// P2: compact sorted Vec instead of HashSet.
     fn rebuild_pinned(&mut self) -> Result<(), FsError> {
         let mut pinned = Vec::new();
+        let mut missing = None;
         for (snap_id, _) in self.snapshot_list()? {
             let (_, _, extents) = self.snap_trees(snap_id)?;
-            for (_, ext) in extents.to_sorted_vec()? {
+            let extents = match extents.to_sorted_vec() {
+                // Go on only to name what the other snapshots miss, or each
+                // would cost a round trip for every level of its tree.
+                Err(StoreError::Io(e)) if is_wanted(&e) => {
+                    missing = Some(e);
+                    continue;
+                }
+                found => found?,
+            };
+            if missing.is_some() {
+                continue;
+            }
+            for (_, ext) in extents {
                 for b in ext.blk..ext.blk + ext.len as u64 {
                     pinned.push(b);
                 }
             }
+        }
+        if let Some(e) = missing {
+            return Err(StoreError::Io(e).into());
         }
         pinned.sort_unstable();
         pinned.dedup();

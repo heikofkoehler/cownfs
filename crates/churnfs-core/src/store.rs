@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 
 use crate::bitmap::Bitmap;
@@ -351,21 +351,27 @@ pub struct BlockArena<K, V> {
     clock: AtomicU64,
     /// Blocks currently allocated to this arena's nodes (leak-check aid).
     alloc_count: AtomicU64,
-    /// Authoritative refcounts, keyed by block index; a node without an
-    /// entry has refcount 1. The value encoded in a node's block is only
-    /// the count at flush time and is not used on load. Committed (frozen)
+    /// Authoritative refcounts other than 1, keyed by block index; a node
+    /// without an entry has refcount 1. The value encoded in a node's block is
+    /// only the count at flush time and is not used on load. Committed (frozen)
     /// nodes are never rewritten, so a refcount change on one (a snapshot
     /// pin, or a CoW copy sharing it) exists only in memory. Keeping it here
     /// rather than only in the cache entry means eviction cannot lose it;
     /// `lock_loaded` re-applies it on every load. Rebuilt on open by
     /// [`BlockArena::rebuild_refcounts`] (on-disk values are stale).
     rc_override: Mutex<HashMap<u64, u32>>,
+    /// Count the references of a node that is not in memory without loading
+    /// it. In object volumes, where each child of a copied node would be a
+    /// GET. An image loads it, which also finds a damaged one.
+    lazy_counts: bool,
     /// Counts changes to the nodes and their refcounts, so that the
     /// engine can tell whether a failed operation changed anything.
     /// Loading, evicting and flushing nodes are not changes.
     changes: AtomicU64,
     /// Cached nodes to aim for ([`MAX_CACHE_NODES`]; tests lower it).
     cache_cap: AtomicUsize,
+    /// See [`Self::keep_nodes`].
+    keep: AtomicBool,
     /// How many cached nodes are dirty. They stay in memory until a flush.
     dirty: AtomicU64,
 }
@@ -386,7 +392,10 @@ impl<K, V> BlockArena<K, V> {
             "degree {t} does not fit: max {}",
             max_keys_per_node(K::SIZE, V::SIZE)
         );
-        let dev = shared.lock().unwrap().dev.clone();
+        let (dev, lazy_counts) = {
+            let sh = shared.lock().unwrap();
+            (sh.dev.clone(), sh.space.bump().is_some())
+        };
         BlockArena {
             shared,
             dev,
@@ -394,8 +403,10 @@ impl<K, V> BlockArena<K, V> {
             clock: AtomicU64::new(0),
             alloc_count: AtomicU64::new(0),
             rc_override: Mutex::new(HashMap::new()),
+            lazy_counts,
             changes: AtomicU64::new(0),
             cache_cap: AtomicUsize::new(MAX_CACHE_NODES),
+            keep: AtomicBool::new(false),
             dirty: AtomicU64::new(0),
         }
     }
@@ -427,12 +438,23 @@ impl<K, V> BlockArena<K, V> {
         self.evict_to_cap(&mut self.cache.write().unwrap());
     }
 
+    /// Evict nothing until this is called with false: the steps of a change
+    /// must still find what was read for them before the first one.
+    pub(crate) fn keep_nodes(&self, keep: bool) {
+        if self.keep.swap(keep, Ordering::Relaxed) && !keep {
+            let mut cache = self.cache.write().unwrap();
+            if cache.len() > self.cache_cap.load(Ordering::Relaxed) {
+                self.evict_to_cap(&mut cache);
+            }
+        }
+    }
+
     /// Make room for one more node by evicting the least recently used clean
     /// ones. If all nodes are dirty the cache grows; the next flush cleans
     /// them.
     fn evict_to_cap(&self, cache: &mut Cache<K, V>) {
         let cap = self.cache_cap.load(Ordering::Relaxed);
-        if cache.len() < cap {
+        if cache.len() < cap || self.keep.load(Ordering::Relaxed) {
             return;
         }
         // Evict a few more than needed, so that not every miss has to scan
@@ -460,11 +482,36 @@ impl<K, V> BlockArena<K, V> {
     /// Record `rc` as the authoritative refcount of `block` (0 = freed).
     fn set_rc_override(&self, block: u64, rc: u32) {
         let mut ov = self.rc_override.lock().unwrap();
-        if rc == 0 {
+        if rc <= 1 {
             ov.remove(&block);
         } else {
             ov.insert(block, rc);
         }
+    }
+
+    /// The refcount of a block that is not cached.
+    fn stored_count(&self, block: u64) -> u32 {
+        let ov = self.rc_override.lock().unwrap();
+        ov.get(&block).copied().unwrap_or(1)
+    }
+
+    /// Add `by` to the refcount of node `id` if that needs no load: false if
+    /// the node is in memory, if it would be freed, or in an image. The
+    /// caller then loads it.
+    fn count_unloaded(&self, id: NodeId, by: i32) -> bool {
+        if !self.lazy_counts {
+            return false;
+        }
+        // Held to the end, so that a load sees the old or the new count.
+        // Lock order: cache, then rc_override.
+        let cache = self.cache.write().unwrap();
+        let count = self.stored_count(id.idx).saturating_add_signed(by);
+        if cache.contains_key(&id.idx) || count == 0 {
+            return false;
+        }
+        self.set_rc_override(id.idx, count);
+        self.changed();
+        true
     }
 
     /// Allocate a fresh empty root and return the arena in an `Arc`.
@@ -540,13 +587,7 @@ impl<K, V> BlockArena<K, V> {
                 // its next CoW. Every shared node has an entry in
                 // `rc_override`; the rest have exactly one owner.
                 // Lock order: cache, then rc_override (as in dec_ref).
-                node.refcount = self
-                    .rc_override
-                    .lock()
-                    .unwrap()
-                    .get(&id.idx)
-                    .copied()
-                    .unwrap_or(1);
+                node.refcount = self.stored_count(id.idx);
                 // A5: LRU eviction if cache is full. Before the insert, so
                 // the new node is not evicted itself.
                 self.evict_to_cap(&mut cache);
@@ -635,23 +676,19 @@ impl<K, V> BlockArena<K, V> {
                 stack.push(c);
             }
         }
-        // Keep only counts that differ from what each node carries now, and
-        // fix up cached copies so `get` reports the corrected value.
+        // Keep only counts other than 1, and fix up cached copies so `get`
+        // reports the corrected value.
         // Lock order: cache, then rc_override (as in dec_ref).
         let mut cache = self.cache.write().unwrap();
         let mut ov = self.rc_override.lock().unwrap();
         ov.clear();
         for (idx, rc) in counts {
-            match cache.get_mut(&idx) {
-                Some(e) if e.node.refcount == rc => {}
-                Some(e) => {
-                    Arc::make_mut(&mut e.node).refcount = rc;
-                    ov.insert(idx, rc);
-                }
-                // Evicted during the walk: record it; applied on reload.
-                None => {
-                    ov.insert(idx, rc);
-                }
+            if let Some(e) = cache.get_mut(&idx).filter(|e| e.node.refcount != rc) {
+                Arc::make_mut(&mut e.node).refcount = rc;
+            }
+            // Also for a node that was evicted during the walk.
+            if rc != 1 {
+                ov.insert(idx, rc);
             }
         }
         Ok(seen.len())
@@ -866,6 +903,9 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
     }
 
     fn inc_ref(&self, id: NodeId) -> Result<(), StoreError> {
+        if self.count_unloaded(id, 1) {
+            return Ok(());
+        }
         let mut cache = self.lock_loaded(id)?;
         let e = cache.get_mut(&id.idx).expect("loaded above");
         // Frozen nodes can have their refcount adjusted without a rewrite
@@ -883,6 +923,9 @@ impl<K: BlockCodec + Clone, V: BlockCodec + Clone> NodeStore<K, V> for BlockAren
         // Iterative post-order release.
         let mut stack = vec![id];
         while let Some(nid) = stack.pop() {
+            if self.count_unloaded(nid, -1) {
+                continue;
+            }
             // Decrement; if it hits zero, extract children (without holding
             // the lock across the recursive frees below).
             let children = {
@@ -1267,6 +1310,65 @@ mod tests {
         }
     }
 
+    /// The same changes with counts that load the node and with counts that do
+    /// not: every node, number and refcount is the same.
+    fn lazy_and_eager<const T: usize>(seed: u64) {
+        let run = |lazy: bool| {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut rnd = move |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 8) % n
+            };
+            let td = TestDevice::new(20_000);
+            let mut a = BlockArena::<u64, u64>::new(Arc::clone(&td.shared), T);
+            a.lazy_counts = lazy;
+            a.set_cache_cap(1);
+            let a = Arc::new(a);
+            let root = a.alloc(Node::leaf()).unwrap();
+            let mut t = BTree::<u64, u64, _, T>::open(Arc::clone(&a), root, 0);
+            let mut model = BTreeMap::new();
+            let mut snaps: Vec<Version<T>> = Vec::new();
+            let mut log = Vec::new();
+            for step in 0..400 {
+                let k = rnd(300);
+                match rnd(20) {
+                    0..=9 => assert_eq!(t.insert(k, step).unwrap(), model.insert(k, step)),
+                    10..=13 => assert_eq!(t.remove(&k).unwrap(), model.remove(&k)),
+                    14 => {
+                        t.remove_range(&k, &(k + 20), |_| ()).unwrap();
+                        model.retain(|m, _| !(k..=k + 20).contains(m));
+                    }
+                    15 if snaps.len() < 4 => snaps.push((t.snapshot(), model.clone())),
+                    16 if !snaps.is_empty() => drop(snaps.remove(rnd(snaps.len() as u64) as usize)),
+                    _ => drop(a.flush().unwrap()),
+                }
+                if step % 20 == 0 {
+                    check_versions::<T>(&a, &snaps, t.root_id(), &model);
+                }
+                let counts: BTreeMap<u64, u32> =
+                    a.rc_override.lock().unwrap().clone().into_iter().collect();
+                assert!(counts.values().all(|&rc| rc > 1));
+                let freed = td.shared.lock().unwrap().pending_free[0].clone();
+                log.push((t.root_id(), a.live(), counts, freed));
+            }
+            check_versions::<T>(&a, &snaps, t.root_id(), &model);
+            drop(snaps);
+            check_versions::<T>(&a, &[], t.root_id(), &model);
+            log
+        };
+        assert!(run(true) == run(false), "seed {seed}");
+    }
+
+    #[test]
+    fn a_count_needs_no_load() {
+        for seed in 0..20 {
+            lazy_and_eager::<2>(seed);
+            lazy_and_eager::<3>(seed);
+        }
+    }
+
     /// A refcount bump on a committed node (a snapshot pin) is never
     /// written to its block; it must survive cache eviction.
     #[test]
@@ -1324,6 +1426,21 @@ mod tests {
         // Dropping p2 must not free the child p1 still references.
         b.dec_ref(p2).unwrap();
         assert_eq!(b.get(child).unwrap().refcount, 1);
+    }
+
+    /// Nodes that a change has read stay until it is done.
+    #[test]
+    fn kept_nodes_are_not_evicted() {
+        let td = TestDevice::new(256);
+        let (a, ids) = leaves(&td, 10);
+        a.set_cache_cap(2);
+        a.keep_nodes(true);
+        for id in &ids {
+            a.get(*id).unwrap();
+        }
+        assert_eq!(a.cache.read().unwrap().len(), 10);
+        a.keep_nodes(false);
+        assert!(a.cache.read().unwrap().len() <= 2);
     }
 
     /// `n` committed leaves in the cache of a new arena; leaf i holds key i.

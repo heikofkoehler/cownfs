@@ -37,16 +37,14 @@ const DELAY: Duration = Duration::from_millis(20);
 /// Requests of one round of a cluster at rest, for N nodes and V volumes. A
 /// node owns o = 1 volume, or none (o = 0):
 ///
-/// - `lease().round()`: 1 heartbeat, and for the volume it owns 2 HEAD
-///   (the next manifest, missing, and its own).
+/// - `lease().round()`: 1 beat, which covers all its volumes.
 /// - `round()`: the next control entry and the next namespace entry (both
-///   missing), the table of nodes (unchanged) and the controller's heartbeat,
+///   missing), the table of nodes (unchanged) and the controller's session,
 ///   1 each.
-/// - The controller does not read its own heartbeat like that, but lists all
-///   of them (1 for up to 1,000 nodes) and reads each (N).
+/// - The controller does not read its own session like that, but lists all
+///   sessions (1 for up to 1,000) and reads each that has beaten (N).
 ///
-/// Nothing depends on V, and only the controller's count on N. Work item
-/// 3.26 removes the 2o.
+/// Nothing depends on V or o, and only the controller's count on N.
 #[derive(Debug, PartialEq, Eq)]
 struct Cost {
     owner: u64,
@@ -57,14 +55,13 @@ struct Cost {
 }
 
 impl Cost {
-    fn today(nodes: u64, volumes: u64) -> Self {
-        let (spare, own) = (5, 2);
-        let extra = nodes;
+    fn today(nodes: u64) -> Self {
+        let node = 5;
         Cost {
-            owner: spare + own,
-            spare,
-            controller: spare + own + extra,
-            cluster: nodes * spare + own * nodes.min(volumes) + extra,
+            owner: node,
+            spare: node,
+            controller: node + nodes,
+            cluster: nodes * node + nodes,
         }
     }
 }
@@ -286,8 +283,8 @@ fn check_idle_cost(nodes: usize, volumes: usize) -> u64 {
     sim.settle(volumes);
     let table = sim.idle_round();
     let counts = sim.cluster.counts();
-    let (n, v) = (nodes as u64, volumes as u64);
-    let want = Cost::today(n, v);
+    let n = nodes as u64;
+    let want = Cost::today(n);
     let what = format!("{nodes} nodes, {volumes} volumes");
 
     let controller = sim.controller();
@@ -315,8 +312,7 @@ fn check_idle_cost(nodes: usize, volumes: usize) -> u64 {
     let all = counts.total(|_| true);
     assert_eq!(all.requests, want.cluster, "{what}: cluster\n{table}");
 
-    // Per volume: its manifest, asked for twice by its owner's liveness
-    // round, and nothing for a volume without a node.
+    // Per volume: nothing.
     let owned: Vec<String> = sim
         .nodes
         .iter()
@@ -326,17 +322,14 @@ fn check_idle_cost(nodes: usize, volumes: usize) -> u64 {
     for i in 0..volumes {
         let vol = format!("v{i:02}");
         let of_volume = |k: &scale_common::Key| k.volume.as_ref() == Some(&vol);
-        let expected = if owned.contains(&vol) { 2 } else { 0 };
         assert_eq!(
             counts.total(of_volume).requests,
-            expected,
+            0,
             "{what}: {vol}\n{table}"
         );
-        let manifest = counts.total(|k| of_volume(k) && k.kind == Kind::Manifest);
-        assert_eq!(manifest.requests, expected, "{what}: {vol}\n{table}");
     }
 
-    // At rest a node writes its heartbeat and nothing else.
+    // At rest a node writes its beat and nothing else.
     let writes = counts.total(|k| {
         matches!(
             k.op,
@@ -373,22 +366,21 @@ fn idle_requests_per_node_and_volume() {
         controller,
         cluster,
     };
-    assert_eq!(Cost::today(4, 3), cost(7, 5, 11, 30));
-    assert_eq!(Cost::today(4, 6), cost(7, 5, 11, 32));
-    assert_eq!(Cost::today(8, 6), cost(7, 5, 15, 60));
-    assert_eq!(Cost::today(50, 50), cost(7, 5, 57, 400));
+    assert_eq!(Cost::today(4), cost(5, 5, 9, 24));
+    assert_eq!(Cost::today(8), cost(5, 5, 13, 48));
+    assert_eq!(Cost::today(50), cost(5, 5, 55, 300));
 
     let three = check_idle_cost(4, 3);
     // More volumes than nodes: the last two are served by nobody.
     let six = check_idle_cost(4, 6);
     let eight = check_idle_cost(8, 6);
-    assert_eq!((three, six, eight), (7, 7, 7));
+    assert_eq!((three, six, eight), (5, 5, 5));
 }
 
 /// Takes about a second in a debug build.
 #[test]
 fn idle_requests_50_nodes_50_volumes() {
-    assert_eq!(check_idle_cost(50, 50), 7);
+    assert_eq!(check_idle_cost(50, 50), 5);
 }
 
 /// What a node that is not the controller costs at rest is the same with 3
@@ -406,15 +398,15 @@ fn idle_cost_does_not_depend_on_volumes() {
         let controller = sim.controller();
         // Volumes nobody can take cost nothing, not even for the controller.
         let extra = nodes as u64;
-        assert_eq!(per_node[&controller].requests, 7 + extra, "\n{table}");
+        assert_eq!(per_node[&controller].requests, 5 + extra, "\n{table}");
         sim.stop();
         let others = per_node.iter().filter(|(n, _)| **n != controller);
         others.map(|(_, t)| t.requests).max().unwrap()
     };
-    assert_eq!(largest(4, 4, 0), 7);
-    assert_eq!(largest(4, 6, 0), 7);
-    assert_eq!(largest(3, 3, 100_000), 7);
-    assert_eq!(largest(50, 3, 0), 7);
+    assert_eq!(largest(4, 4, 0), 5);
+    assert_eq!(largest(4, 6, 0), 5);
+    assert_eq!(largest(3, 3, 100_000), 5);
+    assert_eq!(largest(50, 3, 0), 5);
 }
 
 /// Prints the time of a round without the liveness checks, which the counts
@@ -657,17 +649,13 @@ fn failover_touches_only_the_lost_volume() {
     // The decision and the takeover.
     assert!(of(&|k| k.op == Op::PutCreate && k.kind == Kind::CtlLog) >= 1);
     assert!(of(&|k| k.op == Op::PutCreate && vol(k, lost)) >= 1);
-    // The other volume: its owner goes on checking it, and nothing else.
-    assert_eq!(
-        of(&|k| vol(k, kept) && (k.kind != Kind::Manifest || k.op != Op::Head)),
-        0,
-        "\n{table}"
-    );
+    // Nobody asks for the other volume.
+    assert_eq!(of(&|k| vol(k, kept)), 0, "\n{table}");
     // The controller reads the lost volume's manifest once, to place it.
     let read = |k: &scale_common::Key, op| k.node == controller && vol(k, lost) && k.op == op;
     let placing = (of(&|k| read(k, Op::List)), of(&|k| read(k, Op::Get)));
     assert_eq!(placing, (1, 1), "\n{table}");
-    // And nothing was written but heartbeats, the decision, the table of
+    // And nothing was written but beats, the decision, the table of
     // nodes and the lost volume.
     let writes = of(&|k| {
         matches!(k.op, Op::PutCreate | Op::Put | Op::PutIfMatch | Op::Delete)
@@ -676,5 +664,42 @@ fn failover_touches_only_the_lost_volume() {
     });
     assert_eq!(writes, 0, "\n{table}");
     assert_eq!(of(&|k| k.kind == Kind::Other), 0, "\n{table}");
+    sim.stop();
+}
+
+/// The controller is lost together with its volume. The node that replaces it
+/// has broken its session, so whoever gets the volume need not wait for that
+/// once more.
+#[test]
+fn controller_and_owner_fail_together() {
+    let policy = LivenessPolicy {
+        interval: Duration::from_millis(100),
+        stale_after: Duration::from_millis(2000),
+        margin: Duration::from_millis(1000),
+    };
+    let sim = Sim::with_policy(3, 2, policy.clone());
+    sim.settle(2);
+    let controller = sim.controller();
+    let (gone, alive): (Vec<&Node>, Vec<&Node>) =
+        sim.nodes.iter().partition(|n| n.name == controller);
+    let lost = gone[0].agent.owned_volume().expect("owns the first volume");
+    let taker = alive
+        .iter()
+        .find(|n| n.agent.owned_volume().is_none())
+        .expect("a node without a volume");
+    gone[0].bucket.faults().set_down(true);
+    let start = Instant::now();
+    while taker.agent.owned_volume().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(30), "nobody took it");
+        for n in &alive {
+            n.step();
+        }
+        std::thread::sleep(policy.interval);
+    }
+    let took = start.elapsed();
+    assert_eq!(taker.agent.owned_volume(), Some(lost));
+    let wait = policy.takeover_wait();
+    assert!(took >= wait - policy.interval, "{took:?}");
+    assert!(took < wait * 7 / 4, "waited twice: {took:?}");
     sim.stop();
 }

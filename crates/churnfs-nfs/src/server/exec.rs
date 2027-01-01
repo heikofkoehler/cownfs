@@ -1,16 +1,17 @@
 //! Runs a COMPOUND: dispatch of its operations, sessions and client IDs.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_core::health::patiently;
 
 use super::conn::only_reads;
+use super::waiting::{Unsettled, Verdict};
 use super::{fs_to_nfs, lock_recover, Fh, Session};
 use crate::nfs4::{
     Compound, FileHandle, Op, OpResult, SnapFileHandle, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT,
-    NFS4ERR_DELAY, NFS4ERR_EXPIRED, NFS4ERR_NOFILEHANDLE, NFS4ERR_OP_ILLEGAL, NFS4ERR_RESTOREFH,
+    NFS4ERR_CLID_INUSE, NFS4ERR_DELAY, NFS4ERR_NOFILEHANDLE, NFS4ERR_OP_ILLEGAL, NFS4ERR_RESTOREFH,
     NFS4ERR_ROFS, NFS4ERR_SEQ_FALSE_RETRY, NFS4ERR_SEQ_MISORDERED, NFS4ERR_STALE_CLIENTID, NFS4_OK,
     OPEN4_CREATE, OP_COMMIT, OP_CREATE, OP_CREATE_SESSION, OP_DESTROY_CLIENTID, OP_DESTROY_SESSION,
     OP_EXCHANGE_ID, OP_GETFH, OP_ILLEGAL, OP_LINK, OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_PUTROOTFH,
@@ -35,11 +36,13 @@ fn changes_locks(op: &Op) -> bool {
 }
 
 impl Session {
+    /// If `unsettled` is set afterwards, the results must wait for that.
     pub(super) fn run(&mut self, compound: &Compound) -> Vec<OpResult> {
         // Current and saved filehandles are per-COMPOUND (RFC 7530 §2.6):
         // each COMPOUND starts with no cfh/sfh. Clients must PUTFH first.
         self.reset_fhs();
         self.refused = false;
+        self.unsettled = None;
         let out = self.run_ops(compound);
         // An idle connection keeps no volume open.
         self.reset_fhs();
@@ -79,14 +82,36 @@ impl Session {
     ///   number of its owner.
     /// - Something was changed: the rest waits for the store.
     /// - The change may be lost: `close` is set.
+    ///
+    /// Operations that only read go on while an earlier one waits for its
+    /// commit. One that changes something does not begin before that, so that
+    /// it does not run if the earlier one fails.
     fn run_each(&mut self, ops: &[Op], out: &mut Vec<OpResult>) {
         self.changed = false;
         self.settled = false;
+        self.pending = None;
         // What succeeded: a change, and one of opens or locks.
         let (mut done, mut locks) = (false, false);
         for op in ops {
-            let start = Instant::now();
             let reads = only_reads(op);
+            if let Some(t) = self.pending.as_ref().filter(|_| !reads) {
+                let (opnum, at, only, start) = (t.opnum, t.at, t.only, t.start);
+                self.kept_out = false;
+                let synced = self.settle();
+                let metrics = &self.shared.metrics;
+                metrics.record(opnum, start.elapsed(), synced.is_err());
+                if let Err(status) = synced {
+                    if only && self.kept_out {
+                        self.refused = true;
+                        return;
+                    }
+                    out.truncate(at);
+                    out.push(OpResult::err(opnum, status));
+                    done = !only;
+                    break;
+                }
+            }
+            let start = Instant::now();
             self.kept_out = false;
             let res = if self.changed || !reads {
                 if !reads {
@@ -97,9 +122,16 @@ impl Session {
                 self.exec(op)
             };
             let failed = res.status != NFS4_OK;
-            self.shared
-                .metrics
-                .record(res.opnum, start.elapsed(), failed);
+            match &mut self.pending {
+                // This operation ends with its ticket.
+                Some(t) if !reads => {
+                    (t.opnum, t.at, t.start) = (res.opnum, out.len(), start);
+                }
+                _ => {
+                    let metrics = &self.shared.metrics;
+                    metrics.record(res.opnum, start.elapsed(), failed);
+                }
+            }
             if !self.changed && res.status == NFS4ERR_DELAY && (reads || self.kept_out) {
                 self.refused = true;
                 return;
@@ -112,16 +144,16 @@ impl Session {
             done |= !reads;
             locks |= changes_locks(op);
         }
-        self.check_owner(done, locks);
+        self.check_owner(done, locks, out);
     }
 
     /// The gate was open when the compound began. It may have closed since,
     /// for example while a read hung, and another node may have changed the
-    /// volume. Decide as [`Self::run_each`] says. What is durable is so for
-    /// the new owner too. `done`: a change succeeded; `locks`: one of opens
-    /// or locks.
-    fn check_owner(&mut self, done: bool, locks: bool) {
-        if self.close || (self.settled && !locks) {
+    /// volume. Decide as [`Self::run_each`] says. `done`: a change succeeded;
+    /// `locks`: one of opens or locks.
+    fn check_owner(&mut self, done: bool, locks: bool, out: &mut Vec<OpResult>) {
+        let ticket = self.pending.take();
+        if self.close || (ticket.is_none() && self.settled && !locks) {
             return;
         }
         let used = std::mem::take(&mut self.used);
@@ -130,25 +162,22 @@ impl Session {
             self.refused = used.iter().any(|slot| !slot.serving());
             return;
         }
-        let (start, second) = (Instant::now(), Duration::from_secs(1));
-        let mut hold = None;
-        for slot in used {
-            // Until the node knows. The change is not lost yet.
-            while slot.unconfirmed() && !self.nobody_waits() {
-                if start.elapsed() > second {
-                    let health = self.shared.state.health();
-                    hold.get_or_insert_with(|| health.hold());
-                }
-                std::thread::sleep(second / 10);
+        let mut what = Unsettled::new(ticket, used, locks);
+        let mut verdict = what.verdict(false);
+        if matches!(verdict, Verdict::Wait | Verdict::WaitForOwner) {
+            if self.may_go_on() {
+                self.unsettled = Some(what);
+                return;
             }
-            let fenced = slot.volume().is_some_and(|v| v.is_fenced());
-            // In a planned move a change of the volume is in the last commit,
-            // or `Fs::check_writable` refused it. Opens and locks are copied
-            // for the new owner once the gate is closed: what came later is
-            // not in there.
-            // Nor is what came after the last commit of a server that stops.
-            self.close |=
-                fenced || slot.unconfirmed() || slot.stopping() || (locks && !slot.serving());
+            self.shared.metrics.waited_inline();
+            verdict = what.wait(self.shared.state.health(), || self.nobody_waits());
+        }
+        what.record(&self.shared.metrics, verdict);
+        match verdict {
+            Verdict::Send(None) => {}
+            Verdict::Send(Some(status)) => what.cut(status, out),
+            Verdict::Delay => self.refused = true,
+            _ => self.close = true,
         }
     }
 
@@ -655,29 +684,42 @@ impl Session {
     }
 
     fn op_setclientid(&mut self, verifier: [u8; 8], name: &[u8]) -> OpResult {
-        let (clientid, _) = match self.shared.state.setclientid(verifier, name.to_vec()) {
-            Ok(v) => v,
-            Err(code) => return OpResult::err(OP_SETCLIENTID, code),
-        };
+        let state = &self.shared.state;
         let mut w = Writer::new();
-        w.u64(clientid);
-        w.opaque_fixed(&verifier);
-        OpResult::ok(OP_SETCLIENTID, w.into_bytes())
+        let status = match state.setclientid(verifier, name.to_vec(), self.cred.uid) {
+            Ok((clientid, confirm)) => {
+                w.u64(clientid);
+                w.opaque_fixed(&confirm);
+                NFS4_OK
+            }
+            Err(status) => {
+                if status == NFS4ERR_CLID_INUSE {
+                    // The address of the other client, which is not kept.
+                    w.string(b"tcp");
+                    w.string(b"0.0.0.0.0.0");
+                }
+                status
+            }
+        };
+        OpResult {
+            opnum: OP_SETCLIENTID,
+            status,
+            body: w.into_bytes(),
+        }
     }
 
     fn op_setclientid_confirm(&mut self, clientid: u64, verifier: [u8; 8]) -> OpResult {
-        if self.shared.state.confirm(clientid, verifier) {
-            OpResult::ok(OP_SETCLIENTID_CONFIRM, Vec::new())
-        } else {
-            OpResult::err(OP_SETCLIENTID_CONFIRM, NFS4ERR_STALE_CLIENTID)
+        let state = &self.shared.state;
+        match state.confirm(clientid, verifier, self.cred.uid) {
+            Ok(()) => OpResult::ok(OP_SETCLIENTID_CONFIRM, Vec::new()),
+            Err(status) => OpResult::err(OP_SETCLIENTID_CONFIRM, status),
         }
     }
 
     fn op_renew(&mut self, clientid: u64) -> OpResult {
-        if self.shared.state.renew(clientid) {
-            OpResult::ok(OP_RENEW, Vec::new())
-        } else {
-            OpResult::err(OP_RENEW, NFS4ERR_EXPIRED)
+        match self.shared.state.renew(clientid) {
+            Ok(()) => OpResult::ok(OP_RENEW, Vec::new()),
+            Err(status) => OpResult::err(OP_RENEW, status),
         }
     }
 }

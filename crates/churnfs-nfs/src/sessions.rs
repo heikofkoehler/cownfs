@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use crate::nfs4::OpResult;
 use crate::perm::Cred;
+use crate::state::random_id;
 
 /// One session slot: the last executed sequence and its cached reply,
 /// with the caller it was made for.
@@ -63,7 +64,8 @@ pub struct SessionTable {
 impl SessionTable {
     pub fn new() -> Self {
         SessionTable {
-            next_client_id: 1,
+            // IDs of an earlier start must not come back.
+            next_client_id: (random_id() as u64) << 32 | 1,
             next_session_seq: 1,
             clients: HashMap::new(),
             by_owner: HashMap::new(),

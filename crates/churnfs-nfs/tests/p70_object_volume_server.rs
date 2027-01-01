@@ -237,7 +237,7 @@ fn server_on_object_volume_is_fenced_by_takeover() {
     assert_eq!(ca.read_all(&uuid, ino, data_a.len() as u64), data_a);
 
     // Node b is forced in while a still runs (no waiting for a's
-    // heartbeat to stop).
+    // session to end).
     let b = Server::start_with(&uri, "node-b", &["--force-takeover"]);
 
     // a's next commit loses the generation: the write fails and the
@@ -396,8 +396,8 @@ const FAST: &[&str] = &[
 ];
 
 /// Plan step 3a: a second node started on an owned volume waits while
-/// the owner's heartbeat changes, takes over once the owner is killed
-/// and its heartbeat went still for T + margin, and serves everything
+/// the owner's session changes, takes over once the owner is killed
+/// and its session stood still for T + margin, and serves everything
 /// the owner committed.
 #[test]
 fn standby_takes_over_after_the_owner_dies() {
@@ -435,7 +435,7 @@ fn standby_takes_over_after_the_owner_dies() {
     // b had waited for a, and would wait itself.
     write_file(&mut cb, &uuid, b"after", &data);
 
-    // A clean stop: b's final heartbeat lets c in at once. A client that
+    // A clean stop: b's last beat lets c in at once. A client that
     // stays connected does not delay it.
     b.terminate();
     assert_eq!(b.wait_exit(5), Some(0), "clean stop");
@@ -528,11 +528,12 @@ fn a_failed_last_commit_is_not_a_clean_stop() {
         "minioadmin",
     )
     .unwrap();
-    let raw = churnfs_object::liveness::read_heartbeat(&store, &root, "node-a")
-        .unwrap()
-        .expect("a heartbeat");
-    let beat = churnfs_object::liveness::Heartbeat::decode(&raw).unwrap();
-    assert!(!beat.stopped, "node-a said that it stopped cleanly");
+    use churnfs_object::liveness::{read_claim, read_session, SessionState};
+    let claim = read_claim(&store, &root, "node-a").unwrap();
+    let session = claim.expect("a claim").0.unwrap().session;
+    let object = read_session(&store, &root, "node-a", session).unwrap();
+    let state = object.expect("a session").0.unwrap().state;
+    assert_eq!(state, SessionState::Live, "node-a said that it stopped");
     let start = Instant::now();
     let mut b = Server::spawn(&uri, "node-b", FAST);
     assert!(b.wait_listening(20), "b never took over");

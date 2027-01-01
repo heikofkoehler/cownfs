@@ -2,7 +2,7 @@
 //!
 //! Every node serves the namespace root (see [`crate::server::ClusterView`])
 //! and owns at most one volume. A [`ClusterAgent`] runs the node's
-//! rounds, one per heartbeat interval:
+//! rounds, one per interval of its lease:
 //!
 //! 1. Look for a newer junction table and publish it.
 //! 2. Look for a newer table of nodes (`cluster/members`).
@@ -12,7 +12,8 @@
 //! 4. Act on the newest assignment: take over the volume assigned to
 //!    this node (waiting until it is free, as a standby does), or hand
 //!    the owned volume to the node it was moved to. A takeover runs in a
-//!    thread of its own, so the rounds go on while it waits.
+//!    thread of its own, so the rounds go on while it waits. One that fails
+//!    is tried again after a while, which grows.
 //!
 //! A round makes no request for a volume this node does not own. Who
 //! serves such a volume is looked up when a client asks
@@ -23,11 +24,13 @@
 //! process exits and comes back as a fresh node, so no state of the
 //! old volume outlives it.
 
+use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
+use churnfs_object::liveness::Want;
 use churnfs_object::namespace::{
     Control, ControlLog, Controller, MembersTable, NamespaceLog, NsTable,
 };
@@ -42,8 +45,8 @@ use crate::state::StateLogRecord;
 /// How a node is set up.
 pub struct ClusterConfig {
     pub bucket: Arc<dyn Bucket>,
-    /// The store handle for this node's heartbeat and ownership checks, with
-    /// the limits of [`LivenessPolicy::limits`]. None: use `bucket`.
+    /// The store handle for the lease of this node, with the limits of
+    /// [`LivenessPolicy::limits`]. None: use `bucket`.
     pub liveness_bucket: Option<Arc<dyn Bucket>>,
     /// Key prefix of the cluster in the bucket.
     pub root: String,
@@ -73,7 +76,8 @@ pub enum AgentEvent {
     Released { volume: String, to: String },
     /// Another node took `volume` over: stop serving and exit.
     Fenced { volume: String },
-    /// Another process runs as this node: stop serving and exit.
+    /// The session of this node was ended by another process: stop serving
+    /// and exit.
     Replaced,
     /// Something to log.
     Note(String),
@@ -127,6 +131,20 @@ pub fn decode_state(raw: &[u8], volume: [u8; 16]) -> std::io::Result<Vec<StateLo
     Ok(out)
 }
 
+/// A volume that could not be taken over.
+struct Retry {
+    /// What the namespace said about it.
+    uuid: [u8; 16],
+    /// Try again then.
+    at: Instant,
+    wait: Duration,
+    /// The error, as it was reported.
+    said: String,
+}
+
+/// The longest time between two tries to take a volume over.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
+
 /// One node's agent. See the module docs.
 pub struct ClusterAgent {
     /// For the thread of a takeover.
@@ -146,6 +164,8 @@ pub struct ClusterAgent {
     wanted: Mutex<Option<String>>,
     /// The takeover under way, or ended and not looked at yet.
     acquiring: Mutex<Option<JoinHandle<std::io::Result<()>>>>,
+    /// By volume: those that could not be taken over.
+    retry: Mutex<HashMap<String, Retry>>,
     owned: Mutex<Option<Owned>>,
     done: std::sync::atomic::AtomicBool,
     events: Arc<dyn Fn(AgentEvent) + Send + Sync>,
@@ -244,16 +264,6 @@ impl ClusterAgent {
             &cfg.node,
             cfg.liveness.clone(),
         )?;
-        // Clientids and stateids carry the server id, and state moves
-        // between nodes with a volume (plan 5b): unless one was given,
-        // every process takes a random one, so a restarted node never
-        // reissues ids its previous process handed out.
-        if shared.state.server_id() == 0 {
-            let mut b = [0u8; 4];
-            use std::io::Read;
-            std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-            shared.set_server_id(u32::from_le_bytes(b).max(1));
-        }
         let events: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(events);
         let members = Arc::new(MembersTable::new(Arc::clone(&cfg.bucket), &cfg.root)?);
         let view = Arc::new(ClusterView::with_owners(
@@ -263,7 +273,7 @@ impl ClusterAgent {
         let controller = Controller::new(
             Arc::clone(&cfg.bucket),
             &cfg.root,
-            &cfg.node,
+            (&cfg.node, lease.session()),
             cfg.liveness.clone(),
         );
         shared.cluster = Some(Arc::clone(&view));
@@ -284,6 +294,7 @@ impl ClusterAgent {
             controller: Mutex::new(controller),
             wanted: Mutex::new(None),
             acquiring: Mutex::new(None),
+            retry: Mutex::default(),
             owned: Mutex::new(None),
             done: std::sync::atomic::AtomicBool::new(false),
             events,
@@ -319,8 +330,8 @@ impl ClusterAgent {
             .map(|o| o.volume.clone())
     }
 
-    /// No more rounds, and no new volume: the server stops. The heartbeat
-    /// goes on until the last commit is made.
+    /// No more rounds, and no new volume: the server stops. The lease goes on
+    /// until the last commit is made.
     pub fn stop(&self) {
         self.done.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -430,6 +441,11 @@ impl ClusterAgent {
         let assigned = control.and_then(|c| c.volume_of(&self.cfg.node).map(str::to_string));
         // A takeover of another volume gives up when it sees this.
         *self.wanted.lock().unwrap() = assigned.clone();
+        let is_ours = |vol: &str| {
+            let node = control.and_then(|c| c.assignments.get(vol));
+            node == Some(&self.cfg.node)
+        };
+        self.retry.lock().unwrap().retain(|vol, _| is_ours(vol));
         let ended = self.collect_acquired();
         // Asked after that: a takeover that has ended is in here.
         let owned = self.owned_volume();
@@ -449,6 +465,12 @@ impl ClusterAgent {
                 let Some(j) = table.by_volume(&want) else {
                     return Ok(());
                 };
+                let mut retry = self.retry.lock().unwrap();
+                retry.retain(|vol, r| *vol != want || r.uuid == j.uuid);
+                if retry.get(&want).is_some_and(|r| Instant::now() < r.at) {
+                    return Ok(());
+                }
+                drop(retry);
                 self.start_acquire(want, j.name.clone(), j.uuid)
             }
             _ => ended.map(drop),
@@ -481,12 +503,46 @@ impl ClusterAgent {
             .spawn(move || {
                 // Dropped at the end, also by a panic.
                 let _ended = ended;
-                me.acquire(&vol, &name, uuid)
+                let result = me.acquire(&vol, &name, uuid);
+                me.acquire_ended(vol, uuid, result)
             })?;
         *self.acquiring.lock().unwrap() = Some(thread);
         match wait.recv_timeout(ACQUIRE_WAIT) {
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
             _ => self.finish_acquire(),
+        }
+    }
+
+    /// After a failure, say when to try again. Returns the error only if it is
+    /// another one than the last time.
+    fn acquire_ended(
+        &self,
+        vol: String,
+        uuid: [u8; 16],
+        result: std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut retry = self.retry.lock().unwrap();
+        let before = retry.remove(&vol);
+        let Err(e) = result else {
+            return Ok(());
+        };
+        let wait = match &before {
+            Some(r) => r.wait * 2,
+            None => self.cfg.liveness.interval,
+        };
+        let wait = wait.min(MAX_RETRY_WAIT);
+        let next = Retry {
+            uuid,
+            at: Instant::now() + wait,
+            wait,
+            said: e.to_string(),
+        };
+        let is_new = before.is_none_or(|r| r.said != next.said);
+        retry.insert(vol, next);
+        if is_new {
+            Err(e)
+        } else {
+            Ok(())
         }
     }
 
@@ -511,6 +567,7 @@ impl ClusterAgent {
             &self.cfg.bucket,
             &self.cfg.root,
             vol,
+            &Want { uuid: Some(uuid) },
             &self.lease,
             |m| (self.events)(AgentEvent::Note(m.to_string())),
             || self.is_unwanted(vol),
@@ -522,11 +579,6 @@ impl ClusterAgent {
             )));
             return Ok(());
         };
-        if fs.uuid() != uuid {
-            return Err(std::io::Error::other(format!(
-                "volume {vol}: uuid does not match the namespace"
-            )));
-        }
         if let Some(p) = &self.cfg.gc {
             sink.set_gc_policy(p.clone());
         }
@@ -554,8 +606,8 @@ impl ClusterAgent {
         if let Err(slot) = self.shared.slots.insert(Arc::clone(&slot)) {
             slot.close_gate();
             if self.is_done() {
-                // The volume belongs to this session, whose last heartbeat
-                // will say that it has stopped. So others need not wait.
+                // The volume belongs to this session, which will say that it
+                // has stopped. So others need not wait.
                 (self.events)(AgentEvent::Note(format!(
                     "volume {vol} not served: this node stops"
                 )));
@@ -731,6 +783,7 @@ mod tests {
         assert!(agent.owned_volume().is_none() && shared.slots.get(&uuid).is_none());
         // Once there is room, the next round serves it.
         shared.slots.remove(&first.uuid());
+        agent.retry.lock().unwrap().clear();
         agent.round().unwrap();
         assert_eq!(agent.owned_volume().as_deref(), Some("va"));
         let slot = shared.slot();
@@ -741,6 +794,110 @@ mod tests {
         agent.finish(&slot, AgentEvent::Fenced { volume });
         assert!(slot.volume().is_some_and(|v| v.serving()) && !slot.serving());
         assert!(shared.slots.all().is_empty());
+        let _ = agent.lease().stop();
+    }
+
+    /// The junction names a volume with another uuid. Nothing is written to it,
+    /// however often the node tries, and the error is logged once.
+    #[test]
+    fn a_volume_with_another_uuid_is_left_alone() {
+        let bucket: Arc<dyn Bucket> = Arc::new(churnfs_object::MemObjectStore::new());
+        let add = || churnfs_object::create_volume(Arc::clone(&bucket), "c", "va", "mkfs", 4096);
+        drop(add().unwrap());
+        let ns = NamespaceLog::new(Arc::clone(&bucket), "c").unwrap();
+        ns.add(&bucket, "c", "a", "va").unwrap();
+        // The volume is made anew.
+        let dir = "c/vol/va";
+        for key in bucket.list_after(dir, None).unwrap() {
+            bucket.delete(&key).unwrap();
+        }
+        drop(add().unwrap());
+        let keys = || bucket.list_after(dir, None).unwrap();
+        let before = keys();
+        assert!(!before.is_empty());
+        let cfg = ClusterConfig {
+            bucket: Arc::clone(&bucket),
+            liveness_bucket: None,
+            root: "c".into(),
+            node: "n1".into(),
+            liveness: LivenessPolicy::default(),
+            gc: None,
+            grace: Duration::ZERO,
+            address_of: Arc::new(|n: &str| n.to_string()),
+        };
+        let mut shared = Shared::new(placeholder_fs());
+        let agent = ClusterAgent::new(cfg, &mut shared, |_| {}).unwrap();
+        let mut errors = Vec::new();
+        for _ in 0..20 {
+            errors.extend(agent.round().err().map(|e| e.to_string()));
+            // The time to wait is over.
+            for r in agent.retry.lock().unwrap().values_mut() {
+                r.at = Instant::now();
+            }
+        }
+        assert_eq!(keys(), before);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("uuid does not match the namespace"));
+        assert!(agent.owned_volume().is_none());
+        // It was tried in every round all the same.
+        let wait = agent.retry.lock().unwrap()["va"].wait;
+        assert_eq!(wait, MAX_RETRY_WAIT);
+        // And not in the next one.
+        agent.round().unwrap();
+        let at = agent.retry.lock().unwrap()["va"].at;
+        agent.round().unwrap();
+        assert_eq!(agent.retry.lock().unwrap()["va"].at, at);
+        // With several volumes (4.13) each has a pause of its own.
+        let other = Retry {
+            uuid: [9; 16],
+            at,
+            wait: MAX_RETRY_WAIT,
+            said: String::new(),
+        };
+        agent.retry.lock().unwrap().insert("vb".into(), other);
+        let mut both = agent.ctl.head().unwrap().unwrap();
+        both.assignments.insert("vb".into(), "n1".into());
+        agent.act(&agent.ns.table().unwrap(), Some(&both)).unwrap();
+        assert_eq!(agent.retry.lock().unwrap().len(), 2);
+        // It is given to another node and back: that is a new start.
+        agent.ctl.reassign("va", "n2").unwrap();
+        let head = agent.ctl.head().unwrap();
+        agent.act(&NsTable::default(), head.as_ref()).unwrap();
+        assert!(agent.retry.lock().unwrap().is_empty());
+        let _ = agent.lease().stop();
+    }
+
+    #[test]
+    fn tries_to_take_a_volume_become_rare() {
+        let bucket: Arc<dyn Bucket> = Arc::new(churnfs_object::MemObjectStore::new());
+        let cfg = ClusterConfig {
+            bucket,
+            liveness_bucket: None,
+            root: "c".into(),
+            node: "n1".into(),
+            liveness: LivenessPolicy {
+                interval: Duration::from_secs(1),
+                ..LivenessPolicy::default()
+            },
+            gc: None,
+            grace: Duration::ZERO,
+            address_of: Arc::new(|n: &str| n.to_string()),
+        };
+        let mut shared = Shared::new(placeholder_fs());
+        let agent = ClusterAgent::new(cfg, &mut shared, |_| {}).unwrap();
+        let fails = |what: &str| {
+            let e = Err(std::io::Error::other(what.to_string()));
+            let said = agent.acquire_ended("va".into(), [1; 16], e).is_err();
+            let wait = agent.retry.lock().unwrap()["va"].wait;
+            (said, wait.as_secs())
+        };
+        let waits: Vec<_> = (0..8).map(|_| fails("a")).collect();
+        let want = [1, 2, 4, 8, 16, 32, 60, 60].map(|s| (s == 1, s));
+        assert_eq!(waits, want);
+        // Another error is said once.
+        assert_eq!([fails("b"), fails("b")], [(true, 60), (false, 60)]);
+        agent.acquire_ended("va".into(), [1; 16], Ok(())).unwrap();
+        assert_eq!(fails("b"), (true, 1));
         let _ = agent.lease().stop();
     }
 

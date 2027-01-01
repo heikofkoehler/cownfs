@@ -196,7 +196,7 @@ None of them holds file data.
 | `<image>.lock` | every program that opens the image for writing | Empty. The lock on it keeps a second process on the same machine from writing the image |
 | `<image>.repl`, or the file given with `--state` | `churnfs-replicate send` and `drive` | What the replica has: block (8) and generation (4) of the four tree roots, generation of the commit (8), uuid (16), all big-endian. The next `send` sends only what changed since. Without it everything is sent |
 | `<image>.repl.status`, or the `--state` file with the ending `.status` | `churnfs-replicate drive`, after each try | JSON: last success, how far the replica is behind, last error. `churnfs-replicate status` prints it |
-| the file given with `--state-wal` | `churnfs-server` | Log of the opens and locks of NFS clients, so that a restarted server still knows them. A header of 24 bytes with the tag `CWAL`, then one record per change, all big-endian. Not written without the option |
+| the file given with `--state-wal` | `churnfs-server` | Log of the opens and locks of NFS clients, so that a restarted server still knows them. A header of 24 bytes with the tag `CWAL` and the server ID and boot generation of the process that began the file (not used again), then one record per change, all big-endian. Not written without the option |
 
 ### Superblock slots
 
@@ -285,7 +285,8 @@ a restart of the same node. So two owners never write the same key.
 |---|---|---|---|---|
 | `ns/<gen>` | text: [all junctions](#the-junction-table) | `churnfs-mkfs --junction` | once | by the controller, once it is old ([rule](architecture.md#the-shared-logs)) |
 | `ctl/<gen>` | text: the controller, and one line `a <volume> <node>` per assignment | the controller, or a node that takes over that role; the node that gets `POST /move` | once | the same |
-| `nodes/<node>` | text: heartbeat with session, counter, and the volumes the node owns | each node, every [few seconds](architecture.md#timing) | overwritten, if unchanged since the node's last write | never |
+| `session/<node>/<session>` | text: the [session](#sessions-and-claims) of one process | that process, every [few seconds](architecture.md#timing); at the end perhaps another one | overwritten, if unchanged since the last look | by the controller, an hour after the session has ended. A server without a cluster has none: each start leaves one object, which can be deleted by hand an hour after that server has ended |
+| `nodes/<node>` | text: the [claim](#sessions-and-claims), which session has the node ID | each process, when it starts | overwritten, if unchanged since the last look | never |
 | `members` | text: live nodes with session and load | the controller | overwritten when it changes | never |
 
 With `CHURNFS_ETCD` set, the three logs (`manifest/`, `ns/`, `ctl/`) are kept in
@@ -306,12 +307,36 @@ the junctions were made. A table without `next` never had a junction, or was
 written by an earlier version. The latter has no numbers either, and every node
 counts its lines from 3; the next change of the table writes the numbers down.
 
-In the table, in the entries of `ctl` and in a heartbeat, further fields
+In the table, in the entries of `ctl` and in a session, further fields
 `key=value` at the end of a line are skipped, so a later version can add some.
 They are lost when a program that does not know them writes the next entry.
 Versions before this one refuse a table with numbers: all nodes, and the
 `churnfs-mkfs` that adds junctions, have to be updated before the table is changed
 for the first time.
+
+#### Sessions and claims
+
+```text
+cowses1 <node> <session> <counter> live|stopped|broken vols=<volume>,... by=<node>:<session>
+conode1 <node> <session>
+```
+
+The first line is a session, the second a claim. A session number has 16 hex digits
+and is never 0, which stands for tools in a manifest. What the states mean is in
+[architecture.md](architecture.md#who-a-node-is). The counter goes up with every
+beat, so no two versions of a session are equal. Nobody may write a session again
+once it is `stopped` or `broken`. `vols` is only for the controller, which places
+volumes by it. `by` is there if the session is broken, and says who did it.
+
+A reader that does not know the word for the state, or cannot read the object, must
+not take the session for ended. A missing object does mean that it has ended: the
+process creates it before anything names its session.
+
+Earlier versions wrote a line `cowhb1 …` to `nodes/<node>` every few seconds and had
+no sessions. Stop all processes of such a version before the first one of this
+version starts; nothing checks that. A new process treats such an object as one that
+it cannot read: it waits 15 s and replaces it. A volume whose manifest names a
+process of the earlier version is free at once.
 
 ### Segments
 
@@ -539,7 +564,7 @@ The order of these steps is in the
 | Commit of an object volume | [object/volume.rs](../crates/churnfs-object/src/volume.rs) |
 | When objects are deleted | [object/gc.rs](../crates/churnfs-object/src/gc.rs), [object/caslog.rs](../crates/churnfs-object/src/caslog.rs) |
 | Reader pins | [object/pins.rs](../crates/churnfs-object/src/pins.rs) |
-| Heartbeats | [object/liveness.rs](../crates/churnfs-object/src/liveness.rs) |
+| Sessions, claims | [object/liveness.rs](../crates/churnfs-object/src/liveness.rs) |
 | Junctions, assignments, table of nodes | [object/namespace.rs](../crates/churnfs-object/src/namespace.rs) |
 | Logs in etcd | [object/etcd.rs](../crates/churnfs-object/src/etcd.rs) |
 | NFS state in a planned move | [nfs/cluster.rs](../crates/churnfs-nfs/src/cluster.rs) |

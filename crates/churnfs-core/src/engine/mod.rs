@@ -15,12 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::block::{BlockDevice, FileDevice};
-use crate::btree::{BTree, NodeId};
+use crate::btree::{BTree, NodeId, Step};
 use crate::health::{is_outage, PatientDevice, StoreHealth};
 use crate::store::{self, BlockArena, BlockCodec, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 pub use crate::txg::TxgCoord;
 use crate::volume::now_nanos;
+use crate::wanted;
 use crate::BLOCK_SIZE;
 
 mod check;
@@ -85,6 +86,33 @@ struct Heights {
     dirs: u64,
     extents: u64,
     snaps: u64,
+}
+
+/// What a change does to the trees, in this order (see [`Fs::foresee`]).
+#[derive(Default)]
+struct Ahead {
+    inodes: Vec<Step<u64, Inode>>,
+    dirs: Vec<Step<DirKey, DirEnt>>,
+    extents: Vec<Step<ExtentKey, Extent>>,
+}
+
+impl Ahead {
+    /// One name less for the file `ino`, and no file if it was the last.
+    fn drop_link(&mut self, ino: u64, inode: &Inode) {
+        if inode.nlink <= 1 {
+            let key = |off| ExtentKey { ino, off };
+            self.extents.push(Step::RemoveRange(key(0), key(u64::MAX)));
+            self.inodes.push(Step::Remove(ino));
+        }
+    }
+
+    /// Remove the empty directory `ino`, but not its name.
+    fn drop_dir(&mut self, ino: u64) -> Result<(), FsError> {
+        self.dirs.push(Step::Remove(DirKey::new(ino, b".")?));
+        self.dirs.push(Step::Remove(DirKey::new(ino, b"..")?));
+        self.inodes.push(Step::Remove(ino));
+        Ok(())
+    }
 }
 
 /// A change that needs all its space before it begins, so that without space
@@ -705,7 +733,7 @@ pub type OnFailed = Arc<dyn Fn(&str) + Send + Sync>;
 pub const XATTR_FILE: &[u8] = b".xattrs";
 
 /// Optional setattr fields.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SetAttrs {
     pub mode: Option<u32>,
     pub uid: Option<u32>,
@@ -1703,6 +1731,31 @@ impl Fs {
         }
         self.counted = Some(self.change_count());
         Ok(())
+    }
+
+    /// Call this directly before the first change of an operation, after all
+    /// else that it reads. Inside [`Fs::try_change`] it reads the tree nodes
+    /// that the steps are going to read, and fails if anything that the
+    /// operation has read so far must be fetched first. Reads that are not
+    /// listed wait for the store.
+    fn foresee(&self, ahead: Ahead) -> Result<(), FsError> {
+        if wanted::is_noting() {
+            self.keep_nodes(true);
+            self.inodes.foresee(&ahead.inodes)?;
+            self.dirs.foresee(&ahead.dirs)?;
+            self.extents.foresee(&ahead.extents)?;
+            if self.free_block_count() <= 2 * SHORT {
+                self.heights()?;
+            }
+        }
+        wanted::settle().map_err(|e| FsError::Store(StoreError::Io(e)))
+    }
+
+    /// See [`BlockArena::keep_nodes`].
+    fn keep_nodes(&self, keep: bool) {
+        self.inodes.store_handle().keep_nodes(keep);
+        self.dirs.store_handle().keep_nodes(keep);
+        self.extents.store_handle().keep_nodes(keep);
     }
 
     /// Free a data block. Deferred like metadata frees: the bitmap bit is

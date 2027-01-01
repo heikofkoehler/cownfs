@@ -18,12 +18,13 @@ zero with the process, those of a volume when the node takes the volume over.
 | `churnfs_s3_bytes_total` | counter | `direction`, `kind` | manifest and table bytes per commit; 3.17, 5.13, 5.22 |
 | `churnfs_s3_call_seconds` | histogram | `handle`, `op`, `le` | a slow store; 3.28 |
 
-- `handle`: `liveness` is the connection for heartbeats and ownership checks,
-  which never repeats a request; `data` is everything else.
+- `handle`: `liveness` is the connection for the beats of the node and for what it
+  reads of other sessions, which never repeats a request; `data` is everything else.
 - `op`: `put_create`, `put`, `put_if_match`, `get`, `get_range`, `head`,
   `list`, `delete`, `delete_many`.
 - `kind`: what the key names: `manifest`, `segment`, `copy`, `page`, `pack`,
   `pin`, `state`, `heartbeat`, `members`, `namespace`, `control`, `other`.
+  `heartbeat` is a [session or a claim](storage-layout.md#sessions-and-claims).
   `page` is the [segment table](storage-layout.md#the-segment-table). `pack` stays at
   zero until there are packs.
 - `result`: `refused` is a conditional write that found another object. That is
@@ -83,16 +84,20 @@ away. Image files and read replicas have none.
 
 | Name | Type | Labels | For |
 |---|---|---|---|
-| `churnfs_op_total`, `churnfs_op_errors`, `churnfs_op_latency_us` | counter | `op` | NFS operations, failed ones, and their time in microseconds. Requests refused before their first operation (limits per client, changes held back) are not in them. A WRITE refused by a limit per file, or because too much is uncommitted, counts as failed |
+| `churnfs_op_total`, `churnfs_op_errors`, `churnfs_op_latency_us` | counter | `op` | NFS operations, failed ones, and their time in microseconds, which includes the wait for a commit. Requests refused before their first operation (limits per client, changes held back) are not in them. A WRITE refused by a limit per file, or because too much is uncommitted, counts as failed |
 | `churnfs_connections` | gauge | | open NFS connections |
 | `churnfs_connections_refused_total` | counter | | connections over the limit |
-| `churnfs_drc_replies_total` | counter | `kind` | repeated requests that got [the reply of the first one](architecture.md#server-churnfs-nfs): `done`, or `running` if they had to wait for it. Clients that lose their connections |
+| `churnfs_drc_replies_total` | counter | `kind` | repeated requests that got [the reply of the first one](architecture.md#server-churnfs-nfs): `done`, or `running` if it still ran or waited. Clients that lose their connections |
 | `churnfs_drc_bytes` | gauge | | memory of the remembered replies, at most about 64 MiB |
 | `churnfs_drc_evicted_total` | counter | | remembered replies dropped because of a limit in bytes. Busy clients always cause some |
 | `churnfs_throttled_total` | counter | `limit` | requests that a limit refused. `uncommitted`: too many changes of the volume wait for a commit, because the store is slow or does not answer |
 | `churnfs_store_waiting` | gauge | | commits that are repeated because the store does not answer, and requests that wait for it. Above 0: [an outage](architecture.md#when-the-store-does-not-answer), and leases do not end |
 | `churnfs_reads_again_total` | counter | | rounds in which a request let go of the lock of its volume to read from the store, and then started again ([why](architecture.md#reads-and-the-lock)). Much higher than the number of requests that miss the cache: they compete with changes |
 | `churnfs_reads_under_lock_total` | counter | | requests that gave up on that after 64 rounds and waited for the store under the lock, which stops the volume. Normally 0 |
+| `churnfs_changes_again_total` | counter | | the same rounds for requests that change something |
+| `churnfs_changes_under_lock_total` | counter | | changes that waited for the store under the lock: after 128 rounds, when they needed more than 32,768 blocks (a very large delete), or because a block was not foreseen. Normally 0 |
+| `churnfs_replies_waiting` | gauge | | finished replies that [wait](architecture.md#replies-that-wait) for a commit, for the ownership of a volume or for a client that does not read. High for long: the store is slow |
+| `churnfs_replies_waited_inline_total` | counter | | requests that waited for one of these and kept their connection meanwhile, because of a limit, an NFSv4.1 session or a second change in the same compound. If it rises fast, clients with one connection wait behind them |
 | `churnfs_uptime_seconds` | gauge | | restarts |
 
 Labels never hold a key, a client, a node or the text of an error, so the number
@@ -102,7 +107,7 @@ practice), 234 for the histogram and 19 per volume.
 ## Formulas
 
 Requests per round of an idle node, without the uploads of commits. A node
-writes one heartbeat per round:
+writes its session once per round:
 
 ```promql
 sum by (instance) (

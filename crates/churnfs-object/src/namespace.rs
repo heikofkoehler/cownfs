@@ -15,22 +15,25 @@
 //!   addresses: a name can lead to another address on another machine, above
 //!   all on the node's own, so the node that refers a client looks it up.
 //!
-//! Both logs change rarely; nodes poll them every heartbeat interval.
+//! Both logs change rarely; nodes poll them once per interval.
 //! The controller trims them ([`Retention`]).
 //!
 //! # What a round costs
 //!
-//! Only the controller lists and reads the heartbeats. Every other node
-//! reads the controller's, to replace it when it is gone. So the requests
-//! of such a node do not grow with the nodes or the volumes. The controller
-//! reads a manifest only for a volume that needs a node while one is free.
+//! Only the controller lists the sessions of all nodes, and reads those that
+//! have changed. Every other node reads the controller's, to replace it when
+//! it is gone. So the requests of such a node do not grow with the nodes or
+//! the volumes. The controller reads a manifest only for a volume that needs a
+//! node while one is free.
 //!
 //! # Nothing here decides ownership
 //!
 //! A taker judges the old owner by its own reads of the manifest log and
-//! the heartbeat ([`crate::liveness`]) and never by the table of nodes or
-//! by what the controller thinks. An old or wrong entry here costs a wrong
-//! referral, a delay or a needless move.
+//! the session of the old owner ([`crate::liveness`]) and never by the table
+//! of nodes or by what the controller thinks. An old or wrong entry here costs
+//! a wrong referral, a delay or a needless move. What the controller does for
+//! the takers is to break a silent session, by the rules that hold for
+//! everybody, so that they find it broken and need not wait.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -38,10 +41,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::bucket::{CreateError, ETag, Fetched, ReplaceError};
+use crate::bucket::{copy_error, CreateError, ETag, Fetched, ReplaceError};
 use crate::caslog::{CasError, LogTail, Retention};
 use crate::keys::{validate_id, ClusterKeys, VolumeKeys};
-use crate::liveness::{read_heartbeat, Heartbeat, LivenessPolicy};
+use crate::liveness::{
+    break_session, read_claim, read_session, Break, FoundSession, LivenessPolicy, SessionObject,
+    Version, Watch,
+};
 use crate::manifest::ManifestLog;
 use crate::Bucket;
 
@@ -563,9 +569,9 @@ impl ControlLog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     pub node: String,
-    /// The session in its heartbeat: a restarted node has a new one.
+    /// A restarted node has a new one.
     pub session: u64,
-    /// How many volumes its heartbeat lists.
+    /// How many volumes its session object lists.
     pub load: u32,
 }
 
@@ -831,67 +837,62 @@ pub fn place(
     out
 }
 
-/// A heartbeat being watched. A node is dead once its heartbeat has not
-/// changed for `T + margin` on our clock, or once it stopped cleanly.
+/// A session as the controller sees it.
 ///
-/// Only time in which the heartbeat could be read counts. While the store is
-/// down for everybody no node can beat, and the first read after that finds
-/// what was there before: every node gets the full `T + margin` again. This
-/// is only the controller's view. It can make a decision late; a taker judges
-/// the owner by itself (see [`crate::liveness`]).
-struct Beat {
-    /// None: no read has succeeded yet.
-    raw: Option<Vec<u8>>,
-    /// For how long `raw` has been seen unchanged, up to `until`.
-    silent: Duration,
-    until: Instant,
-    /// `silent` began again after a time without reads. Not a second time for
-    /// the same `raw`: where rounds are always slow, a dead node must be found
-    /// too.
-    excused: bool,
-    /// The node is known to have been alive lately. See [`Controller::scan`].
+/// This is only its view. It can make a decision late; whether a volume may be
+/// taken is judged by the taker itself (see [`crate::liveness`]).
+struct Session {
+    watch: Watch,
+    /// None: it was not read yet, or does not decode.
+    object: Option<SessionObject>,
+    /// The process is known to have been alive lately. See
+    /// [`Controller::scan`].
     sure: bool,
+    /// When its object last changed.
+    changed: Instant,
+    /// Since when we know that it has ended.
+    ended: Option<Instant>,
 }
 
-impl Beat {
+impl Session {
     fn new(sure: bool) -> Self {
         Self {
-            raw: None,
-            silent: Duration::ZERO,
-            until: Instant::now(),
-            excused: false,
+            watch: Watch::default(),
+            object: None,
             sure,
+            changed: Instant::now(),
+            ended: None,
         }
     }
 
-    /// A read sent at `asked` returned `raw`. Nodes beat once per `interval`.
-    fn saw(&mut self, raw: Vec<u8>, asked: Instant, interval: Duration) {
-        if self.raw.as_ref() != Some(&raw) {
+    /// A read sent at `asked` returned `found`.
+    fn saw(&mut self, (object, version): FoundSession, asked: Instant, interval: Duration) {
+        let now = Instant::now();
+        if self.watch.saw(version, asked, now, interval) {
             // It has beaten while we watched.
-            self.sure |= self.raw.is_some();
-            self.raw = Some(raw);
-            self.silent = Duration::ZERO;
-            self.until = Instant::now();
-            self.excused = false;
-            return;
+            self.sure = true;
+            self.changed = now;
         }
-        let gap = asked.saturating_duration_since(self.until);
-        if gap > interval * 3 && !self.excused {
-            self.silent = Duration::ZERO;
-            self.excused = true;
+        if object.as_ref().is_some_and(|o| o.state.is_final()) {
+            self.ended.get_or_insert(now);
         } else {
-            self.silent += gap.min(interval * 2);
+            // Without `If-Match` a late beat can overwrite `broken`.
+            self.ended = None;
         }
-        self.until = self.until.max(asked);
+        self.object = object;
     }
 
-    fn decoded(&self) -> Option<Heartbeat> {
-        Heartbeat::decode(self.raw.as_ref()?).ok()
+    fn is_alive(&self) -> bool {
+        self.sure && self.ended.is_none()
     }
+}
 
-    fn is_gone(&self, policy: &LivenessPolicy) -> bool {
-        self.silent >= policy.takeover_wait() || self.decoded().is_some_and(|h| h.stopped)
-    }
+/// The controller as another node sees it.
+struct Boss {
+    node: String,
+    /// Its session. None: not known yet.
+    session: Option<u64>,
+    watch: Watch,
 }
 
 /// A node that counts as alive.
@@ -899,12 +900,18 @@ impl Beat {
 struct LiveNode {
     node: String,
     session: u64,
-    /// What its heartbeat lists.
+    /// What its session object lists.
     volumes: Vec<String>,
 }
 
 /// Requests a controller has under way at once.
 const WIDTH: usize = 16;
+
+/// How long the object of a session that has ended is kept.
+const KEEP_ENDED: Duration = Duration::from_secs(3600);
+
+/// A node, and the number of one of its sessions.
+type SessionId = (String, u64);
 
 /// How long a volume is left alone after its manifest could not be read.
 const RETRY: Duration = Duration::from_secs(60);
@@ -919,12 +926,14 @@ pub struct Controller {
     bucket: Arc<dyn Bucket>,
     root: String,
     me: String,
+    /// Our session.
+    session: u64,
     policy: LivenessPolicy,
-    /// While another node is the controller: that node, by its heartbeat.
-    boss: Option<(String, Beat)>,
-    /// While this node is the controller: every node, by its heartbeat.
-    /// None: it has not looked yet.
-    nodes: Option<HashMap<String, Beat>>,
+    /// While another node is the controller: that node.
+    boss: Option<Boss>,
+    /// While this node is the controller: every session. None: it has not
+    /// looked yet.
+    sessions: Option<HashMap<SessionId, Session>>,
     /// Volumes whose manifest could not be read, and when that was.
     skip: HashMap<String, Instant>,
     settled: Option<Settled>,
@@ -942,14 +951,21 @@ struct Settled {
 }
 
 impl Controller {
-    pub fn new(bucket: Arc<dyn Bucket>, root: &str, me: &str, policy: LivenessPolicy) -> Self {
+    /// For the node `me` and its session.
+    pub fn new(
+        bucket: Arc<dyn Bucket>,
+        root: &str,
+        (me, session): (&str, u64),
+        policy: LivenessPolicy,
+    ) -> Self {
         Self {
             bucket,
             root: root.to_string(),
             me: me.to_string(),
+            session,
             policy,
             boss: None,
-            nodes: None,
+            sessions: None,
             skip: HashMap::new(),
             settled: None,
             passes: 0,
@@ -972,14 +988,14 @@ impl Controller {
         let head = match head {
             Some(h) if h.controller == self.me => h,
             head => {
-                self.nodes = None;
+                self.sessions = None;
                 if let Some(h) = &head {
                     if !self.is_boss_gone(&h.controller, note) {
                         return Ok(head);
                     }
                 }
                 // Take the role first and look around after: of all the
-                // nodes that see this, only the winner reads every heartbeat.
+                // nodes that see this, only the winner reads every session.
                 let prev = head.unwrap_or_default();
                 let claim = Control {
                     generation: prev.generation + 1,
@@ -989,6 +1005,7 @@ impl Controller {
                 if !ctl.append(&claim)? {
                     return ctl.head();
                 }
+                self.boss = None;
                 claim
             }
         };
@@ -1012,56 +1029,103 @@ impl Controller {
         }
     }
 
-    /// Is `boss`, the controller, gone? One request.
+    /// Is `boss`, the controller, gone? One request at rest.
     fn is_boss_gone(&mut self, boss: &str, note: &mut dyn FnMut(String)) -> bool {
-        if self.boss.as_ref().is_none_or(|(n, _)| n != boss) {
-            self.boss = Some((boss.to_string(), Beat::new(true)));
+        if self.boss.as_ref().is_none_or(|b| b.node != boss) {
+            self.boss = Some(Boss {
+                node: boss.to_string(),
+                session: None,
+                watch: Watch::default(),
+            });
         }
-        let (_, beat) = self.boss.as_mut().expect("set above");
-        let asked = Instant::now();
-        match read_heartbeat(self.bucket.as_ref(), &self.root, boss) {
-            Ok(Some(raw)) => {
-                beat.saw(raw, asked, self.policy.interval);
-                beat.is_gone(&self.policy)
+        self.look_at_boss().unwrap_or_else(|e| {
+            note(format!("looking at the controller's session failed: {e}"));
+            false
+        })
+    }
+
+    /// Has the session of the controller ended? Break it if it is silent.
+    fn look_at_boss(&mut self) -> io::Result<bool> {
+        let (bucket, root) = (self.bucket.as_ref(), &self.root);
+        let b = self.boss.as_mut().expect("set by the caller");
+        loop {
+            if let Some(session) = b.session {
+                let asked = Instant::now();
+                let found = read_session(bucket, root, &b.node, session)?;
+                let live = |(o, _): &FoundSession| !o.as_ref().is_some_and(|o| o.state.is_final());
+                if let Some((_, version)) = found.filter(live) {
+                    let interval = self.policy.interval;
+                    b.watch
+                        .saw(version.clone(), asked, Instant::now(), interval);
+                    if !b.watch.is_due(&self.policy) {
+                        return Ok(false);
+                    }
+                    let by = (self.me.as_str(), self.session);
+                    if break_session(bucket, root, &b.node, session, &version, by)?
+                        == Break::Changed
+                    {
+                        return Ok(false);
+                    }
+                }
             }
-            Ok(None) => true,
-            Err(e) => {
-                note(format!("reading the controller's heartbeat failed: {e}"));
-                false
+            // It has ended, or we do not know it yet. The node may run again.
+            match read_claim(bucket, root, &b.node)? {
+                Some((Ok(claim), _)) if b.session != Some(claim.session) => {
+                    b.session = Some(claim.session);
+                    b.watch = Watch::default();
+                }
+                _ => return Ok(true),
             }
         }
     }
 
-    /// Read every heartbeat and return the live nodes, by name.
+    /// Look at every session, break those that are silent, and return the live
+    /// nodes, by name.
     ///
-    /// A node seen for the first time counts as alive until it had `T +
+    /// A session seen for the first time counts as alive until it had `T +
     /// margin` to beat. Not so in the first scan of a new controller, which
-    /// finds the heartbeats of nodes that died long ago: there somebody must
-    /// vouch for the node, the last table of nodes (`before`) or an
-    /// assignment in `head`. Any other counts from its next beat.
+    /// may find sessions that died with nobody there to break them: there
+    /// somebody must vouch for the node, the last table of nodes (`before`) or
+    /// an assignment in `head`. Any other counts from its next beat.
     fn scan(
         &mut self,
         before: Option<&Members>,
         head: &Control,
         note: &mut dyn FnMut(String),
     ) -> io::Result<Vec<LiveNode>> {
-        let dir = ClusterKeys::new(&self.root)?.nodes_dir();
-        let keys = self.bucket.list_after(&dir, None)?;
-        let names: Vec<&str> = keys
+        let keys = ClusterKeys::new(&self.root)?;
+        let (bucket, root) = (self.bucket.as_ref(), self.root.as_str());
+        let asked = Instant::now();
+        let listed: Vec<(SessionId, Option<Version>)> = match bucket
+            .list_meta(&keys.sessions_dir(), None)
+        {
+            Ok(l) => l
+                .into_iter()
+                .filter_map(|(k, m)| Some((keys.parse_session(&k)?, Some(Version::Tag(m.etag)))))
+                .collect(),
+            Err(e) if is_unsupported(&e) => bucket
+                .list_after(&keys.sessions_dir(), None)?
+                .iter()
+                .filter_map(|k| Some((keys.parse_session(k)?, None)))
+                .collect(),
+            Err(e) => return Err(e),
+        };
+        let first = self.sessions.is_none();
+        let mut last = self.sessions.take().unwrap_or_default();
+        // One request per session that has changed: per live node.
+        let changed: Vec<&SessionId> = listed
             .iter()
-            .filter_map(|k| k.strip_prefix(&dir)?.strip_prefix('/'))
-            .filter(|n| validate_id("node id", n).is_ok())
+            .filter(|(id, version)| {
+                let known = last.get(id).and_then(|s| s.watch.version());
+                version.is_none() || known != version.as_ref()
+            })
+            .map(|(id, _)| id)
             .collect();
-        let reads = in_parallel(&names, WIDTH, |n| {
+        let reads = in_parallel(&changed, WIDTH, |(node, session)| {
             let asked = Instant::now();
-            (asked, read_heartbeat(self.bucket.as_ref(), &self.root, n))
+            (asked, read_session(bucket, root, node, *session))
         });
-        let first = self.nodes.is_none();
-        // What this node saw of the controller it replaced.
-        let mut last = self
-            .nodes
-            .take()
-            .unwrap_or_else(|| self.boss.take().into_iter().collect());
+        let mut reads: HashMap<&SessionId, _> = changed.into_iter().zip(reads).collect();
         let assigned: HashSet<&str> = head.assignments.values().map(String::as_str).collect();
         let vouched = |n: &str| {
             !first
@@ -1069,38 +1133,102 @@ impl Controller {
                 || assigned.contains(n)
                 || before.is_none_or(|t| t.get(n).is_some())
         };
-        // Nodes without an object are left out: they are dead.
+        // Sessions without an object are left out: they have ended.
         let mut seen = HashMap::new();
-        let mut live = Vec::new();
         let mut failed: Vec<String> = Vec::new();
-        for (node, (asked, read)) in names.into_iter().zip(reads) {
-            let mut beat = last
-                .remove(node)
-                .unwrap_or_else(|| Beat::new(vouched(node)));
-            match read {
-                Ok(Some(raw)) => beat.saw(raw, asked, self.policy.interval),
-                Ok(None) => continue,
-                Err(e) => failed.push(format!("{node}: {e}")),
+        for (id, version) in &listed {
+            let mut s = last
+                .remove(id)
+                .unwrap_or_else(|| Session::new(vouched(&id.0)));
+            match (reads.remove(id), version) {
+                (Some((asked, Ok(Some(found)))), _) => s.saw(found, asked, self.policy.interval),
+                (Some((_, Ok(None))), _) => continue,
+                (Some((_, Err(e))), _) => failed.push(format!("{}: {e}", id.0)),
+                // The same as before.
+                (None, Some(version)) => {
+                    let found = (s.object.take(), version.clone());
+                    s.saw(found, asked, self.policy.interval);
+                }
+                (None, None) => {}
             }
-            if beat.sure && !beat.is_gone(&self.policy) {
-                let hb = beat.decoded();
-                live.push(LiveNode {
-                    node: node.to_string(),
-                    session: match &hb {
-                        Some(h) => h.session,
-                        None => before.and_then(|t| t.get(node)).map_or(0, |m| m.session),
-                    },
-                    volumes: hb.and_then(|h| h.volumes).unwrap_or_default(),
-                });
-            }
-            seen.insert(node.to_string(), beat);
+            seen.insert(id.clone(), s);
         }
-        self.nodes = Some(seen);
         if let Some(e) = failed.first() {
-            note(format!("{} heartbeats not read: {e}", failed.len()));
+            note(format!("{} sessions not read: {e}", failed.len()));
         }
+        self.break_silent(&mut seen, note);
+        self.clean(&mut seen, note);
+
+        // A node that has just started again may still have its old session.
+        let mut alive: HashMap<&str, (&SessionId, &Session)> = HashMap::new();
+        for (id, s) in seen.iter().filter(|(_, s)| s.is_alive()) {
+            let newest = alive.entry(&id.0).or_insert((id, s));
+            if (newest.1.changed, newest.0) < (s.changed, id) {
+                *newest = (id, s);
+            }
+        }
+        let mut live: Vec<LiveNode> = alive
+            .into_values()
+            .map(|((node, session), s)| LiveNode {
+                node: node.clone(),
+                session: *session,
+                volumes: s.object.as_ref().map_or(Vec::new(), |o| o.volumes.clone()),
+            })
+            .collect();
         live.sort_by(|a, b| a.node.cmp(&b.node));
+        self.sessions = Some(seen);
         Ok(live)
+    }
+
+    /// Break every session that stood still for `W`. Its node counts as alive
+    /// until that has succeeded.
+    fn break_silent(&self, seen: &mut HashMap<SessionId, Session>, note: &mut dyn FnMut(String)) {
+        let silent: Vec<(SessionId, Version)> = seen
+            .iter()
+            .filter(|(_, s)| s.ended.is_none() && s.watch.is_due(&self.policy))
+            // Our own may beat again. If not, another node ends it.
+            .filter(|(id, _)| (id.0.as_str(), id.1) != (&self.me, self.session))
+            .filter_map(|(id, s)| Some((id.clone(), s.watch.version()?.clone())))
+            .collect();
+        let by = (self.me.as_str(), self.session);
+        let done = in_parallel(&silent, WIDTH, |((node, session), version)| {
+            let bucket = self.bucket.as_ref();
+            break_session(bucket, &self.root, node, *session, version, by)
+        });
+        for ((id, _), done) in silent.iter().zip(done) {
+            match done {
+                Ok(Break::Ended(_)) => {
+                    let s = seen.get_mut(id).expect("taken from there");
+                    s.ended = Some(Instant::now());
+                }
+                Ok(Break::Missing) => drop(seen.remove(id)),
+                // The next round finds its beat.
+                Ok(Break::Changed) => {}
+                Err(e) => note(format!("ending the silent session of {}: {e}", id.0)),
+            }
+        }
+    }
+
+    /// Delete some of the objects of sessions that ended long ago. Nobody needs
+    /// them: a missing object says the same.
+    fn clean(&self, seen: &mut HashMap<SessionId, Session>, note: &mut dyn FnMut(String)) {
+        let old: Vec<SessionId> = seen
+            .iter()
+            .filter(|(_, s)| s.ended.is_some_and(|t| t.elapsed() >= KEEP_ENDED))
+            .map(|(id, _)| id.clone())
+            .take(WIDTH)
+            .collect();
+        let keys = ClusterKeys::new(&self.root);
+        for id in old {
+            let deleted = keys
+                .as_ref()
+                .map_err(copy_error)
+                .and_then(|k| self.bucket.delete(&k.session(&id.0, id.1)?));
+            match deleted {
+                Ok(()) => drop(seen.remove(&id)),
+                Err(e) => note(format!("deleting an old session of {}: {e}", id.0)),
+            }
+        }
     }
 
     /// The table of nodes for `live`.
@@ -1203,6 +1331,7 @@ fn read_owner(bucket: &Arc<dyn Bucket>, root: &str, vol: &str) -> io::Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::liveness::{Claim, SessionState};
 
     /// A junction without a number.
     fn junction(name: &str, volume: &str, uuid: u8) -> Junction {
@@ -1562,12 +1691,14 @@ mod tests {
         }
     }
 
-    /// A cluster whose heartbeats the test writes itself.
+    /// A cluster whose sessions the test writes itself.
     struct World {
         faults: Arc<crate::FaultBucket>,
         bucket: Arc<dyn Bucket>,
         seq: AtomicUsize,
         policy: LivenessPolicy,
+        /// The nodes that run their second process.
+        restarted: Mutex<HashSet<String>>,
     }
 
     /// One node's side of it.
@@ -1594,20 +1725,45 @@ mod tests {
                 faults,
                 seq: AtomicUsize::new(1),
                 policy,
+                restarted: Mutex::default(),
             }
         }
 
+        fn session(&self, node: &str) -> u64 {
+            7 + u64::from(self.restarted.lock().unwrap().contains(node))
+        }
+
+        /// From now on `node` is another process.
+        fn restart(&self, node: &str) {
+            assert!(self.restarted.lock().unwrap().insert(node.into()));
+        }
+
         fn write(&self, node: &str, stopped: bool, volumes: &[&str]) {
-            let hb = Heartbeat {
+            let session = self.session(node);
+            let object = SessionObject {
                 node: node.into(),
-                session: 7,
+                session,
                 seq: self.seq.fetch_add(1, Ordering::SeqCst) as u64,
-                stopped,
-                volumes: Some(volumes.iter().map(|v| v.to_string()).collect()),
-                guarded: false,
+                state: match stopped {
+                    true => SessionState::Stopped,
+                    false => SessionState::Live,
+                },
+                volumes: volumes.iter().map(|v| v.to_string()).collect(),
+                by: None,
             };
-            let key = ClusterKeys::new("r").unwrap().node(node).unwrap();
-            self.bucket.put(&key, hb.encode()).unwrap();
+            let claim = Claim {
+                node: node.into(),
+                session,
+            };
+            let keys = ClusterKeys::new("r").unwrap();
+            let put = |key: io::Result<String>, data| self.bucket.put(&key.unwrap(), data);
+            put(keys.session(node, session), object.encode()).unwrap();
+            put(keys.node(node), claim.encode()).unwrap();
+        }
+
+        fn state(&self, node: &str, session: u64) -> Option<SessionState> {
+            let found = read_session(self.bucket.as_ref(), "r", node, session).unwrap();
+            found.map(|(o, _)| o.unwrap().state)
         }
 
         fn beat(&self, nodes: &[&str]) {
@@ -1617,7 +1773,7 @@ mod tests {
         fn side(&self, me: &str) -> Side {
             let bucket = || Arc::clone(&self.bucket);
             Side {
-                c: Controller::new(bucket(), "r", me, self.policy.clone()),
+                c: Controller::new(bucket(), "r", (me, self.session(me)), self.policy.clone()),
                 ctl: ControlLog::new(bucket(), "r").unwrap(),
                 members: MembersTable::new(bucket(), "r").unwrap(),
                 notes: Vec::new(),
@@ -1678,7 +1834,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_heartbeat_that_stands_still_makes_a_node_dead() {
+    fn only_a_session_that_stands_still_makes_a_node_dead() {
         let w = World::with_policy(quick());
         let ns = Namespace::default();
         w.beat(&["n1", "n2", "n3"]);
@@ -1688,18 +1844,18 @@ mod tests {
         let m = n1.members.get().unwrap().get("n2").unwrap().clone();
         assert_eq!((m.session, m.load), (7, 0));
 
-        // The heartbeats of n2 cannot be read for longer than a node may be
+        // n2 beats, but that cannot be read for longer than a node may be
         // silent. That is no reason to think it dead.
         let until = Instant::now() + WAIT * 2;
         while Instant::now() < until {
-            w.beat(&["n1", "n3"]);
+            w.beat(&["n1", "n2", "n3"]);
             w.faults
-                .fail_nth(crate::BucketOp::Get, "nodes/n2", 1, crate::Fault::Before);
+                .fail_nth(crate::BucketOp::Get, "session/n2", 1, crate::Fault::Before);
             n1.round(&ns);
             assert_eq!(n1.table(), ["n1", "n2", "n3"]);
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(n1.notes.iter().all(|m| m.contains("heartbeats not read")));
+        assert!(n1.notes.iter().all(|m| m.contains("sessions not read")));
         assert!(!n1.notes.is_empty());
 
         // Now they can, and it does not beat: from here on its time runs.
@@ -1712,16 +1868,22 @@ mod tests {
         }
         assert_eq!(n1.table(), ["n1", "n3"]);
         assert!(start.elapsed() >= WAIT);
+        // Whoever wants its volumes need not wait again.
+        assert_eq!(w.state("n2", 7), Some(SessionState::Broken));
         // A clean stop counts at once, and so does a missing object.
         w.beat(&["n1"]);
         w.write("n3", true, &[]);
         n1.round(&ns);
         assert_eq!(n1.table(), ["n1"]);
+        w.restart("n2");
+        w.restart("n3");
         w.beat(&["n1", "n2", "n3"]);
         n1.round(&ns);
         assert_eq!(n1.table(), ["n1", "n2", "n3"]);
+        assert_eq!(n1.members.get().unwrap().get("n2").unwrap().session, 8);
         w.beat(&["n1", "n3"]);
-        w.bucket.delete("r/cluster/nodes/n2").unwrap();
+        let key = ClusterKeys::new("r").unwrap().session("n2", 8).unwrap();
+        w.bucket.delete(&key).unwrap();
         n1.round(&ns);
         assert_eq!(n1.table(), ["n1", "n3"]);
     }
@@ -1753,29 +1915,7 @@ mod tests {
         }
     }
 
-    /// Where rounds are always slow, each has the look of one after an
-    /// outage. A dead node is found all the same.
-    #[test]
-    fn slow_rounds_find_a_dead_node() {
-        let policy = LivenessPolicy::default();
-        let start = Instant::now();
-        let at = |secs| start + Duration::from_secs(secs);
-        let mut beat = Beat::new(true);
-        beat.saw(vec![1], start, policy.interval);
-        beat.until = start;
-        let mut rounds = 0;
-        while !beat.is_gone(&policy) {
-            rounds += 1;
-            assert!(rounds < 10);
-            beat.saw(vec![1], at(rounds * 60), policy.interval);
-        }
-        // One excuse, then two intervals of 2 s for each round.
-        assert_eq!(rounds, 5);
-        beat.saw(vec![2], at(1000), policy.interval);
-        assert!(!beat.is_gone(&policy));
-    }
-
-    /// A node that is not the controller reads one heartbeat, and a read
+    /// A node that is not the controller reads one session, and a read
     /// that fails does not make it take the role.
     #[test]
     fn a_dead_controller_is_replaced_and_no_other() {
@@ -1787,7 +1927,7 @@ mod tests {
         let mut n2 = w.side("n2");
         assert_eq!(n2.round(&ns).controller, "n1");
         let gets = w.faults.calls(crate::BucketOp::Get);
-        // Control entry, table of nodes, heartbeat.
+        // Control entry, table of nodes, session of the controller.
         assert_eq!(n2.round(&ns).controller, "n1");
         assert_eq!(w.faults.calls(crate::BucketOp::Get) - gets, 3);
         let mut c = n2.round(&ns);
@@ -1796,16 +1936,18 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20));
             std::thread::sleep(Duration::from_millis(20));
             w.faults
-                .fail_nth(crate::BucketOp::Get, "nodes/n1", 1, crate::Fault::Before);
+                .fail_nth(crate::BucketOp::Get, "session/n1", 1, crate::Fault::Before);
             assert_eq!(n2.round(&ns).controller, "n1");
             c = n2.round(&ns);
         }
         assert!(start.elapsed() >= WAIT - Duration::from_millis(100));
         assert_eq!(c.controller, "n2");
+        assert_eq!(w.state("n1", 7), Some(SessionState::Broken));
         // It knows already that n1 is dead.
         assert_eq!(n2.table(), ["n2"]);
         assert_eq!(n2.members.get().unwrap().controller, "n2");
         // The old one sees it and follows.
+        w.restart("n1");
         w.beat(&["n1", "n2"]);
         assert_eq!(n1.round(&ns), c);
         assert_eq!(n2.round(&ns), c);
@@ -1813,7 +1955,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_controller_does_not_believe_old_heartbeats() {
+    fn a_new_controller_does_not_believe_old_sessions() {
         let w = World::new();
         let ns = w.volumes(&["va", "vb", "vc"]);
         // n0 and n4 died long ago. n4 still has an assignment.
@@ -1861,18 +2003,18 @@ mod tests {
         let mut n1 = w.side("n1");
         n1.settle();
         // Two nodes are free for four volumes. Only va has to be looked at:
-        // vb is in one heartbeat.
+        // vb is in one session.
         let lists = w.lists();
         let c = n1.round(&ns);
         assert_eq!(assigned(&c), [("va", "n1"), ("vb", "n2")]);
-        assert_eq!(w.lists() - lists, 2, "heartbeats and va");
+        assert_eq!(w.lists() - lists, 2, "sessions and va");
         // No node is free.
         let lists = w.lists();
         assert_eq!(n1.round(&ns), c);
-        assert_eq!(w.lists() - lists, 1, "heartbeats");
+        assert_eq!(w.lists() - lists, 1, "sessions");
 
         // vc cannot be read: it waits, and the new node gets vd. That one is
-        // in two heartbeats, so its manifest decides.
+        // in two sessions, so its manifest decides.
         let manifest = VolumeKeys::new("r", "vc").unwrap().manifest(2);
         w.bucket.put(&manifest, b"junk".to_vec()).unwrap();
         w.write("n1", false, &["vb", "vd"]);
@@ -1882,14 +2024,14 @@ mod tests {
         let c = n1.round(&ns);
         let want = [("va", "n1"), ("vb", "n2"), ("vd", "n3")];
         assert_eq!(assigned(&c), want);
-        assert_eq!(w.lists() - lists, 3, "heartbeats, vc and vd");
+        assert_eq!(w.lists() - lists, 3, "sessions, vc and vd");
         assert_eq!(n1.notes.len(), 1, "{:?}", n1.notes);
         assert!(n1.notes[0].starts_with("volume vc: not placed"));
         // It is not tried again in the next round, though a node is free.
         w.beat(&["n4"]);
         let lists = w.lists();
         assert_eq!(n1.round(&ns), c);
-        assert_eq!(w.lists() - lists, 1, "heartbeats");
+        assert_eq!(w.lists() - lists, 1, "sessions");
     }
 
     #[test]
@@ -1981,6 +2123,126 @@ mod tests {
         assert_eq!(assigned(&n1.round_with(&table)), [("va", "n1")]);
     }
 
+    /// The controller restarts with the same node ID: it is another session,
+    /// and has to be watched anew.
+    #[test]
+    fn a_controller_that_restarted_is_not_gone() {
+        let w = World::new();
+        let ns = Namespace::default();
+        w.beat(&["n1", "n2"]);
+        w.side("n1").round(&ns);
+        let mut n2 = w.side("n2");
+        assert_eq!(n2.round(&ns).controller, "n1");
+        w.write("n1", true, &[]);
+        w.restart("n1");
+        w.write("n1", false, &[]);
+        for _ in 0..3 {
+            assert_eq!(n2.round(&ns).controller, "n1");
+        }
+        w.write("n1", true, &[]);
+        assert_eq!(n2.round(&ns).controller, "n2");
+    }
+
+    /// While a node starts again, its old session may still be live. The node
+    /// counts once, as the session that beats.
+    #[test]
+    fn two_sessions_of_one_node_count_once() {
+        let w = World::with_policy(quick());
+        let ns = Namespace::default();
+        w.beat(&["n1", "n2"]);
+        let mut n1 = w.side("n1");
+        n1.round(&ns);
+        w.restart("n2");
+        w.beat(&["n1", "n2"]);
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(5));
+            w.beat(&["n1", "n2"]);
+            n1.round(&ns);
+            assert_eq!(n1.table(), ["n1", "n2"]);
+            assert_eq!(n1.members.get().unwrap().get("n2").unwrap().session, 8);
+        }
+    }
+
+    /// What ended an hour ago is deleted, a few per round, and nothing else.
+    #[test]
+    fn old_sessions_are_deleted() {
+        let w = World::new();
+        let ns = Namespace::default();
+        let old: Vec<String> = (0..20).map(|i| format!("old{i:02}")).collect();
+        w.beat(&["n1", "n2"]);
+        old.iter().for_each(|n| w.write(n, true, &[]));
+        w.write("n3", true, &[]);
+        let mut n1 = w.side("n1");
+        n1.round(&ns);
+        n1.round(&ns);
+        let left = |w: &World| old.iter().filter(|n| w.state(n, 7).is_some()).count();
+        assert_eq!(left(&w), 20);
+        // An hour passes, but not for n3.
+        for ((node, _), s) in n1.c.sessions.as_mut().unwrap() {
+            s.changed = s.changed.checked_sub(KEEP_ENDED).unwrap();
+            if node != "n3" {
+                s.ended = s.ended.map(|t| t.checked_sub(KEEP_ENDED).unwrap());
+            }
+        }
+        // One that cannot be deleted is tried again.
+        w.faults.fail_nth(
+            crate::BucketOp::Delete,
+            "session/old",
+            1,
+            crate::Fault::Before,
+        );
+        n1.round(&ns);
+        assert_eq!(left(&w), 20 - WIDTH + 1);
+        n1.round(&ns);
+        n1.round(&ns);
+        assert_eq!(left(&w), 0);
+        assert_eq!(n1.notes.len(), 1, "{:?}", n1.notes);
+        assert_eq!(n1.table(), ["n1", "n2"]);
+        assert!(["n1", "n2", "n3"].iter().all(|n| w.state(n, 7).is_some()));
+    }
+
+    /// A store that cannot list ETags, as the smallest ones.
+    #[test]
+    fn sessions_are_found_without_listed_etags() {
+        struct Small(Arc<dyn Bucket>);
+        impl Bucket for Small {
+            fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+                self.0.put_create(key, data)
+            }
+            fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+                self.0.put(key, data)
+            }
+            fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+                self.0.get(key)
+            }
+            fn get_range(&self, key: &str, from: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+                self.0.get_range(key, from, len)
+            }
+            fn delete(&self, key: &str) -> io::Result<()> {
+                self.0.delete(key)
+            }
+            fn list_after(&self, prefix: &str, after: Option<&str>) -> io::Result<Vec<String>> {
+                self.0.list_after(prefix, after)
+            }
+        }
+        let mut w = World::with_policy(quick());
+        w.bucket = Arc::new(Small(Arc::clone(&w.bucket)));
+        let ns = Namespace::default();
+        w.beat(&["n1", "n2"]);
+        let mut n1 = w.side("n1");
+        n1.round(&ns);
+        assert_eq!(n1.table(), ["n1", "n2"]);
+        let start = Instant::now();
+        while n1.table().len() == 2 {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+            w.beat(&["n1"]);
+            n1.round(&ns);
+        }
+        assert!(start.elapsed() >= WAIT);
+        assert_eq!(w.state("n2", 7), Some(SessionState::Broken));
+    }
+
     #[test]
     fn of_many_nodes_one_replaces_the_controller() {
         let w = World::new();
@@ -2004,7 +2266,7 @@ mod tests {
                 .unwrap();
             side
         });
-        let scanned: Vec<&Side> = sides.iter().filter(|s| s.c.nodes.is_some()).collect();
+        let scanned: Vec<&Side> = sides.iter().filter(|s| s.c.sessions.is_some()).collect();
         assert_eq!(scanned.len(), 1);
         let ctl = &scanned[0].ctl;
         assert_eq!(ctl.head().unwrap().unwrap().controller, scanned[0].c.me);

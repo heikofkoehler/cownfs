@@ -8,7 +8,7 @@ implements an item are in [plan-items.md](plan-items.md). What was built before 
 plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2027-01-01:** M0 and M2 are reached. The code of M1 is merged, and its
-gate still needs five green nights. Waves 1 to 7 are merged. Wave 8 is next.
+gate still needs five green nights. Waves 1 to 8 are merged. Wave 9 is next.
 
 ## The plan at a glance
 
@@ -22,8 +22,8 @@ are [below](#milestones-in-detail).
 | **M0** | Stop the known data loss, make CI honest | Each e2e profile is green three nights in a row | before 1 | Reached on 2027-01-01 |
 | **M1** | Commit engine correct | Seven nights with random faults lose nothing | before 1 | Merged. 2 of 7 nights |
 | **M2** | Users are separated | The permission matrix matches ext4 | before 1 | Reached |
-| **M3** | Correct on S3, with bounded cost | No acknowledged change is lost in kills and takeovers; the cost of a commit and of a node does not grow with the volume or the cluster | 1–10 | Waves 1–7 merged, 8 next |
-| **M4** | Client state is right, and a volume is open only while it is used | One node serves 64 open volumes, and files from 1,000 closed ones | 2, 6–21 | Items 4.1, 4.3, 4.12 and 4.18 merged |
+| **M3** | Correct on S3, with bounded cost | No acknowledged change is lost in kills and takeovers; the cost of a commit and of a node does not grow with the volume or the cluster | 1–10 | Waves 1–8 merged, 9 next |
+| **M4** | Client state is right, and a volume is open only while it is used | One node serves 64 open volumes, and files from 1,000 closed ones | 2, 6–21 | Items 4.1, 4.2, 4.3, 4.12 and 4.18 merged |
 | **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Open |
 | **M6** | Rely on failover | A mounted client resumes without an error in 20 of 20 crashes and 20 of 20 moves | 21–25 | Open |
 | **M7** | Millions of volumes, production | A 72-hour soak loses nothing; one million volumes exist on RustFS | 24–31 | Open |
@@ -46,8 +46,8 @@ format.
 | 5 | merged | M3 | 3.12 Segment cache; 3.13 Outage rule; 3.15 Junction table; 3.30 Commit state as a delta; 3.31 Deletes and renames on a full disk; 3.32 Image tools and checks |
 | 6 | merged | M3, M4 | 3.17 Segment table 2 of 3; 3.20 Clean stop; 4.1 Unknown operations; 4.3 pynfs and pjdfstest baselines |
 | 7 | merged | M3, M4 | 3.18 Segment table 3 of 3; 3.21 Reads without the lock; 3.23 Shared reply cache; 3.24 Commit when a client waits; 4.18 RENAME and OPEN that destroy data |
-| 8 | **next** | M3, M4 | 3.22 Changes without store reads under the lock; 3.25 Waiting request frees its connection; 3.26 One lease per node, takeover checks; 4.2 Stale client IDs |
-| 9 | open | M3, M5 | 3.27 Durable metadata; 5.1 Snapshots 1 of 3 **F**; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
+| 8 | merged | M3, M4 | 3.22 Changes without store reads under the lock; 3.25 Waiting request frees its connection; 3.26 One lease per node, takeover checks; 4.2 Stale client IDs |
+| 9 | **next** | M3, M5 | 3.27 Durable metadata; 5.1 Snapshots 1 of 3 **F**; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
 | 10 | open | M3, M4, M5; **gate of M3** | 3.28 M3 measurement; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3 **F**; 5.5 Compaction from the live map |
 | 11 | open | M4, M5 | 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; 5.23 Remove etcd; V4.2 Missing segment is an error |
 | 12 | open | M4, M5 | 4.7 Lock operations; 5.7 Directory records; V2.1 Released manifest **F**; 5.16 Server image and systemd |
@@ -293,7 +293,7 @@ These are goals to test for, not results.
 
 | Target | In memory | RustFS and Colima |
 |---|---|---|
-| Idle requests per node and round: at most 6, however many volumes are open (from 3.26). The controller adds one per node, and from 4.16 on one LIST per 1,000 nodes and one GET per node every 30 s | simulator, 3 and 50 nodes, 3 and 1,000 volumes; counts per node equal | 4 nodes, 40 volumes; compare /metrics with the RustFS request log |
+| Idle requests per node and round: at most 6, however many volumes are open (5 since 3.26). The controller adds one per node, and from 4.16 on one LIST per 1,000 nodes and one GET per node every 30 s | simulator, 3 and 50 nodes, 3 and 1,000 volumes; counts per node equal | 4 nodes, 40 volumes; compare /metrics with the RustFS request log |
 | A closed volume causes no request | simulator, 30 simulated days | 1,000 closed volumes, RustFS request log |
 | First access to a closed volume: at most 9 requests, plus 2 per volume a branch inherits from | in-memory store, counted | time with a kernel client |
 | 1,000 volumes on 50 nodes, up to 64 per node; a round under 2 s | simulator, 20 ms per call | no |
@@ -442,11 +442,11 @@ AWS run.
 1. Segment table (3.16-3.18, 3.30) and packs (5.4, 5.5) change commit and garbage collection, where a mistake deletes live data. The present compaction check walks the trees and compares with the live count; the new compaction loses that independent check. What replaces it: an error on every double release, no deletion from unmerged pages, the replaced object kept for its full delay, a comparison with full reachability in tests, nightly runs and the soak, and a clean streaming check before the trial. A block freed wrongly just once is found only by the last two, so they are gates.
 2. Snapshots by block number (5.1-5.3) are correct only if numbers are never reused and a snapshot closes all open segments. A test compares the result with full reachability after random operations.
 3. Volume slots (4.12-4.16). Exiting the process clears all old state today; that safety goes away. Mitigation: exit if a slot cannot be torn down in time, a new verifier and epoch per acquisition, and a default of 1 until the scale test passes.
-4. One lease per node (3.26) covers all its volumes. It rests on the conditional replace of the store: either the owner's beat or the break of its session succeeds, never both. If that fails, two owners can serve reads for a short time. A test runs all orders. A failed beat now affects every volume of the node. Until 3.26, the two extra reads of 3.6 close the known gap.
+4. One lease per node (3.26) covers all its volumes. It rests on the conditional replace of the store: either the owner's beat or the break of its session succeeds, never both. If that fails, two owners can serve reads for a short time. A test runs all orders. A failed beat affects every volume of the node. Processes from before and after 3.26 must not run together: stop all, then start ([storage-layout.md](storage-layout.md#sessions-and-claims)).
 5. A moved client that the target already knows under another ID (4.10). How the Linux 4.0 client behaves is not known here. If it fails, such a move uses a grace period instead of handed-over state.
 6. The trial waits for about sixteen format pull requests, the work under them, and a scale gate. The freeze moved from wave 17 to 23 for branches and closed volumes (decision 10). The gain is that real data never needs a migration for them. If the trial becomes urgent, 5.6 and 5.9/5.10 could wait, at the price of a migration later.
 7. Random overwrites on volumes near 10 TiB write 3 to 4 KB of table per changed block, in about 740 to 1,120 small objects per commit of 1,000 blocks, by the model in 3.16. This is accepted, since speed is second.
-8. The controller is the only watcher of all heartbeats. If it dies together with another node, detection of the second takes up to 15 s longer.
+8. The controller is the only watcher of all sessions. If it dies together with another node, detection of the second takes up to 15 s longer.
 9. Dividing a volume does not carry locks over, and clients must reopen files at the new path. Space is freed only once the branch is detached. Both are limits of the first version, not faults.
 10. Branches (V4.3-V4.6) let a volume read segments that another one owns. A wrong order between creating a branch and deleting its snapshot deletes data that a branch needs. The rules are in section 6 of the volume scale design; V4.6 tests all orders and V4.8 kills nodes at random, both before the freeze.
 11. Closed volumes (V2.1-V2.3) have no owner. A lost answer to the "released" manifest must keep the volume stopped until the result is known, or two nodes serve it.

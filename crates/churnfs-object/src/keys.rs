@@ -14,7 +14,8 @@
 //! <root>/vol/<vol-id>/state/<gen:020>                NFS state for a planned move
 //! <root>/cluster/ns/<gen:020>                        write-once; namespace map
 //! <root>/cluster/ctl/<gen:020>                       write-once; controller log
-//! <root>/cluster/nodes/<node-id>                     heartbeat
+//! <root>/cluster/session/<node-id>/<session:016x>    lease of a process
+//! <root>/cluster/nodes/<node-id>                     claim of a node id
 //! <root>/cluster/members                             table of nodes, by the controller
 //! ```
 //!
@@ -294,8 +295,22 @@ impl ClusterKeys {
         format!("{}/ctl", self.base)
     }
 
-    pub fn nodes_dir(&self) -> String {
-        format!("{}/nodes", self.base)
+    /// The sessions of all nodes.
+    pub fn sessions_dir(&self) -> String {
+        format!("{}/session", self.base)
+    }
+
+    pub fn session(&self, node_id: &str, session: u64) -> io::Result<String> {
+        validate_id("node id", node_id)?;
+        Ok(format!("{}/session/{node_id}/{session:016x}", self.base))
+    }
+
+    /// The node and session that a key below [`Self::sessions_dir`] names.
+    pub fn parse_session(&self, key: &str) -> Option<(String, u64)> {
+        let rest = key.strip_prefix(&self.sessions_dir())?.strip_prefix('/')?;
+        let (node, session) = rest.split_once('/')?;
+        validate_id("node id", node).ok()?;
+        Some((node.to_string(), parse_hex(session, 16)?))
     }
 
     pub fn node(&self, node_id: &str) -> io::Result<String> {
@@ -303,8 +318,7 @@ impl ClusterKeys {
         Ok(format!("{}/nodes/{node_id}", self.base))
     }
 
-    /// The table of live nodes. Not below `nodes/`, so a
-    /// listing of the heartbeats does not return it.
+    /// The table of live nodes.
     pub fn members(&self) -> String {
         format!("{}/members", self.base)
     }
@@ -413,6 +427,13 @@ mod tests {
         assert_eq!(k.ns_dir(), "r/cluster/ns");
         assert_eq!(k.ctl_dir(), "r/cluster/ctl");
         assert_eq!(k.node("n1").unwrap(), "r/cluster/nodes/n1");
+        let session = k.session("n1", 0xab).unwrap();
+        assert_eq!(session, "r/cluster/session/n1/00000000000000ab");
+        assert_eq!(k.parse_session(&session), Some(("n1".into(), 0xab)));
+        for other in ["r/cluster/session/n1", "r/cluster/session/n1/ab"] {
+            assert_eq!(k.parse_session(other), None);
+        }
+        assert_eq!(k.sessions_dir(), "r/cluster/session");
         assert_eq!(k.members(), "r/cluster/members");
     }
 

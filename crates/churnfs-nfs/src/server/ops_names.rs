@@ -240,7 +240,7 @@ impl Session {
         if Self::is_hidden(dir, name) {
             return OpResult::err(OP_CREATE, NFS4ERR_ACCESS);
         }
-        let create = |fs: &mut Fs| {
+        let created = self.change(|fs| {
             let before = self.check_dir(fs, dir, perm::X)?.change;
             // An existing name is EXIST even where the caller may not
             // create: `mkdir -p` counts on it.
@@ -256,8 +256,7 @@ impl Session {
             }
             .map_err(fs_to_nfs)?;
             Ok((ino, ChangeInfo::since(before, fs, dir_ino)?))
-        };
-        let created = create(&mut self.fs_mut());
+        });
         match created {
             Ok((new_ino, cinfo)) => {
                 // RFC 7530 §16.4.4: on success the current filehandle is
@@ -289,12 +288,20 @@ impl Session {
         if Self::is_hidden(dir, name) {
             return OpResult::err(OP_REMOVE, NFS4ERR_NOENT);
         }
-        let remove = |fs: &mut Fs| {
+        let result = self.change(|fs| {
             let parent = self.check_dir(fs, dir, perm::W | perm::X)?;
             let (ino, ftype) = self
                 .check_delete(fs, dir_ino, &parent, name)?
                 .ok_or(NFS4ERR_NOENT)?;
-            // Recall any outstanding pNFS layouts before freeing the blocks.
+            if ftype == FTYPE_DIR {
+                fs.rmdir(dir_ino, name)
+            } else {
+                fs.unlink(dir_ino, name)
+            }
+            .map_err(fs_to_nfs)?;
+            let cinfo = ChangeInfo::since(parent.change, fs, dir_ino)?;
+            // Recall any outstanding pNFS layouts: nobody can commit to the
+            // file before the lock is free, and then it is gone.
             // (Backchannel CB_LAYOUTRECALL delivery is future work; the recall
             // marks the layouts so commits are rejected with RECALLCONFLICT.)
             // Lock order: Fs, then layouts.
@@ -302,15 +309,8 @@ impl Session {
             if recalled > 0 {
                 eprintln!("recalled {recalled} layouts for ino {ino} (REMOVE)");
             }
-            if ftype == FTYPE_DIR {
-                fs.rmdir(dir_ino, name)
-            } else {
-                fs.unlink(dir_ino, name)
-            }
-            .map_err(fs_to_nfs)?;
-            ChangeInfo::since(parent.change, fs, dir_ino)
-        };
-        let result = remove(&mut self.fs_mut());
+            Ok(cinfo)
+        });
         match result {
             Ok(cinfo) => {
                 let mut w = Writer::new();
@@ -381,7 +381,7 @@ impl Session {
         if Self::is_hidden(dst, new) {
             return OpResult::err(OP_RENAME, NFS4ERR_ACCESS);
         }
-        let rename = |fs: &mut Fs| {
+        let result = self.change(|fs| {
             let from = self.check_dir(fs, src, perm::W | perm::X)?;
             let to = self.check_dir(fs, dst, perm::W | perm::X)?;
             // Renaming something to itself does nothing, so it needs no
@@ -401,8 +401,7 @@ impl Session {
                 ChangeInfo::since(from.change, fs, src_dir)?,
                 ChangeInfo::since(to.change, fs, dst_dir)?,
             ))
-        };
-        let result = rename(&mut self.fs_mut());
+        });
         match result {
             Ok((source, target)) => {
                 let mut w = Writer::new();
@@ -441,12 +440,11 @@ impl Session {
         }
         // The linked file itself needs no right: Linux leaves that rule
         // (protected_hardlinks) to the client.
-        let link = |fs: &mut Fs| {
+        let result = self.change(|fs| {
             let before = self.check_dir(fs, dir, perm::W | perm::X)?.change;
             fs.link(file_ino, dir_ino, name).map_err(fs_to_nfs)?;
             ChangeInfo::since(before, fs, dir_ino)
-        };
-        let result = link(&mut self.fs_mut());
+        });
         match result {
             Ok(cinfo) => {
                 let mut w = Writer::new();

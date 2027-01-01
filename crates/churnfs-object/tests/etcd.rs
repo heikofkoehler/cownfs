@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use churnfs_core::engine::ROOT_INO;
 use churnfs_object::caslog::{LogTail, Retention};
 use churnfs_object::{
-    create_volume, open_volume, set_log_backend, Bucket, CasError, CasLog, EtcdCasLog, EtcdConfig,
-    LivenessPolicy, MemObjectStore, NodeLease, VolumeKeys,
+    acquire_volume, create_volume, force_volume, set_log_backend, Bucket, CasError, CasLog,
+    EtcdCasLog, EtcdConfig, LivenessPolicy, MemObjectStore, NodeLease, VolumeKeys,
 };
 
 fn etcd() -> Option<EtcdConfig> {
@@ -111,7 +111,13 @@ fn etcd_volume_lifecycle() {
     fs.commit().unwrap();
     drop(fs);
 
-    let (fs, sink) = open_volume(Arc::clone(&bucket), &root, "v", "node-2").unwrap();
+    let policy = LivenessPolicy {
+        interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let start = |node| NodeLease::start(Arc::clone(&bucket), &root, node, policy.clone()).unwrap();
+    let lease = start("node-2");
+    let (mut fs, sink, _) = acquire_volume(&bucket, &root, "v", &lease, |_| {}).unwrap();
     assert_eq!(sink.last_manifest().owner, "node-2");
     assert_eq!(fs.read(ino, 0, 7).unwrap(), b"in etcd");
 
@@ -124,19 +130,12 @@ fn etcd_volume_lifecycle() {
     let log = churnfs_object::ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
     assert!(log.generations(0).unwrap().len() >= 2);
 
-    // The ownership check works without ETags.
-    let policy = LivenessPolicy {
-        interval: Duration::from_secs(3600),
-        ..Default::default()
-    };
-    let lease = NodeLease::start(Arc::clone(&bucket), &root, "node-2", policy).unwrap();
-    lease.add_volume(&sink);
+    // Who owns the volume is decided in the bucket, as without etcd.
     assert!(sink.serving());
-    let mut fs = fs;
     fs.create(ROOT_INO, b"g", 0o644, 0, 0).unwrap();
     fs.commit().unwrap();
     assert!(sink.check_head().unwrap());
-    let (_fs3, sink3) = open_volume(bucket, &root, "v", "node-3").unwrap();
+    let (_fs3, sink3) = force_volume(&bucket, &root, "v", &start("node-3")).unwrap();
     lease.round();
     assert!(sink.is_fenced() && !sink.serving());
     assert!(sink3.check_head().unwrap());

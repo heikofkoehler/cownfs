@@ -6,9 +6,8 @@ use super::{fs_to_nfs, ChangeInfo, CreateAttrs, Fh, Session};
 use crate::nfs4::{
     base_lock_type, AttrMask, NfsError, OpResult, StateId, EXCLUSIVE4, FATTR4_SIZE,
     FATTR4_TIME_ACCESS, FATTR4_TIME_MODIFY, GUARDED4, NFS4ERR_ACCESS, NFS4ERR_DENIED,
-    NFS4ERR_EXIST, NFS4ERR_EXPIRED, NFS4ERR_INVAL, NFS4ERR_ISDIR, NFS4ERR_NOENT, NFS4ERR_NOTSUPP,
-    NFS4ERR_ROFS, NFS4ERR_SERVERFAULT, OPEN4_CREATE, OP_CLOSE, OP_LOCK, OP_LOCKU, OP_OPEN,
-    OP_OPEN_DOWNGRADE,
+    NFS4ERR_EXIST, NFS4ERR_INVAL, NFS4ERR_ISDIR, NFS4ERR_NOENT, NFS4ERR_NOTSUPP, NFS4ERR_ROFS,
+    NFS4ERR_SERVERFAULT, OPEN4_CREATE, OP_CLOSE, OP_LOCK, OP_LOCKU, OP_OPEN, OP_OPEN_DOWNGRADE,
 };
 use crate::perm;
 use crate::state::{OpenRecord, OPEN4_SHARE_ACCESS_WRITE};
@@ -74,10 +73,14 @@ impl Session {
         // An OPEN that state.open() below would refuse must not create or
         // truncate anything: the client repeats it, and the mode of a file
         // left behind (0444) could then keep out its own creator.
-        match self.shared.state.check_open(clientid, false) {
-            Ok(()) => {}
-            Err(NfsError::Status(s)) => return OpResult::err(OP_OPEN, s),
-            Err(_) => return OpResult::err(OP_OPEN, NFS4ERR_SERVERFAULT),
+        let status = |e| match e {
+            NfsError::Status(s) => s,
+            _ => NFS4ERR_SERVERFAULT,
+        };
+        let state = &self.shared.state;
+        let may_open = || state.check_open(clientid, false).map_err(status);
+        if let Err(st) = may_open() {
+            return OpResult::err(OP_OPEN, st);
         }
 
         // EXCLUSIVE4 (RFC 7530 §16.16.5): the verifier is stored in the new
@@ -162,7 +165,7 @@ impl Session {
         // truncate, decide again under the write guard that makes the change:
         // things may have moved in between. Not every OPEN takes the write
         // guard, because a commit holds a read guard while it uploads.
-        let mut attrset = AttrMask { words: vec![0, 0] };
+        //
         // Only a new file changes the directory. Linux takes different values
         // to mean that this OPEN made the file, and then skips its own check
         // of the mode, so that O_CREAT with mode 0444 can write.
@@ -170,57 +173,54 @@ impl Session {
             before: change,
             after: change,
         };
-        let first = plan(&self.fs());
-        let planned = if let Ok((OpenPlan::Create(_) | OpenPlan::Truncate(..), _)) = first {
-            let mut fs = self.fs_mut();
-            plan(&fs).and_then(|(p, dir_change)| match p {
-                OpenPlan::Create(ca) => {
-                    let Fh::Live(dir_ino) = dir else {
-                        return Err(NFS4ERR_ROFS);
-                    };
-                    self.check_dir(&fs, dir, perm::W)?;
-                    let (uid, gid, mode) = self.new_object(&fs, dir_ino, &ca, false)?;
-                    let ino = fs
-                        .create(dir_ino, filename, mode, uid, gid)
-                        .map_err(fs_to_nfs)?;
-                    let post = SetAttrs {
-                        size: ca.size.filter(|&s| s != 0),
-                        atime: exclusive.then_some(verf_atime),
-                        mtime: exclusive.then_some(verf_mtime),
-                        ..Default::default()
-                    };
-                    if post.size.is_some() || exclusive {
-                        fs.setattr(ino, &post).map_err(fs_to_nfs)?;
+        let nothing_set = || AttrMask { words: vec![0, 0] };
+        let planned = match self.look(&plan) {
+            Err(st) => Err(st),
+            Ok((OpenPlan::Open(file), change)) => Ok((file, unchanged(change), nothing_set())),
+            Ok(_) => self.change(|fs| {
+                may_open()?;
+                let (p, dir_change) = plan(fs)?;
+                match p {
+                    OpenPlan::Create(ca) => {
+                        let Fh::Live(dir_ino) = dir else {
+                            return Err(NFS4ERR_ROFS);
+                        };
+                        self.check_dir(fs, dir, perm::W)?;
+                        let (uid, gid, mode) = self.new_object(fs, dir_ino, &ca, false)?;
+                        let attrs = SetAttrs {
+                            size: ca.size,
+                            atime: exclusive.then_some(verf_atime),
+                            mtime: exclusive.then_some(verf_mtime),
+                            ..Default::default()
+                        };
+                        let ino = fs
+                            .create_with(dir_ino, filename, mode, uid, gid, &attrs)
+                            .map_err(fs_to_nfs)?;
+                        let cinfo = ChangeInfo::since(dir_change, fs, dir_ino)?;
+                        Ok((Fh::Live(ino), cinfo, ca.attrset))
                     }
-                    attrset = ca.attrset;
-                    let cinfo = ChangeInfo::since(dir_change, &fs, dir_ino)?;
-                    Ok((Fh::Live(ino), cinfo))
-                }
-                OpenPlan::Truncate(ino) => {
-                    // state.open() below decides for good, but an OPEN that
-                    // it refuses must not have cut the file.
-                    let file = self.key(ino);
-                    let state = &self.shared.state;
-                    match state.check_share(clientid, file, share_access, share_deny) {
-                        Ok(()) => {}
-                        Err(NfsError::Status(s)) => return Err(s),
-                        Err(_) => return Err(NFS4ERR_SERVERFAULT),
+                    OpenPlan::Truncate(ino) => {
+                        // state.open() below decides for good, but an OPEN
+                        // that it refuses must not have cut the file.
+                        state
+                            .check_share(clientid, self.key(ino), share_access, share_deny)
+                            .map_err(status)?;
+                        let inode = Self::inode_of(fs, Fh::Live(ino))?;
+                        let attrs = SetAttrs {
+                            size: Some(0),
+                            mode: self.without_setid(&inode),
+                            ..Default::default()
+                        };
+                        fs.setattr(ino, &attrs).map_err(fs_to_nfs)?;
+                        let mut attrset = nothing_set();
+                        attrset.words[0] |= 1 << FATTR4_SIZE;
+                        Ok((Fh::Live(ino), unchanged(dir_change), attrset))
                     }
-                    let inode = Self::inode_of(&fs, Fh::Live(ino))?;
-                    self.drop_setid(&mut fs, ino, &inode)?;
-                    fs.truncate(ino, 0).map_err(fs_to_nfs)?;
-                    attrset.words[0] |= 1 << FATTR4_SIZE;
-                    Ok((Fh::Live(ino), unchanged(dir_change)))
+                    OpenPlan::Open(file) => Ok((file, unchanged(dir_change), nothing_set())),
                 }
-                OpenPlan::Open(file) => Ok((file, unchanged(dir_change))),
-            })
-        } else {
-            first.and_then(|(p, dir_change)| match p {
-                OpenPlan::Open(file) => Ok((file, unchanged(dir_change))),
-                _ => Err(NFS4ERR_SERVERFAULT),
-            })
+            }),
         };
-        let (file, cinfo) = match planned {
+        let (file, cinfo, mut attrset) = match planned {
             Ok(done) => done,
             Err(st) => return OpResult::err(OP_OPEN, st),
         };
@@ -303,7 +303,7 @@ impl Session {
         // The file must still exist, and the caller be allowed to open it.
         // Its owner always is: the mode may be one the owner itself could
         // not open again (O_CREAT with 0444).
-        let inode = Self::inode_of(&self.fs(), Fh::Live(file_ino));
+        let inode = self.look(|fs| Self::inode_of(fs, Fh::Live(file_ino)));
         match inode {
             Ok(i) if perm::may_open(&self.cred, &i, share_access, share_deny, true) => {}
             Ok(_) => return OpResult::err(OP_OPEN, NFS4ERR_ACCESS),
@@ -372,7 +372,7 @@ impl Session {
         _open_seqid: u32,
         open_stateid: &StateId,
         _lock_seqid: u32,
-        _lock_stateid: &StateId,
+        lock_stateid: &StateId,
         lock_owner: &(u64, Vec<u8>),
     ) -> OpResult {
         let file_ino = match self.current_live(OP_LOCK) {
@@ -400,11 +400,16 @@ impl Session {
         } else {
             match self.shared.state.find_open(open_stateid) {
                 Some(o) => o.clientid,
-                None if !new_lock_owner => {
-                    // Existing lock owner: find by lock_stateid.
-                    return OpResult::err(OP_LOCK, NFS4ERR_EXPIRED);
+                None => {
+                    // An existing lock owner names its lock instead, which is
+                    // not looked up yet.
+                    let named = if new_lock_owner {
+                        open_stateid
+                    } else {
+                        lock_stateid
+                    };
+                    return OpResult::err(OP_LOCK, self.shared.state.missing_state(named));
                 }
-                None => 1, // Fallback for test.
             }
         };
         let open_st = if new_lock_owner && !reclaim {

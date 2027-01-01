@@ -350,6 +350,11 @@ pub enum Reply {
         owner: Vec<u8>,
     },
     ClientId(u64),
+    /// SETCLIENTID: what the CONFIRM has to name.
+    NewClient {
+        id: u64,
+        confirm: [u8; 8],
+    },
     Session([u8; 16]),
     Layout {
         first_block_id: u64,
@@ -956,6 +961,19 @@ impl Ops {
         );
     }
 
+    /// LOCK of an owner that holds the lock `stateid` already.
+    pub fn lock_more(&mut self, locktype: u32, offset: u64, length: u64, stateid: &[u8; 16]) {
+        self.w.u32(nfs4::OP_LOCK);
+        self.w.u32(locktype);
+        self.w.bool(false); // reclaim
+        self.w.u64(offset);
+        self.w.u64(length);
+        self.w.bool(false); // new lock owner
+        self.w.raw(stateid);
+        self.w.u32(1); // lock seqid
+        self.op();
+    }
+
     /// New-lock-owner LOCK with an explicit reclaim flag (RFC 7530 §8.4).
     pub fn lock_new_reclaim(
         &mut self,
@@ -1136,8 +1154,18 @@ impl NfsClient {
 
     /// Send a COMPOUND without waiting for the reply.
     pub fn send_raw(&mut self, tag: &[u8], minor: u32, ops: Vec<u8>) {
-        self.xid += 1;
-        let xid = self.xid;
+        self.send(tag, minor, ops);
+    }
+
+    /// The same. Returns the xid, for [`Self::receive_any`].
+    pub fn send(&mut self, tag: &[u8], minor: u32, ops: Vec<u8>) -> u32 {
+        self.send_with_xid(tag, minor, ops, self.xid + 1);
+        self.xid
+    }
+
+    /// The same with this xid, to repeat a request of another connection.
+    pub fn send_with_xid(&mut self, tag: &[u8], minor: u32, ops: Vec<u8>, xid: u32) {
+        self.xid = xid;
         let mut w = Writer::new();
         w.u32(xid);
         w.u32(0); // CALL
@@ -1165,6 +1193,15 @@ impl NfsClient {
         Some(Self::decode(&record, self.xid, &mut self.changes))
     }
 
+    /// The next reply, whatever it answers, with its xid.
+    pub fn receive_any(&mut self) -> Option<(u32, u32, Vec<Reply>)> {
+        let record = self.try_read_record()?;
+        self.changes.clear();
+        let xid = Reader::new(&record).u32().expect("xid");
+        let (status, replies) = Self::decode(&record, xid, &mut self.changes);
+        Some((xid, status, replies))
+    }
+
     pub fn set_reply_timeout(&self, limit: Duration) {
         self.stream
             .set_read_timeout(Some(limit))
@@ -1180,6 +1217,10 @@ impl NfsClient {
     fn try_read_record(&mut self) -> Option<Vec<u8>> {
         let mut buf = [0u8; 256 * 1024];
         loop {
+            // Several replies may have come at once.
+            if let Some(record) = self.rr.next_record().expect("record decode") {
+                return Some(record);
+            }
             let n = match self.stream.read(&mut buf) {
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => 0,
                 n => n.expect("read rpc reply"),
@@ -1188,9 +1229,6 @@ impl NfsClient {
                 return None;
             }
             self.rr.feed(&buf[..n]);
-            if let Some(record) = self.rr.next_record().expect("record decode") {
-                return Some(record);
-            }
         }
     }
 
@@ -1269,6 +1307,11 @@ impl NfsClient {
                 });
                 continue;
             }
+            if opnum == nfs4::OP_SETCLIENTID && status == nfs4::NFS4ERR_CLID_INUSE {
+                // clientaddr4 of the other client.
+                assert_eq!(r.string().expect("netid"), b"tcp");
+                r.string().expect("address");
+            }
             if status != nfs4::NFS4_OK {
                 out.push(Reply::Err(status));
                 continue;
@@ -1342,9 +1385,10 @@ impl NfsClient {
                     Reply::Open { stateid }
                 }
                 nfs4::OP_SETCLIENTID => {
-                    let clientid = r.u64().expect("clientid");
-                    let _ = r.opaque_fixed(8).expect("verifier");
-                    Reply::ClientId(clientid)
+                    let id = r.u64().expect("clientid");
+                    let confirm = r.opaque_fixed(8).expect("verifier");
+                    let confirm = confirm.try_into().unwrap();
+                    Reply::NewClient { id, confirm }
                 }
                 nfs4::OP_EXCHANGE_ID => {
                     let clientid = r.u64().expect("clientid");
@@ -1565,17 +1609,21 @@ pub fn establish_client(c: &mut NfsClient, name: &[u8]) -> u64 {
 }
 
 pub fn establish_client_verifier(c: &mut NfsClient, verifier: &[u8; 8], name: &[u8]) -> u64 {
+    let (id, confirm) = register_client(c, verifier, name);
     let mut ops = Ops::new();
-    ops.setclientid(verifier, name);
-    let res = c.check_ok(b"setclientid", ops);
-    let id = match &res[0] {
-        Reply::ClientId(id) => *id,
-        r => panic!("setclientid failed: {r:?}"),
-    };
-    let mut ops = Ops::new();
-    ops.confirm(id, verifier);
+    ops.confirm(id, &confirm);
     c.check_ok(b"confirm", ops);
     id
+}
+
+/// SETCLIENTID alone: returns the clientid and what confirms it.
+pub fn register_client(c: &mut NfsClient, verifier: &[u8; 8], name: &[u8]) -> (u64, [u8; 8]) {
+    let mut ops = Ops::new();
+    ops.setclientid(verifier, name);
+    match c.check_ok(b"setclientid", ops)[0] {
+        Reply::NewClient { id, confirm } => (id, confirm),
+        ref r => panic!("setclientid failed: {r:?}"),
+    }
 }
 
 /// OPEN+CREATE a file under `dir_ino`; returns the new file's inode.
