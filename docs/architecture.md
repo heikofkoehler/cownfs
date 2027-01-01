@@ -116,7 +116,10 @@ change stays with its commit until the manifest is stored, so each freed block
 counts once ([volume.rs](../crates/churnfs-core/src/volume.rs) has the reasons).
 Before a manifest is sent, the change is checked against the one before it. If
 they contradict each other, the volume commits nothing more, because objects are
-deleted by these counts. The manifest itself still lists all segments.
+deleted by what these changes add up to. They go into the
+[segment table](storage-layout.md#the-segment-table). A commit writes only the pages
+of the table that it changes, and an open reads the manifest alone. Pages are read
+when a segment is looked up. So neither gets slower as the volume grows.
 
 What waits for a commit is limited to 256 MiB for each volume: written data, and
 one block of 4 KiB for each changed tree node (which takes up to twice as much
@@ -124,8 +127,8 @@ memory). Above that, a request that changes the volume gets `NFS4ERR_DELAY`
 until a commit is through, so a slow or hanging store stops the writers instead
 of filling the memory.
 
-All object volumes of a process share one cache of segments, limited by bytes
-(`--segment-cache-mib`). What was used longest ago goes first. An entry is keyed
+All object volumes of a process share one cache of segments and of pages of the
+segment tables, limited by bytes (`--segment-cache-mib`). What was used longest ago goes first. An entry is keyed
 by the volume's uuid and the key of the object it came from. Both the segments and
 their compacted copies are written once, so an entry is never out of date: a
 segment that moves is read under its new key, and a volume that is closed and
@@ -413,9 +416,8 @@ never trims; the logs then grow until one runs longer.
 
 ### Planned: millions of volumes
 
-Nothing in this section works yet. Only the code of the paged segment table
-exists, which will keep small commits small on large volumes, and nothing uses
-it.
+Nothing in this section works yet, except that a commit on a large volume costs as
+much as on a small one.
 
 The goal is millions, later billions, of volumes in one namespace, each
 snapshotted or branched in under a second. The present cluster cannot reach

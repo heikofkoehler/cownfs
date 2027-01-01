@@ -178,9 +178,13 @@ From 3.30: a commit has what `TableRoot::record` takes. Each entry of `added` is
 
 Deleting 1 TiB would otherwise upload hundreds of GB of manifests.
 
-object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, freed blocks as ranges. Each manifest lists only what its own commit retired. An object retired at generation R is deleted when all older manifests are gone and the delay and reader pins allow it, and manifest R is trimmed only after that; otherwise ten commits per second would grow the retired list without limit. At most 4,096 segments per deletion intent, stored by number. DeleteObjects with a few requests in parallel. When idle, merge waiting changes with at most one commit every 30 s. Test: 10,000 commits with a reader pin leave the manifest size flat.
+object/{gc,volume,manifest}.rs, core/engine/commit.rs. Dead state in the table, freed blocks as ranges. Each manifest lists only what its own commit retired. An object retired at generation R is deleted when all older manifests are gone and the delay and reader pins allow it, and manifest R is trimmed only after that; otherwise ten commits per second would grow the retired list without limit. DeleteObjects with a few requests in parallel. When idle, merge waiting changes with at most one commit every 30 s. Test: 10,000 commits with a reader pin leave the manifest size flat.
 
 From 3.16: the retired list spills into pages of the table itself, so a manifest need not be kept until its own list is worked off. The merge puts a moved segment's old object on that list. Hold a deletion back while `TableRoot::load` is high. A busy volume needs no extra merges for changes on old pages: a quarter of each merge goes to the pages in turn. Until such a page is merged, a wrong release there is not found.
+
+From 3.17: there is no deletion intent any more. The collector works from the table of the last commit, deletes one object per request, 16 at a time, and at most 1,024 dead segments and 1,024 retired objects per pass, and the next commit drops the records. Left: requests with many keys, the two lists of freed blocks in the manifest, `merge_after` (30 s) as the pace of an idle volume, and trimming as part of the rule for retired objects. A volume needs 8 to 16 commits after its last change until nothing waits any more.
+
+Also from 3.17, for the deletion that is to be held back: one commit that frees a block in each of very many old segments is not bounded. Measured on the table alone with 5 million segments: with 30,000 such segments one merge writes 751 pages and needs 9 MB of memory; with 100,000 it is 29,263 pages (15 MB) and 316 MB; with 400,000 it is 73,042 pages (38 MB), 792 MB and 1.6 s of CPU, before any upload. So a commit should free blocks in at most about 30,000 segments (`LIST_HARD`). Deleting one very large fragmented file can exceed that until 5.11 splits it.
 
 ### 3.19 Change attribute that moves on every change; flags word in the inode (M)
 
@@ -203,6 +207,8 @@ server/{mod,conn}.rs, cluster.rs, binary. The connection loop also checks the st
 One cold read plus one waiting writer stops the whole volume.
 
 core/{store,btree}.rs, core/engine/files.rs, server/ops_read.rs. A cache miss returns 'need block N'; the caller drops the lock, fetches and retries. Table pages needed for a location are fetched the same way. Test: with a 2 s GET delay, others are delayed at most 300 ms.
+
+From 3.17: a read of a cached block takes the lock of the segment cache, which all volumes share, once, and a second time for about one in 16 table pages on its way (`RecentPages` in segment.rs). Measured with `SegmentDevice::read_block` on random blocks of 5,000 small segments, all cached, release build: about 1.5 million reads per second with one thread and 740,000 with 8 together, against 2.1 million and 920,000 with the list of all segments in memory. In volumes with more than some 10,000 segments the lowest page is often not among the recent ones, which costs one more use of the lock.
 
 ### 3.22 No store reads under the filesystem lock (2 of 2): changes (M)
 
@@ -477,6 +483,8 @@ Compaction needs several GB of memory at 1 TiB today and never merges segments.
 object/{volume,gc}.rs. Take live blocks from merged table pages; the index names the sparsest ones. Merge short and sparse segments into packs of up to 8 MiB. Budget in bytes that follows the garbage rate. Replaces the override table. The present check by tree walk goes away, so these replace it: the double-release error of 3.16; the replaced object is kept for its full delay; and in tests, nightly runs and the soak, the live map is compared with full reachability, snapshots and deferred frees included, before each round. Test: 40,000 one-file commits end in under 1,000 objects.
 
 From 3.16: compaction keeps segment numbers, so a volume that is overwritten at random for long ends with several times as many entries as it has full segments: about 7 per 2 MiB of live data by calculation, if all blocks are equally likely.
+
+From 3.17: the walk still runs for each round. A short segment, as each small commit makes one, keeps the `sparsest` value of its page low although nothing is gained by a copy, so each search reads that page again.
 
 ### 5.6 Separate segments for metadata and data (M)
 

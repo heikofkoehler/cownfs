@@ -4,8 +4,8 @@
 //!
 //! Block `n` lives in segment `n / segment_blocks` at offset
 //! `n % segment_blocks`. A segment written under ownership epoch `e`
-//! is the object `seg/<e:08x>/<segno:016x>`, or the key in the
-//! manifest's override table once it has been compacted.
+//! is the object `seg/<e:08x>/<segno:016x>` until it is compacted. The
+//! segment table of the volume ([`crate::segtable`]) says where it is.
 //!
 //! # Write path
 //!
@@ -46,9 +46,9 @@
 //!           | present blocks u32 | bitmap bytes u32 | high u32
 //! ```
 //!
-//! It is stored under a new key named in the manifest's override
-//! table; block numbers do not change. Offsets not present read as
-//! zeros, like never-written blocks: nothing reachable is ever absent.
+//! It is stored under a new key named in the segment table; block numbers
+//! do not change. Offsets not present read as zeros, like never-written
+//! blocks: nothing reachable is ever absent.
 //!
 //! # Read path
 //!
@@ -56,11 +56,20 @@
 //! segments, which a server shares between its volumes; a miss fetches and
 //! verifies the whole segment (at most 2 MiB with the default size).
 //! Uploaded segments go into the cache.
+//!
+//! Where a segment is stored is looked up in the table of the last committed
+//! generation ([`TableView`]): in its list of changes, then in at most a few
+//! pages, which are kept in the same cache; the device remembers those it used
+//! last ([`RecentPages`]). A page or an object that is
+//! missing may have been deleted because a newer generation does not need
+//! it, so the read starts over if there is one. If there is none, a missing
+//! page is an error: it would hide data.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use churnfs_core::block::{BlockDevice, FaultInjector, RecordedOp};
 use churnfs_core::checksum::checksum32;
@@ -68,8 +77,9 @@ use churnfs_core::{Block, BLOCK_SIZE};
 
 use crate::bucket::{Bucket, CreateError};
 use crate::keys::VolumeKeys;
-use crate::manifest::{EpochRange, Manifest, SegOverride};
-use crate::segcache::{process_cache, CacheKey, SegmentCache, ENTRY_COST};
+use crate::manifest::Manifest;
+use crate::segcache::{process_cache, CacheKey, Cached, SegmentCache, ENTRY_COST};
+use crate::segtable::{self, Location, ObjectName, Page, PageRef, PageSource, TableRoot};
 
 pub const SEGMENT_MAGIC: u64 = u64::from_le_bytes(*b"cowseg01");
 pub const TRAILER_LEN: usize = 32;
@@ -83,35 +93,82 @@ pub const UPLOAD_CONCURRENCY: usize = 16;
 /// 2 MiB each).
 pub const DEFAULT_CACHE_SEGMENTS: usize = 256;
 
-/// Where each segment's object lives: the manifest's epoch range table
-/// and override table.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SegmentMap {
-    pub epoch_ranges: Vec<EpochRange>,
-    pub overrides: Vec<SegOverride>,
+/// The segment table of one committed generation.
+#[derive(Debug, Clone)]
+pub struct TableView {
+    pub generation: u64,
+    pub table: Arc<TableRoot>,
+    /// The table knows all segments below this number.
+    pub end: u64,
 }
 
-impl SegmentMap {
-    pub fn from_manifest(m: &Manifest) -> Self {
+impl TableView {
+    pub fn of(m: &Manifest) -> Self {
         Self {
-            epoch_ranges: m.epoch_ranges.clone(),
-            overrides: m.overrides.clone(),
+            generation: m.generation,
+            table: Arc::clone(&m.table),
+            end: m.next_block.div_ceil(m.segment_blocks as u64),
         }
     }
+}
 
-    fn epoch_of(&self, segno: u64) -> Option<u64> {
-        let i = self
-            .epoch_ranges
-            .partition_point(|r| r.first_segno <= segno);
-        i.checked_sub(1).map(|i| self.epoch_ranges[i].epoch)
+/// The table pages that a device used last, so that a read of a cached block
+/// takes the lock of the cache, which all volumes share, once for the segment
+/// and not once more for each page on the way to it. The cache owns the pages:
+/// one that it gives up is not found here either, so this needs no budget. A
+/// page never changes, so nothing here gets old.
+#[derive(Default)]
+struct RecentPages(RwLock<HashMap<ObjectName, Recent>>);
+
+struct Recent {
+    page: Weak<Page>,
+    uses: AtomicU32,
+}
+
+/// Pages that [`RecentPages`] knows at most.
+const RECENT_PAGES: usize = 256;
+
+/// After so many uses a page is asked for in the cache again. Otherwise the
+/// cache would take a page in constant use for an old one.
+const RECENT_USES: u32 = 16;
+
+impl RecentPages {
+    fn get(&self, name: &ObjectName) -> Option<Arc<Page>> {
+        let pages = self.0.read().unwrap();
+        let found = pages.get(name)?;
+        let page = found.page.upgrade()?;
+        (found.uses.fetch_add(1, Relaxed) < RECENT_USES).then_some(page)
     }
 
-    fn override_of(&self, segno: u64) -> Option<&str> {
-        self.overrides
-            .binary_search_by_key(&segno, |o| o.segno)
-            .ok()
-            .map(|i| self.overrides[i].key.as_str())
+    fn insert(&self, name: ObjectName, page: &Arc<Page>) {
+        let recent = Recent {
+            page: Arc::downgrade(page),
+            uses: AtomicU32::new(0),
+        };
+        let mut pages = self.0.write().unwrap();
+        if pages.len() >= RECENT_PAGES && !pages.contains_key(&name) {
+            pages.clear();
+        }
+        pages.insert(name, recent);
     }
+}
+
+/// The error for a table page that is not in the bucket.
+#[derive(Debug)]
+struct MissingPage(String);
+
+impl fmt::Display for MissingPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: a page of the segment table is missing", self.0)
+    }
+}
+
+impl std::error::Error for MissingPage {}
+
+/// Does `e` say that a table page is not there? Its content or an answer of
+/// the store that is no answer do not count.
+pub(crate) fn is_missing_page(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<MissingPage>())
 }
 
 /// Encode a segment object from its blocks (offsets `0..blocks.len()`).
@@ -128,8 +185,7 @@ pub fn encode_segment(segno: u64, epoch: u64, blocks: &[u8]) -> Vec<u8> {
 }
 
 /// Verify a segment object and return its block payload. `epoch` is
-/// `None` for a compacted segment fetched through an override, whose
-/// writer's epoch is not known to the reader.
+/// `None` for a compacted segment, whose place says it by its name.
 pub fn decode_segment(raw: &[u8], segno: u64, epoch: Option<u64>) -> io::Result<Vec<u8>> {
     let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
     if raw.len() < TRAILER_LEN || (raw.len() - TRAILER_LEN) % BLOCK_SIZE != 0 {
@@ -310,9 +366,10 @@ pub struct SegmentDevice {
     epoch: u64,
     /// Highest block number + 1 this device accepts.
     block_limit: u64,
-    map: RwLock<SegmentMap>,
+    view: RwLock<Arc<TableView>>,
     writes: Mutex<WriteState>,
     cache: RwLock<Arc<SegmentCache>>,
+    recent: RecentPages,
     /// Uploads for a commit that failed, for the metrics.
     failed_syncs: AtomicU64,
     faults: Mutex<Option<FaultInjector>>,
@@ -321,38 +378,28 @@ pub struct SegmentDevice {
 
 impl SegmentDevice {
     /// A device writing new segments under `epoch`, reading older ones
-    /// through `map`. Blocks below `first_block` count as sealed: they
+    /// through `view`. Blocks below `first_block` count as sealed: they
     /// belong to segments that earlier owners (or this one, before a
     /// restart) may already have uploaded. `volume` is the volume's uuid.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         bucket: Arc<dyn Bucket>,
         keys: VolumeKeys,
         volume: [u8; 16],
-        segment_blocks: u32,
         epoch: u64,
-        map: SegmentMap,
+        view: TableView,
         first_block: u64,
         block_limit: u64,
     ) -> io::Result<Self> {
-        let sb = segment_blocks as u64;
-        if sb == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "segment_blocks is 0",
-            ));
-        }
+        let sb = view.table.seg_blocks() as u64;
+        let bad = |what| Err(io::Error::new(io::ErrorKind::InvalidInput, what));
         if first_block % sb != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "first block must be on a segment boundary",
-            ));
+            return bad("first block must be on a segment boundary");
         }
-        if map.epoch_of(first_block / sb) != Some(epoch) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "segment map does not assign the device's epoch to its first segment",
-            ));
+        if first_block / sb < view.end {
+            return bad("the first block is in a segment that the table knows");
+        }
+        if epoch > u32::MAX as u64 {
+            return bad("the epoch is above the highest");
         }
         let cache = process_cache().unwrap_or_else(|| private_cache(DEFAULT_CACHE_SEGMENTS, sb));
         Ok(Self {
@@ -362,12 +409,13 @@ impl SegmentDevice {
             segment_blocks: sb,
             epoch,
             block_limit,
-            map: RwLock::new(map),
+            view: RwLock::new(Arc::new(view)),
             writes: Mutex::new(WriteState {
                 sealed_below: first_block,
                 ..Default::default()
             }),
             cache: RwLock::new(cache),
+            recent: RecentPages::default(),
             failed_syncs: AtomicU64::new(0),
             faults: Mutex::new(None),
             recorder: Mutex::new(None),
@@ -387,12 +435,19 @@ impl SegmentDevice {
             bucket,
             keys,
             m.uuid,
-            m.segment_blocks,
             m.epoch,
-            SegmentMap::from_manifest(m),
+            TableView::of(m),
             m.next_block,
             block_limit,
         )
+    }
+
+    /// A device to read generation `m`, which writes nothing.
+    pub fn read_only(bucket: Arc<dyn Bucket>, keys: VolumeKeys, m: &Manifest) -> io::Result<Self> {
+        let view = TableView::of(m);
+        let first = view.end * m.segment_blocks as u64;
+        let limit = crate::volume::VOLUME_BLOCK_LIMIT;
+        Self::new(bucket, keys, m.uuid, m.epoch, view, first, limit)
     }
 
     /// Give this device an empty cache of its own for `cap` whole segments
@@ -404,6 +459,7 @@ impl SegmentDevice {
     /// Use `cache` from now on.
     pub fn set_cache(&self, cache: Arc<SegmentCache>) {
         *self.cache.write().unwrap() = cache;
+        self.recent.0.write().unwrap().clear();
     }
 
     fn cache(&self) -> Arc<SegmentCache> {
@@ -418,10 +474,14 @@ impl SegmentDevice {
         }
     }
 
-    /// Replace the segment map (after compaction adds overrides). What is
+    /// Read through the table of a newer generation from now on. What is
     /// cached stays right: a segment that moved is cached under a new key.
-    pub fn set_map(&self, map: SegmentMap) {
-        *self.map.write().unwrap() = map;
+    pub fn set_table(&self, view: TableView) {
+        *self.view.write().unwrap() = Arc::new(view);
+    }
+
+    fn view(&self) -> Arc<TableView> {
+        Arc::clone(&self.view.read().unwrap())
     }
 
     pub fn segment_blocks(&self) -> u64 {
@@ -475,30 +535,28 @@ impl SegmentDevice {
         self.failed_syncs.load(Relaxed)
     }
 
-    fn key_for(&self, segno: u64) -> Option<(String, Option<u64>)> {
-        let map = self.map.read().unwrap();
-        if let Some(k) = map.override_of(segno) {
-            return Some((k.to_string(), None));
+    /// Where segment `segno` is in the generation of `v`. Those after the
+    /// ones it knows can only be uploads of this device for the next commit.
+    fn location(&self, v: &TableView, segno: u64) -> io::Result<Option<Location>> {
+        if segno >= v.end {
+            let epoch = self.epoch as u32;
+            return Ok(Some(Location::Own { epoch }));
         }
-        map.epoch_of(segno)
-            .map(|e| (self.keys.segment(e, segno), Some(e)))
+        Ok(v.table.locate(self, segno)?)
     }
 
-    /// Upload one sealed segment; idempotent.
-    fn upload(&self, segno: u64, buf: &SegBuf) -> io::Result<Arc<Vec<u8>>> {
-        let payload = &buf.data[..buf.high as usize * BLOCK_SIZE];
-        let obj = encode_segment(segno, self.epoch, payload);
-        let key = self.keys.segment(self.epoch, segno);
-        let first = match self.bucket.put_create(&key, obj.clone()) {
-            Ok(()) => return Ok(Arc::new(payload.to_vec())),
+    /// Create `key`, or find that an earlier request of this device did.
+    fn create(&self, key: &str, obj: &[u8]) -> io::Result<()> {
+        let first = match self.bucket.put_create(key, obj.to_vec()) {
+            Ok(()) => return Ok(()),
             Err(CreateError::Exists) => None,
             Err(CreateError::Io(e)) => Some(e),
         };
-        match self.bucket.get(&key) {
-            Ok(Some(existing)) if existing == obj => Ok(Arc::new(payload.to_vec())),
+        match self.bucket.get(key) {
+            Ok(Some(existing)) if existing == obj => Ok(()),
             Ok(Some(_)) => Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("{key}: a different segment already exists (epoch reused?)"),
+                format!("{key}: another object already exists (epoch reused?)"),
             )),
             Ok(None) => Err(first.unwrap_or_else(|| {
                 io::Error::other(format!("{key}: create refused but object missing"))
@@ -507,26 +565,80 @@ impl SegmentDevice {
         }
     }
 
-    fn fetch(&self, segno: u64) -> io::Result<Option<Arc<Vec<u8>>>> {
-        let cache = self.cache();
-        let mut at = self.key_for(segno);
-        while let Some((object, epoch)) = &at {
-            let found = cache.get_or_load(&self.cache_key(object), || {
-                let raw = self.bucket.get(object)?;
-                raw.map(|raw| decode_any(&raw, segno, *epoch)).transpose()
-            })?;
-            if found.is_some() {
-                return Ok(found);
-            }
-            // The segment may have been compacted, and the old object
-            // collected, since its location was looked up.
-            let now = self.key_for(segno);
-            if now == at {
-                break;
-            }
-            at = now;
+    /// Upload one sealed segment; idempotent.
+    fn upload(&self, segno: u64, buf: &SegBuf) -> io::Result<Vec<u8>> {
+        let payload = &buf.data[..buf.high as usize * BLOCK_SIZE];
+        let obj = encode_segment(segno, self.epoch, payload);
+        self.create(&self.keys.segment(self.epoch, segno), &obj)?;
+        Ok(payload.to_vec())
+    }
+
+    /// Store new table pages; idempotent. After an error any of them may
+    /// exist.
+    pub(crate) fn upload_pages(&self, pages: &[NewPage]) -> io::Result<()> {
+        for chunk in pages.chunks(UPLOAD_CONCURRENCY) {
+            at_once(chunk, |p| self.create(&self.keys.page(&p.name), &p.raw))
+                .into_iter()
+                .collect::<io::Result<()>>()?;
         }
-        Ok(None)
+        Ok(())
+    }
+
+    /// Keep pages that were just stored, so that nobody has to get them.
+    pub(crate) fn cache_pages(&self, pages: &[NewPage]) {
+        for p in pages {
+            let key = self.cache_key(&self.keys.page(&p.name));
+            self.cache().insert(key, Cached::Page(Arc::clone(&p.page)));
+        }
+    }
+
+    fn fetch(&self, segno: u64) -> io::Result<Option<Arc<Vec<u8>>>> {
+        self.with_view(|v| {
+            let Some(at) = self.location(v, segno)? else {
+                return Ok(None);
+            };
+            let epoch = match at {
+                Location::Own { epoch } => Some(epoch as u64),
+                _ => None,
+            };
+            let object = self.keys.location(segno, &at);
+            let found = self.cache().get_or_load(&self.cache_key(&object), || {
+                let raw = self.bucket.get(&object)?;
+                let data = raw.map(|raw| decode_any(&raw, segno, epoch)).transpose()?;
+                Ok(data.map(Cached::from))
+            })?;
+            match found {
+                Some(Cached::Bytes(data)) => Ok(Some(data)),
+                None => Ok(None),
+                Some(Cached::Page(_)) => unreachable!("a segment has another key than a page"),
+            }
+        })
+    }
+
+    /// Run `read` with the table of the last committed generation. What it
+    /// does not find (`None`, or a missing page) may have been collected
+    /// since that was replaced: then it runs again with the newer one.
+    fn with_view<T>(
+        &self,
+        read: impl Fn(&TableView) -> io::Result<Option<T>>,
+    ) -> io::Result<Option<T>> {
+        loop {
+            let v = self.view();
+            let found = read(&v);
+            let missing = match &found {
+                Ok(found) => found.is_none(),
+                Err(e) => is_missing_page(e),
+            };
+            if !missing || self.view().generation == v.generation {
+                return found;
+            }
+        }
+    }
+
+    fn page_key(&self, r: &PageRef) -> (String, CacheKey) {
+        let object = self.keys.page(&r.name);
+        let key = self.cache_key(&object);
+        (object, key)
     }
 
     /// Read from byte `off` of segment `segno` on. What was never written is
@@ -564,6 +676,70 @@ impl SegmentDevice {
     }
 }
 
+/// A table page that a merge made.
+pub(crate) struct NewPage {
+    pub name: ObjectName,
+    pub raw: Vec<u8>,
+    pub page: Arc<Page>,
+}
+
+/// Run `f` on every item at the same time.
+pub(crate) fn at_once<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    if let [one] = items {
+        return vec![f(one)];
+    }
+    std::thread::scope(|s| {
+        let f = &f;
+        let handles: Vec<_> = items.iter().map(|i| s.spawn(move || f(i))).collect();
+        let done = handles.into_iter().map(|h| h.join());
+        done.map(|r| r.expect("a request thread panicked"))
+            .collect()
+    })
+}
+
+impl PageSource for SegmentDevice {
+    fn page(&self, r: &PageRef) -> Result<Arc<Page>, segtable::TableError> {
+        if let Some(page) = self.recent.get(&r.name) {
+            return Ok(page);
+        }
+        let (object, key) = self.page_key(r);
+        let found = self.cache().get_or_load(&key, || {
+            let raw = self.bucket.get(&object)?;
+            let page = raw.map(|raw| Page::decode(&raw, r)).transpose()?;
+            Ok(page.map(|p| Cached::Page(Arc::new(p))))
+        })?;
+        match found {
+            Some(Cached::Page(page)) => {
+                self.recent.insert(r.name, &page);
+                Ok(page)
+            }
+            Some(Cached::Bytes(_)) => unreachable!("a page has another key than a segment"),
+            None => {
+                let missing = MissingPage(object);
+                Err(io::Error::new(io::ErrorKind::InvalidData, missing).into())
+            }
+        }
+    }
+
+    /// Those that are not in the cache come side by side.
+    fn pages(&self, refs: &[PageRef]) -> Result<Vec<Arc<Page>>, segtable::TableError> {
+        let cache = self.cache();
+        let mut found: Vec<Option<Arc<Page>>> = (refs.iter())
+            .map(|r| match cache.get(&self.page_key(r).1) {
+                Some(Cached::Page(page)) => Some(page),
+                _ => None,
+            })
+            .collect();
+        let missing: Vec<usize> = (0..refs.len()).filter(|&i| found[i].is_none()).collect();
+        for chunk in missing.chunks(UPLOAD_CONCURRENCY) {
+            for (&i, page) in chunk.iter().zip(at_once(chunk, |&i| self.page(&refs[i]))) {
+                found[i] = Some(page?);
+            }
+        }
+        Ok(found.into_iter().map(|p| p.expect("loaded")).collect())
+    }
+}
+
 impl BlockDevice for SegmentDevice {
     fn block_count(&self) -> u64 {
         self.block_limit
@@ -574,7 +750,8 @@ impl BlockDevice for SegmentDevice {
     }
 
     /// Asks the write buffer and the cache once for each segment, not for each
-    /// block: the lock of the cache is shared by all volumes.
+    /// block: the lock of the cache is shared by all volumes. The cache is
+    /// asked for a page of the table only if [`RecentPages`] does not have it.
     fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
         assert!(buf.len() % BLOCK_SIZE == 0);
         let faults = self.faults.lock().unwrap();
@@ -661,22 +838,14 @@ impl BlockDevice for SegmentDevice {
         };
         let mut first_err = None;
         for chunk in pending.chunks(UPLOAD_CONCURRENCY) {
-            let results: Vec<(u64, io::Result<Arc<Vec<u8>>>)> = std::thread::scope(|s| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|(segno, buf)| (*segno, s.spawn(move || self.upload(*segno, buf))))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|(segno, h)| (segno, h.join().expect("upload thread panicked")))
-                    .collect()
-            });
-            for (segno, r) in results {
+            let results = at_once(chunk, |(segno, buf)| self.upload(*segno, buf));
+            for ((segno, _), r) in chunk.iter().zip(results) {
+                let segno = *segno;
                 match r {
                     Ok(data) => {
                         // The cache first: no reader may miss it in both.
                         let key = self.keys.segment(self.epoch, segno);
-                        self.cache().insert(self.cache_key(&key), data);
+                        self.cache().insert(self.cache_key(&key), data.into());
                         self.writes.lock().unwrap().sealed.remove(&segno);
                     }
                     Err(e) => {
@@ -691,6 +860,19 @@ impl BlockDevice for SegmentDevice {
         }
         self.record(RecordedOp::Sync);
         Ok(())
+    }
+
+    fn committed_live(&self, visit: &mut dyn FnMut(u64, &[u64; 8])) -> io::Result<Option<u64>> {
+        let found = self.with_view(|v| {
+            let mut live = Vec::new();
+            let mut each = |segno, e: &segtable::Entry| live.push((segno, *e.live.words()));
+            v.table.live_maps(self, &mut each)?;
+            Ok(Some((v.generation, live)))
+        })?;
+        Ok(found.map(|(generation, live)| {
+            live.iter().for_each(|(segno, live)| visit(*segno, live));
+            generation
+        }))
     }
 
     fn write_many(&self, blocks: &[(u64, Block)]) -> io::Result<()> {
@@ -731,9 +913,10 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{BucketOp, FaultBucket, MemObjectStore};
+    use crate::segtable::testing::{at_epoch, merge, table, NoPages};
+    use crate::{BucketOp, Fault, FaultBucket, MemObjectStore};
 
-    const SB: u32 = 8; // small segments keep tests readable
+    const SB: u16 = 8; // small segments keep tests readable
     const UUID: [u8; 16] = [1; 16];
 
     fn blk(tag: u8) -> Block {
@@ -746,16 +929,47 @@ mod tests {
     fn setup() -> (Arc<MemObjectStore>, VolumeKeys, SegmentDevice) {
         let store = Arc::new(MemObjectStore::new());
         let keys = VolumeKeys::new("r", "v").unwrap();
-        let map = SegmentMap {
-            epoch_ranges: vec![EpochRange {
-                first_segno: 0,
-                epoch: 1,
-            }],
-            overrides: vec![],
-        };
-        let dev =
-            SegmentDevice::new(store.clone(), keys.clone(), UUID, SB, 1, map, 0, 1 << 40).unwrap();
+        let dev = device(store.clone(), &keys, 1, view(0, &[]));
         (store, keys, dev)
+    }
+
+    /// Full segments with their places, numbered from 0, in the list of the
+    /// table of `generation`.
+    fn view(generation: u64, places: &[Location]) -> TableView {
+        let segments = (0..).zip(places).map(|(segno, at)| (segno, *at, SB, SB));
+        TableView {
+            generation,
+            table: Arc::new(table(SB, &segments.collect::<Vec<_>>())),
+            end: places.len() as u64,
+        }
+    }
+
+    /// `v` with all entries in a page, which is stored.
+    fn paged(v: &TableView, store: &dyn Bucket, keys: &VolumeKeys) -> TableView {
+        let merged = merge(&v.table, &NoPages, 1, v.generation);
+        for (name, raw) in merged.pages {
+            store.put_create(&keys.page(&name), raw).unwrap();
+        }
+        TableView {
+            table: Arc::new(merged.root),
+            ..*v
+        }
+    }
+
+    fn copy_at(gen: u64) -> Location {
+        let (epoch, n) = (1, 0);
+        Location::Copy(ObjectName { epoch, gen, n })
+    }
+
+    /// A device of epoch `epoch` that writes after the segments of `view`.
+    fn device(
+        bucket: Arc<dyn Bucket>,
+        keys: &VolumeKeys,
+        epoch: u64,
+        view: TableView,
+    ) -> SegmentDevice {
+        let first = view.end * SB as u64;
+        SegmentDevice::new(bucket, keys.clone(), UUID, epoch, view, first, 1 << 40).unwrap()
     }
 
     fn read(dev: &SegmentDevice, n: u64) -> Block {
@@ -856,21 +1070,7 @@ mod tests {
         dev.seal_below(16).unwrap();
         dev.sync().unwrap();
         // A new owner: epoch 2 from segment 2 on (the takeover rule).
-        let map = SegmentMap {
-            epoch_ranges: vec![
-                EpochRange {
-                    first_segno: 0,
-                    epoch: 1,
-                },
-                EpochRange {
-                    first_segno: 2,
-                    epoch: 2,
-                },
-            ],
-            overrides: vec![],
-        };
-        let dev2 =
-            SegmentDevice::new(store.clone(), keys.clone(), UUID, SB, 2, map, 16, 1 << 40).unwrap();
+        let dev2 = device(store.clone(), &keys, 2, view(1, &[at_epoch(1); 2]));
         for n in 0..16 {
             assert_eq!(read(&dev2, n), blk(n as u8), "block {n}");
         }
@@ -935,24 +1135,8 @@ mod tests {
         dev.seal_below(16).unwrap();
         dev.sync().unwrap();
         // Fresh device: cold cache.
-        let map = SegmentMap {
-            epoch_ranges: vec![EpochRange {
-                first_segno: 0,
-                epoch: 1,
-            }],
-            overrides: vec![],
-        };
-        let cold = SegmentDevice::new(
-            store.clone(),
-            keys.clone(),
-            UUID,
-            SB,
-            1,
-            map.clone(),
-            16,
-            1 << 40,
-        )
-        .unwrap();
+        let known = view(1, &[at_epoch(1); 2]);
+        let cold = device(store.clone(), &keys, 1, known.clone());
         let before = store.read_count();
         for n in 0..8 {
             assert_eq!(read(&cold, n), blk(n as u8));
@@ -970,8 +1154,7 @@ mod tests {
             io::ErrorKind::InvalidData
         );
 
-        let nocache =
-            SegmentDevice::new(store.clone(), keys, UUID, SB, 1, map, 16, 1 << 40).unwrap();
+        let nocache = device(store.clone(), &keys, 1, known);
         nocache.set_cache_segments(0);
         let before = store.read_count();
         read(&nocache, 0);
@@ -1036,36 +1219,17 @@ mod tests {
     }
 
     #[test]
-    fn overrides_redirect_reads() {
+    fn copies_redirect_reads() {
         let (store, keys, dev) = setup();
         dev.write_block(0, &blk(7)).unwrap();
         dev.seal_below(8).unwrap();
         dev.sync().unwrap();
-        let compacted = format!("{}/compacted-0", keys.seg_root());
+        let object = keys.location(0, &copy_at(1));
         store
-            .put_create(&compacted, encode_segment(0, 1, &blk(0x55)))
+            .put_create(&object, encode_segment(0, 1, &blk(0x55)))
             .unwrap();
-        dev.set_map(SegmentMap {
-            epoch_ranges: vec![EpochRange {
-                first_segno: 0,
-                epoch: 1,
-            }],
-            overrides: vec![SegOverride {
-                segno: 0,
-                key: compacted,
-            }],
-        });
+        dev.set_table(view(1, &[copy_at(1)]));
         assert_eq!(read(&dev, 0), blk(0x55));
-    }
-
-    fn one_epoch(overrides: Vec<SegOverride>) -> SegmentMap {
-        SegmentMap {
-            epoch_ranges: vec![EpochRange {
-                first_segno: 0,
-                epoch: 1,
-            }],
-            overrides,
-        }
     }
 
     /// `segments` uploaded segments (block `n` holds `blk(n)`), and a device
@@ -1079,9 +1243,8 @@ mod tests {
         dev.seal_below(end).unwrap();
         dev.sync().unwrap();
         let bucket = Arc::new(FaultBucket::new(store.clone()));
-        let map = one_epoch(vec![]);
-        let cold =
-            SegmentDevice::new(bucket.clone(), keys, UUID, SB, 1, map, end, 1 << 40).unwrap();
+        let known = view(1, &vec![at_epoch(1); segments as usize]);
+        let cold = device(bucket.clone(), &keys, 1, known);
         (store, bucket, cold)
     }
 
@@ -1125,20 +1288,17 @@ mod tests {
     }
 
     #[test]
-    fn a_new_map_keeps_what_did_not_move() {
+    fn a_new_table_keeps_what_did_not_move() {
         let (store, bucket, dev) = uploaded(3);
         for n in [0, 8, 16] {
             read(&dev, n);
         }
         assert_eq!(bucket.calls(BucketOp::Get), 3);
-        let copy = format!("{}/copy", dev.keys.seg_root());
+        let copy = dev.keys.location(1, &copy_at(1));
         store
             .put_create(&copy, encode_sparse(1, 1, &blk(0x55), &[0]))
             .unwrap();
-        dev.set_map(one_epoch(vec![SegOverride {
-            segno: 1,
-            key: copy,
-        }]));
+        dev.set_table(view(2, &[at_epoch(1), copy_at(1), at_epoch(1)]));
         assert_eq!((read(&dev, 0), read(&dev, 16)), (blk(0), blk(16)));
         assert_eq!(bucket.calls(BucketOp::Get), 3);
         assert_eq!(read(&dev, 8), blk(0x55));
@@ -1149,10 +1309,8 @@ mod tests {
     #[test]
     fn a_segment_that_moves_during_its_download_is_found() {
         let (store, bucket, dev) = uploaded(1);
-        let (old, copy) = (
-            dev.keys.segment(1, 0),
-            format!("{}/copy", dev.keys.seg_root()),
-        );
+        let old = dev.keys.segment(1, 0);
+        let copy = dev.keys.location(0, &copy_at(1));
         bucket.set_delay(BucketOp::Get, Duration::from_millis(500));
         let got = std::thread::scope(|s| {
             let reader = s.spawn(|| read(&dev, 3));
@@ -1163,14 +1321,164 @@ mod tests {
             store
                 .put_create(&copy, encode_sparse(0, 1, &payload, &[3]))
                 .unwrap();
-            dev.set_map(one_epoch(vec![SegOverride {
-                segno: 0,
-                key: copy,
-            }]));
+            dev.set_table(view(2, &[copy_at(1)]));
             store.delete(&old).unwrap();
             reader.join().unwrap()
         });
         assert_eq!(got, blk(3));
+    }
+
+    /// `n` uploaded segments with their entries in a page, and a device that
+    /// has read nothing.
+    fn uploaded_paged(n: u64) -> (Arc<MemObjectStore>, Arc<FaultBucket>, SegmentDevice, String) {
+        let (store, bucket, dev) = uploaded(n);
+        let v = paged(&dev.view(), store.as_ref(), &dev.keys);
+        let page = dev
+            .keys
+            .page(&v.table.tree(segtable::Kind::Segments).root.unwrap().name);
+        dev.set_table(v);
+        (store, bucket, dev, page)
+    }
+
+    /// Zeros would look like a file with holes, and a commit would store
+    /// them.
+    #[test]
+    fn a_missing_page_is_an_error_not_zeros() {
+        let (store, _, dev, page) = uploaded_paged(2);
+        let raw = Bucket::get(store.as_ref(), &page).unwrap().unwrap();
+        store.delete(&page).unwrap();
+        let mut b = [0; BLOCK_SIZE];
+        let e = dev.read_block(3, &mut b).unwrap_err();
+        assert!(e.to_string().contains(&page), "{e}");
+        assert!(is_missing_page(&e));
+        assert!(!churnfs_core::health::is_outage(&e));
+        dev.committed_live(&mut |_, _| panic!("visited"))
+            .unwrap_err();
+        // A damaged one is not a missing one.
+        let mut bad = raw.clone();
+        bad[20] ^= 1;
+        store.put_create(&page, bad).unwrap();
+        let e = dev.read_block(3, &mut b).unwrap_err();
+        assert!(!is_missing_page(&e), "{e}");
+        store.overwrite_for_test(&page, raw);
+        assert_eq!(read(&dev, 3), blk(3), "no failure is remembered");
+        let mut seen = Vec::new();
+        let gen = dev.committed_live(&mut |segno, live| seen.push((segno, live[0])));
+        assert_eq!((gen.unwrap(), seen), (Some(1), vec![(0, 0xff), (1, 0xff)]));
+    }
+
+    /// Commits and the collector overtake a reader that has the table of an
+    /// older generation.
+    #[test]
+    fn a_page_deleted_under_an_old_view_is_retried() {
+        let (store, bucket, dev, page) = uploaded_paged(2);
+        bucket.set_delay(BucketOp::Get, Duration::from_millis(300));
+        let got = std::thread::scope(|s| {
+            let reader = s.spawn(|| read(&dev, 3));
+            while bucket.calls(BucketOp::Get) == 0 {
+                std::thread::yield_now();
+            }
+            let newer = view(2, &[at_epoch(1); 2]);
+            dev.set_table(paged(&newer, store.as_ref(), &dev.keys));
+            store.delete(&page).unwrap();
+            reader.join().unwrap()
+        });
+        assert_eq!(got, blk(3));
+        // Twice the page, once the segment.
+        assert_eq!(bucket.calls(BucketOp::Get), 3);
+    }
+
+    #[test]
+    fn an_outage_while_a_page_is_read() {
+        let (_, bucket, dev, _) = uploaded_paged(1);
+        bucket.set_down(true);
+        let mut b = [0; BLOCK_SIZE];
+        let e = dev.read_block(3, &mut b).unwrap_err();
+        assert!(churnfs_core::health::is_outage(&e), "{e:?}");
+        assert!(!is_missing_page(&e));
+        bucket.heal();
+        bucket.fail_nth(BucketOp::Get, "/page/", 1, Fault::After);
+        dev.read_block(3, &mut b).unwrap_err();
+        assert_eq!(read(&dev, 3), blk(3), "the failure is not remembered");
+    }
+
+    #[test]
+    fn waiting_readers_load_a_page_once() {
+        let (_, bucket, dev, _) = uploaded_paged(1);
+        bucket.set_delay(BucketOp::Get, Duration::from_millis(300));
+        for r in read_by_16(&dev, 3) {
+            assert_eq!(r.unwrap(), blk(3));
+        }
+        assert_eq!(bucket.calls(BucketOp::Get), 2, "the page and the segment");
+    }
+
+    #[test]
+    fn pages_and_data_share_one_budget() {
+        let (_, bucket, dev, _) = uploaded_paged(4);
+        let cache = SegmentCache::new(1 << 20);
+        dev.set_cache(Arc::clone(&cache));
+        read(&dev, 0);
+        let both = cache.stats().bytes;
+        let data = (SB as usize * BLOCK_SIZE) as u64 + ENTRY_COST;
+        assert!(
+            both > data + ENTRY_COST + 4 * 64,
+            "{both}: no room for the page"
+        );
+        // Room for the page and one segment: each new segment may push the
+        // page out, since the cache does not see every use of it. There is
+        // never more than the budget.
+        let cache = SegmentCache::new(both);
+        dev.set_cache(Arc::clone(&cache));
+        let before = bucket.calls(BucketOp::Get);
+        for n in [0, 8, 16, 24] {
+            assert_eq!(read(&dev, n), blk(n as u8));
+            assert!(cache.stats().bytes <= both);
+        }
+        let gets = bucket.calls(BucketOp::Get) - before;
+        assert!((5..=8).contains(&gets), "{gets}: 4 segments, and the page");
+    }
+
+    /// The lock of the cache is shared by all volumes, so a read should not
+    /// take it again for each page on its way.
+    #[test]
+    fn cached_reads_ask_the_cache_for_no_page() {
+        let (_store, bucket, dev, page) = uploaded_paged(2);
+        read(&dev, 3);
+        let hits = || dev.cache().stats().hits;
+        let before = hits();
+        for i in 0..1000 {
+            assert_eq!(read(&dev, i % 16), blk((i % 16) as u8));
+        }
+        let pages = hits() - before - 999;
+        assert!((1..=1000 / RECENT_USES as u64).contains(&pages), "{pages}");
+        assert_eq!(bucket.calls(BucketOp::Get), 3);
+
+        // The cache owns the pages: it can give one up.
+        let name = dev.view().table.tree(segtable::Kind::Segments).root;
+        let name = name.unwrap().name;
+        assert_eq!(dev.keys.page(&name), page);
+        assert!(dev.recent.get(&name).is_some());
+        dev.set_cache_segments(0);
+        assert!(dev.recent.get(&name).is_none());
+    }
+
+    #[test]
+    fn recent_pages_are_few() {
+        let recent = RecentPages::default();
+        let (_store, _, dev, _) = uploaded_paged(2);
+        let root = dev
+            .view()
+            .table
+            .tree(segtable::Kind::Segments)
+            .root
+            .unwrap();
+        let page = dev.page(&root).unwrap();
+        for n in 0..3 * RECENT_PAGES as u32 {
+            let name = ObjectName { n, ..root.name };
+            recent.insert(name, &page);
+            assert!(recent.get(&name).is_some());
+            assert!(recent.0.read().unwrap().len() <= RECENT_PAGES);
+        }
     }
 
     /// A volume that is deleted and created again has the same keys.
@@ -1180,23 +1488,13 @@ mod tests {
         for (uuid, tag) in [([1; 16], 1), ([2; 16], 2)] {
             let store = Arc::new(MemObjectStore::new());
             let keys = VolumeKeys::new("r", "v").unwrap();
-            let open = |first| {
-                let map = one_epoch(vec![]);
-                let dev = SegmentDevice::new(
-                    store.clone(),
-                    keys.clone(),
-                    uuid,
-                    SB,
-                    1,
-                    map,
-                    first,
-                    1 << 40,
-                )
-                .unwrap();
+            let open = |first: &[Location]| {
+                let mut dev = device(store.clone(), &keys, 1, view(0, first));
+                dev.volume = uuid;
                 dev.set_cache(Arc::clone(&cache));
                 dev
             };
-            let dev = open(0);
+            let dev = open(&[]);
             dev.write_block(0, &blk(tag)).unwrap();
             dev.seal_below(8).unwrap();
             dev.sync().unwrap();
@@ -1204,7 +1502,7 @@ mod tests {
             drop(dev);
             // Closed and opened again, it finds its segment in the cache.
             let before = store.read_count();
-            assert_eq!(read(&open(8), 0), blk(tag));
+            assert_eq!(read(&open(&[at_epoch(1)]), 0), blk(tag));
             assert_eq!(store.read_count(), before);
         }
         assert_eq!(cache.stats().hits, 4);
@@ -1239,29 +1537,17 @@ mod tests {
     fn constructor_checks_and_bounds() {
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
         let keys = VolumeKeys::new("", "v").unwrap();
-        let map = SegmentMap {
-            epoch_ranges: vec![EpochRange {
-                first_segno: 0,
-                epoch: 1,
-            }],
-            overrides: vec![],
+        let new = |epoch, first| {
+            let known = view(1, &[at_epoch(1); 2]);
+            SegmentDevice::new(store.clone(), keys.clone(), UUID, epoch, known, first, 26)
         };
-        assert!(
-            SegmentDevice::new(store.clone(), keys.clone(), UUID, 0, 1, map.clone(), 0, 10)
-                .is_err()
-        );
-        assert!(
-            SegmentDevice::new(store.clone(), keys.clone(), UUID, SB, 1, map.clone(), 3, 10)
-                .is_err()
-        );
-        assert!(
-            SegmentDevice::new(store.clone(), keys.clone(), UUID, SB, 2, map.clone(), 0, 10)
-                .is_err()
-        );
-        let dev = SegmentDevice::new(store, keys, UUID, SB, 1, map, 0, 10).unwrap();
-        assert!(dev.write_block(10, &blk(1)).is_err());
+        assert!(new(1, 19).is_err(), "not on a boundary");
+        assert!(new(1, 8).is_err(), "in a segment that the table has");
+        assert!(new(1 << 32, 16).is_err(), "an epoch that no key can have");
+        let dev = new(1, 16).unwrap();
+        assert!(dev.write_block(26, &blk(1)).is_err());
         let mut b = [0u8; BLOCK_SIZE];
-        assert!(dev.read_block(10, &mut b).is_err());
+        assert!(dev.read_block(26, &mut b).is_err());
     }
 
     #[test]

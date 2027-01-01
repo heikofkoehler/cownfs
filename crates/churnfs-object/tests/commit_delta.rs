@@ -2,8 +2,10 @@
 //! up to its live blocks, whatever goes wrong on the way: a stage, an
 //! upload, a manifest, its reply, or the owner. Each block is freed once.
 //!
-//! The same changes also go through the paged segment table (item 3.17 of
-//! `docs/plan-items.md` will store it), which has checks of its own.
+//! The same changes also go through a second segment table, which has checks
+//! of its own.
+
+mod table_common;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -16,8 +18,9 @@ use churnfs_object::segtable::{
 };
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, Fault, FaultBucket,
-    GcPolicy, Manifest, MemObjectStore, ObjectVolume,
+    GcPolicy, Manifest, MemObjectStore, ObjectVolume, VolumeKeys,
 };
+use table_common::{live_blocks, Table};
 
 const SEG: u64 = 512;
 const BLOCK: u64 = 4096;
@@ -74,8 +77,13 @@ impl PageSource for Pages {
     }
 }
 
+fn keys() -> VolumeKeys {
+    VolumeKeys::new("r", "v").unwrap()
+}
+
 /// What the changes add up to.
 struct Model {
+    store: Arc<dyn Bucket>,
     gen: u64,
     live: BTreeSet<u64>,
     table: TableRoot,
@@ -84,15 +92,16 @@ struct Model {
 
 impl Model {
     /// The first commit is made before a test sees it. It frees nothing.
-    fn new(first: &Manifest) -> Self {
-        assert_eq!((first.generation, first.seg_live.len()), (1, 1));
+    fn new(store: Arc<dyn Bucket>, first: &Manifest) -> Self {
+        assert_eq!((first.generation, first.next_block), (1, SEG));
         let mut me = Model {
+            store,
             gen: 1,
             live: BTreeSet::new(),
             table: TableRoot::new(SEG as u16, 0),
             pages: Pages::default(),
         };
-        me.add(0, first.seg_live[0].1, 1);
+        me.add(0, first.blocks_in_use as u32, 1);
         me.compare(first);
         me
     }
@@ -141,7 +150,7 @@ impl Model {
 
     fn compare(&self, m: &Manifest) {
         assert_eq!(m.generation, self.gen);
-        assert_eq!(m.seg_live, self.counts());
+        assert_eq!(live_blocks(self.store.clone(), &keys(), m), self.live);
         assert_eq!(m.blocks_in_use, self.live.len() as u64);
         assert_eq!(self.table.live_blocks(), self.live.len() as u64);
     }
@@ -241,7 +250,7 @@ impl Run {
         };
         vol.set_gc_policy(policy.clone());
         Run {
-            model: Model::new(&vol.last_manifest()),
+            model: Model::new(net.clone(), &vol.last_manifest()),
             net,
             fs,
             vol,
@@ -340,7 +349,8 @@ impl Run {
         self.change(n);
         self.write(&p).unwrap();
         let m = self.vol.last_manifest();
-        self.moved += !m.overrides.is_empty() as usize;
+        let table = Table::read(self.net.as_ref(), &keys(), &m);
+        self.moved += !table.copies().is_empty() as usize;
         self.model.commit(&c, &m);
         assert!(self.fs.finish_sync(p).unwrap());
         self.staged.clear();

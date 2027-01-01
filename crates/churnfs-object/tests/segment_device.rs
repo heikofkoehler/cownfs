@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use churnfs_core::block::BlockDevice;
 use churnfs_core::{Block, BLOCK_SIZE};
-use churnfs_object::manifest::{EpochRange, Manifest, DEFAULT_SEGMENT_BLOCKS};
+use churnfs_object::manifest::{Manifest, DEFAULT_SEGMENT_BLOCKS};
 use churnfs_object::segment::TRAILER_LEN;
-use churnfs_object::{SegmentDevice, SegmentMap, VolumeKeys};
+use churnfs_object::segtable::{Change, Entry, Live, Location};
+use churnfs_object::{SegmentDevice, VolumeKeys};
 use common::on_each_store;
 
 const LIMIT: u64 = 1 << 40;
@@ -62,16 +63,16 @@ fn segments_roundtrip_through_the_store() {
 
         let mut next = m.takeover("n2");
         next.next_block = 4 * sb;
-        next.epoch_ranges = vec![
-            EpochRange {
-                first_segno: 0,
-                epoch: 1,
-            },
-            EpochRange {
-                first_segno: 4,
-                epoch: 2,
-            },
-        ];
+        for (segno, held) in [(0, 512), (1, 512), (2, 512), (3, 6)] {
+            let entry = Entry {
+                held,
+                live: Live::first(held),
+                at: Location::Own { epoch: 1 },
+                dead: None,
+            };
+            let table = Arc::make_mut(&mut next.table);
+            table.record(Change::Add { segno, entry }).unwrap();
+        }
         let other = SegmentDevice::for_manifest(bucket(), keys.clone(), &next, LIMIT).unwrap();
         for &n in &blocks {
             assert_eq!(read(&other, n), pattern(n, 1), "block {n}");
@@ -135,15 +136,4 @@ fn concurrent_writes_and_syncs() {
             assert_eq!(read(&dev, n), pattern(n, 3), "block {n}");
         }
     });
-}
-
-#[test]
-fn map_from_manifest_matches_manifest_keys() {
-    let keys = VolumeKeys::new("", "v").unwrap();
-    let m = Manifest::genesis("v", "n", [0; 16], 1)
-        .takeover("n2")
-        .takeover("n3");
-    let map = SegmentMap::from_manifest(&m);
-    assert_eq!(map.epoch_ranges, m.epoch_ranges);
-    assert_eq!(m.segment_key(&keys, 0).unwrap(), keys.segment(3, 0));
 }

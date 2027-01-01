@@ -1,5 +1,7 @@
 //! Consistency check and the set of reachable blocks.
 
+use std::collections::BTreeMap;
+
 use super::{
     DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree, SnapTree, FTYPE_DIR,
     KNOWN_INODE_FLAGS, ROOT_INO,
@@ -20,6 +22,16 @@ pub struct CheckReport {
     /// Inodes, live or in a snapshot, with flags this build does not know.
     /// Not damage, but this build cannot write such a filesystem.
     pub foreign_inodes: std::collections::BTreeSet<u64>,
+}
+
+/// Set the bit of block `b` in the map of its segment. Returns whether it
+/// was not set.
+fn set_bit(live: &mut BTreeMap<u64, [u64; 8]>, b: u64, segment_blocks: u64) -> bool {
+    let (segno, i) = (b / segment_blocks, b % segment_blocks);
+    let word = &mut live.entry(segno).or_default()[i as usize / 64];
+    let before = *word;
+    *word |= 1 << (i % 64);
+    *word != before
 }
 
 impl Fs {
@@ -128,48 +140,90 @@ impl Fs {
         Ok(set)
     }
 
-    /// `check()` for object volumes: every reachable or deferred block
-    /// lies below the bump pointer, and each segment's recorded live
-    /// count equals the reachable plus deferred blocks in it.
+    /// `check()` for object volumes: the live blocks that the table of the
+    /// volume records, with the changes it does not have yet, are the
+    /// reachable and the deferred ones, block by block.
     fn check_volume_space(
         &self,
         reachable: &std::collections::HashSet<u64>,
         mut report: CheckReport,
     ) -> Result<CheckReport, FsError> {
-        let sh = self.shared.lock().unwrap();
-        let bump = sh.space.bump().expect("object volume");
-        let sb = bump.segment_blocks();
-        let mut counts: std::collections::BTreeMap<u64, u32> = std::collections::BTreeMap::new();
-        let deferred: std::collections::HashSet<u64> = sh.pending_free[0]
-            .iter()
-            .chain(sh.pending_free[1].iter())
-            .copied()
-            .filter(|b| !reachable.contains(b))
-            .collect();
-        for &b in reachable.iter().chain(deferred.iter()) {
-            if b >= bump.next_block() {
+        let (changes, totals, sb, deferred) = {
+            let sh = self.shared.lock().unwrap();
+            let bump = sh.space.bump().expect("object volume");
+            let deferred: Vec<u64> = sh.pending_free.iter().flatten().copied().collect();
+            (
+                bump.changes(),
+                bump.totals(),
+                bump.segment_blocks(),
+                deferred,
+            )
+        };
+        let mut in_use: BTreeMap<u64, [u64; 8]> = BTreeMap::new();
+        let mut blocks = 0;
+        for &b in reachable.iter().chain(&deferred) {
+            if b >= totals.next_block {
                 return Err(FsError::Invalid(format!(
                     "block {b} in use but beyond the allocator ({})",
-                    bump.next_block()
+                    totals.next_block
                 )));
             }
-            *counts.entry(b / sb).or_insert(0) += 1;
+            blocks += set_bit(&mut in_use, b, sb) as u64;
         }
-        let recorded: std::collections::BTreeMap<u64, u32> = bump.seg_live().into_iter().collect();
-        if counts != recorded {
-            let seg = counts
-                .keys()
-                .chain(recorded.keys())
-                .find(|s| counts.get(s) != recorded.get(s))
-                .copied()
-                .unwrap();
+        if blocks != totals.in_use {
             return Err(FsError::Invalid(format!(
-                "segment {seg}: {} live blocks recorded, {} in use",
-                recorded.get(&seg).copied().unwrap_or(0),
-                counts.get(&seg).copied().unwrap_or(0)
+                "{} live blocks recorded, {blocks} in use",
+                totals.in_use
             )));
         }
-        report.allocated_blocks = bump.in_use();
+        report.allocated_blocks = blocks;
+
+        let mut recorded: BTreeMap<u64, [u64; 8]> = BTreeMap::new();
+        let io = |e| FsError::Store(crate::store::StoreError::Io(e));
+        let committed = self.dev.committed_live(&mut |segno, live| {
+            recorded.insert(segno, *live);
+        });
+        let Some(committed) = committed.map_err(io)? else {
+            return Ok(report);
+        };
+        // The changes are those of the commit in flight and of the one after
+        // it. Commits may have ended since they were copied.
+        let (staged, collected) = changes;
+        let last = (staged.iter().map(|s| s.0)).fold(self.sb.generation, u64::max);
+        let deltas = staged.into_iter().chain([(last + 1, collected)]);
+        for (_, delta) in deltas.filter(|(generation, _)| *generation > committed) {
+            for a in &delta.added {
+                for b in 0..a.held as u64 {
+                    set_bit(&mut recorded, a.segno * sb + b, sb);
+                }
+            }
+            for b in delta.freed.iter().cloned().flatten() {
+                let live = recorded.entry(b / sb).or_default();
+                let (word, bit) = ((b % sb / 64) as usize, 1 << (b % sb % 64));
+                if live[word] & bit == 0 {
+                    return Err(FsError::Invalid(format!("block {b} is freed but not live")));
+                }
+                live[word] &= !bit;
+            }
+        }
+        recorded.retain(|_, live| *live != [0; 8]);
+        if in_use != recorded {
+            let none = [0; 8];
+            let of = |m: &BTreeMap<u64, [u64; 8]>, segno| *m.get(segno).unwrap_or(&none);
+            let segno = (in_use.keys().chain(recorded.keys()))
+                .find(|s| of(&in_use, s) != of(&recorded, s))
+                .expect("they differ");
+            let (used, live) = (of(&in_use, segno), of(&recorded, segno));
+            let word = (0..8).find(|&w| used[w] != live[w]).expect("they differ");
+            let bit = (used[word] ^ live[word]).trailing_zeros() as u64;
+            let count = |live: [u64; 8]| live.iter().map(|w| w.count_ones()).sum::<u32>();
+            return Err(FsError::Invalid(format!(
+                "segment {segno}: {} live blocks recorded, {} in use, block {} differs",
+                count(live),
+                count(used),
+                segno * sb + word as u64 * 64 + bit
+            )));
+        }
         Ok(report)
     }
 
@@ -326,7 +380,7 @@ impl Fs {
             allocated_blocks: 0,
             foreign_inodes,
         };
-        // Object volume: reconcile per-segment live counts instead.
+        // Object volume: compare the live blocks that it has recorded instead.
         if self.volume_kind() {
             return self.check_volume_space(&reachable, report);
         }

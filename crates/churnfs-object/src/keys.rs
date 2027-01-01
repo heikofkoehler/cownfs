@@ -7,7 +7,7 @@
 //! <root>/vol/<vol-id>/copy/<epoch:08x>/<gen:016x>-<segno:016x>-<n:08x>
 //!                                                    write-once; compacted copy of a segment
 //! <root>/vol/<vol-id>/page/<epoch:08x>/<gen:016x>-<n:08x>
-//!                                                    reserved: page of the segment table
+//!                                                    write-once; page of the segment table
 //! <root>/vol/<vol-id>/pack/<epoch:08x>/<gen:016x>-<n:08x>
 //!                                                    reserved: several segments in one object
 //! <root>/vol/<vol-id>/pins/<node-id>                 reader pin
@@ -29,6 +29,8 @@
 //! late delete cannot hit a newer object.
 
 use std::io;
+
+use crate::segtable::{Location, Object, ObjectName};
 
 /// Check an identifier used as one key component (volume id, node id):
 /// 1–64 bytes of `[A-Za-z0-9._-]`, not `.` or `..`.
@@ -92,8 +94,8 @@ pub fn parse_gen_name(name: &str) -> Option<u64> {
 /// Directories of the data objects of a volume.
 pub const SEG_DIR: &str = "seg";
 pub const COPY_DIR: &str = "copy";
-/// Not used yet, see the layout above.
 pub const PAGE_DIR: &str = "page";
+/// Not used yet, see the layout above.
 pub const PACK_DIR: &str = "pack";
 
 /// What the key of a compacted copy says.
@@ -187,6 +189,63 @@ impl VolumeKeys {
             segno,
             n: n as u32,
         })
+    }
+
+    /// Directory of all pages of the segment table.
+    pub fn page_root(&self) -> String {
+        format!("{}/{PAGE_DIR}", self.base)
+    }
+
+    /// Directory of the pages written under one epoch.
+    pub fn page_dir(&self, epoch: u64) -> String {
+        format!("{}/{PAGE_DIR}/{epoch:08x}", self.base)
+    }
+
+    pub fn page(&self, name: &ObjectName) -> String {
+        self.named(PAGE_DIR, name)
+    }
+
+    pub fn pack(&self, name: &ObjectName) -> String {
+        self.named(PACK_DIR, name)
+    }
+
+    fn named(&self, dir: &str, name: &ObjectName) -> String {
+        let ObjectName { epoch, gen, n } = name;
+        format!("{}/{dir}/{epoch:08x}/{gen:016x}-{n:08x}", self.base)
+    }
+
+    /// The name of a table page, or `None` for anything else.
+    pub fn parse_page(&self, key: &str) -> Option<ObjectName> {
+        let rest = key.strip_prefix(&self.page_root())?.strip_prefix('/')?;
+        let (epoch, name) = rest.split_once('/')?;
+        let (gen, n) = name.split_once('-')?;
+        Some(ObjectName {
+            epoch: parse_hex(epoch, 8)? as u32,
+            gen: parse_hex(gen, 16)?,
+            n: parse_hex(n, 8)? as u32,
+        })
+    }
+
+    /// The object that holds segment `segno`, which is stored `at`.
+    pub fn location(&self, segno: u64, at: &Location) -> String {
+        match at {
+            Location::Own { epoch } => self.segment(*epoch as u64, segno),
+            Location::Copy(name) => self.copy_of(segno, name),
+            Location::Pack { name, .. } => self.pack(name),
+        }
+    }
+
+    /// The key of an object in the list of retired ones.
+    pub fn object(&self, what: &Object) -> String {
+        match what {
+            Object::Page(name) => self.page(name),
+            Object::Segment { segno, epoch } => self.segment(*epoch as u64, *segno),
+            Object::Copy { segno, name } => self.copy_of(*segno, name),
+        }
+    }
+
+    fn copy_of(&self, segno: u64, name: &ObjectName) -> String {
+        self.copy(name.epoch as u64, name.gen, segno, name.n)
     }
 
     /// `(epoch, segno)` of a segment key of this volume, or `None` for
@@ -295,6 +354,15 @@ mod tests {
         assert!(format!("{}/{:016x}", k.copy_dir(2), 0x1f) < k.copy(2, 0x1f, 0, 0));
         assert!(format!("{}/{:016x}", k.copy_dir(2), 0x1f) > k.copy(2, 0x1e, u64::MAX, u32::MAX));
 
+        let name = ObjectName {
+            epoch: 2,
+            gen: 0x1f,
+            n: 3,
+        };
+        assert_eq!(k.location(7, &Location::Copy(name)), key);
+        assert_eq!(k.object(&Object::Copy { segno: 7, name }), key);
+        assert_eq!(k.location(7, &Location::Own { epoch: 2 }), k.segment(2, 7));
+
         assert_eq!(k.parse_segment(&k.segment(2, 7)), Some((2, 7)));
         assert_eq!(k.parse_segment(&key), None);
         assert_eq!(k.parse_copy(&k.segment(2, 7)), None);
@@ -308,6 +376,34 @@ mod tests {
             key.replace("copy/00000002", "copy/2"),
         ] {
             assert_eq!(k.parse_copy(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn pages_sort_by_generation() {
+        let k = VolumeKeys::new("r", "v").unwrap();
+        let name = |epoch, gen, n| ObjectName { epoch, gen, n };
+        let one = name(2, 0x1f, 3);
+        let key = k.page(&one);
+        assert_eq!(key, "r/vol/v/page/00000002/000000000000001f-00000003");
+        assert_eq!(k.object(&Object::Page(one)), key);
+        assert_eq!(k.parse_page(&key), Some(one));
+        let end = name(u32::MAX, u64::MAX, u32::MAX);
+        assert_eq!(k.parse_page(&k.page(&end)), Some(end));
+        // The start of a listing from a generation on.
+        assert!(format!("{}/{:016x}", k.page_dir(2), 0x1f) < k.page(&name(2, 0x1f, 0)));
+        let before = k.page(&name(2, 0x1e, u32::MAX));
+        assert!(format!("{}/{:016x}", k.page_dir(2), 0x1f) > before);
+        for bad in [
+            k.pack(&one),
+            k.copy(2, 0x1f, 7, 3),
+            format!("{key}0"),
+            format!("{key}-00000001"),
+            key.replace("-00000003", ""),
+            key.replace("00000003", "+0000003"),
+            key.replace("page/00000002", "page/2"),
+        ] {
+            assert_eq!(k.parse_page(&bad), None, "{bad}");
         }
     }
 

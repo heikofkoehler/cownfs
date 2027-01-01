@@ -876,6 +876,7 @@ fn open_object_volume(
                     settle_delay: d,
                     orphan_scan_interval: d,
                     manifest_min_age: d,
+                    merge_after: d,
                     ..churnfs_object::GcPolicy::default()
                 });
                 eprintln!("gc delay {secs}s");
@@ -1126,6 +1127,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
             settle_delay: d,
             orphan_scan_interval: d,
             manifest_min_age: d,
+            merge_after: d,
             ..churnfs_object::GcPolicy::default()
         }
     });

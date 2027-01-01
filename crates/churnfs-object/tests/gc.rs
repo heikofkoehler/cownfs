@@ -1,6 +1,6 @@
 //! Plan step 2a: garbage collection of object volumes. Dead segments
-//! are deleted after the generation window and the delay, the deletion
-//! list survives a crash, orphans of killed commits disappear, old
+//! are deleted after the generation window and the delay, also if their
+//! owner is gone, orphans of killed commits disappear, old
 //! manifests are trimmed without letting a stalled owner back in, and
 //! snapshots keep their segments.
 //!
@@ -8,6 +8,7 @@
 //! reachable (see `common`).
 
 mod common;
+mod table_common;
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,7 @@ use churnfs_object::{
     MemObjectStore, ObjectVolume, VolumeKeys,
 };
 use common::on_each_store;
+use table_common::Table;
 
 const SIZE: u64 = 1 << 20;
 const SEG: usize = 512 * 4096;
@@ -38,10 +40,15 @@ fn manifests(bucket: &dyn Bucket, root: &str, vol: &str) -> usize {
     bucket.list_after(&keys.manifest_dir(), None).unwrap().len()
 }
 
+fn table(bucket: &dyn Bucket, root: &str, sink: &ObjectVolume) -> Table {
+    let keys = VolumeKeys::new(root, "v").unwrap();
+    Table::read(bucket, &keys, &sink.last_manifest())
+}
+
 /// No live segment is missing and nothing is unaccounted for.
-fn assert_clean(bucket: &dyn Bucket, root: &str, vol: &str, sink: &ObjectVolume) {
+fn assert_clean(bucket: Arc<dyn Bucket>, root: &str, vol: &str, sink: &ObjectVolume) {
     let keys = VolumeKeys::new(root, vol).unwrap();
-    let a = churnfs_object::gc::audit_segments(bucket, &keys, &sink.last_manifest()).unwrap();
+    let a = churnfs_object::gc::audit_segments(&bucket, &keys, &sink.last_manifest()).unwrap();
     assert!(
         a.missing.is_empty(),
         "missing live segments {:?}",
@@ -87,13 +94,12 @@ fn dead_segments_are_deleted_on_each_store() {
             after + 4 <= before,
             "dead segments were not deleted: {before} -> {after}"
         );
-        let m = sink.last_manifest();
-        assert!(m.dead_segments.is_empty(), "{:?}", m.dead_segments);
-        assert!(m.gc_intent.keys.is_empty(), "{:?}", m.gc_intent);
+        let garbage = table(bucket().as_ref(), root, &sink).garbage();
+        assert!(garbage.is_empty(), "{garbage:?}");
         let (ino, data) = &files[2];
         assert_eq!(&fs.read(*ino, 0, data.len()).unwrap(), data);
         fs.check().unwrap();
-        assert_clean(bucket().as_ref(), root, "v", &sink);
+        assert_clean(bucket(), root, "v", &sink);
         drop(fs);
 
         let (fs, _) = open_volume(bucket(), root, "v", "n2").unwrap();
@@ -123,9 +129,9 @@ fn gc_waits_for_the_delay() {
     for k in &before {
         assert!(after.contains(k), "{k} deleted before the delay");
     }
-    let m = sink.last_manifest();
-    assert!(m.dead_segments.len() >= 3, "{:?}", m.dead_segments);
-    let gen = m.generation;
+    let dead = table(store.as_ref(), "r", &sink).dead();
+    assert!(dead.len() >= 3, "{dead:?}");
+    let gen = sink.last_manifest().generation;
     settle(&mut fs, &sink);
     assert_eq!(sink.last_manifest().generation, gen, "no idle commits");
 }
@@ -161,10 +167,10 @@ impl Bucket for NoDeletes {
     }
 }
 
-/// The deletion list is committed before anything is deleted, and a
-/// new owner resumes it.
+/// What may be deleted is in the committed table, and a new owner goes on
+/// with it.
 #[test]
-fn deletion_list_survives_the_owner() {
+fn garbage_survives_the_owner() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let flaky = Arc::new(NoDeletes {
         inner: store.clone(),
@@ -177,21 +183,30 @@ fn deletion_list_survives_the_owner() {
     fs.commit().unwrap();
     fs.unlink(ROOT_INO, b"f").unwrap();
     settle(&mut fs, &sink);
-    let intent = sink.last_manifest().gc_intent.keys;
-    assert!(intent.len() >= 3, "{intent:?}");
-    for k in &intent {
+    let garbage = table(store.as_ref(), "r", &sink).garbage();
+    assert!(garbage.len() >= 3, "{garbage:?}");
+    for k in &garbage {
         assert!(store.get(k).unwrap().is_some(), "{k} already gone");
     }
     drop(fs);
 
     let (mut fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    sink.set_gc_policy(GcPolicy {
+        min_delay: Duration::from_secs(3600),
+        ..GcPolicy::eager()
+    });
+    settle(&mut fs, &sink);
+    // They are old enough, but this owner cannot know it.
+    for k in &garbage {
+        assert!(store.get(k).unwrap().is_some(), "{k} deleted too early");
+    }
     sink.set_gc_policy(GcPolicy::eager());
-    sink.wait_gc();
-    for k in &intent {
+    sink.collect();
+    for k in &garbage {
         assert!(store.get(k).unwrap().is_none(), "{k} not deleted");
     }
     settle(&mut fs, &sink);
-    assert!(sink.last_manifest().gc_intent.keys.is_empty());
+    assert_eq!(table(store.as_ref(), "r", &sink).garbage(), [""; 0]);
     fs.check().unwrap();
 }
 
@@ -233,7 +248,7 @@ fn orphans_of_a_killed_commit_on_each_store() {
         assert_eq!(fs.read(ino, 0, data.len()).unwrap(), data);
         fs.check().unwrap();
         bucket().delete(&newer).unwrap();
-        assert_clean(bucket().as_ref(), root, "v", &sink);
+        assert_clean(bucket(), root, "v", &sink);
     });
 }
 
@@ -309,7 +324,7 @@ fn snapshots_keep_their_segments() {
     settle(&mut fs, &sink);
     let with_snap = segments(store.as_ref(), "r", "v");
     assert_eq!(fs.snapshot_read(snap, ino, 0, data.len()).unwrap(), data);
-    assert!(sink.last_manifest().gc_intent.keys.is_empty());
+    assert_eq!(table(store.as_ref(), "r", &sink).garbage(), [""; 0]);
 
     fs.snapshot_delete(snap).unwrap();
     settle(&mut fs, &sink);
@@ -318,5 +333,5 @@ fn snapshots_keep_their_segments() {
         without + 3 <= with_snap,
         "snapshot segments not freed: {with_snap} -> {without}"
     );
-    assert_clean(store.as_ref(), "r", "v", &sink);
+    assert_clean(store.clone(), "r", "v", &sink);
 }

@@ -303,7 +303,9 @@ fn fsck_deletes_what_an_earlier_owner_left() {
         assert_eq!(out.status.code(), Some(code), "{text}");
         text
     };
-    assert!(fsck(&[], 0).contains("unreferenced=2\n"));
+    let text = fsck(&[], 0);
+    assert!(text.contains("unreferenced=2\n"), "{text}");
+    assert!(text.contains("\ntable: pages="), "{text}");
     let text = fsck(&["--orphans"], 0);
     for k in [&old, &new] {
         assert!(text.contains(&format!("unreferenced: {k}\n")), "{text}");
@@ -316,8 +318,12 @@ fn fsck_deletes_what_an_earlier_owner_left() {
     store.put_create(&old, vec![7; 100]).unwrap();
     let log = churnfs_object::ManifestLog::in_bucket(store.clone(), &keys);
     let m = log.head(0).unwrap().unwrap();
-    let live = m.segment_key(&keys, m.seg_live[0].0).unwrap();
-    store.delete(&live).unwrap();
+    let dev = churnfs_object::SegmentDevice::read_only(store.clone(), keys.clone(), &m).unwrap();
+    let mut live = None;
+    let mut each = |segno, _: &churnfs_object::segtable::Entry| live = Some(segno);
+    m.table.live_maps(&dev, &mut each).unwrap();
+    let place = m.table.locate(&dev, live.unwrap()).unwrap().unwrap();
+    store.delete(&keys.location(live.unwrap(), &place)).unwrap();
     let text = fsck(&["--delete-orphans", "--delay-secs", "0"], 1);
     assert!(!text.contains("deleting"), "{text}");
     assert!(store.get(&old).unwrap().is_some());

@@ -5,14 +5,18 @@
 //!
 //! What a crash would leave is checked with a read-only open of the store.
 
+mod table_common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::segtable::Retired;
 use churnfs_object::{
     create_volume, open_volume, open_volume_at, open_volume_read_only, Bucket, BucketOp, Fault,
     FaultBucket, GcPolicy, Manifest, ManifestLog, MemObjectStore, ObjectVolume, VolumeKeys,
 };
+use table_common::Table;
 
 const SIZE: u64 = 1 << 20;
 const SEG: usize = 512 * 4096;
@@ -26,10 +30,15 @@ fn exists(fs: &Fs, name: &str) -> bool {
     fs.lookup(ROOT_INO, name.as_bytes()).unwrap().is_some()
 }
 
-/// A volume old enough that every commit leaves a segment dead.
+/// A volume old enough that every commit leaves a segment dead, and writes
+/// pages of the table.
 fn aged_volume() -> (Arc<FaultBucket>, Fs, Arc<ObjectVolume>) {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
     let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", SIZE).unwrap();
+    sink.set_gc_policy(GcPolicy {
+        merge_after: Duration::ZERO,
+        ..GcPolicy::default()
+    });
     for i in 0..5 {
         create(&mut fs, &format!("old{i}"));
         fs.commit().unwrap();
@@ -57,6 +66,10 @@ fn manifest(net: &Arc<FaultBucket>, gen: u64) -> Option<Manifest> {
     ManifestLog::in_bucket(net.clone(), &keys).get(gen).unwrap()
 }
 
+fn table(net: &Arc<FaultBucket>, m: &Manifest) -> Table {
+    Table::read(net.as_ref(), &VolumeKeys::new("r", "v").unwrap(), m)
+}
+
 /// The last committed generation, as another node would see it.
 fn stored(net: &Arc<FaultBucket>) -> (Fs, Manifest) {
     let (fs, m) = open_volume_read_only(net.clone(), "r", "v", None).unwrap();
@@ -70,7 +83,7 @@ fn assert_sound(net: &Arc<FaultBucket>, sink: &ObjectVolume) {
     let (_, m) = stored(net);
     assert_eq!(m, sink.last_manifest());
     let keys = VolumeKeys::new("r", "v").unwrap();
-    let a = churnfs_object::gc::audit_segments(net.as_ref(), &keys, &m).unwrap();
+    let a = churnfs_object::gc::audit_segments(&(net.clone() as _), &keys, &m).unwrap();
     assert!(a.missing.is_empty(), "missing segments {:?}", a.missing);
 }
 
@@ -78,7 +91,8 @@ fn next_second() {
     std::thread::sleep(Duration::from_millis(1100));
 }
 
-/// The manifest records when a segment died, in seconds.
+/// The manifest records when an object was replaced, in seconds, and so does
+/// the page with a segment that died.
 #[test]
 fn retry_in_a_later_second() {
     let (net, mut fs, sink) = aged_volume();
@@ -87,16 +101,19 @@ fn retry_in_a_later_second() {
     assert!(fs.commit().is_err());
     let gen = fs.generation() + 1;
     let landed = manifest(&net, gen).expect("the create took effect");
+    let timed = |(_, r): (u64, &Retired)| r.gen == gen && r.secs > 0;
     assert!(
-        landed.dead_segments.iter().any(|d| d.died_gen == gen),
+        landed.table.tail_records().any(timed),
         "nothing in this manifest depends on the time"
     );
+    let pages = table(&net, &landed).pages;
 
     next_second();
     create(&mut fs, "c");
     let r = fs.commit();
     assert!(r.is_ok(), "{r:?}, fenced: {}", sink.is_fenced());
     assert!(!sink.is_fenced());
+    assert_eq!(table(&net, &landed).pages, pages);
     assert_eq!(manifest(&net, gen), Some(landed));
     let (ro, head) = stored(&net);
     assert!(exists(&ro, "b") && exists(&ro, "c"));
@@ -106,35 +123,42 @@ fn retry_in_a_later_second() {
     assert_sound(&net, &sink);
 }
 
-/// A background delete that finishes between the attempts takes its key
-/// out of the next intent, but not out of the manifest already sent.
+/// A background delete that finishes between the attempts takes its object
+/// out of the next table, but not out of the manifest already sent.
 #[test]
 fn delete_confirmed_between_attempts() {
     let (net, mut fs, sink) = aged_volume();
     sink.set_gc_policy(GcPolicy::eager());
-    net.set_delay(BucketOp::Delete, Duration::from_millis(500));
+    net.set_delay(BucketOp::Delete, Duration::from_millis(300));
     create(&mut fs, "b");
     fs.commit().unwrap();
-    let deleting = sink.last_manifest().gc_intent.keys;
-    assert!(!deleting.is_empty());
+    let before = sink.last_manifest();
+    let waiting = table(&net, &before).garbage();
+    assert!(!waiting.is_empty());
 
     create(&mut fs, "c");
     lose_manifest(&net);
     assert!(fs.commit().is_err());
     let landed = manifest(&net, fs.generation() + 1).expect("the create took effect");
-    assert!(deleting.iter().all(|k| landed.gc_intent.keys.contains(k)));
+    let named = table(&net, &landed).garbage();
+    assert!(waiting.iter().all(|k| named.contains(k)));
+    net.set_delay(BucketOp::Delete, Duration::ZERO);
     sink.wait_gc();
+    let gone = |k: &&String| net.get(k).unwrap().is_none();
+    let deleted: Vec<&String> = waiting.iter().filter(gone).collect();
+    assert!(!deleted.is_empty());
 
     let r = fs.commit();
     assert!(r.is_ok(), "{r:?}, fenced: {}", sink.is_fenced());
-    // The confirmed key leaves in a later commit.
+    assert_eq!(manifest(&net, landed.generation), Some(landed));
+    // What is deleted leaves in a later commit.
     for name in ["d", "e", "f"] {
         create(&mut fs, name);
         fs.commit().unwrap();
         sink.wait_gc();
     }
-    let intent = sink.last_manifest().gc_intent.keys;
-    assert!(deleting.iter().all(|k| !intent.contains(k)), "{intent:?}");
+    let named = table(&net, &sink.last_manifest()).garbage();
+    assert!(deleted.iter().all(|k| !named.contains(k)), "{named:?}");
     assert!(exists(&stored(&net).0, "c"));
     assert_sound(&net, &sink);
 }
@@ -174,7 +198,8 @@ fn compaction_queued_between_attempts() {
     create(&mut fs, "c");
     lose_manifest(&net);
     assert!(fs.commit().is_err());
-    let first = manifest(&net, fs.generation() + 1).unwrap().overrides;
+    let copies = |m: Manifest| table(&net, &m).copies();
+    let first = copies(manifest(&net, fs.generation() + 1).unwrap());
     assert_eq!(first.len(), 1);
     sink.set_gc_policy(compacting(64));
     assert!(sink.compact().unwrap() >= 1);
@@ -182,19 +207,19 @@ fn compaction_queued_between_attempts() {
 
     let r = fs.sync_txg();
     assert!(r.is_ok(), "{r:?}, fenced: {}", sink.is_fenced());
-    assert_eq!(sink.last_manifest().overrides, first);
+    assert_eq!(copies(sink.last_manifest()), first);
     create(&mut fs, "d");
     fs.commit().unwrap();
-    let all = sink.last_manifest().overrides;
+    let all = copies(sink.last_manifest());
     assert!(all.len() > 1 && all.contains(&first[0]), "{all:?}");
 
     for _ in 0..6 {
         fs.commit().unwrap();
         sink.wait_gc();
     }
-    assert_eq!(sink.last_manifest().overrides, all);
-    for o in &all {
-        assert!(net.get(&o.key).unwrap().is_some(), "{} deleted", o.key);
+    assert_eq!(copies(sink.last_manifest()), all);
+    for (_, key) in &all {
+        assert!(net.get(key).unwrap().is_some(), "{key} deleted");
     }
     assert_sound(&net, &sink);
     let (ro, _) = stored(&net);

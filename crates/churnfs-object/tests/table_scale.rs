@@ -1,0 +1,257 @@
+//! What an open and a commit cost does not grow with the volume. The volumes
+//! are made up: one real file, and any number of segments that only the
+//! segment table knows.
+//!
+//! ```text
+//! cargo test --release -p churnfs-object --test table_scale -- \
+//!     --include-ignored --nocapture
+//! ```
+//! prints the numbers, also for a volume of 5 million segments (10 TiB).
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use churnfs_core::engine::ROOT_INO;
+use churnfs_core::BLOCK_SIZE;
+use churnfs_object::segtable::{
+    Change, Entry, Live, Location, Page, PageRef, PageSource, Stamp, TableError, LIST_SOFT,
+};
+use churnfs_object::{
+    create_volume, open_volume, Bucket, CreateError, GcPolicy, ManifestLog, MemObjectStore,
+    VolumeKeys,
+};
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// Counts what is allocated.
+struct Counting;
+
+static NOW: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        PEAK.fetch_max(NOW.fetch_add(l.size(), Relaxed) + l.size(), Relaxed);
+        System.alloc(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        NOW.fetch_sub(l.size(), Relaxed);
+        System.dealloc(p, l)
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+/// How much more than at the start `f` needs at once.
+fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = NOW.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let r = f();
+    (r, PEAK.load(Relaxed).saturating_sub(before))
+}
+
+/// Notes each request: what it was, and the bytes sent.
+struct Counted {
+    inner: Arc<MemObjectStore>,
+    calls: Mutex<Vec<(String, usize)>>,
+}
+
+impl Counted {
+    fn note(&self, op: &str, key: &str, sent: usize) {
+        let kind = key.split('/').nth(3).unwrap_or("");
+        let call = (format!("{op} {kind}"), sent);
+        self.calls.lock().unwrap().push(call);
+    }
+
+    /// The requests since the last time, by name, and the bytes of pages and
+    /// manifests.
+    fn take(&self) -> (Vec<String>, usize) {
+        let calls = std::mem::take(&mut *self.calls.lock().unwrap());
+        let meta = calls.iter().filter(|(c, _)| !c.ends_with("seg"));
+        let bytes = meta.map(|(_, n)| n).sum();
+        let mut names: Vec<String> = calls.into_iter().map(|(c, _)| c).collect();
+        names.sort();
+        (names, bytes)
+    }
+}
+
+impl Bucket for Counted {
+    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+        self.note("create", key, data.len());
+        self.inner.put_create(key, data)
+    }
+    fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        self.note("get", key, 0);
+        self.inner.get(key)
+    }
+    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
+        self.note("get", key, 0);
+        self.inner.get_range(key, start, len)
+    }
+    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
+        self.note("list", dir, 0);
+        self.inner.list_after(dir, after)
+    }
+    fn delete(&self, key: &str) -> io::Result<()> {
+        self.note("delete", key, 0);
+        self.inner.delete(key)
+    }
+    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
+        self.note("put", key, data.len());
+        self.inner.put(key, data)
+    }
+}
+
+struct Pages<'a>(&'a MemObjectStore, &'a VolumeKeys);
+
+impl PageSource for Pages<'_> {
+    fn page(&self, r: &PageRef) -> Result<Arc<Page>, TableError> {
+        let raw = self.0.get(&self.1.page(&r.name))?.expect("a page");
+        Ok(Arc::new(Page::decode(&raw, r)?))
+    }
+}
+
+/// What the open of a volume cost, and a commit that changes one file.
+struct Cost {
+    open: Vec<String>,
+    open_peak: usize,
+    commit: Vec<String>,
+    /// Bytes of pages and the manifest.
+    commit_bytes: usize,
+    commit_peak: usize,
+}
+
+/// A volume with one file and `segments` more segments, each partly live.
+fn measure(segments: u64, seed: u64) -> Cost {
+    let mem = Arc::new(MemObjectStore::new());
+    let keys = VolumeKeys::new("r", "v").unwrap();
+    {
+        let (mut fs, sink) = create_volume(mem.clone(), "r", "v", "n1", 1 << 40).unwrap();
+        sink.wait_gc();
+        let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        fs.write(ino, 0, &[1; 60 * BLOCK_SIZE]).unwrap();
+        fs.commit().unwrap();
+        sink.wait_gc();
+    }
+    let log = ManifestLog::in_bucket(mem.clone(), &keys);
+    let last = log.head(0).unwrap().unwrap();
+    let mut m = last.next();
+    let mut table = (*m.table).clone();
+    let first = m.next_block / 512;
+    let start = Instant::now();
+    let mut n = 0;
+    for segno in first..first + segments {
+        let mut live = Live::none();
+        live.set(0, 100 + (segno.wrapping_mul(seed) % 412) as u16);
+        m.blocks_in_use += live.count() as u64;
+        let (held, dead) = (512, None);
+        let at = Location::Own { epoch: 1 };
+        let entry = Entry {
+            held,
+            live,
+            at,
+            dead,
+        };
+        table.record(Change::Add { segno, entry }).unwrap();
+        if table.load() > 30_000 || segno + 1 == first + segments {
+            let (epoch, gen, secs) = (1, m.generation, 0);
+            let at = Stamp {
+                epoch,
+                gen,
+                secs,
+                n,
+            };
+            let pages = Pages(&mem, &keys);
+            let merged = table.merge_to(&pages, at, 0, usize::MAX).unwrap();
+            n += merged.pages.len() as u32;
+            for (name, raw) in merged.pages {
+                mem.put_create(&keys.page(&name), raw).unwrap();
+            }
+            table = merged.root;
+            // No pages to delete are of interest here.
+            table.drop_retired(table.retired_len()).unwrap();
+        }
+    }
+    m.next_block = (first + segments) * 512;
+    m.table = Arc::new(table);
+    log.commit(&last, &m).unwrap();
+    println!("{segments} segments made in {:.1?}", start.elapsed());
+
+    let store = Arc::new(Counted {
+        inner: mem,
+        calls: Mutex::default(),
+    });
+    let start = Instant::now();
+    let open = || open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let ((mut fs, sink), open_peak) = peak(open);
+    let (open, _) = store.take();
+    println!(
+        "  open: {open:?}, {open_peak} bytes, {:.1?}",
+        start.elapsed()
+    );
+    sink.set_gc_policy(GcPolicy {
+        orphan_scan_interval: HOUR,
+        merge_after: Duration::ZERO,
+        ..GcPolicy::default()
+    });
+    let (ino, _) = fs.lookup(ROOT_INO, b"f").unwrap().unwrap();
+    // The first ones free no block of a segment yet.
+    for i in 0..3 {
+        fs.write(ino, 0, &[i; 30 * BLOCK_SIZE]).unwrap();
+        fs.commit().unwrap();
+        sink.wait_gc();
+    }
+    fs.write(ino, 0, &[9; 30 * BLOCK_SIZE]).unwrap();
+    store.take();
+    let start = Instant::now();
+    let (r, commit_peak) = peak(|| fs.commit());
+    let took = start.elapsed();
+    r.unwrap();
+    let (commit, commit_bytes) = store.take();
+    println!("  commit: {commit:?}, {commit_bytes} bytes sent, {commit_peak} bytes, {took:.1?}");
+    assert!(sink.last_manifest().table.load() < LIST_SOFT);
+    Cost {
+        open,
+        open_peak,
+        commit,
+        commit_bytes,
+        commit_peak,
+    }
+}
+
+fn compare(large: u64, limit: usize) {
+    let small = measure(1_000, 7);
+    let large = measure(large, 7);
+    assert_eq!(small.open, large.open);
+    let pages = |calls: &[String]| calls.iter().filter(|c| c.ends_with("page")).count();
+    assert_eq!(pages(&large.open), 0);
+    assert!(large.open_peak < 2 * small.open_peak);
+
+    let others = |calls: &[String]| {
+        let others = calls.iter().filter(|c| !c.ends_with("page"));
+        others.cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(others(&small.commit), others(&large.commit));
+    // The changed leaf and the new one, and the pages above them.
+    assert!(pages(&large.commit) <= 9, "{:?}", large.commit);
+    assert!(large.commit_bytes < limit);
+    assert!(large.commit_peak < 2 * small.commit_peak + limit);
+}
+
+/// One test, so that no other one allocates at the same time.
+#[test]
+fn an_open_and_a_commit_do_not_grow() {
+    compare(100_000, 200_000);
+}
+
+/// 10 TiB.
+#[test]
+#[ignore = "builds a table of 5 million segments; nightly"]
+fn an_open_and_a_commit_of_a_large_volume() {
+    compare(500_000, 200_000);
+    compare(5_000_000, 500_000);
+}
