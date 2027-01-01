@@ -188,7 +188,7 @@ A wait has no time limit of its own. It ends without the change when
 - the client closes the connection: a waiting COMMIT ends within about a second,
   and a waiting WRITE after 5 s, unless the client has [sent it
   again](#server-churnfs-nfs) on another connection. One that waits inside another
-  change, or for the lock, goes on until the store answers;
+  change, for a read after one, or for the lock goes on until the store answers;
 - the server stops, see [below](#stopping-a-server).
 
 A waiting request occupies the thread of its connection, so at most as many wait
