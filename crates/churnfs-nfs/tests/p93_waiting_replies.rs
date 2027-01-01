@@ -688,6 +688,33 @@ fn a_failed_commit_is_the_error_of_its_operation() {
     c.check_ok(b"lookup", ops);
 }
 
+/// A node that has lost its session closes the gate of a volume perhaps before
+/// the volume is marked as fenced. A change that waits is not confirmed then,
+/// since the next owner does not have it.
+#[test]
+fn a_closed_gate_does_not_confirm_a_change() {
+    let r = Rig::new(1);
+    let mut c = r.client();
+    let mut ops = r.at(ROOT_INO);
+    ops.create_dir(b"d", 0o755);
+    let slot = r.srv.shared.slot();
+    let fs = slot.fs.write().unwrap();
+    c.send(b"mkdir", 0, ops.finish());
+    std::thread::sleep(MS * 200);
+    // Before the change runs, so that no commit of it can come first.
+    let (next, _) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
+    r.sink.set_stale_bound(Some(Duration::ZERO));
+    // The next commit finds out that the volume is lost, but not soon.
+    r.slow(MS * 3000);
+    drop(fs);
+    until("CREATE", || r.ran("CREATE") == 1);
+    slot.close_gate();
+    assert!(!r.sink.is_fenced());
+    assert!(c.receive_any().is_none(), "the change is confirmed");
+    assert!(r.sink.is_fenced());
+    assert!(next.lookup(ROOT_INO, b"d").unwrap().is_none());
+}
+
 /// The node does not know whether it still has the volume. A change waits for
 /// that, and its connection serves other requests.
 #[test]

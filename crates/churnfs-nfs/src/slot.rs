@@ -135,9 +135,11 @@ impl VolumeSlot {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// See [`ObjectVolume::unconfirmed`].
+    /// See [`ObjectVolume::unconfirmed`]. Also if the gate is closed: that
+    /// happens when the session of the node is over, perhaps before the volume
+    /// is marked as fenced.
     pub(crate) fn unconfirmed(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst) && self.volume.as_ref().is_some_and(|v| v.unconfirmed())
+        self.volume.as_ref().is_some_and(|v| v.unconfirmed())
     }
 
     /// Will nothing be committed here any more, because another node has the
