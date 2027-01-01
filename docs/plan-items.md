@@ -361,6 +361,8 @@ object/manifest.rs, core/engine/{mod,dirs}.rs. Like `CHANGE_STEP`: each takeover
 
 ### 3.34 Local log (1 of 5): the file (M)
 
+*Merged.*
+
 One log per node that confirms changes of all its volumes with few syncs.
 
 New object/local_log/, with its fuzz target. Nothing uses it yet. [Sections 3](local-log-design.md#3-one-log-per-node) and 4 of the log design: directory and its syncs, ID, lock (not inherited by child processes), segments, frames, one writer thread, torn end, damage and old copy with a new ID, recovery past the page cache into an index by volume, notes with the epoch, sync per system, limits. Its interface knows volumes, epochs, `seq` and bytes, not what the bytes mean. The thread gets its work from a queue of volumes with a waiter. `append` copies and returns; a callback says "safe up to `seq`" or "the log cannot do it". Disk and clock are behind a trait, so that tests can lose what was not synced (names of files too), tear a write at any sector, fail any call, and show after a failed sync data that the disk does not have.
@@ -374,7 +376,7 @@ Tests: E of the log design; 2,500 writers need no more syncs per second than 25;
 | Item | Calls |
 |---|---|
 | 3.35 | `append(volume, epoch, seq, stored, record)` under the lock of the volume. `stored` is the newest `seq` that is in the bucket. A barrier takes a `seq` and is not given to the log: the gap refuses everything behind it until `stored` or `committed` is past it. A record has at most 4 MiB |
-| 3.36 | `LogDir::lock`, then `identity` for the proof, then the session goes on, and only then `recover(last beat)`. Each `Found` has the log ID, epoch and `seq` to compare with the mark; `read` hands over its records up to the first gap. `LocalLog::id` can differ from the ID in the last beat: the session must hear of it before any mark names it. `release` for records that may not be replayed, `committed` after the first commit that holds the replay, never for the takeover manifest itself |
+| 3.36 | `LogDir::lock`, then `identity` for the proof, then the session goes on, and only then `recover(last beat)`. Each `Found` has the log ID, epoch and `seq` to compare with the mark; `read` hands over its records up to the first gap. `LocalLog::id` can differ from the ID in the last beat: the session must hear of it before any mark names it. The verdict `New` does not mean that nothing was lost: the log may be a copy from before its first record or from after a clean stop, and then confirmed changes are gone. So compare the mark of each volume with the ID after every start, whatever the verdict. Test it with such a copy and a beat that names a newer ID. `release` for records that may not be replayed, `committed` after the first commit that holds the replay, never for the takeover manifest itself |
 | 3.37 | `want` for a waiting client: an answer, or `None` and then `LogNotify::logged` from the thread of the log, which must not block. `SafeTo` says only that the disk has it: mark, lease, barrier and the 10 s are for the caller to check. `sync_running` for the limit of 1 s, `synced` for the beat, `status` for metrics, `close` at a clean stop |
 | 3.38 | Nothing yet says which volumes hold the oldest segment, and `read` gives only what recovery has found. Records written in this run have to be read from the segments. Files named `tail-…` are left alone |
 

@@ -45,12 +45,15 @@ pub struct Recovered {
     pub volumes: Vec<Found>,
 }
 
-/// Whether the log has everything that it has confirmed. With `Damaged` and
-/// `OldCopy` it has a new ID, and each volume whose mark names an earlier one may
-/// have lost changes, also if its records look complete.
+/// Whether the log has everything that it has confirmed. Only `Whole` says so.
+/// With any other verdict it has a new ID, and each volume whose mark names
+/// another one may have lost changes, also if its records look complete. So
+/// always compare the marks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// A log that no volume can have used yet.
+    /// The log is empty or was closed cleanly, and no beat names it. Mostly it
+    /// was made just now, or nobody needs anything of it. But it can also be a copy
+    /// from such a moment, and what was confirmed after that is gone.
     New,
     Whole,
     /// Something is missing or was changed at `place`.
@@ -337,7 +340,8 @@ pub(super) fn recover(
     } else if expected.is_some() {
         Verdict::Whole
     } else if clean {
-        // Nobody needs anything of it. If a volume says otherwise, its mark has
+        // Nobody needs anything of it, or it is a copy from a time when that was
+        // so. In the second case the marks of the volumes show it: they have
         // another ID than the log will have.
         Verdict::New
     } else {

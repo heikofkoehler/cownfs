@@ -198,7 +198,11 @@ each volume reads only its own. Volumes without such records cost nothing.
 - *Old copy:* the log ends before the place up to which it was synced at the last beat of
   the session (section 4). The machine was set back, or the disk lost synced data. If that
   beat is gone or names another log, this is assumed, unless the log is empty or was closed
-  cleanly. Then it gets a new ID all the same, and no volume has lost anything.
+  cleanly.
+- *New:* it is empty or was closed cleanly, and that beat is gone or names another log. It
+  gets a new ID all the same. Nearly always nothing is missing. But it can be a copy from
+  before the first record, or from after a clean stop, and then confirmed changes are gone.
+  Only the marks of the volumes show that, as with an old copy.
 
 **A clean end.** If no volume needs a record when the server stops, the file `id` says so and
 names the place where the log ended. The word is taken back before the next frame is

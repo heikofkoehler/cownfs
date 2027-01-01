@@ -669,6 +669,16 @@ fn an_old_copy_is_noticed() {
     assert_eq!(log.found.verdict, Verdict::New);
     assert_ne!(log.log.id(), beat.unwrap().log);
     drop(log);
+    // The same if the log had got another ID after the copy was made.
+    disk.put_back(&born);
+    let newer = LastBeat {
+        log: [1; 16],
+        synced: Place { segno: 3, pos: 0 },
+    };
+    let log = Stepped::start(&disk, SMALL, Some(newer)).unwrap();
+    assert_eq!(log.found.verdict, Verdict::New);
+    assert!(![beat.unwrap().log, newer.log].contains(&log.log.id()));
+    drop(log);
     // One file.
     for copy in &copies[..9] {
         for name in [
