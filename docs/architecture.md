@@ -122,7 +122,8 @@ for the next commit. So `COMMIT` and `FILE_SYNC` writes that arrive during an
 upload share the next one, and none is answered before a commit staged after it
 is stored. An upload that fails is repeated with the same content, and the
 changes made since stay behind it. On an image file, writes wait while a commit
-is written and synced.
+is written and synced. So there one client that writes with `FILE_SYNC` all the time
+slows the others down: nearly always a commit is under way.
 
 On an object volume the engine hands over the change of the space map, not the
 map: the segments that are new and the ranges of blocks that were freed. So

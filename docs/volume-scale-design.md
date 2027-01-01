@@ -655,6 +655,9 @@ the design, not measured. A month has 30 days.
 | One more open idle volume, on its owner alone | 2 GET per 2 s, 2-3 LIST per minute | about $1.50-1.70 a month |
 | One volume under constant writing | 10 commits/s with 2 PUT each | about $260 a month |
 
+The last row holds while no client waits for a commit. Since item 3.24 synced writes can
+cause more of them ([V2.7](plan-items.md#v27-commit-interval-per-volume-s)).
+
 The first two rows are what grows as nodes × volumes: each node reads the head
 and the heartbeat of each volume twice per round (section 4).
 

@@ -119,7 +119,8 @@ object. What to know when running it:
   process, limited by `--segment-cache-mib` (default 512; 0 keeps nothing).
 - **Commits** begin [as soon as a client waits](docs/architecture.md#storage-backends) for
   one. Changes that nobody waits for are committed every `--txg-interval-ms`
-  (default 100).
+  (default 100). A longer interval saves requests only for these: clients that sync
+  get a commit each time, as often as the store can take one.
 - **Ownership and fencing**: one server at a time may write a volume. If another
   one takes it over, the first is fenced: every later operation fails and
   `churnfs-server` exits with status 3.

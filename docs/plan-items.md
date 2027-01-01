@@ -778,7 +778,7 @@ A volume under constant writing costs about $260 a month at ten commits per seco
 
 server/commit_loop.rs. After 3.24. Up to one second when no client waits (decision 14).
 
-From 3.24: the interval counts only for changes that nobody waits for. But it also limits how long waiting clients gather for a commit, which an interval below 10 ms cuts short.
+From 3.24: the interval counts only for changes that nobody waits for. But it also limits how long waiting clients gather for a commit, which an interval below 10 ms cuts short. The cost above holds only while no client waits: with synced writes the length of a commit and the gap of 10 ms are the only limits on the rate. Measured with one client in a loop: 86 commits per second on a store without delay, about 18 at 20 ms per request, which is about $470 a month.
 
 ### V4.7 Branch command and admin call; branch of a live volume (S)
 
