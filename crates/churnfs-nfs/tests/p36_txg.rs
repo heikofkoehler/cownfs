@@ -9,8 +9,10 @@ mod common;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::nfs4::*;
-use common::{establish_client, spawn_server, spawn_server_on, NfsClient, Ops, Reply};
+use churnfs_nfs::server::PARKED;
+use common::{establish_client, spawn_server, spawn_server_on, NfsClient, Ops, Reply, TestServer};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 static CTR: AtomicU64 = AtomicU64::new(0);
 
@@ -132,6 +134,27 @@ fn concurrent_sync_writes_all_succeed() {
     }
 }
 
+/// Stop the background commits: a waiting client starts one at once, and a
+/// fast image would be through with it before the others arrive. Returns the
+/// open txg.
+fn hold_commits(srv: &TestServer) -> u64 {
+    srv.shared.set_txg_interval_ms(PARKED);
+    std::thread::sleep(Duration::from_millis(300));
+    srv.shared.slot().fs.read().unwrap().txg().current()
+}
+
+/// Let the commits go on once the open txg is `txg`: every client that waits
+/// raises it by one.
+fn commit_after(srv: &TestServer, txg: u64) {
+    let coord = srv.shared.slot().fs.read().unwrap().txg();
+    let start = Instant::now();
+    while coord.current() < txg {
+        assert!(start.elapsed() < Duration::from_secs(20), "not all wait");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    srv.shared.set_txg_interval_ms(200);
+}
+
 #[test]
 fn p2_group_commit_coalesces() {
     // P2 exit criteria: 64 concurrent FILE_SYNC writes → ≤ 2 physical commits.
@@ -139,10 +162,7 @@ fn p2_group_commit_coalesces() {
     // commit_async flush, so 64 writes = 64 physical commits).
     let img = test_image();
     let srv = spawn_server_on(&img);
-    // Use a short background txg interval so the FILE_SYNC wait() has a
-    // syncer to wake it. The 64 concurrent writes should coalesce into
-    // very few physical syncs.
-    srv.shared.set_txg_interval_ms(200);
+    let tickets = hold_commits(&srv);
 
     let uuid = srv.uuid;
     let baseline = srv.shared.slot().fs.read().unwrap().sync_count();
@@ -176,6 +196,7 @@ fn p2_group_commit_coalesces() {
             })
         })
         .collect();
+    commit_after(&srv, tickets + 64);
     for h in handles {
         h.join().unwrap();
     }
@@ -199,8 +220,7 @@ fn p2_commit_coalesces() {
     // bypassing group commit, so 64 COMMITs = 64 physical commits).
     let img = test_image();
     let srv = spawn_server_on(&img);
-    // Short background interval for reasonable COMMIT latency.
-    srv.shared.set_txg_interval_ms(200);
+    let tickets = hold_commits(&srv);
 
     let uuid = srv.uuid;
     let baseline = srv.shared.slot().fs.read().unwrap().sync_count();
@@ -240,6 +260,7 @@ fn p2_commit_coalesces() {
             })
         })
         .collect();
+    commit_after(&srv, tickets + 64);
     for h in handles {
         h.join().unwrap();
     }

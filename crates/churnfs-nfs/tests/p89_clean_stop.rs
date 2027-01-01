@@ -17,7 +17,7 @@ use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4::{FILE_SYNC4, NFS4_OK};
 use churnfs_nfs::rpc;
-use churnfs_nfs::server::{serve_concurrent_until, ServerError, Shared};
+use churnfs_nfs::server::{serve_concurrent_until, ServerError, Shared, PARKED};
 use churnfs_nfs::xdr::Writer;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
@@ -337,7 +337,7 @@ fn a_broken_listener_loses_nothing() {
     let uuid = fs.uuid();
     let shared = Shared::new_volume(fs, sink);
     // The last commit is the only one.
-    shared.set_txg_interval_ms(3_600_000);
+    shared.set_txg_interval_ms(PARKED);
     std::thread::sleep(Duration::from_millis(300));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (addr, fd) = (listener.local_addr().unwrap(), listener.as_raw_fd());

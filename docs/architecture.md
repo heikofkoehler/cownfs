@@ -124,13 +124,21 @@ space is allocated, and what makes a commit durable.
   into write-once segments of up to 2 MiB. The commit point is the next entry
   of the volume's manifest log, created only if it does not exist yet.
 
+A commit begins as soon as a client waits for one (`COMMIT`, a `FILE_SYNC` write).
+It lets others join for an eighth of the time that the last commit took, at least
+1 ms and at most 10 ms, and two commits begin at least 10 ms apart. After a commit that
+failed the next one waits up to 100 ms. Changes that nobody waits for are committed
+every 100 ms (`--txg-interval-ms`, which also is the limit of all these pauses). With no
+changes nothing is sent.
+
 A commit takes in every operation that ended before it was staged. On an object
 volume, requests go on while it is uploaded; what they change waits in memory
 for the next commit. So `COMMIT` and `FILE_SYNC` writes that arrive during an
 upload share the next one, and none is answered before a commit staged after it
 is stored. An upload that fails is repeated with the same content, and the
 changes made since stay behind it. On an image file, writes wait while a commit
-is written and synced.
+is written and synced. So there one client that writes with `FILE_SYNC` all the time
+slows the others down: nearly always a commit is under way.
 
 On an object volume the engine hands over the change of the space map, not the
 map: the segments that are new and the ranges of blocks that were freed. So
