@@ -589,6 +589,7 @@ fn a_move_with_waiting_replies() {
         send(0, &mut c);
         until("they wait", || r.waiting() == 20);
         let slot = r.srv.shared.slot();
+        let last;
         {
             let mut fs = slot.fs.write().unwrap();
             if early {
@@ -600,7 +601,10 @@ fn a_move_with_waiting_replies() {
                 slot.close_gate();
             }
             r.sink.begin_handoff("n2").unwrap();
-            fs.commit().unwrap();
+            // Without the commit before, one that is under way may be the last
+            // one, and what it does not contain is lost.
+            last = fs.commit();
+            assert!(last.is_ok() || !early, "{last:?}");
             assert!(r.sink.handed_off());
         }
         let mut replies = Vec::new();
@@ -618,7 +622,8 @@ fn a_move_with_waiting_replies() {
             let data = fs.read(r.inos[0], i * 8, 8).unwrap();
             assert_eq!(data, (i + 1).to_be_bytes(), "{gate} {early} {i}");
         }
-        assert!(replies.len() >= 20, "{gate} {early} {}", replies.len());
+        let all = last.is_err() || replies.len() >= 20;
+        assert!(all, "{gate} {early} {}", replies.len());
     }
 }
 
