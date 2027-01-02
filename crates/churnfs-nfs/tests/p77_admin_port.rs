@@ -278,7 +278,7 @@ impl Server {
         let _ = std::fs::remove_file(&img.0);
         let mut fs = churnfs_core::engine::Fs::format(&img.0, 1024).expect("format");
         fs.commit().expect("commit");
-        drop(fs);
+        common::close_image(fs, &img.0);
         let port = free_port();
         let mut child = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
             .args(args)

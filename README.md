@@ -356,7 +356,6 @@ cargo build --workspace --bins   # some tests start the programs of other crates
 cargo test --workspace
 ```
 
-`p4_parallel_reads_scale` needs 16 cores and fails on smaller hosts by design.
 Tests that need an S3-compatible store are skipped when none is reachable;
 CI runs them on every pull request. How to run them, and the nightly tests (fuzzing,
 loom, kill -9, random faults), is in

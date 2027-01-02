@@ -79,7 +79,7 @@ impl Image {
         let create = |f: &&str| fs.create(ROOT_INO, f.as_bytes(), 0o666, 0, 0).unwrap();
         let files = files.iter().map(create).collect();
         fs.commit().unwrap();
-        let uuid = fs.uuid();
+        let uuid = common::close_image(fs, &img);
         Image {
             dir,
             img,

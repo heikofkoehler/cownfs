@@ -623,5 +623,6 @@ CHURNFS_MINIO_REQUIRED=1 cargo test -p churnfs-object --test conformance --test 
 | The server is killed again and again for an hour, image files | `cargo test --release --test t7_chaos t7_chaos_nightly -- --ignored --nocapture` |
 
 **By hand only:** the [long run](../docs/benchmark.md#long-runs) of the engine, the
-[benchmarks](../docs/benchmark.md), and the test for parallel reads
-(`p4_parallel_reads`), which needs 16 cores to say anything.
+[benchmarks](../docs/benchmark.md), and the measurement of parallel reads
+(`p4_parallel_reads_scale`), which needs 16 cores and nothing else running to say
+anything.

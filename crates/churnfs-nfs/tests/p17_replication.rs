@@ -6,7 +6,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{format_image, free_port, open_image};
+use common::{close_image, forget_lock, format_image, free_port, open_image};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ fn bin() -> PathBuf {
 }
 
 fn start_receiver(image: &PathBuf, port: u16) -> Child {
+    forget_lock(image); // this process has closed it
     let child = Command::new(bin())
         .args([
             "receive",
@@ -168,7 +169,7 @@ fn replicate_drive_writes_status() {
 
     let mut fs = format_image(&primary, 256);
     fs.commit().unwrap();
-    drop(fs);
+    close_image(fs, &primary);
     std::fs::copy(&primary, &replica).unwrap();
 
     // Receiver only accepts one connection; drive with interval 1 and let
@@ -239,6 +240,7 @@ fn result(out: Output) -> (bool, String) {
 }
 
 fn receiver(image: &Path, addr: &str) -> Child {
+    forget_lock(image); // this process has closed it
     Command::new(bin())
         .args(["receive", image.to_str().unwrap(), addr])
         .stderr(std::process::Stdio::piped())
@@ -256,6 +258,7 @@ fn transfer(primary: &Path, state: &Path, replica: &Path) -> ((bool, String), (b
 
 /// Sends, as soon as that can begin.
 fn send(primary: &Path, addr: &str, state: &Path) -> (bool, String) {
+    forget_lock(primary); // this process has closed it
     let end = Instant::now() + Duration::from_secs(20);
     loop {
         let tx = Command::new(bin())
@@ -264,9 +267,8 @@ fn send(primary: &Path, addr: &str, state: &Path) -> (bool, String) {
             .output()
             .unwrap();
         let tx = result(tx);
-        // The receiver may not listen yet. The lock: see open_image.
-        let soon = ["connect:", "already open for writing"];
-        if !soon.iter().any(|s| tx.1.contains(s)) || Instant::now() > end {
+        // The receiver may not listen yet.
+        if !tx.1.contains("connect:") || Instant::now() > end {
             return tx;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -314,6 +316,7 @@ fn write_file(image: &Path, name: &[u8]) {
     let ino = fs.create(1, name, 0o644, 0, 0).unwrap();
     fs.write(ino, 0, name).unwrap();
     fs.commit().unwrap();
+    close_image(fs, image);
 }
 
 fn assert_equal(primary: &Path, replica: &Path, names: &[&[u8]]) {

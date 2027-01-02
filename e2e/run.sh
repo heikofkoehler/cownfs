@@ -494,7 +494,10 @@ if [[ $NS -eq 1 ]]; then
     "${NDC[@]}" exec "$FREE" curl -fsS -X POST "http://127.0.0.1:3049/move?volume=b&to=$FREE"
   step "ns: $FREE serves /b" wait_ns_owner b 30 "$B_OWNER"
   echo "planned move took $((SECONDS - MOVED)) s"
-  step "ns: move faster than T + margin" test $((SECONDS - MOVED)) -lt 6
+  # Not by the clock: the old owner commits first, which takes longer on a slow
+  # machine. The new one says whether it was named, or waited T + margin.
+  step "ns: $FREE was named as the next owner, and did not wait" bash -c \
+    "${NDC[*]} logs --no-log-prefix $FREE | grep ' at /b (planned move)'"
   step "ns: NFS state handed over, no grace (plan 5b)" bash -c \
     "${NDC[*]} logs --no-log-prefix $FREE | grep 'state records, no grace period'"
   wait $LEDGER; echo "ledger writer exit: $? (Linux 4.0 client on a moved volume, recorded)"

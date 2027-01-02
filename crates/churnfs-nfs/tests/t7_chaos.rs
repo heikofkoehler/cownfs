@@ -131,7 +131,7 @@ fn chaos_loop(cycles: usize, writes_per_cycle: usize) {
     let uuid = {
         let mut fs = Fs::format(&img, 8192).expect("format");
         fs.commit().expect("commit");
-        fs.uuid()
+        common::close_image(fs, &img)
     };
 
     let mut ledger: Vec<LedgerEntry> = Vec::new();
@@ -165,6 +165,7 @@ fn chaos_loop(cycles: usize, writes_per_cycle: usize) {
         // Fsck must be clean.
         let fs = Fs::open(&img).expect("open for fsck");
         fs.check().expect("fsck clean after kill cycle");
+        common::close_image(fs, &img);
     }
 
     let _ = std::fs::remove_file(&img);
@@ -203,7 +204,7 @@ fn t7_chaos_8gib() {
         // 8 GiB = 2M blocks (sparse, no disk usage). >64 bitmap pages.
         let mut fs = Fs::format(&img, 8u64 * 1024 * 1024 * 1024 / 4096).expect("format 8GiB");
         fs.commit().expect("commit");
-        fs.uuid()
+        common::close_image(fs, &img)
     };
 
     let port = free_port();

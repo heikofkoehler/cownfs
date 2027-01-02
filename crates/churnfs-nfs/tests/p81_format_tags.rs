@@ -40,6 +40,7 @@ fn image(name: &str) -> PathBuf {
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs.write(ino, 0, b"data").unwrap();
     fs.commit().unwrap();
+    common::close_image(fs, &img);
     img
 }
 
@@ -70,7 +71,7 @@ fn image_tags() {
 
     // Two programs exclude each other through this file.
     let lock = PathBuf::from(format!("{}.lock", img.display()));
-    std::fs::remove_file(&lock).unwrap();
+    assert!(!lock.exists(), "close_image removes it");
     let fs = Fs::open(&img).unwrap();
     assert!(lock.is_file(), "no {}", lock.display());
     drop(fs);
@@ -375,6 +376,7 @@ fn damaged_image_is_not_another_format() {
     let mut raw = std::fs::read(&img).unwrap();
     let error = |raw: &[u8]| {
         std::fs::write(&img, raw).unwrap();
+        common::forget_lock(&img); // of the last attempt
         Fs::open(&img).err().unwrap().to_string()
     };
     for slot in 0..2 {
