@@ -33,7 +33,9 @@ use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
 use churnfs_core::space::in_both;
-use churnfs_core::volume::{now_nanos, tree, TreeId, CHANGE_STEP, INODE_STEP, SNAP_STEP, TREES};
+use churnfs_core::volume::{
+    now_nanos, tree, SnapHead, TreeId, CHANGE_STEP, INODE_STEP, SNAP_STEP, TREES,
+};
 
 use crate::bucket::ETag;
 use crate::caslog::{CasError, CasLog};
@@ -59,6 +61,7 @@ const TAG_HOUSEKEEPING: u16 = 14 | TAG_WRITE_CRITICAL;
 const TAG_MORE_ROOTS: u16 = 15 | TAG_WRITE_CRITICAL;
 const TAG_TABLE: u16 = 16 | TAG_READ_CRITICAL;
 const TAG_DEFERRED_FREE: u16 = 17 | TAG_WRITE_CRITICAL;
+const TAG_SNAPSHOTS: u16 = 18 | TAG_WRITE_CRITICAL;
 
 /// Sections of older builds. Never use their numbers again: 4 epoch ranges, 5
 /// overrides, 6 live blocks per segment, 7 deferred frees block by block, 8
@@ -76,6 +79,7 @@ const DROPPED_TAGS: [u16; 8] = [
 
 const MORE_ROOTS_VERSION: u16 = 1;
 const DEFERRED_FREE_VERSION: u16 = 1;
+const SNAPSHOTS_VERSION: u16 = 1;
 
 /// Blocks per segment unless a volume is formatted otherwise (2 MiB).
 pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
@@ -142,6 +146,8 @@ pub struct Manifest {
     pub roots: Roots,
     pub next_inode: u64,
     pub next_snap: u64,
+    /// What an open needs of the trees of the snapshots.
+    pub snaps: SnapHead,
     /// Bump allocator: the next unused block number. Never decreases.
     pub next_block: u64,
     pub segment_blocks: u32,
@@ -205,6 +211,7 @@ impl Manifest {
             roots: Roots::default(),
             next_inode: 0,
             next_snap: 0,
+            snaps: SnapHead::default(),
             next_block: 0,
             segment_blocks: DEFAULT_SEGMENT_BLOCKS,
             table: Arc::new(TableRoot::new(DEFAULT_SEGMENT_BLOCKS as u16, 0)),
@@ -332,6 +339,22 @@ impl Manifest {
                 return Err(format!("root of tree {id} out of order"));
             }
             before = id;
+        }
+        let SnapHead {
+            newest,
+            boundary,
+            work,
+        } = self.snaps;
+        // With a boundary of 0 every block of the snapshot would be free.
+        if (newest == 0) != (boundary == 0) || boundary > self.next_block {
+            return Err(format!("snapshot {newest} has the boundary {boundary}"));
+        }
+        if newest != 0 && (newest >= self.next_snap || self.roots.snaps.len == 0) {
+            return Err(format!("the newest snapshot {newest} does not exist"));
+        }
+        let lists = self.roots.more.iter().find(|r| r.0 == tree::DEAD);
+        if work && lists.is_none_or(|(_, r)| r.len == 0) {
+            return Err("unfinished work, but no row that says which".into());
         }
         if self.copy_from > self.generation {
             return Err("copies are accounted for up to a future generation".into());
@@ -462,6 +485,13 @@ impl Manifest {
             s.ranges(q);
         }
         section(&mut body, TAG_DEFERRED_FREE, s)?;
+
+        let mut s = W::default();
+        s.bytes(&SNAPSHOTS_VERSION.to_le_bytes());
+        s.u64(self.snaps.newest);
+        s.u64(self.snaps.boundary);
+        s.bytes(&[self.snaps.work as u8]);
+        section(&mut body, TAG_SNAPSHOTS, s)?;
 
         let mut s = W::default();
         s.u64(self.copy_from);
@@ -603,6 +633,21 @@ impl Manifest {
                     }
                     m.deferred_free = [s.ranges()?, s.ranges()?];
                 }
+                TAG_SNAPSHOTS => {
+                    if s.u16()? != SNAPSHOTS_VERSION {
+                        m.writable = false;
+                        continue;
+                    }
+                    m.snaps = SnapHead {
+                        newest: s.u64()?,
+                        boundary: s.u64()?,
+                        work: match s.take(1)?[0] {
+                            0 => false,
+                            1 => true,
+                            other => return Err(bad(&format!("unfinished work is {other}"))),
+                        },
+                    };
+                }
                 TAG_QUOTA => {
                     let n = s.count(12)?;
                     for _ in 0..n {
@@ -648,6 +693,11 @@ impl Manifest {
         }
         if !(core && owner && roots) {
             return Err(bad("manifest is missing a required section"));
+        }
+        // Without it, blocks of a snapshot could pass for free ones.
+        if !seen.contains(&TAG_SNAPSHOTS) {
+            return Err(bad("manifest of an older test build without a section \
+                 about its snapshots; create the volume again"));
         }
         m.validate().map_err(|e| bad(&e))?;
         Ok(m)
@@ -1110,6 +1160,7 @@ mod tests {
         };
         m.next_inode = 77;
         m.next_snap = 2;
+        (m.snaps.newest, m.snaps.boundary) = (1, 1536);
         m.next_block = 5000;
         m.table = Arc::new(some_table());
         m.copy_from = 39;
@@ -1148,12 +1199,16 @@ mod tests {
     }
 
     /// Volumes with the first four trees only are stored as they were before
-    /// a manifest could have more, but for the version.
+    /// a manifest could have more, but for the version and the section about
+    /// the snapshots.
     #[test]
     fn more_roots_change_nothing_for_others() {
         let genesis = Manifest::genesis("v", "n", [1; 16], 10);
         for (m, len, sum) in [(genesis, 335, 0xfa72_0873), (full(), 546, 0xefb9_6a77)] {
-            let mut raw = m.encode();
+            let raw = m.encode();
+            assert_eq!(raw.len(), len + 25);
+            let before = |tag, p: &[u8]| (tag != TAG_SNAPSHOTS).then(|| p.to_vec());
+            let mut raw = map_sections(&raw, before);
             assert_eq!(raw[8], MANIFEST_VERSION as u8);
             raw[8] = 1;
             assert_eq!((raw.len(), checksum(&raw)), (len, sum));
@@ -1207,6 +1262,65 @@ mod tests {
             let e = Manifest::decode(&map_sections(&raw, resize)).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{by} bytes");
         }
+    }
+
+    /// A wrong answer about the snapshots would free their blocks.
+    #[test]
+    fn what_an_open_knows_of_the_snapshots_is_checked() {
+        let mut m = with_more(&[tree::DEAD]);
+        m.snaps.work = true;
+        let raw = m.encode();
+        assert_eq!(Manifest::decode(&raw).unwrap(), m);
+        assert_eq!(m.takeover("node-c").snaps, m.snaps);
+        let head = |newest, boundary, work| SnapHead {
+            newest,
+            boundary,
+            work,
+        };
+        m.snaps = head(0, 0, true);
+        m.validate().unwrap();
+        for wrong in [
+            head(1, 0, false),
+            head(0, 512, false),
+            head(1, 5001, false),
+            head(2, 1536, false),
+        ] {
+            m.snaps = wrong;
+            assert!(Manifest::decode(&m.encode()).is_err(), "{wrong:?}");
+        }
+        let mut none = full();
+        none.roots.snaps.len = 0;
+        assert!(none.validate().is_err());
+        // Work without a tree that says which, and with an empty one.
+        let mut m = full();
+        m.snaps.work = true;
+        assert!(m.validate().is_err());
+        let mut m = with_more(&[tree::DEAD]);
+        m.snaps.work = true;
+        m.roots.more[0].1.len = 0;
+        assert!(m.validate().is_err());
+
+        let with = |bytes: Option<&[u8]>| {
+            Manifest::decode(&map_sections(&raw, |tag, p| match tag {
+                TAG_SNAPSHOTS => bytes.map(|b| b.to_vec()),
+                _ => Some(p.to_vec()),
+            }))
+        };
+        let good = [&[1, 0, 1][..], &[0; 8], &[6], &[0; 6], &[1]].concat();
+        assert_eq!(with(Some(&good)).unwrap().snaps, head(1, 1536, true));
+        for len in 0..good.len() {
+            assert!(with(Some(&good[..len])).is_err(), "{len} bytes");
+        }
+        let longer = [&good[..], &[0]].concat();
+        let other = [&good[..18], &[2]].concat();
+        for bytes in [longer, other] {
+            assert!(with(Some(&bytes)).is_err(), "{bytes:?}");
+        }
+        let missing = with(None).unwrap_err().to_string();
+        assert!(missing.contains("older test build"), "{missing}");
+        // A form that this build does not know can be read, not replaced.
+        let got = with(Some(b"\x02\0?")).unwrap();
+        assert!(!got.writable && got.snaps == SnapHead::default());
     }
 
     #[test]

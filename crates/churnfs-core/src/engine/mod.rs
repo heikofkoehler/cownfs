@@ -20,7 +20,7 @@ use crate::health::{is_outage, PatientDevice, StoreHealth};
 use crate::store::{self, BlockArena, BlockCodec, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 pub use crate::txg::TxgCoord;
-use crate::volume::{now_nanos, INODE_STEP, SNAP_STEP};
+use crate::volume::{now_nanos, RootState, INODE_STEP, SNAP_STEP};
 use crate::wanted;
 use crate::BLOCK_SIZE;
 
@@ -31,6 +31,9 @@ mod dirs;
 mod files;
 #[cfg(test)]
 mod full_disk;
+mod record;
+#[cfg(test)]
+mod replay_model;
 #[cfg(test)]
 mod snapshot_model;
 mod snapshots;
@@ -38,6 +41,7 @@ mod snapshots;
 pub use check::CheckReport;
 pub use commit::CommitHandle;
 use dead_lists::{DeadKey, DeadTree};
+pub use record::{ChangeLog, LogPosition, Op, Record};
 pub(crate) use snapshots::{wrong, Fate, Newest, Wrong};
 
 pub const ROOT_INO: u64 = 1;
@@ -607,10 +611,34 @@ impl BlockCodec for SnapRecord {
 }
 
 fn now_secs() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = tests::CLOCK.get() {
+        tests::CLOCK.set(Some(now + 1));
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// The tree of an object volume with root `r`. `apart`: no snapshot has nodes
+/// of it, see [`BlockArena::apart_from_snapshots`].
+fn volume_tree<K, V, const T: usize>(
+    shared: &Arc<Mutex<Shared>>,
+    r: &RootState,
+    apart: bool,
+) -> BTree<K, V, BlockArena<K, V>, T>
+where
+    K: BlockCodec + Ord + Clone,
+    V: BlockCodec + Clone,
+{
+    let mut arena = BlockArena::new(Arc::clone(shared), T);
+    if apart {
+        arena = arena.apart_from_snapshots();
+    }
+    let (idx, gen) = (r.block, r.gen);
+    BTree::open(Arc::new(arena), NodeId { idx, gen }, r.len as usize).counted(r.live_nodes)
 }
 
 // ---------------------------------------------------------------------------
@@ -738,6 +766,12 @@ pub struct Fs {
     /// Counts changes to the state outside the trees (allocator, quota
     /// usage, xattrs). See [`Fs::change`].
     changes: u64,
+    /// The time of the change in progress, or 0. See [`Fs::now`].
+    op_time: u64,
+    /// Object volume: where the changes go (see [`Fs::set_change_log`]).
+    log: Option<Box<record::LogState>>,
+    /// See [`Fs::begin_replay`].
+    replaying: Option<Box<record::Replaying>>,
     /// `change_count` when the newest commit was staged, or at the open.
     /// Written with the inflight lock held. See [`Fs::ticket_for_state`].
     staged_changes: std::sync::atomic::AtomicU64,
@@ -777,7 +811,7 @@ pub type OnFailed = Arc<dyn Fn(&str) + Send + Sync>;
 pub const XATTR_FILE: &[u8] = b".xattrs";
 
 /// Optional setattr fields.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SetAttrs {
     pub mode: Option<u32>,
     pub uid: Option<u32>,
@@ -1025,6 +1059,9 @@ impl Fs {
             snaps_change,
             foreign_flags: std::sync::atomic::AtomicBool::new(false),
             changes: 0,
+            op_time: 0,
+            log: None,
+            replaying: None,
             staged_changes: std::sync::atomic::AtomicU64::new(0),
             counted: None,
             failed: None,
@@ -1258,10 +1295,9 @@ impl Fs {
         Ok(fs)
     }
 
-    /// Open the four trees at the roots recorded in `sb`, seeding each
-    /// arena's live-node count (and rebuilding refcounts when snapshots
-    /// share nodes). Shared by image and object-volume opens. For a volume
-    /// the counts in `sb` are those of the live trees alone.
+    /// Open the four trees of an image at the roots recorded in `sb`, seeding
+    /// each arena's live-node count (and rebuilding refcounts when snapshots
+    /// share nodes).
     fn open_trees(
         shared: &Arc<Mutex<Shared>>,
         sb: &Superblock,
@@ -1274,7 +1310,7 @@ impl Fs {
         let ea: Arc<BlockArena<ExtentKey, Extent>> =
             Arc::new(BlockArena::new(Arc::clone(&shared), T_EXTENT));
         let sa: Arc<BlockArena<u64, SnapRecord>> =
-            Arc::new(BlockArena::new(Arc::clone(&shared), T_SNAP).apart_from_snapshots());
+            Arc::new(BlockArena::new(Arc::clone(&shared), T_SNAP));
 
         let inodes = InodeTree::open(
             Arc::clone(&ia),
@@ -1312,9 +1348,8 @@ impl Fs {
         // nodes go stale once a node is shared with a snapshot (committed
         // blocks are never rewritten), so with any snapshot present the
         // refcounts are rebuilt from the graph: otherwise a later CoW frees
-        // nodes a snapshot still references. A volume does not count them.
-        let volume = shared.lock().unwrap().space.bump().is_some();
-        let snap_records = if sb.snap_len > 0 && !volume {
+        // nodes a snapshot still references.
+        let snap_records = if sb.snap_len > 0 {
             snapshots::snap_records(&snaps)?
         } else {
             Vec::new()
@@ -1500,48 +1535,22 @@ impl Fs {
         let mut sb = Superblock::blank(totals.logical_size, 0, 0);
         sb.uuid = meta.uuid;
         sb.generation = meta.generation;
-        let r = root(tree::INODES)?;
-        (
-            sb.inode_root,
-            sb.inode_root_gen,
-            sb.inode_len,
-            sb.live_inodes,
-        ) = (r.block, r.gen, r.len, r.live_nodes);
-        let r = root(tree::DIRS)?;
-        (sb.dir_root, sb.dir_root_gen, sb.dir_len, sb.live_dirs) =
-            (r.block, r.gen, r.len, r.live_nodes);
-        let r = root(tree::EXTENTS)?;
-        (
-            sb.extent_root,
-            sb.extent_root_gen,
-            sb.extent_len,
-            sb.live_extents,
-        ) = (r.block, r.gen, r.len, r.live_nodes);
-        let r = root(tree::SNAPS)?;
-        (sb.snap_root, sb.snap_root_gen, sb.snap_len, sb.live_snaps) =
-            (r.block, r.gen, r.len, r.live_nodes);
         sb.next_inode = meta.next_inode;
         sb.next_snap = meta.next_snap;
-        sb.free_blocks = totals.free_count();
-        sb.has_live_counts = true;
-        let (i, d, e, s) = Self::open_trees(&shared, &sb)?;
+        // No node is read here, whatever the volume has.
         let trees = (
-            i.counted(sb.live_inodes),
-            d.counted(sb.live_dirs),
-            e.counted(sb.live_extents),
-            s.counted(sb.live_snaps),
+            volume_tree(&shared, root(tree::INODES)?, false),
+            volume_tree(&shared, root(tree::DIRS)?, false),
+            volume_tree(&shared, root(tree::EXTENTS)?, false),
+            volume_tree(&shared, root(tree::SNAPS)?, true),
         );
-        let dead = meta.root(tree::DEAD).map(|r| {
-            let arena = BlockArena::new(Arc::clone(&shared), dead_lists::T_DEAD);
-            let (idx, gen) = (r.block, r.gen);
-            arena.set_live(r.live_nodes as usize);
-            let arena = Arc::new(arena.apart_from_snapshots());
-            DeadTree::open(arena, NodeId { idx, gen }, r.len as usize).counted(r.live_nodes)
-        });
+        let dead = meta.root(tree::DEAD).map(|r| volume_tree(&shared, r, true));
         let mut fs = Fs::assemble(shared, dev, sb, trees, meta.next_inode, meta.next_snap);
         fs.dead = Mutex::new(dead);
-        fs.closing = fs.open_work(sink.is_some())?;
-        fs.set_newest(fs.newest_snapshot()?);
+        if meta.snaps.work {
+            fs.closing = fs.open_work(sink.is_some())?;
+        }
+        fs.set_newest(fs.stored_newest(&meta.snaps)?);
         fs.read_only = sink.is_none();
         fs.volume = sink;
         fs.patient = Some(patient);
@@ -1602,8 +1611,12 @@ impl Fs {
 
     /// Current time in seconds, never below a timestamp this volume has
     /// already issued (design: "timestamps never decrease across
-    /// owners"). Advances the high-water mark.
+    /// owners"). Advances the high-water mark. A change has one time: that of
+    /// its start, or of its record.
     fn now(&self) -> u64 {
+        if self.op_time != 0 {
+            return self.op_time;
+        }
         let clock = now_secs();
         let prev = self
             .ts_hwm
@@ -1773,7 +1786,7 @@ impl Fs {
     /// of space must still be able to change the trees, to clean up. A change
     /// that has counted its blocks may take them.
     fn alloc_data_block(&mut self, hint: Option<u64>) -> Result<u64, FsError> {
-        if self.counted.is_none() {
+        if self.counted.is_none() && self.replaying.is_none() {
             let free = self.free_block_count();
             if free <= SHORT && free <= self.tree_reserve()? {
                 return Err(FsError::NoSpace);
@@ -1797,7 +1810,7 @@ impl Fs {
     /// number from there on may be given out. At the limit this asks for a
     /// commit, after which there are more.
     fn next_inode_number(&self) -> Result<u64, FsError> {
-        if self.next_inode >= self.inode_limit {
+        if self.next_inode >= self.inode_limit && self.replaying.is_none() {
             self.mark_txg_dirty();
             return Err(FsError::Later("file numbers"));
         }
@@ -1873,7 +1886,7 @@ impl Fs {
     /// a bug, and [`Fs::change`] treats it like a storage error. A step of a
     /// change that was counted as a whole passes.
     fn check_space(&mut self, change: Change) -> Result<(), FsError> {
-        if self.counted.is_some() {
+        if self.counted.is_some() || self.replaying.is_some() {
             return Ok(());
         }
         let data = match change {
@@ -1970,6 +1983,12 @@ impl Fs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// What the next look at the clock sees, in this thread. Each look
+        /// moves it by a second.
+        pub(super) static CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
 
     pub(super) fn test_fs(blocks: u64) -> (Fs, std::path::PathBuf) {
         // A counter, not only the clock: macOS clocks tick in
@@ -2239,10 +2258,10 @@ mod tests {
         remove_image(&path);
     }
 
-    /// Block numbers of a volume are never reused, so remembering their
-    /// generations would only grow for the life of the server.
+    /// Block numbers of a volume are never reused, so its nodes are all of
+    /// generation 1.
     #[test]
-    fn a_volume_keeps_no_block_generations() {
+    fn a_volume_needs_no_block_generations() {
         let mut fs = test_volume(1 << 30);
         let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
         for i in 0..400 {
@@ -2250,7 +2269,6 @@ mod tests {
             fs.commit().unwrap();
         }
         assert!(fs.volume_space().unwrap().next_block() > 100_000);
-        assert_eq!(fs.shared.lock().unwrap().last_gen.len(), 0);
         assert_eq!(fs.roots().extent.gen, 1);
         fs.check().unwrap();
     }

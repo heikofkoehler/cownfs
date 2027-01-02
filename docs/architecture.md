@@ -397,6 +397,12 @@ may change in place only if it is in no commit yet and not below the boundary. T
 of snapshots and of dead lists are in no snapshot, so their nodes are free as soon as
 the live volume lets go of them.
 
+An open reads no tree, so it costs the same requests whatever the size of the volume and
+however many snapshots it has. The [manifest](storage-layout.md#the-manifest) says which
+snapshot is the newest, its boundary, and whether a deletion is unfinished; only then are
+its rows read. `check` compares that with the trees. No references are counted: an object
+volume has neither counters for its nodes nor a walk to restore them.
+
 The scheduler holds the lock while it makes and deletes snapshots, and waits for the
 commit without it, like a client.
 

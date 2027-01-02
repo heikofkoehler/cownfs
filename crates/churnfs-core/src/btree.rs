@@ -97,7 +97,8 @@ pub trait NodeStore<K, V> {
     fn shared_arc(&self) -> Option<std::sync::Arc<std::sync::Mutex<crate::store::Shared>>> {
         None
     }
-    /// Nodes currently allocated (for leak checks).
+    /// Nodes currently allocated (for leak checks). Only of a store that
+    /// counts references; else see [`BTree::nodes`].
     fn live(&self) -> usize;
     /// Nodes reachable from `root` (for leak checks).
     fn reachable(&self, root: NodeId) -> Result<usize, StoreError>;
@@ -305,9 +306,11 @@ fn ensure_unique<K: Clone, V: Clone, S: NodeStore<K, V>>(
     };
     drop(node);
     let new_id = a.alloc(new_node)?;
-    let children = a.get(new_id)?.children.clone();
-    for c in children {
-        a.inc_ref(c)?;
+    if a.counts_references() {
+        let children = a.get(new_id)?.children.clone();
+        for c in children {
+            a.inc_ref(c)?;
+        }
     }
     a.let_go(id)?;
     Ok(new_id)

@@ -97,6 +97,7 @@ pub fn state_from_manifest(m: &Manifest) -> io::Result<VolumeState> {
             ts_high_water_secs: m.ts_high_water_ns.div_ceil(NS_PER_SEC),
             change_counter: m.change_counter,
             quota_usage: m.quota_usage.clone(),
+            snaps: m.snaps,
         },
         space: BumpSpace::restore(
             m.segment_blocks as u64,
@@ -228,6 +229,7 @@ pub fn manifest_from_state(
     m.successor = None;
     m.next_inode = meta.next_inode;
     m.next_snap = meta.next_snap;
+    m.snaps = meta.snaps;
     m.next_block = c.totals.next_block;
     m.deferred_free = meta.deferred_free.clone();
     m.ts_high_water_ns = base
@@ -2028,6 +2030,7 @@ mod tests {
                 added: vec![AddedSegment { segno: 5, held: 20 }],
                 freed: vec![3 * 512 - 2..3 * 512 + 10, 5 * 512 + 1..5 * 512 + 3],
             },
+            seq: None,
         };
         (m, c)
     }
@@ -2279,6 +2282,7 @@ mod tests {
                 meta: meta.clone(),
                 totals: space.totals(),
                 delta: space.take_delta(meta.generation),
+                seq: None,
             };
             sink.commit(&c).unwrap();
             v.wait_gc();
@@ -2356,6 +2360,7 @@ mod tests {
             meta,
             totals,
             delta,
+            seq: None,
         };
         let packs = [
             compacted(8, 0, &[(112, at)]),

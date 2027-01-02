@@ -3,7 +3,7 @@
 
 use super::{
     check_new_size, write_end, Ahead, Change, Extent, ExtentKey, ExtentTree, Fs, FsError, Inode,
-    SetAttrs, FTYPE_FILE, FTYPE_SYMLINK, KNOWN_INODE_FLAGS, ROOT_INO, SHORT, XATTR_FILE,
+    Op, SetAttrs, FTYPE_FILE, FTYPE_SYMLINK, KNOWN_INODE_FLAGS, ROOT_INO, SHORT, XATTR_FILE,
 };
 use crate::block::BlockDevice;
 use crate::btree::Step;
@@ -214,7 +214,9 @@ impl Fs {
     /// Fail with QuotaExceeded if `uid` adding `new_blocks` would exceed
     /// its quota. No-op if the uid has no quota.
     pub(super) fn check_quota(&self, uid: u32, new_blocks: u64) -> Result<(), FsError> {
-        if let Some(&limit) = self.quotas.get(&uid) {
+        // Of a change that is repeated it was checked the first time.
+        let limit = self.quotas.get(&uid).filter(|_| self.replaying.is_none());
+        if let Some(&limit) = limit {
             let used = self.quota_usage(uid);
             if used + new_blocks > limit {
                 return Err(FsError::QuotaExceeded);
@@ -428,10 +430,11 @@ impl Fs {
     }
 
     pub fn setattr(&mut self, ino: u64, attrs: &SetAttrs) -> Result<(), FsError> {
-        self.change(|fs| fs.do_setattr(ino, attrs))
+        let attrs = attrs.clone();
+        self.change_op(Op::Setattr { ino, attrs }).map(drop)
     }
 
-    fn do_setattr(&mut self, ino: u64, attrs: &SetAttrs) -> Result<(), FsError> {
+    pub(super) fn do_setattr(&mut self, ino: u64, attrs: &SetAttrs) -> Result<(), FsError> {
         if let Some(size) = attrs.size {
             self.do_truncate(ino, size)?;
         }
@@ -564,10 +567,16 @@ impl Fs {
         data: &[u8],
         mode: Option<u32>,
     ) -> Result<(), FsError> {
-        self.change(|fs| fs.do_write(ino, offset, data, mode))
+        self.change_op(Op::Write {
+            ino,
+            offset,
+            mode,
+            data,
+        })
+        .map(drop)
     }
 
-    fn do_write(
+    pub(super) fn do_write(
         &mut self,
         ino: u64,
         offset: u64,
@@ -837,10 +846,10 @@ impl Fs {
     /// Resize a regular file. Symlinks and directories return `NotFile`
     /// (POSIX: ftruncate on a symlink is not possible).
     pub fn truncate(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
-        self.change(|fs| fs.do_truncate(ino, size))
+        self.change_op(Op::Truncate { ino, size }).map(drop)
     }
 
-    fn do_truncate(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
+    pub(super) fn do_truncate(&mut self, ino: u64, size: u64) -> Result<(), FsError> {
         let inode = self.getattr(ino)?;
         if inode.ftype != FTYPE_FILE {
             return Err(FsError::NotFile);

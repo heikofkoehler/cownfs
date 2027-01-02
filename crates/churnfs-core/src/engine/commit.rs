@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::record::{Logged, Op};
 use super::{now_secs, CommitParts, DeadKey, FaultPoint, Fs, FsError, OnFailed, PreparedCommit};
 use crate::block::BlockDevice;
 use crate::btree::{NodeId, NodeStore};
@@ -14,8 +15,8 @@ use crate::store::{BlockArena, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 use crate::txg::TxgCoord;
 use crate::volume::{
-    tree, RootState, SinkError, VolumeCommit, VolumeMeta, VolumeSink, CHANGE_STEP, INODE_STEP,
-    SNAP_STEP,
+    tree, RootState, SinkError, SnapHead, VolumeCommit, VolumeMeta, VolumeSink, CHANGE_STEP,
+    INODE_STEP, SNAP_STEP,
 };
 use crate::wanted::Wanted;
 use crate::BLOCK_SIZE;
@@ -203,6 +204,8 @@ impl Fs {
         let mut quota_usage: Vec<(u32, u64)> =
             self.quota_usage.iter().map(|(&u, &b)| (u, b)).collect();
         quota_usage.sort_unstable();
+        // What decided until now, and what the trees in `roots` say.
+        let newest = self.shared.lock().unwrap().newest;
         Ok(VolumeCommit {
             meta: VolumeMeta {
                 generation,
@@ -214,9 +217,15 @@ impl Fs {
                 ts_high_water_secs: self.timestamp_high_water(),
                 change_counter: self.change_counter(),
                 quota_usage,
+                snaps: SnapHead {
+                    newest: newest.id,
+                    boundary: newest.boundary,
+                    work: !self.closing.is_empty(),
+                },
             },
             totals,
             delta,
+            seq: self.log_seq(),
         })
     }
 
@@ -609,6 +618,9 @@ impl Fs {
         if self.foreign_flags.load(SeqCst) {
             return Err(FsError::ReadOnly);
         }
+        if self.replaying.is_some() {
+            return Err(FsError::Invalid("a replay has not ended".into()));
+        }
         Ok(())
     }
 
@@ -625,21 +637,36 @@ impl Fs {
     ///
     /// A commit staged before the change is good. If its write has begun it
     /// may complete and be finished; if not, it is not written any more.
+    ///
+    /// For a log of changes this one is a barrier. One that can be repeated
+    /// goes through [`Self::change_op`].
     pub(super) fn change<R>(
         &mut self,
         op: impl FnOnce(&mut Self) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
         self.check_writable()?;
         self.check_change_values()?;
-        self.run_change(op)
+        self.run_change(Logged::Barrier, |_| 0, op)
     }
 
-    /// The same for a change that issues no change value. The caller has
-    /// called [`Self::check_writable`].
+    /// The same for a change that a log can repeat. Returns the number of the
+    /// new inode, or 0.
+    pub(super) fn change_op(&mut self, op: Op) -> Result<u64, FsError> {
+        self.check_writable()?;
+        self.check_change_values()?;
+        self.run_change(Logged::Record(&op), |ino| *ino, |fs| fs.apply(&op))
+    }
+
+    /// The core of both, without the checks. `ino` says which inode was made,
+    /// for the record.
     pub(super) fn run_change<R>(
         &mut self,
+        what: Logged,
+        ino: impl FnOnce(&R) -> u64,
         op: impl FnOnce(&mut Self) -> Result<R, FsError>,
     ) -> Result<R, FsError> {
+        self.log_others();
+        self.op_time = self.now();
         let before = self.change_count();
         let r = patiently(|| op(self));
         let counted = self.counted.take();
@@ -667,6 +694,10 @@ impl Fs {
                 }
             }
         }
+        if self.failed.is_none() {
+            self.log_change(what, r.as_ref().ok().map(ino));
+        }
+        self.op_time = 0;
         r
     }
 
@@ -703,12 +734,16 @@ impl Fs {
 
     /// Changes made in memory so far. Only useful to compare.
     pub(super) fn change_count(&self) -> u64 {
+        self.changes_but_dead() + self.of_dead(|arena| arena.changes())
+    }
+
+    /// The same without the tree of the dead lists, which a stage changes too.
+    pub(super) fn changes_but_dead(&self) -> u64 {
         self.changes
             + self.inodes.store_handle().changes()
             + self.dirs.store_handle().changes()
             + self.extents.store_handle().changes()
             + self.snaps.store_handle().changes()
-            + self.of_dead(|arena| arena.changes())
     }
 
     pub(super) fn fail(&mut self, reason: String) {
@@ -846,19 +881,17 @@ impl Fs {
         if self.numbers_out {
             new_sb.compat |= superblock::COMPAT_NUMBERS_OUT;
         }
-        // S3: persist per-arena live counts so open() skips the O(tree)
-        // reachability walk.
-        new_sb.live_inodes = self.inodes.store_handle().live() as u64;
-        new_sb.live_dirs = self.dirs.store_handle().live() as u64;
-        new_sb.live_extents = self.extents.store_handle().live() as u64;
-        new_sb.live_snaps = self.snaps.store_handle().live() as u64;
-        new_sb.has_live_counts = true;
         let mut quota_usage = std::collections::HashMap::new();
         let volume_commit = if self.volume.is_some() {
-            let c = self.stage_volume(new_sb.generation)?;
-            new_sb.free_blocks = c.totals.free_count();
-            Some(c)
+            Some(self.stage_volume(new_sb.generation)?)
         } else {
+            // S3: persist per-arena live counts so open() skips the O(tree)
+            // reachability walk.
+            new_sb.live_inodes = self.inodes.store_handle().live() as u64;
+            new_sb.live_dirs = self.dirs.store_handle().live() as u64;
+            new_sb.live_extents = self.extents.store_handle().live() as u64;
+            new_sb.live_snaps = self.snaps.store_handle().live() as u64;
+            new_sb.has_live_counts = true;
             // #6: the exact free count of the written area. Unlike the
             // in-memory counter it accounts for deferred-free bits cleared
             // there when the queue did not fit in the padding.

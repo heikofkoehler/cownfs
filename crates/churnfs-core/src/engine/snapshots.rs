@@ -11,6 +11,7 @@ use super::{
 use crate::btree::{NodeId, Step};
 use crate::store::BlockCodec;
 use crate::superblock;
+use crate::volume::SnapHead;
 use crate::wanted::is_noting;
 
 /// Which data blocks the snapshots need.
@@ -121,7 +122,7 @@ const MAX_SNAP_ID: u64 = (1 << (63 - PART_BITS)) - 1;
 const MAX_PART: u64 = (1 << PART_BITS) - 1;
 /// The records of snapshots are below this. Between here and the companions
 /// is room for the branches of a volume.
-const SNAPS_END: u64 = 1 << 62;
+pub(super) const SNAPS_END: u64 = 1 << 62;
 
 const INFO_VERSION: u16 = 1;
 const INFO_CLOSING: u16 = 1;
@@ -335,12 +336,18 @@ impl Fs {
         SnapInfo::from_records(id, &records)
     }
 
-    /// The newest snapshot of an object volume that is not being deleted.
-    pub(super) fn newest_snapshot(&self) -> Result<Newest, FsError> {
-        self.newest_before(SNAPS_END)
+    /// The newest snapshot by what a commit says, without a look at the tree.
+    /// [`Fs::check`] compares the two.
+    pub(super) fn stored_newest(&self, stored: &SnapHead) -> Result<Newest, FsError> {
+        let (id, boundary) = (stored.newest, stored.boundary);
+        if Some(boundary) > self.next_boundary() {
+            return Err(damaged(id, "its boundary is beyond the allocator"));
+        }
+        Ok(Newest { id, boundary })
     }
 
-    /// The same among those before `id`. Reads one path of the tree, or two.
+    /// The newest snapshot of an object volume before `id` that is not being
+    /// deleted. Reads one path of the tree, or two.
     pub(super) fn newest_before(&self, id: u64) -> Result<Newest, FsError> {
         let mut before = id;
         if self.snaps.is_empty() {
@@ -1308,7 +1315,7 @@ mod tests {
         fs.check().unwrap();
         fs.snaps.remove(&companion(id, 0)).unwrap();
         for e in [
-            fs.newest_snapshot().unwrap_err(),
+            fs.newest_before(id + 1).unwrap_err(),
             fs.snapshot_info(id).unwrap_err(),
             fs.snapshot_delete(id).unwrap_err(),
             fs.check().unwrap_err(),

@@ -256,6 +256,11 @@ pub struct PagedBitmap {
     cursor: u64,
     /// S4: P3 free-block counter, maintained incrementally.
     total_free: u64,
+    /// Last generation used for each block that became a tree node (in-memory).
+    /// When a block is reallocated, the generation is bumped from this map (not
+    /// just from disk, which may have unflushed stale data). Prevents stale
+    /// NodeId aliasing across free/reallocate cycles.
+    pub(crate) last_gen: std::collections::HashMap<u64, u32>,
 }
 
 impl PagedBitmap {
@@ -274,6 +279,7 @@ impl PagedBitmap {
             dirty_words: std::collections::HashSet::new(),
             cursor: 0,
             total_free: nbits, // all free initially; caller adjusts
+            last_gen: std::collections::HashMap::new(),
         }
     }
 
