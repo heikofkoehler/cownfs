@@ -209,7 +209,10 @@ impl Session {
             | Op::ReleaseLockOwner { clientid, .. } => state.use_client(*clientid),
             _ => None,
         };
-        self.in_use.extend(used);
+        if let Some(used) = used {
+            self.client = Some(used.client);
+            self.in_use.push(used);
+        }
     }
 
     /// The sequence step of `op`, if it has one: decided here, before anything
@@ -637,7 +640,7 @@ impl Session {
                 if !self.writable() && writes {
                     return OpResult::err(OP_OPEN, NFS4ERR_ROFS);
                 }
-                let res = self.op_open(
+                self.op_open(
                     begun,
                     *clientid,
                     owner,
@@ -649,11 +652,7 @@ impl Session {
                     createverf,
                     *claim_type,
                     filename,
-                );
-                if res.status == NFS4_OK {
-                    self.client = Some(*clientid);
-                }
-                res
+                )
             }
             Op::Create {
                 ftype,

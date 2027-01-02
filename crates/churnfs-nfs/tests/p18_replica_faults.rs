@@ -11,7 +11,8 @@ mod common;
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::nfs4::*;
 use common::{
-    establish_client, free_port, open_image, spawn_read_only_server_on, NfsClient, Ops, Reply,
+    close_image, establish_client, free_port, open_image, spawn_read_only_server_on, NfsClient,
+    Ops, Reply,
 };
 use std::io::Write;
 use std::net::TcpStream;
@@ -37,7 +38,7 @@ fn bin() -> PathBuf {
 /// Returns the receiver child (which should exit with an error).
 /// It names the image's own uuid, as for a transfer of changes.
 fn partial_send(replica_img: &PathBuf, port: u16, blocks_to_send: usize) -> std::process::Child {
-    let uuid = open_image(replica_img).uuid();
+    let uuid = close_image(open_image(replica_img), replica_img);
     let rx = Command::new(bin())
         .args([
             "receive",
@@ -136,7 +137,7 @@ fn read_only_replica_serves_replicated_data() {
         .unwrap();
     fs.write(ino, 0, b"replicated content").unwrap();
     fs.commit().unwrap();
-    drop(fs);
+    close_image(fs, &primary);
     std::fs::copy(&primary, &replica).unwrap();
 
     // Replicate.

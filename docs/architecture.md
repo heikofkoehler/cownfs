@@ -130,7 +130,7 @@ client does:
 |---|---|---|
 | comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID` | registers again and reclaims its opens and locks in the grace period |
 | was valid here, and its state is gone: the lease ran out, the file was closed, the client started again | `EXPIRED` | must not reclaim, since somebody else may have its locks by now |
-| is a state ID that this node does not know, from a client that it does know (only in a cluster) | `EXPIRED` | gives up this file. After `STALE_STATEID` Linux would repeat the request without an end |
+| is a state ID that this node does not know, from a client that it does know: on this connection it registered, renewed its lease, or named a state ID that is known here (only in a cluster) | `EXPIRED` | gives up this file. After `STALE_STATEID` Linux would repeat the request without an end |
 
 After a planned move, and with `--state-wal`, the new process knows the IDs of the
 earlier one and they stay valid. After a move that holds for the volume that
@@ -1016,8 +1016,10 @@ objects or only after some time: it runs once, at the start.
   their opens and locks.
 - A planned move hands over opens and locks, and a mounted Linux client follows
   it ([tried](plan-items.md#answers-of-411a) with a fake server). Two volumes of
-  one host that change places can hang that host, and how long the state that
-  was handed over lives is open ([what is left](plan-items.md#what-411a-changes)).
+  one host that change places can hang that host ([what is left](plan-items.md#what-411a-changes)).
+  The state that was handed over lives as long as the host uses the volume, or
+  renews its lease at the new owner if it is registered there with the same
+  verifier ([v40-state-partitioning.md](v40-state-partitioning.md#46-lease-renewals)).
   A CLOSE or LOCK that is already running when the move starts may be missing from what is handed over.
 - A client that the new owner knows, but that had a file open in a volume of a node that
   crashed, cannot reclaim that file: its state ID is `EXPIRED` ([item 4.13](plan-items.md#413-volume-slots-2-of-2-serve-several-m)).

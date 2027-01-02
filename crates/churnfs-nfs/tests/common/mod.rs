@@ -147,8 +147,7 @@ fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
     let _ = std::fs::remove_file(&img);
     let mut fs = format_image(&img, blocks);
     fs.commit().expect("commit fresh image");
-    let uuid = fs.uuid();
-    drop(fs);
+    let uuid = close_image(fs, &img);
     (img, uuid)
 }
 
@@ -1791,5 +1790,8 @@ pub fn make_file(c: &mut NfsClient, uuid: &[u8; 16], clientid: u64, name: &[u8],
 }
 
 pub mod cluster;
+#[path = "../../../churnfs-core/tests/common/image.rs"]
+mod image;
 mod port;
+pub use image::{close_image, forget_lock};
 pub use port::free_port;

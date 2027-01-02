@@ -187,7 +187,7 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 |---|---|---|
 | 4.5 Open state 2 of 2 | merged | M3 |
 | 4.6 Lock range table | merged | M3 |
-| 4.7 Lock operations | – | M3 |
+| 4.7 Lock operations | merged | M3 |
 | 4.9 Lease renewal | merged | M3 |
 | 4.10 Grace period per volume | merged | M3 |
 | 4.8 LOCKT, RELEASE_LOCKOWNER | – | M4 |
@@ -802,8 +802,9 @@ Known and open, but in no item and no wave. Most of it was left over by
   ([benchmark.md](benchmark.md#reading-ahead)).
 - `fio` over a mounted volume was never run to measure
   ([how to](benchmark.md#fio-over-a-mount)).
-- Parallel reads on 16 cores: the goal is 8 times the speed of one reader. The test
-  exists, but no machine with 16 cores has run it, and CI skips it.
+- Parallel reads on 16 cores: the goal is 8 times the speed of one reader. The
+  measurement exists (`p4_parallel_reads_scale`, by hand only), but no machine with
+  16 cores has run it. CI checks that 16 reads are in the device at once.
 
 **Tests and CI**
 

@@ -301,6 +301,10 @@ fails: the client is alive. So a client that only reads or writes needs no RENEW
   may be sent. **Between the two it does not end**, however long the request waits for
   the store or for a commit ([state/clients.rs](../crates/churnfs-nfs/src/state/clients.rs),
   `InUse`). If the client closes its connection meanwhile, that holds until the commit ends.
+- After a move, a host can have two IDs at the new owner: the one that came along with the
+  volume, and its own. If both have the same verifier, they share one lease: a renewal or
+  a request with either ID keeps what the host has under both. IDs of which neither came
+  by a move are never put together.
 - A late one counts like a late RENEW: as long as the client is known, nobody else got
   its locks.
 - The special state IDs (all bits 0 or 1) name no client and renew nothing. Nor does an ID

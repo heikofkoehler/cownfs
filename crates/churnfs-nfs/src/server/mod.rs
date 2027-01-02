@@ -608,8 +608,8 @@ struct Session {
     kept_out: bool,
     /// The volumes this compound has used.
     used: Vec<Arc<VolumeSlot>>,
-    /// The client that last registered, renewed its lease or opened a file on
-    /// this connection.
+    /// The client that last registered on this connection, or named itself or
+    /// its state.
     client: Option<u64>,
     /// The clients that this compound has named. Their leases do not end before
     /// its reply may be sent.

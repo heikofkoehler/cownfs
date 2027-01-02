@@ -49,7 +49,7 @@ fn failover_with_warm_state() {
     let uuid = {
         let mut fs = Fs::format(&img, 8192).expect("format");
         fs.commit().expect("commit");
-        fs.uuid()
+        common::close_image(fs, &img)
     };
 
     let port_primary = free_port();
@@ -252,7 +252,7 @@ fn promoted_standby_keeps_what_the_primary_confirmed() {
     let uuid = {
         let mut fs = Fs::format(&img, 8192).expect("format");
         fs.commit().expect("commit");
-        fs.uuid()
+        common::close_image(fs, &img)
     };
     let (port_p, port_log, port_s) = (free_port(), free_port(), free_port());
     let start = |port: u16, args: &[&str], stderr: Stdio| {

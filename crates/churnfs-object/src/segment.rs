@@ -2351,7 +2351,7 @@ mod tests {
         }
     }
 
-    /// A volume that is deleted and created again has the same keys.
+    /// Two stores with the same keys. In one bucket each uuid has its own.
     #[test]
     fn volumes_with_equal_keys_do_not_mix_in_a_shared_cache() {
         let cache = SegmentCache::new(1 << 20);
