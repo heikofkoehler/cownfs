@@ -1,6 +1,6 @@
 //! C2: paged readdir.
 
-use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, Listed, ROOT_INO};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static CTR: AtomicU64 = AtomicU64::new(0);
@@ -27,16 +27,11 @@ fn readdir_paged_iterates_all() {
     fs.commit().unwrap();
 
     // Page through with limit 10.
-    let mut all = Vec::new();
-    let mut start_after: Option<Vec<u8>> = None;
+    let mut all: Vec<Listed> = Vec::new();
     loop {
-        let (entries, has_more) = fs
-            .readdir_paged(ROOT_INO, start_after.as_deref(), 10)
-            .unwrap();
-        if entries.is_empty() {
-            break;
-        }
-        start_after = Some(entries.last().unwrap().0.clone());
+        let after = all.last().map_or(0, |e| e.cookie);
+        let (entries, has_more) = fs.readdir_paged(ROOT_INO, after, 10).unwrap();
+        assert!(entries.iter().all(|e| e.cookie > after.max(2)));
         all.extend(entries);
         if !has_more {
             break;
@@ -47,8 +42,10 @@ fn readdir_paged_iterates_all() {
         }
     }
     assert_eq!(all.len(), 100, "should get all 100 files via paging");
-    // Verify names.
-    for (i, (name, _, _)) in all.iter().enumerate() {
+    assert!(all.windows(2).all(|w| w[0].cookie < w[1].cookie));
+    let mut names: Vec<_> = all.into_iter().map(|e| e.name).collect();
+    names.sort();
+    for (i, name) in names.iter().enumerate() {
         assert_eq!(name, &format!("f{i:03}").as_bytes().to_vec());
     }
     let _ = std::fs::remove_file(&img);
@@ -65,19 +62,19 @@ fn a_page_after_a_removed_entry() {
             .unwrap();
     }
     let snap = fs.snapshot_create(b"s").unwrap();
-    let names = |page: Vec<(Vec<u8>, u64, u8)>| page.into_iter().map(|e| e.0).collect::<Vec<_>>();
-    let all = names(fs.readdir(ROOT_INO).unwrap());
-    let (page, more) = fs.readdir_paged(ROOT_INO, None, 10).unwrap();
-    assert_eq!((names(page), more), (all[..10].to_vec(), true));
-    fs.unlink(ROOT_INO, &all[9]).unwrap();
-    let (page, more) = fs.readdir_paged(ROOT_INO, Some(&all[9]), 10).unwrap();
-    assert_eq!((names(page), more), (all[10..20].to_vec(), true));
+    let (all, more) = fs.readdir_paged(ROOT_INO, 0, 100).unwrap();
+    assert!(all.len() == 40 && !more);
+    let (page, more) = fs.readdir_paged(ROOT_INO, 0, 10).unwrap();
+    assert!(page == all[..10] && more);
+    fs.unlink(ROOT_INO, &all[9].name).unwrap();
+    let (page, more) = fs.readdir_paged(ROOT_INO, all[9].cookie, 10).unwrap();
+    assert!(page == all[10..20] && more);
     // The snapshot still has it.
-    let mut found = Vec::new();
+    let mut found: Vec<Listed> = Vec::new();
     loop {
-        let after = found.last().map(Vec::as_slice);
+        let after = found.last().map_or(0, |e| e.cookie);
         let (page, more) = fs.snapshot_readdir_paged(snap, ROOT_INO, after, 7).unwrap();
-        found.extend(names(page));
+        found.extend(page);
         if !more {
             break;
         }

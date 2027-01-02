@@ -131,6 +131,8 @@ pub struct SnapHead {
 pub struct VolumeMeta {
     pub generation: u64,
     pub uuid: [u8; 16],
+    /// The secret key for the hash of names ([`crate::siphash`]). Never changes.
+    pub name_key: [u8; 16],
     /// Ascending by tree.
     pub roots: Vec<(TreeId, RootState)>,
     /// The owner may give out [`INODE_STEP`] numbers from here on before its

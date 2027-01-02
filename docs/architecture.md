@@ -54,6 +54,33 @@ These rules hold on both backends, and every change to the engine has to keep th
 6. Lengths and counts from the network and from storage are checked against a limit
    before memory is taken for them.
 
+#### Names in a directory
+
+The entries of a directory are sorted by a hash of the name, not by the name
+([record](storage-layout.md#the-directory-record)).
+
+- **A lookup** reads all records with the hash of the name, and compares the whole
+  names. Two names with the same hash are rare: one pair is expected in every 70,000
+  directories with a million names. At worst, 256 names of 255 bytes are compared.
+- **The hash has a secret key.** Without it, a user could make thousands of names with
+  one hash. Clients see part of the hash, since it is in the cookie of a listing.
+- **A listing** has the place of an entry as its NFS cookie. The place never changes
+  while the entry is there. So a client that goes on with a cookie gets each entry that
+  was there all the time, once, whatever was added, removed or renamed in between, also
+  after a restart and on another node. The order looks random to users; `ls` sorts.
+  Cookies are at least 3, because 0, 1 and 2 have a meaning in NFS, and below 2⁶³,
+  because Linux keeps them in a signed number. In `.snapshots` the cookie is the number
+  of the snapshot plus 2.
+- **A replay** of the local log gives each name the same place, because that follows
+  from the entries that are there and the order of the changes.
+- **The price**, all of it in directories that are larger than the cache
+  ([measured](benchmark.md#directories)): names that are made in ascending order do not end
+  up beside each other. A commit with many new names in one huge directory writes up to
+  two tree nodes for each, and reads those that are not in memory. And whoever goes
+  through the files in the order of a listing (`ls -l`, `rm -r`, a copy) finds their
+  inodes and data in random places. In a bucket that can be more than one request for
+  each file, each for a segment of up to 2 MiB.
+
 ### Server (`churnfs-nfs`)
 
 Hand-written ONC RPC/XDR and NFSv4.0, including client ids, open owners,

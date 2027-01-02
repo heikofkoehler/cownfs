@@ -210,6 +210,7 @@ impl Fs {
             meta: VolumeMeta {
                 generation,
                 uuid: self.sb.uuid,
+                name_key: self.sb.name_key,
                 roots,
                 next_inode: self.next_inode,
                 next_snap: self.next_snap,
@@ -398,7 +399,8 @@ impl Fs {
         // the previous slot (which may still reference it) is dead after
         // the flip. In-memory bits stay set (E1 two-generation safety:
         // clearing them in memory would make the block reallocatable
-        // while the previous generation still references it).
+        // while the previous generation still references it). The bitmap
+        // knows these blocks, for pages that it has to read again.
         let bitmap_bytes = ((block_count + 63) / 64) as usize * 8;
         let off_in_block = bitmap_bytes % BLOCK_SIZE;
         let pad = if off_in_block == 0 {
@@ -422,6 +424,7 @@ impl Fs {
             (take, dropped)
         };
         let dropped_count = dropped.len() as u64;
+        sh.bitmap().writing_as_free(&dropped);
         // S4: materialize the bitmap to the target slot's area.
         // R1 fix: write to the *target superblock slot's* bitmap area.
         // Slot s owns area s (bitmap_start + s*blocks). The currently-active
@@ -490,6 +493,7 @@ impl Fs {
         }
         // Update the bitmap's area to the target (slot flip).
         sh.bitmap().set_area_start(write_start);
+        sh.bitmap().written_as_free(dropped);
         // P1: sb.bitmap_full_gen/delta_gen no longer updated here (they're
         // legacy from the delta scheme; with per-slot areas and no deltas,
         // they're not needed for correctness).
