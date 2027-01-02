@@ -203,16 +203,17 @@ fn a_lookup_in_a_volume_that_moved_is_no_referral() {
     n2.stop();
 }
 
-/// The root of a volume has the same numbers at each node, served there or not.
-/// Otherwise Linux takes it for another directory after a move, and detaches the
-/// mount.
+/// Linux looks a mounted volume up again when the root directory has another change
+/// value, and may detach the mount then. So no move and no restart gives another one.
+/// The number of the entry of a volume is the same at each node too.
 #[test]
-fn a_volume_is_the_same_directory_at_each_node() {
+fn a_move_or_a_restart_does_not_change_the_root() {
     let (bucket, va) = one_volume();
     let (n1, n2) = two_nodes(&bucket);
     let directory = |n: &Node| {
         let mut ops = Ops::new();
         ops.putrootfh();
+        ops.getattr(&[nfs4::FATTR4_CHANGE]);
         ops.lookup(b"a");
         ops.getattr(&[
             nfs4::FATTR4_FSID,
@@ -221,16 +222,17 @@ fn a_volume_is_the_same_directory_at_each_node() {
         ]);
         let (status, res) = NfsClient::connect(&n.addr).call(b"directory", ops);
         assert_eq!(status, NFS4_OK);
-        let Reply::Attrs(a) = &res[2] else {
+        let (Reply::Attrs(root), Reply::Attrs(a)) = (&res[1], &res[3]) else {
             panic!("{res:?}")
         };
         (
+            attr_u64(root, nfs4::FATTR4_CHANGE),
             attr_raw(a, nfs4::FATTR4_FSID).to_vec(),
             attr_u64(a, nfs4::FATTR4_MOUNTED_ON_FILEID),
         )
     };
     let served = directory(&n1);
-    assert_ne!(served.1, ROOT_INO);
+    assert_ne!(served.2, ROOT_INO);
     assert_eq!(directory(&n2), served);
     n1.agent.request_move("a", "n2").unwrap();
     rounds(&[&n1, &n2], "va moved", || owns(&n2));
@@ -244,6 +246,18 @@ fn a_volume_is_the_same_directory_at_each_node() {
         panic!("{res:?}")
     };
     assert_eq!(attr_u64(a, nfs4::FATTR4_FILEID), ROOT_INO);
+    n1.stop();
+    let n1 = Node::start(&bucket, "n1");
+    // It has not read the junctions yet, so it has no value.
+    let root = |o: &mut Ops| {
+        o.putrootfh();
+        o.getattr(&[nfs4::FATTR4_CHANGE]);
+    };
+    let mut c = NfsClient::connect(&n1.addr);
+    assert_eq!(status(&mut c, root), NFS4ERR_DELAY);
+    drop(c);
+    n1.agent.round().unwrap();
+    assert_eq!(directory(&n1), served);
     n1.stop();
     n2.stop();
 }

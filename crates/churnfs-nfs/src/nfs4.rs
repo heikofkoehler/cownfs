@@ -1315,9 +1315,8 @@ pub struct FileAttrs {
     pub ftype: u32,
     pub size: u64,
     pub fileid: u64,
-    /// The fileid of the directory entry that this object is mounted on, for the root
-    /// of a filesystem. Every node must give the same number: Linux takes another one
-    /// for another directory, and detaches the mount there. Otherwise `fileid`.
+    /// For the root of a filesystem the fileid of the directory entry that it is
+    /// mounted on, the same at every node. Otherwise `fileid`.
     pub mounted_on: u64,
     pub mode: u32,
     pub nlink: u32,
