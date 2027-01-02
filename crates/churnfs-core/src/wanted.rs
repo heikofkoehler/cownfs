@@ -837,6 +837,51 @@ mod tests {
         }
     }
 
+    /// To split the entry before a key, with that key and the next one, reads
+    /// no node that a range of the key alone does not, wherever the entry is.
+    #[test]
+    fn a_split_reads_only_what_its_key_needs() {
+        let (tiers, dev) = device();
+        tiers.quick.store(true, Relaxed);
+        let (arena, root) = arena_on(dev, 3);
+        let mut tree = Tree::open(arena.clone(), root, 0);
+        for n in 0..150 {
+            tree.insert(n * 4, 0).unwrap();
+        }
+        assert!(tree.height().unwrap() >= 3);
+        for k in 0..600 {
+            arena.flush().unwrap();
+            arena.set_cache_cap(1);
+            tiers.memory.lock().unwrap().clear();
+            let mut w = Wanted::default();
+            loop {
+                w.without_store(|| {
+                    arena.keep_nodes(true);
+                    tree.foresee(&[Step::PutRange(k, k)]).unwrap();
+                });
+                if w.is_empty() {
+                    break;
+                }
+                arena.keep_nodes(false);
+                w.fetch().unwrap();
+            }
+            let new: Vec<u64> = (k..=k + 1).filter(|k| k % 4 != 0).collect();
+            w.at_hand(|| {
+                let (at, _) = tree.floor(&k).unwrap().unwrap();
+                assert_eq!(at, k / 4 * 4);
+                tree.replace(&at, k).unwrap();
+                for k in &new {
+                    assert_eq!(tree.insert(*k, 0).unwrap(), None);
+                }
+            });
+            assert_eq!(w.late(), 0, "{k}");
+            arena.keep_nodes(false);
+            for k in &new {
+                tree.remove(k).unwrap();
+            }
+        }
+    }
+
     type Tree = BTree<u64, u64, BlockArena<u64, u64>, 3>;
 
     /// A walk over a tree that is not in memory takes one fetch for each

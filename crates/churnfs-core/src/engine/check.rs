@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 use super::dirs::{whole_name, Listed};
 use super::snapshots::{snap_records, Pinned};
 use super::{
-    DirKey, DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree, Newest,
-    SnapTree, FTYPE_DIR, KNOWN_INODE_FLAGS, ROOT_INO,
+    window, DirKey, DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree,
+    Newest, SnapTree, FTYPE_DIR, KNOWN_INODE_FLAGS, ROOT_INO, RUN,
 };
 use crate::btree::NodeId;
 use crate::siphash::name_hash;
@@ -92,9 +92,7 @@ impl Fs {
         for id in &eids {
             let node = ev.get_node(*id)?;
             for v in &node.vals {
-                for b in v.blk..v.blk + v.len as u64 {
-                    set.insert(b);
-                }
+                set.extend(v.blocks());
             }
         }
         let sv = SnapTree::open(self.snaps.store_handle(), roots.snap, 0);
@@ -141,9 +139,7 @@ impl Fs {
                         for id in &ids {
                             let node = v.get_node(*id)?;
                             for ex in &node.vals {
-                                for b in ex.blk..ex.blk + ex.len as u64 {
-                                    set.insert(b);
-                                }
+                                set.extend(ex.blocks());
                             }
                         }
                     }
@@ -286,6 +282,7 @@ impl Fs {
             Err(FsError::Invalid(format!("{place}inode {ino}: {what}")))
         };
         let next_change = self.volume_kind().then(|| self.change_counter());
+        let segment = (self.shared.lock().unwrap().space.bump()).map(|s| s.segment_blocks());
         let inodes = inodes.to_sorted_vec()?;
         let find = |ino| {
             let at = inodes.binary_search_by_key(&ino, |(i, _)| *i);
@@ -334,7 +331,27 @@ impl Fs {
         for file in extents.chunk_by(|(a, _), (b, _)| a.ino == b.ino) {
             let ino = file[0].0.ino;
             if !exists(ino) {
-                return bad(ino, format!("missing, but has {} blocks", file.len()));
+                let blocks: u64 = file.iter().map(|(_, ext)| ext.len()).sum();
+                return bad(ino, format!("missing, but has {blocks} blocks"));
+            }
+            let mut end = 0;
+            for (ExtentKey { off, .. }, ext) in file {
+                let blocks = ext.blocks();
+                if *off < end {
+                    return bad(ino, format!("two extents have block {off}"));
+                }
+                end = off + ext.len();
+                if end > window(*off) + RUN {
+                    let what = format!("crosses a multiple of {RUN}");
+                    return bad(ino, format!("the extent at {off} {what}"));
+                }
+                if segment.is_some_and(|n| blocks.start / n != (blocks.end - 1) / n) {
+                    return bad(ino, format!("the extent at {off} is in two segments"));
+                }
+                if ext.sums[ext.sums().len()..].iter().any(|sum| *sum != 0) {
+                    let what = "has a checksum for no block";
+                    return bad(ino, format!("the extent at {off} {what}"));
+                }
             }
         }
         for &(ino, ref inode) in &inodes {
@@ -360,9 +377,10 @@ impl Fs {
                 return bad(ino, what);
             }
             let end = extents.partition_point(|(k, _)| k.ino <= ino);
-            if let Some((last, _)) = extents[..end].last().filter(|(k, _)| k.ino == ino) {
-                if last.off >= inode.size.div_ceil(BLOCK_SIZE as u64) {
-                    let what = format!("block at {} beyond its size {}", last.off, inode.size);
+            if let Some((at, ext)) = extents[..end].last().filter(|(k, _)| k.ino == ino) {
+                let last = at.off + ext.len() - 1;
+                if last >= inode.size.div_ceil(BLOCK_SIZE as u64) {
+                    let what = format!("block at {last} beyond its size {}", inode.size);
                     return bad(ino, what);
                 }
             }
@@ -465,7 +483,7 @@ impl Fs {
             false => HashSet::new(),
         };
         let (mut has, mut boundaries) = (HashMap::new(), HashMap::new());
-        for (snap_id, _) in snap_records(&self.snaps)? {
+        for (snap_id, rec) in snap_records(&self.snaps)? {
             if volume {
                 let info = self.stored_info(snap_id)?;
                 boundaries.insert(snap_id, info.boundary);
@@ -492,13 +510,17 @@ impl Fs {
             let nodes = [inodes.verify()?, dirs.verify()?, extents.verify()?];
             reachable.extend(nodes.iter().flatten().map(|id| id.idx));
             let extents = extents.to_sorted_vec()?;
+            let data: u64 = extents.iter().map(|(_, ext)| ext.len()).sum();
+            let bad = |what: String| Err(FsError::Invalid(format!("snapshot {snap_id}: {what}")));
+            if rec.lens[2] != data {
+                let what = format!("{data} data blocks, and its record says {}", rec.lens[2]);
+                return bad(format!("it has {what}"));
+            }
             if volume {
                 let info = self.snapshot_info(snap_id)?;
-                let bad =
-                    |what: String| Err(FsError::Invalid(format!("snapshot {snap_id}: {what}")));
                 let found = [0, 1, 2].map(|i| nodes[i].len() as u64);
-                if info.nodes != found || info.data_blocks != extents.len() as u64 {
-                    let found = format!("{found:?} nodes and {} blocks", extents.len());
+                if info.nodes != found || info.data_blocks != data {
+                    let found = format!("{found:?} nodes and {data} blocks");
                     return bad(format!("it has {found}, and its record says {info:?}"));
                 }
                 if info.boundary < last.boundary {
@@ -508,7 +530,7 @@ impl Fs {
                 let (id, boundary) = (snap_id, info.boundary);
                 last = Newest { id, boundary };
                 let used = nodes.iter().flatten().map(|id| id.idx);
-                let used = used.chain(extents.iter().map(|(_, ext)| ext.blk));
+                let used = used.chain(extents.iter().flat_map(|(_, ext)| ext.blocks()));
                 has.extend(used.clone().map(|b| (b, snap_id)));
                 if let Some(b) = used.max().filter(|b| *b >= boundary) {
                     return bad(format!("block {b} is not below its boundary {boundary}"));
@@ -519,9 +541,7 @@ impl Fs {
             self.check_inodes(&inodes, &dirs, &extents, Some(snap_id), &mut foreign_inodes)?;
             for (_, ext) in extents {
                 // Shared with the live tree or other snapshots is normal.
-                for b in ext.blk..ext.blk + ext.len as u64 {
-                    snap_data.push(b);
-                }
+                snap_data.extend(ext.blocks());
             }
         }
         if volume && self.snaps.len() != records {
@@ -548,13 +568,17 @@ impl Fs {
             &mut foreign_inodes,
         )?;
         for (_, ext) in extents {
-            for b in ext.blk..ext.blk + ext.len as u64 {
+            for b in ext.blocks() {
                 live.extend(volume.then_some(b));
                 if !reachable.insert(b) {
                     return Err(FsError::Invalid(format!("data block {b} referenced twice")));
                 }
                 data_blocks += 1;
             }
+        }
+        if data_blocks != self.file_blocks {
+            let what = format!("{data_blocks} data blocks, not {}", self.file_blocks);
+            return Err(FsError::Invalid(format!("the files have {what}")));
         }
         // The rule that decides what is pinned (see `Pinned::Below`).
         if volume {
@@ -563,7 +587,7 @@ impl Fs {
                 .extents
                 .to_sorted_vec()?
                 .into_iter()
-                .map(|(_, ext)| ext.blk);
+                .flat_map(|(_, ext)| ext.blocks());
             let boundary = last.boundary;
             let wrong = |b: &u64| *b < boundary && !held.contains(b);
             if let Some(b) = live.into_iter().find(wrong) {
@@ -665,15 +689,11 @@ impl Fs {
                 reachable.extend(ids.iter().map(|id| id.idx));
             }
             for (_, ext) in extents.to_sorted_vec()? {
-                for b in ext.blk..ext.blk + ext.len as u64 {
-                    reachable.insert(b);
-                }
+                reachable.extend(ext.blocks());
             }
         }
         for (_, ext) in self.extents.to_sorted_vec()? {
-            for b in ext.blk..ext.blk + ext.len as u64 {
-                reachable.insert(b);
-            }
+            reachable.extend(ext.blocks());
         }
 
         let cb = superblock::bitmap_crc_blocks(self.sb.bitmap_blocks);

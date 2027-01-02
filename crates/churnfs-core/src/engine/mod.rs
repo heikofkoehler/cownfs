@@ -36,6 +36,8 @@ mod record;
 #[cfg(test)]
 mod replay_model;
 #[cfg(test)]
+mod runs;
+#[cfg(test)]
 mod snapshot_model;
 mod snapshots;
 
@@ -197,8 +199,10 @@ impl Change {
             // The directory's inode is stored, the other one removed.
             Change::Unlink => remove(h.dirs) + remove(h.extents) + h.inodes + remove(h.inodes),
             Change::Rmdir => remove(h.dirs) + h.inodes + remove(h.inodes),
-            // With a new last block.
-            Change::Truncate => h.inodes + remove(h.extents) + 1 + h.extents,
+            // With a new last block, and that may be in the middle of an
+            // extent: the rest of it goes, and it is split from what is before
+            // it.
+            Change::Truncate => h.inodes + remove(h.extents) + 1 + h.extents + 1,
             Change::Setattr => h.inodes,
             // It marks the snapshot and adds a row of work.
             Change::SnapshotDelete if h.companions => h.snaps + insert(h.dead),
@@ -513,56 +517,129 @@ pub struct DirEnt {
     pub typ: u8,
 }
 
-/// Extent key: `(inode, file_block_index)`, 16 bytes.
+/// Extent key, 13 bytes: the inode and the number of the extent's first block in
+/// the file (5 bytes, which [`MAX_FILE_SIZE`] leaves room in).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExtentKey {
     pub ino: u64,
+    /// Only the end of a range in memory is above 40 bits.
     pub off: u64,
 }
 
 impl BlockCodec for ExtentKey {
-    const SIZE: usize = 16;
+    const SIZE: usize = 13;
     fn encode(&self, out: &mut [u8]) {
+        assert!(self.off < 1 << 40, "file block {}", self.off);
         out[0..8].copy_from_slice(&self.ino.to_le_bytes());
-        out[8..16].copy_from_slice(&self.off.to_le_bytes());
+        out[8..13].copy_from_slice(&self.off.to_le_bytes()[..5]);
     }
     fn decode(raw: &[u8]) -> Self {
+        let mut off = [0; 8];
+        off[..5].copy_from_slice(&raw[8..13]);
         ExtentKey {
             ino: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
-            off: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            off: u64::from_le_bytes(off),
         }
     }
 }
 
-/// Extent value: one file block, 16 bytes. (`len` is reserved for future
-/// multi-block extents; always 1 today.)
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Blocks in one extent, at most. An extent never crosses a multiple of this
+/// in its file, and in an object volume it lies in one segment.
+pub const RUN: u64 = 4;
+/// The bits of a block number in an extent; the two above are its length.
+const PLACE_BITS: u32 = 54;
+
+/// Extent value, 23 bytes: 1 to [`RUN`] blocks that follow each other on the
+/// disk and in the file, each with the CRC32C of its content. 0 is for none:
+/// then it is not checked. All 23 bytes mean something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent {
-    pub blk: u64,
-    pub len: u32,
-    /// CRC32C of the data block (parent-stored checksum).
-    /// 0 = unknown (pre-checksum extents); verification skipped.
-    pub cksum: u32,
+    /// The first block, and above it how many follow it.
+    place: u64,
+    /// Those of blocks that it does not have are 0.
+    sums: [u32; RUN as usize],
+}
+
+impl Extent {
+    pub fn one(blk: u64, sum: u32) -> Self {
+        Self::run(blk, &[sum])
+    }
+
+    /// The blocks from `blk` on, one for each of `sums`.
+    pub fn run(blk: u64, sums: &[u32]) -> Self {
+        let len = sums.len() as u64;
+        assert!((1..=RUN).contains(&len), "an extent of {len} blocks");
+        assert!(blk < 1 << PLACE_BITS, "an extent at block {blk}");
+        let mut all = [0; RUN as usize];
+        all[..sums.len()].copy_from_slice(sums);
+        Extent {
+            place: blk | (len - 1) << PLACE_BITS,
+            sums: all,
+        }
+    }
+
+    #[allow(clippy::len_without_is_empty)] // never empty
+    pub fn len(&self) -> u64 {
+        (self.place >> PLACE_BITS) + 1
+    }
+
+    pub fn blocks(&self) -> std::ops::Range<u64> {
+        let first = self.place & ((1 << PLACE_BITS) - 1);
+        first..first + self.len()
+    }
+
+    /// One for each block.
+    pub fn sums(&self) -> &[u32] {
+        &self.sums[..self.len() as usize]
+    }
+
+    /// The blocks `r` of it, counted from its first one.
+    fn part(&self, r: std::ops::Range<u64>) -> Self {
+        let mut sums = [0; RUN as usize];
+        let old = &self.sums()[r.start as usize..r.end as usize];
+        sums[..old.len()].copy_from_slice(old);
+        // No assertion about what was read: a damaged number stays one.
+        let first = (self.blocks().start + r.start) & ((1 << PLACE_BITS) - 1);
+        Extent {
+            place: first | (r.end - r.start - 1) << PLACE_BITS,
+            sums,
+        }
+    }
+
+    fn with_sum(mut self, i: u64, sum: u32) -> Self {
+        assert!(i < self.len());
+        self.sums[i as usize] = sum;
+        self
+    }
+}
+
+/// The first file block that an extent with the file block `off` may begin at.
+fn window(off: u64) -> u64 {
+    off & !(RUN - 1)
 }
 
 impl BlockCodec for Extent {
-    const SIZE: usize = 16;
+    const SIZE: usize = 23;
     fn encode(&self, out: &mut [u8]) {
-        out[0..8].copy_from_slice(&self.blk.to_le_bytes());
-        out[8..12].copy_from_slice(&self.len.to_le_bytes());
-        out[12..16].copy_from_slice(&self.cksum.to_le_bytes());
+        out[0..7].copy_from_slice(&self.place.to_le_bytes()[..7]);
+        for (out, sum) in out[7..].chunks_exact_mut(4).zip(self.sums) {
+            out.copy_from_slice(&sum.to_le_bytes());
+        }
     }
     fn decode(raw: &[u8]) -> Self {
+        let mut place = [0; 8];
+        place[..7].copy_from_slice(&raw[0..7]);
+        let sum = |i: usize| u32::from_le_bytes(raw[7 + i * 4..11 + i * 4].try_into().unwrap());
         Extent {
-            blk: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
-            len: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
-            cksum: u32::from_le_bytes(raw[12..16].try_into().unwrap()),
+            place: u64::from_le_bytes(place),
+            sums: std::array::from_fn(sum),
         }
     }
 }
 
 /// Snapshot record, 124 bytes: the three tree roots (+ generations, lengths)
-/// captured at snapshot time, plus a name.
+/// captured at snapshot time, plus a name. The length of the extent tree is its
+/// number of data blocks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapRecord {
     pub roots: [u64; 3],
@@ -673,6 +750,8 @@ pub struct Fs {
     inodes: InodeTree,
     dirs: DirTree,
     extents: ExtentTree,
+    /// The data blocks in `extents`. Stored as its number of entries.
+    file_blocks: u64,
     snaps: SnapTree,
     /// Object volume: the blocks that only snapshots have (see
     /// [`dead_lists`]). There from the first snapshot on. Locked because a
@@ -1029,6 +1108,7 @@ impl Fs {
             inodes,
             dirs,
             extents,
+            file_blocks: 0,
             snaps,
             dead: Mutex::new(None),
             closing: Vec::new(),
@@ -1271,6 +1351,7 @@ impl Fs {
             next_inode,
             next_snap,
         );
+        fs.file_blocks = fs.sb.extent_len;
         fs.image_path = path.map(|p| p.to_path_buf());
         fs.lease_block = lease_block;
         fs.read_only = read_only;
@@ -1562,6 +1643,7 @@ impl Fs {
         );
         let dead = meta.root(tree::DEAD).map(|r| volume_tree(&shared, r, true));
         let mut fs = Fs::assemble(shared, dev, sb, trees, meta.next_inode, meta.next_snap);
+        fs.file_blocks = root(tree::EXTENTS)?.len;
         fs.dead = Mutex::new(dead);
         if meta.snaps.work {
             fs.closing = fs.open_work(sink.is_some())?;
@@ -1891,8 +1973,10 @@ impl Fs {
     }
 
     /// The tree nodes that one more data block and the clean-up of its write
-    /// may allocate. Per level of the extent tree: 2 to insert the block, 2
-    /// to remove what lies beyond the size, 1 to change the last block. Per
+    /// may allocate. Per level of the extent tree: 2 to insert the block (also
+    /// if it splits an extent: both inserts are at one place, and a node that
+    /// was split has room for the second), 2 to remove what lies beyond the
+    /// size, 1 to change the last block. Per
     /// level of the inode tree: 1 to store the inode. And 2 in case the
     /// extent tree gets a new root. After that there must still be space for
     /// a change of names, without waiting for a commit.

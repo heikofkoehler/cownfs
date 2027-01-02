@@ -501,7 +501,7 @@ steps, and more:
 - *It ends*: after 128 rounds the change waits under the lock.
 - *A WRITE reads old data* only for the blocks that it covers in part, at most two.
 - *Large deletes and truncations* read all tree nodes of what they drop: one for
-  every 41 to 83 pieces (extents) of a file. A round notes at most 1,024 blocks
+  every 41 to 83 pieces (extents) of a file, each of one to four blocks. A round notes at most 1,024 blocks
   (4 MiB). Of the changes of a volume that need more than that in all, only one at a
   time goes on. Beyond 32,768 blocks (128 MiB) the rest is read under the lock, until
   item 5.11 of the [plan](plan.md) deletes in batches.

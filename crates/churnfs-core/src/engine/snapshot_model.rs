@@ -195,9 +195,7 @@ fn branch_of(parent: &Fs, id: u64, size: u64) -> Arc<Store> {
     let nodes = [inodes.verify(), dirs.verify(), extents.verify()];
     let nodes = nodes.into_iter().flat_map(|ids| ids.unwrap());
     let extents = extents.to_sorted_vec().unwrap();
-    let data = extents
-        .iter()
-        .flat_map(|(_, e)| e.blk..e.blk + e.len as u64);
+    let data = extents.iter().flat_map(|(_, e)| e.blocks());
     let read = |n| {
         let mut block = [0; B];
         parent.dev.read_block(n, &mut block).unwrap();
@@ -274,7 +272,9 @@ fn counted(fs: &Fs, boundary: u64) -> SnapInfo {
         boundary,
         closing: false,
         nodes: nodes.map(|n| n as u64),
-        data_blocks: fs.extents.to_sorted_vec().unwrap().len() as u64,
+        data_blocks: (fs.extents.to_sorted_vec().unwrap().iter())
+            .map(|(_, ext)| ext.len())
+            .sum(),
         next_inode: fs.next_inode,
         change_counter: fs.change_counter(),
         time_high_water: fs.timestamp_high_water(),
@@ -456,6 +456,7 @@ impl Model {
         fs.inodes = inodes.counted(info.nodes[0]);
         fs.dirs = dirs.counted(info.nodes[1]);
         fs.extents = extents.counted(info.nodes[2]);
+        fs.file_blocks = info.data_blocks;
         fs.quota_usage = info.usage.iter().copied().collect();
         let copy = self.now.snaps[&id].clone();
         self.now.files = copy.files;
@@ -597,6 +598,23 @@ impl Drop for Model {
     }
 }
 
+/// Joins neighbouring blocks now and then.
+struct Extents(u64);
+
+impl Extents {
+    fn new(seed: u64) -> Self {
+        Extents(seed)
+    }
+
+    fn some(&mut self, fs: &mut Fs) {
+        let n = (self.0).wrapping_mul(6364136223846793005);
+        self.0 = n.wrapping_add(1442695040888963407);
+        if self.0 >> 61 == 0 {
+            fs.debug_join_extents((self.0 >> 32) % RUN + 1).unwrap();
+        }
+    }
+}
+
 /// Less than `n` each time.
 fn random(seed: u64) -> impl FnMut(usize) -> usize {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -612,7 +630,7 @@ fn random_steps(seed: u64, steps: usize, rule: Rule) {
     let mut rnd = random(seed);
     let (rows, blocks) = ([1, 3, 20][rnd(3)], [2, 9, 100][rnd(3)]);
     let mut m = Model::new(rule, rows, blocks);
-    random_steps_of(&mut m, steps, &mut rnd);
+    random_steps_of(&mut m, seed, steps, &mut rnd);
     end(&mut m);
 }
 
@@ -622,8 +640,8 @@ fn random_steps_in_a_branch(seed: u64, steps: usize) {
     let mut rnd = random(seed);
     let (rows, blocks) = ([1, 3, 20][rnd(3)], [2, 9, 100][rnd(3)]);
     let mut m = Model::new(Rule::Right, rows, blocks);
-    for _ in 0..2 {
-        random_steps_of(&mut m, steps, &mut rnd);
+    for i in 0..2 {
+        random_steps_of(&mut m, seed + i, steps, &mut rnd);
         // Some were never in a commit before the snapshot is.
         if rnd(2) > 0 {
             m.write(b"a", rnd(9 * B), &vec![9; 3 * B]);
@@ -635,12 +653,15 @@ fn random_steps_in_a_branch(seed: u64, steps: usize) {
         m.check_all();
         m.crash();
     }
-    random_steps_of(&mut m, steps, &mut rnd);
+    random_steps_of(&mut m, seed, steps, &mut rnd);
     end(&mut m);
 }
 
-fn random_steps_of(m: &mut Model, steps: usize, rnd: &mut impl FnMut(usize) -> usize) {
+fn random_steps_of(m: &mut Model, seed: u64, steps: usize, rnd: &mut impl FnMut(usize) -> usize) {
     let rule = m.rule;
+    // Extents of several blocks, with numbers of their own, so that the steps
+    // of a seed stay what they are.
+    let mut join = Extents::new(seed);
     for step in 0..steps {
         m.set_rule();
         let names: Vec<Vec<u8>> = m.now.files.keys().cloned().collect();
@@ -648,6 +669,7 @@ fn random_steps_of(m: &mut Model, steps: usize, rnd: &mut impl FnMut(usize) -> u
         let name = format!("{}", (b'a' + rnd(6) as u8) as char).into_bytes();
         let snaps: Vec<u64> = m.now.snaps.keys().copied().collect();
         let mut all = false;
+        join.some(&mut m.fs);
         match (rnd(42), old) {
             (0..=10, _) => {
                 let at = rnd(14 * B) / [1, B][rnd(2)] * [1, B][rnd(2)] % (14 * B);

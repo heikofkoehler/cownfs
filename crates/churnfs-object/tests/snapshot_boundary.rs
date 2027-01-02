@@ -257,7 +257,7 @@ fn live_nodes_are_those_of_the_live_trees() {
 }
 
 /// Volumes of older builds have no companion records, count other nodes, and
-/// have names in their keys.
+/// have names in their keys, or one block in each extent.
 #[test]
 fn a_volume_of_an_earlier_version_is_refused() {
     let store = Arc::new(MemObjectStore::new());
@@ -268,8 +268,8 @@ fn a_volume_of_an_earlier_version_is_refused() {
         .unwrap()
         .manifest(generation);
     let mut raw = store.get(&key).unwrap().unwrap();
-    assert_eq!(raw[8..12], 4u32.to_le_bytes());
-    for version in [1u32, 2, 3] {
+    assert_eq!(raw[8..12], 5u32.to_le_bytes());
+    for version in [1u32, 2, 3, 4] {
         raw[8..12].copy_from_slice(&version.to_le_bytes());
         store.put(&key, raw.clone()).unwrap();
         let what = format!("version {version} is of an earlier version of ChurnFS");
