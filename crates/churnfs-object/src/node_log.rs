@@ -29,6 +29,11 @@ impl NodeLog {
     pub fn ready(&self) -> Option<Arc<LocalLog>> {
         Some(Arc::clone(&self.log))
     }
+
+    /// Why there is no log. None: there is one, or it is not read yet.
+    pub fn why_not(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Gives the changes of one volume, in one epoch, to the log of the node.

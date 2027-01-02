@@ -25,11 +25,15 @@ pub enum Durability {
 /// How long the end of the log may take at a clean stop ([`LocalReplies::close`]).
 pub const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
+/// How often [`LocalReplies::watch`] looks whether the log is ready.
+const LOOK: Duration = Duration::from_secs(1);
+
 /// Only tests have others than the default.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// The log confirms nothing for a volume whose oldest change has waited so
-    /// long for the bucket. So a takeover loses no more than that.
+    /// long for the bucket. So a takeover loses no more than that. Commits begin
+    /// at most so far apart, if there are changes.
     pub unsaved: Duration,
     /// Who has waited so long for the log asks for a commit too.
     pub slow: Duration,
@@ -71,6 +75,8 @@ pub struct LocalReplies {
     why_not: Mutex<Option<(String, bool)>>,
     /// The log said that it confirms nothing more.
     given_up: AtomicBool,
+    /// Tells [`Self::watch`] of that.
+    bell: Mutex<Option<mpsc::Sender<()>>>,
     /// Volumes with somebody who waits for the log, by ID and epoch. None of
     /// the many others has an entry. Nothing is called while this is locked.
     seats: Mutex<HashMap<(VolumeId, u64), Seat>>,
@@ -94,6 +100,7 @@ impl Default for LocalReplies {
             node: OnceLock::new(),
             why_not: Mutex::default(),
             given_up: AtomicBool::new(false),
+            bell: Mutex::default(),
             seats: Mutex::default(),
             by_log: AtomicU64::new(0),
             by_bucket: AtomicU64::new(0),
@@ -131,6 +138,63 @@ impl LocalReplies {
 
     fn why_not(&self) -> MutexGuard<'_, Option<(String, bool)>> {
         self.why_not.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Why there will never be a log. None: there is one, or it may still come.
+    fn never(&self) -> Option<(String, bool)> {
+        let told = self.why_not().clone();
+        told.or_else(|| Some((self.node.get()?.0.why_not()?, false)))
+    }
+
+    /// Give `say` the level that holds ([`Self::describe`]) once it is known, and
+    /// again when it changes. While it can change, one thread waits for that, for
+    /// the whole process. Call it once.
+    pub fn watch(self: &Arc<Self>, say: impl Fn(&str) + Send + 'static) {
+        let (bell, rings) = mpsc::channel();
+        *self.bell() = Some(bell);
+        let mut told = None;
+        let mut look = move |local: &LocalReplies| {
+            let used = local.in_use_for_now();
+            let text = used.map(|_| local.describe());
+            if text.is_some() && text != told {
+                say(text.as_deref().unwrap_or_default());
+                told = text;
+            }
+            used
+        };
+        let mut used = look(self);
+        let weak = Arc::downgrade(self);
+        // What is not used now never will be.
+        if used == Some(false) {
+            return;
+        }
+        std::thread::spawn(move || {
+            while used != Some(false) {
+                // The bell rings if the log fails. Nothing tells when it is ready.
+                let wait = used.map_or(LOOK, |_| Duration::MAX);
+                if rings.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                    return;
+                }
+                let Some(local) = weak.upgrade() else {
+                    return;
+                };
+                used = look(&local);
+            }
+        });
+    }
+
+    /// Is the log in use? None: not yet, but it may still come. Once false it
+    /// stays so.
+    fn in_use_for_now(&self) -> Option<bool> {
+        if self.in_use() {
+            return Some(true);
+        }
+        let never = self.level == Durability::S3 || self.has_given_up() || self.never().is_some();
+        never.then_some(false)
+    }
+
+    fn bell(&self) -> MutexGuard<'_, Option<mpsc::Sender<()>>> {
+        self.bell.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn opened(&self) -> Option<Arc<LocalLog>> {
@@ -240,6 +304,11 @@ impl LocalReplies {
                 coord.ask(seat.id);
             }
         }
+        // Taken, since the log can fail only once.
+        let bell = (why == Why::GivenUp).then(|| self.bell().take()).flatten();
+        if let Some(bell) = bell {
+            let _ = bell.send(());
+        }
     }
 
     fn seats(&self) -> MutexGuard<'_, HashMap<(VolumeId, u64), Seat>> {
@@ -282,6 +351,8 @@ impl LocalReplies {
     /// Write what is left, and end the log. False if that failed or takes longer
     /// than `limit`, because the disk hangs. Nothing is lost by that.
     pub fn close(&self, limit: Duration) -> bool {
+        // That it is not used any more then is no news.
+        *self.bell() = None;
         let Some(log) = self.opened() else {
             return true;
         };
@@ -316,8 +387,8 @@ impl LocalReplies {
             let why = status.unwrap_or_else(|| "the log has given up".into());
             return Some((why, false));
         }
-        let why = self.why_not().clone();
-        Some(why.unwrap_or_else(|| ("the log is not ready yet".into(), false)))
+        let not_yet = || ("the log is not ready yet".into(), false);
+        Some(self.never().unwrap_or_else(not_yet))
     }
 
     /// The level that holds, for the log of the server and its status pages.

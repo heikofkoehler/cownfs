@@ -335,8 +335,8 @@ fn the_options_about_durability_are_checked() {
     }
 }
 
-/// One place gives the server a log, where the next start would repeat it. So the
-/// order of merging cannot make a server promise too much.
+/// One place gives the server a log, the one of its session, which the next start
+/// would repeat. So the order of merging cannot make a server promise too much.
 #[test]
 fn the_log_is_used_in_one_place() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -351,6 +351,9 @@ fn the_log_is_used_in_one_place() {
             }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let text = std::fs::read_to_string(&path).unwrap();
+            // Makes a log without a session.
+            let made = text.contains("NodeLog::of(");
+            assert!(!made || name == "tests.rs", "{}", path.display());
             for (n, line) in text.lines().enumerate() {
                 if line.contains(".use_log(") {
                     let before: Vec<&str> = text.lines().take(n).collect();
@@ -363,7 +366,7 @@ fn the_log_is_used_in_one_place() {
     found.retain(|(file, _)| file != "tests.rs");
     for (file, f) in found {
         assert!(
-            file == "churnfs-server.rs" && f.starts_with("fn open_log("),
+            file == "churnfs-server.rs" && f.starts_with("fn begin_replies("),
             "{file}: {f}"
         );
     }

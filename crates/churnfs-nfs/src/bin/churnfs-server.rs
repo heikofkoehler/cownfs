@@ -409,6 +409,9 @@ fn main() {
             std::process::exit(1);
         }),
     };
+    if owned.is_some() {
+        begin_replies(&local);
+    }
 
     // Per-UID block quotas (write limits; meaningless when read-only).
     if read_only && !quota_specs.is_empty() {
@@ -1137,21 +1140,25 @@ fn log_dir(given: Option<&str>, node: &str) -> Result<PathBuf, (String, bool)> {
     }
 }
 
-/// The log of this node, and the line that says what a reply stands for. The only
-/// place that may call `LocalReplies::use_log`: a log that the next start does
-/// not repeat must confirm nothing.
+/// Before the session of this node begins: what answers clients, and the directory
+/// of the log, which item 3.36b locks here and gives to the session.
 fn open_log(args: &LogArgs, node: &str) -> Arc<LocalReplies> {
     let local = LocalReplies::new(args.level, Default::default());
     if args.level == Durability::Local {
-        // Item 3.36b locks the directory here, begins the session with the log,
-        // and uses it.
         match log_dir(args.dir.as_deref(), node) {
             Ok(_) => local.no_log("this build cannot repeat a log at the next start", false),
             Err((why, asked)) => local.no_log(&why, asked),
         }
     }
-    eprintln!("durability: {}", local.describe());
     local
+}
+
+/// Once the session has begun: print what a reply stands for, as soon as that is
+/// known. Item 3.36b gives this the `NodeLog` of the session, for
+/// `LocalReplies::use_log`. Only this may call that: a log that the next start
+/// does not repeat must confirm nothing.
+fn begin_replies(local: &Arc<LocalReplies>) {
+    local.watch(|level| eprintln!("durability: {level}"));
 }
 
 /// Whether the server gets an IPv6 address if it listens on `addr`.
@@ -1283,6 +1290,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         std::process::exit(1);
     });
     let _ = agent_cell.set(Arc::clone(&agent));
+    begin_replies(&local);
     eprintln!(
         "cluster {} node '{node}': serving the namespace on {}",
         a.uri, a.addr

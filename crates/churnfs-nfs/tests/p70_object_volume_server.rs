@@ -101,6 +101,10 @@ impl Server {
 
     /// [`Self::spawn`], with the store at `store`.
     fn spawn_at(store: &str, uri: &str, node: &str, extra: &[&str]) -> Self {
+        Self::spawn_to(Stdio::inherit(), store, uri, node, extra)
+    }
+
+    fn spawn_to(log: Stdio, store: &str, uri: &str, node: &str, extra: &[&str]) -> Self {
         let port = free_port();
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let mut cmd = with_env(Command::new(env!("CARGO_BIN_EXE_churnfs-server")));
@@ -112,7 +116,7 @@ impl Server {
             .arg(uri)
             .arg(addr.to_string())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(log)
             .spawn()
             .expect("spawn churnfs-server");
         Server { child, addr }
@@ -567,6 +571,7 @@ fn a_server_says_what_a_reply_stands_for() {
     }
     let dir = std::env::temp_dir().join(format!("p70-log-{}", std::process::id()));
     let dir_arg = dir.to_str().unwrap();
+    let printed = dir.with_extension("printed");
     let none = "s3, because of --log-dir none: changes wait for the bucket";
     let cannot = "s3, because this build cannot repeat a log at the next start: changes wait for \
                   the bucket";
@@ -577,7 +582,9 @@ fn a_server_says_what_a_reply_stands_for() {
     ] {
         let admin = format!("127.0.0.1:{}", free_port());
         let args = [args, &["--admin-addr", &admin]].concat();
-        let mut s = Server::start_with(&uri, "node-a", &args);
+        let log = std::fs::File::create(&printed).unwrap();
+        let mut s = Server::spawn_to(log.into(), &endpoint(), &uri, "node-a", &args);
+        assert!(s.wait_listening(60), "{args:?}: no server");
         let mut c = NfsClient::connect(&s.addr);
         let uuid = root_uuid(&mut c);
         write_file(&mut c, &uuid, b"f", b"data");
@@ -600,7 +607,11 @@ fn a_server_says_what_a_reply_stands_for() {
         assert!(newest.log.is_none() && !dir.exists());
         s.terminate();
         assert_eq!(s.wait_exit(60), Some(0), "{args:?}");
+        let text = std::fs::read_to_string(&printed).unwrap();
+        let lines = text.lines().filter_map(|l| l.strip_prefix("durability: "));
+        assert_eq!(lines.collect::<Vec<_>>(), [level], "{text}");
     }
+    let _ = std::fs::remove_file(printed);
 }
 
 /// POST to the admin endpoint; (status line, body).
