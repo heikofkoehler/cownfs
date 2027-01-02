@@ -350,7 +350,7 @@ fn run(target: &str, forwarded: bool, shared: &Shared) -> Result<(u16, String), 
 /// The uuid of the volume that is meant.
 fn resolve(volume: Option<VolumeRef>, shared: &Shared) -> Result<[u8; 16], Refused> {
     let Some(cluster) = &shared.cluster else {
-        let only = shared.slots.only().map(|s| s.uuid());
+        let only = shared.single().map(|s| s.uuid());
         let only = only.ok_or_else(|| Refused::Again("no volume is served".into()))?;
         return match volume {
             None => Ok(only),

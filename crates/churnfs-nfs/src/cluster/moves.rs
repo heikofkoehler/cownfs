@@ -92,13 +92,23 @@ impl Node {
     }
 
     fn take(&self) {
-        *self.agent.wanted.lock().unwrap() = Some(volume());
+        let control = Control {
+            assignments: [(volume(), self.agent.node().to_string())].into(),
+            ..Control::default()
+        };
+        *self.agent.control.lock().unwrap() = Some(Arc::new(control));
         self.agent.acquire(volume(), "a").unwrap();
         assert_eq!(self.agent.owned_volume(), Some(volume()));
     }
 
     fn hand_to(&self, to: &str) {
-        self.agent.hand_off(volume(), to);
+        let control = Control {
+            generation: 1,
+            assignments: [(volume(), to.to_string())].into(),
+            moving: [volume()].into(),
+            ..Control::default()
+        };
+        self.agent.act(&Arc::default(), Some(&control)).unwrap();
     }
 
     fn noted(&self, text: &str) -> bool {
@@ -377,8 +387,18 @@ fn a_volume_that_is_gone_leaves_nothing() {
         layouts().layout_get([1; 16], other, 0, 4096);
         let slot = n1.shared.slot();
         if fenced {
+            // Somebody else opens it.
+            let store: Arc<dyn Bucket> = store.clone();
+            churnfs_object::open_volume(store, "c", volume(), "tool").unwrap();
+            slot.fs.write().unwrap().mark_txg_dirty();
+            assert!(slot.fs.write().unwrap().commit().is_err());
+            n1.agent.round().unwrap();
             let volume = volume();
-            n1.agent.finish(&slot, AgentEvent::Fenced { volume });
+            assert!(n1
+                .events
+                .lock()
+                .unwrap()
+                .contains(&AgentEvent::Fenced { volume }));
         } else {
             n1.hand_to("n2");
         }

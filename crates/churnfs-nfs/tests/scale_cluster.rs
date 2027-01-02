@@ -36,7 +36,7 @@ const HOUR: Duration = Duration::from_secs(3600);
 const DELAY: Duration = Duration::from_millis(20);
 
 /// Requests of one round of a cluster at rest, for N nodes and V volumes. A
-/// node owns o = 1 volume, or none (o = 0):
+/// node owns o volumes, or none (o = 0):
 ///
 /// - `lease().round()`: 1 beat, which covers all its volumes.
 /// - `round()`: the next control entry and the next namespace entry (both
@@ -114,24 +114,31 @@ type Requests = BTreeMap<scale_common::Key, u64>;
 struct Sim {
     cluster: Cluster,
     nodes: Vec<Node>,
+    /// The volumes that a node may serve.
+    most: usize,
 }
 
 impl Sim {
     /// All nodes have beaten once, and no node owns a volume yet.
     fn new(nodes: usize, volumes: usize) -> Self {
+        Self::with_most(nodes, volumes, 1)
+    }
+
+    fn with_most(nodes: usize, volumes: usize, most: usize) -> Self {
         // No leases and no commits in the background: see the module docs.
         let rest = LivenessPolicy {
             interval: HOUR,
             stale_after: HOUR,
             margin: Duration::from_secs(5),
         };
-        Self::with_policy(nodes, volumes, rest)
+        Self::with_policy(nodes, volumes, most, rest)
     }
 
-    fn with_policy(nodes: usize, volumes: usize, liveness: LivenessPolicy) -> Self {
+    fn with_policy(nodes: usize, volumes: usize, most: usize, liveness: LivenessPolicy) -> Self {
         let mut sim = Sim {
             cluster: Cluster::new(ROOT, DELAY),
             nodes: Vec::new(),
+            most,
         };
         for v in 0..volumes {
             sim.add_volume(v);
@@ -143,6 +150,7 @@ impl Sim {
             let ev = Arc::clone(&events);
             let mut shared = Shared::new(placeholder_fs());
             shared.set_txg_interval_ms(PARKED);
+            shared.set_max_volumes(most);
             let cfg = ClusterConfig {
                 bucket: bucket.clone(),
                 liveness_bucket: None,
@@ -204,13 +212,13 @@ impl Sim {
         }
     }
 
-    /// Run rounds until every node owns a volume or no volume is left, then
-    /// two more, so that everyone has seen the result.
+    /// Run rounds until every node owns as many volumes as it may or no volume is
+    /// left, then two more, so that everyone has seen the result.
     fn settle(&self, volumes: usize) {
-        let want = volumes.min(self.nodes.len());
+        let want = volumes.min(self.nodes.len() * self.most);
         let owned = || {
-            let owns = |n: &&Node| n.agent.owned_volume().is_some();
-            self.nodes.iter().filter(owns).count()
+            let owned = |n: &Node| n.agent.owned_volumes().len();
+            self.nodes.iter().map(owned).sum::<usize>()
         };
         for _ in 0..6 {
             if owned() == want {
@@ -279,7 +287,11 @@ fn assert_same(a: &(Requests, String), b: &(Requests, String)) {
 /// Settle a cluster of this size and check every count of a round at rest.
 /// Returns the largest count of a node that is not the controller.
 fn check_idle_cost(nodes: usize, volumes: usize) -> u64 {
-    let sim = Sim::new(nodes, volumes);
+    check_idle_cost_with(nodes, volumes, 1)
+}
+
+fn check_idle_cost_with(nodes: usize, volumes: usize, most: usize) -> u64 {
+    let sim = Sim::with_most(nodes, volumes, most);
     sim.settle(volumes);
     let table = sim.idle_round();
     let counts = sim.cluster.counts();
@@ -293,7 +305,7 @@ fn check_idle_cost(nodes: usize, volumes: usize) -> u64 {
     let mut largest = 0;
     for (node, t) in &per_node {
         let sim_node = sim.nodes.iter().find(|n| n.name == *node).unwrap();
-        let owns = sim_node.agent.owned_volume().is_some();
+        let owns = !sim_node.agent.owned_volumes().is_empty();
         let expected = if *node == controller {
             // The first node placed the first volume on itself.
             assert!(owns, "{what}: the controller owns no volume");
@@ -316,9 +328,9 @@ fn check_idle_cost(nodes: usize, volumes: usize) -> u64 {
     let owned: Vec<VolumeId> = sim
         .nodes
         .iter()
-        .filter_map(|n| n.agent.owned_volume())
+        .flat_map(|n| n.agent.owned_volumes())
         .collect();
-    assert_eq!(owned.len(), nodes.min(volumes));
+    assert_eq!(owned.len(), (nodes * most).min(volumes));
     for i in 0..volumes {
         let vol = test_id(&format!("v{i:02}")).to_string();
         let of_volume = |k: &scale_common::Key| k.volume.as_ref() == Some(&vol);
@@ -381,6 +393,14 @@ fn idle_requests_per_node_and_volume() {
 #[test]
 fn idle_requests_50_nodes_50_volumes() {
     assert_eq!(check_idle_cost(50, 50), 5);
+}
+
+/// A node with 50 volumes costs at rest what a node with one costs.
+#[test]
+fn idle_requests_with_many_volumes_per_node() {
+    assert_eq!(check_idle_cost_with(4, 200, 50), 5);
+    // With room for more.
+    assert_eq!(check_idle_cost_with(4, 30, 50), 5);
 }
 
 /// What a node that is not the controller costs at rest is the same with 3
@@ -609,7 +629,7 @@ fn failover_touches_only_the_lost_volume() {
         stale_after: Duration::from_millis(400),
         margin: Duration::from_millis(200),
     };
-    let sim = Sim::with_policy(3, 2, policy.clone());
+    let sim = Sim::with_policy(3, 2, 1, policy.clone());
     sim.settle(2);
     let owner_of = |vol: &str| {
         let owns = |n: &&Node| n.agent.owned_volume() == Some(test_id(vol));
@@ -678,7 +698,7 @@ fn controller_and_owner_fail_together() {
         stale_after: Duration::from_millis(2000),
         margin: Duration::from_millis(1000),
     };
-    let sim = Sim::with_policy(3, 2, policy.clone());
+    let sim = Sim::with_policy(3, 2, 1, policy.clone());
     sim.settle(2);
     let controller = sim.controller();
     let (gone, alive): (Vec<&Node>, Vec<&Node>) =

@@ -418,7 +418,7 @@ impl Session {
         if self.shared.cluster.is_some() {
             return None;
         }
-        let slot = self.shared.slots.only().filter(|s| !s.serving())?;
+        let slot = self.shared.single().filter(|s| !s.serving())?;
         self.shared.state.keep_out(&slot.uuid());
         self.refused = true;
         Some(OpResult::err(first, NFS4ERR_DELAY))
@@ -566,7 +566,7 @@ impl Session {
                 Err(st) => OpResult::err(OP_PUTFH, st),
             },
             Op::PutRootFh => {
-                let Some(slot) = self.shared.slots.only() else {
+                let Some(slot) = self.shared.single() else {
                     return OpResult::err(OP_PUTROOTFH, NFS4ERR_DELAY);
                 };
                 self.set_fh(slot, Fh::Live(ROOT_INO));
@@ -981,10 +981,11 @@ impl Session {
     }
 
     /// Is this the RENEW by which a client keeps its lease, and is it better
-    /// told to look for its volumes than to register here? Only if this node
-    /// serves none: otherwise the client may have something to reclaim here.
+    /// told to look for its volumes than to register here? Not if it may have
+    /// something to reclaim here. That is only in a volume which this node had
+    /// before, for as long as its grace period lasts.
     fn sends_away(&self, clientid: u64) -> bool {
         let cluster = self.shared.cluster.as_ref().filter(|_| self.alone);
-        cluster.is_some_and(|cl| self.shared.slots.is_empty() && cl.sends_away(clientid))
+        cluster.is_some_and(|cl| !self.shared.state.any_own_grace() && cl.sends_away(clientid))
     }
 }

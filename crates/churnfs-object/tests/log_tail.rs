@@ -153,7 +153,7 @@ fn a_move_needs_a_controller() {
     assert!(ctl.append(&control(1, "n1")).unwrap());
     let c = ctl.reassign(test_id("vol-a"), "n1").unwrap();
     assert_eq!(
-        (c.generation, c.volume_of("n1")),
+        (c.generation, c.volumes_of("n1").next()),
         (2, Some(test_id("vol-a")))
     );
     assert_eq!(ctl.head().unwrap(), Some(c));

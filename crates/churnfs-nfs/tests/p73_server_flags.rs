@@ -111,6 +111,7 @@ fn cluster_accepts_its_flags() {
         "--file-max-writers", "10",
         "--max-connections", "2",
         "--segment-cache-mib", "64",
+        "--max-volumes", "1000",
         URI,
         "127.0.0.1:0",
     ];
@@ -121,6 +122,23 @@ fn cluster_accepts_its_flags() {
     let limits = "limits: client-ops/s 500, client-MiB/s 100, file-MiB/s 50.5, \
                   writers per file 10, connections 2\n";
     assert!(err.contains(limits), "{err}");
+}
+
+/// Each beat lists all volumes of the node, so there is a limit to the limit.
+#[test]
+fn a_node_serves_one_to_a_thousand_volumes() {
+    for bad in ["0", "1001"] {
+        let (code, err) = server(&["--cluster", "--node-id", "n1", "--max-volumes", bad, URI]);
+        assert_eq!(code, Some(2), "{err}");
+        let want = format!("error: --max-volumes: '{bad}' is not ");
+        assert!(err.contains(&want), "{err}");
+    }
+    for args in [&[URI][..], &["--read-only", URI], &["/nonexistent/cow.img"]] {
+        let (code, err) = server(&[&["--max-volumes", "2"], args].concat());
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        let want = "error: --max-volumes: only with --cluster\n";
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
 }
 
 /// The hostname may not be a name others can find: the id is given.
@@ -421,6 +439,7 @@ fn a_wrong_or_missing_value_is_never_ignored() {
         "--stale-margin-ms",
         "--stale-ms",
         "--txg-interval-ms",
+        "--max-volumes",
     ];
     let addresses = [
         "--admin-addr",

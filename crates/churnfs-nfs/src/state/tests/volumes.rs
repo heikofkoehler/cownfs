@@ -338,6 +338,37 @@ fn what_follows_a_grace_period_runs_once() {
     assert!(!sm.in_grace(&VOL));
 }
 
+/// Only the periods of volumes that were here before count, however they end.
+#[test]
+fn a_period_of_a_volume_that_was_here_is_known() {
+    let sm = StateManager::new();
+    let begin = |vol| sm.begin_grace(vol, LONG, false, None);
+    sm.grace_is_own(&VOL);
+    assert!(!sm.any_own_grace(), "it is in none");
+    begin(&VOL);
+    begin(&OTHER);
+    assert!(!sm.any_own_grace());
+    sm.grace_is_own(&VOL);
+    sm.grace_is_own(&VOL);
+    assert!(sm.end_grace(&OTHER) && sm.any_own_grace());
+    assert!(sm.end_grace(&VOL) && !sm.any_own_grace());
+    for end in [0, 1, 2] {
+        begin(&VOL);
+        sm.grace_is_own(&VOL);
+        assert!(sm.any_own_grace());
+        match end {
+            0 => drop(sm.drop_volume(&VOL)),
+            // Another one in its place, which is not.
+            1 => begin(&VOL),
+            _ => {
+                sm.set_grace_end(&VOL, Instant::now());
+                sm.end_grace_periods();
+            }
+        }
+        assert!(!sm.any_own_grace(), "{end}");
+    }
+}
+
 #[test]
 fn the_end_of_grace_periods_costs_what_ends() {
     let sm = StateManager::new();

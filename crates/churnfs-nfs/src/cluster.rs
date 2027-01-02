@@ -1,33 +1,43 @@
 //! Cluster mode (plan phase 4): a node of a cluster on one bucket.
 //!
 //! Every node serves the namespace root (see [`crate::server::ClusterView`])
-//! and owns at most one volume. A [`ClusterAgent`] runs the node's
-//! rounds, one per interval of its lease:
+//! and owns some of the volumes, at most as many as [`Slots::max`]
+//! says. A [`ClusterAgent`] runs the node's rounds, one per interval of its
+//! lease:
 //!
 //! 1. Look for a newer junction table and publish it.
 //! 2. Look for a newer table of nodes (`cluster/members`).
 //! 3. Run the [`Controller`]'s part: every node does, only the controller
 //!    (or a node replacing a dead one) writes `cluster/ctl/` and the table
 //!    of nodes.
-//! 4. Act on the newest assignment: take over the volume assigned to
-//!    this node (waiting until it is free, as a standby does), or hand
-//!    the owned volume to the node it was moved to. A takeover runs in a
-//!    thread of its own, so the rounds go on while it waits. One that fails
-//!    is tried again after a while, which grows.
+//! 4. Act on the newest assignment: hand the volumes off that were moved to
+//!    other nodes, and take over those assigned to this node (waiting until
+//!    each is free, as a standby does). Takeovers run in threads of their own,
+//!    so the rounds go on while they wait, and the threads end when nothing is
+//!    left to take. Volumes that a client has asked for come first. A takeover
+//!    that fails is tried again after a while, which grows.
 //! 5. Give away what the process before had and nobody has opened, if its session
 //!    goes on here ([`NodeLease::left`]), in another thread: that one never waits
 //!    for a node. Two that wait for a volume of each other would wait for ever.
 //!
-//! A round makes no request for a volume this node does not own. Who
-//! serves such a volume is looked up when a client asks
+//! A round makes no request for a volume at rest, and does not look at each
+//! that is open: one that was fenced is named by the lease
+//! ([`NodeLease::take_lost`]). Who
+//! serves a volume that is not here is looked up when a client asks
 //! ([`Owners`]), and so is the address of the node that serves it.
 //!
-//! A node that hands its volume off or finds it fenced is done
+//! A node that hands a volume off or finds one fenced is done
 //! ([`AgentEvent::Released`], [`AgentEvent::Fenced`]); the server
 //! process exits and comes back as a fresh node, so no state of the
-//! old volume outlives it.
+//! old volume outlives it. Its other volumes end with it, until item 4.14.
+//!
+//! Lock order: `takeovers`, then `owned`, then `retry`. None of them is held
+//! during a request to the store.
+//!
+//! [`Slots::max`]: crate::slot::Slots::max
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{mpsc, Arc, Mutex, RwLockWriteGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -36,7 +46,7 @@ use churnfs_core::engine::Fs;
 use churnfs_object::liveness::{read_session, AcceptLoss, Given};
 use churnfs_object::local_log::{LogDir, LogNotify};
 use churnfs_object::namespace::{
-    Control, ControlLog, Controller, MembersTable, NamespaceLog, NsTable,
+    in_parallel, Control, ControlLog, Controller, MembersTable, NamespaceLog, NsTable,
 };
 use churnfs_object::{
     Bucket, GcPolicy, LivenessPolicy, ManifestLog, NodeLease, ObjectVolume, VolumeId, VolumeKeys,
@@ -89,7 +99,6 @@ pub enum AgentEvent {
 }
 
 struct Owned {
-    volume: VolumeId,
     slot: Arc<VolumeSlot>,
     sink: Arc<ObjectVolume>,
 }
@@ -174,6 +183,57 @@ struct Retry {
     said: String,
 }
 
+/// The volumes of this node that it does not have yet. Each is in one of the two
+/// queues, or running, or in `ClusterAgent::retry` until its pause is over, or in
+/// `ClusterAgent::owned`. Whoever takes it out of one of them puts it into the next
+/// under this lock.
+#[derive(Default)]
+struct Takeovers {
+    /// The decision and the junctions that the queues are from.
+    seen: Option<(u64, Arc<NsTable>)>,
+    /// Make them again all the same.
+    again: bool,
+    /// A client waits for these.
+    urgent: VecDeque<VolumeId>,
+    rest: BTreeSet<VolumeId>,
+    /// Since when.
+    running: HashMap<VolumeId, Instant>,
+    /// For the next round to report.
+    errors: Vec<std::io::Error>,
+    /// The decision that gave this node more than it may have, if that was said.
+    too_many: Option<u64>,
+}
+
+impl Takeovers {
+    fn queued(&self) -> usize {
+        self.urgent.len() + self.rest.len()
+    }
+}
+
+/// The takeover of a volume ends when this is dropped, also by a panic.
+struct Running<'a> {
+    agent: &'a ClusterAgent,
+    vol: VolumeId,
+    result: Option<std::io::Result<()>>,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let panicked = || std::io::Error::other(format!("take over {}: panicked", self.vol));
+        let result = self.result.take().unwrap_or_else(|| Err(panicked()));
+        let mut t = self.agent.takeovers.lock().unwrap();
+        if result.is_ok() && !self.agent.owns(self.vol) {
+            // It was given up because of an earlier decision, and perhaps this node
+            // is to have it again by now.
+            t.again = true;
+        }
+        if let Err(e) = self.agent.acquire_ended(self.vol, result) {
+            t.errors.push(e);
+        }
+        t.running.remove(&self.vol);
+    }
+}
+
 /// Volumes of this session that nobody has open and that are not assigned to this
 /// node. There is a thread only while one of them is due.
 #[derive(Default)]
@@ -197,6 +257,13 @@ struct Give {
 /// The longest time between two tries to take a volume over.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
+/// Takeovers of a node at a time. Most of the time they wait for the store, so
+/// this is how many volumes it opens in a few round trips.
+const TAKEOVERS: usize = 256;
+
+/// Moves of a round at a time.
+const MOVES: usize = 16;
+
 /// One node's agent. See the module docs.
 pub struct ClusterAgent {
     /// For the thread of a takeover.
@@ -212,21 +279,21 @@ pub struct ClusterAgent {
     trimmed: Mutex<(Instant, Option<JoinHandle<()>>)>,
     members: Arc<MembersTable>,
     controller: Mutex<Controller>,
-    /// The volume the newest decision gives this node.
-    wanted: Mutex<Option<VolumeId>>,
-    /// The takeover under way, or ended and not looked at yet.
-    acquiring: Mutex<Option<JoinHandle<std::io::Result<()>>>>,
+    takeovers: Mutex<Takeovers>,
     /// By volume: those that could not be taken over.
     retry: Mutex<HashMap<VolumeId, Retry>>,
     /// The newest decision.
     control: Mutex<Option<Arc<Control>>>,
     giving: Mutex<Giving>,
-    owned: Mutex<Option<Owned>>,
+    owned: Mutex<HashMap<VolumeId, Owned>>,
+    /// To look at in the next round: a move whose outcome is unknown, or a volume
+    /// that may be lost.
+    ask: Mutex<BTreeSet<VolumeId>>,
     done: std::sync::atomic::AtomicBool,
     events: Arc<dyn Fn(AgentEvent) + Send + Sync>,
 }
 
-/// How long the round that starts a takeover waits for it. A volume that is
+/// How long the round that starts takeovers waits for them. A volume that is
 /// free at once is then served, and an error reported, in the same round.
 const ACQUIRE_WAIT: Duration = Duration::from_secs(1);
 
@@ -312,7 +379,7 @@ fn owners(
     )
 }
 
-/// A placeholder filesystem for a node that owns no volume yet:
+/// A placeholder filesystem for a node, which owns no volume at first:
 /// [`Shared::new`] needs an `Fs`. [`ClusterAgent::new`] takes it out again,
 /// so nothing reaches it.
 pub fn placeholder_fs() -> Fs {
@@ -387,12 +454,13 @@ impl ClusterAgent {
             crate::server::ns_uuid_for(&cfg.root),
             owners(&cfg, &members, &events),
         ));
-        let controller = Controller::new(
+        let mut controller = Controller::new(
             Arc::clone(&cfg.bucket),
             &cfg.root,
             (&cfg.node, lease.session()),
             cfg.liveness.clone(),
         );
+        controller.set_max_volumes(shared.slots.max());
         shared.cluster = Some(Arc::clone(&view));
         shared.lease = Some(Arc::downgrade(&lease));
         // The placeholder. From now on the node serves what it acquires.
@@ -410,12 +478,12 @@ impl ClusterAgent {
             trimmed: Mutex::new((Instant::now(), None)),
             members,
             controller: Mutex::new(controller),
-            wanted: Mutex::new(None),
-            acquiring: Mutex::new(None),
+            takeovers: Mutex::default(),
             retry: Mutex::default(),
             control: Mutex::default(),
             giving: Mutex::default(),
-            owned: Mutex::new(None),
+            owned: Mutex::default(),
+            ask: Mutex::default(),
             done: std::sync::atomic::AtomicBool::new(false),
             events,
         });
@@ -424,6 +492,12 @@ impl ClusterAgent {
             let me = weak.upgrade().ok_or("node is shutting down")?;
             me.request_move(vol, to)
         }));
+        let weak = Arc::downgrade(&me);
+        me.view.set_waits(move |vol| {
+            if let Some(me) = weak.upgrade() {
+                me.hurry(vol);
+            }
+        });
         let weak = Arc::downgrade(&me);
         shared.on_stop = Some(Arc::new(move || {
             if let Some(me) = weak.upgrade() {
@@ -441,9 +515,23 @@ impl ClusterAgent {
         &self.lease
     }
 
-    /// The volume this node owns now.
+    /// The volumes this node owns now, sorted.
+    pub fn owned_volumes(&self) -> Vec<VolumeId> {
+        let mut all: Vec<VolumeId> = self.owned.lock().unwrap().keys().copied().collect();
+        all.sort_unstable();
+        all
+    }
+
+    pub fn owns(&self, vol: VolumeId) -> bool {
+        self.owned.lock().unwrap().contains_key(&vol)
+    }
+
+    /// The only volume of this node, for tests with one volume. Panics if there
+    /// are more.
     pub fn owned_volume(&self) -> Option<VolumeId> {
-        self.owned.lock().unwrap().as_ref().map(|o| o.volume)
+        let all = self.owned_volumes();
+        assert!(all.len() <= 1, "more than one volume: {all:?}");
+        all.first().copied()
     }
 
     /// No more rounds, and no new volume: the server stops. The lease goes on
@@ -452,7 +540,7 @@ impl ClusterAgent {
         self.done.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// True once the node released or lost its volume, or stops.
+    /// True once the node released or lost a volume, or stops.
     pub fn is_done(&self) -> bool {
         self.done.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -469,7 +557,9 @@ impl ClusterAgent {
         let Some(j) = found else {
             return Err(format!("no volume {vol} in the namespace"));
         };
-        let c = self.ctl.reassign(j.uuid, to).map_err(|e| e.to_string())?;
+        let max = self.shared.slots.max();
+        let c = self.ctl.reassign_within(j.uuid, to, max);
+        let c = c.map_err(|e| e.to_string())?;
         Ok(format!(
             "{vol} assigned to {to} (control generation {})",
             c.generation
@@ -495,29 +585,17 @@ impl ClusterAgent {
             return Ok(());
         }
         self.shared.state.end_grace_periods();
-        if let Some(o) = self.owned.lock().unwrap().as_ref() {
-            // The last commit of a move, retried in the background after
-            // an unknown outcome, went through.
-            if o.sink.handed_off() {
-                self.released(o.volume, &o.slot, &o.sink);
-                return Ok(());
-            }
-        }
-        // Before `is_fenced`, which it implies.
+        // First, since each volume counts as fenced then.
         if self.lease.is_replaced() {
-            if let Some(o) = self.owned.lock().unwrap().as_ref() {
-                self.close(&o.slot);
-            }
+            let owned = std::mem::take(&mut *self.owned.lock().unwrap());
+            owned.values().for_each(|o| self.close(&o.slot));
             self.done.store(true, std::sync::atomic::Ordering::SeqCst);
             (self.events)(AgentEvent::Replaced);
             return Ok(());
         }
-        if let Some(o) = self.owned.lock().unwrap().as_ref() {
-            if o.sink.is_fenced() {
-                let volume = o.volume;
-                self.finish(&o.slot, AgentEvent::Fenced { volume });
-                return Ok(());
-            }
+        self.ask.lock().unwrap().extend(self.lease.take_lost());
+        if self.has_lost() {
+            return Ok(());
         }
         let note = |m: String| (self.events)(AgentEvent::Note(m));
         // Before the namespace, see `Controller::round`; but a failure here
@@ -558,6 +636,45 @@ impl ClusterAgent {
         self.act(&table, control.as_deref())
     }
 
+    /// Look at the volumes in `ask`. Those that are another node's by now are not
+    /// served any more, and this node is done if there are any.
+    fn has_lost(&self) -> bool {
+        let mut gone = Vec::new();
+        {
+            let mut ask = self.ask.lock().unwrap();
+            let mut owned = self.owned.lock().unwrap();
+            ask.retain(|vol| {
+                let Some(Owned { sink, .. }) = owned.get(vol) else {
+                    return false;
+                };
+                let volume = *vol;
+                let event = if sink.handed_off() {
+                    // Perhaps only now: the last commit of a move is tried again in
+                    // the background after an unknown outcome.
+                    let to = sink.last_manifest().successor.unwrap_or_default();
+                    AgentEvent::Released { volume, to }
+                } else if sink.is_fenced() && self.lease.is_replaced() {
+                    // All are, and the next round says so.
+                    return true;
+                } else if sink.is_fenced() {
+                    AgentEvent::Fenced { volume }
+                } else {
+                    return sink.is_moving();
+                };
+                gone.extend(owned.remove(vol).map(|o| (o.slot, event)));
+                false
+            });
+        }
+        if gone.is_empty() {
+            return false;
+        }
+        // Whoever hears of one sees what is still served.
+        gone.iter().for_each(|(slot, _)| self.close(slot));
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        gone.into_iter().for_each(|(_, event)| (self.events)(event));
+        true
+    }
+
     /// See [`Giving`].
     fn give_away(&self, control: &Control) -> std::io::Result<()> {
         let mut giving = self.giving.lock().unwrap();
@@ -575,9 +692,17 @@ impl ClusterAgent {
                     continue;
                 }
                 let give = before.remove(&vol).filter(|g| g.to == to);
+                // If nobody moves it, the controller did not know that this node has
+                // it. It sees that in the session soon, and gives it back to this
+                // node if there is room. Then it is opened here, and no client has
+                // to go anywhere.
+                let wait = match to.is_some() && !control.moving.contains(&vol) {
+                    true => self.cfg.liveness.interval * 3,
+                    false => Duration::ZERO,
+                };
                 let give = give.unwrap_or(Give {
                     to,
-                    at: Some(now),
+                    at: Some(now + wait),
                     wait: self.cfg.liveness.interval,
                     said: String::new(),
                 });
@@ -661,82 +786,155 @@ impl ClusterAgent {
         }
     }
 
-    fn act(&self, table: &NsTable, control: Option<&Control>) -> std::io::Result<()> {
-        let assigned = control.and_then(|c| c.volume_of(&self.cfg.node));
-        // A takeover of another volume gives up when it sees this.
-        *self.wanted.lock().unwrap() = assigned;
-        let is_ours = |vol: &VolumeId| {
-            let node = control.and_then(|c| c.assignments.get(vol));
-            node == Some(&self.cfg.node)
+    fn act(&self, table: &Arc<NsTable>, control: Option<&Control>) -> std::io::Result<()> {
+        // To the nodes they are assigned to now. But only if an operator wants
+        // that. Otherwise the controller did not know yet that this node has the
+        // volume, and will correct it.
+        let moves: Vec<(VolumeId, &str)> = {
+            let owned = self.owned.lock().unwrap();
+            let moving = control.iter().flat_map(|c| &c.moving);
+            let to = |vol| control.and_then(|c| c.assignments.get(vol));
+            moving
+                .filter(|vol| owned.contains_key(vol))
+                .filter_map(|vol| Some((*vol, to(vol)?.as_str())))
+                .filter(|(_, to)| *to != self.cfg.node)
+                .collect()
         };
-        self.retry.lock().unwrap().retain(|vol, _| is_ours(vol));
-        let ended = self.collect_acquired();
-        // Asked after that: a takeover that has ended is in here.
-        let owned = self.owned_volume();
-        match (owned, assigned) {
-            (Some(have), want) if want != Some(have) => {
-                // Moved away: hand off to the node it is assigned to now. But
-                // only if an operator wants that. Otherwise the controller did
-                // not know yet that this node has the volume, and will
-                // correct it.
-                let control = control.filter(|c| c.moving.contains(&have));
-                let to = control.and_then(|c| c.assignments.get(&have).cloned());
-                if let Some(to) = to {
-                    self.hand_off(have, &to);
-                }
-                Ok(())
+        if !moves.is_empty() {
+            in_parallel(&moves, MOVES, |(vol, to)| self.hand_off(*vol, to));
+            self.ask.lock().unwrap().extend(moves.iter().map(|m| m.0));
+            if self.has_lost() {
+                return Ok(());
             }
-            (None, Some(want)) => {
-                if !ended? {
-                    return Ok(());
+        }
+        self.queue_takeovers(table, control);
+        self.start_takeovers()
+    }
+
+    /// Put into the queues what this node is to take over: after a new decision or
+    /// new junctions all of it, otherwise only what could not be taken and whose
+    /// pause is over.
+    fn queue_takeovers(&self, table: &Arc<NsTable>, control: Option<&Control>) {
+        let max = self.shared.slots.max();
+        let generation = control.map_or(0, |c| c.generation);
+        let mut too_many = None;
+        {
+            let mut guard = self.takeovers.lock().unwrap();
+            let t = &mut *guard;
+            let owned = self.owned.lock().unwrap();
+            let mut retry = self.retry.lock().unwrap();
+            let now = Instant::now();
+            let seen = |(g, old): &(u64, _)| *g == generation && Arc::ptr_eq(old, table);
+            if std::mem::take(&mut t.again) || !t.seen.as_ref().is_some_and(seen) {
+                t.seen = Some((generation, Arc::clone(table)));
+                let ours = control.iter().flat_map(|c| c.volumes_of(&self.cfg.node));
+                let mut ours: BTreeSet<VolumeId> =
+                    ours.filter(|vol| table.by_uuid(*vol).is_some()).collect();
+                retry.retain(|vol, _| ours.contains(vol));
+                if ours.len() > max && t.too_many != Some(generation) {
+                    t.too_many = Some(generation);
+                    too_many = Some(ours.len());
                 }
-                let Some(j) = table.by_uuid(want) else {
-                    return Ok(());
-                };
-                let retry = self.retry.lock().unwrap();
-                if retry.get(&want).is_some_and(|r| Instant::now() < r.at) {
-                    return Ok(());
-                }
-                drop(retry);
-                self.start_acquire(want, j.name.clone())
+                let pauses = |vol: &VolumeId| retry.get(vol).is_some_and(|r| r.at > now);
+                ours.retain(|vol| {
+                    !owned.contains_key(vol) && !t.running.contains_key(vol) && !pauses(vol)
+                });
+                t.urgent.retain(|vol| ours.remove(vol));
+                t.rest = ours;
             }
-            _ => ended.map(drop),
+            for (vol, _) in retry.iter().filter(|(_, r)| r.at <= now) {
+                if !t.running.contains_key(vol) && !t.urgent.contains(vol) {
+                    t.rest.insert(*vol);
+                }
+            }
+        }
+        if let Some(n) = too_many {
+            (self.events)(AgentEvent::Note(format!(
+                "{n} volumes are assigned to this node, which serves at most {max}: the others \
+                 wait"
+            )));
         }
     }
 
-    /// `Ok(false)`: a takeover is under way. Otherwise there is none now, and
-    /// an error is that of the one that ended.
-    fn collect_acquired(&self) -> std::io::Result<bool> {
-        let mut acquiring = self.acquiring.lock().unwrap();
-        if acquiring.as_ref().is_some_and(|t| !t.is_finished()) {
-            return Ok(false);
-        }
-        match acquiring.take().map(JoinHandle::join) {
-            None => Ok(true),
-            Some(Ok(result)) => result.map(|()| true),
-            Some(Err(_)) => Err(std::io::Error::other("the takeover panicked")),
-        }
+    /// How many volumes this node has or is about to have.
+    fn taken(&self, t: &Takeovers) -> usize {
+        let owned = self.owned.lock().unwrap();
+        // For a moment one is in both.
+        let more = t.running.keys().filter(|vol| !owned.contains_key(vol));
+        owned.len() + more.count()
     }
 
-    /// Take `vol` over in a thread: its owner may have to be waited for, and
-    /// meanwhile the rounds go on, above all if this node is the controller.
-    fn start_acquire(&self, vol: VolumeId, name: String) -> std::io::Result<()> {
-        let Some(me) = self.me.upgrade() else {
-            return Ok(());
+    /// Take over what is in the queues, in threads: the owner of a volume may have
+    /// to be waited for, and meanwhile the rounds go on, above all if this node is
+    /// the controller. Returns an error of a takeover that has ended.
+    fn start_takeovers(&self) -> std::io::Result<()> {
+        let n = {
+            let t = self.takeovers.lock().unwrap();
+            let room = self.shared.slots.max().saturating_sub(self.taken(&t));
+            let threads = TAKEOVERS.saturating_sub(t.running.len());
+            room.min(threads).min(t.queued())
         };
-        let (ended, wait) = mpsc::channel::<()>();
-        let thread = std::thread::Builder::new()
-            .name("acquire".into())
-            .spawn(move || {
+        let (ended, all_ended) = mpsc::channel::<()>();
+        for _ in 0..n {
+            let Some(me) = self.me.upgrade() else {
+                return Ok(());
+            };
+            let ended = ended.clone();
+            let thread = std::thread::Builder::new().name("acquire".into());
+            let started = thread.spawn(move || {
                 // Dropped at the end, also by a panic.
                 let _ended = ended;
-                let result = me.acquire(vol, &name);
-                me.acquire_ended(vol, result)
-            })?;
-        *self.acquiring.lock().unwrap() = Some(thread);
-        match wait.recv_timeout(ACQUIRE_WAIT) {
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
-            _ => self.finish_acquire(),
+                let me = me;
+                while let Some((vol, name)) = me.next_takeover() {
+                    let mut running = Running {
+                        agent: &me,
+                        vol,
+                        result: None,
+                    };
+                    running.result = Some(me.acquire(vol, &name));
+                }
+            });
+            if let Err(e) = started {
+                self.takeovers.lock().unwrap().errors.push(e);
+                break;
+            }
+        }
+        drop(ended);
+        if n > 0 {
+            let _ = all_ended.recv_timeout(ACQUIRE_WAIT);
+        }
+        let errors = std::mem::take(&mut self.takeovers.lock().unwrap().errors);
+        let mut errors = errors.into_iter();
+        let first = errors.next();
+        errors.for_each(|e| (self.events)(AgentEvent::Note(e.to_string())));
+        first.map_or(Ok(()), Err)
+    }
+
+    /// The next volume to take over, with the name of its junction. It counts as
+    /// running from now on.
+    fn next_takeover(&self) -> Option<(VolumeId, String)> {
+        let mut guard = self.takeovers.lock().unwrap();
+        let t = &mut *guard;
+        loop {
+            let full = t.running.len() >= TAKEOVERS || self.taken(t) >= self.shared.slots.max();
+            if full || self.is_done() {
+                return None;
+            }
+            let vol = t.urgent.pop_front().or_else(|| t.rest.pop_first())?;
+            let junction = t.seen.as_ref().and_then(|(_, table)| table.by_uuid(vol));
+            if let Some(j) = junction {
+                t.running.insert(vol, Instant::now());
+                return Some((vol, j.name.clone()));
+            }
+        }
+    }
+
+    /// A client waits for `vol`: if it is in the queue, it comes before those that
+    /// nobody has asked for.
+    fn hurry(&self, vol: VolumeId) {
+        let mut t = self.takeovers.lock().unwrap();
+        if t.rest.remove(&vol) {
+            t.urgent.push_back(vol);
         }
     }
 
@@ -767,31 +965,44 @@ impl ClusterAgent {
         }
     }
 
-    /// The takeover has ended: its result.
-    fn finish_acquire(&self) -> std::io::Result<()> {
-        // `_ended` goes a moment before the thread does.
-        while !self.collect_acquired()? {
-            std::thread::yield_now();
-        }
-        Ok(())
-    }
-
     /// Should a takeover of `vol` that still waits be given up?
     fn is_unwanted(&self, vol: VolumeId) -> bool {
-        *self.wanted.lock().unwrap() != Some(vol) || self.is_done() || self.lease.is_stopped()
+        let control = self.control.lock().unwrap();
+        let node = control.as_ref().and_then(|c| c.assignments.get(&vol));
+        node != Some(&self.cfg.node) || self.is_done() || self.lease.is_stopped()
+    }
+
+    /// Does the takeover of `vol` wait for so long that others should have its
+    /// place? Its owner is alive then, or cannot be reached.
+    fn gives_way(&self, vol: VolumeId) -> bool {
+        let t = self.takeovers.lock().unwrap();
+        let limit = self.cfg.liveness.takeover_wait() * 2;
+        t.running.len() >= TAKEOVERS
+            && t.queued() > 0
+            && t.running.get(&vol).is_some_and(|t| t.elapsed() > limit)
     }
 
     fn acquire(&self, vol: VolumeId, name: &str) -> std::io::Result<()> {
+        let late = Cell::new(false);
         let got = churnfs_object::acquire_volume_unless(
             &self.cfg.bucket,
             &self.cfg.root,
             vol,
             &self.lease,
             |m| (self.events)(AgentEvent::Note(m.to_string())),
-            || self.is_unwanted(vol),
+            || {
+                let unwanted = self.is_unwanted(vol);
+                late.set(!unwanted && self.gives_way(vol));
+                unwanted || late.get()
+            },
         )
         .map_err(|e| std::io::Error::other(format!("take over {vol} at /{name}: {e}")))?;
         let Some((fs, sink, why)) = got else {
+            if late.get() {
+                return Err(std::io::Error::other(format!(
+                    "take over {vol} at /{name}: its owner is alive; others come first"
+                )));
+            }
             (self.events)(AgentEvent::Note(format!(
                 "volume {vol}: no longer waiting for it"
             )));
@@ -828,6 +1039,9 @@ impl ClusterAgent {
         let needs_grace = loss || handed_over.is_none_or(|(_, grace_due)| grace_due);
         if needs_grace {
             self.shared.begin_grace_of(&sink, self.cfg.grace, loss);
+            if sink.was_here() {
+                self.shared.state.grace_is_own(&vol.0);
+            }
         }
         if let Some((n, _)) = handed_over {
             let grace = match needs_grace && !self.cfg.grace.is_zero() {
@@ -851,20 +1065,26 @@ impl ClusterAgent {
                 return Ok(());
             }
             return Err(std::io::Error::other(format!(
-                "volume {vol} not served: this node still serves another one"
+                "volume {vol} not served: this node has no room"
             )));
         }
-        *self.owned.lock().unwrap() = Some(Owned {
-            volume: vol,
-            slot,
-            sink,
-        });
+        let owned = Owned { slot, sink };
+        self.now_owned(vol, owned);
         (self.events)(AgentEvent::Acquired {
             volume: vol,
             name: name.to_string(),
             why: why.reason().to_string(),
         });
         Ok(())
+    }
+
+    fn now_owned(&self, vol: VolumeId, owned: Owned) {
+        let sink = Arc::clone(&owned.sink);
+        self.owned.lock().unwrap().insert(vol, owned);
+        if sink.is_fenced() {
+            // The lease may have said so before it was in there.
+            self.ask.lock().unwrap().insert(vol);
+        }
     }
 
     /// Import the state a planned move stored under generation `gen`: how many
@@ -886,8 +1106,10 @@ impl ClusterAgent {
         self.shared.layouts.lock().unwrap().drop_volume(&volume);
     }
 
+    /// Hand a volume off. What came of it, the volume says: it is handed off, or is
+    /// still moving, which the sync thread goes on with, or stays.
     fn hand_off(&self, vol: VolumeId, to: &str) {
-        let (slot, sink) = match self.owned.lock().unwrap().as_ref() {
+        let (slot, sink) = match self.owned.lock().unwrap().get(&vol) {
             Some(o) => (Arc::clone(&o.slot), Arc::clone(&o.sink)),
             None => return,
         };
@@ -904,8 +1126,6 @@ impl ClusterAgent {
         if sink.handed_off() {
             // It was the last commit of an earlier try, whose outcome was
             // unknown. Nothing can follow it, so `committed` may be an error.
-            drop(fs);
-            self.released(vol, &slot, &sink);
             return;
         }
         if let Err(e) = committed {
@@ -962,19 +1182,7 @@ impl ClusterAgent {
             (self.events)(AgentEvent::Note(format!(
                 "hand off {vol} to {to}: commit failed: {e:?}{outcome}"
             )));
-            return;
         }
-        drop(fs);
-        self.released(vol, &slot, &sink);
-    }
-
-    /// The manifest naming the successor is committed: done.
-    fn released(&self, vol: VolumeId, slot: &VolumeSlot, sink: &ObjectVolume) {
-        let ev = AgentEvent::Released {
-            volume: vol,
-            to: sink.last_manifest().successor.unwrap_or_default(),
-        };
-        self.finish(slot, ev);
     }
 
     /// Stop serving `slot` for good. The gate first: a request that still
@@ -984,14 +1192,10 @@ impl ClusterAgent {
         self.shared.slots.remove(&slot.uuid());
         self.forget_state(slot.uuid());
     }
-
-    fn finish(&self, slot: &VolumeSlot, ev: AgentEvent) {
-        self.close(slot);
-        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
-        (self.events)(ev);
-    }
 }
 
+#[cfg(test)]
+mod many;
 #[cfg(test)]
 mod moves;
 
@@ -1067,8 +1271,8 @@ mod tests {
         assert!(error(&blob([8; 16])).contains("malformed"));
     }
 
-    /// The table has room for one volume. Another one that finds it full is
-    /// not served, and nobody panics.
+    /// What an operator, or a tool of another program, did to the slots: a volume
+    /// that finds them full is not served, and nobody panics.
     #[test]
     fn a_second_volume_is_not_served() {
         let bucket: Arc<dyn Bucket> = Arc::new(churnfs_object::MemObjectStore::new());
@@ -1101,15 +1305,15 @@ mod tests {
         assert!(agent.owned_volume().is_none() && shared.slots.get(&uuid).is_none());
         // Once there is room, the next round serves it.
         shared.slots.remove(&first.uuid());
-        agent.retry.lock().unwrap().clear();
+        let now = Instant::now();
+        (agent.retry.lock().unwrap().values_mut()).for_each(|r| r.at = now);
         agent.round().unwrap();
         assert_eq!(agent.owned_volume(), Some(VolumeId(uuid)));
         let slot = shared.slot();
         assert!(slot.uuid() == uuid && slot.serving());
-        // `finish` shuts the gate itself, for whoever still holds the slot,
+        // `close` shuts the gate itself, for whoever still holds the slot,
         // even while the object volume would let requests through.
-        let volume = VolumeId(uuid);
-        agent.finish(&slot, AgentEvent::Fenced { volume });
+        agent.close(&slot);
         assert!(slot.volume().is_some_and(|v| v.serving()) && !slot.serving());
         assert!(shared.slots.all().is_empty());
         let _ = agent.lease().stop();
@@ -1208,22 +1412,34 @@ mod tests {
         let at = agent.retry.lock().unwrap()[&test_id("va")].at;
         agent.round().unwrap();
         assert_eq!(agent.retry.lock().unwrap()[&test_id("va")].at, at);
-        // With several volumes (4.13) each has a pause of its own.
-        let other = Retry {
-            at,
-            wait: MAX_RETRY_WAIT,
-            said: String::new(),
-        };
-        agent.retry.lock().unwrap().insert(test_id("vb"), other);
+        // Another volume of this node has a pause of its own. Nobody can open this
+        // one either.
+        shared.set_max_volumes(2);
+        ns.update(|js| {
+            js.push(churnfs_object::namespace::Junction {
+                name: "b".into(),
+                uuid: test_id("vb"),
+                number: 0,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let table = agent.ns.table().unwrap();
         let mut both = agent.ctl.head().unwrap().unwrap();
+        both.generation += 1;
         both.assignments.insert(test_id("vb"), "n1".into());
-        agent.act(&agent.ns.table().unwrap(), Some(&both)).unwrap();
-        assert_eq!(agent.retry.lock().unwrap().len(), 2);
-        // It is given to another node and back: that is a new start.
-        agent.ctl.reassign(test_id("va"), "n2").unwrap();
-        let head = agent.ctl.head().unwrap();
-        agent.act(&NsTable::default(), head.as_ref()).unwrap();
-        assert!(agent.retry.lock().unwrap().is_empty());
+        *agent.control.lock().unwrap() = Some(Arc::new(both.clone()));
+        let e = agent.act(&table, Some(&both)).unwrap_err().to_string();
+        assert!(e.contains(&format!("take over {}", test_id("vb"))), "{e}");
+        let pause = |v| agent.retry.lock().unwrap().get(&test_id(v)).map(|r| r.wait);
+        assert_eq!(pause("va"), Some(MAX_RETRY_WAIT));
+        assert_eq!(pause("vb"), Some(LivenessPolicy::default().interval));
+        agent.act(&table, Some(&both)).unwrap();
+        // One is given to another node and back: that is a new start.
+        both.generation += 1;
+        both.assignments.insert(test_id("va"), "n2".into());
+        agent.act(&table, Some(&both)).unwrap();
+        assert!(pause("va").is_none() && pause("vb").is_some());
         let _ = agent.lease().stop();
     }
 

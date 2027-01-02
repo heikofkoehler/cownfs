@@ -25,9 +25,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::nfs4::{NFS4ERR_NOENT, NFS4ERR_RECLAIM_BAD, NFS4ERR_STALE_STATEID, WRITE_LT};
+use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
-    acquire_volume, open_volume, Bucket, LivenessPolicy, NodeLease, S3Bucket, VolumeId, VolumeKeys,
-    VolumeUri,
+    acquire_volume, open_volume, Bucket, ClusterKeys, LivenessPolicy, NodeLease, S3Bucket,
+    VolumeId, VolumeKeys, VolumeUri,
 };
 use common::{create_file, establish_client, NfsClient, Ops, Reply};
 
@@ -1443,6 +1444,79 @@ fn planned_move_to_a_standby() {
     let mut cb = NfsClient::connect(&b.addr);
     let ino = lookup_ino(&mut cb, &uuid, b"moved");
     assert_eq!(cb.read_all(&uuid, ino, data.len() as u64), data);
+}
+
+/// A node with two volumes hands one over and ends. The other one has a write that
+/// nobody has asked to be stored: it is committed first, and the session says that
+/// the node has stopped, so that the next owner takes it at once.
+#[test]
+fn a_planned_move_commits_the_other_volumes() {
+    let nanos = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap()).as_nanos();
+    let root = format!("p70n-{}-{nanos}", std::process::id());
+    let uri = format!("s3://{}/{root}", bucket());
+    if !store_available(&format!("{uri}/a")) || !store_available(&format!("{uri}/b")) {
+        return;
+    }
+    let store = store();
+    let ids = ["a", "b"].map(|name| {
+        let id = VolumeUri::parse(&format!("{uri}/{name}")).unwrap().volume;
+        churnfs_object::names::resolve(store.as_ref(), &root, &id).unwrap()
+    });
+    let ns = NamespaceLog::new(Arc::clone(&store), &root).unwrap();
+    for (name, id) in ["a", "b"].iter().zip(ids) {
+        ns.add(&store, &root, name, id).unwrap();
+    }
+    let admin = format!("127.0.0.1:{}", free_port());
+    let flags = [
+        "--cluster",
+        "--max-volumes",
+        "2",
+        "--txg-interval-ms",
+        "3600000",
+        "--heartbeat-ms",
+        "200",
+        // Whoever waits for a silent owner does not get far here.
+        "--stale-ms",
+        "600000",
+    ];
+    // Names that every machine resolves.
+    let (from, to) = ("localhost", "127.0.0.1");
+    let args = [&flags[..], &["--admin-addr", &admin]].concat();
+    let mut a = Server::start_with(&uri, from, &args);
+    until("both volumes are served", || {
+        let status = admin_request(&admin, "GET", "/status");
+        status.contains("churnfs_volumes 2\n")
+    });
+    let uuid = ids[1].0;
+    let mut c = NfsClient::connect(&a.addr);
+    let client = establish_client(&mut c, b"w");
+    let ino = create_file(&mut c, &uuid, client, ROOT_INO, b"f", 0o644);
+    c.check_ok(b"write", at(&uuid, ino, |ops| ops.write(0, 0, b"late")));
+    drop(c);
+
+    let b = Server::start_with(&uri, to, &flags);
+    until("the move is accepted", || {
+        let path = format!("/move?volume=a&to={to}");
+        admin_post(&admin, &path).starts_with("HTTP/1.1 200")
+    });
+    assert_eq!(a.wait_exit(120), Some(0));
+    let dir = ClusterKeys::new(&root).unwrap().sessions_dir();
+    let mut texts = Vec::new();
+    for key in store.list_after(&dir, None).unwrap() {
+        let text = store.get(&key).unwrap().unwrap();
+        texts.push(String::from_utf8(text).unwrap());
+    }
+    let of_a = texts.iter().find(|t| t.contains(&format!(" {from} ")));
+    let of_a = of_a.unwrap_or_else(|| panic!("{texts:?}"));
+    assert!(of_a.contains(" stopped "), "{of_a}");
+    assert!(!of_a.contains("unclean"), "{of_a}");
+
+    let mut c = NfsClient::connect(&b.addr);
+    until("the other node has both", || {
+        let served = |id: &VolumeId| c.call(b"root", at(&id.0, ROOT_INO, |o| o.getfh())).0 == 0;
+        ids.iter().all(served)
+    });
+    assert_eq!(c.read_all(&uuid, ino, 4), b"late");
 }
 
 /// Snapshots through the tool and the admin port. The owner is killed right

@@ -307,9 +307,14 @@ impl Session {
     /// else would stop the clients. Asked before the first operation, because
     /// an OPEN that is refused later still counts for its owner's sequence
     /// number. (A WRITE asks for itself.)
+    ///
+    /// A root filehandle of a cluster leads into any volume. Which one is known at
+    /// the LOOKUP of its junction, and there it is asked (`ns_root_op`): that is
+    /// before any operation that changes something in it.
     pub(super) fn hold_back(&mut self, compound: &Compound) -> Option<OpResult> {
         let changes = |op: &Op| changes_names(op) || matches!(op, Op::LayoutCommit { .. });
-        if !compound.ops.iter().any(changes) {
+        self.changes_names = compound.ops.iter().any(changes);
+        if !self.changes_names {
             return None;
         }
         let slots = &self.shared.slots;
@@ -324,16 +329,9 @@ impl Session {
                 Op::PutFh(AnyFileHandle::Live(h)) => {
                     see(slots.get(&h.fs_uuid).and_then(|s| over_limit(&s)));
                 }
-                // From a root filehandle it can get into any volume, in a
-                // cluster also into one that is not open yet. The error of one
-                // of them is not for the others; a change of that one gets it
-                // from the commit it waits for.
-                Op::PutRootFh | Op::PutFh(AnyFileHandle::Ns(_)) => match &slots.all()[..] {
-                    [only] if self.shared.cluster.is_none() => see(over_limit(only)),
-                    all => (all.iter().map(|s| over_limit(s)))
-                        .filter(|status| *status != Some(NFS4ERR_IO))
-                        .for_each(&mut see),
-                },
+                Op::PutRootFh | Op::PutFh(AnyFileHandle::Ns(_)) => {
+                    see(self.shared.single().and_then(|s| over_limit(&s)));
+                }
                 _ => {}
             }
         }

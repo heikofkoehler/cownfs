@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
+use churnfs_nfs::cluster::ClusterConfig;
 use churnfs_nfs::nfs4::{
     self, NFS4ERR_DELAY, NFS4ERR_LEASE_MOVED, NFS4ERR_MOVED, NFS4ERR_NOENT, NFS4ERR_STALE_CLIENTID,
     NFS4_OK,
@@ -25,7 +26,7 @@ use churnfs_object::{
     create_volume, Bucket, BucketOp, ClusterKeys, Fault, FaultBucket, MemObjectStore,
 };
 use common::{establish_client, NfsClient, Ops, Reply};
-use nodes::{locations, rounds, Node, ROOT};
+use nodes::{config, locations, rounds, Node, ROOT};
 
 /// A bucket with one volume, `va` at the junction `a`, and its uuid.
 fn one_volume() -> (Arc<dyn Bucket>, [u8; 16]) {
@@ -320,15 +321,47 @@ fn an_idle_client_is_told_to_look_for_its_volumes() {
     let known = establish_client(&mut c, b"c");
     assert_eq!(renew(&mut c, known), NFS4_OK);
 
-    // A node that serves a volume may have something of the client.
+    // That n1 serves a volume which came from another node changes nothing: what
+    // clients have there came along.
     n2.agent.request_move("a", "n1").unwrap();
     rounds(&[&n1, &n2], "va back", || owns(&n1));
     let other_start = id ^ (1 << 40);
+    assert_eq!(renew(&mut c, other_start), NFS4ERR_LEASE_MOVED);
     assert_eq!(renew(&mut c, other_start), NFS4ERR_STALE_CLIENTID);
     assert_eq!(renew(&mut c, id), NFS4_OK, "moved along");
     drop(c);
     n1.stop();
     n2.stop();
+}
+
+/// A node starts again and has its volume again. Its clients have something to
+/// reclaim there until the grace period is over, so they are to register at once.
+#[test]
+fn a_client_registers_where_it_can_reclaim() {
+    let (bucket, va) = one_volume();
+    let n1 = Node::start(&bucket, "n1");
+    rounds(&[&n1], "va placed", || owns(&n1));
+    let mut c = NfsClient::connect(&n1.addr);
+    let id = establish_client(&mut c, b"c");
+    drop(c);
+    n1.stop();
+    let cfg = ClusterConfig {
+        grace: Duration::from_secs(3600),
+        ..config(&bucket, "n1")
+    };
+    let n1 = Node::start_as(cfg, |_| {});
+    rounds(&[&n1], "va taken again", || owns(&n1));
+    assert!(n1.shared.state.in_grace(&va));
+    let renew = |c: &mut NfsClient| status(c, |o| o.renew(id));
+    let mut c = NfsClient::connect(&n1.addr);
+    for _ in 0..3 {
+        assert_eq!(renew(&mut c), NFS4ERR_STALE_CLIENTID);
+    }
+    n1.shared.exit_grace_period();
+    assert_eq!(renew(&mut c), NFS4ERR_LEASE_MOVED);
+    assert_eq!(renew(&mut c), NFS4ERR_STALE_CLIENTID);
+    drop(c);
+    n1.stop();
 }
 
 /// All nodes start at once. The first one is the controller. It does not see

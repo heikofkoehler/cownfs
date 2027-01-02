@@ -38,6 +38,8 @@ struct Period {
     refuse_locks: bool,
     /// Since when the volume is being moved.
     frozen: Option<Instant>,
+    /// See [`StateManager::grace_is_own`].
+    own: bool,
     ended: Option<Ended>,
 }
 
@@ -46,12 +48,15 @@ struct Table {
     by_volume: HashMap<Volume, Period>,
     /// Without those that are frozen.
     by_end: BTreeSet<(Instant, Volume)>,
+    /// How many of them are [`Period::own`].
+    own: usize,
 }
 
 impl Table {
     fn take(&mut self, volume: &Volume) -> Option<Period> {
         let period = self.by_volume.remove(volume)?;
         self.by_end.remove(&(period.until, *volume));
+        self.own -= usize::from(period.own);
         Some(period)
     }
 }
@@ -60,6 +65,8 @@ impl Table {
 pub(super) struct Graces {
     /// How many entries there are. Mostly none, and then nobody locks the table.
     count: AtomicUsize,
+    /// [`Table::own`].
+    own: AtomicUsize,
     table: RwLock<Table>,
     /// For a test: the periods that [`StateManager::end_grace_periods`] looked at.
     #[cfg(test)]
@@ -80,6 +87,7 @@ impl Graces {
             table.by_volume = HashMap::new();
         }
         self.count.store(table.by_volume.len(), Ordering::SeqCst);
+        self.own.store(table.own, Ordering::SeqCst);
         done
     }
 
@@ -129,10 +137,29 @@ impl StateManager {
                 length,
                 refuse_locks,
                 frozen: None,
+                own: false,
                 ended,
             };
             table.by_volume.insert(*volume, period);
         });
+    }
+
+    /// This server had the volume before too. So a client that it does not know any
+    /// more may have something to reclaim here, until the period ends.
+    pub fn grace_is_own(&self, volume: &Volume) {
+        self.graces.change(|table| {
+            let Some(period) = table.by_volume.get_mut(volume) else {
+                return;
+            };
+            if !std::mem::replace(&mut period.own, true) {
+                table.own += 1;
+            }
+        });
+    }
+
+    /// Is there a period that [`Self::grace_is_own`] was said of?
+    pub fn any_own_grace(&self) -> bool {
+        self.graces.own.load(Ordering::SeqCst) > 0
     }
 
     pub fn in_grace(&self, volume: &Volume) -> bool {

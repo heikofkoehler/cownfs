@@ -616,6 +616,10 @@ pub(crate) struct Confirmed {
     /// The session is over. Never taken back.
     over: AtomicBool,
     stale_after: Duration,
+    /// Volumes that were fenced, until somebody asks. No other lock is taken
+    /// while this one is held. Only for the news: that they are not served any
+    /// more, each volume says itself.
+    lost: Mutex<Vec<VolumeId>>,
 }
 
 impl Confirmed {
@@ -624,7 +628,13 @@ impl Confirmed {
             at: Mutex::new(None),
             over: AtomicBool::new(false),
             stale_after,
+            lost: Mutex::default(),
         })
+    }
+
+    /// `vol` was fenced.
+    pub(crate) fn lost(&self, vol: VolumeId) {
+        self.lost.lock().unwrap().push(vol);
     }
 
     /// A beat that began at `t0` was stored.
@@ -1591,6 +1601,12 @@ impl NodeLease {
         self.repeat.is_some() && self.log.why_not().is_some()
     }
 
+    /// The volumes of this lease that were fenced since this was last asked. So
+    /// nobody has to look at each open volume. One can come twice.
+    pub fn take_lost(&self) -> Vec<VolumeId> {
+        std::mem::take(&mut *self.confirmed.lost.lock().unwrap())
+    }
+
     /// The log of this node, which its volumes ask whether they may use it.
     pub fn log(&self) -> &Arc<NodeLog> {
         &self.log
@@ -2430,6 +2446,10 @@ impl<'a> Waiter<'a> {
                             lease.add_volume(&sink);
                             drop(lock);
                             if !sink.is_fenced() {
+                                let owner = self.seen.as_ref().and_then(|s| s.owner.as_ref());
+                                if owner.is_some_and(|(node, _)| node == lease.node()) {
+                                    sink.set_was_here();
+                                }
                                 return Ok(Some((fs, sink, why)));
                             }
                             // Our session has ended meanwhile.

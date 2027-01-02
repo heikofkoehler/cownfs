@@ -1,5 +1,5 @@
-//! How a session keeps the volume of its filehandles. The table takes one
-//! volume for now; these tests put in two by hand.
+//! How a session keeps the volume of its filehandles. A server that is no node of
+//! a cluster has one volume; these tests put in two by hand.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -166,14 +166,13 @@ fn a_full_volume_holds_back_its_changes() {
     let in_y = || put(y.uuid(), ROOT_INO);
     let change = || Op::Remove(b"f".to_vec());
     let (delay, io) = (Some(NFS4ERR_DELAY), Some(NFS4ERR_IO));
-    for from in [in_x(), in_y(), Op::PutRootFh] {
+    for from in [in_x(), in_y()] {
         assert_eq!(held(from, change()), delay);
     }
     x.set_failing(true);
     assert_eq!(held(in_x(), change()), io);
     assert_eq!(held(in_x(), getattr()), None);
     assert_eq!(held(in_y(), change()), delay);
-    assert_eq!(held(Op::PutRootFh, change()), delay);
     assert_eq!(held(in_x(), in_y()), None);
 
     // Only x is full.
@@ -182,11 +181,10 @@ fn a_full_volume_holds_back_its_changes() {
     drop(fs);
     assert_eq!(held(in_x(), change()), io);
     assert_eq!(held(in_y(), change()), None);
-    assert_eq!(held(Op::PutRootFh, change()), None);
     shared.slots.remove(&y.uuid());
     assert_eq!(held(Op::PutRootFh, change()), io);
 
-    // In a cluster the root also leads to volumes that are not open yet.
+    // In a cluster the root leads to any volume, and this asks none of them.
     let mut node = shared.clone();
     node.cluster = Some(Arc::new(ClusterView::new([1; 16])));
     let mut other = session(&node);
@@ -208,6 +206,138 @@ fn a_full_volume_holds_back_its_changes() {
     // Perhaps another node has it by now.
     x.close_gate();
     assert_eq!(held(in_x(), change()), delay);
+}
+
+/// From the root of a cluster only the volume that a request goes to can hold it
+/// back. The others are not even looked at.
+#[test]
+fn a_full_volume_holds_back_those_who_go_there() {
+    // No thread commits here: a request does it itself.
+    let quiet = || {
+        let interval = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let mut fs = placeholder_fs();
+        fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        Arc::new(VolumeSlot::new(fs, None, interval, Arc::default()))
+    };
+    let (mut shared, x, y) = (Shared::new(placeholder_fs()), quiet(), quiet());
+    view(
+        &mut shared,
+        vec![junction("x", x.uuid()), junction("y", y.uuid())],
+    );
+    for slot in [&x, &y] {
+        shared.slots.insert_another(Arc::clone(slot));
+    }
+    let threshold = |bytes| {
+        let fs = x.fs.read().unwrap();
+        fs.set_dirty_backpressure_threshold(bytes);
+    };
+    threshold(0);
+    let go = |volume: &str, op: Op| vec![Op::PutRootFh, Op::Lookup(volume.into()), op];
+    let run = |ops: Vec<Op>| {
+        let (mut s, (tx, rx)) = (session(&shared), mpsc::channel());
+        std::thread::spawn(move || {
+            let out = s.run(&Compound { tag: b"", ops });
+            let all: Vec<u32> = out.iter().map(|r| r.status).collect();
+            let _ = tx.send(all);
+        });
+        rx.recv_timeout(LIMIT)
+    };
+    let create = |name: &str| Op::Create {
+        ftype: 2,
+        linkdata: Vec::new(),
+        name: name.into(),
+        attrs: Vec::new(),
+    };
+    let clientid = client(&shared, [1; 8], vec![1]);
+    let open = || Op::Open {
+        seqid: 1,
+        clientid,
+        owner: b"o".to_vec(),
+        share_access: 3,
+        share_deny: 0,
+        opentype: OPEN4_CREATE,
+        createmode: UNCHECKED4,
+        createattrs: Vec::new(),
+        createverf: [0; 8],
+        claim_type: 0,
+        filename: b"new".to_vec(),
+    };
+    // Whoever looked at x would wait here.
+    let lock = x.fs.write().unwrap();
+    assert_eq!(run(go("y", create("d"))), Ok(vec![NFS4_OK; 3]));
+    drop(lock);
+    // The whole request can be sent again.
+    assert_eq!(run(go("x", create("d"))), Ok(vec![NFS4ERR_DELAY]));
+    assert_eq!(run(go("x", open())), Ok(vec![NFS4ERR_DELAY]));
+    assert_eq!(run(go("x", getattr())), Ok(vec![NFS4_OK; 3]));
+    // Also if it goes out of another volume by "..".
+    let round = vec![
+        put(y.uuid(), ROOT_INO),
+        Op::LookupP,
+        Op::Lookup(b"x".to_vec()),
+        create("d"),
+    ];
+    assert_eq!(run(round), Ok(vec![NFS4ERR_DELAY]));
+    x.set_failing(true);
+    assert_eq!(run(go("x", create("d"))), Ok(vec![NFS4_OK, NFS4ERR_IO]));
+    assert_eq!(run(go("y", create("e"))), Ok(vec![NFS4_OK; 3]));
+    x.set_failing(false);
+    // The number of the OPEN was not used.
+    threshold(u64::MAX);
+    assert_eq!(run(go("x", open())), Ok(vec![NFS4_OK; 3]));
+}
+
+/// The node hears which volumes clients wait for, by name or by filehandle, and
+/// nothing of those that it serves.
+#[test]
+fn a_node_hears_for_what_its_clients_wait() {
+    let (mut shared, x, _, _) = two_volumes();
+    let absent = [7; 16];
+    let names = vec![junction("x", x.uuid()), junction("a", absent)];
+    view(&mut shared, names);
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let tell = Arc::clone(&heard);
+    let cl = shared.cluster.as_ref().unwrap();
+    cl.set_waits(move |vol| tell.lock().unwrap().push(vol.0));
+    let mut s = session(&shared);
+    ok(&mut s, &[Op::PutRootFh, Op::Lookup(b"x".to_vec())]);
+    ok(&mut s, &[put(x.uuid(), ROOT_INO), Op::PutRootFh]);
+    assert!(heard.lock().unwrap().is_empty());
+    assert_eq!(s.exec(&Op::Lookup(b"a".to_vec())).status, NFS4ERR_DELAY);
+    assert_eq!(*heard.lock().unwrap(), [absent]);
+    s.exec(&put(absent, ROOT_INO));
+    assert_eq!(*heard.lock().unwrap(), [absent, absent]);
+}
+
+/// The log gets ready while the volume is about to move, and the move is given up.
+/// Then the volume gets the log. If it was refused for another reason, nobody asks
+/// again.
+#[test]
+fn a_move_that_is_given_up_does_not_cost_the_log() {
+    let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let volume = |name| create_volume(Arc::clone(&bucket), "r", test_id(name), "n1", 1024).unwrap();
+    use crate::local_log::{Durability, Limits, LocalReplies};
+    let local = LocalReplies::new(Durability::Local, Limits::default());
+    let slot = |fs, sink: &Arc<ObjectVolume>| {
+        VolumeSlot::new(fs, Some(Arc::clone(sink)), Arc::default(), local.clone())
+    };
+    let refused = |s: &VolumeSlot| s.no_log.load(std::sync::atomic::Ordering::SeqCst);
+    let (fs, sink) = volume("v");
+    let s = slot(fs, &sink);
+    let log = log_disk::LogDisk::new().log(local.clone());
+    local.use_log(churnfs_object::NodeLog::of(log), "");
+    sink.begin_handoff("n2").unwrap();
+    s.attach_log();
+    assert!(sink.log().is_none() && !refused(&s));
+    assert!(sink.cancel_handoff());
+    s.attach_log();
+    assert!(sink.log().is_some() && !refused(&s));
+
+    // An image has no log.
+    let (_fs, sink) = volume("w");
+    let s = slot(placeholder_fs(), &sink);
+    s.attach_log();
+    assert!(sink.log().is_none() && refused(&s));
 }
 
 /// Each op works on the volume of its handle: data, verifier and open state.
