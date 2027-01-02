@@ -2,7 +2,10 @@
 
 Notes for whoever implements an item of the [plan](plan.md), milestones M3 to M7:
 why it is needed, which files it touches, what the reviews corrected. The order,
-the state and the gates are in the plan and not repeated here. The notes come
+the state and the gates are in the plan and not repeated here, and so is what each item
+[needs](plan.md#the-items-of-each-lane) and who goes first
+[in the same files](plan.md#the-same-files). "After 3.11" in a note gives a reason, not the whole
+list. The notes come
 from a reading of the code at `f390419` on 2026-12-30; check them against
 current code first. S, M and L are relative sizes.
 
@@ -306,7 +309,7 @@ Left open:
 
 ### 3.28 M3 measurement on RustFS (S)
 
-Replaces the AWS gate and gives the baseline for 5.22. Merges last in its wave, after 3.39 and 4.19.
+Replaces the AWS gate and gives the baseline for 5.22. Runs last before the gate of M3, after 3.39 and 4.19.
 
 e2e only, docs/benchmark.md. 80,000 small files at 0 and 80 ms per request; two-minute outage; suites three times in a row; write-once audit through bucket versioning if RustFS supports it, else its request log.
 
@@ -414,12 +417,12 @@ The list of volumes in the session stays until 4.16. Tests: C of the log design.
 
 From here on a small file costs syncs of the local disk instead of requests to the bucket.
 
-server/{commit_loop,waiting}.rs, new nfs/local_log.rs, binary, README, docs/architecture.md, docs/metrics.md, docs/security-decisions.md, docs/slides/architecture/slides/{manifest,handoff}.html with site/architecture/index.html, e2e/README.md, e2e/compose.yaml, deploy/. After 3.27 and 3.36.
+server/{commit_loop,waiting}.rs, new nfs/local_log.rs, binary, README, docs/architecture.md, docs/metrics.md, docs/security-decisions.md, docs/slides/architecture/slides/{manifest,handoff}.html with site/architecture/index.html, e2e/README.md, e2e/compose.yaml, deploy/. After 3.27 and 3.36, and after 5.16, which makes the image and the example.
 
 - `--durability local|s3` for the process, `local` by default; per volume with 5.20 and V2.9. `--log-dir` (`none` for no log), `--log-size`, `--log-dir-may-vanish`. Without a directory that lasts the server runs at `s3` and says so.
 - A ticket is settled by the log or by a commit, whichever is first. The log answers only if every manifest that may be the newest has the mark with the present epoch, if no barrier is open, and if the oldest unsaved change is younger than 10 s.
 - **`Unsettled::verdict` skips the check of the lease for everything that is durable today. That is right for a commit in the bucket only.** A reply from the log must check that the node still has the volume, or a paused node confirms changes that the new owner never saw.
-- A waiting client no longer starts a commit when the log answers it. Commits then follow the interval: 100 ms by default until V2.7 (wave 15), one second after it.
+- A waiting client no longer starts a commit when the log answers it. Commits then follow the interval: 100 ms by default until V2.7, one second after it.
 - The commit that clears the mark: after a minute without a change, before a handoff, and at a clean stop, there also for a volume that has the mark but no unsaved data. Until 4.19 the thread of the volume does it, then the queue; 4.21 brings order and number at a stop. Test: a clean stop and a handoff one second after the last change; the next owner reports no loss and gives the locks back.
 - Server image: it starts the server with `--log-dir none`, so at `s3`, unless it is given a directory (decision 24). The example passes `--log-dir` with its named volume. Test both. Two servers must not share a directory: the second finds the lock held and refuses to start.
 - Metrics: age and bytes of what is not in the bucket, time of a sync, changes per sync, replies confirmed by log and by bucket, and why the log was not used.
@@ -535,7 +538,7 @@ From 4.4: `find_open` gives the client of a state ID in under 0.2 µs, with the 
 
 One takeover must not block opens on the node's other volumes. A shared verifier could hide lost writes.
 
-nfs/state/*, nfs/{cluster,slot}.rs, layouts.rs. New verifier for each acquisition. export_records(volume) includes only clients with state there. On import, a client already registered here under another ID keeps both IDs with one lease; RFC 7931 describes migration for 4.0. The kernel test is in 6.7. Moved ahead of 4.8 and 4.9 because serving several volumes waits for it.
+nfs/state/*, nfs/{cluster,slot}.rs, layouts.rs. New verifier for each acquisition. export_records(volume) includes only clients with state there. On import, a client already registered here under another ID keeps both IDs with one lease; RFC 7931 describes migration for 4.0. The kernel test is in 6.7. After 3.36, which brings the section `loss`, and 4.7. Serving several volumes waits for it.
 
 From 4.2: `StateManager` keeps the generations of the IDs that came by a move (`adopted`) for the whole process, and such an ID that it does not know is EXPIRED. With several volumes that is wrong in one case: node A moves one volume to B and crashes, and B takes over a second one. Clients of the second one have IDs of the same generation and would get EXPIRED, so they would not reclaim. Keep the generations per volume.
 
@@ -557,7 +560,7 @@ e2e/client. Two files, two ranges, F_GETLK, SQLite from two clients, a stream lo
 
 Also questions about the Linux client on which 4.16, 4.22 and 6.5 rest, and which today's referrals can answer: does it follow a referral for a volume it has mounted, with and without an open file? Does it close its connection to a node once it has no volume there any more, and after how long? How many referrals in a row does it follow?
 
-Also the questions on which checkpoints and forks by mkdir rest ([design](volume-scale-design.md#checkpoints-and-forks-through-the-mount)). An answer can change V4.5, which therefore merges after this item. What the fake server can answer needs no other item: do that part early, at the latest in wave 16, before V4.5 is begun. What today's server cannot answer, a small fake server does:
+Also the questions on which checkpoints and forks by mkdir rest ([design](volume-scale-design.md#checkpoints-and-forks-through-the-mount)). An answer can change V4.5, which therefore merges after this item. What the fake server can answer needs no other item: do that part early, before V4.5 is begun. What today's server cannot answer, a small fake server does:
 
 - mkdir answers with a handle and another fsid than the directory has. Does the first `cd` look the name up again and follow the referral?
 - A referral with the root `/` and a path that has nothing to do with the one of the client, from a mounted volume and in a `mount` command with the whole path.
@@ -618,7 +621,7 @@ From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volu
 
 Is V2.4. A dead node's volumes spread over the survivors, and the controller has no work per volume.
 
-object/namespace.rs, nfs/{cluster,ns_exec}.rs, server/admin.rs. After V2.2 and V3.4. A client is referred only to a node that already has the volume. The exception is a fork that was never used: the client goes to a home node, which opens it (V4.7). The node that is asked at a junction for a free volume chooses one of the home nodes of the client's host (below). If that is another node, it tells that node to open the volume (with the call of V3.4), answers DELAY, and refers the client once the manifest names the new owner. The node that is told does not look at its own table: it opens the volume, or says that it is full or draining, and then the next one is asked. So nodes that see different versions of `cluster/members` cannot send a client in circles, which Linux gives up after a few referrals; they only choose differently for a few seconds.
+object/namespace.rs, nfs/{cluster,ns_exec}.rs, server/admin.rs. After V2.2, V3.4 and 4.15, whose limit for unsaved bytes says when a node is full. A client is referred only to a node that already has the volume. The exception is a fork that was never used: the client goes to a home node, which opens it (V4.7). The node that is asked at a junction for a free volume chooses one of the home nodes of the client's host (below). If that is another node, it tells that node to open the volume (with the call of V3.4), answers DELAY, and refers the client once the manifest names the new owner. The node that is told does not look at its own table: it opens the volume, or says that it is full or draining, and then the next one is asked. So nodes that see different versions of `cluster/members` cannot send a client in circles, which Linux gives up after a few referrals; they only choose differently for a few seconds.
 
 A request with a filehandle of a free volume is different: it comes from a client that has the volume mounted here. This node opens it, home node or not, unless it is full or draining. Then it lets a home node open it and refers the client there, as at a junction. Whether Linux follows a referral for a mounted volume is open until 4.11.
 
@@ -636,7 +639,7 @@ Density (decision 17): `vols=` in the session object is 8 MB with 250,000 volume
 
 Shows that the M4 targets hold together, and decides the default of `--max-volumes`.
 
-nfs/tests/{density,scale_cluster}.rs, e2e. The [density table](plan.md#density) in full: one process with 250,000 open volumes and one million opens on the in-memory store, 1% of the volumes busy, compared with 1,000; then a stop, a kill and a takeover by 10 nodes. Ten simulated nodes with 250,000 open volumes, 100,000 of them on one. Home nodes: 10,000 hosts on 100 nodes, and 100 hosts with 2,500 volumes each on ten, before and after a crash, a drain and 1,000 volumes that move to other hosts. Also with hosts of very different size: if the largest has 20% of all volumes, no node is more than 25% above the average on ten nodes. A host with more than that puts a third of its volumes on each of its home nodes; 7.10 says so. Also with nodes that see different versions of the table: no client is referred more than twice. V6.1 repeats it with a million volumes. In Colima: one node with 10,000 small volumes, branches of one image (V4.5), at a 4 GiB limit, then four nodes with 1,000 volumes each at 1.5 GiB. `.branches` and the command come only with V4.7, so a test tool makes the entries and the volumes with the functions of V4.5 and writes their uuids into the junction table. Constant writers are measured as well: how many a node carries is a result, not a target. So is the time a cold read in one volume holds up the other volumes of the same client, which share its connection. Merges last in its wave.
+nfs/tests/{density,scale_cluster}.rs, e2e. The [density table](plan.md#density) in full: one process with 250,000 open volumes and one million opens on the in-memory store, 1% of the volumes busy, compared with 1,000; then a stop, a kill and a takeover by 10 nodes. Ten simulated nodes with 250,000 open volumes, 100,000 of them on one. Home nodes: 10,000 hosts on 100 nodes, and 100 hosts with 2,500 volumes each on ten, before and after a crash, a drain and 1,000 volumes that move to other hosts. Also with hosts of very different size: if the largest has 20% of all volumes, no node is more than 25% above the average on ten nodes. A host with more than that puts a third of its volumes on each of its home nodes; 7.10 says so. Also with nodes that see different versions of the table: no client is referred more than twice. V6.1 repeats it with a million volumes. In Colima: one node with 10,000 small volumes, branches of one image (V4.5), at a 4 GiB limit, then four nodes with 1,000 volumes each at 1.5 GiB. `.branches` and the command come only with V4.7, so a test tool makes the entries and the volumes with the functions of V4.5 and writes their uuids into the junction table. Constant writers are measured as well: how many a node carries is a result, not a target. So is the time a cold read in one volume holds up the other volumes of the same client, which share its connection. Runs last before the gate of M4.
 
 Until V5.6 all names are in one table, so the test writes it once for all volumes. Creating this many volumes one by one is no target before V5.4. If a target is missed, the default of `--max-volumes` is what was reached, and the plan says so.
 
@@ -712,7 +715,7 @@ Tests: 1,000 volumes change hosts and the hosts still use only their home nodes;
 
 The next owner need not wait or look at a session.
 
-object/{manifest,volume,liveness}.rs. After 3.11. Stop serving the volume first, then commit the manifest. After a lost answer the volume stays stopped and the identical manifest is sent again until the result is known, as cancel_handoff does. Only for a volume that closes while its node goes on. A clean stop of the node (3.20) writes none for a volume without unsaved data: the session that says `stopped` frees all at once, with one PUT instead of 250,000. Test lost answers as well as crashes.
+object/{manifest,volume,liveness}.rs. After 3.11, and after 3.36, since the release clears the mark. Stop serving the volume first, then commit the manifest. After a lost answer the volume stays stopped and the identical manifest is sent again until the result is known, as cancel_handoff does. Only for a volume that closes while its node goes on. A clean stop of the node (3.20) writes none for a volume without unsaved data: the session that says `stopped` frees all at once, with one PUT instead of 250,000. Test lost answers as well as crashes.
 
 A released manifest may name a successor (4.22). That is only a hint: any node may take the volume at once, so that nothing is stuck if the named node dies. A released volume had no open and no lock, and its grace period was over. So the next owner runs no grace period, nor does the first owner of a volume that is still in its first epoch, as mkfs or the creation of a branch wrote it, and whose manifest names no session (V4.11 writes one that does). Today each would get one, and the first OPEN after every idle close would wait for it. `Free::NoSession` alone is not enough: it also comes up when a tool wrote the newest manifest after a planned move that nobody took, or after the older manifests were trimmed. Then a grace period is needed. `owner_of` must stop at a released manifest as it does at one with a successor; otherwise a tool's manifest on top of it makes the next owner wait for a node that is alive. Test it. After `stopped` one is needed until 7.1. Test: an OPEN that creates a file right after the open of a released volume.
 
@@ -750,7 +753,7 @@ nfs/ns_exec.rs, e2e. After V2.2. Mostly a kernel-client test: it settles whether
 
 A volume under constant writing costs about $260 a month at ten commits per second (estimate).
 
-server/commit_loop.rs. After 3.24. Up to one second when no client waits (decision 14). Before the gate of M4, because 2,500 busy volumes that commit ten times a second would make 50,000 PUTs per second.
+server/commit_loop.rs. After 3.24 and 3.37, which gives the interval its meaning at `local`. Up to one second when no client waits (decision 14). Before the gate of M4, because 2,500 busy volumes that commit ten times a second would make 50,000 PUTs per second.
 
 From 3.24: the interval counts only for changes that nobody waits for. But it also limits how long waiting clients gather for a commit, which an interval below 10 ms cuts short. The cost above holds only while no client waits: with synced writes the length of a commit and the gap of 10 ms are the only limits on the rate. Measured with one client in a loop: 86 commits per second on a store without delay, about 18 at 20 ms per request, which is about $470 a month.
 
@@ -760,7 +763,7 @@ From 3.24: the interval counts only for changes that nobody waits for. But it al
 
 Without it, a node that reads 5,000 files in each of its volumes keeps 8 MB for each.
 
-nfs/slot.rs, core/engine/mod.rs, object/volume.rs. After 4.15 and V2.3; merges last in its wave, because V2.6 and V3.4 change the same files. A volume without a request for 5 minutes and without unsaved data gives up its filesystem (trees, caches, pages of the table), and keeps its manifest, its ownership and the opens and locks of its clients. So it works for volumes with open files too, which V2.3 cannot close. The next request opens the filesystem again from the manifest: no request to the store and under 0.1 ms, then 1 to 3 GETs for the first file. A filesystem that is used must not be dropped under a request, and a change must not be made in one that was given up.
+nfs/slot.rs, core/engine/mod.rs, object/volume.rs. After 4.15 and V2.3; merges after V2.6 and V3.4, which change the same files. A volume without a request for 5 minutes and without unsaved data gives up its filesystem (trees, caches, pages of the table), and keeps its manifest, its ownership and the opens and locks of its clients. So it works for volumes with open files too, which V2.3 cannot close. The next request opens the filesystem again from the manifest: no request to the store and under 0.1 ms, then 1 to 3 GETs for the first file. A filesystem that is used must not be dropped under a request, and a change must not be made in one that was given up.
 
 "Without unsaved data" means all of these, checked under the write lock of the filesystem: no dirty node or byte, no open ticket, no commit in flight, no manifest whose outcome is unknown, no move under way, and the filesystem has not failed. Otherwise unstable writes are lost while the write verifier stays the same, so that no client sends them again. What is not in the manifest is set again on reopening, in one place for `make_slot` and for this: quotas, limit for unsaved bytes, hook for half-applied changes, health.
 
@@ -928,7 +931,7 @@ New object/backup.rs, backup binary. Storage-ops 9, also copying table pages and
 
 From 3.16: `TableRoot::differing_pages` names the pages to copy, but not those of the retired list. The manifest of the copy must have the root from `TableRoot::for_copy`, or commits on the restored volume stop when that list grows. Deleting an object that the copy never had must be no error.
 
-*Local log*: a backup copies a manifest, so it has what was in the bucket, and lacks the last second of a busy volume at `local`. A backup that is to hold everything confirmed so far starts with a snapshot through the owner (V3.4, later than this item; until then the document says so). The copy has no mark and no section `loss`, because its history is another one.
+*Local log*: a backup copies a manifest, so it has what was in the bucket, and lacks the last second of a busy volume at `local`. A backup that is to hold everything confirmed so far starts with a snapshot through the owner (V3.4; if that is not merged yet, the document says so). The copy has no mark and no section `loss`, because its history is another one.
 
 ### 5.14 Restore (M)
 
@@ -954,7 +957,7 @@ The trial needs a supervised, repeatable install.
 
 deploy/, pr.yml. Storage-ops 13. Publishing an image to a registry waits for the owner.
 
-*Local log*: the options come with 3.37, one wave later, which also changes `deploy/`. This item only prepares for them: `StateDirectory=` in the unit, one named volume for each server in the example, and **no** `VOLUME` line in the image, unlike e2e/Dockerfile for `/data`: an anonymous volume passes the check of the directory and is gone with the container. The unit and the example give a stop at least 45 s (`TimeoutStopSec=`, `stop_grace_period`), because a clean stop may take 30 s and Docker kills after 10 s by default.
+*Local log*: the options come with 3.37, which also changes `deploy/`. This item only prepares for them: `StateDirectory=` in the unit, one named volume for each server in the example, and **no** `VOLUME` line in the image, unlike e2e/Dockerfile for `/data`: an anonymous volume passes the check of the directory and is gone with the container. The unit and the example give a stop at least 45 s (`TimeoutStopSec=`, `stop_grace_period`), because a clean stop may take 30 s and Docker kills after 10 s by default.
 
 ### 5.17 Crash tests with several volumes in the cluster, in process (S)
 
@@ -1062,7 +1065,7 @@ From 3.21: a request fetches blocks without the lock (`Session::look`), so a blo
 
 A branch reads its parent's segments and never writes or deletes them.
 
-object/{manifest,volume,segment}.rs, core/{space,volume}.rs. After 3.17, 5.1, 5.4 and V4.2. Blocks below the snapshot's boundary are in the parent, the rest in the branch; each range names its volume, so a branch of a branch reads without a chain. The format must also allow an inherited number to be located in the branch itself, which V4.9 needs, and the entry of the direct parent has the key of the fork entry (V4.5). Freeing an inherited block only lowers a counter. That counter starts with the nodes and data blocks of the snapshot's record (5.1), is in the manifest, and falls when the last use in the branch ends, its own snapshots included. After a detach it is 0, although the numbers are still below the boundary. The segment cache is keyed by the volume that wrote the segment. Read-critical tag, so an old build refuses it.
+object/{manifest,volume,segment}.rs, core/{space,volume}.rs. After 3.17, 5.1, 5.3, 5.4 and V4.2, and after V5.1, since the lineage names volumes by their uuid. Blocks below the snapshot's boundary are in the parent, the rest in the branch; each range names its volume, so a branch of a branch reads without a chain. The format must also allow an inherited number to be located in the branch itself, which V4.9 needs, and the entry of the direct parent has the key of the fork entry (V4.5). Freeing an inherited block only lowers a counter. That counter starts with the nodes and data blocks of the snapshot's record (5.1), is in the manifest, and falls when the last use in the branch ends, its own snapshots included. After a detach it is 0, although the numbers are still below the boundary. The segment cache is keyed by the volume that wrote the segment. Read-critical tag, so an old build refuses it.
 
 ### V4.4 Branches: follow the parent's compaction (M)
 
@@ -1078,7 +1081,7 @@ A process keeps one copy of a parent's manifest and table pages for all its bran
 
 A name that costs one record, and becomes a volume when somebody uses it.
 
-New object/branch.rs, object/keys.rs, core/engine/snapshots.rs. After V4.3, 3.35 and 5.7 (secret key for the hash of names). The [entry](volume-scale-design.md#recording-a-fork) and the [first use](volume-scale-design.md#first-use-of-a-fork) are in the design. The order of its steps carries the safety; do not make them parallel. A volume with entries has a tag that older builds refuse.
+New object/branch.rs, object/keys.rs, core/engine/snapshots.rs. After V4.3, 3.35, 5.7 (secret key for the hash of names) and V3.4 (the record of a snapshot has the number of its forks). The [entry](volume-scale-design.md#recording-a-fork) and the [first use](volume-scale-design.md#first-use-of-a-fork) are in the design. The order of its steps carries the safety; do not make them parallel. A volume with entries has a tag that older builds refuse.
 
 - Fields of an entry, 124 bytes: version and flags 3, name 65, uuid 16, hash of the call 8, time 5, user ID 4, size and expiry 8, allowance 12, reserved 3. The time has whole seconds. The [allowance](volume-scale-design.md#limits-for-a-whole-tree) is bytes in MiB 4, names 4, and the number of the last "less" 4. It stays zero until V4.13.
 - Everything that looks for snapshots must end below bit 62: `snap_records`, `snap_record`, `newest_boundary`, and the search for the newest one in `snapshot_delete`. Test each with entries present.
@@ -1101,7 +1104,7 @@ A volume with forks cannot be removed, and the answer says how many there are (d
 
 Without it nobody can reach a fork.
 
-server/{admin,conn,exec,mod,ops_names,readdir,waiting}.rs, nfs/{ns_exec,slot}.rs, binary. After V4.6, V3.4, V2.2 and 4.16. Not in cluster.rs, which 6.3 changes in the same wave. `.branches`, the referral and its path are in the [design](volume-scale-design.md#checkpoints-and-forks-through-the-mount).
+server/{admin,conn,exec,mod,ops_names,readdir,waiting}.rs, nfs/{ns_exec,slot}.rs, binary. After V4.6, V3.4, V2.2 and 4.16. Not in cluster.rs, which 6.3 changes at about the same time. `.branches`, the referral and its path are in the [design](volume-scale-design.md#checkpoints-and-forks-through-the-mount).
 
 - A request that needs a volume which is being opened is put aside, and runs again from its first operation once the volume is served. So its connection goes on. That holds for the first use, and for a CREATE that arrives during an opening. It counts towards the 64 replies that may wait per connection. Beyond that, and after 5 s, the answer is DELAY. Everything in the compound before it must be reading.
 - The location is the last owner that the node knows, otherwise a home node. A referral and the answer to mkdir carry the fsid of the fork and a `mounted_on_fileid` of its own (the key of the entry): Linux tells directories without a handle apart only by that.
@@ -1142,7 +1145,7 @@ object/{keys,namespace,uri}.rs, mkfs. Names live in the junction table only, so 
 
 ### V5.2 Junction as an inode type, home in the manifest **F** (S)
 
-core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. After 3.19. The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. A fork without a junction has none. Only the format and the engine; V5.4 uses it.
+core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. After 3.19, 5.7 (the new directory records) and V5.1 (a volume is named by its uuid). The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. A fork without a junction has none. Only the format and the engine; V5.4 uses it.
 
 ## M6. Rely on failover
 
@@ -1340,7 +1343,7 @@ Tests: a crash of the owner, of a home node and of the node that was asked, at e
 
 Sandboxes are left behind by the thousand, and nobody deletes them.
 
-object/{branch,gc,keys}.rs, nfs/{cluster,snapshot_sched}.rs, server/{admin,ops_names}.rs. After 5.20, V2.6, V4.6, V4.13 and V5.4. Merges last in its wave: V4.9 changes branch.rs too, and V4.11 server/admin.rs. A volume can expire at a time, or after a time without use; a snapshot at a time. Nothing loops over volumes: when the setting is made, a marker goes to `cluster/due/<day>/<volume>` (V2.6). A fork gets its marker before its decision object (V4.5), so every fork that may become real has one. Whoever handles that marker and finds no log of the fork asks the owner of the parent to remove the name in the usual order. On that day a node opens the volume, looks at the setting and the last use, and removes it by the rules of V4.6 or writes the next marker. So it goes up to a day late. If the volume has an owner, the owner does this. Last use is stored when the volume closes, and opening it for this check does not count as use. If the last owner did not close it (a crash, or a clean stop of the node), the last use is not known: then the whole time starts again at this check. One that is in use does not expire. V2.6 uses the same key for unfinished work, so whoever handles a marker does both, and writes the next marker before it deletes this one. The default is never. Removal writes one line to the log with the name, the ID and the reason.
+object/{branch,gc,keys}.rs, nfs/{cluster,snapshot_sched}.rs, server/{admin,ops_names}.rs. After 5.20, V2.6, V4.6, V4.13 and V5.4. Merges after V4.9, which changes branch.rs too, and V4.11, which changes server/admin.rs. A volume can expire at a time, or after a time without use; a snapshot at a time. Nothing loops over volumes: when the setting is made, a marker goes to `cluster/due/<day>/<volume>` (V2.6). A fork gets its marker before its decision object (V4.5), so every fork that may become real has one. Whoever handles that marker and finds no log of the fork asks the owner of the parent to remove the name in the usual order. On that day a node opens the volume, looks at the setting and the last use, and removes it by the rules of V4.6 or writes the next marker. So it goes up to a day late. If the volume has an owner, the owner does this. Last use is stored when the volume closes, and opening it for this check does not count as use. If the last owner did not close it (a crash, or a clean stop of the node), the last use is not known: then the whole time starts again at this check. One that is in use does not expire. V2.6 uses the same key for unfinished work, so whoever handles a marker does both, and writes the next marker before it deletes this one. The default is never. Removal writes one line to the log with the name, the ID and the reason.
 
 A checkpoint with forks stays until they are gone. So does a volume, and it keeps its name until then (decision 13). It gets no new marker meanwhile: before the commit that drops the last entry, the owner writes one. Each generation adds up to a day.
 
@@ -1430,7 +1433,7 @@ nfs/rpc.rs, new nfs/server/tls.rs, nfs/server/{conn,outbox}.rs, binary, docs/sec
 
 Write the check of the client's certificate by hand, since rustls wants a CA: it checks the signature of the handshake with the key in the certificate, and nothing else. `peer_gone` looks at the raw socket, where a closing client now leaves a message before the end; that must count as gone. Until K4 a machine must mount everything the same way, with TLS or without, or Linux puts both on one connection; the document says so.
 
-Merges into the wave that 6.7 and the gate of M6 rest on: without a certificate nothing may change, in code path and in speed. The gate of M6 is measured without TLS and promises nothing for it.
+Merges before 6.7 is run and the gate of M6 is measured, and both rest on it: without a certificate nothing may change, in code path and in speed. The gate of M6 is measured without TLS and promises nothing for it.
 
 Tests: a 6.8 client mounts with `tls` and with `mtls`, follows a referral to another node and enters a fork; a server whose name is not in its certificate; a registered certificate with another private key; clear bytes between the answer and the handshake; AUTH_TLS as the second call, and inside TLS; a client that stops in the handshake; a node that is killed or stopped in it; tlshd not running; more than 2^24 replies on one connection, also with a reply that waits; an address taken over by another node; 10,000 connections, with memory, processor time and the time until all are back. If a connection needs more than 100 KB, or a core does less than 1 GB/s, TLS in the kernel (kTLS) becomes an item.
 
@@ -1438,7 +1441,7 @@ Tests: a 6.8 client mounts with `tls` and with `mtls`, follows a referral to ano
 
 One key per host, and WireGuard for clients without TLS (owner, decision 26).
 
-New nfs/hosts.rs, object/hosts.rs, nfs/server/admin_hosts.rs and the tool `churnfs-key`; nfs/server/conn.rs; one call in the round of nfs/cluster.rs and one line in object/namespace.rs; binary. After K1, 4.16 and 6.5. Merges last in its wave, since 7.1 changes cluster.rs and V5.4 namespace.rs. Sections [2](access-design.md#2-hosts-and-keys), [3](access-design.md#3-the-table-of-hosts) and [7](access-design.md#7-wireguard-the-fallback) of the access design. Without a table of hosts nothing changes. The gate of M6 does not wait for this item.
+New nfs/hosts.rs, object/hosts.rs, nfs/server/admin_hosts.rs and the tool `churnfs-key`; nfs/server/conn.rs; one call in the round of nfs/cluster.rs and one line in object/namespace.rs; binary. After K1, 4.16 and 6.5. Merges after 7.1, which changes cluster.rs too, and V5.4, which changes namespace.rs. Sections [2](access-design.md#2-hosts-and-keys), [3](access-design.md#3-the-table-of-hosts) and [7](access-design.md#7-wireguard-the-fallback) of the access design. Without a table of hosts nothing changes. The gate of M6 does not wait for this item.
 
 - The calls are `host add`, `host change`, `host remove` and `host list`. `host add` refuses a line without `ids` or without `root`. This item stores both; K5 enforces them, and until then the command says so.
 - The node publishes its tunnel address in its session. A referral names the address of the kind that the client came in on.
@@ -1452,7 +1455,7 @@ Tests: a fingerprint is removed while its connection is busy; a second key, file
 
 Rights per tree, which forks inherit (owner, decision 26).
 
-New nfs/rights.rs, nfs/{slot,ns_exec}.rs, nfs/server/{mod,exec,ops_read,ops_write,ops_open,ops_names,admin,admin_hosts}.rs, object/{manifest,namespace}.rs, binary. After K2, V4.7, 4.22 and V3.6. Merges last in its wave, since V3.6 changes slot.rs and V5.6 namespace.rs. Sections [4](access-design.md#4-rights) and [6](access-design.md#6-the-check) of the access design.
+New nfs/rights.rs, nfs/{slot,ns_exec}.rs, nfs/server/{mod,exec,ops_read,ops_write,ops_open,ops_names,admin,admin_hosts}.rs, object/{manifest,namespace}.rs, binary. After K2, V4.7, 4.22 and V3.6. Merges after V3.6, which changes slot.rs too, and V5.6, which changes namespace.rs. Sections [4](access-design.md#4-rights) and [6](access-design.md#6-the-check) of the access design.
 
 - The list is a new section with `TAG_READ_CRITICAL`. The command refuses the first list of a cluster, and `closed`, until every live node says in its session that it enforces them.
 - The section has a version and already the mark "not announced" of K7. A kind of entry or right that the build does not know makes it refuse the volume. So later items change nothing that is stored.
