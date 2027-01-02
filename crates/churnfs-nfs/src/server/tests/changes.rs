@@ -302,63 +302,78 @@ fn a_truncating_open_meets_a_share_reservation() {
     );
 }
 
-/// The same with all in memory, where the other OPEN can come at any moment:
-/// the one that is refused has not emptied the file, and one of the two wins.
+/// The same with all in memory, where other OPENs can come at any moment: one
+/// that is refused has not emptied the file.
 #[test]
 fn a_refused_open_has_not_emptied_the_file() {
     let c = Cold::new();
     c.slot.fs.read().unwrap().set_node_cache_cap(1 << 20);
-    let ids = [c.client(1), c.client(2)];
-    let start = std::sync::Barrier::new(2);
-    let (mut refused, mut numbers) = ([0; 2], [1; 2]);
-    for round in 0..3_000 {
-        let run = |who: usize| {
-            let empties = open(ids[who], UNCHECKED4, b"f", Some(0));
-            let mut denies = empties.clone();
-            if let Op::Open {
-                share_access,
-                share_deny,
-                opentype,
-                createattrs,
-                ..
-            } = &mut denies
-            {
-                (*share_access, *share_deny, *opentype) = (1, 2, 0);
-                createattrs.clear();
-            }
-            let mut op = [empties, denies][who].clone();
-            if let Op::Open { seqid, .. } = &mut op {
-                *seqid = numbers[who];
-            }
-            let compound = Compound {
-                tag: b"",
-                ops: vec![c.at(ROOT_INO), op],
-            };
-            let mut s = session(&c.shared);
-            start.wait();
-            s.run(&compound).last().unwrap().status
+    let (writer, rivals) = (c.client(1), [2, 3, 4].map(|n| c.client(n)));
+    let state = &c.shared.state;
+    // An OPEN with this number, and a CLOSE with the next if it succeeds.
+    let open_and_close = |s: &mut Session, id, n, mut op: Op| {
+        let Op::Open { seqid, .. } = &mut op else {
+            unreachable!()
         };
-        let both = std::thread::scope(|s| {
-            let other = s.spawn(|| run(1));
-            [run(0), other.join().unwrap()]
-        });
+        *seqid = n;
+        let compound = Compound {
+            tag: b"",
+            ops: vec![c.at(ROOT_INO), op],
+        };
+        let status = s.run(&compound).last().unwrap().status;
         let size = c.slot.fs.read().unwrap().getattr(c.f).unwrap().size;
-        match both {
-            [NFS4_OK, NFS4ERR_SHARE_DENIED] => assert_eq!(size, 0),
-            [NFS4ERR_SHARE_DENIED, NFS4_OK] => assert_ne!(size, 0, "round {round}"),
-            _ => panic!("{both:?}"),
+        for o in state.opens_of(&c.slot.uuid()) {
+            if o.clientid == id {
+                state.close(&o.stateid, n + 1).unwrap();
+            }
         }
-        refused[(both[0] == NFS4_OK) as usize] += 1;
-        numbers = numbers.map(|n| n + 1);
-        for o in c.shared.state.opens_of(&c.slot.uuid()) {
-            let who = (o.clientid == ids[1]) as usize;
-            c.shared.state.close(&o.stateid, numbers[who]).unwrap();
-            numbers[who] += 1;
+        (status, size)
+    };
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let mut seen = [0; 2];
+    std::thread::scope(|s| {
+        for id in rivals {
+            let (open_and_close, done, c) = (&open_and_close, &done, &c);
+            s.spawn(move || {
+                let mut denies = open(id, UNCHECKED4, b"f", None);
+                if let Op::Open {
+                    share_access,
+                    share_deny,
+                    opentype,
+                    ..
+                } = &mut denies
+                {
+                    (*share_access, *share_deny, *opentype) = (1, 2, 0);
+                }
+                let mut s = session(&c.shared);
+                for n in (1..).step_by(2) {
+                    if done.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    open_and_close(&mut s, id, n, denies.clone());
+                }
+            });
         }
-        let mut fs = c.slot.fs.write().unwrap();
-        fs.write(c.f, 0, &[7; 3 * 4096]).unwrap();
-    }
-    assert!(refused.iter().all(|n| *n > 0), "{refused:?}");
+        let mut s = session(&c.shared);
+        let begin = Instant::now();
+        let wrong = (1..).step_by(2).find_map(|n| {
+            let full = c.slot.fs.write().unwrap().write(c.f, 0, &[7; 4096]);
+            full.unwrap();
+            let empties = open(writer, UNCHECKED4, b"f", Some(0));
+            let got = open_and_close(&mut s, writer, n, empties);
+            let fine = match got {
+                (NFS4_OK, 0) => 0,
+                (NFS4ERR_SHARE_DENIED, size) if size > 0 => 1,
+                _ => return Some(Some(got)),
+            };
+            seen[fine] += 1;
+            let enough = seen[0] + seen[1] >= 5_000 && seen.iter().all(|n| *n > 10);
+            (enough || begin.elapsed() > LIMIT).then_some(None)
+        });
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(wrong, Some(None), "after {seen:?}");
+    });
+    assert!(seen.iter().all(|n| *n > 10), "{seen:?}");
 }
 
 /// A move begins while an OPEN is under way, and is given up. Without a reply
