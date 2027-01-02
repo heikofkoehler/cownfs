@@ -1131,7 +1131,7 @@ As built. Notes for what comes next:
 - A commit makes no more objects than before: as many as its blocks fill segments, rounded up. object/tests/split_segments.rs counts this, and what a walk over the trees reads.
 - A walk gains most in volumes with large commits. With tiny commits it gains nothing: their few data blocks are beside the tree nodes, and the compaction does not sort them either.
 - A commit with more than 8 data blocks and less than a full segment makes three entries (two segments and a pack) in the list of changes that wait, instead of one. So the list is full sooner, and the manifests are longer: with 2,000 commits of 16 blocks each, 239 pages of the table were written instead of 41, and 25 MiB of manifests instead of 14. 4.15 and the measurements of M4 meet this.
-- *5.10*: fewer extent nodes make node segments shorter. The 8 data blocks that go beside them (`FEW` in space.rs) are a number of the writer, not of the format. An extent has up to 4 blocks (5.9), and 8 is a multiple of 4. So an fsync of 64 KiB cuts no extent, if the allocator places a window as a whole: beside the nodes only if all of it fits into what is left of `FEW`.
+- *5.10*: fewer extent nodes make node segments shorter. The 8 data blocks that go beside them (`FEW` in space.rs) are a number of the writer, not of the format. An extent has up to 4 blocks (5.9), and 8 is a multiple of 4. The blocks of an extent go beside the nodes only as a whole, so this border cuts none.
 - *5.12*: no stored field says which segments have tree nodes. Take the places of the blocks from the trees. A check could also compare the index of each pack with the table; no check reads it yet. A segment without an object is no damage if `never_stored` (object/gc.rs) says so; the same goes for 5.13, V4.3 and V4.4.
 - *V4.3, V4.4*: a pack keeps its index when segments in it die or move, so the index never decides what is in use. In a branch it may name numbers of the parent.
 - *Compaction*: with random overwrites the requests per GB of garbage are as many as before. The object of a small commit is read once, as before, also if it is a pack: a pass takes small packs as a whole (`choose_sparse` in object/volume/compact.rs). If few objects are small and a pass has less than 4 MiB for its pack, only the sparse segment moves, and the rest needs a second request later. With a table that is merged at each commit (`merge_after` 0, not the default) the compaction so wrote 30% more with commits of 100 blocks.
@@ -1166,7 +1166,7 @@ server/readdir.rs, core/engine/dirs.rs. 5.7 did the larger part: the cookie is t
 
 *Merged.* What is stored, and its rules: [storage-layout.md](storage-layout.md#extents). The code: `Extent` in core/engine/mod.rs; `extent_at`, `split_extent` and `remove_extents_from` in core/engine/files.rs.
 
-1 TiB needs 268 million extents until 5.10. Everything that reads or changes a file accepts extents of several blocks; nothing but tests writes them.
+Everything that reads or changes a file accepts extents of several blocks. Before 5.10 nothing but tests wrote them, and 1 TiB needed 268 million.
 
 Why it is so:
 
@@ -1178,30 +1178,34 @@ Why it is so:
 Notes for what comes next:
 
 - Calls for tests: `Fs::debug_join_extents(most)` joins what is already written. It stays useful after 5.10, because it makes extents of every length at any place. The tests are in core/engine/runs.rs; the models of snapshots, replays and a full disk, the sweeps with failing reads and the backup tests join too.
-- `foresee` lists the blocks of a write, and a read scans them, not their windows. The entry before a key is on the way to the key, and so is the place behind it, so a split needs no more. With windows a few percent of the small reads and writes would fetch one more leaf. A writer that joins what is beside its blocks (5.10) has to list the window of the first and of the last one.
-- Taking it out again: 5.10 alone by its writer. 5.9 too: the two codecs, `CHILD_SIZE`, `extent_at` and the versions, before the freeze.
+- `foresee` lists the blocks of a write, and a read scans them, not their windows. The entry before a key is on the way to the key, and so is the place behind it, so a split needs no more. With windows a few percent of the small reads and writes would fetch one more leaf. The writer of 5.10 needs no window either: what it may join ends just before its first block.
+- Taking it out again: [5.10](#510-extents-of-several-blocks-2-of-2-writers-create-them-m) alone by its writer. 5.9 too: the two codecs, `CHILD_SIZE`, `extent_at` and the versions, before the freeze.
 
-Known limits: no volume is smaller before 5.10. A delete reads every leaf of the extent tree until 5.11. Volumes and images of the version before are refused.
+Known limits: a delete reads every leaf of the extent tree until 5.11. Volumes and images of the version before are refused.
 
 ### 5.10 Extents of several blocks (2 of 2): writers create them (M)
 
+*Merged*, and [5.22a](#522-scale-gate-on-the-final-format-m) decides whether it stays. What a write makes: [storage-layout.md](storage-layout.md#what-a-write-and-a-commit-store); figures: [benchmark.md](benchmark.md#extents). The code: `plan_write`, `write_blocks` and `point_run` in core/engine/files.rs, `BTree::replace_range`, and `alloc_run` in core/space.rs.
+
 About 4 times fewer entries for sequential files.
 
-core/engine/files.rs, core/space.rs. The format has all it needs since 5.9: up to 4 blocks (`RUN`), which is no option and not in the manifest. No client sees where an extent ends, so the records of the local log do not change, and a replay may make others. Random overwrites pass the model test. Measure bytes of extent nodes for sequential, small-file and random-overwrite volumes. Keep 5.10 only if sequential volumes need at least 2.5 times fewer bytes and the other two at most 5% more; otherwise remove it before the freeze. 5.9 may stay then, because it costs no stored byte.
+The rule: keep 5.10 only if sequential volumes need at least 2.5 times fewer bytes of extent nodes, and volumes of small files and with random overwrites at most 5% more; otherwise remove it before the freeze. 5.9 may stay then, because it costs no stored byte. With a volume in memory it is met: 4.0 times fewer, as many with files of one block, and never more with random overwrites (`nodes_of_the_extent_tree` in core/engine/runs.rs checks it at a small size).
 
-From 5.9, where a writer was tried and not kept: for each window it allocated all blocks that need a new place, wrote them, and then changed the tree once. Nodes of the extent tree, with a volume in memory:
+Why it is so:
 
-| Volume | One block each | Tried | |
-|---|---|---|---|
-| 1 GiB in order, commits of 64 KiB or of 64 MiB | 6,393 | 1,598 | 4.0 times fewer |
-| 120,000 files of one block | 2,926 | 2,926 | the same |
-| 120,000 files, four of ten with 2 to 16 blocks | 12,272 | 4,811 | 2.6 times fewer |
-| The first one, after random overwrites of 4 KiB, 1,000 in each commit: 10%, 50%, 100% and 200% of its blocks | 6,393 | 1,600, 3,222, 3,492, 4,010 | 4.0 to 1.6 times fewer |
+- *One piece, one change of the tree*: the blocks of a window that need a new place are allocated first, in a row, then the tree changes once, then the content is written. `replace_range` allocates all its nodes before the first change. Single inserts and removals would need steps back, and a removal takes space too, so these could fail on a full disk and leave blocks that nothing refers to.
+- *A block that may change in place stays in place*, also if all of its window is written: a new place would waste one that is uploaded.
+- *Only the extent directly before is made longer*, and only if the numbers follow each other. In a volume they rise, so none can follow on the other side. Nothing copies blocks to make longer extents.
+- *At the end of a segment* the shorter extent is taken, and the rest is a piece of its own.
+- *Kept back on a full disk* (`tree_reserve`): one block more per level of the extent tree, since a piece may take three nodes per level.
 
-- Allocate a window as a whole before the tree changes, or a new node gets between its blocks. Beside the nodes only if all of it fits (5.6). At the end of a segment take the shorter extent.
-- An overwrite of a window with several entries removes some. That needs `Step::Remove` in `foresee`, and another look at `tree_reserve` and at the steps back on a full disk: the one that was tried had none, and left blocks that nothing refers to.
-- Small writes in order make extents of several blocks only if the writer extends the last one of the open commit.
-- Some tests count on one entry per block to get trees of three levels or a full disk.
+Notes for what comes next:
+
+- Tests: `Fs::debug_longest_extent(1)` lets writes make one extent per block, as before 5.10. That is also how 5.22a compares, and how a test gets a tree of three levels. It is no option and not stored.
+- Taking it out: revert the two commits with the writer and its figures; `replace_range`, `Step::Join` and `alloc_run` have no other user yet. As a first step let `Fs::longest` begin at 1. Volumes that were written meanwhile stay readable because of 5.9.
+- `Step::Join` stands for the fewest entries there can be after the change, one, so the look-ahead finds all neighbours. If a segment ends in the middle of a large write, the tree gets one entry more than that, and a later window of the same write might need another neighbour. Then it is read under the lock and counted as late. No test met it.
+
+Known limits: nothing joins extents that random overwrites took apart, but a write over the whole window. An image takes consecutive blocks only where they happen to be free. Nothing was measured on a store, or with more than 1 GiB.
 
 ### 5.11 Large deletes in batches (M)
 
@@ -1218,6 +1222,8 @@ From 3.22: with batches of limited size a delete never needs more blocks than on
 From V4.2: a change that finds out only after its first step that a tree node is missing still ends the process with exit status 4, as it does for a damaged one. That can happen to a delete with more blocks than one request may fetch, after 128 rounds, and for a block that was not foreseen. With batches the first case goes away.
 
 From 5.9: a batch may end inside an extent. Count blocks, not entries, and end at the end of an entry; `remove_extents_from` can cut only at the front of what goes. `Fs::file_blocks` falls with each batch.
+
+From 5.10: files written in order have up to 4 times fewer leaves to read. `BTree::replace_range` removes a range and puts up to three entries there in one step, for instance the rest of an extent that a batch ends in.
 
 *Local log*: the record is the unlink. The batches are internal work without a record and run again after a replay from the orphan list.
 
@@ -1336,7 +1342,7 @@ e2e. Testing 5: kill, pause, cut from the store, kill the controller, with two o
 
 The draft measured only before most format changes. A bad page or record size found later would need a migration.
 
-- **5.22a**: the table for one volume, at level `local` too. After 4.19, 5.8, 5.12, 5.13 and V5.2. Run it as soon as these are merged. It decides whether 5.10 stays; 5.9 alone costs no stored byte. Its figures for `ls -l` and `rm -r` of a large directory go to the owner with question 28.
+- **5.22a**: the table for one volume, at level `local` too. After 4.19, 5.8, 5.12, 5.13 and V5.2. Run it as soon as these are merged. It decides whether [5.10](#510-extents-of-several-blocks-2-of-2-writers-create-them-m) stays; 5.9 alone costs no stored byte. To compare, `Fs::debug_longest_extent(1)` writes as before 5.10, but only a test can call it. Its figures for `ls -l` and `rm -r` of a large directory go to the owner with question 28.
 - **5.22b**: the density run, creating and opening a branch, aged volumes with branches, and each row of 5.22a that a later change of the format touches. After 4.17, 5.20 and V4.8, which checks volumes with branches. Also 100,000 empty volumes: whether RustFS takes that many directories under `vol/`, and how S3 spreads them, is not measured (V5.1).
 
 object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28, at the same level and with the same number of clients; the one million files need many clients at once too. A clean streaming check on aged volumes with snapshots. A miss is fixed before 5.19. Also: creating a snapshot and a branch at two sizes, and opening a branch. And the density run of 4.17 with 50,000 open volumes on RustFS, so that a surprise comes before the freeze.

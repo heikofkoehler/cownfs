@@ -60,7 +60,7 @@ are in the superblock or the manifest.
 |---|---|---|---|
 | Inode | inode number (8 bytes) | inode record (128 bytes) | one per file, directory or symlink |
 | Directory | inode of the directory (8), slot (8), part (1) | [a part of the entry](#the-directory-record) (55) | one per name of up to 45 bytes, up to five for longer ones |
-| Extent | inode number (8), number of its first 4 KiB block in the file (5) | [place and checksums](#extents) (23) | one for 1 to 4 stored blocks; the writer makes one for each block until item 5.10 |
+| Extent | inode number (8), number of its first 4 KiB block in the file (5) | [place and checksums](#extents) (23) | one for 1 to 4 stored blocks |
 | Snapshot | snapshot number (8) | [snapshot record](#snapshots) (124 bytes) | one per snapshot; in an object volume also one or more [companions](#companion-records) |
 | [Dead lists](#dead-lists) | snapshot number (8), generation (8), first block (8) | end, the block after the last one (8) | one per run of blocks that a commit let go of; only in an object volume that has or had a snapshot |
 
@@ -102,8 +102,9 @@ An extent has 1 to 4 blocks that follow each other in the file and on the disk:
 - In an object volume all its blocks are in one segment.
 - The extents of a file do not overlap, and none goes beyond its size.
 
-A write to one committed block of an extent, or a truncate into it, takes it apart. The
-other blocks are neither read nor moved. `churnfs-fsck` checks these rules.
+A write to some committed blocks of an extent, or a truncate into it, takes it apart. The
+other blocks are neither read nor moved. [Which extents a write makes](#what-a-write-and-a-commit-store)
+is not part of the format. `churnfs-fsck` checks these rules.
 
 ### The directory record
 
@@ -651,14 +652,19 @@ encoding, the rules and measured sizes are in the module text of
 
 ## What a write and a commit store
 
-A write request changes blocks in memory first. For each 4 KiB block it touches:
+A write request changes blocks in memory first:
 
-1. Look up the extent. If only a part of the block changes, read the old block.
-2. If the block was written since the last commit, change it again. Otherwise
-   take a **new** block number, put the new content there, and put the old number
-   on the list of freed blocks.
-3. Enter block number and checksum in the extent tree. If the block was in the
-   middle of an [extent](#extents), that one is split.
+1. Look up the extents of the 4 KiB blocks that it touches. If only a part of a block
+   changes, read the old block.
+2. A block that was written since the last commit is changed again, unless a snapshot has
+   it. All others get a **new** place, up to 4 at once: those that follow each other
+   between two multiples of 4 blocks in the file take as many block numbers in a row, or
+   fewer at the end of a segment or if an image has no more in a row.
+3. Enter them in the extent tree as one [extent](#extents). Old extents lose the blocks that
+   were replaced, and those numbers go on the list of freed blocks. If the new numbers
+   follow those of the extent just before in the file, and the rules allow it, that one gets
+   longer instead. So small writes in order make long extents too, but in an object volume
+   only within one commit, since each commit begins new segments.
 
 Then the inode gets its new size, times and change value. The tree nodes on the
 way from each changed entry up to the root are copied too. They stay in memory
@@ -844,7 +850,7 @@ stored. These steps change what this document describes:
 | Item | What changes |
 |---|---|
 | [V2.1](plan-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
-| [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | Done by 5.9: one [extent](#extents) has up to 4 blocks. 5.10 writes them, and changes no format |
+| [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | Done by 5.9: one [extent](#extents) has up to 4 blocks. 5.10, which writes them, changed no format |
 | [5.20](plan-items.md#520-settings-per-volume-snapshot-policy-durability-expiry-f-m) | The snapshot schedule, the level (`local` or `s3`), an expiry, limits for checkpoints and for the [tree](volume-scale-design.md#limits-for-a-whole-tree), and the allowance of the volume are stored in the manifest |
 | [V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l), [V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m) | The snapshot tree also has the names of forks, and what each may use of the limits of its tree. An object `forks/…` below the parent says whether a fork was used or dropped. A manifest can say "deleted" |
 | [V4.13](plan-items.md#v413-fork-by-mkdir-f-m) | The log on the node's disk has a record for the name of a fork |

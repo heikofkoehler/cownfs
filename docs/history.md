@@ -100,7 +100,7 @@ What was built differently from `architecture-plan.md`:
 | B-tree | Entries of variable size, only in leaves | Entries of a fixed size, also in inner nodes |
 | Backing store | Image file or block device | Image file, later also a bucket |
 | Bitmap | Copy-on-write | Two areas at fixed places, used in turn |
-| Extents | Runs of blocks later | One block each; runs are items 5.9 and 5.10 |
+| Extents | Runs of blocks later | One block each at first, up to four since items 5.9 and 5.10 |
 | State after a restart | Open question | Grace period with reclaim |
 | Connections | Pool of workers | One thread per connection |
 
@@ -140,7 +140,7 @@ Comments in the code and names of tests use the item names of `prs-plan-v2.md`:
 | R8 quota by blocks, R9 accept loop | Quota: not built. Refused connections are counted; the loop still polls |
 | P1 commit outside the lock, P2 COMMIT in groups, P3 free-block counter, P9 limit on uncommitted data | Built |
 | P4 parallel reads | Built; 8 times the speed with 16 readers was never measured |
-| P5 runs of blocks, S1 snapshots by age of a block, S6 hashed names | For object volumes: items 5.9 and 5.10, 5.1 to 5.3, 5.7 and 5.8 |
+| P5 runs of blocks, S1 snapshots by age of a block, S6 hashed names | P5 built by items 5.9 and 5.10; for object volumes: 5.1 to 5.3, 5.7 and 5.8 |
 | P7 overwrite in place, P8 fewer copies in READ | Not built |
 | S3 fast open, S4 paged bitmap | Built |
 | S5 attributes in a tree, S7 event loop | In the backlog |
