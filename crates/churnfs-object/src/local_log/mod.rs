@@ -551,7 +551,7 @@ impl LocalLog {
         self.core.with(|st| {
             let later = st.named.split_off(&place.synced.segno);
             if !st.named.is_empty() {
-                st.full = None;
+                st.try_again();
             }
             st.named = later;
         });

@@ -385,9 +385,16 @@ impl State {
         }
         self.forget_if_done(volume);
         if self.lowest() > self.oldest {
-            self.full = None;
+            self.try_again();
         }
         self.work |= self.earlier_done();
+    }
+
+    /// There may be space now. Whoever waits for the first frame sees no more that it
+    /// was refused, so the writer has to try it again.
+    pub fn try_again(&mut self) {
+        self.full = None;
+        self.work |= self.start.is_some();
     }
 
     /// No volume needs a record from before the present log ID.

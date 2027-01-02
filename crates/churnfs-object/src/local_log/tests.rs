@@ -845,6 +845,28 @@ fn a_full_log_can_be_started_again_and_again() {
     assert!(log.first_beat().is_some());
 }
 
+/// The first frame was refused, and a commit makes space before
+/// [`LocalLog::start_frame`] has looked. Nothing else wakes the writer then.
+#[test]
+fn the_first_frame_is_tried_again_once_there_is_space() {
+    let disk = SimDisk::new(3);
+    let mut log = Stepped::start(&disk, SMALL, None).unwrap();
+    let mut beat = log.first_beat();
+    let mut seq = 1;
+    while log.write(1, 1, seq, 0, &[1; 3000]) == Outcome::SafeTo(seq) {
+        seq += 1;
+        beat = log.log.place_for_beat();
+    }
+    drop(log);
+    disk.pass(Duration::from_secs(1));
+    let mut log = Stepped::start(&disk, SMALL, beat).unwrap();
+    assert_eq!(log.first_beat(), None);
+    log.log.committed(volume(1), 2, 0);
+    assert!(log.log.core.state().work, "the writer sleeps");
+    log.writer.work();
+    assert!(log.log.place_for_beat().is_some());
+}
+
 /// What the caller asks before and after it reads the log.
 #[test]
 fn a_directory_knows_its_ids() {
