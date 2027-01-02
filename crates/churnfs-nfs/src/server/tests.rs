@@ -9,7 +9,7 @@ use crate::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use crate::nfs4::{
     Compound, FileHandle, Op, StateId, FATTR4_SIZE, FATTR4_TYPE, NFS4ERR_BADSESSION,
     NFS4ERR_DENIED, NFS4ERR_MOVED, NFS4ERR_SHARE_DENIED, NFS4ERR_XDEV, NFS4_OK, OPEN4_CREATE,
-    UNCHECKED4, UNSTABLE4,
+    OP_PUTFH, UNCHECKED4, UNSTABLE4,
 };
 use crate::xdr::Reader;
 use churnfs_object::namespace::{Junction, NamespaceLog};
@@ -182,6 +182,25 @@ fn a_full_volume_holds_back_its_changes() {
     assert_eq!(held(Op::PutRootFh, change()), None);
     shared.slots.remove(&y.uuid());
     assert_eq!(held(Op::PutRootFh, change()), io);
+
+    // In a cluster the root also leads to volumes that are not open yet.
+    let mut node = shared.clone();
+    node.cluster = Some(Arc::new(ClusterView::new([1; 16])));
+    let mut other = session(&node);
+    let mut held_there = |ops| other.hold_back(&Compound { tag: b"", ops });
+    assert!(held_there(vec![Op::PutRootFh, change()]).is_none());
+    let result = held_there(vec![in_x(), change()]).unwrap();
+    assert_eq!(result.status, NFS4ERR_IO);
+
+    // The error stands at the first operation after SEQUENCE.
+    let sequence = Op::Sequence {
+        sessionid: [0; 16],
+        sequenceid: 1,
+        slotid: 0,
+        cachethis: false,
+    };
+    let result = held_there(vec![sequence, in_x(), change()]).unwrap();
+    assert_eq!((result.opnum, result.status), (OP_PUTFH, NFS4ERR_IO));
 
     // Perhaps another node has it by now.
     x.close_gate();

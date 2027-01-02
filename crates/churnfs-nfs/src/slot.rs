@@ -168,7 +168,7 @@ impl VolumeSlot {
 
     /// Do the commits of this volume fail although the store answers? Then it
     /// may help nobody to wait for the next one.
-    pub(crate) fn commits_fail(&self) -> bool {
+    pub fn commits_fail(&self) -> bool {
         let failing = self.commit.lock().unwrap().failing;
         failing && !self.store_is_away()
     }

@@ -208,7 +208,7 @@ pub fn render_waits(health: &StoreHealth, out: &mut String) {
     );
     out.push_str(&format!("{name} {}\n", health.waits()));
     let name = "churnfs_missing_object_reads_total";
-    let help = "Reads that failed because an object of a volume is not in the store";
+    let help = "Reads and commits that failed because an object of a volume is not in the store";
     head(out, name, "counter", help);
     out.push_str(&format!("{name} {}\n", health.missing_reads()));
 }

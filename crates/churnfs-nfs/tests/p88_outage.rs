@@ -903,6 +903,7 @@ fn a_commit_without_its_segment_table() {
         ops.create_dir(b"d", 0o755);
         ops
     };
+    assert!(r.srv.shared.slot().commits_fail());
     for root in [false, true] {
         let (status, replies) = c.call(b"mkdir", mkdir(root));
         // Nothing of it ran.
@@ -936,6 +937,12 @@ fn a_commit_without_its_segment_table() {
     let begin = Instant::now();
     while c.call(b"write", r.write(0, &[10; LEN])).0 != NFS4_OK {
         assert!(begin.elapsed() < TIMEOUT, "the commits still fail");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // That is over: a commit that is only slow is no error again. The answer
+    // can be out a moment before the thread notes it.
+    while r.srv.shared.slot().commits_fail() {
+        assert!(begin.elapsed() < TIMEOUT, "the old error stays");
         std::thread::sleep(Duration::from_millis(20));
     }
     let (status, _) = patient(&mut c, || mkdir(false));

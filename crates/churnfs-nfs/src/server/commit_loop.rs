@@ -313,11 +313,12 @@ impl Session {
                 Op::PutFh(AnyFileHandle::Live(h)) => {
                     see(slots.get(&h.fs_uuid).and_then(|s| over_limit(&s)));
                 }
-                // From a root filehandle it can get into any volume. The error
-                // of one of them is not for the others; a change of that one
-                // gets it from the commit it waits for.
+                // From a root filehandle it can get into any volume, in a
+                // cluster also into one that is not open yet. The error of one
+                // of them is not for the others; a change of that one gets it
+                // from the commit it waits for.
                 Op::PutRootFh | Op::PutFh(AnyFileHandle::Ns(_)) => match &slots.all()[..] {
-                    [only] => see(over_limit(only)),
+                    [only] if self.shared.cluster.is_none() => see(over_limit(only)),
                     all => (all.iter().map(|s| over_limit(s)))
                         .filter(|status| *status != Some(NFS4ERR_IO))
                         .for_each(&mut see),
