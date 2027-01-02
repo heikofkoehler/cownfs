@@ -173,8 +173,11 @@ pub struct LogStatus {
     pub needed: usize,
     pub bytes_on_disk: u64,
     /// Since the start.
+    pub records: u64,
     pub frames: u64,
     pub syncs: u64,
+    /// For writing and syncing those frames.
+    pub sync_time: Duration,
     pub bytes_written: u64,
     /// Records that are in memory only.
     pub bytes_waiting: usize,

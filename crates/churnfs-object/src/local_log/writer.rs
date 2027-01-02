@@ -138,6 +138,7 @@ impl Writer {
         st.busy = None;
         st.status.frames += 1;
         st.status.syncs += 1;
+        st.status.sync_time += self.core.disk.now().saturating_sub(now);
         st.status.bytes_written += self.frame.len() as u64;
         drop(st);
         self.tell(answers);

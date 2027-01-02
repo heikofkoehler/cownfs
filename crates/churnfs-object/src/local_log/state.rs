@@ -253,6 +253,7 @@ impl State {
         v.buf.extend_from_slice(&(len as u32).to_le_bytes());
         record.iter().for_each(|part| v.buf.extend_from_slice(part));
         v.next += 1;
+        self.status.records += 1;
         self.waiting += LEN + len;
         if v.waiting() >= self.sizes.idle {
             self.enqueue(volume);

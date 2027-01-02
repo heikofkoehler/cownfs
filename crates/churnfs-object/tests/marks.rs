@@ -4,9 +4,9 @@
 //! yet (3.36b, 3.37); here the test is the server.
 
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
 use churnfs_object::liveness::{acquire_volume, LivenessPolicy, NodeLease};
 use churnfs_object::local_log::sim::SimDisk;
 use churnfs_object::local_log::{LocalLog, LogDir, LogNotify, LogOptions, Outcome, VolumeId};
@@ -383,4 +383,58 @@ fn a_volume_that_is_only_read_gets_no_log() {
     let (mut fs, _) = open_volume_read_only(bucket, "r", "v", None).unwrap();
     let e = v.sink.attach_log(&mut fs, log()).unwrap_err();
     assert!(matches!(e, FsError::Invalid(_) | FsError::ReadOnly), "{e}");
+}
+
+/// The age of the oldest change that the bucket does not have, whatever fails
+/// and however often. The log must not confirm for longer than some time.
+#[test]
+fn the_oldest_unsaved_change_counts() {
+    let mut v = Volume::new();
+    let log = Arc::clone(v.sink.log().unwrap());
+    assert_eq!(log.key(), (v.fs.uuid(), v.newest().epoch));
+    let none = || log.waiting() == (Duration::ZERO, 0) && log.younger_than(Duration::ZERO);
+    assert!(none());
+    let change = |v: &mut Volume| {
+        std::thread::sleep(Duration::from_millis(30));
+        let from = Instant::now();
+        v.change();
+        (from, Instant::now())
+    };
+    // Was the oldest one made then? The two clocks are not read at once.
+    let oldest = |(from, to): (Instant, Instant)| {
+        let least = to.elapsed();
+        let (age, bytes) = log.waiting();
+        let most = from.elapsed() + Duration::from_millis(10);
+        assert!(least <= age && age <= most, "{least:?} {age:?} {most:?}");
+        assert!(bytes > 0 && !log.younger_than(least));
+        assert!(log.younger_than(Duration::from_secs(600)));
+    };
+    let first = change(&mut v);
+    oldest(first);
+    v.fs.set_fault_point(FaultPoint::AfterBitmap);
+    v.fs.commit().unwrap_err();
+    v.fs.clear_fault_point();
+    change(&mut v);
+    oldest(first);
+
+    // Two changes are in this commit, whose fate is unknown for a while.
+    let p = v.fs.prepare_sync().unwrap().unwrap();
+    let third = change(&mut v);
+    oldest(first);
+    v.lose_manifest(true);
+    v.fs.commit_handle(&p).unwrap().write().unwrap_err();
+    oldest(first);
+    v.net.heal();
+    v.fs.commit_handle(&p).unwrap().write().unwrap();
+    v.fs.finish_sync(p);
+    oldest(third);
+    assert_eq!(log.stored_to(), v.fs.last_seq().unwrap() - 1);
+
+    v.commit();
+    assert!(none());
+    // What the log does not get waits as well.
+    v.fs.setxattr(ROOT_INO, b"user.a", b"1").unwrap();
+    assert!(!log.younger_than(Duration::ZERO));
+    v.commit();
+    assert!(none());
 }
