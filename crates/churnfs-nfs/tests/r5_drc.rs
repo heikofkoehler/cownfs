@@ -18,6 +18,7 @@ use churnfs_nfs::nfs4::{
 use churnfs_nfs::rpc;
 use churnfs_nfs::server::Shared;
 use churnfs_nfs::xdr::Writer;
+use churnfs_object::keys::test_id;
 use churnfs_object::{create_volume, BucketOp, FaultBucket, MemObjectStore, ObjectVolume};
 use common::{establish_client, NfsClient, Ops, TestServer};
 
@@ -265,7 +266,7 @@ struct Rig {
 
 fn rig() -> Rig {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 18).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
     let file = fs.create(ROOT_INO, b"f", 0o666, 0, 0).unwrap();
     fs.commit().unwrap();
     let uuid = fs.uuid();

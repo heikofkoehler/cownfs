@@ -24,6 +24,7 @@ use churnfs_nfs::nfs4::{
     NFS4ERR_NO_GRACE, NFS4_OK, WRITE_LT,
 };
 use churnfs_nfs::server::Shared;
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::read_claim;
 use churnfs_object::namespace::ControlLog;
 use churnfs_object::{create_volume, open_volume_read_only, Bucket, GcPolicy, MemObjectStore};
@@ -201,15 +202,19 @@ fn clients_wait(rig: &Rig, vol: usize, ino: u64) {
     }
 }
 
+fn not_placed(vol: &str) -> String {
+    format!("volume {}: not placed", test_id(vol))
+}
+
 /// Wait until the controller could not place `va`, and nobody else complains.
 fn until_not_placed(rig: &Rig, since: Instant) {
     rig.until("the controller looks at va", |r| {
         let controller = r.controller().unwrap();
-        let notes = |text| r.node(&controller).notes_since(since, text);
-        for other in ["volume vb: not placed", "volume vc: not placed"] {
-            assert!(notes(other).is_empty(), "{other}");
+        let notes = |text: &str| r.node(&controller).notes_since(since, text);
+        for other in ["vb", "vc"].map(not_placed) {
+            assert!(notes(&other).is_empty(), "{other}");
         }
-        !notes("volume va: not placed").is_empty()
+        !notes(&not_placed("va")).is_empty()
     });
 }
 
@@ -262,12 +267,13 @@ fn one_manifest_cannot_be_read(what: Spoil) {
     until_not_placed(&rig, others.since);
     let hits = rig.spoiled.hits("n1");
     let agent = &rig.node(&controller).agent;
-    agent.request_move("va", "n1").unwrap();
+    agent.request_move("a", "n1").unwrap();
+    let va = test_id("va").to_string();
     rig.until("n1 tries to take va", |r| {
-        let notes = r.node("n1").notes_since(others.since, "va");
+        let notes = r.node("n1").notes_since(others.since, &va);
         notes
             .iter()
-            .any(|m| m.contains("trying again") || m.contains("take over va"))
+            .any(|m| m.contains("trying again") || m.contains(&format!("take over {va}")))
     });
     assert!(rig.spoiled.hits("n1") > hits);
     clients_wait(&rig, 0, ino);
@@ -737,7 +743,8 @@ fn the_ledger_finds_what_is_wrong() {
 
     // A volume without the file, then without one block, then whole.
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (mut fs, _sink) = create_volume(Arc::clone(&store), ROOT, "va", "n", 4096).unwrap();
+    let (mut fs, _sink) =
+        create_volume(Arc::clone(&store), ROOT, test_id("va"), "n", 4096).unwrap();
     l.sends(&place(2), 5);
     l.confirm(&place(2));
     assert!(l.compare(0, &fs)[0].contains("no file f"));
@@ -751,7 +758,7 @@ fn the_ledger_finds_what_is_wrong() {
     fs.write(ino, 2 * BLOCK as u64, &data(2, 5)).unwrap();
     assert!(l.compare(0, &fs).is_empty());
     fs.commit().unwrap();
-    let (fs, _) = open_volume_read_only(store, ROOT, "va", None).unwrap();
+    let (fs, _) = open_volume_read_only(store, ROOT, test_id("va"), None).unwrap();
     assert!(l.compare(0, &fs).is_empty());
 }
 
@@ -774,7 +781,8 @@ fn a_dead_node_reaches_nobody() {
     assert_eq!(rig.objects(""), all);
     // All it confirmed is there without it.
     let ledger = load.stop();
-    let (fs, _) = open_volume_read_only(Arc::clone(&rig.store) as _, ROOT, "va", None).unwrap();
+    let (fs, _) =
+        open_volume_read_only(Arc::clone(&rig.store) as _, ROOT, test_id("va"), None).unwrap();
     assert_eq!(ledger.compare(0, &fs), Vec::<String>::new());
     fs.check().unwrap();
 }

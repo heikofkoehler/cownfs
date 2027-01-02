@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use churnfs_core::engine::{CheckReport, FsError};
+use churnfs_object::keys::test_id;
 use churnfs_object::{open_volume_read_only, Bucket};
 
 /// Compare the newest generation block by block: what the table has as live
@@ -15,7 +16,7 @@ pub fn check_live_map(
     root: &str,
     vol: &str,
 ) -> Result<CheckReport, FsError> {
-    let (fs, _) = open_volume_read_only(bucket, root, vol, None)?;
+    let (fs, _) = open_volume_read_only(bucket, root, test_id(vol), None)?;
     fs.check()
 }
 

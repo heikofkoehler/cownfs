@@ -22,6 +22,7 @@ use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4;
 use churnfs_nfs::server::{Shared, PARKED};
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{break_session, read_session, Break, SessionState};
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
@@ -39,11 +40,12 @@ fn fsid(attrs: &[(u32, Vec<u8>)]) -> Vec<u8> {
 #[test]
 fn half_applied_hook_survives_the_takeover() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (mut fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, "va", "mkfs", 4096).unwrap();
+    let (mut fs, _sink) =
+        create_volume(Arc::clone(&bucket), ROOT, test_id("va"), "mkfs", 4096).unwrap();
     let snapshot = halfway::prepare(&mut fs);
     drop(fs);
     let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
-    ns.add(&bucket, ROOT, "a", "va").unwrap();
+    ns.add(&bucket, ROOT, "a", test_id("va")).unwrap();
     let n1 = Node::start(&bucket, "n1");
     let failed = Arc::new(Mutex::new(Vec::new()));
     let f = Arc::clone(&failed);
@@ -73,8 +75,8 @@ fn namespace_root_referrals_move_and_restart() {
     n1.agent.round().unwrap();
     n2.agent.round().unwrap();
     // Sorted placement: va on n1, vb on n2.
-    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
-    assert_eq!(n2.agent.owned_volume().as_deref(), Some("vb"));
+    assert_eq!(n1.agent.owned_volume(), Some(test_id("va")));
+    assert_eq!(n2.agent.owned_volume(), Some(test_id("vb")));
 
     // The root lists both junctions, each its own filesystem.
     let mut c = NfsClient::connect(&n1.addr);
@@ -238,9 +240,11 @@ fn namespace_root_referrals_move_and_restart() {
     assert_ne!(own_client, held_client);
     drop(holder);
     let moved = Instant::now();
-    n1.agent.request_move("va", "n3").unwrap();
+    n1.agent
+        .request_move(&test_id("va").to_string(), "n3")
+        .unwrap();
     rounds(&[&n1, &n2, &n3], "va moved to n3", || {
-        n1.released() && n3.agent.owned_volume().as_deref() == Some("va")
+        n1.released() && n3.agent.owned_volume() == Some(test_id("va"))
     });
     assert!(
         moved.elapsed() < policy().takeover_wait() * 3,
@@ -307,7 +311,7 @@ fn namespace_root_referrals_move_and_restart() {
     rounds(&[&m3, &m2], "both volumes back", || {
         m3.agent.owned_volume().is_some() && m2.agent.owned_volume().is_some()
     });
-    let (va_node, vb_node) = if m3.agent.owned_volume().as_deref() == Some("va") {
+    let (va_node, vb_node) = if m3.agent.owned_volume() == Some(test_id("va")) {
         (&m3, &m2)
     } else {
         (&m2, &m3)
@@ -338,7 +342,7 @@ fn clients_reclaim_after_a_takeover() {
     let net = Arc::new(churnfs_object::FaultBucket::new(Arc::clone(&bucket)));
     let n1 = start(&(Arc::clone(&net) as Arc<dyn Bucket>), "n1");
     rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
-    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    assert_eq!(n1.agent.owned_volume(), Some(test_id("va")));
     n1.shared.exit_grace_period();
     let other = start(&bucket, "other");
     rounds(&[&n1, &other], "vb placed", || {
@@ -360,7 +364,7 @@ fn clients_reclaim_after_a_takeover() {
     net.set_down(true);
     let n2 = start(&bucket, "n2");
     rounds(&[&other, &n2], "va taken over", || {
-        n2.agent.owned_volume().as_deref() == Some("va")
+        n2.agent.owned_volume() == Some(test_id("va"))
     });
     assert!(!n2.noted("no grace period"));
     let mut c = NfsClient::connect(&n2.addr);
@@ -403,7 +407,7 @@ fn clients_reclaim_after_a_move_from_another_version() {
     rounds(&[&n1, &n2], "both volumes placed", || {
         n1.agent.owned_volume().is_some() && n2.agent.owned_volume().is_some()
     });
-    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    assert_eq!(n1.agent.owned_volume(), Some(test_id("va")));
     n1.shared.exit_grace_period();
     let mut c = NfsClient::connect(&n1.addr);
     let old = establish_client(&mut c, b"c");
@@ -411,10 +415,14 @@ fn clients_reclaim_after_a_move_from_another_version() {
     drop(c);
     let n3 = start("n3");
     n3.agent.round().unwrap();
-    n1.agent.request_move("va", "n3").unwrap();
+    for unknown in ["va", &test_id("vx").to_string()] {
+        let e = n1.agent.request_move(unknown, "n3").unwrap_err();
+        assert_eq!(e, format!("no volume {unknown} in the namespace"));
+    }
+    n1.agent.request_move("a", "n3").unwrap();
     rounds(&[&n1], "va released", || n1.released());
 
-    let dir = format!("{ROOT}/vol/va/state");
+    let dir = format!("{ROOT}/vol/{}/state", test_id("va"));
     let states = bucket.list_after(&dir, None).unwrap();
     assert_eq!(states.len(), 1, "{states:?}");
     let key = format!("{dir}/{}", states[0].rsplit('/').next().unwrap());
@@ -423,7 +431,7 @@ fn clients_reclaim_after_a_move_from_another_version() {
     bucket.put(&key, b"CWST\0\0\0\0".to_vec()).unwrap();
 
     rounds(&[&n3], "va moved to n3", || {
-        n3.agent.owned_volume().as_deref() == Some("va")
+        n3.agent.owned_volume() == Some(test_id("va"))
     });
     assert!(n3.noted("open state of version 1, this build reads 4); clients reclaim"));
     assert!(!n3.noted("no grace period"));
@@ -493,7 +501,7 @@ fn rename_and_link_across_volumes_are_refused() {
     rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
     // One more round: the node knows both junctions.
     n1.agent.round().unwrap();
-    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    assert_eq!(n1.agent.owned_volume(), Some(test_id("va")));
     write_file(&n1.addr, &ua, b"x", b"data");
 
     // Handles for the saved and the current directory; None is the
@@ -571,7 +579,7 @@ fn export_rules_apply_to_the_owned_volume() {
     let n1 = node("n1", "127.0.0.1/32:ro,root_squash");
     rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
     n1.agent.round().unwrap();
-    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    assert_eq!(n1.agent.owned_volume(), Some(test_id("va")));
     assert_eq!(mkdir(&n1, b"d").0, 30); // ROFS
     n1.stop();
 
@@ -596,11 +604,12 @@ fn export_rules_apply_to_the_owned_volume() {
 fn move_after_a_failed_upload(newer_file: bool) {
     let store = Arc::new(MemObjectStore::new());
     let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
-    let (fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, "va", "mkfs", 4096).unwrap();
+    let (fs, _sink) =
+        create_volume(Arc::clone(&bucket), ROOT, test_id("va"), "mkfs", 4096).unwrap();
     let uuid = fs.uuid();
     drop(fs);
     let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
-    ns.add(&bucket, ROOT, "a", "va").unwrap();
+    ns.add(&bucket, ROOT, "a", test_id("va")).unwrap();
     let n1 = Node::start(&bucket, "n1");
     // The test plays the background sync thread; stop that one.
     n1.shared.set_txg_interval_ms(PARKED);
@@ -608,7 +617,7 @@ fn move_after_a_failed_upload(newer_file: bool) {
     rounds(&[&n1], "va placed", || n1.agent.owned_volume().is_some());
     let n2 = Node::start(&bucket, "n2");
     n2.agent.round().unwrap();
-    n1.agent.request_move("va", "n2").unwrap();
+    n1.agent.request_move("a", "n2").unwrap();
 
     let create = |name: &[u8]| {
         let slot = n1.shared.slot();
@@ -633,13 +642,16 @@ fn move_after_a_failed_upload(newer_file: bool) {
 
     // The store is still down: no move, and n1 goes on serving.
     n1.agent.round().unwrap();
-    assert!(n1.noted("hand off va to n2"), "no move was tried");
+    assert!(
+        n1.noted(&format!("hand off {} to n2", test_id("va"))),
+        "no move was tried"
+    );
     assert!(!n1.released());
     assert_eq!(read_file(&n1.addr, &uuid, b"early"), b"early");
 
     store.heal_creates();
     rounds(&[&n1, &n2], "va moved to n2", || {
-        n1.released() && n2.agent.owned_volume().as_deref() == Some("va")
+        n1.released() && n2.agent.owned_volume() == Some(test_id("va"))
     });
     assert_eq!(read_file(&n2.addr, &uuid, b"early"), b"early");
     if newer_file {
@@ -719,7 +731,7 @@ impl Bucket for LostHandoff {
 /// serve again, and once it learns the outcome it is released, not fenced.
 /// Either the background sync or the agent's next round finds out.
 fn move_with_an_unknown_outcome(background: bool) {
-    let keys = VolumeKeys::new(ROOT, "va").unwrap();
+    let keys = VolumeKeys::new(ROOT, test_id("va")).unwrap();
     let store = Arc::new(LostHandoff {
         inner: MemObjectStore::new(),
         dir: keys.manifest_dir(),
@@ -727,11 +739,12 @@ fn move_with_an_unknown_outcome(background: bool) {
         lost: Mutex::new(None),
     });
     let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
-    let (fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, "va", "mkfs", 4096).unwrap();
+    let (fs, _sink) =
+        create_volume(Arc::clone(&bucket), ROOT, test_id("va"), "mkfs", 4096).unwrap();
     let uuid = fs.uuid();
     drop(fs);
     let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
-    ns.add(&bucket, ROOT, "a", "va").unwrap();
+    ns.add(&bucket, ROOT, "a", test_id("va")).unwrap();
     let n1 = Node::start(&bucket, "n1");
     if !background {
         n1.shared.set_txg_interval_ms(PARKED);
@@ -752,11 +765,14 @@ fn move_with_an_unknown_outcome(background: bool) {
         }
     }
 
-    n1.agent.request_move("va", "n2").unwrap();
+    n1.agent.request_move("a", "n2").unwrap();
     store.armed.store(true, SeqCst);
     // The round also reads the manifest that cannot be read now.
     let _ = n1.agent.round();
-    assert!(n1.noted("hand off va to n2"), "no move was tried");
+    assert!(
+        n1.noted(&format!("hand off {} to n2", test_id("va"))),
+        "no move was tried"
+    );
     assert!(store.lost.lock().unwrap().is_some());
     assert!(!n1.released() && !n1.fenced());
     let root_status = || {
@@ -777,10 +793,10 @@ fn move_with_an_unknown_outcome(background: bool) {
     }
     rounds(&[&n1, &n2], "va moved to n2", || {
         assert!(!n1.fenced(), "n1 fenced itself");
-        n1.released() && n2.agent.owned_volume().as_deref() == Some("va")
+        n1.released() && n2.agent.owned_volume() == Some(test_id("va"))
     });
     assert!(n1
-        .saw(|e| matches!(e, AgentEvent::Released { volume, to } if volume == "va" && to == "n2")));
+        .saw(|e| matches!(e, AgentEvent::Released { volume, to } if *volume == test_id("va") && to == "n2")));
     assert_eq!(read_file(&n2.addr, &uuid, b"f3"), b"moved");
     assert!(n2.noted("state records, no grace period"));
     n1.stop();

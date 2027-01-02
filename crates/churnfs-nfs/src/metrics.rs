@@ -9,7 +9,7 @@ use crate::server::{op_name, ConnStats};
 use crate::slot::VolumeSlot;
 use crate::throttle::Throttle;
 use churnfs_core::health::StoreHealth;
-use churnfs_object::{gc, VolumeStats};
+use churnfs_object::{gc, VolumeId, VolumeStats};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -362,7 +362,7 @@ const PER_VOLUME: [PerVolume; 17] = [
 /// lock of a filesystem and sends no request, so it answers during an outage
 /// of the store.
 pub fn render_volumes(slots: &[Arc<VolumeSlot>], out: &mut String) {
-    let mut volumes: Vec<(&str, VolumeStats)> = slots
+    let mut volumes: Vec<(VolumeId, VolumeStats)> = slots
         .iter()
         .filter_map(|slot| {
             let v = slot.volume()?;
@@ -377,7 +377,6 @@ pub fn render_volumes(slots: &[Arc<VolumeSlot>], out: &mut String) {
         return;
     }
     volumes.sort_by_key(|(id, _)| *id);
-    // An id needs no escaping: see `churnfs_object::keys::validate_id`.
     for (name, kind, help, value) in PER_VOLUME {
         head(out, name, kind, help);
         for (id, s) in &volumes {

@@ -87,7 +87,7 @@ use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_core::store::StoreError;
 
 use crate::bucket::{CreateError, ETag, Fetched, ReplaceError};
-use crate::keys::{ClusterKeys, VolumeKeys};
+use crate::keys::{ClusterKeys, VolumeId, VolumeKeys};
 use crate::manifest::{Manifest, ManifestLog};
 use crate::volume::{
     once_a_minute, open_volume_as, open_volume_read_only, wrong_format, ObjectVolume, Stamp,
@@ -180,8 +180,8 @@ pub struct SessionObject {
     /// Counts the versions its process wrote.
     pub seq: u64,
     pub state: SessionState,
-    /// The volumes it holds: for the controller, which places volumes, and for
-    /// nobody else.
+    /// The uuids of the volumes it holds: for the controller, which places
+    /// volumes, and for nobody else.
     pub volumes: Vec<String>,
     /// Who broke it: a node and its session.
     pub by: Option<(String, u64)>,
@@ -1061,7 +1061,7 @@ fn io_err(e: io::Error) -> FsError {
 
 /// Trouble with the store that may pass, unlike an answer that will not
 /// change.
-fn is_temporary(e: &io::Error) -> bool {
+pub(crate) fn is_temporary(e: &io::Error) -> bool {
     use io::ErrorKind::{AlreadyExists, InvalidData, InvalidInput, NotFound};
     !matches!(
         e.kind(),
@@ -1098,13 +1098,6 @@ fn judge(
     }
 }
 
-/// What a taker knows about the volume it wants.
-#[derive(Debug, Clone, Default)]
-pub struct Want {
-    /// None: any.
-    pub uuid: Option<[u8; 16]>,
-}
-
 /// The newest manifest of a volume, as a waiting taker has seen it.
 struct Seen {
     generation: u64,
@@ -1126,8 +1119,7 @@ struct Waiter<'a> {
     bucket: &'a Arc<dyn Bucket>,
     log: ManifestLog,
     root: &'a str,
-    vol: &'a str,
-    want: &'a Want,
+    vol: VolumeId,
     lease: &'a NodeLease,
     seen: Option<Seen>,
     /// The generation that [`Self::can_open`] opened.
@@ -1140,8 +1132,7 @@ impl<'a> Waiter<'a> {
     fn new(
         bucket: &'a Arc<dyn Bucket>,
         root: &'a str,
-        vol: &'a str,
-        want: &'a Want,
+        vol: VolumeId,
         lease: &'a NodeLease,
     ) -> Result<Self, FsError> {
         let keys = VolumeKeys::new(root, vol).map_err(io_err)?;
@@ -1150,7 +1141,6 @@ impl<'a> Waiter<'a> {
             log: ManifestLog::in_bucket(Arc::clone(bucket), &keys),
             root,
             vol,
-            want,
             lease,
             seen: None,
             opened: None,
@@ -1175,21 +1165,12 @@ impl<'a> Waiter<'a> {
         Ok(())
     }
 
-    /// The newest manifest. An error if it is not of the volume we want, or if
-    /// this build cannot write it: before anything is written.
+    /// The newest manifest. An error if it is not of this volume
+    /// ([`ManifestLog`]), or if this build cannot write it: before anything is
+    /// written.
     fn head(&self) -> Result<Manifest, FsError> {
         let head = self.log.head(0).map_err(io_err)?;
         let head = head.ok_or(FsError::NotFound)?;
-        let wrong = |what: &str| {
-            let text = format!("volume {}: {what}", self.vol);
-            Err(io_err(io::Error::new(io::ErrorKind::InvalidData, text)))
-        };
-        if head.volume_id != self.vol {
-            return wrong(&format!("its manifest is of volume {}", head.volume_id));
-        }
-        if self.want.uuid.is_some_and(|u| u != head.uuid) {
-            return wrong("uuid does not match the namespace");
-        }
         if !head.writable {
             return Err(wrong_format());
         }
@@ -1313,16 +1294,16 @@ impl<'a> Waiter<'a> {
 pub fn acquire_volume(
     bucket: &Arc<dyn Bucket>,
     root: &str,
-    vol: &str,
+    vol: VolumeId,
     lease: &NodeLease,
     note: impl FnMut(&str),
 ) -> Result<(Fs, Arc<ObjectVolume>, Free), FsError> {
-    acquire_volume_unless(bucket, root, vol, &Want::default(), lease, note, || false)
+    acquire_volume_unless(bucket, root, vol, lease, note, || false)
         .map(|r| r.expect("never cancelled"))
 }
 
-/// [`acquire_volume`] for a volume as `want` says, giving up (`Ok(None)`) while
-/// waiting once `cancel` says so (the volume was assigned elsewhere meanwhile).
+/// [`acquire_volume`], giving up (`Ok(None)`) while waiting once `cancel` says
+/// so (the volume was assigned elsewhere meanwhile).
 ///
 /// Once a takeover manifest of ours may be stored, `cancel` is not asked any
 /// more: giving up then would leave a volume whose owner is alive and does not
@@ -1330,13 +1311,12 @@ pub fn acquire_volume(
 pub fn acquire_volume_unless(
     bucket: &Arc<dyn Bucket>,
     root: &str,
-    vol: &str,
-    want: &Want,
+    vol: VolumeId,
     lease: &NodeLease,
     mut note: impl FnMut(&str),
     mut cancel: impl FnMut() -> bool,
 ) -> Result<Option<(Fs, Arc<ObjectVolume>, Free)>, FsError> {
-    let mut waiter = Waiter::new(bucket, root, vol, want, lease)?;
+    let mut waiter = Waiter::new(bucket, root, vol, lease)?;
     // The generation after which our manifest may be, or may still arrive.
     let mut sent: Option<u64> = None;
     loop {
@@ -1393,11 +1373,10 @@ pub fn acquire_volume_unless(
 pub fn force_volume(
     bucket: &Arc<dyn Bucket>,
     root: &str,
-    vol: &str,
+    vol: VolumeId,
     lease: &NodeLease,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
-    let want = Want::default();
-    let mut waiter = Waiter::new(bucket, root, vol, &want, lease)?;
+    let mut waiter = Waiter::new(bucket, root, vol, lease)?;
     // A running owner can beat or commit between two of our steps.
     for _ in 0..FORCE_TRIES {
         let head = waiter.head()?;

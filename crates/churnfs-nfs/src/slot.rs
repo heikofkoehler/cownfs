@@ -267,6 +267,7 @@ impl Slots {
 mod tests {
     use super::*;
     use crate::cluster::placeholder_fs;
+    use churnfs_object::keys::test_id;
 
     fn slot() -> Arc<VolumeSlot> {
         Arc::new(VolumeSlot::new(placeholder_fs(), None, Arc::default()))
@@ -384,7 +385,8 @@ mod tests {
     fn the_object_volume_has_its_say() {
         let bucket: Arc<dyn churnfs_object::Bucket> =
             Arc::new(churnfs_object::MemObjectStore::new());
-        let (fs, sink) = churnfs_object::create_volume(bucket, "r", "v", "n1", 1024).unwrap();
+        let (fs, sink) =
+            churnfs_object::create_volume(bucket, "r", test_id("v"), "n1", 1024).unwrap();
         let s = VolumeSlot::new(fs, Some(Arc::clone(&sink)), Arc::default());
         assert!(s.serving());
         sink.begin_handoff("n2").unwrap();

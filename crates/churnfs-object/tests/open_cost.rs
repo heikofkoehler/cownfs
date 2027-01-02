@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::sparse_mem::{generated, SparseMemStore};
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, BucketOp, FaultBucket, GcPolicy,
@@ -31,7 +32,7 @@ const OPS: [BucketOp; 9] = [
 /// snapshots with a changed block after each.
 fn build(extents: u64, snapshots: u64) -> Arc<FaultBucket> {
     let store = Arc::new(FaultBucket::new(Arc::new(SparseMemStore::new())));
-    let (mut fs, volume) = create_volume(store.clone(), "r", "v", "n1", 1 << 31).unwrap();
+    let (mut fs, volume) = create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 31).unwrap();
     volume.device().set_cache_segments(16);
     // The number of manifests counts in the search for the newest one. So no
     // volume keeps old ones.
@@ -76,14 +77,14 @@ fn requests(store: &Arc<FaultBucket>, open: impl FnOnce() -> Fs) -> ([u64; OPS.l
 /// Requests to open the volume, without and with an owner.
 fn cost(store: &Arc<FaultBucket>) -> [[u64; OPS.len()]; 2] {
     let (read_only, fs) = requests(store, || {
-        open_volume_read_only(store.clone(), "r", "v", None)
+        open_volume_read_only(store.clone(), "r", test_id("v"), None)
             .unwrap()
             .0
     });
     drop(fs);
     let mut volume = None;
     let (owner, mut fs) = requests(store, || {
-        let (fs, v) = open_volume(store.clone(), "r", "v", "n1").unwrap();
+        let (fs, v) = open_volume(store.clone(), "r", test_id("v"), "n1").unwrap();
         volume = Some(v);
         fs
     });

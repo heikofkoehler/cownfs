@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::nfs4::{FILE_SYNC4, UNSTABLE4};
+use churnfs_object::keys::test_id;
 use churnfs_object::{create_volume, BucketOp, FaultBucket, GcPolicy, MemObjectStore};
 use common::{NfsClient, Ops, TestServer};
 
@@ -43,7 +44,7 @@ struct Rig {
 impl Rig {
     fn new(n: usize, interval_ms: u64) -> Rig {
         let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-        let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 18).unwrap();
+        let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
         // No commits for the housekeeping of the volume.
         sink.set_gc_policy(GcPolicy {
             idle_commit_interval: Duration::from_secs(3600),

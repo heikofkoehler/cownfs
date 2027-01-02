@@ -17,6 +17,7 @@ use churnfs_nfs::nfs4::{
 };
 use churnfs_nfs::server::Shared;
 use churnfs_nfs::state::StateLogRecord;
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, BucketOp, Fault, FaultBucket, GcPolicy,
     MemObjectStore, ObjectVolume,
@@ -42,7 +43,7 @@ impl Rig {
     fn new(n: usize) -> Rig {
         let store = Arc::new(MemObjectStore::new());
         let net = Arc::new(FaultBucket::new(store.clone()));
-        let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 18).unwrap();
+        let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
         // No commits for the housekeeping of the volume.
         sink.set_gc_policy(GcPolicy {
             idle_commit_interval: Duration::from_secs(3600),
@@ -110,7 +111,7 @@ impl Rig {
 
     /// What the store has now.
     fn stored(&self) -> Fs {
-        let (fs, _) = open_volume_read_only(self.store.clone(), "r", "v", None).unwrap();
+        let (fs, _) = open_volume_read_only(self.store.clone(), "r", test_id("v"), None).unwrap();
         fs.check().unwrap();
         fs
     }
@@ -508,7 +509,7 @@ fn a_lost_node_loses_nothing_confirmed() {
         r.net.set_down(true);
         std::thread::sleep(MS * 200);
         // The next owner. It ends the service of the first one.
-        let (fs, _) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
+        let (fs, _) = open_volume(r.store.clone(), "r", test_id("v"), "n2").unwrap();
         fs.check().unwrap();
         r.net.heal();
         let Rig { srv, inos, .. } = r;
@@ -634,7 +635,7 @@ fn a_move_with_waiting_replies() {
             replies
         };
         let (changed, opened) = (receive(&mut c, 40), receive(&mut opener, 10));
-        let (fs, _) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
+        let (fs, _) = open_volume(r.store.clone(), "r", test_id("v"), "n2").unwrap();
         let has = |name: String| fs.lookup(ROOT_INO, name.as_bytes()).unwrap().is_some();
         for xid in &changed {
             let i = sent[xid];
@@ -678,7 +679,7 @@ fn a_lost_volume_confirms_nothing() {
         c
     });
     until("all wait", || r.waiting() == 4);
-    let (other, _) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
+    let (other, _) = open_volume(r.store.clone(), "r", test_id("v"), "n2").unwrap();
     for c in &mut clients[..3] {
         let (_, status, replies) = c.receive_any().expect("closed");
         assert_eq!((status, replies.len()), (NFS4ERR_DELAY, 1), "{replies:?}");
@@ -755,7 +756,7 @@ fn a_closed_gate_does_not_confirm_a_change() {
         c.send(b"mkdir", 0, ops.finish());
         std::thread::sleep(MS * 200);
         // Before the change runs, so that no commit of it can come first.
-        let (next, _) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
+        let (next, _) = open_volume(r.store.clone(), "r", test_id("v"), "n2").unwrap();
         r.sink.set_stale_bound(Some(Duration::ZERO));
         // The next commit finds out that the volume is lost, but not soon.
         r.slow(MS * 3000);

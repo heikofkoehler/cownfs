@@ -39,12 +39,13 @@ use churnfs_core::volume::{
 
 use crate::bucket::ETag;
 use crate::caslog::{CasError, CasLog};
-use crate::keys::{validate_id, VolumeKeys};
+use crate::keys::{validate_id, VolumeId, VolumeKeys};
 use crate::segtable::{TableRoot, MAX_SEG_BLOCKS};
 use crate::Bucket;
 
 pub const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"cowmfst1");
-pub const MANIFEST_VERSION: u32 = 2;
+/// 1 had no segment table, 2 had the name of the volume.
+pub const MANIFEST_VERSION: u32 = 3;
 const HEADER_LEN: usize = 32;
 
 /// Unknown section with this bit: the manifest cannot be read.
@@ -140,7 +141,7 @@ pub struct Manifest {
     /// The process of `owner` that took the volume over (see
     /// [`crate::liveness`]). 0: written by a tool, which never serves.
     pub session: u64,
-    pub volume_id: String,
+    /// Of the volume. Its keys have it too: see [`ManifestLog`].
     pub uuid: [u8; 16],
     // --- trees and allocators
     pub roots: Roots,
@@ -199,15 +200,14 @@ thread_local! {
 }
 
 impl Manifest {
-    /// Generation 1 of a fresh volume, owned by `owner` with epoch 1.
-    pub fn genesis(volume_id: &str, owner: &str, uuid: [u8; 16], logical_size_blocks: u64) -> Self {
+    /// Generation 1 of the fresh volume `id`, owned by `owner` with epoch 1.
+    pub fn genesis(id: VolumeId, owner: &str, logical_size_blocks: u64) -> Self {
         Self {
             generation: 1,
             epoch: 1,
             owner: owner.to_string(),
             session: 0,
-            volume_id: volume_id.to_string(),
-            uuid,
+            uuid: id.0,
             roots: Roots::default(),
             next_inode: 0,
             next_snap: 0,
@@ -226,6 +226,11 @@ impl Manifest {
             successor: None,
             writable: true,
         }
+    }
+
+    /// Which volume it is of.
+    pub fn volume(&self) -> VolumeId {
+        VolumeId(self.uuid)
     }
 
     /// The next manifest of the same owner: generation + 1, same epoch,
@@ -294,7 +299,6 @@ impl Manifest {
     /// Check the invariants a single manifest must hold.
     pub fn validate(&self) -> Result<(), String> {
         validate_id("owner", &self.owner).map_err(|e| e.to_string())?;
-        validate_id("volume id", &self.volume_id).map_err(|e| e.to_string())?;
         if let Some(s) = &self.successor {
             validate_id("successor", s).map_err(|e| e.to_string())?;
         }
@@ -388,7 +392,7 @@ impl Manifest {
                 self.generation, prev.generation
             ));
         }
-        if self.volume_id != prev.volume_id || self.uuid != prev.uuid {
+        if self.uuid != prev.uuid {
             return Err("volume identity changed".into());
         }
         if self.segment_blocks != prev.segment_blocks {
@@ -451,7 +455,6 @@ impl Manifest {
 
         let mut s = W::default();
         s.str(&self.owner);
-        s.str(&self.volume_id);
         s.u64(self.session);
         section(&mut body, TAG_OWNER, s)?;
 
@@ -542,7 +545,13 @@ impl Manifest {
         }
         let version = h.u32()?;
         if version != MANIFEST_VERSION {
-            return Err(bad(&format!("unsupported manifest version {version}")));
+            return Err(bad(&match version {
+                1 | 2 => format!(
+                    "manifest version {version} is of an earlier version of ChurnFS, whose \
+                     volumes have to be made anew"
+                ),
+                _ => format!("unsupported manifest version {version}"),
+            }));
         }
         if h.u32()? != 0 {
             return Err(bad("manifest reserved field is not zero"));
@@ -557,7 +566,7 @@ impl Manifest {
             return Err(bad("manifest checksum mismatch"));
         }
 
-        let mut m = Manifest::genesis("x", "x", [0; 16], 0);
+        let mut m = Manifest::genesis(VolumeId([0; 16]), "x", 0);
         let (mut core, mut owner, mut roots, mut table) = (false, false, false, false);
         let mut seen: Vec<u16> = Vec::new();
         let mut r = R::new(body);
@@ -590,11 +599,6 @@ impl Manifest {
                 }
                 TAG_OWNER => {
                     m.owner = s.str()?;
-                    m.volume_id = s.str()?;
-                    if s.is_empty() {
-                        return Err(bad("manifest of an older build without a session; \
-                             create the volume again"));
-                    }
                     m.session = s.u64()?;
                     owner = true;
                 }
@@ -895,8 +899,12 @@ impl From<io::Error> for CommitError {
 }
 
 /// The manifest log of one volume: typed access over a [`CasLog`].
+///
+/// A manifest of another volume or generation than its key says is an error,
+/// for whoever reads it, and is not written.
 pub struct ManifestLog {
     log: CasLog,
+    volume: VolumeId,
     /// Size of the last manifest appended here, for the metrics.
     appended: AtomicU64,
 }
@@ -911,6 +919,7 @@ impl ManifestLog {
     pub fn in_bucket(bucket: Arc<dyn Bucket>, keys: &VolumeKeys) -> Self {
         Self {
             log: CasLog::new(bucket, keys.manifest_dir()),
+            volume: keys.id(),
             appended: AtomicU64::new(0),
         }
     }
@@ -922,23 +931,32 @@ impl ManifestLog {
 
     /// The newest manifest at or after generation `from`.
     pub fn head(&self, from: u64) -> io::Result<Option<Manifest>> {
-        match self.log.head(from)? {
-            None => Ok(None),
-            Some((gen, bytes)) => {
-                let m = Manifest::decode(&bytes)?;
-                if m.generation != gen {
-                    return Err(bad(&format!(
-                        "manifest object {gen} holds generation {}",
-                        m.generation
-                    )));
-                }
-                Ok(Some(m))
-            }
-        }
+        let head = self.log.head(from)?;
+        head.map(|(gen, b)| self.decode(gen, &b)).transpose()
     }
 
     pub fn get(&self, gen: u64) -> io::Result<Option<Manifest>> {
-        self.log.get(gen)?.map(|b| Manifest::decode(&b)).transpose()
+        let found = self.log.get(gen)?;
+        found.map(|b| self.decode(gen, &b)).transpose()
+    }
+
+    /// The manifest `bytes` from the key of generation `gen`.
+    fn decode(&self, gen: u64, bytes: &[u8]) -> io::Result<Manifest> {
+        let m = Manifest::decode(bytes)?;
+        let id = self.volume;
+        if m.volume() != id {
+            return Err(bad(&format!(
+                "manifest {gen} under vol/{id} is of volume {}",
+                m.volume()
+            )));
+        }
+        if m.generation != gen {
+            return Err(bad(&format!(
+                "manifest object {gen} holds generation {}",
+                m.generation
+            )));
+        }
+        Ok(m)
     }
 
     /// The ETag of generation `gen`, without reading it. None: it is missing.
@@ -950,7 +968,7 @@ impl ManifestLog {
     pub(crate) fn get_tagged(&self, gen: u64) -> io::Result<Option<(Manifest, ETag)>> {
         self.log
             .get_tagged(gen)?
-            .map(|(b, tag)| Ok((Manifest::decode(&b)?, tag)))
+            .map(|(b, tag)| Ok((self.decode(gen, &b)?, tag)))
             .transpose()
     }
 
@@ -1043,6 +1061,11 @@ impl ManifestLog {
     }
 
     fn append(&self, m: &Manifest) -> Result<ETag, CommitError> {
+        if m.volume() != self.volume {
+            let (id, other) = (self.volume, m.volume());
+            let text = format!("a manifest of volume {other} is not stored under vol/{id}");
+            return Err(CommitError::Io(bad(&text)));
+        }
         m.validate().map_err(|e| CommitError::Io(bad(&e)))?;
         let bytes = m.try_encode()?;
         match self.log.append(m.generation, &bytes) {
@@ -1087,9 +1110,9 @@ mod tests {
     #[test]
     fn an_oversized_manifest_is_not_committed() {
         let store = Arc::new(MemObjectStore::new());
-        let keys = VolumeKeys::new("r", "vol-7").unwrap();
+        let keys = VolumeKeys::new("r", VolumeId([9; 16])).unwrap();
         let log = ManifestLog::in_bucket(store.clone(), &keys);
-        let first = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);
+        let first = Manifest::genesis(VolumeId([9; 16]), "node-a", 1 << 30);
         log.create(&first).unwrap();
         let before = store.object_keys();
         let mut next = first.next();
@@ -1130,7 +1153,7 @@ mod tests {
     }
 
     fn full() -> Manifest {
-        let mut m = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);
+        let mut m = Manifest::genesis(VolumeId([9; 16]), "node-a", 1 << 30);
         m.generation = 42;
         m.epoch = 3;
         m.session = 0x0123_4567_89ab_cdef;
@@ -1193,21 +1216,34 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        for m in [Manifest::genesis("v", "n", [1; 16], 10), full()] {
+        for m in [Manifest::genesis(VolumeId([1; 16]), "n", 10), full()] {
             assert_eq!(Manifest::decode(&m.encode()).unwrap(), m);
         }
     }
 
     /// Volumes with the first four trees only are stored as they were before
-    /// a manifest could have more, but for the version and the section about
-    /// the snapshots.
+    /// a manifest could have more, but for the version, the section about the
+    /// snapshots, and the name of the volume after the owner.
     #[test]
     fn more_roots_change_nothing_for_others() {
-        let genesis = Manifest::genesis("v", "n", [1; 16], 10);
-        for (m, len, sum) in [(genesis, 335, 0xfa72_0873), (full(), 546, 0xefb9_6a77)] {
+        let genesis = Manifest::genesis(VolumeId([1; 16]), "n", 10);
+        for (m, name, len, sum) in [
+            (genesis, "v", 335, 0xfa72_0873),
+            (full(), "vol-7", 546, 0xefb9_6a77),
+        ] {
             let raw = m.encode();
-            assert_eq!(raw.len(), len + 25);
-            let before = |tag, p: &[u8]| (tag != TAG_SNAPSHOTS).then(|| p.to_vec());
+            assert_eq!(raw.len() + 4 + name.len(), len + 25);
+            let before = |tag, p: &[u8]| match tag {
+                TAG_SNAPSHOTS => None,
+                TAG_OWNER => {
+                    let (owner, session) = p.split_at(p.len() - 8);
+                    let mut w = W(owner.to_vec());
+                    w.str(name);
+                    w.bytes(session);
+                    Some(w.0)
+                }
+                _ => Some(p.to_vec()),
+            };
             let mut raw = map_sections(&raw, before);
             assert_eq!(raw[8], MANIFEST_VERSION as u8);
             raw[8] = 1;
@@ -1374,7 +1410,7 @@ mod tests {
         m.blocks_in_use += 1;
         assert!(m.validate().is_err(), "the table has fewer live blocks");
         for (blocks, table_for) in [(0, 512), (513, 512), (256, 512), (512, 256)] {
-            let mut m = Manifest::genesis("v", "n", [1; 16], 10);
+            let mut m = Manifest::genesis(VolumeId([1; 16]), "n", 10);
             m.validate().unwrap();
             m.segment_blocks = blocks;
             m.table = Arc::new(TableRoot::new(table_for, 0));
@@ -1499,7 +1535,7 @@ mod tests {
             };
             Manifest::decode(&map_sections(&raw, cut)).unwrap_err()
         };
-        assert!(cut(8).to_string().contains("older build without a session"));
+        assert!(cut(8).to_string().contains("truncated"));
         assert!(cut(3).to_string().contains("truncated"));
     }
 
@@ -1592,8 +1628,11 @@ mod tests {
     #[test]
     fn epochs_end_at_32_bits() {
         let store = Arc::new(MemObjectStore::new());
-        let log = ManifestLog::in_bucket(store.clone(), &VolumeKeys::new("r", "vol-7").unwrap());
-        let mut m = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);
+        let log = ManifestLog::in_bucket(
+            store.clone(),
+            &VolumeKeys::new("r", VolumeId([9; 16])).unwrap(),
+        );
+        let mut m = Manifest::genesis(VolumeId([9; 16]), "node-a", 1 << 30);
         m.epoch = u32::MAX as u64;
         log.create(&m).unwrap();
         let e = log.take_over("node-b").unwrap_err();
@@ -1623,9 +1662,21 @@ mod tests {
         let digits = hex.map(|h| std::str::from_utf8(h).unwrap());
         let mut raw: Vec<u8> = (digits.map(|h| u8::from_str_radix(h, 16).unwrap())).collect();
         let said = |raw: &[u8]| Manifest::decode(raw).unwrap_err().to_string();
-        assert!(said(&raw).contains("version 1"));
+        for version in [1, 2] {
+            raw[8] = version;
+            let what = format!("manifest version {version} is of an earlier version of ChurnFS");
+            assert!(said(&raw).contains(&what), "{}", said(&raw));
+        }
+        raw[8] = MANIFEST_VERSION as u8 + 1;
+        assert!(said(&raw).contains("unsupported manifest version 4"));
         // Nor one of this version that looks like it.
         raw[8..12].copy_from_slice(&MANIFEST_VERSION.to_le_bytes());
+        let raw = map_sections(&raw, |tag, p| {
+            // The name of the volume came before the owner.
+            let name = 4 + u32::from_le_bytes(p[..4].try_into().unwrap()) as usize;
+            let from = if tag == TAG_OWNER { name } else { 0 };
+            Some(p[from..].to_vec())
+        });
         assert!(said(&raw).contains(NO_TABLE));
         // Neither with a table beside it, nor without the old sections.
         let table = TableRoot::new(512, 0).encode();
@@ -1674,7 +1725,7 @@ mod tests {
 
     #[test]
     fn a_table_does_not_go_back() {
-        let mut m = Manifest::genesis("v", "n", [1; 16], 10);
+        let mut m = Manifest::genesis(VolumeId([1; 16]), "n", 10);
         let table = Arc::make_mut(&mut m.table);
         let name = ObjectName {
             epoch: 1,
@@ -1691,21 +1742,72 @@ mod tests {
         }
     }
 
+    /// Whoever reads a manifest under a key gets that one of that volume, or an
+    /// error, and no other is ever written there.
+    #[test]
+    fn a_manifest_belongs_to_its_key() {
+        let store = Arc::new(MemObjectStore::new());
+        let keys = |n| VolumeKeys::new("r", VolumeId([n; 16])).unwrap();
+        let log = |n| ManifestLog::in_bucket(store.clone(), &keys(n));
+        let (ours, other) = (log(1), log(2));
+        let first = Manifest::genesis(VolumeId([1; 16]), "n1", 1000);
+        ours.create(&first).unwrap();
+        ours.commit(&first, &first.next()).unwrap();
+        let raw = store.get(&keys(1).manifest(1)).unwrap().unwrap();
+        map_sections(&raw, |tag, p| {
+            // No name of the volume is in it.
+            assert!(tag != TAG_OWNER || *p == *b"\x02\0\0\0n1\0\0\0\0\0\0\0\0");
+            None
+        });
+
+        // Not written.
+        let before = store.object_keys();
+        let Err(CommitError::Io(e)) = other.create(&first) else {
+            panic!("stored under another volume");
+        };
+        assert!(
+            e.to_string().contains("is not stored under vol/0202"),
+            "{e}"
+        );
+        assert_eq!(store.object_keys(), before);
+
+        // Nor read, however it came there.
+        let said = |r: io::Result<Option<u64>>| r.unwrap_err().to_string();
+        let reads = |log: &ManifestLog, gen| {
+            [
+                said(log.head(0).map(|m| m.map(|m| m.generation))),
+                said(log.get(gen).map(|m| m.map(|m| m.generation))),
+                said(log.get_tagged(gen).map(|m| m.map(|(m, _)| m.generation))),
+            ]
+        };
+        store.put(&keys(2).manifest(1), raw.clone()).unwrap();
+        let (one, two) = (VolumeId([1; 16]), VolumeId([2; 16]));
+        let want = format!("manifest 1 under vol/{two} is of volume {one}");
+        assert!(reads(&other, 1).iter().all(|e| *e == want), "{want}");
+        assert!(matches!(other.take_over("n2"), Err(CommitError::Io(_))));
+        // One of our own under the next generation.
+        store.put(&keys(1).manifest(3), raw).unwrap();
+        let want = "manifest object 3 holds generation 1";
+        assert!(reads(&ours, 3).iter().all(|e| e == want), "{want}");
+        assert!(ours.take_over_at("n2", 0, 3).is_err());
+        assert!(other.get(2).unwrap().is_none() && ours.get(4).unwrap().is_none());
+    }
+
     #[test]
     fn log_commit_and_fence() {
         let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let keys = VolumeKeys::new("r", "vol-1").unwrap();
+        let keys = VolumeKeys::new("r", VolumeId([1; 16])).unwrap();
         let log = ManifestLog::in_bucket(bucket.clone(), &keys);
         assert!(log.head(0).unwrap().is_none());
         assert!(matches!(log.take_over("n1"), Err(CommitError::Io(_))));
 
-        let g1 = Manifest::genesis("vol-1", "n1", [1; 16], 1000);
+        let g1 = Manifest::genesis(VolumeId([1; 16]), "n1", 1000);
         log.create(&g1).unwrap();
         assert!(
             matches!(log.create(&g1.clone()), Ok(())),
             "same bytes: own retry"
         );
-        let other = Manifest::genesis("vol-1", "n2", [2; 16], 1000);
+        let other = Manifest::genesis(VolumeId([1; 16]), "n2", 1000);
         assert!(matches!(log.create(&other), Err(CommitError::Fenced)));
 
         let mut g2 = g1.next();

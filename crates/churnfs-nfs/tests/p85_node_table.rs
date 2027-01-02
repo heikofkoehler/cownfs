@@ -19,11 +19,12 @@ use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4;
 use churnfs_nfs::server::Shared;
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{Claim, SessionObject, SessionState};
 use churnfs_object::namespace::{ControlLog, Junction, NamespaceLog};
 use churnfs_object::{
     create_volume, open_volume_as, Bucket, ClusterKeys, CreateError, ETag, FaultBucket, Fetched,
-    LivenessPolicy, MemObjectStore, ObjectMeta, ReplaceError,
+    LivenessPolicy, MemObjectStore, ObjectMeta, ReplaceError, VolumeId,
 };
 use common::{NfsClient, Ops, Reply};
 
@@ -186,7 +187,7 @@ impl Node {
     }
 
     fn owns(&self, vol: &str) -> bool {
-        self.agent.owned_volume().as_deref() == Some(vol)
+        self.agent.owned_volume() == Some(test_id(vol))
     }
 
     fn noted(&self, text: &str) -> bool {
@@ -223,9 +224,9 @@ fn rounds(nodes: &[&Node], what: &str, done: impl Fn() -> bool) {
 fn add_volume(store: &Arc<MemObjectStore>, name: &str) -> [u8; 16] {
     let bucket = Arc::clone(store) as Arc<dyn Bucket>;
     let vol = format!("v{name}");
-    let (fs, _) = create_volume(Arc::clone(&bucket), ROOT, &vol, "mkfs", 4096).unwrap();
+    let (fs, _) = create_volume(Arc::clone(&bucket), ROOT, test_id(&vol), "mkfs", 4096).unwrap();
     let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
-    ns.add(&bucket, ROOT, name, &vol).unwrap();
+    ns.add(&bucket, ROOT, name, test_id(&vol)).unwrap();
     fs.uuid()
 }
 
@@ -277,6 +278,101 @@ const DELAY: Result<String, u32> = Err(nfs4::NFS4ERR_DELAY);
 
 fn at(node: &str) -> Result<String, u32> {
     Ok(address(node))
+}
+
+/// Where the node behind `c` sends a client that has a filehandle of `volume`,
+/// and the path there, or the status of PUTFH or GETATTR.
+fn referral_of(c: &mut NfsClient, volume: VolumeId) -> Result<(String, String), u32> {
+    let mut ops = Ops::new();
+    ops.putfh(&volume.0, ROOT_INO);
+    ops.getattr(&[nfs4::FATTR4_FS_LOCATIONS]);
+    let (status, res) = c.call(b"handle", ops);
+    if status != nfs4::NFS4_OK {
+        return Err(status);
+    }
+    let Reply::Attrs(a) = &res[1] else {
+        panic!("{res:?}");
+    };
+    let raw = common::attr_raw(a, nfs4::FATTR4_FS_LOCATIONS);
+    Ok(common::cluster::decode_fs_locations(raw).remove(0))
+}
+
+/// A client has a handle of a volume that is not in the table of the node it
+/// asks: the uuid alone leads to it.
+#[test]
+fn a_handle_of_a_volume_the_node_never_saw() {
+    let (store, [n1, n2, n3], _) = three_nodes(Duration::from_secs(20));
+    let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
+    let id = test_id("vnew");
+    drop(create_volume(Arc::clone(&bucket), ROOT, id, "n3", 4096).unwrap());
+    let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
+    ns.add(&bucket, ROOT, "new", id).unwrap();
+
+    let dir = format!("{ROOT}/vol/{id}/");
+    let junctions = n1.gate.count("cluster/ns");
+    let mut c = NfsClient::connect(&n1.addr);
+    let there = Ok((address("n3"), format!("/{id}")));
+    for _ in 0..3 {
+        assert_eq!(referral_of(&mut c, id), there);
+    }
+    let asked = n1.gate.asked.lock().unwrap().clone();
+    let asked: Vec<&String> = asked.iter().filter(|k| k.starts_with(&dir)).collect();
+    let first = format!("{dir}manifest/{:020}", 1);
+    assert_eq!(asked, [&format!("{dir}manifest"), &first]);
+    assert_eq!(n1.gate.count("cluster/ns"), junctions);
+    // What needs the volume itself is referred, and the name is not known yet.
+    let mut ops = Ops::new();
+    ops.putfh(&id.0, ROOT_INO);
+    ops.getattr(&[nfs4::FATTR4_TYPE]);
+    assert_eq!(c.call(b"type", ops).0, nfs4::NFS4ERR_MOVED);
+    assert_eq!(referral(&mut c, "new"), Err(nfs4::NFS4ERR_NOENT));
+    drop(c);
+    stop_all([n1, n2, n3]);
+}
+
+/// Only an answer of the store says that there is no such volume.
+#[test]
+fn a_handle_of_no_volume() {
+    let store = Arc::new(MemObjectStore::new());
+    add_volume(&store, "a");
+    let gate = Gate::new(&store);
+    let net = Arc::new(FaultBucket::new(gate.clone()));
+    let (way, stale_after) = (Arc::clone(&net), Duration::from_secs(20));
+    let n1 = Node::start_on(way, Arc::clone(&gate), "n1", stale_after, address);
+    let n2 = Node::start(&store, "n2", stale_after);
+    rounds(&[&n1, &n2], "va placed", || n1.owns("va") || n2.owns("va"));
+    // It reads the table of nodes.
+    n1.agent.round().unwrap();
+    let mut c = NfsClient::connect(&n1.addr);
+
+    let none = test_id("none");
+    assert_eq!(referral_of(&mut c, none), Err(nfs4::NFS4ERR_STALE));
+    let dir = format!("vol/{none}/");
+    assert_eq!(gate.count(&dir), 1, "one listing");
+
+    // The store fails: a file that may be there is not lost for its client.
+    let id = test_id("vnew");
+    let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
+    drop(create_volume(bucket, ROOT, id, "n2", 4096).unwrap());
+    net.set_down(true);
+    for volume in [id, test_id("no2")] {
+        for _ in 0..3 {
+            assert_eq!(referral_of(&mut c, volume), Err(nfs4::NFS4ERR_DELAY));
+        }
+    }
+    net.set_down(false);
+    let start = Instant::now();
+    loop {
+        match referral_of(&mut c, id) {
+            Ok(found) => break assert_eq!(found, (address("n2"), format!("/{id}"))),
+            Err(e) => assert_eq!(e, nfs4::NFS4ERR_DELAY),
+        }
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(c);
+    n1.stop();
+    n2.stop();
 }
 
 /// A machine's own name often leads to an address that only it can reach, such
@@ -395,7 +491,7 @@ fn a_moved_volume_is_found_again() {
     n3.agent.round().unwrap();
     let mut c = NfsClient::connect(&n3.addr);
     assert_eq!(referral(&mut c, "a"), at("n1"));
-    n1.agent.request_move("va", "n2").unwrap();
+    n1.agent.request_move("a", "n2").unwrap();
     rounds(&[n1, n2], "va moved", || n2.owns("va"));
     let moved = Instant::now();
     // n1 has none of it any more and refers on.
@@ -418,7 +514,7 @@ fn a_moved_volume_is_found_again() {
 #[test]
 fn a_hanging_store_does_not_block_a_connection() {
     let (_store, [n1, n2, n3], va) = three_nodes(Duration::from_secs(20));
-    let dir = "vol/vb/manifest";
+    let dir = &format!("vol/{}/manifest", test_id("vb"));
     n1.gate.set_hold(Some(dir));
     let before = n1.gate.count(dir);
     let mut c = NfsClient::connect(&n1.addr);
@@ -451,7 +547,7 @@ fn a_hanging_store_does_not_block_a_connection() {
 #[test]
 fn many_clients_cause_one_look_up() {
     let (_store, [n1, n2, n3], _) = three_nodes(Duration::from_secs(20));
-    let dir = "vol/vb/manifest";
+    let dir = &format!("vol/{}/manifest", test_id("vb"));
     n3.gate.set_hold(Some(dir));
     let before = n3.gate.count(dir);
     let mut clients: Vec<NfsClient> = (0..10).map(|_| NfsClient::connect(&n3.addr)).collect();
@@ -485,8 +581,7 @@ fn a_listing_makes_no_request() {
             uuid[..2].copy_from_slice(&i.to_be_bytes());
             Junction {
                 name: format!("z{i:04}"),
-                volume: format!("z{i:04}"),
-                uuid,
+                uuid: VolumeId(uuid),
                 number: 0,
             }
         }));
@@ -531,13 +626,13 @@ fn waiting_controller(stale_after: Duration) -> (Arc<MemObjectStore>, Node, Node
     let store = Arc::new(MemObjectStore::new());
     let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
     add_volume(&store, "b");
-    drop(open_volume_as(Arc::clone(&bucket), ROOT, "vb", "n9", 1, None).unwrap());
+    drop(open_volume_as(Arc::clone(&bucket), ROOT, test_id("vb"), "n9", 1, None).unwrap());
     let last = SessionObject {
         node: "n9".into(),
         session: 1,
         seq: 1,
         state: SessionState::Live,
-        volumes: vec!["vb".into()],
+        volumes: vec![test_id("vb").to_string()],
         by: None,
     };
     let claim = Claim {
@@ -551,7 +646,7 @@ fn waiting_controller(stale_after: Duration) -> (Arc<MemObjectStore>, Node, Node
     let n1 = Node::start(&store, "n1", stale_after);
     let n2 = Node::start(&store, "n2", stale_after);
     n1.agent.round().unwrap();
-    n1.agent.request_move("vb", "n1").unwrap();
+    n1.agent.request_move("b", "n1").unwrap();
     n1.agent.round().unwrap();
     assert!(n1.noted("waiting for its session to end"));
     (store, n1, n2)
@@ -577,7 +672,7 @@ fn a_takeover_does_not_stop_the_controller() {
 
 #[test]
 fn a_takeover_is_given_up() {
-    let gave_up = "volume vb: no longer waiting for it";
+    let gave_up = &format!("volume {}: no longer waiting for it", test_id("vb"));
     let wait_for = |n: &Node| {
         let t0 = Instant::now();
         while !n.noted(gave_up) {
@@ -589,7 +684,7 @@ fn a_takeover_is_given_up() {
     let (store, n1, n2) = waiting_controller(Duration::from_secs(60));
     assert!(!n1.noted(gave_up));
     let ctl = ControlLog::new(Arc::clone(&store) as Arc<dyn Bucket>, ROOT).unwrap();
-    ctl.reassign("vb", "n2").unwrap();
+    ctl.reassign(test_id("vb"), "n2").unwrap();
     add_volume(&store, "c");
     n1.agent.round().unwrap();
     wait_for(&n1);

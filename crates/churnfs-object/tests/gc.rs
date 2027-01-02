@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, GcPolicy, MemObjectStore,
     ObjectVolume, VolumeKeys,
@@ -31,23 +32,23 @@ fn pattern(len: usize, salt: u8) -> Vec<u8> {
 }
 
 fn segments(bucket: &dyn Bucket, root: &str, vol: &str) -> usize {
-    let keys = VolumeKeys::new(root, vol).unwrap();
+    let keys = VolumeKeys::new(root, test_id(vol)).unwrap();
     bucket.list_after(&keys.seg_root(), None).unwrap().len()
 }
 
 fn manifests(bucket: &dyn Bucket, root: &str, vol: &str) -> usize {
-    let keys = VolumeKeys::new(root, vol).unwrap();
+    let keys = VolumeKeys::new(root, test_id(vol)).unwrap();
     bucket.list_after(&keys.manifest_dir(), None).unwrap().len()
 }
 
 fn table(bucket: &dyn Bucket, root: &str, sink: &ObjectVolume) -> Table {
-    let keys = VolumeKeys::new(root, "v").unwrap();
+    let keys = VolumeKeys::new(root, test_id("v")).unwrap();
     Table::read(bucket, &keys, &sink.last_manifest())
 }
 
 /// No live segment is missing and nothing is unaccounted for.
 fn assert_clean(bucket: Arc<dyn Bucket>, root: &str, vol: &str, sink: &ObjectVolume) {
-    let keys = VolumeKeys::new(root, vol).unwrap();
+    let keys = VolumeKeys::new(root, test_id(vol)).unwrap();
     let a = churnfs_object::gc::audit_segments(&bucket, &keys, &sink.last_manifest()).unwrap();
     assert!(
         a.missing.is_empty(),
@@ -72,7 +73,7 @@ fn settle(fs: &mut Fs, sink: &ObjectVolume) {
 #[test]
 fn dead_segments_are_deleted_on_each_store() {
     on_each_store("gc-dead", |bucket, root| {
-        let (mut fs, sink) = create_volume(bucket(), root, "v", "n1", SIZE).unwrap();
+        let (mut fs, sink) = create_volume(bucket(), root, test_id("v"), "n1", SIZE).unwrap();
         sink.set_gc_policy(GcPolicy::eager());
         let files: Vec<(u64, Vec<u8>)> = (0..3u8)
             .map(|i| {
@@ -102,7 +103,7 @@ fn dead_segments_are_deleted_on_each_store() {
         assert_clean(bucket(), root, "v", &sink);
         drop(fs);
 
-        let (fs, _) = open_volume(bucket(), root, "v", "n2").unwrap();
+        let (fs, _) = open_volume(bucket(), root, test_id("v"), "n2").unwrap();
         assert_eq!(&fs.read(*ino, 0, data.len()).unwrap(), data);
         fs.check().unwrap();
     });
@@ -113,7 +114,7 @@ fn dead_segments_are_deleted_on_each_store() {
 #[test]
 fn gc_waits_for_the_delay() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     sink.set_gc_policy(GcPolicy {
         min_delay: Duration::from_secs(3600),
         ..GcPolicy::eager()
@@ -121,7 +122,7 @@ fn gc_waits_for_the_delay() {
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs.write(ino, 0, &pattern(SEG * 3, 1)).unwrap();
     fs.commit().unwrap();
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     let before = store.list_after(&keys.seg_root(), None).unwrap();
     fs.unlink(ROOT_INO, b"f").unwrap();
     settle(&mut fs, &sink);
@@ -165,7 +166,7 @@ fn garbage_survives_the_owner() {
         inner: store.clone(),
         refuse: AtomicBool::new(true),
     });
-    let (mut fs, sink) = create_volume(flaky.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(flaky.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     sink.set_gc_policy(GcPolicy::eager());
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs.write(ino, 0, &pattern(SEG * 3, 1)).unwrap();
@@ -179,7 +180,7 @@ fn garbage_survives_the_owner() {
     }
     drop(fs);
 
-    let (mut fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let (mut fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
     sink.set_gc_policy(GcPolicy {
         min_delay: Duration::from_secs(3600),
         ..GcPolicy::eager()
@@ -205,7 +206,7 @@ fn garbage_survives_the_owner() {
 #[test]
 fn orphans_of_a_killed_commit_on_each_store() {
     on_each_store("gc-orphan", |bucket, root| {
-        let (mut fs, sink) = create_volume(bucket(), root, "v", "n1", SIZE).unwrap();
+        let (mut fs, sink) = create_volume(bucket(), root, test_id("v"), "n1", SIZE).unwrap();
         let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
         let data = pattern(SEG + 10, 3);
         fs.write(ino, 0, &data).unwrap();
@@ -215,7 +216,7 @@ fn orphans_of_a_killed_commit_on_each_store() {
 
         // The killed owner's uploads past its last commit, and a key of
         // an owner newer than the next one.
-        let keys = VolumeKeys::new(root, "v").unwrap();
+        let keys = VolumeKeys::new(root, test_id("v")).unwrap();
         let first_free = m.next_block / m.segment_blocks as u64;
         let orphan_a = keys.segment(m.epoch, first_free);
         let orphan_b = keys.segment(m.epoch, first_free + 1);
@@ -224,7 +225,7 @@ fn orphans_of_a_killed_commit_on_each_store() {
             bucket().put_create(k, vec![7; 4096]).unwrap();
         }
 
-        let (fs, sink) = open_volume(bucket(), root, "v", "n2").unwrap();
+        let (fs, sink) = open_volume(bucket(), root, test_id("v"), "n2").unwrap();
         sink.set_gc_policy(GcPolicy {
             min_delay: Duration::from_secs(3600),
             ..GcPolicy::eager()
@@ -247,7 +248,7 @@ fn orphans_of_a_killed_commit_on_each_store() {
 #[test]
 fn old_manifests_are_trimmed() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     sink.set_gc_policy(GcPolicy::eager());
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     for i in 0..30u8 {
@@ -260,9 +261,9 @@ fn old_manifests_are_trimmed() {
     assert!(n <= 6, "{n} manifests left");
     let head = sink.last_manifest().generation;
     drop(fs);
-    let (fs, _) = open_volume_read_only(store.clone(), "r", "v", Some(head - 2)).unwrap();
+    let (fs, _) = open_volume_read_only(store.clone(), "r", test_id("v"), Some(head - 2)).unwrap();
     fs.check().unwrap();
-    let (fs, _) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let (fs, _) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
     assert_eq!(fs.read(ino, 0, 100).unwrap(), vec![29; 100]);
 }
 
@@ -272,12 +273,12 @@ fn old_manifests_are_trimmed() {
 #[test]
 fn stalled_owner_cannot_reuse_a_trimmed_generation() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (mut a, sink_a) = create_volume(store.clone(), "r", "v", "a", SIZE).unwrap();
+    let (mut a, sink_a) = create_volume(store.clone(), "r", test_id("v"), "a", SIZE).unwrap();
     let ino = a.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     a.commit().unwrap();
     let a_gen = sink_a.last_manifest().generation;
 
-    let (mut b, sink_b) = open_volume(store.clone(), "r", "v", "b").unwrap();
+    let (mut b, sink_b) = open_volume(store.clone(), "r", test_id("v"), "b").unwrap();
     sink_b.set_gc_policy(GcPolicy::eager());
     for i in 0..20u8 {
         b.write(ino, 0, &[i; 10]).unwrap();
@@ -285,7 +286,7 @@ fn stalled_owner_cannot_reuse_a_trimmed_generation() {
         sink_b.wait_gc();
     }
     sink_b.trim_manifests().unwrap();
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     assert!(store.get(&keys.manifest(a_gen + 1)).unwrap().is_none());
 
     // a resumes "after a long pause" (min age 0: every commit checks).
@@ -293,7 +294,7 @@ fn stalled_owner_cannot_reuse_a_trimmed_generation() {
     a.write(ino, 0, b"stale").unwrap();
     assert!(matches!(a.commit(), Err(FsError::Fenced)));
     drop((a, b));
-    let (fs, m) = open_volume_read_only(store, "r", "v", None).unwrap();
+    let (fs, m) = open_volume_read_only(store, "r", test_id("v"), None).unwrap();
     assert_eq!(m.owner, "b");
     assert_eq!(fs.read(ino, 0, 10).unwrap(), vec![19; 10]);
 }
@@ -303,7 +304,7 @@ fn stalled_owner_cannot_reuse_a_trimmed_generation() {
 #[test]
 fn snapshots_keep_their_segments() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     sink.set_gc_policy(GcPolicy::eager());
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     let data = pattern(SEG * 3, 5);

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::server::Shared;
+use churnfs_object::keys::test_id;
 use churnfs_object::namespace::{ControlLog, NamespaceLog};
 use churnfs_object::{create_volume, Bucket, ETag, Fetched, LivenessPolicy, MemObjectStore};
 
@@ -84,11 +85,11 @@ fn setup() -> (Arc<Watched>, Arc<dyn Bucket>) {
     let store = Arc::new(Watched::default());
     let bucket: Arc<dyn Bucket> = store.clone();
     for v in ["va", "vb"] {
-        create_volume(Arc::clone(&bucket), ROOT, v, "mkfs", 4096).unwrap();
+        create_volume(Arc::clone(&bucket), ROOT, test_id(v), "mkfs", 4096).unwrap();
     }
     NamespaceLog::new(Arc::clone(&bucket), ROOT)
         .unwrap()
-        .add(&bucket, ROOT, "a", "va")
+        .add(&bucket, ROOT, "a", test_id("va"))
         .unwrap();
     (store, bucket)
 }
@@ -103,7 +104,7 @@ fn a_node_at_rest_does_not_list_the_logs() {
             agent.round().unwrap();
         }
     }
-    assert_eq!(nodes[0].0.owned_volume().as_deref(), Some("va"));
+    assert_eq!(nodes[0].0.owned_volume(), Some(test_id("va")));
     store.lists.lock().unwrap().clear();
     store.gets.lock().unwrap().clear();
     for (agent, _) in &nodes {
@@ -129,17 +130,17 @@ fn a_move_during_a_round_is_kept() {
     *store.after_ns.lock().unwrap() = Some(Box::new(move || {
         NamespaceLog::new(Arc::clone(&b), ROOT)
             .unwrap()
-            .add(&b, ROOT, "b", "vb")
+            .add(&b, ROOT, "b", test_id("vb"))
             .unwrap();
         ControlLog::new(b, ROOT)
             .unwrap()
-            .reassign("vb", "n3")
+            .reassign(test_id("vb"), "n3")
             .unwrap();
     }));
     let assigned = || {
         let ctl = ControlLog::new(Arc::clone(&bucket), ROOT).unwrap();
         let head = ctl.head().unwrap().unwrap();
-        head.assignments.get("vb").cloned()
+        head.assignments.get(&test_id("vb")).cloned()
     };
     for _ in 0..3 {
         nodes[0].0.round().unwrap();

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{
     acquire_volume, read_claim, read_session, Free, LivenessPolicy, NodeLease, SessionObject,
     SessionState,
@@ -65,7 +66,7 @@ fn claim_of(store: &Arc<dyn Bucket>, root: &str, node: &str) -> u64 {
 
 /// A fresh volume created by "mkfs", which has no session.
 fn new_volume(store: &Arc<dyn Bucket>) {
-    let (mut fs, _) = create_volume(store.clone(), "r", "v", "mkfs", SIZE).unwrap();
+    let (mut fs, _) = create_volume(store.clone(), "r", test_id("v"), "mkfs", SIZE).unwrap();
     fs.commit().unwrap();
 }
 
@@ -76,7 +77,7 @@ fn owner_serves_only_while_rounds_succeed() {
     let net = Arc::new(FaultBucket::new(store.clone()));
     let bucket: Arc<dyn Bucket> = net.clone();
     let lease = NodeLease::start(bucket.clone(), "r", "a", policy()).unwrap();
-    let (_fs, sink, why) = acquire_volume(&bucket, "r", "v", &lease, |_| {}).unwrap();
+    let (_fs, sink, why) = acquire_volume(&bucket, "r", test_id("v"), &lease, |_| {}).unwrap();
     assert_eq!(why, Free::NoSession, "mkfs has none");
     assert!(sink.serving());
 
@@ -101,7 +102,8 @@ fn taker_waits_until_the_owner_stopped_serving() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     new_volume(&store);
     let lease_a = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-    let (mut fs_a, sink_a, _) = acquire_volume(&store, "r", "v", &lease_a, |_| {}).unwrap();
+    let (mut fs_a, sink_a, _) =
+        acquire_volume(&store, "r", test_id("v"), &lease_a, |_| {}).unwrap();
     let ino = fs_a.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs_a.write(ino, 0, b"from a").unwrap();
     fs_a.commit().unwrap();
@@ -110,7 +112,7 @@ fn taker_waits_until_the_owner_stopped_serving() {
     let (s, old) = (store.clone(), sink_a.clone());
     let taker = std::thread::spawn(move || {
         let lease_b = NodeLease::start(s.clone(), "r", "b", policy()).unwrap();
-        let (fs, sink, why) = acquire_volume(&s, "r", "v", &lease_b, |_| {}).unwrap();
+        let (fs, sink, why) = acquire_volume(&s, "r", test_id("v"), &lease_b, |_| {}).unwrap();
         let _ = tx.send((Instant::now(), old.serving()));
         (fs, sink, why, lease_b)
     });
@@ -148,10 +150,11 @@ fn clean_stop_and_restart_need_no_wait() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     new_volume(&store);
     let lease_a = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-    let (mut fs_a, _sink_a, _) = acquire_volume(&store, "r", "v", &lease_a, |_| {}).unwrap();
+    let (mut fs_a, _sink_a, _) =
+        acquire_volume(&store, "r", test_id("v"), &lease_a, |_| {}).unwrap();
     fs_a.commit().unwrap();
     wait_for("a beat", Duration::from_secs(5), || {
-        session_of(&store, &lease_a).volumes == ["v"]
+        session_of(&store, &lease_a).volumes == [test_id("v").to_string()]
     });
     let first = session_of(&store, &lease_a);
     assert_eq!(first.state, SessionState::Live);
@@ -163,7 +166,7 @@ fn clean_stop_and_restart_need_no_wait() {
     assert_eq!(session_of(&store, &lease_a).state, SessionState::Stopped);
     let start = Instant::now();
     let lease_a2 = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-    let (mut fs_a2, _, why) = acquire_volume(&store, "r", "v", &lease_a2, |_| {}).unwrap();
+    let (mut fs_a2, _, why) = acquire_volume(&store, "r", test_id("v"), &lease_a2, |_| {}).unwrap();
     assert_eq!(why, Free::Stopped);
     assert!(start.elapsed() < policy().takeover_wait());
     assert_eq!(claim_of(&store, "r", "a"), lease_a2.session());
@@ -174,7 +177,7 @@ fn clean_stop_and_restart_need_no_wait() {
     lease_a2.stop().unwrap();
     let start = Instant::now();
     let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
-    let (_fs_b, sink_b, why) = acquire_volume(&store, "r", "v", &lease_b, |_| {}).unwrap();
+    let (_fs_b, sink_b, why) = acquire_volume(&store, "r", test_id("v"), &lease_b, |_| {}).unwrap();
     assert_eq!(why, Free::Stopped);
     assert!(start.elapsed() < policy().takeover_wait());
     assert!(sink_b.serving());
@@ -187,7 +190,8 @@ fn crash_restart_waits() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     new_volume(&store);
     let lease_a = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-    let (mut fs_a, sink_a, _) = acquire_volume(&store, "r", "v", &lease_a, |_| {}).unwrap();
+    let (mut fs_a, sink_a, _) =
+        acquire_volume(&store, "r", test_id("v"), &lease_a, |_| {}).unwrap();
     fs_a.commit().unwrap();
     lease_a.round();
     let last = Instant::now();
@@ -196,7 +200,7 @@ fn crash_restart_waits() {
     assert!(last.elapsed() >= policy().takeover_wait() - policy().interval);
     assert!(!sink_a.serving(), "the process before still serves");
     let start = Instant::now();
-    let (_fs, sink, why) = acquire_volume(&store, "r", "v", &lease, |_| {}).unwrap();
+    let (_fs, sink, why) = acquire_volume(&store, "r", test_id("v"), &lease, |_| {}).unwrap();
     assert_eq!(why, Free::Broken);
     assert!(start.elapsed() < policy().takeover_wait());
     assert!(sink.serving());
@@ -209,7 +213,7 @@ fn duplicate_node_id_is_refused() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     new_volume(&store);
     let first = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-    let (mut fs, sink, _) = acquire_volume(&store, "r", "v", &first, |_| {}).unwrap();
+    let (mut fs, sink, _) = acquire_volume(&store, "r", test_id("v"), &first, |_| {}).unwrap();
     let second = NodeLease::start(store.clone(), "r", "a", policy());
     let e = second.err().expect("two processes run as one node");
     assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
@@ -284,21 +288,23 @@ fn deleted_session() {
     };
     for node in ["b", "a"] {
         let lease_a = NodeLease::start(store.clone(), "r", "a", by_hand.clone()).unwrap();
-        let (mut fs, sink_a, _) = acquire_volume(&store, "r", "v", &lease_a, |_| {}).unwrap();
+        let (mut fs, sink_a, _) =
+            acquire_volume(&store, "r", test_id("v"), &lease_a, |_| {}).unwrap();
         change(&mut fs);
         let keys = ClusterKeys::new("r").unwrap();
         let key = keys.session("a", lease_a.session()).unwrap();
         store.delete(&key).unwrap();
         let deleted = Instant::now();
         let lease = NodeLease::start(store.clone(), "r", node, policy()).unwrap();
-        let (mut fs, _sink, why) = acquire_volume(&store, "r", "v", &lease, |_| {}).unwrap();
+        let (mut fs, _sink, why) =
+            acquire_volume(&store, "r", test_id("v"), &lease, |_| {}).unwrap();
         assert_eq!(why, Free::Missing);
         assert!(deleted.elapsed() < policy().takeover_wait());
         // Not in a later round than this one.
         lease_a.round();
         assert!(lease_a.is_replaced() && sink_a.is_fenced());
         assert!(store.get(&key).unwrap().is_none(), "created again");
-        let e = acquire_volume(&store, "r", "v", &lease_a, |_| {}).err();
+        let e = acquire_volume(&store, "r", test_id("v"), &lease_a, |_| {}).err();
         let e = e.unwrap().to_string();
         assert!(e.contains("was ended by another process"), "{e}");
         change(&mut fs);
@@ -322,7 +328,7 @@ fn a_session_is_not_created_twice() {
     lease.round();
     std::thread::sleep(policy().stale_after / 2);
     new_volume(&store);
-    assert!(acquire_volume(&store, "r", "v", &lease, |_| {}).is_err());
+    assert!(acquire_volume(&store, "r", test_id("v"), &lease, |_| {}).is_err());
     // The next process sees a session that does not beat.
     let start = Instant::now();
     NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
@@ -337,18 +343,18 @@ fn session_zero() {
     new_volume(&store);
     let start = Instant::now();
     let lease = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-    let (mut fs, old, why) = acquire_volume(&store, "r", "v", &lease, |_| {}).unwrap();
+    let (mut fs, old, why) = acquire_volume(&store, "r", test_id("v"), &lease, |_| {}).unwrap();
     assert_eq!(why, Free::NoSession);
     change(&mut fs);
     drop(fs);
     // A tool that used the name of this node.
     let tool = || {
-        let (mut fs, sink) = open_volume(store.clone(), "r", "v", "a").unwrap();
+        let (mut fs, sink) = open_volume(store.clone(), "r", test_id("v"), "a").unwrap();
         change(&mut fs);
         assert_eq!(sink.last_manifest().session, 0);
     };
     tool();
-    let (_fs, sink, why) = acquire_volume(&store, "r", "v", &lease, |_| {}).unwrap();
+    let (_fs, sink, why) = acquire_volume(&store, "r", test_id("v"), &lease, |_| {}).unwrap();
     assert_eq!(why, Free::Ours);
     assert_eq!(sink.last_manifest().session, lease.session());
     assert!(start.elapsed() < policy().takeover_wait());
@@ -358,7 +364,7 @@ fn session_zero() {
     assert!(old.serving() && sink.serving());
     let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
     drop(lease);
-    let (_fs, _, why) = acquire_volume(&store, "r", "v", &lease_b, |_| {}).unwrap();
+    let (_fs, _, why) = acquire_volume(&store, "r", test_id("v"), &lease_b, |_| {}).unwrap();
     assert_eq!(why, Free::Broken);
     assert!(!old.serving() && !sink.serving());
 }
@@ -371,7 +377,8 @@ fn owner_restarted_without_the_volume_frees_it() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     new_volume(&store);
     let lease_a = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-    let (mut fs_a, sink_a, _) = acquire_volume(&store, "r", "v", &lease_a, |_| {}).unwrap();
+    let (mut fs_a, sink_a, _) =
+        acquire_volume(&store, "r", test_id("v"), &lease_a, |_| {}).unwrap();
     fs_a.commit().unwrap();
     drop((fs_a, sink_a));
     drop(lease_a);
@@ -379,7 +386,7 @@ fn owner_restarted_without_the_volume_frees_it() {
     let _lease_a2 = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
     let start = Instant::now();
     let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
-    let (_fs_b, sink_b, why) = acquire_volume(&store, "r", "v", &lease_b, |_| {}).unwrap();
+    let (_fs_b, sink_b, why) = acquire_volume(&store, "r", test_id("v"), &lease_b, |_| {}).unwrap();
     assert_eq!(why, Free::Broken);
     assert!(start.elapsed() < policy().takeover_wait());
     assert!(sink_b.serving());
@@ -392,10 +399,10 @@ fn round_finds_a_forced_takeover() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     new_volume(&store);
     let lease_a = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-    let (_fs_a, sink_a, _) = acquire_volume(&store, "r", "v", &lease_a, |_| {}).unwrap();
+    let (_fs_a, sink_a, _) = acquire_volume(&store, "r", test_id("v"), &lease_a, |_| {}).unwrap();
     let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
     let start = Instant::now();
-    let (mut fs_b, sink_b) = force_volume(&store, "r", "v", &lease_b).unwrap();
+    let (mut fs_b, sink_b) = force_volume(&store, "r", test_id("v"), &lease_b).unwrap();
     assert!(start.elapsed() < policy().stale_after / 2, "it waited");
     assert!(sink_b.serving());
     wait_for("a to learn it lost", Duration::from_secs(5), || {
@@ -407,10 +414,10 @@ fn round_finds_a_forced_takeover() {
     assert_eq!(broken.by, Some(("b".to_string(), lease_b.session())));
     change(&mut fs_b);
     // Our own, and one that nobody has: nothing to break.
-    assert!(force_volume(&store, "r", "v", &lease_b).is_ok());
+    assert!(force_volume(&store, "r", test_id("v"), &lease_b).is_ok());
     assert!(!lease_b.is_replaced());
     assert!(matches!(
-        force_volume(&store, "r", "no-such-volume", &lease_b),
+        force_volume(&store, "r", test_id("no-such-volume"), &lease_b),
         Err(FsError::NotFound)
     ));
 }
@@ -426,7 +433,7 @@ fn a_lost_session_serves_no_new_volume() {
     store.delete(&key).unwrap();
     lease.round();
     assert!(lease.is_replaced());
-    let (_fs, sink) = open_volume(store.clone(), "r", "v", "a").unwrap();
+    let (_fs, sink) = open_volume(store.clone(), "r", test_id("v"), "a").unwrap();
     assert!(sink.serving());
     lease.add_volume(&sink);
     assert!(!sink.serving() && sink.is_fenced());
@@ -447,7 +454,7 @@ fn slow_and_lost_beats_are_enough() {
     let net = Arc::new(FaultBucket::new(store.clone()));
     let bucket: Arc<dyn Bucket> = net.clone();
     let lease = NodeLease::start(bucket.clone(), "r", "a", policy.clone()).unwrap();
-    let (_fs, sink, _) = acquire_volume(&bucket, "r", "v", &lease, |_| {}).unwrap();
+    let (_fs, sink, _) = acquire_volume(&bucket, "r", test_id("v"), &lease, |_| {}).unwrap();
     let limit = policy.stale_after / 5;
     net.set_delay(BucketOp::PutIfMatch, limit - Duration::from_millis(10));
     // One does not reach the store. Of another the answer is lost: the next one
@@ -465,11 +472,10 @@ fn slow_and_lost_beats_are_enough() {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = stop.clone();
         s.spawn(move || {
-            use churnfs_object::liveness::{acquire_volume_unless, Want};
+            use churnfs_object::acquire_volume_unless;
             let b = NodeLease::start(s2.clone(), "r", "b", policy.clone()).unwrap();
             let give_up = || stopped.load(std::sync::atomic::Ordering::SeqCst);
-            let want = Want::default();
-            let got = acquire_volume_unless(&s2, "r", "v", &want, &b, |_| {}, give_up);
+            let got = acquire_volume_unless(&s2, "r", test_id("v"), &b, |_| {}, give_up);
             taken.store(got.unwrap().is_some(), std::sync::atomic::Ordering::SeqCst);
         });
         let mut served = true;
@@ -498,13 +504,13 @@ fn an_outage_for_all_ends_no_session() {
     };
     let start = |node: &str| NodeLease::start(bucket.clone(), "r", node, policy.clone()).unwrap();
     let (a, b) = (start("a"), start("b"));
-    let (mut fs, sink, _) = acquire_volume(&bucket, "r", "v", &a, |_| {}).unwrap();
+    let (mut fs, sink, _) = acquire_volume(&bucket, "r", test_id("v"), &a, |_| {}).unwrap();
     change(&mut fs);
     let generation = sink.last_manifest().generation;
     let (tx, rx) = mpsc::channel();
     let (waits, standby) = (bucket.clone(), b.clone());
     std::thread::spawn(move || {
-        let got = acquire_volume(&waits, "r", "v", &standby, |_| {});
+        let got = acquire_volume(&waits, "r", test_id("v"), &standby, |_| {});
         let _ = tx.send(got.map(|(_, _, why)| why));
     });
     std::thread::sleep(policy.interval * 3);
@@ -551,7 +557,7 @@ fn requests_of_a_round_do_not_grow_with_the_volumes() {
     for count in [1, 1000] {
         while open.len() < count {
             let vol = format!("v{}", open.len());
-            let (fs, sink) = create_volume(bucket.clone(), "r", &vol, "a", SIZE).unwrap();
+            let (fs, sink) = create_volume(bucket.clone(), "r", test_id(&vol), "a", SIZE).unwrap();
             sink.wait_gc();
             lease.add_volume(&sink);
             open.push((fs, sink));
@@ -572,7 +578,7 @@ fn two_takers_one_wins() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     new_volume(&store);
     let lease_a = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-    let (_fs_a, _sink_a, _) = acquire_volume(&store, "r", "v", &lease_a, |_| {}).unwrap();
+    let (_fs_a, _sink_a, _) = acquire_volume(&store, "r", test_id("v"), &lease_a, |_| {}).unwrap();
 
     let (tx, rx) = mpsc::channel();
     let takers: Vec<_> = ["b", "c"]
@@ -582,7 +588,7 @@ fn two_takers_one_wins() {
             let tx = tx.clone();
             std::thread::spawn(move || {
                 let lease = NodeLease::start(s.clone(), "r", n, policy()).unwrap();
-                let (fs, sink, _) = acquire_volume(&s, "r", "v", &lease, |_| {}).unwrap();
+                let (fs, sink, _) = acquire_volume(&s, "r", test_id("v"), &lease, |_| {}).unwrap();
                 tx.send(n).unwrap();
                 // Keep owning (and beating) until the test ends.
                 std::thread::sleep(policy().takeover_wait() * 6);
@@ -601,7 +607,7 @@ fn two_takers_one_wins() {
     );
     let head = churnfs_object::ManifestLog::in_bucket(
         store.clone(),
-        &churnfs_object::VolumeKeys::new("r", "v").unwrap(),
+        &churnfs_object::VolumeKeys::new("r", test_id("v")).unwrap(),
     )
     .head(0)
     .unwrap()
@@ -625,7 +631,8 @@ fn planned_move_needs_no_wait() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     new_volume(&store);
     let lease_a = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-    let (mut fs_a, sink_a, _) = acquire_volume(&store, "r", "v", &lease_a, |_| {}).unwrap();
+    let (mut fs_a, sink_a, _) =
+        acquire_volume(&store, "r", test_id("v"), &lease_a, |_| {}).unwrap();
     let ino = fs_a.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs_a.write(ino, 0, b"moved").unwrap();
 
@@ -633,7 +640,7 @@ fn planned_move_needs_no_wait() {
     let s = store.clone();
     let taker = std::thread::spawn(move || {
         let lease_b = NodeLease::start(s.clone(), "r", "b", policy()).unwrap();
-        let got = acquire_volume(&s, "r", "v", &lease_b, |_| {}).unwrap();
+        let got = acquire_volume(&s, "r", test_id("v"), &lease_b, |_| {}).unwrap();
         tx.send(Instant::now()).unwrap();
         (got, lease_b)
     });

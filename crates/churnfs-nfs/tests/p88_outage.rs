@@ -17,6 +17,7 @@ use churnfs_nfs::nfs4::{
     NFS4ERR_EXIST, NFS4ERR_IO, NFS4ERR_NOENT, NFS4_OK, UNSTABLE4, WRITE_LT,
 };
 use churnfs_nfs::server::{serve_concurrent_until, Shared};
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, Fault, FaultBucket,
     GcPolicy, MemObjectStore, ObjectVolume,
@@ -48,7 +49,8 @@ impl Rig {
 
     fn with(n: usize, cold: bool) -> Rig {
         let store = Arc::new(MemObjectStore::new());
-        let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 18).unwrap();
+        let (mut fs, sink) =
+            create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
         let mut inos = Vec::new();
         for i in 0..n {
             let name = format!("f{i}");
@@ -66,7 +68,7 @@ impl Rig {
         drop((fs, sink));
 
         let net = Arc::new(FaultBucket::new(store.clone()));
-        let (fs, sink) = open_volume(net.clone(), "r", "v", "n1").unwrap();
+        let (fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
         sink.set_gc_policy(GcPolicy {
             idle_commit_interval: Duration::from_secs(3600),
             compact_live_percent: 0,
@@ -168,7 +170,7 @@ impl Rig {
         self.net.heal();
         drop(self.srv);
         assert_eq!(self.halves.load(SeqCst), 0, "a change stopped halfway");
-        let (fs, _) = open_volume_read_only(self.store, "r", "v", None).unwrap();
+        let (fs, _) = open_volume_read_only(self.store, "r", test_id("v"), None).unwrap();
         fs.check().unwrap();
         fs
     }
@@ -480,7 +482,7 @@ fn a_lost_reply_and_an_outage_make_one_generation() {
     r.net.fail_nth(BucketOp::Get, MANIFEST, 1, Fault::Before);
     let ops = r.write(0, b"data");
     let answer = r.start(move |c| c.call(b"write", ops).0);
-    let stored = format!("r/vol/v/manifest/{:020}", before + 1);
+    let stored = format!("r/vol/{}/manifest/{:020}", test_id("v"), before + 1);
     let begin = Instant::now();
     while r.store.get(&stored).unwrap().is_none() {
         assert!(begin.elapsed() < TIMEOUT);
@@ -547,7 +549,7 @@ fn a_new_owner_ends_the_wait() {
     for k in r.store.object_keys() {
         copy.put(&k, r.store.get(&k).unwrap().unwrap()).unwrap();
     }
-    let (other, sink) = open_volume(Arc::new(copy), "r", "v", "n2").unwrap();
+    let (other, sink) = open_volume(Arc::new(copy), "r", test_id("v"), "n2").unwrap();
     let taken = sink.last_manifest();
     drop(other);
 
@@ -558,7 +560,7 @@ fn a_new_owner_ends_the_wait() {
     commit.commit();
     let commit = r.start(move |c| c.call(b"commit", commit));
     assert!(write.recv_timeout(Duration::from_millis(1500)).is_err());
-    let key = format!("r/vol/v/manifest/{:020}", taken.generation);
+    let key = format!("r/vol/{}/manifest/{:020}", test_id("v"), taken.generation);
     r.store.put_create(&key, taken.encode()).unwrap();
     r.net.set_down(false);
     // The commit is tried again after at most 3.2 s, then 2 s.
@@ -1123,7 +1125,7 @@ fn a_closed_connection_ends_at_once() {
 fn a_shutdown_in_an_outage_ends() {
     let store = Arc::new(MemObjectStore::new());
     let net = Arc::new(FaultBucket::new(store.clone()));
-    let (fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 18).unwrap();
+    let (fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
     let mut shared = Shared::new_volume(fs, sink);
     shared.last_commit_limit = Duration::from_secs(1);
     let slot = shared.slot();
@@ -1137,7 +1139,7 @@ fn a_shutdown_in_an_outage_ends() {
     assert!(served.is_err(), "the lost change was not reported");
     let took = begin.elapsed();
     assert!(took < Duration::from_secs(5), "{took:?}");
-    let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+    let (fs, _) = open_volume_read_only(store, "r", test_id("v"), None).unwrap();
     assert!(fs.lookup(ROOT_INO, b"lost").unwrap().is_none());
 }
 
@@ -1209,9 +1211,10 @@ fn a_change_that_waits_during_a_move_is_refused() {
 #[test]
 fn busy_clients_lose_nothing_in_a_move() {
     let store = Arc::new(MemObjectStore::new());
-    drop(create_volume(store.clone(), "r", "v", "n0", 1 << 18).unwrap());
+    drop(create_volume(store.clone(), "r", test_id("v"), "n0", 1 << 18).unwrap());
     let serve = |node: usize| {
-        let (fs, sink) = open_volume(store.clone(), "r", "v", &format!("n{node}")).unwrap();
+        let (fs, sink) =
+            open_volume(store.clone(), "r", test_id("v"), &format!("n{node}")).unwrap();
         let uuid = fs.uuid();
         let shared = Shared::new_volume(fs, sink.clone());
         shared.set_txg_interval_ms(10);
@@ -1268,7 +1271,7 @@ fn busy_clients_lose_nothing_in_a_move() {
             .collect()
     });
     drop(nodes);
-    let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+    let (fs, _) = open_volume_read_only(store, "r", test_id("v"), None).unwrap();
     fs.check().unwrap();
     assert!(made.len() > 100, "{}", made.len());
     let there = |name: &&String| fs.lookup(ROOT_INO, name.as_bytes()).unwrap().is_none();

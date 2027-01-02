@@ -17,6 +17,7 @@ use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::rpc;
 use churnfs_nfs::server::Shared;
 use churnfs_nfs::xdr::{Reader, Writer};
+use churnfs_object::keys::test_id;
 use churnfs_object::{create_volume, Bucket, LivenessPolicy, MemObjectStore};
 use common::{
     av_u32, establish_client, spawn_concurrent_server, spawn_read_only_server, spawn_shared,
@@ -249,7 +250,7 @@ fn a_read_only_server_answers_the_same() {
 #[test]
 fn the_namespace_root_answers_the_same() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    create_volume(Arc::clone(&bucket), "c", "va", "mkfs", 4096).unwrap();
+    create_volume(Arc::clone(&bucket), "c", test_id("va"), "mkfs", 4096).unwrap();
     let mut shared = Shared::new(placeholder_fs());
     let config = ClusterConfig {
         bucket,

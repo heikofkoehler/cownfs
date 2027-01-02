@@ -13,6 +13,7 @@ use churnfs_core::engine::{
 };
 use churnfs_core::health::missing_object;
 use churnfs_core::wanted::Wanted;
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume, BucketOp, Fault, FaultBucket, GcPolicy, MemObjectStore,
     ObjectVolume,
@@ -233,7 +234,7 @@ impl ChangeLog for Log {
 
 fn volume(blocks: u64) -> (Fs, Arc<FaultBucket>, Arc<ObjectVolume>) {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", blocks).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", blocks).unwrap();
     for uid in 0..3 {
         fs.set_quota(uid, 1 << 21).unwrap();
     }
@@ -435,7 +436,7 @@ fn a_full_disk_asks_no_store_under_the_lock() {
 #[test]
 fn many_snapshots_need_few_fetches() {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 20).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     let write = |fs: &mut Fs, i: u64| fs.write(ino, 2 * i * BLOCK, &[1; BLOCK as usize]);
     for i in 0..4000 {
@@ -452,7 +453,7 @@ fn many_snapshots_need_few_fetches() {
     fs.commit().unwrap();
     sink.wait_gc();
     drop((fs, sink));
-    let (mut fs, sink) = open_volume(net.clone(), "r", "v", "n1").unwrap();
+    let (mut fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
     sink.wait_gc();
     sink.device().set_cache_segments(0);
     fs.set_node_cache_cap(1);

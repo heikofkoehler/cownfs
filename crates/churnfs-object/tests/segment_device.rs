@@ -9,6 +9,7 @@ use std::sync::Arc;
 use churnfs_core::block::BlockDevice;
 use churnfs_core::health::{is_outage, missing_object};
 use churnfs_core::{Block, BLOCK_SIZE};
+use churnfs_object::keys::test_id;
 use churnfs_object::manifest::{Manifest, DEFAULT_SEGMENT_BLOCKS};
 use churnfs_object::segment::TRAILER_LEN;
 use churnfs_object::segtable::{Change, Entry, Live, Location};
@@ -38,8 +39,8 @@ fn read(dev: &SegmentDevice, n: u64) -> Block {
 fn segments_roundtrip_through_the_store() {
     on_each_store("seg-roundtrip", |bucket, root| {
         let sb = DEFAULT_SEGMENT_BLOCKS as u64;
-        let keys = VolumeKeys::new(root, "vol-s").unwrap();
-        let m = Manifest::genesis("vol-s", "n1", [1; 16], LIMIT);
+        let keys = VolumeKeys::new(root, test_id("vol-s")).unwrap();
+        let m = Manifest::genesis(test_id("vol-s"), "n1", LIMIT);
         let dev = SegmentDevice::for_manifest(bucket(), keys.clone(), &m, LIMIT).unwrap();
         let blocks: Vec<u64> = (0..3 * sb).chain([3 * sb + 5]).collect();
         dev.write_many(
@@ -88,8 +89,8 @@ fn segments_roundtrip_through_the_store() {
 #[test]
 fn reupload_is_idempotent_and_collisions_are_refused() {
     on_each_store("seg-idem", |bucket, root| {
-        let keys = VolumeKeys::new(root, "vol-i").unwrap();
-        let m = Manifest::genesis("vol-i", "n1", [1; 16], LIMIT);
+        let keys = VolumeKeys::new(root, test_id("vol-i")).unwrap();
+        let m = Manifest::genesis(test_id("vol-i"), "n1", LIMIT);
         let make = || SegmentDevice::for_manifest(bucket(), keys.clone(), &m, LIMIT).unwrap();
         let (a, b, c) = (make(), make(), make());
         for dev in [&a, &b] {
@@ -111,8 +112,8 @@ fn reupload_is_idempotent_and_collisions_are_refused() {
 fn concurrent_writes_and_syncs() {
     on_each_store("seg-concurrent", |bucket, root| {
         let sb = DEFAULT_SEGMENT_BLOCKS as u64;
-        let keys = VolumeKeys::new(root, "vol-c").unwrap();
-        let m = Manifest::genesis("vol-c", "n1", [1; 16], LIMIT);
+        let keys = VolumeKeys::new(root, test_id("vol-c")).unwrap();
+        let m = Manifest::genesis(test_id("vol-c"), "n1", LIMIT);
         let dev = Arc::new(SegmentDevice::for_manifest(bucket(), keys, &m, LIMIT).unwrap());
         const SEGS: u64 = 6;
         std::thread::scope(|s| {
@@ -144,8 +145,8 @@ fn concurrent_writes_and_syncs() {
 #[test]
 fn a_missing_object_is_told_from_a_hole_and_an_outage() {
     on_each_store("seg-missing", |bucket, root| {
-        let keys = VolumeKeys::new(root, "vol-m").unwrap();
-        let m = Manifest::genesis("vol-m", "n1", [1; 16], LIMIT);
+        let keys = VolumeKeys::new(root, test_id("vol-m")).unwrap();
+        let m = Manifest::genesis(test_id("vol-m"), "n1", LIMIT);
         let dev = SegmentDevice::for_manifest(bucket(), keys.clone(), &m, LIMIT).unwrap();
         dev.set_cache_segments(0);
         // The first one is too long for a pack.
@@ -164,7 +165,8 @@ fn a_missing_object_is_told_from_a_hole_and_an_outage() {
             Some(name) => format!("s3://{name}/{key}"),
             None => key.clone(),
         };
-        assert_eq!((&*lost.volume, &*lost.object), ("vol-m", &*object));
+        let volume = test_id("vol-m").to_string();
+        assert_eq!((&*lost.volume, &*lost.object), (&*volume, &*object));
         assert_eq!(lost.block, Some(3));
         assert_eq!(read(&dev, 600), [0; BLOCK_SIZE]);
         assert_eq!(read(&dev, 1024), pattern(1024, 1));

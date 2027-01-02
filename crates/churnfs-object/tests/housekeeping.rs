@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_object::gc::{audit_segments, delete_orphans};
+use churnfs_object::keys::test_id;
 use churnfs_object::manifest::{OldEpoch, MAX_OLD_EPOCHS};
 use churnfs_object::pins::{remove_pin, write_pin, Pin};
 use churnfs_object::segment::encode_segment;
@@ -68,7 +69,7 @@ impl Watch {
     fn new(inner: Arc<dyn Bucket>, root: &str) -> Arc<Self> {
         Arc::new(Self {
             inner,
-            keys: VolumeKeys::new(root, "v").unwrap(),
+            keys: VolumeKeys::new(root, test_id("v")).unwrap(),
             state: Mutex::default(),
             changed: Condvar::new(),
         })
@@ -278,14 +279,14 @@ fn settle(fs: &mut Fs, sink: &ObjectVolume) {
 
 /// The table of the last manifest.
 fn table(bucket: &dyn Bucket, root: &str, sink: &ObjectVolume) -> Table {
-    let keys = VolumeKeys::new(root, "v").unwrap();
+    let keys = VolumeKeys::new(root, test_id("v")).unwrap();
     Table::read(bucket, &keys, &sink.last_manifest())
 }
 
 /// A volume `v` with a file `keep` whose blocks are the few live ones of
 /// their segments, and nothing else to do.
 fn sparse_volume(bucket: Arc<dyn Bucket>, root: &str) -> (Fs, Arc<ObjectVolume>, u64) {
-    let (mut fs, sink) = create_volume(bucket, root, "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(bucket, root, test_id("v"), "n1", SIZE).unwrap();
     // The first commit starts a pass.
     sink.set_gc_policy(manual());
     let (keep, gone) = (create(&mut fs, "keep"), create(&mut fs, "gone"));
@@ -311,7 +312,7 @@ fn assert_kept(fs: &Fs, keep: u64) {
 }
 
 fn log_of(bucket: &Arc<dyn Bucket>, root: &str) -> (VolumeKeys, ManifestLog) {
-    let keys = VolumeKeys::new(root, "v").unwrap();
+    let keys = VolumeKeys::new(root, test_id("v")).unwrap();
     let log = ManifestLog::in_bucket(Arc::clone(bucket), &keys);
     (keys, log)
 }
@@ -319,7 +320,7 @@ fn log_of(bucket: &Arc<dyn Bucket>, root: &str) -> (VolumeKeys, ManifestLog) {
 /// Nothing is missing and nothing is left over, and the newest manifest
 /// opens and reads.
 fn assert_clean(bucket: &Arc<dyn Bucket>, root: &str, keep: u64) {
-    let (fs, m) = open_volume_read_only(Arc::clone(bucket), root, "v", None).unwrap();
+    let (fs, m) = open_volume_read_only(Arc::clone(bucket), root, test_id("v"), None).unwrap();
     assert_kept(&fs, keep);
     let a = audit_segments(bucket, &log_of(bucket, root).0, &m).unwrap();
     assert_eq!((a.missing, a.unreferenced), (vec![], vec![]));
@@ -327,7 +328,7 @@ fn assert_clean(bucket: &Arc<dyn Bucket>, root: &str, keep: u64) {
 
 /// The packs that the compaction made.
 fn packs(bucket: &dyn Bucket, root: &str) -> Vec<String> {
-    let keys = VolumeKeys::new(root, "v").unwrap();
+    let keys = VolumeKeys::new(root, test_id("v")).unwrap();
     bucket.list_after(&keys.cpack_root(), None).unwrap()
 }
 
@@ -380,7 +381,7 @@ fn abandoned_uploads_are_deleted_on_each_store() {
 
             let store: Arc<dyn Bucket> = bucket();
             let watch = Watch::new(store.clone(), root);
-            let (mut fs, sink) = open_volume(watch.clone(), root, "v", "n2").unwrap();
+            let (mut fs, sink) = open_volume(watch.clone(), root, test_id("v"), "n2").unwrap();
             let policy = |min_delay, settle_delay| GcPolicy {
                 min_delay,
                 settle_delay,
@@ -483,7 +484,7 @@ fn three_takeovers_before_settling() {
     leave(&sink.last_manifest());
     drop((fs, sink));
     for (node, commits) in [("n2", true), ("n3", false), ("n4", true)] {
-        let (mut fs, sink) = open_volume(store.clone(), "r", "v", node).unwrap();
+        let (mut fs, sink) = open_volume(store.clone(), "r", test_id("v"), node).unwrap();
         sink.set_gc_policy(GcPolicy {
             min_delay: HOUR,
             ..manual()
@@ -496,7 +497,7 @@ fn three_takeovers_before_settling() {
         leave(&sink.last_manifest());
     }
     let watch = Watch::new(store.clone(), "r");
-    let (mut fs, sink) = open_volume(watch.clone(), "r", "v", "n5").unwrap();
+    let (mut fs, sink) = open_volume(watch.clone(), "r", test_id("v"), "n5").unwrap();
     let old = sink.last_manifest().old_epochs;
     assert_eq!(
         old.iter().map(|o| o.epoch).collect::<Vec<_>>(),
@@ -544,7 +545,8 @@ fn short_ownerships_settle_all_epochs() {
         let began = Instant::now();
         leave(&last, 0);
         let old = last;
-        let (mut fs, sink) = open_volume(watch.clone(), "r", "v", &format!("o{i}")).unwrap();
+        let (mut fs, sink) =
+            open_volume(watch.clone(), "r", test_id("v"), &format!("o{i}")).unwrap();
         sink.set_gc_policy(policy.clone());
         // The first search. What is left after it is for the next one to find.
         sink.sweep_orphans().unwrap();
@@ -566,7 +568,7 @@ fn short_ownerships_settle_all_epochs() {
     // an owner and the pass after its commit: no commit notes that one.
     assert!(lists <= 3 * 50, "{lists} searches");
 
-    let (mut fs, sink) = open_volume(watch.clone(), "r", "v", "end").unwrap();
+    let (mut fs, sink) = open_volume(watch.clone(), "r", test_id("v"), "end").unwrap();
     sink.set_gc_policy(policy);
     let until = Instant::now() + Duration::from_secs(20);
     while !sink.last_manifest().old_epochs.is_empty() {
@@ -596,10 +598,10 @@ fn the_list_of_old_epochs_is_bounded() {
     let lost = keys.segment(first.epoch, next);
     store.put_create(&lost, vec![7; 100]).unwrap();
     for i in 0..MAX_OLD_EPOCHS + 10 {
-        let (_fs, sink) = open_volume(store.clone(), "r", "v", &format!("o{i}")).unwrap();
+        let (_fs, sink) = open_volume(store.clone(), "r", test_id("v"), &format!("o{i}")).unwrap();
         assert!(sink.last_manifest().old_epochs.len() <= MAX_OLD_EPOCHS);
     }
-    let (mut fs, sink) = open_volume(store.clone(), "r", "v", "end").unwrap();
+    let (mut fs, sink) = open_volume(store.clone(), "r", test_id("v"), "end").unwrap();
     sink.set_gc_policy(manual());
     assert_eq!(sink.sweep_orphans().unwrap(), 0);
     settle(&mut fs, &sink);
@@ -625,7 +627,7 @@ fn a_failed_search_is_repeated() {
         net.put_create(&lost, pack_of(1)).unwrap();
     }
     drop((fs, sink));
-    let (mut fs, sink) = open_volume(net.clone(), "r", "v", "n2").unwrap();
+    let (mut fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n2").unwrap();
     sink.set_gc_policy(manual());
     sink.wait_gc();
     for (op, part) in [
@@ -665,7 +667,7 @@ fn create_above_leftovers() {
         store.put_create(k, pack_of(0)).unwrap();
     }
     let watch = Watch::new(store.clone(), "r");
-    let (mut fs, sink) = create_volume(watch.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(watch.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     // The pass after the first commit would search by the new policy.
     sink.wait_gc();
     sink.set_gc_policy(manual());
@@ -697,7 +699,7 @@ fn create_above_leftovers() {
 #[test]
 fn an_idle_volume_sends_no_requests() {
     let watch = Watch::new(Arc::new(MemObjectStore::new()), "r");
-    let (mut fs, sink) = create_volume(watch.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(watch.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     let policy = GcPolicy {
         orphan_scan_interval: HOUR,
         compact_live_percent: 50,
@@ -730,7 +732,7 @@ fn an_idle_volume_sends_no_requests() {
 #[test]
 fn a_pin_is_looked_at_once_per_pass() {
     let watch = Watch::new(Arc::new(MemObjectStore::new()), "r");
-    let (mut fs, sink) = create_volume(watch.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(watch.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     sink.set_gc_policy(manual());
     let ino = create(&mut fs, "f");
     fs.write(ino, 0, &data(600, 1)).unwrap();
@@ -791,7 +793,7 @@ fn a_pin_is_looked_at_once_per_pass() {
 #[test]
 fn small_segments_are_put_together() {
     let watch = Watch::new(Arc::new(MemObjectStore::new()), "r");
-    let (mut fs, sink) = create_volume(watch.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(watch.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     // One percent: nothing counts as sparse.
     sink.set_gc_policy(GcPolicy {
         compact_live_percent: 1,
@@ -865,7 +867,7 @@ fn the_comparison_finds_a_wrong_live_map() {
 
     // What happens if nobody looks: the block is gone with the old object.
     // A read says so, and does not return anything else.
-    let (mut fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let (mut fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
     sink.set_gc_policy(compacting());
     assert!(sink.compact().unwrap() > 0);
     settle(&mut fs, &sink);
@@ -975,7 +977,7 @@ fn the_pack_of_a_long_compaction_is_found() {
     assert_eq!(lost.len(), 1);
 
     let watch2 = Watch::new(store.clone(), "r");
-    let (mut fs2, sink2) = open_volume(watch2.clone(), "r", "v", "n2").unwrap();
+    let (mut fs2, sink2) = open_volume(watch2.clone(), "r", test_id("v"), "n2").unwrap();
     let m = sink2.last_manifest();
     assert_eq!(m.generation, from + 6);
     assert_eq!(m.old_epochs[0].copy_from, from);
@@ -1071,7 +1073,7 @@ fn a_pack_that_exists_already() {
 #[test]
 fn failed_deletes_are_repeated_while_idle() {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     sink.set_gc_policy(manual());
     let ino = create(&mut fs, "f");
     fs.write(ino, 0, &data(600, 1)).unwrap();
@@ -1111,7 +1113,7 @@ fn a_stale_takeover_deletes_nothing() {
     watch.close(BucketOp::PutCreate, "/manifest/", false);
     let taker = {
         let bucket: Arc<dyn Bucket> = watch.clone();
-        std::thread::spawn(move || open_volume_at(bucket, "r", "v", "n2", head))
+        std::thread::spawn(move || open_volume_at(bucket, "r", test_id("v"), "n2", head))
     };
     watch.wait_stopped();
     // Keep the segments, so that the taker can open the old generation.
@@ -1137,7 +1139,7 @@ fn a_stale_takeover_deletes_nothing() {
     assert_eq!(mem.object_keys(), before);
     let want: Vec<u8> = (0..10).flat_map(|i| data(1, i)).collect();
     drop((fs, sink));
-    let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+    let (fs, _) = open_volume_read_only(store, "r", test_id("v"), None).unwrap();
     assert!(fs.read(ino, 0, want.len()).unwrap() == want);
     assert_kept(&fs, keep);
 }
@@ -1152,7 +1154,7 @@ fn delete_orphans_on_each_store() {
         assert!(sink.compact().unwrap() > 0);
         fs.commit().unwrap();
         drop((fs, sink));
-        let (mut fs, sink) = open_volume(store.clone(), root, "v", "n2").unwrap();
+        let (mut fs, sink) = open_volume(store.clone(), root, test_id("v"), "n2").unwrap();
         sink.set_gc_policy(GcPolicy {
             min_delay: HOUR,
             ..manual()
@@ -1342,7 +1344,7 @@ fn random_work(seed: u64) -> [usize; 5] {
         ..compacting()
     };
     let mut net = Arc::new(FaultBucket::new(watch.clone()));
-    let (mut fs, mut sink) = create_volume(net.clone(), "r", "v", "n0", SIZE).unwrap();
+    let (mut fs, mut sink) = create_volume(net.clone(), "r", test_id("v"), "n0", SIZE).unwrap();
     sink.set_gc_policy(policy.clone());
     let mut model = Model::new();
     // The last acknowledged state, and those that may be committed.
@@ -1353,7 +1355,7 @@ fn random_work(seed: u64) -> [usize; 5] {
     let mut read = 0;
     let store: Arc<dyn Bucket> = watch.clone();
     let check_reader = |(gen, model): &(u64, Model)| {
-        let (fs, _) = open_volume_read_only(store.clone(), "r", "v", Some(*gen)).unwrap();
+        let (fs, _) = open_volume_read_only(store.clone(), "r", test_id("v"), Some(*gen)).unwrap();
         assert!(read_all(&fs) == contents(model), "generation {gen}");
         fs.check().unwrap();
     };
@@ -1449,7 +1451,7 @@ fn random_work(seed: u64) -> [usize; 5] {
                 net = Arc::new(FaultBucket::new(watch.clone()));
                 owners += 1;
                 let node = format!("n{owners}");
-                (fs, sink) = open_volume(net.clone(), "r", "v", &node).unwrap();
+                (fs, sink) = open_volume(net.clone(), "r", test_id("v"), &node).unwrap();
                 // The settling time is longer than any upload of the old
                 // one: before this, the delays are those of the default.
                 old.1.wait_gc();
@@ -1475,7 +1477,7 @@ fn random_work(seed: u64) -> [usize; 5] {
     settle(&mut fs, &sink);
     watch.assert_nothing_wrong();
     drop((fs, sink));
-    let (fs, m) = open_volume_read_only(store.clone(), "r", "v", None).unwrap();
+    let (fs, m) = open_volume_read_only(store.clone(), "r", test_id("v"), None).unwrap();
     assert!(read_all(&fs) == contents(&model));
     fs.check().unwrap();
     let a = audit_segments(&store, &log_of(&store, "r").0, &m).unwrap();

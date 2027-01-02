@@ -1,8 +1,9 @@
 //! Volume URIs for the binaries: `s3://<bucket>/<root...>/<volume>`
 //! (plan step 1e).
 //!
-//! The last path component is the volume id; everything between the
-//! bucket and it is the key root (may be empty). Connection settings
+//! The last path component is the name of the volume or its uuid
+//! ([`crate::names`]); everything between the bucket and it is the key root
+//! (may be empty). Connection settings
 //! come from the environment, as with other S3 tools:
 //!
 //! - `AWS_ENDPOINT_URL` (or `CHURNFS_S3_ENDPOINT`): endpoint, e.g.
@@ -35,16 +36,18 @@ use std::sync::Arc;
 #[cfg(feature = "s3")]
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 
-use crate::keys::{validate_id, validate_root};
+use crate::keys::validate_root;
 #[cfg(feature = "s3")]
 use crate::metered::{Handle, MeteredBucket, StoreStats};
+use crate::names::VolumeRef;
 
 /// A parsed volume URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeUri {
     pub bucket: String,
     pub root: String,
-    pub volume: String,
+    /// As it was given: a name is not looked up here.
+    pub volume: VolumeRef,
 }
 
 fn invalid(msg: String) -> io::Error {
@@ -73,11 +76,10 @@ impl VolumeUri {
             None => ("", path),
         };
         validate_root(root)?;
-        validate_id("volume id", volume)?;
         Ok(Self {
             bucket: bucket.to_string(),
             root: root.to_string(),
-            volume: volume.to_string(),
+            volume: VolumeRef::parse(volume)?,
         })
     }
 }
@@ -441,13 +443,16 @@ mod tests {
     #[test]
     fn parses_bucket_root_and_volume() {
         let u = VolumeUri::parse("s3://b/vol1").unwrap();
-        assert_eq!(
-            (u.bucket.as_str(), u.root.as_str(), u.volume.as_str()),
-            ("b", "", "vol1")
-        );
+        let name = |n: &str| VolumeRef::Name(n.into());
+        assert_eq!((u.bucket.as_str(), u.root.as_str()), ("b", ""));
+        assert_eq!(u.volume, name("vol1"));
         let u = VolumeUri::parse("s3://b/a/b/vol-2/").unwrap();
-        assert_eq!((u.root.as_str(), u.volume.as_str()), ("a/b", "vol-2"));
+        assert_eq!((u.root.as_str(), &u.volume), ("a/b", &name("vol-2")));
         assert_eq!(u.to_string(), "s3://b/a/b/vol-2");
+        let text = format!("s3://b/r/{}", "0a".repeat(16));
+        let u = VolumeUri::parse(&text).unwrap();
+        assert_eq!(u.volume, VolumeRef::Id(crate::VolumeId([10; 16])));
+        assert_eq!(u.to_string(), text);
         for bad in [
             "s3://b",
             "s3:///v",

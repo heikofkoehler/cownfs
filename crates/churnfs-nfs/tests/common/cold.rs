@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::nfs4::{FATTR4_CHANGE, FATTR4_SIZE, UNSTABLE4};
 use churnfs_nfs::server::Shared;
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume, Bucket, BucketOp, FaultBucket, GcPolicy, MemObjectStore,
     ObjectVolume,
@@ -49,7 +50,8 @@ impl Rig {
     /// What `more` adds is not in memory either.
     pub fn with(more: impl FnOnce(&mut Fs)) -> Rig {
         let store = Arc::new(MemObjectStore::new());
-        let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 18).unwrap();
+        let (mut fs, sink) =
+            create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
         let cold = fs.mkdir(ROOT_INO, b"cold", 0o755, 0, 0).unwrap();
         let (mut file, mut link) = (0, 0);
         for i in 0..COLD {
@@ -86,7 +88,7 @@ impl Rig {
         drop((fs, sink));
 
         let net = Arc::new(FaultBucket::new(store as Arc<dyn Bucket>));
-        let (fs, sink) = open_volume(net.clone(), "r", "v", "n1").unwrap();
+        let (fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
         sink.set_gc_policy(GcPolicy {
             idle_commit_interval: Duration::from_secs(3600),
             compact_live_percent: 0,

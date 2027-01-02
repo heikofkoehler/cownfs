@@ -43,6 +43,7 @@ pub mod local_log;
 pub mod manifest;
 pub mod mem;
 pub mod metered;
+pub mod names;
 pub mod namespace;
 #[cfg(test)]
 mod numbers_model;
@@ -64,13 +65,14 @@ pub use bucket::{Bucket, CreateError, ETag, Fetched, ObjectMeta, ReplaceError};
 pub use caslog::{CasError, CasLog};
 pub use fault::{BucketOp, Fault, FaultBucket};
 pub use gc::GcPolicy;
-pub use keys::{ClusterKeys, VolumeKeys};
+pub use keys::{ClusterKeys, VolumeId, VolumeKeys};
 pub use liveness::{
     acquire_volume, acquire_volume_unless, force_volume, LivenessPolicy, NodeLease,
 };
 pub use manifest::{CommitError, Manifest, ManifestLog};
 pub use mem::{MemObjectDevice, MemObjectStore};
 pub use metered::{MeteredBucket, StoreStats};
+pub use names::VolumeRef;
 pub use replica::{open_replica, ReadReplica};
 #[cfg(feature = "s3")]
 pub use s3::{Limits, S3Bucket, S3ObjectDevice};
