@@ -6,9 +6,7 @@
 use std::sync::Arc;
 
 use churnfs_object::namespace::{Control, ControlLog, Junction, NamespaceLog};
-use churnfs_object::{
-    Bucket, BucketOp, CasLog, ClusterKeys, Fault, FaultBucket, MemObjectStore, ObjectCasLog,
-};
+use churnfs_object::{Bucket, BucketOp, CasLog, ClusterKeys, Fault, FaultBucket, MemObjectStore};
 
 const ROOT: &str = "r";
 
@@ -81,7 +79,7 @@ fn a_junction_added_after_a_long_sleep_is_not_lost() {
         NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap(),
     );
     add(&b, "first");
-    let raw = ObjectCasLog::new(
+    let raw = CasLog::new(
         Arc::clone(&bucket),
         ClusterKeys::new(ROOT).unwrap().ns_dir(),
     );
@@ -118,7 +116,7 @@ fn a_decision_made_after_a_long_sleep_is_refused() {
         b.head().unwrap();
         assert!(b.append(&control(g, "b")).unwrap());
     }
-    ObjectCasLog::new(bucket, ClusterKeys::new(ROOT).unwrap().ctl_dir())
+    CasLog::new(bucket, ClusterKeys::new(ROOT).unwrap().ctl_dir())
         .trim_below(4)
         .unwrap();
     assert!(!a.append(&control(head.generation + 1, "a")).unwrap());

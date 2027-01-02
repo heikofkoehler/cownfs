@@ -339,10 +339,7 @@ a restart of the same node. So two owners never write the same key.
 | `session/<node>/<session>` | text: the [session](#sessions-and-claims) of one process | that process, every [few seconds](architecture.md#timing); at the end perhaps another one | overwritten, if unchanged since the last look | by the controller, an hour after the session has ended. A server without a cluster has none: each start leaves one object, which can be deleted by hand an hour after that server has ended |
 | `nodes/<node>` | text: the [claim](#sessions-and-claims), which session has the node ID | each process, when it starts | overwritten, if unchanged since the last look | never |
 | `members` | text: live nodes with session and load | the controller | overwritten when it changes | never |
-
-With `CHURNFS_ETCD` set, the three logs (`manifest/`, `ns/`, `ctl/`) are kept in
-etcd as `<prefix>/<directory of the log>/<gen>`, where an entry can have at most
-1 MiB. All other objects stay in the bucket.
+| `check/<secs>-<random>` | text: the random number and the number of the step. The name has the Unix time of the start and a random number, both 16 digits, hexadecimal. For the [check of the store](architecture.md#the-check-of-the-store) | each process that is going to write, when it starts | three times within the check | by that process at once. One left by a crash: by the next process that starts more than a day later |
 
 #### The junction table
 
@@ -684,8 +681,8 @@ The order of these steps is in the
 | When objects are deleted | [object/gc.rs](../crates/churnfs-object/src/gc.rs), [object/caslog.rs](../crates/churnfs-object/src/caslog.rs) |
 | Reader pins | [object/pins.rs](../crates/churnfs-object/src/pins.rs) |
 | Sessions, claims | [object/liveness.rs](../crates/churnfs-object/src/liveness.rs) |
+| Check of the store | [object/store_check.rs](../crates/churnfs-object/src/store_check.rs) |
 | Junctions, assignments, table of nodes | [object/namespace.rs](../crates/churnfs-object/src/namespace.rs) |
-| Logs in etcd | [object/etcd.rs](../crates/churnfs-object/src/etcd.rs) |
 | NFS state in a planned move | [nfs/cluster.rs](../crates/churnfs-nfs/src/cluster.rs) |
 | Log of `--state-wal` | [nfs/state_wal.rs](../crates/churnfs-nfs/src/state_wal.rs) |
 | State and status of a replication | [nfs/bin/churnfs-replicate.rs](../crates/churnfs-nfs/src/bin/churnfs-replicate.rs) |

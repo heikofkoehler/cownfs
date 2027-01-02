@@ -445,7 +445,7 @@ uses a volume in a bucket.
   takeover.
 - **Use `--state-wal`:** it logs opens and locks for image files, not what is written to
   files, and it is never compacted.
-- **A shared disk or a log service:** a second store to run, which is what removing etcd ends.
+- **A shared disk or a log service:** a second store to run besides the bucket.
 - **A copy on a second node before the reply:** would close most of the gap for one network
   round trip. In the backlog, as the owner accepted the loss.
 

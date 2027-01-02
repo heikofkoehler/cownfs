@@ -24,10 +24,10 @@
 mod common;
 
 use std::sync::{Arc, Barrier};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use churnfs_object::sparse_mem::generated;
-use churnfs_object::{CreateError, ETag, Fetched, ReplaceError};
+use churnfs_object::{check_conditional_writes, CreateError, ETag, Fetched, ReplaceError};
 use common::on_each_store;
 use futures::future::join_all;
 use futures::TryStreamExt;
@@ -584,5 +584,16 @@ fn generated_content_is_stored_exactly() {
         assert_eq!(won.iter().filter(|w| **w).count(), 1, "{won:?}");
         let winner = won.iter().position(|w| *w).unwrap();
         assert!(b.get(&key).unwrap().unwrap() == body_of(winner));
+    });
+}
+
+/// What every process asks before it writes.
+#[test]
+fn the_check_at_the_start_passes() {
+    on_each_store("check", |connect, root| {
+        let store = connect();
+        check_conditional_writes(store.as_ref(), root, Duration::from_secs(60)).unwrap();
+        let left = store.list_after(&format!("{root}/cluster"), None).unwrap();
+        assert!(left.is_empty(), "{left:?}");
     });
 }

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use super::*;
 use crate::nfs4::{FATTR4_MODE, GUARDED4, NF4DIR, NFS4ERR_DQUOT, NFS4ERR_NOENT};
 use churnfs_core::health::{patiently, unavailable};
-use churnfs_object::{open_volume, CreateError, FaultBucket};
+use churnfs_object::{open_volume, ETag, FaultBucket, Fetched};
 
 /// A store that calls back at each GET. An error is an outage.
 struct Hook {
@@ -20,29 +20,26 @@ impl Hook {
     fn set(&self, call: impl Fn() -> std::io::Result<()> + Send + Sync + 'static) {
         *self.call.lock().unwrap() = Some(Arc::new(call));
     }
+
+    fn called(&self) -> std::io::Result<()> {
+        let call = self.call.lock().unwrap().clone();
+        call.map_or(Ok(()), |call| call())
+    }
 }
 
 impl Bucket for Hook {
     fn get(&self, key: &str) -> std::io::Result<Option<Vec<u8>>> {
-        let call = self.call.lock().unwrap().clone();
-        call.map_or(Ok(()), |call| call())?;
+        self.called()?;
         self.store.get(key)
     }
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
-        self.store.put_create(key, data)
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> std::io::Result<Fetched> {
+        self.called()?;
+        self.store.get_if_changed(key, known)
     }
-    fn get_range(&self, key: &str, start: u64, len: u64) -> std::io::Result<Option<Vec<u8>>> {
-        self.store.get_range(key, start, len)
-    }
-    fn list_after(&self, dir: &str, after: Option<&str>) -> std::io::Result<Vec<String>> {
-        self.store.list_after(dir, after)
-    }
-    fn delete(&self, key: &str) -> std::io::Result<()> {
-        self.store.delete(key)
-    }
-    fn put(&self, key: &str, data: Vec<u8>) -> std::io::Result<()> {
-        self.store.put(key, data)
-    }
+    churnfs_object::pass_on!(
+        store: get_range list_after delete head list_meta put_create_etag put_etag
+        put_if_match
+    );
 }
 
 /// A server of a volume of which nothing is in memory. In the root are a file

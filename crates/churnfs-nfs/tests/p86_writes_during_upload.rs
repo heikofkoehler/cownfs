@@ -24,7 +24,7 @@ use churnfs_nfs::server::{Shared, PARKED};
 use churnfs_nfs::snapshot_sched::SnapshotPolicy;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
-    create_volume, open_volume, open_volume_read_only, Bucket, CreateError, GcPolicy,
+    create_volume, open_volume, open_volume_read_only, Bucket, CreateError, ETag, GcPolicy,
     LivenessPolicy, MemObjectStore, ObjectVolume,
 };
 use common::{NfsClient, Ops, Reply, TestServer};
@@ -102,7 +102,7 @@ fn random(below: u64) -> u64 {
 }
 
 impl Bucket for GatedStore {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
         let jitter = self.jitter.load(SeqCst);
         if jitter > 0 {
             std::thread::sleep(Duration::from_micros(random(jitter)));
@@ -128,23 +128,11 @@ impl Bucket for GatedStore {
         if !ok {
             return Err(io::Error::other("injected").into());
         }
-        self.inner.put_create(key, data)
+        self.inner.put_create_etag(key, data)
     }
-    fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        self.inner.get(key)
-    }
-    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-        self.inner.get_range(key, start, len)
-    }
-    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-        self.inner.list_after(dir, after)
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        self.inner.delete(key)
-    }
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-        self.inner.put(key, data)
-    }
+    churnfs_object::pass_on!(
+        inner: get get_range list_after delete head list_meta get_if_changed put_etag put_if_match
+    );
 }
 
 // -- the server under test --------------------------------------------------

@@ -6,6 +6,8 @@
 //! past the flag check stops at once with exit 1, before any connection. So
 //! does one whose own name does not resolve.
 
+#[path = "common/careless_store.rs"]
+mod careless_store;
 #[path = "common/port.rs"]
 mod port;
 
@@ -133,12 +135,77 @@ fn a_node_id_that_does_not_resolve_is_refused() {
         .env("AWS_SECRET_ACCESS_KEY", "test")
         .env("AWS_REGION", "us-east-1")
         .env_remove("CHURNFS_ETCD")
+        .env_remove("CHURNFS_S3_CONDITIONAL")
         .output()
         .expect("spawn churnfs-server");
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     let want = "error: node id n1.invalid does not resolve to an address\n";
     assert!(err.contains(want), "{err}");
+}
+
+/// A setting of an earlier version ends the start in every mode, before the
+/// store is asked: nobody listens there.
+#[test]
+fn old_settings_are_refused() {
+    let modes = [&[][..], &["--read-only"], &["--cluster", "--node-id", "n1"]];
+    let settings = [
+        ("CHURNFS_ETCD", "http://127.0.0.1:1"),
+        ("CHURNFS_S3_CONDITIONAL", "0"),
+    ];
+    for mode in modes {
+        for (name, value) in settings {
+            let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
+                .args(mode)
+                .args([URI, "127.0.0.1:0"])
+                .env("AWS_ENDPOINT_URL", "http://127.0.0.1:1")
+                .env("AWS_ACCESS_KEY_ID", "test")
+                .env("AWS_SECRET_ACCESS_KEY", "test")
+                .env_remove("CHURNFS_ETCD")
+                .env_remove("CHURNFS_S3_CONDITIONAL")
+                .env(name, value)
+                .output()
+                .expect("spawn churnfs-server");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{mode:?} {name}: {err}");
+            assert!(err.contains(name), "{mode:?}: {err}");
+            assert!(err.contains("Unset it"), "{mode:?} {name}: {err}");
+        }
+    }
+}
+
+/// A server that is going to write tests the store before anything else, even
+/// before its session. One that only reads does not.
+#[test]
+fn a_store_that_ignores_conditional_writes_is_refused() {
+    let modes = [
+        &[][..],
+        &["--force-takeover"],
+        &["--cluster", "--node-id", "localhost"],
+        &["--read-only"],
+    ];
+    for mode in modes {
+        let (url, seen) = careless_store::start();
+        let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
+            .args(mode)
+            .args([URI, "127.0.0.1:0"])
+            .env("AWS_ENDPOINT_URL", url)
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .env_remove("AWS_SESSION_TOKEN")
+            .output()
+            .expect("spawn churnfs-server");
+        let err = String::from_utf8_lossy(&out.stderr);
+        // Without the check the next complaint is about the missing volume.
+        assert_eq!(out.status.code(), Some(1), "{mode:?}: {err}");
+        let writes = mode != ["--read-only"];
+        let refused = err.contains("ignores If-None-Match");
+        assert_eq!(refused, writes, "{mode:?}: {err}");
+        let seen = seen.lock().unwrap();
+        let mut puts = seen.iter().filter(|r| r.starts_with("put "));
+        assert!(puts.all(|r| r.contains("/cluster/check/")), "{seen:?}");
+        assert_eq!(seen.iter().any(|r| r.contains("check")), writes, "{mode:?}");
+    }
 }
 
 /// Nobody shall believe by a typo that changes are stored, or that they are not.

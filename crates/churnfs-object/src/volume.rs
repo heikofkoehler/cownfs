@@ -27,7 +27,6 @@ use churnfs_core::volume::{
 };
 
 use crate::bucket::ETag;
-use crate::caslog::EntryTag;
 use crate::gc::{self, GcPolicy, Step};
 use crate::keys::VolumeKeys;
 use crate::liveness::Confirmed;
@@ -310,16 +309,6 @@ impl Head {
             manifest,
             etag: Mutex::new(etag),
         })
-    }
-}
-
-/// Is entry `gen` there, given what [`ManifestLog::tag`] said about it? Its
-/// content is not read, unless the log has no ETags.
-fn exists(log: &ManifestLog, gen: u64, found: &EntryTag) -> io::Result<bool> {
-    match found {
-        EntryTag::Missing => Ok(false),
-        EntryTag::Is(_) => Ok(true),
-        EntryTag::Unknown => Ok(log.get(gen)?.is_some()),
     }
 }
 
@@ -760,17 +749,16 @@ impl ObjectVolume {
         let log = &self.log;
         let gen = last.manifest.generation;
         let mut newest = gen;
-        let found = log.tag(gen + 1)?;
-        if exists(log, gen + 1, &found)? {
+        if let Some(found) = log.tag(gen + 1)? {
             let Some(p) = pending else {
                 return Ok(false);
             };
-            if !self.is_same(&p.manifest, &p.etag, found)? {
+            if !self.is_same(&p.manifest, &p.etag, Some(found))? {
                 return Ok(false);
             }
             // Ours, its reply was lost or is under way. Another owner may
             // have followed it.
-            if exists(log, gen + 2, &log.tag(gen + 2)?)? {
+            if log.tag(gen + 2)?.is_some() {
                 if p.manifest.successor.is_some() {
                     // The volume was handed over, not lost. The retry of the
                     // commit reports that; until then we do not serve.
@@ -808,20 +796,21 @@ impl ObjectVolume {
         &self,
         ours: &Manifest,
         known: &Mutex<Option<ETag>>,
-        found: EntryTag,
+        found: Option<ETag>,
     ) -> io::Result<bool> {
         let gen = ours.generation;
-        match found {
-            EntryTag::Missing => Ok(false),
-            EntryTag::Unknown => Ok(self.log.get(gen)?.as_ref() == Some(ours)),
-            EntryTag::Is(tag) if known.lock().unwrap().as_ref() == Some(&tag) => Ok(true),
-            EntryTag::Is(_) => match self.log.get_tagged(gen)? {
-                Some((m, tag)) if m == *ours => {
-                    *known.lock().unwrap() = tag;
-                    Ok(true)
-                }
-                _ => Ok(false),
-            },
+        if found.is_none() {
+            return Ok(false);
+        }
+        if *known.lock().unwrap() == found {
+            return Ok(true);
+        }
+        match self.log.get_tagged(gen)? {
+            Some((m, tag)) if m == *ours => {
+                *known.lock().unwrap() = Some(tag);
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 
@@ -1594,7 +1583,7 @@ impl Sink {
                 me.own.handed_off.store(true, Ordering::SeqCst);
             }
             let gen = next.generation;
-            *me.last.lock().unwrap() = Head::new(next, etag);
+            *me.last.lock().unwrap() = Head::new(next, Some(etag));
             *me.created.lock().unwrap() = true;
             *me.pending.lock().unwrap() = None;
             *me.gc.last_commit.lock().unwrap() = p.since;
@@ -1632,7 +1621,7 @@ fn keys_for(root: &str, vol_id: &str) -> Result<VolumeKeys, FsError> {
 }
 
 /// A new random volume uuid.
-fn random_uuid() -> io::Result<[u8; 16]> {
+pub(crate) fn random_uuid() -> io::Result<[u8; 16]> {
     use std::io::Read;
     let mut uuid = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut uuid)?;
@@ -1791,7 +1780,7 @@ pub fn open_volume_as(
         Arc::clone(&bucket),
         root,
         vol_id,
-        Head::new(m, etag),
+        Head::new(m, Some(etag)),
         true,
         since,
     )?;
@@ -1912,7 +1901,7 @@ mod tests {
     use crate::segment::PackPart;
     use crate::segtable::testing::{at_epoch, merge, table, NoPages};
     use crate::segtable::{PageRef, PageSource, TableRoot};
-    use crate::{BucketOp, CreateError, FaultBucket, MemObjectStore};
+    use crate::{BucketOp, FaultBucket, MemObjectStore};
     use churnfs_core::engine::ROOT_INO;
     use churnfs_core::space::{AddedSegment, SpaceDelta, SpaceTotals};
     use std::cell::RefCell;
@@ -2590,23 +2579,8 @@ mod tests {
     }
 
     impl Bucket for Picky {
-        fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
-            self.inner.put_create(key, data)
-        }
-        fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-            self.inner.get(key)
-        }
-        fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-            self.inner.get_range(key, start, len)
-        }
-        fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-            self.inner.list_after(dir, after)
-        }
         fn delete(&self, key: &str) -> io::Result<()> {
             panic!("a single delete of {key}");
-        }
-        fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-            self.inner.put(key, data)
         }
         fn delete_many(&self, keys: &[String]) -> Vec<io::Result<()>> {
             self.batches.lock().unwrap().push(keys.to_vec());
@@ -2617,6 +2591,10 @@ mod tests {
             };
             keys.iter().map(one).collect()
         }
+        crate::pass_on!(
+            inner: get get_range list_after head list_meta get_if_changed put_create_etag put_etag
+            put_if_match
+        );
     }
 
     /// A volume of which the last commit has the segments `dead` as dead,

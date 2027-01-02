@@ -469,7 +469,7 @@ under the lock.
 An outage of the bucket is a delay for clients, not an error, and costs nobody a
 lock. An outage is every failed request that says nothing about the data: no
 connection, a time limit, a broken reply, any refusal by the server (5xx, 429,
-400, also 401 and 403) and a missing bucket. Every error of etcd counts too.
+400, also 401 and 403) and a missing bucket.
 Damaged data is no outage: it gives `NFS4ERR_IO` at once, as does any error of an
 image file. While the store fails, a line about it is logged once a minute.
 One exception: on a full disk a change can still get `NFS4ERR_NOSPC`, because
@@ -707,13 +707,6 @@ cut off from the store stops serving after 10 s. If the answer to a beat is lost
 the next one finds out whether it was stored. Time in which the one that watches
 could not read does not count as silence, so an outage for all ends no session.
 
-A store without `If-Match` (`CHURNFS_S3_CONDITIONAL=0`) gives less. A process
-reads its object before each beat, and a beat that was under way can overwrite
-`broken`. A taker therefore believes `broken` only after another 15 s, so it takes
-about 30 s after a crash until a volume is served again. If a beat is under way for
-longer than that, the old owner can answer reads from memory until it notices. No
-committed data is lost.
-
 A node that is fenced or has handed its volume over does not keep running: the
 server process exits, with status 3 when fenced and 0 after a move, so no state
 of the old volume is left in memory. Run nodes under a supervisor that restarts
@@ -769,10 +762,7 @@ logs whose entries are written once.
 
 The three logs need a store that can create an object only if it does not
 exist, and sessions one that replaces an object only if it is still the
-expected version. For stores that cannot, the logs can live in etcd; everything
-else (segments, sessions, the table of nodes, pins, handed-over NFS state)
-stays in the bucket. A volume that was made with its logs in etcd can only be opened
-with etcd.
+expected version. A store that cannot is [refused](#the-check-of-the-store).
 
 Nodes poll the `ns` and `ctl` logs. A node remembers the newest entry and asks
 only for the next number; it lists the log at start, and if it could not look
@@ -788,6 +778,28 @@ Once an hour the controller deletes old entries of these two logs. The newest
 100 always stay, and so does every entry until the controller process has known
 it for a day. A controller that restarts more often than once a day therefore
 never trims; the logs then grow until one runs longer.
+
+### The check of the store
+
+Some stores accept a conditional write and ignore the condition. Nothing would show
+that until two nodes write the same volume. So every process that is going to write,
+`churnfs-mkfs` or a server, tries it before its first write, with a
+[small object](storage-layout.md#keys-of-the-cluster) of its own: it creates it, creates
+it again, replaces it, and replaces it once more with the old ETag. The second and the
+fourth must be refused. That is 6 small requests per start, whatever the number of
+volumes: a listing, four writes and a delete.
+
+- A wrong answer counts if a second try gets the same one. The process then exits with
+  status 1 and names the header that the store ignores.
+- If the store does not answer, it tries again for 15 s (`churnfs-mkfs`) or `T` (a
+  server), and then exits with status 1. If the store refuses the request itself, as
+  without the rights for it, the process exits at once.
+- A process that ends during the check leaves its object. A later one deletes what is
+  more than a day old.
+- `--read-only` and `churnfs-fsck` do not check, as they make no conditional writes.
+
+It does not find a store that breaks its promise only under load, only for large
+objects or only after some time: it runs once, at the start.
 
 ### Limits today
 

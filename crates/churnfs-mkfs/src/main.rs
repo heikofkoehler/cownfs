@@ -148,6 +148,9 @@ fn main() {
     }
 }
 
+/// For how long a store may not answer before mkfs gives up.
+const CHECK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Create the object volume `uri`; returns the exit code.
 fn make_volume(
     uri: &str,
@@ -169,6 +172,15 @@ fn make_volume(
             return 1;
         }
     };
+    // With a handle that does not repeat requests, so that it ends in time.
+    let limits = churnfs_object::LivenessPolicy::default().limits();
+    let checked = churnfs_object::uri::connect_with(&parsed, &limits).and_then(|b| {
+        churnfs_object::check_conditional_writes(b.as_ref(), &parsed.root, CHECK_PATIENCE)
+    });
+    if let Err(e) = checked {
+        eprintln!("{uri}: {e}");
+        return 1;
+    }
     let created = match &split {
         None => churnfs_object::create_volume(
             bucket.clone(),

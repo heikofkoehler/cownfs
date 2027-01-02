@@ -8,8 +8,6 @@ churnfs-core = { path = "../churnfs-core" }
 object_store = { version = "0.12", features = ["aws"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "time"], optional = true }
 futures = { version = "0.3", optional = true }
-serde_json = "1"
-base64 = "0.22"
 # Both are in every build through churnfs-core. local_log: flock, statfs and
 # O_DIRECT, and a faster table for the checksum of its frames.
 libc = "0.2"

@@ -9,7 +9,7 @@ use std::time::Duration;
 use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::server::Shared;
 use churnfs_object::namespace::{ControlLog, NamespaceLog};
-use churnfs_object::{create_volume, Bucket, CreateError, LivenessPolicy, MemObjectStore};
+use churnfs_object::{create_volume, Bucket, ETag, Fetched, LivenessPolicy, MemObjectStore};
 
 const ROOT: &str = "c";
 
@@ -40,28 +40,24 @@ impl Watched {
 }
 
 impl Bucket for Watched {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
-        self.inner.put_create(key, data)
-    }
     fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
         let r = self.inner.get(key);
         self.note(&self.gets, key);
         r
-    }
-    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-        self.inner.get_range(key, start, len)
     }
     fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
         let r = self.inner.list_after(dir, after);
         self.note(&self.lists, dir);
         r
     }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        self.inner.delete(key)
+    fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> io::Result<Fetched> {
+        let r = self.inner.get_if_changed(key, known);
+        self.note(&self.gets, key);
+        r
     }
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-        self.inner.put(key, data)
-    }
+    churnfs_object::pass_on!(
+        inner: get_range delete head list_meta put_create_etag put_etag put_if_match
+    );
 }
 
 fn node(bucket: &Arc<dyn Bucket>, name: &str) -> (Arc<ClusterAgent>, Shared) {

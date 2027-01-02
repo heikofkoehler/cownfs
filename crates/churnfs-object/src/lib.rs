@@ -3,7 +3,7 @@
 //! The shared, write-once design (`docs/shared-object-design.md`) is what
 //! `churnfs-server` and the tools use for `s3://` volumes. From the bottom up:
 //! [`Bucket`] (conditional create, ordered listing, range GET),
-//! [`CasLog`] (write-once numbered logs, in the bucket or in etcd), the
+//! [`CasLog`] (write-once numbered logs), the
 //! [`keys`] layout and the volume [`Manifest`] with its [`ManifestLog`], the
 //! [`SegmentDevice`] that packs blocks into write-once segments, and
 //! object volumes on top of them ([`create_volume`], [`open_volume`]).
@@ -35,7 +35,6 @@ extern crate self as churnfs_object;
 
 pub mod bucket;
 pub mod caslog;
-pub mod etcd;
 pub mod fault;
 pub mod gc;
 pub mod keys;
@@ -57,12 +56,12 @@ pub mod segtable;
 #[cfg(feature = "sparse-mem")]
 pub mod sparse_mem;
 pub mod split;
+pub mod store_check;
 pub mod uri;
 pub mod volume;
 
 pub use bucket::{Bucket, CreateError, ETag, Fetched, ObjectMeta, ReplaceError};
-pub use caslog::{CasError, CasLog, ObjectCasLog};
-pub use etcd::{open_log, set_log_backend, EtcdCasLog, EtcdConfig};
+pub use caslog::{CasError, CasLog};
 pub use fault::{BucketOp, Fault, FaultBucket};
 pub use gc::GcPolicy;
 pub use keys::{ClusterKeys, VolumeKeys};
@@ -77,6 +76,7 @@ pub use replica::{open_replica, ReadReplica};
 pub use s3::{Limits, S3Bucket, S3ObjectDevice};
 pub use segcache::{process_cache, set_process_cache, SegmentCache, SegmentCacheStats};
 pub use segment::{SegmentDevice, TableView};
+pub use store_check::check_conditional_writes;
 pub use uri::VolumeUri;
 pub use volume::{
     compactions_waiting, create_volume, open_volume, open_volume_as, open_volume_at,

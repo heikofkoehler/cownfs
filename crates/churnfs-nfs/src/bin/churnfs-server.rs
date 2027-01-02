@@ -826,6 +826,20 @@ fn last_beat(lease: &churnfs_object::NodeLease) {
     }
 }
 
+/// End the process if the store does not honour conditional writes, or does
+/// not answer for so long that no owner could go on.
+fn check_store(
+    bucket: &dyn churnfs_object::Bucket,
+    uri: &churnfs_object::VolumeUri,
+    liveness: &churnfs_object::LivenessPolicy,
+) {
+    let patience = liveness.stale_after;
+    churnfs_object::check_conditional_writes(bucket, &uri.root, patience).unwrap_or_else(|e| {
+        eprintln!("error: s3://{}/{}: {e}", uri.bucket, uri.root);
+        std::process::exit(1);
+    });
+}
+
 type Owned = (
     std::sync::Arc<churnfs_object::ObjectVolume>,
     std::sync::Arc<churnfs_object::NodeLease>,
@@ -866,7 +880,10 @@ fn open_object_volume(
     // Begin a session, then wait until the volume is free: the session of its
     // owner has ended, or it names us.
     let lease = churnfs_object::uri::connect_with(uri, &liveness.limits())
-        .and_then(|b| churnfs_object::NodeLease::start(b, &uri.root, &node, liveness.clone()))
+        .and_then(|b| {
+            check_store(b.as_ref(), uri, liveness);
+            churnfs_object::NodeLease::start(b, &uri.root, &node, liveness.clone())
+        })
         .unwrap_or_else(|e| {
             eprintln!("error: session of '{node}' in {uri}: {e}");
             std::process::exit(1);
@@ -1150,9 +1167,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     };
     let bucket = connected(churnfs_object::uri::connect(&parsed));
     let limits = a.liveness.limits();
-    let liveness_bucket = Some(connected(churnfs_object::uri::connect_with(
-        &parsed, &limits,
-    )));
+    let liveness_bucket = connected(churnfs_object::uri::connect_with(&parsed, &limits));
     let node = a.node.clone();
     let gc = a.gc_delay_secs.map(|secs| {
         let d = std::time::Duration::from_secs(secs);
@@ -1199,9 +1214,10 @@ fn run_cluster(a: &ClusterArgs) -> ! {
              resolve it like that too, clients they refer to this node do not get here"
         );
     }
+    check_store(liveness_bucket.as_ref(), &parsed, &a.liveness);
     let cfg = churnfs_nfs::cluster::ClusterConfig {
         bucket,
-        liveness_bucket,
+        liveness_bucket: Some(liveness_bucket),
         root: parsed.root.clone(),
         node: node.clone(),
         liveness: a.liveness.clone(),

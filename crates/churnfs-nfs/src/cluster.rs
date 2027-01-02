@@ -263,8 +263,6 @@ fn owners(
 /// A placeholder filesystem for a node that owns no volume yet:
 /// [`Shared::new`] needs an `Fs`. [`ClusterAgent::new`] takes it out again,
 /// so nothing reaches it.
-/// A plain in-memory device, not a volume: a volume's manifest log
-/// would go wherever this process keeps logs (etcd, plan 5a).
 pub fn placeholder_fs() -> Fs {
     let dev = Arc::new(churnfs_object::MemObjectDevice::new(1024));
     Fs::format_on(dev, 1024).expect("in-memory filesystem")

@@ -130,8 +130,7 @@ GETs for the first file.
   `cluster/session/<node>/<session>`. It replaces the heartbeat object. It no
   longer lists volumes (until item 4.16 it does, for the controller).
 - The owner rewrites it every 2 s with a **conditional PUT** (`If-Match` on the
-  version it wrote before). The `Bucket` trait has this call since item 3.2. Stores
-  without it use etcd.
+  version it wrote before). The `Bucket` trait has this call since item 3.2.
 - A beat that started at `t0` and succeeded confirms **all** volumes of the node
   as of `t0`. They may serve reads until `t0 + T`, as today.
 - To take volumes from a node, someone must first **break** its session: watch
@@ -268,10 +267,8 @@ uploads of a crashed owner.
 - One object holds a line of text per volume (`Namespace`,
   `crates/churnfs-object/src/namespace.rs:58`), about 60-100 bytes. Every change
   rewrites it all (`update`, `:154`); every node reads all of it.
-- With the log in etcd, an entry is limited to 1 MiB
-  (`etcd.rs:29`), which is about 12,000 volumes. In the bucket there is no hard
-  limit, but a million volumes make an object of about 80 MB, rewritten per
-  change and read by every node.
+- An entry has no hard limit, but a million volumes make an object of about 80 MB,
+  rewritten per change and read by every node.
 - The log is never trimmed: only `volume.rs:597` calls `trim_below`. Finding the
   newest entry lists the whole log (`caslog.rs:135`). Every node does this in
   every round, for the control log too, so an idle cluster pays more with every
@@ -1100,10 +1097,6 @@ and one manifest. Recommendations:
   plan's backlog, and here it halves the cost of small volumes.
 - **Do not** put the data of several volumes into one shared object. It would
   save PUTs, but break R1.
-
-**etcd.** The manifest logs of all volumes can be kept in etcd today. That does
-not fit millions of volumes: etcd is made for a few GB. With many volumes, etcd
-should hold the sessions and the control log only.
 
 ## 9. What each step proves
 

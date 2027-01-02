@@ -36,7 +36,7 @@ use churnfs_core::space::in_both;
 use churnfs_core::volume::{now_nanos, tree, TreeId, CHANGE_STEP, INODE_STEP, SNAP_STEP, TREES};
 
 use crate::bucket::ETag;
-use crate::caslog::{CasError, CasLog, EntryTag};
+use crate::caslog::{CasError, CasLog};
 use crate::keys::{validate_id, VolumeKeys};
 use crate::segtable::{TableRoot, MAX_SEG_BLOCKS};
 use crate::Bucket;
@@ -846,19 +846,12 @@ impl From<io::Error> for CommitError {
 
 /// The manifest log of one volume: typed access over a [`CasLog`].
 pub struct ManifestLog {
-    log: Box<dyn CasLog>,
+    log: CasLog,
     /// Size of the last manifest appended here, for the metrics.
     appended: AtomicU64,
 }
 
 impl ManifestLog {
-    pub fn new(log: Box<dyn CasLog>) -> Self {
-        Self {
-            log,
-            appended: AtomicU64::new(0),
-        }
-    }
-
     /// Size in bytes of the last manifest this node put in the log.
     pub(crate) fn appended_bytes(&self) -> u64 {
         self.appended.load(Relaxed)
@@ -866,7 +859,10 @@ impl ManifestLog {
 
     /// The manifest log of `keys`' volume, as objects in `bucket`.
     pub fn in_bucket(bucket: Arc<dyn Bucket>, keys: &VolumeKeys) -> Self {
-        Self::new(crate::etcd::open_log(bucket, &keys.manifest_dir()))
+        Self {
+            log: CasLog::new(bucket, keys.manifest_dir()),
+            appended: AtomicU64::new(0),
+        }
     }
 
     /// The retained generations at or after `from`, ascending.
@@ -895,13 +891,13 @@ impl ManifestLog {
         self.log.get(gen)?.map(|b| Manifest::decode(&b)).transpose()
     }
 
-    /// The ETag of generation `gen`, without reading it.
-    pub(crate) fn tag(&self, gen: u64) -> io::Result<EntryTag> {
+    /// The ETag of generation `gen`, without reading it. None: it is missing.
+    pub(crate) fn tag(&self, gen: u64) -> io::Result<Option<ETag>> {
         self.log.tag(gen)
     }
 
-    /// [`ManifestLog::get`] with the ETag, if the log has them.
-    pub(crate) fn get_tagged(&self, gen: u64) -> io::Result<Option<(Manifest, Option<ETag>)>> {
+    /// [`ManifestLog::get`] with the ETag.
+    pub(crate) fn get_tagged(&self, gen: u64) -> io::Result<Option<(Manifest, ETag)>> {
         self.log
             .get_tagged(gen)?
             .map(|(b, tag)| Ok((Manifest::decode(&b)?, tag)))
@@ -914,8 +910,8 @@ impl ManifestLog {
         self.create_tagged(genesis).map(drop)
     }
 
-    /// [`ManifestLog::create`] that returns the ETag, if the log has them.
-    pub(crate) fn create_tagged(&self, genesis: &Manifest) -> Result<Option<ETag>, CommitError> {
+    /// [`ManifestLog::create`] that returns the ETag.
+    pub(crate) fn create_tagged(&self, genesis: &Manifest) -> Result<ETag, CommitError> {
         if genesis.generation != 1 {
             return Err(CommitError::Io(bad("a new volume starts at generation 1")));
         }
@@ -928,13 +924,12 @@ impl ManifestLog {
         self.commit_tagged(prev, next).map(drop)
     }
 
-    /// [`ManifestLog::commit`] that returns the ETag of `next`, if the log
-    /// has them.
+    /// [`ManifestLog::commit`] that returns the ETag of `next`.
     pub(crate) fn commit_tagged(
         &self,
         prev: &Manifest,
         next: &Manifest,
-    ) -> Result<Option<ETag>, CommitError> {
+    ) -> Result<ETag, CommitError> {
         if !prev.writable {
             return Err(CommitError::Io(bad(
                 "manifest has sections this build cannot carry forward",
@@ -954,12 +949,12 @@ impl ManifestLog {
     }
 
     /// [`ManifestLog::take_over`] by the process `session` of `owner`. Also
-    /// returns the ETag of the new manifest, if the log has them.
+    /// returns the ETag of the new manifest.
     pub(crate) fn take_over_tagged(
         &self,
         owner: &str,
         session: u64,
-    ) -> Result<(Manifest, Option<ETag>), CommitError> {
+    ) -> Result<(Manifest, ETag), CommitError> {
         let head = self.head(0)?.ok_or_else(|| {
             CommitError::Io(io::Error::new(io::ErrorKind::NotFound, "no such volume"))
         })?;
@@ -970,13 +965,13 @@ impl ManifestLog {
     /// naming the process `session` of `owner`. Fails with
     /// [`CommitError::Fenced`] if `gen` is no
     /// longer the head (someone else moved on since the caller looked).
-    /// Returns the new manifest and its ETag, if the log has them.
+    /// Returns the new manifest and its ETag.
     pub(crate) fn take_over_at(
         &self,
         owner: &str,
         session: u64,
         gen: u64,
-    ) -> Result<(Manifest, Option<ETag>), CommitError> {
+    ) -> Result<(Manifest, ETag), CommitError> {
         let head = self.get(gen)?.ok_or(CommitError::Fenced)?;
         self.follow(&head, owner, session)
     }
@@ -986,7 +981,7 @@ impl ManifestLog {
         head: &Manifest,
         owner: &str,
         session: u64,
-    ) -> Result<(Manifest, Option<ETag>), CommitError> {
+    ) -> Result<(Manifest, ETag), CommitError> {
         let next = head.takeover_by(owner, session);
         let etag = self.commit_tagged(head, &next)?;
         Ok((next, etag))
@@ -997,10 +992,10 @@ impl ManifestLog {
         self.log.trim_below(gen)
     }
 
-    fn append(&self, m: &Manifest) -> Result<Option<ETag>, CommitError> {
+    fn append(&self, m: &Manifest) -> Result<ETag, CommitError> {
         m.validate().map_err(|e| CommitError::Io(bad(&e)))?;
         let bytes = m.try_encode()?;
-        match self.log.append_tagged(m.generation, &bytes) {
+        match self.log.append(m.generation, &bytes) {
             Ok(tag) => {
                 self.appended.store(bytes.len() as u64, Relaxed);
                 Ok(tag)

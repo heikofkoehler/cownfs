@@ -6,8 +6,7 @@ server on an S3 bucket (RustFS) and tests takeover, fencing, garbage
 collection and a read replica. With `--cluster` it runs three nodes on one
 volume and tests crashes, partitions, a slow store and a planned move. With
 `--namespace` it runs three nodes serving a namespace of two volumes and tests
-referrals, a planned move with NFS state, a whole-cluster restart and a split;
-add `--etcd` to keep every log in etcd.
+referrals, a planned move with NFS state, a whole-cluster restart and a split.
 
 It needs Docker Compose with privileged containers and a kernel that has the
 NFS client: native Linux, or OrbStack / Docker Desktop on macOS. Nothing is
@@ -19,7 +18,7 @@ e2e/run.sh --object        # also the object-store tests and a server on a bucke
 e2e/run.sh --cluster       # also three nodes on one volume
 e2e/run.sh --cluster-only  # the cluster steps alone
 e2e/run.sh --namespace     # also a namespace of two volumes on three nodes
-e2e/run.sh --namespace-only --etcd   # the namespace steps alone, logs in etcd
+e2e/run.sh --namespace-only   # the namespace steps alone
 e2e/run.sh --keep          # leave the stack up afterwards
 ```
 
@@ -70,7 +69,6 @@ flowchart LR
     end
     P["toxiproxy<br/>delays on request"]
     R[("rustfs<br/>bucket churnfs-test")]
-    E[("etcd<br/>logs with --etcd")]
 
     A -->|NFSv4.0| S
     B -->|NFSv4.0| S
@@ -84,7 +82,6 @@ flowchart LR
     clients -.->|"NFSv4.0, referrals"| NS
     NS -->|"store on storenet"| P
     P --> R
-    NS -.-> E
 ```
 
 | Service | Profile | Image | Role |
@@ -104,7 +101,6 @@ flowchart LR
 | `object-tests` | `object` | `churnfs-e2e-builder` | Runs the `churnfs-object` store tests against RustFS |
 | `node-1`, `node-2`, `node-3` | `cluster` | `churnfs-e2e-server` | Three servers on `s3://churnfs-test/cluster-<run>/vol1` |
 | `cluster-tools` | `cluster` | `churnfs-e2e-server` | Runs `churnfs-fsck` on the cluster volume; never a server |
-| `etcd` | `object`, `ns` | `quay.io/coreos/etcd:v3.5.17` | Log store for the etcd tests and `--etcd` |
 | `ns-init` | `ns` | `churnfs-e2e-server` | Runs `ns-init.sh` before the nodes start; keeps volumes that exist. Also runs the one-off tools |
 | `ns-1`, `ns-2`, `ns-3` | `ns` | `churnfs-e2e-server` | `--cluster` nodes on `s3://churnfs-test/ns-<run>` |
 | `oom-probe` | `client` | `debian:bookworm-slim` | Uses more memory than its limit, once per run |
@@ -159,8 +155,6 @@ How the pieces fit:
   (`churnfs-fsck`) and the node's `serving volume` log line. Namespace nodes
   restart on exit (`restart: unless-stopped`), so a node that handed a
   volume off comes back as a fresh node.
-- **`--etcd`** sets `CHURNFS_ETCD=http://etcd:2379` and
-  `CHURNFS_S3_CONDITIONAL=0` for `ns-init` and the namespace nodes.
 - **The node ID** of a container is its hostname. A namespace node can get
   another one with `CHURNFS_NODE_ID`; the other containers must find it under
   that name.
@@ -231,9 +225,8 @@ Default steps, against the server on an image file:
 Additional steps with `--object`:
 
 1. **Store tests**: `object-tests` runs the `conformance`, `manifest_log`,
-   `segment_device`, `volume`, `e2e`, `ownership`, `sparse_files` and `etcd`
-   tests of `churnfs-object` with `CHURNFS_MINIO_REQUIRED=1` and
-   `CHURNFS_ETCD_REQUIRED=1`.
+   `segment_device`, `volume`, `e2e`, `ownership` and `sparse_files` tests of
+   `churnfs-object` with `CHURNFS_MINIO_REQUIRED=1`.
 2. **Single node on a bucket**: `smoke`, concurrent `write`, cross-verify,
    `fio` and `users` against `churnfs-obj`; then a restart (the node takes its own volume
    over with a new epoch) and a verify.
@@ -297,9 +290,7 @@ Steps with `--namespace`:
 5. **Split**: a tree is written under `/a/proj`, then
    `churnfs-mkfs ... vol3 --split-from vol1 --path /proj --junction c`. The
    controller places `vol3` and `/c` holds the tree; `/a/proj` is unchanged.
-6. **etcd** (with `--etcd`): the manifests are in etcd and the bucket holds no
-   manifest, namespace or controller objects.
-7. **Invariants**: `churnfs-fsck` passes on all three volumes with the log OK.
+6. **Invariants**: `churnfs-fsck` passes on all three volumes with the log OK.
 
 ## Conformance runs
 
@@ -362,7 +353,7 @@ short peaks may be missing:
 | `churnfs-obj` | 734 MiB | 1.5 GiB |
 | `rustfs` | 571 MiB | 1.5 GiB |
 | `node-1..3`, `ns-1..3`, `churnfs-obj2` | 205 MiB | 1.5 GiB |
-| other servers, `etcd` | 93 MiB | 1.5 GiB |
+| other servers | 93 MiB | 1.5 GiB |
 | clients, `toxiproxy` | 13 MiB | 512 MiB |
 
 ## Observations
@@ -392,10 +383,9 @@ e2e/run.sh                          # image-file server and two clients
 e2e/run.sh --object                 # + object store tests and a server on RustFS
 e2e/run.sh --cluster-only           # three nodes on one volume
 e2e/run.sh --namespace-only         # namespace on three nodes
-e2e/run.sh --namespace-only --etcd  # the same with the logs in etcd
 ```
 
-Flags combine: `e2e/run.sh --object --cluster --namespace --etcd` runs
+Flags combine: `e2e/run.sh --object --cluster --namespace` runs
 everything. Only one `run.sh` may run at a time, because they share the
 Compose project name `churnfs-e2e` and the host ports (another
 `COMPOSE_PROJECT_NAME` gives a run its own containers, volumes and images).
@@ -426,8 +416,6 @@ e2e/client-shell.sh --down           # stop everything and remove the volumes
   instead of hang while you kill or partition a server.
 - **Cluster volume**: only the owner serves. The script says which node owns
   the volume if you name a standby.
-- **Namespace with etcd**: export `CHURNFS_ETCD=http://etcd:2379
-  CHURNFS_S3_CONDITIONAL=0` before the first call that starts `ns-*`.
 - **A new stack** uses the volume prefix `CHURNFS_RUN=dev`; `--down` removes
   it. A stack left by `run.sh --keep` is used as it is.
 - The client has `less`, `vi`, `strace` and `fio`. Server logs:
@@ -436,9 +424,8 @@ e2e/client-shell.sh --down           # stop everything and remove the volumes
 ### Keep a stack up and use it
 
 `--keep` leaves the containers running after the steps. The run prints its
-id (`run id: ...`); Compose needs the same `CHURNFS_RUN` (and with `--etcd` the same
-`CHURNFS_ETCD` and `CHURNFS_S3_CONDITIONAL`) in later commands, or an `up`
-recreates the nodes on a different prefix. Or read it back from a namespace node:
+id (`run id: ...`); Compose needs the same `CHURNFS_RUN` in later commands, or an
+`up` recreates the nodes on a different prefix. Or read it back from a namespace node:
 
 ```sh
 cd e2e
@@ -481,9 +468,6 @@ docker compose --profile ns up -d --wait ns-1 ns-2 ns-3
 docker compose --profile ns logs -f ns-1 ns-2 ns-3     # "serving volume vol1 ..."
 ```
 
-Add `CHURNFS_ETCD=http://etcd:2379 CHURNFS_S3_CONDITIONAL=0` to the
-environment before `up` for the etcd variant.
-
 Move a volume, see who owns it, split a directory off. Run one-off tools as
 `ns-init`, not as a node: a `compose run` container answers to its service's
 DNS name, so other nodes could refer clients to it instead of the node.
@@ -495,12 +479,6 @@ docker compose --profile ns run --rm --no-deps --entrypoint churnfs-fsck ns-init
     s3://churnfs-test/ns-$CHURNFS_RUN/vol2                 # "manifest: ... owner=ns-3"
 docker compose --profile ns run --rm --no-deps --entrypoint churnfs-mkfs ns-init \
     s3://churnfs-test/ns-$CHURNFS_RUN/vol3 --split-from vol1 --path /proj --junction c
-```
-
-With etcd, list the logs:
-
-```sh
-docker compose --profile ns exec etcd etcdctl get --prefix --keys-only churnfs/
 ```
 
 Planned move of a single cluster volume (profile `cluster`), on the owner:
@@ -532,7 +510,7 @@ service of the failing step). A node that was fenced exits with status 3;
 `cargo test --workspace` runs everything that needs neither a store nor a mount. These
 need more:
 
-**Store tests on RustFS and etcd.** Without a store they are skipped, unless
+**Store tests on RustFS.** Without a store they are skipped, unless
 `..._REQUIRED=1` is set. The "Object store (RustFS)" job of
 [pr.yml](../.github/workflows/pr.yml) has the full list.
 
@@ -549,7 +527,6 @@ CHURNFS_MINIO_REQUIRED=1 cargo test -p churnfs-object --test conformance --test 
 | `CHURNFS_MINIO_ENDPOINT` | `http://127.0.0.1:9000` | The store. The name is from the time when MinIO was used; its server is no longer maintained |
 | `CHURNFS_MINIO_BUCKET` | `churnfs-test` | A bucket that exists. Every run uses a prefix of its own |
 | `CHURNFS_MINIO_REQUIRED` | not set | `1`: fail instead of skipping when the store does not answer |
-| `CHURNFS_ETCD_TEST`, `CHURNFS_ETCD_REQUIRED` | not set | The same for etcd, for example `http://127.0.0.1:2379` |
 
 **Long tests**, which run every night ([nightly.yml](../.github/workflows/nightly.yml)):
 

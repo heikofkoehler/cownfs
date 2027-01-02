@@ -18,8 +18,8 @@ use churnfs_nfs::nfs4::{
 };
 use churnfs_nfs::server::Shared;
 use churnfs_object::{
-    create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, FaultBucket,
-    GcPolicy, MemObjectStore, ObjectVolume,
+    create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag,
+    FaultBucket, GcPolicy, MemObjectStore, ObjectVolume,
 };
 use common::{av_time, av_u32, av_u64, establish_client, NfsClient, Ops, Reply, TestServer};
 
@@ -99,7 +99,7 @@ impl Net {
 }
 
 impl Bucket for Net {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
         let mut g = self.gate.lock().unwrap();
         if g.closed && key.contains(MANIFEST) {
             g.waiting += 1;
@@ -115,23 +115,11 @@ impl Bucket for Net {
         if cut {
             return Err(io::Error::other("the node is gone").into());
         }
-        self.store.put_create(key, data)
+        self.store.put_create_etag(key, data)
     }
-    fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        self.store.get(key)
-    }
-    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-        self.store.get_range(key, start, len)
-    }
-    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-        self.store.list_after(dir, after)
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        self.store.delete(key)
-    }
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-        self.store.put(key, data)
-    }
+    churnfs_object::pass_on!(
+        store: get get_range list_after delete head list_meta get_if_changed put_etag put_if_match
+    );
 }
 
 // -- the server under test --------------------------------------------------
