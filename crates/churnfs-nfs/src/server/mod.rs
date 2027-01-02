@@ -11,6 +11,7 @@
 //! avoid poisoning; this is defense-in-depth.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLockReadGuard, RwLockWriteGuard};
@@ -553,6 +554,9 @@ struct Session {
     /// RENEW says that the client knows now (RFC 7530 §8), and renews nothing
     /// here.
     located: bool,
+    /// The absent volumes of which the client has filehandles, and since when it
+    /// asks for them here. See [`ns_exec::Asking`].
+    asking: HashMap<[u8; 16], ns_exec::Asking>,
     /// The compound has one operation.
     alone: bool,
     /// Saved filehandle (SAVEFH/RESTOREFH).
@@ -647,6 +651,7 @@ impl Session {
             ns_saved: None,
             by_handle: false,
             located: false,
+            asking: HashMap::new(),
             alone: false,
             session41: None,
             client_addr: addr,

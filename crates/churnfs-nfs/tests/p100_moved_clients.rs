@@ -12,6 +12,7 @@ mod common;
 mod nodes;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::nfs4::{
@@ -181,8 +182,19 @@ fn no_client_is_sent_to_a_node_that_has_stopped() {
     assert_eq!(place(&mut c, &va, None), Err(NFS4ERR_DELAY));
     assert_eq!(by_name(&mut c), NFS4ERR_DELAY);
     // Without an answer the table counts, as for an owner that crashed.
-    faults.fail_nth(BucketOp::Get, "session/n2", 1, Fault::Before);
+    for n in 1..=100 {
+        faults.fail_nth(BucketOp::Get, "session/n2", n, Fault::Before);
+    }
+    // That nobody is there is remembered for a moment.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while by_handle(&mut c, &va) == NFS4ERR_DELAY {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(by_handle(&mut c, &va), NFS4ERR_MOVED);
+    assert_eq!(place(&mut c, &va, None), at("n2"));
+    // A client that has its answer and asks again gets a new one.
+    faults.heal();
     assert_eq!(by_handle(&mut c, &va), NFS4ERR_DELAY);
     // Sessions that ended long ago are deleted.
     let key = ClusterKeys::new(ROOT).unwrap().session("n2", session);

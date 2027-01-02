@@ -90,7 +90,7 @@ type Owner = (String, u64);
 /// costs a client that looks a junction up one more referral or a delay.
 ///
 /// A client that has the volume mounted must not get an old one: Linux does
-/// not survive being sent in a circle. See [`Self::locate_now`].
+/// not survive being sent in a circle. See [`Self::locate_since`].
 ///
 /// A thread asks the store and then the name service, and the caller waits for
 /// it only briefly: all requests of a client share a connection and are
@@ -106,6 +106,8 @@ pub struct Owners {
     /// The same for an answer that names nobody clients can be sent to, and
     /// the least time between two look-ups of an unknown address.
     retry: Duration,
+    /// [`LOOKUP_WAIT`], but for tests.
+    wait: Duration,
     state: Mutex<Remembered>,
     /// A look-up has ended.
     arrived: Condvar,
@@ -177,6 +179,7 @@ impl Owners {
             note: Box::new(note),
             fresh,
             retry,
+            wait: LOOKUP_WAIT,
             state: Mutex::default(),
             arrived: Condvar::new(),
         }
@@ -215,7 +218,7 @@ impl Owners {
     /// than `max_age`. None: nobody serves it, or an answer did not come in
     /// time.
     fn locate(self: &Arc<Self>, j: &Junction, max_age: Duration) -> Option<String> {
-        let mut until = Instant::now() + LOOKUP_WAIT;
+        let mut until = Instant::now() + self.wait;
         let mut state = self.state.lock().unwrap();
         let mut owner = self.recall(&state, &j.uuid, max_age);
         if owner.is_none() {
@@ -225,7 +228,7 @@ impl Owners {
             };
             // Counted from its start: a store that hangs holds up a connection
             // once, not at every retry of the client.
-            until = until.min(since + LOOKUP_WAIT);
+            until = until.min(since + self.wait);
             state = self.wait(state, until, |s| {
                 s.volumes.get(&j.uuid).is_some_and(|k| k.running.is_some())
             });
@@ -241,7 +244,7 @@ impl Owners {
         }
         if let Some(since) = known.running {
             // The same for a name service that hangs.
-            until = until.min(since + LOOKUP_WAIT);
+            until = until.min(since + self.wait);
             state = self.wait(state, until, |s| {
                 s.address(&owner).is_some_and(|a| a.running.is_some())
             });
@@ -249,37 +252,39 @@ impl Owners {
         state.address(&owner)?.address.clone()
     }
 
-    /// The same by an answer of the store that was asked for after this call
-    /// began. None also if there are too many look-ups.
+    /// The same by an answer of the store that was asked for after `since`, when
+    /// the client began to ask here. None also if there are too many look-ups.
     ///
     /// So a client is never sent in a circle. If another node has sent it here
     /// because of some manifest, this look sees that one or a newer one. It can
     /// name the other node again only if the volume has gone back since.
-    fn locate_now(self: &Arc<Self>, j: &Junction) -> Option<String> {
+    fn locate_since(self: &Arc<Self>, j: &Junction, since: Instant) -> Option<String> {
         let begun = Instant::now();
         let mut state = self.state.lock().unwrap();
         let mut last = false;
         loop {
             let known = state.volumes.get(&j.uuid);
-            if known.is_some_and(|k| k.asked.is_some_and(|t| t >= begun)) {
+            if known.is_some_and(|k| k.asked.is_some_and(|t| t >= since))
+                && self.recall(&state, &j.uuid, self.fresh).is_some()
+            {
                 drop(state);
                 return self.locate(j, self.fresh);
             }
             if last {
                 return None;
             }
-            // One that runs may have asked before this call. Then wait for it,
-            // and for one more.
-            let since = match known.and_then(|k| k.running) {
-                Some(since) => since,
+            // One that runs may have asked too early. Then wait for it, and for
+            // one more.
+            let started = match known.and_then(|k| k.running) {
+                Some(started) => started,
                 None => self.start(&mut state, j)?,
             };
-            last = since >= begun;
+            last = started >= since;
             // As in `locate`: a store that hangs holds up a connection once.
-            let until = begun.min(since) + LOOKUP_WAIT;
+            let until = begun.min(started) + self.wait;
             let runs = |s: &Remembered| {
                 let known = s.volumes.get(&j.uuid);
-                known.is_some_and(|k| k.running == Some(since))
+                known.is_some_and(|k| k.running == Some(started))
             };
             state = self.wait(state, until, runs);
             if runs(&state) {
@@ -531,9 +536,9 @@ impl ClusterView {
     }
 
     /// The same for a client that has a filehandle of the volume. See
-    /// [`Owners::locate_now`].
-    fn locate_now(&self, j: &Junction) -> Option<String> {
-        self.owners.as_ref()?.locate_now(j)
+    /// [`Owners::locate_since`].
+    fn locate_since(&self, j: &Junction, since: Instant) -> Option<String> {
+        self.owners.as_ref()?.locate_since(j, since)
     }
 
     /// The same for a listing: only what is remembered.
@@ -601,6 +606,31 @@ pub fn ns_uuid_for(cluster_root: &str) -> [u8; 16] {
     out[8..].copy_from_slice(&fnv(0x84222325cbf29ce4).to_be_bytes());
     out
 }
+
+/// Since when a client asks on a connection for an absent volume of which it has
+/// a filehandle. Only what the store was asked after that counts for it, see
+/// [`Owners::locate_since`]. One look-up is enough for all that it has sent
+/// before it goes to the place, and for a client that has to ask again because
+/// the store is slow.
+pub(super) struct Asking {
+    since: Instant,
+    /// When it was first told that the volume has moved.
+    told: Option<Instant>,
+}
+
+impl Asking {
+    /// A client that was told asks for the place at once. What comes later is
+    /// perhaps from one that has been there and was sent back.
+    fn is_over(&self) -> bool {
+        match self.told {
+            Some(at) => at.elapsed() >= LOOKUP_WAIT,
+            None => self.since.elapsed() >= ADDRESS_FRESH,
+        }
+    }
+}
+
+/// Volumes in [`Session::asking`]. If there are more, all begin again.
+const MAX_ASKING: usize = 1_000;
 
 /// Attributes an absent filesystem answers (RFC 7530 §8.4.3).
 const ABSENT_ATTRS: &[u32] = &[
@@ -761,12 +791,29 @@ impl Session {
             let Some(j) = cl.by_uuid(uuid) else {
                 return OpResult::err(opnum, NFS4ERR_STALE);
             };
-            if cl.locate_now(&j).is_none() {
+            if self.place_of(cl, &j).is_none() {
                 self.kept_out = true;
                 return OpResult::err(opnum, NFS4ERR_DELAY);
             }
         }
         OpResult::err(opnum, NFS4ERR_MOVED)
+    }
+
+    /// The address where `j` is served, for a client with a filehandle of it.
+    fn place_of(&mut self, cl: &ClusterView, j: &Junction) -> Option<String> {
+        if self.asking.get(&j.uuid).is_some_and(Asking::is_over) {
+            self.asking.remove(&j.uuid);
+        }
+        if self.asking.len() >= MAX_ASKING {
+            self.asking.clear();
+        }
+        let asking = self.asking.entry(j.uuid).or_insert_with(|| Asking {
+            since: Instant::now(),
+            told: None,
+        });
+        let place = cl.locate_since(j, asking.since)?;
+        asking.told.get_or_insert_with(Instant::now);
+        Some(place)
     }
 
     fn enter_ns(&mut self, ns: NsFh) {
@@ -935,7 +982,7 @@ impl Session {
         let server = mask
             .wants(FATTR4_FS_LOCATIONS)
             .then(|| match self.by_handle {
-                true => cl.locate_now(&j),
+                true => self.place_of(cl, &j),
                 false => cl.locate_again(&j),
             })
             .flatten();
@@ -945,6 +992,9 @@ impl Session {
             return OpResult::err(OP_GETATTR, NFS4ERR_DELAY);
         }
         self.located = mask.wants(FATTR4_FS_LOCATIONS);
+        if self.located {
+            self.asking.remove(uuid);
+        }
         let mut w = Writer::new();
         absent_entry_attrs(mask, &attrs, &mut w);
         OpResult::ok(OP_GETATTR, w.into_bytes())
@@ -1140,9 +1190,46 @@ mod tests {
             RETRY,
         ));
         for n in 1..=3 {
-            assert_eq!(owners.locate_now(&junction("n2/a")), None);
+            assert_eq!(owners.locate_since(&junction("n2/a"), Instant::now()), None);
             assert_eq!(asked.load(Ordering::SeqCst), n);
         }
+    }
+
+    /// The store needs longer for a look-up than a request waits. The client gets
+    /// the answer that its first try asked for.
+    #[test]
+    fn a_look_up_longer_than_a_request_waits_counts() {
+        let held = Arc::new((Mutex::new(true), Condvar::new()));
+        let (h, asked) = (Arc::clone(&held), Arc::new(AtomicU64::new(0)));
+        let a = Arc::clone(&asked);
+        let find = move |_: &str, _| {
+            a.fetch_add(1, Ordering::SeqCst);
+            drop(h.1.wait_while(h.0.lock().unwrap(), |held| *held).unwrap());
+            Ok(Some((1, "n2".to_string())))
+        };
+        let address = |n: &str| format!("addr-{n}");
+        let mut owners = Owners::new(find, |_| Some(1), address, |_| {}, FRESH, RETRY);
+        owners.wait = Duration::from_millis(20);
+        let (owners, j) = (Arc::new(owners), junction("n2/a"));
+        let since = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(owners.locate_since(&j, since), None);
+        }
+        *held.0.lock().unwrap() = false;
+        held.1.notify_all();
+        let place = || owners.locate_since(&j, since);
+        while place().is_none() {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(place().as_deref(), Some("addr-n2"));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // A client that came later needs a later answer.
+        let since = Instant::now();
+        while owners.locate_since(&j, since).is_none() {
+            assert!(since.elapsed() < Duration::from_secs(20));
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     #[test]

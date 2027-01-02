@@ -538,6 +538,46 @@ fn many_clients_with_a_handle_share_look_ups() {
     stop_all([n1, n2, n3]);
 }
 
+/// A busy client has many requests under way when its volume moves. They are
+/// answered one after the other, and its question for the place waits behind
+/// them: one look-up has to be enough for all.
+#[test]
+fn many_requests_of_a_client_cause_one_look_up() {
+    let (store, [n1, n2, n3], _) = three_nodes(Duration::from_secs(20));
+    let vb = uuid_of(&store, "vb");
+    let dir = "vol/vb/manifest";
+    let lists = || {
+        let asked = n3.gate.asked.lock().unwrap();
+        asked.iter().filter(|k| k.ends_with(dir)).count()
+    };
+    let before = lists();
+    let mut c = NfsClient::connect(&n3.addr);
+    for _ in 0..200 {
+        let mut ops = Ops::new();
+        ops.putfh(&vb, ROOT_INO);
+        ops.read(0, 1);
+        c.send(b"read", 0, ops.finish());
+    }
+    c.send(b"place", 0, ask_by_handle(&vb).finish());
+    for _ in 0..200 {
+        assert_eq!(c.receive_any().unwrap().1, nfs4::NFS4ERR_MOVED);
+    }
+    assert_eq!(answer_by_handle(c.receive().unwrap()), at("n2"));
+    // A few more if the machine needs seconds for this.
+    let asked = lists() - before;
+    assert!((1..=5).contains(&asked), "{asked}");
+
+    // The client has its answer, and may come back from there: a new look.
+    let before = lists();
+    assert_eq!(
+        answer_by_handle(c.call(b"place", ask_by_handle(&vb))),
+        at("n2")
+    );
+    assert_eq!(lists() - before, 1);
+    drop(c);
+    stop_all([n1, n2, n3]);
+}
+
 #[test]
 fn many_clients_cause_one_look_up() {
     let (_store, [n1, n2, n3], _) = three_nodes(Duration::from_secs(20));
