@@ -837,7 +837,7 @@ impl Session {
 
     /// Validate a filename: must be valid UTF-8 (pynfs expects NFS4ERR_INVAL
     /// for invalid UTF-8 in LOOKUP, OPEN, REMOVE, RENAME, LINK, SECINFO).
-    /// The engine's DirKey already rejects empty/overslong/slashed names.
+    /// The engine refuses empty, overlong and slashed names too.
     fn check_name(name: &[u8], opnum: u32) -> Result<(), OpResult> {
         if std::str::from_utf8(name).is_err() {
             return Err(OpResult::err(opnum, NFS4ERR_INVAL));

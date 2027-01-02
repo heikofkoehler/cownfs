@@ -95,6 +95,7 @@ pub fn state_from_manifest(m: &Manifest) -> io::Result<VolumeState> {
         meta: VolumeMeta {
             generation: m.generation,
             uuid: m.uuid,
+            name_key: m.name_key,
             roots,
             next_inode: m.next_inode,
             next_snap: m.next_snap,
@@ -227,8 +228,12 @@ pub fn manifest_from_state(
         let (g, b) = (meta.generation, base.generation);
         return Err(contradiction(format!("generation {g} after {b}")));
     }
+    if !template && meta.name_key != base.name_key {
+        return Err(contradiction("another key for the names".into()));
+    }
     let mut m = base.clone();
     change_live(&mut m, c, packs)?;
+    m.name_key = meta.name_key;
     m.roots = roots_of(meta)?;
     m.generation = meta.generation;
     m.successor = None;

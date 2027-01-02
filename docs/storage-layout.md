@@ -12,7 +12,7 @@ an old one wrote. There is no migration: create the volume or image again.
 
 | Format | Version today | Defined in |
 |---|---|---|
-| Image file | tag `churnfs1`, version 4 | [superblock.rs](../crates/churnfs-core/src/superblock.rs) |
+| Image file | tag `churnfs1`, version 5 | [superblock.rs](../crates/churnfs-core/src/superblock.rs) |
 | Object volume (manifest) | tag `cowmfst1`, version 3 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
 | Backup file | tag `CHURNBKP`, version 1 (full) and 3 (incremental) | [churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs) |
 | Local log | tags `CLOGIDS\0` and `CLOGFRM\0`, version 1 | [local_log/frame.rs](../crates/churnfs-object/src/local_log/frame.rs) |
@@ -59,7 +59,7 @@ are in the superblock or the manifest.
 | Tree | Key | Value | Entries |
 |---|---|---|---|
 | Inode | inode number (8 bytes) | inode record (128 bytes) | one per file, directory or symlink |
-| Directory | inode of the directory (8), name (256, filled up with zeros) | inode number (8), type (1), zeros (7) | one per name, also for `.` and `..` |
+| Directory | inode of the directory (8), slot (8), part (1) | [a part of the entry](#the-directory-record) (55) | one per name of up to 45 bytes, up to five for longer ones |
 | Extent | inode number (8), number of the 4 KiB block in the file (8) | block number (8), length in blocks (4), checksum of the data (4) | one per stored 4 KiB block |
 | Snapshot | snapshot number (8) | [snapshot record](#snapshots) (124 bytes) | one per snapshot; in an object volume also one or more [companions](#companion-records) |
 | [Dead lists](#dead-lists) | snapshot number (8), generation (8), first block (8) | end, the block after the last one (8) | one per run of blocks that a commit let go of; only in an object volume that has or had a snapshot |
@@ -84,9 +84,37 @@ bytes of padding. A wrong generation or checksum is reported as corruption.
 | Tree | Keys in a full node |
 |---|---|
 | Inode | 25 |
-| Directory | 13 |
+| Directory | 45 |
 | Extent | 83 |
 | Snapshot | 27 |
+
+### The directory record
+
+Part 0 has the inode number (8), the type as in the inode (1), the length of the name
+(1) and its first 45 bytes. Parts 1 to 4 have 55 bytes more each. The rest of the last
+one is zero. There are as many parts as the name needs.
+
+| Name | Records |
+|---|---|
+| 1–45 bytes | 1 |
+| 46–100 | 2 |
+| 101–155 | 3 |
+| 156–210 | 4 |
+| 211–255 | 5 |
+
+- **Slot** = hash × 256 + number. The hash has 55 bits: SipHash-2-4 of the inode
+  number of the directory (8) and the name, with the secret key of the volume, without
+  its lowest 9 bits; 0 becomes 1, and the highest value the one below it. So a slot is
+  at least 256 and below 2⁶³ − 1.
+- **Number**, 0 to 255: names of one directory with the same hash have different ones.
+  A new name gets the lowest that is free, and keeps it until it is removed or renamed.
+  If all 256 are in use, the name is refused with "no space".
+- **The key** has 16 random bytes. It is made with the volume or image and never
+  changes: no name would be found with another one.
+
+What follows from this for lookups and listings is in
+[architecture.md](architecture.md#names-in-a-directory). `.` and `..` are not stored: the
+parent of a directory is in its inode.
 
 ### The inode record
 
@@ -267,7 +295,8 @@ reported as an error, and the older slot is not tried.
 | 64 | checksum of the 320-byte header (8) |
 | 72, 96, 120, 144 | roots of the inode, directory, extent and snapshot tree: block (8), generation (4), padding (4), entries (8) |
 | 168, 176 | next inode number, next snapshot number (8 each) |
-| 184–255 | left over from older layouts (a lease, delta bitmaps). Written, but they decide nothing today |
+| 192 | [key for the hash of names](#the-directory-record) (16) |
+| 184–191, 208–255 | left over from older layouts (a lease, delta bitmaps). Written, but they decide nothing today |
 | 256, 264, 272 | feature bits: compatible, read-only compatible, incompatible (8 each) |
 | 280–311 | number of nodes in each tree (8 each) |
 | 312 | free blocks (8) |
@@ -480,6 +509,7 @@ number (2), a length (4) and its content.
 | 18 | snapshots | what an open must know of them: version of the section (2) = 1, number of the newest one that is not being deleted (8), its boundary (8), 1 if the tree of the [dead lists](#dead-lists) has rows of work, else 0 (1). Number and boundary are 0 if there is none | read-only |
 | 19 | log | the log that may hold newer changes than this manifest: version of the section (2) = 1, log ID (16, not 0), epoch whose records count (8), number of the last change that the manifest has (8), change counter of its commit (8), when that was staged, in seconds (8) | read-only |
 | 20 | loss | a takeover that may have lost confirmed changes: version of the section (2) = 1, 1 until a grace period has ended, else 0 (1), when it was (8), before when everything is kept (8), log ID, 0 if it is not known (16), epoch (8), number of the last change that was kept (8), the node that had confirmed them | read-only |
+| 21 | names | [key for the hash of names](#the-directory-record) (16) | does not open |
 
 No server sets a mark (section 19) yet: that comes with [3.36b](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m)
 and [3.37](plan-items.md#337-local-log-4-of-5-replies-from-the-log-local-is-the-default-m). Section 20 is
@@ -490,8 +520,8 @@ refuse to open, or open read-only. Without either bit it skips the section.
 Sections 9, 10, 15, 19 and 20 are left out while they have nothing to say. Numbers 4, 5, 6, 8 and 11
 to 13 were lists per segment of earlier builds, and 7 had the freed blocks one by
 one. They are not used again. A manifest with one of them, or without section 16, is
-refused: there is no conversion. So is one without section 18, which a test build from
-before it made. The version is 3. Version 2 had the name of the volume in section 2, and
+refused: there is no conversion. So is one without section 18 or without section 21, which
+test builds from before them made. The version is 3. Version 2 had the name of the volume in section 2, and
 version 1 had neither packs nor [companion records](#companion-records) of snapshots.
 Both are refused.
 
@@ -590,10 +620,10 @@ Example, in a new volume (sizes measured with the store used in the tests):
 
 | Action | Segment object | Manifest object |
 |---|---|---|
-| `churnfs-mkfs` | 4 blocks (the four trees), 16,416 bytes | generation 1, 369 bytes |
-| a server opens the volume | none | generation 2 with its name, 411 bytes |
-| create a file, write one byte, commit | 4 blocks (data, inode, directory, extent), 16,416 bytes | generation 3, 440 bytes |
-| write that byte again, commit | 3 blocks (data, inode, extent), 12,320 bytes | generation 4, 450 bytes |
+| `churnfs-mkfs` | 4 blocks (the four trees), 16,416 bytes | generation 1, 391 bytes |
+| a server opens the volume | none | generation 2 with its name, 433 bytes |
+| create a file, write one byte, commit | 4 blocks (data, inode, directory, extent), 16,416 bytes | generation 3, 462 bytes |
+| write that byte again, commit | 3 blocks (data, inode, extent), 12,320 bytes | generation 4, 472 bytes |
 
 In a larger volume the trees are deeper: a changed entry then costs one block for
 each level of its tree.
@@ -730,7 +760,6 @@ stored. These steps change what this document describes:
 |---|---|
 | [V2.1](plan-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
 | [5.6](plan-items.md#56-separate-segments-for-metadata-and-data-m) | Tree nodes and file data go into separate segments |
-| [5.7](plan-items.md#57-directory-records-with-a-name-hash-m) | Directory entries with a hash of the name, 72 bytes instead of 280 |
 | [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | One extent for up to 16 blocks |
 | [5.20](plan-items.md#520-settings-per-volume-snapshot-policy-durability-expiry-f-m) | The snapshot schedule, the level (`local` or `s3`), an expiry, limits for checkpoints and for the [tree](volume-scale-design.md#limits-for-a-whole-tree), and the allowance of the volume are stored in the manifest |
 | [3.36](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) | The manifest says which [log on a node's disk](local-log-design.md#4-who-may-replay) may hold newer changes, and since when a takeover may have lost some. The session object names the log |
@@ -751,7 +780,8 @@ The order of these steps is in the
 | Bitmap | [core/bitmap.rs](../crates/churnfs-core/src/bitmap.rs), [core/engine/commit.rs](../crates/churnfs-core/src/engine/commit.rs) |
 | Lease | [core/lease.rs](../crates/churnfs-core/src/lease.rs) |
 | Tree node | [core/store.rs](../crates/churnfs-core/src/store.rs) |
-| Inode, directory entry, extent, snapshot | [core/engine/mod.rs](../crates/churnfs-core/src/engine/mod.rs) |
+| Inode, extent, snapshot, keys of all trees | [core/engine/mod.rs](../crates/churnfs-core/src/engine/mod.rs) |
+| Directory record, hash of names | [core/engine/dirs.rs](../crates/churnfs-core/src/engine/dirs.rs), [core/siphash.rs](../crates/churnfs-core/src/siphash.rs) |
 | Extended attributes, the write path | [core/engine/files.rs](../crates/churnfs-core/src/engine/files.rs) |
 | Commit of an image | [core/engine/commit.rs](../crates/churnfs-core/src/engine/commit.rs) |
 | Keys in the bucket | [object/keys.rs](../crates/churnfs-object/src/keys.rs) |

@@ -1045,17 +1045,26 @@ From 5.5: decide here whether a pack gets an index of its segments at its end, s
 
 ### 5.7 Directory records with a name hash (M)
 
-Names are padded to 256 bytes today: 34-58 GB of directory nodes for 100 million files.
+*Merged.* The [record](storage-layout.md#the-directory-record), [how names are found and listed](architecture.md#names-in-a-directory), the [sizes and times](benchmark.md#directories); the code: core/engine/dirs.rs. The cookie of READDIR is the place of the entry already here, not only in 5.8: entries are no longer in the order of their names, so the old cookie, a position, would have skipped more than before.
 
-core/engine/dirs.rs. Fixed 72-byte records. Key: parent, keyed hash plus 8-bit collision number, chunk. Value: inode, type, length, 38 bytes of name; longer names use more records. The hash never yields a cookie of 0, 1 or 2, which NFS reserves; use 63 bits if the kernel client has trouble with the top bit. Secret hash key per volume, so users cannot build collisions. Lookup reads all entries with the same hash and compares names. Test with forced hashes.
+Why it is so:
 
-*Local log*: a replay must give a name the same collision number. It does, because the number follows from the entries that are there and the order of changes. Keep it so; the key of the hash is in the manifest.
+- *SipHash-2-4* of our own, 50 lines: clients see cookies, so a hash without a secret key, or a weak one, could be attacked. The hasher of the standard library is either deprecated or not promised to stay the same.
+- *63 bits*: Linux keeps the cookie in a signed offset, and refuses a seek to a negative one. Linux and macOS both make up `.` and `..` with the cookies 1 and 2.
+- *The directory is in the hash*: a name has another place in each directory, and V4.5 can use numbers that are no inodes.
+- *No other version of the manifest*: one without the key is refused by its missing section.
+
+Known limits: a leaf has 16 unused bytes per entry of the tree, and larger leaves need a change of core/store.rs before the freeze (5.19). Names of more than 210 bytes take as much room as before, or half as much more if they are not made in order. Many creates in one huge directory change a place each, so a commit writes more than before if the names are ascending ([measured](benchmark.md#directories)). The tests cannot choose the key of a volume outside of the engine, so the shape of its trees differs from run to run; tests that compare two volumes copy one (`common::copy_of`). The key cannot be changed. Whoever can read the bucket or the image can read the key; it protects speed, not data.
 
 ### 5.8 READDIR continues by name hash (S)
 
 Listing one million names is quadratic, and entries can be skipped when others change the directory.
 
-server/readdir.rs, core/engine/dirs.rs. The cookie is the stored hash value, valid on any node after a move. One page of names and attributes under one lock. Kernel-client test with large cookie values.
+server/readdir.rs, core/engine/dirs.rs. 5.7 did the larger part: the cookie is the place of the entry, and a page starts there. One page of names and attributes is read under one lock. What is left:
+
+- Tests with the kernel client: `seekdir` and `telldir` with cookies above 2³² and near 2⁶³, also in a 32-bit program; `rm -rf` and `find -delete` on 100,000 files while a second host lists them; no "readdir loop" in the kernel log; a listing across a move and a failover.
+- One million names over NFS, with the same work for each page.
+- macOS keeps cookies as unsigned 64 bits. A `seekdir` there was not tried.
 
 ### 5.9 Extents of several blocks (1 of 2): all readers accept them (M)
 
@@ -1283,6 +1292,8 @@ New object/branch.rs, object/keys.rs, core/engine/snapshots.rs. After V4.3, 3.35
 
 Tests: names with the same slot, added and removed in random order, against a model; the last slot of a snapshot; two nodes at the same first use; a crash at every request.
 
+From 5.7: the first manifest of a fork copies `name_key` of its parent, or no name in the inherited directories is found. The engine refuses a key of zeros, but a wrong one shows only in `churnfs-fsck`. The slots of entries use `siphash::name_hash` with a scope that is no inode, such as 2⁶³ plus the number of the snapshot.
+
 *Local log*: a fork starts from a snapshot and an entry in the bucket, so it never needs the log of its parent's owner. It takes over neither mark nor `loss` from the parent. Its level comes from the call, otherwise from the parent; if the parent has none, from the node.
 
 ### V4.6 Branches: removing forks, snapshots and volumes **F** (M)
@@ -1349,7 +1360,7 @@ object/{keys,namespace,uri}.rs, mkfs. Names live in the junction table only, so 
 
 ### V5.2 Junction as an inode type, home in the manifest **F** (S)
 
-core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. After 3.19, 5.7 (the new directory records) and V5.1 (a volume is named by its uuid). The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. A fork without a junction has none. Only the format and the engine; V5.4 uses it.
+core/engine/{mod,dirs,check}.rs, object/manifest.rs, fsck. After 3.19, 5.7 (the new directory records) and V5.1 (a volume is named by its uuid). The uuid of the target sits in unused bytes of the inode record. The home (namespace volume and inode of the junction) goes into the manifest for fs_locations. A fork without a junction has none. Only the format and the engine; V5.4 uses it. The type byte of a directory record (5.7) needs a new value, and fsck compares it with the inode.
 
 ## M6. Rely on failover
 
@@ -1615,7 +1626,7 @@ From V5.1: the uuids in the table stay, and so do `vol/` and `names/`. The limit
 
 ### V5.7 A directory of a million junctions (S)
 
-server/readdir.rs, tests. After 7.3 and 5.8.
+server/readdir.rs, tests. After 7.3 and 5.8. A million names of up to 45 bytes take about 132 MB in the directory tree, and the inodes come on top (5.7).
 
 ### V6.1 Cluster simulation: 50 nodes, 1 million volumes, 250,000 open (M)
 

@@ -108,6 +108,32 @@ fn volume_lifecycle_on_each_store() {
     });
 }
 
+/// The key for the hash of names is made with the volume and stays, whoever
+/// owns it. Without it no name would be found.
+#[test]
+fn the_key_for_names_stays() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let key_of = |sink: &churnfs_object::ObjectVolume| sink.last_manifest().name_key;
+    let mut keys = Vec::new();
+    for name in ["vol-a", "vol-b"] {
+        let id = test_id(name);
+        let (mut fs, sink) = create_volume(Arc::clone(&store), "", id, "node-1", SIZE).unwrap();
+        keys.push(key_of(&sink));
+        fs.create(ROOT_INO, b"a", 0o644, 0, 0).unwrap();
+        commit(&mut fs).unwrap();
+        assert!(key_of(&sink) == *keys.last().unwrap());
+    }
+    assert!(keys[0] != keys[1] && keys.iter().all(|k| *k != [0; 16]));
+    for node in ["node-2", "node-1"] {
+        let (mut fs, sink) = open_volume(Arc::clone(&store), "", test_id("vol-a"), node).unwrap();
+        assert!(fs.lookup(ROOT_INO, b"a").unwrap().is_some());
+        fs.create(ROOT_INO, node.as_bytes(), 0o644, 0, 0).unwrap();
+        commit(&mut fs).unwrap();
+        fs.check().unwrap();
+        assert!(key_of(&sink) == keys[0]);
+    }
+}
+
 /// Issue #7: nodes flushed while shared with a snapshot carry refcount 2
 /// on the store; after the snapshot is deleted and the volume reopened,
 /// copy-on-write must still free them.

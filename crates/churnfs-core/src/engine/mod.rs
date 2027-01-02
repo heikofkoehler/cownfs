@@ -41,6 +41,7 @@ mod snapshots;
 pub use check::CheckReport;
 pub use commit::CommitHandle;
 use dead_lists::{DeadKey, DeadTree};
+pub use dirs::Listed;
 pub use record::{ChangeLog, LogPosition, Op, Record};
 pub(crate) use snapshots::{wrong, Fate, Newest, Wrong};
 
@@ -75,12 +76,12 @@ pub const FTYPE_SYMLINK: u8 = 3;
 /// B-tree minimum degrees, sized so `2T-1` keys fit in a 4 KiB node block
 /// (see `store::max_keys_per_node`; asserted by `BlockArena::new`).
 pub const T_INODE: usize = 13;
-pub const T_DIR: usize = 7;
+pub const T_DIR: usize = 23;
 pub const T_EXTENT: usize = 42;
 pub const T_SNAP: usize = 14;
 
 pub type InodeTree = BTree<u64, Inode, BlockArena<u64, Inode>, T_INODE>;
-pub type DirTree = BTree<DirKey, DirEnt, BlockArena<DirKey, DirEnt>, T_DIR>;
+pub type DirTree = BTree<DirKey, DirRecord, BlockArena<DirKey, DirRecord>, T_DIR>;
 pub type ExtentTree = BTree<ExtentKey, Extent, BlockArena<ExtentKey, Extent>, T_EXTENT>;
 pub type SnapTree = BTree<u64, SnapRecord, BlockArena<u64, SnapRecord>, T_SNAP>;
 
@@ -106,7 +107,7 @@ struct Heights {
 #[derive(Default)]
 struct Ahead {
     inodes: Vec<Step<u64, Inode>>,
-    dirs: Vec<Step<DirKey, DirEnt>>,
+    dirs: Vec<Step<DirKey, DirRecord>>,
     extents: Vec<Step<ExtentKey, Extent>>,
     snaps: Vec<Step<u64, SnapRecord>>,
     dead: Vec<Step<DeadKey, u64>>,
@@ -123,11 +124,8 @@ impl Ahead {
     }
 
     /// Remove the empty directory `ino`, but not its name.
-    fn drop_dir(&mut self, ino: u64) -> Result<(), FsError> {
-        self.dirs.push(Step::Remove(DirKey::new(ino, b".")?));
-        self.dirs.push(Step::Remove(DirKey::new(ino, b"..")?));
+    fn drop_dir(&mut self, ino: u64) {
         self.inodes.push(Step::Remove(ino));
-        Ok(())
     }
 }
 
@@ -169,15 +167,18 @@ impl Change {
         // half.
         let write = |blocks: u64| blocks + insert(h.extents) + 2 * blocks / T_EXTENT as u64;
         match self {
-            // A mkdir takes most, with three entries, one new inode and one
-            // changed; a rename of a directory comes next.
-            Change::Names => 3 * insert(h.dirs) + insert(h.inodes) + h.inodes,
-            Change::Symlink(blocks) => Change::Names.blocks(h) + write(blocks),
-            // A directory goes with its two entries, a file with its extents.
-            Change::RenameOver => {
-                let more = (2 * remove(h.dirs)).max(remove(h.extents));
-                Change::Names.blocks(h) + more + 2 * h.inodes
+            // A create adds a name and an inode and stores one; a rename
+            // moves a name and stores three. All records of a name go in
+            // between the same two others, so together they take no more than
+            // one: the nodes on the way are copied once, and a node that was
+            // split has room for the rest (see `MAX_PARTS`).
+            Change::Names => {
+                let create = insert(h.dirs) + insert(h.inodes) + h.inodes;
+                create.max(remove(h.dirs) + insert(h.dirs) + 3 * h.inodes)
             }
+            Change::Symlink(blocks) => Change::Names.blocks(h) + write(blocks),
+            // A file goes with its extents.
+            Change::RenameOver => Change::Names.blocks(h) + remove(h.extents) + 2 * h.inodes,
             Change::Xattrs(old, new) => {
                 let create = old.map_or(Change::Names.blocks(h), |_| 0);
                 create + h.inodes + remove(h.extents) + write(new)
@@ -191,7 +192,7 @@ impl Change {
             }
             // The directory's inode is stored, the other one removed.
             Change::Unlink => remove(h.dirs) + remove(h.extents) + h.inodes + remove(h.inodes),
-            Change::Rmdir => 3 * remove(h.dirs) + h.inodes + remove(h.inodes),
+            Change::Rmdir => remove(h.dirs) + h.inodes + remove(h.inodes),
             // With a new last block.
             Change::Truncate => h.inodes + remove(h.extents) + 1 + h.extents,
             Change::Setattr => h.inodes,
@@ -455,77 +456,57 @@ impl BlockCodec for Inode {
     }
 }
 
-/// Directory key: `(parent_inode, name)`, 264 bytes. Names are null-padded;
-/// padding compares correctly for prefix names (`"a" < "ab"`).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Key of a directory record, 17 bytes. A name has one to five records, next
+/// to each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DirKey {
-    pub parent: u64,
-    pub name: [u8; 256],
-}
-
-impl DirKey {
-    pub fn new(parent: u64, name: &[u8]) -> Result<Self, FsError> {
-        if name.is_empty() || name.len() > 255 || name.contains(&b'/') || name.contains(&0) {
-            return Err(FsError::BadName);
-        }
-        let mut arr = [0u8; 256];
-        arr[..name.len()].copy_from_slice(name);
-        Ok(DirKey { parent, name: arr })
-    }
-
-    pub fn name_bytes(&self) -> &[u8] {
-        let n = self.name.iter().position(|&b| b == 0).unwrap_or(256);
-        &self.name[..n]
-    }
-
-    /// Inclusive range covering every name under `parent`.
-    pub fn range_for(parent: u64) -> (DirKey, DirKey) {
-        (
-            DirKey {
-                parent,
-                name: [0u8; 256],
-            },
-            DirKey {
-                parent,
-                name: [0xffu8; 256],
-            },
-        )
-    }
+    /// The inode of the directory.
+    pub dir: u64,
+    /// The place of the name in it: the hash of the name
+    /// ([`crate::siphash::name_hash`]), then 8 bits of a number that tells
+    /// names with one hash apart. It stays as long as the name does, and is
+    /// the cookie of READDIR.
+    pub slot: u64,
+    pub part: u8,
 }
 
 impl BlockCodec for DirKey {
-    const SIZE: usize = 264;
+    const SIZE: usize = 17;
     fn encode(&self, out: &mut [u8]) {
-        out[0..8].copy_from_slice(&self.parent.to_le_bytes());
-        out[8..264].copy_from_slice(&self.name);
+        out[0..8].copy_from_slice(&self.dir.to_le_bytes());
+        out[8..16].copy_from_slice(&self.slot.to_le_bytes());
+        out[16] = self.part;
     }
     fn decode(raw: &[u8]) -> Self {
         DirKey {
-            parent: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
-            name: raw[8..264].try_into().unwrap(),
+            dir: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            slot: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            part: raw[16],
         }
     }
 }
 
-/// Directory entry value, 16 bytes.
+/// Directory record, 55 bytes. That of part 0 has the inode (8), the type
+/// (1), the length of the name (1) and the beginning of the name (45), each
+/// later one the next 55 bytes. What the name does not fill is zero.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirRecord([u8; 55]);
+
+impl BlockCodec for DirRecord {
+    const SIZE: usize = 55;
+    fn encode(&self, out: &mut [u8]) {
+        out[..Self::SIZE].copy_from_slice(&self.0);
+    }
+    fn decode(raw: &[u8]) -> Self {
+        DirRecord(raw[..Self::SIZE].try_into().unwrap())
+    }
+}
+
+/// What a name leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirEnt {
     pub ino: u64,
     pub typ: u8,
-}
-
-impl BlockCodec for DirEnt {
-    const SIZE: usize = 16;
-    fn encode(&self, out: &mut [u8]) {
-        out[0..8].copy_from_slice(&self.ino.to_le_bytes());
-        out[8] = self.typ;
-    }
-    fn decode(raw: &[u8]) -> Self {
-        DirEnt {
-            ino: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
-            typ: raw[8],
-        }
-    }
 }
 
 /// Extent key: `(inode, file_block_index)`, 16 bytes.
@@ -1313,7 +1294,7 @@ impl Fs {
         let shared = Arc::clone(shared);
         let ia: Arc<BlockArena<u64, Inode>> =
             Arc::new(BlockArena::new(Arc::clone(&shared), T_INODE));
-        let da: Arc<BlockArena<DirKey, DirEnt>> =
+        let da: Arc<BlockArena<DirKey, DirRecord>> =
             Arc::new(BlockArena::new(Arc::clone(&shared), T_DIR));
         let ea: Arc<BlockArena<ExtentKey, Extent>> =
             Arc::new(BlockArena::new(Arc::clone(&shared), T_EXTENT));
@@ -1521,6 +1502,12 @@ impl Fs {
                 "snapshots without dead lists, made by an older test build".into(),
             ));
         }
+        // A volume is made with one. Without it no name would be found.
+        if meta.name_key == [0; 16] {
+            return Err(FsError::Invalid(
+                "the volume has no key for its names".into(),
+            ));
+        }
         let root = |id| {
             meta.root(id)
                 .ok_or_else(|| FsError::Invalid(format!("the volume has no root of tree {id}")))
@@ -1542,6 +1529,7 @@ impl Fs {
         let shared = Arc::new(Mutex::new(shared));
         let mut sb = Superblock::blank(totals.logical_size, 0, 0);
         sb.uuid = meta.uuid;
+        sb.name_key = meta.name_key;
         sb.generation = meta.generation;
         sb.next_inode = meta.next_inode;
         sb.next_snap = meta.next_snap;
@@ -2144,7 +2132,16 @@ mod tests {
     /// A volume of `blocks` blocks that is nowhere.
     pub(super) fn test_volume(blocks: u64) -> Fs {
         let dev = Arc::new(MemDevice::default());
-        Fs::format_volume(dev, Arc::new(NoSink), [1; 16], 512, blocks).unwrap()
+        let fs = Fs::format_volume(dev, Arc::new(NoSink), [1; 16], 512, blocks).unwrap();
+        with_key(fs, 1)
+    }
+
+    /// A new filesystem with a known key for its names, so that its tree looks
+    /// the same in every run.
+    pub(super) fn with_key(mut fs: Fs, key: u8) -> Fs {
+        assert!(fs.dirs.is_empty());
+        fs.sb.name_key = [key; 16];
+        fs
     }
 
     /// Take free blocks until `free` are left.

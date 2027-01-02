@@ -210,6 +210,7 @@ impl Fs {
             meta: VolumeMeta {
                 generation,
                 uuid: self.sb.uuid,
+                name_key: self.sb.name_key,
                 roots,
                 next_inode: self.next_inode,
                 next_snap: self.next_snap,

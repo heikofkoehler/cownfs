@@ -305,9 +305,9 @@ the filesystem.
 - **The root is a volume.** Directories in it are ordinary directories. A
   junction may lead to a data volume or to another **namespace volume**, so
   `/org/team/project/branch` can cross as many as needed.
-- **Size.** With today's records a junction takes about 600 bytes of tree, with
-  the smaller directory records of item 5.7 about 300 (est.). One namespace
-  volume can hold a million junctions in 0.3-0.6 GB of tree, read by page. A
+- **Size.** A junction takes about 130 bytes in the
+  [directory tree](benchmark.md#directories), and about 300 with its inode (est.).
+  One namespace volume can hold a million junctions in 0.3 GB of tree, read by page. A
   billion volumes are then about 1,000 namespace volumes. How to divide them is
   the administrator's choice; nothing in the format fixes it.
 - **Changes go to the owner.** Over NFS, namespace volumes are read-only. Create,
