@@ -811,7 +811,18 @@ target of a rename. One that is there already can still be removed or renamed aw
 root, but the fsid of the fork. Linux makes the directory an automount point and opens nothing. The
 answer is never MOVED, or Linux would begin to move the mount of P.
 
-**Looking a fork up** always answers MOVED, also if this node serves it. Linux then asks for the
+**The handle goes on answering.** The host that made the fork keeps this handle. Once the attributes
+are old, 30 s by default, it asks for them again with it, before `stat`, `ls` of the fork and `ls -l`
+of the directory above. GETATTR then gives the same attributes as mkdir did, also when the fork is in
+use on another node. MOVED would be an I/O error for the program, and Linux would begin to move the
+mount of P ([F9](plan-items.md#answers-of-411a)). So only the **name** is a referral. The handle names
+P, the key and the uuid of the entry. Nothing has to be remembered for it: whoever owns P finds the
+entry in its tree, after a restart and after a move of P. A node that no longer has P answers MOVED,
+as for every handle in P; there the mount of P does have to move. If the entry is gone, or has another
+uuid, the answer is STALE. What a program sees then was not tried. Nor was `chmod` of a fork that is
+not open, which may send SETATTR with this handle; MOVED would do the same harm there.
+
+**Looking a fork up** by its name always answers MOVED, also if this node serves it. Linux then asks for the
 location, even for a plain `stat`; so neither makes the fork real. The location is a home node of the
 host, or the last owner that P's node knows. Its path is `/.volumes/<U>.<P>.<key>`, which every node
 can resolve, and its root is `/`. A path through P would lead back to P's owner, and Linux gives up
@@ -1231,8 +1242,8 @@ short time limits, as item 3.6 plans.
 
 **Many clients after a crash.** A survivor that takes over an address gets all
 the dead node's clients at once. The limit and the referrals spread them, and a
-4.0 client follows a referral for a volume it has already mounted. But two nodes
-that give each other mounted volumes of one host can hang it
+4.0 client follows a referral for a volume it has already mounted. But nodes
+that refer mounted volumes of one host in a circle can hang it
 ([proposal 3](plan-items.md#what-411a-changes)).
 
 **Not verified:**

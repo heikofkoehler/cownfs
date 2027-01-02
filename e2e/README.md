@@ -372,15 +372,16 @@ workflow `.github/workflows/client-questions.yml` runs all this nightly, on dema
 for some questions, and for pull requests that change these files.
 
 **Use a machine that may crash.** Linux 6.8 crashes (`VFS: Busy inodes after
-unmount`, then an Oops in `iput_final`) if a mount is taken away with `umount -f`
-while the client repeats an OPEN that is answered with GRACE and has a write that
-is not saved. With `panic_on_oops` the machine restarts. That happened to a VM on
-2027-01-01, in a run with a deliberately wrong fake server, and again when the
-case was repeated. So the scripts first let the servers give answers with which
-the client can finish, wait for that, and only then unmount. In three tries by
-hand this order did not crash. But a kernel that hangs in a way nobody expects may
-still get there, so the script does not begin while other containers run, unless it
-gets `--shared`. Do not change the fake server on a machine that others use.
+unmount`, then an Oops in `iput_final`) if a mount is taken away with `umount
+-f` while the client repeats an OPEN that is answered with GRACE and has a write
+that is not saved. With `panic_on_oops` the machine restarts. This is most
+likely what restarted a VM on 2027-01-01, in a run with a deliberately wrong
+fake server: the same run in another VM gave that Oops. So the scripts first let
+the servers give answers with which the client can finish, wait for that, and
+only then unmount. In three tries by hand this order did not crash. But a kernel
+that hangs in a way nobody expects may still get there, so the script does not
+begin while other containers run, unless it gets `--shared`. Do not change the
+fake server on a machine that others use.
 
 **If a thread stays in the kernel:** the script looks before and after for
 threads called `127.7.11.<n>-manager`. If it reports one, a mount of a container
