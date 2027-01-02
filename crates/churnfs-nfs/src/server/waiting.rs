@@ -22,9 +22,9 @@ use super::lock_recover;
 use super::outbox::{Outbox, Place};
 use crate::drc::Claim;
 use crate::metrics::Metrics;
-use crate::nfs4::{OpResult, StateId, NFS4ERR_DELAY, NFS4ERR_IO, NFS4_OK};
+use crate::nfs4::{OpResult, NFS4ERR_DELAY, NFS4ERR_IO, NFS4_OK};
 use crate::slot::VolumeSlot;
-use crate::state::StateManager;
+use crate::state::{Opened, StateManager};
 
 /// How often a wait looks whether it still has a purpose.
 const SLICE: Duration = Duration::from_secs(1);
@@ -43,9 +43,9 @@ pub(super) struct Ticket {
     pub(super) only: bool,
     /// Of `Session::sync_names`: another such operation may join it.
     pub(super) names: bool,
-    /// The opens that did not exist before. If the commit fails for good, no
-    /// client is told of them.
-    pub(super) opened: Vec<(Arc<StateManager>, StateId)>,
+    /// What OPENs in it did. If the commit fails for good, no client is told
+    /// of that.
+    pub(super) opened: Vec<(Arc<StateManager>, Opened)>,
     /// Its number, its place in the results, and when it began: of the first
     /// one, if others joined it. Not known to the operation itself, see
     /// `Session::run_each`.
@@ -90,8 +90,8 @@ impl Ticket {
     /// The operation has an error, so its client does not know what it
     /// opened and would never close it.
     pub(super) fn take_opens_back(&self) {
-        for (state, id) in &self.opened {
-            state.forget_open(id);
+        for (state, opened) in &self.opened {
+            state.take_back(opened);
         }
     }
 

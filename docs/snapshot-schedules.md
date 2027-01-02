@@ -140,7 +140,7 @@ flowchart TD
 
 ## 5. Browsing Snapshots over NFS (`.snapshots`)
 
-Clients do not need special utilities to restore or inspect snapshot versions. The name `.snapshots` can be used in every directory. It always leads to the same virtual directory, with one entry per snapshot; each entry is the **root directory** of the volume as it was then. `.snapshots` does not appear in listings, so `ls -a` does not show it.
+Clients do not need special utilities to restore or inspect snapshot versions. The name `.snapshots` can be used in every directory. It always leads to the same virtual directory, with one entry per snapshot; each entry is the **root directory** of the volume as it was then. `.snapshots` does not appear in listings, so `ls -a` does not show it. No file or directory of this name can be made, nor `.branches` in the root of a volume: the answer is `EXIST`. One that an older version made can still be removed or renamed.
 
 ### 5.1 Navigating Previous Versions
 

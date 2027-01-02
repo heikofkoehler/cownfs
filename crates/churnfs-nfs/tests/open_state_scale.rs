@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_nfs::nfs4::StateId;
 use churnfs_nfs::slot::FileKey;
-use churnfs_nfs::state::StateManager;
+use churnfs_nfs::state::{LockArgs, Modes, StateManager};
 
 /// Counts what is allocated.
 struct Counting;
@@ -52,16 +52,16 @@ fn client(sm: &StateManager, n: u64) -> u64 {
 
 /// The middle time of an OPEN, a look at the open, and its CLOSE, in
 /// nanoseconds, by a client that nobody else is, in volumes that have opens.
-fn step_ns(sm: &StateManager, cid: u64, from: u64) -> [u128; 3] {
+fn step_ns(sm: &StateManager, cid: u64, owner: &[u8]) -> [u128; 3] {
     let mut times: [Vec<u128>; 3] = Default::default();
     for i in 0..20_000u64 {
         let file = FileKey {
-            volume: volume((from + i) % 1000),
+            volume: volume(i % 1000),
             ino: 1_000_000 + i,
         };
         let seqid = 2 * i as u32;
         let t = Instant::now();
-        let o = sm.open(seqid, cid, b"steps".to_vec(), file, 3, 0, false);
+        let o = sm.open(seqid, cid, owner.to_vec(), file, 3, 0, false);
         times[0].push(t.elapsed().as_nanos());
         let id = o.unwrap().stateid;
         let t = Instant::now();
@@ -83,26 +83,29 @@ fn opens_of_many_volumes(clients: u64, volumes: u64, opens: u64) {
     sm.set_lease(Duration::from_secs(3600));
     let cids: Vec<u64> = (0..clients).map(|n| client(&sm, n)).collect();
     let me = client(&sm, u64::MAX);
-    let empty = step_ns(&sm, me, 0);
+    let empty = step_ns(&sm, me, b"first");
 
-    let mut ids: Vec<(StateId, u32)> = Vec::with_capacity(opens as usize);
+    let mut ids: Vec<(StateId, usize)> = Vec::with_capacity(opens as usize);
+    // The last number of each owner.
+    let mut numbers = vec![0u32; 10 * clients as usize];
     let before = NOW.load(Relaxed);
     let start = Instant::now();
     for i in 0..opens {
         // Each client has 10 owners, as if 10 processes had the files open.
-        let cid = cids[(i % volumes % clients) as usize];
+        let client = (i % volumes % clients) as usize;
+        let of = 10 * client + (i % 10) as usize;
         let owner = format!("open id:{:08}", i % 10).into_bytes();
         let file = FileKey {
             volume: volume(i % volumes),
             ino: 2 + i / volumes,
         };
-        let n = (i + 1) as u32;
-        let o = sm.open(n, cid, owner, file, 3, 0, false).unwrap();
-        ids.push((o.stateid, n));
+        numbers[of] += 1;
+        let o = sm.open(numbers[of], cids[client], owner, file, 3, 0, false);
+        ids.push((o.unwrap().stateid, of));
     }
     let filled = start.elapsed();
     let each = (NOW.load(Relaxed) - before) / opens as usize;
-    let full = step_ns(&sm, me, 0);
+    let full = step_ns(&sm, me, b"second");
 
     let of_one = |n: u64| {
         let t = Instant::now();
@@ -126,13 +129,63 @@ fn opens_of_many_volumes(clients: u64, volumes: u64, opens: u64) {
         assert!(full <= 2 * empty + slack, "{full} ns, alone {empty} ns");
     }
 
-    for (id, n) in &ids {
-        sm.close(id, n + opens as u32).unwrap();
+    locks_of_few_volumes(&sm, me, volumes);
+
+    for (id, of) in &ids {
+        numbers[*of] += 1;
+        sm.close(id, numbers[*of]).unwrap();
     }
     assert!((0..volumes).all(|n| !sm.has_opens(&volume(n))));
     // Room in the tables of IDs, and the owners that are kept for a repetition.
     let left = NOW.load(Relaxed) - before;
     println!("after the last CLOSE: {left} bytes");
+}
+
+/// Locks in one of a hundred volumes: the others have no entry, and nothing
+/// stays of a lock.
+fn locks_of_few_volumes(sm: &StateManager, cid: u64, volumes: u64) {
+    let locked = volumes / 100;
+    let lock = |n: u64, offset| {
+        let args = LockArgs {
+            client: cid,
+            owner: &n.to_be_bytes(),
+            seqid: 1,
+            file: FileKey {
+                volume: volume(n * 100),
+                ino: 2,
+            },
+            locktype: 2,
+            offset,
+            length: 1,
+            open: None,
+            reclaim: false,
+        };
+        sm.lock(None, args).unwrap()
+    };
+    let before = NOW.load(Relaxed);
+    let t = Instant::now();
+    // Two ranges each.
+    let ids: Vec<StateId> = (0..locked)
+        .map(|n| {
+            lock(n, 0);
+            lock(n, 2)
+        })
+        .collect();
+    let took = t.elapsed() / (2 * locked) as u32;
+    let size = NOW.load(Relaxed) - before;
+    let each = size / locked as usize;
+    println!("{locked} files with a lock: {each} bytes each, a LOCK {took:?}");
+    // And the tables themselves, which are empty until now.
+    let most = 1000 * locked as usize + (64 << 10);
+    assert!(size <= most, "{each} bytes for a lock");
+    for n in 0..volumes {
+        let want = if n % 100 == 0 { 2 } else { 0 };
+        assert_eq!(sm.locks_of(&volume(n)).len(), want);
+    }
+    for id in &ids {
+        sm.unlock(id, 2, 0, u64::MAX).unwrap();
+    }
+    assert!((0..volumes).all(|n| sm.locks_of(&volume(n)).is_empty()));
 }
 
 #[test]
@@ -166,8 +219,7 @@ fn large_clients_and_busy_files() {
                 clientid: me,
                 owner,
                 file,
-                share_access: 1,
-                share_deny: 0,
+                modes: Modes::of(1, 0),
                 stateid: StateId {
                     seqid: 0,
                     other: {
@@ -177,11 +229,12 @@ fn large_clients_and_busy_files() {
                     },
                 },
                 seqid: 1,
+                answer: None,
             });
         }
         let t = Instant::now();
         for i in 0..100u32 {
-            let owner = i.to_le_bytes().to_vec();
+            let owner = format!("{n} {i}").into_bytes();
             sm.open(1, me, owner, file, 1, 0, false).unwrap();
         }
         println!("OPEN of a file with {n} opens: {:?}", t.elapsed() / 100);
@@ -193,7 +246,9 @@ fn large_clients_and_busy_files() {
             volume: volume(i % 250_000),
             ino: i,
         };
-        sm.open(1, large, b"o".to_vec(), file, 3, 0, false).unwrap();
+        let seqid = i as u32 + 1;
+        let o = sm.open(seqid, large, b"o".to_vec(), file, 3, 0, false);
+        o.unwrap();
     }
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {

@@ -203,6 +203,34 @@ fn namespace_root_referrals_move_and_restart() {
         (Reply::Open { stateid }, Reply::Fh(fh)) => (*stateid, fh.inode),
         r => panic!("{r:?}"),
     };
+    let held_change = holder.changes[0];
+    // An error of the namespace comes before that of the OPEN, and the step
+    // may count or not.
+    for (name, refused, next) in [(b"x0", 2, 2), (b"x1", 2, 3)] {
+        let open = |o: &mut Ops, n| {
+            let create = (nfs4::OPEN4_CREATE, nfs4::UNCHECKED4);
+            o.open_step(n, held_client, name, 3, create.0, create.1, &[], 0, name);
+        };
+        let mut ops = Ops::new();
+        ops.putfh(&ua, ROOT_INO);
+        open(&mut ops, 1);
+        let Reply::Open { stateid } = holder.check_ok(b"open", ops)[1] else {
+            panic!("no open");
+        };
+        for (volume, want) in [(Some(ub), nfs4::NFS4ERR_MOVED), (None, nfs4::NFS4ERR_ISDIR)] {
+            let mut ops = Ops::new();
+            match volume {
+                Some(uuid) => ops.putfh(&uuid, ROOT_INO),
+                None => ops.putrootfh(),
+            }
+            open(&mut ops, refused);
+            assert_eq!(holder.call(b"refused", ops).0, want);
+        }
+        let mut ops = Ops::new();
+        ops.putfh(&ua, ROOT_INO);
+        ops.close(next, &stateid);
+        holder.check_ok(b"close", ops);
+    }
     drop(holder);
     // It is registered at the third node too, under the same name.
     let mut holder = NfsClient::connect(&n3.addr);
@@ -226,6 +254,27 @@ fn namespace_root_referrals_move_and_restart() {
     ops.renew(held_client);
     ops.renew(own_client);
     holder.check_ok(b"renew both clients", ops);
+    // The reply to the last OPEN was lost in the move.
+    let mut ops = Ops::new();
+    ops.putfh(&ua, ROOT_INO);
+    let create = (nfs4::OPEN4_CREATE, nfs4::UNCHECKED4);
+    let mode = [(nfs4::FATTR4_MODE, common::av_u32(0o644))];
+    let owner = b"held-owner";
+    ops.open_step(
+        1,
+        held_client,
+        owner,
+        3,
+        create.0,
+        create.1,
+        &mode,
+        0,
+        b"held",
+    );
+    let Reply::Open { stateid } = holder.check_ok(b"repeated open", ops)[1] else {
+        panic!("no open");
+    };
+    assert_eq!((stateid, holder.changes[0]), (held_sid, held_change));
     let mut ops = Ops::new();
     ops.putfh(&ua, held_ino);
     ops.close(2, &held_sid);
@@ -369,14 +418,14 @@ fn clients_reclaim_after_a_move_from_another_version() {
     let states = bucket.list_after(&dir, None).unwrap();
     assert_eq!(states.len(), 1, "{states:?}");
     let key = format!("{dir}/{}", states[0].rsplit('/').next().unwrap());
-    assert!(bucket.get(&key).unwrap().unwrap().starts_with(b"CWST\x02"));
+    assert!(bucket.get(&key).unwrap().unwrap().starts_with(b"CWST\x04"));
     // No records, as version 1 has it.
     bucket.put(&key, b"CWST\0\0\0\0".to_vec()).unwrap();
 
     rounds(&[&n3], "va moved to n3", || {
         n3.agent.owned_volume().as_deref() == Some("va")
     });
-    assert!(n3.noted("open state of version 1, this build reads 2); clients reclaim"));
+    assert!(n3.noted("open state of version 1, this build reads 4); clients reclaim"));
     assert!(!n3.noted("no grace period"));
     let mut c = NfsClient::connect(&n3.addr);
     let new = establish_client(&mut c, b"c");

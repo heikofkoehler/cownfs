@@ -283,7 +283,7 @@ fn valid_operations() -> Vec<Vec<u8>> {
         bytes(|o| o.create_symlink(b"later", b"target")),
         bytes(|o| o.getattr(&[1, 33])),
         bytes(|o| o.link(b"later")),
-        bytes(|o| o.lock_new(1, 2, 0, 9, &id, b"owner")),
+        bytes(|o| o.lock_new(2, 1, 2, 0, 9, &id, b"owner")),
         words(&[12, 2, 0, 0, 0, 0, 9, 0, 1, 7, 7, 7, 7]), // LOCK of a known owner
         bytes(|o| o.locku(2, 1, &id, 0, 9)),
         bytes(|o| o.lookup(b"name")),

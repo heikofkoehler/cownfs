@@ -2,18 +2,6 @@
 # codes of its tests; run "testserver.py --showcodes" for the full list.
 # at least 410
 
-# Open state
-OPEN21 both 4.5 an owner can open a file again against its own deny mode
-OPEN25 both 4.5 an owner can open a file again against its own deny mode
-OPEN30 both 4.5 an owner can open a file again against its own deny mode
-OPEN31 both 4.5 OPEN accepts any sequence number
-LOCK8b both 4.5 LOCK accepts a wrong sequence number of the open owner
-CLOSE3 both 4.5 a sequence number too far ahead is accepted, since failed steps do not count yet
-OPDG4 both 4.5 a sequence number too far ahead is accepted, since failed steps do not count yet
-RPLY11 both 4.5 a sequence number too far ahead is accepted, since failed steps do not count yet
-OPDG2 both 4.5 OPEN_DOWNGRADE to a mode that was never opened is accepted
-OPDG3 both 4.5 OPEN_DOWNGRADE to a mode that was never opened is accepted
-
 # Locks
 LKU7 both 4.7 LOCKU takes the state ID away, so it is EXPIRED afterwards
 LOCK4 both 4.7 a write lock is given on a file that is open for reading only

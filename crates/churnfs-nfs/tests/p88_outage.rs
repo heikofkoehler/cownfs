@@ -181,7 +181,8 @@ fn get<T>(rx: &mpsc::Receiver<T>, limit: Duration, what: &str) -> T {
 /// Open f`i` and lock all of it.
 fn lock(c: &mut NfsClient, r: &Rig, id: u64, i: usize) -> [u8; 16] {
     let mut ops = r.at(ROOT_INO);
-    ops.open_nocreate(id, b"owner", 3, format!("f{i}").as_bytes());
+    let name = format!("f{i}");
+    ops.open_nocreate(id, name.as_bytes(), 3, name.as_bytes());
     let res = c.check_ok(b"open", ops);
     let Reply::Open { stateid } = res[1] else {
         panic!("{res:?}");
@@ -191,7 +192,7 @@ fn lock(c: &mut NfsClient, r: &Rig, id: u64, i: usize) -> [u8; 16] {
 
 fn try_lock(c: &mut NfsClient, r: &Rig, id: u64, i: usize, open: &[u8; 16]) -> u32 {
     let mut ops = r.at(r.inos[i]);
-    ops.lock_new(id, WRITE_LT, 0, u64::MAX, open, b"lock");
+    ops.lock_new(2, id, WRITE_LT, 0, u64::MAX, open, b"lock");
     c.call(b"lock", ops).0
 }
 
@@ -942,7 +943,7 @@ fn a_lock_after_the_gate_closed_is_not_confirmed() {
         let open = lock(&mut c, &r, id, i);
         r.forget();
         let mut ops = r.at(r.inos[i]);
-        ops.lock_new(id, WRITE_LT, 0, u64::MAX, &open, b"lock");
+        ops.lock_new(2, id, WRITE_LT, 0, u64::MAX, &open, b"lock");
         ops.read(0, LEN as u32);
         r.net
             .set_delay(BucketOp::SegmentRead, Duration::from_millis(300));

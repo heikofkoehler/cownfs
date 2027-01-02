@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1315,14 +1316,17 @@ impl LogNotify for Waiters {
 }
 
 /// `threads` clients of a volume each, and a commit after every third change
-/// if there are any. Returns the log.
+/// if there are any. Returns the log. With commits no client gets more than a
+/// few changes ahead: one that stands still keeps the oldest segment, and the
+/// log then rightly refuses the others once it has its full size.
 fn with_threads(dir: LogDir, threads: u8, changes: u64, commits: bool) -> LocalLog {
     let waiters = Arc::new(Waiters::default());
     let (log, found) = dir.recover(None, waiters.clone()).unwrap();
     assert_eq!(found.verdict, Verdict::New);
+    let done: Vec<AtomicU64> = (0..threads).map(|_| AtomicU64::new(0)).collect();
     std::thread::scope(|s| {
         for v in 0..threads {
-            let (log, waiters) = (&log, &waiters);
+            let (log, waiters, done) = (&log, &waiters, &done);
             s.spawn(move || {
                 let mut stored = 0;
                 for seq in 1..=changes {
@@ -1342,6 +1346,12 @@ fn with_threads(dir: LogDir, threads: u8, changes: u64, commits: bool) -> LocalL
                     if commits && seq % 3 == 0 {
                         stored = seq - 1;
                         log.committed(volume(v), 1, stored);
+                        done[v as usize].store(seq, SeqCst);
+                        let begin = std::time::Instant::now();
+                        while done.iter().any(|d| d.load(SeqCst) + 3 < seq) {
+                            assert!(begin.elapsed().as_secs() < 60, "a client is stuck");
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
                     }
                 }
             });

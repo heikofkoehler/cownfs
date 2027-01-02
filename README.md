@@ -69,7 +69,7 @@ How the parts work together today, with diagrams:
 and in a bucket: [docs/storage-layout.md](docs/storage-layout.md). The design for
 millions of volumes:
 [docs/volume-scale-design.md](docs/volume-scale-design.md). **The plan**, with all
-milestones and waves and what is done: [docs/plan.md](docs/plan.md).
+milestones, the order of work and what is done: [docs/plan.md](docs/plan.md).
 
 ---
 

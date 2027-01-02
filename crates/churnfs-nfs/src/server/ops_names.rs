@@ -244,7 +244,9 @@ impl Session {
             let before = self.check_dir(fs, dir, perm::X)?.change;
             // An existing name is EXIST even where the caller may not
             // create: `mkdir -p` counts on it.
-            if fs.lookup(dir_ino, name).map_err(fs_to_nfs)?.is_some() {
+            if Self::is_taken_name(dir, name)
+                || fs.lookup(dir_ino, name).map_err(fs_to_nfs)?.is_some()
+            {
                 return Err(NFS4ERR_EXIST);
             }
             self.check_dir(fs, dir, perm::W)?;
@@ -327,6 +329,17 @@ impl Session {
         }
     }
 
+    /// Names that nobody may give to a file: LOOKUP of `.snapshots` leads to the
+    /// snapshots in every directory, and `.branches` is kept for the forks of a
+    /// volume. What has such a name already can be renamed and removed.
+    pub(super) fn is_taken_name(dir: Fh, name: &[u8]) -> bool {
+        match dir {
+            Fh::Live(ROOT_INO) if name == b".branches" => true,
+            Fh::Live(_) => name == b".snapshots",
+            _ => false,
+        }
+    }
+
     pub(super) fn op_secinfo(&mut self, name: &[u8]) -> OpResult {
         // RFC 7530 §16.33: return the security flavors available for `name`.
         // secinfo4 is a discriminated union: for AUTH_SYS (and AUTH_NONE) the
@@ -390,6 +403,9 @@ impl Session {
         let result = self.change(|fs| {
             let from = self.check_dir(fs, src, perm::W | perm::X)?;
             let to = self.check_dir(fs, dst, perm::W | perm::X)?;
+            if Self::is_taken_name(dst, new) {
+                return Err(NFS4ERR_EXIST);
+            }
             // Renaming something to itself does nothing, so it needs no
             // right on the entry.
             if src_dir != dst_dir || old != new {
@@ -451,6 +467,9 @@ impl Session {
         // (protected_hardlinks) to the client.
         let result = self.change(|fs| {
             let before = self.check_dir(fs, dir, perm::W | perm::X)?.change;
+            if Self::is_taken_name(dir, name) {
+                return Err(NFS4ERR_EXIST);
+            }
             fs.link(file_ino, dir_ino, name).map_err(fs_to_nfs)?;
             ChangeInfo::since(before, fs, dir_ino)
         });

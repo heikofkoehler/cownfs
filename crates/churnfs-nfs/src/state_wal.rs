@@ -364,7 +364,7 @@ mod tests {
         let e = StateWal::open(&path).err().unwrap().to_string();
         assert_eq!(
             e,
-            "open state of version 1, this build reads 2: \
+            "open state of version 1, this build reads 4: \
              delete the file or start the build that wrote it"
         );
         assert_eq!(std::fs::read(&path).unwrap(), old);

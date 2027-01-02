@@ -1,7 +1,7 @@
 //! Changes that fetch without the lock of the volume: what others do in
 //! between counts, and a request that is refused leaves nothing behind.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 
 use super::*;
@@ -291,8 +291,164 @@ fn a_truncating_open_meets_a_share_reservation() {
         |c, status, fs| {
             assert_eq!(status, NFS4ERR_SHARE_DENIED);
             assert_eq!(fs.read(c.f, 0, 99_999).unwrap(), [7; 3 * 4096]);
+            // Nothing is left of the entry that an earlier try made.
+            let opens = c.shared.state.opens_of(&c.slot.uuid());
+            assert_eq!(opens.len(), 1);
+            assert_eq!(opens[0].owner, [2]);
         },
     );
+}
+
+/// The same with all in memory, where another OPEN can come at any moment: one
+/// that is refused has not emptied the file.
+#[test]
+fn a_refused_open_has_not_emptied_the_file() {
+    const LAST: u32 = 6_000;
+    let c = Cold::new();
+    c.slot.fs.read().unwrap().set_node_cache_cap(1 << 20);
+    let (writer, rival) = (c.client(1), c.client(2));
+    let run = |op: Op| {
+        let compound = Compound {
+            tag: b"",
+            ops: vec![c.at(ROOT_INO), op],
+        };
+        let status = session(&c.shared).run(&compound).last().unwrap().status;
+        let opens = c.shared.state.opens_of(&c.slot.uuid());
+        (status, opens)
+    };
+    // The OPEN of the writer that begins now.
+    let now = AtomicU32::new(0);
+    let wait_for = |n| {
+        while now.load(SeqCst) < n {
+            std::hint::spin_loop();
+        }
+    };
+    let mut seen = [0; 2];
+    std::thread::scope(|s| {
+        // Opens the file beside one OPEN, and closes it beside the next.
+        s.spawn(|| {
+            let mut step = 0;
+            for n in (1..LAST).step_by(2) {
+                step += 1;
+                let mut denies = open(rival, UNCHECKED4, b"f", None);
+                if let Op::Open {
+                    seqid,
+                    share_access,
+                    share_deny,
+                    opentype,
+                    ..
+                } = &mut denies
+                {
+                    (*seqid, *share_access, *share_deny, *opentype) = (step, 1, 2, 0);
+                }
+                wait_for(n);
+                let (_, opens) = run(denies);
+                wait_for(n + 1);
+                for o in opens.iter().filter(|o| o.clientid == rival) {
+                    step += 1;
+                    c.shared.state.close(&o.stateid, step).unwrap();
+                }
+            }
+        });
+        let mut step = 0;
+        for n in 1..=LAST {
+            step += 1;
+            let full = c.slot.fs.write().unwrap().write(c.f, 0, &[7; 4096]);
+            full.unwrap();
+            let mut empties = open(writer, UNCHECKED4, b"f", Some(0));
+            if let Op::Open { seqid, .. } = &mut empties {
+                *seqid = step;
+            }
+            now.store(n, SeqCst);
+            let (status, opens) = run(empties);
+            let size = c.slot.fs.read().unwrap().getattr(c.f).unwrap().size;
+            for o in opens.iter().filter(|o| o.clientid == writer) {
+                step += 1;
+                c.shared.state.close(&o.stateid, step).unwrap();
+            }
+            let refused = status == NFS4ERR_SHARE_DENIED;
+            let fine = refused && size > 0 || (status, size) == (NFS4_OK, 0);
+            if !fine {
+                now.store(LAST, SeqCst); // the other one ends
+                panic!("status {status}, {size} bytes, after {seen:?}");
+            }
+            seen[refused as usize] += 1;
+        }
+    });
+    assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+}
+
+/// A move begins while an OPEN is under way, and is given up. Without a reply
+/// the client sends it again, and has the file open once. One that came after
+/// the gate was closed has not begun, so any number is good.
+#[test]
+fn an_open_meets_a_closed_gate() {
+    let c = Cold::new();
+    let id = c.client(1);
+    let ops = || vec![c.at(ROOT_INO), open(id, UNCHECKED4, b"f", None)];
+    let slot = c.slot.clone();
+    c.hook.set(move || {
+        slot.close_gate();
+        Ok(())
+    });
+    let mut s = session(&c.shared);
+    s.cred.uid = 6;
+    let compound = Compound {
+        tag: b"",
+        ops: ops(),
+    };
+    s.run(&compound);
+    assert!(s.close, "the new owner may not know this open");
+    c.hook.set(|| Ok(()));
+    assert_eq!(c.run(6, ops()), NFS4ERR_DELAY);
+    c.slot.open_gate();
+    assert_eq!(c.run(6, ops()), NFS4_OK);
+    let opens = c.shared.state.opens_of(&c.slot.uuid());
+    assert_eq!((opens.len(), opens[0].stateid.seqid), (1, 0));
+    c.slot.close_gate();
+    let mut next = ops();
+    let Some(Op::Open { seqid, .. }) = next.last_mut() else {
+        unreachable!()
+    };
+    *seqid = 2;
+    assert_eq!(c.run(6, next), NFS4ERR_DELAY);
+    c.slot.open_gate();
+    c.shared.state.close(&opens[0].stateid, 2).unwrap();
+}
+
+/// An OPEN that waits for the store when the server stops, as one that gets
+/// NFS4ERR_DELAY: nothing is open, and the same number and the next one run.
+#[test]
+fn an_open_that_waits_when_the_server_stops() {
+    for next in [1, 2] {
+        let c = Cold::new();
+        let id = c.client(1);
+        c.hook.store.set_down(true);
+        let ops = vec![c.at(ROOT_INO), open(id, UNCHECKED4, b"f", Some(0))];
+        let health = c.shared.state.health();
+        std::thread::scope(|s| {
+            let request = s.spawn(|| c.run(6, ops));
+            let begin = Instant::now();
+            while health.waits() == 0 {
+                assert!(begin.elapsed() < LIMIT, "it does not wait");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The same request on another connection does not begin.
+            let ops = vec![c.at(ROOT_INO), open(id, UNCHECKED4, b"f", Some(0))];
+            assert_eq!(c.run(6, ops), NFS4ERR_DELAY);
+            health.stop();
+            assert_eq!(request.join().unwrap(), NFS4ERR_DELAY);
+        });
+        c.hook.store.heal();
+        let state = &c.shared.state;
+        assert!(!state.client_has_state(id));
+        let key = c.slot.key(c.f);
+        state
+            .open(next, id, b"o".to_vec(), key, 3, 0, false)
+            .unwrap();
+        let fs = c.slot.fs.read().unwrap();
+        assert_eq!(fs.getattr(c.f).unwrap().size, 3 * 4096);
+    }
 }
 
 #[test]
