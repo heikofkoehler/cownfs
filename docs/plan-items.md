@@ -436,13 +436,13 @@ object/{manifest,volume,liveness,node_log}.rs, liveness/left.rs, nfs/cluster.rs.
 - **3.36a**: the sections `log` and `loss` of the manifest, the words of the session object, the list `past` in the file `id` of the log, and setting and clearing the mark.
 - **3.36b**: continuing the session with the lock as proof, the replay at an opening, volumes of the process before that are assigned to another node now, dropping records that nobody can use, and [what an operator does](architecture.md#a-server-without-its-log) if the log is gone.
 
-Two models try every order of the steps. object/liveness/model.rs has the session: it fails if one is continued without the proof, or with only a part of it. object/replay_model.rs has the log, the directories and the marks over several starts, and fails if any one of 27 rules is broken. Both have a larger run that is ignored by default.
+Two models try every order of the steps. object/liveness/model.rs has the session: it fails if one is continued without the proof, or with only a part of it. object/replay_model.rs has the log, the directories and the marks over several starts, and fails if any one of 27 rules is broken. Both have a larger run, which is a nightly job (`log-models`).
 
 *What the next items use:*
 
 | Item | What | It says |
 |---|---|---|
-| 3.37 | `NodeLease::start_with_log(.., log, notify, only, accept)` | The start with a log directory: `LogDir::lock` first, then this. `only` is the volume of a single server. Call `judge_records(bucket)` after it, also there |
+| 3.37 | `NodeLease::start_with_log(.., log, notify, only, accept)` | The start with a log directory: `LogDir::lock` first, then this. `only` is the volume of a single server. Call `judge_records(bucket)` after it, also there: without `only` it waits for the first `set_names` |
 | 3.37 | `NodeLog::ready()` | The log, once it may confirm. Until then, or for ever, None: serve at `s3`. It can come after a volume was opened: attach the log then, as `attach_log_if_ready` in nfs/cluster.rs does |
 | 3.37 | `ObjectVolume::attach_log(fs, log)` | From now on each change gets a record, and the next commit that has one sets the mark. Also later, under the write lock |
 | 3.37 | `mark_holds()` | Each manifest that may be the newest has our mark. It says nothing about the lease: ask `serving()` too |
@@ -669,6 +669,8 @@ Density (decision 17): an exit now takes away up to 250,000 volumes, so it is th
 
 *Local log*: a half-applied change reopens the volume from the newest manifest and this node's own log, by the rule of 3.36. Records of this run have to be read for that, which `LocalLog::read` refuses today (`WrittenHere`). The half-applied change has no record, since a record is made only at its end, so nothing confirmed is lost. Everything confirmed before it must be on the disk first: write the buffer of the volume, then drop the `Fs`. If the replay differs (rule 6), this volume stays closed and the others go on.
 
+From 3.36: a takeover can succeed and the volume cannot be served all the same (`ClusterAgent::acquire` after `acquire_volume_unless`: another volume still has the slot). `add_volume` has taken it off `NodeLease::left` by then. Its manifest names this living session, and no beat names the volume. If it is then assigned to another node, that one waits until this process ends. So whoever drops an open volume without a handoff has to put it on that list again (`NodeLease::leaves`), once its `Fs` and its threads are gone.
+
 ### 4.15 Process-wide budgets for cache, dirty data, uploads and background work (M)
 
 Each volume may take about 670 MiB today. With 250,000 open volumes the busy 1% decide how much memory a node needs, not the idle ones.
@@ -684,6 +686,8 @@ From 4.20: the memory of large requests and of large replies has two budgets of 
 *Local log*: the limit for unsaved bytes also bounds the log, so keep it below `--log-size` with room for frames. The buffers of records count towards the same budget, and a block that is in the cache and in a buffer counts twice. A volume that reaches its share waits for its upload, not for the log. Uploads go first to the volumes with the oldest unsaved change, since that is what a failover loses.
 
 From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, and about 500 once 5.6 is there. [Measured](garbage-collection.md#compaction), two passes manage 600 with 20 ms per request, but only 270 to 430 with 50 ms. So two are too few after 5.6 on a slow store. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
+
+From 3.36: a replay holds up to 8 MB of records, and the blocks that `read_for_replay` fetches for them, up to 128 MiB for one batch. Nothing limits that over all openings. With 256 at once (V2.2) it can be several GB after a crash, so it counts towards the budget, and an opening waits for its share before it replays.
 
 From 3.28a: a server whose cache turns over keeps far more memory than the budget says. 3.40 repairs it; count what it leaves.
 
@@ -768,7 +772,7 @@ What 4.19 leaves: a stop starts a thread for each volume, and `/metrics` has 370
 
 server/{conn,admin}.rs, nfs/metrics.rs, object/liveness.rs, binary, docs/metrics.md, docs/storage-layout.md. After 4.19.
 
-- `conn.rs` starts a thread for each volume at a stop, and a refused thread is a panic. Commit only volumes with unsaved data, with a limited number at once. The 30 s limit stays; say in the log how many volumes were left.
+- `conn.rs` starts a thread for each volume at a stop, and a refused thread is a panic. Commit only volumes with unsaved data, with a limited number at once. The 30 s limit stays; say in the log how many volumes were left. `NodeLease::stop_clean` needs up to 5 s of them to judge old records, after the last beat (`LAST_PASS` in object/liveness/left.rs).
 - Today one failed last commit keeps the session from saying `stopped`, so that all 250,000 volumes look like after a crash. Say `stopped` also then, once no volume is served and no commit is sent any more: nothing that was confirmed as durable is lost, and the conditional create of a takeover settles a manifest that arrives late. The session then also says `unclean`, and takers search for orphans as after a crash. Exit with an error all the same.
 - 21 series per volume in `/metrics`, two of them from 5.4 (`churnfs_volume_packs` and `churnfs_volume_dead_packs`): over 370 MB. Keep sums and the busiest few volumes; details of one volume come from the admin port on request.
 - A line in the log for each volume in an outage or a takeover: one line with a number and some examples.
@@ -822,7 +826,7 @@ A volume costs nothing until someone uses it.
 
 nfs/{slot,cluster,ns_exec}.rs, object/liveness.rs. After 4.13 and 4.14. The first request answers DELAY and the open runs in the background. Until 4.16 a node opens only volumes assigned to it.
 
-From 3.26: the check before a takeover opens the volume, and the takeover opens it again. Up to the first lookup that makes 10 requests for a small volume and 15 for one with 20,000 files (`requests_of_a_takeover`); the target is 9. So take over with what the check has read (manifest, table pages, tree nodes), if the generation is still the same.
+From 3.26: the check before a takeover opens the volume, and the takeover opens it again. Up to the first lookup that makes 11 requests for a small volume and 16 for one with 20,000 files (`requests_of_a_takeover`). One of them is the beat that names the volume first, which goes with 4.16. The target is 9. So take over with what the check has read (manifest, table pages, tree nodes), if the generation is still the same.
 
 Density (decision 17): the number of volumes that a node opens at the same time has a limit, and one that waits for a silent owner must not use up a place. After a crash clients ask for many at once. Each client gets a fair share of the places, so that a `find` over all volumes does not hold up others.
 

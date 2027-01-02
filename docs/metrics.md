@@ -114,7 +114,7 @@ image file, and one that only reads, has none of these.
 | `churnfs_log_replays_refused_total` | counter | volumes that this node did not open, because [their last changes are in a log that it cannot use](architecture.md#a-server-without-its-log). Alert: a person has to decide |
 | `churnfs_log_replayed_records_total` | counter | changes that were repeated from the log |
 | `churnfs_log_records_dropped_total` | counter | changes dropped from the log because nobody can use them: another node has the volume, or it is gone. The log of the server has a line for each volume |
-| `churnfs_log_volumes_unknown` | gauge | volumes with changes in the log whose name nobody knows. They hold space there for a week, or until `--accept-log-loss=<uuid>` |
+| `churnfs_log_volumes_unknown` | gauge | volumes with changes in the log whose name nobody knows. They hold space there until `--accept-log-loss=<uuid>`, in a cluster for a week at most. A server of one volume has no list of all volumes, so it never drops them by itself |
 
 Labels never hold a key, a client, a node or the text of an error, so the number
 of series is bounded: at most 648 for `churnfs_s3_calls_total` (about 40 in
@@ -129,7 +129,7 @@ practice), 234 for the histogram and 21 per volume.
 | `loss <volume>: at "<time>", kept "<time>", node <node>, open <0 or 1>` | for each open volume whose manifest says so: when it was taken over, before when everything is kept by the clock of the node that had confirmed it, and 1 until a grace period has ended |
 | `refused <volume>: <why>` | for each volume that is not opened because of a log |
 | `log_not_used <why>` | the log confirms nothing at the moment, or there is none |
-| `log_oldest_segment <volume> ...` | more than half of the log is in use: up to 16 of the volumes that keep its oldest part |
+| `log_oldest_segment <volume> ...` | more than half of the log is in use: up to 16 of the volumes that keep its oldest part, with the UUID of one whose name this process does not know |
 
 ## Formulas
 

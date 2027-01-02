@@ -380,8 +380,11 @@ open when they are used. Served again after about 1 to 3 s (est.), and then the 
 period, as after any start.
 
 If the bucket fails during a replay, the volume is taken over again, so with a new epoch: the
-keys of segments have the epoch, and a second replay may cut them differently. The first
-commit after a replay is made also if there was no record, since it drops the old mark.
+keys of segments have the epoch, and a second replay may cut them differently. Two threads of
+one process never take one volume over at the same time: there is a lock for each volume, and
+the look at the newest manifest comes after it. Their manifests would have the same bytes, and
+the bucket could not tell them apart. The first commit after a replay is made also if there was
+no record, since it drops the old mark.
 
 A volume that the process before had may be assigned to another node by now. To that one the
 session is alive, so it would wait for ever. So this node takes the volume over, replays and
@@ -477,7 +480,7 @@ was more.
 | Rollback | **Yes**, one commit; the gate is closed until it is stored |
 | Planned move, a volume that follows its host | **Yes**: the last commit, without the mark |
 | Idle close ("released") | **Yes**, without the mark |
-| Clean stop | **Yes**, within the 30 s of 4.21: first the volumes with changes that are not in the bucket, then those that only have the mark, as many at once as openings (256 at first). Volumes at rest need none. `stopped` is said only if the log has no record that a volume may still need. Otherwise the session just ends: this node continues it if it is back within 15 s, and after that others take the volumes as after a crash. Volumes that were not opened since a crash do not prevent `stopped`, but the session then says `unclean`. A mark that could not be cleared does not prevent it either. After `stopped` without `unclean` it means nothing any more, if the session has set it itself |
+| Clean stop | **Yes**, within the 30 s of 4.21: first the volumes with changes that are not in the bucket, then those that only have the mark, as many at once as openings (256 at first). Volumes at rest need none. `stopped` is said only if the log was read and has no record that a volume may still need. Otherwise the session just ends: this node continues it if it is back within 15 s, and after that others take the volumes as after a crash. Volumes that were not opened since a crash do not prevent `stopped`, but the session then says `unclean`. A mark that could not be cleared does not prevent it either. After `stopped` without `unclean` it means nothing any more, if the session has set it itself |
 | Giving up the memory of a volume at rest (V2.8) | Only without the mark, so nothing is in the log alone |
 | Change of the level, and of the limits of a tree | **Yes**, for the level see below |
 | Backup, read-only replicas, `churnfs-fsck` | They read the bucket, and so may lack the last second. For a backup with everything that was confirmed, make a snapshot first. fsck says if the mark is set |

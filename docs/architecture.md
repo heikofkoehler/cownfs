@@ -841,6 +841,10 @@ another node may take this one.
 | either | Opens a volume with a record in the log that cannot be repeated, with everything before that record. Without it such a volume stays closed. If the record is of a newer build, start that one instead: nothing is lost then |
 | `--accept-log-loss=<uuid>` | Also drops the records of a volume that nobody knows any more |
 
+Remove the option again after that start. A unit file or a container keeps it, and a server
+that starts again with it gives its changes up without asking, for example when the disk is
+not mounted once.
+
 It never makes a server ignore a log that it can use, and does nothing to other volumes. What
 was lost, and since when, is in the manifest: `/status` and `churnfs-fsck` print it.
 
