@@ -4,7 +4,7 @@
 use super::{
     check_new_size, window, write_end, Ahead, Change, Extent, ExtentKey, ExtentTree, Fs, FsError,
     Inode, Op, SetAttrs, FTYPE_FILE, FTYPE_SYMLINK, KNOWN_INODE_FLAGS, ROOT_INO, RUN, SHORT,
-    XATTR_FILE,
+    T_EXTENT, XATTR_FILE,
 };
 use crate::block::BlockDevice;
 use crate::btree::Step;
@@ -23,7 +23,7 @@ type Edge = (u64, Box<Block>);
 
 /// A file block that is there: block `i` of the extent `ext`, which is stored
 /// under `at`.
-struct Found {
+pub(super) struct Found {
     at: ExtentKey,
     ext: Extent,
     i: u64,
@@ -36,7 +36,7 @@ impl Found {
 }
 
 /// The file block `key`, None for a hole.
-fn extent_at(tree: &ExtentTree, key: &ExtentKey) -> Result<Option<Found>, StoreError> {
+pub(super) fn extent_at(tree: &ExtentTree, key: &ExtentKey) -> Result<Option<Found>, StoreError> {
     let Some((at, ext)) = tree.floor(key)?.filter(|(at, _)| at.ino == key.ino) else {
         return Ok(None);
     };
@@ -572,6 +572,57 @@ impl Fs {
         Ok(extents.iter().flat_map(|(_, ext)| ext.blocks()).collect())
     }
 
+    /// Join neighbouring blocks of all files to extents of up to `most`
+    /// blocks, where the format allows it, and return how many extents have
+    /// several blocks then. Nothing else changes. For tests, since no write
+    /// makes such extents yet. With too little space nothing changes.
+    #[doc(hidden)]
+    pub fn debug_join_extents(&mut self, most: u64) -> Result<u64, FsError> {
+        self.change(|fs| fs.join_extents(most))
+    }
+
+    pub(super) fn join_extents(&mut self, most: u64) -> Result<u64, FsError> {
+        assert!((1..=RUN).contains(&most));
+        let segment = (self.shared.lock().unwrap().space.bump()).map(|s| s.segment_blocks());
+        let old = self.extents.to_sorted_vec()?;
+        // Each new extent with the number of old ones in it.
+        let mut new: Vec<(ExtentKey, Extent, usize)> = Vec::new();
+        for (at, ext) in &old {
+            let last = new.last_mut().filter(|(to, have, _)| {
+                let (len, first) = (have.len() + ext.len(), have.blocks().start);
+                (to.ino, window(to.off)) == (at.ino, window(at.off))
+                    && to.off + have.len() == at.off
+                    && have.blocks().end == ext.blocks().start
+                    && segment.is_none_or(|n| first / n == (first + len - 1) / n)
+                    && len <= most
+            });
+            if let Some((_, have, parts)) = last {
+                *have = Extent::run(have.blocks().start, &[have.sums(), ext.sums()].concat());
+                *parts += 1;
+            } else {
+                new.push((at.clone(), *ext, 1));
+            }
+        }
+        let several = new.iter().filter(|(_, ext, _)| ext.len() > 1).count();
+        new.retain(|(_, _, parts)| *parts > 1);
+        // Every node once, or for each a removal and the way to its key.
+        let path = 3 * self.heights()?.extents;
+        let all = 2 * old.len() as u64 / T_EXTENT as u64 + path;
+        if self.free_block_count() < all.min(new.len() as u64 * path) {
+            return Err(FsError::NoSpace);
+        }
+        for (at, ext, _) in new {
+            let key = |off| ExtentKey { ino: at.ino, off };
+            let (next, last) = (key(at.off + 1), key(at.off + ext.len() - 1));
+            let removed = self.extents.remove_range(&next, &last, |_| ());
+            if let Err(e) = removed.and_then(|_| self.extents.replace(&at, ext)) {
+                self.fail(format!("joining extents: {e}"));
+                return Err(e.into());
+            }
+        }
+        Ok(several as u64)
+    }
+
     /// Write file data, copy-on-write: committed blocks are replaced by new
     /// ones and freed, unless a snapshot still uses them. Only regular files are writable: writing to a
     /// symlink or directory returns `NotFile` (POSIX has no write-to-symlink;
@@ -793,7 +844,7 @@ impl Fs {
     /// Let the file block `key` be `blk`, which holds `buf`, and free the
     /// block it was before. With no space left for the tree it stays what it
     /// was, and `blk` is free again.
-    fn point_extent(
+    pub(super) fn point_extent(
         &mut self,
         key: ExtentKey,
         blk: u64,

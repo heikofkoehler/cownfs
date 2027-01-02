@@ -260,6 +260,13 @@ fn volume(store: MemObjectStore) -> (Fs, Arc<FaultBucket>, Arc<ObjectVolume>) {
         let write = Op::Write(file, (i * 7919 % 4001) * 3 * BLOCK, 10, None);
         apply(&mut fs, &write).unwrap();
     }
+    // And some of several blocks, in front of the others.
+    for i in 0..40 {
+        let file = (i % 5, 5 + i % 3);
+        let write = Op::Write(file, i * 30 * BLOCK, 20 * BLOCK as usize, None);
+        apply(&mut fs, &write).unwrap();
+    }
+    assert!(fs.debug_join_extents(4).unwrap() > 100);
     fs.commit().unwrap();
     sink.wait_gc();
     (fs, net, sink)

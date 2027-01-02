@@ -36,6 +36,8 @@ mod record;
 #[cfg(test)]
 mod replay_model;
 #[cfg(test)]
+mod runs;
+#[cfg(test)]
 mod snapshot_model;
 mod snapshots;
 

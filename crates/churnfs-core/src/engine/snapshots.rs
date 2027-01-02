@@ -950,7 +950,9 @@ mod tests {
     use super::*;
     use crate::btree::{BTree, NodeStore};
     use crate::engine::tests::test_fs;
+    use crate::engine::RUN;
     use crate::engine::{FTYPE_FILE, ROOT_INO};
+    use crate::BLOCK_SIZE;
 
     #[test]
     fn diff_empty_on_identical_roots() {
@@ -1009,7 +1011,10 @@ mod tests {
             let ino = fs
                 .create(ROOT_INO, name.as_bytes(), 0o644, 1000, 1000)
                 .unwrap();
-            fs.write(ino, 0, format!("content-{i}").as_bytes()).unwrap();
+            // Extents of 1 to 4 blocks.
+            fs.write(ino, 0, &vec![i as u8; (i % 4 + 1) * BLOCK_SIZE])
+                .unwrap();
+            fs.debug_join_extents(RUN).unwrap();
             if i % 3 == 0 {
                 fs.commit().unwrap();
             }
@@ -1063,7 +1068,9 @@ mod tests {
             let ino = fs
                 .create(ROOT_INO, name.as_bytes(), 0o644, 1000, 1000)
                 .unwrap();
-            fs.write(ino, 0, format!("content-{i}").as_bytes()).unwrap();
+            fs.write(ino, 0, &vec![i as u8; (i % 4 + 1) * BLOCK_SIZE])
+                .unwrap();
+            fs.debug_join_extents(RUN).unwrap();
         }
         fs.commit().unwrap();
         let cur = fs.roots();

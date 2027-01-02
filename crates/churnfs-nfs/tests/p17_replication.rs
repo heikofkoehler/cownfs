@@ -6,6 +6,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use churnfs_core::engine::Fs;
 use common::{close_image, forget_lock, format_image, free_port, open_image};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -74,6 +75,10 @@ fn replicate_incremental() {
     let mut fs = format_image(&primary, 512);
     let ino1 = fs.create(1, b"a.txt", 0o644, 1000, 1000).unwrap();
     fs.write(ino1, 0, b"hello replica").unwrap();
+    // One with extents of several blocks.
+    let runs = fs.create(1, b"runs", 0o644, 1000, 1000).unwrap();
+    fs.write(runs, 0, &[1; 60_000]).unwrap();
+    assert!(fs.debug_join_extents(4).unwrap() > 0);
     fs.commit().unwrap();
     drop(fs);
 
@@ -98,6 +103,9 @@ fn replicate_incremental() {
     let ino2 = fs.create(1, b"b.txt", 0o644, 1000, 1000).unwrap();
     fs.write(ino2, 0, b"second file with more content").unwrap();
     fs.write(ino1, 0, b"modified content").unwrap();
+    fs.write(runs, 9 * 4096, &[2; 100]).unwrap();
+    fs.write(runs, 60_000, &[3; 60_000]).unwrap();
+    assert!(fs.debug_join_extents(4).unwrap() > 0);
     fs.commit().unwrap();
     drop(fs);
 
@@ -119,6 +127,9 @@ fn replicate_incremental() {
     );
     // Generations must match.
     let fsp = open_image(&primary);
+    let all = |fs: &Fs| fs.read(runs, 0, 200_000).unwrap();
+    assert!(all(&fs2) == all(&fsp) && all(&fs2).len() == 120_000);
+    fs2.check().unwrap();
     assert_eq!(fs2.generation(), fsp.generation());
     drop(fs2);
     drop(fsp);

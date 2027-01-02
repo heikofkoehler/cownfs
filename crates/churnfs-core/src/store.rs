@@ -1109,6 +1109,7 @@ mod tests {
     use super::*;
     use crate::block::FileDevice;
     use crate::btree::BTree;
+    use crate::engine::{Extent, ExtentKey};
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1701,6 +1702,87 @@ mod tests {
         assert!(2 * 23 - 1 <= max_keys_per_node(17, 55)); // dirs
         assert!(2 * 42 - 1 <= max_keys_per_node(13, 23)); // extents
         assert!(2 * 14 - 1 <= max_keys_per_node(8, 124)); // snapshots
+        assert_eq!(max_keys_per_node(13, 23), 84);
+    }
+
+    /// What is stored, byte for byte, for nodes of the extent tree.
+    #[test]
+    fn the_bytes_of_nodes() {
+        let key = |ino, off| ExtentKey { ino, off };
+        let entry = |ino: u8, off: u8, place: [u8; 7], sums: &[u8]| {
+            let mut raw = vec![ino, 0, 0, 0, 0, 0, 0, 0, off, 0, 0, 0, 0];
+            raw.extend(place);
+            raw.extend(sums.iter().flat_map(|s| [*s, 0, 0, 0]));
+            raw.resize(36, 0);
+            raw
+        };
+        let (two, one) = (Extent::run(9, &[1, 2]), Extent::one(0x0201, 3));
+        let mut node = Node {
+            keys: vec![key(5, 2), key(6, 0)],
+            vals: vec![two, one],
+            children: vec![],
+            refcount: 1,
+        };
+        let entries = [
+            entry(5, 2, [9, 0, 0, 0, 0, 0, 0x40], &[1, 2]),
+            entry(6, 0, [1, 2, 0, 0, 0, 0, 0], &[3]),
+        ];
+        let leaf = encode_node(&node, 7);
+        let head = [0x2e, 0xb7, 1, 0, 1, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0];
+        assert_eq!(leaf[..16], head);
+        assert_eq!(leaf[32..104], entries.concat());
+        assert!(leaf[104..].iter().all(|b| *b == 0));
+        let (again, gen) = decode_node::<ExtentKey, Extent>(0, &leaf).unwrap();
+        assert_eq!(
+            (again.keys, again.vals, gen),
+            (node.keys.clone(), node.vals.clone(), 7)
+        );
+
+        node.children = (1..=3)
+            .map(|n| NodeId {
+                idx: n,
+                gen: n as u32 + 16,
+            })
+            .collect();
+        let inner = encode_node(&node, 7);
+        let child = |n: u8| vec![n, 0, 0, 0, 0, 0, 0, 0, n + 16, 0, 0, 0];
+        let want = [
+            child(1),
+            entries[0].clone(),
+            child(2),
+            entries[1].clone(),
+            child(3),
+        ];
+        assert_eq!(inner[2], 0);
+        assert_eq!(inner[32..140], want.concat());
+        assert!(inner[140..].iter().all(|b| *b == 0));
+        let (again, _) = decode_node::<ExtentKey, Extent>(0, &inner).unwrap();
+        assert_eq!(again.children, node.children);
+    }
+
+    #[test]
+    fn a_node_of_any_bytes_does_not_panic() {
+        let mut x = 1u64;
+        for count in (0..100u32).chain([4096, u32::MAX >> 8]) {
+            for leaf in [0, 1] {
+                let mut buf = [0u8; BLOCK_SIZE];
+                for b in &mut buf[32..] {
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    *b = (x >> 56) as u8;
+                }
+                buf[0..2].copy_from_slice(&NODE_MAGIC.to_le_bytes());
+                buf[2] = leaf;
+                buf[12..16].copy_from_slice(&count.to_le_bytes());
+                let sum = checksum(&buf);
+                buf[16..24].copy_from_slice(&sum.to_le_bytes());
+                fuzz::decode_node_bytes(&buf);
+                let fits = NODE_HDR + count as usize * 36 <= BLOCK_SIZE;
+                let good = decode_node::<ExtentKey, Extent>(0, &buf).is_ok();
+                assert!(leaf == 0 || good == fits, "{count} entries");
+            }
+        }
     }
 
     #[test]
@@ -1837,6 +1919,7 @@ mod tests {
 /// T3: fuzz helpers (public for cargo-fuzz).
 pub mod fuzz {
     use super::*;
+    use crate::engine::{Extent, ExtentKey};
     use crate::BLOCK_SIZE;
 
     /// Fuzz `decode_node` with arbitrary bytes. Must not panic.
@@ -1848,5 +1931,11 @@ pub mod fuzz {
         arr.copy_from_slice(buf);
         // Use u64/u64 as representative K/V.
         let _ = decode_node::<u64, u64>(0, &arr);
+        // The tree with the most entries, and what the engine does with them.
+        if let Ok((node, _)) = decode_node::<ExtentKey, Extent>(0, &arr) {
+            for ext in &node.vals {
+                assert_eq!(ext.blocks().count(), ext.sums().len());
+            }
+        }
     }
 }

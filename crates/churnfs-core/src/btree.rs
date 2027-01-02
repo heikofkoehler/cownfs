@@ -1764,6 +1764,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn floor_is_the_last_up_to_a_key() {
+        let mut t = MemBTree::<u64, u64, 4>::new();
+        assert_eq!(t.floor(&5).unwrap(), None);
+        for i in 1..=100u64 {
+            t.insert(i * 3, i).unwrap();
+        }
+        for k in 0..310u64 {
+            let want = (k / 3).min(100);
+            let want = (want > 0).then_some((want * 3, want));
+            assert_eq!(t.floor(&k).unwrap(), want, "{k}");
+        }
+    }
+
     /// Deterministic xorshift64 PRNG (no external crates in core).
     struct Rng(u64);
     impl Rng {
