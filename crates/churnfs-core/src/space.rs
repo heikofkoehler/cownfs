@@ -503,8 +503,8 @@ mod tests {
         }
         // Two open ones that are not full, and the lower one grows last.
         let first = s.boundary();
-        (0..10).for_each(|_| drop(s.alloc(Data)));
-        (0..3).for_each(|_| drop(s.alloc(Node)));
+        (0..10).for_each(|_| assert!(s.alloc(Data).is_some()));
+        (0..3).for_each(|_| assert!(s.alloc(Node).is_some()));
         s.seal();
         let held = |a: &AddedSegment| (a.segno - first / 512, a.held);
         let added: Vec<_> = s.take_delta(3).added.iter().map(held).collect();
