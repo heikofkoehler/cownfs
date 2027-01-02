@@ -59,9 +59,9 @@ Use `s3` for data that cannot be made again and has no other copy.
 | Against it | replay must give the same result | nodes change in place until a commit, so each sync would flush whole paths | a commit closes a segment, so each fsync would leave one to upload, and the order of commits in the bucket would depend on local ones |
 
 **Recommended: A**, like the intent log of ZFS. It is the smallest, and it leaves the
-commit to the bucket as it is. A small file costs one client three syncs (OPEN with
-CREATE, COMMIT, SETATTR) and about 16 KiB of log (est.). With many clients they share
-both.
+commit to the bucket as it is. A small file that GNU tar unpacks on Linux costs one client
+[four syncs](benchmark.md#volumes-in-a-bucket) (OPEN with CREATE, SETATTR, WRITE, SETATTR)
+and about 20 KiB of log (est.). With many clients they share both.
 
 **Records.** Every change goes through one function of the engine, `Fs::run_change`. A kind
 that can be repeated is an `Op` (core/engine/record.rs). It gets a record: the kind, the
@@ -495,7 +495,7 @@ and the restart with a full log in 4.17.
 
 | What | Target |
 |---|---|
-| One client unpacks 40,000 files of 4 KiB, where a sync of the disk takes at most 1 ms | under 5 minutes, at any delay of the bucket. On the Mac above, three syncs of 3.1 ms per file already take 6 minutes |
+| One client unpacks 40,000 files of 4 KiB, where a sync of the disk takes at most 1 ms | under 5 minutes, at any delay of the bucket. On the Mac above, four syncs of 3.1 ms per file already take 8 minutes |
 | 64 clients unpack | at least 1,677 files/s, what 3.27 measured with a bucket without delay |
 | One small change alone | the time of a sync and 0.5 ms |
 | Small changes beside a client that writes at full speed | at most the time of two frames of 8 MiB |

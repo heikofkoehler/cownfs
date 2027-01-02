@@ -150,6 +150,7 @@ in HTTP, and part of NFSv4.0 (RFC 7530, 6.4).
 ```
 
 The file for `--referrals` has one line per target: `<inode> <server>[:port] <path>`.
+An IPv6 address with a port is written `[fd00::2]:2049`: without brackets all of it is the address.
 The inode is that of the directory on the referral server, the path is the one on the
 shard server.
 

@@ -13,7 +13,7 @@
 use std::env;
 
 use churnfs_core::engine::Fs;
-use churnfs_nfs::cli;
+use churnfs_nfs::cli::{self, Options};
 use churnfs_nfs::exports::ExportRule;
 use churnfs_nfs::server;
 use churnfs_nfs::throttle::{Throttle, ThrottleConfig};
@@ -44,44 +44,69 @@ const CLUSTER_FLAGS: &[&str] = &[
     "--segment-cache-mib",
 ];
 
-/// The flags of [`parse_limits`]. Each takes a value.
-const LIMIT_FLAGS: &[&str] = &[
-    "--client-ops-per-sec",
-    "--client-mib-per-sec",
-    "--file-mib-per-sec",
-    "--file-max-writers",
-    "--max-connections",
-    "--segment-cache-mib",
+const SWITCHES: &[&str] = &[
+    "--cluster",
+    "--force-takeover",
+    "--promote-on-primary-loss",
+    "--read-only",
 ];
 
+/// The flags that take a value.
+const VALUED: &[&str] = &[
+    "--admin-addr",
+    "--admin-token-file",
+    "--client-mib-per-sec",
+    "--client-ops-per-sec",
+    "--ds-addr",
+    "--export",
+    "--file-max-writers",
+    "--file-mib-per-sec",
+    "--gc-delay-secs",
+    "--grace-period-secs",
+    "--heartbeat-ms",
+    "--lease-ttl",
+    "--log-level",
+    "--max-clients",
+    "--max-connections",
+    "--metadata-sync",
+    "--node-id",
+    "--overflow-addr",
+    "--quota",
+    "--referrals",
+    "--segment-cache-mib",
+    "--server-id",
+    "--snapshot-policy",
+    "--stale-margin-ms",
+    "--stale-ms",
+    "--state-log-addr",
+    "--state-wal",
+    "--tail-state",
+    "--txg-interval-ms",
+];
+
+/// Of these every value counts.
+const REPEATED: &[&str] = &["--export", "--quota"];
+
 const USAGE: &str = "usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--metadata-sync on|off] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]
-limits: 0 means none, the default except for --max-connections (4096). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address
+limits: 0 means none, the default except for --max-connections (20000). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address
 --metadata-sync off: answer changes of names and attributes before they are stored; a crash can take back those of the last moments (default on)
 --segment-cache-mib: memory for cached segments of all object volumes together (default 512; 0 keeps none)";
 
 fn main() {
+    server::limit_heaps();
     let args: Vec<String> = env::args().collect();
     cli::help(&args[1..], USAGE);
     if args.len() < 2 {
         eprintln!("{USAGE}");
-        std::process::exit(1);
+        std::process::exit(2);
     }
-    let read_only = args.iter().any(|a| a == "--read-only");
-    let ds_addr = args
-        .iter()
-        .position(|a| a == "--ds-addr")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
-    let referrals_file = args
-        .iter()
-        .position(|a| a == "--referrals")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
-    let node_id = args
-        .iter()
-        .position(|a| a == "--node-id")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
+    // Everything wrong is collected and ends the start below, before the volume
+    // is opened: nobody gets a default where a value was meant.
+    let mut opts = Options::parse(&args[1..], VALUED, SWITCHES, REPEATED);
+    let read_only = opts.has("--read-only");
+    let ds_addr = opts.address("--ds-addr");
+    let referrals_file = opts.value("--referrals");
+    let node_id = opts.text("--node-id");
     // Server id in the stateids this server issues
     // (docs/v40-state-partitioning.md §4.2). Explicit --server-id wins;
     // otherwise derive one from --node-id (FNV-1a hash, folded to 32 bits);
@@ -94,97 +119,47 @@ fn main() {
         }
         h
     }
-    let server_id_arg = args
-        .iter()
-        .position(|a| a == "--server-id")
-        .map(|i| args.get(i + 1).cloned().unwrap_or_default());
-    let server_id: u32 = server_id_arg
-        .as_deref()
-        .map(|s| {
-            s.parse().unwrap_or_else(|_| {
-                eprintln!("error: --server-id needs a number from 0 to {}", u32::MAX);
-                std::process::exit(2);
-            })
-        })
+    let in_u32 = format!("a number from 0 to {}", u32::MAX);
+    let server_id_given = opts.has("--server-id");
+    let server_id: u32 = opts
+        .read("--server-id", &in_u32, |v| v.parse().ok())
         .or_else(|| {
             node_id
                 .as_ref()
                 .map(|n| ((fnv1a_64(n) ^ (fnv1a_64(n) >> 32)) as u32).max(1))
         })
         .unwrap_or(0);
-    let log_level_arg = args
-        .iter()
-        .position(|a| a == "--log-level")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
-    churnfs_nfs::log::set_level(log_level_arg.as_deref().unwrap_or("info"));
-    let lease_ttl: u64 = args
-        .iter()
-        .position(|a| a == "--lease-ttl")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(30);
-    let snapshot_policy = args
-        .iter()
-        .position(|a| a == "--snapshot-policy")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
-    let txg_interval_ms: u64 = args
-        .iter()
-        .position(|a| a == "--txg-interval-ms")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse().ok())
+    opts.read("--log-level", "error, warn, info or debug", |v| {
+        churnfs_nfs::log::set_level(v).then_some(())
+    });
+    let lease_ttl: u64 = opts.number_in("--lease-ttl", 1..=YEAR).unwrap_or(30);
+    let snapshot_policy = opts.value("--snapshot-policy");
+    let txg_interval_ms: u64 = opts
+        .number_in("--txg-interval-ms", 1..=DAY * 1000)
         .unwrap_or(100);
-    let txg_interval_arg = args
-        .iter()
-        .position(|a| a == "--txg-interval-ms")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
     // --metadata-sync on|off: whether changes of names and attributes are
     // durable before the reply. Nobody shall believe they are by a typo.
-    let metadata_sync_arg = args
-        .iter()
-        .position(|a| a == "--metadata-sync")
-        .map(|i| args.get(i + 1).cloned().unwrap_or_default());
-    let metadata_sync = match metadata_sync_arg.as_deref() {
-        None | Some("on") => true,
-        Some("off") => false,
-        Some(v) => {
-            eprintln!("error: --metadata-sync: '{v}' is neither on nor off");
-            std::process::exit(2);
-        }
+    let on_or_off = |v: &str| match v {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
     };
+    let metadata_sync = opts
+        .read("--metadata-sync", "on or off", on_or_off)
+        .unwrap_or(true);
     // Grace period after (re)start (RFC 7530 §8.4): reclaim accepted, new
     // state establishment gets NFS4ERR_GRACE. Default 90s (the NFS lease
     // duration). 0 disables it (reclaim impossible; clients re-establish
     // fresh) — only for single-writer dev/test setups.
-    let grace_period_secs: u64 = args
-        .iter()
-        .position(|a| a == "--grace-period-secs")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(90);
-    let grace_period_arg = args
-        .iter()
-        .position(|a| a == "--grace-period-secs")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
+    let grace_period_secs: u64 = opts.number_in("--grace-period-secs", 0..=DAY).unwrap_or(90);
     // --state-log-addr <addr>: serve the state mutation log for standby
     // tailing (§4.3 step 4). Primary side.
-    let state_log_addr = args
-        .iter()
-        .position(|a| a == "--state-log-addr")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
+    let state_log_addr = opts.address("--state-log-addr");
     // --tail-state <addr>: tail the primary's state log (standby side).
-    let tail_state = args
-        .iter()
-        .position(|a| a == "--tail-state")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
+    let tail_state = opts.address("--tail-state");
     // --promote-on-primary-loss: standby auto-promotes when the primary
     // is lost (tail connection breaks repeatedly).
-    let promote_on_loss = args.iter().any(|a| a == "--promote-on-primary-loss");
+    let promote_on_loss = opts.has("--promote-on-primary-loss");
     if promote_on_loss {
         eprintln!(
             "warning: --promote-on-primary-loss is experimental and can lose data: it may \
@@ -193,214 +168,147 @@ fn main() {
     }
     // --max-clients <n>: admission control (§4.1 step 5). At the cap, new
     // SETCLIENTID gets NFS4ERR_DELAY. 0 (default) = unlimited.
-    let max_clients_arg: Option<String> = args
-        .iter()
-        .position(|a| a == "--max-clients")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
-    let max_clients: usize = max_clients_arg
-        .as_deref()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let max_clients: usize = opts.number("--max-clients").unwrap_or(0);
     // --overflow-addr <addr>: when at the client cap, redirect fresh mounts
     // (LOOKUP on root) to this server via NFS4ERR_MOVED.
-    let overflow_addr: Option<String> = args
-        .iter()
-        .position(|a| a == "--overflow-addr")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
+    let overflow_addr = opts.read(
+        "--overflow-addr",
+        "like 10.0.0.2, n2:2049 or [fd00::2]:2049",
+        |v| {
+            let (host, port) = churnfs_nfs::referrals::host_port(v)?;
+            Some(churnfs_nfs::referrals::location(&host, port))
+        },
+    );
     // --state-wal <path>: persistent state WAL (§4.4 step 6). Mutations are
     // fsynced to the WAL; on restart the WAL is replayed instead of
     // forcing clients through reclaim.
-    let state_wal_path: Option<String> = args
-        .iter()
-        .position(|a| a == "--state-wal")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
+    let state_wal_path = opts.value("--state-wal");
     // --quota uid:blocks (repeatable).
-    let quota_args: Vec<String> = args
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| *a == "--quota")
-        .filter_map(|(i, _)| args.get(i + 1).cloned())
-        .collect();
-    let quota_specs: Vec<(u32, u64)> = quota_args
-        .iter()
-        .filter_map(|s| {
-            let (u, b) = s.split_once(':')?;
-            Some((u.parse().ok()?, b.parse().ok()?))
-        })
-        .collect();
+    let mut quota_specs: Vec<(u32, u64)> = Vec::new();
+    let mut bad_quotas = Vec::new();
+    for v in opts.values("--quota") {
+        let quota = v
+            .split_once(':')
+            .and_then(|(u, b)| Some((u.parse().ok()?, b.parse().ok()?)));
+        match quota {
+            Some(q) => quota_specs.push(q),
+            None => bad_quotas.push(format!("--quota: '{v}' is not <uid>:<blocks>")),
+        }
+    }
+    opts.errors.append(&mut bad_quotas);
     // --gc-delay-secs <s>: object volumes only; GC delays (default 60s
     // for segments, 600s for manifests) and the time until changes move
     // to the pages of the segment table (default 30s). For tests.
-    let gc_delay_arg = args
-        .iter()
-        .position(|a| a == "--gc-delay-secs")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
-    let gc_delay_secs: Option<u64> = gc_delay_arg.as_deref().and_then(|s| s.parse().ok());
+    let gc_delay_secs: Option<u64> = opts.number_in("--gc-delay-secs", 0..=YEAR);
     // Object volumes: heartbeat interval, stale-read bound T and the
     // takeover margin (defaults 2000 / 10000 / 5000 ms), and
     // --force-takeover to end the session of the current owner without
     // waiting (operators, fencing tests).
-    let ms_arg = |name: &str| -> Option<String> {
-        args.iter()
-            .position(|a| a == name)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-    };
-    let heartbeat_arg = ms_arg("--heartbeat-ms");
-    let stale_arg = ms_arg("--stale-ms");
-    let margin_arg = ms_arg("--stale-margin-ms");
     let liveness = {
         let mut p = churnfs_object::LivenessPolicy::default();
-        let ms = |a: &Option<String>| {
-            a.as_deref()
-                .and_then(|s| s.parse().ok())
-                .map(std::time::Duration::from_millis)
-        };
-        if let Some(d) = ms(&heartbeat_arg) {
-            p.interval = d;
+        for (flag, least, time) in [
+            ("--heartbeat-ms", 10, &mut p.interval),
+            ("--stale-ms", 100, &mut p.stale_after),
+            ("--stale-margin-ms", 0, &mut p.margin),
+        ] {
+            if let Some(ms) = opts.number_in(flag, least..=DAY * 1000) {
+                *time = std::time::Duration::from_millis(ms);
+            }
         }
-        if let Some(d) = ms(&stale_arg) {
-            p.stale_after = d;
-        }
-        if let Some(d) = ms(&margin_arg) {
-            p.margin = d;
+        // Else the owner stops serving when one beat is late.
+        if p.interval > p.stale_after / 2 {
+            opts.errors.push(format!(
+                "--heartbeat-ms ({}) must be at most half of --stale-ms ({})",
+                p.interval.as_millis(),
+                p.stale_after.as_millis()
+            ));
         }
         p
     };
-    let force_takeover = args.iter().any(|a| a == "--force-takeover");
+    let force_takeover = opts.has("--force-takeover");
     // --admin-addr <addr>: metrics/health/admin HTTP (default: the NFS
     // port + 1000 on 127.0.0.1).
-    let admin_arg = ms_arg("--admin-addr");
+    let admin_arg = opts.address("--admin-addr");
     // --admin-token-file <path>: every POST on the admin port needs the
     // bearer token in this file.
-    let admin_token_file = ms_arg("--admin-token-file");
+    let admin_token_file = opts.value("--admin-token-file");
     // --export <rule> (repeatable, in order).
-    let exports = parse_exports(&args).unwrap_or_else(|e| {
-        eprintln!("error: --export: {e}");
-        std::process::exit(2);
+    let exports = parse_exports(&opts).unwrap_or_else(|e| {
+        opts.errors.push(format!("--export: {e}"));
+        Vec::new()
     });
-    let mut limits = parse_limits(&args).unwrap_or_else(|e| {
-        eprintln!("error: {e}");
-        std::process::exit(2);
-    });
-    let positional: Vec<&String> = args[1..]
-        .iter()
-        .filter(|a| {
-            *a != "--read-only"
-                && *a != "--ds-addr"
-                && *a != "--referrals"
-                && *a != "--node-id"
-                && *a != "--server-id"
-                && *a != "--lease-ttl"
-                && *a != "--log-level"
-                && *a != "--snapshot-policy"
-                && *a != "--txg-interval-ms"
-                && *a != "--metadata-sync"
-                && *a != "--grace-period-secs"
-                && *a != "--state-log-addr"
-                && *a != "--tail-state"
-                && *a != "--promote-on-primary-loss"
-                && *a != "--max-clients"
-                && *a != "--overflow-addr"
-                && *a != "--state-wal"
-                && *a != "--quota"
-                && *a != "--gc-delay-secs"
-                && *a != "--heartbeat-ms"
-                && *a != "--stale-ms"
-                && *a != "--stale-margin-ms"
-                && *a != "--force-takeover"
-                && *a != "--admin-addr"
-                && *a != "--admin-token-file"
-                && *a != "--export"
-                && *a != "--cluster"
-                && !LIMIT_FLAGS.contains(&a.as_str())
-        })
-        .collect();
-    // Remove the option values from positionals.
-    let positional: Vec<&String> = positional
-        .into_iter()
-        .filter(|a| {
-            Some(*a) != ds_addr.as_ref()
-                && Some(*a) != referrals_file.as_ref()
-                && Some(*a) != node_id.as_ref()
-                && Some(*a) != log_level_arg.as_ref()
-                && Some(*a)
-                    != args
-                        .iter()
-                        .position(|a| a == "--lease-ttl")
-                        .and_then(|i| args.get(i + 1))
-                && Some(*a) != snapshot_policy.as_ref()
-                && Some(*a) != txg_interval_arg.as_ref()
-                && Some(*a) != metadata_sync_arg.as_ref()
-                && Some(*a) != server_id_arg.as_ref()
-                && Some(*a) != grace_period_arg.as_ref()
-                && Some(*a) != state_log_addr.as_ref()
-                && Some(*a) != tail_state.as_ref()
-                && Some(*a) != max_clients_arg.as_ref()
-                && Some(*a) != overflow_addr.as_ref()
-                && Some(*a) != state_wal_path.as_ref()
-                && Some(*a) != gc_delay_arg.as_ref()
-                && Some(*a) != heartbeat_arg.as_ref()
-                && Some(*a) != stale_arg.as_ref()
-                && Some(*a) != margin_arg.as_ref()
-                && Some(*a) != admin_arg.as_ref()
-                && Some(*a) != admin_token_file.as_ref()
-                && !quota_args.iter().any(|q| *a == q)
-                && !export_args(&args).any(|e| Some(*a) == e)
-                && !limit_args(&args).any(|(_, v)| Some(*a) == v)
-        })
-        .collect();
-    let cluster = args.iter().any(|a| a == "--cluster");
+    let mut limits = parse_limits(&mut opts);
+    let cluster = opts.has("--cluster");
     // An unknown flag must not be taken for the image path, and cluster
     // mode must not ignore a flag it does not use.
-    let mut bad_flags: Vec<String> = positional
-        .iter()
-        .filter(|a| a.starts_with('-'))
-        .map(|a| format!("unknown flag {a}"))
-        .collect();
-    if bad_flags.is_empty() && cluster {
-        bad_flags = args[1..]
-            .iter()
-            .filter(|a| a.starts_with("--") && !CLUSTER_FLAGS.contains(&a.as_str()))
-            .map(|a| format!("{a} is not supported with --cluster"))
-            .collect();
+    let mut errors = std::mem::take(&mut opts.errors);
+    let flags = opts.rest.iter().filter(|a| a.starts_with('-'));
+    errors.extend(flags.map(|a| format!("unknown flag {a}")));
+    if cluster {
+        let unused = opts.names().filter(|name| !CLUSTER_FLAGS.contains(name));
+        errors.extend(unused.map(|name| format!("{name} is not supported with --cluster")));
     }
     // Other nodes send clients to the address the id resolves to.
-    if bad_flags.is_empty() && cluster && node_id.is_none() {
-        bad_flags.push("--cluster needs --node-id".into());
+    if errors.is_empty() && cluster && node_id.is_none() {
+        errors.push("--cluster needs --node-id".into());
     }
-    if !bad_flags.is_empty() {
-        for e in &bad_flags {
+    let positional = &opts.rest;
+    if errors.is_empty() {
+        errors.extend(
+            positional
+                .iter()
+                .skip(2)
+                .map(|a| format!("'{a}' is one argument too many")),
+        );
+    }
+    if errors.is_empty() && positional.is_empty() {
+        errors.push("no image or volume given".into());
+    }
+    if !errors.is_empty() {
+        for e in &errors {
             eprintln!("error: {e}");
         }
         eprintln!("churnfs-server --help lists the flags");
         std::process::exit(2);
     }
-    let admin_token = args.iter().any(|a| a == "--admin-token-file").then(|| {
-        read_admin_token(admin_token_file.as_deref()).unwrap_or_else(|e| {
+    let admin_token = admin_token_file.map(|path| {
+        read_admin_token(&path).unwrap_or_else(|e| {
             eprintln!("error: --admin-token-file: {e}");
             std::process::exit(2);
         })
     });
-    if let Some(files) = server::raise_open_files() {
-        if let Some(warning) = limits.fit(files) {
-            eprintln!("{warning}");
-        }
-    }
-    eprintln!("{limits}");
-    if cluster || churnfs_object::VolumeUri::is_volume_uri(positional[0]) {
-        // Before the first volume is opened.
-        churnfs_object::set_process_cache(limits.segment_cache);
-    }
+    // Before the volume is opened: a supervisor that starts the server again
+    // and again would take the volume over each time.
+    let snapshot_policy = snapshot_policy.map(|spec| {
+        let policy = churnfs_nfs::snapshot_sched::SnapshotPolicy::parse(&spec);
+        let policy = policy.unwrap_or_else(|e| {
+            eprintln!("error: --snapshot-policy: {e}");
+            std::process::exit(2);
+        });
+        (spec, policy)
+    });
+    let referrals = referrals_file.map(|f| {
+        let table = churnfs_nfs::referrals::ReferralTable::load(std::path::Path::new(&f));
+        let table = table.unwrap_or_else(|e| {
+            eprintln!("error: --referrals: {f}: {e}");
+            std::process::exit(2);
+        });
+        eprintln!("loaded referrals from {f}");
+        table
+    });
     let addr = positional
         .get(1)
         .cloned()
-        .cloned()
         .unwrap_or_else(|| "127.0.0.1:2049".into());
+    check_listen_addr(&addr);
+    for warning in limits.fit(server::raise_open_files(), server::memory_maps()) {
+        eprintln!("{warning}");
+    }
+    eprintln!("{limits}");
+    if cluster || churnfs_object::VolumeUri::is_volume_uri(&positional[0]) {
+        // Before the first volume is opened.
+        churnfs_object::set_process_cache(limits.segment_cache);
+    }
     if let (true, Some(node_id)) = (cluster, &node_id) {
         // Plan phase 4: a node of the cluster at s3://bucket/root.
         run_cluster(&ClusterArgs {
@@ -417,11 +325,7 @@ fn main() {
             exports,
             limits,
             // Only an explicit --server-id: see run_cluster.
-            server_id: if server_id_arg.is_some() {
-                server_id
-            } else {
-                0
-            },
+            server_id: if server_id_given { server_id } else { 0 },
         });
     }
     // Before the volume is opened: a file of another version ends the server,
@@ -431,10 +335,10 @@ fn main() {
             .unwrap_or_else(|e| state_wal_error(&path, &e));
         (path, wal, existing)
     });
-    let image = std::path::Path::new(positional[0]);
-    let volume_uri = if churnfs_object::VolumeUri::is_volume_uri(positional[0]) {
+    let image = std::path::Path::new(&positional[0]);
+    let volume_uri = if churnfs_object::VolumeUri::is_volume_uri(&positional[0]) {
         Some(
-            churnfs_object::VolumeUri::parse(positional[0]).unwrap_or_else(|e| {
+            churnfs_object::VolumeUri::parse(&positional[0]).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(2);
             }),
@@ -685,13 +589,8 @@ fn main() {
         Some(a) => shared.with_ds_addr(a),
         None => shared,
     };
-    let mut shared = match referrals_file {
-        Some(f) => {
-            let table = churnfs_nfs::referrals::ReferralTable::load(std::path::Path::new(&f))
-                .expect("load referrals");
-            eprintln!("loaded referrals from {f}");
-            shared.with_referrals(table)
-        }
+    let mut shared = match referrals {
+        Some(table) => shared.with_referrals(table),
         None => shared,
     };
 
@@ -750,60 +649,46 @@ fn main() {
 
     // Telescoping snapshot scheduler (NetApp-style). Ticks once a minute;
     // creates timestamped snapshots per tier and prunes beyond keep counts.
-    if let Some(spec) = snapshot_policy {
+    if let Some((spec, policy)) = snapshot_policy {
         if read_only {
             eprintln!("warning: --snapshot-policy ignored in read-only mode");
         } else {
-            match churnfs_nfs::snapshot_sched::SnapshotPolicy::parse(&spec) {
-                Ok(policy) => {
-                    eprintln!("snapshot scheduler: {spec}");
-                    let slot = shared.slot();
-                    std::thread::spawn(move || {
-                        let tick = std::time::Duration::from_secs(60);
-                        loop {
-                            std::thread::sleep(tick);
-                            let now = std::time::SystemTime::now();
-                            let events = match policy.run_on(&slot, now) {
-                                Ok(ev) => ev,
-                                Err(e) => {
-                                    eprintln!("snapshot scheduler: error: {e}");
-                                    continue;
-                                }
-                            };
-                            for ev in &events {
-                                match ev {
-                                    churnfs_nfs::snapshot_sched::SchedEvent::Created {
-                                        name,
-                                        id,
-                                        ..
-                                    } => {
-                                        eprintln!("snapshot scheduler: created {name} (id {id})")
-                                    }
-                                    churnfs_nfs::snapshot_sched::SchedEvent::Pruned {
-                                        name,
-                                        id,
-                                        ..
-                                    } => {
-                                        eprintln!("snapshot scheduler: pruned {name} (id {id})")
-                                    }
-                                    churnfs_nfs::snapshot_sched::SchedEvent::SkippedCollision {
-                                        name,
-                                        ..
-                                    } => {
-                                        eprintln!(
-                                            "snapshot scheduler: name collision, skipped {name}"
-                                        )
-                                    }
-                                }
+            eprintln!("snapshot scheduler: {spec}");
+            let slot = shared.slot();
+            std::thread::spawn(move || {
+                let tick = std::time::Duration::from_secs(60);
+                loop {
+                    std::thread::sleep(tick);
+                    let now = std::time::SystemTime::now();
+                    let events = match policy.run_on(&slot, now) {
+                        Ok(ev) => ev,
+                        Err(e) => {
+                            eprintln!("snapshot scheduler: error: {e}");
+                            continue;
+                        }
+                    };
+                    for ev in &events {
+                        match ev {
+                            churnfs_nfs::snapshot_sched::SchedEvent::Created {
+                                name, id, ..
+                            } => {
+                                eprintln!("snapshot scheduler: created {name} (id {id})")
+                            }
+                            churnfs_nfs::snapshot_sched::SchedEvent::Pruned {
+                                name, id, ..
+                            } => {
+                                eprintln!("snapshot scheduler: pruned {name} (id {id})")
+                            }
+                            churnfs_nfs::snapshot_sched::SchedEvent::SkippedCollision {
+                                name,
+                                ..
+                            } => {
+                                eprintln!("snapshot scheduler: name collision, skipped {name}")
                             }
                         }
-                    });
+                    }
                 }
-                Err(e) => {
-                    eprintln!("error: bad --snapshot-policy: {e}");
-                    std::process::exit(1);
-                }
-            }
+            });
         }
     }
 
@@ -969,6 +854,17 @@ fn node_name(file: Option<String>, env: Option<String>) -> String {
         .unwrap_or_else(|| "churnfs".to_string())
 }
 
+/// End the process if the server cannot listen on `addr`: with 2 if it is no
+/// address with a port, with 1 if its name does not resolve now.
+fn check_listen_addr(addr: &str) {
+    use std::net::ToSocketAddrs;
+    if let Err(e) = addr.to_socket_addrs() {
+        eprintln!("error: cannot listen on '{addr}', which should be like 0.0.0.0:2049: {e}");
+        let wrong = e.kind() == std::io::ErrorKind::InvalidInput;
+        std::process::exit(if wrong { 2 } else { 1 });
+    }
+}
+
 /// Where the metrics/health/admin endpoint listens: `explicit`
 /// (--admin-addr), else the port of the NFS address `nfs` + 1000, on
 /// loopback whatever the NFS host is. None above port 64535 (ephemeral test
@@ -991,10 +887,8 @@ fn spawn_admin(addr: String, shared: server::Shared) {
     });
 }
 
-/// The admin token in the file at `path` (None: the flag has no value).
-/// Errors never show the token.
-fn read_admin_token(path: Option<&str>) -> Result<String, String> {
-    let path = path.ok_or("needs a path")?;
+/// The admin token in the file at `path`. Errors never show the token.
+fn read_admin_token(path: &str) -> Result<String, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let token = text.trim();
     if token.is_empty() {
@@ -1008,20 +902,10 @@ fn read_admin_token(path: Option<&str>) -> Result<String, String> {
     Ok(token.to_string())
 }
 
-/// The value after each `--export`, in order (None: there is none).
-fn export_args(args: &[String]) -> impl Iterator<Item = Option<&String>> {
-    args.iter()
-        .enumerate()
-        .filter(|(_, a)| *a == "--export")
-        .map(|(i, _)| args.get(i + 1))
-}
-
 /// The `--export` rules in order. A bad one is an error, never skipped: it
 /// would let in the wrong clients.
-fn parse_exports(args: &[String]) -> Result<Vec<ExportRule>, String> {
-    export_args(args)
-        .map(|a| ExportRule::parse(a.ok_or("needs a rule, e.g. 10.0.0.0/24:rw,root_squash")?))
-        .collect()
+fn parse_exports(opts: &Options) -> Result<Vec<ExportRule>, String> {
+    opts.values("--export").map(ExportRule::parse).collect()
 }
 
 /// The limits on clients, where 0 means none, and on the segment cache.
@@ -1034,18 +918,38 @@ struct Limits {
 }
 
 impl Limits {
-    /// Lower the number of connections to what `files` open files allow.
-    /// Returns a warning if it is less than what was asked for.
-    fn fit(&mut self, files: u64) -> Option<String> {
+    /// Lower the number of connections to what `files` open files and `maps`
+    /// memory maps allow (None: any number). Returns a warning for each of
+    /// them that allows fewer than were asked for.
+    fn fit(&mut self, files: Option<u64>, maps: Option<u64>) -> Vec<String> {
         let wanted = self.max_connections;
-        self.max_connections = server::connections_that_fit(wanted, files);
-        (self.max_connections < wanted).then(|| {
-            format!(
-                "warning: at most {} connections instead of {wanted}: this process may open only \
-                 {files} files (see ulimit -n, or LimitNOFILE in systemd)",
-                self.max_connections
-            )
-        })
+        let files = files.map(|n| {
+            let why = format!(
+                "this process may open only {n} files, and it has raised its limit as far as it \
+                 may (see ulimit -Hn, or LimitNOFILE in systemd)"
+            );
+            (server::connections_for_files(n), why)
+        });
+        let maps = maps.map(|n| {
+            let why = format!(
+                "this process may have only {n} memory maps, and each connection takes 4 (see \
+                 sysctl vm.max_map_count)"
+            );
+            (server::connections_for_maps(n), why)
+        });
+        let mut warnings = Vec::new();
+        for (room, why) in files.into_iter().chain(maps) {
+            if wanted > room {
+                warnings.push(format!(
+                    "warning: at most {room} connections instead of {wanted}: {why}"
+                ));
+            }
+            self.max_connections = match self.max_connections {
+                0 => room,
+                n => n.min(room),
+            };
+        }
+        warnings
     }
 
     /// Use these in `shared`. Call it before serving.
@@ -1075,45 +979,44 @@ impl std::fmt::Display for Limits {
     }
 }
 
+const DAY: u64 = 24 * 60 * 60;
+const YEAR: u64 = 365 * DAY;
 const MIB: f64 = 1024.0 * 1024.0;
 
-/// Each limit flag with the value after it, in order (None: there is none).
-fn limit_args(args: &[String]) -> impl Iterator<Item = (&String, Option<&String>)> {
-    args.iter()
-        .enumerate()
-        .filter(|(_, a)| LIMIT_FLAGS.contains(&a.as_str()))
-        .map(|(i, a)| (a, args.get(i + 1)))
-}
-
-/// The limits on the command line. A bad value is an error: the server must
-/// not start with another limit than the operator meant.
-fn parse_limits(args: &[String]) -> Result<Limits, String> {
-    fn rate(v: &str, unit: f64) -> Option<f64> {
-        let n = v.parse::<f64>().ok()? * unit;
-        (n.is_finite() && n >= 0.0).then_some(n)
-    }
-    let mut limits = Limits {
-        throttle: ThrottleConfig::default(),
-        max_connections: server::DEFAULT_MAX_CONNECTIONS,
-        segment_cache: 512 << 20,
-    };
-    let t = &mut limits.throttle;
-    for (flag, value) in limit_args(args) {
-        let v = value.ok_or_else(|| format!("{flag} needs a number"))?;
-        let done = match flag.as_str() {
-            "--client-ops-per-sec" => rate(v, 1.0).map(|n| t.client_ops_per_sec = n),
-            "--client-mib-per-sec" => rate(v, MIB).map(|n| t.client_bytes_per_sec = n),
-            "--file-mib-per-sec" => rate(v, MIB).map(|n| t.file_bytes_per_sec = n),
-            "--segment-cache-mib" => {
-                let bytes = v.parse::<u64>().ok().and_then(|n| n.checked_mul(1 << 20));
-                bytes.map(|n| limits.segment_cache = n)
-            }
-            "--file-max-writers" => v.parse().ok().map(|n| t.file_max_writers = n),
-            _ => v.parse().ok().map(|n| limits.max_connections = n),
+/// The limits on the command line. A bad value is an error in `opts`: the
+/// server must not start with another limit than the operator meant.
+fn parse_limits(opts: &mut Options) -> Limits {
+    const FROM_0: &str = "a number from 0 up";
+    let mut rate = |flag: &str, unit: f64| {
+        let read = |v: &str| {
+            let n = v.parse::<f64>().ok()? * unit;
+            (n.is_finite() && n >= 0.0).then_some(n)
         };
-        done.ok_or_else(|| format!("{flag}: '{v}' is not a number from 0 up"))?;
+        opts.read(flag, FROM_0, read)
+    };
+    let mut throttle = ThrottleConfig::default();
+    if let Some(n) = rate("--client-ops-per-sec", 1.0) {
+        throttle.client_ops_per_sec = n;
     }
-    Ok(limits)
+    if let Some(n) = rate("--client-mib-per-sec", MIB) {
+        throttle.client_bytes_per_sec = n;
+    }
+    if let Some(n) = rate("--file-mib-per-sec", MIB) {
+        throttle.file_bytes_per_sec = n;
+    }
+    if let Some(n) = opts.number("--file-max-writers") {
+        throttle.file_max_writers = n;
+    }
+    let bytes = |v: &str| v.parse::<u64>().ok()?.checked_mul(1 << 20);
+    Limits {
+        throttle,
+        max_connections: opts
+            .number("--max-connections")
+            .unwrap_or(server::DEFAULT_MAX_CONNECTIONS),
+        segment_cache: opts
+            .read("--segment-cache-mib", FROM_0, bytes)
+            .unwrap_or(512 << 20),
+    }
 }
 
 struct ClusterArgs {
@@ -1291,6 +1194,27 @@ fn run_cluster(a: &ClusterArgs) -> ! {
 #[cfg(test)]
 mod tests {
     use super::{admin_addr, default_node, is_ipv6, node_name, parse_exports, parse_limits};
+    use super::{Options, REPEATED, SWITCHES, USAGE, VALUED};
+
+    fn options(args: &str) -> Options {
+        let args: Vec<String> = args.split(' ').map(String::from).collect();
+        Options::parse(&args, VALUED, SWITCHES, REPEATED)
+    }
+
+    #[test]
+    fn the_usage_names_every_flag() {
+        for flag in VALUED {
+            assert!(USAGE.contains(&format!("[{flag} ")), "{flag}");
+        }
+        for flag in SWITCHES {
+            assert!(USAGE.contains(&format!("[{flag}]")), "{flag}");
+        }
+        for flag in super::CLUSTER_FLAGS {
+            assert!(VALUED.contains(flag) || SWITCHES.contains(flag), "{flag}");
+        }
+        let brackets = USAGE.matches("[--").count();
+        assert_eq!(brackets, VALUED.len() + SWITCHES.len());
+    }
 
     /// Also on a host without a name.
     #[test]
@@ -1335,20 +1259,21 @@ mod tests {
     #[test]
     fn limits_are_shown_as_given() {
         let parse = |args: &str| {
-            let args: Vec<String> = args.split(' ').map(String::from).collect();
-            parse_limits(&args).map(|l| l.to_string())
+            let mut opts = options(args);
+            let limits = parse_limits(&mut opts).to_string();
+            assert!(opts.errors.is_empty(), "{:?}", opts.errors);
+            limits
         };
         assert_eq!(
-            parse("churnfs-server img").unwrap(),
+            parse("img"),
             "limits: client-ops/s off, client-MiB/s off, file-MiB/s off, \
-             writers per file off, connections 4096"
+             writers per file off, connections 20000"
         );
         assert_eq!(
             parse(
-                "churnfs-server --client-ops-per-sec 500 --client-mib-per-sec 0.5 img \
+                "--client-ops-per-sec 500 --client-mib-per-sec 0.5 img \
                  --file-mib-per-sec 20 --file-max-writers 3 --max-connections 0"
-            )
-            .unwrap(),
+            ),
             "limits: client-ops/s 500, client-MiB/s 0.5, file-MiB/s 20, \
              writers per file 3, connections off"
         );
@@ -1357,42 +1282,73 @@ mod tests {
     #[test]
     fn connections_fit_into_the_open_files() {
         let fit = |wanted: usize, files: u64| {
-            let args = ["x", "--max-connections", &wanted.to_string()].map(String::from);
-            let mut l = parse_limits(&args).unwrap();
-            let warned = l.fit(files).is_some();
-            (l.max_connections, warned)
+            let mut l = parse_limits(&mut options(&format!("--max-connections {wanted}")));
+            let warnings = l.fit(Some(files), None);
+            if let [w] = &warnings[..] {
+                let begin = format!(
+                    "warning: at most {} connections instead of {wanted}: this process may open \
+                     only {files} files, and it has raised its limit as far as it may",
+                    l.max_connections
+                );
+                assert!(w.starts_with(&begin), "{w}");
+            }
+            (l.max_connections, !warnings.is_empty())
         };
-        assert_eq!(fit(4096, 1 << 20), (4096, false));
-        assert_eq!(fit(4096, 4096 + 256), (4096, false));
-        assert_eq!(fit(4096, 1024), (768, true));
-        assert_eq!(fit(4096, 256), (128, true));
+        assert_eq!(fit(20_000, 1 << 20), (20_000, false));
+        assert_eq!(fit(20_000, 20_256), (20_000, false));
+        assert_eq!(fit(20_000, 20_255), (19_999, true));
+        assert_eq!(fit(20_000, 1024), (768, true));
+        assert_eq!(fit(20_000, 256), (128, true));
         assert_eq!(fit(100, 1024), (100, false));
         // No limit was asked for: what there is room for.
         assert_eq!(fit(0, 1024), (768, false));
         // 0 would mean no limit.
-        assert_eq!(fit(4096, 0), (1, true));
+        assert_eq!(fit(20_000, 0), (1, true));
+    }
+
+    #[test]
+    fn connections_fit_into_the_memory_maps() {
+        let fit = |wanted: usize, files: Option<u64>, maps: u64| {
+            let mut l = parse_limits(&mut options(&format!("--max-connections {wanted}")));
+            let warnings = l.fit(files, Some(maps));
+            for w in &warnings {
+                assert!(w.contains(&format!("instead of {wanted}: ")), "{w}");
+            }
+            let about_maps = |w: &String| w.contains("sysctl vm.max_map_count");
+            let maps = warnings.last().is_some_and(about_maps);
+            (l.max_connections, warnings.len(), maps)
+        };
+        // The default of Linux, and what the README names.
+        assert_eq!(fit(20_000, None, 65_530), (15_358, 1, true));
+        assert_eq!(fit(20_000, Some(1 << 20), 262_144), (20_000, 0, false));
+        assert_eq!(fit(20_000, None, 84_096), (20_000, 0, false));
+        assert_eq!(fit(20_000, None, 84_095), (19_999, 1, true));
+        // The lower limit counts, and both are named.
+        assert_eq!(fit(20_000, Some(1024), 65_530), (768, 2, true));
+        assert_eq!(fit(20_000, Some(16_256), 65_530), (15_358, 2, true));
+        assert_eq!(fit(10_000, None, 65_530), (10_000, 0, false));
+        assert_eq!(fit(0, None, 65_530), (15_358, 0, false));
+        assert_eq!(fit(20_000, None, 0), (1, 1, true));
+        assert_eq!(
+            churnfs_nfs::server::memory_maps().is_some(),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]
     fn exports_keep_their_order_and_never_skip_a_bad_rule() {
         let parse = |args: &str| {
-            let args: Vec<String> = args.split(' ').map(String::from).collect();
-            parse_exports(&args).map(|r| r.iter().map(|r| r.to_string()).collect::<Vec<_>>())
+            parse_exports(&options(args))
+                .map(|r| r.iter().map(|r| r.to_string()).collect::<Vec<_>>())
         };
-        assert_eq!(parse("churnfs-server img"), Ok(vec![]));
+        assert_eq!(parse("img"), Ok(vec![]));
         assert_eq!(
-            parse("churnfs-server --export 10.0.0.5/32 img --export 10.0.0.0/24:ro,root_squash"),
+            parse("--export 10.0.0.5/32 img --export 10.0.0.0/24:ro,root_squash"),
             Ok(vec![
                 "10.0.0.5/32:rw,no_root_squash".into(),
                 "10.0.0.0/24:ro,root_squash".into()
             ])
         );
-        for bad in [
-            "churnfs-server img --export",
-            "churnfs-server --export --read-only img",
-            "churnfs-server --export 10.0.0.0/24 --export 10.0.0.5 img",
-        ] {
-            assert!(parse(bad).is_err(), "{bad}");
-        }
+        assert!(parse("--export 10.0.0.0/24 --export 10.0.0.5 img").is_err());
     }
 }

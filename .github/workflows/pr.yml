@@ -118,3 +118,20 @@ jobs:
           --test ownership --test sparse_files --test housekeeping
       # Single node on a bucket + commit race, through the binaries.
       - run: cargo test -p churnfs-nfs --test p70_object_volume_server
+
+  deploy:
+    name: Server image and unit
+    runs-on: ubuntu-24.04   # pinned: the check mounts with the runner's kernel
+    timeout-minutes: 30
+    permissions:
+      contents: read        # cannot publish an image
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load the NFSv4 client
+        run: |
+          sudo modprobe nfsv4 || {
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe nfsv4
+          }
+      - run: deploy/check.sh

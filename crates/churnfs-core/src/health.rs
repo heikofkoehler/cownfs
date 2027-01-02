@@ -1,11 +1,14 @@
 //! When the object store does not answer: which errors mean that, and who
 //! waits for it. An outage must not become an error for an application, and
 //! nobody may lose a lock because of it. `docs/architecture.md` has the rule.
+//!
+//! If the store does answer, and says that it does not have an object, nobody
+//! waits: that is a [`MissingObject`], and an error for whoever needs it.
 
 use std::cell::Cell;
 use std::io;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -32,12 +35,12 @@ pub fn unavailable(kind: io::ErrorKind, msg: impl Into<String>) -> io::Error {
     io::Error::new(kind, Unavailable(msg.into()))
 }
 
-/// Was `e`, or the error that led to it, made by [`unavailable`]?
-pub fn is_outage(e: &io::Error) -> bool {
+/// The first `T` in `e` or the errors that led to it.
+fn find<T: std::error::Error + 'static>(e: &io::Error) -> Option<&T> {
     let mut next = e.get_ref().map(|e| e as &(dyn std::error::Error + 'static));
     while let Some(e) = next {
-        if e.is::<Unavailable>() {
-            return true;
+        if let Some(found) = e.downcast_ref::<T>() {
+            return Some(found);
         }
         next = match e.downcast_ref::<io::Error>() {
             // Its source() leaves out the error it was made from.
@@ -45,7 +48,49 @@ pub fn is_outage(e: &io::Error) -> bool {
             None => e.source(),
         };
     }
-    false
+    None
+}
+
+/// Was `e`, or the error that led to it, made by [`unavailable`]?
+pub fn is_outage(e: &io::Error) -> bool {
+    find::<Unavailable>(e).is_some()
+}
+
+/// The store answers that it does not have an object that a volume needs.
+/// Waiting does not help, so this is no outage. Only the code that talks to a
+/// store makes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingObject {
+    /// The volume that reads.
+    pub volume: Arc<str>,
+    /// `s3://<bucket>/<key>`, or the key if the bucket has no name.
+    pub object: Arc<str>,
+    /// The block that somebody wanted. None for a page of the segment table
+    /// that was read for itself.
+    pub block: Option<u64>,
+}
+
+impl std::fmt::Display for MissingObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "volume {}: {} is missing", self.volume, self.object)?;
+        match self.block {
+            Some(n) => write!(f, ", block {n} needs it"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for MissingObject {}
+
+/// The error for `m`.
+pub fn missing(m: MissingObject) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, m)
+}
+
+/// The object that is missing, if `e` or the error that led to it was made by
+/// [`missing`].
+pub fn missing_object(e: &io::Error) -> Option<&MissingObject> {
+    find(e)
 }
 
 /// First and longest pause between two tries during an outage.
@@ -81,6 +126,48 @@ impl Pauses {
 pub struct StoreHealth {
     waits: Mutex<Waits>,
     stopping: AtomicBool,
+    /// Reads that failed because of a [`MissingObject`].
+    missing_reads: AtomicU64,
+    /// Write a log line about them.
+    log_missing: AtomicBool,
+    missing_log: Mutex<MissingLog>,
+}
+
+/// Which missing objects the log names: each once in [`MissingLog::WINDOW`],
+/// and only so many. A file with many blocks in one of them, or many lost
+/// objects, must not flood it.
+#[derive(Default)]
+struct MissingLog {
+    since: Option<Instant>,
+    named: Vec<Arc<str>>,
+    /// The line that there are more was written.
+    more: bool,
+}
+
+impl MissingLog {
+    const WINDOW: Duration = Duration::from_secs(60);
+    const MOST: usize = 20;
+
+    /// The line to write about `m`, if any. There is no timer: the first call
+    /// after the window begins a new one.
+    fn line(&mut self, m: &MissingObject, now: Instant) -> Option<String> {
+        let over = |since| now.saturating_duration_since(since) >= Self::WINDOW;
+        if self.since.is_none_or(over) {
+            *self = Self {
+                since: Some(now),
+                ..Self::default()
+            };
+        }
+        if self.named.contains(&m.object) {
+            return None;
+        }
+        if self.named.len() < Self::MOST {
+            self.named.push(Arc::clone(&m.object));
+            return Some(m.to_string());
+        }
+        let first = !std::mem::replace(&mut self.more, true);
+        first.then(|| "more objects are missing, see churnfs_missing_object_reads_total".into())
+    }
 }
 
 #[derive(Default)]
@@ -130,6 +217,28 @@ impl StoreHealth {
         }
     }
 
+    /// Write missing objects to the log. A server does; a tool has a report
+    /// of its own.
+    pub fn log_missing(&self) {
+        self.log_missing.store(true, SeqCst);
+    }
+
+    /// Something failed because of `m`: count it, and name it in the log.
+    pub fn lost(&self, m: &MissingObject) {
+        self.missing_reads.fetch_add(1, SeqCst);
+        if self.log_missing.load(SeqCst) {
+            let line = self.missing_log.lock().unwrap().line(m, Instant::now());
+            if let Some(line) = line {
+                eprintln!("{line}");
+            }
+        }
+    }
+
+    /// Number of reads that failed because an object is missing.
+    pub fn missing_reads(&self) -> u64 {
+        self.missing_reads.load(SeqCst)
+    }
+
     /// The server stops: end all waits.
     pub fn stop(&self) {
         self.stopping.store(true, SeqCst);
@@ -142,6 +251,22 @@ impl StoreHealth {
 
 thread_local! {
     static PATIENT: Cell<usize> = const { Cell::new(0) };
+    /// Inside [`reading_ahead`].
+    static AHEAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f`, in which this thread reads more than somebody asked for. If an
+/// object is missing, that is no loss yet, and not reported.
+pub(crate) fn reading_ahead<T>(f: impl FnOnce() -> T) -> T {
+    /// Also after a panic.
+    struct Leave(bool);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            AHEAD.set(self.0);
+        }
+    }
+    let _leave = Leave(AHEAD.replace(true));
+    f()
 }
 
 /// While `f` runs, reads of an object volume by this thread wait until the
@@ -220,6 +345,14 @@ impl PatientDevice {
     }
 }
 
+impl PatientDevice {
+    /// Read from the device below, for a caller that decides itself what a
+    /// missing object means.
+    pub(crate) fn fetch(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.wait_for(|| self.dev.read_blocks(start, buf))
+    }
+}
+
 impl BlockDevice for PatientDevice {
     fn block_count(&self) -> u64 {
         self.dev.block_count()
@@ -227,11 +360,21 @@ impl BlockDevice for PatientDevice {
     fn read_block(&self, n: u64, buf: &mut Block) -> io::Result<()> {
         self.read_blocks(n, buf)
     }
+    /// Reports a missing object, since here somebody needs it. Not if another
+    /// node has the volume, which may have deleted it. What a commit reads of
+    /// the segment table does not come this way: whoever runs the commit
+    /// reports that.
     fn read_blocks(&self, start: u64, buf: &mut [u8]) -> io::Result<()> {
-        match wanted::read(self, start, buf) {
+        let done = match wanted::read(self, start, buf) {
             Some(done) => done,
-            None => self.wait_for(|| self.dev.read_blocks(start, buf)),
+            None => self.fetch(start, buf),
+        };
+        if let Some(m) = done.as_ref().err().and_then(missing_object) {
+            if !AHEAD.get() && !self.given_up() {
+                self.health().lost(m);
+            }
         }
+        done
     }
     fn read_cached(
         &self,
@@ -286,6 +429,61 @@ mod tests {
     use super::*;
     use crate::engine::FsError;
     use crate::store::StoreError;
+
+    fn lost(object: &str) -> MissingObject {
+        MissingObject {
+            volume: "v".into(),
+            object: object.into(),
+            block: Some(7),
+        }
+    }
+
+    #[test]
+    fn a_missing_object_is_found_below_other_errors() {
+        let e = missing(lost("s3://b/k"));
+        let text = "volume v: s3://b/k is missing, block 7 needs it";
+        assert_eq!(
+            (e.kind(), e.to_string()),
+            (io::ErrorKind::InvalidData, text.into())
+        );
+        let e = io::Error::other(io::Error::other(e));
+        assert_eq!(missing_object(&e), Some(&lost("s3://b/k")));
+        assert!(!is_outage(&e));
+        let e = FsError::Store(StoreError::Io(e));
+        assert!(!e.is_outage());
+        assert_eq!(
+            missing_object(&io::Error::other(e)),
+            Some(&lost("s3://b/k"))
+        );
+        assert!(missing_object(&io::ErrorKind::NotFound.into()).is_none());
+        let page = MissingObject {
+            block: None,
+            ..lost("k")
+        };
+        assert_eq!(page.to_string(), "volume v: k is missing");
+    }
+
+    #[test]
+    fn the_log_names_a_missing_object_once_a_minute() {
+        let mut log = MissingLog::default();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let first = log.line(&lost("0"), at(0)).unwrap();
+        assert_eq!(first, lost("0").to_string());
+        assert_eq!(log.line(&lost("0"), at(59)), None);
+        // Many others: a few are named, and then the metric.
+        let lines: Vec<String> = (1..1000)
+            .filter_map(|i| log.line(&lost(&i.to_string()), at(59)))
+            .collect();
+        assert_eq!(lines.len(), MissingLog::MOST);
+        assert!(lines[MissingLog::MOST - 1].starts_with("more objects are missing"));
+        assert_eq!(log.named.len(), MissingLog::MOST);
+        assert_eq!(log.line(&lost("0"), at(60)), Some(first));
+
+        let health = StoreHealth::default();
+        (0..3).for_each(|_| health.lost(&lost("0")));
+        assert_eq!(health.missing_reads(), 3);
+    }
 
     #[test]
     fn an_outage_is_found_below_other_errors() {

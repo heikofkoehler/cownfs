@@ -86,11 +86,14 @@ away. Image files and read replicas have none.
 | `churnfs_op_total`, `churnfs_op_errors`, `churnfs_op_latency_us` | counter | `op` | NFS operations, failed ones, and their time in microseconds, which includes the wait for a commit. Requests refused before their first operation (limits per client, changes held back) are not in them. A WRITE refused by a limit per file, or because too much is uncommitted, counts as failed |
 | `churnfs_connections` | gauge | | open NFS connections |
 | `churnfs_connections_refused_total` | counter | | connections over the limit |
+| `churnfs_request_memory_bytes` | gauge | `kind` | memory given to `requests` and to `replies` of more than 16 KiB, at most 256 MiB each ([how](architecture.md#memory-of-a-connection)). Near that for long: large requests wait for each other |
+| `churnfs_connections_stalled_total` | counter | | connections closed because they held such memory, or replies that wait, while others needed it, and their client neither sent nor read. Rises: a hostile client, or a very slow link |
 | `churnfs_drc_replies_total` | counter | `kind` | repeated requests that got [the reply of the first one](architecture.md#server-churnfs-nfs): `done`, or `running` if it still ran or waited. Clients that lose their connections |
 | `churnfs_drc_bytes` | gauge | | memory of the remembered replies, at most about 64 MiB |
 | `churnfs_drc_evicted_total` | counter | | remembered replies dropped because of a limit in bytes. Busy clients always cause some |
-| `churnfs_throttled_total` | counter | `limit` | requests that a limit refused. `uncommitted`: too many changes of the volume wait for a commit, because the store is slow or does not answer |
+| `churnfs_throttled_total` | counter | `limit` | requests that a limit refused. `uncommitted`: too many changes of the volume wait for a commit, because the store is slow or does not answer, or the commits fail |
 | `churnfs_store_waiting` | gauge | | commits that are repeated because the store does not answer, and requests that wait for it. Above 0: [an outage](architecture.md#when-the-store-does-not-answer), and leases do not end |
+| `churnfs_missing_object_reads_total` | counter | | reads and commits that failed because [an object of a volume is not in the store](architecture.md#when-an-object-is-missing). The log names the object. Not in it, but also in the log: a volume that cannot be opened for that reason, and the housekeeping, which counts in `churnfs_gc_errors_total` |
 | `churnfs_reads_again_total` | counter | | rounds in which a request let go of the lock of its volume to read from the store, and then started again ([why](architecture.md#reads-and-the-lock)). Much higher than the number of requests that miss the cache: they compete with changes |
 | `churnfs_reads_under_lock_total` | counter | | requests that gave up on that after 64 rounds and waited for the store under the lock, which stops the volume. Normally 0 |
 | `churnfs_changes_again_total` | counter | | the same rounds for requests that change something |
@@ -149,3 +152,6 @@ creates a file, and snapshots made by the scheduler are not in it:
 5. `churnfs_connections_refused_total` or `churnfs_throttled_total` rises: a
    limit is too low, or a client does too much. For `limit="uncommitted"` look
    at the store.
+6. `churnfs_missing_object_reads_total` rises at all: an object of a volume is
+   lost. `churnfs-fsck` lists all that are missing, but only the first one if that is a
+   page of the segment table.

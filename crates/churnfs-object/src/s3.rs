@@ -27,7 +27,7 @@ use churnfs_core::health::unavailable;
 use churnfs_core::{Block, BLOCK_SIZE};
 use futures::future::join_all;
 use futures::{stream, StreamExt, TryStreamExt};
-use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
 };
@@ -282,6 +282,8 @@ impl BlockDevice for S3ObjectDevice {
 /// conditional replace is `If-Match: <etag>` (`PutMode::Update`).
 pub struct S3Bucket {
     store: Arc<dyn ObjectStore>,
+    /// For messages. None after [`S3Bucket::from_store`].
+    name: Option<String>,
     rt: Runtime,
     /// See [`Limits::call_timeout`].
     call_timeout: Option<Duration>,
@@ -558,13 +560,17 @@ impl S3Bucket {
     /// Conditional writes are enabled whatever it says, and it uses an HTTP
     /// client that checks the replies to batch deletes.
     pub fn from_builder(builder: AmazonS3Builder) -> io::Result<Self> {
+        let name = builder.get_config_value(&AmazonS3ConfigKey::Bucket);
         let store = builder
             .with_http_connector(CheckDeletes)
             // Create => `If-None-Match: *`, Update => `If-Match: <etag>`.
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .build()
             .map_err(io::Error::other)?;
-        Ok(Self::from_store(Arc::new(store)))
+        Ok(Self {
+            name,
+            ..Self::from_store(Arc::new(store))
+        })
     }
 
     /// [`S3Bucket::from_builder`] with `limits` instead of the client and
@@ -594,6 +600,7 @@ impl S3Bucket {
     pub fn from_store(store: Arc<dyn ObjectStore>) -> Self {
         Self {
             store,
+            name: None,
             rt: Runtime::new().expect("tokio runtime for object store"),
             call_timeout: None,
             read_timeout: Limits::default().read_timeout,
@@ -734,6 +741,10 @@ impl S3Bucket {
 }
 
 impl crate::Bucket for S3Bucket {
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
     fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
         self.create(key, data).map(drop)
     }
@@ -1230,6 +1241,7 @@ mod tests {
         // Where the client knows a status, it has words of its own for it.
         for (method, status, text) in [
             ("PUT", "501 Not Implemented", "501 Not Implemented"),
+            ("PUT", "400 Bad Request", "400 Bad Request"),
             ("PUT", "403 Forbidden", "lacked the necessary privileges"),
             ("PUT", "401 Unauthorized", "lacked valid authentication"),
             ("GET", "403 Forbidden", "403 Forbidden"),
@@ -1250,6 +1262,42 @@ mod tests {
             asked.dedup();
             assert_eq!(asked.len(), 1, "{status}");
         }
+        // The stub sends the headers below with every reply, so without an
+        // ETag only from here.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bucket = connect_impatient(&format!("http://{}", l.local_addr().unwrap()));
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let mut conn = conn.unwrap();
+                let _ = conn.read(&mut [0; 4096]);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 19\r\nConnection: close\r\n\r\n\
+                      <ListBucketResult/>",
+                );
+            }
+        });
+        let patience = Duration::from_secs(3600);
+        let e = crate::check_conditional_writes(&bucket, "r", patience).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("ETag") && !e.contains("so conditional"), "{e}");
+    }
+
+    /// S3 answers a request that came too slowly with 400. That passes.
+    #[test]
+    fn a_slow_request_is_no_refusal_of_the_check() {
+        let (url, seen) = stub(|_, request| match request.line.starts_with("PUT") {
+            true => (
+                "400 Bad Request".into(),
+                "<Error><Code>RequestTimeout</Code></Error>".into(),
+            ),
+            false => ("200 OK".into(), "<ListBucketResult/>".into()),
+        });
+        let bucket = connect_impatient(&url);
+        let patience = Duration::from_millis(250);
+        let e = crate::check_conditional_writes(&bucket, "r", patience).unwrap_err();
+        assert!(e.to_string().contains("so conditional"), "{e}");
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().filter(|r| r.line.starts_with("PUT")).count() > 1);
     }
 
     /// A store that does not take the request may still delete one at a time.
@@ -1457,7 +1505,7 @@ mod tests {
 
     #[test]
     fn default_limits_are_those_of_the_client() {
-        use object_store::{aws::AmazonS3ConfigKey, ClientConfigKey};
+        use object_store::ClientConfigKey;
         let theirs = AmazonS3Builder::new();
         let ours = Limits::default();
         for (key, limit) in [

@@ -3,15 +3,19 @@
 //! to start again leaves nothing behind, and what it does in the end fits what
 //! others did in between. The loop of the server is in `change`.
 
+use std::collections::HashMap;
 use std::fmt::Debug;
+use std::io;
 use std::sync::{Arc, Mutex};
 
 use churnfs_core::engine::{
     ChangeLog, Fs, FsError, Record, SetAttrs, FTYPE_DIR, FTYPE_FILE, ROOT_INO,
 };
+use churnfs_core::health::missing_object;
 use churnfs_core::wanted::Wanted;
 use churnfs_object::{
-    create_volume, open_volume, BucketOp, Fault, FaultBucket, MemObjectStore, ObjectVolume,
+    create_volume, open_volume, BucketOp, Fault, FaultBucket, GcPolicy, MemObjectStore,
+    ObjectVolume,
 };
 
 const BLOCK: u64 = 4096;
@@ -362,6 +366,60 @@ fn no_change_asks_the_store_under_the_lock() {
     for (most, _) in models(0..4, 1 << 20, 500) {
         assert!((4..=40).contains(&most), "{most} fetches");
     }
+}
+
+/// The store does not have the object of one block that a change needs,
+/// whichever it is. The change fails before its first step, nothing else does,
+/// and the next one works.
+#[test]
+fn a_missing_object_stops_a_change_before_its_first_step() {
+    let (mut fs, net, sink) = volume(1 << 20);
+    sink.set_gc_policy(GcPolicy {
+        compact_live_percent: 0,
+        ..sink.gc_policy()
+    });
+    sink.device().set_cache_segments(0);
+    let mut rng = Rng(5);
+    // How often each kind of change went wrong, and how often not.
+    let mut kinds: HashMap<String, (usize, usize)> = HashMap::new();
+    for step in 0..400 {
+        let op = random_op(&mut rng);
+        let name = format!("{op:?}");
+        let (lost, done) = kinds
+            .entry(name.split('(').next().unwrap().into())
+            .or_default();
+        for nth in 1.. {
+            fs.set_node_cache_cap(1);
+            let (gets, free) = (net.calls(BucketOp::SegmentRead), fs.free_block_count());
+            net.fail_nth(BucketOp::SegmentRead, "", nth, Fault::Missing);
+            let (got, _) = change(&mut fs, &net, |fs| apply(fs, &op), |_| ());
+            let hit = net.calls(BucketOp::SegmentRead) - gets >= nth as u64;
+            net.heal();
+            match got.expect("a fetch fails only if the store does not answer") {
+                Err(e @ FsError::Store(_)) => {
+                    let e = io::Error::other(e);
+                    assert!(hit && missing_object(&e).is_some(), "{op:?}: {e}");
+                    assert_eq!(fs.free_block_count(), free, "{op:?}");
+                    *lost += 1;
+                }
+                Err(FsError::HalfApplied(e)) => panic!("{op:?} was half done: {e}"),
+                // No such name and the like.
+                r => {
+                    assert!(!hit, "{op:?} did without block {nth}");
+                    *done += r.is_ok() as usize;
+                    break;
+                }
+            }
+        }
+        if step % 10 == 0 {
+            fs.commit().unwrap();
+        }
+    }
+    eprintln!("{kinds:?}");
+    assert_eq!(kinds.len(), 9);
+    assert!(kinds.values().all(|(lost, done)| *lost > 0 && *done > 0));
+    fs.commit().unwrap();
+    fs.check().unwrap();
 }
 
 /// A write that runs out of space halfway cleans up after itself.

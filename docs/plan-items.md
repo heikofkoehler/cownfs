@@ -313,18 +313,26 @@ Left open:
 
 Replaces the AWS gate and gives the baseline for 5.22. Its final run comes last before the gate of M3, after all items up to wave 14.
 
-- **3.28a**, the tools: the measurement of the disk, the job that unpacks, and the runs at `s3`, which is what every volume does today. Needs nothing.
-- **3.28b**: the runs at `local`, the outage, the audit and the final run. After 3.39b and 4.19.
+- **3.28a**, the tools (*merged*): the measurement of the disk, the job that unpacks, and the runs at `s3`, which is what every volume does today. Needs nothing.
+- **3.28b**: the runs at `local`, the outage, the audit and the final run. After 3.39b, 3.40 and 4.19.
 
 e2e only, docs/benchmark.md. 80,000 small files at 0 and 80 ms per request; two-minute outage; suites three times in a row; write-once audit through bucket versioning if RustFS supports it, else its request log.
 
-From 3.27: at `s3`, and today at the only level there is, unpacking takes three commits per file, one after the other. By the [numbers measured at 100 ms](benchmark.md#files-made-with-durable-replies), one client makes about 2 files/s at 80 ms, so 80,000 files take about 11 hours, and the e2e job ends after 45 minutes. So at `s3` measure all 80,000 files with 64 unpackers at once, about 11 minutes at 80 ms (calculated), and one unpacker with 1,000 files, about 9 minutes. Write the level next to each number, since 5.22 compares with them. Each unpacker needs a part of the files and a user of its own, since a client sends the OPENs of one user one after the other.
+From 3.27: at `s3`, and today at the only level there is, unpacking takes [four commits per file](benchmark.md#volumes-in-a-bucket), one after the other. With 20 files one client made 1.4 files/s at 80 ms, so 80,000 files take about 16 hours, and the e2e job ends after 45 minutes. So at `s3` measure all 80,000 files with 64 unpackers at once, 16 to 18 minutes at 80 ms (calculated from 640 and 1,280 files), and one unpacker with 1,000 files, about 12 minutes. Write the level next to each number, since 5.22 compares with them. Each unpacker needs a part of the files and a user of its own, since a client sends the OPENs of one user one after the other.
 
-At 0 ms the time of RustFS for a PUT decides, which nobody has measured: 5 ms would be 40 minutes for all files with one client. Try 1,000 files first.
+At 0 ms the time of RustFS for a PUT decides: 5 ms would be 53 minutes for all files with one client. On a busy Mac it was 1 to 1.5 ms over 20 files, which would be about 25 minutes. Try 1,000 files first.
 
 Write down the number of live segments and of objects after the unpack too (`churnfs_volume_live_segments`, or the `segments:` line of fsck). Each change of a name now has its own commit and so its own small object; 5.5 merges them.
 
-*Local log*: the unpack runs at `local` with one client and with 64, at 0 and 80 ms, and at `s3` with 64. First measure the disk: median and p99 of `fdatasync` for 4 KiB, 64 KiB and 8 MiB in the VM of Colima, and write it beside every figure. Then the rows for one volume in [section 9](local-log-design.md#9-to-be-measured) of the log design, except the requests of a constant writer, which need V2.7. If one client misses 5 minutes for 40,000 files on a disk that syncs in 1 ms, find out which of the three waits per file is more than one sync.
+*Local log*: the unpack runs at `local` with one client and with 64, at 0 and 80 ms, and at `s3` with 64. First measure the disk: median and p99 of `fdatasync` for 4 KiB, 64 KiB and 8 MiB in the VM of Colima, and write it beside every figure. Then the rows for one volume in [section 9](local-log-design.md#9-to-be-measured) of the log design, except the requests of a constant writer, which need V2.7. If one client misses 5 minutes for 40,000 files on a disk that syncs in 1 ms, find out which of the four waits per file is more than one sync.
+
+As built (3.28a): `e2e/measure.sh`, described in [benchmark.md](benchmark.md#volumes-in-a-bucket). No real figures yet; the full run needs a quiet machine. How 3.28b plugs in:
+
+- *Level*: the constant `LEVEL` in measure.sh becomes an option. At `local` the server gets the options of 3.37 and a log directory on the volume `disk`, the one that was measured, and the table a column for the syncs of the log.
+- *Outage*: a second toxic on the same proxy while `unpack` runs. Use the soft mount that is there. It gives up 60 s after the connection is gone, but waits as long as the server lives: with a store that was silent for 150 s (toxic `timeout`, 4 unpackers, Linux 6.8.0-117, 2027-01-01) no tar reported an error, and the run went on and passed. Give `--stall` more than the outage, since without a commit for 120 s the tool ends the run. Bring the store back before the client unmounts.
+- *Write-once audit*: RustFS 1.0.7 has versioning (tried on 2027-01-01). Two PUTs of one key show as two versions in `GET ?versions`, a PUT refused by `If-None-Match` as none, and a delete leaves the version and adds a marker. So switch it on in `rustfs-init`, and at the end no key of a segment, page, pack or manifest may have two `Version` entries. The request log is not needed.
+- *Objects after the unpack*: the tool counts when the server has stopped, and the GC delay is not over then. 'Under 1,000 objects' needs a second count after the delay.
+- *Final run*: `e2e/measure.sh` as it is, then with the new options. Use `--warm` too, and compare the memory it prints with the limit of [3.40](#340-memory-of-a-server-that-reads-back-what-it-stored-s).
 
 ### 3.29 Test store for very large volumes (M)
 
@@ -370,7 +378,7 @@ nfs/bin/*, mkfs, fsck, bench, core/superblock.rs, core/engine/{mod,commit}.rs. A
 
 Correctness, at every level. Two files could have the same handle: an owner gives out inode number N, another client sees the file, the owner dies before the commit, and the next owner gives N to another file. `gen` is the number itself, so the old handle leads to the new file. A test in nfs/tests/p95_cluster_crashes.rs showed it, also for the number of a snapshot.
 
-object/manifest.rs, core/engine/{mod,dirs}.rs. How it works: [architecture.md](architecture.md#who-owns-a-volume). 5.2, in the same wave, adds the limit for snapshots, because that is in snapshots.rs. Small steps on purpose: programs of 32 bits fail with a file ID above 2^32, and a snapshot number has 32 bits in the handle.
+object/manifest.rs, core/engine/{mod,dirs}.rs. How it works: [architecture.md](architecture.md#who-owns-a-volume). 5.2 adds the limit for snapshots, because that is in snapshots.rs. Small steps on purpose: programs of 32 bits fail with a file ID above 2^32, and a snapshot number has 32 bits in the handle.
 
 What is left: nothing is skipped only if the newest manifest is known to have every number. Three things prove that: it names a successor (built), it is a released one (V2.1), or the session of its owner says `stopped` and not `unclean` (3.36b writes the words, V2.1 and 4.21 use them). Today `stopped` alone is no proof, since a server says it also after a last commit that failed. The mark of the local log is none either: a volume at `s3` has none. The condition is `Numbers` in the `TakeOver` that `Manifest::take` gets; until V2.1 everybody passes `Skip`.
 
@@ -399,7 +407,7 @@ Tests: E of the log design; 2,500 writers need no more syncs per second than 25;
 
 *Merged.*
 
-core/engine/{commit,files,dirs}.rs, new core/engine/record.rs. In engine/mod.rs only `now()` and the fields of `Fs`, because 5.3 changes that file in the same wave. After 3.33. [Section 2](local-log-design.md#2-what-is-logged) of the log design. `Fs::change` makes a record under the lock that it holds anyway, and gives it to a hook; without a hook it costs nothing. What happened decides, not the result alone. If the operation succeeded, it makes a record. If it returned an error, but `change_count` or the change counter moved and the `Fs` has not failed, it makes a barrier. Two cases of today: a write that runs out of space keeps the blocks it has overwritten (`end_partial_write`), and a SETATTR of size and owner can truncate and then fail on the quota (`do_setattr`). One change reads the clock once; `do_setattr` and `do_truncate` read it twice today. `Fs::replay(record)` runs the same functions with the time, the change value and the inode number from the record, without checks of quota and space, and returns an error if the next change value differs, or if the first one is not the last one of the record before. `stage_volume` returns `seq` of the state it took. A change without a record is a barrier, and that is the default for a new kind: the match over the kinds must not have a case that catches all and logs nothing.
+core/engine/{commit,files,dirs}.rs, new core/engine/record.rs. In engine/mod.rs only `now()` and the fields of `Fs`, because 5.3 changed that file at the same time. After 3.33. [Section 2](local-log-design.md#2-what-is-logged) of the log design. `Fs::change` makes a record under the lock that it holds anyway, and gives it to a hook; without a hook it costs nothing. What happened decides, not the result alone. If the operation succeeded, it makes a record. If it returned an error, but `change_count` or the change counter moved and the `Fs` has not failed, it makes a barrier. Two cases of today: a write that runs out of space keeps the blocks it has overwritten (`end_partial_write`), and a SETATTR of size and owner can truncate and then fail on the quota (`do_setattr`). One change reads the clock once; `do_setattr` and `do_truncate` read it twice today. `Fs::replay(record)` runs the same functions with the time, the change value and the inode number from the record, without checks of quota and space, and returns an error if the next change value differs, or if the first one is not the last one of the record before. `stage_volume` returns `seq` of the state it took. A change without a record is a barrier, and that is the default for a new kind: the match over the kinds must not have a case that catches all and logs nothing.
 
 Settings that change the result of a replay must be in the manifest or in the record: later 5.7 (collision numbers follow from the state and the order, so they are safe) and 5.10.
 
@@ -497,6 +505,14 @@ core, object and nfs tests, nightly.yml, e2e. Merges before 3.28b and 4.19, whic
 
 Tests A, B and C of the [log design](local-log-design.md#10-tests-that-would-find-a-wrong-design) over the whole server in one process, with a simulated disk, store and clock. Seeds can be repeated. A short run in the PR checks, a long one each night. Each rule is switched off once, and the test must find it: the mark, the epoch, the barrier, the new ID after damage, the check of the lease, the skip of the numbers, the 10 s. In e2e: `kill -9` and start on the same disk under load, 20 times, nothing lost and no takeover; the same with the disk removed; a pause of 20 s.
 
+### 3.40 Memory of a server that reads back what it stored (S)
+
+A server with 1.5 GiB was killed for memory, although its segment cache is limited to 512 MiB. Found by 3.28a.
+
+64 users read back 80,000 files of 4 KiB right after they wrote them. In all three tries, one of them on a491065, memory outside the page cache went from 0.9 to 1.5 GB in about 20 s, while the cache stayed at 512 MiB. With `MALLOC_MMAP_THRESHOLD_=65536` in the environment the same run stayed below 650 MB and ended at about 300 MB (two tries). So glibc probably keeps the freed buffers of segments, which have 0.3 MB on average here, between those that are still in use. Since 4.20 the server sets that threshold to 4 MiB itself (`limit_heaps`) and has fewer heaps. It was not killed in the one run since. But it took 704 MB before the files were read and 1,541 MB while they were, without the page cache, of the 1,611 MB it may have: not repaired.
+
+object/segcache.rs, nfs/server/conn.rs (`limit_heaps`). First find out what the memory is, then choose between a lower threshold, buffers of a few fixed sizes, and a cache that maps its own memory. Large requests must not get slower: 4.20 has the measurement. `e2e/measure.sh --unpack 64:80000:0 --warm` runs this load and prints how much memory outside the page cache the server took before and while it read. It fails only if the server is killed. Test: memory outside the page cache stays below the limits that are set plus 30%, also after the cache was replaced ten times by segments of other sizes.
+
 ## M4. Client state is right, and a volume is open only while it is used
 
 ### 4.1 Correct errors for unknown operations (S)
@@ -559,7 +575,7 @@ nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and exis
 
 From 4.2: LOCK with a state ID that names no open gets the error of `StateManager::missing_state`; the client ID 1 fallback is gone. For an existing lock owner the lock is still not looked up.
 
-From 4.5: LOCK with a new lock owner is a step of its open owner (`op_lock` in server/ops_open.rs), and a repetition gets the first answer. A LOCK whose lock owner names another client than its open gets BAD_STATEID.
+From 4.5: LOCK with a new lock owner is a step of its open owner (`op_lock` in server/ops_open.rs), and a repetition gets the first answer. A LOCK whose lock owner names another client than its open gets BAD_STATEID. That first answer is known only in the process that gave it: the record of a LOCK (`LockRecord`) has neither the number of the open owner nor the ID of the request, so after a replay or a move a repeated LOCK runs again and gets the next state ID.
 
 From 4.6: LOCKU has the number of the lock owner, which has rules of its own still (`StateManager::unlock`): a repetition is known by the number and the state ID alone, not by its range, an error does not count, and nothing is known of an owner whose last lock is gone. Give it those of state/steps.rs. Each lock has the state ID of its open (`LockRecord::open`), also after a replay or a move, for the check of the open mode, for CLOSE, which leaves the locks alone today, and for 6.4; after a reclaim it is zero if the client named an open that is not known. Nothing limits the ranges of an owner: each is 24 bytes, and a LOCK or LOCKU in front of many moves them.
 
@@ -671,9 +687,13 @@ Done when: 2,500 volumes that write and read at the same time stay within the bu
 
 The budget is 8 GiB by default. Tests set it lower: 4 GiB on RustFS in Colima, 2 GiB on the GitHub runner.
 
+From 4.20: the memory of large requests and of large replies has two budgets of a fixed size, 256 MiB each and 32 MiB for one address (server/budget.rs). Take their sizes from the budget of the process, but keep them apart: with one for both, a request can wait for its own reply.
+
 *Local log*: the limit for unsaved bytes also bounds the log, so keep it below `--log-size` with room for frames. The buffers of records count towards the same budget, and a block that is in the cache and in a buffer counts twice. A volume that reaches its share waits for its upload, not for the log. Uploads go first to the volumes with the oldest unsaved change, since that is what a failover loses.
 
 From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, and about 500 once 5.6 is there. [Measured](garbage-collection.md#compaction), two passes manage 600 with 20 ms per request, but only 270 to 430 with 50 ms. So two are too few after 5.6 on a slow store. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
+
+From 3.28a: a server whose cache turns over keeps far more memory than the budget says. 3.40 repairs it; count what it leaves.
 
 ### 4.16 Placement by request, home nodes, limits, drain (L)
 
@@ -725,15 +745,28 @@ Also per volume:
 - It looks for orphans two or three times. Each time it lists the pages and, since 5.4, the packs of every old epoch. With the commit that makes 16 to 28 requests for each volume, 4 to 7 million in half an hour (calculated). One search must list both. Look once per epoch, at a random time 30 to 90 minutes after its end, not before `settle_delay`. This goes by the entries in `old_epochs`, not by the last session: an entry stays until its search is done, whoever owns the volume meanwhile. A takeover adds no entry if the owner ended cleanly and left nothing uploaded and uncommitted; today it always adds one, and after 64 the oldest is dropped without a search. A broken session, or one whose object is gone, always adds one. A stop therefore counts copies of a compaction and failed uploads as unsaved data. A volume that closes before its search writes a due marker (V2.6).
 - From 5.2: a volume that deletes a snapshot commits again 0.1 s after the last commit, or after as long as that one took, until it is done. Nothing limits how many volumes of a node do so at once. Give these commits a share of the threads, behind those that a client waits for.
 
+From 4.20: `RESERVED_MAPS` in server/conn.rs keeps memory maps for about 1,000 threads besides those of the connections. Until this item, more than about 500 open volumes, with two threads each, can take more than the usual `vm.max_map_count` of Linux allows, and the process aborts. Check the number against the threads that stay.
+
 Brings the density test (nfs/tests/density.rs): 10,000 open volumes in the PR checks, 250,000 nightly; threads, requests in 10 minutes at rest (simulated time if possible) and bytes per volume, compared with 100. A server holds one volume until 4.13, so the test fills the table through a hidden function (`insert_another` is for unit tests only today). Later items extend it.
 
 *Local log*: the log has one thread per node, which does not count against this item. At `local` a waiting client is answered by the log and starts no commit, so most commits follow the interval. New reasons to enter the queue: the first change after the mark was cleared (at once), the oldest unsaved change is 1 s old, the mark is to be cleared after a minute, the word `open` of a loss is to be cleared (4.10), the log cannot answer. Keep the volumes in the order of these times instead of a timer for each. Uploads that hang must not hold up the log.
 
 ### 4.20 10,000 connections (S)
 
-All volumes that a host uses on a node share one connection, and a host uses few nodes (decision 18): 10,000 hosts with three home nodes each are 300 connections per node in a cluster of 100, and about 100 more from hosts that only mounted through it, if they mount by a name that leads to all nodes. In a cluster of four they are 7,500 to 10,000. The limit is 4,096 today, and the plan had 2,000.
+*Merged.* How it works: [Memory of a connection](architecture.md#memory-of-a-connection). 65 KB of the process for each of 10,000 connections on Linux after 1 MiB in each direction, and 20,000 are served by default.
 
-nfs/server/conn.rs, nfs/rpc.rs. Each connection keeps its thread: 85 KB each, of which 64 KB are a buffer on the stack. After a request of 1 MiB it keeps 2 MB until it closes, which is 12 to 21 GB for 10,000: give large buffers back after use, or share them. Raise the default limit to 20,000, since a node that takes over an address (6.5) gets the clients of two nodes. If each volume has a host of its own, connections are the limit, at about 10,000 volumes per node; 7.10 publishes that. Test: 10,000 connections that each sent 1 MiB once, in under 100 KB each, also on Linux; a RENEW on each within the lease. An event loop stays in the backlog.
+All volumes that a host uses on a node share one connection, and a host uses few nodes (decision 18): 10,000 hosts with three home nodes each are 300 connections per node in a cluster of 100, and about 100 more from hosts that only mounted through it, if they mount by a name that leads to all nodes. In a cluster of four they are 7,500 to 10,000. The limit was 4,096, and the plan had 2,000.
+
+nfs/server/{conn,budget,outbox}.rs, nfs/rpc.rs. Each connection keeps its thread: it took 85 KB each, of which 64 KB were a buffer on the stack, and after a request of 1 MiB it kept 2 MB until it closed, which was 12 to 21 GB for 10,000. The default limit is 20,000, since a node that takes over an address (6.5) gets the clients of two nodes. If each volume has a host of its own, connections are the limit, at about 10,000 volumes per node; 7.10 publishes that. Test: 10,000 connections that each sent 1 MiB once, in under 100 KB each, also on Linux; a RENEW on each within the lease. An event loop stays in the backlog.
+
+Left:
+
+- One address can still take all places, and fill memory with client records, opens, lock owners (of up to 1,024 bytes each) and NFSv4.1 sessions, whose cached replies are not counted: K8.
+- Clients behind one address (NAT) share its 32 MiB and its turn. A hostile one among them delays the large requests of the others by about 5 s for each four of its connections.
+- A hostile client with many addresses (an IPv6 network) can hold all of this memory by moving just over 50 KB/s on each of 32 connections. Each then holds 8 MiB for up to 160 s, and others wait for their turn as long: K8.
+- During an outage a WRITE that must read a block first keeps its request memory until the store answers. 256 MiB of them stop the other large WRITEs of the node.
+- With the usual `vm.max_map_count` of 65,530 a Linux node serves 15,358 connections.
+- macOS: with thousands of idle connections small requests get much slower (80,000 GETATTRs took 19 s instead of 1 s beside 8,000), probably because every thread polls the same descriptor for the stop. Linux does not have it.
 
 ### 4.21 Stop, metrics and log without a loop over the volumes (S)
 
@@ -768,6 +801,14 @@ Also an admin command that prints the home nodes of a host: a host that mounts t
 Tests: 1,000 volumes change hosts and the hosts still use only their home nodes; a container that starts on another host 5 and 15 seconds after it stopped; two hosts use one volume in turn and it does not move back and forth; a volume in its grace period is not given up; an OPEN at the same moment is not lost; the owner dies, or its answer is lost, in between. With a kernel client: the old host still has the volume mounted, and uses it again. If it gets an error instead of following the referral, 4.22 stays off by default until that is solved.
 
 *Local log*: "nothing is unsaved" means in the bucket and without the mark. A change that only the log has counts as unsaved. So the owner first commits, which takes two requests, and then gives the volume up. A container that stops and starts elsewhere within a second finds everything it had confirmed.
+
+### 4.23 No I/O error when all nodes start again (S)
+
+`deploy/check.sh` stops both nodes of the example and starts them again under a mounted client. On 2027-01-02 the next `open` of a file failed once with "Input/output error" ([run](https://github.com/heikofkoehler/churnfs/actions/runs/53248803177) on 778f371), on a hard mount, which should wait. The check ended there, so nobody read the file again: whether it was whole is not known. Two other runs of the check, on the commits merged just before, passed.
+
+The log shows more than the client needs to see: n1 took the volume back, n2 tried to take it at the same moment, and within four seconds n1 handed it to n2 in a planned move and ended, as a node does today. So two things are to be found out: why the client gave up, and why a volume moves when its owner is back. Repair both, or say which later item (4.13, 4.16) removes one of them, and then keep the client from seeing it until then.
+
+nfs/{cluster,ns_exec}.rs, object/namespace.rs, server/. Test: a test in one process for each cause, and the step of the check repeated 20 times by hand.
 
 ### V2.1 "Released" manifest on a clean close **F** (S)
 
@@ -986,6 +1027,8 @@ From 3.18: a commit frees at least as many pieces as the one before queued, so a
 
 From 3.22: with batches of limited size a delete never needs more blocks than one request may fetch. Then `MAX_BLOCKS` in wanted.rs, `Wanted::is_full` and the lock for large changes in slot.rs (`large_change`) go away.
 
+From V4.2: a change that finds out only after its first step that a tree node is missing still ends the process with exit status 4, as it does for a damaged one. That can happen to a delete with more blocks than one request may fetch, after 128 rounds, and for a block that was not foreseen. With batches the first case goes away.
+
 *Local log*: the record is the unlink. The batches are internal work without a record and run again after a replay from the orphan list.
 
 ### 5.12 Streaming check (M)
@@ -1024,11 +1067,20 @@ fuzz/, nightly.yml. Manifest, table pages, packs, cluster logs, members and sess
 
 ### 5.16 Server image and systemd unit (M)
 
+*Merged.*
+
 The trial needs a supervised, repeatable install.
 
 deploy/, pr.yml. Storage-ops 13. Publishing an image to a registry waits for the owner.
 
-*Local log*: the options come with 3.37, which also changes `deploy/`. This item only prepares for them: `StateDirectory=` in the unit, one named volume for each server in the example, and **no** `VOLUME` line in the image, unlike e2e/Dockerfile for `/data`: an anonymous volume passes the check of the directory and is gone with the container. The unit and the example give a stop at least 45 s (`TimeoutStopSec=`, `stop_grace_period`), because a clean stop may take 30 s and Docker kills after 10 s by default.
+As built: how to run it, and what signals and exit codes mean, is in [deploy/README.md](../deploy/README.md). `deploy/check.sh` is the test, on GitHub and locally. `nfs/tests/deploy_files.rs` ties the stop time of both files (90 s) to the limits in the code: 30 s for requests, 30 s for the last commit, 16 s for the last beat. tini is process 1 of the image, because the server has no handler for a signal before it serves. The image has every program but `churnfs-ds`, by a pattern. No program has `--version`; the image has a label with the revision, if the build is given one. Notes for what comes next:
+
+- 3.37: the directories are there and empty: `StateDirectory=churnfs/%i` in the unit, which is the default path of `--log-dir`, and one named volume for each server in the example. `--log-dir none` belongs behind `churnfs-server` in the `ENTRYPOINT`. But the server takes the **first** value of an option that is given twice (`position` in churnfs-server.rs), so a directory given later would be ignored: let the last one win, and test it. deploy_files.rs adds up the three limits of today: add every new step of a stop to that sum (the commit that clears the mark, the last sync of the log).
+- 3.36: the unit lets the server read `boot_id`. Do not add `ProcSubset=pid`, which hides it.
+- 3.38: `churnfs-log` gets into the image by itself.
+- 4.14, 4.21: status 4 ends a node with all its volumes, and the unit keeps it down. Docker restarts it, since it cannot tell codes apart. Change the unit and the table in deploy/README.md together with the code. The new order of a stop in 4.21 belongs in the sum of deploy_files.rs as well.
+- 5.19: deploy/README.md says under "Upgrade" that no two versions may run side by side.
+- K1 and K2: the private key of a node goes into `/etc/churnfs`, beside the env file. Only root can read that one; the key has to be readable for the server's user.
 
 ### 5.17 Crash tests with several volumes in the cluster, in process (S)
 
@@ -1131,6 +1183,8 @@ Tests: a kernel client makes, reads and removes one; `mkdir -p`; a name that was
 
 ### V4.2 A missing segment is an error that names the object (S)
 
+*Merged.* What happens then: [architecture.md](architecture.md#when-an-object-is-missing).
+
 The segment device returns zeros for a missing object today. The checksum then fails and hides the cause. Branches make this case possible in normal operation.
 
 object/segment.rs. A hole still reads as zeros.
@@ -1152,6 +1206,15 @@ object/{segment,volume}.rs. After V4.3 and 5.5. The branch looks up inherited se
 Since 5.5: `TableRoot::locate` on that table gives the object, the offset and the length of a segment (`Location`), also after several moves. No other index is needed, since segment numbers never change. The parent compacts by its own table, so its live map must count what its branches use (V4.3). A branch must not compact inherited segments: its searches start at its first own number.
 
 A process keeps one copy of a parent's manifest and table pages for all its branches, not one per branch. Test: the first read in 100 branches of one snapshot on one node makes the requests to the parent's prefix only once.
+
+From V4.2, for V4.3 to V4.6:
+
+- There is one error for a missing object and one test for it, `missing_object` in core/health.rs. It names the volume that reads (here the fork), the object with its full key, which shows the parent, and the block.
+- `SegmentDevice::with_view` is the only place where "not found" leads to a second look. This item extends it: after a miss of an object of the parent, read the parent's newest manifest, look again if it is newer, and only then return the error.
+- [Why a second miss means loss](architecture.md#reads-and-the-lock) holds for a fork only with that step, because the parent's compaction does not give the fork a new table. So V4.3 must not serve forks without this item, or must keep the parent's objects until it is there.
+- Nothing is logged or counted before the second look and the second run of the request (`PatientDevice::read_blocks`; for a page that a commit misses, `sync_cycle`).
+- A hole still reads as zeros. In a fork, a segment without an entry in its own table must mean "ask the table of the parent". Only without an entry in any table is it a hole.
+- V4.8 can print `SegmentAudit::missing_objects`.
 
 ### V4.5 Branches: fork entry and first use **F** (L)
 
@@ -1264,6 +1327,8 @@ A mounted client otherwise keeps calling a dead address. An address per volume, 
 nfs/cluster.rs, object/namespace.rs, example hook. Each node has an address of its own. After its session is broken, a surviving node takes the address over and opens the volumes its new clients ask for, or refers them to others. The server listens on all addresses. Giving up an address starts when the node stops serving, uses no store call, and must finish within the margin or the process exits. After a pause, check the session and release before answering.
 
 Density (decisions 17 and 18): the survivor may already be near its limits for volumes and connections. It opens what its new clients ask for by filehandle, and refers them only at a junction, or when it is full or draining. Test with two nodes that are both 80% full. Whether a client follows a referral for a volume it has mounted is known from 4.11. If not, a dead node's hosts all stay with one survivor; then give each node several addresses, which different survivors take over.
+
+From 4.20: test that thousands of clients connect to the survivor at once. The queue of the listener is short; macOS reset connections beyond about 128 at a time.
 
 *Local log*: the survivor serves the volumes without the lost node's log, so this is the case in which `local` loses. If the dead node starts again within 15 s it keeps its session, its volumes and its address; the survivor must not take the address before the session is broken. Test both.
 
@@ -1505,7 +1570,7 @@ Without it a host cannot prove who it is, and everything travels in clear text.
 
 nfs/rpc.rs, new nfs/server/tls.rs, nfs/server/{conn,outbox}.rs, binary, docs/security-decisions.md. After 4.20 and 6.5. Is [section 8](access-design.md#8-tls-in-the-server) of the access design. `--tls-cert` and `--tls-key` switch it on, and both files are read again on a signal. `--require-tls` refuses clear text except from loopback. Today a call with the flavor AUTH_TLS is dropped without an answer (`RpcError::BadAuth`). Without a certificate the server must answer that it does not know this flavor, so that the client gives up at once.
 
-Write the check of the client's certificate by hand, since rustls wants a CA: it checks the signature of the handshake with the key in the certificate, and nothing else. `peer_gone` looks at the raw socket, where a closing client now leaves a message before the end; that must count as gone. Until K4 a machine must mount everything the same way, with TLS or without, or Linux puts both on one connection; the document says so.
+Write the check of the client's certificate by hand, since rustls wants a CA: it checks the signature of the handshake with the key in the certificate, and nothing else. `peer_gone` looks at the raw socket, where a closing client now leaves a message before the end; that must count as gone. From 4.20: `read_some` in server/conn.rs is the only place that reads requests, and `budget::ready` looks at the raw socket, to see whether the server or the client is late. Both must count data that TLS has already taken from the socket, or a client that has sent everything is closed. The buffers of TLS count towards the 100 KB. Until K4 a machine must mount everything the same way, with TLS or without, or Linux puts both on one connection; the document says so.
 
 Merges before 6.7 is run and the gate of M6 is measured, and both rest on it: without a certificate nothing may change, in code path and in speed. The gate of M6 is measured without TLS and promises nothing for it.
 
@@ -1591,6 +1656,7 @@ nfs/server/{admin,conn}.rs, object/branch.rs, nfs/state.rs and nfs/state/*, the 
 - A fork for which V4.11 names a host or a group gets a list with only that one, `rw`. The home node writes it into manifest 1, or in the next commit if the fork exists already, and reports the fork as ready only after that.
 - Detaching (V4.9) copies the list and is announced, as [section 4](access-design.md#4-rights) of the access design says. Forks that have a list, or inherit one, can be detached from here on.
 - The limits for strangers in [section 6](access-design.md#6-the-check).
+- From 4.20: a limit for what one address has in client records, opens, lock owners, and sessions with their cached replies.
 - The survivor of 6.5 brings up the tunnel of the dead node ([section 7](access-design.md#7-wireguard-the-fallback)).
 
 Tests: two nodes open a new fork at the same moment, and nobody but the named host ever writes; a detach while the list changes, and one without any list, after which the old parent gets one while the fork is open on another node; strangers that use up their share of connections, of client records and of reads, while a known host mounts and works; a client behind WireGuard keeps its mount when its node is killed and another one takes over address and tunnel.

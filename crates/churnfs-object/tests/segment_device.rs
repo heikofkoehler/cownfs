@@ -7,6 +7,7 @@ mod common;
 use std::sync::Arc;
 
 use churnfs_core::block::BlockDevice;
+use churnfs_core::health::{is_outage, missing_object};
 use churnfs_core::{Block, BLOCK_SIZE};
 use churnfs_object::manifest::{Manifest, DEFAULT_SEGMENT_BLOCKS};
 use churnfs_object::segment::TRAILER_LEN;
@@ -136,4 +137,48 @@ fn concurrent_writes_and_syncs() {
             assert_eq!(read(&dev, n), pattern(n, 3), "block {n}");
         }
     });
+}
+
+/// An object that the store does not have is an error that names it, and
+/// nobody waits for it. A hole is zeros. Without the bucket nothing is known.
+#[test]
+fn a_missing_object_is_told_from_a_hole_and_an_outage() {
+    on_each_store("seg-missing", |bucket, root| {
+        let keys = VolumeKeys::new(root, "vol-m").unwrap();
+        let m = Manifest::genesis("vol-m", "n1", [1; 16], LIMIT);
+        let dev = SegmentDevice::for_manifest(bucket(), keys.clone(), &m, LIMIT).unwrap();
+        dev.set_cache_segments(0);
+        // The first one is too long for a pack.
+        for n in [3, 103, 1024] {
+            dev.write_block(n, &pattern(n, 1)).unwrap();
+        }
+        dev.seal_below(3 * 512).unwrap();
+        dev.sync().unwrap();
+        let key = keys.segment(1, 0);
+        let raw = bucket().get(&key).unwrap().unwrap();
+        bucket().delete(&key).unwrap();
+        let e = dev.read_block(3, &mut [0; BLOCK_SIZE]).unwrap_err();
+        assert!(!is_outage(&e), "{e}");
+        let lost = missing_object(&e).unwrap();
+        let object = match bucket().name() {
+            Some(name) => format!("s3://{name}/{key}"),
+            None => key.clone(),
+        };
+        assert_eq!((&*lost.volume, &*lost.object), ("vol-m", &*object));
+        assert_eq!(lost.block, Some(3));
+        assert_eq!(read(&dev, 600), [0; BLOCK_SIZE]);
+        assert_eq!(read(&dev, 1024), pattern(1024, 1));
+        bucket().put_create(&key, raw).unwrap();
+        assert_eq!(read(&dev, 3), pattern(3, 1));
+    });
+
+    #[cfg(feature = "s3")]
+    if common::s3_bucket("seg-missing").is_some() {
+        let endpoint = std::env::var("CHURNFS_MINIO_ENDPOINT")
+            .unwrap_or_else(|_| "http://127.0.0.1:9000".into());
+        let (user, region) = ("minioadmin", "us-east-1");
+        let none = churnfs_object::S3Bucket::connect(&endpoint, "no-such-one", region, user, user);
+        let e = churnfs_object::Bucket::get(&none.unwrap(), "key").unwrap_err();
+        assert!(is_outage(&e) && missing_object(&e).is_none(), "{e}");
+    }
 }

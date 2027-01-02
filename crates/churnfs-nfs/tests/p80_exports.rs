@@ -402,7 +402,7 @@ impl Drop for Server {
 fn a_bad_rule_stops_the_start() {
     let img = "/nonexistent/cow.img";
     for (args, why) in [
-        (vec![img, "--export"], "needs a rule"),
+        (vec![img, "--export"], "needs a value"),
         (vec!["--export", "10.0.0.5", img], "no prefix length"),
         (vec!["--export", "10.0.0.5/24", img], "bits set"),
         (

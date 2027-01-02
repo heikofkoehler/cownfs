@@ -83,8 +83,11 @@ unless a flag sets them, and all work with `--cluster`:
 | WRITEs at a time per file | off | `NFS4ERR_DELAY` for the WRITE. One that only waits for its commit does not count |
 | [Replies that wait](#replies-that-wait), per connection | 64, or 4 MiB | The next request begins once one of them is sent |
 | Replies that wait, in all | 65,536, and 64 MiB | The request keeps its connection while it waits |
-| Connections | 4096, or fewer if the process may not open that many files | The connection is closed at once |
+| Connections | 20,000, or fewer if the process may not have that many [files or memory maps](../README.md) | The connection is closed at once |
+| [Memory](#memory-of-a-connection) of requests of more than 16 KiB, and again of such replies | 256 MiB, of which an address gets 32 MiB | It waits for its turn. Who holds memory that somebody waits for, and neither sends nor reads 256 KiB in 5 s, loses the connection |
+| Data of READ, READDIR and READLINK in the reply to one COMPOUND | 2 MiB | The operation returns less, and `NFS4ERR_RESOURCE` once nothing is left |
 | Size of one RPC record | 8 MiB | The connection is closed |
+| Size of a credential or verifier | 400 bytes (RFC 5531) | It is dropped without a reply |
 
 All connections and mounts of a host share the limits of its address. A lone
 RENEW is never delayed by them, so that a client over its limit keeps its lease.
@@ -174,6 +177,73 @@ These still wait on the thread of their connection, which takes no other request
 meanwhile: a read or a change that needs the store or the lock of its volume, a
 compound that changes something after a synced WRITE, and requests in an NFSv4.1
 session.
+
+#### Memory of a connection
+
+A connection has a thread, and holds no buffer while it waits for its client. With
+10,000 connections on Linux that had each written and read 1 MiB, each took about 65 KB
+of the process:
+
+| Part | KB |
+|---|---|
+| Stack of the thread. 2 MiB are reserved, which takes no memory | 32 |
+| Session and sending side | 2 |
+| What the allocator keeps, for the thread and for all of them | about 12 |
+| Stack of the thread in the kernel, and the page tables | 16 and 4 |
+
+A READ that has to fetch from the bucket goes deeper: then the stack is 44 KB on average,
+and up to 68. The kernel takes about 18 KB more for the thread and the socket. The
+nightly tests require less than 100 KB of the process. macOS needs 32 KB, without what
+its kernel takes. The [cache of replies](#server-churnfs-nfs) has a limit for the process
+and adds nothing per connection. The buffers of the sockets are empty at rest. In use,
+Linux lets one grow to 6 MB for receiving and 4 MB for sending (`tcp_rmem`, `tcp_wmem`),
+and only `tcp_mem` bounds them, for the whole machine.
+
+On Linux a connection also takes four memory maps: the stack, a small one for signals,
+and a guard page for each. A process may have `vm.max_map_count` of them, and a thread
+that starts when there are none left aborts it. So churnfs-server reads that limit at its
+start, and serves no more connections than fit.
+
+Large requests and replies take memory from two budgets for the whole process
+([budget.rs](../crates/churnfs-nfs/src/server/budget.rs)):
+
+- **A request** asks once 16 KiB of it are here and more can be read, and then for its
+  whole length. So the head of a large request costs nothing but its bytes. The memory
+  goes back when its operations have run, before the reply waits for anything.
+- **A reply** asks before the request runs, for as much as its READs and READDIRs can
+  return, and gives back what it does not need. When nothing is left the request waits,
+  and nothing of it has run. A repeated request of an NFSv4.1 session asks for as much as
+  the first one did, so the first reply fits. One that asks for less than that reply
+  holds is another request, and gets `NFS4ERR_SEQ_FALSE_RETRY`. A long tag counts too,
+  since it goes back to the client. No other reply is large: the owner of a lock, which
+  a refused LOCK returns, has at most 1,024 bytes.
+- **Turns.** Addresses that wait get memory in turns, one request each. Who does not fit
+  into what is left is next, and nobody smaller passes it. An address whose own share is
+  used up waits for its own requests only and stops nobody else. Small requests, such as
+  a RENEW, need none of this. They only wait behind a large one on their own connection.
+- **Clients that do nothing.** Somebody who waits looks once a second for connections
+  that hold memory and whose client has moved less than 256 KiB in 5 s, although the
+  server has nothing to read from it, or could send it nothing. A complete request can
+  also wait for its client, if earlier replies take all the room of the connection: then
+  the client has to read. Those are closed, and the client sends its request again. If
+  nobody waits, a slow client may take its time. Under such pressure a link with less
+  than about 50 KB/s can lose its connection.
+- **Replies that wait** have [limits of their own](#replies-that-wait). When half of what
+  all connections may have is in use, those of clients that do not read are closed in the
+  same way.
+- **No circle.** Who needs both kinds asks for the request first, and nobody holds a lock
+  of a volume while asking. So whoever holds memory waits for its client, for the store,
+  or for memory of a reply.
+
+So the process needs at most: for each connection its 65 to 100 KB, up to 32 KB of a
+request that is small or has just begun, and a small reply; 256 MiB each for large
+requests and replies; 64 MiB each for replies that wait and for the cache; and the heaps
+of the allocator. Reading a request and encoding a reply make a few more copies for a
+moment, while the thread runs, which are not counted.
+
+glibc would keep hundreds of MB of freed memory on a machine with 18 CPUs, and more with
+more of them. `limit_heaps` sets its numbers at the start of churnfs-server, so that it is
+about 10 MB for each CPU, and at most about 320 MB.
 
 #### What a reply stands for
 
@@ -270,7 +340,9 @@ What waits for a commit is limited to 256 MiB for each volume: written data, and
 one block of 4 KiB for each changed tree node (which takes up to twice as much
 memory). Above that, a request that changes the volume gets `NFS4ERR_DELAY`
 until a commit is through, so a slow or hanging store stops the writers instead
-of filling the memory.
+of filling the memory. If the last commit failed although the store answers, it gets
+`NFS4ERR_IO`: a client repeats its request after `NFS4ERR_DELAY` without end. The
+server goes on trying to commit, and takes changes again after the first success.
 
 All object volumes of a process share one cache of segments and of pages of the
 segment tables, limited by bytes (`--segment-cache-mib`). What was used longest ago goes first. An entry is keyed
@@ -315,14 +387,28 @@ is safe because the content behind a number a root reaches does not change any m
 - Block numbers of a volume are never used again. A block that was freed
   meanwhile is not reached any more, and a changed file has another number.
 - Compaction moves a block but keeps its number and content. A fetch that finds the
-  old object gone looks at the newer segment table. If nothing refers to the block
-  any more and its segment is deleted, the fetch returns zeros, but no run asks for
-  that number again. Checksums are verified as for every read.
+  old object gone looks at the newer segment table. Checksums are verified as for
+  every read.
 - If a snapshot is deleted meanwhile, the next run does not find it.
 - A replica that changes to a newer generation has another device. What was fetched
   from the old one is then dropped.
 - If another node takes the volume over, the check before the reply decides, as for
   every read (below, *Ownership*).
+
+**When an object is not there.** That a fetch does not find an object says nothing
+yet: the block may have been freed meanwhile, and its object deleted. So the request
+runs again. If it does not ask for the block any more, it goes on. If it does, the
+object is lost, and the request gets [an error](#when-an-object-is-missing):
+
+- A number is never used twice, so a block that the last run reaches was in use
+  during the whole fetch.
+- The compaction deletes the old object of such a block only after the commit that
+  names the new one, and the device knows the new table before that. A fetch that
+  misses the old object therefore finds a newer table, and looks again.
+- So the newest table names an object that the store does not have.
+
+A hole is something else: a segment without an entry in the table was never written,
+and reads as zeros.
 
 **Why it ends.** What was fetched belongs to the request, and no cache limit evicts
 it, so each run gets at least one block further. Usually that takes one
@@ -476,8 +562,8 @@ An outage of the bucket is a delay for clients, not an error, and costs nobody a
 lock. An outage is every failed request that says nothing about the data: no
 connection, a time limit, a broken reply, any refusal by the server (5xx, 429,
 400, also 401 and 403) and a missing bucket.
-Damaged data is no outage: it gives `NFS4ERR_IO` at once, as does any error of an
-image file. While the store fails, a line about it is logged once a minute.
+Damaged data and [a missing object](#when-an-object-is-missing) are no outage: they
+give `NFS4ERR_IO` at once, as does any error of an image file. While the store fails, a line about it is logged once a minute.
 One exception: on a full disk a change can still get `NFS4ERR_NOSPC`, because
 deleted blocks come back only with the commits after the outage.
 
@@ -527,6 +613,28 @@ not part of a commit.
 that was made too late to be handed over is not confirmed: the connection is
 closed.
 
+#### When an object is missing
+
+The store answers, but an object that the volume needs is not there. That is loss of
+data, and waiting does not help. Whatever does not need that object goes on working.
+
+| Who needs it | What happens |
+|---|---|
+| A request | `NFS4ERR_IO`, never zeros and never "no such file". A change fails before its first step, so nothing is half done (the exception: [item 5.11](plan-items.md#511-large-deletes-in-batches-m)), and the connection stays |
+| Reading ahead for a sequential READ | Nothing: the READ gets the blocks it asked for. The one that asks for the missing blocks fails |
+| READDIR, for the attributes of one entry | The name is listed, with `NFS4ERR_IO` in its attribute `rdattr_error`. If the client did not ask for that attribute, the READDIR fails. The same for a damaged inode |
+| A commit | It reads old blocks only for the segment table and for the lists of blocks that only snapshots have. Without them it fails: who waits for it gets `NFS4ERR_IO`, the changes stay in memory, and the next commit tries again. Once [too much](#storage-backends) waits in memory, every change gets `NFS4ERR_IO` |
+| The [deletion of a snapshot](#deleting-a-snapshot) | It stops until the volume is opened again, and commits go on |
+| The [compaction](garbage-collection.md#compaction) | It names the object in the log and leaves alone what was in it |
+| The next owner | It opens the volume, because that reads no tree, and requests get the errors above. Only while the deletion of a snapshot is unfinished does an open read the end of a list of blocks. If that is missing, the volume cannot be opened |
+| `churnfs-fsck` | Exit status 1, and a line `missing: s3://<bucket>/<key>` for each segment or pack. If a page of the segment table is missing, it names only that one and cannot check the rest: run it again once the page is back |
+
+The server writes `volume V: s3://B/K is missing, block N needs it` to the log, each
+object once a minute and at most 20 of them, and [counts](metrics.md#server) these
+reads and the commits that fail for a page of the segment table. Nothing is repaired.
+If the object is put back, for example from a bucket that keeps old versions, reads
+and commits work again without a restart.
+
 ### Stopping a server
 
 On SIGTERM or SIGINT, or if it cannot accept connections any more, a server
@@ -549,7 +657,8 @@ without ending its session: a taker then waits as after a crash. A listener that
 broke also gives status 1 and leaves the session, after a last commit. A
 client that got no reply sends its request again to the next server, which may
 answer a repeated CREATE or REMOVE with an error, because it does not know the
-first one.
+first one. How long a supervisor has to wait, and what each exit status means, is in
+[deploy/README.md](../deploy/README.md#stopping-and-what-follows-an-exit).
 
 ## Global namespace
 
@@ -716,7 +825,8 @@ could not read does not count as silence, so an outage for all ends no session.
 A node that is fenced or has handed its volume over does not keep running: the
 server process exits, with status 3 when fenced and 0 after a move, so no state
 of the old volume is left in memory. Run nodes under a supervisor that restarts
-them in both cases; the node then rejoins as a spare.
+them in both cases, as [deploy/](../deploy/README.md) does; the node then rejoins as
+a spare.
 
 ### Placement and failover
 
@@ -798,8 +908,8 @@ volumes: a listing, four writes and a delete.
 - A wrong answer counts if a second try gets the same one. The process then exits with
   status 1 and names the header that the store ignores.
 - If the store does not answer, it tries again for 15 s (`churnfs-mkfs`) or `T` (a
-  server), and then exits with status 1. If the store refuses the request itself, as
-  without the rights for it, the process exits at once.
+  server), and then exits with status 1. If the store refuses the request itself (400,
+  401, 403 or 501) or sends no ETag, the process exits at once.
 - A process that ends during the check leaves its object. A later one deletes what is
   more than a day old.
 - `--read-only` and `churnfs-fsck` do not check, as they make no conditional writes.

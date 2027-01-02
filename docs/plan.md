@@ -10,9 +10,9 @@ implements an item are in [plan-items.md](plan-items.md). What was built before 
 plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2027-01-02:** M0 and M2 are reached. The code of M1 is merged, and its
-gate still needs five green nights. Waves 1 to 10 are merged. Wave 11 is being built and
-reviewed. Three later items (5.16, V4.2, 4.20) have begun early, and 3.36 is being designed.
-From now on the work runs in [lanes](#lanes).
+gate still needs five green nights. Waves 1 to 11 are merged, and of later waves also 5.16, V4.2, 4.20 and
+3.28a. Being built or reviewed: 3.36a, 3.40, 4.7, 4.11a, 4.23 and V5.1. The work runs in
+[lanes](#lanes).
 
 ## The plan at a glance
 
@@ -26,9 +26,9 @@ are [below](#milestones-in-detail).
 | **M0** | Stop the known data loss, make CI honest | Each e2e profile is green three nights in a row | before 1 | Reached on 2027-01-01 |
 | **M1** | Commit engine correct | Seven nights with random faults lose nothing | before 1 | Merged. 2 of 7 nights |
 | **M2** | Users are separated | The permission matrix matches ext4 | before 1 | Reached |
-| **M3** | Correct on S3, with bounded cost | Kills and takeovers lose nothing that the [level of the volume](local-log-design.md#1-the-promise) promises to keep; the cost of a commit and of a node does not grow with the volume or the cluster | 1–15 | Waves 1–10 merged, 11 running |
-| **M4** | Client state is right, and a volume is open only while it is used | One node holds 250,000 open volumes, 1% of them busy, and serves files from closed ones | 2, 6–21 | Items 4.1 to 4.4, 4.12 and 4.18 merged |
-| **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Items 5.1, 5.2, 5.4, 5.5 and 5.17 merged |
+| **M3** | Correct on S3, with bounded cost | Kills and takeovers lose nothing that the [level of the volume](local-log-design.md#1-the-promise) promises to keep; the cost of a commit and of a node does not grow with the volume or the cluster | 1–15 | Waves 1–11 merged, 12 and 13 running |
+| **M4** | Client state is right, and a volume is open only while it is used | One node holds 250,000 open volumes, 1% of them busy, and serves files from closed ones | 2, 6–21 | Items 4.1 to 4.6, 4.12 and 4.18 merged |
+| **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Items 5.1 to 5.5, 5.16, 5.17, 5.23 and V4.2 merged |
 | **M6** | Rely on failover | A mounted client resumes without an error in 20 of 20 crashes at level `s3` and 20 of 20 moves; at `local` a crash loses no more than promised | 22–25 | Open |
 | **M7** | Millions of volumes, production | A 72-hour soak loses nothing that was promised; one million volumes exist on RustFS; a host without a right gets nothing | 24–31 | Open |
 
@@ -63,16 +63,16 @@ that change a stored format.
 | 8 | merged | M3, M4 | 3.22 Changes without store reads under the lock; 3.25 Waiting request frees its connection; 3.26 One lease per node, takeover checks; 4.2 Stale client IDs |
 | 9 | merged | M3, M5 | 3.27 Durable metadata; 5.1 Snapshots 1 of 3 **F**; 5.4 Packs 1 of 2; 5.17 In-process crash tests |
 | 10 | merged | M3, M4, M5 | 3.33 Numbers skip ahead at a takeover; 3.34 Local log 1 of 5: the file; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3 **F**; 5.5 Compaction from the live map |
-| 11 | **running**: all | M3, M4, M5 | 3.35 Local log 2 of 5: records and replay; 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; 5.23 Remove etcd |
-| 12 | **running**: 5.16, V4.2; 3.36 in design | M3, M4, M5 | 3.36a Local log 3 of 5: mark and loss **F**; 3.36b Local log 3 of 5: restart and replay; 4.7 Lock operations; 5.7 Directory records; 5.16 Server image and systemd; V4.2 Missing segment is an error |
-| 13 | open | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools |
+| 11 | merged | M3, M4, M5 | 3.35 Local log 2 of 5: records and replay; 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; 5.23 Remove etcd |
+| 12 | merged: 5.16, V4.2; **running**: 3.36a, 4.7 | M3, M4, M5 | 3.36a Local log 3 of 5: mark and loss **F**; 3.36b Local log 3 of 5: restart and replay; 4.7 Lock operations; 5.7 Directory records; 5.16 Server image and systemd; V4.2 Missing segment is an error |
+| 13 | 3.28a merged; **running**: 3.40, 4.23, V5.1 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back; 4.23 No I/O error when all nodes start again |
 | 14 | open | M3, M4, M5; **gate of M3** | 3.39b Fault tests of the two levels; 3.28b M3 measurement; 4.19 No thread, timer or loop per volume; 4.9 Lease renewal; 5.9 Extents 1 of 2 |
 | 15 | open | M3, M4, M5 | 3.38 Local log 5 of 5: many volumes; 4.13 Volume slots 2 of 2; V2.7 Commit interval; 5.10 Extents 2 of 2; V4.3 Lineage **F** |
-| 16 | open | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
+| 16 | **running**: 4.11a | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
 | 17 | open | M4, M5 | 4.15 Process-wide budgets; V2.2 Open on demand; 4.11b Kernel tests: locks, referrals, mkdir; 5.12 Streaming check; V4.5 Fork entry and first use **F** |
 | 18 | open | M4, M5 | V2.3 Close when idle; 4.21 Stop, metrics, log without a loop over volumes; 5.8 READDIR by hash; 5.13 Backup and verify; 5.18 Runbook, fsck names objects; V2.6a Due markers: format and handing out |
 | 19 | open | M4, M5 | V2.8 Free the memory of volumes at rest; V2.6b Due markers: at a close and a stop; V3.4 Snapshots through the cluster **F**; V2.5 Listing opens nothing; 5.14 Restore |
-| 20 | **running**: 4.20 | M4, M5 | V4.6 Removing forks, snapshots and volumes **F**; 5.20 Settings per volume **F**; 4.16 Placement by request, home nodes; 4.20 10,000 connections; V3.7 Checkpoint by mkdir |
+| 20 | 4.20 merged | M4, M5 | V4.6 Removing forks, snapshots and volumes **F**; 5.20 Settings per volume **F**; 4.16 Placement by request, home nodes; 4.20 10,000 connections; V3.7 Checkpoint by mkdir |
 | 21 | open | M4, M5; **gate of M4** | V4.8 Check with lineage, kill tests; 5.15 Fuzz decoders; 4.22 A volume follows its host; V2.9 Level per volume; 4.17 Density and cluster scale test |
 | 22 | open | M5, M6 | 5.22a Scale gate: one volume; 5.22b Scale gate: many volumes and forks; 5.21 Kernel crash tests, several volumes; V4.7 Forks are found and opened, branch command; 6.2 Conflicting reclaims; 6.3 Check move target |
 | 23 | open | M5, M6; **gate of M5** | 5.19 Format freeze; 6.1 Readiness check; 6.4 Expired state IDs; 6.5 Address per node; V4.13 Fork by mkdir **F** |
@@ -170,12 +170,12 @@ passed both reviews. Its own reviews then look at these places again.
 
 #### The items of each lane
 
-All 65 items of waves 11 to 23, each one once, 6 of them in two parts. The first two lanes are the
+All 67 items of waves 11 to 23, each one once, 6 of them in two parts. The first two lanes are the
 NFS side, the next three the storage engine, the last one is packaging and tooling.
 
 - *Needs* says what an item builds on, and so when it can start. Only items that are not merged yet
-  are named. What is needed through another item in the same row is left out. The reasons are in the
-  [notes](plan-items.md).
+  are named; an item that is merged itself says so. What is needed through another item in the
+  same row is left out. The reasons are in the [notes](plan-items.md).
 - **"merges after 3.39b"** is less: the item can be built beside 3.39b, but 3.39b merges first. It
   then takes in `main` and is tested again, as always. Whoever needs the item also waits until
   3.39b has passed both reviews, and starts from both.
@@ -185,12 +185,12 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 
 | Item | Needs | Gate |
 |---|---|---|
-| 4.5 Open state 2 of 2 | – | M3 |
-| 4.6 Lock range table | – | M3 |
-| 4.7 Lock operations | 4.5, 4.6 | M3 |
+| 4.5 Open state 2 of 2 | merged | M3 |
+| 4.6 Lock range table | merged | M3 |
+| 4.7 Lock operations | – | M3 |
 | 4.9 Lease renewal | – | M3 |
 | 4.10 Grace period per volume | 3.36a, 4.7 | M3 |
-| 4.8 LOCKT, RELEASE_LOCKOWNER | 4.6 | M4 |
+| 4.8 LOCKT, RELEASE_LOCKOWNER | – | M4 |
 | 4.11a Questions to the Linux client: fake server and today's referrals | – | M4 |
 | 4.11b Kernel tests, the rest | 3.37, 4.8, 4.9, 4.10, 4.11a | M4 |
 | 4.20 10,000 connections | – | M4 |
@@ -203,7 +203,7 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 |---|---|---|
 | 4.13 Volume slots 2 of 2 | 4.10; merges after 4.19 | M4 |
 | 4.14 Lose one volume | 4.13, 4.19 | M4 |
-| V2.2 Open on demand | 4.14, 5.3 | M4 |
+| V2.2 Open on demand | 4.14 | M4 |
 | V2.6a Due markers: format, handing out | V2.2 | M4 |
 | V2.3 Close when idle | 4.15, V2.1, V2.2 | M4 |
 | V2.6b Due markers: at a close and a stop | V2.3, V2.6a | M4 |
@@ -218,15 +218,17 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 
 | Item | Needs | Gate |
 |---|---|---|
-| 3.35 Local log 2 of 5 | – | M3 |
-| 3.36a Local log 3 of 5: mark and loss **F** | 3.35, 5.23 | M3 |
+| 3.35 Local log 2 of 5 | merged | M3 |
+| 3.36a Local log 3 of 5: mark and loss **F** | – | M3 |
 | 3.36b Local log 3 of 5: restart and replay | 3.36a | M3 |
-| 3.37 Local log 4 of 5 | 3.36a, 5.16; merges after 3.36b | M3 |
-| 3.39a Fault tests: tools | 3.35 | M3 |
+| 3.37 Local log 4 of 5 | 3.36a; merges after 3.36b | M3 |
+| 3.39a Fault tests: tools | – | M3 |
 | 3.39b Fault tests of the two levels | 3.36b, 3.37, 3.39a | M3 |
+| 3.40 Memory when reading back | – | M3 |
+| 4.23 No I/O error when all nodes start again | – | M3 |
 | 4.19 No thread per volume | 3.37; merges after 3.39b and 4.10 | M3 |
 | 3.28a M3 measurement: tools | – | M3 |
-| 3.28b M3 measurement | 3.28a, 3.39b, 4.19 | M3 |
+| 3.28b M3 measurement | 3.28a, 3.39b, 3.40, 4.19 | M3 |
 | 3.38 Local log 5 of 5 | 3.36b, 3.37 | M4 |
 | V2.7 Commit interval | 3.37 | M4 |
 | 4.15 Budgets | 4.19 | M4 |
@@ -237,7 +239,7 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 
 | Item | Needs | Gate |
 |---|---|---|
-| 5.3 Snapshots 3 of 3 | – | M3 |
+| 5.3 Snapshots 3 of 3 | merged | M3 |
 | 5.7 Directory records | – | M3 |
 | 5.6 Metadata and data segments | – | M3 |
 | 5.9 Extents 1 of 2 | – | M3 |
@@ -251,15 +253,15 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 
 | Item | Needs | Gate |
 |---|---|---|
-| 5.23 Remove etcd | – | M3 |
-| V4.2 Missing segment is an error | – | M3 |
+| 5.23 Remove etcd | merged | M3 |
+| V4.2 Missing segment is an error | merged | M3 |
 | V5.1 Volume ID is the uuid **F** | – | M3 |
 | V2.1 Released manifest **F** | 3.36a; merges after 3.36b | M3 |
-| V3.4 Snapshots through the cluster **F** | 5.3 | M4 |
-| V4.3 Lineage **F** | 5.3, V4.2, V5.1 | M4 |
+| V3.4 Snapshots through the cluster **F** | – | M4 |
+| V4.3 Lineage **F** | V5.1 | M4 |
 | V4.4 Follow the parent's compaction | V4.3 | M4 |
-| V4.5 Fork entry and first use **F** | 3.35, 4.11a, 5.7, V3.4, V4.3 | M4 |
-| V3.7 Checkpoint by mkdir | 4.5, V3.4 | M4 |
+| V4.5 Fork entry and first use **F** | 4.11a, 5.7, V3.4, V4.3 | M4 |
+| V3.7 Checkpoint by mkdir | V3.4 | M4 |
 | V4.6 Removing forks and volumes **F** | V2.6a, V4.5 | M4 |
 | 5.20 Settings per volume **F** | V2.2, V4.5 | M4 |
 | V4.8 Check with lineage | 5.12, V4.4, V4.6 | M4 |
@@ -270,7 +272,7 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 
 | Item | Needs | Gate |
 |---|---|---|
-| 5.16 Server image and systemd | – | M3 |
+| 5.16 Server image and systemd | merged | M3 |
 | 5.13 Backup and verify | 3.36a, 5.6, V4.3 | M4 |
 | 5.18 Runbook, fsck names objects | 3.38 | M4 |
 | 5.14 Restore | 5.13, V4.5 | M4 |
@@ -310,9 +312,10 @@ parts, a before b.
 | object/local_log/, nfs/local_log.rs | 3.35, 3.36, 3.37, 3.38, V2.9 |
 | server/{commit_loop,waiting}.rs | 4.5, V4.2, 3.37, 4.19, V2.7, V2.9 |
 | nfs/state/, server/ops_open.rs | 4.5, 4.6, 4.7, 4.9, 4.10, 4.8, 6.2, 6.4 |
-| nfs/{cluster,slot,ns_exec}.rs | 4.5, 3.36, 4.10, 4.13, 4.14, V2.2, V2.6a, 4.16, V2.3, 4.22, V2.6b, 6.3, 6.5 |
+| nfs/{cluster,slot,ns_exec}.rs | 4.5, 4.23, 3.36, 4.10, 4.13, 4.14, V2.2, V2.6a, 4.16, V2.3, 4.22, V2.6b, 6.3, 6.5 |
 | server/admin.rs | V3.4, 4.13, 4.21, 4.16, 4.22, V4.7, 6.1 |
-| server/conn.rs | 4.20, 4.21, V4.7 |
+| server/conn.rs | 4.20, 3.40, 4.21, V4.7 |
+| object/segcache.rs | 3.40, 4.15 |
 | server/{mod,exec,ops_names}.rs | 4.5, V4.2, 4.13, V3.7, V4.7, V4.13 |
 | server/readdir.rs | V4.2, 5.8, V4.7 |
 | deploy/, pr.yml | 5.23, 5.16, 3.37 |
@@ -330,8 +333,8 @@ parts, a before b.
 
 #### What limits the speed
 
-The longest chains by what the items need. Each step can start when the one before it has passed its
-reviews:
+The longest chains by what the items need, counted from wave 11, of which 3.35 is merged. Each step
+can start when the one before it has passed its reviews:
 
 | To | Chain | Steps |
 |---|---|---|
@@ -345,9 +348,9 @@ reviews:
 - **The files make it longer.** With the order in the table of files the chain to the freeze has 14
   steps, because many items change volume.rs, manifest.rs or cluster.rs. The chain to the gate of M3
   stays at 5.
-- **Up to the freeze the machine limits more than the chain.** There are 65 items in waves 11 to
+- **Up to the freeze the machine limits more than the chain.** There are 67 items in waves 11 to
   23. If all were equally large, four at a time would need at least 17 turns, and three at least
-  22. Up to the gate of M3 both limit alike: 20 items are 5 turns, and the chain has 5 steps. So the
+  22. Up to the gate of M3 too: 22 items are 6 turns, and the chain has 5 steps. So the
   items of the chain always get a place first.
 
 ## Rules
@@ -428,7 +431,7 @@ problem is marked *reproduced*, it was found by reading code.
 
 Reached: all items are merged, and the nightly run of
 [e2e.yml](../.github/workflows/e2e.yml) passed on 2026-12-30, 12-31 and 2027-01-01.
-One of its profiles, `namespace-etcd`, goes away with etcd in item 5.23.
+One of its profiles, `namespace-etcd`, went away with etcd in item 5.23.
 
 | Item | Size |
 |---|---|
@@ -642,7 +645,7 @@ the volumes switched off where there are more than 4,000.
 | No step of a request or of a round takes longer with 250,000 volumes than with 1 | 105 ms for each change that starts at the root; the beat grows to 8 MB and must be sent every 2 s | 4.13, 4.16 |
 | `/metrics` has the same size with any number of volumes | 370 MB | 4.21 |
 | A clean stop sends requests only for volumes with unsaved data or with the mark of the local log (changed in the last minute). 10,000 of them take under 30 s at 80 ms per request (estimate) | so already, but it starts a thread for each volume, and one failed commit makes it look like a crash for all | 4.21, V2.1 |
-| One million open files, 500 bytes each; 10,000 connections, 100 KB each | 250 bytes, and an OPEN costs the same with them; 85 KB, and up to 2 MB after a large request | 4.4, 4.20 |
+| One million open files, 500 bytes each; 10,000 connections, 100 KB each | 250 bytes, and an OPEN costs the same with them; 65 KB on Linux after 1 MiB in each direction | 4.4, 4.20 |
 
 In the PR checks: 10,000 volumes on the in-memory store, counted threads, requests
 and bytes, in under a minute. Nightly: 250,000. On RustFS: 10,000 in 4.17, 50,000
@@ -768,6 +771,11 @@ Known and open, but in no item and no wave. Most of it was left over by
   client has it open: what that client reads or writes next fails (NOENT, and CLOSE is
   STALE, pynfs RNM21). A client hides this from its own programs by renaming the file
   first. A repair needs the orphan list of 5.11 and the open files of 4.4.
+- Without `--cluster` a server takes its volume over before it binds its port. If the port
+  is taken, or the address is not one of the machine, it exits with status 1, and each
+  restart by a supervisor is a takeover, which
+  [skips 2²⁰ file numbers](architecture.md#who-owns-a-volume). To bind first is no repair:
+  a standby on the same host and port may wait today while the owner serves.
 
 **Image files**
 

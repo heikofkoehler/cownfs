@@ -10,6 +10,7 @@
 //! (returning `Corrupt` instead of panicking) is the primary mechanism to
 //! avoid poisoning; this is defense-in-depth.
 
+use std::cell::Cell;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLockReadGuard, RwLockWriteGuard};
@@ -27,7 +28,8 @@ use crate::nfs4::{
     AnyFileHandle, AttrMask, NfsError, OpResult, FATTR4_MODE, NFS4ERR_ACCESS, NFS4ERR_BADNAME,
     NFS4ERR_DELAY, NFS4ERR_DQUOT, NFS4ERR_EXIST, NFS4ERR_FBIG, NFS4ERR_INVAL, NFS4ERR_IO,
     NFS4ERR_ISDIR, NFS4ERR_NAMETOOLONG, NFS4ERR_NOENT, NFS4ERR_NOFILEHANDLE, NFS4ERR_NOSPC,
-    NFS4ERR_NOTDIR, NFS4ERR_NOTSUPP, NFS4ERR_ROFS, NFS4ERR_SERVERFAULT, NFS4ERR_STALE,
+    NFS4ERR_NOTDIR, NFS4ERR_NOTSUPP, NFS4ERR_RESOURCE, NFS4ERR_ROFS, NFS4ERR_SERVERFAULT,
+    NFS4ERR_STALE,
 };
 use crate::perm::{self, Cred};
 use crate::rpc::RpcError;
@@ -37,6 +39,7 @@ use crate::xdr::{Writer, XdrError};
 use churnfs_core::engine::SetAttrs;
 
 mod admin;
+mod budget;
 mod commit_loop;
 mod conn;
 mod exec;
@@ -51,8 +54,9 @@ mod waiting;
 pub use admin::{serve_metrics, serve_metrics_until};
 pub use commit_loop::PARKED;
 pub use conn::{
-    connections_that_fit, raise_open_files, serve, serve_concurrent, serve_concurrent_until,
-    serve_listener, serve_listener_until, ConnStats, DEFAULT_MAX_CONNECTIONS,
+    connections_for_files, connections_for_maps, limit_heaps, memory_maps, raise_open_files, serve,
+    serve_concurrent, serve_concurrent_until, serve_listener, serve_listener_until, ConnStats,
+    DEFAULT_MAX_CONNECTIONS,
 };
 
 pub(crate) use conn::op_name;
@@ -338,6 +342,7 @@ impl Shared {
             admin_token: None,
             exports: Arc::default(),
         };
+        shared.state.health().log_missing();
         let slot = shared.make_slot(fs, volume);
         // The table is new, so there is room.
         let _ = shared.slots.insert(slot);
@@ -450,7 +455,8 @@ impl Shared {
         self
     }
 
-    /// Set the admission-control overflow target (§4.1 step 5).
+    /// Set the admission-control overflow target (§4.1 step 5), as made by
+    /// [`location`](crate::referrals::location).
     pub fn set_overflow_addr(&mut self, addr: String) {
         self.overflow_addr = Some(addr);
     }
@@ -578,6 +584,9 @@ struct Session {
     used: Vec<Arc<VolumeSlot>>,
     /// The entry of the current RPC in [`Shared::drc`], if it gets one.
     claim: Option<Claim>,
+    /// Bytes that READ, READDIR and READLINK may still put into the reply to
+    /// this compound. The connection has memory for so many.
+    room: Cell<usize>,
 }
 
 /// What a change did to the change attribute of its directory. Both values
@@ -642,6 +651,7 @@ impl Session {
             kept_out: false,
             used: Vec::new(),
             claim: None,
+            room: Cell::new(usize::MAX),
         }
     }
 
@@ -699,6 +709,19 @@ impl Session {
     /// the request has run. A session without a connection is a test.
     fn may_go_on(&self) -> bool {
         self.peer.is_some() && self.session41.is_none()
+    }
+
+    /// How much of `want` bytes may go into the reply. An error if nothing may.
+    fn room_for(&self, want: usize) -> Result<usize, u32> {
+        match self.room.get() {
+            0 if want > 0 => Err(NFS4ERR_RESOURCE),
+            room => Ok(want.min(room)),
+        }
+    }
+
+    /// So much went into the reply.
+    fn take_room(&self, bytes: usize) {
+        self.room.set(self.room.get().saturating_sub(bytes));
     }
 
     /// The volume of the current filehandle. Panics without one: an op must

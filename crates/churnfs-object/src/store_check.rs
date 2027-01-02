@@ -88,7 +88,8 @@ fn check_at(bucket: &dyn Bucket, root: &str, patience: Duration, now: u64) -> io
             Err(Failed::Wrong(what)) => seen.push(what),
             Err(Failed::Io(e)) if is_refusal(&e) => return Err(e),
             Err(Failed::Io(e)) if is_over() => {
-                let why = "the store does not answer, so conditional writes could not be checked";
+                let why =
+                    "the store gives no usable answer, so conditional writes could not be checked";
                 return Err(io::Error::new(e.kind(), format!("{why}: {e}")));
             }
             Err(Failed::Io(_)) => pauses.sleep(is_over),
@@ -96,19 +97,23 @@ fn check_at(bucket: &dyn Bucket, root: &str, patience: Duration, now: u64) -> io
     }
 }
 
-/// Waiting does not help: the store does not know the request, or does not
-/// allow it. For a running server these are outages
+/// Waiting does not help: the store does not know the request or does not
+/// allow it, or sends no ETag. For a running server these are outages
 /// ([`churnfs_core::health`]), and the client passes them on as text only.
 fn is_refusal(e: &io::Error) -> bool {
     let text = e.to_string();
+    // S3 says 400 for this one too, and the next try may be quicker.
+    let passes = text.contains("<Code>RequestTimeout</Code>");
     let refusals = [
+        "non-2xx status code: 400",
         "non-2xx status code: 401",
         "non-2xx status code: 403",
         "non-2xx status code: 501",
         "lacked the necessary privileges",
         "lacked valid authentication credentials",
+        "ETag Header missing",
     ];
-    !is_outage(e) || refusals.iter().any(|r| text.contains(r))
+    !is_outage(e) || !passes && refusals.iter().any(|r| text.contains(r))
 }
 
 fn delete_old(bucket: &dyn Bucket, keys: &ClusterKeys, now: u64) -> io::Result<()> {
@@ -391,7 +396,8 @@ mod tests {
                     continue;
                 }
                 let e = result.unwrap_err();
-                let want = "the store does not answer, so conditional writes could not be checked";
+                let want =
+                    "the store gives no usable answer, so conditional writes could not be checked";
                 assert!(e.starts_with(want), "{step}: {e}");
                 assert!(!e.contains("If-"), "{step}: {e}");
             }

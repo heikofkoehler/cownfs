@@ -182,6 +182,16 @@ impl Metrics {
             "churnfs_connections_refused_total {}\n",
             connections.refused()
         ));
+        let name = "churnfs_connections_stalled_total";
+        let help = "Connections closed because they held memory others needed and did nothing";
+        head(&mut out, name, "counter", help);
+        out.push_str(&format!("{name} {}\n", connections.stalled()));
+        let name = "churnfs_request_memory_bytes";
+        let help = "Memory given to requests and replies of more than 16 KiB";
+        head(&mut out, name, "gauge", help);
+        for (kind, n) in ["requests", "replies"].iter().zip(connections.memory()) {
+            out.push_str(&format!("{name}{{kind=\"{kind}\"}} {n}\n"));
+        }
         head(
             &mut out,
             "churnfs_throttled_total",
@@ -197,7 +207,7 @@ impl Metrics {
     }
 }
 
-/// The waits for the object store.
+/// The waits for the object store, and what it turned out not to have.
 pub fn render_waits(health: &StoreHealth, out: &mut String) {
     let name = "churnfs_store_waiting";
     head(
@@ -207,6 +217,10 @@ pub fn render_waits(health: &StoreHealth, out: &mut String) {
         "Commits and requests that wait because the store does not answer",
     );
     out.push_str(&format!("{name} {}\n", health.waits()));
+    let name = "churnfs_missing_object_reads_total";
+    let help = "Reads and commits that failed because an object of a volume is not in the store";
+    head(out, name, "counter", help);
+    out.push_str(&format!("{name} {}\n", health.missing_reads()));
 }
 
 /// The compaction of all volumes, which share a few threads.

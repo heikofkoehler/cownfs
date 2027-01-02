@@ -132,6 +132,11 @@ impl VolumeKeys {
         &self.base
     }
 
+    /// The id of the volume, which is the last component of the base.
+    pub fn volume(&self) -> &str {
+        self.base.rsplit('/').next().unwrap_or(&self.base)
+    }
+
     /// Directory of the manifest log.
     pub fn manifest_dir(&self) -> String {
         format!("{}/manifest", self.base)
