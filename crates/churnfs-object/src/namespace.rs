@@ -457,7 +457,8 @@ pub struct Control {
     pub assignments: BTreeMap<VolumeId, String>,
     /// Volumes that an operator's move takes away from a live owner, until
     /// they have arrived. Any other volume stays with its owner, whatever node
-    /// it is assigned to.
+    /// it is assigned to. Not one that its node has only in its log after a
+    /// crash: that node gives it away without this.
     pub moving: BTreeSet<VolumeId>,
 }
 

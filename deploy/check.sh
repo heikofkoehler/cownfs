@@ -276,7 +276,7 @@ is_healthy() { [ "$(docker inspect -f '{{.State.Health.Status}}' "$p-$1-1")" = h
 # The node that took the volume last.
 owner() {
   for n in n1 n2; do
-    docker logs -t "$p-$n-1" 2>&1 | sed -n "s/ .*serving volume vol1 .*/ $n/p"
+    docker logs -t "$p-$n-1" 2>&1 | sed -n "s/ .*serving volume [0-9a-f]* at .vol1 .*/ $n/p"
   done | sort | tail -n 1 | cut -d ' ' -f 2
 }
 is_owner() { [ "$(owner)" = "$1" ]; }

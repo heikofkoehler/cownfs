@@ -331,6 +331,45 @@ fn an_idle_client_is_told_to_look_for_its_volumes() {
     n2.stop();
 }
 
+fn decide(bucket: &Arc<dyn Bucket>, to: &[(&str, &str)]) {
+    let ctl = ControlLog::new(Arc::clone(bucket), ROOT).unwrap();
+    let mut next = ctl.head().unwrap().unwrap();
+    next.generation += 1;
+    let to = to.iter().map(|(v, n)| (test_id(v), n.to_string()));
+    next.assignments = to.collect();
+    assert!(ctl.append(&next).unwrap());
+}
+
+/// All nodes start at once, and two of them try to take the same volume, one by a
+/// decision that came too late. It loses, and gets the volume that is left.
+#[test]
+fn the_loser_of_a_takeover_gets_another_volume() {
+    let (bucket, _, _) = nodes::setup();
+    let (va, vb) = (Some(test_id("va")), Some(test_id("vb")));
+    let n1 = Node::start(&bucket, "n1");
+    rounds(&[&n1], "va placed", || n1.agent.owned_volume() == va);
+    n1.stop();
+    // n2 has asked for va, and the store does not take its manifest.
+    decide(&bucket, &[("va", "n2")]);
+    let faults = Arc::new(FaultBucket::new(Arc::clone(&bucket)));
+    for n in 1..=1000 {
+        faults.fail_nth(BucketOp::PutCreate, "/manifest/", n, Fault::Before);
+    }
+    let n2 = Node::start(&(faults.clone() as Arc<dyn Bucket>), "n2");
+    n2.agent.round().unwrap();
+    // n1 has read an earlier decision.
+    decide(&bucket, &[("va", "n1")]);
+    let n1 = Node::start(&bucket, "n1");
+    rounds(&[&n1], "va taken by n1", || n1.agent.owned_volume() == va);
+    decide(&bucket, &[("va", "n2"), ("vb", "n1")]);
+    faults.heal();
+    rounds(&[&n1, &n2], "vb served", || n2.agent.owned_volume() == vb);
+    assert_eq!(n1.agent.owned_volume(), va);
+    assert!(!n1.released());
+    n1.stop();
+    n2.stop();
+}
+
 /// All nodes start at once. The first one is the controller. It does not see
 /// yet that the owner is back, and gives the volume to another node. The owner
 /// has taken it meanwhile, and keeps it.

@@ -1132,7 +1132,10 @@ nodes start again, the first one may assign a volume before it sees that the
 owner is back; the controller then corrects itself. Only the move of an operator
 takes a volume away from a live owner. The decision has a mark for each such
 volume, and the owner hands it off only if it sees the mark. The mark goes when
-the new owner, and nobody else, lists the volume in its session.
+the new owner, and nobody else, lists the volume in its session. A node that lost a
+takeover does not list the volume while it waits for the winner. One that comes back
+[with its log](#replies-from-the-log) gives a volume of that log away without a mark, if
+it was assigned to another node meanwhile.
 
 At rest a node makes 5 small requests per round, however many nodes there are and
 however many volumes it owns. The controller also lists the sessions and reads
