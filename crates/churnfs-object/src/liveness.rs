@@ -2204,6 +2204,10 @@ impl<'a> Waiter<'a> {
         match opened {
             Ok((fs, sink)) => {
                 lease.losses.fetch_add(u64::from(lost), Ordering::SeqCst);
+                if let Some(name) = lease.junction_of(vol).filter(|_| lost) {
+                    // Behind the line about the loss, which has only the uuid.
+                    eprintln!("volume {vol}: it is /{name} in the cluster");
+                }
                 lease.replayed.fetch_add(sink.replayed(), Ordering::SeqCst);
                 let asked = lease.accepts_one(vol) || (lease.accept.all && lease.only.is_some());
                 if asked && !lost {

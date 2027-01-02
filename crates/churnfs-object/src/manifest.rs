@@ -269,7 +269,7 @@ impl MarkFate {
         Err(invalid(format!(
             "volume {}: the log of node {} may hold changes up to now that are not in the bucket \
              (kept in the bucket: up to {}). Start the server on {1}, or {way}",
-            VolumeId(head.uuid),
+            head.volume(),
             head.owner,
             utc(mark.time)
         )))
@@ -457,7 +457,7 @@ impl Manifest {
         if !fits {
             return Err(invalid(format!(
                 "volume {}: a takeover with {:?} of a manifest with {:?}",
-                VolumeId(self.uuid),
+                self.volume(),
                 t.mark,
                 self.log
             )));
@@ -539,7 +539,7 @@ impl Manifest {
             format!(
                 "volume {}: taken over from {}, which may have confirmed changes after {} that \
                  are lost",
-                VolumeId(self.uuid),
+                self.volume(),
                 loss.node,
                 utc(loss.kept)
             )
@@ -2030,7 +2030,7 @@ mod tests {
         let after = "which may have confirmed changes after 2023-11-14 22:16:40 UTC that are lost";
         let want = format!(
             "volume {}: taken over from {}, {after}",
-            VolumeId(m.uuid),
+            m.volume(),
             m.owner
         );
         assert_eq!(line, want);
