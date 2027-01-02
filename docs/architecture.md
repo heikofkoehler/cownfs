@@ -784,9 +784,11 @@ volume comes back, the mount hangs for good. So:
   asks twice before it registers again.
 
 A node that is killed counts as the owner until its session is broken, 15 s
-later. A client that is sent there in that time waits for that node, and hangs for
-good if the volume has gone back to the first node by the time it answers again. That
-is so even if the killed node is up again after a few seconds.
+later. A client that is sent there in that time can lose its mount, even if the node is
+up again after a few seconds. If the machine refuses the connection, because the server
+does not listen yet, the mount gives I/O errors for good. If nothing answers, the client
+waits for that node, and hangs for good if the volume has gone back to the first node by
+the time it answers again.
 
 #### What a move can do to a Linux client
 
