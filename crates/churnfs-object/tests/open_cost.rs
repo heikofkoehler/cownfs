@@ -34,6 +34,7 @@ fn build(extents: u64, snapshots: u64) -> Arc<FaultBucket> {
     let store = Arc::new(FaultBucket::new(Arc::new(SparseMemStore::new())));
     let (mut fs, volume) = create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 31).unwrap();
     volume.device().set_cache_segments(16);
+    fs.debug_longest_extent(1);
     // The number of manifests counts in the search for the newest one. So no
     // volume keeps old ones.
     volume.set_gc_policy(GcPolicy {

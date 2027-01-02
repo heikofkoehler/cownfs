@@ -102,6 +102,7 @@ fn all(fs: &Fs) -> impl PartialEq {
 /// extent or `joined`.
 fn build(fs: &mut Fs, extents: u64, snapshots: u32, joined: bool) {
     const B: u64 = BLOCK_SIZE as u64;
+    fs.debug_longest_extent(if joined { RUN } else { 1 });
     let create = |fs: &mut Fs, name: &[u8]| fs.create(ROOT_INO, name, 0o644, 7, 0).unwrap();
     for name in LARGE {
         let ino = create(fs, name);
@@ -297,6 +298,8 @@ fn no_change_takes_more_than_it_asks_for() {
             (x >> 8) % n
         };
         let mut fs = with_key(test_volume(1 << 30), seed as u8);
+        // Half of them with an extent for each block: that makes three levels.
+        fs.debug_longest_extent([RUN, 1][seed as usize % 2]);
         // Of one record up to five.
         let name = |n: u64| {
             let len = [3, 46, 255, 200, 255][n as usize % 5];
@@ -467,7 +470,7 @@ fn no_tree_is_so_high_that_a_change_needs_more_than_short() {
         dead: highest(dead_lists::T_DEAD),
         companions: true,
     };
-    let write = 5 * h.extents + h.inodes + 2;
+    let write = 6 * h.extents + h.inodes + 2;
     let mut most = write + Change::Names.blocks(h) + Change::Names.leaves(h);
     for (_, change, _) in OPS {
         let data = match change {

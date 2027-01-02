@@ -45,6 +45,7 @@ pub const NFS4ERR_DENIED: u32 = 10010;
 pub const NFS4ERR_SHARE_DENIED: u32 = 10015;
 pub const NFS4ERR_BAD_SEQID: u32 = 10026;
 pub const NFS4ERR_RESTOREFH: u32 = 10030;
+pub const NFS4ERR_LEASE_MOVED: u32 = 10031;
 pub const NFS4ERR_STALE: u32 = 70;
 pub const NFS4ERR_CLID_INUSE: u32 = 10017;
 pub const NFS4ERR_MOVED: u32 = 10019;
@@ -1314,6 +1315,9 @@ pub struct FileAttrs {
     pub ftype: u32,
     pub size: u64,
     pub fileid: u64,
+    /// For the root of a filesystem the fileid of the directory entry that it is
+    /// mounted on, the same at every node. Otherwise `fileid`.
+    pub mounted_on: u64,
     pub mode: u32,
     pub nlink: u32,
     pub fsid_major: u64,
@@ -1333,11 +1337,13 @@ pub struct FileAttrs {
     pub files_total: u64,
     pub files_free: u64,
     /// fs_locations for referrals (None = not a referral).
-    /// Encoded as fs_locations4: `fl_root`, the path of the absent
-    /// filesystem on this server (Linux follows a referral only when it
-    /// names the directory it walked into), then (server, path) pairs.
-    pub fs_locations: Option<(String, Vec<(String, String)>)>,
+    pub fs_locations: Option<Place>,
 }
+
+/// Encoded as fs_locations4: `fl_root`, the path of the absent
+/// filesystem on this server (Linux follows a referral only when it
+/// names the directory it walked into), then (server, path) pairs.
+pub type Place = (String, Vec<(String, String)>);
 
 impl AttrValues {
     /// Encode `requested` attributes of an inode. Unknown/unset
@@ -1621,7 +1627,7 @@ impl AttrValues {
         }
         // 55 — MOUNTED_ON_FILEID
         if requested.wants(FATTR4_MOUNTED_ON_FILEID) {
-            set(FATTR4_MOUNTED_ON_FILEID, &mut |w| w.u64(a.fileid));
+            set(FATTR4_MOUNTED_ON_FILEID, &mut |w| w.u64(a.mounted_on));
         }
         AttrValues {
             mask: out_mask,
@@ -1799,6 +1805,7 @@ mod tests {
             ftype: NF4DIR,
             size: 1234,
             fileid: 7,
+            mounted_on: 7,
             mode: 0o755,
             nlink: 3,
             fsid_major: 0x1111_2222_3333_4444,

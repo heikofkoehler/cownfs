@@ -544,6 +544,9 @@ impl Fs {
                 snap_data.extend(ext.blocks());
             }
         }
+        if volume {
+            records += self.check_forks()?;
+        }
         if volume && self.snaps.len() != records {
             let what = format!("{} records, and {records} belong to one", self.snaps.len());
             return Err(FsError::Invalid(format!(

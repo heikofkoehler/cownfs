@@ -18,6 +18,9 @@
 //! writes in a thread of its own. Which of its calls is the last one before a crash
 //! ([`At::Disk`]), or the one that fails ([`Act::DiskFails`]), and what of it was
 //! done by then, is almost always the same. If not, the steps after it may be others.
+//! So it is if a manifest is lost while the log hangs: then it depends on speed whether
+//! the next step sees the reply. After an outage of the store only the number of commits
+//! differs.
 //! IDs and times are others in each run: no step may depend on them.
 //!
 //! # What is not in here

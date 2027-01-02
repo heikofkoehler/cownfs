@@ -1,8 +1,8 @@
 # Benchmarks and long runs
 
 What was measured, on which machine, and how to repeat it. Everything here is about
-**image files**, except [one table](#files-made-with-durable-replies) and one line on
-[directories](#directories). For [volumes in a bucket](#volumes-in-a-bucket) there is a
+**image files**, except [one table](#files-made-with-durable-replies), one line on
+[directories](#directories) and the [extents](#extents). For [volumes in a bucket](#volumes-in-a-bucket) there is a
 tool, but no figures of a quiet machine yet. Numbers belong to the code of their date. Take
 them as orders of magnitude.
 
@@ -213,6 +213,38 @@ An image of 16 GiB with 1,000,000 empty files, blocks for each file:
 Repeat them with
 `cargo test --release -p churnfs-core --test dir_scale -- --ignored --nocapture` and
 `cargo test --release -p churnfs-object --test listing_cost -- --ignored --nocapture`.
+
+## Extents
+
+What writing [extents](storage-layout.md#extents) of up to 4 blocks (item 5.10) changed,
+2027-01-02: an object volume in memory, release build on a Mac that was busy with other work,
+one run. The sizes are exact, and the times are only good for a comparison. Before: the same
+code with one block per extent (`Fs::debug_longest_extent(1)`), which gives the sizes that were
+measured before 5.10. Before / after:
+
+| Volume | Nodes of the extent tree | Bytes per block of data | Time per write, with its commits |
+|---|---|---|---|
+| 1 GiB in order, 64 KiB per write, commits of 64 KiB | 6,393 / 1,598 | 99.9 / 25.0 | 238 / 193 µs |
+| the same, commits of 64 MiB | 6,393 / 1,598 | 99.9 / 25.0 | 177 / 147 µs |
+| 1 GiB in order, 4 KiB per write, commits of 4 MiB | 6,393 / 1,604 | 99.9 / 25.1 | 11 / 10 µs |
+| 120,000 files of one block | 2,926 / 2,926 | 99.9 / 99.9 | 15 / 14 µs per file |
+| 120,000 files, four of ten with 2 to 16 blocks | 12,272 / 4,809 | 99.9 / 39.1 | 53 / 45 µs per file |
+| 1 GiB in order, 1 MiB per write, commits of 64 MiB | 6,393 / 1,598 | 99.9 / 25.0 | 2.7 / 2.4 ms |
+| then random overwrites of 4 KiB, 1,000 per commit: 10% of its blocks | 6,393 / 1,600 | 99.9 / 25.0 | 22 / 19 µs |
+| 50% | 6,393 / 3,195 | 99.9 / 49.9 | 28 / 22 µs |
+| 100% | 6,393 / 3,456 | 99.9 / 54.0 | 23 / 21 µs |
+| 200% | 6,393 / 4,415 | 99.9 / 69.0 | 29 / 26 µs |
+| 800% | 6,393 / 4,574 | 99.9 / 71.5 | 31 / 28 µs |
+| then all of it once more, 1 MiB per write | 6,393 / 1,528 | 99.9 / 23.9 | 3.1 / 3.0 ms |
+
+- Random overwrites take extents apart, and only a later write over the whole place puts them
+  together again. The tree never gets larger than with one block per extent.
+- So 1 TiB written in order has about 6.7 GB of these nodes instead of 27 GB (calculated).
+- Small writes that are each followed by a commit gain nothing in an object volume: each commit
+  begins a new segment.
+
+Repeat it with
+`cargo test --release -p churnfs-core --lib measure_the_extent_tree -- --ignored --nocapture`.
 
 ## Volumes in a bucket
 

@@ -534,7 +534,7 @@ Not in these tests:
 - A start whose volume is not opened at once while its old records are judged. object/tests/replay.rs tests that they stay.
 - The write verifier, without which clients would not send lost unsynced writes again: `r2_boot_verifier_changes_on_restart`.
 
-Limits of `Sim`: with a log, a seed repeats the steps and the place of a damage, but not surely the call of the disk at which a crash or an error comes. Not in it: the controller, grace periods and reclaims, the real waiting for a silent owner, housekeeping, times of files, a clock that is set back, and a kernel client. It has one volume; 4.19 needs more.
+Limits of `Sim`: with a log, a seed repeats the steps and the place of a damage, but not surely the call of the disk at which a crash or an error comes, nor what follows a lost manifest while the log hangs (1 of 500 seeds). Not in it: the controller, grace periods and reclaims, the real waiting for a silent owner, housekeeping, times of files, a clock that is set back, and a kernel client. It has one volume; 4.19 needs more.
 
 ### 3.40 Memory of a server that reads back what it stored (S)
 
@@ -637,6 +637,8 @@ nfs/state/{locks,clients,steps,opens}.rs, server/{exec,ops_open}.rs. How it work
 
 Known limits: a CLOSE that comes again after a move or a restart gets `EXPIRED`; LOCKU looks at no filehandle (LKU5 of pynfs); in NFSv4.1 a state ID with the number 0, which means the current one, is not understood. A client at the limit of ranges gets `RESOURCE` and its program an I/O error, and the server shows that nowhere, so an operator cannot find the cause: 4.21 adds a counter.
 
+From 4.23: with the Linux client fcntl locks do not work at all. The reply to OPEN has no flags (`encode_open_response` in server/ops_open.rs), and without `OPEN4_RESULT_LOCKTYPE_POSIX` (4) Linux answers ENOLCK itself and sends no LOCK. With that flag locks worked in a trial, and outlived a drain and a move. 4.11b tests it.
+
 ### 4.8 LOCKT and RELEASE_LOCKOWNER (S)
 
 *Merged.*
@@ -680,6 +682,10 @@ nfs/state/{grace,mod,opens,locks,clients,log,table}.rs, nfs/{cluster,slot,layout
 Known limits: if the last step of an owner was a CLOSE, the next owner does not know it, and a repetition gets `EXPIRED`. A CREATE that comes again after a move can get EXIST ([L1](#answers-of-411a), V3.7). The state that a move stored before it was given up stays in the bucket only if its deletion fails. Of the generations of IDs that came with a volume, the newest 16 are known.
 
 Two records share a lease from the moment the second one is known: `apply` does it for a record that came by a move, `confirm` for a client that registers later. Set no lease in another way than by `renew` or `Lease::new`, and never replace that of a known record: requests that run count on it.
+
+From 4.23: the OK to a RENEW in a question for a new place, and `LEASE_MOVED`, make Linux take its lease for renewed. So it may hear only 60 s later that this node has started again, and must still find the grace period open (90 s by default).
+
+Also seen there, before and after 4.23: after a move, and once the client has closed all its files, its next OPEN gets BAD_SEQID. Linux logs "returned a bad sequence-id error", takes a new open owner and goes on; no program notices. Probably the number of an owner whose last step was a CLOSE is lost, as noted above from 4.4.
 
 ### 4.11 Kernel-client tests: locks, referrals, mkdir (M)
 
@@ -764,6 +770,10 @@ From 3.10: a request that starts at the root and changes something looks at ever
 
 Density (decision 17): `Slots::only` and everything that uses it goes (exec.rs, mod.rs, admin.rs). `Agent::act` takes one volume per round, which for 250,000 would take six days. Take many at once, within a limit for the node (start with 256), and first those that a client waits for.
 
+From 4.23: a node that serves no volume sends an idle client of an earlier start to look for its volumes (`Session::sends_away`, LEASE_MOVED). One that serves a volume says STALE_CLIENTID, because the client may have something to reclaim in it. With several volumes per node that is the usual case, and an open file in a volume that went elsewhere is lost then. So know for each served volume whether its last owner was this node: only then may a client have something to reclaim here. STALE_CLIENTID is right once the client has been told where its other volumes are.
+
+Also from 4.23: a node exits after it handed its volume over, and a client's question for the new place can be lost with it. The client had sent it on an open connection, got no answer and no end of the connection, and asked again after 60 s (`timeo`). A read waited 57 s then, without an error (once in six runs of a move by hand, Linux 6.8). It goes when a node stays up after a move; a stop or a crash keeps it.
+
 *Local log*: one log for all slots. Nothing in `Session::hold_back` or at the junction looks at the log of other volumes.
 
 From 4.10: all state of a volume is found by the volume, and only `Slots::insert` keeps a node to one; `insert_another` shows several in unit tests. One case is left: a client that is registered here and had a file open in a volume of a node that crashed. Its state ID is unknown, and it gets `EXPIRED` instead of `STALE_STATEID`, which would make Linux repeat without an end ([L4](#answers-of-411a)). So it reclaims nothing in that volume, and its program gets an I/O error for a file it had locked. Repair it here or measure it in 6.7.
@@ -840,6 +850,10 @@ A volume with a live owner stays where it is, and the client is referred there, 
 A node that comes back after a crash finds the volumes that it had in `vols=`, and gives those away that are assigned to others (`NodeLease::left`, thread `hand-off` in nfs/cluster.rs). Without that list the node that wants a volume has to ask the owner named in the manifest. Each takeover also writes its volume there before the manifest (`intend`): one beat more, shared by all that wait.
 
 Density (decision 17): `vols=` in the session object is 8 MB with 250,000 volumes. It is sent every 2 s, in a PUT that may take 2 s, and after a clean stop every taker reads it again for each volume. So no node may hold more than about 1,000 volumes before this item. A taker reads the session of a dead node once, and remembers that it has ended, which is final. The controller reads no list of volumes either (`namespace.rs`). A node remembers where 10,000 volumes of other nodes are (`ns_exec.rs`); with a million volumes in use that is too few: give it a limit in bytes.
+
+From 4.23: the lines `m <volume>` of the control log go with the map: a volume with a live owner stays there by itself. So should one whose node comes back with its log: today that node gives a volume away if the controller has assigned it to another one meanwhile (`Giving` in nfs/cluster.rs), also if nobody has it yet, and each such move can crash the kernel of a busy client. For each mounted volume that leaves a node, each connection that uses it causes two look-ups there, whatever the number of requests on it, and connections that ask at the same time share them. A look-up is a LIST and two GETs. At most 32 run at once (`MAX_LOOKUPS` in ns_exec.rs), about 500 a second at 20 ms per request, and clients beyond that wait. Raise it if a drain of many volumes needs it. A node that was killed is named as the owner until its session is broken; see 6.5.
+
+Also from 4.23: every move of a mounted volume can crash the kernel of a busy Linux client ([what is known](architecture.md#what-a-move-can-do-to-a-linux-client)). So do not move a volume that clients use if it can stay, not even for a drain: wait until they are quiet, or let 6.5 take the address along.
 
 *Local log*: a drain ends with no volume that has a mark. The load that a node publishes counts unsaved data, not the size of the log. A node that was killed may be back on its disk within seconds, with its session continued (3.36); so nobody is told to open its volumes before the session is broken, as today. The owner named in the manifest may not answer "full" or "draining" for a volume that it does not have open (3.36): nobody else can free it. It then takes the volume over and gives it up in one commit, without opening it to clients, and names the node that asked. That commit skips the numbers like any takeover (3.33), and says that a grace period is due, as for a volume that is moved during one (4.10). So it is not a "released" manifest in the sense of V2.1. Test: a lock, a crash, the session goes on, another node gets the volume: the lock can be reclaimed, and the handle of a lost file is STALE. If the volume has records in the log, it replays them first.
 
@@ -947,11 +961,22 @@ From 4.10: `StateManager::at_rest(volume)` is the first rule: no open, no lock, 
 
 ### 4.23 No I/O error when all nodes start again (S)
 
-`deploy/check.sh` stops both nodes of the example and starts them again under a mounted client. On 2027-01-02 the next `open` of a file failed once with "Input/output error" ([run](https://github.com/heikofkoehler/churnfs/actions/runs/53248803177) on 778f371), on a hard mount, which should wait. The check ended there, so nobody read the file again: whether it was whole is not known. Two other runs of the check, on the commits merged just before, passed.
+*Merged in part; stays open until 6.5.* The server now gives every answer that the client needs, and no mount failed in the tests below. But a mount still fails if the new owner is killed just after the move (6.5), and a move can [crash the kernel of the client](architecture.md#what-a-move-can-do-to-a-linux-client). Only an address that moves with the volume prevents both. `deploy/check.sh` stops both nodes of the example and starts them again under a mounted client. On 2027-01-02 the next `open` of a file failed once with "Input/output error" ([run](https://github.com/heikofkoehler/churnfs/actions/runs/53248803177) on 778f371), on a hard mount, which should wait. The check ended there, so nobody read the file again. There were two causes, found with the real servers and the client of Linux 6.8:
 
-The log shows more than the client needs to see: n1 took the volume back, n2 tried to take it at the same moment, and within four seconds n1 handed it to n2 in a planned move and ended, as a node does today. So two things are to be found out: why the client gave up, and why a volume moves when its owner is back. Repair both, or say which later item (4.13, 4.16) removes one of them, and then keep the client from seeing it until then.
+1. **The client gave up**, and that was so for every move, drain and crash after which the old owner came back, not only when all nodes start. The old owner is a new process and answered the client's question for the new place with STALE_CLIENTID. Linux takes that, or an answer without a place, for the end of the move, and every later MOVED of the mount is an I/O error. Nodes could also send a client in a circle, which hung its mount for good, and a client that was idle lost its open files.
+2. **The volume moved though its owner was back.** The node that started first did not see the owner's new session yet and assigned the volume to itself. The owner then handed it over, since a decision of the controller looked like the move of an operator.
 
-nfs/{cluster,ns_exec}.rs, object/namespace.rs, server/. Test: a test in one process for each cause, and the step of the check repeated 20 times by hand.
+How it works now is in the architecture: [clients](architecture.md#clients-of-a-volume-that-has-moved) and [placement](architecture.md#placement-and-failover). Tests: `p100_moved_clients.rs`, and a step of `deploy/check.sh` that restarts one node after the other with files open. What stays is noted under 4.10, 4.13, 4.16, 6.5 and 6.6, and for locks under 4.7.
+
+Measured with Linux 6.8, two clients with five programs each and one idle client, in a VM of its own. The volume moves to and fro, or its owner is restarted:
+
+| | Actions | Mounts lost | Crashes of the client's kernel |
+| --- | --- | --- | --- |
+| Moves, before the second address | 40 | 12 | 3 |
+| Moves | 89 | 0 | 5 |
+| Restarts of the owner | 21 | 0 | 1 |
+
+In the moves of the second row the clients had the root of both nodes mounted; 58 moves without that, on earlier builds of this change, lost no mount either and gave four crashes. To answer all requests that Linux can repeat at the new node with LEASE_MOVED, and not only LOOKUP, does not work: programs then hung for more than 200 s in two of seven moves. To repeat the moves: `MOVES=30 deploy/check.sh` in a VM, never on a machine that is used for something else. With 20 it ended in such a crash at the 18th, and no call of a program had failed before.
 
 From 4.10: in the log of the run, n1 handed the volume over inside its own grace period. The next owner then skipped the grace period and knew none of the opens that had not been reclaimed. That is repaired: it runs a full one now. Whether it was the cause of the error is not known.
 
@@ -1147,7 +1172,7 @@ As built. Notes for what comes next:
 - A commit makes no more objects than before: as many as its blocks fill segments, rounded up. object/tests/split_segments.rs counts this, and what a walk over the trees reads.
 - A walk gains most in volumes with large commits. With tiny commits it gains nothing: their few data blocks are beside the tree nodes, and the compaction does not sort them either.
 - A commit with more than 8 data blocks and less than a full segment makes three entries (two segments and a pack) in the list of changes that wait, instead of one. So the list is full sooner, and the manifests are longer: with 2,000 commits of 16 blocks each, 239 pages of the table were written instead of 41, and 25 MiB of manifests instead of 14. 4.15 and the measurements of M4 meet this.
-- *5.10*: fewer extent nodes make node segments shorter. The 8 data blocks that go beside them (`FEW` in space.rs) are a number of the writer, not of the format. An extent has up to 4 blocks (5.9), and 8 is a multiple of 4. So an fsync of 64 KiB cuts no extent, if the allocator places a window as a whole: beside the nodes only if all of it fits into what is left of `FEW`.
+- *5.10*: fewer extent nodes make node segments shorter. The 8 data blocks that go beside them (`FEW` in space.rs) are a number of the writer, not of the format. An extent has up to 4 blocks (5.9), and 8 is a multiple of 4. The blocks of an extent go beside the nodes only as a whole, so this border cuts none.
 - *5.12*: no stored field says which segments have tree nodes. Take the places of the blocks from the trees. A check could also compare the index of each pack with the table; no check reads it yet. A segment without an object is no damage if `never_stored` (object/gc.rs) says so; the same goes for 5.13, V4.3 and V4.4.
 - *V4.3, V4.4*: a pack keeps its index when segments in it die or move, so the index never decides what is in use. In a branch it may name numbers of the parent.
 - *Compaction*: with random overwrites the requests per GB of garbage are as many as before. The object of a small commit is read once, as before, also if it is a pack: a pass takes small packs as a whole (`choose_sparse` in object/volume/compact.rs). If few objects are small and a pass has less than 4 MiB for its pack, only the sparse segment moves, and the rest needs a second request later. With a table that is merged at each commit (`merge_after` 0, not the default) the compaction so wrote 30% more with commits of 100 blocks.
@@ -1182,7 +1207,7 @@ server/readdir.rs, core/engine/dirs.rs. 5.7 did the larger part: the cookie is t
 
 *Merged.* What is stored, and its rules: [storage-layout.md](storage-layout.md#extents). The code: `Extent` in core/engine/mod.rs; `extent_at`, `split_extent` and `remove_extents_from` in core/engine/files.rs.
 
-1 TiB needs 268 million extents until 5.10. Everything that reads or changes a file accepts extents of several blocks; nothing but tests writes them.
+Everything that reads or changes a file accepts extents of several blocks. Before 5.10 nothing but tests wrote them, and 1 TiB needed 268 million.
 
 Why it is so:
 
@@ -1194,30 +1219,34 @@ Why it is so:
 Notes for what comes next:
 
 - Calls for tests: `Fs::debug_join_extents(most)` joins what is already written. It stays useful after 5.10, because it makes extents of every length at any place. The tests are in core/engine/runs.rs; the models of snapshots, replays and a full disk, the sweeps with failing reads and the backup tests join too.
-- `foresee` lists the blocks of a write, and a read scans them, not their windows. The entry before a key is on the way to the key, and so is the place behind it, so a split needs no more. With windows a few percent of the small reads and writes would fetch one more leaf. A writer that joins what is beside its blocks (5.10) has to list the window of the first and of the last one.
-- Taking it out again: 5.10 alone by its writer. 5.9 too: the two codecs, `CHILD_SIZE`, `extent_at` and the versions, before the freeze.
+- `foresee` lists the blocks of a write, and a read scans them, not their windows. The entry before a key is on the way to the key, and so is the place behind it, so a split needs no more. With windows a few percent of the small reads and writes would fetch one more leaf. The writer of 5.10 needs no window either: what it may join ends just before its first block.
+- Taking it out again: [5.10](#510-extents-of-several-blocks-2-of-2-writers-create-them-m) alone by its writer. 5.9 too: the two codecs, `CHILD_SIZE`, `extent_at` and the versions, before the freeze.
 
-Known limits: no volume is smaller before 5.10. A delete reads every leaf of the extent tree until 5.11. Volumes and images of the version before are refused.
+Known limits: a delete reads every leaf of the extent tree until 5.11. Volumes and images of the version before are refused.
 
 ### 5.10 Extents of several blocks (2 of 2): writers create them (M)
 
+*Merged*, and [5.22a](#522-scale-gate-on-the-final-format-m) decides whether it stays. What a write makes: [storage-layout.md](storage-layout.md#what-a-write-and-a-commit-store); figures: [benchmark.md](benchmark.md#extents). The code: `plan_write`, `write_blocks` and `point_run` in core/engine/files.rs, `BTree::replace_range`, and `alloc_run` in core/space.rs.
+
 About 4 times fewer entries for sequential files.
 
-core/engine/files.rs, core/space.rs. The format has all it needs since 5.9: up to 4 blocks (`RUN`), which is no option and not in the manifest. No client sees where an extent ends, so the records of the local log do not change, and a replay may make others. Random overwrites pass the model test. Measure bytes of extent nodes for sequential, small-file and random-overwrite volumes. Keep 5.10 only if sequential volumes need at least 2.5 times fewer bytes and the other two at most 5% more; otherwise remove it before the freeze. 5.9 may stay then, because it costs no stored byte.
+The rule: keep 5.10 only if sequential volumes need at least 2.5 times fewer bytes of extent nodes, and volumes of small files and with random overwrites at most 5% more; otherwise remove it before the freeze. 5.9 may stay then, because it costs no stored byte. With a volume in memory it is met: 4.0 times fewer, as many with files of one block, and never more with random overwrites (`nodes_of_the_extent_tree` in core/engine/runs.rs checks it at a small size).
 
-From 5.9, where a writer was tried and not kept: for each window it allocated all blocks that need a new place, wrote them, and then changed the tree once. Nodes of the extent tree, with a volume in memory:
+Why it is so:
 
-| Volume | One block each | Tried | |
-|---|---|---|---|
-| 1 GiB in order, commits of 64 KiB or of 64 MiB | 6,393 | 1,598 | 4.0 times fewer |
-| 120,000 files of one block | 2,926 | 2,926 | the same |
-| 120,000 files, four of ten with 2 to 16 blocks | 12,272 | 4,811 | 2.6 times fewer |
-| The first one, after random overwrites of 4 KiB, 1,000 in each commit: 10%, 50%, 100% and 200% of its blocks | 6,393 | 1,600, 3,222, 3,492, 4,010 | 4.0 to 1.6 times fewer |
+- *One piece, one change of the tree*: the blocks of a window that need a new place are allocated first, in a row, then the tree changes once, then the content is written. `replace_range` allocates all its nodes before the first change. Single inserts and removals would need steps back, and a removal takes space too, so these could fail on a full disk and leave blocks that nothing refers to.
+- *A block that may change in place stays in place*, also if all of its window is written: a new place would waste one that is uploaded.
+- *Only the extent directly before is made longer*, and only if the numbers follow each other. In a volume they rise, so none can follow on the other side. Nothing copies blocks to make longer extents.
+- *At the end of a segment* the shorter extent is taken, and the rest is a piece of its own.
+- *Kept back on a full disk* (`tree_reserve`): one block more per level of the extent tree, since a piece may take three nodes per level.
 
-- Allocate a window as a whole before the tree changes, or a new node gets between its blocks. Beside the nodes only if all of it fits (5.6). At the end of a segment take the shorter extent.
-- An overwrite of a window with several entries removes some. That needs `Step::Remove` in `foresee`, and another look at `tree_reserve` and at the steps back on a full disk: the one that was tried had none, and left blocks that nothing refers to.
-- Small writes in order make extents of several blocks only if the writer extends the last one of the open commit.
-- Some tests count on one entry per block to get trees of three levels or a full disk.
+Notes for what comes next:
+
+- Tests: `Fs::debug_longest_extent(1)` lets writes make one extent per block, as before 5.10. That is also how 5.22a compares, and how a test gets a tree of three levels. It is no option and not stored.
+- Taking it out: revert the two commits with the writer and its figures; `replace_range`, `Step::Join` and `alloc_run` have no other user yet. As a first step let `Fs::longest` begin at 1. Volumes that were written meanwhile stay readable because of 5.9.
+- `Step::Join` stands for the fewest entries there can be after the change, one, so the look-ahead finds all neighbours. If a segment ends in the middle of a large write, the tree gets one entry more than that, and a later window of the same write might need another neighbour. Then it is read under the lock and counted as late. No test met it.
+
+Known limits: nothing joins extents that random overwrites took apart, but a write over the whole window. An image takes consecutive blocks only where they happen to be free. Nothing was measured on a store, or with more than 1 GiB.
 
 ### 5.11 Large deletes in batches (M)
 
@@ -1234,6 +1263,8 @@ From 3.22: with batches of limited size a delete never needs more blocks than on
 From V4.2: a change that finds out only after its first step that a tree node is missing still ends the process with exit status 4, as it does for a damaged one. That can happen to a delete with more blocks than one request may fetch, after 128 rounds, and for a block that was not foreseen. With batches the first case goes away.
 
 From 5.9: a batch may end inside an extent. Count blocks, not entries, and end at the end of an entry; `remove_extents_from` can cut only at the front of what goes. `Fs::file_blocks` falls with each batch.
+
+From 5.10: files written in order have up to 4 times fewer leaves to read. `BTree::replace_range` removes a range and puts up to three entries there in one step, for instance the rest of an extent that a batch ends in.
 
 *Local log*: the record is the unlink. The batches are internal work without a record and run again after a replay from the orphan list.
 
@@ -1261,6 +1292,8 @@ The go decision depends on a tested restore.
 
 object/backup.rs, binary. Into an empty prefix under a new uuid. Test between two RustFS instances, since one bucket on one disk is no backup.
 
+From 4.23: the `change` of the root directory is the generation of the junction table. If that comes back from a backup, the same number can return with other junctions, and a client that has seen it keeps the old names. So say in the manual: mount again after a restore.
+
 *Local log*: a restored volume has a new uuid and no mark, so no log on any node fits it.
 
 From 5.7: it keeps the `name_key` of the original, although its uuid is new. With another key no name is found, and only `churnfs-fsck` shows it. The test looks files up by name.
@@ -1285,7 +1318,7 @@ The trial needs a supervised, repeatable install.
 
 deploy/, pr.yml. Storage-ops 13. Publishing an image to a registry waits for the owner.
 
-As built: how to run it, and what signals and exit codes mean, is in [deploy/README.md](../deploy/README.md). `deploy/check.sh` is the test, on GitHub and locally. `nfs/tests/deploy_files.rs` ties the stop time of both files (90 s) to the limits in the code: 30 s for requests, 30 s for the last commit, 8 s to judge what is left in the log, 5 s to close it, 16 s for the last beat. tini is process 1 of the image, because the server has no handler for a signal before it serves. The image has every program but `churnfs-ds`, by a pattern. No program has `--version`; the image has a label with the revision, if the build is given one. Notes for what comes next:
+As built: how to run it, and what signals and exit codes mean, is in [deploy/README.md](../deploy/README.md). `deploy/check.sh` is the test, on GitHub and in a virtual machine of its own. `nfs/tests/deploy_files.rs` ties the stop time of both files (90 s) to the limits in the code: 30 s for requests, 30 s for the last commit, 8 s to judge what is left in the log, 5 s to close it, 16 s for the last beat. tini is process 1 of the image, because the server has no handler for a signal before it serves. The image has every program but `churnfs-ds`, by a pattern. No program has `--version`; the image has a label with the revision, if the build is given one. Notes for what comes next:
 
 - 3.37 (done): the log of a server is in `StateDirectory=churnfs/%i` of the unit, which is the default path of `--log-dir`, and in one named volume for each server in the example. The `ENTRYPOINT` ends with `--log-dir none`; of this option alone the last value counts (`last_wins` of `Options::parse`), and any other one given twice is an error. deploy_files.rs adds up the limits of a stop. The sum is over 88 s, so a new step needs a longer stop time in both files: add it there.
 - 3.36: the unit lets the server read `boot_id`. Do not add `ProcSubset=pid`, which hides it.
@@ -1352,7 +1385,7 @@ e2e. Testing 5: kill, pause, cut from the store, kill the controller, with two o
 
 The draft measured only before most format changes. A bad page or record size found later would need a migration.
 
-- **5.22a**: the table for one volume, at level `local` too. After 4.19, 5.8, 5.12, 5.13 and V5.2. Run it as soon as these are merged. It decides whether 5.10 stays; 5.9 alone costs no stored byte. Its figures for `ls -l` and `rm -r` of a large directory go to the owner with question 28.
+- **5.22a**: the table for one volume, at level `local` too. After 4.19, 5.8, 5.12, 5.13 and V5.2. Run it as soon as these are merged. It decides whether [5.10](#510-extents-of-several-blocks-2-of-2-writers-create-them-m) stays; 5.9 alone costs no stored byte. To compare, `Fs::debug_longest_extent(1)` writes as before 5.10, but only a test can call it. Its figures for `ls -l` and `rm -r` of a large directory go to the owner with question 28.
 - **5.22b**: the density run, creating and opening a branch, aged volumes with branches, and each row of 5.22a that a later change of the format touches. After 4.17, 5.20 and V4.8, which checks volumes with branches. Also 100,000 empty volumes: whether RustFS takes that many directories under `vol/`, and how S3 spreads them, is not measured (V5.1).
 
 object and core scale tests, e2e, docs/benchmark.md. The whole 'one volume' target table: synthetic 1 and 10 TiB tables, 10 million files, a 50-100 GB fill and one million files on RustFS, takeover with a snapshot, and the 80,000-file unpack compared with 3.28, at the same level and with the same number of clients; the one million files need many clients at once too. A clean streaming check on aged volumes with snapshots. A miss is fixed before 5.19. Also: creating a snapshot and a branch at two sizes, and opening a branch. And the density run of 4.17 with 50,000 open volumes on RustFS, so that a surprise comes before the freeze.
@@ -1387,7 +1420,7 @@ As built: [how a call works and its limits](architecture.md#snapshots-by-a-call)
 
 - `stored` in server/snapshots.rs asks for the commit with the last change of the snapshots (`Fs::ticket_for_snapshots`). That means the bucket at every level, and the log never answers it: `a_snapshot_is_there_without_the_log` in nfs/tests/p99_log_replies.rs.
 - V3.7: `Fs::snapshot_make` inside `Session::change`, with `MadeBy::Mkdir`, the user ID and the hash of the call as the ID. Then the reply waits as others do, for the bucket, with `Fs::ticket_for_snapshots`. `snapshot_make` finds a snapshot with the same ID however old it is, and the hash counts for ten minutes: if `new` is false, read `origin.made` with `snapshot_info` in the same closure, and answer EXIST after that time. `is_scheduled` (snapshot_sched.rs) has the names that only the schedule may use. To look a name up reads the records of all snapshots; the limit of 100 checkpoints keeps that small.
-- V4.5: counts the forks in `SnapInfo::forks` and raises `branches_change` with each; `Fs::set_snapshot_forks` is for tests and goes. Whatever changes the record calls `snapshots_changed`, as it does, or an answer does not wait for the change. A snapshot with forks is refused by `begin_deletion`, and the schedule steps over it.
+- Whatever changes the record of a snapshot calls `snapshots_changed`, as the calls for forks do, or an answer does not wait for the change. A snapshot with forks is refused by `begin_deletion`, and the schedule steps over it.
 - V4.12 and 5.20: the record has an expiry, and the call refuses the parameter `expiry` until something acts on it.
 - 4.16: a closed volume gets 503, since no node serves it. The call has to open it.
 - K6: TLS goes into admin_client.rs.
@@ -1423,9 +1456,10 @@ A branch reads its parent's segments and never writes or deletes them.
 
 object/{manifest,volume,segment}.rs, core/{space,volume}.rs. After 3.17, 5.1, 5.3, 5.4 and V4.2, and after V5.1, since the lineage names volumes by their uuid. Blocks below the snapshot's boundary are in the parent, the rest in the branch; each range names its volume, so a branch of a branch reads without a chain. The format must also allow an inherited number to be located in the branch itself, which V4.9 needs, and the entry of the direct parent has the key of the fork entry (V4.5). Freeing an inherited block only lowers a counter. That counter starts with the nodes and data blocks of the snapshot's record (5.1), is in the manifest, and falls when the last use in the branch ends, its own snapshots included. After a detach it is 0, although the numbers are still below the boundary. All blocks of an extent are in one segment (5.9), so one look at its first block says whether it is inherited, but the counter falls by the number of blocks that go. The length of the extent tree of a branch is the data blocks of the record. The segment cache is keyed by the volume that wrote the segment. Read-critical tag, so an old build refuses it.
 
-As built: the format is in [storage-layout.md](storage-layout.md#the-lineage-of-a-branch), how it works in [architecture.md](architecture.md#branches-of-a-snapshot), the code in object/lineage.rs and `SegmentDevice::location`. `Manifest::branch_of` makes manifest 1, and `debug_create_branch` is a way to one for tests. Notes for what comes next:
+As built: the format is in [storage-layout.md](storage-layout.md#the-lineage-of-a-branch), how it works in [architecture.md](architecture.md#branches-of-a-snapshot), the code in object/lineage.rs and `SegmentDevice::location`. `Manifest::branch_of` makes manifest 1. Notes for what comes next:
 
-- V4.4: a server refuses a branch (`not_a_branch` in object/volume.rs, called by `open_volume_with`, by the search for the owner in liveness.rs, and by replica.rs). Tests and tools open one with session 0.
+- V4.4: a server refuses a branch (`not_a_branch` in object/volume.rs, called by `open_volume_with`, by the search for the owner in liveness.rs, and by replica.rs). Tests and tools open one with session 0. Until then a server must not call `first_use` either, which does not refuse.
+- V4.4: `Origin::newest_after(ticket)` reads the newest manifest by a read that began after the one with that number, and shares it. That is the second look: take `begun()` first, then look at what is remembered.
 - V3.6 (rollback): the count of inherited blocks never rises. What a rollback brings back was held by a snapshot, so it was never taken off.
 - V4.15: what a fork uses itself is `blocks_in_use` less `inherited`.
 - Tests: object/tests/branches.rs, and both tests with random orders also run in a branch, each night with new seeds.
@@ -1454,6 +1488,8 @@ From V4.2, for V4.3 to V4.6:
 
 ### V4.5 Branches: fork entry and first use **F** (L)
 
+*Merged.*
+
 A name that costs one record, and becomes a volume when somebody uses it.
 
 New object/branch.rs, object/keys.rs, core/engine/snapshots.rs. After V4.3, 3.35, 5.7 (secret key for the hash of names), V3.4 (the record of a snapshot has the number of its forks) and 4.11a: the design stands, if the handle from CREATE never answers MOVED ([F1, F2, F9](#answers-of-411a)). The [entry](volume-scale-design.md#recording-a-fork) and the [first use](volume-scale-design.md#first-use-of-a-fork) are in the design. The order of its steps carries the safety; do not make them parallel. A volume with entries has a tag that older builds refuse.
@@ -1471,7 +1507,17 @@ From 5.7: the first manifest of a fork copies `name_key` of its parent, or no na
 
 *Local log*: a fork starts from a snapshot and an entry in the bucket, so it never needs the log of its parent's owner. It takes over neither mark nor `loss` from the parent. Its level comes from the call, otherwise from the parent; if the parent has none, from the node.
 
-From V4.3: `Manifest::branch_of` makes manifest 1 and copies `name_key`. It takes the key of the entry (`entry_key` with the real slot) and the session of its owner, so this item can write it with a takeover in the same request, without a second manifest. It refuses a size that leaves no room to delete anything, unless that is the size of the parent: the call must say so. The first commit after the first use costs one segment and one manifest, also for a fork that is only read, since it stores the empty tree of snapshots; the [request table](volume-scale-design.md#first-use-of-a-fork) does not have them, and nobody waits for them. Remove `debug_create_branch`. Until the entry is there nothing keeps the snapshot of a branch.
+From V4.3: `Manifest::branch_of` makes manifest 1 and copies `name_key`. It takes the key of the entry (`entry_key` with the real slot) and the session of its owner, so this item can write it with a takeover in the same request, without a second manifest. It refuses a size that leaves no room to delete anything, unless that is the size of the parent: the call must say so. The first commit after the first use costs one segment and one manifest, also for a fork that is only read, since it stores the empty tree of snapshots; the [request table](volume-scale-design.md#first-use-of-a-fork) does not have them, and nobody waits for them. Until the entry is there nothing keeps the snapshot of a branch.
+
+As built: the format is in [storage-layout.md](storage-layout.md#fork-entries), how it works in [architecture.md](architecture.md#branches-of-a-snapshot), the code in core/engine/forks.rs and object/branch.rs. Notes for what comes next:
+
+- V4.4: `Waiter::gives_up` in liveness.rs takes a volume off the list of the session without the lock of that volume. Today no server waits for a fork. Once one does, it can take away the mark that a first use of the same fork in another thread has just set; after a crash the next process would not know the fork. So give up under `lock_volume`, or take away only a mark of one's own.
+- V4.6: `Fs::fork_remove` only takes the entry away. Whoever calls it has the decision object in the bucket first: `decide` in object/branch.rs, with `Decision::Dropped`. Nothing deletes these objects yet. A first use that finds no entry in step 5 leaves manifest 1, and maybe a decision object made anew; the searches of 4.19 and 7.2 find them. Such a fork also stays on the session's list of volumes that nobody has open (`NodeLease::left`), and so in every beat, until the process ends: `give_left` answers `Stays` and the agent does not look again. Whoever removes its log takes it off that list too (`settle` in liveness/left.rs). A read-only open at manifest 1 (`open_volume_read_only`, replica.rs, `churnfs-fsck`) does not look for the entry: decide that here.
+- V4.7: `first_use` takes a closure for the call to the owner of the parent. It holds the lock of the volume in this process meanwhile, so give the call a time limit, and answer `Asked::Later` after it. After `LastWord` it reads the parent once more, since a commit may have come between. `FirstUse::Dropped` means that the owner should be told. How many run at once is for the caller to limit.
+- V4.12: `first_use` refuses an entry with an expiry. The due marker goes in before the decision object, and then that refusal goes.
+- 5.20: `first_use` refuses an entry with a level or an allowance, until manifest 1 can store them.
+- V4.13: `fork_add` finds its slot by the tree alone, so a replay finds the same one. It checks the size and the quarter of the slots, and no other limit: that of names, and that a fork has no forks, are for the caller. The same call has the same maker and hash, however old the entry is.
+- Tests: names against a model in core/engine/forks.rs, each night with 2 million; object/tests/forks.rs. tests/common/forks.rs makes a fork in the usual way.
 
 ### V4.6 Branches: removing forks, snapshots and volumes **F** (M)
 
@@ -1599,6 +1645,12 @@ Density (decisions 17 and 18): the survivor may already be near its limits for v
 
 From 4.20: test that thousands of clients connect to the survivor at once. The queue of the listener is short; macOS reset connections beyond about 128 at a time.
 
+From 4.23: a client that is sent to a node that has just died waits there until that node answers again, for good if it never does. If the volume comes back to the first node meanwhile, the mount hangs (seen with Linux 6.8). Only an address that is taken over ends this. That is so too if the killed node is up again after seconds. And if its machine refuses the connection, as it does while the new process waits up to 15 s for its old session, the mount gives I/O errors for good (error 6 in the kernel log; seen each time in three tries). Until this item, a node could open a connection to the new owner before it names it, and answer DELAY if that fails; then the nodes must reach each other on the NFS port. Test it: the owner is killed, and a client follows a referral to it in the 15 s before its session is broken.
+
+Also from 4.23: this item is the only cure for the [crash of the client's kernel](architecture.md#what-a-move-can-do-to-a-linux-client), since a client whose address stays does not move. It may also be what crashed the VM that our containers share, earlier. So test moves only in a VM of their own: `MOVES=30 deploy/check.sh`, several clients with several programs, and look for `Oops` in the kernel log as well as for `migration`. A planned move then has to take the address along too, which the text above plans only for a dead node. With IPv6 a mount is also lost if the client has requests on their way, because a node has no second address to name (`Session::own_place`).
+
+Also from 4.23: when a directory changes, Linux looks up the volumes mounted in it again, and detaches the mount of each one that this node has begun or stopped to serve since the last time, because a referral has no filehandle ([what it does](architecture.md#what-a-move-can-do-to-a-linux-client)). For the root that happens only when a junction comes or goes, but for a directory of a volume (V5.2) or `.branches` ([F5](#answers-of-411a)) with every new name. So the answer to a LOOKUP must depend on the address and not on the process: a volume that belongs to another address than the one the client has come to is a referral, also if this node serves both. Then it changes only when a volume gets another address. Test with `deploy/check.sh`, which compares the mounts.
+
 From 4.9: thousands of clients that register at once cost time that grows with the square of their number, because each SETCLIENTID looks at the leases of all clients, and RENEW, OPEN and LOCK at those of one of the 64 buckets. This was so before 4.9, which made each look several times slower. Measured on Linux with 4 CPUs on a busy machine: 0.5 ms for a SETCLIENTID with 20,000 clients, so 5 s of CPU until all are registered, or 10 s if they come to a node that has as many already, and 1.3 to 2.1 ms with 50,000. With 200,000, in another run, 8 to 10 ms, and 0.12 to 0.17 ms for an OPEN. Remedy: each bucket remembers the earliest end of a lease that its last scan saw, and is not scanned again before that; in a trial a SETCLIENTID then took 7 µs with any number of clients. The remembered time must be set back when a client is added, when a record gets the `Lease` of another one (4.10), and when a test shortens or ends leases (`set_lease`, `end_lease`). The trial did not do all of that, and `a_use_of_either_id_keeps_both` failed. `many_clients` in `open_state_scale` prints the times.
 
 *Local log*: the survivor serves the volumes without the lost node's log, so this is the case in which `local` loses. If the dead node starts again within 15 s it keeps its session, its volumes and its address; the survivor must not take the address before the session is broken. Test both.
@@ -1610,6 +1662,8 @@ Ends the grace period early for volumes nobody used, which matters when one node
 New nfs/state/clients_log.rs, object/keys.rs. One small object per volume, many clients per PUT; a client's first open waits for its batch. Refuses reclaims from unlisted clients. A session says whether its process writes such records. If it does, and there is no record of any epoch, nobody held state, so that a volume without opens costs no request. For that, an owner that starts a grace period, or gets state by a move, writes a record with the clients it knows of and the mark "grace not over" or "state unknown" before it serves, and if there was no record, before its takeover manifest, with a conditional create (a record left by a node that lost the takeover only costs a full grace period), and replaces or deletes it when the grace period ends. A record with such a mark, or one of an epoch before the previous owner's, means a full grace period; clients that it names may reclaim, and nobody is refused if the state was unknown. An unreadable record, or a session that does not say it, means unknown: full grace period and no refusals. End early only if a record written under the previous owner's epoch is empty and has no mark, or if there is no record in the sense above. Test two crashes in a row, the second during the grace period. Test: upgrade from the frozen format with a client that holds a lock.
 
 From 3.27: a commit could also store the last reply of each client (4.0) or session slot (4.1) to a change that must not run twice. The next owner would then answer a repeated REMOVE or RENAME as the first one did, instead of `NOENT`. It belongs to the format, so decide before 5.19.
+
+From 4.23: a clean stop has the same effect as a crash for requests that were done but not answered: the client sends them again to the next owner. A stop could send the answers of finished requests first and only then close the connections. That needs no format.
 
 *Local log*: this record is for other nodes, so a client's first open waits for the bucket at both levels. Count what that costs a sandbox: one wait for each volume and client, not for each file.
 
@@ -1729,7 +1783,7 @@ An operator limits the bytes and the number of forks of a volume with everything
 
 New nfs/allowance.rs, core/engine/{mod,files,snapshots}.rs, server/{admin,ops_names,ops_read}.rs, nfs/slot.rs, fsck. After V4.13. The [design](volume-scale-design.md#limits-for-a-whole-tree) has the portions, the order of the two commits and the errors. Not in the trial, which has no forks of volumes with real data.
 
-- There is a second bound beside the size of the volume: own blocks and what was handed out, against the allowance. It is checked where the size is checked before a change begins (`check_space`, `alloc_data_block`), **never in the allocator**, so that no change that has begun and no commit can fail on it. It holds for what makes the tree larger: data, new files, directories, links, symbolic links and attributes, a checkpoint, a new fork, and what is handed out. It does **not** hold for deleting, truncating to less, renaming, changing times and rights, removing a checkpoint or an entry, recording a "less", or for replay and compaction. Those look at the size only. The check says which bound was met, so that the error is right. Data stops early enough to delete, as today.
+- There is a second bound beside the size of the volume: own blocks and what was handed out, against the allowance. It is checked where the size is checked before a change begins (`check_space`, `alloc_data`), **never in the allocator**, so that no change that has begun and no commit can fail on it. `alloc_data` takes up to 4 blocks at once: near the allowance it takes fewer, as it does when few blocks are free, so that data that still fits is not refused. It holds for what makes the tree larger: data, new files, directories, links, symbolic links and attributes, a checkpoint, a new fork, and what is handed out. It does **not** hold for deleting, truncating to less, renaming, changing times and rights, removing a checkpoint or an entry, recording a "less", or for replay and compaction. Those look at the size only. The check says which bound was met, so that the error is right. Data stops early enough to delete, as today.
 - "More" and "less" are calls between nodes like that of V3.4. Every answer that gives or confirms something waits for the bucket, whatever the level. Calls that wait are in one queue per node; a node has one request under way for each owner, for up to 1,000 volumes.
 - A volume from before this item may use more than it holds. It asks first, and then counts as one whose limit was lowered.
 - No entry gets more than the setting of its parent for each fork. A lowered one takes nothing back.

@@ -10,21 +10,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use churnfs_core::block::BlockDevice;
-use churnfs_core::engine::{Fs, FsError, ROOT_INO, SHORT};
+use churnfs_core::engine::{Fs, FsError, NewFork, ROOT_INO, SHORT};
 use churnfs_core::health::missing_object;
 use churnfs_core::store::StoreError;
+use churnfs_object::branch::first_use_as;
 use churnfs_object::keys::test_id;
 use churnfs_object::segment::encode_segment;
-use churnfs_object::segtable::{
-    Change, Entry, Kind, Live, Location, Page, PageRef, PageSource, Stamp, TableError, TableRoot,
-};
+use churnfs_object::segtable::{Change, Entry, Kind, Live, Location, Stamp, TableRoot};
 use churnfs_object::{
-    acquire_volume, create_volume, debug_create_branch, debug_origins, force_volume, open_replica,
-    open_volume, open_volume_as, open_volume_read_only, Ancestor, Bucket, BucketOp, CreateError,
-    ETag, Fault, FaultBucket, Fetched, GcPolicy, Lineage, LivenessPolicy, Manifest, ManifestLog,
-    MemObjectStore, NodeLease, ObjectMeta, ObjectVolume, ReplaceError, SegmentCache, SegmentDevice,
-    VolumeKeys,
+    acquire_volume, create_volume, debug_origins, force_volume, open_replica, open_volume,
+    open_volume_as, open_volume_read_only, Ancestor, Bucket, CreateError, ETag, Fetched, ForkPath,
+    GcPolicy, Lineage, LivenessPolicy, Manifest, ManifestLog, MemObjectStore, NodeLease,
+    ObjectMeta, ObjectVolume, ReplaceError, SegmentCache, SegmentDevice, VolumeKeys,
 };
+use common::forks::{enlarge, enter, first, new_fork, said, session, Pages};
 use common::live_map::assert_live_map;
 use common::on_each_store;
 
@@ -55,9 +54,11 @@ fn open(store: &Store, root: &str, vol: &str) -> Open {
     (fs, volume)
 }
 
-fn branch_of(store: &Store, root: &str, parent: &str, snap: u64, vol: &str) -> Manifest {
-    let (parent, id) = (test_id(parent), test_id(vol));
-    debug_create_branch(store.clone(), root, parent, snap, id, "n1", None).unwrap()
+/// Make `vol` a fork of snapshot `snap` of the volume `p`. Nobody has it open
+/// afterwards, and it is as its first use left it.
+fn branch_of(store: &Store, root: &str, p: &mut Open, snap: u64, vol: &str) -> Manifest {
+    let f = enter(&mut p.0, p.1.vol_id(), snap, test_id(vol));
+    first(store, root, &f).1.last_manifest()
 }
 
 fn write(fs: &mut Fs, name: &str, at: usize, data: &[u8]) {
@@ -226,20 +227,15 @@ fn reads_its_parent_and_writes_its_own(connect: &dyn Fn() -> Store, root: &str) 
     settle(&mut p);
 
     let store = connect();
-    let first = branch_of(&store, root, "p", snap, "b");
+    let f = enter(&mut p.0, test_id("p"), snap, test_id("b"));
+    let first = first(&store, root, &f).1.last_manifest();
     assert_counted(&first);
     assert_eq!((first.generation, first.table.live_blocks()), (1, 0));
     assert_eq!(first.quota_usage, usage);
-    // Once more: the same one. And no other under its name.
-    assert_eq!(branch_of(&store, root, "p", snap, "b"), first);
-    let other = |vol, blocks| {
-        let (parent, id) = (test_id("p"), test_id(vol));
-        debug_create_branch(store.clone(), root, parent, snap, id, "n1", blocks)
-    };
-    for (vol, blocks) in [("b", Some(SIZE - 1)), ("p", None)] {
-        let e = other(vol, blocks).unwrap_err();
-        assert!(matches!(e, FsError::AlreadyExists), "{vol}: {e:?}");
-    }
+    // There is no second first use.
+    let again = first_use_as(&store, root, &f, ("n1", session()), &mut |_| panic!());
+    assert_eq!(said(&again.unwrap()), "exists");
+    assert_eq!(head(&store, root, "b"), first);
 
     let (fs, m) = open_volume_read_only(connect(), root, test_id("b"), None).unwrap();
     assert_eq!(m, first);
@@ -309,6 +305,7 @@ fn a_branch_never_writes_or_deletes_for_its_parent() {
         write(&mut p.0, file, 0, &data(600, 1));
     }
     let snap = p.0.snapshot_create(b"s").unwrap();
+    let f = enter(&mut p.0, test_id("p"), snap, test_id("b"));
     settle(&mut p);
     drop(p);
     let of_parent = || {
@@ -318,11 +315,15 @@ fn a_branch_never_writes_or_deletes_for_its_parent() {
             .map(|k| (k.clone(), store.get(&k).unwrap()));
         objects.collect::<Vec<_>>()
     };
-    let before = of_parent();
+    let mut before = of_parent();
 
     let log = Log::new(store.clone());
     let bucket: Store = log.clone();
-    branch_of(&bucket, "r", "p", snap, "b");
+    drop(first(&bucket, "r", &f));
+    // But for one object, which says that the fork is used.
+    let decision = keys("r", "p").fork_decision(f.entry, f.fork);
+    before.push((decision.clone(), Some(b"used".to_vec())));
+    before.sort();
     for round in 0..3u8 {
         let mut b = open(&bucket, "r", "b");
         b.1.set_gc_policy(GcPolicy {
@@ -355,7 +356,9 @@ fn a_branch_never_writes_or_deletes_for_its_parent() {
     assert!(compacted && deleted, "the branch had nothing to do");
     for (op, key) in calls {
         assert!(
-            ["get", "list"].contains(&op) || key.starts_with(keys.base()),
+            ["get", "list"].contains(&op)
+                || key.starts_with(keys.base())
+                || (op, &key) == ("create", &decision),
             "{op} {key}"
         );
     }
@@ -372,10 +375,10 @@ fn a_branch_of_a_branch() {
     write(&mut p.0, "f", 0, &want);
     let first = p.0.snapshot_create(b"s").unwrap();
     settle(&mut p);
-    let mut snap = first;
+    let (mut snap, mut of) = (first, p);
     // Each changes a part of what the one before has.
-    for (i, (parent, vol)) in [("p", "b"), ("b", "c"), ("c", "d")].iter().enumerate() {
-        let m = branch_of(&store, "r", parent, snap, vol);
+    for (i, vol) in ["b", "c", "d"].into_iter().enumerate() {
+        let m = branch_of(&store, "r", &mut of, snap, vol);
         assert_counted(&m);
         assert_eq!(m.ancestors().len(), i + 1);
         let mut v = open(&store, "r", vol);
@@ -386,7 +389,9 @@ fn a_branch_of_a_branch() {
         snap = v.0.snapshot_create(b"s").unwrap();
         settle(&mut v);
         assert!(read(&v.0, "f") == want, "{vol}");
+        of = v;
     }
+    drop(of);
     let m = head(&store, "r", "d");
     let ends: Vec<u64> = m.ancestors().iter().map(|a| a.end).collect();
     assert!(ends.is_sorted() && ends[2] == m.table.first_own());
@@ -412,7 +417,7 @@ fn a_branch_of_a_branch() {
     }
 
     // One that was forked before it wrote a segment has none to read from.
-    let mut m = branch_of(&store, "r", "p", first, "e");
+    let mut m = branch_of(&store, "r", &mut open(&store, "r", "p"), first, "e");
     m.uuid = test_id("x").0;
     let l = m.lineage.as_mut().unwrap();
     let (volume, end) = (test_id("e").0, l.ancestors[0].end);
@@ -425,15 +430,6 @@ fn a_branch_of_a_branch() {
     let between = keys("r", "e");
     let asked = log.take();
     assert!(!asked.iter().any(|c| c.1.starts_with(between.base())));
-}
-
-struct Pages<'a>(&'a Store, &'a VolumeKeys);
-
-impl PageSource for Pages<'_> {
-    fn page(&self, r: &PageRef) -> Result<Arc<Page>, TableError> {
-        let raw = self.0.get(&self.1.page(&r.name))?.expect("a page");
-        Ok(Arc::new(Page::decode(&raw, r)?))
-    }
 }
 
 /// Full segments `segments`, stored, in the table of a volume whose own ones
@@ -512,14 +508,14 @@ fn a_kept_table_older_than_the_snapshot() {
     write(&mut p.0, "a", 0, &data(600, 1));
     let one = p.0.snapshot_create(b"s").unwrap();
     settle(&mut p);
-    branch_of(&store, "r", "p", one, "b");
+    branch_of(&store, "r", &mut p, one, "b");
     let b = open(&store, "r", "b");
     assert!(read(&b.0, "a") == data(600, 1));
     write(&mut p.0, "a", 0, &data(600, 2));
     write(&mut p.0, "new", 0, &data(600, 3));
     let two = p.0.snapshot_create(b"s").unwrap();
     settle(&mut p);
-    branch_of(&store, "r", "p", two, "c");
+    branch_of(&store, "r", &mut p, two, "c");
     let c = open(&store, "r", "c");
     assert!(read(&c.0, "a") == data(600, 2));
     assert!(read(&c.0, "new") == data(600, 3));
@@ -544,8 +540,15 @@ fn block(dev: &SegmentDevice, n: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Nothing keeps the snapshot yet. A branch of one that is gone must say so,
-/// and never read zeros.
+/// Take away the name of the fork `vol`, as if it had never been used.
+fn forget(p: &mut Open, snap: u64, vol: &str) {
+    let name = test_id(vol).to_string();
+    let (key, entry) = p.0.fork_named(snap, name.as_bytes()).unwrap().unwrap();
+    assert!(p.0.fork_remove(key, &entry.uuid).unwrap());
+}
+
+/// The name keeps the snapshot. A branch without one, whose snapshot is gone, must
+/// say so and never read zeros.
 #[test]
 fn what_the_parent_removed_is_an_error() {
     let mem = Arc::new(MemObjectStore::new());
@@ -561,12 +564,13 @@ fn what_the_parent_removed_is_an_error() {
         fs.debug_extent_blocks(ino).unwrap()
     };
     let (a, z) = (blocks(&p.0, b"a")[5], blocks(&p.0, b"z")[5]);
-    branch_of(&store, "r", "p", snap, "b");
+    branch_of(&store, "r", &mut p, snap, "b");
     // This one has the table from before.
     let dev = device(&store, "r", "b");
     assert!(block(&dev, z).unwrap() == data(600, 2)[5 * B..6 * B]);
 
     p.0.unlink(ROOT_INO, b"a").unwrap();
+    forget(&mut p, snap, "b");
     p.0.snapshot_delete(snap).unwrap();
     let known = |p: &Open| {
         let m = p.1.last_manifest();
@@ -628,7 +632,8 @@ fn what_the_parent_left_out_is_an_error() {
     settle(&mut p);
     let (ino, _) = p.0.lookup(ROOT_INO, b"a").unwrap().unwrap();
     let blocks = p.0.debug_extent_blocks(ino).unwrap();
-    branch_of(&store, "r", "p", snap, "b");
+    branch_of(&store, "r", &mut p, snap, "b");
+    forget(&mut p, snap, "b");
     p.0.snapshot_delete(snap).unwrap();
     write(&mut p.0, "a", 0, &data(350, 2));
     settle(&mut p);
@@ -688,17 +693,32 @@ fn a_branch_has_room_to_delete() {
     write(&mut p.0, "a", 0, &data(700, 1));
     let snap = p.0.snapshot_create(b"s").unwrap();
     settle(&mut p);
-    let of = |vol, size| {
-        let (parent, id) = (test_id("p"), test_id(vol));
-        debug_create_branch(store.clone(), "r", parent, snap, id, "n1", size)
-    };
-    let inherited = of("same", None).unwrap().inherited();
+    let inherited = branch_of(&store, "r", &mut p, snap, "same").inherited();
     let least = inherited + SHORT;
-    for size in [0, 100, inherited, least - 1] {
-        let e = of("b", Some(size)).unwrap_err().to_string();
-        assert!(e.contains(&format!("at least {least}, not {size}")), "{e}");
+    // In MiB, so there may be a little more.
+    let sized = |fs: &mut Fs, size_mib| {
+        let new = NewFork {
+            size_mib,
+            ..new_fork(b"b", test_id("b"))
+        };
+        fs.fork_add(snap, &new)
+    };
+    let enough = least.div_ceil(256) as u32;
+    for mib in [1, enough - 1] {
+        let e = sized(&mut p.0, mib).unwrap_err().to_string();
+        let said = format!("at least {least} blocks, not {}", mib * 256);
+        assert!(e.contains(&said), "{e}");
     }
-    of("b", Some(least)).unwrap();
+    let entry = sized(&mut p.0, enough).unwrap().key;
+    p.0.commit().unwrap();
+    let (fork, parent) = (test_id("b"), test_id("p"));
+    let f = ForkPath {
+        fork,
+        parent,
+        entry,
+    };
+    let m = first(&store, "r", &f).1.last_manifest();
+    assert_eq!(m.logical_size_blocks, enough as u64 * 256);
     let mut b = open(&store, "r", "b");
     // Fill it up. What is there can still go.
     let (ino, _) = b.0.lookup(ROOT_INO, b"a").unwrap().unwrap();
@@ -721,7 +741,7 @@ fn a_branch_of_a_small_volume() {
     write(&mut p.0, "a", 0, &data(700, 1));
     let snap = p.0.snapshot_create(b"s").unwrap();
     p.0.commit().unwrap();
-    branch_of(&store, "r", "p", snap, "b");
+    branch_of(&store, "r", &mut p, snap, "b");
     let mut b = open(&store, "r", "b");
     b.0.unlink(ROOT_INO, b"a").unwrap();
     settle(&mut b);
@@ -740,11 +760,14 @@ fn many_branches_read_the_parent_once() {
     write(&mut p.0, "a", 0, &data(600, 1));
     let snap = p.0.snapshot_create(b"s").unwrap();
     settle(&mut p);
-    drop(p);
     let names: Vec<String> = (0..100).map(|i| format!("b{i}")).collect();
     for name in &names {
-        branch_of(&store, ROOT, "p", snap, name);
+        let f = enter(&mut p.0, test_id("p"), snap, test_id(name));
+        // With a commit, or the next open would look for the name.
+        first(&store, ROOT, &f).0.commit().unwrap();
     }
+    settle(&mut p);
+    drop(p);
     let log = Log::new(store);
     let bucket: Store = log.clone();
     let cache = SegmentCache::new(64 << 20);
@@ -788,8 +811,11 @@ fn a_cached_read_asks_nobody() {
     let snap = p.0.snapshot_create(b"s").unwrap();
     settle(&mut p);
     let (ino, _) = p.0.lookup(ROOT_INO, b"a").unwrap().unwrap();
-    let n = p.0.debug_extent_blocks(ino).unwrap()[3];
-    branch_of(&store, "r", "p", snap, "b");
+    // Two blocks of one extent, so that no tree node is between them.
+    let blocks = p.0.debug_extent_blocks(ino).unwrap();
+    let n = blocks[4];
+    assert_eq!(blocks[5], n + 1);
+    branch_of(&store, "r", &mut p, snap, "b");
     let log = Log::new(store);
     let bucket: Store = log.clone();
     let dev = device(&bucket, "r", "b");
@@ -803,7 +829,7 @@ fn a_cached_read_asks_nobody() {
     };
     let all = n..n + 2;
     assert_eq!(cached().1, std::slice::from_ref(&all));
-    let want = &data(20, 1)[3 * B..5 * B];
+    let want = &data(20, 1)[4 * B..6 * B];
     let mut buf = vec![0; 2 * B];
     dev.read_blocks(n, &mut buf).unwrap();
     assert!(buf == want);
@@ -815,62 +841,28 @@ fn a_cached_read_asks_nobody() {
 }
 
 /// Volume `p` with `segments` full segments that only its table knows, and
-/// then a file in a snapshot.
-fn large_parent(store: &Store, segments: u64) -> u64 {
+/// then a file in a snapshot with the fork `b`.
+fn large_parent(store: &Store, segments: u64) -> ForkPath {
     let (mut fs, _) = create_volume(store.clone(), "r", test_id("p"), "n1", 1 << 40).unwrap();
     fs.commit().unwrap();
     drop(fs);
-    let keys = keys("r", "p");
-    let log = ManifestLog::in_bucket(store.clone(), &keys);
-    let last = log.head(0).unwrap().unwrap();
-    let mut m = last.next();
-    let mut table = TableRoot::clone(&m.table);
-    let first = m.next_block / 512;
-    let (end, mut n) = (first + segments, 0);
-    for segno in first..end {
-        let entry = Entry {
-            held: 512,
-            live: Live::first(512),
-            at: Location::Own { epoch: 1 },
-            dead: None,
-        };
-        table.record(Change::Add { segno, entry }).unwrap();
-        if table.load() > 30_000 || segno + 1 == end {
-            let at = Stamp {
-                epoch: 1,
-                gen: m.generation,
-                secs: 0,
-                n,
-            };
-            let merged = table.merge_to(&Pages(store, &keys), at, 0, usize::MAX);
-            let merged = merged.unwrap();
-            n += merged.pages.len() as u32;
-            for (name, raw) in merged.pages {
-                store.put_create(&keys.page(&name), raw).unwrap();
-            }
-            table = merged.root;
-            table.drop_retired(table.retired_len()).unwrap();
-        }
-    }
-    m.next_block = end * 512;
-    m.blocks_in_use += segments * 512;
-    m.table = Arc::new(table);
-    log.commit(&last, &m).unwrap();
+    enlarge(store, "r", test_id("p"), segments);
     let mut p = open(store, "r", "p");
     write(&mut p.0, "a", 0, &data(3, 1));
     let snap = p.0.snapshot_create(b"s").unwrap();
+    let f = enter(&mut p.0, test_id("p"), snap, test_id("b"));
     // The table has it in a page then.
     settle(&mut p);
-    snap
+    f
 }
 
-/// To make one, to open it, its first read and its first commit, with a parent
-/// of 1 GiB and of 1 TiB. Only the table of the larger one has more levels.
+/// Its first use, its first read and its first commit, and the next open, with a
+/// parent of 1 GiB and of 1 TiB. Only the table of the larger one has more levels.
 #[test]
 fn requests_of_a_branch() {
     for segments in [512, 512 << 10] {
         let store: Store = Arc::new(MemObjectStore::new());
-        let snap = large_parent(&store, segments);
+        let f = large_parent(&store, segments);
         let log = Log::new(store);
         let bucket: Store = log.clone();
         // The requests, and how many pages of the parent's table were read.
@@ -880,37 +872,36 @@ fn requests_of_a_branch() {
             kinds.retain(|c| c != "get p page");
             let pages = all - kinds.len();
             println!("{segments} segments: {pages} pages of the parent's table");
-            assert!((1..=4).contains(&pages), "{pages}");
-            kinds
+            (kinds, pages)
         };
-        let m = branch_of(&bucket, "r", "p", snap, "b");
-        assert!(m.inherited() < 20 && m.encode().len() < 600);
-        // All nodes that are read were in one commit, so in one segment.
-        let making = [
-            "create b manifest",
-            "get p manifest",
-            "get p seg",
-            "list b manifest",
-            "list p manifest",
-        ];
-        assert_eq!(but_pages(), making);
-
-        let (mut fs, volume) = open_volume(bucket.clone(), "r", test_id("b"), "n1").unwrap();
+        let (mut fs, volume) = first(&bucket, "r", &f);
         volume.set_gc_policy(GcPolicy {
             orphan_scan_interval: Duration::from_secs(3600),
             ..GcPolicy::default()
         });
-        // Every takeover looks for the newest manifest twice.
-        let twice = |c| [c, c];
-        let looks = [twice("get b manifest"), twice("list b manifest")].concat();
-        let opening = [&["create b manifest"], &looks[..]].concat();
-        assert_eq!(log.kinds("r"), opening);
+        let m = volume.last_manifest();
+        assert!(m.inherited() < 20 && m.encode().len() < 600);
+        // The name and the snapshot were in one commit, so in one segment. Before
+        // and after manifest 1 a look at each of the two logs; the parent has
+        // nothing newer.
+        let making = [
+            "create b manifest",
+            "create p forks",
+            "get p manifest",
+            "get p seg",
+            "list b manifest",
+            "list b manifest",
+            "list p manifest",
+            "list p manifest",
+        ];
+        let (kinds, pages) = but_pages();
+        assert_eq!(kinds, making);
+        assert!((1..=4).contains(&pages), "{pages}");
 
         assert!(read(&fs, "a") == data(3, 1));
-        assert_eq!(
-            but_pages(),
-            ["get p manifest", "get p seg", "list p manifest"]
-        );
+        let (kinds, _) = but_pages();
+        assert!(kinds.iter().all(|c| c == "get p seg"), "{kinds:?}");
+        assert!(kinds.len() <= 1, "{kinds:?}");
         // Nothing more for what is in memory.
         assert!(read(&fs, "a") == data(3, 1));
         assert_eq!(log.kinds("r"), [""; 0]);
@@ -919,51 +910,20 @@ fn requests_of_a_branch() {
         fs.commit().unwrap();
         volume.wait_gc();
         assert_eq!(log.kinds("r"), ["create b manifest", "create b seg"]);
+
+        // The next owner asks as often as for any other volume: every takeover
+        // looks for the newest manifest twice.
+        drop((fs, volume));
+        log.take();
+        drop(open_volume(bucket.clone(), "r", test_id("b"), "n1").unwrap());
+        let twice = |c| [c, c];
+        let looks = [twice("get b manifest"), twice("list b manifest")].concat();
+        let opening = [&["create b manifest"], &looks[..]].concat();
+        assert_eq!(log.kinds("r"), opening);
     }
 }
 
-// -- making one --------------------------------------------------------------
-
-/// Whatever request fails, with or without an effect: there is a whole branch
-/// or none, and the same call again makes it.
-#[test]
-fn a_crash_at_every_request_of_making_a_branch() {
-    let mut failed = 0;
-    for op in [BucketOp::List, BucketOp::Get, BucketOp::PutCreate] {
-        for fault in [Fault::Broken, Fault::After] {
-            for n in 1.. {
-                let mem: Store = Arc::new(MemObjectStore::new());
-                let mut p = create(&mem, "r", "p");
-                write(&mut p.0, "a", 0, &data(600, 1));
-                let snap = p.0.snapshot_create(b"s").unwrap();
-                settle(&mut p);
-                drop(p);
-                let before = keys_below(&mem, "r");
-                let net = Arc::new(FaultBucket::new(mem.clone()));
-                net.fail_nth(op, "", n, fault);
-                let calls = net.calls(op);
-                let (parent, id) = (test_id("p"), test_id("b"));
-                let make = || debug_create_branch(net.clone(), "r", parent, snap, id, "n1", None);
-                let first = make();
-                if net.calls(op) < calls + n as u64 {
-                    first.unwrap();
-                    break;
-                }
-                failed += first.is_err() as usize;
-                let after = keys_below(&mem, "r");
-                let new: Vec<_> = after.iter().filter(|k| !before.contains(k)).collect();
-                let one = keys("r", "b").manifest(1);
-                assert!(new.is_empty() || new == [&one], "{new:?}");
-                let m = make().unwrap();
-                assert_eq!(head(&mem, "r", "b"), m);
-                let b = open(&mem, "r", "b");
-                assert!(read(&b.0, "a") == data(600, 1));
-                b.0.check().unwrap();
-            }
-        }
-    }
-    assert!(failed >= 5, "{failed}");
-}
+// -- who opens one -----------------------------------------------------------
 
 /// They cannot follow yet when the parent moves or removes what it has, so
 /// they refuse before they write anything.
@@ -974,7 +934,7 @@ fn servers_refuse_a_branch() {
     write(&mut p.0, "a", 0, &data(10, 1));
     let snap = p.0.snapshot_create(b"s").unwrap();
     settle(&mut p);
-    branch_of(&store, "r", "p", snap, "b");
+    branch_of(&store, "r", &mut p, snap, "b");
     let policy = LivenessPolicy::default();
     let lease = NodeLease::start(store.clone(), "r", "n2", policy).unwrap();
     let before = keys_below(&store, keys("r", "b").base());
@@ -1007,7 +967,7 @@ fn check_finds_a_wrong_counter() {
     write(&mut p.0, "a", 0, &data(20, 1));
     let snap = p.0.snapshot_create(b"s").unwrap();
     settle(&mut p);
-    branch_of(&store, "r", "p", snap, "b");
+    branch_of(&store, "r", &mut p, snap, "b");
     let mut b = open(&store, "r", "b");
     write(&mut b.0, "b", 0, &data(20, 1));
     b.0.commit().unwrap();

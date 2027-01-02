@@ -12,12 +12,13 @@ use super::waiting::{Ticket, Unsettled, Verdict};
 use super::{fs_to_nfs, lock_recover, Fh, Session};
 use crate::nfs4::{
     Compound, FileHandle, Op, OpResult, SnapFileHandle, NFS4ERR_BADSESSION, NFS4ERR_BADSLOT,
-    NFS4ERR_BAD_SEQID, NFS4ERR_CLID_INUSE, NFS4ERR_DELAY, NFS4ERR_NOFILEHANDLE, NFS4ERR_OP_ILLEGAL,
-    NFS4ERR_RESTOREFH, NFS4ERR_ROFS, NFS4ERR_SEQ_FALSE_RETRY, NFS4ERR_SEQ_MISORDERED,
-    NFS4ERR_STALE_CLIENTID, NFS4_OK, OPEN4_CREATE, OP_COMMIT, OP_CREATE, OP_CREATE_SESSION,
-    OP_DESTROY_CLIENTID, OP_DESTROY_SESSION, OP_EXCHANGE_ID, OP_GETFH, OP_ILLEGAL, OP_LINK,
-    OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_PUTROOTFH, OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH,
-    OP_SAVEFH, OP_SEQUENCE, OP_SETATTR, OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE,
+    NFS4ERR_BAD_SEQID, NFS4ERR_CLID_INUSE, NFS4ERR_DELAY, NFS4ERR_LEASE_MOVED,
+    NFS4ERR_NOFILEHANDLE, NFS4ERR_OP_ILLEGAL, NFS4ERR_RESTOREFH, NFS4ERR_ROFS,
+    NFS4ERR_SEQ_FALSE_RETRY, NFS4ERR_SEQ_MISORDERED, NFS4ERR_STALE_CLIENTID, NFS4_OK, OPEN4_CREATE,
+    OP_COMMIT, OP_CREATE, OP_CREATE_SESSION, OP_DESTROY_CLIENTID, OP_DESTROY_SESSION,
+    OP_EXCHANGE_ID, OP_GETFH, OP_ILLEGAL, OP_LINK, OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_PUTROOTFH,
+    OP_REMOVE, OP_RENAME, OP_RENEW, OP_RESTOREFH, OP_SAVEFH, OP_SEQUENCE, OP_SETATTR,
+    OP_SETCLIENTID, OP_SETCLIENTID_CONFIRM, OP_WRITE,
 };
 use crate::state::{
     request_id, Asked, Begun, StateManager, StepOwner, OPEN4_SHARE_ACCESS_WRITE,
@@ -49,6 +50,7 @@ impl Session {
         self.reset_fhs();
         self.refused = false;
         self.unsettled = None;
+        self.alone = compound.ops.len() == 1;
         let out = self.run_ops(compound);
         // `unsettled` has those of a reply that waits.
         self.in_use.clear();
@@ -963,7 +965,26 @@ impl Session {
                 self.client = Some(clientid);
                 OpResult::ok(OP_RENEW, Vec::new())
             }
+            // Linux takes an error here for the end of the move, and every
+            // later MOVED of this mount for an I/O error.
+            Err(_) if self.located => {
+                if let Some(cl) = &self.shared.cluster {
+                    cl.has_asked(clientid);
+                }
+                OpResult::ok(OP_RENEW, Vec::new())
+            }
+            Err(NFS4ERR_STALE_CLIENTID) if self.sends_away(clientid) => {
+                OpResult::err(OP_RENEW, NFS4ERR_LEASE_MOVED)
+            }
             Err(status) => OpResult::err(OP_RENEW, status),
         }
+    }
+
+    /// Is this the RENEW by which a client keeps its lease, and is it better
+    /// told to look for its volumes than to register here? Only if this node
+    /// serves none: otherwise the client may have something to reclaim here.
+    fn sends_away(&self, clientid: u64) -> bool {
+        let cluster = self.shared.cluster.as_ref().filter(|_| self.alone);
+        cluster.is_some_and(|cl| self.shared.slots.is_empty() && cl.sends_away(clientid))
     }
 }

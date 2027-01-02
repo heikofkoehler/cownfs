@@ -32,7 +32,8 @@ use churnfs_object::namespace::ControlLog;
 use churnfs_object::{create_volume, open_volume_read_only, Bucket, GcPolicy, MemObjectStore};
 use common::{establish_client, NfsClient, Ops, Reply};
 use nodes::{
-    content, may_wait, Fate, Ledger, Load, Place, Rig, RigOptions, Spoil, BLOCK, ROOT, UNSAVED,
+    content, may_wait, Fate, Ledger, Level, Load, Place, Rig, RigOptions, Spoil, BLOCK, ROOT,
+    UNSAVED,
 };
 
 /// What a takeover after a crash gives as its reason.
@@ -765,6 +766,23 @@ fn the_ledger_finds_what_is_wrong() {
     fs.commit().unwrap();
     let (fs, _) = open_volume_read_only(store, ROOT, test_id("va"), None).unwrap();
     assert!(l.compare(0, &fs).is_empty());
+}
+
+/// A confirmed write may be missing at the end, but a manifest must tell of the loss.
+#[test]
+#[should_panic(expected = "lost without a word")]
+fn a_loss_must_be_told() {
+    let rig = Rig::new(RigOptions {
+        nodes: 1,
+        volumes: 1,
+        logs: true,
+        level: Level::Local { taken: true },
+        ..RigOptions::default()
+    });
+    let l = Ledger::default();
+    l.sends(&place(1), 1);
+    l.confirm(&place(1));
+    Ledger::check(&[l], rig);
 }
 
 /// Block `block` of the one file of the tests below.

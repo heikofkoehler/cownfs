@@ -20,13 +20,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use churnfs_core::engine::{ChangeLog, Fs, FsError};
-use churnfs_core::health::missing_object;
 use churnfs_core::space::{ranges_of, BumpSpace};
 use churnfs_core::store::StoreError;
 use churnfs_core::volume::{
     tree, RootState, SinkError, VolumeCommit, VolumeMeta, VolumeSink, VolumeState,
 };
 
+use crate::branch::entry_is_there;
 use crate::bucket::ETag;
 use crate::gc::{self, GcPolicy, Step};
 use crate::keys::{VolumeId, VolumeKeys};
@@ -34,8 +34,8 @@ use crate::lab::{self, off, Rule};
 use crate::liveness::Confirmed;
 use crate::local_log::{LocalLog, LogId};
 use crate::manifest::{
-    entry_key, CommitError, Loss, Manifest, ManifestLog, MarkFate, Numbers, OldEpoch, Roots,
-    TakeOver, TreeRoot,
+    CommitError, Loss, Manifest, ManifestLog, MarkFate, Numbers, OldEpoch, Roots, TakeOver,
+    TreeRoot,
 };
 use crate::node_log::{MarkState, VolumeLog};
 use crate::segment::{segment_bytes, NewPage, PackPlan, SegmentDevice, TableView};
@@ -55,11 +55,11 @@ pub const VOLUME_BLOCK_LIMIT: u64 = 1 << 50;
 
 pub(crate) const NS_PER_SEC: u64 = 1_000_000_000;
 
-fn io_err(e: io::Error) -> FsError {
+pub(crate) fn io_err(e: io::Error) -> FsError {
     FsError::Store(StoreError::Io(e))
 }
 
-fn commit_err(e: CommitError) -> FsError {
+pub(crate) fn commit_err(e: CommitError) -> FsError {
     match e {
         CommitError::Fenced => FsError::Fenced,
         CommitError::Io(e) => io_err(e),
@@ -1979,6 +1979,12 @@ pub(crate) fn open_volume_with(
     if session != 0 {
         not_a_branch(&head)?;
     }
+    // Nobody has used it since its first use, which may have ended before it knew
+    // that the fork still has its name.
+    let begins = head.generation == 1 && !head.ancestors().is_empty();
+    if begins && !entry_is_there(&bucket, root, &head)? {
+        return Err(FsError::NotFound);
+    }
     let how = |head: &Manifest| {
         Ok(TakeOver {
             owner,
@@ -1993,6 +1999,21 @@ pub(crate) fn open_volume_with(
         Some(g) => log.take_over_at(g, how),
     }
     .map_err(commit_err)?;
+    serve(bucket, root, log, m, etag, since)
+}
+
+/// Open the volume of manifest `m`, which we have stored in `log` and which is the
+/// newest one. `since`: before the last look that showed it.
+pub(crate) fn serve(
+    bucket: Arc<dyn Bucket>,
+    root: &str,
+    log: ManifestLog,
+    m: Manifest,
+    etag: ETag,
+    since: Stamp,
+) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
+    let vol_id = m.volume();
+    let keys = keys_for(root, vol_id)?;
     let dev = Arc::new(
         SegmentDevice::for_manifest(Arc::clone(&bucket), keys, &m, VOLUME_BLOCK_LIMIT)
             .map_err(io_err)?,
@@ -2037,54 +2058,6 @@ pub(crate) fn not_a_branch(m: &Manifest) -> Result<(), FsError> {
              of the plan)",
             m.volume()
         ))),
-    }
-}
-
-/// Make `id` a branch of snapshot `snap` of volume `parent`, for tests: nothing
-/// keeps the snapshot for it. `blocks`: its size, if not that of the parent.
-/// Fails with [`FsError::AlreadyExists`] if the volume exists and was not made
-/// by the same call.
-#[doc(hidden)]
-pub fn debug_create_branch(
-    bucket: Arc<dyn Bucket>,
-    root: &str,
-    parent: VolumeId,
-    snap: u64,
-    id: VolumeId,
-    node: &str,
-    blocks: Option<u64>,
-) -> Result<Manifest, FsError> {
-    let keys = VolumeKeys::new(root, id).map_err(io_err)?;
-    let log = ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
-    // Manifest 1 of an older volume may be trimmed.
-    let head = log.head(0).map_err(io_err)?;
-    if head.is_some_and(|m| m.generation > 1) {
-        return Err(FsError::AlreadyExists);
-    }
-    let start = || {
-        let (fs, m) = open_volume_read_only(Arc::clone(&bucket), root, parent, None)?;
-        Ok::<_, FsError>((fs.snapshot_start(snap)?, m))
-    };
-    let mut found = start();
-    for _ in 1..8 {
-        // The parent went on and deleted what this generation has.
-        let gone = |e: &FsError| match e {
-            FsError::Store(StoreError::Io(e)) => missing_object(e).is_some(),
-            _ => false,
-        };
-        if !found.as_ref().is_err_and(gone) {
-            break;
-        }
-        found = start();
-    }
-    let (start, of) = found?;
-    let entry = entry_key(snap, 0);
-    let m = Manifest::branch_of(&of, entry, &start, id, node, 0, blocks);
-    let m = m.map_err(FsError::Invalid)?;
-    match log.create(&m) {
-        Ok(()) => Ok(m),
-        Err(CommitError::Fenced) => Err(FsError::AlreadyExists),
-        Err(e) => Err(commit_err(e)),
     }
 }
 
@@ -2436,7 +2409,8 @@ mod tests {
     /// both sides.
     #[test]
     fn freed_inherited_blocks_lower_the_counter() {
-        use crate::manifest::{entry_key, Ancestor, Lineage};
+        use crate::manifest::{Ancestor, Lineage};
+        use churnfs_core::engine::entry_key;
         // Segments 0 to 2 are of the parent, which has 100 blocks for us.
         let (mut base, mut c) = base_and_commit();
         let node = TreeRoot {

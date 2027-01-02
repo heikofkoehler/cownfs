@@ -5,14 +5,15 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::io;
 use std::sync::{Arc, Mutex};
 
 use churnfs_core::engine::{
-    ChangeLog, Fs, FsError, Made, MadeBy, Record, SetAttrs, SnapOrigin, FTYPE_DIR, FTYPE_FILE,
-    ROOT_INO,
+    ChangeLog, ForkMade, Fs, FsError, Made, MadeBy, NewFork, Record, SetAttrs, SnapEntry,
+    SnapOrigin, FTYPE_DIR, FTYPE_FILE, ROOT_INO,
 };
 use churnfs_core::health::missing_object;
 use churnfs_core::wanted::Wanted;
@@ -453,6 +454,57 @@ fn a_full_disk_asks_no_store_under_the_lock() {
     assert!(refused > 5, "{refused} refused");
 }
 
+/// A write that makes one extent of several old ones takes entries out of the
+/// tree, and so may need the neighbours of its nodes. Here every node has as few
+/// entries as it may have.
+#[test]
+fn writes_that_join_extents_read_before_their_first_step() {
+    let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    let blocks = 12_000;
+    fs.debug_longest_extent(1);
+    for off in (1..blocks).step_by(200) {
+        fs.write(ino, off * BLOCK, &[1; 200 * BLOCK as usize])
+            .unwrap();
+    }
+    fs.commit().unwrap();
+    sink.wait_gc();
+    drop((fs, sink));
+    let (mut fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
+    sink.device().set_cache_segments(0);
+    let mut rng = Rng(7);
+    // Two files in turn, so that no extent can go on. In this tree the nodes
+    // above the leaves end at the multiples of 1,764 blocks, so the extent just
+    // before the second write is in another one than those that it replaces.
+    let other = fs.create(ROOT_INO, b"g", 0o644, 0, 0).unwrap();
+    for off in (1..=6).map(|k| k * 1764) {
+        for (ino, off, n) in [(ino, off, 1), (other, off, 1), (ino, off + 1, 3)] {
+            fs.set_node_cache_cap(1);
+            let data = vec![2; (n * BLOCK) as usize];
+            let write = |fs: &mut Fs| fs.write(ino, off * BLOCK, &data);
+            change(&mut fs, &net, write, |_| ()).0.unwrap().unwrap();
+        }
+    }
+    fs.commit().unwrap();
+    for round in 0..300u64 {
+        let off = rng.below(blocks - 40);
+        // At once, or a few blocks in order.
+        let (writes, n) = [(1, 1 + rng.below(40)), (8, 1), (4, 3)][rng.below(3) as usize];
+        for i in 0..writes {
+            fs.set_node_cache_cap(1);
+            let data = vec![round as u8; (n * BLOCK) as usize];
+            let write = |fs: &mut Fs| fs.write(ino, (off + i * n) * BLOCK, &data);
+            change(&mut fs, &net, write, |_| ()).0.unwrap().unwrap();
+        }
+        if round % 4 == 0 {
+            fs.commit().unwrap();
+        }
+    }
+    sink.wait_gc();
+    fs.check().unwrap();
+}
+
 /// Nothing reads the extent trees of the snapshots: an overwrite fetches no
 /// more than without them, and a snapshot only a path of their own tree.
 #[test]
@@ -490,6 +542,17 @@ fn many_snapshots_need_few_fetches() {
     assert_eq!(fs.snapshot_list().unwrap().len(), 301);
 }
 
+/// A fork for the call and the uuid `n`.
+fn fork(name: &[u8], n: u64) -> NewFork<'_> {
+    NewFork {
+        name,
+        uuid: (n as u128).to_be_bytes(),
+        by: MadeBy::Admin,
+        call: n,
+        ..Default::default()
+    }
+}
+
 /// The calls for snapshots, with a tree of snapshots that is not in memory: each
 /// says beforehand all that it reads. If one block of that is lost, whichever it
 /// is, nothing was changed.
@@ -513,6 +576,23 @@ fn calls_for_snapshots_read_before_their_first_step() {
             fs.commit().unwrap();
         }
     }
+    // Names in several nodes. Of 20,000 some are next to each other.
+    let mut keys: Vec<u64> = (1..20_000)
+        .map(|n| {
+            let name = format!("f{n}");
+            fs.fork_add(200, &fork(name.as_bytes(), n)).unwrap().key
+        })
+        .collect();
+    keys.sort();
+    let next = |w: &&[u64]| w[0] + 1 == w[1];
+    let together: Vec<[u64; 2]> = (keys.windows(2).filter(next))
+        .map(|w| [w[0], w[1]])
+        .collect();
+    let alone = keys.windows(3).find(|w| w[0] + 1 < w[1] && w[1] + 1 < w[2]);
+    let (alone, [first, second]) = (alone.unwrap()[1], together[together.len() / 2]);
+    let uuid = |key| fs.fork_entry(key).unwrap().unwrap().uuid;
+    let uuids = [alone, first, second].map(uuid);
+    fs.commit().unwrap();
     sink.wait_gc();
     drop((fs, sink));
     let (mut fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
@@ -520,7 +600,16 @@ fn calls_for_snapshots_read_before_their_first_step() {
     sink.device().set_cache_segments(0);
     type Call<'a> = &'a dyn Fn(&mut Fs) -> Result<String, FsError>;
     let show = |m: Made| format!("{} {}", m.id, m.new);
-    let calls: [(Call, Result<&str, &str>); 7] = [
+    let added = |m: ForkMade| m.new.to_string();
+    let remove = |fs: &mut Fs, key, i: usize| fs.fork_remove(key, &uuids[i]).map(|d| d.to_string());
+    // How many names were added. Each has the number of those before it.
+    let names = Cell::new(0);
+    let add = |fs: &mut Fs, n: u64| {
+        let name = format!("new{n}");
+        fs.fork_add(200, &fork(name.as_bytes(), 30_000 + n))
+            .map(added)
+    };
+    let calls: [(Call, Result<&str, &str>); 13] = [
         (
             &|fs| fs.snapshot_make(b"new", &admin(999)).map(show),
             Ok("465 true"),
@@ -533,10 +622,17 @@ fn calls_for_snapshots_read_before_their_first_step() {
             &|fs| fs.snapshot_make(b"s9", &admin(8)).map(show),
             Err("AlreadyExists"),
         ),
+        (&|fs| add(fs, names.get()), Ok("true")),
+        (&|fs| add(fs, names.get() - 1), Ok("false")),
         (
-            &|fs| fs.set_snapshot_forks(200, 1).map(|()| "set".into()),
-            Ok("set"),
+            &|fs| fs.fork_add(200, &fork(b"f7", 30_000)).map(added),
+            Err("AlreadyExists"),
         ),
+        // One goes, one becomes a free slot, and the last one goes with that.
+        (&|fs| remove(fs, alone, 0), Ok("true")),
+        (&|fs| remove(fs, first, 1), Ok("true")),
+        (&|fs| remove(fs, second, 2), Ok("true")),
+        (&|fs| remove(fs, second, 2), Ok("false")),
         (
             &|fs| fs.snapshot_drop(200).map(|d| d.to_string()),
             Err("NotEmpty"),
@@ -567,12 +663,18 @@ fn calls_for_snapshots_read_before_their_first_step() {
                     lost += 1;
                 }
                 r => {
-                    assert!(!hit, "call {i} did without block {nth}: {r:?}");
+                    // A search for a name also asks for the leaf that comes next,
+                    // and often does not need it.
+                    let searches = (3..6).contains(&i);
+                    assert!(!hit || searches, "call {i} did without block {nth}: {r:?}");
                     let r = r.map_err(|e| format!("{e:?}"));
                     assert_eq!(r.as_deref().map_err(|e| &**e), *want, "call {i}");
                     // The levels of the tree, and then the records.
                     assert!(fetches <= 8, "call {i}: {fetches} fetches");
-                    break;
+                    names.set(names.get() + u64::from(i == 3));
+                    if !hit {
+                        break;
+                    }
                 }
             }
         }
@@ -585,7 +687,11 @@ fn calls_for_snapshots_read_before_their_first_step() {
     let (page, fetches) = change(&mut fs, &net, |fs| fs.snapshot_page(0, 1000), |_| ());
     let page = page.unwrap().unwrap();
     assert_eq!(page.len(), 400);
-    assert!(page.iter().all(|e| e.forks == (e.id == 200) as u32));
+    let all = 19_999 - 3 + names.get() as u32;
+    let forks = |e: &SnapEntry| if e.id == 200 { all } else { 0 };
+    assert!(page.iter().all(|e| e.forks == forks(e)));
     assert!((1..=8).contains(&fetches), "{fetches} fetches");
+    sink.device().set_cache_segments(8);
+    fs.set_node_cache_cap(10_000);
     fs.check().unwrap();
 }

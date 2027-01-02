@@ -53,7 +53,8 @@ const BITS: u32 = 55;
 /// The hash of `name` (at most 255 bytes), never 0 and never the largest
 /// number: no slot may be 0, 1 or 2, which NFS reserves, or `i64::MAX`.
 /// `scope` keeps the users of one key apart: it is the inode of the
-/// directory, always below 2^63.
+/// directory, always below 2^63, or 2^63 and the number of a snapshot, for the
+/// names of its forks.
 pub fn name_hash(key: &[u8; 16], scope: u64, name: &[u8]) -> u64 {
     let mut data = [0; 8 + 255];
     data[..8].copy_from_slice(&scope.to_le_bytes());

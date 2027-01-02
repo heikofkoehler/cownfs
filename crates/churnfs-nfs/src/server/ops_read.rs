@@ -7,12 +7,12 @@ use churnfs_core::engine::{
     Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, MAX_FILE_SIZE, ROOT_INO,
 };
 
-use super::{fs_to_nfs, Fh, Session};
+use super::{fs_to_nfs, ns_exec::junction_fileid, Fh, Session};
 use crate::nfs4::{
-    AttrMask, AttrValues, FileAttrs, FileHandle, OpResult, SnapFileHandle, LAYOUT4_NFSV4_1_FILES,
-    NF4DIR, NF4LNK, NF4REG, NFS4ERR_ACCESS, NFS4ERR_BADSESSION, NFS4ERR_INVAL, NFS4ERR_ISDIR,
-    NFS4ERR_NOTSUPP, NFS4ERR_RESOURCE, NFS4ERR_ROFS, OP_ACCESS, OP_GETATTR, OP_LAYOUTGET,
-    OP_LAYOUTRETURN, OP_READ, OP_READLINK,
+    AttrMask, AttrValues, FileAttrs, FileHandle, OpResult, SnapFileHandle, FATTR4_FS_LOCATIONS,
+    LAYOUT4_NFSV4_1_FILES, NF4DIR, NF4LNK, NF4REG, NFS4ERR_ACCESS, NFS4ERR_BADSESSION,
+    NFS4ERR_INVAL, NFS4ERR_ISDIR, NFS4ERR_NOTSUPP, NFS4ERR_RESOURCE, NFS4ERR_ROFS, OP_ACCESS,
+    OP_GETATTR, OP_LAYOUTGET, OP_LAYOUTRETURN, OP_READ, OP_READLINK,
 };
 use crate::perm;
 use crate::xdr::Writer;
@@ -203,6 +203,7 @@ impl Session {
             ftype,
             size: inode.size,
             fileid: ino,
+            mounted_on: ino,
             mode: inode.mode,
             nlink: inode.nlink,
             fsid_major: u64::from_be_bytes(fs_uuid[..8].try_into().unwrap()),
@@ -261,7 +262,13 @@ impl Session {
             Fh::SnapshotsDir => u64::MAX,
         };
         let fh_bytes = self.fh_attr_bytes(&fh, &inode);
-        let fa = self.make_file_attrs(ino, &inode, fh_bytes, space);
+        let mut fa = self.make_file_attrs(ino, &inode, fh_bytes, space);
+        if fh == Fh::Live(ROOT_INO) && self.shared.cluster.is_some() {
+            fa.mounted_on = junction_fileid(&self.slot().uuid());
+        }
+        if mask.wants(FATTR4_FS_LOCATIONS) && fa.fs_locations.is_none() {
+            fa.fs_locations = self.own_place();
+        }
         let vals = AttrValues::encode(mask, &fa);
         let mut w = Writer::new();
         vals.encode_result(&mut w);
