@@ -25,7 +25,7 @@
 //! old volume outlives it.
 
 use std::collections::HashMap;
-use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::{mpsc, Arc, Mutex, RwLockWriteGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -724,29 +724,36 @@ impl ClusterAgent {
         let grace_due = state.freeze_grace(&volume);
         let gen = sink.last_manifest().generation + 1;
         let blob = encode_state(&state.export_volume(&volume, grace_due));
-        let stored = VolumeKeys::new(&self.cfg.root, vol)
-            .and_then(|k| self.cfg.bucket.put(&k.handoff_state(gen), blob));
+        let key = VolumeKeys::new(&self.cfg.root, vol).map(|k| k.handoff_state(gen));
+        let put = |key: &String| self.cfg.bucket.put(key, blob).map_err(|e| e.to_string());
+        let stored = key.as_ref().map_err(|e| e.to_string()).and_then(put);
         if let Err(e) = stored {
             // Not fatal: the successor runs a grace period instead.
             (self.events)(AgentEvent::Note(format!(
                 "hand off {vol} to {to}: state not stored ({e}); clients will reclaim"
             )));
         }
-        let serve_again = |fs: &Fs| {
+        // No manifest names a successor for `gen` now, and none will.
+        let serve_again = |fs: RwLockWriteGuard<Fs>| {
             // The next try needs another generation: if it cannot store the
-            // state then, its successor must not find this one.
+            // state then, its successor must not find this one. Deleting it is
+            // not enough, since that can fail and the PUT can arrive late.
             fs.mark_txg_dirty();
             state.thaw_grace(&volume);
             slot.open_gate();
+            drop(fs);
+            if let Ok(key) = &key {
+                let _ = self.cfg.bucket.delete(key);
+            }
         };
         if let Err(e) = sink.begin_handoff(to) {
-            serve_again(&fs);
+            serve_again(fs);
             (self.events)(AgentEvent::Note(format!("hand off {vol} to {to}: {e}")));
             return;
         }
         if let Err(e) = fs.commit() {
             let outcome = if sink.cancel_handoff() {
-                serve_again(&fs);
+                serve_again(fs);
                 ""
             } else {
                 // The slot stays, so its sync thread retries the commit.

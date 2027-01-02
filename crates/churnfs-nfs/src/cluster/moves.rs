@@ -270,9 +270,10 @@ fn the_grace_period_moves_along_unless_it_is_over() {
     }
 }
 
-/// A move is given up after the state was stored, and nothing changes in the
-/// volume until the next one, which cannot store it. The new owner must not
-/// take the first one for it: the locks are others now.
+/// A move is given up after the state was stored, which is then deleted again.
+/// That fails once, and nothing changes in the volume until the next move, which
+/// cannot store its state. The new owner must not take the first one for it: the
+/// locks are others now.
 #[test]
 fn a_state_that_was_stored_in_vain_is_never_read() {
     let store = store(false);
@@ -282,12 +283,20 @@ fn a_state_that_was_stored_in_vain_is_never_read() {
     let [a, b] = [1, 2].map(|n| n1.client(n));
     let open = n1.open(a, false).unwrap();
     let locked = n1.lock(2, new_owner(&open), 0, false).unwrap();
-    n1.hand_to("no node");
-    assert!(!n1.released() && n1.shared.slot().serving());
-    assert!(n1.noted("hand off"));
     let states = || store.list_after("c/vol", None).unwrap();
     let stored = || states().iter().filter(|k| k.contains("/state/")).count();
-    assert_eq!(stored(), 1, "{:?}", states());
+    for left in [0, 1] {
+        if left > 0 {
+            n1.net
+                .fail_nth(BucketOp::Delete, "/state/", 1, Fault::Before);
+        }
+        let puts = n1.net.calls(BucketOp::Put);
+        n1.hand_to("no node");
+        assert!(!n1.released() && n1.shared.slot().serving());
+        assert!(n1.noted("hand off"));
+        assert!(n1.net.calls(BucketOp::Put) > puts, "it was not stored");
+        assert_eq!(stored(), left, "{:?}", states());
+    }
 
     n1.state().unlock_step(2, &locked, 0, 10).unwrap();
     let theirs = n1.open(b, false).unwrap();
