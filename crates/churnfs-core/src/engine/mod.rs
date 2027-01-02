@@ -1949,8 +1949,10 @@ impl Fs {
     }
 
     /// The tree nodes that one more data block and the clean-up of its write
-    /// may allocate. Per level of the extent tree: 2 to insert the block, 2
-    /// to remove what lies beyond the size, 1 to change the last block. Per
+    /// may allocate. Per level of the extent tree: 2 to insert the block (also
+    /// if it splits an extent: both inserts are at one place, and a node that
+    /// was split has room for the second), 2 to remove what lies beyond the
+    /// size, 1 to change the last block. Per
     /// level of the inode tree: 1 to store the inode. And 2 in case the
     /// extent tree gets a new root. After that there must still be space for
     /// a change of names, without waiting for a commit.
