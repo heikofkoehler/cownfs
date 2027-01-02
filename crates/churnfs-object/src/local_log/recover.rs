@@ -365,10 +365,22 @@ pub(super) fn recover(
         Verdict::Whole => {}
         Verdict::New => {
             if !fresh {
-                ids = Ids {
-                    closed: Some(Place::default()),
-                    ids: vec![random_id()?],
-                };
+                // No mark has an ID with which nothing was written. If one has it
+                // all the same, this is a copy from before the first record, and
+                // the log that confirmed something is somewhere else.
+                let unused = ids.closed == Some(Place::default());
+                let old = std::mem::replace(
+                    &mut ids,
+                    Ids {
+                        closed: Some(Place::default()),
+                        ids: vec![random_id()?],
+                        past: Vec::new(),
+                    },
+                );
+                ids.past = old.past;
+                if !unused {
+                    ids.retire(&old.ids);
+                }
                 write_ids(&*disk, &ids)?;
                 free.extend(std::mem::take(&mut used));
                 (end, oldest) = (Place::default(), 0);

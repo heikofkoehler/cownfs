@@ -177,6 +177,10 @@ pub struct VolumeCommit {
     /// its changes to ([`crate::engine::Fs::set_change_log`]). None: it had none
     /// when this was staged.
     pub seq: Option<u64>,
+    /// When the stage began, in seconds since 1970. Every change that was
+    /// answered before is in this commit; one that was answered during its
+    /// upload may not be.
+    pub staged_secs: u64,
 }
 
 /// Why an object-volume commit failed.

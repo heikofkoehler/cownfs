@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::frame::{self, Head, IdFile, Ids, HEAD};
-use super::fuzz::{sample, sample_record, ROUNDS, SAMPLE_ID, SMALL};
+use super::fuzz::{sample, sample_record, PAST_ID, ROUNDS, SAMPLE_ID, SMALL};
 use super::sim::{Rng, SimDisk, Trouble};
 use super::state::Stop;
 use super::writer::Writer;
@@ -59,6 +59,7 @@ impl Stepped {
         Some(LastBeat {
             log: self.log.id(),
             synced: self.log.synced(),
+            crc: 0,
         })
     }
 
@@ -70,7 +71,7 @@ impl Stepped {
 
     /// Appends change `seq`, waits for it, and returns what became of it.
     fn write(&mut self, v: u8, epoch: u64, seq: u64, stored: u64, record: &[u8]) -> Outcome {
-        if let Err(why) = self.log.append(volume(v), epoch, seq, stored, record) {
+        if let Err(why) = self.log.append(volume(v), epoch, seq, stored, record, b"") {
             assert!(
                 self.log.want(volume(v), epoch, seq).is_some(),
                 "nothing would ever answer"
@@ -259,7 +260,7 @@ impl Model {
                 let record: Vec<u8> = (0..len).map(|_| self.rng.next() as u8).collect();
                 if log
                     .log
-                    .append(volume(n), v.epoch, seq, v.stored, &record)
+                    .append(volume(n), v.epoch, seq, v.stored, &record, b"")
                     .is_ok()
                 {
                     self.taken.insert((n, v.epoch, seq), record);
@@ -477,6 +478,7 @@ fn after(change: impl Fn(&SimDisk), beat: Place) -> Result<Verdict, String> {
     let last = LastBeat {
         log: SAMPLE_ID,
         synced: beat,
+        crc: 0,
     };
     let log = Stepped::start(&disk, SMALL, Some(last)).map_err(|e| e.to_string())?;
     let mut got: Vec<(u8, u64, u64)> = Vec::new();
@@ -655,6 +657,7 @@ fn an_old_copy_is_noticed() {
         let other = Some(LastBeat {
             log: [1; 16],
             synced: Place::default(),
+            crc: 0,
         });
         assert!(matches!(
             verdict(&disk, other),
@@ -675,6 +678,7 @@ fn an_old_copy_is_noticed() {
     let newer = LastBeat {
         log: [1; 16],
         synced: Place { segno: 3, pos: 0 },
+        crc: 0,
     };
     let log = Stepped::start(&disk, SMALL, Some(newer)).unwrap();
     assert_eq!(log.found.verdict, Verdict::New);
@@ -719,10 +723,7 @@ fn a_damaged_log_has_a_new_id_until_all_volumes_are_done() {
     assert_ne!(first, SAMPLE_ID);
     assert!(log.found.volumes.iter().all(|f| f.log == SAMPLE_ID));
     assert!(disk.writes() > calls);
-    let on_disk = || match Ids::decode(&disk.content("id").unwrap()) {
-        IdFile::Ids(ids) => ids,
-        other => panic!("{other:?}"),
-    };
+    let on_disk = || ids_on(&disk);
     assert_eq!(on_disk().ids, [first, SAMPLE_ID]);
     assert_eq!(on_disk().closed, None);
 
@@ -750,6 +751,7 @@ fn a_damaged_log_has_a_new_id_until_all_volumes_are_done() {
     disk.pass(Duration::from_secs(1));
     assert_eq!(log.write(4, 1, 2, 0, b"more"), Outcome::SafeTo(2));
     assert_eq!(on_disk().ids, [second]);
+    assert_eq!(on_disk().past, [first, SAMPLE_ID, PAST_ID]);
     let beat = log.beat();
     drop(log);
     disk.power_cut();
@@ -759,6 +761,176 @@ fn a_damaged_log_has_a_new_id_until_all_volumes_are_done() {
     assert_eq!(log.found.volumes.len(), 1, "{:?}", log.found);
     let both = [(1, b"new".to_vec()), (2, b"more".to_vec())];
     assert_eq!(log.records(4, second, 1, 1), both);
+}
+
+fn ids_on(disk: &SimDisk) -> Ids {
+    match Ids::decode(&disk.content("id").unwrap()) {
+        IdFile::Ids(ids) => ids,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Both lists, each with up to 4096 IDs, and every flipped bit of a short one.
+#[test]
+fn the_file_id_has_two_lists() {
+    let more = |n: usize, mark: u8| -> Vec<LogId> {
+        let id = |i: usize| {
+            let mut id = [mark; 16];
+            id[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            id
+        };
+        (0..n).map(id).collect()
+    };
+    let read = |raw: &[u8]| match Ids::decode(raw) {
+        IdFile::Ids(ids) => Some(ids),
+        _ => None,
+    };
+    for (n, past) in [(1, 0), (1, 1), (3, 2), (4096, 0), (1, 4096), (4096, 4096)] {
+        let ids = Ids {
+            closed: (n == 1).then_some(Place {
+                segno: 7,
+                pos: 8192,
+            }),
+            ids: more(n, 1),
+            past: more(past, 2),
+        };
+        let raw = ids.encode();
+        assert_eq!(raw.len(), 32 + 16 * (n + past) + 4);
+        assert!(raw.len() <= frame::MAX_ID_FILE);
+        assert_eq!(read(&raw), Some(ids));
+    }
+    let good = Ids {
+        closed: None,
+        ids: more(2, 1),
+        past: more(2, 2),
+    };
+    let raw = good.encode();
+    for bit in 0..8 * raw.len() {
+        let mut bad = raw.clone();
+        bad[bit / 8] ^= 1 << (bit % 8);
+        assert_eq!(read(&bad), None, "bit {bit}");
+    }
+    assert!((0..raw.len()).all(|n| read(&raw[..n]).is_none()));
+    let with = |at: usize, new: &[u8]| {
+        let mut file = raw.clone();
+        file[at..at + new.len()].copy_from_slice(new);
+        let end = file.len() - 4;
+        let crc = frame::crc32c(&file[..end]);
+        file[end..].copy_from_slice(&crc.to_le_bytes());
+        read(&file)
+    };
+    assert_eq!(with(28, &[2]), Some(good));
+    for n in [0, 1, 3, 4, 5, 255] {
+        assert_eq!(with(28, &[n]), None, "{n} past IDs");
+    }
+    assert_eq!(with(32 + 16 * 3, &[0; 16]), None, "no ID");
+    // The oldest ones go.
+    let mut full = Ids {
+        closed: None,
+        ids: more(1, 1),
+        past: more(4096, 2),
+    };
+    let old = [[9; 16], full.ids[0], frame::UNKNOWN, full.past[5], [9; 16]];
+    full.retire(&old);
+    assert_eq!(full.past.len(), 4096);
+    assert_eq!(full.past[..3], [[9; 16], more(6, 2)[5], more(1, 2)[0]]);
+    assert_eq!(full.past.last(), more(4095, 2).last());
+}
+
+fn sample_beat() -> Option<LastBeat> {
+    Some(LastBeat {
+        log: SAMPLE_ID,
+        synced: sample().2,
+        crc: 0,
+    })
+}
+
+/// The damage leaves no record at all, so that the first frame ends the list
+/// of the earlier IDs. A volume can still have the mark of the old one.
+#[test]
+fn an_id_without_records_is_not_forgotten() {
+    for (id_too, known) in [(false, vec![SAMPLE_ID, PAST_ID]), (true, vec![SAMPLE_ID])] {
+        let disk = SimDisk::new(3);
+        disk.put_back(&sample().0);
+        if id_too {
+            // The ID can only come from the segments then.
+            disk.flip("id", 40, 1);
+        } else {
+            for name in disk.names().iter().filter(|n| n.starts_with("log-")) {
+                let len = disk.content(name).unwrap().len();
+                disk.set_content(name, Some(vec![0; len]));
+            }
+        }
+        let mut log = Stepped::start(&disk, SMALL, sample_beat()).unwrap();
+        assert!(matches!(
+            log.found.verdict,
+            Verdict::Damaged { .. } | Verdict::OldCopy { .. }
+        ));
+        assert_eq!(log.found.volumes.is_empty(), !id_too);
+        for f in &log.found.volumes {
+            log.log.release(f.volume);
+        }
+        assert_eq!(log.write(9, 1, 1, 0, b"x"), Outcome::SafeTo(1));
+        let id = log.log.id();
+        assert_eq!(ids_on(&disk).ids, [id]);
+        let past = ids_on(&disk).past;
+        assert!(!past.contains(&frame::UNKNOWN));
+        assert!(known.iter().all(|old| past.contains(old)), "{past:?}");
+
+        // A clean end and the next start keep it, and it is no damage.
+        log.log.committed(volume(9), 1, 1);
+        let beat = log.beat();
+        log.close().unwrap();
+        assert_eq!(ids_on(&disk).past, past);
+        let mut log = Stepped::start(&disk, SMALL, beat).unwrap();
+        assert_eq!(log.found.verdict, Verdict::Whole);
+        assert_eq!(log.write(9, 1, 2, 1, b"x"), Outcome::SafeTo(2));
+        assert_eq!((ids_on(&disk).closed, ids_on(&disk).past), (None, past));
+    }
+}
+
+#[test]
+fn a_new_id_keeps_the_one_it_replaces_if_that_was_used() {
+    let disk = SimDisk::new(3);
+    let log = Stepped::start(&disk, SMALL, None).unwrap();
+    let unused = log.log.id();
+    drop(log);
+    let mut log = Stepped::start(&disk, SMALL, None).unwrap();
+    let used = log.log.id();
+    assert_ne!(used, unused);
+    assert_eq!(
+        ids_on(&disk).past,
+        Vec::<LogId>::new(),
+        "no mark can have it"
+    );
+    assert_eq!(log.write(1, 1, 1, 0, b"x"), Outcome::SafeTo(1));
+    log.log.committed(volume(1), 1, 1);
+    log.close().unwrap();
+    let log = Stepped::start(&disk, SMALL, None).unwrap();
+    assert_eq!(log.found.verdict, Verdict::New);
+    assert_eq!(ids_on(&disk).past, [used]);
+}
+
+/// Its segments are free, and a part of them may be overwritten already.
+#[test]
+fn a_past_id_makes_no_frame_valid() {
+    let disk = SimDisk::new(3);
+    disk.put_back(&sample().0);
+    let of_past = Ids {
+        closed: None,
+        ids: vec![[1; 16]],
+        past: vec![SAMPLE_ID],
+    };
+    disk.set_content("id", Some(of_past.encode()));
+    let last = LastBeat {
+        log: [1; 16],
+        synced: Place::default(),
+        crc: 0,
+    };
+    let log = Stepped::start(&disk, SMALL, Some(last)).unwrap();
+    assert_eq!(log.found.verdict, Verdict::Whole);
+    assert_eq!(log.found.volumes, []);
+    assert_eq!(log.log.id(), [1; 16]);
 }
 
 /// The space of old records is written again and again. Nothing of them is
@@ -810,6 +982,7 @@ fn a_client_cannot_make_a_frame() {
                 Ids {
                     closed: Some(Place::default()),
                     ids: vec![SAMPLE_ID],
+                    past: Vec::new(),
                 }
                 .encode(),
             ),
@@ -817,6 +990,7 @@ fn a_client_cannot_make_a_frame() {
         let last = LastBeat {
             log: SAMPLE_ID,
             synced: Place::default(),
+            crc: 0,
         };
         let mut log = Stepped::start(&disk, SMALL, Some(last)).unwrap();
         // A complete frame for the place at which it will be.
@@ -864,6 +1038,7 @@ fn another_version_is_refused_while_it_has_records() {
         let mut file = Ids {
             closed,
             ids: vec![SAMPLE_ID],
+            past: Vec::new(),
         }
         .encode();
         file[8..10].copy_from_slice(&version.to_le_bytes());
@@ -972,11 +1147,14 @@ fn a_new_epoch_ends_the_old_one() {
     let mut log = Stepped::start(&disk, SMALL, None).unwrap();
     assert_eq!(log.write(1, 3, 1, 0, b"old"), Outcome::SafeTo(1));
     log.log
-        .append(volume(1), 3, 2, 0, b"never written")
+        .append(volume(1), 3, 2, 0, b"never written", b"")
         .unwrap();
     assert_eq!(log.log.want(volume(1), 3, 2), None);
-    log.log.append(volume(1), 5, 1, 0, b"new").unwrap();
-    assert_eq!(log.log.append(volume(1), 3, 3, 0, b""), Err(Why::OldEpoch));
+    log.log.append(volume(1), 5, 1, 0, b"new", b"").unwrap();
+    assert_eq!(
+        log.log.append(volume(1), 3, 3, 0, b"", b""),
+        Err(Why::OldEpoch)
+    );
     assert_eq!(
         log.log.want(volume(1), 3, 2),
         Some(Outcome::Refused(Why::OldEpoch))
@@ -999,7 +1177,7 @@ fn a_new_epoch_ends_the_old_one() {
     assert_eq!(log.records(1, id, 3, 1), [(1, b"old".to_vec())]);
     assert_eq!(log.records(1, id, 5, 1), [(1, b"new".to_vec())]);
     assert_eq!(
-        log.log.append(volume(1), 5, 2, 0, b""),
+        log.log.append(volume(1), 5, 2, 0, b"", b""),
         Err(Why::OldEpoch),
         "another process"
     );
@@ -1028,7 +1206,7 @@ fn after_a_failure_nothing_is_written() {
         let mut log = Stepped::start(&disk, SMALL, None).unwrap();
         assert_eq!(log.write(9, 1, 1, 0, b"before"), Outcome::SafeTo(1));
         for v in 1..=3 {
-            log.log.append(volume(v), 1, 1, 0, b"x").unwrap();
+            log.log.append(volume(v), 1, 1, 0, b"x", b"").unwrap();
             assert_eq!(log.log.want(volume(v), 1, 1), None);
         }
         disk.trouble(at, Trouble::Fails);
@@ -1038,8 +1216,14 @@ fn after_a_failure_nothing_is_written() {
         let refused = Outcome::Refused(Why::GivenUp);
         assert_eq!(heard, [1, 2, 3].map(|v| (volume(v), 1, refused)), "{what}");
         let writes = disk.writes();
-        assert_eq!(log.log.append(volume(1), 1, 2, 0, b"x"), Err(Why::GivenUp));
-        assert_eq!(log.log.append(volume(5), 1, 1, 0, b"x"), Err(Why::GivenUp));
+        assert_eq!(
+            log.log.append(volume(1), 1, 2, 0, b"x", b""),
+            Err(Why::GivenUp)
+        );
+        assert_eq!(
+            log.log.append(volume(5), 1, 1, 0, b"x", b""),
+            Err(Why::GivenUp)
+        );
         assert_eq!(log.log.want(volume(1), 1, 1), Some(refused));
         log.writer.work();
         assert_eq!(disk.writes(), writes, "{what}");
@@ -1079,14 +1263,17 @@ fn a_full_log_goes_on_when_the_bucket_has_caught_up() {
     let mut waiting = 0;
     let why = loop {
         waiting += 1;
-        if let Err(why) = log.log.append(volume(100 + waiting), 1, 1, 0, &[1; 2900]) {
+        if let Err(why) = log
+            .log
+            .append(volume(100 + waiting), 1, 1, 0, &[1; 2900], b"")
+        {
             break why;
         }
     };
     assert_eq!(why, Why::Full);
     assert!(log.log.status().bytes_waiting <= SMALL.waiting);
     assert_eq!(
-        log.log.append(volume(3), 1, 1, 0, &[1; 5000]),
+        log.log.append(volume(3), 1, 1, 0, &[1; 5000], b""),
         Err(Why::TooLarge)
     );
     log.log.committed(volume(1), 1, seq);
@@ -1202,7 +1389,9 @@ fn closed_loop(small: u32, large: u32, frames: u64) -> (u64, u64, u64) {
     };
     let change = |log: &Stepped, n: u32, seq: u64| {
         let record = vec![1; if n < small { 200 } else { 1 << 20 }];
-        log.log.append(id(n), 1, seq, seq - 1, &record).unwrap();
+        log.log
+            .append(id(n), 1, seq, seq - 1, &record, b"")
+            .unwrap();
         assert_eq!(log.log.want(id(n), 1, seq), None);
     };
     let mut since = vec![0; (small + large) as usize];
@@ -1266,7 +1455,7 @@ fn volumes_at_rest_cost_nothing() {
     };
     const VOLUMES: u32 = 250_000;
     for n in 0..VOLUMES {
-        log.log.append(id(n), 1, 1, 0, &[1; 100]).unwrap();
+        log.log.append(id(n), 1, 1, 0, &[1; 100], b"").unwrap();
         assert_eq!(log.log.want(id(n), 1, 1), None);
     }
     log.writer.work();
@@ -1290,7 +1479,7 @@ fn volumes_at_rest_cost_nothing() {
     log.writer.work();
     assert_eq!(disk.syncs(), syncs);
     for seq in 1..=8 {
-        log.log.append(id(0), 2, seq, 0, b"x").unwrap();
+        log.log.append(id(0), 2, seq, 0, b"x", b"").unwrap();
         assert_eq!(log.log.want(id(0), 2, seq), None);
         log.writer.work();
     }
@@ -1330,7 +1519,8 @@ fn with_threads(dir: LogDir, threads: u8, changes: u64, commits: bool) -> LocalL
             s.spawn(move || {
                 let mut stored = 0;
                 for seq in 1..=changes {
-                    log.append(volume(v), 1, seq, stored, &[v; 300]).unwrap();
+                    log.append(volume(v), 1, seq, stored, &[v; 300], b"")
+                        .unwrap();
                     match log.want(volume(v), 1, seq) {
                         Some(known) => assert_eq!(known, Outcome::SafeTo(seq)),
                         None => {
@@ -1374,6 +1564,7 @@ fn many_threads_share_the_log() {
     let last = Some(LastBeat {
         log: log.id(),
         synced: log.synced(),
+        crc: 0,
     });
     assert!(log.synced().segno > 20, "{:?}", log.status());
     drop(log);
@@ -1423,6 +1614,7 @@ fn the_log_on_a_real_disk() {
     let last = Some(LastBeat {
         log: log.id(),
         synced: log.synced(),
+        crc: 0,
     });
     drop(log);
 
@@ -1444,7 +1636,7 @@ fn the_log_on_a_real_disk() {
         log.release(f.volume);
     }
     log.close().unwrap();
-    assert_eq!(log.append(volume(1), 9, 1, 0, b""), Err(Why::GivenUp));
+    assert_eq!(log.append(volume(1), 9, 1, 0, b"", b""), Err(Why::GivenUp));
 }
 
 /// Started again as another process by the tests below.
@@ -1535,7 +1727,7 @@ fn the_lock_outlives_the_writer() {
     for _ in 0..5 {
         let log = LogDir::lock(&dir.0, &options()).unwrap();
         let (log, _) = log.recover(None, Arc::new(Heard::default())).unwrap();
-        log.append(volume(1), 1, 1, 0, b"x").unwrap();
+        log.append(volume(1), 1, 1, 0, b"x", b"").unwrap();
         let _ = log.want(volume(1), 1, 1);
         drop(log);
     }
@@ -1600,7 +1792,7 @@ fn time_of_a_start() {
             for _ in 0..records {
                 seq += 1;
                 for n in 0..volumes {
-                    log.log.append(id(n), 1, seq, 0, &record).unwrap();
+                    log.log.append(id(n), 1, seq, 0, &record, b"").unwrap();
                 }
             }
             for n in 0..volumes {

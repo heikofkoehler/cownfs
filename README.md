@@ -4,12 +4,12 @@
 
 <h1 align="center">ChurnFS</h1>
 
-<p align="center"><strong>Millions of volumes, one namespace.</strong></p>
+<p align="center"><strong>Branch your filesystem like you branch your code</strong><br>
+Your data stays in your S3 bucket. Mount it with the NFS client you already have.</p>
 
 ChurnFS is being built to hold millions of NFS volumes, and one day billions, in
 a single directory tree, and to snapshot or branch any of them in under a
-second. The data sits in an S3 bucket, and you mount it with the NFS client you
-already have.
+second.
 
 Give everything its own volume: one per user, per project, per build. Each is a
 complete copy-on-write filesystem with its own snapshots, commits and owner, in
@@ -234,6 +234,8 @@ at `/NAME` in the shared root.
   with status 3.
 - **Flags**: a cluster node refuses flags it does not support, such as
   `--snapshot-policy`, `--quota` and `--max-clients`, and exits with status 2.
+  So does every server if a value is wrong or missing, or if a flag other than
+  `--export` and `--quota` is given twice.
   Give every node the same `--export` rules and limits.
 
 ```sh
@@ -407,9 +409,14 @@ churnfs-server --snapshot-policy hourly:24,daily:7,weekly:4 /data/churn.img 0.0.
 # Limits: 500 requests (COMPOUNDs) and 200 written MiB per second for each client
 # address, 100 written MiB per second and 8 writers for each file. 0 means no
 # limit and is the default. A client over a limit is told to try again later.
-# At most 4096 connections are served unless --max-connections says otherwise.
+# At most 20000 connections are served unless --max-connections says otherwise.
 # Each needs an open file, and 256 more are kept for the store: the server raises
-# its limit (ulimit -n) as far as it may, and serves fewer if that is not enough
+# its limit (ulimit -n) as far as it may, and serves fewer with a warning if that is
+# not enough (ulimit -Hn, LimitNOFILE in systemd). Each also needs a thread: see the
+# limit of processes of the container and TasksMax in systemd. Without a thread a
+# connection is closed. On Linux each thread takes four memory maps, and the server
+# would crash without them. So it serves no more than vm.max_map_count has room for:
+# 15358 with the usual 65530, and it warns. For 20000 set vm.max_map_count=262144
 churnfs-server --client-ops-per-sec 500 --client-mib-per-sec 200 \
     --file-mib-per-sec 100 --file-max-writers 8 --max-connections 10000 \
     /data/churn.img 0.0.0.0:2049

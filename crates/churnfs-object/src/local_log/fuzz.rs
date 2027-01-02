@@ -28,6 +28,8 @@ pub(super) const SMALL: Sizes = Sizes {
 /// Frames in the [`sample`], each with one record of every volume.
 pub(super) const ROUNDS: u64 = 11;
 pub(super) const SAMPLE_ID: LogId = [7; 16];
+/// An ID that the sample had before.
+pub(super) const PAST_ID: LogId = [5; 16];
 
 struct Silent;
 impl LogNotify for Silent {
@@ -52,12 +54,14 @@ pub(super) fn sample() -> &'static (Copy, Place, Place) {
         let ids = Ids {
             closed: Some(Place::default()),
             ids: vec![SAMPLE_ID],
+            past: vec![PAST_ID],
         };
         disk.set_content(ID, Some(ids.encode()));
         let dir = LogDir::with_sizes(Arc::new(disk.clone()), SMALL).unwrap();
         let beat = LastBeat {
             log: SAMPLE_ID,
             synced: Place::default(),
+            crc: 0,
         };
         let (mut writer, _) = recover::recover(dir, Some(beat), Arc::new(Silent)).unwrap();
         writer.prepare();
@@ -76,7 +80,7 @@ pub(super) fn sample() -> &'static (Copy, Place, Place) {
                 let record = sample_record(volume, epoch, seq);
                 let id = [volume; 16];
                 let stored = if volume == 3 { seq - 1 } else { 0 };
-                log.append(id, epoch, seq, stored, &record).unwrap();
+                log.append(id, epoch, seq, stored, &record, b"").unwrap();
                 assert_eq!(log.want(id, epoch, seq), None);
             }
             while writer.step() {}
@@ -161,9 +165,15 @@ pub fn fuzz(data: &[u8]) {
     } else {
         // Files with any content, in which the parts that nobody could guess
         // are put right, so that the decoder gets to see the rest.
+        // The file `id` has up to one earlier ID and up to three past ones.
+        let more = |n: u8, from: u8| (0..n).map(move |i| [from + i; 16]);
         let ids = Ids {
             closed: None,
-            ids: vec![SAMPLE_ID],
+            ids: [SAMPLE_ID]
+                .into_iter()
+                .chain(more(mode >> 2 & 1, 20))
+                .collect(),
+            past: more(mode >> 3 & 3, PAST_ID[0]).collect(),
         };
         disk.set_content(ID, Some(ids.encode()));
         let size = data.len().next_multiple_of(ALIGN);
@@ -192,11 +202,13 @@ pub fn fuzz(data: &[u8]) {
     let last = LastBeat {
         log: SAMPLE_ID,
         synced: Place::default(),
+        crc: 0,
     };
     let (mut writer, found) = match recover::recover(dir, Some(last), Arc::new(Silent)) {
         Ok(r) => r,
         Err(e) => panic!("{e}"),
     };
+    assert!(found.volumes.iter().all(|f| f.log != PAST_ID));
     let log = LocalLog {
         core: writer.core.clone(),
         thread: Default::default(),
@@ -215,7 +227,7 @@ pub fn fuzz(data: &[u8]) {
         assert!(bytes <= input_size, "more records than there is input");
     }
     // The log can be used afterwards.
-    let _ = log.append([9; 16], 1, 1, 0, b"new");
+    let _ = log.append([9; 16], 1, 1, 0, b"new", b"");
     assert_eq!(log.want([9; 16], 1, 1), None);
     while writer.step() {}
     assert!(log.synced() > Place::default());
@@ -227,9 +239,10 @@ fn repair(file: &mut [u8], at: Place) {
     if file[0] & 1 == 0 {
         return;
     }
+    let id = [SAMPLE_ID, PAST_ID][usize::from(file[0] & 6 == 6)];
     file[..8].copy_from_slice(b"CLOGFRM\0");
     file[8..16].copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
-    file[16..32].copy_from_slice(&SAMPLE_ID);
+    file[16..32].copy_from_slice(&id);
     file[32..40].copy_from_slice(&at.segno.to_le_bytes());
     file[40..44].copy_from_slice(&at.pos.to_le_bytes());
     let len = (frame::u32_at(file, 44) as usize % SMALL.frame).clamp(HEAD, file.len());

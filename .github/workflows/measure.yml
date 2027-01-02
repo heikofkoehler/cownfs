@@ -1,0 +1,54 @@
+name: Measurements (kernel NFS client)
+
+# Runs e2e/measure.sh, and the tests of it: nightly with small sizes, so that
+# the tools do not rot, and by hand with the full ones. The tables are in the
+# summary of the run. Not a PR check.
+
+on:
+  schedule:
+    - cron: '0 6 * * *'  # 6am UTC daily, after the other nightly runs
+  workflow_dispatch:      # manual trigger from Actions tab
+    inputs:
+      size:
+        description: What to run (full takes an hour or more)
+        type: choice
+        default: quick
+        options: [quick, full]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: measure (${{ inputs.size || 'quick' }})
+    runs-on: ubuntu-24.04   # pinned: the client is the runner's kernel
+    timeout-minutes: ${{ inputs.size == 'full' && 240 || 45 }}
+    steps:
+      # As in e2e.yml, which explains it.
+      - name: Check for an NFSv4.0 client
+        run: |
+          kernel=$(uname -r)
+          echo "kernel $kernel"
+          if ! sudo modprobe nfsv4; then
+            sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$kernel" || true
+            if ! sudo modprobe nfsv4; then
+              echo "::error::no NFSv4 client module for kernel $kernel on this runner; the measurements cannot run here"
+              exit 1
+            fi
+          fi
+          if grep -q '^# CONFIG_NFS_V4_0 is not set' "/boot/config-$kernel"; then
+            echo "::error::kernel $kernel is built without NFSv4.0; the measurements cannot run here"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - name: Measure
+        shell: bash   # sets pipefail: tee must not hide a failure
+        env:
+          SIZE: ${{ inputs.size || 'quick' }}
+        run: |
+          args=()
+          [[ $SIZE == full ]] || args=(--quick)
+          e2e/measure.sh "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Test that it fails when it should
+        if: always()
+        run: e2e/measure/test.sh

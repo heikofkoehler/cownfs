@@ -5,3 +5,4 @@ build/
 .git/
 e2e/conformance/
 **/.env
+e2e/measure*

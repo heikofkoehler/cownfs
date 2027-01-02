@@ -23,9 +23,11 @@ use churnfs_nfs::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConf
 use churnfs_nfs::nfs4;
 use churnfs_nfs::server::{Shared, PARKED};
 use churnfs_object::liveness::{break_session, read_session, Break, SessionState};
+use churnfs_object::manifest::LogMark;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{
-    create_volume, Bucket, CreateError, ETag, Fetched, MemObjectStore, ObjectMeta, VolumeKeys,
+    create_volume, Bucket, CreateError, ETag, Fetched, ManifestLog, MemObjectStore, ObjectMeta,
+    VolumeKeys,
 };
 use common::{establish_client, NfsClient, Ops, Reply};
 use nodes::{config, locations, policy, read_file, rounds, setup, write_file, Node, ROOT};
@@ -58,6 +60,56 @@ fn half_applied_hook_survives_the_takeover() {
     drop(fs);
     assert_eq!(failed.lock().unwrap().len(), 1);
     n1.stop();
+}
+
+/// The log of this node has changes of the volume, and this build cannot replay
+/// them. The node says so once and leaves the volume to another one.
+#[test]
+fn a_node_says_once_that_it_cannot_replay() {
+    let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    drop(create_volume(Arc::clone(&bucket), ROOT, "va", "n1", 4096).unwrap());
+    let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
+    ns.add(&bucket, ROOT, "a", "va").unwrap();
+    let keys = VolumeKeys::new(ROOT, "va").unwrap();
+    let log = ManifestLog::in_bucket(Arc::clone(&bucket), &keys);
+    let head = log.head(0).unwrap().unwrap();
+    let mut marked = head.next();
+    marked.log = Some(LogMark {
+        log: [7; 16],
+        epoch: head.epoch,
+        seq: 1,
+        change: head.change_counter,
+        time: 1_700_000_000,
+    });
+    log.commit(&head, &marked).unwrap();
+
+    let n1 = Node::start(&bucket, "n1");
+    let mut said = Vec::new();
+    let mut until = None;
+    // It tries again after one interval, two, four and so on.
+    while until.is_none_or(|t| Instant::now() < t) {
+        if let Err(e) = n1.agent.round() {
+            said.push(e.to_string());
+            until.get_or_insert(Instant::now() + policy().interval * 20);
+        }
+        std::thread::sleep(policy().interval / 4);
+    }
+    assert!(
+        said[0].contains("this build cannot replay them"),
+        "{said:?}"
+    );
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(log.head(0).unwrap().unwrap(), marked, "taken all the same");
+
+    let n2 = Node::start(&bucket, "n2");
+    n1.agent.request_move("va", "n2").unwrap();
+    rounds(&[&n1, &n2], "va on n2", || {
+        n2.agent.owned_volume().is_some()
+    });
+    let loss = log.head(0).unwrap().unwrap().loss.unwrap();
+    assert_eq!((loss.open, &*loss.node), (true, "n1"));
+    n1.stop();
+    n2.stop();
 }
 
 #[test]
@@ -562,9 +614,10 @@ fn a_node_id_belongs_to_one_process() {
         let (name, session) = (&n.name, n.agent.lease().session());
         loop {
             let found = read_session(bucket.as_ref(), ROOT, name, session).unwrap();
-            let (_, version) = found.unwrap();
+            let (object, version) = found.unwrap();
+            let watched = (object.as_ref(), &version);
             let by = ("n9", 1);
-            let done = break_session(bucket.as_ref(), ROOT, name, session, &version, by);
+            let done = break_session(bucket.as_ref(), ROOT, name, session, watched, by);
             if done.unwrap() == Break::Ended(SessionState::Broken) {
                 break;
             }

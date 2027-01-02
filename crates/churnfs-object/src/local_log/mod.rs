@@ -1,7 +1,7 @@
 //! The log of a node on its own disk: one file after the other with the
 //! changes of all its volumes, so that many replies share one sync.
 //!
-//! Nothing uses it yet; items 3.36 to 3.38 of `docs/plan-items.md` do. Why it
+//! No server uses it yet; items 3.36 to 3.38 of `docs/plan-items.md` do. Why it
 //! is built like this is in `docs/local-log-design.md`, the layout of its files
 //! in `docs/storage-layout.md`.
 //!
@@ -59,10 +59,14 @@ pub struct Place {
 
 /// What the last beat of this node's session said about its log. The caller
 /// gets it from the session object.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LastBeat {
     pub log: LogId,
+    /// Where the last synced frame ended.
     pub synced: Place,
+    /// The checksum of that frame: two copies of a directory can reach the same
+    /// place with different ones. Recovery does not look at it yet (3.36b).
+    pub crc: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -294,15 +298,18 @@ impl LogDir {
             Some(IdFile::OtherVersion { empty: true, .. }) => Ids {
                 closed: unused,
                 ids: vec![new],
+                past: Vec::new(),
             },
             None if !disk.list()?.iter().any(|n| segment_of(n).is_some()) => Ids {
                 closed: unused,
                 ids: vec![new],
+                past: Vec::new(),
             },
             // The file was there before the first segment was.
             None | Some(IdFile::Damaged) => Ids {
                 closed: None,
                 ids: vec![new, frame::UNKNOWN],
+                past: Vec::new(),
             },
         };
         new_dir()?;
@@ -385,8 +392,8 @@ impl LocalLog {
         self.core.state().id
     }
 
-    /// Takes change `seq` of a volume. Copies `record` and returns; never waits
-    /// for the disk. So it can be called under the lock of the volume, which is
+    /// Takes change `seq` of a volume. Its record is `head` and then `data`,
+    /// which are copied; this never waits for the disk. So it can be called under the lock of the volume, which is
     /// what gives the records their order.
     ///
     /// `stored` is the newest `seq` of this epoch of which the caller knows that
@@ -404,10 +411,11 @@ impl LocalLog {
         epoch: u64,
         seq: u64,
         stored: u64,
-        record: &[u8],
+        head: &[u8],
+        data: &[u8],
     ) -> Result<(), Why> {
         self.core
-            .with(|st| st.append(&volume, epoch, seq, stored, record))
+            .with(|st| st.append(&volume, epoch, seq, stored, [head, data]))
     }
 
     /// Somebody waits for change `seq`. The answer is returned if it is known.
@@ -428,9 +436,14 @@ impl LocalLog {
         self.core.with(|st| st.cover(&volume, epoch, up_to));
     }
 
-    /// The records that recovery has found for this volume are not needed any
-    /// more: they may not be replayed, or were put somewhere else. Those of a
-    /// newer epoch stay.
+    /// None of the records that recovery has found for this volume is needed any
+    /// more: they may not be replayed, or were put somewhere else. Those that
+    /// this process has written stay.
+    ///
+    /// This drops the records of **all** epochs that were found, so decide for
+    /// the volume, by its newest manifest, and never for one [`Found`]: after a
+    /// second crash there can be records of two epochs, and the newer ones say
+    /// nothing about the older ones, which may be needed.
     pub fn release(&self, volume: VolumeId) {
         self.core.with(|st| {
             if let Some(epoch) = st.volumes.get(&volume).and_then(|v| v.recovered) {
