@@ -162,7 +162,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::keys::VolumeKeys;
 use crate::manifest::{Manifest, ManifestLog};
@@ -270,8 +270,8 @@ pub(crate) enum Step {
 pub const STEPS: [&str; 5] = ["orphans", "trim", "pins", "compact", "delete"];
 
 pub(crate) fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    let (_, wall) = crate::lab::clocks();
+    wall.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }

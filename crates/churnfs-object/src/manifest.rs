@@ -40,6 +40,7 @@ use churnfs_core::volume::{
 use crate::bucket::ETag;
 use crate::caslog::{CasError, CasLog};
 use crate::keys::{validate_id, VolumeId, VolumeKeys};
+use crate::lab::{off, Rule};
 use crate::local_log::LogId;
 use crate::node_log::{wrong, Wrong};
 use crate::segtable::{TableRoot, MAX_SEG_BLOCKS};
@@ -434,10 +435,13 @@ impl Manifest {
         m.epoch = self.epoch + 1;
         // Above every value the owners before may have issued, committed or
         // not. The clock counts for a log cut back to an older generation.
-        m.change_counter = self
-            .change_counter
-            .saturating_add(CHANGE_STEP)
-            .max(now_nanos());
+        let steps = !off(Rule::Numbers);
+        if steps {
+            m.change_counter = self
+                .change_counter
+                .saturating_add(CHANGE_STEP)
+                .max(now_nanos());
+        }
         // The same for the numbers of files and snapshots, which are in file
         // handles. Not after a planned move: a manifest with a successor is
         // the last thing its owner did, so it has them all, whoever comes next.
@@ -449,7 +453,7 @@ impl Manifest {
             WrongSkip::Nothing => (0, true),
             WrongSkip::NotForTheSameNode => (INODE_STEP, self.owner != owner),
         };
-        if skip && t.numbers == Numbers::Skip {
+        if steps && skip && t.numbers == Numbers::Skip {
             m.next_inode = m.next_inode.saturating_add(inodes);
             m.next_snap = m.next_snap.saturating_add(SNAP_STEP);
         }
