@@ -663,6 +663,8 @@ fn a_damaged_object_is_left_alone() {
         assert_eq!(sink.stats().gc_errors[compact_step], 1);
         sink.set_gc_policy(GcPolicy::eager());
         settle(&mut fs, &sink);
+        // Not one error a minute for ever.
+        assert_eq!(sink.stats().gc_errors[compact_step], 1);
         let moved = moved(store.as_ref(), "r", &sink);
         assert!(moved.iter().all(|m| m.0 != segno), "{moved:?}");
         let t = table(store.as_ref(), "r", &sink);

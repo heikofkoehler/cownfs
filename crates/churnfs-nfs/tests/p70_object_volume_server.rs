@@ -332,8 +332,11 @@ fn fsck_deletes_what_an_earlier_owner_left() {
     let mut each = |segno, _: &churnfs_object::segtable::Entry| live = Some(segno);
     m.table.live_maps(&dev, &mut each).unwrap();
     let place = m.table.locate(&dev, live.unwrap()).unwrap().unwrap();
-    store.delete(&keys.location(live.unwrap(), &place)).unwrap();
+    let lost = keys.location(live.unwrap(), &place);
+    store.delete(&lost).unwrap();
     let text = fsck(&["--delete-orphans", "--delay-secs", "0"], 1);
+    let named = format!("missing: s3://{}/{lost}\n", bucket());
+    assert_eq!(text.matches(&named).count(), 1, "{text}");
     assert!(!text.contains("deleting"), "{text}");
     assert!(store.get(&old).unwrap().is_some());
 }
