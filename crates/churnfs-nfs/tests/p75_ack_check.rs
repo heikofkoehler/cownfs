@@ -8,11 +8,17 @@
 //! WRITE: OPEN with CREATE, SETATTR, RENAME, LINK, REMOVE, COMMIT and a
 //! FILE_SYNC WRITE. In this server each covers everything the same client did
 //! before.
+//!
+//! `ack_check_server` runs at the level `s3`: every next owner has all that was
+//! acknowledged. `ack_check_server_local` has a log on a disk in memory: what it
+//! acknowledged may be missing at the next owner, if the manifest says so.
 
 #[path = "../../churnfs-object/tests/ack_common/mod.rs"]
 mod ack_common;
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/log_disk.rs"]
+mod log_disk;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -23,10 +29,14 @@ use std::time::Duration;
 
 use ack_common::{count, gc_policy, Ctx, Kind, Op, Owner, Rng, State, Store, World, WORKERS};
 use churnfs_core::engine::FaultPoint;
+use churnfs_nfs::cluster::placeholder_fs;
+use churnfs_nfs::local_log::{Durability, Limits, LocalReplies};
 use churnfs_nfs::nfs4::{
     FATTR4_SIZE, FILE_SYNC4, NFS4ERR_IO, NFS4_OK, OPEN4_CREATE, UNCHECKED4, UNSTABLE4,
 };
-use churnfs_object::{BucketOp, Fault, FaultBucket};
+use churnfs_nfs::server::Shared;
+use churnfs_object::liveness::{acquire_volume, LivenessPolicy, NodeLease};
+use churnfs_object::{Bucket, BucketOp, Fault, FaultBucket, NodeLog};
 use common::{establish_client, NfsClient, Ops, Reply, TestServer};
 
 /// Changes per client and owner.
@@ -37,6 +47,13 @@ const SERVER: Kind = Kind {
     name: "server",
     test: "-p churnfs-nfs --test p75_ack_check ack_check_server",
     run: server_scenario,
+    min_acks: 30,
+};
+
+const LOCAL: Kind = Kind {
+    name: "server at local",
+    test: "-p churnfs-nfs --test p75_ack_check ack_check_server_local",
+    run: local_scenario,
     min_acks: 30,
 };
 
@@ -63,12 +80,33 @@ struct Running {
     srv: TestServer,
 }
 
-fn start(ctx: &Arc<Ctx>, world: &Arc<World>, n: u64, owner: Owner, eager: bool) -> Running {
+/// `local`: the log that may acknowledge too.
+fn start(
+    ctx: &Arc<Ctx>,
+    world: &Arc<World>,
+    n: u64,
+    owner: Owner,
+    eager: bool,
+    local: Option<&Arc<LocalReplies>>,
+) -> Running {
     let Owner { fs, net, sink } = owner;
     sink.set_gc_policy(gc_policy(eager));
     ctx.event(n, "main", format!("serving generation {}", fs.generation()));
-    let srv = common::spawn_server_with(fs);
-    srv.shared.set_txg_interval_ms(2);
+    let srv = match local {
+        None => common::spawn_server_with(fs),
+        Some(local) => {
+            let uuid = fs.uuid();
+            let mut shared = Shared::new(placeholder_fs());
+            shared.slots.remove(&shared.slot().uuid());
+            shared.set_local_replies(Arc::clone(local));
+            let slot = shared.make_slot(fs, Some(Arc::clone(&sink)));
+            assert!(shared.slots.insert(slot).is_ok());
+            common::spawn_shared(shared, uuid)
+        }
+    };
+    // Few enough commits that the log is the first to answer.
+    let interval = if local.is_some() { 30 } else { 2 };
+    srv.shared.set_txg_interval_ms(interval);
     let life = Arc::new(Life {
         ctx: Arc::clone(ctx),
         world: Arc::clone(world),
@@ -477,7 +515,7 @@ fn server_scenario(ctx: &Arc<Ctx>) {
         drop(old.srv);
     };
     for n in 0..LIVES {
-        let run = start(ctx, &world, n, owner, eager);
+        let run = start(ctx, &world, n, owner, eager, None);
         if let Some(old) = old.take() {
             finish(old);
         }
@@ -508,6 +546,77 @@ fn server_scenario(ctx: &Arc<Ctx>) {
     finish(old.unwrap());
 }
 
+/// A node with a log of its own.
+fn with_a_log() -> Arc<LocalReplies> {
+    let local = LocalReplies::new(Durability::Local, Limits::default());
+    let log = log_disk::LogDisk::new().log(local.clone());
+    local.use_log(NodeLog::of(log), "");
+    local
+}
+
+/// Replies that the log confirmed, in all scenarios: on a slow machine one may
+/// be over before its log is ready.
+static BY_LOG: AtomicU64 = AtomicU64::new(0);
+
+/// As [`server_scenario`], with owners that have a log. An owner that is replaced
+/// does not know any more whether it has the volume, as after a pause.
+fn local_scenario(ctx: &Arc<Ctx>) {
+    let mut rng = Rng::new(ctx.seed, 0, 0);
+    let (world, mut owner) = World::volume();
+    let world = Arc::new(world);
+    let Store::Volume(base) = &world.store else {
+        unreachable!()
+    };
+    let mut local = with_a_log();
+    let mut session: Option<Arc<NodeLease>> = None;
+    for n in 0..LIVES {
+        let replaced = Arc::clone(&owner.sink);
+        world.local.store(replaced.last_manifest().epoch, SeqCst);
+        let run = start(ctx, &world, n, owner, false, Some(&local));
+        let at = WORKERS as u64 * OPS / 2 + rng.below(WORKERS as u64 * OPS / 4);
+        while run.life.ops.load(SeqCst) < at && run.life.left.load(SeqCst) > 0 {
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        run.life.replaced.store(true, SeqCst);
+        replaced.set_stale_bound(Some(Duration::ZERO));
+        // Or the next one would wait for its end.
+        if let Some(old) = session.take() {
+            old.stop().unwrap();
+        }
+        count(&ctx.counters.takeovers);
+        let net = Arc::new(FaultBucket::new(Arc::clone(base) as Arc<dyn Bucket>));
+        let bucket = Arc::clone(&net) as Arc<dyn Bucket>;
+        let name = format!("n{}", n + 1);
+        let lease = NodeLease::start(bucket.clone(), "r", &name, LivenessPolicy::default());
+        let lease = lease.expect("a session");
+        let taken = acquire_volume(&bucket, "r", "v", &lease, |_| {});
+        let (fs, sink, _) = taken.expect("the next owner cannot open");
+        let lost = sink.loss().is_some();
+        ctx.event(n, "main", format!("{name} took over, lost some: {lost}"));
+        // A node whose session is over fences its volumes. This one has none, so
+        // a commit has to tell it, also if all it had is stored.
+        while !replaced.is_fenced() && !ctx.failed() {
+            run.srv.shared.slot().fs.read().unwrap().mark_txg_dirty();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for t in run.threads {
+            t.join().unwrap();
+        }
+        world.check_life(ctx, n, n as usize % 2);
+        drop(run.srv);
+        if ctx.failed() {
+            return;
+        }
+        let [by_log, by_bucket] = local.confirmed();
+        BY_LOG.fetch_add(by_log, SeqCst);
+        let what = format!("{by_log} replies by the log, {by_bucket} by commits");
+        ctx.event(n, "main", what);
+        local = with_a_log();
+        session = Some(lease);
+        owner = Owner { fs, net, sink };
+    }
+}
+
 #[test]
 fn ack_check_server() {
     if let Some(c) = ack_common::run_fixed(&SERVER, &[1, 2]) {
@@ -517,9 +626,18 @@ fn ack_check_server() {
     }
 }
 
+#[test]
+fn ack_check_server_local() {
+    if let Some(c) = ack_common::run_fixed(&LOCAL, &[1, 2, 3]) {
+        assert!(c.fenced.load(SeqCst) > 0, "no client met the new owner");
+        assert!(BY_LOG.load(SeqCst) > 0, "the log confirmed nothing");
+    }
+}
+
 /// Random seeds for CHURNFS_ACK_SECS seconds.
 #[test]
 #[ignore = "nightly"]
 fn ack_check_server_nightly() {
-    ack_common::run_nightly(&[&SERVER]);
+    ack_common::run_nightly(&[&SERVER, &LOCAL]);
+    assert!(BY_LOG.load(SeqCst) > 0, "the log confirmed nothing");
 }

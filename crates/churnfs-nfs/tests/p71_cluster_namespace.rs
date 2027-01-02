@@ -5,7 +5,8 @@
 //! same namespace root; the junction of the volume a node owns leads
 //! into it, any other junction is referred to its owner
 //! (`NFS4ERR_MOVED` + `fs_locations`). A planned move hands a volume to
-//! another node, and a whole-cluster restart brings every volume back.
+//! another node, and a whole-cluster restart brings every volume back. The
+//! nodes have no log, so they run at the level `s3`.
 
 #[path = "common/mod.rs"]
 mod common;
