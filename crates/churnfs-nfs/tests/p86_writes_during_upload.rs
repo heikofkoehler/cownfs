@@ -688,7 +688,13 @@ fn direct_commit_during_an_upload() {
 /// Write file after file and COMMIT each one until `stop`, or until the
 /// server says no. It closes the connection for an OPEN that comes too late to
 /// move with the volume. Returns the acknowledged ones.
-fn write_until(addr: SocketAddr, uuid: [u8; 16], who: usize, stop: &AtomicBool) -> Vec<String> {
+fn write_until(
+    addr: SocketAddr,
+    uuid: [u8; 16],
+    who: usize,
+    stop: &AtomicBool,
+    written: &AtomicU64,
+) -> Vec<String> {
     let mut c = NfsClient::connect(&addr);
     let clientid = common::establish_client(&mut c, format!("w{who}").as_bytes());
     let mut acknowledged = Vec::new();
@@ -713,6 +719,7 @@ fn write_until(addr: SocketAddr, uuid: [u8; 16], who: usize, stop: &AtomicBool) 
             break;
         }
         acknowledged.push(name);
+        written.fetch_add(1, SeqCst);
         if i % 3 == 2 {
             let old = acknowledged.remove(random(acknowledged.len() as u64) as usize);
             let mut ops = Ops::new();
@@ -772,7 +779,7 @@ fn uploads_race_with_direct_commits_and_snapshots() {
         let writers: Vec<_> = (0..WRITERS)
             .map(|w| {
                 let (addr, uuid, stop) = (r.srv.addr, r.srv.uuid, &stop);
-                s.spawn(move || write_until(addr, uuid, w, stop))
+                s.spawn(move || write_until(addr, uuid, w, stop, &AtomicU64::new(0)))
             })
             .collect();
         let slot = r.srv.shared.slot();
@@ -849,13 +856,16 @@ fn planned_move_during_uploads_loses_nothing() {
         let (n2, shared2) = node("n2");
         n2.round().unwrap();
 
+        let written = &AtomicU64::new(0);
         let acknowledged: Vec<String> = std::thread::scope(|s| {
             let writers: Vec<_> = (0..3)
                 .map(|w| {
                     let stop = &stop;
-                    s.spawn(move || write_until(addr, uuid, w, stop))
+                    s.spawn(move || write_until(addr, uuid, w, stop, written))
                 })
                 .collect();
+            // A slow machine has written nothing after any fixed time.
+            wait_until("a file is written", || written.load(SeqCst) > 0);
             std::thread::sleep(Duration::from_millis(30 + random(30)));
             n1.request_move("va", "n2").unwrap();
             wait_until("the volume moves to n2", || {

@@ -197,11 +197,11 @@ fn text_record_tags() {
 
 #[test]
 fn nfs_state_tags() {
-    assert_eq!(&churnfs_nfs::cluster::encode_state(&[])[..5], b"CWST\x04");
+    assert_eq!(&churnfs_nfs::cluster::encode_state(&[])[..5], b"CWST\x05");
     let wal = tmp("tags.wal");
     let (mut w, _) = churnfs_nfs::state_wal::StateWal::open(&wal).unwrap();
     w.write_header(1, 1).unwrap();
-    assert_eq!(&std::fs::read(&wal).unwrap()[..5], b"CWAL\x04");
+    assert_eq!(&std::fs::read(&wal).unwrap()[..5], b"CWAL\x05");
     let _ = std::fs::remove_file(&wal);
 }
 

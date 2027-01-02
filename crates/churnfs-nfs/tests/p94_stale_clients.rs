@@ -200,7 +200,13 @@ fn after_a_crash(args: &[&str]) {
     let (status, reply) = call(&mut x, |o| {
         o.putfh(&image.uuid, ino);
         o.open_reclaim(new, b"o", 3);
-        o.lock_new_reclaim(2, new, WRITE_LT, 0, 100, &old_open, b"l", true);
+    });
+    let Reply::Open { stateid: new_open } = reply else {
+        panic!("{status} {reply:?}");
+    };
+    let (status, reply) = call(&mut x, |o| {
+        o.putfh(&image.uuid, ino);
+        o.lock_new_reclaim(2, new, WRITE_LT, 0, 100, &new_open, b"l", true);
     });
     assert_eq!(status, NFS4_OK, "{reply:?}");
     let y_open = open_after_grace(&mut y, y_id, "f");
@@ -298,9 +304,8 @@ fn an_unconfirmed_registration_disturbs_nobody() {
     assert_eq!(call(&mut c, |o| o.close(3, &sid)).0, NFS4_OK);
 }
 
-/// A second range for a lock owner is not supported yet (item 4.7). The state
-/// ID of its first one is valid: called stale, it would make the client
-/// reclaim everything.
+/// A lock owner names its second range with the state ID of the first one. Called
+/// stale, that would make the client reclaim everything.
 #[test]
 fn the_id_of_a_held_lock_is_not_stale() {
     let srv = spawn_server(4096);
@@ -319,7 +324,7 @@ fn the_id_of_a_held_lock_is_not_stale() {
         o.putfh(&srv.uuid, ino);
         o.lock_more(WRITE_LT, 20, 10, &stateid);
     });
-    assert_eq!(status, NFS4ERR_EXPIRED);
+    assert_eq!(status, NFS4_OK);
 }
 
 /// The ID of a client with open files belongs to the user who registered it.
@@ -364,7 +369,7 @@ fn a_standby_that_connects_again_goes_on() {
         conn.set_nonblocking(false).unwrap();
         let mut hello = [0; 13];
         conn.read_exact(&mut hello).unwrap();
-        assert_eq!(&hello[..5], b"CWTL\x04");
+        assert_eq!(&hello[..5], b"CWTL\x05");
         assert_eq!(hello[5..], seq.to_be_bytes());
         let record = StateLogRecord::ClientConfirmed {
             clientid: seq,
@@ -372,7 +377,7 @@ fn a_standby_that_connects_again_goes_on() {
             name: seq.to_be_bytes().to_vec(),
         }
         .encode();
-        let mut out = b"\x01CWTL\x04\0\0\0".to_vec();
+        let mut out = b"\x01CWTL\x05\0\0\0".to_vec();
         out.extend(seq.to_be_bytes());
         out.extend((record.len() as u32).to_be_bytes());
         out.extend(record);

@@ -39,21 +39,8 @@ fn start_receiver(image: &PathBuf, port: u16) -> Child {
 }
 
 fn run_sender(primary: &PathBuf, port: u16, state: &PathBuf) {
-    let out = Command::new(bin())
-        .args([
-            "send",
-            primary.to_str().unwrap(),
-            &format!("127.0.0.1:{port}"),
-            "--state",
-            state.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run send");
-    assert!(
-        out.status.success(),
-        "send failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let sent = send(primary, &format!("127.0.0.1:{port}"), state);
+    assert!(sent.0, "send failed: {}", sent.1);
 }
 
 fn wait_for_exit(mut child: Child) {
@@ -263,10 +250,16 @@ fn receiver(image: &Path, addr: &str) -> Child {
 fn transfer(primary: &Path, state: &Path, replica: &Path) -> ((bool, String), (bool, String)) {
     let addr = format!("127.0.0.1:{}", free_port());
     let rx = receiver(replica, &addr);
+    let tx = send(primary, &addr, state);
+    (tx, result(rx.wait_with_output().unwrap()))
+}
+
+/// Sends, as soon as that can begin.
+fn send(primary: &Path, addr: &str, state: &Path) -> (bool, String) {
     let end = Instant::now() + Duration::from_secs(20);
-    let tx = loop {
+    loop {
         let tx = Command::new(bin())
-            .args(["send", primary.to_str().unwrap(), &addr])
+            .args(["send", primary.to_str().unwrap(), addr])
             .args(["--state", state.to_str().unwrap()])
             .output()
             .unwrap();
@@ -274,11 +267,10 @@ fn transfer(primary: &Path, state: &Path, replica: &Path) -> ((bool, String), (b
         // The receiver may not listen yet. The lock: see open_image.
         let soon = ["connect:", "already open for writing"];
         if !soon.iter().any(|s| tx.1.contains(s)) || Instant::now() > end {
-            break tx;
+            return tx;
         }
         std::thread::sleep(Duration::from_millis(50));
-    };
-    (tx, result(rx.wait_with_output().unwrap()))
+    }
 }
 
 /// Sends `bytes` after the greeting; the receiver's result.

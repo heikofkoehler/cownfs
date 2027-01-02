@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_nfs::nfs4::StateId;
 use churnfs_nfs::slot::FileKey;
-use churnfs_nfs::state::{LockArgs, Modes, StateManager};
+use churnfs_nfs::state::{LockArgs, Locker, Modes, StateManager};
 
 /// Counts what is allocated.
 struct Counting;
@@ -141,34 +141,49 @@ fn opens_of_many_volumes(clients: u64, volumes: u64, opens: u64) {
     println!("after the last CLOSE: {left} bytes");
 }
 
-/// Locks in one of a hundred volumes: the others have no entry, and nothing
-/// stays of a lock.
+/// Locks in one of a hundred volumes: the others have no entry. Few entries stay
+/// of locks without a range, and none after the CLOSE.
 fn locks_of_few_volumes(sm: &StateManager, cid: u64, volumes: u64) {
     let locked = volumes / 100;
-    let lock = |n: u64, offset| {
+    let file = |n: u64| FileKey {
+        volume: volume(n * 100),
+        ino: 2,
+    };
+    let open = |n: u64| {
+        let owner = b"locker".to_vec();
+        let open = sm.open(n as u32 + 1, cid, owner, file(n), 3, 0, false);
+        open.unwrap().stateid
+    };
+    let opens: Vec<StateId> = (0..locked).map(open).collect();
+    let lock = |locker: Locker, n, offset| {
         let args = LockArgs {
-            client: cid,
-            owner: &n.to_be_bytes(),
-            seqid: 1,
-            file: FileKey {
-                volume: volume(n * 100),
-                ino: 2,
-            },
+            locker,
+            file: file(n),
             locktype: 2,
             offset,
             length: 1,
-            open: None,
             reclaim: false,
         };
-        sm.lock(None, args).unwrap()
+        // In the order in which a client sends them: one number for both.
+        let seqid = match locker {
+            Locker::New { .. } => locked as u32 + n as u32 + 1,
+            Locker::Existing(_) => 2,
+        };
+        sm.lock_step(seqid, args).unwrap()
     };
     let before = NOW.load(Relaxed);
     let t = Instant::now();
     // Two ranges each.
     let ids: Vec<StateId> = (0..locked)
         .map(|n| {
-            lock(n, 0);
-            lock(n, 2)
+            let new = Locker::New {
+                open: &opens[n as usize],
+                client: Some(cid),
+                owner: &n.to_be_bytes(),
+                seqid: 1,
+            };
+            let first = lock(new, n, 0);
+            lock(Locker::Existing(&first), n, 2)
         })
         .collect();
     let took = t.elapsed() / (2 * locked) as u32;
@@ -182,9 +197,20 @@ fn locks_of_few_volumes(sm: &StateManager, cid: u64, volumes: u64) {
         let want = if n % 100 == 0 { 2 } else { 0 };
         assert_eq!(sm.locks_of(&volume(n)).len(), want);
     }
+    let t = Instant::now();
     for id in &ids {
-        sm.unlock(id, 2, 0, u64::MAX).unwrap();
+        sm.unlock_step(3, id, 0, u64::MAX).unwrap();
     }
+    println!("a LOCKU {:?}", t.elapsed() / locked as u32);
+    let left = |n| sm.locks_of(&volume(n));
+    assert!((0..volumes).flat_map(left).all(|lock| lock.length == 0));
+    let left = (0..volumes).flat_map(left).count() as u64;
+    assert_eq!(left, locked.min(1_024));
+    let t = Instant::now();
+    for (n, id) in (2 * locked as u32 + 1..).zip(&opens) {
+        sm.close(id, n).unwrap();
+    }
+    println!("their CLOSE {:?}", t.elapsed() / locked as u32);
     assert!((0..volumes).all(|n| sm.locks_of(&volume(n)).is_empty()));
 }
 

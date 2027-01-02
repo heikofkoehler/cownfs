@@ -372,6 +372,102 @@ fn namespace_root_referrals_move_and_restart() {
     m3.stop();
 }
 
+/// A planned move takes the locks along: two ranges, and a file whose lock has
+/// no range any more. Their owner goes on with its state IDs and numbers, and
+/// repeats a LOCK whose reply was lost in the move.
+#[test]
+fn locks_move_with_their_volume() {
+    let (bucket, ua, _) = setup();
+    let (n1, n2) = (Node::start(&bucket, "n1"), Node::start(&bucket, "n2"));
+    rounds(&[&n1, &n2], "both volumes placed", || {
+        n1.agent.owned_volume().is_some() && n2.agent.owned_volume().is_some()
+    });
+    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    let n3 = Node::start(&bucket, "n3");
+    n3.agent.round().unwrap();
+
+    type Sid = [u8; 16];
+    let lock = |c: &mut NfsClient, ino, op: &dyn Fn(&mut Ops)| -> Result<Sid, u32> {
+        let mut ops = Ops::new();
+        ops.putfh(&ua, ino);
+        op(&mut ops);
+        match c.call(b"lock", ops) {
+            (_, res) => match res.last().unwrap() {
+                Reply::Lock { stateid } => Ok(*stateid),
+                r => Err(r.status()),
+            },
+        }
+    };
+    let open = |c: &mut NfsClient, n, id, name: &[u8]| {
+        let mut ops = Ops::new();
+        ops.putfh(&ua, ROOT_INO);
+        ops.open_step(n, id, b"o", 3, nfs4::OPEN4_NOCREATE, 0, &[], 0, name);
+        ops.getfh();
+        match &c.check_ok(b"open", ops)[1..] {
+            [Reply::Open { stateid }, Reply::Fh(fh)] => (*stateid, fh.inode),
+            r => panic!("{r:?}"),
+        }
+    };
+    let next = |sid: &Sid| {
+        let mut sid = *sid;
+        sid[3] += 1;
+        sid
+    };
+    const W: u32 = nfs4::WRITE_LT;
+    write_file(&n1.addr, &ua, b"f", b"data");
+    write_file(&n1.addr, &ua, b"g", b"data");
+    let mut c = NfsClient::connect(&n1.addr);
+    let id = establish_client(&mut c, b"c");
+    let (f, in_f) = open(&mut c, 1, id, b"f");
+    let (g, in_g) = open(&mut c, 2, id, b"g");
+    let one = lock(&mut c, in_f, &|o| o.lock_new(3, id, W, 0, 10, &f, b"lf")).unwrap();
+    let two = lock(&mut c, in_f, &|o| o.lock_owned(1, W, 20, 10, &one, false)).unwrap();
+    let idle = lock(&mut c, in_g, &|o| o.lock_new(4, id, W, 0, 10, &g, b"lg")).unwrap();
+    let idle = lock(&mut c, in_g, &|o| o.locku(W, 1, &idle, 0, u64::MAX)).unwrap();
+    drop(c);
+
+    n1.agent.request_move("va", "n3").unwrap();
+    rounds(&[&n1, &n2, &n3], "va moved to n3", || {
+        n1.released() && n3.agent.owned_volume().as_deref() == Some("va")
+    });
+    assert!(n3.noted("state records, no grace period"));
+    let mut c = NfsClient::connect(&n3.addr);
+    // The client has not heard of `two`.
+    let again = lock(&mut c, in_f, &|o| o.lock_owned(1, W, 20, 10, &one, false));
+    assert_eq!(again, Ok(next(&two)));
+    let less = lock(&mut c, in_f, &|o| o.locku(W, 2, &next(&two), 25, 5)).unwrap();
+    assert_eq!(less, next(&next(&two)));
+    let used = lock(&mut c, in_g, &|o| o.lock_owned(2, W, 5, 5, &idle, false));
+    assert_eq!(used, Ok(next(&idle)));
+
+    let other = establish_client(&mut c, b"other");
+    let (f2, _) = open(&mut c, 1, other, b"f");
+    let (g2, _) = open(&mut c, 2, other, b"g");
+    let mut n = 2;
+    for (file, sid, at, free) in [
+        (in_f, &f2, 9, false),
+        (in_f, &f2, 24, false),
+        (in_f, &f2, 25, true),
+        (in_g, &g2, 4, true),
+        (in_g, &g2, 5, false),
+    ] {
+        n += 1;
+        let got = lock(&mut c, file, &|o| {
+            o.lock_new(n, other, W, at, 1, sid, &file.to_be_bytes())
+        });
+        let want = if free {
+            None
+        } else {
+            Some(nfs4::NFS4ERR_DENIED)
+        };
+        assert_eq!(got.err(), want, "{at}");
+    }
+    drop(c);
+    for n in [n1, n2, n3] {
+        n.stop();
+    }
+}
+
 /// The owner dies. The one that takes over tells its clients that their IDs
 /// are stale, and not that their leases are over, so that they reclaim.
 #[test]
@@ -470,14 +566,14 @@ fn clients_reclaim_after_a_move_from_another_version() {
     let states = bucket.list_after(&dir, None).unwrap();
     assert_eq!(states.len(), 1, "{states:?}");
     let key = format!("{dir}/{}", states[0].rsplit('/').next().unwrap());
-    assert!(bucket.get(&key).unwrap().unwrap().starts_with(b"CWST\x04"));
+    assert!(bucket.get(&key).unwrap().unwrap().starts_with(b"CWST\x05"));
     // No records, as version 1 has it.
     bucket.put(&key, b"CWST\0\0\0\0".to_vec()).unwrap();
 
     rounds(&[&n3], "va moved to n3", || {
         n3.agent.owned_volume().as_deref() == Some("va")
     });
-    assert!(n3.noted("open state of version 1, this build reads 4); clients reclaim"));
+    assert!(n3.noted("open state of version 1, this build reads 5); clients reclaim"));
     assert!(!n3.noted("no grace period"));
     let mut c = NfsClient::connect(&n3.addr);
     let new = establish_client(&mut c, b"c");
