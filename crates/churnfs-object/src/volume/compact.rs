@@ -11,17 +11,23 @@ use churnfs_core::BLOCK_SIZE;
 
 use super::{compact_hook, io_err, ObjectVolume, SelfPin};
 use crate::bucket::CreateError;
-use crate::gc::{GcPolicy, Step, MAX_CREDIT, PAGES_PER_PASS, QUEUED_PACKS, SEGMENTS_PER_PACK};
+use crate::gc::{
+    is_deferred, never_stored, GcPolicy, Step, MAX_CREDIT, PAGES_PER_PASS, QUEUED_PACKS,
+    SEGMENTS_PER_PACK,
+};
 use crate::manifest::Manifest;
 use crate::segment::{at_once, decode_held, encode_sparse, moved_bytes, segment_bytes, PackPart};
 use crate::segment::{encode_index, segments_of_pack, INDEX_READ, UPLOAD_CONCURRENCY};
 use crate::segtable::{
     Change, Entry, Found, Live, Location, Object, ObjectName, PackEntry, TableError, TableRoot,
-    Within, ENTRY_WEIGHT, LIST_HARD, LIST_SOFT,
+    Within, ENTRY_WEIGHT, LIST_HARD, LIST_SOFT, SMALL_PACK,
 };
 
 /// Bytes of old objects in memory at once.
 const READ_BYTES: u64 = 8 << 20;
+/// A pack up to this size is read whole: the bytes that nobody needs cost less
+/// than a second request.
+const SMALL_READ: u64 = 512 << 10;
 
 /// A pack that is stored and waits for a commit.
 #[derive(Debug)]
@@ -288,12 +294,12 @@ impl ObjectVolume {
         if policy.compact_live_percent == 0 || state.seen.load(SeqCst) == merged_at {
             return Ok(0);
         }
-        let mut pass = Pass::new(self, m, &policy);
         if state.queue.lock().unwrap().len() >= QUEUED_PACKS {
             // The commit that takes one goes on.
             state.more.store(true, SeqCst);
             return Ok(0);
         }
+        let mut pass = Pass::new(self, m, &policy)?;
         pass.sparse_segments()?;
         pass.sparse_packs()?;
         pass.small_objects()?;
@@ -463,6 +469,36 @@ struct Read {
     parts: Vec<(u64, Entry, Option<(u64, u64)>)>,
 }
 
+/// How many of the next reads, of so many bytes each, are made at once.
+fn batch(reads: impl Iterator<Item = u64>) -> usize {
+    let mut bytes = 0;
+    let n = (reads.take(UPLOAD_CONCURRENCY))
+        .take_while(|read| {
+            bytes += read;
+            bytes <= READ_BYTES
+        })
+        .count();
+    n.max(1)
+}
+
+/// How much of the end of a pack is read to move what is left in it.
+fn first_read(p: &PackEntry) -> u64 {
+    match p.len <= SMALL_READ || p.live_bytes * 2 > p.len {
+        true => p.len,
+        false => p.len.min(INDEX_READ),
+    }
+}
+
+/// Sparse segments to move, and packs to move with all that is in them.
+#[derive(Default)]
+struct Choice {
+    segments: Vec<(u64, Entry)>,
+    packs: BTreeMap<u64, PackEntry>,
+    bytes: u64,
+    /// The first for which there is no room.
+    stop: Option<u64>,
+}
+
 /// A pass while it fills one pack.
 struct Pass<'a> {
     v: &'a ObjectVolume,
@@ -478,6 +514,8 @@ struct Pass<'a> {
     /// the packs that they leave.
     taken: HashSet<u64>,
     left: HashSet<u64>,
+    /// See [`TableRoot::waiting_in_packs`].
+    waiting: BTreeMap<u64, (u32, u64)>,
     /// Bytes that are garbage in old packs from now on.
     stranded: u64,
     /// There is more to do for which this pack has no room.
@@ -489,7 +527,7 @@ struct Pass<'a> {
 }
 
 impl<'a> Pass<'a> {
-    fn new(v: &'a ObjectVolume, m: &'a Manifest, policy: &'a GcPolicy) -> Self {
+    fn new(v: &'a ObjectVolume, m: &'a Manifest, policy: &'a GcPolicy) -> io::Result<Self> {
         let (mut taken, mut left) = (HashSet::new(), HashSet::new());
         for p in (v.gc.compact.queue.lock().unwrap().iter()).flat_map(|c| &c.parts) {
             taken.insert(p.segno);
@@ -497,7 +535,7 @@ impl<'a> Pass<'a> {
                 left.insert(no);
             }
         }
-        Self {
+        Ok(Self {
             v,
             m,
             policy,
@@ -507,11 +545,12 @@ impl<'a> Pass<'a> {
             credit: *v.gc.compact.credit.lock().unwrap(),
             taken,
             left,
+            waiting: m.table.waiting_in_packs(v.dev.as_ref())?,
             stranded: 0,
             full: false,
             all_seen: true,
             bad: Vec::new(),
-        }
+        })
     }
 
     /// Thousandths up to which a segment or a pack is rewritten.
@@ -580,20 +619,74 @@ impl<'a> Pass<'a> {
         let found = self.search(0, self.slots(), |from, within| {
             table.next_sparse(src, from, most, within)
         })?;
-        let (mut chosen, mut bytes) = (Vec::new(), 0);
-        for (segno, e) in found {
+        // The rest of a small pack of a commit goes along if it is due too, or
+        // if that makes a pack which is not small. Else it would need a request
+        // of its own soon.
+        let due = table.small() >= self.policy.merge_objects.max(2);
+        let mut choice = self.choose_sparse(&found, true)?;
+        if !due && choice.bytes < SMALL_PACK && !choice.packs.is_empty() {
+            self.full = false;
+            choice = self.choose_sparse(&found, false)?;
+        }
+        if let Some(segno) = choice.stop {
+            self.stop_at(0, segno);
+        }
+        self.move_segments(choice.segments)?;
+        self.move_packs(choice.packs.into_iter().collect())
+    }
+
+    /// What of `found` there is room for, with all of the small packs if
+    /// `whole`.
+    fn choose_sparse(&mut self, found: &[(u64, Entry)], whole: bool) -> io::Result<Choice> {
+        let mut c = Choice::default();
+        let mut slots = 0;
+        for &(segno, e) in found {
             if self.taken.contains(&segno) {
                 continue;
             }
-            let more = moved_bytes(e.live.count() as u64);
-            if !self.fits(bytes, more, chosen.len() + 1) {
-                self.stop_at(0, segno);
+            let alone = moved_bytes(e.live.count() as u64);
+            // What of it stays behind if it moves with its pack.
+            let garbage = match e.at {
+                Location::Pack { len, .. } => (len as u64).saturating_sub(alone),
+                Location::Own { .. } => 0,
+            };
+            let pack = match e.at {
+                Location::Pack { no, .. } if c.packs.contains_key(&no) => {
+                    c.bytes = c.bytes.saturating_sub(garbage);
+                    continue;
+                }
+                Location::Pack { no, name, .. } if whole && !name.of_compaction() => {
+                    let p = (self.m.table).get_pack(self.v.dev.as_ref(), no)?;
+                    p.and_then(|p| self.what_is_left(no, p))
+                        .filter(|p| p.is_small(self.m.segment_blocks as u16))
+                        .map(|p| (no, p))
+                }
+                _ => None,
+            };
+            let (more, count) = match &pack {
+                Some((_, p)) => (p.live_bytes.saturating_sub(garbage), p.segments as usize),
+                None => (alone, 1),
+            };
+            if !self.fits(c.bytes, more, slots + count) {
+                c.stop = Some(segno);
                 break;
             }
-            bytes += more;
-            chosen.push((segno, e));
+            (c.bytes, slots) = (c.bytes + more, slots + count);
+            match pack {
+                Some((no, p)) => drop(c.packs.insert(no, p)),
+                None => c.segments.push((segno, e)),
+            }
         }
-        self.move_segments(chosen)
+        Ok(c)
+    }
+
+    /// A pack with the segments that can be moved out of it now. None if it is
+    /// not worth a look, since there are none or a pass just had it.
+    fn what_is_left(&self, no: u64, mut p: PackEntry) -> Option<PackEntry> {
+        let (segments, bytes) = self.waiting.get(&no).copied().unwrap_or_default();
+        p.segments = p.segments.saturating_sub(segments);
+        p.live_bytes = p.live_bytes.saturating_sub(bytes);
+        (p.segments > 0 && !self.left.contains(&no)).then_some(p)
     }
 
     fn sparse_packs(&mut self) -> io::Result<()> {
@@ -607,9 +700,9 @@ impl<'a> Pass<'a> {
         })?;
         let (mut chosen, mut bytes, mut slots) = (Vec::new(), 0, 0);
         for (no, p) in found {
-            if self.left.contains(&no) {
+            let Some(p) = self.what_is_left(no, p) else {
                 continue;
-            }
+            };
             let count = p.segments as usize;
             if !self.fits(bytes, p.live_bytes, slots + count) {
                 self.stop_at(1, no);
@@ -643,8 +736,10 @@ impl<'a> Pass<'a> {
             table.next_small(src, from, within)
         })?;
         let mut all: Vec<(u64, u64, Small)> = Vec::new();
-        for (no, p) in packs.into_iter().filter(|(no, _)| !self.left.contains(no)) {
-            all.push((p.live_bytes, no, Small::Pack(p)));
+        for (no, p) in packs {
+            if let Some(p) = self.what_is_left(no, p) {
+                all.push((p.live_bytes, no, Small::Pack(p)));
+            }
         }
         let free = |f: &(u64, Entry)| !self.taken.contains(&f.0);
         for (segno, e) in segments.into_iter().filter(free) {
@@ -690,14 +785,7 @@ impl<'a> Pass<'a> {
         let reads = self.reads(chosen)?;
         let mut rest = &reads[..];
         while !rest.is_empty() {
-            let mut bytes = 0;
-            let n = (rest.iter().take(UPLOAD_CONCURRENCY))
-                .take_while(|r| {
-                    bytes += r.bytes;
-                    bytes <= READ_BYTES
-                })
-                .count();
-            let (now, later) = rest.split_at(n.max(1));
+            let (now, later) = rest.split_at(batch(rest.iter().map(|r| r.bytes)));
             let bucket = &self.v.bucket;
             let objects = at_once(now, |r| match r.range {
                 Some((offset, len)) => bucket.get_range(&r.key, offset, len),
@@ -706,7 +794,10 @@ impl<'a> Pass<'a> {
             for (r, raw) in now.iter().zip(objects) {
                 let raw = raw?;
                 if raw.is_none() {
-                    self.missing(&r.key);
+                    let unused = |(no, e, _): &(u64, Entry, _)| never_stored(self.m, *no, e);
+                    if !r.parts.iter().all(unused) {
+                        self.missing(&r.key);
+                    }
                     continue;
                 }
                 for (segno, e, at) in &r.parts {
@@ -780,13 +871,16 @@ impl<'a> Pass<'a> {
     /// they are, the table does not say; the index of a pack does.
     fn move_packs(&mut self, packs: Vec<(u64, PackEntry)>) -> io::Result<()> {
         let mut chosen = Vec::new();
-        for some in packs.chunks(UPLOAD_CONCURRENCY) {
+        let mut rest = &packs[..];
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at(batch(rest.iter().map(|(_, p)| first_read(p))));
+            rest = later;
             let keys = &self.v.keys;
-            let ends = at_once(some, |(_, p)| {
-                let len = p.len.min(INDEX_READ);
+            let ends = at_once(now, |(_, p)| {
+                let len = first_read(p);
                 (self.v.bucket).get_range(&keys.pack(&p.name), p.len - len, len)
             });
-            for ((no, p), end) in some.iter().zip(ends) {
+            for ((no, p), end) in now.iter().zip(ends) {
                 self.left.insert(*no);
                 let key = self.v.keys.pack(&p.name);
                 let end = match end {
@@ -805,9 +899,20 @@ impl<'a> Pass<'a> {
                     }
                     Err(e) => return Err(e),
                 };
-                match segments_of_pack(&end, p.len, p.name.epoch as u64) {
-                    Ok(parts) => self.still_there(*no, p, parts, &mut chosen)?,
-                    Err(e) => self.bad.push(format!("{key}: {e}")),
+                let parts = match segments_of_pack(&end, p.len, p.name.epoch as u64) {
+                    Ok(parts) => self.still_there(*no, p, parts)?,
+                    Err(e) => {
+                        self.bad.push(format!("{key}: {e}"));
+                        continue;
+                    }
+                };
+                if first_read(p) < p.len {
+                    chosen.extend(parts.into_iter().map(|(part, e)| (part.segno, e)));
+                    continue;
+                }
+                for (part, e) in parts {
+                    let at = part.offset as usize;
+                    self.add(part.segno, &e, end.get(at..at + part.len as usize));
                 }
             }
         }
@@ -818,15 +923,15 @@ impl<'a> Pass<'a> {
         Ok(())
     }
 
-    /// Add those of `parts` to `chosen` that the table has in pack `no`.
+    /// Those of `parts` that the table has in pack `no`.
     fn still_there(
         &self,
         no: u64,
         p: &PackEntry,
         parts: Vec<PackPart>,
-        chosen: &mut Vec<(u64, Entry)>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<(PackPart, Entry)>> {
         let table = &self.m.table;
+        let mut found = Vec::new();
         for part in parts {
             let segno = part.segno;
             if self.taken.contains(&segno) || !table.can_move(segno) {
@@ -843,10 +948,10 @@ impl<'a> Pass<'a> {
                 len: part.len,
             };
             if e.at == here && !e.live.is_none() {
-                chosen.push((segno, e));
+                found.push((part, e));
             }
         }
-        Ok(())
+        Ok(found)
     }
 
     /// The object `key` is not there. What the table has in it stays as it is.
@@ -875,7 +980,7 @@ impl<'a> Pass<'a> {
             let absent = e.live.blocks().filter(|&i| !held.has(i));
             if !absent
                 .into_iter()
-                .all(|i| self.is_deferred(first + i as u64))
+                .all(|i| is_deferred(self.m, first + i as u64))
             {
                 let what = "the object lacks live blocks";
                 self.bad.push(format!("segment {segno:#x}: {what}"));
@@ -895,12 +1000,5 @@ impl<'a> Pass<'a> {
         });
         self.out.extend_from_slice(&object);
         self.taken.insert(segno);
-    }
-
-    fn is_deferred(&self, block: u64) -> bool {
-        self.m.deferred_free.iter().any(|q| {
-            let next = q.partition_point(|r| r.end <= block);
-            q.get(next).is_some_and(|r| r.contains(&block))
-        })
     }
 }

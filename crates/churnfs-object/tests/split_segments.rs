@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
-use churnfs_object::gc::audit_segments;
+use churnfs_object::gc::{audit_segments, STEPS};
 use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, Fault,
@@ -177,6 +177,94 @@ fn assert_clean(store: &Arc<dyn Bucket>) {
     let a = audit_segments(store, &keys, &m).unwrap();
     assert_eq!((a.missing, a.unreferenced), (vec![], vec![]));
     assert_eq!(a.wrong_packs, [""; 0]);
+}
+
+/// Segments that the table has and whose object is not there.
+fn without_object(store: &dyn Bucket, v: &ObjectVolume) -> Vec<u64> {
+    let (m, keys) = (
+        v.last_manifest(),
+        VolumeKeys::new("r", test_id("v")).unwrap(),
+    );
+    let mut found = Vec::new();
+    for segno in 0..m.next_block / 512 {
+        let e = m.table.get(v.device().as_ref(), segno).unwrap();
+        if let Some(e) = e.filter(|e| e.dead.is_none() && !e.live.is_none()) {
+            let key = keys.location(segno, &e.at);
+            if store.head(&key).unwrap().is_none() {
+                found.push(segno);
+            }
+        }
+    }
+    found
+}
+
+/// Nodes and data that one commit gives out and frees are never written. A whole
+/// segment of them has no object, and that is no damage.
+#[test]
+fn a_segment_that_nobody_wrote_is_not_missing() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (mut fs, v) = volume(store.clone());
+    write(&mut fs, "kept", 0, &[1; 20 * B]);
+    fs.commit().unwrap();
+    let name = |i| format!("f{i}");
+    (0..5000).for_each(|i| write(&mut fs, &name(i), 0, &[2; B]));
+    (0..5000).for_each(|i| fs.unlink(ROOT_INO, name(i).as_bytes()).unwrap());
+    fs.commit().unwrap();
+    v.wait_gc();
+    let unwritten = without_object(store.as_ref(), &v);
+    assert!(!unwritten.is_empty());
+    assert_clean(&store);
+
+    // One that is needed is still reported, and it alone.
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
+    let (ino, _) = fs.lookup(ROOT_INO, b"kept").unwrap().unwrap();
+    let m = v.last_manifest();
+    let block = *fs.debug_extent_blocks(ino).unwrap().last().unwrap();
+    let e = m.table.get(v.device().as_ref(), block / 512).unwrap();
+    let key = keys.location(block / 512, &e.unwrap().at);
+    let object = store.get(&key).unwrap().unwrap();
+    store.delete(&key).unwrap();
+    let a = audit_segments(&store, &keys, &m).unwrap();
+    assert!(a.missing.contains(&(block / 512)), "{:?}", a.missing);
+    assert!(unwritten.iter().all(|s| !a.missing.contains(s)));
+    store.put(&key, object).unwrap();
+
+    // They go like all others.
+    for _ in 0..4 {
+        fs.mark_txg_dirty();
+        fs.commit().unwrap();
+        v.wait_gc();
+        assert_clean(&store);
+    }
+    assert!(without_object(store.as_ref(), &v).is_empty());
+}
+
+/// Nor is it for the compaction, which would like to move a short one.
+#[test]
+fn the_compaction_does_not_miss_a_segment_that_nobody_wrote() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (mut fs, v) = volume(store.clone());
+    write(&mut fs, "kept", 0, &[1; B]);
+    fs.commit().unwrap();
+    // Nodes that are new, in a segment without the others.
+    write(&mut fs, "other", 0, &[]);
+    fs.debug_close_segment();
+    let name = |i| format!("f{i}");
+    (0..500).for_each(|i| write(&mut fs, &name(i), 0, &[]));
+    fs.debug_close_segment();
+    (0..500).for_each(|i| fs.unlink(ROOT_INO, name(i).as_bytes()).unwrap());
+    fs.commit().unwrap();
+    v.wait_gc();
+    assert!(!without_object(store.as_ref(), &v).is_empty());
+    assert_clean(&store);
+    v.set_gc_policy(GcPolicy {
+        compact_live_percent: 50,
+        merge_objects: 2,
+        ..GcPolicy::eager()
+    });
+    v.compact().unwrap();
+    let step = STEPS.iter().position(|s| *s == "compact").unwrap();
+    assert_eq!(v.stats().gc_errors[step], 0);
 }
 
 /// A snapshot between two writes of one commit closes both segments. The next

@@ -557,6 +557,26 @@ mod tests {
         assert!(out.contains(wrong), "{out}");
     }
 
+    /// One commit that makes files and deletes them leaves segments in the table
+    /// that were never stored.
+    #[test]
+    fn files_that_one_commit_made_and_deleted_are_no_damage() {
+        let store = Arc::new(MemObjectStore::new());
+        let (mut fs, _sink) =
+            create_volume(store.clone(), "r", test_id("v"), "n", 1 << 20).unwrap();
+        let name = |i| format!("f{i}");
+        for i in 0..5000 {
+            let f = fs.create(ROOT_INO, name(i).as_bytes(), 0o644, 0, 0);
+            fs.write(f.unwrap(), 0, &[1; 4096]).unwrap();
+        }
+        (0..5000).for_each(|i| fs.unlink(ROOT_INO, name(i).as_bytes()).unwrap());
+        fs.commit().unwrap();
+        drop(fs);
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
+        let status = check_in_bucket(store, "r", &keys, None, Orphans::Count, Duration::ZERO);
+        assert_eq!(status, 0);
+    }
+
     /// A name, a junction and the uuid lead to the same volume, and none of
     /// them is looked for in the place of another.
     #[test]

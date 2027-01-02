@@ -335,8 +335,8 @@ over the trees, as a check makes it, downloads hardly any file data: 32 MB inste
 1,090 MB in a volume of 1 GiB written with a commit every 8 MiB. Volumes that were written
 with very small commits have both mixed.
 
-Which short segments share a [pack](storage-layout.md#segments) is decided once for
-each commit, before its first upload, and the plan stays with the volume until
+Which segments that are not full share a [pack](storage-layout.md#segments) is decided
+once for each commit, before its first upload, and the plan stays with the volume until
 the table of the committed manifest names the pack. So a repeated upload sends the same
 bytes under the same key, and a reader finds a segment that is uploaded and not committed
 yet.

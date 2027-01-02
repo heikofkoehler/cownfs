@@ -481,7 +481,7 @@ impl PackEntry {
 
     /// A pack of a commit is small by the rule for a segment
     /// ([`Entry::is_small`]), since it is never larger than one.
-    fn is_small(&self, seg_blocks: u16) -> bool {
+    pub(crate) fn is_small(&self, seg_blocks: u16) -> bool {
         let small = match self.name.of_compaction() {
             true => self.live_bytes < SMALL_PACK,
             false => self.live_bytes / BLOCK_SIZE as u64 <= seg_blocks as u64 / 2,
@@ -2004,6 +2004,29 @@ impl TableRoot {
             return Ok(None);
         }
         Ok(self.merged(src, segno)?.map(|e| e.at))
+    }
+
+    /// The segments of each pack, and their bytes, that cannot be moved yet: a
+    /// change that waits moves them out of it, or puts them there. The page of
+    /// the pack may count them.
+    pub(crate) fn waiting_in_packs(
+        &self,
+        src: &dyn PageSource,
+    ) -> Result<BTreeMap<u64, (u32, u64)>> {
+        let c = &self.changes;
+        let mut held: Vec<_> = c.adds.values().filter_map(Entry::holds).collect();
+        for (&segno, (at, _)) in &c.moves {
+            held.extend(self.merged(src, segno)?.and_then(|e| e.holds()));
+            if let Location::Pack { no, len, .. } = *at {
+                held.push((no, len));
+            }
+        }
+        let mut packs = BTreeMap::<u64, (u32, u64)>::new();
+        for (no, len) in held {
+            let n = packs.entry(no).or_default();
+            *n = (n.0 + 1, n.1 + len as u64);
+        }
+        Ok(packs)
     }
 
     /// The entry of a segment as the pages have it.
