@@ -10,6 +10,7 @@ pub mod cluster;
 pub mod drc;
 pub mod exports;
 pub mod layouts;
+pub mod local_log;
 pub mod log;
 pub mod metrics;
 pub mod nfs4;

@@ -138,6 +138,7 @@ fn check_labels(samples: &BTreeMap<(String, Labels), f64>) {
                     "uncommitted",
                 ]
                 .contains(&v),
+                "by" => ["log", "bucket"].contains(&v),
                 "volume" => v == "v",
                 _ => false,
             };

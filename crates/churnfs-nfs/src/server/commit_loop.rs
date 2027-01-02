@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use churnfs_core::engine::{FsError, TxgCoord};
+use churnfs_core::engine::{Fs, FsError, TxgCoord};
 use churnfs_core::health::{Pauses, StoreHealth};
 use churnfs_core::wanted::Wanted;
 
@@ -13,7 +13,7 @@ use super::{fs_to_nfs, Session, CHANGES};
 use crate::nfs4::{
     AnyFileHandle, Compound, Op, OpResult, NFS4ERR_DELAY, NFS4ERR_IO, OPEN4_CREATE, OP_COMMIT,
 };
-use crate::slot::VolumeSlot;
+use crate::slot::{Rest, VolumeSlot};
 use crate::throttle::Limit;
 use crate::xdr::Writer;
 
@@ -25,7 +25,8 @@ pub const PARKED: u64 = u64::MAX - 1;
 /// The background sync thread of `slot`. It commits as soon as a client
 /// waits for that, and else once per interval. It holds a Weak, so it exits
 /// when the slot is dropped. Required: FILE_SYNC4 waits on the txg condvar,
-/// which never fires without this thread.
+/// which never fires without this thread. A volume at rest gets a last commit
+/// that clears the mark of the log (docs/local-log-design.md, section 4).
 pub(super) fn start_sync_thread(slot: &Arc<VolumeSlot>, health: &Arc<StoreHealth>) {
     // To notice a dropped slot, a stop, a new interval and a replaced `Fs`.
     const SLICE: Duration = Duration::from_secs(1);
@@ -34,19 +35,28 @@ pub(super) fn start_sync_thread(slot: &Arc<VolumeSlot>, health: &Arc<StoreHealth
     std::thread::spawn(move || {
         let mut pace = Pace::default();
         let mut since = Instant::now();
+        let mut rest = Rest::default();
         loop {
             // Waits without the slot, so that it can be dropped.
-            let (interval, coord, working) = {
+            let (interval, coord, working, idle) = {
                 let Some(slot) = weak.upgrade().filter(|s| !s.stopping()) else {
                     return;
                 };
                 let interval = slot.txg_interval_ms.load(Ordering::Relaxed);
                 let fs = slot.fs.read().ok();
                 let working = fs.as_ref().is_some_and(|f| f.has_snapshot_work());
-                (interval, fs.map(|f| f.txg()), working)
+                let idle = fs.as_ref().is_some_and(|f| slot.mark_is_idle(f, &mut rest));
+                (interval, fs.map(|f| f.txg()), working, idle)
             };
             if interval >= PARKED {
                 std::thread::sleep(Duration::from_millis(100));
+                since = Instant::now();
+                continue;
+            }
+            if idle && weak.upgrade().is_some_and(|s| s.clear_mark(&mut rest)) {
+                if !sync_cycle(&weak, &health, &mut pace) {
+                    return;
+                }
                 since = Instant::now();
                 continue;
             }
@@ -356,17 +366,24 @@ impl Session {
     pub(super) fn sync_open_txg(&mut self) -> Result<(), u32> {
         // Ticket and coordinator from the same Fs; never wait holding the Fs
         // lock.
-        let (id, coord) = {
-            let fs = self.fs();
-            // A read-only server has no background thread to wait for.
-            fs.check_writable().map_err(fs_to_nfs)?;
-            (fs.mark_txg_dirty(), fs.txg())
-        };
         // Background sync disabled (tests): flush and commit directly.
         if self.commits_itself() {
+            // A read-only server has no background thread to wait for.
+            let writable = self.fs().check_writable();
+            writable.map_err(fs_to_nfs)?;
+            self.fs().mark_txg_dirty();
             return self.commit_here();
         }
-        self.wait_later(id, coord, false);
+        self.slot().attach_log();
+        let (id, coord, log) = {
+            let fs = self.fs();
+            fs.check_writable().map_err(fs_to_nfs)?;
+            match self.slot().may_log(&fs) {
+                Some(seq) => (self.ticket(&fs, Some(seq)), fs.txg(), Some(seq)),
+                None => (fs.mark_txg_dirty(), fs.txg(), None),
+            }
+        };
+        self.wait_later(id, coord, log, false);
         match self.may_go_on() {
             true => Ok(()),
             false => self.settle(),
@@ -387,16 +404,33 @@ impl Session {
         if !self.shared.metadata_sync.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let (id, coord) = {
-            let fs = self.fs();
-            (fs.ticket_for_state(), fs.txg())
-        };
-        if id.is_some() && self.commits_itself() {
+        let itself = self.commits_itself();
+        if itself && self.fs().ticket_for_state().is_some() {
             return self.commit_here();
         }
-        // 0: durable already.
-        self.wait_later(id.unwrap_or(0), coord, true);
+        self.slot().attach_log();
+        let (id, coord, log) = {
+            let fs = self.fs();
+            let log = self.slot().may_log(&fs);
+            (self.ticket(&fs, log), fs.txg(), log)
+        };
+        self.wait_later(id, coord, log, true);
         Ok(())
+    }
+
+    /// A ticket for what `fs` shows, or 0 if that is durable already. If the log
+    /// will probably answer, with change `log`, the ticket asks for no commit
+    /// before its time. The lock of `fs` is held, so the two belong together.
+    fn ticket(&self, fs: &Fs, log: Option<u64>) -> u64 {
+        let slot = self.slot();
+        let stored = || slot.volume().and_then(|v| Some(v.log()?.stored_to()));
+        let barrier = || slot.volume().map_or(0, |v| v.last_barrier());
+        let quiet = log.is_some() && slot.log_confirms() && Some(barrier()) <= stored();
+        let id = match quiet {
+            true => fs.quiet_ticket_for_state(),
+            false => fs.ticket_for_state(),
+        };
+        id.unwrap_or(0)
     }
 
     /// Is there no background thread that commits (tests)?
@@ -404,11 +438,18 @@ impl Session {
         self.slot().txg_interval_ms.load(Ordering::Relaxed) == u64::MAX
     }
 
-    fn wait_later(&mut self, id: u64, coord: Arc<TxgCoord>, names: bool) {
+    /// `log`: the change that settles the ticket too, once the log has it.
+    fn wait_later(&mut self, id: u64, coord: Arc<TxgCoord>, log: Option<u64>, names: bool) {
+        let slot = self.slot();
+        let volume = slot.volume().and_then(|v| v.log());
+        if let (Some(seq), Some(v), true) = (log, volume, id > 0) {
+            slot.local.expect(v, &coord, id, seq);
+        }
         self.pending = Some(Ticket {
             slot: Arc::clone(self.slot()),
             coord,
             id,
+            log,
             only: !self.changed,
             names,
             opened: Vec::new(),
@@ -434,7 +475,15 @@ impl Session {
         loop {
             match ticket.wait() {
                 Fate::Durable => {
+                    ticket.count(false);
                     self.settled = true;
+                    return Ok(());
+                }
+                // Another owner of the volume may not have it: that is asked at
+                // the end of the compound, whatever else becomes durable.
+                Fate::Logged => {
+                    ticket.count(true);
+                    self.ask_owner = true;
                     return Ok(());
                 }
                 Fate::Lost(status) => {
@@ -501,7 +550,6 @@ mod tests {
     use super::*;
     use crate::cluster::placeholder_fs;
     use crate::slot::Slots;
-    use churnfs_core::engine::Fs;
     use churnfs_core::txg::Synced;
     use churnfs_object::MemObjectDevice;
     use std::sync::atomic::AtomicU64;
@@ -538,7 +586,7 @@ mod tests {
 
     /// A slot with a background thread; the thread also holds `health`.
     fn start(fs: Fs, interval: u64) -> (Arc<VolumeSlot>, Arc<StoreHealth>) {
-        let slot = VolumeSlot::new(fs, None, Arc::new(AtomicU64::new(interval)));
+        let slot = VolumeSlot::new(fs, None, Arc::new(AtomicU64::new(interval)), Arc::default());
         let (slot, health) = (Arc::new(slot), Arc::default());
         start_sync_thread(&slot, &health);
         assert_eq!(Arc::strong_count(&health), 2);

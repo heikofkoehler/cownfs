@@ -94,6 +94,7 @@ impl Session {
     fn run_each(&mut self, ops: &[Op], out: &mut Vec<OpResult>) {
         self.changed = false;
         self.settled = false;
+        self.ask_owner = false;
         self.pending = None;
         let state = Arc::clone(&self.shared.state);
         // What succeeded: a change, and one of opens or locks.
@@ -306,7 +307,7 @@ impl Session {
     /// `locks`: one of opens or locks.
     fn check_owner(&mut self, done: bool, locks: bool, out: &mut Vec<OpResult>) {
         let ticket = self.pending.take();
-        if self.close || (ticket.is_none() && self.settled && !locks) {
+        if self.close || (ticket.is_none() && self.settled && !self.ask_owner && !locks) {
             return;
         }
         let used = std::mem::take(&mut self.used);

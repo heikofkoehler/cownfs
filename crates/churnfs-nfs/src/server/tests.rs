@@ -16,6 +16,8 @@ use churnfs_object::namespace::{Junction, NamespaceLog};
 use churnfs_object::{create_volume, Bucket, LivenessPolicy, MemObjectStore};
 
 mod changes;
+#[path = "../../tests/common/log_disk.rs"]
+mod log_disk;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -145,7 +147,7 @@ fn a_full_volume_holds_back_its_changes() {
         let mut fs = placeholder_fs();
         fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
         fs.set_dirty_backpressure_threshold(0);
-        let slot = Arc::new(VolumeSlot::new(fs, None, Arc::default()));
+        let slot = Arc::new(VolumeSlot::new(fs, None, Arc::default(), Arc::default()));
         shared.slots.insert_another(Arc::clone(&slot));
         slot
     };
@@ -808,4 +810,68 @@ fn readahead_grows_over_cold_reads() {
     let slot = shared.slot();
     let fs = slot.fs.read().unwrap();
     assert_eq!(fs.plan_read(ino, 8 * LEN as u64, LEN), 1024 * 1024);
+}
+
+/// A request writes to X, which the log confirms, and then to Y, which waits for
+/// a commit. That says nothing of X: another node may have it by then.
+#[test]
+fn the_owner_is_asked_for_what_the_log_confirmed() {
+    use crate::local_log::{Durability, Limits, LocalReplies};
+    let hour = Duration::from_secs(3600);
+    let limits = Limits {
+        unsaved: hour,
+        slow: hour,
+        quiet: hour,
+    };
+    let local = LocalReplies::new(Durability::Local, limits);
+    let log = log_disk::LogDisk::new().log(local.clone());
+    local.use_log(churnfs_object::NodeLog::of(log), "");
+    let mut shared = Shared::new(placeholder_fs());
+    shared.slots.remove(&shared.slot().uuid());
+    shared.set_txg_interval_ms(PARKED);
+    shared.set_local_replies(local.clone());
+    let volume = |name| {
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let (mut fs, sink) = create_volume(store, "r", name, "n1", 1 << 18).unwrap();
+        let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        fs.commit().unwrap();
+        let slot = shared.make_slot(fs, Some(sink));
+        shared.slots.insert_another(Arc::clone(&slot));
+        (slot, ino)
+    };
+    let ((x, ino), (y, _)) = (volume("x"), volume("y"));
+    {
+        let mut fs = x.fs.write().unwrap();
+        fs.write(ino, 0, b"mark").unwrap();
+        fs.commit().unwrap();
+    }
+    let write = || Op::Write {
+        offset: 0,
+        stable: crate::nfs4::FILE_SYNC4,
+        data: b"data".to_vec(),
+    };
+    let ops = vec![put(x.uuid(), ino), write(), put(y.uuid(), ino), write()];
+    let (tx, rx) = mpsc::channel();
+    let s = shared.clone();
+    let runs = std::thread::spawn(move || {
+        let mut s = session(&s);
+        let out = s.run(&Compound { tag: b"", ops });
+        tx.send((out.len(), s.close)).unwrap();
+    });
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let begin = Instant::now();
+        while !done() {
+            assert!(begin.elapsed() < LIMIT, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    until("X is confirmed", &|| local.confirmed() == [1, 0]);
+    until("Y waits", &|| y.fs.read().unwrap().last_seq() == Some(1));
+    x.volume().unwrap().set_stale_bound(Some(Duration::ZERO));
+    y.fs.write().unwrap().commit().unwrap();
+    until("Y is confirmed", &|| local.confirmed() == [1, 1]);
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    x.volume().unwrap().set_stale_bound(None);
+    assert_eq!(rx.recv_timeout(LIMIT), Ok((4, false)));
+    runs.join().unwrap();
 }

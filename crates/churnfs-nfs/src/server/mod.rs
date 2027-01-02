@@ -24,6 +24,7 @@ use churnfs_object::ObjectVolume;
 
 use crate::drc::{Claim, ReplyCache};
 use crate::exports::ExportRule;
+use crate::local_log::LocalReplies;
 use crate::nfs4::{
     AnyFileHandle, AttrMask, NfsError, OpResult, FATTR4_MODE, NFS4ERR_ACCESS, NFS4ERR_BADNAME,
     NFS4ERR_DELAY, NFS4ERR_DQUOT, NFS4ERR_EXIST, NFS4ERR_FBIG, NFS4ERR_INVAL, NFS4ERR_IO,
@@ -226,6 +227,8 @@ pub struct Shared {
     settler: Arc<waiting::Settler>,
     /// txg sync interval in milliseconds (atomic so the sync thread sees updates).
     txg_interval_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// Which changes the log of this node may confirm.
+    local: Arc<LocalReplies>,
     /// See [`Shared::set_metadata_sync`].
     metadata_sync: Arc<std::sync::atomic::AtomicBool>,
     /// Object volumes: `POST /handoff?to=<node>` on the metrics port
@@ -291,17 +294,37 @@ impl Shared {
     }
 
     pub fn new(fs: Fs) -> Self {
-        Self::build(fs, None, false, None)
+        Self::build(fs, None, false, None, Arc::default())
     }
 
     /// Like [`Shared::new`], for an object volume: `volume` says whether it
     /// is still owned here.
     pub fn new_volume(fs: Fs, volume: Arc<ObjectVolume>) -> Self {
-        Self::build(fs, Some(volume), false, None)
+        Self::new_volume_with(fs, volume, Arc::default())
+    }
+
+    /// Like [`Shared::new_volume`], and `local` may confirm changes.
+    pub fn new_volume_with(fs: Fs, volume: Arc<ObjectVolume>, local: Arc<LocalReplies>) -> Self {
+        Self::build(fs, Some(volume), false, None, local)
+    }
+
+    /// Before the first volume is served ([`Self::make_slot`]).
+    pub fn set_local_replies(&mut self, local: Arc<LocalReplies>) {
+        self.local = local;
+    }
+
+    pub fn local_replies(&self) -> &Arc<LocalReplies> {
+        &self.local
+    }
+
+    /// Does this server own volumes in a bucket, or will it, as a node of a
+    /// cluster?
+    fn uses_a_bucket(&self) -> bool {
+        self.admin_move.is_some() || self.slots.all().iter().any(|s| s.volume().is_some())
     }
 
     pub fn new_read_only(fs: Fs, image_path: Option<std::path::PathBuf>) -> Self {
-        Self::build(fs, None, true, image_path)
+        Self::build(fs, None, true, image_path, Arc::default())
     }
 
     fn build(
@@ -309,11 +332,13 @@ impl Shared {
         volume: Option<Arc<ObjectVolume>>,
         read_only: bool,
         image_path: Option<std::path::PathBuf>,
+        local: Arc<LocalReplies>,
     ) -> Self {
         let shared = Shared {
             slots: Arc::default(),
             on_half_applied: Arc::default(),
             txg_interval_ms: Arc::new(std::sync::atomic::AtomicU64::new(100)),
+            local,
             metadata_sync: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             state: Arc::new(StateManager::new()),
             sessions: Arc::new(Mutex::new(crate::sessions::SessionTable::new())),
@@ -353,14 +378,18 @@ impl Shared {
 
     /// The one way to make a slot, in every mode: with the hook for
     /// half-applied changes and, unless this server is read-only, the
-    /// thread that commits. No request reaches the slot before it is in
+    /// thread that commits, and its changes go to the log of this node if that is
+    /// ready. No request reaches the slot before it is in
     /// [`Shared::slots`]; the caller puts it there.
     pub fn make_slot(&self, mut fs: Fs, volume: Option<Arc<ObjectVolume>>) -> Arc<VolumeSlot> {
         if let Some(f) = self.on_half_applied.get() {
             fs.set_on_failed(Arc::clone(f));
         }
         fs.set_health(Arc::clone(self.state.health()));
-        let slot = VolumeSlot::new(fs, volume, Arc::clone(&self.txg_interval_ms));
+        let interval = Arc::clone(&self.txg_interval_ms);
+        let slot = VolumeSlot::new(fs, volume, interval, Arc::clone(&self.local));
+        // Before the first change.
+        slot.attach_log();
         let slot = Arc::new(slot);
         if !self.is_read_only() {
             start_sync_thread(&slot, self.state.health());
@@ -572,6 +601,9 @@ struct Session {
     changed: bool,
     /// Everything this compound changed is durable.
     settled: bool,
+    /// The log of the node confirmed a change of this compound, so the results
+    /// need the owner of the volume all the same.
+    ask_owner: bool,
     /// The last change of this compound was made, and waits for its commit.
     pending: Option<waiting::Ticket>,
     /// What the results of the last compound wait for. Only if
@@ -646,6 +678,7 @@ impl Session {
             close: false,
             changed: false,
             settled: false,
+            ask_owner: false,
             pending: None,
             unsettled: None,
             kept_out: false,

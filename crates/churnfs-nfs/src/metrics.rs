@@ -5,6 +5,7 @@
 //! [`churnfs_object::metered`].
 
 use crate::drc::ReplyCache;
+use crate::local_log::LocalReplies;
 use crate::server::{op_name, ConnStats};
 use crate::slot::VolumeSlot;
 use crate::throttle::Throttle;
@@ -249,6 +250,74 @@ pub fn render_drc(drc: &ReplyCache, out: &mut String) {
     out.push_str(&format!("{name} {}\n", n.bytes));
 }
 
+/// What confirmed the changes of clients, and the log of this node, if there is
+/// one.
+pub fn render_local(local: &LocalReplies, out: &mut String) {
+    let name = "churnfs_log_in_use";
+    let help = "1 while the local log may confirm changes";
+    head(out, name, "gauge", help);
+    out.push_str(&format!("{name} {}\n", local.in_use() as u8));
+    let name = "churnfs_replies_confirmed_total";
+    let help = "Replies to changes, by what had the change first";
+    head(out, name, "counter", help);
+    for (by, n) in ["log", "bucket"].iter().zip(local.confirmed()) {
+        out.push_str(&format!("{name}{{by=\"{by}\"}} {n}\n"));
+    }
+    let Some((log, running)) = local.status() else {
+        return;
+    };
+    let name = "churnfs_log_refused_total";
+    let help = "Times the local log could not confirm what a client waited for";
+    head(out, name, "counter", help);
+    for (why, n) in local.refused() {
+        out.push_str(&format!("{name}{{why=\"{why}\"}} {n}\n"));
+    }
+    let name = "churnfs_log_bytes";
+    let help = "The files of the local log, and its changes that are in memory only";
+    head(out, name, "gauge", help);
+    for (kind, n) in [
+        ("disk", log.bytes_on_disk),
+        ("waiting", log.bytes_waiting as u64),
+    ] {
+        out.push_str(&format!("{name}{{kind=\"{kind}\"}} {n}\n"));
+    }
+    for (name, kind, help, value) in [
+        (
+            "churnfs_log_syncs_total",
+            "counter",
+            "Syncs of the local log",
+            log.syncs as f64,
+        ),
+        (
+            "churnfs_log_sync_seconds_total",
+            "counter",
+            "Time of these syncs, with the writes before them",
+            log.sync_time.as_secs_f64(),
+        ),
+        (
+            "churnfs_log_changes_total",
+            "counter",
+            "Changes written to the local log",
+            log.records as f64,
+        ),
+        (
+            "churnfs_log_sync_running_seconds",
+            "gauge",
+            "How long the sync that runs now has taken",
+            running.as_secs_f64(),
+        ),
+        (
+            "churnfs_log_segments",
+            "gauge",
+            "Files of the local log with changes that are not in the bucket",
+            log.needed as f64,
+        ),
+    ] {
+        head(out, name, kind, help);
+        out.push_str(&format!("{name} {value}\n"));
+    }
+}
+
 fn head(out: &mut String, name: &str, kind: &str, help: &str) {
     out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
 }
@@ -262,7 +331,7 @@ type PerVolume = (
     fn(&VolumeStats) -> Option<f64>,
 );
 
-const PER_VOLUME: [PerVolume; 17] = [
+const PER_VOLUME: [PerVolume; 19] = [
     (
         "churnfs_volume_generation",
         "gauge",
@@ -352,6 +421,18 @@ const PER_VOLUME: [PerVolume; 17] = [
         "gauge",
         "1 while requests for the volume are answered",
         |s| Some(s.serving as u8 as f64),
+    ),
+    (
+        "churnfs_volume_unsaved_seconds",
+        "gauge",
+        "Age of the oldest change that only the local log has",
+        |s| Some(s.unsaved_for.as_secs_f64()),
+    ),
+    (
+        "churnfs_volume_unsaved_bytes",
+        "gauge",
+        "Size of the changes that only the local log has",
+        |s| Some(s.unsaved_bytes as f64),
     ),
     (
         "churnfs_gc_runs_total",

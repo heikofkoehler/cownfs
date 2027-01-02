@@ -9,3 +9,7 @@ churnfs-object = { path = "../churnfs-object" }
 signal-hook = "0.3"
 # getrlimit and setrlimit: std cannot read or raise the limit on open files.
 libc = "0.2"
+
+[dev-dependencies]
+# The disk of the local log for tests (local_log::LogDir::on).
+churnfs-object = { path = "../churnfs-object", features = ["sparse-mem"] }
