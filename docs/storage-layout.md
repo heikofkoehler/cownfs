@@ -457,10 +457,8 @@ volumes by it. `by` is there if the session is broken, and says who did it.
 
 The other words are about the [local log](#the-local-log) of the node. Each is left out
 if there is nothing to say. Every server writes `run` and `beat`. Only one with a log writes
-`lock` and a `synced` of its own, and no server has one before
-[3.37](plan-items.md#337-local-log-4-of-5-replies-from-the-log-local-is-the-default-m). Whoever breaks a session keeps all but
-`beat`. What they are for is in
-[local-log-design.md](local-log-design.md#4-who-may-replay).
+`lock` and a `synced` of its own. Whoever breaks a session keeps all but `beat`. What they
+are for is in [local-log-design.md](local-log-design.md#4-who-may-replay).
 
 | Word | Content |
 |---|---|
