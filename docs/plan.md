@@ -494,7 +494,7 @@ owner may "change" a file's owner to the value it already has.
 **Done when:** the owner/group/other/root matrix passes in the PR checks and
 matches ext4, and a client outside the allow-list is disconnected.
 
-The matrix (p76, p78, p79, p80) runs in the Test job of the PR checks. The
+The matrix (p76, p78, p79, p80) runs in the PR checks (job "Tests (nfs)"). The
 comparison with ext4 through the Linux client, and the export rules with real
 clients, run nightly (modes `users` and `exports` in [e2e](../e2e/README.md)).
 
