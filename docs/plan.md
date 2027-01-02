@@ -38,7 +38,8 @@ Up to wave 10 a wave was a round of work: the next one started when the one befo
 merged. Since 2027-01-02 the work runs in [lanes](#lanes), and the number of a wave means two
 things only:
 
-- **Priority.** If several items of a lane can start, the one with the lowest wave goes first.
+- **Priority.** The item with the longest chain behind it goes first ([rules](#lanes)). If
+  chains are equally long, the one with the lowest wave does.
 - **The gates.** A gate passes only when all items up to its wave are merged.
 
 The column *State* names single items where a wave is not done as a whole, for example
@@ -176,7 +177,8 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
   are named. What is needed through another item in the same row is left out. The reasons are in the
   [notes](plan-items.md).
 - **"merges after 3.39b"** is less: the item can be built beside 3.39b, but 3.39b merges first. It
-  then takes in `main` and is tested again, as always.
+  then takes in `main` and is tested again, as always. Whoever needs the item also waits until
+  3.39b has passed both reviews, and starts from both.
 - *Gate* is the first one that waits for the item.
 
 **Clients**: opens, locks, leases, connections
@@ -221,11 +223,11 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 3.36b Local log 3 of 5: restart and replay | 3.36a | M3 |
 | 3.37 Local log 4 of 5 | 3.36a, 5.16; merges after 3.36b | M3 |
 | 3.39a Fault tests: tools | 3.35 | M3 |
-| 3.39b Fault tests of the two levels | 3.37, 3.39a | M3 |
+| 3.39b Fault tests of the two levels | 3.36b, 3.37, 3.39a | M3 |
 | 4.19 No thread per volume | 3.37; merges after 3.39b and 4.10 | M3 |
 | 3.28a M3 measurement: tools | – | M3 |
 | 3.28b M3 measurement | 3.28a, 3.39b, 4.19 | M3 |
-| 3.38 Local log 5 of 5 | 3.37 | M4 |
+| 3.38 Local log 5 of 5 | 3.36b, 3.37 | M4 |
 | V2.7 Commit interval | 3.37 | M4 |
 | 4.15 Budgets | 4.19 | M4 |
 | 4.21 Stop, metrics, log | 4.19 | M4 |
@@ -276,9 +278,9 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 4.17 Scale test | 3.38, 4.20, 4.21, 4.22, V2.7, V2.8, V4.5 | M4 |
 | 5.21 Kernel crash tests | 3.38, 4.16, V2.9 | M5 |
 | 5.22a Scale gate: one volume | 4.19, 5.8, 5.12, 5.13, V5.2 | M5 |
-| 5.22b Scale gate: many volumes, forks | 4.17, 5.20, 5.22a, V4.6 | M5 |
+| 5.22b Scale gate: many volumes, forks | 4.17, 5.20, 5.22a, V4.8 | M5 |
 | 6.1 Readiness check | 4.14, 4.21 | M5 |
-| 5.19 Format freeze | 5.14, 5.15, 5.22b, V2.6b, V4.8, V4.13 | M5 |
+| 5.19 Format freeze | 5.14, 5.15, 5.22b, V2.6b, V4.13 | M5 |
 
 - V3.4 goes before V4.5 although its wave is later, because it decides the fields of a snapshot that
   forks use.
