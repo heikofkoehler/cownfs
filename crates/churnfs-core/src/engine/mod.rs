@@ -2151,6 +2151,21 @@ mod tests {
         }
     }
 
+    /// A page is read from the area of the last commit while the next one
+    /// writes the other: the waiting blocks of both are in use.
+    #[test]
+    fn a_page_read_during_a_commit_has_the_waiting_blocks_of_the_last_one() {
+        let dev = Arc::new(MemDevice::default()); // all free
+        let (bits, old, new) = (crate::bitmap::BITS_PER_PAGE, 7, 100);
+        let mut b = crate::bitmap::PagedBitmap::new(bits, 1).with_device(dev, 1);
+        b.written_as_free(vec![old]);
+        b.writing_as_free(&[new]);
+        assert_eq!([old, new].map(|i| b.test(i).unwrap()), [true; 2]);
+        b.written_as_free(vec![new]);
+        b.drop_clean_pages();
+        assert_eq!([old, new].map(|i| b.test(i).unwrap()), [false, true]);
+    }
+
     /// Pages of the bitmap are read again after each step, as with an image
     /// that has more of them than fit in memory. Blocks that wait to be freed
     /// stay in use, also those with no room beside the bitmap on disk, and

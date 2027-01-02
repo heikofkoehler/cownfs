@@ -341,9 +341,10 @@ fn a_found_beat_confirms_as_of_its_start() {
         gate.hold(|op, _| op == BucketOp::PutIfMatch);
         let mut sent = Instant::now();
         std::thread::scope(|s| {
-            sent = Instant::now();
             s.spawn(|| lease.round());
             let call = gate.next(LONG).unwrap();
+            // The thread may have started late, but not later than this.
+            sent = Instant::now();
             gate.serve(&call);
             gate.fail(&call);
         });
