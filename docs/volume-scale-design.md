@@ -535,9 +535,8 @@ segments. It is writable, and can have snapshots and branches of its own.
 
 `crates/churnfs-object/src/split.rs:7`: "Volumes never share segments". A split
 copies all data. The segment device derives the key of a segment from its own
-volume (`EpochRange`, `manifest.rs:86`). A missing object is not an error: the
-device returns zeros (`segment.rs:503`, `:540`). The block's checksum then fails,
-but the cause is hidden.
+volume (`EpochRange`, `manifest.rs:86`). A missing object is an
+[error that names it](architecture.md#when-an-object-is-missing).
 
 ### Who may delete a shared segment: options
 
