@@ -838,8 +838,8 @@ volumes: a listing, four writes and a delete.
 - A wrong answer counts if a second try gets the same one. The process then exits with
   status 1 and names the header that the store ignores.
 - If the store does not answer, it tries again for 15 s (`churnfs-mkfs`) or `T` (a
-  server), and then exits with status 1. If the store refuses the request itself, as
-  without the rights for it, the process exits at once.
+  server), and then exits with status 1. If the store refuses the request itself (400,
+  401, 403 or 501) or sends no ETag, the process exits at once.
 - A process that ends during the check leaves its object. A later one deletes what is
   more than a day old.
 - `--read-only` and `churnfs-fsck` do not check, as they make no conditional writes.
