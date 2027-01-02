@@ -514,7 +514,9 @@ As built in 3.39a:
 As built in 3.39b:
 
 - The rules are switched off where the product decides, each with one call of `lab::off`, which is a constant `false` in a real server. `Sim` never has a copy of a rule. The 10 s are switched off with `Limits.unsaved`. They also refuse a reply after an outage that is longer than the lease, so an order that is to show `Lease` switches them off in both runs.
-- `ON_DEMAND` is a sync interval for tests: the server commits for a client that waits, and never by the clock. Whoever changes the reasons for a commit keeps that, or the places at which a crash comes move.
+- `ON_DEMAND` is a sync interval for tests: the server commits for a client that waits, and never because a change is old or the volume rests. It still commits while a snapshot is being deleted, and to clear the mark of a log that has given up. Whoever changes the reasons for a commit keeps that, or the places at which a crash comes move.
+- `Act::Hold` stops the next manifest, `Act::HoldData` the next upload of a commit, before its manifest is built. Each step ends when the commits that it has caused have ended (`TxgCoord::rests`, for tests only), unless one is held.
+- `a_slow_commit` has the orders that random steps reach too rarely: a process that goes on after a slow commit, with changes at each moment of it.
 - `LocalLog::rests` says that the writer has done all it can and has told everybody, also after a failure. `Logged` waits for it, and `Gate` lets the syncs of a disk hang (`Act::Hang`, `Act::GoOn`).
 - `Sim::ask` gives up on a reply if the server itself says that the log may not answer. What comes later is judged when it comes.
 - An opening is refused if the file `id` of a log and the frames with its ID are both damaged, or if an older copy of the log has another ID. Nothing is lost then, and a person decides. `Sim` accepts that only after two damages or after `PutBack`.
@@ -522,9 +524,17 @@ As built in 3.39b:
 - Test C takes every 31st order of three steps in the PR checks. At night it takes all of them, and a seventh of those of four steps, another one each night. `CHURNFS_SIM_SECS=n` goes on with new seeds for that long.
 - In e2e: 20 kills under one ledger, a lost disk, and a pause after which another node has the volume ([e2e/README.md](../e2e/README.md)).
 
-Not in these tests: an operation that fails halfway, which ends the process like a crash; a change of the level (V2.9), a rollback (V3.6), and two volumes that share a log (4.19). A process that stands still for more than 5 s between the last look at its lease and the sending of a reply can confirm a change that is lost; no test holds a reply there.
+Not in these tests:
 
-Limits of `Sim`: with a log, a seed repeats the steps, but not surely the call of the disk at which a crash comes. Not in it: the controller, grace periods and reclaims, the real waiting for a silent owner, housekeeping, times of files, a clock that is set back, and a kernel client. It has one volume; 4.19 needs more.
+- An operation that fails halfway, which ends the process like a crash; a change of the level (V2.9), a rollback (V3.6), and two volumes that share a log (4.19).
+- A process that stands still for more than 5 s between the last look at its lease and the sending of a reply can confirm a change that is lost; no test holds a reply there.
+- Two requests at once. A reply that waits is looked at again only when something settles, so a log that confirms too early can stay hidden behind the one request.
+- A log that fills a segment, or has its full size. Whether a segment is used again too early, or although a beat names it, is tested in object/local_log/tests.rs.
+- A process that gets a volume back which it had before: 4.13.
+- A start whose volume is not opened at once while its old records are judged. object/tests/replay.rs tests that they stay.
+- The write verifier, without which clients would not send lost unsynced writes again: `r2_boot_verifier_changes_on_restart`.
+
+Limits of `Sim`: with a log, a seed repeats the steps and the place of a damage, but not surely the call of the disk at which a crash or an error comes. Not in it: the controller, grace periods and reclaims, the real waiting for a silent owner, housekeeping, times of files, a clock that is set back, and a kernel client. It has one volume; 4.19 needs more.
 
 ### 3.40 Memory of a server that reads back what it stored (S)
 
@@ -762,6 +772,8 @@ The same happens to more clients once the process goes on after a move: node A h
 
 A record of a client that came by a move stays when the volume leaves again, as long as the host renews its own ID: about 900 bytes, and it counts for `--max-clients`. One that holds nothing any more could go with the volume (`drop_volume`).
 
+From 3.39b: in `Sim` (nfs/tests/common/sim.rs) a process never gets a volume back which it had before: `Sim::ready` ends it first. With several volumes that is an ordinary move there and back, with the log of the process still there. Let it live then, and test it.
+
 A wait for the store makes the grace periods of all volumes longer, since it says nothing of the volume. A closed gate does so only for its own (`StateManager::keep_out`).
 
 Not repaired, and older than 4.10: a single server on `s3://` with `--state-wal` replays its file also if another node had the volume meanwhile, and may have given the locks to others. Tie the file to the epoch of the volume, or refuse the option for a volume in a bucket, as `--cluster` does.
@@ -874,7 +886,7 @@ Brings the density test (nfs/tests/density.rs): 10,000 open volumes in the PR ch
 *Local log*: the log has one thread per node, which does not count against this item. At `local` a waiting client is answered by the log and starts no commit, so most commits follow the interval. New reasons to enter the queue: the first change after the mark was cleared (at once), the oldest unsaved change is 1 s old, the mark is to be cleared after a minute, the word `open` of a loss is to be cleared (4.10), the log cannot answer. Keep the volumes in the order of these times instead of a timer for each. Uploads that hang must not hold up the log.
 
 From 3.37, what the thread of a volume does for the log and the queue has to take over: it clears the mark a minute after the last change, and at once when the log has failed. And while the log is in use, a change waits at most `Limits::unsaved` (10 s) for its commit, also with a longer interval and if no client asks for anything more (`VolumeSlot::interval`).
-From 3.39b: with the interval `server::ON_DEMAND` a volume commits only for a client that waits, also with the new reasons above: the change after a cleared mark, the age of 1 s, the minute at rest. nfs/tests/p101_local_faults.rs depends on it. Give `Sim` a second volume in the same log: one that cannot upload beside one that is replayed, a takeover of one of the two, and a clean stop with records of the other.
+From 3.39b: with the interval `server::ON_DEMAND` a volume never commits by age or rest, also not for the new reasons above: the change after a cleared mark, the age of 1 s, the minute at rest. Three reasons stay: a client that waits, a snapshot that is being deleted, and a log that has given up, whose mark has to go. nfs/tests/p101_local_faults.rs depends on the first part; it does not test the last two reasons. Its `Sim` takes a commit as ended when `TxgCoord::rests` says so. Give `Sim` a second volume in the same log: one that cannot upload beside one that is replayed, a takeover of one of the two, and a clean stop with records of the other.
 From 4.10: `next_grace_end` says when the next grace period ends, over all volumes, in one step. The hook of a period (`Ended`) is where the reason "the word `open` is to be cleared" enters the queue.
 
 ### 4.20 10,000 connections (S)

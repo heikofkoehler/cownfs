@@ -22,8 +22,10 @@ use crate::xdr::Writer;
 /// commit directly.)
 pub const PARKED: u64 = u64::MAX - 1;
 
-/// A sync interval for tests: the background thread commits only if a client waits
-/// for that, never by the clock, also if the log of this node confirms changes.
+/// A sync interval for tests: the background thread commits if a client waits for
+/// that, and never because a change is old or the volume rests, also if the log of
+/// this node confirms changes. Two other reasons stay: a snapshot is being deleted,
+/// and the log has given up, so that its mark has to go.
 pub const ON_DEMAND: u64 = u64::MAX - 2;
 
 /// The background sync thread of `slot`. It commits as soon as a client
