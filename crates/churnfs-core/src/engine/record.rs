@@ -554,6 +554,14 @@ impl Fs {
         self.log.as_ref().map(|l| l.seq)
     }
 
+    /// The change that the log must have for all that this `Fs` shows. None: only
+    /// a commit can say that it is durable, because there is no log, no change
+    /// went there yet, or something was changed beside it.
+    pub fn logged_state(&self) -> Option<u64> {
+        let l = self.log.as_ref()?;
+        (l.seq > 0 && l.mark == self.log_mark()).then_some(l.seq)
+    }
+
     /// Not with the tree of the dead lists: a stage adds to that, and no client
     /// sees it.
     fn log_mark(&self) -> LogMark {

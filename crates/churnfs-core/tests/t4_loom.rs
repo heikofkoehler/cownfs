@@ -430,3 +430,105 @@ fn loom_the_hook_after_a_cleared_error() {
         txg.finish(t);
     });
 }
+
+/// T4.15: who waits for the log or a commit, whichever is first, is woken by
+/// each of them, without a time-out.
+#[test]
+fn loom_either_the_log_or_a_commit_wakes() {
+    let decide: [fn(&TxgCoord); 4] = [
+        |txg| txg.logged(7),
+        |txg| {
+            let t = txg.close();
+            txg.finish(t);
+        },
+        |txg| txg.set_error("io".into()),
+        |txg| txg.fail("gone".into()),
+    ];
+    for decide in decide {
+        loom::model(move || {
+            let txg = Arc::new(TxgCoord::new());
+            let id = txg.mark_quiet();
+            let other = {
+                let txg = Arc::clone(&txg);
+                thread::spawn(move || decide(&txg))
+            };
+            txg.wait_for_either(id, 7, Duration::from_secs(1));
+            other.join().unwrap();
+            let synced = txg.wait_for(id, Duration::ZERO);
+            assert!(txg.logged_to() == 7 || synced != Synced::NotYet);
+        });
+    }
+    // And by the hook, for who only looks.
+    loom::model(|| {
+        let txg = Arc::new(TxgCoord::new());
+        txg.mark_quiet();
+        let called = Arc::new((Mutex::new(false), Condvar::new()));
+        let log = {
+            let txg = Arc::clone(&txg);
+            thread::spawn(move || txg.logged(7))
+        };
+        let c = Arc::clone(&called);
+        txg.on_settle(move || {
+            *c.0.lock().unwrap() = true;
+            c.1.notify_all();
+        });
+        while txg.logged_to() < 7 {
+            let mut woken = called.0.lock().unwrap();
+            while !std::mem::take(&mut *woken) {
+                woken = called.1.wait(woken).unwrap();
+            }
+        }
+        log.join().unwrap();
+    });
+}
+
+/// T4.16: a quiet ticket asks for a commit later, while one by the clock is
+/// staged and written, or fails. Then it is stored, or its owner is told of
+/// the error, or the committer knows that it must go on.
+#[test]
+fn loom_a_quiet_ticket_that_asks_is_not_forgotten() {
+    for fail in [false, true] {
+        loom::model(move || {
+            let txg = Arc::new(TxgCoord::new());
+            let first = txg.mark_dirty();
+            let waiter = {
+                let txg = Arc::clone(&txg);
+                thread::spawn(move || {
+                    let id = txg.mark_quiet();
+                    txg.ask(id);
+                    id
+                })
+            };
+            let t = txg.close();
+            match fail {
+                true => txg.set_error("io".into()),
+                false => txg.finish(t),
+            }
+            let id = waiter.join().unwrap();
+            for id in [first, id] {
+                let fate = txg.wait_for(id, Duration::ZERO);
+                let wanted = txg.wait_wanted(Duration::ZERO);
+                assert!(fate != Synced::NotYet || wanted && txg.is_dirty());
+            }
+        });
+    }
+}
+
+/// T4.17: asking twice, or for a commit that is being written, asks for no
+/// commit more.
+#[test]
+fn loom_asking_again_is_free() {
+    loom::model(|| {
+        let txg = Arc::new(TxgCoord::new());
+        let id = txg.mark_quiet();
+        let t = txg.close();
+        let asks = {
+            let txg = Arc::clone(&txg);
+            thread::spawn(move || txg.ask(id))
+        };
+        txg.finish(t);
+        txg.ask(id);
+        asks.join().unwrap();
+        assert!(!txg.wait_wanted(Duration::ZERO) && !txg.is_dirty());
+    });
+}

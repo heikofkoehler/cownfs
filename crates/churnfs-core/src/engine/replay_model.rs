@@ -651,6 +651,27 @@ fn a_change_beside_the_log_is_a_barrier() {
     assert!(logged.iter().map(|(seq, _)| *seq).eq(1..=5));
 }
 
+/// The log may answer for the state only if it knows all of it.
+#[test]
+fn the_log_has_the_state_or_does_not() {
+    let (_, log, mut fs) = new_volume(1 << 20);
+    assert_eq!(fs.logged_state(), None);
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    assert_eq!(fs.logged_state(), Some(1));
+    fs.commit().unwrap();
+    fs.link(ino, ROOT_INO, b"g").unwrap();
+    assert!(fs.unlink(ROOT_INO, b"none").is_err());
+    assert_eq!(fs.logged_state(), Some(2));
+    // Beside the log, until the next change brings the barrier.
+    let inode = fs.getattr(ROOT_INO).unwrap();
+    fs.debug_put_inode(99, inode).unwrap();
+    assert_eq!(fs.logged_state(), None);
+    fs.create(ROOT_INO, b"h", 0o644, 0, 0).unwrap();
+    assert_eq!(fs.logged_state(), Some(4));
+    assert_eq!(log.take().len(), 4);
+    assert_eq!(test_volume(1 << 20).logged_state(), None);
+}
+
 /// A change reads the clock once: a second that passes in the middle of it is
 /// in no attribute.
 #[test]
