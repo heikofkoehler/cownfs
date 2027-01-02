@@ -313,18 +313,26 @@ Left open:
 
 Replaces the AWS gate and gives the baseline for 5.22. Its final run comes last before the gate of M3, after all items up to wave 14.
 
-- **3.28a**, the tools: the measurement of the disk, the job that unpacks, and the runs at `s3`, which is what every volume does today. Needs nothing.
-- **3.28b**: the runs at `local`, the outage, the audit and the final run. After 3.39b and 4.19.
+- **3.28a**, the tools (*merged*): the measurement of the disk, the job that unpacks, and the runs at `s3`, which is what every volume does today. Needs nothing.
+- **3.28b**: the runs at `local`, the outage, the audit and the final run. After 3.39b, 3.40 and 4.19.
 
 e2e only, docs/benchmark.md. 80,000 small files at 0 and 80 ms per request; two-minute outage; suites three times in a row; write-once audit through bucket versioning if RustFS supports it, else its request log.
 
-From 3.27: at `s3`, and today at the only level there is, unpacking takes three commits per file, one after the other. By the [numbers measured at 100 ms](benchmark.md#files-made-with-durable-replies), one client makes about 2 files/s at 80 ms, so 80,000 files take about 11 hours, and the e2e job ends after 45 minutes. So at `s3` measure all 80,000 files with 64 unpackers at once, about 11 minutes at 80 ms (calculated), and one unpacker with 1,000 files, about 9 minutes. Write the level next to each number, since 5.22 compares with them. Each unpacker needs a part of the files and a user of its own, since a client sends the OPENs of one user one after the other.
+From 3.27: at `s3`, and today at the only level there is, unpacking takes [four commits per file](benchmark.md#volumes-in-a-bucket), one after the other. With 20 files one client made 1.4 files/s at 80 ms, so 80,000 files take about 16 hours, and the e2e job ends after 45 minutes. So at `s3` measure all 80,000 files with 64 unpackers at once, 16 to 18 minutes at 80 ms (calculated from 640 and 1,280 files), and one unpacker with 1,000 files, about 12 minutes. Write the level next to each number, since 5.22 compares with them. Each unpacker needs a part of the files and a user of its own, since a client sends the OPENs of one user one after the other.
 
-At 0 ms the time of RustFS for a PUT decides, which nobody has measured: 5 ms would be 40 minutes for all files with one client. Try 1,000 files first.
+At 0 ms the time of RustFS for a PUT decides: 5 ms would be 53 minutes for all files with one client. On a busy Mac it was 1 to 1.5 ms over 20 files, which would be about 25 minutes. Try 1,000 files first.
 
 Write down the number of live segments and of objects after the unpack too (`churnfs_volume_live_segments`, or the `segments:` line of fsck). Each change of a name now has its own commit and so its own small object; 5.5 merges them.
 
-*Local log*: the unpack runs at `local` with one client and with 64, at 0 and 80 ms, and at `s3` with 64. First measure the disk: median and p99 of `fdatasync` for 4 KiB, 64 KiB and 8 MiB in the VM of Colima, and write it beside every figure. Then the rows for one volume in [section 9](local-log-design.md#9-to-be-measured) of the log design, except the requests of a constant writer, which need V2.7. If one client misses 5 minutes for 40,000 files on a disk that syncs in 1 ms, find out which of the three waits per file is more than one sync.
+*Local log*: the unpack runs at `local` with one client and with 64, at 0 and 80 ms, and at `s3` with 64. First measure the disk: median and p99 of `fdatasync` for 4 KiB, 64 KiB and 8 MiB in the VM of Colima, and write it beside every figure. Then the rows for one volume in [section 9](local-log-design.md#9-to-be-measured) of the log design, except the requests of a constant writer, which need V2.7. If one client misses 5 minutes for 40,000 files on a disk that syncs in 1 ms, find out which of the four waits per file is more than one sync.
+
+As built (3.28a): `e2e/measure.sh`, described in [benchmark.md](benchmark.md#volumes-in-a-bucket). No real figures yet; the full run needs a quiet machine. How 3.28b plugs in:
+
+- *Level*: the constant `LEVEL` in measure.sh becomes an option. At `local` the server gets the options of 3.37 and a log directory on the volume `disk`, the one that was measured, and the table a column for the syncs of the log.
+- *Outage*: a second toxic on the same proxy while `unpack` runs. Use the soft mount that is there. It gives up 60 s after the connection is gone, but waits as long as the server lives: with a store that was silent for 150 s (toxic `timeout`, 4 unpackers, Linux 6.8.0-117, 2027-01-01) no tar reported an error, and the run went on and passed. Give `--stall` more than the outage, since without a commit for 120 s the tool ends the run. Bring the store back before the client unmounts.
+- *Write-once audit*: RustFS 1.0.7 has versioning (tried on 2027-01-01). Two PUTs of one key show as two versions in `GET ?versions`, a PUT refused by `If-None-Match` as none, and a delete leaves the version and adds a marker. So switch it on in `rustfs-init`, and at the end no key of a segment, page, pack or manifest may have two `Version` entries. The request log is not needed.
+- *Objects after the unpack*: the tool counts when the server has stopped, and the GC delay is not over then. 'Under 1,000 objects' needs a second count after the delay.
+- *Final run*: `e2e/measure.sh` as it is, then with the new options. Use `--warm` too, and compare the memory it prints with the limit of [3.40](#340-memory-of-a-server-that-reads-back-what-it-stored-s).
 
 ### 3.29 Test store for very large volumes (M)
 
@@ -485,6 +493,14 @@ core, object and nfs tests, nightly.yml, e2e. Merges before 3.28b and 4.19, whic
 - **3.39b**: the tests. After 3.36b and 3.37.
 
 Tests A, B and C of the [log design](local-log-design.md#10-tests-that-would-find-a-wrong-design) over the whole server in one process, with a simulated disk, store and clock. Seeds can be repeated. A short run in the PR checks, a long one each night. Each rule is switched off once, and the test must find it: the mark, the epoch, the barrier, the new ID after damage, the check of the lease, the skip of the numbers, the 10 s. In e2e: `kill -9` and start on the same disk under load, 20 times, nothing lost and no takeover; the same with the disk removed; a pause of 20 s.
+
+### 3.40 Memory of a server that reads back what it stored (S)
+
+A server with 1.5 GiB was killed for memory, although its segment cache is limited to 512 MiB. Found by 3.28a.
+
+64 users read back 80,000 files of 4 KiB right after they wrote them. In all three tries, one of them on a491065, memory outside the page cache went from 0.9 to 1.5 GB in about 20 s, while the cache stayed at 512 MiB. With `MALLOC_MMAP_THRESHOLD_=65536` in the environment the same run stayed below 650 MB and ended at about 300 MB (two tries). So glibc probably keeps the freed buffers of segments, which have 0.3 MB on average here, between those that are still in use. Since 4.20 the server sets that threshold to 4 MiB itself (`limit_heaps`) and has fewer heaps. It was not killed in the one run since. But it took 704 MB before the files were read and 1,541 MB while they were, without the page cache, of the 1,611 MB it may have: not repaired.
+
+object/segcache.rs, nfs/server/conn.rs (`limit_heaps`). First find out what the memory is, then choose between a lower threshold, buffers of a few fixed sizes, and a cache that maps its own memory. Large requests must not get slower: 4.20 has the measurement. `e2e/measure.sh --unpack 64:80000:0 --warm` runs this load and prints how much memory outside the page cache the server took before and while it read. It fails only if the server is killed. Test: memory outside the page cache stays below the limits that are set plus 30%, also after the cache was replaced ten times by segments of other sizes.
 
 ## M4. Client state is right, and a volume is open only while it is used
 
@@ -666,6 +682,8 @@ From 4.20: the memory of large requests and of large replies has two budgets of 
 
 From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, and about 500 once 5.6 is there. [Measured](garbage-collection.md#compaction), two passes manage 600 with 20 ms per request, but only 270 to 430 with 50 ms. So two are too few after 5.6 on a slow store. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
 
+From 3.28a: a server whose cache turns over keeps far more memory than the budget says. 3.40 repairs it; count what it leaves.
+
 ### 4.16 Placement by request, home nodes, limits, drain (L)
 
 Is V2.4. A dead node's volumes spread over the survivors, and the controller has no work per volume.
@@ -772,6 +790,14 @@ Also an admin command that prints the home nodes of a host: a host that mounts t
 Tests: 1,000 volumes change hosts and the hosts still use only their home nodes; a container that starts on another host 5 and 15 seconds after it stopped; two hosts use one volume in turn and it does not move back and forth; a volume in its grace period is not given up; an OPEN at the same moment is not lost; the owner dies, or its answer is lost, in between. With a kernel client: the old host still has the volume mounted, and uses it again. If it gets an error instead of following the referral, 4.22 stays off by default until that is solved.
 
 *Local log*: "nothing is unsaved" means in the bucket and without the mark. A change that only the log has counts as unsaved. So the owner first commits, which takes two requests, and then gives the volume up. A container that stops and starts elsewhere within a second finds everything it had confirmed.
+
+### 4.23 No I/O error when all nodes start again (S)
+
+`deploy/check.sh` stops both nodes of the example and starts them again under a mounted client. On 2027-01-02 the next `open` of a file failed once with "Input/output error" ([run](https://github.com/heikofkoehler/churnfs/actions/runs/53248803177) on 778f371), on a hard mount, which should wait. The check ended there, so nobody read the file again: whether it was whole is not known. Two other runs of the check, on the commits merged just before, passed.
+
+The log shows more than the client needs to see: n1 took the volume back, n2 tried to take it at the same moment, and within four seconds n1 handed it to n2 in a planned move and ended, as a node does today. So two things are to be found out: why the client gave up, and why a volume moves when its owner is back. Repair both, or say which later item (4.13, 4.16) removes one of them, and then keep the client from seeing it until then.
+
+nfs/{cluster,ns_exec}.rs, object/namespace.rs, server/. Test: a test in one process for each cause, and the step of the check repeated 20 times by hand.
 
 ### V2.1 "Released" manifest on a clean close **F** (S)
 

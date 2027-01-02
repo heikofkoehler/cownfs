@@ -331,6 +331,7 @@ fn a_wrong_or_missing_value_is_never_ignored() {
         (&["--quota"][..], "1000"),
         (&["--quota"][..], "1000:10G"),
         (&["--node-id", "--overflow-addr"][..], ""),
+        (&["--overflow-addr"][..], "n1:nfs"),
         // Numbers that would stop the server later, or keep it busy for nothing.
         (
             &[
@@ -373,6 +374,7 @@ fn a_wrong_or_missing_value_is_never_ignored() {
     for (flag, value) in [
         ("--stale-ms", "4000"),
         ("--overflow-addr", "10.0.0.2"),
+        ("--overflow-addr", "fd00::2049"),
         ("--admin-addr", "[::1]:0"),
     ] {
         let (code, err) = server(&[flag, value, image]);

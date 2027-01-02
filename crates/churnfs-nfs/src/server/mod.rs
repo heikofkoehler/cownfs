@@ -455,12 +455,10 @@ impl Shared {
         self
     }
 
-    /// Set the admission-control overflow target (§4.1 step 5), a host with or
-    /// without a port. `fs_locations` has no place for a port: the usual one
-    /// is left out, as for a referral.
+    /// Set the admission-control overflow target (§4.1 step 5), as made by
+    /// [`location`](crate::referrals::location).
     pub fn set_overflow_addr(&mut self, addr: String) {
-        let host = addr.strip_suffix(":2049").unwrap_or(&addr);
-        self.overflow_addr = Some(host.to_string());
+        self.overflow_addr = Some(addr);
     }
 
     /// Promote a read-only standby to read-write (§4.3 step 4).
