@@ -103,7 +103,7 @@ impl Node {
     }
 
     /// Also returns the thread that runs `serve`. With `log` the changes of each
-    /// volume go there, but no client gets an answer from it.
+    /// volume go there, and clients get their answers from it.
     fn launch(
         cfg: ClusterConfig,
         log: Option<&SimDisk>,

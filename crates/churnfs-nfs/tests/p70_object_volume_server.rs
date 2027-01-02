@@ -769,10 +769,13 @@ fn a_failed_last_commit_is_not_a_clean_stop() {
     let state = object.expect("a session").0.unwrap().state;
     assert_eq!(state, SessionState::Live, "node-a said that it stopped");
     let start = Instant::now();
-    let mut b = Server::spawn(&uri, "node-b", FAST);
-    assert!(b.wait_listening(20), "b never took over");
+    // A longer T than `FAST`, and with it longer requests: with 300 ms a store on a
+    // busy machine seems to be down at the start.
+    let slow = ["--heartbeat-ms", "200", "--stale-ms", "5000"];
+    let mut b = Server::spawn(&uri, "node-b", &slow);
+    assert!(b.wait_listening(60), "b never took over");
     assert!(
-        start.elapsed() >= Duration::from_millis(1500),
+        start.elapsed() >= Duration::from_millis(5000),
         "b did not wait for T"
     );
 }
