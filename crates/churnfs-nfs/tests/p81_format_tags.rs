@@ -106,7 +106,7 @@ fn object_volume_tags() {
     for m in &manifests {
         assert_eq!(head(m), b"cowmfst1", "{m}");
         let version = &bucket.get(m).unwrap().unwrap()[8..12];
-        assert_eq!(version, [4, 0, 0, 0], "{m}");
+        assert_eq!(version, [5, 0, 0, 0], "{m}");
     }
     let pages = bucket.list_after(&keys.page_root(), None).unwrap();
     assert!(!pages.is_empty());

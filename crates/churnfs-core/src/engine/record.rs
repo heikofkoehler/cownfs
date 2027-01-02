@@ -566,6 +566,13 @@ impl Fs {
         }
     }
 
+    /// What changed since the last change is in no log (tests).
+    #[cfg(test)]
+    pub(super) fn keep_from_log(&mut self) {
+        let mark = self.log_mark();
+        self.log.as_mut().expect("a log").mark = mark;
+    }
+
     /// Before a change: whatever changed since the last one did so without
     /// [`Fs::run_change`], and nobody can repeat it.
     pub(super) fn log_others(&mut self) {

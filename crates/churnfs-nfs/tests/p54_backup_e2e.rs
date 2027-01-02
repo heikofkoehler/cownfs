@@ -55,6 +55,13 @@ fn dir_contents(img: &Path) -> HashMap<Vec<u8>, Vec<u8>> {
     map
 }
 
+/// A file whose extents have several blocks.
+fn write_joined(fs: &mut Fs, name: &[u8], data: &[u8]) {
+    write_file(fs, name, data);
+    assert!(fs.debug_join_extents(4).expect("join") > 0);
+    fs.commit().expect("commit");
+}
+
 fn write_file(fs: &mut Fs, name: &[u8], data: &[u8]) {
     // Remove if exists, then create fresh.
     let _ = fs.unlink(ROOT_INO, name);
@@ -90,12 +97,13 @@ fn backup_e2e_full_plus_three_incrementals() {
         let mut fs = Fs::format(&img1, 4096).expect("format");
         fs.commit().expect("commit");
         write_file(&mut fs, b"alpha", b"alpha-v1-content");
-        write_file(&mut fs, b"beta", b"beta-v1-content");
+        write_joined(&mut fs, b"beta", &[0xb1; 50_000]);
+        write_joined(&mut fs, b"runs", &[0x51; 100_000]);
         fs.snapshot_create(b"s0").expect("snap s0");
         fs.commit().expect("commit");
     }
     let stage0 = dir_contents(&img1);
-    assert_eq!(stage0.len(), 2);
+    assert_eq!(stage0.len(), 3);
 
     // --- Full backup. ---
     run_backup(&["create", img1.to_str().unwrap(), full_bak.to_str().unwrap()]);
@@ -105,14 +113,18 @@ fn backup_e2e_full_plus_three_incrementals() {
     {
         let mut fs = Fs::open(&img1).expect("open");
         write_file(&mut fs, b"alpha", b"alpha-v2-UPDATED-content-longer");
-        write_file(&mut fs, b"gamma", b"gamma-v1-new-file");
+        write_joined(&mut fs, b"gamma", &[0xc1; 70_000]);
+        // In the middle of an extent that the snapshot has too.
+        let (runs, _) = fs.lookup(ROOT_INO, b"runs").unwrap().unwrap();
+        fs.write(runs, 5 * 4096 + 3, b"changed").expect("write");
+        fs.truncate(runs, 90_000).expect("truncate");
         fs.unlink(ROOT_INO, b"beta").expect("unlink beta");
         fs.commit().expect("commit");
         fs.snapshot_create(b"s1").expect("snap s1");
         fs.commit().expect("commit");
     }
     let stage1 = dir_contents(&img1);
-    assert_eq!(stage1.len(), 2); // alpha, gamma (beta deleted)
+    assert_eq!(stage1.len(), 3); // alpha, gamma, runs (beta deleted)
     assert!(stage1.contains_key(b"alpha".as_slice()));
     assert!(stage1.contains_key(b"gamma".as_slice()));
 
@@ -156,7 +168,7 @@ fn backup_e2e_full_plus_three_incrementals() {
         fs.commit().expect("commit");
     }
     let stage2 = dir_contents(&img1);
-    assert_eq!(stage2.len(), 3); // alpha, gamma, delta
+    assert_eq!(stage2.len(), 4); // alpha, gamma, delta, runs
 
     // --- Incremental 2 (since s1). ---
     run_backup(&[
@@ -183,11 +195,11 @@ fn backup_e2e_full_plus_three_incrementals() {
     {
         let mut fs = Fs::open(&img1).expect("open");
         fs.unlink(ROOT_INO, b"alpha").expect("unlink alpha");
-        write_file(&mut fs, b"epsilon", &vec![0x7eu8; 20000]);
+        write_joined(&mut fs, b"epsilon", &vec![0x7eu8; 20000]);
         fs.commit().expect("commit");
     }
     let stage3 = dir_contents(&img1);
-    assert_eq!(stage3.len(), 3); // gamma, delta, epsilon (alpha deleted)
+    assert_eq!(stage3.len(), 4); // gamma, delta, epsilon, runs (alpha deleted)
     assert!(!stage3.contains_key(b"alpha".as_slice()));
 
     // --- Incremental 3 (since s2). ---

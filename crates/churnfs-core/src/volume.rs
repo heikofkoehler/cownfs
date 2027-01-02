@@ -80,8 +80,8 @@ pub fn now_nanos() -> u64 {
 }
 
 /// One B-tree root as committed: root block, its generation, the
-/// tree's entry count, and how many nodes it has. Nodes that only snapshots
-/// hold are not in that.
+/// tree's entry count (of the extent tree: its data blocks), and how many nodes
+/// it has. Nodes that only snapshots hold are not in that.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RootState {
     pub block: u64,

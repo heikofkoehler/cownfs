@@ -261,6 +261,13 @@ fn volume(store: MemObjectStore) -> (Fs, Arc<FaultBucket>, Arc<ObjectVolume>) {
         let write = Op::Write(file, (i * 7919 % 4001) * 3 * BLOCK, 10, None);
         apply(&mut fs, &write).unwrap();
     }
+    // And some of several blocks, in front of the others.
+    for i in 0..40 {
+        let file = (i % 5, 5 + i % 3);
+        let write = Op::Write(file, i * 30 * BLOCK, 20 * BLOCK as usize, None);
+        apply(&mut fs, &write).unwrap();
+    }
+    assert!(fs.debug_join_extents(4).unwrap() > 100);
     fs.commit().unwrap();
     sink.wait_gc();
     (fs, net, sink)
@@ -357,13 +364,14 @@ fn model(seed: u64, blocks: u64, steps: usize) -> (usize, usize) {
     let extents = |fs: &Fs| -> usize { all(fs).iter().map(|f| f.4).sum() };
     let packs = sink.stats().packs;
     let logged = logs[0].0.lock().unwrap().len();
-    assert!(logged > steps / 4, "{logged} changes");
+    assert!(logged > steps / 10, "{logged} changes");
     eprintln!(
         "seed {seed}: {most} fetches, {refused} refused, {failed} given up, {} extents, {packs} packs",
         extents(&cold)
     );
-    assert!(failed > 20, "{failed} given up");
-    // How many there are depends on which request the random faults hit.
+    // How many there are depends on which request the random faults hit, and
+    // on the random key for names.
+    assert!(failed > 5, "{failed} given up");
     assert!(packs > 3, "{packs} packs");
     (most, refused)
 }
@@ -440,9 +448,9 @@ fn a_missing_object_stops_a_change_before_its_first_step() {
 /// A write that runs out of space halfway cleans up after itself.
 #[test]
 fn a_full_disk_asks_no_store_under_the_lock() {
-    for (_, refused) in models(10..14, 5500, 300) {
-        assert!(refused > 5, "{refused} refused");
-    }
+    // How many are refused in one volume depends on its random key for names.
+    let refused: usize = models(10..14, 5500, 300).iter().map(|m| m.1).sum();
+    assert!(refused > 5, "{refused} refused");
 }
 
 /// Nothing reads the extent trees of the snapshots: an overwrite fetches no

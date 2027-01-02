@@ -141,12 +141,16 @@ fn dump(fs: &Fs) -> Dump {
         .to_sorted_vec()
         .unwrap()
         .into_iter()
-        .map(|(k, e)| {
+        .flat_map(|(k, e)| {
+            let each = (k.off..).zip(e.blocks()).zip(e.sums().to_vec());
+            each.map(move |((off, blk), sum)| ((k.ino, off), blk, sum))
+        })
+        .map(|(at, blk, stored)| {
             let mut block = [0; B];
-            fs.read_block(e.blk, &mut block).unwrap();
+            fs.read_block(blk, &mut block).unwrap();
             let sum = crate::checksum::checksum32(&block);
-            assert_eq!(sum, e.cksum);
-            ((k.ino, k.off), sum)
+            assert_eq!(sum, stored);
+            (at, sum)
         });
     Dump {
         inodes: fs.inodes.to_sorted_vec().unwrap(),
@@ -416,8 +420,9 @@ fn replay_all(store: &Arc<Store>, h: &History, rnd: &mut impl FnMut(u64) -> u64)
     [all, beyond]
 }
 
-/// Returns the number of records, of barriers, and what [`replay_all`] does.
-fn random_steps(seed: u64, steps: usize, blocks: u64, barriers: bool) -> [u64; 4] {
+/// Returns the number of records, of barriers, what [`replay_all`] does, and how
+/// many extents had several blocks.
+fn random_steps(seed: u64, steps: usize, blocks: u64, barriers: bool) -> [u64; 5] {
     let mut rnd = rng(seed);
     CLOCK.set(Some(1_000_000 + seed));
     // Half of them with names that collide.
@@ -425,8 +430,17 @@ fn random_steps(seed: u64, steps: usize, blocks: u64, barriers: bool) -> [u64; 4
     let (store, log, mut fs) = new_volume_with(blocks, (seed % 255) as u8 + 1);
     let mut h = History::default();
     h.note(&fs, &log);
+    // Numbers of their own, so that the steps of a seed stay what they are.
+    let (mut join, mut joined) = (rng(!seed), 0);
     for _ in 0..steps {
         step(&mut fs, &mut rnd, barriers);
+        if join(4) == 0 {
+            // A replay may put the blocks in other extents, and no client
+            // sees that. So no log knows of this.
+            fs.log_others();
+            joined += ordinary(fs.join_extents(join(RUN) + 1)).unwrap_or(0);
+            fs.keep_from_log();
+        }
         h.note(&fs, &log);
         // A commit is staged, and written some changes later.
         match rnd(12) {
@@ -447,7 +461,8 @@ fn random_steps(seed: u64, steps: usize, blocks: u64, barriers: bool) -> [u64; 4
     let [repeated, beyond] = replay_all(&store, &h, &mut rnd);
     CLOCK.set(None);
     let records = h.entries.iter().filter(|(_, r)| r.is_some()).count() as u64;
-    [records, h.entries.len() as u64 - records, repeated, beyond]
+    let others = h.entries.len() as u64 - records;
+    [records, others, repeated, beyond, joined]
 }
 
 /// Returns the sums over the seeds.
@@ -458,14 +473,14 @@ fn seeds(
     barriers: bool,
     more: impl Fn(u64) -> bool + Sync,
 ) -> [u64; 4] {
-    let (more, sums) = (&more, &[const { AtomicU64::new(0) }; 4]);
+    let (more, sums) = (&more, &[const { AtomicU64::new(0) }; 5]);
     std::thread::scope(|s| {
         for from in first..first + 4 {
             s.spawn(move || {
                 for seed in (from..).step_by(4).take_while(|seed| more(*seed)) {
                     let run = || random_steps(seed, steps, blocks, barriers);
                     match std::panic::catch_unwind(run) {
-                        Ok(n) => (0..4).for_each(|i| _ = sums[i].fetch_add(n[i], SeqCst)),
+                        Ok(n) => (0..5).for_each(|i| _ = sums[i].fetch_add(n[i], SeqCst)),
                         Err(e) => {
                             eprintln!("seed {seed}, {steps} steps, {blocks} blocks, {barriers}");
                             std::panic::resume_unwind(e);
@@ -476,12 +491,13 @@ fn seeds(
         }
     });
     let sums = sums.each_ref().map(|n| n.load(SeqCst));
-    let [records, others, repeated, beyond] = sums;
+    let [records, others, repeated, beyond, joined] = sums;
     println!(
         "{blocks} blocks: {records} records, {others} barriers, {repeated} repeated, \
-         {beyond} times beyond the size"
+         {beyond} times beyond the size, {joined} joined"
     );
-    sums
+    assert!(joined > 10);
+    [records, others, repeated, beyond]
 }
 
 #[test]

@@ -245,17 +245,13 @@ pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
             reachable.extend(ids.iter().map(|id| id.idx));
         }
         for (_, ext) in extents.to_sorted_vec()? {
-            for b in ext.blk..ext.blk + ext.len as u64 {
-                reachable.insert(b);
-            }
+            reachable.extend(ext.blocks());
         }
     }
 
     // 3. Mark live data extents
     for (_, ext) in self.extents.to_sorted_vec()? {
-        for b in ext.blk..ext.blk + ext.len as u64 {
-            reachable.insert(b);
-        }
+        reachable.extend(ext.blocks());
     }
 
     // 4. Sweep bitmap. In front are superblocks, lease, bitmaps, checksums.

@@ -207,7 +207,9 @@ fn counted(fs: &Fs, boundary: u64) -> SnapInfo {
         boundary,
         closing: false,
         nodes: nodes.map(|n| n as u64),
-        data_blocks: fs.extents.to_sorted_vec().unwrap().len() as u64,
+        data_blocks: (fs.extents.to_sorted_vec().unwrap().iter())
+            .map(|(_, ext)| ext.len())
+            .sum(),
         next_inode: fs.next_inode,
         change_counter: fs.change_counter(),
         time_high_water: fs.timestamp_high_water(),
@@ -374,6 +376,7 @@ impl Model {
         fs.inodes = inodes.counted(info.nodes[0]);
         fs.dirs = dirs.counted(info.nodes[1]);
         fs.extents = extents.counted(info.nodes[2]);
+        fs.file_blocks = info.data_blocks;
         fs.quota_usage = info.usage.iter().copied().collect();
         let copy = self.now.snaps[&id].clone();
         self.now.files = copy.files;
@@ -514,6 +517,23 @@ impl Drop for Model {
     }
 }
 
+/// Joins neighbouring blocks now and then.
+struct Extents(u64);
+
+impl Extents {
+    fn new(seed: u64) -> Self {
+        Extents(seed)
+    }
+
+    fn some(&mut self, fs: &mut Fs) {
+        let n = (self.0).wrapping_mul(6364136223846793005);
+        self.0 = n.wrapping_add(1442695040888963407);
+        if self.0 >> 61 == 0 {
+            fs.debug_join_extents((self.0 >> 32) % RUN + 1).unwrap();
+        }
+    }
+}
+
 fn random_steps(seed: u64, steps: usize, rule: Rule) {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut rnd = move |n: usize| {
@@ -524,6 +544,9 @@ fn random_steps(seed: u64, steps: usize, rule: Rule) {
     };
     let (rows, blocks) = ([1, 3, 20][rnd(3)], [2, 9, 100][rnd(3)]);
     let mut m = Model::new(rule, rows, blocks);
+    // Extents of several blocks, with numbers of their own, so that the steps
+    // of a seed stay what they are.
+    let mut join = Extents::new(seed);
     for step in 0..steps {
         m.set_rule();
         let names: Vec<Vec<u8>> = m.now.files.keys().cloned().collect();
@@ -531,6 +554,7 @@ fn random_steps(seed: u64, steps: usize, rule: Rule) {
         let name = format!("{}", (b'a' + rnd(6) as u8) as char).into_bytes();
         let snaps: Vec<u64> = m.now.snaps.keys().copied().collect();
         let mut all = false;
+        join.some(&mut m.fs);
         match (rnd(42), old) {
             (0..=10, _) => {
                 let at = rnd(14 * B) / [1, B][rnd(2)] * [1, B][rnd(2)] % (14 * B);

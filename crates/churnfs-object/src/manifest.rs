@@ -49,8 +49,8 @@ use crate::Bucket;
 
 pub const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"cowmfst1");
 /// 1 had no segment table, 2 had the name of the volume, 3 packs without an
-/// index.
-pub const MANIFEST_VERSION: u32 = 4;
+/// index, 4 one block in each extent.
+pub const MANIFEST_VERSION: u32 = 5;
 const HEADER_LEN: usize = 32;
 
 /// Unknown section with this bit: the manifest cannot be read.
@@ -96,7 +96,8 @@ const LOSS_VERSION: u16 = 1;
 pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
 
 /// A B-tree root as the superblock records it: root block, its
-/// generation, the tree's entry count, and its live node count.
+/// generation, the tree's entry count (of the extent tree: its data blocks),
+/// and its live node count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TreeRoot {
     pub block: u64,
@@ -934,7 +935,7 @@ impl Manifest {
         let version = h.u32()?;
         if version != MANIFEST_VERSION {
             return Err(bad(&match version {
-                1..=3 => format!(
+                1..=4 => format!(
                     "manifest version {version} is of an earlier version of ChurnFS, whose \
                      volumes have to be made anew"
                 ),
@@ -2567,13 +2568,13 @@ mod tests {
     fn an_old_manifest_is_refused() {
         let mut raw = from_hex(NO_TABLE_YET);
         let said = |raw: &[u8]| Manifest::decode(raw).unwrap_err().to_string();
-        for version in [1, 2, 3] {
+        for version in [1, 2, 3, 4] {
             raw[8] = version;
             let what = format!("manifest version {version} is of an earlier version of ChurnFS");
             assert!(said(&raw).contains(&what), "{}", said(&raw));
         }
         raw[8] = MANIFEST_VERSION as u8 + 1;
-        assert!(said(&raw).contains("unsupported manifest version 5"));
+        assert!(said(&raw).contains("unsupported manifest version 6"));
         // Nor one of this version that looks like it.
         raw[8..12].copy_from_slice(&MANIFEST_VERSION.to_le_bytes());
         let raw = map_sections(&raw, |tag, p| {
