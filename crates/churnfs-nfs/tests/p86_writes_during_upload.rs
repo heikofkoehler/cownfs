@@ -35,11 +35,16 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const SEGMENT: &str = "/seg/";
 const MANIFEST: &str = "/manifest/";
 
+/// Is `key` of this kind? Segments are also in packs.
+fn is_of(key: &str, part: &str) -> bool {
+    key.contains(part) || (part == SEGMENT && key.contains("/pack/"))
+}
+
 // -- a store with a gate ----------------------------------------------------
 
 #[derive(Default)]
 struct Gate {
-    /// Creates whose key contains this wait.
+    /// Creates of this kind wait, see [`is_of`].
     closed: Option<&'static str>,
     /// Waiting creates that may still go, and whether they succeed.
     passes: Vec<bool>,
@@ -87,7 +92,7 @@ impl GatedStore {
 
     fn creates(&self, part: &str) -> Vec<(String, Vec<u8>)> {
         let g = self.gate.lock().unwrap();
-        let hits = g.creates.iter().filter(|(k, _)| k.contains(part));
+        let hits = g.creates.iter().filter(|(k, _)| is_of(k, part));
         hits.cloned().collect()
     }
 }
@@ -111,13 +116,13 @@ impl Bucket for GatedStore {
         std::thread::sleep(Duration::from_millis(self.delay.load(SeqCst)));
         let mut g = self.gate.lock().unwrap();
         let mut ok = true;
-        if g.closed.is_some_and(|part| key.contains(part)) {
+        if g.closed.is_some_and(|part| is_of(key, part)) {
             g.waiting += 1;
             self.changed.notify_all();
             g = self
                 .changed
                 .wait_while(g, |g| {
-                    g.closed.is_some_and(|part| key.contains(part)) && g.passes.is_empty()
+                    g.closed.is_some_and(|part| is_of(key, part)) && g.passes.is_empty()
                 })
                 .unwrap();
             ok = g.passes.pop().unwrap_or(true);

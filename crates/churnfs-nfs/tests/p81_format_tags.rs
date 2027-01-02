@@ -106,7 +106,7 @@ fn object_volume_tags() {
     for m in &manifests {
         assert_eq!(head(m), b"cowmfst1", "{m}");
         let version = &bucket.get(m).unwrap().unwrap()[8..12];
-        assert_eq!(version, [3, 0, 0, 0], "{m}");
+        assert_eq!(version, [4, 0, 0, 0], "{m}");
     }
     let pages = bucket.list_after(&keys.page_root(), None).unwrap();
     assert!(!pages.is_empty());
@@ -134,6 +134,10 @@ fn object_volume_tags() {
         // The tag is in the trailer, at the end.
         let raw = bucket.get(s).unwrap().unwrap();
         assert!(raw.windows(8).any(|w| w == tag), "{s}: no segment trailer");
+        if compacted {
+            let index = &raw[raw.len() - 32..];
+            assert_eq!(&index[..8], b"cowpidx1", "{s}: no index");
+        }
         seen[compacted as usize] = true;
     }
     assert_eq!(seen, [true; 2], "both kinds of segment in {segments:?}");

@@ -11,7 +11,7 @@
 //! Commit sequence for an object volume:
 //!
 //! 1. `prepare_sync` (or `commit_async`) stages: it flushes dirty nodes,
-//!    closes the current segment (`BumpSpace::seal`), calls
+//!    closes the open segments (`BumpSpace::seal`), calls
 //!    [`VolumeSink::seal_below`] so the device stops accepting writes
 //!    below the boundary, and captures the roots, the deferred-free
 //!    queues and what changed in the space map. Nothing else is staged

@@ -680,9 +680,10 @@ fn write_after_empty_stage_is_committed_once() {
 fn a_new_owner_and_a_missing_object() {
     let store = Arc::new(MemObjectStore::new());
     let (mut fs, _) = create_volume(store.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
-    let data = pattern(100 * 4096, 1);
+    // The first 8 blocks are in the segment of the nodes, and the others fill
+    // one, so that has an object of its own.
+    let data = pattern(520 * 4096, 1);
     let mut inos = Vec::new();
-    // Too long for a pack, so each has an object of its own.
     for name in [b"a", b"b"] {
         let ino = fs.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
         fs.write(ino, 0, &data).unwrap();
@@ -697,8 +698,8 @@ fn a_new_owner_and_a_missing_object() {
     fs.commit().unwrap();
     let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     let object = |n: u64| keys.segment(1, n / 512);
-    let of_a = object(fs.debug_extent_blocks(inos[0]).unwrap()[0]);
-    let of_b = object(fs.debug_extent_blocks(inos[1]).unwrap()[0]);
+    let of_a = object(fs.debug_extent_blocks(inos[0]).unwrap()[8]);
+    let of_b = object(fs.debug_extent_blocks(inos[1]).unwrap()[8]);
     drop(fs);
     let take = |key: &str| {
         let raw = store.get(key).unwrap().unwrap();
@@ -708,7 +709,7 @@ fn a_new_owner_and_a_missing_object() {
 
     let raw = take(&of_a);
     let (fs, _) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
-    let e = io::Error::other(fs.read(inos[0], 0, 10).unwrap_err());
+    let e = io::Error::other(fs.read(inos[0], 8 * 4096, 10).unwrap_err());
     assert_eq!(*missing_object(&e).unwrap().object, *of_a);
     assert!(fs.read(inos[1], 0, data.len()).unwrap() == data);
     drop(fs);

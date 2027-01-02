@@ -13,7 +13,7 @@ an old one wrote. There is no migration: create the volume or image again.
 | Format | Version today | Defined in |
 |---|---|---|
 | Image file | tag `churnfs1`, version 5 | [superblock.rs](../crates/churnfs-core/src/superblock.rs) |
-| Object volume (manifest) | tag `cowmfst1`, version 3 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
+| Object volume (manifest) | tag `cowmfst1`, version 4 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
 | Backup file | tag `CHURNBKP`, version 1 (full) and 3 (incremental) | [churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs) |
 | Local log | tags `CLOGIDS\0` and `CLOGFRM\0`, version 1 | [local_log/frame.rs](../crates/churnfs-object/src/local_log/frame.rs) |
 
@@ -165,6 +165,7 @@ Inode 1 is the root directory. Inode numbers count up and are never used again.
 | Superblock, manifest | inside | when it is read |
 | Bitmap (image) | separate checksum blocks | when the image is opened |
 | Segment, also in a pack | trailer of the segment | when the object is read |
+| Index of a pack | inside | when the compaction, or the search for abandoned packs, reads it |
 
 ### Snapshots
 
@@ -350,7 +351,7 @@ so that a listing is in order:
 |---|---|---|---|---|
 | `manifest/<gen>` | one commit | `churnfs-mkfs` (the first), then the owner; a new owner starts with one of its own | once | by the owner, lowest first, once it is old and no reader pin needs it |
 | `seg/<epoch>/<segment>` | up to 512 blocks | the owner | once | by the owner, some time after its last block in use went or its blocks were moved to a pack, and when no reader pin needs it |
-| `pack/<epoch>/<gen>-<n>` | short [segments](#segments) of one commit, that of generation `<gen>` | the owner | once | by the owner, by the same rule once none of its segments is found there any more |
+| `pack/<epoch>/<gen>-<n>` | [segments](#segments) of one commit that are not full, that of generation `<gen>` | the owner | once | by the owner, by the same rule once none of its segments is found there any more |
 | `cpack/<epoch>/<gen>-<n>` | a pack that the compaction made by the table of generation `<gen>`. A later commit takes it | the owner | once | by the owner, by the same rule |
 | `page/<epoch>/<gen>-<n>` | one page of the [segment table](#the-segment-table), for the manifest of generation `<gen>` | the owner | once | by the owner, by the same rule once a newer page took its place |
 | `pins/<node>` | text: the generation a read-only server uses, and until when | read-only servers | again and again | by the server when it stops. One left by a crash runs out and is then ignored |
@@ -468,17 +469,22 @@ at position n % 512. One segment object looks like this:
 └─────────┴─────────┴─────┴───────────┴──────────────────────────────────────┘
 ```
 
-A full segment is 2 MiB plus the trailer. A commit closes its last segment, even
-if that holds only a few blocks; the next commit starts with the next segment
-number. The object ends at the last block written, so a small commit makes a
-small object. The number of blocks per segment is stored in the manifest.
+A full segment is 2 MiB plus the trailer. Two segments are open at a time, one for tree
+nodes and one for file data ([why](architecture.md#storage-backends)). Each takes the next
+segment number when it gets its first block. The first 8 data blocks go beside the tree
+nodes, so a small commit has one segment. Where a block goes is up to the writer: nothing
+stored says what a segment is for, and no reader may rely on it. A commit closes both
+segments, even if they hold only a few blocks, and so does a snapshot. The numbers that
+are left in them are never used. The object ends at the last block written, so a small
+commit makes a small object. The number of blocks per segment is stored in the manifest.
 
-**Pack.** If a commit has two or more segments of at most 64 blocks, they go into one
-object, `pack/…`, instead of one each: the segment objects as above, trailers included,
-one after the other. A pack has up to 1 MiB; if there is more, the commit makes
-several. A full segment is never in one. The segment table has the key, the
-position and the length of each segment in it, so a read asks for the bytes of its
-segment only. Most small commits have a single segment, which keeps its own object.
+**Pack.** If a commit has two or more segments that are not full, they share an object,
+`pack/…`, as far as they have no more blocks together than one full segment: the segment
+objects as above, trailers included, one after the other, and then an
+[index](#index-of-a-pack). If there is more, the commit makes several objects. So
+separate segments cost no extra object. The segment table has the key, the position and
+the length of each segment in a pack, so a read asks for the bytes of its segment only. A
+segment that shares with nobody keeps its own object.
 
 **Pack of the compaction.** The owner puts the blocks that are still in use, from sparse
 and from small objects, into `cpack/…` objects of up to 8 MiB
@@ -486,7 +492,21 @@ and from small objects, into `cpack/…` objects of up to 8 MiB
 table says where each segment is found now. Each segment in such a pack holds the blocks,
 a bitmap of which positions they have, and a 40-byte trailer: tag `cowsps01`, segment number
 (8), epoch (8), checksum (4), number of blocks (4), length of the bitmap (4),
-number of positions that the bitmap covers (4).
+number of positions that the bitmap covers (4). The pack ends with an index too.
+
+#### Index of a pack
+
+At the end of both kinds of packs, little-endian:
+
+| Bytes | Content |
+|---|---|
+| 12 for each segment, in the order of their positions | segment number (8), length of its object (4). The position is the sum of the lengths before it |
+| 32 | tag `cowpidx1`, epoch (8), sum of all lengths (8), number of segments (4), CRC32C of the index up to here (4) |
+
+A pack has at most 2,048 segments, so its last 32 KiB always have the whole index. Only
+the [compaction](garbage-collection.md#compaction) and the search for abandoned packs use
+it, to learn what is in a pack. Reads go by the segment table. If the two differ, the
+table is right, and the compaction takes only what both say.
 
 ### The manifest
 
@@ -521,9 +541,9 @@ Sections 9, 10, 15, 19 and 20 are left out while they have nothing to say. Numbe
 to 13 were lists per segment of earlier builds, and 7 had the freed blocks one by
 one. They are not used again. A manifest with one of them, or without section 16, is
 refused: there is no conversion. So is one without section 18 or without section 21, which
-test builds from before them made. The version is 3. Version 2 had the name of the volume in section 2, and
-version 1 had neither packs nor [companion records](#companion-records) of snapshots.
-Both are refused.
+test builds from before them made. The version is 4. Version 3 had packs without an index, version 2 had the
+name of the volume in section 2, and version 1 had neither packs nor
+[companion records](#companion-records) of snapshots. All three are refused.
 
 The numbers in section 17 have 7 bits per byte, the lowest first, and the highest bit
 of a byte says that more follow. The ranges of a list are ascending and neither
@@ -558,6 +578,11 @@ page above, or the manifest, has the length and the checksum too. A page that
 is missing or does not match is an error that names the key. It is never read as
 zeros.
 
+A segment of its own can be in the table without an object: if all its blocks were freed
+in the commit that gave them out, nobody wrote them. All blocks that the table then says
+are in use wait in section 17 of the manifest for their release. Any other
+segment without an object is damage.
+
 A commit does not write a page for each change. Section 16 has up to about 4,096
 changes that wait (32,768 while a deletion frees a lot), and a commit moves them
 to pages when there are more, or when the last time is 30 seconds ago
@@ -577,7 +602,7 @@ A write request changes blocks in memory first. For each 4 KiB block it touches:
 
 Then the inode gets its new size, times and change value. The tree nodes on the
 way from each changed entry up to the root are copied too. They stay in memory
-until the commit. Data blocks go to the image file at once, or into the open
+until the commit. Data blocks go to the image file at once, or into an open
 segment in memory.
 
 ### Commit of an image
@@ -606,8 +631,8 @@ other slot as it was.
 
 | Step | Written | Requests |
 |---|---|---|
-| 1 | changed tree nodes, into the open segment in memory, which is then closed | none |
-| 2 | the closed segments, up to 16 objects at a time | one create per segment, or per pack of short ones |
+| 1 | changed tree nodes, into their open segment in memory. Then both segments are closed | none |
+| 2 | the closed segments, up to 16 objects at a time | one create per full segment, and one per pack of the others |
 | 3 | new pages of the segment table, if changes are moved to pages | one create per page, mostly none |
 | 4 | `manifest/<gen + 1>`, only if it does not exist: **now the commit is durable** | one create |
 | 5 | later, in the background: delete what the segment table has as dead or retired, once it is old enough | one delete for up to 1,000 objects |
@@ -759,7 +784,6 @@ stored. These steps change what this document describes:
 | Item | What changes |
 |---|---|
 | [V2.1](plan-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
-| [5.6](plan-items.md#56-separate-segments-for-metadata-and-data-m) | Tree nodes and file data go into separate segments |
 | [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | One extent for up to 16 blocks |
 | [5.20](plan-items.md#520-settings-per-volume-snapshot-policy-durability-expiry-f-m) | The snapshot schedule, the level (`local` or `s3`), an expiry, limits for checkpoints and for the [tree](volume-scale-design.md#limits-for-a-whole-tree), and the allowance of the volume are stored in the manifest |
 | [3.36](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) | The manifest says which [log on a node's disk](local-log-design.md#4-who-may-replay) may hold newer changes, and since when a takeover may have lost some. The session object names the log |

@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::block::{BlockDevice, FileDevice};
 use crate::btree::{BTree, NodeId, Step};
 use crate::health::{is_outage, missing_object, MissingObject, PatientDevice, StoreHealth};
+use crate::space::BlockUse;
 use crate::store::{self, BlockArena, BlockCodec, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 pub use crate::txg::TxgCoord;
@@ -1588,8 +1589,8 @@ impl Fs {
         self.shared.lock().unwrap().space.bump().cloned()
     }
 
-    /// Close the current segment, so that the next commit has one more short
-    /// one. For tests.
+    /// Close the open segments, so that the next commit has more short ones.
+    /// For tests.
     #[doc(hidden)]
     pub fn debug_close_segment(&mut self) {
         let mut sh = self.shared.lock().unwrap();
@@ -1769,7 +1770,7 @@ impl Fs {
             .lock()
             .unwrap()
             .space
-            .alloc()
+            .alloc(BlockUse::Data)
             .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
             .ok_or(FsError::NoSpace)?;
         self.changes += 1;
@@ -2258,7 +2259,9 @@ mod tests {
     pub(super) fn fill(fs: &Fs, free: u64) -> Vec<u64> {
         let mut sh = fs.shared.lock().unwrap();
         let n = sh.space.free_count() - free;
-        (0..n).map(|_| sh.space.alloc().unwrap().unwrap()).collect()
+        (0..n)
+            .map(|_| sh.space.alloc(BlockUse::Data).unwrap().unwrap())
+            .collect()
     }
 
     pub(super) fn give_back(fs: &Fs, blocks: Vec<u64>) {

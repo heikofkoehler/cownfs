@@ -26,7 +26,7 @@ zero with the process, those of a volume when the node takes the volume over.
   `compacted_pack`, `pin`, `state`, `heartbeat`, `members`, `namespace`, `control`, `other`.
   `heartbeat` is a [session or a claim](storage-layout.md#sessions-and-claims).
   `page` is the [segment table](storage-layout.md#the-segment-table), and `pack` an
-  object with [several short segments](storage-layout.md#segments).
+  object with [several segments that are not full](storage-layout.md#segments).
   `compacted_pack` is one that the [compaction](garbage-collection.md#compaction) made.
 - `result`: `refused` is a conditional write that found another object. That is
   a normal answer. A read of a missing object is `ok`.

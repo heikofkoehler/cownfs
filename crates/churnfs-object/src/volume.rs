@@ -2041,7 +2041,7 @@ mod tests {
     use crate::segtable::{PageRef, PageSource, TableRoot};
     use crate::{BucketOp, FaultBucket, MemObjectStore};
     use churnfs_core::engine::ROOT_INO;
-    use churnfs_core::space::{AddedSegment, SpaceDelta, SpaceTotals};
+    use churnfs_core::space::{AddedSegment, BlockUse, SpaceDelta, SpaceTotals};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -2097,11 +2097,13 @@ mod tests {
             fs.set_on_failed(Arc::new(move |_: &str| seen.store(true, Ordering::SeqCst)));
 
             for n in first..first + 100 {
-                net.fail_nth(BucketOp::Get, "/seg/", n, Fault::Before);
+                net.fail_nth(BucketOp::SegmentRead, "", n, Fault::Before);
             }
-            let gets = net.calls(BucketOp::Get);
+            let gets = net.calls(BucketOp::SegmentRead);
             let change = std::thread::spawn(move || (fs.unlink(ROOT_INO, b"f7").is_err(), fs));
-            while net.calls(BucketOp::Get) < gets + first as u64 + 1 && !change.is_finished() {
+            while net.calls(BucketOp::SegmentRead) < gets + first as u64 + 1
+                && !change.is_finished()
+            {
                 std::thread::sleep(Duration::from_millis(1));
             }
             if change.is_finished() {
@@ -2403,7 +2405,7 @@ mod tests {
         for _ in 0..60 {
             let mut freed = Vec::new();
             for _ in 0..BLOCKS {
-                space.alloc().unwrap();
+                space.alloc(BlockUse::Data).unwrap();
                 random ^= random << 13;
                 random ^= random >> 7;
                 random ^= random << 17;

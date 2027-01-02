@@ -33,13 +33,16 @@ impl Bucket for Hook {
         self.called()?;
         self.store.get(key)
     }
+    fn get_range(&self, key: &str, start: u64, len: u64) -> std::io::Result<Option<Vec<u8>>> {
+        self.called()?;
+        self.store.get_range(key, start, len)
+    }
     fn get_if_changed(&self, key: &str, known: Option<&ETag>) -> std::io::Result<Fetched> {
         self.called()?;
         self.store.get_if_changed(key, known)
     }
     churnfs_object::pass_on!(
-        store: get_range list_after delete head list_meta put_create_etag put_etag
-        put_if_match
+        store: list_after delete head list_meta put_create_etag put_etag put_if_match
     );
 }
 
