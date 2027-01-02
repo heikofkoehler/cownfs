@@ -134,16 +134,39 @@ impl Rig {
 
     /// LOCK of one byte at `at` of the file "a" by a new lock owner.
     fn lock(&mut self, n: u32, open: &Sid, at: u64, owner: &str) -> Result<Sid, u32> {
-        let id = self.ida;
-        let reply = self.call(|o| {
+        self.lock_new(n, self.ida, "a", open, WRITE_LT, at, owner)
+    }
+
+    /// The same of a client, a file and a type.
+    #[allow(clippy::too_many_arguments)]
+    fn lock_new(
+        &mut self,
+        n: u32,
+        id: u64,
+        name: &str,
+        open: &Sid,
+        kind: u32,
+        at: u64,
+        owner: &str,
+    ) -> Result<Sid, u32> {
+        lock_reply(self.call(|o| {
+            o.putrootfh();
+            o.lookup(name.as_bytes());
+            o.lock_new(n, id, kind, at, 1, open, owner.as_bytes());
+        }))
+    }
+
+    /// LOCK of ten bytes of the file "a" with the state ID of the lock.
+    fn lock_more(&mut self, n: u32, lock: &Sid, kind: u32, at: u64) -> Result<Sid, u32> {
+        lock_reply(self.call(|o| {
             o.putrootfh();
             o.lookup(b"a");
-            o.lock_new(n, id, WRITE_LT, at, 1, open, owner.as_bytes());
-        });
-        match reply {
-            (NFS4_OK, Reply::Lock { stateid }) => Ok(stateid),
-            (status, _) => Err(status),
-        }
+            o.lock_owned(n, kind, at, 10, lock, false);
+        }))
+    }
+
+    fn unlock(&mut self, n: u32, lock: &Sid, at: u64, length: u64) -> Result<Sid, u32> {
+        lock_reply(self.call(|o| o.locku(WRITE_LT, n, lock, at, length)))
     }
 
     /// The reply of an operation in the root, for the user 1000.
@@ -156,6 +179,21 @@ impl Rig {
         self.c.set_cred(0, 0, &[]);
         reply
     }
+}
+
+fn lock_reply(reply: (u32, Reply)) -> Result<Sid, u32> {
+    match reply {
+        (NFS4_OK, Reply::Lock { stateid }) => Ok(stateid),
+        (status, _) => Err(status),
+    }
+}
+
+/// The state ID whose number is this much further.
+fn later(sid: &Sid, by: u32) -> Sid {
+    let n = u32::from_be_bytes(sid[..4].try_into().unwrap());
+    let mut sid = *sid;
+    sid[..4].copy_from_slice(&n.wrapping_add(by).to_be_bytes());
+    sid
 }
 
 /// As Linux does it: one owner for all files of a user, one number for all its
@@ -489,6 +527,154 @@ fn a_lock_has_a_number_of_the_open_owner() {
     assert_eq!(r.lock(2, &open, 1, "l"), Err(NFS4ERR_BAD_SEQID));
     assert_eq!(r.close(2, &open), NFS4ERR_BAD_SEQID);
     assert_eq!(r.close(3, &open), NFS4_OK);
+}
+
+/// LOCK with the state ID of the lock, and LOCKU, are steps of the lock owner. A
+/// repeated one gets the first answer, and one that failed runs again.
+#[test]
+fn a_lock_owner_has_numbers_of_its_own() {
+    let mut r = Rig::new();
+    let other = establish_client(&mut r.c, b"other");
+    let theirs = r.open(other, "o", 1, BOTH, "a").unwrap();
+    let held = r.lock_new(2, other, "a", &theirs, WRITE_LT, 25, "l");
+    held.unwrap();
+    let open = r.open(r.ida, "o", 1, BOTH, "a").unwrap();
+    let first = r.lock(2, &open, 0, "l").unwrap();
+    let second = r.lock_more(1, &first, WRITE_LT, 10).unwrap();
+    assert_eq!(second, later(&first, 1));
+    r.connect_again();
+    assert_eq!(r.lock_more(1, &first, WRITE_LT, 10), Ok(second));
+    // Another request, and numbers of no step.
+    let used = Err(NFS4ERR_BAD_SEQID);
+    assert_eq!(r.lock_more(1, &first, WRITE_LT, 11), used);
+    assert_eq!(r.lock_more(1, &first, READ_LT, 10), used);
+    assert_eq!(r.unlock(1, &first, 10, 10), used);
+    for n in [0, 3, 9] {
+        assert_eq!(r.lock_more(n, &second, WRITE_LT, 40), used, "{n}");
+        assert_eq!(r.unlock(n, &second, 0, 1), used, "{n}");
+    }
+    for _ in 0..3 {
+        let denied = r.lock_more(2, &second, WRITE_LT, 20);
+        assert_eq!(denied, Err(NFS4ERR_DENIED));
+        r.connect_again();
+    }
+    let third = r.unlock(3, &second, 0, 1).unwrap();
+    assert_eq!(third, later(&first, 2));
+    r.connect_again();
+    assert_eq!(r.unlock(3, &second, 0, 1), Ok(third));
+    for (sid, want) in [
+        (second, NFS4ERR_OLD_STATEID),
+        (later(&third, 1), NFS4ERR_BAD_STATEID),
+    ] {
+        assert_eq!(r.lock_more(4, &sid, WRITE_LT, 40), Err(want));
+        assert_eq!(r.unlock(4, &sid, 10, 10), Err(want));
+    }
+    // With no bytes left the lock is still there.
+    let empty = r.unlock(4, &third, 0, u64::MAX).unwrap();
+    let again = r.lock_more(5, &empty, WRITE_LT, 0).unwrap();
+    assert_eq!(again, later(&first, 4));
+    assert_eq!(r.close(3, &open), NFS4_OK);
+    let gone = r.lock_more(6, &again, WRITE_LT, 0);
+    assert_eq!(gone, Err(NFS4ERR_EXPIRED));
+}
+
+/// A LOCK names an open of its client and its file, which has the mode.
+#[test]
+fn a_lock_fits_its_open() {
+    let mut r = Rig::new();
+    let (id, other) = (r.ida, establish_client(&mut r.c, b"other"));
+    let open = r.open(id, "o", 1, READ, "a").unwrap();
+    let writes = r.open(id, "w", 1, WRITE, "a").unwrap();
+    let lock = |r: &mut Rig, n, id, name, open: &Sid, kind| {
+        r.lock_new(n, id, name, open, kind, 0, "l").map(drop)
+    };
+    for (id, name, kind, want) in [
+        (other, "a", READ_LT, NFS4ERR_BAD_STATEID),
+        (12345, "a", READ_LT, NFS4ERR_STALE_CLIENTID),
+        (id, "b", READ_LT, NFS4ERR_BAD_STATEID),
+        (id, "a", WRITE_LT, NFS4ERR_OPENMODE),
+        (id, "a", WRITEW_LT, NFS4ERR_OPENMODE),
+    ] {
+        assert_eq!(lock(&mut r, 2, id, name, &open, kind), Err(want), "{name}");
+    }
+    let to_read = lock(&mut r, 2, id, "a", &writes, READ_LT);
+    assert_eq!(to_read, Err(NFS4ERR_OPENMODE));
+    assert!(r.srv.shared.state.locks_of(&r.srv.uuid).is_empty());
+    let held = r.lock_new(2, id, "a", &open, READ_LT, 0, "l").unwrap();
+    let more = r.lock_more(1, &held, WRITE_LT, 20);
+    assert_eq!(more, Err(NFS4ERR_OPENMODE));
+    r.lock_more(1, &held, READ_LT, 20).unwrap();
+    // The same owner with the other open, which its lock goes with from now on.
+    let held = r.lock_new(2, id, "a", &writes, WRITE_LT, 0, "l").unwrap();
+    r.lock_more(1, &held, WRITE_LT, 20).unwrap();
+    assert_eq!(
+        r.lock_more(2, &later(&held, 1), READ_LT, 40),
+        Err(NFS4ERR_OPENMODE)
+    );
+}
+
+/// A program ends with two ranges locked and the client does not unlock them:
+/// the CLOSE does, for this open only.
+#[test]
+fn a_close_frees_what_is_locked() {
+    let mut r = Rig::new();
+    let other = establish_client(&mut r.c, b"other");
+    let theirs = r.open(other, "o", 1, BOTH, "a").unwrap();
+    let open = r.open(r.ida, "o", 1, BOTH, "a").unwrap();
+    let second = r.open(r.ida, "o2", 1, BOTH, "a").unwrap();
+    let lock = r.lock(2, &open, 0, "l").unwrap();
+    r.lock_more(1, &lock, WRITE_LT, 10).unwrap();
+    r.lock(2, &second, 30, "l2").unwrap();
+    let want = |r: &mut Rig, n, at| {
+        let owner = format!("l{at}");
+        r.lock_new(n, other, "a", &theirs, WRITE_LT, at, &owner)
+    };
+    for at in [0, 15, 30] {
+        assert_eq!(want(&mut r, 2, at), Err(NFS4ERR_DENIED));
+    }
+    assert_eq!(r.close(3, &open), NFS4_OK);
+    want(&mut r, 2, 0).unwrap();
+    want(&mut r, 3, 15).unwrap();
+    assert_eq!(want(&mut r, 4, 30), Err(NFS4ERR_DENIED));
+    assert_eq!(r.close(3, &second), NFS4_OK);
+    want(&mut r, 4, 30).unwrap();
+}
+
+/// Two ranges that a client has reclaimed are its own after the grace period.
+#[test]
+fn reclaimed_ranges_count_after_the_grace_period() {
+    let mut r = Rig::new();
+    let (id, uuid) = (r.ida, r.srv.uuid);
+    let other = establish_client(&mut r.c, b"other");
+    let state = std::sync::Arc::clone(&r.srv.shared.state);
+    state.enter_grace_period_for(std::time::Duration::from_secs(3600));
+    let (_, reply) = r.call(|o| {
+        o.putrootfh();
+        o.lookup(b"a");
+        o.open_reclaim(id, b"o", BOTH);
+    });
+    let Reply::Open { stateid: open } = reply else {
+        panic!("{reply:?}")
+    };
+    let first = lock_reply(r.call(|o| {
+        o.putrootfh();
+        o.lookup(b"a");
+        o.lock_new_reclaim(2, id, WRITE_LT, 0, 10, &open, b"l", true);
+    }));
+    let second = lock_reply(r.call(|o| {
+        o.putrootfh();
+        o.lookup(b"a");
+        o.lock_owned(1, WRITE_LT, 20, 10, &first.unwrap(), true);
+    }));
+    let second = second.unwrap();
+    assert_eq!(r.lock_more(2, &second, WRITE_LT, 40), Err(NFS4ERR_GRACE));
+    state.exit_grace_period();
+    let theirs = r.open(other, "o", 1, BOTH, "a").unwrap();
+    for (n, at, free) in [(2, 9, false), (3, 12, true), (4, 29, false), (5, 30, true)] {
+        let got = r.lock_new(n, other, "a", &theirs, WRITE_LT, at, "l");
+        assert_eq!(got.is_ok(), free, "{at}: {got:?}");
+    }
+    assert_eq!(state.locks_of(&uuid).len(), 4);
 }
 
 /// OPEN_DOWNGRADE goes back to modes that were opened, and to no others.

@@ -7,6 +7,7 @@ mod common;
 use std::sync::Arc;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, Fault, FaultBucket,
     MemObjectStore,
@@ -27,7 +28,7 @@ impl Volume {
 
     fn with(populate: fn(&mut Fs)) -> Self {
         let base = Arc::new(MemObjectStore::new());
-        let (mut fs, sink) = create_volume(base.clone(), "r", "v", "n1", 1 << 20).unwrap();
+        let (mut fs, sink) = create_volume(base.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
         populate(&mut fs);
         // The roots of the trees are in a pack, and the rest mostly is not.
         for name in [b"one", b"two"] {
@@ -54,7 +55,7 @@ impl Rig for Volume {
             copy.put(&k, self.base.get(&k).unwrap().unwrap()).unwrap();
         }
         self.net = Arc::new(FaultBucket::new(Arc::new(copy)));
-        let (mut fs, sink) = open_volume(self.net.clone(), "r", "v", "n1").unwrap();
+        let (mut fs, sink) = open_volume(self.net.clone(), "r", test_id("v"), "n1").unwrap();
         common::set_quotas(&mut fs);
         sink.wait_gc();
         // Every node and block read is a request.
@@ -73,7 +74,7 @@ impl Rig for Volume {
     }
 
     fn reopen(&self) -> Fs {
-        open_volume_read_only(self.net.clone(), "r", "v", None)
+        open_volume_read_only(self.net.clone(), "r", test_id("v"), None)
             .unwrap()
             .0
     }
@@ -118,7 +119,7 @@ fn the_deletion_of_a_snapshot_with_every_get_failing() {
         }
     };
     let mut v = Volume::with(populate);
-    let open = |v: &Volume| open_volume(v.net.clone(), "r", "v", "n2").unwrap();
+    let open = |v: &Volume| open_volume(v.net.clone(), "r", test_id("v"), "n2").unwrap();
     let mut stopped = 0;
     for n in 1.. {
         // The first commit has no batch.

@@ -15,11 +15,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use churnfs_core::engine::{Fs, FsError};
+use churnfs_core::engine::{ChangeLog, Fs, FsError};
 use churnfs_core::space::{ranges_of, BumpSpace};
 use churnfs_core::store::StoreError;
 use churnfs_core::volume::{
@@ -28,9 +28,14 @@ use churnfs_core::volume::{
 
 use crate::bucket::ETag;
 use crate::gc::{self, GcPolicy, Step};
-use crate::keys::VolumeKeys;
+use crate::keys::{VolumeId, VolumeKeys};
 use crate::liveness::Confirmed;
-use crate::manifest::{CommitError, Manifest, ManifestLog, OldEpoch, Roots, TreeRoot};
+use crate::local_log::{LocalLog, LogId};
+use crate::manifest::{
+    CommitError, Loss, Manifest, ManifestLog, MarkFate, Numbers, OldEpoch, Roots, TakeOver,
+    TreeRoot,
+};
+use crate::node_log::{MarkState, VolumeLog};
 use crate::segment::{segment_bytes, NewPage, PackPlan, SegmentDevice, TableView};
 use crate::segtable::{
     self, Change, Entry, Live, Location, Object, ObjectName, PackEntry, Page, TableError,
@@ -227,6 +232,8 @@ pub fn manifest_from_state(
     m.roots = roots_of(meta)?;
     m.generation = meta.generation;
     m.successor = None;
+    // That of `base` says what `base` has. [`ObjectVolume::plan`] sets a new one.
+    m.log = None;
     m.next_inode = meta.next_inode;
     m.next_snap = meta.next_snap;
     m.snaps = meta.snaps;
@@ -324,7 +331,7 @@ pub struct ObjectVolume {
     dev: Arc<SegmentDevice>,
     bucket: Arc<dyn Bucket>,
     keys: VolumeKeys,
-    vol: String,
+    vol: VolumeId,
     /// The last manifest this node committed, or (before generation 1
     /// exists) the genesis template. Locked only to read or set it, never
     /// during I/O.
@@ -343,6 +350,13 @@ pub struct ObjectVolume {
     checked: Mutex<Stamp>,
     gc: Arc<GcState>,
     own: Ownership,
+    /// Gives the changes to the log of the node. Set once, by
+    /// [`Self::attach_log`].
+    hook: OnceLock<Arc<VolumeLog>>,
+    /// No other lock is taken under it.
+    mark: Mutex<MarkState>,
+    /// The grace period after a loss has ended, and no manifest says so yet.
+    end_loss: AtomicBool,
 }
 
 /// A commit whose manifest create was tried and not confirmed: the
@@ -520,7 +534,7 @@ impl GcState {
     }
 
     /// Count a failed step of volume `vol`, and say so once in a while.
-    fn failed(&self, vol: &str, step: Step, e: &dyn std::fmt::Display) {
+    fn failed(&self, vol: VolumeId, step: Step, e: &dyn std::fmt::Display) {
         let i = step as usize;
         self.errors[i].fetch_add(1, Ordering::Relaxed);
         if once_a_minute(&mut self.noted.lock().unwrap()[i]) {
@@ -595,7 +609,7 @@ impl ObjectVolume {
         dev: Arc<SegmentDevice>,
         bucket: Arc<dyn Bucket>,
         root: &str,
-        vol: &str,
+        vol: VolumeId,
         last: Arc<Head>,
         created: bool,
         since: Stamp,
@@ -606,7 +620,7 @@ impl ObjectVolume {
             dev,
             bucket,
             keys: keys_for(root, vol)?,
-            vol: vol.to_string(),
+            vol,
             last: Mutex::new(last),
             created: Mutex::new(created),
             pending: Mutex::new(None),
@@ -614,12 +628,92 @@ impl ObjectVolume {
             checked: Mutex::new(since),
             gc: Arc::new(GcState::new(head, since)),
             own: Ownership::default(),
+            hook: OnceLock::new(),
+            mark: Mutex::default(),
+            end_loss: AtomicBool::new(false),
         }))
     }
 
-    /// The volume's id (its directory under the root).
-    pub fn vol_id(&self) -> &str {
-        &self.vol
+    /// Give the changes of `fs`, which is this volume, to the log of this node.
+    /// Once, before the volume is served, or later under its write lock. From
+    /// then on the next commit that has a change sets the mark.
+    pub fn attach_log(&self, fs: &mut Fs, log: Arc<LocalLog>) -> Result<(), FsError> {
+        if self.hook.get().is_some() {
+            return Err(FsError::Invalid("the volume has a log already".into()));
+        }
+        let (id, head) = (log.id(), self.head());
+        let (volume, epoch) = (head.manifest.uuid, head.manifest.epoch);
+        let hook = VolumeLog::new(log, volume, epoch);
+        self.set_log(fs, id, Arc::clone(&hook) as Arc<dyn ChangeLog>)?;
+        let _ = self.hook.set(hook);
+        Ok(())
+    }
+
+    fn set_log(&self, fs: &mut Fs, id: LogId, hook: Arc<dyn ChangeLog>) -> Result<(), FsError> {
+        fs.set_change_log(hook)?;
+        *self.mark.lock().unwrap() = MarkState::new(id);
+        Ok(())
+    }
+
+    /// For tests: the commits of `fs` set the mark of a log that does not exist.
+    #[doc(hidden)]
+    pub fn debug_set_mark(&self, fs: &mut Fs, log: LogId) -> Result<(), FsError> {
+        struct Nowhere;
+        impl ChangeLog for Nowhere {
+            fn record(&self, _: u64, _: &[u8], _: &[u8]) {}
+            fn barrier(&self, _: u64) {}
+        }
+        self.set_log(fs, log, Arc::new(Nowhere))
+    }
+
+    /// Has every manifest that may be the newest the mark of the log of this
+    /// node, with our epoch? Without that a change must not be confirmed from
+    /// the log. It does not say that the volume is still ours: ask
+    /// [`Self::serving`] as well.
+    pub fn mark_holds(&self) -> bool {
+        self.mark.lock().unwrap().holds()
+    }
+
+    /// The log confirms nothing more from now on, and the first commit that has
+    /// every change up to now clears the mark. Call it under the write lock of
+    /// `fs`.
+    pub fn unmark(&self, fs: &Fs) {
+        self.mark.lock().unwrap().unmark(fs.last_seq());
+    }
+
+    /// There are new changes: after [`Self::unmark`], commits set the mark again,
+    /// and once one is stored the log may confirm.
+    pub fn mark_again(&self) {
+        self.mark.lock().unwrap().mark_again();
+    }
+
+    /// The last change that the log did not get, or 0: [`VolumeLog::last_barrier`].
+    pub fn last_barrier(&self) -> u64 {
+        self.hook.get().map_or(0, |hook| hook.last_barrier())
+    }
+
+    /// What a takeover of this volume may have lost, by the newest manifest.
+    pub fn loss(&self) -> Option<Loss> {
+        self.head().manifest.loss.clone()
+    }
+
+    /// A complete grace period has ended since the loss. The next commit says
+    /// so; there is one also if nothing else has changed.
+    pub fn end_loss(&self) {
+        self.end_loss.store(true, Ordering::SeqCst);
+    }
+
+    /// Does the newest manifest say something of the log that one more commit
+    /// has to take back?
+    fn log_wants_commit(&self, newest: &Manifest) -> bool {
+        let open = newest.loss.as_ref().is_some_and(|l| l.open);
+        (open && self.end_loss.load(Ordering::SeqCst))
+            || (newest.log.is_some() && self.mark.lock().unwrap().clears())
+    }
+
+    /// The volume's id, which its directory under the root has as its name.
+    pub fn vol_id(&self) -> VolumeId {
+        self.vol
     }
 
     /// True once this node learned that another owner took the volume
@@ -881,7 +975,7 @@ impl ObjectVolume {
     /// One round of deletes. Returns whether there may be more to delete now.
     fn collect_once(&self) -> bool {
         let failed = |step, e: &dyn std::fmt::Display| {
-            self.gc.failed(&self.vol, step, e);
+            self.gc.failed(self.vol, step, e);
             false
         };
         if self.is_fenced() || self.handed_off() || !*self.created.lock().unwrap() {
@@ -1231,7 +1325,7 @@ impl ObjectVolume {
             return;
         }
         self.gc.runs.fetch_add(1, Ordering::Relaxed);
-        let failed = |step, e: &dyn std::fmt::Display| self.gc.failed(&self.vol, step, e);
+        let failed = |step, e: &dyn std::fmt::Display| self.gc.failed(self.vol, step, e);
         // What a commit before this did not delete, or could not.
         self.collect();
         if let Err(e) = self.sweep_orphans() {
@@ -1409,6 +1503,13 @@ impl ObjectVolume {
         self.gc
             .pages
             .fetch_add(pages.len() as u32, Ordering::Relaxed);
+        if self.end_loss.load(Ordering::SeqCst) {
+            if let Some(loss) = &mut next.loss {
+                loss.open = false;
+            }
+        }
+        // Last, since nothing can fail after it.
+        (self.mark.lock().unwrap()).plan(&mut next, c.seq, c.staged_secs);
         Ok(Pending {
             since: Stamp::now(),
             commit: c.clone(),
@@ -1460,6 +1561,9 @@ impl VolumeSink for Sink {
         }
         if me.own.handoff.lock().unwrap().is_some() {
             return !me.handed_off();
+        }
+        if me.log_wants_commit(&me.head().manifest) {
+            return true;
         }
         let policy = me.gc_policy();
         if me.gc.last_commit.lock().unwrap().at.elapsed() < policy.idle_commit_interval {
@@ -1584,10 +1688,19 @@ impl Sink {
             if next.successor.is_some() {
                 me.own.handed_off.store(true, Ordering::SeqCst);
             }
-            let gen = next.generation;
+            let (gen, epoch) = (next.generation, next.epoch);
+            let open = next.loss.as_ref().is_some_and(|l| l.open);
+            let marked = next.log.is_some();
             *me.last.lock().unwrap() = Head::new(next, Some(etag));
             *me.created.lock().unwrap() = true;
             *me.pending.lock().unwrap() = None;
+            me.mark.lock().unwrap().stored(marked);
+            if !open {
+                me.end_loss.store(false, Ordering::SeqCst);
+            }
+            if let Some(hook) = me.hook.get() {
+                hook.stored(epoch, c.seq.unwrap_or(0));
+            }
             *me.gc.last_commit.lock().unwrap() = p.since;
             me.gc.known.lock().unwrap().push((gen, Instant::now()));
             let (gc, used) = (&me.gc, &p.used);
@@ -1618,16 +1731,8 @@ impl Sink {
     }
 }
 
-fn keys_for(root: &str, vol_id: &str) -> Result<VolumeKeys, FsError> {
+fn keys_for(root: &str, vol_id: VolumeId) -> Result<VolumeKeys, FsError> {
     VolumeKeys::new(root, vol_id).map_err(io_err)
-}
-
-/// A new random volume uuid.
-pub(crate) fn random_uuid() -> io::Result<[u8; 16]> {
-    use std::io::Read;
-    let mut uuid = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut uuid)?;
-    Ok(uuid)
 }
 
 /// The epochs under which the volume has segments, packs or table
@@ -1644,13 +1749,15 @@ fn upload_epochs(bucket: &dyn Bucket, keys: &VolumeKeys) -> io::Result<BTreeSet<
 }
 
 /// Create volume `vol_id` under `root`, owned by `node_id`, with room
-/// for `logical_size_blocks` blocks in use. Fails with
+/// for `logical_size_blocks` blocks in use. The ID is a new one
+/// ([`VolumeId::random`]), or one that is written down already for a volume
+/// whose create did not end. It has no name yet ([`crate::names`]). Fails with
 /// [`FsError::AlreadyExists`] if the volume exists, or
 /// [`FsError::Fenced`] if another node created it concurrently.
 pub fn create_volume(
     bucket: Arc<dyn Bucket>,
     root: &str,
-    vol_id: &str,
+    vol_id: VolumeId,
     node_id: &str,
     logical_size_blocks: u64,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
@@ -1659,12 +1766,7 @@ pub fn create_volume(
     if log.head(0).map_err(io_err)?.is_some() {
         return Err(FsError::AlreadyExists);
     }
-    let mut genesis = Manifest::genesis(
-        vol_id,
-        node_id,
-        random_uuid().map_err(io_err)?,
-        logical_size_blocks,
-    );
+    let mut genesis = Manifest::genesis(vol_id, node_id, logical_size_blocks);
     // A create that crashed after uploading segments but before its
     // manifest left them under some epoch; start above it so this
     // create never collides with them.
@@ -1718,11 +1820,13 @@ pub fn create_volume(
 /// generation first, [`FsError::NotFound`] if the volume does not exist.
 ///
 /// For tools and tests: the manifest names no session, so nobody waits for
-/// this process to stop serving. A server uses [`open_volume_as`].
+/// this process to stop serving. A server uses [`open_volume_as`]. An error if
+/// the log of a node may hold newer changes: a tool does not decide that they
+/// are lost.
 pub fn open_volume(
     bucket: Arc<dyn Bucket>,
     root: &str,
-    vol_id: &str,
+    vol_id: VolumeId,
     node_id: &str,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
     open_volume_as(bucket, root, vol_id, node_id, 0, None)
@@ -1734,7 +1838,7 @@ pub fn open_volume(
 pub fn open_volume_at(
     bucket: Arc<dyn Bucket>,
     root: &str,
-    vol_id: &str,
+    vol_id: VolumeId,
     node_id: &str,
     gen: u64,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
@@ -1742,14 +1846,32 @@ pub fn open_volume_at(
 }
 
 /// [`open_volume`], or [`open_volume_at`] with a generation, for the process
-/// `session` of the node ([`crate::NodeLease::session`]).
+/// `session` of the node ([`crate::NodeLease::session`]). What becomes of the
+/// mark of a log is in [`MarkFate::of`].
 pub fn open_volume_as(
     bucket: Arc<dyn Bucket>,
     root: &str,
-    vol_id: &str,
+    vol_id: VolumeId,
     node_id: &str,
     session: u64,
     gen: Option<u64>,
+) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
+    let fate = |head: &Manifest| match session {
+        0 => MarkFate::none_of(head),
+        _ => MarkFate::of(head, node_id),
+    };
+    open_volume_with(bucket, root, vol_id, (node_id, session), gen, fate)
+}
+
+/// [`open_volume_as`] for the process `(owner, session)`. `fate` is asked for
+/// exactly the manifest that is followed, before anything is written.
+pub(crate) fn open_volume_with(
+    bucket: Arc<dyn Bucket>,
+    root: &str,
+    vol_id: VolumeId,
+    (owner, session): (&str, u64),
+    gen: Option<u64>,
+    fate: impl FnOnce(&Manifest) -> io::Result<MarkFate>,
 ) -> Result<(Fs, Arc<ObjectVolume>), FsError> {
     // Before the look at the head: once this is long ago, the generation
     // after it may have been used and trimmed.
@@ -1765,10 +1887,18 @@ pub fn open_volume_as(
     if !head.writable && gen.is_none_or(|g| g == head.generation) {
         return Err(wrong_format());
     }
+    let how = |head: &Manifest| {
+        Ok(TakeOver {
+            owner,
+            session,
+            numbers: Numbers::Skip,
+            mark: fate(head)?,
+        })
+    };
     // With the ETag the first check of the log need not read the manifest.
     let (m, etag) = match gen {
-        None => log.take_over_tagged(node_id, session),
-        Some(g) => log.take_over_at(node_id, session, g),
+        None => log.take_over_tagged(how),
+        Some(g) => log.take_over_at(g, how),
     }
     .map_err(commit_err)?;
     let dev = Arc::new(
@@ -1805,7 +1935,7 @@ pub(crate) fn wrong_format() -> FsError {
 pub fn open_volume_read_only(
     bucket: Arc<dyn Bucket>,
     root: &str,
-    vol_id: &str,
+    vol_id: VolumeId,
     generation: Option<u64>,
 ) -> Result<(Fs, Manifest), FsError> {
     let keys = VolumeKeys::new(root, vol_id).map_err(io_err)?;
@@ -1900,6 +2030,7 @@ impl ObjectVolume {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::test_id;
     use crate::segment::PackPart;
     use crate::segtable::testing::{at_epoch, merge, table, NoPages};
     use crate::segtable::{PageRef, PageSource, TableRoot};
@@ -1941,7 +2072,8 @@ mod tests {
         let mut halves = 0;
         for first in (1..).step_by(9) {
             let store = Arc::new(MemObjectStore::new());
-            let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 16).unwrap();
+            let (mut fs, sink) =
+                create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 16).unwrap();
             for i in 0..200 {
                 let name = format!("f{i}");
                 let f = fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
@@ -1951,7 +2083,7 @@ mod tests {
             sink.wait_gc();
             drop((fs, sink));
             let net = Arc::new(FaultBucket::new(store));
-            let (mut fs, sink) = open_volume(net.clone(), "r", "v", "n1").unwrap();
+            let (mut fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
             sink.wait_gc();
             sink.device().set_cache_segments(0);
             fs.set_node_cache_cap(1);
@@ -2010,7 +2142,7 @@ mod tests {
     /// Segments 0 (4 blocks live), 2 (512) and 3 (10), and a commit that adds
     /// segment 5 and frees blocks of 2, 3 and 5.
     fn base_and_commit() -> (Manifest, VolumeCommit) {
-        let mut m = Manifest::genesis("v", "n", [1; 16], 1 << 20);
+        let mut m = Manifest::genesis(test_id("v"), "n", 1 << 20);
         m.generation = 7;
         m.next_block = 4 * 512;
         let at = at_epoch(1);
@@ -2031,6 +2163,7 @@ mod tests {
                 freed: vec![3 * 512 - 2..3 * 512 + 10, 5 * 512 + 1..5 * 512 + 3],
             },
             seq: None,
+            staged_secs: 0,
         };
         (m, c)
     }
@@ -2121,7 +2254,7 @@ mod tests {
         let e = m.table.merge_to(&NoPages, at, 0, MERGE_BYTES).unwrap_err();
         assert!(matches!(e, TableError::FreeOfFree { block: 600 }), "{e}");
         // Generation 1 is made from a template with the same number.
-        let genesis = Manifest::genesis("v", "n", [1; 16], 1 << 20);
+        let genesis = Manifest::genesis(test_id("v"), "n", 1 << 20);
         let mut c = good.clone();
         c.delta.freed.clear();
         c.totals.in_use = 20;
@@ -2225,11 +2358,11 @@ mod tests {
         const SEGMENTS: u64 = 100_000;
         const BLOCKS: u64 = 10_000;
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let (mut fs, v) = create_volume(store.clone(), "r", "v", "n", 1 << 40).unwrap();
+        let (mut fs, v) = create_volume(store.clone(), "r", test_id("v"), "n", 1 << 40).unwrap();
         change(&mut fs, 0).unwrap();
         v.wait_gc();
         drop((fs, v));
-        let keys = VolumeKeys::new("r", "v").unwrap();
+        let keys = VolumeKeys::new("r", test_id("v")).unwrap();
         let log = ManifestLog::in_bucket(store.clone(), &keys);
         let last = log.head(0).unwrap().unwrap();
         let mut m = last.next();
@@ -2255,7 +2388,7 @@ mod tests {
         m.blocks_in_use = SEGMENTS * 512;
         log.commit(&last, &m).unwrap();
 
-        let (fs, v) = open_volume(store, "r", "v", "n").unwrap();
+        let (fs, v) = open_volume(store, "r", test_id("v"), "n").unwrap();
         drop(fs);
         let sink = Sink(Arc::clone(&v));
         let mut space = state_from_manifest(&m).unwrap().space;
@@ -2283,6 +2416,7 @@ mod tests {
                 totals: space.totals(),
                 delta: space.take_delta(meta.generation),
                 seq: None,
+                staged_secs: 0,
             };
             sink.commit(&c).unwrap();
             v.wait_gc();
@@ -2330,7 +2464,7 @@ mod tests {
         const SEGMENTS: u64 = 114;
         const PIECES: u64 = 28_660;
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let (fs, v) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
+        let (fs, v) = create_volume(store.clone(), "r", test_id("v"), "n", 1 << 20).unwrap();
         v.wait_gc();
         drop(fs);
         let at = at_epoch(1);
@@ -2361,6 +2495,7 @@ mod tests {
             totals,
             delta,
             seq: None,
+            staged_secs: 0,
         };
         let packs = [
             compacted(8, 0, &[(112, at)]),
@@ -2402,16 +2537,19 @@ mod tests {
     #[test]
     fn without_credit_a_volume_rests() {
         let store = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-        let (mut fs, v) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
+        let (mut fs, v) = create_volume(store.clone(), "r", test_id("v"), "n", 1 << 20).unwrap();
         v.wait_gc();
-        v.set_gc_policy(GcPolicy {
-            orphan_scan_interval: HOUR,
-            compact_live_percent: 50,
-            compact_after: 0,
-            ..GcPolicy::eager()
-        });
+        let compact = |percent| {
+            v.set_gc_policy(GcPolicy {
+                orphan_scan_interval: HOUR,
+                compact_live_percent: percent,
+                compact_after: 0,
+                ..GcPolicy::eager()
+            })
+        };
+        // Not yet: a commit earns credit, which could be spent at once.
+        compact(0);
         let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
-        v.gc.compact.set_credit(0);
         fs.write(ino, 0, &[1; 100 * 4096]).unwrap();
         fs.commit().unwrap();
         v.wait_gc();
@@ -2419,33 +2557,107 @@ mod tests {
             if i == 1 {
                 fs.write(ino, 0, &[2; 70 * 4096]).unwrap();
             }
-            v.gc.compact.set_credit(0);
             fs.mark_txg_dirty();
             fs.commit().unwrap();
-            v.gc.compact.set_credit(0);
             v.wait_gc();
         }
+        v.gc.compact.set_credit(0);
+        compact(50);
+        v.compact_if_due();
+        v.wait_gc();
         let sums = v.last_manifest().table.segment_sums();
         assert!(sums.sparsest.is_some_and(|s| s <= 500), "{sums:?}");
+        assert!(v.gc.compact.queue.lock().unwrap().is_empty());
         let gets = || store.calls(BucketOp::Get) + store.calls(BucketOp::GetRange);
         let before = gets();
         for _ in 0..50 {
             fs.commit().unwrap();
             v.compact_if_due();
+            assert!(v.gc.compact.at_rest(), "it looks again");
             v.housekeep();
             v.wait_gc();
         }
         assert_eq!(gets(), before);
         assert_eq!(v.compact().unwrap(), 0);
 
-        v.gc.compact.set_credit(1 << 20);
-        for i in 0..4 {
+        let packs = || v.last_manifest().table.pack_sums().entries;
+        for i in 0..50 {
             change(&mut fs, i).unwrap();
             v.wait_gc();
+            if packs() > 0 {
+                break;
+            }
         }
-        let table = v.last_manifest().table;
-        assert!(table.pack_sums().entries > 0, "nothing was compacted");
+        assert!(packs() > 0, "nothing was compacted");
         fs.check().unwrap();
+    }
+
+    /// A commit is sent again and again as it was planned, so a clock that is
+    /// set back must not make a manifest that is refused.
+    #[test]
+    fn a_clock_that_is_set_back_stops_no_commit() {
+        let store = Arc::new(MemObjectStore::new());
+        let (mut fs, v) = create_volume(store, "r", test_id("v"), "n", 1 << 20).unwrap();
+        v.debug_set_mark(&mut fs, [7; 16]).unwrap();
+        change(&mut fs, 0).unwrap();
+        v.wait_gc();
+        let sink = Sink(Arc::clone(&v));
+        for (seq, secs) in [(1, 5000), (2, 4000), (2, 1)] {
+            let state = state_from_manifest(&v.last_manifest()).unwrap();
+            let mut meta = state.meta;
+            meta.generation += 1;
+            sink.commit(&VolumeCommit {
+                meta,
+                totals: state.space.totals(),
+                delta: SpaceDelta::default(),
+                seq: Some(seq),
+                staged_secs: secs,
+            })
+            .unwrap();
+            assert_eq!(v.last_manifest().log.unwrap().time, secs);
+            v.wait_gc();
+        }
+    }
+
+    /// Neither the mark nor a loss that is over wakes a volume: no request,
+    /// however often it is asked and with everything due at once.
+    #[test]
+    fn a_mark_and_a_loss_cost_nothing_at_rest() {
+        use BucketOp::{Delete, DeleteMany, Get, GetRange, List, Put, PutCreate};
+        for with_mark in [true, false] {
+            let store = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
+            let (mut fs, mut v) =
+                create_volume(store.clone(), "r", test_id("v"), "n", 1 << 20).unwrap();
+            v.set_gc_policy(GcPolicy::eager());
+            v.debug_set_mark(&mut fs, [7; 16]).unwrap();
+            change(&mut fs, 0).unwrap();
+            if !with_mark {
+                v.wait_gc();
+                let fate = |m: &Manifest| MarkFate::of(m, "m");
+                (fs, v) = open_volume_with(store.clone(), "r", test_id("v"), ("m", 0), None, fate)
+                    .unwrap();
+                v.set_gc_policy(GcPolicy::eager());
+                assert!(v.loss().unwrap().open);
+                v.end_loss();
+            }
+            for _ in 0..20 {
+                fs.commit().unwrap();
+                v.housekeep();
+                v.wait_gc();
+            }
+            let m = v.last_manifest();
+            assert_eq!(m.log.is_some(), with_mark);
+            assert_eq!(m.loss.map(|l| l.open), (!with_mark).then_some(false));
+            let ops = [Get, GetRange, List, PutCreate, Put, Delete, DeleteMany];
+            let requests = || ops.map(|op| store.calls(op));
+            let before = requests();
+            for _ in 0..100 {
+                fs.commit().unwrap();
+                v.housekeep();
+                v.wait_gc();
+            }
+            assert_eq!(requests(), before);
+        }
     }
 
     /// Such a commit is refused each time, and nothing is lost by it: not
@@ -2453,7 +2665,7 @@ mod tests {
     #[test]
     fn a_refused_commit_forgets_no_pack() {
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let (mut fs, v) = create_volume(store, "r", "v", "n", 1 << 20).unwrap();
+        let (mut fs, v) = create_volume(store, "r", test_id("v"), "n", 1 << 20).unwrap();
         change(&mut fs, 0).unwrap();
         // Not where the segment is, so the pack is of no use.
         let pack = compacted(2, 0, &[(0, at_epoch(9))]);
@@ -2493,7 +2705,7 @@ mod tests {
     fn garbage_waits_for_generations_both_clocks_and_readers() {
         let mem = Arc::new(MemObjectStore::new());
         let store: Arc<dyn Bucket> = mem.clone();
-        let (_fs, v) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
+        let (_fs, v) = create_volume(store.clone(), "r", test_id("v"), "n", 1 << 20).unwrap();
         // The pass after the first commit would make the calls below return
         // at once.
         v.wait_gc();
@@ -2610,7 +2822,7 @@ mod tests {
         dead: std::ops::Range<u64>,
         retired: std::ops::Range<u64>,
     ) -> (Fs, Arc<ObjectVolume>, TableRoot) {
-        let (fs, v) = create_volume(bucket, "r", "v", "n", 1 << 20).unwrap();
+        let (fs, v) = create_volume(bucket, "r", test_id("v"), "n", 1 << 20).unwrap();
         v.wait_gc();
         v.set_gc_policy(GcPolicy::eager());
         let segments: Vec<_> = std::iter::once((0, at_epoch(1), 9, 9))
@@ -2725,7 +2937,7 @@ mod tests {
     fn garbage_does_not_pile_up() {
         let mem = Arc::new(MemObjectStore::new());
         let net = Arc::new(FaultBucket::new(mem.clone()));
-        let (mut fs, v) = create_volume(net.clone(), "r", "v", "n", 1 << 20).unwrap();
+        let (mut fs, v) = create_volume(net.clone(), "r", test_id("v"), "n", 1 << 20).unwrap();
         v.set_gc_policy(GcPolicy {
             orphan_scan_interval: HOUR,
             ..GcPolicy::eager()
@@ -2756,7 +2968,7 @@ mod tests {
     #[test]
     fn a_late_worker_drops_nothing_twice() {
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let (mut fs, v) = create_volume(store.clone(), "r", "v", "n", 1 << 20).unwrap();
+        let (mut fs, v) = create_volume(store.clone(), "r", test_id("v"), "n", 1 << 20).unwrap();
         v.set_gc_policy(GcPolicy {
             orphan_scan_interval: HOUR,
             ..GcPolicy::eager()
@@ -2808,7 +3020,7 @@ mod tests {
     #[test]
     fn a_live_segment_is_not_dropped() {
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let (mut fs, v) = create_volume(store, "r", "v", "n", 1 << 20).unwrap();
+        let (mut fs, v) = create_volume(store, "r", test_id("v"), "n", 1 << 20).unwrap();
         change(&mut fs, 0).unwrap();
         let m = v.last_manifest();
         let end = m.next_block / 512;
@@ -2830,21 +3042,21 @@ mod tests {
     #[test]
     fn a_volume_with_an_unknown_tree_is_read_only() {
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let (mut fs, v) = create_volume(store.clone(), "r", "v", "n", 4096).unwrap();
+        let (mut fs, v) = create_volume(store.clone(), "r", test_id("v"), "n", 4096).unwrap();
         change(&mut fs, 0).unwrap();
         let last = v.last_manifest();
         let mut next = last.next();
         next.roots.more = vec![(900, last.roots.snaps)];
         v.log.commit(&last, &next).unwrap();
 
-        let (ro, m) = open_volume_read_only(store.clone(), "r", "v", None).unwrap();
+        let (ro, m) = open_volume_read_only(store.clone(), "r", test_id("v"), None).unwrap();
         assert_eq!(m.roots.more, next.roots.more);
         assert!(ro.lookup(ROOT_INO, b"f0").unwrap().is_some());
         ro.check().unwrap();
         let gen = next.generation;
         for r in [
-            open_volume(store.clone(), "r", "v", "m"),
-            open_volume_at(store.clone(), "r", "v", "m", gen),
+            open_volume(store.clone(), "r", test_id("v"), "m"),
+            open_volume_at(store.clone(), "r", test_id("v"), "m", gen),
         ] {
             assert!(matches!(r, Err(FsError::IncompatibleFeature(_))));
         }
@@ -2859,7 +3071,7 @@ mod tests {
     #[test]
     fn a_sleeping_machine_does_not_serve() {
         let store = Arc::new(MemObjectStore::new());
-        let (_fs, p) = create_volume(store, "r", "v", "p", 4096).unwrap();
+        let (_fs, p) = create_volume(store, "r", test_id("v"), "p", 4096).unwrap();
         let lease = Confirmed::new(HOUR);
         p.set_lease(Arc::clone(&lease));
         assert!(!p.serving());
@@ -2875,11 +3087,11 @@ mod tests {
     fn a_commit_after_a_sleep_is_checked() {
         for asleep in [true, false] {
             let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-            let (mut fs, p) = create_volume(store.clone(), "r", "v", "p", 4096).unwrap();
+            let (mut fs, p) = create_volume(store.clone(), "r", test_id("v"), "p", 4096).unwrap();
             change(&mut fs, 0).unwrap();
             assert!(p.check_head().unwrap());
             if asleep {
-                let (mut fs2, q) = open_volume(store, "r", "v", "q").unwrap();
+                let (mut fs2, q) = open_volume(store, "r", test_id("v"), "q").unwrap();
                 q.set_gc_policy(GcPolicy::eager());
                 for i in 1..8 {
                     change(&mut fs2, i).unwrap();
@@ -2905,7 +3117,7 @@ mod tests {
     #[test]
     fn a_compaction_reads_the_generation_it_pinned() {
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let (mut fs, v) = create_volume(store, "r", "v", "n", 1 << 20).unwrap();
+        let (mut fs, v) = create_volume(store, "r", test_id("v"), "n", 1 << 20).unwrap();
         v.set_gc_policy(GcPolicy {
             orphan_scan_interval: HOUR,
             compact_live_percent: 50,

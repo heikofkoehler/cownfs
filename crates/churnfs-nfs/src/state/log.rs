@@ -31,8 +31,9 @@ pub enum StateLogRecord {
         /// If that step was the OPEN of this file.
         answer: Option<OpenAnswer>,
     },
-    /// Also of an open that was taken back: `seqid`, the number of the last step
-    /// of the owner, is then not ahead of the one before.
+    /// The locks that name this open end too. Also of an open that was taken
+    /// back: `seqid`, the number of the last step of the owner, is then not ahead
+    /// of the one before.
     Close {
         stateid: StateId,
         seqid: u32,
@@ -45,10 +46,11 @@ pub enum StateLogRecord {
         seqid: u32,
     },
     /// The owner has this range too now, with this type: its earlier ranges in
-    /// the file stay but for what the new one covers.
+    /// the file stay but for what the new one covers. Length 0, only in an
+    /// export: it has this lock and no range.
     Lock(LockRecord),
-    /// This range is unlocked, whatever the owner had locked of it. With the
-    /// state ID after the step.
+    /// This range is unlocked, whatever the owner had locked of it. The lock
+    /// stays, also without a range. With the state ID after the step.
     Unlock {
         stateid: StateId,
         offset: u64,
@@ -62,9 +64,9 @@ pub enum StateLogRecord {
 pub(super) const MAX_LOG_RECORDS: usize = 1_000_000;
 
 /// Version of the encoded records. 1 did not name the volume of a file, 2
-/// neither the modes of each OPEN nor its answer, and in 3 a lock owner had one
-/// range.
-pub const STATE_VERSION: u8 = 4;
+/// neither the modes of each OPEN nor its answer, in 3 a lock owner had one
+/// range, and in 4 a lock went with its last range and stayed after CLOSE.
+pub const STATE_VERSION: u8 = 5;
 
 impl StateLogRecord {
     /// Discriminant for the wire format.

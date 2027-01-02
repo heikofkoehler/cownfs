@@ -9,7 +9,7 @@
 //!   enforced, before the file is changed.
 //! - LOCK/LOCKU manage byte-range locks with conflict detection (see `locks`).
 //! - Sequence IDs provide replay protection: one number for all steps of an
-//!   open owner (see `steps`), one for those of a lock owner.
+//!   owner (see `steps`).
 //! - Expired leases reap all client state.
 //!
 //! # Order of locks
@@ -33,8 +33,8 @@
 use crate::nfs4::{
     base_lock_type, LockDenied, NfsError, StateId, NFS4ERR_BAD_SEQID, NFS4ERR_BAD_STATEID,
     NFS4ERR_CLID_INUSE, NFS4ERR_DELAY, NFS4ERR_EXPIRED, NFS4ERR_GRACE, NFS4ERR_INVAL,
-    NFS4ERR_NO_GRACE, NFS4ERR_OLD_STATEID, NFS4ERR_SHARE_DENIED, NFS4ERR_STALE_CLIENTID,
-    NFS4ERR_STALE_STATEID, NFS4_OK, READ_LT, WRITE_LT,
+    NFS4ERR_NO_GRACE, NFS4ERR_OLD_STATEID, NFS4ERR_OPENMODE, NFS4ERR_RESOURCE,
+    NFS4ERR_SHARE_DENIED, NFS4ERR_STALE_CLIENTID, NFS4ERR_STALE_STATEID, READ_LT, WRITE_LT,
 };
 use crate::slot::FileKey;
 use std::collections::{HashMap, HashSet};
@@ -58,7 +58,7 @@ use opens::Opens;
 use steps::Last;
 
 pub use clients::ClientRecord;
-pub use locks::{LockArgs, LockRecord};
+pub use locks::{LockArgs, LockRecord, Locker};
 pub use log::{StateLogRecord, STATE_VERSION};
 pub use opens::{Claim, Modes, OpenArgs, OpenRecord, Opened, Reserved};
 pub use steps::{request_id, Answer, Asked, Begun, OpenAnswer, Step, StepOwner};
@@ -467,8 +467,8 @@ impl StateManager {
                     name: c.name.clone(),
                 });
                 self.export_opens(&c.held, &mut rest);
-                for (file, other) in c.held.all_locks() {
-                    let ranges = self.lock_records(&c.held, *file, *other);
+                for (_, other) in &c.held.locks {
+                    let ranges = self.lock_records(&c.held, *other);
                     rest.extend(ranges.into_iter().map(StateLogRecord::Lock));
                 }
             }

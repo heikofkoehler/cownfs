@@ -128,7 +128,7 @@ impl Fs {
     /// with the inflight lock held. After an error the change is still in
     /// the allocator, for the next try. After Ok it is only in the result,
     /// which must be put in flight.
-    fn stage_volume(&self, generation: u64) -> Result<VolumeCommit, FsError> {
+    fn stage_volume(&self, generation: u64, staged_secs: u64) -> Result<VolumeCommit, FsError> {
         // First, since it fails if a block was freed twice. Blocks are freed
         // with `&mut Fs`, or before by `file_left`, so the queues do not
         // change until the end.
@@ -225,7 +225,8 @@ impl Fs {
             },
             totals,
             delta,
-            seq: self.log_seq(),
+            seq: self.last_seq(),
+            staged_secs,
         })
     }
 
@@ -856,6 +857,7 @@ impl Fs {
     }
 
     fn stage_inner(&self, only_if_flushed: bool) -> Result<Option<PreparedCommit>, FsError> {
+        let staged_secs = now_secs();
         // The blocks written so far belong to this commit: no more in-place
         // overwrites, not even if a later step fails.
         self.txg_allocated.lock().unwrap().clear();
@@ -883,7 +885,7 @@ impl Fs {
         }
         let mut quota_usage = std::collections::HashMap::new();
         let volume_commit = if self.volume.is_some() {
-            Some(self.stage_volume(new_sb.generation)?)
+            Some(self.stage_volume(new_sb.generation, staged_secs)?)
         } else {
             // S3: persist per-arena live counts so open() skips the O(tree)
             // reachability walk.

@@ -4,7 +4,7 @@
 //! The split copies: it reads the source at its newest committed
 //! generation (a consistent point in time, while the owner keeps
 //! serving) and writes the tree into a fresh volume, which then gets a
-//! junction of its own. Volumes never share segments, so GC stays per
+//! name of its own. Volumes never share segments, so GC stays per
 //! volume (`docs/shared-object-design.md`, "Limits and risks"). The
 //! source directory is left as it was: moving clients over and removing
 //! it is the operator's step.
@@ -15,6 +15,7 @@ use std::sync::Arc;
 use churnfs_core::engine::{Fs, FsError, SetAttrs, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO};
 
 use crate::bucket::Bucket;
+use crate::keys::VolumeId;
 use crate::volume::{create_volume, open_volume_read_only, ObjectVolume};
 
 /// Bytes read and written per call.
@@ -145,13 +146,14 @@ fn copy_attrs(src: &Fs, s: u64, dst: &mut Fs, d: u64) -> Result<(), FsError> {
 
 /// Create volume `new_vol` (of `blocks` logical blocks) holding a copy
 /// of directory `path` of volume `src_vol`, both under `root`. The new
-/// volume's root is the copied directory.
+/// volume's root is the copied directory. It gets a name only after that, so
+/// nobody serves a copy that is not complete.
 pub fn split_volume(
     bucket: Arc<dyn Bucket>,
     root: &str,
-    src_vol: &str,
+    src_vol: VolumeId,
     path: &str,
-    new_vol: &str,
+    new_vol: VolumeId,
     node: &str,
     blocks: u64,
 ) -> Result<(Fs, Arc<ObjectVolume>, CopyStats), FsError> {

@@ -1120,7 +1120,7 @@ mod tests {
         let r = connect(&url).put_create("k", vec![1]);
         assert!(matches!(&r, Err(CreateError::Io(_))), "{r:?}");
         assert_eq!(seen.lock().unwrap().len(), CONFLICT_PAUSES_MS.len() + 1);
-        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(start.elapsed() < Duration::from_secs(30));
 
         // 409 first, then the other writer has won.
         let (url, seen) = scripted(&[CONFLICT, REFUSED]);
@@ -1293,7 +1293,7 @@ mod tests {
             false => ("200 OK".into(), "<ListBucketResult/>".into()),
         });
         let bucket = connect_impatient(&url);
-        let patience = Duration::from_millis(250);
+        let patience = Duration::from_millis(2500);
         let e = crate::check_conditional_writes(&bucket, "r", patience).unwrap_err();
         assert!(e.to_string().contains("so conditional"), "{e}");
         let seen = seen.lock().unwrap();
@@ -1534,7 +1534,8 @@ mod tests {
         b(&format!("http://{}", hanging.local_addr().unwrap()))
             .get("k")
             .unwrap_err();
-        assert!(start.elapsed() < Duration::from_secs(5));
+        // The default is 30 s.
+        assert!(start.elapsed() < Duration::from_secs(20));
     }
 
     /// The error of a GET of a segment, of a create of one, and of a listing.

@@ -229,7 +229,7 @@ impl ObjectVolume {
             }
             Err(e) => {
                 state.failed.store(true, SeqCst);
-                self.gc.failed(&self.vol, Step::Compact, &e);
+                self.gc.failed(self.vol, Step::Compact, &e);
             }
         }
     }
@@ -308,7 +308,7 @@ impl ObjectVolume {
         } = pass;
         if let Some(first) = bad.first() {
             let what = format!("{} objects are left alone: {first}", bad.len());
-            self.gc.failed(&self.vol, Step::Compact, &what);
+            self.gc.failed(self.vol, Step::Compact, &what);
         }
         if all_seen {
             state.seen.store(merged_at, SeqCst);
@@ -437,7 +437,7 @@ impl ObjectVolume {
             Ok(parts) => parts,
             Err(e) => {
                 let what = format!("{key} is left alone: {e}");
-                self.gc.failed(&self.vol, Step::Orphans, &what);
+                self.gc.failed(self.vol, Step::Orphans, &what);
                 return Ok(true);
             }
         };

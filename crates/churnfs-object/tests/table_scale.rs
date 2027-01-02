@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::ROOT_INO;
 use churnfs_core::BLOCK_SIZE;
 use churnfs_object::gc::audit_segments;
+use churnfs_object::keys::test_id;
 use churnfs_object::pins::{remove_pin, write_pin};
 use churnfs_object::segment::encode_segment;
 use churnfs_object::segtable::{
@@ -143,9 +144,9 @@ struct Cost {
 /// freed since the commit before the last one.
 fn made_up(segments: u64, holds: impl Fn(u64) -> (u16, Live), freed: u64) -> Arc<MemObjectStore> {
     let mem = Arc::new(MemObjectStore::new());
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     {
-        let (mut fs, sink) = create_volume(mem.clone(), "r", "v", "n1", 1 << 40).unwrap();
+        let (mut fs, sink) = create_volume(mem.clone(), "r", test_id("v"), "n1", 1 << 40).unwrap();
         sink.wait_gc();
         let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
         fs.write(ino, 0, &[1; 60 * BLOCK_SIZE]).unwrap();
@@ -213,7 +214,7 @@ fn measure(segments: u64, seed: u64) -> Cost {
         calls: Mutex::default(),
     });
     let start = Instant::now();
-    let open = || open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let open = || open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
     let ((mut fs, sink), open_peak) = peak(open);
     let (open, _) = store.take();
     println!(
@@ -301,7 +302,7 @@ fn a_commit_frees_in_few_segments() {
             inner: mem.clone(),
             calls: Mutex::default(),
         });
-        let (mut fs, mut sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+        let (mut fs, mut sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
         sink.set_gc_policy(eager());
         let pages_sent = || {
             let (calls, bytes) = store.take();
@@ -322,7 +323,7 @@ fn a_commit_frees_in_few_segments() {
             if reopen && commits == 4 {
                 assert!(fs.deferred_queue_depth().1 > 10_000);
                 drop((fs, sink));
-                (fs, sink) = open_volume(store.clone(), "r", "v", "n3").unwrap();
+                (fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n3").unwrap();
                 sink.set_gc_policy(eager());
             }
         }
@@ -348,8 +349,8 @@ fn a_commit_frees_in_few_segments() {
 fn a_pinned_manifest_stays_flat() {
     let _one = alone();
     let mem: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let keys = VolumeKeys::new("r", "v").unwrap();
-    let (mut fs, sink) = create_volume(mem.clone(), "r", "v", "n1", 1 << 30).unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
+    let (mut fs, sink) = create_volume(mem.clone(), "r", test_id("v"), "n1", 1 << 30).unwrap();
     sink.set_gc_policy(eager());
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs.write(ino, 0, &[1; 20 * BLOCK_SIZE]).unwrap();
@@ -397,7 +398,7 @@ fn one_pass(segments: u64, every: u64) {
         false => (512, Live::first(512)),
     };
     let mem = made_up(segments, holds, 0);
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     let object = |segno| encode_segment(segno, 1, &[3; 20 * BLOCK_SIZE]);
     for segno in (1..segments).filter(|s| sparse(*s)).take(200) {
         let key = keys.segment(1, segno);
@@ -407,7 +408,7 @@ fn one_pass(segments: u64, every: u64) {
         inner: mem,
         calls: Mutex::default(),
     });
-    let (_fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let (_fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
     sink.set_gc_policy(GcPolicy {
         orphan_scan_interval: HOUR,
         ..GcPolicy::default()

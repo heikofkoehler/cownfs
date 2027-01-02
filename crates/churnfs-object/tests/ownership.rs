@@ -15,13 +15,14 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{
-    acquire_volume, acquire_volume_unless, break_session, read_session, Break, Free, NodeLease,
-    SessionState, Want,
+    acquire_volume, acquire_volume_unless, break_session, read_session, Break, FoundSession, Free,
+    NodeLease, SessionState,
 };
 use churnfs_object::{
-    create_volume, open_volume, open_volume_as, Bucket, BucketOp, Fault, FaultBucket, GcPolicy,
-    ManifestLog, MemObjectStore, ObjectVolume, VolumeKeys,
+    create_volume, force_volume, open_volume, open_volume_as, Bucket, BucketOp, Fault, FaultBucket,
+    GcPolicy, ManifestLog, MemObjectStore, ObjectVolume, VolumeKeys,
 };
 use common::on_each_store;
 use ownership_common::{
@@ -34,16 +35,16 @@ const LONG: Duration = Duration::from_secs(20);
 type Owner = (Fs, Arc<ObjectVolume>, Free);
 
 fn new_volume(store: &Arc<dyn Bucket>, root: &str) {
-    let (mut fs, _) = create_volume(store.clone(), root, "v", "mkfs", SIZE).unwrap();
+    let (mut fs, _) = create_volume(store.clone(), root, test_id("v"), "mkfs", SIZE).unwrap();
     fs.commit().unwrap();
 }
 
 fn log(store: &Arc<dyn Bucket>, root: &str) -> ManifestLog {
-    ManifestLog::in_bucket(store.clone(), &VolumeKeys::new(root, "v").unwrap())
+    ManifestLog::in_bucket(store.clone(), &VolumeKeys::new(root, test_id("v")).unwrap())
 }
 
 fn acquire(store: &Arc<dyn Bucket>, root: &str, lease: &NodeLease) -> Owner {
-    acquire_volume(store, root, "v", lease, |_| {}).unwrap()
+    acquire_volume(store, root, test_id("v"), lease, |_| {}).unwrap()
 }
 
 /// `node` takes the volume over from `old` in a thread and keeps it until the
@@ -410,7 +411,7 @@ fn paused_process() {
         // It cannot commit, nor take anything over.
         fs0.create(ROOT_INO, b"late", 0o644, 0, 0).unwrap();
         assert!(matches!(fs0.commit(), Err(FsError::Fenced)));
-        assert!(acquire_volume(&store, root, "v", &old, |_| {}).is_err());
+        assert!(acquire_volume(&store, root, test_id("v"), &old, |_| {}).is_err());
     });
 }
 
@@ -458,10 +459,11 @@ fn breaking_a_session() {
         let net = Arc::new(FaultBucket::new(store.clone()));
         let found = |l: &NodeLease| {
             let found = read_session(store.as_ref(), root, l.node(), l.session()).unwrap();
-            found.unwrap().1
+            found.unwrap()
         };
-        let end = |l: &NodeLease, seen| {
-            break_session(net.as_ref(), root, l.node(), l.session(), seen, ("q", 5))
+        let end = |l: &NodeLease, seen: &FoundSession| {
+            let watched = (seen.0.as_ref(), &seen.1);
+            break_session(net.as_ref(), root, l.node(), l.session(), watched, ("q", 5))
         };
         let lease = NodeLease::start(store.clone(), root, "p", by_hand()).unwrap();
         let old = found(&lease);
@@ -542,7 +544,9 @@ fn two_takeovers_of_one_name() {
                 now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
             };
             let (gen, t) = (gen + i, second());
-            let open = |s| open_volume_as(store.clone(), root, "v", "p", s, Some(gen)).map(|_| ());
+            let open = |s| {
+                open_volume_as(store.clone(), root, test_id("v"), "p", s, Some(gen)).map(|_| ())
+            };
             let (a, b) = (open(1), open(2));
             a.unwrap();
             assert!(matches!(b, Err(FsError::Fenced)), "both own the volume");
@@ -570,17 +574,17 @@ fn own_generation_trimmed_and_created_again() {
                 orphan_scan_interval: HOUR,
                 ..GcPolicy::eager()
             };
-            let (mut fs, p) = create_volume(store.clone(), root, "v", "p", SIZE).unwrap();
+            let (mut fs, p) = create_volume(store.clone(), root, test_id("v"), "p", SIZE).unwrap();
             p.set_gc_policy(gc.clone());
             change(&mut fs, 0);
             assert!(p.check_head().unwrap());
             let ours = p.last_manifest();
-            let key = VolumeKeys::new(root, "v")
+            let key = VolumeKeys::new(root, test_id("v"))
                 .unwrap()
                 .manifest(ours.generation);
             let bytes = store.get(&key).unwrap().unwrap();
 
-            let (mut fs, q) = open_volume(store.clone(), root, "v", "q").unwrap();
+            let (mut fs, q) = open_volume(store.clone(), root, test_id("v"), "q").unwrap();
             q.set_gc_policy(gc);
             for i in 1..8 {
                 change(&mut fs, i);
@@ -610,7 +614,7 @@ fn own_commit_with_a_lost_reply_and_a_successor() {
     on_each_store("followed", |connect, root| {
         let store = connect();
         let net = Arc::new(FaultBucket::new(store.clone()));
-        let (mut fs, p) = create_volume(net.clone(), root, "v", "p", SIZE).unwrap();
+        let (mut fs, p) = create_volume(net.clone(), root, test_id("v"), "p", SIZE).unwrap();
         change(&mut fs, 0);
         p.wait_gc();
         fs.create(ROOT_INO, b"b", 0o644, 0, 0).unwrap();
@@ -619,7 +623,7 @@ fn own_commit_with_a_lost_reply_and_a_successor() {
         assert!(fs.commit().is_err());
         // So far only our own commit is there.
         assert!(p.check_head().unwrap());
-        let (_fs2, _q) = open_volume(store.clone(), root, "v", "q").unwrap();
+        let (_fs2, _q) = open_volume(store.clone(), root, test_id("v"), "q").unwrap();
         assert!(!p.check_head().unwrap(), "believes to be the owner");
         // The commit is in the volume, so it still counts.
         fs.commit().unwrap();
@@ -638,7 +642,7 @@ fn own_commit_lost_and_another_in_its_place() {
             let root = &format!("{root}/{same_epoch}");
             let store = connect();
             let net = Arc::new(FaultBucket::new(store.clone()));
-            let (mut fs, p) = create_volume(net.clone(), root, "v", "p", SIZE).unwrap();
+            let (mut fs, p) = create_volume(net.clone(), root, test_id("v"), "p", SIZE).unwrap();
             change(&mut fs, 0);
             p.wait_gc();
             fs.create(ROOT_INO, b"b", 0o644, 0, 0).unwrap();
@@ -861,27 +865,32 @@ fn a_volume_is_checked_before_it_is_taken() {
         let store = connect();
         new_volume(&store, root);
         let p = NodeLease::start(store.clone(), root, "p", policy()).unwrap();
-        let (mut fs, sink, _) = acquire(&store, root, &p);
+        let (mut fs, _, _) = acquire(&store, root, &p);
         change(&mut fs, 0);
         drop(fs);
         p.stop().unwrap();
-        let uuid = sink.last_manifest().uuid;
         let q = NodeLease::start(store.clone(), root, "q", policy()).unwrap();
         let generations = || log(&store, root).generations(0).unwrap();
         let before = generations();
-        let attempt = |uuid| {
-            let want = Want { uuid: Some(uuid) };
-            acquire_volume_unless(&store, root, "v", &want, &q, |_| {}, || false)
-        };
+        let attempt = |vol| acquire_volume_unless(&store, root, test_id(vol), &q, |_| {}, || false);
+        // A whole copy of it under the key of another one.
+        let keys = |vol| VolumeKeys::new(root, test_id(vol)).unwrap();
+        let newest = *before.last().unwrap();
+        let raw = store.get(&keys("v").manifest(newest)).unwrap().unwrap();
+        let copy = keys("w").manifest(newest);
+        store.put_create(&copy, raw).unwrap();
         for _ in 0..20 {
-            let e = attempt([9; 16]).err().expect("another uuid").to_string();
-            assert!(e.contains("uuid does not match the namespace"), "{e}");
+            let e = attempt("w").err().expect("another volume").to_string();
+            assert!(e.contains(" is of volume "), "{e}");
+            let forced = force_volume(&store, root, test_id("w"), &q, false);
+            assert!(forced.is_err());
         }
         assert_eq!(generations(), before);
+        assert_eq!(store.list_after(keys("w").base(), None).unwrap(), [copy]);
 
         // The root of the tree of inodes is gone.
         let head = log(&store, root).head(0).unwrap().unwrap();
-        let seg = VolumeKeys::new(root, "v").unwrap();
+        let seg = VolumeKeys::new(root, test_id("v")).unwrap();
         let prefix = seg.manifest_dir();
         let volume = prefix.rsplit_once('/').unwrap().0.to_string();
         let mut gone = Vec::new();
@@ -893,14 +902,14 @@ fn a_volume_is_checked_before_it_is_taken() {
         }
         assert!(!gone.is_empty() && head.generation == *before.last().unwrap());
         for _ in 0..20 {
-            let e = attempt(uuid).err().expect("opened without its data");
+            let e = attempt("v").err().expect("opened without its data");
             println!("{e}");
         }
         assert_eq!(generations(), before);
         for (key, data) in gone {
             store.put_create(&key, data).unwrap();
         }
-        assert!(attempt(uuid).unwrap().is_some());
+        assert!(attempt("v").unwrap().is_some());
         assert!(generations().len() > before.len());
     });
 }
@@ -926,8 +935,7 @@ fn standby_survives_store_errors() {
         let got = acquire_volume_unless(
             &data,
             root,
-            "v",
-            &Want::default(),
+            test_id("v"),
             &q,
             |m| notes.push(m.to_string()),
             || {
@@ -947,7 +955,7 @@ fn standby_survives_store_errors() {
         assert_eq!(why, Free::Broken);
         assert!(!p.serving());
         // What does not pass is still reported.
-        let got = acquire_volume(&data, root, "no-such-volume", &q, |_| {});
+        let got = acquire_volume(&data, root, test_id("no-such-volume"), &q, |_| {});
         assert!(matches!(got, Err(FsError::NotFound)));
     });
 }
@@ -965,7 +973,7 @@ fn pause_during_the_manifest_put() {
             orphan_scan_interval: HOUR,
             ..GcPolicy::eager()
         };
-        let (mut fs, p) = create_volume(gate.clone(), root, "v", "p", SIZE).unwrap();
+        let (mut fs, p) = create_volume(gate.clone(), root, test_id("v"), "p", SIZE).unwrap();
         p.set_gc_policy(gc.clone());
         change(&mut fs, 0);
         p.wait_gc();
@@ -974,7 +982,7 @@ fn pause_during_the_manifest_put() {
         std::thread::scope(|s| {
             let commit = s.spawn(|| fs.commit());
             let put = gate.next(LONG).unwrap();
-            let (mut fs2, q) = open_volume(store.clone(), root, "v", "q").unwrap();
+            let (mut fs2, q) = open_volume(store.clone(), root, test_id("v"), "q").unwrap();
             q.set_gc_policy(gc);
             for i in 1..8 {
                 change(&mut fs2, i);
@@ -1012,7 +1020,7 @@ fn idle_rounds_read_no_manifest() {
 
     let node: Arc<dyn Bucket> = cluster.node("p");
     let lease = NodeLease::start(node.clone(), "r", "p", by_hand()).unwrap();
-    let (mut fs, p) = open_volume(node.clone(), "r", "v", "p").unwrap();
+    let (mut fs, p) = open_volume(node.clone(), "r", test_id("v"), "p").unwrap();
     p.wait_gc();
     cluster.counts().reset();
     lease.add_volume(&p);
@@ -1042,7 +1050,7 @@ fn idle_rounds_read_no_manifest() {
 fn checks_during_commits() {
     for gc in [GcPolicy::eager(), GcPolicy::default()] {
         let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let (mut fs, p) = create_volume(store.clone(), "r", "v", "p", SIZE).unwrap();
+        let (mut fs, p) = create_volume(store.clone(), "r", test_id("v"), "p", SIZE).unwrap();
         p.set_gc_policy(gc);
         change(&mut fs, 0);
         let done = AtomicBool::new(false);

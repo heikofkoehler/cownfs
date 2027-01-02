@@ -139,7 +139,10 @@ begin "start the example"
   printf 'AWS_REGION=us-east-1\nAWS_ENDPOINT_URL=http://rustfs:9000\n' >>"$tmp/store.env"
 )
 compose up -d --no-build --wait --wait-timeout 600
-compose run --rm tools churnfs-mkfs --size 1G s3://churnfs/ns/vol1 --junction vol1
+made=$(compose run --rm tools churnfs-mkfs --size 1G --cluster s3://churnfs/ns/vol1)
+echo "$made"
+uuid=$(sed -n 's/^created volume .* uuid=\([0-9a-f]*\),.*/\1/p' <<<"$made")
+[ -n "$uuid" ] || fail "churnfs-mkfs printed no uuid"
 compose run --rm tools churnfs-mkfs --size 1G s3://churnfs/solo/vol
 
 # server <name> <arguments...>: one more, as README.md says without compose.
@@ -172,7 +175,7 @@ alone=$(written client)
 same "the file of the server alone" "$(sum client /mnt/solo/file)" "$alone"
 
 begin "a signal to a server that still waits for its volume"
-server waiting s3://churnfs/ns/vol1
+server waiting "s3://churnfs/ns/$uuid"
 until_ok 300 logged "$p-waiting" "waiting for its session to end"
 docker stop -t 90 "$p-waiting"
 same "exit code of a standby" "$(exit_code "$p-waiting")" 143
@@ -205,7 +208,7 @@ client umount -R /mnt/n1
 client umount -R /mnt/n2
 compose stop n1 n2
 docker stop -t 90 "$p-solo"
-compose run --rm tools churnfs-fsck s3://churnfs/ns/vol1
+compose run --rm tools churnfs-fsck --cluster s3://churnfs/ns/vol1
 compose run --rm tools churnfs-fsck s3://churnfs/solo/vol
 
 begin "the unit: start"
@@ -242,7 +245,9 @@ if machine setpriv --reuid churnfs --regid churnfs --clear-groups \
 fi
 
 begin "the unit: crash, stop, start"
-machine systemctl kill -s KILL churnfs@u1
+# Only the server. By default systemctl then also looks for other processes of the
+# unit, and fails if their group is gone by then.
+machine systemctl kill --kill-whom=main -s KILL churnfs@u1
 until_ok 100 property_is u1 NRestarts 1
 same "the file after a crash" "$(sum machine /mnt/u1/file)" "$unit"
 machine systemctl stop churnfs@u1

@@ -145,7 +145,7 @@ fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
     let n = IMG_COUNTER.fetch_add(1, Ordering::SeqCst);
     let img = std::env::temp_dir().join(format!("churnfs-it-{}-{n}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
-    let mut fs = Fs::format(&img, blocks).expect("format test image");
+    let mut fs = format_image(&img, blocks);
     fs.commit().expect("commit fresh image");
     let uuid = fs.uuid();
     drop(fs);
@@ -156,15 +156,27 @@ fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
 /// closes its image can keep that image locked for a moment: the new process
 /// holds a copy of the open file until it runs the program. So wait a little.
 pub fn open_image(img: &std::path::Path) -> Fs {
+    when_unlocked(|| Fs::open(img)).expect("open test image")
+}
+
+/// Format an image, with the same patience: an image before it at the same path
+/// can have left its lock for a moment.
+pub fn format_image(img: &std::path::Path, blocks: u64) -> Fs {
+    when_unlocked(|| Fs::format(img, blocks)).expect("format test image")
+}
+
+fn when_unlocked(
+    mut open: impl FnMut() -> Result<Fs, churnfs_core::engine::FsError>,
+) -> Result<Fs, churnfs_core::engine::FsError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        match Fs::open(img) {
+        match open() {
             Err(churnfs_core::engine::FsError::Locked(_))
                 if std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            fs => return fs.expect("open test image"),
+            fs => return fs,
         }
     }
 }
@@ -1003,16 +1015,31 @@ impl Ops {
         );
     }
 
-    /// LOCK of an owner that holds the lock `stateid` already.
+    /// The first LOCK or LOCKU with the lock `stateid` of an owner that began with
+    /// [`Self::lock_new`].
     pub fn lock_more(&mut self, locktype: u32, offset: u64, length: u64, stateid: &[u8; 16]) {
+        self.lock_owned(1, locktype, offset, length, stateid, false);
+    }
+
+    /// LOCK of an owner that holds the lock `stateid` already: a step of this
+    /// owner with the number `seqid`.
+    pub fn lock_owned(
+        &mut self,
+        seqid: u32,
+        locktype: u32,
+        offset: u64,
+        length: u64,
+        stateid: &[u8; 16],
+        reclaim: bool,
+    ) {
         self.w.u32(nfs4::OP_LOCK);
         self.w.u32(locktype);
-        self.w.bool(false); // reclaim
+        self.w.bool(reclaim);
         self.w.u64(offset);
         self.w.u64(length);
         self.w.bool(false); // new lock owner
         self.w.raw(stateid);
-        self.w.u32(1); // lock seqid
+        self.w.u32(seqid);
         self.op();
     }
 
@@ -1442,7 +1469,7 @@ impl NfsClient {
                     let _ = r.u32().expect("delegation");
                     Reply::Open { stateid }
                 }
-                nfs4::OP_LOCK => {
+                nfs4::OP_LOCK | nfs4::OP_LOCKU => {
                     let sid = r.opaque_fixed(16).expect("stateid");
                     let mut stateid = [0u8; 16];
                     stateid.copy_from_slice(sid);

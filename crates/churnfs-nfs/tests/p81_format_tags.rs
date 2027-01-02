@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use churnfs_core::block::{BlockDevice, FileDevice};
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::nfs4;
+use churnfs_object::keys::test_id;
 use churnfs_object::liveness::{Claim, SessionObject, SessionState};
 use churnfs_object::namespace::{Control, Namespace};
 use churnfs_object::pins::Pin;
@@ -80,7 +81,8 @@ fn image_tags() {
 fn object_volume_tags() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let (mut fs, sink) =
-        churnfs_object::create_volume(Arc::clone(&bucket), "r", "v", "n", 1 << 16).unwrap();
+        churnfs_object::create_volume(Arc::clone(&bucket), "r", test_id("v"), "n", 1 << 16)
+            .unwrap();
     sink.set_gc_policy(churnfs_object::GcPolicy {
         merge_after: Duration::ZERO,
         ..Default::default()
@@ -97,11 +99,13 @@ fn object_volume_tags() {
     }
     let head = |key: &str| bucket.get(key).unwrap().unwrap()[..8].to_vec();
 
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     let manifests = bucket.list_after(&keys.manifest_dir(), None).unwrap();
     assert!(!manifests.is_empty());
     for m in &manifests {
         assert_eq!(head(m), b"cowmfst1", "{m}");
+        let version = &bucket.get(m).unwrap().unwrap()[8..12];
+        assert_eq!(version, [3, 0, 0, 0], "{m}");
     }
     let pages = bucket.list_after(&keys.page_root(), None).unwrap();
     assert!(!pages.is_empty());
@@ -138,12 +142,8 @@ fn object_volume_tags() {
 #[test]
 fn text_record_tags() {
     let beat = SessionObject {
-        node: "n".into(),
-        session: 1,
-        seq: 2,
-        state: SessionState::Live,
         volumes: vec!["v".into(), "w".into()],
-        by: None,
+        ..SessionObject::new("n", 1, 2, SessionState::Live)
     };
     let live = b"cowses1 n 0000000000000001 2 live vols=v,w\n";
     assert_eq!(beat.encode(), live);
@@ -165,7 +165,15 @@ fn text_record_tags() {
     // Later versions may add fields, but not a state: nobody may take a state
     // that he does not know for the end of the session.
     let more = b"cowses1 n 0000000000000001 2 live vols=v,w load=7 x\n";
-    assert_eq!(SessionObject::decode(more).unwrap(), beat);
+    let read = SessionObject::decode(more).unwrap();
+    assert_eq!(read.more, ["load=7", "x"]);
+    assert_eq!(
+        SessionObject {
+            more: vec![],
+            ..read
+        },
+        beat
+    );
     assert!(SessionObject::decode(b"cowses1 n 0000000000000001 2 paused vols=\n").is_err());
     let claim = Claim {
         node: "n".into(),
@@ -182,7 +190,7 @@ fn text_record_tags() {
         generation: 3,
         ..Namespace::default()
     };
-    assert_eq!(ns.encode(), b"cowns1 3\n");
+    assert_eq!(ns.encode(), b"cowns2 3\n");
     let ctl = Control {
         generation: 4,
         controller: "n".into(),
@@ -191,13 +199,28 @@ fn text_record_tags() {
     assert_eq!(ctl.encode(), b"cowctl1 4 n\n");
 }
 
+/// A name outside a cluster, in use and given back.
+#[test]
+fn name_tags() {
+    use churnfs_object::names::{claim, release};
+    let store = MemObjectStore::new();
+    let said = || String::from_utf8(store.get("r/names/a").unwrap().unwrap()).unwrap();
+    claim(&store, "r", "a", test_id("v")).unwrap();
+    assert_eq!(said(), "cowname1 76000000000000000000000000000000\n");
+    release(&store, "r", "a", test_id("v")).unwrap();
+    assert_eq!(
+        said(),
+        "cowname1 free was=76000000000000000000000000000000\n"
+    );
+}
+
 #[test]
 fn nfs_state_tags() {
-    assert_eq!(&churnfs_nfs::cluster::encode_state(&[])[..5], b"CWST\x04");
+    assert_eq!(&churnfs_nfs::cluster::encode_state(&[])[..5], b"CWST\x05");
     let wal = tmp("tags.wal");
     let (mut w, _) = churnfs_nfs::state_wal::StateWal::open(&wal).unwrap();
     w.write_header(1, 1).unwrap();
-    assert_eq!(&std::fs::read(&wal).unwrap()[..5], b"CWAL\x04");
+    assert_eq!(&std::fs::read(&wal).unwrap()[..5], b"CWAL\x05");
     let _ = std::fs::remove_file(&wal);
 }
 

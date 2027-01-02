@@ -6,15 +6,18 @@ mod full;
 use std::sync::Arc;
 
 use churnfs_core::engine::Fs;
+use churnfs_object::keys::test_id;
 use churnfs_object::{create_volume, open_volume, MemObjectStore};
 use full::Reopen;
 
 fn volume(blocks: u64) -> (Fs, Reopen) {
     let bucket = Arc::new(MemObjectStore::new());
-    let (fs, _) = create_volume(bucket.clone(), "r", "v", "n1", blocks).unwrap();
+    let (fs, _) = create_volume(bucket.clone(), "r", test_id("v"), "n1", blocks).unwrap();
     let reopen = move |fs| {
         drop(fs);
-        open_volume(bucket.clone(), "r", "v", "n1").unwrap().0
+        open_volume(bucket.clone(), "r", test_id("v"), "n1")
+            .unwrap()
+            .0
     };
     (fs, Box::new(reopen))
 }

@@ -13,7 +13,7 @@ an old one wrote. There is no migration: create the volume or image again.
 | Format | Version today | Defined in |
 |---|---|---|
 | Image file | tag `churnfs1`, version 4 | [superblock.rs](../crates/churnfs-core/src/superblock.rs) |
-| Object volume (manifest) | tag `cowmfst1`, version 2 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
+| Object volume (manifest) | tag `cowmfst1`, version 3 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
 | Backup file | tag `CHURNBKP`, version 1 (full) and 3 (incremental) | [churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs) |
 | Local log | tags `CLOGIDS\0` and `CLOGFRM\0`, version 1 | [local_log/frame.rs](../crates/churnfs-object/src/local_log/frame.rs) |
 
@@ -39,7 +39,7 @@ extent tree      (7, block 0 of the file) ─▶ block 27, checksum
    │
    ├─ image file:     byte 27 × 4096 of the image
    └─ object volume:  segment 27 / 512, position 27 % 512 inside it
-                      ─▶ object vol/<volume>/seg/<epoch>/<segment>
+                      ─▶ object vol/<uuid>/seg/<epoch>/<segment>
 ```
 
 Everything is made of blocks of **4096 bytes**: file data and tree nodes alike.
@@ -246,7 +246,7 @@ None of them holds file data.
 | `<image>.lock` | every program that opens the image for writing | Empty. The lock on it keeps a second process on the same machine from writing the image |
 | `<image>.repl`, or the file given with `--state` | `churnfs-replicate send` and `drive` | What the replica has: block (8) and generation (4) of the four tree roots, generation of the commit (8), uuid (16), all big-endian. The next `send` sends only what changed since. Without it everything is sent |
 | `<image>.repl.status`, or the `--state` file with the ending `.status` | `churnfs-replicate drive`, after each try | JSON: last success, how far the replica is behind, last error. `churnfs-replicate status` prints it |
-| the file given with `--state-wal` | `churnfs-server` | Log of the opens and locks of NFS clients, so that a restarted server still knows them. A header of 24 bytes with the tag `CWAL`, the version (1 byte, 4 today), and the server ID and boot generation of the process that began the file (not used again). Then for each change: number (8), length (4), record, and CRC32C of these three (4). All big-endian. Records name the volume of a file, and that of an OPEN has its answer, for a repeated request. Another version is refused and the file left alone. Not written without the option |
+| the file given with `--state-wal` | `churnfs-server` | Log of the opens and locks of NFS clients, so that a restarted server still knows them. A header of 24 bytes with the tag `CWAL`, the version (1 byte, 5 today), and the server ID and boot generation of the process that began the file (not used again). Then for each change: number (8), length (4), record, and CRC32C of these three (4). All big-endian. Records name the volume of a file, and that of an OPEN has its answer, for a repeated request. Another version is refused and the file left alone. Not written without the option |
 
 ### Superblock slots
 
@@ -299,9 +299,12 @@ if the epoch has changed.
 
 ## The object volume
 
-An object volume is a set of objects below one key prefix. `<root>` is optional,
-as in `s3://bucket/<root>/<volume>`. Numbers in keys have a fixed length, so that
-a listing is in order:
+An object volume is a set of objects below one key prefix, which has the uuid of the
+volume: 32 lowercase hex digits. The uuid is random, never changes and is in every
+filehandle, so a filehandle leads to the objects of its volume. No key and no manifest
+of a volume has its name. `<root>` is optional, as in `s3://bucket/<root>/<volume>`,
+where `<volume>` is a [name](#names) or the uuid. Numbers in keys have a fixed length,
+so that a listing is in order:
 
 | In | Digits | Example |
 |---|---|---|
@@ -314,7 +317,7 @@ a listing is in order:
 
 ### Keys of a volume
 
-| Key below `<root>/vol/<volume>/` | Content | Written by | Written | Deleted |
+| Key below `<root>/vol/<uuid>/` | Content | Written by | Written | Deleted |
 |---|---|---|---|---|
 | `manifest/<gen>` | one commit | `churnfs-mkfs` (the first), then the owner; a new owner starts with one of its own | once | by the owner, lowest first, once it is old and no reader pin needs it |
 | `seg/<epoch>/<segment>` | up to 512 blocks | the owner | once | by the owner, some time after its last block in use went or its blocks were moved to a pack, and when no reader pin needs it |
@@ -322,7 +325,7 @@ a listing is in order:
 | `cpack/<epoch>/<gen>-<n>` | a pack that the compaction made by the table of generation `<gen>`. A later commit takes it | the owner | once | by the owner, by the same rule |
 | `page/<epoch>/<gen>-<n>` | one page of the [segment table](#the-segment-table), for the manifest of generation `<gen>` | the owner | once | by the owner, by the same rule once a newer page took its place |
 | `pins/<node>` | text: the generation a read-only server uses, and until when | read-only servers | again and again | by the server when it stops. One left by a crash runs out and is then ignored |
-| `state/<gen>` | opens and locks of NFS clients, for a planned move. Binary, big-endian: tag `CWST`, version (1 byte, 4 today), number of records (4), then length (4) and content of each record. Another version, or a file of another volume in it: the new owner runs a grace period, and clients reclaim | the old owner | for each move; one that is tried again may overwrite it | by the new owner after it has read them. One left by a failed move stays |
+| `state/<gen>` | opens and locks of NFS clients, for a planned move. Binary, big-endian: tag `CWST`, version (1 byte, 5 today), number of records (4), then length (4) and content of each record. Another version, or a file of another volume in it: the new owner runs a grace period, and clients reclaim | the old owner | for each move; one that is tried again may overwrite it | by the new owner after it has read them. One left by a failed move stays |
 
 How long the owner waits, and how much it keeps, is in
 [garbage-collection.md](garbage-collection.md#7-object-volumes).
@@ -330,12 +333,33 @@ How long the owner waits, and how much it keeps, is in
 Each time the volume is opened for writing, `<epoch>` goes up by one, also after
 a restart of the same node. So two owners never write the same key.
 
+Random uuids spread the volumes evenly over the key prefixes of the bucket, from the
+first digit on: with a million volumes, about 3,900 have the same first two digits.
+
+### Names
+
+A volume of a cluster has its name in the [junction table](#the-junction-table). One
+that belongs to no cluster has it in an object `<root>/names/<name>`, with one of these
+lines:
+
+```text
+cowname1 <uuid>
+cowname1 free was=<uuid>
+```
+
+`churnfs-mkfs` writes it with a conditional create, after the volume. The second line
+is that of a name which was given back; `was` is the volume that had it. The object is
+never deleted, so that a create which arrives late finds one and fails; a free name is
+taken with `If-Match`. Further fields `key=value` are skipped. Anything else that a
+program does not understand is an error, and not a free name. Nobody reads a name
+except when a program starts.
+
 ### Keys of the cluster
 
 | Key below `<root>/cluster/` | Content | Written by | Written | Deleted |
 |---|---|---|---|---|
-| `ns/<gen>` | text: [all junctions](#the-junction-table) | `churnfs-mkfs --junction` | once | by the controller, once it is old ([rule](architecture.md#the-shared-logs)) |
-| `ctl/<gen>` | text: the controller, and one line `a <volume> <node>` per assignment | the controller, or a node that takes over that role; the node that gets `POST /move` | once | the same |
+| `ns/<gen>` | text: [all junctions](#the-junction-table) | `churnfs-mkfs --cluster` | once | by the controller, once it is old ([rule](architecture.md#the-shared-logs)) |
+| `ctl/<gen>` | text: the controller, and one line `a <uuid> <node>` per assignment | the controller, or a node that takes over that role; the node that gets `POST /move` | once | the same |
 | `session/<node>/<session>` | text: the [session](#sessions-and-claims) of one process | that process, every [few seconds](architecture.md#timing); at the end perhaps another one | overwritten, if unchanged since the last look | by the controller, an hour after the session has ended. A server without a cluster has none: each start leaves one object, which can be deleted by hand an hour after that server has ended |
 | `nodes/<node>` | text: the [claim](#sessions-and-claims), which session has the node ID | each process, when it starts | overwritten, if unchanged since the last look | never |
 | `members` | text: live nodes with session and load | the controller | overwritten when it changes | never |
@@ -344,37 +368,53 @@ a restart of the same node. So two owners never write the same key.
 #### The junction table
 
 ```text
-cowns1 <gen> next=<number>
-j <name> <volume> <uuid> n=<number>
+cowns2 <gen> next=<number>
+j <name> <uuid> n=<number>
 ```
 
 Sorted by name. The number of a junction is its cookie in a listing of the root, so
 it never changes and is not used again: `next`, 3 or more, is the one for the next
 new junction. A listing is in the order of the numbers, which is the order in which
-the junctions were made. A table without `next` never had a junction, or was
-written by an earlier version. The latter has no numbers either, and every node
-counts its lines from 3; the next change of the table writes the numbers down.
+the junctions were made. A table without `next` never had a junction. A name never
+has the form of a uuid. Programs refuse a table `cowns1`, which earlier versions wrote:
+its volumes have to be made anew.
 
 In the table, in the entries of `ctl` and in a session, further fields
 `key=value` at the end of a line are skipped, so a later version can add some.
-They are lost when a program that does not know them writes the next entry.
-Versions before this one refuse a table with numbers: all nodes, and the
-`churnfs-mkfs` that adds junctions, have to be updated before the table is changed
-for the first time.
+They are lost when a program that does not know them writes the next entry. Only who
+breaks a session keeps its fields.
 
 #### Sessions and claims
 
 ```text
-cowses1 <node> <session> <counter> live|stopped|broken vols=<volume>,... by=<node>:<session>
+cowses1 <node> <session> <counter> live|stopped|broken vols=<uuid>,... by=<node>:<session>
+        run=<number> beat=<number> lock=<boot>:<device>:<inode>
+        synced=<log>:<segment>:<position>:<checksum> unclean
 conode1 <node> <session>
 ```
 
-The first line is a session, the second a claim. A session number has 16 hex digits
+The first one is a session, in one line, the second a claim. A session number has 16 hex digits
 and is never 0, which stands for tools in a manifest. What the states mean is in
 [architecture.md](architecture.md#who-a-node-is). The counter goes up with every
 beat, so no two versions of a session are equal. Nobody may write a session again
 once it is `stopped` or `broken`. `vols` is only for the controller, which places
 volumes by it. `by` is there if the session is broken, and says who did it.
+
+The other words are about the [local log](#the-local-log) of the node. Each is left out
+if there is nothing to say. No server begins with them yet (3.36b): it only repeats
+`synced` of the session before it, with `unclean`. Whoever breaks a session keeps all but
+`beat`. What they are for is in
+[local-log-design.md](local-log-design.md#4-who-may-replay).
+
+| Word | Content |
+|---|---|
+| `run` | a random number for each process, not 0: 16 hex digits |
+| `beat` | a random number for each beat: 16 hex digits |
+| `lock` | boot ID of the machine (1 to 64 letters, digits and `-`), then device and inode of the lock file, both decimal |
+| `synced` | the last synced frame of the log: log ID (32 hex digits, not 0), number of the segment and position of its end (decimal), and its CRC32C (8 hex digits) |
+| `unclean` | `stopped` does not say that everything is in the bucket |
+
+A word about the log that cannot be read counts as absent.
 
 A reader that does not know the word for the state, or cannot read the object, must
 not take the session for ended. A missing object does mean that it has ended: the
@@ -429,7 +469,7 @@ number (2), a length (4) and its content.
 | No. | Section | Content | If a build does not know it |
 |---|---|---|---|
 | 1 | core | generation, epoch, uuid, next inode, snapshot and block number, blocks per segment, latest time stamp, change counter, size of the volume, blocks in use | does not open |
-| 2 | owner | node, volume name, session of the process | does not open |
+| 2 | owner | node, session of the process | does not open |
 | 3 | roots | the four trees: block, generation, entries, nodes (without those that only snapshots have) | does not open |
 | 9 | quota | usage per user | read-only |
 | 10 | successor | the next owner in a planned move | read-only |
@@ -438,15 +478,22 @@ number (2), a length (4) and its content.
 | 16 | segment table | its root pages, and the changes that are in no page yet | does not open |
 | 17 | freed blocks | version of the section (2) = 1, then two lists of ranges: freed by this commit, and by earlier ones. Each list: the number of ranges, then for each the gap to the end of the range before (of the first, its start) and its length | read-only |
 | 18 | snapshots | what an open must know of them: version of the section (2) = 1, number of the newest one that is not being deleted (8), its boundary (8), 1 if the tree of the [dead lists](#dead-lists) has rows of work, else 0 (1). Number and boundary are 0 if there is none | read-only |
+| 19 | log | the log that may hold newer changes than this manifest: version of the section (2) = 1, log ID (16, not 0), epoch whose records count (8), number of the last change that the manifest has (8), change counter of its commit (8), when that was staged, in seconds (8) | read-only |
+| 20 | loss | a takeover that may have lost confirmed changes: version of the section (2) = 1, 1 until a grace period has ended, else 0 (1), when it was (8), before when everything is kept (8), log ID, 0 if it is not known (16), epoch (8), number of the last change that was kept (8), the node that had confirmed them | read-only |
+
+No server sets a mark (section 19) yet: that comes with [3.36b](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m)
+and [3.37](plan-items.md#337-local-log-4-of-5-replies-from-the-log-local-is-the-default-m). Section 20 is
+written only when a volume with a mark is taken over, so no volume has one either.
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
-Sections 9, 10 and 15 are left out while they are empty. Numbers 4, 5, 6, 8 and 11
+Sections 9, 10, 15, 19 and 20 are left out while they have nothing to say. Numbers 4, 5, 6, 8 and 11
 to 13 were lists per segment of earlier builds, and 7 had the freed blocks one by
 one. They are not used again. A manifest with one of them, or without section 16, is
 refused: there is no conversion. So is one without section 18, which a test build from
-before it made. The version is 2. Version 1 had neither packs nor
-[companion records](#companion-records) of snapshots, and is refused too.
+before it made. The version is 3. Version 2 had the name of the volume in section 2, and
+version 1 had neither packs nor [companion records](#companion-records) of snapshots.
+Both are refused.
 
 The numbers in section 17 have 7 bits per byte, the lowest first, and the highest bit
 of a byte says that more follow. The ranges of a list are ascending and neither
@@ -575,8 +622,9 @@ little-endian.
 | 11 | 0 |
 | 12–15 | Number of IDs, 1 to 4,096 |
 | 16–23, 24–27 | With byte 10 = 1: where the log ended, segment and position. Otherwise 0 |
-| 28–31 | 0 |
+| 28–31 | Number of IDs in the second list, 0 to 4,096 |
 | 32… | The IDs, 16 bytes each, the present one first. 16 zero bytes stand for earlier ones that are not known |
+| then | The second list: IDs that this log had before, the newest first. No record of theirs is needed |
 | last 4 | CRC32C of everything before |
 
 Bytes 0 to 10 and the checksum at the end stay where they are in every later version, so that
@@ -690,7 +738,6 @@ stored. These steps change what this document describes:
 | [V4.3](plan-items.md#v43-branches-lineage-in-the-manifest-f-m) | A branch names the volume it was made from, and reads its segments |
 | [V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l), [V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m) | The snapshot tree also has the names of forks, and what each may use of the limits of its tree. An object `forks/…` below the parent says whether a fork was used or dropped. A manifest can say "deleted" |
 | [V4.13](plan-items.md#v413-fork-by-mkdir-f-m) | The log on the node's disk has a record for the name of a fork |
-| [V5.1](plan-items.md#v51-the-volume-id-is-the-uuid-f-s) | The name of a volume in the keys becomes its uuid |
 | [V5.2](plan-items.md#v52-junction-as-an-inode-type-home-in-the-manifest-f-s) | A junction becomes an inode type: a directory entry that leads to another volume |
 
 The order of these steps is in the

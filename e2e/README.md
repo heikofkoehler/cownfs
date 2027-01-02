@@ -44,8 +44,9 @@ Tests that need no kernel client are described
 | `client/users-matrix.sh` | The operations of the `users` mode, for any filesystem |
 | `client/users-differences.txt` | Where churnfs may differ from ext4 in the `users` mode, each with its reason |
 | `client-shell.sh` | Starts a server if needed and opens a shell in a client with it mounted |
-| `ns-init.sh` | Makes the namespace volumes `vol1` at `/a` and `vol2` at `/b` |
+| `ns-init.sh` | Makes the namespace volumes at `/a` and `/b` |
 | `conformance.sh`, `conformance/` | pynfs and pjdfstest, see [below](#conformance-runs) |
+| `client-questions.sh`, `client-questions/` | What the Linux client does, asked with a fake server, see [below](#questions-to-the-linux-client) |
 | `measure.sh`, `measure/`, `client/measure-client.sh` | Measurements, see [below](#measurements) |
 
 ## Services
@@ -276,21 +277,21 @@ Steps with `--cluster`:
 
 Steps with `--namespace`:
 
-1. **Start**: `ns-init` makes `vol1` at `/a` and `vol2` at `/b`; three nodes
+1. **Start**: `ns-init` makes the volumes at `/a` and `/b`; three nodes
    start and the controller places both volumes on different nodes.
 2. **Referrals**: the free node's root lists `a` and `b`, each on its own
    filesystem. Trees are written and read through nodes that do not own the
    volume, so the kernel follows referrals. `users` runs on `/b` that way.
 3. **Planned move under I/O**: a `ledger` writer runs on `/b` while
-   `POST /move?volume=vol2&to=<free node>`, sent inside the free node's
+   `POST /move?volume=b&to=<free node>`, sent inside the free node's
    container (the port is on loopback), moves it. The new owner must serve
    in under 6 s, must log that it took over the NFS state with no grace
    period, and every acknowledged write must be there.
 4. **Whole-cluster restart**: all nodes stop and start in reverse order. Both
    volumes come back with their trees.
 5. **Split**: a tree is written under `/a/proj`, then
-   `churnfs-mkfs ... vol3 --split-from vol1 --path /proj --junction c`. The
-   controller places `vol3` and `/c` holds the tree; `/a/proj` is unchanged.
+   `churnfs-mkfs --cluster .../c --split-from a --path /proj`. The
+   controller places the new volume and `/c` holds the tree; `/a/proj` is unchanged.
 6. **Invariants**: `churnfs-fsck` passes on all three volumes with the log OK.
 
 ## Conformance runs
@@ -334,6 +335,55 @@ the only test that reads a large one, is listed.
 
 Not covered: NFSv4.1, Kerberos, delegations, reclaim after a restart, cluster
 mode, a takeover during a run, and other kernels than the one it runs on.
+
+## Questions to the Linux client
+
+`e2e/client-questions.sh` asks the NFSv4.0 client of the running kernel what the
+design rests on: forks made by mkdir, referrals, moves, lost locks, TLS. It does
+not test churnfs: a small server in Python (`client-questions/fake.py`) gives the
+answers that churnfs is meant to give later, or wrong ones on purpose. What Linux
+6.8 and 7.0 do is in
+[the notes of item 4.11](../docs/plan-items.md#answers-of-411a), with the same
+ids, and each check expects just that.
+
+```sh
+e2e/client-questions.sh --may-crash    # all, a few minutes; see below for the option
+e2e/client-questions.sh --only R1,T    # one question and one group
+e2e/client-questions.sh --long         # also R4 with an unused fork, 20 minutes
+e2e/client-questions.sh --log /tmp/q   # answers.tsv, and wire.log with every request
+python3 e2e/client-questions/fake_test.py   # the fake itself, without a kernel client
+```
+
+**Another kernel:** run it there with `--may-crash`, on a machine of its own. It needs
+only Docker with privileged containers. It prints the versions first. `DIFFERENT` (exit status 1) is no fault
+of churnfs: look at `wire.log`, then at the items that the heading of the
+question names, and write the kernel and its answer into the notes. Exit status 2
+means that it could not be asked. `NEW` is an answer that nobody had seen when the
+check was written: it passes, and belongs into the notes and into the check. The
+workflow `.github/workflows/client-questions.yml` runs all this nightly, on demand
+for some questions, and for pull requests that change these files.
+
+**Use a machine that may crash.** Linux 6.8 crashes (`VFS: Busy inodes after
+unmount`, then an Oops in `iput_final`) if a mount is taken away with `umount
+-f` while the client repeats an OPEN that is answered with GRACE and has a write
+that is not saved. With `panic_on_oops` the machine restarts. This is most
+likely what restarted a VM on 2027-01-01, in a run with a deliberately wrong
+fake server: the same run in another VM gave that Oops. So the scripts first let
+the servers give answers with which the client can finish, wait for that, and
+only then unmount. In three tries by hand this order did not crash. But a kernel
+that hangs in a way nobody expects may still get there, so the script begins
+only on a CI runner, or with `--may-crash` on a machine of its own, and not while
+other containers run, unless it gets `--shared` too. Do not change the
+fake server on a machine that others use.
+
+**R6 and R8 can leave a program that hangs in the kernel** (Linux 7.0), probably until a
+restart. The script gives up a minute later and ends with 2, or with `--may-hang` by the
+answers it has. Nothing is asked after such a hang: so ask each of them alone, as the
+workflow does, each on a runner of its own.
+
+**If a thread stays in the kernel:** the script looks before and after for
+threads called `127.7.11.<n>-manager`. If it reports one, a mount of a container
+that is gone still waits for its server. Restart the machine, or the VM of Docker.
 
 ## Measurements
 
@@ -499,7 +549,7 @@ cd e2e
 export CHURNFS_RUN=dev
 docker compose --profile client build
 docker compose --profile ns up -d --wait ns-1 ns-2 ns-3
-docker compose --profile ns logs -f ns-1 ns-2 ns-3     # "serving volume vol1 ..."
+docker compose --profile ns logs -f ns-1 ns-2 ns-3     # "serving volume <uuid> at /a ..."
 ```
 
 Move a volume, see who owns it, split a directory off. Run one-off tools as
@@ -508,11 +558,11 @@ DNS name, so other nodes could refer clients to it instead of the node.
 
 ```sh
 docker compose --profile ns exec ns-1 curl -fsS -X POST \
-    'http://127.0.0.1:3049/move?volume=vol2&to=ns-3'
+    'http://127.0.0.1:3049/move?volume=b&to=ns-3'
 docker compose --profile ns run --rm --no-deps --entrypoint churnfs-fsck ns-init \
-    s3://churnfs-test/ns-$CHURNFS_RUN/vol2                 # "manifest: ... owner=ns-3"
+    --cluster s3://churnfs-test/ns-$CHURNFS_RUN/b            # "manifest: ... owner=ns-3"
 docker compose --profile ns run --rm --no-deps --entrypoint churnfs-mkfs ns-init \
-    s3://churnfs-test/ns-$CHURNFS_RUN/vol3 --split-from vol1 --path /proj --junction c
+    --cluster s3://churnfs-test/ns-$CHURNFS_RUN/c --split-from a --path /proj
 ```
 
 Planned move of a single cluster volume (profile `cluster`), on the owner:

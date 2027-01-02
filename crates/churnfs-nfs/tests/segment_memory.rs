@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use churnfs_core::block::BlockDevice;
 use churnfs_core::BLOCK_SIZE;
 use churnfs_nfs::server::limit_heaps;
+use churnfs_object::keys::VolumeId;
 use churnfs_object::manifest::Manifest;
 use churnfs_object::segcache::{CacheKey, Cached};
 use churnfs_object::segtable::{
@@ -201,8 +202,9 @@ fn memory_follows_the_limits() {
     for (volumes, blocks) in [(1, 65536), (128, 512), (1, 65536), (256, 1), (16, 4096)] {
         let devices: Vec<SegmentDevice> = (0..volumes)
             .map(|i| {
-                let m = Manifest::genesis("v", "n", [i as u8; 16], LIMIT);
-                let keys = VolumeKeys::new("r", &format!("v{i}")).unwrap();
+                let id = VolumeId([i as u8; 16]);
+                let m = Manifest::genesis(id, "n", LIMIT);
+                let keys = VolumeKeys::new("r", id).unwrap();
                 let bucket = Arc::new(Nowhere);
                 let d = SegmentDevice::for_manifest(bucket, keys, &m, LIMIT).unwrap();
                 d.set_cache(Arc::clone(&cache));

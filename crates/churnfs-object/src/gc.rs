@@ -675,12 +675,13 @@ pub fn audit_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::test_id;
     use crate::segtable::testing::{at_epoch, in_cpack, merge, new_pack, table, NoPages};
     use crate::segtable::{Change, Object, ObjectName};
     use crate::{BucketOp, Fault, FaultBucket, MemObjectStore};
 
     fn keys() -> VolumeKeys {
-        VolumeKeys::new("r", "v").unwrap()
+        VolumeKeys::new("r", test_id("v")).unwrap()
     }
 
     fn name(epoch: u32, gen: u64, n: u32) -> ObjectName {
@@ -841,7 +842,7 @@ mod tests {
         let k = keys();
         let mem = Arc::new(MemObjectStore::new());
         let store: Arc<dyn Bucket> = mem.clone();
-        let mut m = Manifest::genesis("v", "n", [1; 16], 1 << 20);
+        let mut m = Manifest::genesis(test_id("v"), "n", 1 << 20);
         let old = in_cpack(0, 1, 1, 1);
         let segments = [
             (0, at_epoch(1), 512, 4),

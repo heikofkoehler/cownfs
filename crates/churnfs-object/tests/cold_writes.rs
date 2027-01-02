@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::{create_volume, open_volume, BucketOp, FaultBucket, MemObjectStore};
 
 const BLOCK: u64 = 4096;
@@ -12,7 +13,7 @@ const BLOCK: u64 = 4096;
 /// nothing in memory and no segment cache.
 fn cold(n: u64) -> (Fs, Arc<FaultBucket>, u64) {
     let store = Arc::new(MemObjectStore::new());
-    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 20).unwrap();
+    let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 20).unwrap();
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     for i in 0..n {
         fs.write(ino, 2 * i * BLOCK, &[1; BLOCK as usize]).unwrap();
@@ -21,7 +22,7 @@ fn cold(n: u64) -> (Fs, Arc<FaultBucket>, u64) {
     sink.wait_gc();
     drop((fs, sink));
     let net = Arc::new(FaultBucket::new(store));
-    let (fs, sink) = open_volume(net.clone(), "r", "v", "n1").unwrap();
+    let (fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
     sink.wait_gc();
     sink.device().set_cache_segments(0);
     (fs, net, ino)

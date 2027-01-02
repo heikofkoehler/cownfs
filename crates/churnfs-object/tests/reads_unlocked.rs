@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_core::health::StoreHealth;
 use churnfs_core::wanted::Wanted;
+use churnfs_object::keys::test_id;
 use churnfs_object::{create_volume, open_volume, BucketOp, FaultBucket, GcPolicy, MemObjectStore};
 
 const BLOCK: usize = 4096;
@@ -120,7 +121,7 @@ fn add_file(w: &mut World) {
 /// lock.
 fn stress(cached_segments: usize) {
     let store = Arc::new(MemObjectStore::new());
-    let (mut fs, sink) = create_volume(store, "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(store, "r", test_id("v"), "n1", SIZE).unwrap();
     sink.set_gc_policy(GcPolicy {
         compact_live_percent: 90,
         ..GcPolicy::eager()
@@ -244,13 +245,13 @@ fn readers_see_one_moment_with_a_small_cache() {
 fn a_block_that_goes_away_between_two_tries() {
     for after in [false, true] {
         let store = Arc::new(MemObjectStore::new());
-        let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+        let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
         let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
         fs.write(ino, 0, &content(ino, 0, 1)).unwrap();
         fs.commit().unwrap();
         sink.wait_gc();
         drop((fs, sink));
-        let (fs, sink) = open_volume(store, "r", "v", "n1").unwrap();
+        let (fs, sink) = open_volume(store, "r", test_id("v"), "n1").unwrap();
         sink.set_gc_policy(GcPolicy {
             compact_live_percent: 90,
             ..GcPolicy::eager()
@@ -286,7 +287,7 @@ fn a_block_that_goes_away_between_two_tries() {
 #[test]
 fn a_read_takes_few_fetches() {
     let store = Arc::new(MemObjectStore::new());
-    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     for b in 0..1024 {
         // Each block in a place of its own.
@@ -302,7 +303,7 @@ fn a_read_takes_few_fetches() {
     sink.wait_gc();
     drop((fs, sink));
     let bucket = Arc::new(FaultBucket::new(store));
-    let (fs, sink) = open_volume(bucket.clone(), "r", "v", "n1").unwrap();
+    let (fs, sink) = open_volume(bucket.clone(), "r", test_id("v"), "n1").unwrap();
     sink.device().set_cache_segments(0);
     fs.set_node_cache_cap(1);
     fs.set_node_cache_cap(10_000);

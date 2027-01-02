@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::segtable::Retired;
 use churnfs_object::{
     create_volume, open_volume, open_volume_at, open_volume_read_only, Bucket, BucketOp, Fault,
@@ -35,7 +36,7 @@ fn exists(fs: &Fs, name: &str) -> bool {
 /// pages of the table.
 fn aged_volume() -> (Arc<FaultBucket>, Fs, Arc<ObjectVolume>) {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     sink.set_gc_policy(GcPolicy {
         merge_after: Duration::ZERO,
         ..GcPolicy::default()
@@ -63,17 +64,21 @@ fn drop_manifest(net: &FaultBucket) {
 }
 
 fn manifest(net: &Arc<FaultBucket>, gen: u64) -> Option<Manifest> {
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     ManifestLog::in_bucket(net.clone(), &keys).get(gen).unwrap()
 }
 
 fn table(net: &Arc<FaultBucket>, m: &Manifest) -> Table {
-    Table::read(net.as_ref(), &VolumeKeys::new("r", "v").unwrap(), m)
+    Table::read(
+        net.as_ref(),
+        &VolumeKeys::new("r", test_id("v")).unwrap(),
+        m,
+    )
 }
 
 /// The last committed generation, as another node would see it.
 fn stored(net: &Arc<FaultBucket>) -> (Fs, Manifest) {
-    let (fs, m) = open_volume_read_only(net.clone(), "r", "v", None).unwrap();
+    let (fs, m) = open_volume_read_only(net.clone(), "r", test_id("v"), None).unwrap();
     fs.check().unwrap();
     (fs, m)
 }
@@ -83,7 +88,7 @@ fn assert_sound(net: &Arc<FaultBucket>, sink: &ObjectVolume) {
     sink.wait_gc();
     let (_, m) = stored(net);
     assert_eq!(m, sink.last_manifest());
-    let keys = VolumeKeys::new("r", "v").unwrap();
+    let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     let a = churnfs_object::gc::audit_segments(&(net.clone() as _), &keys, &m).unwrap();
     assert!(a.missing.is_empty(), "missing segments {:?}", a.missing);
 }
@@ -206,7 +211,7 @@ fn delete_confirmed_between_attempts() {
 #[test]
 fn compaction_queued_between_attempts() {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     sink.set_gc_policy(GcPolicy::eager());
     // Two files that share every segment; without one, each is half live.
     let data: Vec<u8> = (0..SEG * 2).map(|i| (i % 251) as u8).collect();
@@ -314,7 +319,7 @@ fn handoff_with_unknown_outcome() {
     let last = sink.last_manifest();
     assert_eq!(last.successor.as_deref(), Some("n2"));
     assert_eq!(stored(&net).1, last);
-    let (fs2, sink2) = open_volume(net.clone(), "r", "v", "n2").unwrap();
+    let (fs2, sink2) = open_volume(net.clone(), "r", test_id("v"), "n2").unwrap();
     assert!(exists(&fs2, "b"));
     assert!(sink2.serving() && !sink.serving());
 }
@@ -362,7 +367,7 @@ fn begin_handoff_is_refused_while_a_commit_is_unsettled() {
 #[test]
 fn unknown_outcome_does_not_self_fence() {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     sink.wait_gc();
     create(&mut fs, "a");
     lose_manifest(&net);
@@ -382,7 +387,7 @@ fn another_owner_won() {
     assert!(fs.commit().is_err());
     assert!(!sink.is_fenced(), "nobody else is known to have won");
 
-    let (fs2, sink2) = open_volume(net.clone(), "r", "v", "n2").unwrap();
+    let (fs2, sink2) = open_volume(net.clone(), "r", test_id("v"), "n2").unwrap();
     for _ in 0..2 {
         assert!(matches!(fs.commit(), Err(FsError::Fenced)));
     }
@@ -401,7 +406,7 @@ fn landed_then_taken_over() {
     let ticket = fs.mark_txg_dirty();
     lose_manifest(&net);
     assert!(fs.commit().is_err());
-    let (fs2, _sink2) = open_volume(net.clone(), "r", "v", "n2").unwrap();
+    let (fs2, _sink2) = open_volume(net.clone(), "r", test_id("v"), "n2").unwrap();
     assert!(exists(&fs2, "b"));
 
     assert!(fs.sync_txg().unwrap());
@@ -423,7 +428,7 @@ fn two_takeovers_with_one_node_id() {
         let (net, fs, _sink) = aged_volume();
         let head = fs.generation();
         drop(fs);
-        let open = || open_volume_at(net.clone(), "r", "v", "n2", head).unwrap();
+        let open = || open_volume_at(net.clone(), "r", test_id("v"), "n2", head).unwrap();
         let ((mut fs1, sink1), (mut fs2, sink2)) = (open(), open());
         assert_eq!(sink1.last_manifest(), sink2.last_manifest());
         create(&mut fs1, "one");
