@@ -47,6 +47,7 @@ Tests that need no kernel client are described
 | `client-shell.sh` | Starts a server if needed and opens a shell in a client with it mounted |
 | `ns-init.sh` | Makes the namespace volumes `vol1` at `/a` and `vol2` at `/b` |
 | `conformance.sh`, `conformance/` | pynfs and pjdfstest, see [below](#conformance-runs) |
+| `client-questions.sh`, `client-questions/` | What the Linux client does, asked with a fake server, see [below](#questions-to-the-linux-client) |
 
 ## Services
 
@@ -342,6 +343,42 @@ the only test that reads a large one, is listed.
 
 Not covered: NFSv4.1, Kerberos, delegations, reclaim after a restart, cluster
 mode, a takeover during a run, and other kernels than the one it runs on.
+
+## Questions to the Linux client
+
+`e2e/client-questions.sh` asks the NFSv4.0 client of the running kernel what the
+design rests on: forks made by mkdir, referrals, moves, lost locks, TLS. It does
+not test churnfs: a small server in Python (`client-questions/fake.py`) gives the
+answers that churnfs is meant to give later, or wrong ones on purpose. What Linux
+6.8 does is in
+[the notes of item 4.11](../docs/plan-items.md#answers-of-411a), with the same
+ids, and each check expects just that.
+
+```sh
+e2e/client-questions.sh                # all, about 2 minutes
+e2e/client-questions.sh --only R6,T    # one question and one group
+e2e/client-questions.sh --long         # also R4 with an unused fork, 20 minutes
+e2e/client-questions.sh --log /tmp/q   # answers.tsv, and wire.log with every request
+python3 e2e/client-questions/fake_test.py   # the fake itself, without a kernel client
+```
+
+**Another kernel:** run it there; it needs only Docker with privileged
+containers. It prints the versions first. `DIFFERENT` (exit status 1) is no fault
+of churnfs: look at `wire.log`, then at the items that the heading of the
+question names, and write the kernel and its answer into the notes. Exit status 2
+means that it could not be asked. It runs nightly, and on demand for some
+questions, in the workflow `.github/workflows/client-questions.yml`; it is not a
+PR check.
+
+**Use a machine that may crash.** Some questions hang the client on purpose. On
+2027-01-01 a VM restarted while a run with a deliberately wrong fake server
+cleaned up after such a hang. The cause is not proven; the last step of that
+clean-up, writing 1 to `/sys/fs/nfs/<device>/shutdown`, is the first suspect. The
+script does not begin while other containers run, unless it gets `--shared`.
+
+**If a thread stays in the kernel:** the script looks before and after for
+threads called `127.7.11.<n>-manager`. If it reports one, a mount of a container
+that is gone still waits for its server. Restart the machine, or the VM of Docker.
 
 ## Memory limits
 
