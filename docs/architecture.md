@@ -980,10 +980,6 @@ does not listen yet, the mount gives I/O errors for good. If nothing answers, th
 waits for that node, and hangs for good if the volume has gone back to the first node by
 the time it answers again.
 
-The root of a volume has the same numbers at every node: its `fsid`, and as
-`mounted_on_fileid` the number of its entry in the root directory. With another number
-Linux takes it for another directory and detaches the mount.
-
 #### What a move can do to a Linux client
 
 Every move, drain or restart that takes a volume to another node can **crash the
@@ -998,6 +994,16 @@ So move volumes while their clients are quiet, and expect that the host of a bus
 may have to start again. What its programs had synced is not lost. This ends when a
 client need not move at all, because the address
 [moves with the volumes](plan-items.md#65-address-per-node-that-a-survivor-takes-over-m).
+
+If the `change` value of a directory is another one than before, Linux looks up every
+volume mounted in it again. It gets a filehandle from the node that serves the volume,
+and a referral without one from any other node. So if a node has begun or stopped to
+serve the volume since the last look, Linux takes it for another directory and detaches
+the mount. Programs in it go on, and the next access by the path mounts it again. That
+is why the `change` of the root directory is the generation of the junction table: it is
+the same at every node and after a restart. A volume that is added to the root or
+removed there still has this effect, once for each volume that has changed its node
+([what ends it](plan-items.md#65-address-per-node-that-a-survivor-takes-over-m)).
 
 ### Who a node is
 
