@@ -13,8 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
-use churnfs_core::engine::Fs;
-
 fn test_dir(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("churnfs-repl-test-{}-{}", name, std::process::id()));
     std::fs::create_dir_all(&p).unwrap();
