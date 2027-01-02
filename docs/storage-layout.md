@@ -469,7 +469,7 @@ number (2), a length (4) and its content.
 | No. | Section | Content | If a build does not know it |
 |---|---|---|---|
 | 1 | core | generation, epoch, uuid, next inode, snapshot and block number, blocks per segment, latest time stamp, change counter, size of the volume, blocks in use | does not open |
-| 2 | owner | node, volume name, session of the process | does not open |
+| 2 | owner | node, session of the process | does not open |
 | 3 | roots | the four trees: block, generation, entries, nodes (without those that only snapshots have) | does not open |
 | 9 | quota | usage per user | read-only |
 | 10 | successor | the next owner in a planned move | read-only |
@@ -487,12 +487,13 @@ written only when a volume with a mark is taken over, so no volume has one eithe
 
 Two bits in the number say what a build does with a section it does not know:
 refuse to open, or open read-only. Without either bit it skips the section.
-Sections 9, 10 and 15 are left out while they are empty. Numbers 4, 5, 6, 8 and 11
+Sections 9, 10, 15, 19 and 20 are left out while they have nothing to say. Numbers 4, 5, 6, 8 and 11
 to 13 were lists per segment of earlier builds, and 7 had the freed blocks one by
 one. They are not used again. A manifest with one of them, or without section 16, is
 refused: there is no conversion. So is one without section 18, which a test build from
-before it made. The version is 2. Version 1 had neither packs nor
-[companion records](#companion-records) of snapshots, and is refused too.
+before it made. The version is 3. Version 2 had the name of the volume in section 2, and
+version 1 had neither packs nor [companion records](#companion-records) of snapshots.
+Both are refused.
 
 The numbers in section 17 have 7 bits per byte, the lowest first, and the highest bit
 of a byte says that more follow. The ranges of a list are ascending and neither

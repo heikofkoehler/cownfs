@@ -15,6 +15,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
+use crate::blocks::Blocks;
 use crate::segtable::Page;
 
 /// Counted for each entry on top of its data: key, maps and allocations.
@@ -36,14 +37,14 @@ pub struct CacheKey {
 #[derive(Debug, Clone)]
 pub enum Cached {
     /// The blocks of a segment.
-    Bytes(Arc<Vec<u8>>),
+    Bytes(Arc<Blocks>),
     /// A page of a segment table.
     Page(Arc<Page>),
 }
 
 impl From<Vec<u8>> for Cached {
     fn from(data: Vec<u8>) -> Self {
-        Self::Bytes(Arc::new(data))
+        Self::Bytes(Arc::new(Blocks::of(&data)))
     }
 }
 
@@ -60,13 +61,15 @@ struct Inner {
     map: HashMap<CacheKey, Entry>,
     /// Tick of the last use -> key, so the oldest entry comes first.
     by_age: BTreeMap<u64, CacheKey>,
+    /// Bytes of pages that went since the heaps were last tidied.
+    untidy: u64,
     /// Downloads that are running.
     flights: HashMap<CacheKey, Arc<Flight>>,
 }
 
 fn cost(data: &Cached) -> u64 {
     let bytes = match data {
-        Cached::Bytes(b) => b.len(),
+        Cached::Bytes(b) => b.memory(),
         Cached::Page(p) => p.memory(),
     };
     bytes as u64 + ENTRY_COST
@@ -82,31 +85,72 @@ impl Inner {
         Some(entry.data.clone())
     }
 
-    /// Returns how many entries had to go.
-    fn insert(&mut self, key: CacheKey, data: Cached) -> u64 {
+    fn insert(&mut self, key: CacheKey, data: Cached) -> Gone {
+        let mut gone = Gone::default();
         if cost(&data) > self.budget {
-            return 0;
+            return gone;
         }
         self.tick += 1;
         let tick = self.tick;
         self.bytes += cost(&data);
         self.by_age.insert(tick, key.clone());
         if let Some(old) = self.map.insert(key, Entry { data, tick }) {
-            self.bytes -= cost(&old.data);
             self.by_age.remove(&old.tick);
+            self.take_out(old, &mut gone);
         }
-        self.evict()
+        self.evict(&mut gone);
+        gone
     }
 
-    fn evict(&mut self) -> u64 {
-        let mut gone = 0;
+    fn evict(&mut self, gone: &mut Gone) {
         while self.bytes > self.budget {
             let (_, key) = self.by_age.pop_first().expect("bytes are of entries");
             let old = self.map.remove(&key).expect("every age has an entry");
-            self.bytes -= cost(&old.data);
-            gone += 1;
+            self.take_out(old, gone);
+            gone.evicted += 1;
         }
-        gone
+        if self.untidy > UNTIDY {
+            self.untidy = 0;
+            gone.tidy = true;
+        }
+    }
+
+    fn take_out(&mut self, old: Entry, gone: &mut Gone) {
+        let bytes = cost(&old.data);
+        self.bytes -= bytes;
+        if matches!(old.data, Cached::Page(_)) {
+            self.untidy += bytes;
+        }
+        gone.entries.push(old);
+    }
+}
+
+/// What left the cache. Its memory goes back when this is dropped, which is to
+/// be after the lock of the cache: all volumes wait for that one.
+#[derive(Default)]
+struct Gone {
+    entries: Vec<Entry>,
+    evicted: u64,
+    tidy: bool,
+}
+
+/// Pages are small pieces of the heaps of glibc, which keep what is freed
+/// ([`crate::blocks`]). After so many bytes of them, the free memory
+/// of all heaps goes back to the kernel. The caller waits for that, and the
+/// time grows with the heaps of all volumes: from some milliseconds to some
+/// hundred with 4 GB (plan item 4.15).
+const UNTIDY: u64 = 16 << 20;
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        tests::gone_hook(self);
+        self.entries.clear();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if self.tidy {
+            // SAFETY: it may be called at any time.
+            unsafe { libc::malloc_trim(0) };
+        }
     }
 }
 
@@ -177,17 +221,19 @@ impl Drop for Lead<'_> {
             let e = io::Error::other("the download of a segment panicked");
             Err(SharedError(Arc::new(e)))
         });
+        let mut gone = Gone::default();
         {
             // One step: whoever finds no flight finds the entry.
             let mut inner = lock(&self.cache.inner);
             if let Ok(Some(data)) = &outcome {
-                self.cache
-                    .count_evicted(inner.insert(self.key.clone(), data.clone()));
+                gone = inner.insert(self.key.clone(), data.clone());
             }
             inner.flights.remove(self.key);
         }
         *lock(&self.flight.done) = Some(outcome);
         self.flight.cv.notify_all();
+        // Nobody has to wait for this.
+        self.cache.count_evicted(gone);
     }
 }
 
@@ -228,6 +274,7 @@ impl SegmentCache {
                 tick: 0,
                 map: HashMap::new(),
                 by_age: BTreeMap::new(),
+                untidy: 0,
                 flights: HashMap::new(),
             }),
             hits: AtomicU64::new(0),
@@ -237,21 +284,27 @@ impl SegmentCache {
         })
     }
 
-    fn count_evicted(&self, n: u64) {
-        self.evictions.fetch_add(n, Relaxed);
+    /// Call this without the lock.
+    fn count_evicted(&self, gone: Gone) {
+        self.evictions.fetch_add(gone.evicted, Relaxed);
     }
 
     /// Change the budget. What is over it goes at once.
     pub fn set_budget(&self, bytes: u64) {
-        let mut inner = lock(&self.inner);
-        inner.budget = bytes;
-        self.count_evicted(inner.evict());
+        let mut gone = Gone::default();
+        {
+            let mut inner = lock(&self.inner);
+            inner.budget = bytes;
+            inner.evict(&mut gone);
+        }
+        self.count_evicted(gone);
     }
 
     /// Put in what the caller has just stored under `key`. More than the
     /// budget is not kept.
     pub fn insert(&self, key: CacheKey, data: Cached) {
-        self.count_evicted(lock(&self.inner).insert(key, data));
+        let gone = lock(&self.inner).insert(key, data);
+        self.count_evicted(gone);
     }
 
     /// The content of `key` if it is here.
@@ -339,6 +392,13 @@ impl SegmentCache {
                 "# HELP {name} Segment cache: {help}\n# TYPE {name} {kind}\n{name} {n}"
             );
         }
+        let [used, free] = crate::blocks::memory();
+        let name = "churnfs_segment_memory_bytes";
+        let _ = writeln!(
+            out,
+            "# HELP {name} Memory of cached and of unsaved segments, and what is kept for more\n\
+             # TYPE {name} gauge\n{name}{{state=\"used\"}} {used}\n{name}{{state=\"free\"}} {free}"
+        );
     }
 }
 
@@ -359,10 +419,50 @@ pub fn process_cache() -> Option<Arc<SegmentCache>> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use churnfs_core::BLOCK_SIZE;
+
     use super::*;
+
+    thread_local! {
+        /// Entries that left the cache on this thread without its lock.
+        static UNLOCKED: RefCell<Option<(Arc<SegmentCache>, usize)>> = const { RefCell::new(None) };
+    }
+
+    /// Runs before the memory of `gone` goes back.
+    pub(super) fn gone_hook(gone: &Gone) {
+        if gone.entries.is_empty() {
+            return; // it may go at any time
+        }
+        UNLOCKED.with_borrow_mut(|u| {
+            if let Some((cache, n)) = u {
+                let inner = cache.inner.try_lock().expect("the cache is locked");
+                assert!(inner.flights.is_empty(), "somebody waits");
+                *n += gone.entries.len();
+            }
+        });
+    }
+
+    #[test]
+    fn memory_goes_back_without_the_lock() {
+        let c = SegmentCache::new(2 * cost(&data(1)));
+        UNLOCKED.set(Some((Arc::clone(&c), 0)));
+        let gone = || UNLOCKED.with_borrow(|u| u.as_ref().unwrap().1);
+        c.insert(key(1, "a"), data(1));
+        c.insert(key(1, "b"), data(1));
+        c.insert(key(1, "b"), data(1));
+        assert_eq!(gone(), 1, "replaced");
+        c.insert(key(1, "c"), data(1));
+        assert_eq!(gone(), 2, "no room");
+        c.get_or_load(&key(1, "d"), || Ok(Some(data(1)))).unwrap();
+        assert_eq!(gone(), 3, "no room for a download");
+        c.set_budget(0);
+        assert_eq!(gone(), 5, "a smaller budget");
+        UNLOCKED.set(None);
+    }
 
     fn key(volume: u8, object: &str) -> CacheKey {
         CacheKey {
@@ -372,13 +472,18 @@ mod tests {
         }
     }
 
-    fn data(len: usize) -> Cached {
-        vec![7; len].into()
+    /// So many blocks that begin with `tag`.
+    fn tagged(tag: u8, blocks: usize) -> Cached {
+        vec![tag; blocks * BLOCK_SIZE].into()
+    }
+
+    fn data(blocks: usize) -> Cached {
+        tagged(7, blocks)
     }
 
     fn bytes(found: Loaded) -> Vec<u8> {
         match found {
-            Some(Cached::Bytes(b)) => b.to_vec(),
+            Some(Cached::Bytes(b)) => b.iter().map(|b| b[0]).collect(),
             other => panic!("{other:?}"),
         }
     }
@@ -410,20 +515,20 @@ mod tests {
 
     #[test]
     fn the_least_recently_used_goes_first() {
-        let c = SegmentCache::new(3 * cost(&data(100)));
+        let c = SegmentCache::new(3 * cost(&data(2)));
         let k: Vec<_> = (0..5).map(|i| key(i % 2, &format!("o{i}"))).collect();
         for k in &k[..3] {
-            c.insert(k.clone(), data(100));
+            c.insert(k.clone(), data(2));
             check(&c);
         }
         c.get_or_load(&k[0], || panic!("it is there")).unwrap();
-        c.insert(k[3].clone(), data(100));
+        c.insert(k[3].clone(), data(2));
         assert!(held(&c, &k[0]) && !held(&c, &k[1]) && held(&c, &k[2]));
-        c.insert(k[4].clone(), data(100));
+        c.insert(k[4].clone(), data(2));
         assert!(held(&c, &k[0]) && !held(&c, &k[2]) && held(&c, &k[3]));
         check(&c);
         // The same key again takes its room only once.
-        c.insert(k[4].clone(), data(50));
+        c.insert(k[4].clone(), data(1));
         check(&c);
         assert_eq!(c.stats().evictions, 2);
         // Volume and offset are part of the key.
@@ -436,23 +541,23 @@ mod tests {
 
     #[test]
     fn the_budget_holds_at_its_edges() {
-        let c = SegmentCache::new(1000);
-        c.insert(key(1, "large"), data(1000));
+        let c = SegmentCache::new(cost(&data(9)));
+        c.insert(key(1, "large"), data(10));
         assert_eq!(c.stats().bytes, 0, "larger than the budget");
-        c.insert(key(1, "fits"), data(1000 - ENTRY_COST as usize));
-        assert_eq!(c.stats().bytes, 1000);
+        c.insert(key(1, "fits"), data(9));
+        assert_eq!(c.stats().bytes, cost(&data(9)));
         c.insert(key(1, "empty"), data(0));
         assert_eq!(c.stats().bytes, ENTRY_COST);
-        c.insert(key(1, "a"), data(300));
+        c.insert(key(1, "a"), data(3));
         check(&c);
-        c.set_budget(450);
+        c.set_budget(cost(&data(3)));
         check(&c);
         assert!(held(&c, &key(1, "a")) && !held(&c, &key(1, "empty")));
         c.set_budget(0);
         check(&c);
         assert_eq!(c.stats().bytes, 0);
         let got = c
-            .get_or_load(&key(1, "a"), || Ok(Some(vec![1].into())))
+            .get_or_load(&key(1, "a"), || Ok(Some(tagged(1, 1))))
             .unwrap();
         assert_eq!(bytes(got), [1], "returned, though not kept");
         c.insert(key(1, "empty"), data(0));
@@ -463,13 +568,13 @@ mod tests {
     #[test]
     fn eviction_removes_only_what_it_must() {
         const N: u64 = 100_000;
-        let c = SegmentCache::new(N * cost(&data(1)));
+        let c = SegmentCache::new(N * cost(&data(0)));
         for i in 0..N {
-            c.insert(key(1, &i.to_string()), data(1));
+            c.insert(key(1, &i.to_string()), data(0));
         }
         assert_eq!(c.stats().evictions, 0);
         for i in N..2 * N {
-            c.insert(key(1, &i.to_string()), data(1));
+            c.insert(key(1, &i.to_string()), data(0));
             assert_eq!(c.stats().evictions, i - N + 1);
         }
         check(&c);
@@ -486,7 +591,7 @@ mod tests {
         }
         impl std::error::Error for Marker {}
 
-        let c = SegmentCache::new(1000);
+        let c = SegmentCache::new(100_000);
         let k = key(1, "a");
         std::thread::scope(|s| {
             let readers: Vec<_> = (0..16)
@@ -511,7 +616,7 @@ mod tests {
             }
         });
         assert_eq!((c.stats().misses, c.stats().joined), (1, 15));
-        let got = c.get_or_load(&k, || Ok(Some(vec![5].into()))).unwrap();
+        let got = c.get_or_load(&k, || Ok(Some(tagged(5, 1)))).unwrap();
         assert_eq!(bytes(got), [5]);
         // An error of the system wraps nothing, so it is found itself.
         let e = c
@@ -524,7 +629,7 @@ mod tests {
 
     #[test]
     fn a_download_that_panics_leaves_nobody_waiting() {
-        let c = SegmentCache::new(1000);
+        let c = SegmentCache::new(100_000);
         let k = key(1, "a");
         let (tx, rx) = mpsc::channel();
         for _ in 0..4 {
@@ -545,14 +650,14 @@ mod tests {
         assert_eq!(got.iter().filter(|r| r.is_err()).count(), 1, "the loader");
         assert_eq!(got.iter().flatten().filter(|r| r.is_err()).count(), 3);
         assert!(c
-            .get_or_load(&k, || Ok(Some(vec![1].into())))
+            .get_or_load(&k, || Ok(Some(tagged(1, 1))))
             .unwrap()
             .is_some());
     }
 
     #[test]
     fn a_download_holds_up_no_other_key() {
-        let c = SegmentCache::new(1000);
+        let c = SegmentCache::new(100_000);
         c.insert(key(1, "here"), data(1));
         let (started, wait_started) = mpsc::channel();
         let (end, wait_end) = mpsc::channel::<()>();
@@ -568,7 +673,7 @@ mod tests {
             wait_started.recv().unwrap();
             c.get_or_load(&key(1, "here"), || panic!("it is there"))
                 .unwrap();
-            c.get_or_load(&key(1, "other"), || Ok(Some(vec![2].into())))
+            c.get_or_load(&key(1, "other"), || Ok(Some(tagged(2, 1))))
                 .unwrap();
             c.insert(key(1, "new"), data(1));
             end.send(()).unwrap();
@@ -578,10 +683,10 @@ mod tests {
 
     #[test]
     fn metrics_name_every_number() {
-        let c = SegmentCache::new(1000);
+        let c = SegmentCache::new(100_000);
         let k = key(1, "a");
         for _ in 0..3 {
-            c.get_or_load(&k, || Ok(Some(vec![0; 72].into()))).unwrap();
+            c.get_or_load(&k, || Ok(Some(data(1)))).unwrap();
         }
         c.set_budget(100);
         let mut text = String::new();
@@ -595,6 +700,13 @@ mod tests {
             "churnfs_segment_cache_budget_bytes 100",
         ] {
             assert!(text.lines().any(|l| l == line), "{line} in {text}");
+        }
+        for state in ["used", "free"] {
+            let name = format!("churnfs_segment_memory_bytes{{state=\"{state}\"}} ");
+            assert!(
+                text.lines().any(|l| l.starts_with(&name)),
+                "{name}in {text}"
+            );
         }
     }
 }

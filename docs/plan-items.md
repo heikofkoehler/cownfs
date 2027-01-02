@@ -510,11 +510,40 @@ Tests A, B and C of the [log design](local-log-design.md#10-tests-that-would-fin
 
 ### 3.40 Memory of a server that reads back what it stored (S)
 
-A server with 1.5 GiB was killed for memory, although its segment cache is limited to 512 MiB. Found by 3.28a.
+*Merged.*
 
-64 users read back 80,000 files of 4 KiB right after they wrote them. In all three tries, one of them on a491065, memory outside the page cache went from 0.9 to 1.5 GB in about 20 s, while the cache stayed at 512 MiB. With `MALLOC_MMAP_THRESHOLD_=65536` in the environment the same run stayed below 650 MB and ended at about 300 MB (two tries). So glibc probably keeps the freed buffers of segments, which have 0.3 MB on average here, between those that are still in use. Since 4.20 the server sets that threshold to 4 MiB itself (`limit_heaps`) and has fewer heaps. It was not killed in the one run since. But it took 704 MB before the files were read and 1,541 MB while they were, without the page cache, of the 1,611 MB it may have: not repaired.
+A server with 1.5 GiB was killed for memory, although its segment cache is limited to 512 MiB. Found by 3.28a, when 64 users read back 80,000 files of 4 KiB right after they wrote them.
 
-object/segcache.rs, nfs/server/conn.rs (`limit_heaps`). First find out what the memory is, then choose between a lower threshold, buffers of a few fixed sizes, and a cache that maps its own memory. Large requests must not get slower: 4.20 has the measurement. `e2e/measure.sh --unpack 64:80000:0 --warm` runs this load and prints how much memory outside the page cache the server took before and while it read. It fails only if the server is killed. Test: memory outside the page cache stays below the limits that are set plus 30%, also after the cache was replaced ten times by segments of other sizes.
+object/{blocks,segcache,segment}.rs. How it works: [architecture.md](architecture.md#memory-of-segments). Test: nfs/tests/segment_memory.rs, in one process: the cache is replaced twelve times by segments of other sizes, half of the small entries stay in use, and volumes write up to 256 MiB of unsaved data. Each time the process may take the limits plus 30%. Without `/proc` it checks no memory.
+
+What the memory was, by `mallinfo2`, `malloc_info`, `smaps_rollup` and `memory.stat` in that run on bb645ca:
+
+| | Before the read-back | At its end |
+|---|---|---|
+| Anonymous memory of the process | 697 MB | 1,477 MB |
+| Heap in use (512 of it is the cache) | 571 to 579 MB | 557 MB |
+| Free memory that glibc keeps | 119 to 127 MB | 946 MB |
+| Page cache, kernel | 0, 3 MB | 0, 5 MB |
+
+The commit thread had filled the cache, all from one heap. The read-back took its memory from the heaps of other threads, and the first one kept its 516 MB, all free. Unsaved data had the same fault: five bursts of 128 MiB from changing threads left 612 MB with nothing in use. It also counted twice during an upload.
+
+Before and after:
+
+| | bb645ca | 3.40 |
+|---|---|---|
+| Peak of the container in `e2e/measure.sh --unpack 64:80000:0 --warm` | 1,558 MB | 726, 716 and 727 MB in three runs, fsck clean |
+| segment_memory.rs, limit 256 MiB: at most 333 allowed | 456 MiB after the first replacement, where it fails | 309 to 320 MiB |
+| The same with 256 MiB of unsaved data: at most 665 allowed | not reached | 584 to 632 MiB |
+| WRITE of 1 MiB through `Fs` | 2.32 to 2.68 ms | 2.46 to 2.51 ms |
+| Its commit, for each MiB, into memory | 0.34 to 0.68 ms | 0.29 to 0.42 ms |
+| READ of 1 MiB through `Fs` | 4.16 to 4.23 ms | 4.15 to 4.24 ms |
+| Cached read at the device: 1 MiB, 4 KiB | 18 to 20 us, 0.63 to 0.81 us | 23 to 25 us, 0.62 to 0.68 us |
+| `write_block` alone | 0.2 to 0.3 us | 0.5 to 0.6 us |
+| [conn_memory.rs](../crates/churnfs-nfs/tests/conn_memory.rs) (4.20): each of 10,000 connections | 71 and 72 KB | 70 and 71 KB |
+
+The times are the best of several rounds, in four runs in turns on a busy machine with 18 CPUs (Linux, release build).
+
+Not chosen, measured with a cache of 128 MiB whose content changes ten times: a lower mmap threshold still takes 1.95 times the budget for a mix of sizes, and gives each large request a mapping of its own. `malloc_trim` after every 32 MiB takes 1.25 times, but 1.55 if half of the entries of one block stay in use. With the pool it is 1.26 and 1.0. A mapping for each entry can need more maps than Linux allows.
 
 ## M4. Client state is right, and a volume is open only while it is used
 
@@ -729,7 +758,7 @@ From 4.10: `forget_state` in cluster.rs drops the state of a volume when its gat
 
 Each volume may take about 670 MiB today. With 250,000 open volumes the busy 1% decide how much memory a node needs, not the idle ones.
 
-core/store.rs, object/{segment,segcache,volume}.rs. After 4.19, which has the one scheduler. One budget for tree nodes and table pages of all volumes (today 10,000 nodes in each of four arenas per volume), one limit for unsaved bytes (today 256 MiB per volume) with a smaller one per volume, so that one writer cannot stop the others, and one upload pool with a fair share per volume (today 16 threads each). A segment buffer grows with its content: today the first 4 KiB write allocates 2 MiB, which is 5 GB for 2,500 volumes. The segment cache has one lock for the whole process; split it.
+core/store.rs, object/{segment,segcache,volume}.rs. After 4.19, which has the one scheduler. One budget for tree nodes and table pages of all volumes (today 10,000 nodes in each of four arenas per volume), one limit for unsaved bytes (today 256 MiB per volume) with a smaller one per volume, so that one writer cannot stop the others, and one upload pool with a fair share per volume (today 16 threads each). The segment cache has one lock for the whole process; split it.
 
 Done when: 2,500 volumes that write and read at the same time stay within the budget, 1,000 and 2,500 need the same memory, and a small write to one volume is not slower than twice its time alone while another fills the budget. Counting memory must be exact enough for that: compare the count with what the allocator says.
 
@@ -741,7 +770,14 @@ From 4.20: the memory of large requests and of large replies has two budgets of 
 
 From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, and about 500 once 5.6 is there. [Measured](garbage-collection.md#compaction), two passes manage 600 with 20 ms per request, but only 270 to 430 with 50 ms. So two are too few after 5.6 on a slow store. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
 
-From 3.28a: a server whose cache turns over keeps far more memory than the budget says. 3.40 repairs it; count what it leaves.
+From 3.40: [cached and unsaved segments](architecture.md#memory-of-segments) take what is in use and at most 16 MiB more (`blocks::memory`). What is left to count or to limit:
+- Downloads: up to 8 for each request, each with its object and its blocks. Uploads: two copies of each object, 16 at a time for each volume.
+- Table pages that left the cache: up to 16 MiB until the heaps are tidied. The time of `malloc_trim` grows with the heaps of all volumes: 6 to 12 ms with 0.1 GB, 37 to 93 ms with 1 GB, 60 to 400 ms with 4 GB, which is the target for 250,000 volumes at rest. Other threads waited up to about 30 ms for a `malloc` meanwhile, 14 ms without it. (A C program with heaps full of small pieces, glibc 2.36, 18 CPUs, so only the order of magnitude counts.) A READ that loads a page waits for it, or the commit thread after the manifest is stored. That breaks the [target](plan.md#density) that no step takes longer with more volumes. So first take it out of requests and commits, or make it rarer as the heaps grow.
+- Tree nodes are in the heaps and have the fault that segments had, when many volumes close or other threads use them. Count what is freed, and tidy the heaps as `Gone` in segcache.rs does, but only after the change above.
+- The heaps of `limit_heaps`, at most 32: the 10 MB for each CPU were measured with image files. With many uploads and downloads of segments they kept 12 to 20 MiB for each: 218 to 369 MiB with 18 CPUs, with the store in the same process. Each of them puts buffers of 2 MiB into the heap of its thread, and a small piece that stays above keeps the heap from shrinking. Measure it on a real server, or tidy the heaps after such bursts too. With a small budget on a large machine they alone are more than 30% of it.
+- An entry of the cache takes about 250 bytes besides its data (estimated), and `ENTRY_COST` counts 128. With segments of one block that is 3%.
+- The pool has one lock, taken once for each block that is written and once for each segment that is read from the store or freed. Split it together with that of the cache if it shows.
+- On a system with pages of more than 4 KiB, free blocks go back only in whole pages, so more can stay than the 16 MiB.
 
 ### 4.16 Placement by request, home nodes, limits, drain (L)
 
