@@ -286,8 +286,8 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 
 - V3.4 goes before V4.5 although its wave is later, because it decides the fields of a snapshot that
   forks use.
-- 5.22a runs as soon as it can, also before the gate of M4. It decides whether 5.9 and 5.10 stay,
-  and a miss changes the format.
+- 5.22a runs as soon as it can, also before the gate of M4. It decides whether 5.10 stays,
+  and a miss can change the format.
 
 #### The same files
 

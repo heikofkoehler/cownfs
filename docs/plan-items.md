@@ -1152,7 +1152,7 @@ Why it is so:
 Notes for what comes next:
 
 - Calls for tests: `Fs::debug_join_extents(most)` joins what is already written. It stays useful after 5.10, because it makes extents of every length at any place. The tests are in core/engine/runs.rs; the models of snapshots, replays and a full disk, the sweeps with failing reads and the backup tests join too.
-- `foresee` lists the window of the first and of the last block of a write. To find the entry before a key needs no nodes but those on the way to the key, so this is more than is read today; 5.10 needs it.
+- `foresee` lists the blocks of a write, and a read scans them, not their windows. The entry before a key is on the way to the key, and so is the place behind it, so a split needs no more. With windows a few percent of the small reads and writes would fetch one more leaf. A writer that joins what is beside its blocks (5.10) has to list the window of the first and of the last one.
 - Taking it out again: 5.10 alone by its writer. 5.9 too: the two codecs, `CHILD_SIZE`, `extent_at` and the versions, before the freeze.
 
 Known limits: no volume is smaller before 5.10. A delete reads every leaf of the extent tree until 5.11. Volumes and images of the version before are refused.
@@ -1161,7 +1161,7 @@ Known limits: no volume is smaller before 5.10. A delete reads every leaf of the
 
 About 4 times fewer entries for sequential files.
 
-core/engine/files.rs, core/space.rs. The format has all it needs since 5.9: up to 4 blocks (`RUN`), which is no option and not in the manifest. No client sees where an extent ends, so the records of the local log do not change, and a replay may make others. Random overwrites pass the model test. Measure bytes of extent nodes for sequential, small-file and random-overwrite volumes. Keep 5.9 and 5.10 only if sequential volumes need at least 2.5 times fewer bytes and the other two at most 5% more; otherwise remove both before the freeze.
+core/engine/files.rs, core/space.rs. The format has all it needs since 5.9: up to 4 blocks (`RUN`), which is no option and not in the manifest. No client sees where an extent ends, so the records of the local log do not change, and a replay may make others. Random overwrites pass the model test. Measure bytes of extent nodes for sequential, small-file and random-overwrite volumes. Keep 5.10 only if sequential volumes need at least 2.5 times fewer bytes and the other two at most 5% more; otherwise remove it before the freeze. 5.9 may stay then, because it costs no stored byte.
 
 From 5.9, where a writer was tried and not kept: for each window it allocated all blocks that need a new place, wrote them, and then changed the tree once. Nodes of the extent tree, with a volume in memory:
 
