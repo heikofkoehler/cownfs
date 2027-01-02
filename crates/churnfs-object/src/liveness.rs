@@ -1428,7 +1428,7 @@ impl NodeLease {
         )
     }
 
-    fn is_over(&self) -> io::Error {
+    pub(crate) fn is_over(&self) -> io::Error {
         io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -1438,7 +1438,7 @@ impl NodeLease {
         )
     }
 
-    fn has_stopped(&self) -> io::Error {
+    pub(crate) fn has_stopped(&self) -> io::Error {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("node {} has stopped", self.node),
@@ -1607,7 +1607,7 @@ impl NodeLease {
     /// and that one would not know of it.
     ///
     /// Sends a beat at once. All who ask while one is under way share the next.
-    fn intend(&self, vol: VolumeId) -> io::Result<()> {
+    pub(crate) fn intend(&self, vol: VolumeId) -> io::Result<()> {
         let mine = {
             let mut list = self.list.lock().unwrap();
             if list.left.contains_key(&vol) {
@@ -1633,7 +1633,7 @@ impl NodeLease {
     }
 
     /// No takeover manifest of ours for `vol` can arrive any more.
-    fn intends_no_more(&self, vol: VolumeId) {
+    pub(crate) fn intends_no_more(&self, vol: VolumeId) {
         self.list.lock().unwrap().intended.remove(&vol);
     }
 

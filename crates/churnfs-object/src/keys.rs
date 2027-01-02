@@ -12,7 +12,8 @@
 //!                                                    write-once; segments moved by the compaction
 //! <root>/vol/<uuid>/pins/<node-id>                   reader pin
 //! <root>/vol/<uuid>/state/<gen:020>                  NFS state for a planned move
-//! <root>/vol/<uuid>/forks/                           reserved for the list of forks
+//! <root>/vol/<uuid>/forks/<entry:016x>-<uuid of the fork>
+//!                                                    write-once; whether a fork comes into being
 //! <root>/names/<name>                                the uuid of a volume outside a cluster
 //! <root>/cluster/ns/<gen:020>                        write-once; namespace map
 //! <root>/cluster/ctl/<gen:020>                       write-once; controller log
@@ -375,6 +376,27 @@ impl VolumeKeys {
         format!("{}/state/{}", self.base, gen_name(gen))
     }
 
+    /// Directory of the objects that decide whether a fork of this volume comes
+    /// into being.
+    pub fn forks_dir(&self) -> String {
+        format!("{}/forks", self.base)
+    }
+
+    /// The one for the volume `fork`, whose entry has the key `entry`
+    /// ([`churnfs_core::engine::entry_key`]). They sort as the entries do.
+    pub fn fork_decision(&self, entry: u64, fork: VolumeId) -> String {
+        format!("{}/{entry:016x}-{fork}", self.forks_dir())
+    }
+
+    /// The entry and the fork that a key of [`Self::fork_decision`] names, or
+    /// `None` for anything else.
+    pub fn parse_fork_decision(&self, key: &str) -> Option<(u64, VolumeId)> {
+        let rest = key.strip_prefix(&self.forks_dir())?.strip_prefix('/')?;
+        let (entry, fork) = rest.split_once('-')?;
+        let (entry, fork) = (parse_hex(entry, 16)?, VolumeId::parse(fork).ok()?);
+        (self.fork_decision(entry, fork) == key).then_some((entry, fork))
+    }
+
     pub fn pin(&self, node_id: &str) -> io::Result<String> {
         validate_id("node id", node_id)?;
         Ok(format!("{}/pins/{node_id}", self.base))
@@ -477,6 +499,51 @@ mod tests {
         let bare = VolumeKeys::new("", id).unwrap();
         let first = format!("vol/{ID}/manifest/00000000000000000000");
         assert_eq!(bare.manifest(0), first);
+    }
+
+    /// What decides about a fork has the key of its entry first, so a listing has
+    /// the order of the names, and a name is not enough to take one for another.
+    #[test]
+    fn decisions_about_forks() {
+        let (p, a, b) = (test_id("p"), test_id("a"), test_id("b"));
+        let k = VolumeKeys::new("r", p).unwrap();
+        let key = k.fork_decision(0x4000_0000_0280_0003, a);
+        assert_eq!(key, format!("r/vol/{p}/forks/4000000002800003-{a}"));
+        assert_eq!(
+            k.parse_fork_decision(&key),
+            Some((0x4000_0000_0280_0003, a))
+        );
+        let entry = churnfs_core::engine::entry_key;
+        let entries = [
+            entry(5, 3),
+            entry(5, 4),
+            entry(5, 1000),
+            entry(6, 0),
+            entry(1 << 30, 1),
+        ];
+        let names = entries.map(|e| [a.min(b), a.max(b)].map(|f| k.fork_decision(e, f)));
+        assert!(names.concat().is_sorted());
+
+        let other = VolumeKeys::new("r", a).unwrap();
+        assert_eq!(other.parse_fork_decision(&key), None);
+        for wrong in [
+            key.replace("028", "0000000028"),
+            key[..key.len() - 1].to_string(),
+            format!("{key}0"),
+            format!("{key}/x"),
+            key.replace(&format!("-{a}"), ""),
+            k.fork_decision(0xab, a).replace("ab-", "AB-"),
+            k.forks_dir(),
+            k.manifest(7),
+        ] {
+            assert_eq!(k.parse_fork_decision(&wrong), None, "{wrong}");
+        }
+        // No garbage collector of data looks at them.
+        let dirs = k.data_dirs();
+        assert!(
+            !dirs.iter().any(|d| key.starts_with(d.as_str())),
+            "{dirs:?}"
+        );
     }
 
     /// One volume has one form, and a name is never taken for one.

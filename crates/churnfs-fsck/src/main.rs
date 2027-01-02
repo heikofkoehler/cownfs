@@ -463,7 +463,8 @@ mod tests {
     use std::io;
     use std::sync::Mutex;
 
-    use churnfs_core::engine::{Fs, ROOT_INO};
+    use churnfs_core::engine::{Fs, NewFork, ROOT_INO};
+    use churnfs_object::branch::{first_use_as, FirstUse, ForkPath};
     use churnfs_object::manifest::{LogMark, Loss, Manifest};
     use churnfs_object::segtable::{Change, Entry, Live, Location, TableRoot};
     use churnfs_object::{create_volume, ManifestLog, MemObjectStore};
@@ -695,17 +696,32 @@ mod tests {
             fs.write(f.unwrap(), 0, &[1; 5000]).unwrap();
         }
         let snap = fs.snapshot_create(b"s").unwrap();
+        let new = NewFork {
+            name: b"b",
+            uuid: b.0,
+            ..Default::default()
+        };
+        let entry = fs.fork_add(snap, &new).unwrap().key;
         fs.commit().unwrap();
         let of_p = VolumeKeys::new("r", p).unwrap();
-        let entry = ManifestLog::in_bucket(bucket.clone(), &of_p)
+        let next = ManifestLog::in_bucket(bucket.clone(), &of_p)
             .head(0)
             .unwrap()
             .unwrap()
             .next_block
             / 512;
         drop(fs);
-        let m = churnfs_object::debug_create_branch(bucket.clone(), "r", p, snap, b, "n", None);
-        let m = m.unwrap();
+        let f = ForkPath {
+            fork: b,
+            parent: p,
+            entry,
+        };
+        let used = first_use_as(&bucket, "r", &f, ("n", 1), &mut |_| panic!("it is there"));
+        let Ok(FirstUse::Opened(used, volume)) = used else {
+            panic!("not opened");
+        };
+        let m = volume.last_manifest();
+        drop((used, volume));
         let keys = VolumeKeys::new("r", b).unwrap();
         let check = || {
             let mut out = Vec::new();
@@ -716,7 +732,7 @@ mod tests {
         assert!(healthy, "{out}");
         let lineage = m.lineage.as_ref().unwrap();
         let end = lineage.ancestors[0].end;
-        assert!(end <= entry);
+        assert!(end <= next && lineage.entry == entry);
         let line = format!(
             "lineage: inherited={} entry={} ancestors={p}:{end}\n",
             m.blocks_in_use, lineage.entry
