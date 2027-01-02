@@ -359,6 +359,44 @@ fn blocking_lock_types_conflict() {
     assert!(wrong.is_empty(), "wrong replies:\n{}", wrong.join("\n"));
 }
 
+/// A lock owner has several ranges, and others get exactly what is free: also
+/// after it has unlocked the middle of one, and with another type in a part.
+#[test]
+fn an_owner_has_several_ranges() {
+    let mut p = LockPair::new();
+    // What B can lock of the first 40 bytes: `w` to write, `r` to read.
+    let free = |p: &mut LockPair| -> String {
+        let mut free = String::new();
+        for at in 0..40 {
+            free.push('-');
+            for (kind, name) in [(READ_LT, 'r'), (WRITE_LT, 'w')] {
+                let (st, got) = p.lock_b(kind, at, 1);
+                if st == 0 {
+                    (free.pop(), free.push(name));
+                    p.unlock(&got, kind, at, 1);
+                } else {
+                    assert_eq!(st, NFS4ERR_DENIED);
+                }
+            }
+        }
+        free
+    };
+    let (_, first) = p.lock_a(WRITE_LT, 0, 10);
+    let (_, both) = p.lock_a(WRITE_LT, 20, 10);
+    let (first, both) = (lock_stateid(&first), lock_stateid(&both));
+    assert_eq!(free(&mut p), "----------wwwwwwwwww----------wwwwwwwwww");
+    // One state ID for the file, with a number that goes up.
+    assert_eq!((first[3], both[3], &first[4..]), (0, 1, &both[4..]));
+    let (_, read) = p.lock_a(READ_LT, 24, 2);
+    assert_eq!(free(&mut p), "----------wwwwwwwwww----rr----wwwwwwwwww");
+    p.unlock(&read, WRITE_LT, 5, 17);
+    assert_eq!(free(&mut p), "-----wwwwwwwwwwwwwwwww--rr----wwwwwwwwww");
+    let (_, last) = p.lock_a(WRITE_LT, 30, u64::MAX);
+    assert_eq!(free(&mut p), "-----wwwwwwwwwwwwwwwww--rr--------------");
+    p.unlock(&last, WRITE_LT, 0, u64::MAX);
+    assert_eq!(free(&mut p), "w".repeat(40));
+}
+
 /// How a client waits for a blocking lock: it repeats the LOCK until the
 /// holder has unlocked.
 #[test]

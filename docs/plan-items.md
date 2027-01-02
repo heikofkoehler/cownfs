@@ -489,23 +489,23 @@ nfs/state/{steps,opens,clients,log}.rs, server/{ops_open,ops_names,exec,waiting}
 
 ### 4.6 Lock state (1 of 2): range table (M)
 
-An owner needs several ranges.
+*Merged.*
 
-New nfs/state/locks.rs with a per-byte model test. Indexed per file. PS-11.
+An owner could have one range only, and LOCK looked at the locks of all clients.
 
-From wave 5: replaying an `Unlock` record removes a lock only if offset and length are the same as the lock's. The server removes the whole lock of that state ID, so after LOCK 0–10 and LOCKU of the whole file the lock is still there after a replay (`--state-wal`) and on a standby. Replay has to do the same range operation as `unlock()`. Test: that sequence, then replay.
-
-From 4.4: the order of locks is at the top of nfs/state/mod.rs. `conflict`, the lock for the check of byte-range locks, and the scans of all buckets in `lock()` and `find_lock_key()` end here: give locks a table by file like `Opens`, with the same rules (bucket of the client first, a change goes to the log before the shard is released). Another record of a lock needs another version of the records.
+nfs/state/{locks,table,clients,log}.rs. PS-11. How it works: [v40-state-partitioning.md](v40-state-partitioning.md#41-shard-the-statemanager-itself). The records of the state have version 4. A replay does the same with a range as the operation. `locks_of(volume)` is for 4.10, 4.14 and V2.3.
 
 ### 4.7 Lock state (2 of 2): operations and reclaim (M)
 
-The second range of an owner is lost after a crash today.
+An owner that has a lock already cannot name it in a LOCK or in a reclaim.
 
 nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and existing-owner forms. Move test with two ranges.
 
 From 4.2: LOCK with a state ID that names no open gets the error of `StateManager::missing_state`; the client ID 1 fallback is gone. For an existing lock owner the lock is still not looked up.
 
-From 4.5: LOCK with a new lock owner is a step of its open owner (`op_lock` in server/ops_open.rs), and a repetition gets the first answer. LOCK with an existing lock owner and LOCKU have the number of the lock owner, which has rules of its own still: give them those of state/steps.rs. A LOCK whose lock owner names another client than its open gets BAD_STATEID.
+From 4.5: LOCK with a new lock owner is a step of its open owner (`op_lock` in server/ops_open.rs), and a repetition gets the first answer. A LOCK whose lock owner names another client than its open gets BAD_STATEID.
+
+From 4.6: LOCKU has the number of the lock owner, which has rules of its own still (`StateManager::unlock`): a repetition is known by the number and the state ID alone, not by its range, an error does not count, and nothing is known of an owner whose last lock is gone. Give it those of state/steps.rs. Each lock has the state ID of its open (`LockRecord::open`), also after a replay or a move, for the check of the open mode, for CLOSE, which leaves the locks alone today, and for 6.4; after a reclaim it is zero if the client named an open that is not known. Nothing limits the ranges of an owner: each is 24 bytes, and a LOCK or LOCKU in front of many moves them.
 
 The tests of pynfs that this item repairs are in `e2e/conformance/pynfs-expected.txt`; take their lines out.
 

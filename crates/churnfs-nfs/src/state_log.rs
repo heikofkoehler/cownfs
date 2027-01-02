@@ -268,7 +268,7 @@ mod tests {
             standby.write_all(&1u64.to_be_bytes()).unwrap();
             let mut answer = [0; 9];
             standby.read_exact(&mut answer).unwrap();
-            assert_eq!(&answer, b"\x02CWTL\x03\0\0\0");
+            assert_eq!(&answer, b"\x02CWTL\x04\0\0\0");
             let wait = Duration::from_secs(2);
             standby.set_read_timeout(Some(wait)).unwrap();
             let e = standby.read(&mut [0; 1]).unwrap_err();
@@ -281,10 +281,10 @@ mod tests {
     }
 
     /// The answers of a primary of version 1 (status, server ID, boot
-    /// generation, then records) and of version 2.
+    /// generation, then records) and of version 3.
     #[test]
     fn a_primary_of_another_version_is_not_lost() {
-        for answer in [b"\x01\0\0\0\x07\0\0\0\x08", b"\x02CWTL\x02\0\0\0"] {
+        for answer in [b"\x01\0\0\0\x07\0\0\0\x08", b"\x02CWTL\x03\0\0\0"] {
             let (state, listener, addr) = primary();
             let (done, ended) = mpsc::channel();
             let lost = Arc::new(AtomicBool::new(false));

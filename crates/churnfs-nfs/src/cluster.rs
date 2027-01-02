@@ -801,12 +801,12 @@ mod tests {
     fn state_of_another_version_or_volume_is_refused() {
         let error = |raw: &[u8]| decode_state(raw, [9; 16]).unwrap_err().to_string();
         let old = b"CWST\0\0\0\x01\0\0\0\x09\x02\0\0\0\0\0\0\0\x07";
-        let text = "open state of version 1, this build reads 3";
+        let text = "open state of version 1, this build reads 4";
         assert_eq!(error(old), text);
         assert_eq!(error(b"CWST\0\0\0\0"), text);
-        assert!(error(b"CWST\x02\0\0\0\0").contains("version 2"));
+        assert!(error(b"CWST\x03\0\0\0\0").contains("version 3"));
         assert!(error(b"CWST").contains("malformed"));
-        assert!(error(b"CWST\x03\xff\xff\xff\xff").contains("malformed"));
+        assert!(error(b"CWST\x04\xff\xff\xff\xff").contains("malformed"));
 
         let open = |volume| {
             encode_state(&[StateLogRecord::Open {

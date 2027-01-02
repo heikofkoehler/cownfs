@@ -13,7 +13,8 @@ use crate::nfs4::{
 };
 use crate::perm;
 use crate::state::{
-    Answer, Begun, Claim, OpenAnswer, OpenArgs, Opened, Reserved, Step, OPEN4_SHARE_ACCESS_WRITE,
+    Answer, Begun, Claim, LockArgs, OpenAnswer, OpenArgs, Opened, Reserved, Step,
+    OPEN4_SHARE_ACCESS_WRITE,
 };
 use crate::xdr::Writer;
 
@@ -452,7 +453,7 @@ impl Session {
         length: u64,
         new_lock_owner: bool,
         open_stateid: &StateId,
-        _lock_seqid: u32,
+        lock_seqid: u32,
         lock_stateid: &StateId,
         lock_owner: &(u64, Vec<u8>),
     ) -> OpResult {
@@ -503,18 +504,19 @@ impl Session {
         } else {
             None
         };
-        match self.shared.state.lock(
-            step,
-            clientid,
-            lock_owner_bytes.to_vec(),
-            self.key(file_ino),
+        let args = LockArgs {
+            client: clientid,
+            owner: lock_owner_bytes,
+            seqid: lock_seqid,
+            file: self.key(file_ino),
             locktype,
             offset,
             length,
-            open_st,
+            open: open_st,
             reclaim,
-        ) {
-            Ok(rec) => Self::encode_lock_response(&rec.stateid),
+        };
+        match self.shared.state.lock(step, args) {
+            Ok(stateid) => Self::encode_lock_response(&stateid),
             Err(NfsError::LockDenied(d)) => {
                 let mut w = Writer::new();
                 d.encode(&mut w);

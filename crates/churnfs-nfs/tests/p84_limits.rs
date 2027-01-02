@@ -285,12 +285,12 @@ fn a_connected_standby_gets_new_records_at_once() {
     standby
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    standby.write_all(b"CWTL\x03").unwrap();
+    standby.write_all(b"CWTL\x04").unwrap();
     standby.write_all(&1u64.to_be_bytes()).unwrap();
     // Status, tag and version.
     let mut head = [0u8; 9];
     standby.read_exact(&mut head).unwrap();
-    assert_eq!(&head, b"\x01CWTL\x03\0\0\0");
+    assert_eq!(&head, b"\x01CWTL\x04\0\0\0");
 
     for seq in 1..=3u64 {
         std::thread::sleep(Duration::from_millis(100));

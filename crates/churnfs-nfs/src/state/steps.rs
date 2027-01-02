@@ -21,7 +21,8 @@
 //! right: a client is never left with one that the server refuses.
 
 use super::clients::{Held, Owner};
-use super::opens::{Opened, Other};
+use super::opens::Opened;
+use super::table::Other;
 use super::*;
 
 /// Who makes a step.

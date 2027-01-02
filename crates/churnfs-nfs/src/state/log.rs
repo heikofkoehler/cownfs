@@ -44,16 +44,11 @@ pub enum StateLogRecord {
         share_deny: u32,
         seqid: u32,
     },
-    Lock {
-        clientid: u64,
-        owner: Vec<u8>,
-        file: FileKey,
-        offset: u64,
-        length: u64,
-        locktype: u32,
-        stateid: StateId,
-        seqid: u32,
-    },
+    /// The owner has this range too now, with this type: its earlier ranges in
+    /// the file stay but for what the new one covers.
+    Lock(LockRecord),
+    /// This range is unlocked, whatever the owner had locked of it. With the
+    /// state ID after the step.
     Unlock {
         stateid: StateId,
         offset: u64,
@@ -66,9 +61,10 @@ pub enum StateLogRecord {
 /// this far behind must resync (not implemented in v1; it errors).
 pub(super) const MAX_LOG_RECORDS: usize = 1_000_000;
 
-/// Version of the encoded records. 1 did not name the volume of a file, and 2
-/// neither the modes of each OPEN nor its answer.
-pub const STATE_VERSION: u8 = 3;
+/// Version of the encoded records. 1 did not name the volume of a file, 2
+/// neither the modes of each OPEN nor its answer, and in 3 a lock owner had one
+/// range.
+pub const STATE_VERSION: u8 = 4;
 
 impl StateLogRecord {
     /// Discriminant for the wire format.
@@ -88,7 +84,8 @@ impl StateLogRecord {
     /// earlier one has introduced.
     pub(crate) fn file(&self) -> Option<&FileKey> {
         match self {
-            StateLogRecord::Open { file, .. } | StateLogRecord::Lock { file, .. } => Some(file),
+            StateLogRecord::Open { file, .. } => Some(file),
+            StateLogRecord::Lock(lock) => Some(&lock.file),
             _ => None,
         }
     }
@@ -171,24 +168,16 @@ impl StateLogRecord {
                 u32b(&mut out, *share_deny);
                 u32b(&mut out, *seqid);
             }
-            StateLogRecord::Lock {
-                clientid,
-                owner,
-                file: f,
-                offset,
-                length,
-                locktype,
-                stateid,
-                seqid,
-            } => {
-                u64b(&mut out, *clientid);
-                bytes(&mut out, owner);
-                file(&mut out, f);
-                u64b(&mut out, *offset);
-                u64b(&mut out, *length);
-                u32b(&mut out, *locktype);
-                sid(&mut out, stateid);
-                u32b(&mut out, *seqid);
+            StateLogRecord::Lock(lock) => {
+                u64b(&mut out, lock.clientid);
+                bytes(&mut out, &lock.owner);
+                file(&mut out, &lock.file);
+                u64b(&mut out, lock.offset);
+                u64b(&mut out, lock.length);
+                u32b(&mut out, lock.locktype);
+                sid(&mut out, &lock.stateid);
+                u32b(&mut out, lock.seqid);
+                out.extend_from_slice(&lock.open);
             }
             StateLogRecord::Unlock {
                 stateid,
@@ -340,7 +329,9 @@ impl StateLogRecord {
                 let locktype = u32b(buf, &mut pos)?;
                 let stateid = sid(buf, &mut pos)?;
                 let seqid = u32b(buf, &mut pos)?;
-                StateLogRecord::Lock {
+                let open = buf.get(pos..pos + 12)?.try_into().ok()?;
+                pos += 12;
+                StateLogRecord::Lock(LockRecord {
                     clientid,
                     owner,
                     file,
@@ -349,7 +340,8 @@ impl StateLogRecord {
                     locktype,
                     stateid,
                     seqid,
-                }
+                    open,
+                })
             }
             7 => {
                 let stateid = sid(buf, &mut pos)?;

@@ -63,24 +63,30 @@ Consequences, all acceptable:
 
 Built. Each table is split into 64 parts with a lock each:
 
-- **Clients, by client ID.** With a client are its open owners and the list of its
-  opens, so that they go when its lease ends, and its byte-range locks.
+- **Clients, by client ID.** With a client are its open owners, its lock owners, and the
+  lists of its opens and locks, so that they go when its lease ends.
 - **Opens, by volume, then by file.** OPEN compares share modes with the other opens of
   the same file, also with those of other owners of the same client. All opens of a
   volume are found without a look at others, and a volume or file without opens has
   no entry.
-- **State IDs.** CLOSE, OPEN_DOWNGRADE and LOCK find the open by its ID.
+- **Byte-range locks, in the same way.** There is one entry for each lock owner and file,
+  with all ranges that the owner has locked there, in order and apart
+  ([state/locks.rs](../crates/churnfs-nfs/src/state/locks.rs)). A LOCK adds its range and
+  replaces the type where it covers an older one, a LOCKU cuts its range out, and with
+  the last range the entry goes.
+- **State IDs.** CLOSE, OPEN_DOWNGRADE and LOCK find the open by its ID, LOCKU the lock.
+  All ranges of a lock owner in a file have one state ID.
 
 A million opens in 250,000 volumes by 1,000 clients take 250 bytes each. An OPEN then
 takes 1 µs, a CLOSE or a look at an open less than 0.5 µs (measured 2027-01-01, M-series
 Mac, release build, without the network and the filesystem). Opens of one file are
 looked through one by one: 2 µs for an OPEN with 1,000 others of the same file,
-0.2 ms with 100,000. The check for conflicts of byte-range locks still looks at all
-clients, under a lock of its own (item 4.6 of the [plan](plan-items.md)).
+0.2 ms with 100,000. A LOCK takes 0.4 µs and looks only at the locks of its file, and an
+owner with one file takes about 700 bytes.
 
 Expired leases are removed as requests come in: an operation cleans the part of
-its client, SETCLIENTID cleans all of them, and an OPEN that an expired client is in
-the way of cleans that one. The opens of a removed client leave the tables one by
+its client, SETCLIENTID cleans all of them, and an OPEN or LOCK that an expired client is
+in the way of cleans that one. The opens and locks of a removed client leave the tables one by
 one, so that a client with a million of them stops nobody; until then they count for
 nothing.
 
@@ -107,6 +113,11 @@ every other number gets `BAD_SEQID` and changes nothing.
   `EXPIRED` if it comes again after a move.
 - A client keeps its 128 newest owners without an open, so that a repeated last CLOSE is
   known; that of an older one gets `EXPIRED`.
+
+**A lock owner** has one sequence number too, for all its files. It begins with the one in
+its LOCK, and LOCKU counts from there. Its rules are not complete yet: LOCK of an owner
+that has a lock already, and the limits of a range, come with item 4.7 of the
+[plan](plan-items.md).
 
 **An OPEN enters its open before it changes the file**: it is reserved together with the
 check of the share modes, before the file is emptied, and under the lock of the volume.
@@ -150,7 +161,7 @@ derivable from liveness; logging them would be write amplification for
 zero benefit).
 
 The shard standby tails the log over a dedicated TCP stream (`--tail-state`).
-Both sides name the version of the records first (3 today). If they differ, each says
+Both sides name the version of the records first (4 today). If they differ, each says
 so once, and the standby stops to follow and is not promoted: it has no state
 that clients could rely on. Update the standby before the primary, and start it
 again after the primary. A standby of version 1 sees only a primary with nothing
@@ -217,7 +228,8 @@ Stays local to the shard. Byte-range conflict detection only matters among
 contenders for the same file, and all of those rendezvous at the shard
 that owns the file — no distributed lock manager, ever. This is the
 payoff of partition-by-shard. Lock records ride the same change log as
-opens (§4.3), so failover preserves them.
+opens (§4.3), so failover preserves them: a replay does the same with a range as the
+server did.
 
 ### 4.6 Lease renewals at fleet scale
 
@@ -272,7 +284,7 @@ promotion of §4.3, and the drain in the third is not built.
 | WAL (§4.4) | Built: `--state-wal`. Every change is synced to the file, many with one sync; the IDs in it stay valid after a restart | `p65_wal`, `p94_stale_clients` |
 
 The state of the server is reworked again in M4 of the
-[plan](plan.md) (items 4.6 to 4.10).
+[plan](plan.md) (items 4.7 to 4.10).
 
 ## 8. Open questions
 

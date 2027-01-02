@@ -11,14 +11,9 @@
 
 use super::clients::{Bucket, Held};
 use super::steps::{ahead, Last};
+use super::table::{next_seqid, of_file, of_volume, ByFile, ById, Key, Other};
 use super::*;
 use std::collections::BTreeMap;
-
-/// The part of a state ID that stays the same when the open changes.
-pub(super) type Other = [u8; 12];
-
-/// Number of shards of each table. Must be a power of two.
-const SHARDS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct OpenRecord {
@@ -71,31 +66,6 @@ impl Modes {
     }
 }
 
-/// Sorted by volume, then by file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct OpenKey {
-    volume: [u8; 16],
-    ino: u64,
-    other: Other,
-}
-
-impl OpenKey {
-    fn new(file: FileKey, other: Other) -> Self {
-        OpenKey {
-            volume: file.volume,
-            ino: file.ino,
-            other,
-        }
-    }
-
-    fn file(&self) -> FileKey {
-        FileKey {
-            volume: self.volume,
-            ino: self.ino,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Open {
     client: u64,
@@ -137,17 +107,15 @@ impl Named {
     }
 }
 
-type Files = BTreeMap<OpenKey, Open>;
+type Files = BTreeMap<Key, Open>;
 
 /// The tables. What belongs to a client changes only while its bucket is
-/// locked; `files` is then locked before `ids`, and of each at most one shard.
+/// locked; `files` is then locked before `ids`, and of each at most one part.
 pub(super) struct Opens {
-    /// By volume: all opens of a file are in one shard.
-    files: [Mutex<Files>; SHARDS],
-    /// By the last byte of the ID, which is counted up.
-    ids: [Mutex<HashMap<Other, Named>>; SHARDS],
+    files: ByFile<Open>,
+    ids: ById<Named>,
     /// For a test that must fail then: [`StateManager::reserve`] releases the
-    /// shard between the check and the new record.
+    /// part between the check and the new record.
     #[cfg(test)]
     pub(super) gap: std::sync::atomic::AtomicBool,
 }
@@ -155,25 +123,20 @@ pub(super) struct Opens {
 impl Opens {
     pub(super) fn new() -> Self {
         Opens {
-            files: std::array::from_fn(|_| Mutex::default()),
-            ids: std::array::from_fn(|_| Mutex::default()),
+            files: ByFile::new(),
+            ids: ById::new(),
             #[cfg(test)]
             gap: Default::default(),
         }
     }
 
-    fn files(&self, volume: &[u8; 16]) -> MutexGuard<'_, Files> {
-        let n = u128::from_ne_bytes(*volume);
-        let n = (n as u64 ^ (n >> 64) as u64).wrapping_mul(0x9e3779b97f4a7c15);
-        self.files[(n >> 32) as usize % SHARDS].lock().unwrap()
-    }
-
-    fn ids(&self, other: &Other) -> MutexGuard<'_, HashMap<Other, Named>> {
-        self.ids[other[11] as usize % SHARDS].lock().unwrap()
+    #[cfg(test)]
+    pub(super) fn count(&self) -> (usize, usize) {
+        super::table::count(&self.files, &self.ids)
     }
 
     fn named(&self, other: &Other) -> Option<Named> {
-        self.ids(other).get(other).copied()
+        self.ids.part(other).get(other).copied()
     }
 
     pub(super) fn client_of(&self, other: &Other) -> Option<u64> {
@@ -197,8 +160,8 @@ impl Opens {
         let owner = match named {
             Named::Closed { owner, .. } => owner,
             Named::Open { file, .. } => {
-                let key = OpenKey::new(file, *other);
-                self.files(&file.volume).get(&key)?.owner
+                let key = Key::new(file, *other);
+                self.files.part(&file.volume).get(&key)?.owner
             }
         };
         held.has(owner, *other).then_some((named, owner))
@@ -208,42 +171,12 @@ impl Opens {
     /// Called with the bucket of its client locked.
     pub(super) fn forget(&self, other: &Other) {
         if let Some(Named::Open { file, .. }) = self.named(other) {
-            self.files(&file.volume).remove(&OpenKey::new(file, *other));
+            self.files
+                .part(&file.volume)
+                .remove(&Key::new(file, *other));
         }
-        self.ids(other).remove(other);
+        self.ids.part(other).remove(other);
     }
-}
-
-#[cfg(test)]
-impl Opens {
-    /// How many entries the two tables have.
-    pub(super) fn count(&self) -> (usize, usize) {
-        let files = self.files.iter().map(|s| s.lock().unwrap().len());
-        let ids = self.ids.iter().map(|s| s.lock().unwrap().len());
-        (files.sum(), ids.sum())
-    }
-}
-
-/// The opens of a file.
-fn of_file(files: &Files, file: FileKey) -> impl Iterator<Item = (&OpenKey, &Open)> {
-    files.range(OpenKey::new(file, [0; 12])..=OpenKey::new(file, [0xff; 12]))
-}
-
-/// The opens of a volume.
-fn of_volume<'a>(
-    files: &'a Files,
-    volume: &[u8; 16],
-) -> impl Iterator<Item = (&'a OpenKey, &'a Open)> {
-    let at = |ino, byte| {
-        let volume = *volume;
-        OpenKey::new(FileKey { volume, ino }, [byte; 12])
-    };
-    files.range(at(0, 0)..=at(u64::MAX, 0xff))
-}
-
-/// The number of a state ID after the next change. 0 is that of a new one.
-fn next_seqid(seqid: u32) -> u32 {
-    seqid.wrapping_add(1).max(1)
 }
 
 /// What an OPEN is for.
@@ -312,7 +245,7 @@ impl StateManager {
         self.check_grace(reclaim)
     }
 
-    fn check_grace(&self, reclaim: bool) -> Result<(), NfsError> {
+    pub(super) fn check_grace(&self, reclaim: bool) -> Result<(), NfsError> {
         match (reclaim, self.in_grace()) {
             (true, false) => Err(NfsError::Status(NFS4ERR_NO_GRACE)),
             (false, true) => Err(NfsError::Status(NFS4ERR_GRACE)),
@@ -329,7 +262,7 @@ impl StateManager {
         clientid: u64,
         owner: Option<u32>,
         modes: Modes,
-    ) -> (Option<OpenKey>, Option<(OpenKey, u64)>) {
+    ) -> (Option<Key>, Option<(Key, u64)>) {
         let (mut own, mut rival) = (None, None);
         for (key, o) in of_file(files, file) {
             if o.client == clientid && Some(o.owner) == owner {
@@ -346,7 +279,7 @@ impl StateManager {
     /// the client that holds it has expired: then its state goes, and the
     /// caller looks again (RFC 7530 §9.6.3.1). Called without any lock: that of
     /// a client is never taken after that of a file.
-    fn give_way(&self, (key, holder): (OpenKey, u64)) -> Result<(), NfsError> {
+    fn give_way(&self, (key, holder): (Key, u64)) -> Result<(), NfsError> {
         self.reap_bucket(Self::bucket_idx(holder));
         let b = self.bucket(holder);
         if b.clients.contains_key(&holder) {
@@ -361,7 +294,7 @@ impl StateManager {
     /// the filesystem if it changes the file next: this takes only locks of
     /// this type. It has asked [`Self::check_open`] before.
     ///
-    /// The check and the new record are made while the shard of the file is
+    /// The check and the new record are made while the part of the file is
     /// locked, and so is every other change of its opens: of two that exclude
     /// each other, one finds the other.
     pub fn reserve(&self, step: Option<&Step>, args: OpenArgs) -> Result<Reserved<'_>, NfsError> {
@@ -381,7 +314,7 @@ impl StateManager {
             if step.is_some_and(|step| !step.is_of(&client.held)) {
                 return Err(NfsError::Status(NFS4ERR_EXPIRED));
             }
-            let mut files = self.opens.files(&file.volume);
+            let mut files = self.opens.files.part(&file.volume);
             let no = client.held.find(args.owner);
             let (own, rival) = Self::meet(&files, file, clientid, no, modes);
             if let (Some(rival), true) = (rival, claim != Claim::Previous) {
@@ -393,7 +326,7 @@ impl StateManager {
             if self.opens.gap.load(Ordering::Relaxed) {
                 drop(files);
                 std::thread::yield_now();
-                files = self.opens.files(&file.volume);
+                files = self.opens.files.part(&file.volume);
             }
             let no = client.held.find_or_add(args.owner);
             // The same owner opens the same file again: one open, with the
@@ -425,7 +358,7 @@ impl StateManager {
                         reserved: true,
                         round: 0,
                     };
-                    let key = OpenKey::new(file, id.other);
+                    let key = Key::new(file, id.other);
                     self.put_open(&mut client.held, &mut files, key, o);
                     Opened {
                         id,
@@ -444,21 +377,21 @@ impl StateManager {
     }
 
     /// Stores a new or changed open.
-    fn put_open(&self, held: &mut Held, files: &mut Files, key: OpenKey, open: Open) {
+    fn put_open(&self, held: &mut Held, files: &mut Files, key: Key, open: Open) {
         if files.insert(key, open).is_none() {
             held.add(open.owner, key.other);
             let named = Named::Open {
                 client: open.client,
                 file: key.file(),
             };
-            self.opens.ids(&key.other).insert(key.other, named);
+            self.opens.ids.part(&key.other).insert(key.other, named);
         }
     }
 
     /// The CLOSE of this state ID can no longer come again.
     pub(super) fn end_repeat(&self, closed: Option<Other>) {
         if let Some(other) = closed {
-            self.opens.ids(&other).remove(&other);
+            self.opens.ids.part(&other).remove(&other);
         }
     }
 
@@ -469,7 +402,7 @@ impl StateManager {
         &self,
         step: Option<&Step>,
         stateid: &StateId,
-    ) -> Result<(MutexGuard<'_, Bucket>, MutexGuard<'_, Files>, OpenKey), NfsError> {
+    ) -> Result<(MutexGuard<'_, Bucket>, MutexGuard<'_, Files>, Key), NfsError> {
         let missing = || NfsError::Status(self.missing_state(stateid));
         let other = stateid.other;
         let clientid = self.opens.client_of(&other).ok_or_else(missing)?;
@@ -479,8 +412,8 @@ impl StateManager {
         let Some(Named::Open { file, .. }) = self.opens.named_in(&client.held, &other) else {
             return Err(missing());
         };
-        let files = self.opens.files(&file.volume);
-        let key = OpenKey::new(file, other);
+        let files = self.opens.files.part(&file.volume);
+        let key = Key::new(file, other);
         let open = files[&key];
         if step.is_some_and(|s| s.owner != open.owner || !s.is_of(&client.held)) {
             return Err(missing());
@@ -517,7 +450,7 @@ impl StateManager {
     /// Forgets an open that is out of the table of files. `again`: its CLOSE
     /// may be repeated.
     fn drop_open(&self, held: &mut Held, other: Other, open: Open, again: bool) {
-        let mut ids = self.opens.ids(&other);
+        let mut ids = self.opens.ids.part(&other);
         if again {
             let named = Named::Closed {
                 client: open.client,
@@ -532,7 +465,7 @@ impl StateManager {
     }
 
     /// Changes an open back to what its client knows, see [`Opened`].
-    fn undo(&self, held: &mut Held, files: &mut Files, key: OpenKey, before: Option<(Modes, u32)>) {
+    fn undo(&self, held: &mut Held, files: &mut Files, key: Key, before: Option<(Modes, u32)>) {
         let o = files.get_mut(&key).expect("its ID names it");
         match before {
             Some((modes, seqid)) => {
@@ -601,7 +534,7 @@ impl StateManager {
     fn with_open<R>(
         &self,
         other: &Other,
-        f: impl FnOnce(&mut ClientRecord, &mut Files, OpenKey) -> R,
+        f: impl FnOnce(&mut ClientRecord, &mut Files, Key) -> R,
     ) -> Option<R> {
         let clientid = self.opens.client_of(other)?;
         let mut b = self.bucket(clientid);
@@ -610,8 +543,8 @@ impl StateManager {
         let Some(Named::Open { file, .. }) = self.opens.named_in(&client.held, other) else {
             return None;
         };
-        let mut files = self.opens.files(&file.volume);
-        Some(f(client, &mut files, OpenKey::new(file, *other)))
+        let mut files = self.opens.files.part(&file.volume);
+        Some(f(client, &mut files, Key::new(file, *other)))
     }
 
     /// Find an open by stateid.
@@ -633,8 +566,9 @@ impl StateManager {
         };
         let open = *self
             .opens
-            .files(&file.volume)
-            .get(&OpenKey::new(file, *other))?;
+            .files
+            .part(&file.volume)
+            .get(&Key::new(file, *other))?;
         let owner = held.owner(open.owner);
         Some(OpenRecord {
             clientid: open.client,
@@ -657,8 +591,8 @@ impl StateManager {
         let Some(Named::Open { file, .. }) = self.opens.named_in(held, other) else {
             return None;
         };
-        let key = OpenKey::new(file, *other);
-        let open = *self.opens.files(&file.volume).get(&key)?;
+        let key = Key::new(file, *other);
+        let open = *self.opens.files.part(&file.volume).get(&key)?;
         let owner = held.owner(open.owner);
         let answer = match &owner.last {
             Last::Open(o) if o.0.id.other == *other && o.0.id.seqid == open.seqid => {
@@ -682,14 +616,14 @@ impl StateManager {
 
     /// Whether anybody has a file of this volume open.
     pub fn has_opens(&self, volume: &[u8; 16]) -> bool {
-        of_volume(&self.opens.files(volume), volume)
+        of_volume(&self.opens.files.part(volume), volume)
             .next()
             .is_some()
     }
 
     /// All opens of a volume. It looks at no others.
     pub fn opens_of(&self, volume: &[u8; 16]) -> Vec<OpenRecord> {
-        let files = self.opens.files(volume);
+        let files = self.opens.files.part(volume);
         let ids: Vec<Other> = of_volume(&files, volume).map(|(k, _)| k.other).collect();
         drop(files);
         ids.iter().filter_map(|id| self.open_record(id)).collect()
@@ -765,8 +699,8 @@ impl StateManager {
             reserved: false,
             round: 0,
         };
-        let mut files = self.opens.files(&file.volume);
-        self.put_open(held, &mut files, OpenKey::new(file, other), open);
+        let mut files = self.opens.files.part(&file.volume);
+        self.put_open(held, &mut files, Key::new(file, other), open);
         let last = match answer {
             Some(answer) => {
                 let opened = Opened {

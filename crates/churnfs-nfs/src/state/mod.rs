@@ -7,9 +7,9 @@
 //!   that the client reclaims; one whose state was here and is gone is EXPIRED.
 //! - OPEN creates open state with a real stateid; share reservations are
 //!   enforced, before the file is changed.
-//! - LOCK/LOCKU manage byte-range locks with conflict detection.
+//! - LOCK/LOCKU manage byte-range locks with conflict detection (see `locks`).
 //! - Sequence IDs provide replay protection: one number for all steps of an
-//!   open owner (see `steps`), one for each lock.
+//!   open owner (see `steps`), one for those of a lock owner.
 //! - Expired leases reap all client state.
 //!
 //! # Order of locks
@@ -18,15 +18,14 @@
 //! the filesystem or the store works, and all may be taken with the filesystem
 //! locked.
 //!
-//! 1. `conflict`, for byte-range locks only
-//! 2. `names`
-//! 3. the bucket of a client
-//! 4. the shard of the opens of a file
-//! 5. the shard of a state ID
-//! 6. `adopted`
-//! 7. the state log
+//! 1. `names`
+//! 2. the bucket of a client
+//! 3. the part of `opens` or of `locks` with a file
+//! 4. the part of either with a state ID
+//! 5. `adopted`
+//! 6. the state log
 //!
-//! Nobody holds two buckets, two shards of files or two shards of state IDs.
+//! Nobody holds two of the same line.
 //! A change goes to the state log before its locks are released, so the log
 //! has the order in which things happened to a client and to a file. Nobody
 //! waits for a disk with any of them held.
@@ -35,7 +34,7 @@ use crate::nfs4::{
     base_lock_type, LockDenied, NfsError, StateId, NFS4ERR_BAD_SEQID, NFS4ERR_BAD_STATEID,
     NFS4ERR_CLID_INUSE, NFS4ERR_DELAY, NFS4ERR_EXPIRED, NFS4ERR_GRACE, NFS4ERR_INVAL,
     NFS4ERR_NO_GRACE, NFS4ERR_OLD_STATEID, NFS4ERR_SHARE_DENIED, NFS4ERR_STALE_CLIENTID,
-    NFS4ERR_STALE_STATEID, WRITE_LT,
+    NFS4ERR_STALE_STATEID, NFS4_OK, READ_LT, WRITE_LT,
 };
 use crate::slot::FileKey;
 use std::collections::{HashMap, HashSet};
@@ -46,16 +45,20 @@ use std::time::{Duration, Instant};
 use churnfs_core::health::StoreHealth;
 
 mod clients;
+mod locks;
 mod log;
 mod opens;
 mod steps;
+mod table;
 
 use clients::{Bucket, Held, Names, NUM_BUCKETS};
+use locks::Locks;
 use log::StateLog;
 use opens::Opens;
 use steps::Last;
 
 pub use clients::ClientRecord;
+pub use locks::{LockArgs, LockRecord};
 pub use log::{StateLogRecord, STATE_VERSION};
 pub use opens::{Claim, Modes, OpenArgs, OpenRecord, Opened, Reserved};
 pub use steps::{request_id, Answer, Asked, Begun, OpenAnswer, Step, StepOwner};
@@ -114,28 +117,14 @@ struct Adopted {
     states: HashSet<u64>,
 }
 
-#[derive(Debug, Clone)]
-pub struct LockRecord {
-    pub clientid: u64,
-    pub owner: Vec<u8>,
-    pub file: FileKey,
-    pub stateid: StateId,
-    pub offset: u64,
-    pub length: u64, // u64::MAX means to EOF
-    pub locktype: u32,
-    /// Last seqid used (for LOCK/LOCKU replay).
-    pub seqid: u32,
-}
-
 pub struct StateManager {
     buckets: [Mutex<Bucket>; NUM_BUCKETS],
     /// The opens of all clients.
     opens: Opens,
+    /// The byte-range locks of all clients.
+    locks: Locks,
     /// Confirmed and pending clients by name.
     names: Mutex<Names>,
-    /// Serializes the conflict-check+insert of lock(), which must observe a
-    /// cross-bucket-consistent view of the locks of a file.
-    conflict: Mutex<()>,
     /// Post-restart grace period (RFC 7530 §8.4). While `Some(deadline)` is
     /// in the future, the server accepts reclaim (CLAIM_PREVIOUS / reclaim
     /// locks) and rejects new state establishment with NFS4ERR_GRACE.
@@ -214,8 +203,8 @@ impl StateManager {
         StateManager {
             buckets: std::array::from_fn(|_| Mutex::new(Bucket::new())),
             opens: Opens::new(),
+            locks: Locks::new(),
             names: Mutex::default(),
-            conflict: Mutex::new(()),
             grace_until: Mutex::new(None),
             server_id: AtomicU32::new(match server_id {
                 0 => random_id(),
@@ -319,55 +308,13 @@ impl StateManager {
                 share_deny,
                 seqid,
             } => self.apply_downgrade(stateid, *share_access, *share_deny, *seqid),
-            StateLogRecord::Lock {
-                clientid,
-                owner,
-                file,
-                offset,
-                length,
-                locktype,
-                stateid,
-                seqid,
-            } => {
-                let mut b = self.bucket(*clientid);
-                if !b.clients.contains_key(clientid) {
-                    return;
-                }
-                b.locks.insert(
-                    (*clientid, owner.clone()),
-                    LockRecord {
-                        clientid: *clientid,
-                        owner: owner.clone(),
-                        file: *file,
-                        stateid: stateid.clone(),
-                        offset: *offset,
-                        length: *length,
-                        locktype: *locktype,
-                        seqid: *seqid,
-                    },
-                );
-            }
+            StateLogRecord::Lock(record) => self.apply_lock(record),
             StateLogRecord::Unlock {
                 stateid,
                 offset,
                 length,
-                ..
-            } => {
-                for bucket in &self.buckets {
-                    let mut b = bucket.lock().unwrap();
-                    if let Some(key) = b
-                        .locks
-                        .iter()
-                        .find(|(_, r)| {
-                            r.stateid == *stateid && r.offset == *offset && r.length == *length
-                        })
-                        .map(|(k, _)| k.clone())
-                    {
-                        b.locks.remove(&key);
-                        break;
-                    }
-                }
-            }
+                seqid,
+            } => self.apply_unlock(stateid, *offset, *length, *seqid),
         }
     }
 
@@ -378,7 +325,8 @@ impl StateManager {
             StateLogRecord::ClientConfirmed { clientid, .. } => {
                 adopted.clients.insert(Self::clientid_generation(*clientid));
             }
-            StateLogRecord::Open { stateid, .. } | StateLogRecord::Lock { stateid, .. } => {
+            StateLogRecord::Open { stateid, .. }
+            | StateLogRecord::Lock(LockRecord { stateid, .. }) => {
                 adopted.states.insert(Self::stateid_generation(stateid));
             }
             _ => {}
@@ -504,191 +452,6 @@ impl StateManager {
         StateId { seqid: 0, other: b }
     }
 
-    /// Refuses with the conflict that `find` reports, unless the client that
-    /// holds it has expired: then its state goes, and `find` looks again
-    /// (RFC 7530 §9.6.3.1). Called with the conflict lock held.
-    fn no_conflict(&self, find: impl Fn() -> Option<(u64, NfsError)>) -> Result<(), NfsError> {
-        while let Some((holder, e)) = find() {
-            if !self.reap_bucket(Self::bucket_idx(holder)) {
-                return Err(e);
-            }
-        }
-        Ok(())
-    }
-
-    /// LOCK: acquire a byte-range lock. Checks conflicts.
-    ///
-    /// `reclaim` mirrors OPEN's CLAIM_PREVIOUS (RFC 7530 §8.4): only valid
-    /// during the grace period, granted without conflict checks and without
-    /// open_stateid validation (the server lost the pre-restart stateids).
-    /// Non-reclaim locks during grace fail with NFS4ERR_GRACE.
-    ///
-    /// The conflict check scans all buckets under the conflict lock so racing
-    /// locks observe a consistent view.
-    ///
-    /// `step`: that of the open owner, if the lock owner is new.
-    #[allow(clippy::too_many_arguments)]
-    pub fn lock(
-        &self,
-        mut step: Option<Step>,
-        clientid: u64,
-        lock_owner: Vec<u8>,
-        file: FileKey,
-        locktype: u32,
-        offset: u64,
-        length: u64,
-        open_stateid: Option<&StateId>,
-        reclaim: bool,
-    ) -> Result<LockRecord, NfsError> {
-        self.check_client(clientid)?;
-        if step.as_ref().is_some_and(|step| step.client != clientid) {
-            return Err(NfsError::Status(NFS4ERR_BAD_STATEID));
-        }
-        let _conflict = if reclaim {
-            if !self.in_grace() {
-                return Err(NfsError::Status(NFS4ERR_NO_GRACE));
-            }
-            None
-        } else {
-            if self.in_grace() {
-                return Err(NfsError::Status(NFS4ERR_GRACE));
-            }
-            // Validate open_stateid if provided (new lock owner).
-            if let Some(ost) = open_stateid {
-                if self.find_open(ost).is_none() {
-                    return Err(NfsError::Status(self.missing_state(ost)));
-                }
-            }
-            let conflict = self.conflict.lock().unwrap();
-            // Check for conflicts with existing locks on the same file.
-            self.no_conflict(|| {
-                for bucket in &self.buckets {
-                    let b = bucket.lock().unwrap();
-                    for l in b.locks.values() {
-                        if l.file != file {
-                            continue;
-                        }
-                        // Same owner: allow (it's an upgrade/downgrade or overlapping).
-                        if l.clientid == clientid && l.owner == lock_owner {
-                            continue;
-                        }
-                        if ranges_overlap(l.offset, l.length, offset, length) {
-                            // WRITE lock conflicts with any; READ conflicts with WRITE.
-                            // Records replayed from an older log may still hold
-                            // the blocking types.
-                            let is_write = |t| base_lock_type(t) == Some(WRITE_LT);
-                            if is_write(l.locktype) || is_write(locktype) {
-                                let denied = LockDenied {
-                                    offset: l.offset,
-                                    length: l.length,
-                                    locktype: base_lock_type(l.locktype).unwrap_or(l.locktype),
-                                    clientid: l.clientid,
-                                    owner: l.owner.clone(),
-                                };
-                                return Some((l.clientid, NfsError::LockDenied(denied)));
-                            }
-                        }
-                    }
-                }
-                None
-            })?;
-            Some(conflict)
-        };
-        let mut b = self.bucket(clientid);
-        let client = Self::still_known(&mut b, clientid)?;
-        let rec = LockRecord {
-            clientid,
-            owner: lock_owner.clone(),
-            file,
-            stateid: self.new_stateid(),
-            offset,
-            length,
-            locktype,
-            seqid: 0,
-        };
-        if let Some(step) = &mut step {
-            if !step.is_of(&client.held) {
-                return Err(NfsError::Status(NFS4ERR_EXPIRED));
-            }
-            let last = |step: &Step| Last::Lock(step.request, rec.stateid.clone());
-            self.end_step(&mut client.held, step.owner, Some(step), last);
-        }
-        client.lease_expiry = Instant::now() + self.lease();
-        b.locks.insert((clientid, lock_owner), rec.clone());
-        drop(b);
-        let logged = self.log_append(StateLogRecord::Lock {
-            clientid: rec.clientid,
-            owner: rec.owner.clone(),
-            file: rec.file,
-            offset: rec.offset,
-            length: rec.length,
-            locktype: rec.locktype,
-            stateid: rec.stateid.clone(),
-            seqid: rec.seqid,
-        });
-        logged.wait();
-        Ok(rec)
-    }
-
-    /// Scan all buckets for the lock with this exact stateid.
-    fn find_lock_key(&self, stateid: &StateId) -> Option<(usize, (u64, Vec<u8>))> {
-        for (idx, bucket) in self.buckets.iter().enumerate() {
-            let b = bucket.lock().unwrap();
-            if let Some((k, _)) = b.locks.iter().find(|(_, l)| &l.stateid == stateid) {
-                return Some((idx, k.clone()));
-            }
-        }
-        None
-    }
-
-    /// LOCKU: release a byte-range lock.
-    pub fn unlock(
-        &self,
-        stateid: &StateId,
-        seqid: u32,
-        offset: u64,
-        length: u64,
-    ) -> Result<StateId, NfsError> {
-        let found = self.find_lock_key(stateid);
-        match found {
-            Some((idx, k)) => {
-                let (sid, unlocked) = {
-                    let mut b = self.buckets[idx].lock().unwrap();
-                    let l = match b.locks.get(&k) {
-                        Some(l) if &l.stateid == stateid => l,
-                        _ => return Err(NfsError::Status(NFS4ERR_EXPIRED)),
-                    };
-                    if seqid != l.seqid + 1 {
-                        if seqid == l.seqid {
-                            return Ok(l.stateid.clone()); // Replay.
-                        }
-                        return Err(NfsError::Status(NFS4ERR_BAD_SEQID));
-                    }
-                    // For simplicity, remove the whole lock (not partial).
-                    // P6: full unlock only; partial unlock is an edge case.
-                    let _ = (offset, length);
-                    let mut sid = l.stateid.clone();
-                    sid.seqid += 1;
-                    let clientid = l.clientid;
-                    b.locks.remove(&k);
-                    self.renew_lease_in(&mut b, clientid);
-                    (sid, true)
-                };
-                if unlocked {
-                    let logged = self.log_append(StateLogRecord::Unlock {
-                        stateid: stateid.clone(),
-                        offset,
-                        length,
-                        seqid,
-                    });
-                    logged.wait();
-                }
-                Ok(sid)
-            }
-            None => Err(NfsError::Status(self.missing_state(stateid))),
-        }
-    }
-
     /// All current state as records that rebuild it (plan phase 5b):
     /// confirmed clients first, then their opens and locks. A planned
     /// move stores these in the volume for the successor.
@@ -704,18 +467,10 @@ impl StateManager {
                     name: c.name.clone(),
                 });
                 self.export_opens(&c.held, &mut rest);
-            }
-            for l in b.locks.values() {
-                rest.push(StateLogRecord::Lock {
-                    clientid: l.clientid,
-                    owner: l.owner.clone(),
-                    file: l.file,
-                    offset: l.offset,
-                    length: l.length,
-                    locktype: l.locktype,
-                    stateid: l.stateid.clone(),
-                    seqid: l.seqid,
-                });
+                for (file, other) in c.held.all_locks() {
+                    let ranges = self.lock_records(&c.held, *file, *other);
+                    rest.extend(ranges.into_iter().map(StateLogRecord::Lock));
+                }
             }
         }
         clients.extend(rest);
@@ -754,20 +509,6 @@ impl StateManager {
         }
         records.len()
     }
-}
-
-fn ranges_overlap(off1: u64, len1: u64, off2: u64, len2: u64) -> bool {
-    let end1 = if len1 == u64::MAX {
-        u64::MAX
-    } else {
-        off1.saturating_add(len1)
-    };
-    let end2 = if len2 == u64::MAX {
-        u64::MAX
-    } else {
-        off2.saturating_add(len2)
-    };
-    off1 < end2 && off2 < end1
 }
 
 #[cfg(test)]
