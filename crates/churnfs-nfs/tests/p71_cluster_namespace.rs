@@ -388,7 +388,7 @@ fn locks_move_with_their_volume() {
     rounds(&[&n1, &n2], "both volumes placed", || {
         n1.agent.owned_volume().is_some() && n2.agent.owned_volume().is_some()
     });
-    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    assert_eq!(n1.agent.owned_volume(), Some(test_id("va")));
     let n3 = Node::start(&bucket, "n3");
     n3.agent.round().unwrap();
 
@@ -432,9 +432,11 @@ fn locks_move_with_their_volume() {
     let idle = lock(&mut c, in_g, &|o| o.locku(W, 1, &idle, 0, u64::MAX)).unwrap();
     drop(c);
 
-    n1.agent.request_move("va", "n3").unwrap();
+    n1.agent
+        .request_move(&test_id("va").to_string(), "n3")
+        .unwrap();
     rounds(&[&n1, &n2, &n3], "va moved to n3", || {
-        n1.released() && n3.agent.owned_volume().as_deref() == Some("va")
+        n1.released() && n3.agent.owned_volume() == Some(test_id("va"))
     });
     assert!(n3.noted("state records, no grace period"));
     let mut c = NfsClient::connect(&n3.addr);
