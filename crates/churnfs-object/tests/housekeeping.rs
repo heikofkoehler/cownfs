@@ -18,9 +18,9 @@ use churnfs_object::gc::{audit_segments, delete_orphans};
 use churnfs_object::keys::test_id;
 use churnfs_object::manifest::{OldEpoch, MAX_OLD_EPOCHS};
 use churnfs_object::pins::{remove_pin, write_pin, Pin};
-use churnfs_object::segment::encode_segment;
+use churnfs_object::segment::{encode_index, encode_segment};
 use churnfs_object::segtable::{
-    Change, ObjectName, Page, PageRef, PageSource, Stamp, TableError, TableRoot,
+    Change, Entry, Location, ObjectName, Page, PageRef, PageSource, Stamp, TableError, TableRoot,
 };
 use churnfs_object::{
     create_volume, open_volume, open_volume_at, open_volume_read_only, Bucket, BucketOp,
@@ -338,9 +338,12 @@ fn compacted(epoch: u64, gen: u64, n: u32) -> ObjectName {
     ObjectName { epoch, gen, n }
 }
 
-/// Something to store as a pack: one segment, full of a file's blocks.
-fn pack_of(segno: u64) -> Vec<u8> {
-    encode_segment(segno, 1, &data(2, segno))
+/// Something to store as `key`, a pack: one segment, full of a file's blocks.
+fn pack_of(key: &str, segno: u64) -> Vec<u8> {
+    let epoch = u64::from_str_radix(key.rsplit('/').nth(1).unwrap(), 16).unwrap();
+    let part = encode_segment(segno, epoch, &data(2, segno));
+    let index = encode_index(epoch, [(segno, part.len() as u32)].into_iter());
+    [part, index].concat()
 }
 
 /// The next manifest create never arrives, and the read-back fails too.
@@ -442,7 +445,7 @@ fn abandoned_uploads_are_deleted_on_each_store() {
                 keys.pack(&next),
             ];
             for k in &late {
-                store.put_create(k, pack_of(1)).unwrap();
+                store.put_create(k, pack_of(k, 1)).unwrap();
             }
             sink.set_gc_policy(policy(Duration::ZERO, Duration::ZERO));
             assert_eq!(sink.sweep_orphans().unwrap(), 4);
@@ -477,7 +480,7 @@ fn three_takeovers_before_settling() {
             keys.segment(m.epoch, next),
             keys.pack(&compacted(m.epoch, m.generation, 9)),
         ] {
-            store.put_create(&k, pack_of(0)).unwrap();
+            store.put_create(&k, pack_of(&k, 0)).unwrap();
             left.push(k);
         }
     };
@@ -537,7 +540,7 @@ fn short_ownerships_settle_all_epochs() {
             keys.segment(m.epoch, next + n),
             keys.pack(&compacted(m.epoch, m.generation, 9 + n as u32)),
         ] {
-            store.put_create(&k, pack_of(0)).unwrap();
+            store.put_create(&k, pack_of(&k, 0)).unwrap();
             left.push(k);
         }
     };
@@ -624,7 +627,7 @@ fn a_failed_search_is_repeated() {
         keys.pack(&compacted(m.epoch, m.generation, 50)),
         keys.segment(m.epoch, next),
     ] {
-        net.put_create(&lost, pack_of(1)).unwrap();
+        net.put_create(&lost, pack_of(&lost, 1)).unwrap();
     }
     drop((fs, sink));
     let (mut fs, sink) = open_volume(net.clone(), "r", test_id("v"), "n2").unwrap();
@@ -664,7 +667,7 @@ fn create_above_leftovers() {
         }),
     ];
     for k in &left {
-        store.put_create(k, pack_of(0)).unwrap();
+        store.put_create(k, pack_of(k, 0)).unwrap();
     }
     let watch = Watch::new(store.clone(), "r");
     let (mut fs, sink) = create_volume(watch.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
@@ -1219,10 +1222,27 @@ fn delete_orphans_spares_readers_and_new_uploads() {
     // The next manifest forgets a segment and all pages, without deleting
     // them.
     let mut next = last.takeover("n2");
-    let mut segments = Table::read(store.as_ref(), &keys, &last).segments;
-    let (segno, forgotten) = segments.pop_first().unwrap();
+    let Table {
+        mut segments,
+        packs,
+        ..
+    } = Table::read(store.as_ref(), &keys, &last);
+    segments.retain(|_, e| e.dead.is_none());
+    let own = |e: &Entry| matches!(e.at, Location::Own { .. });
+    let (segno, forgotten) = segments.iter().find(|(_, e)| own(e)).unwrap();
+    let (segno, forgotten) = (*segno, *forgotten);
+    segments.remove(&segno);
     let mut table = TableRoot::new(512, 0);
-    for (segno, entry) in segments {
+    let mut numbers = BTreeMap::new();
+    for (segno, mut entry) in segments {
+        if let Location::Pack { no, .. } = &mut entry.at {
+            *no = *numbers.entry(*no).or_insert_with(|| {
+                let (name, len) = (packs[no].name, packs[no].len);
+                let no = table.next_pack();
+                table.record(Change::Pack { no, name, len }).unwrap();
+                no
+            });
+        }
         table.record(Change::Add { segno, entry }).unwrap();
     }
     next.table = Arc::new(table);
@@ -1257,7 +1277,7 @@ fn delete_orphans_spares_readers_and_new_uploads() {
     let mut other = next.next();
     let segno = other.next_block / 512;
     let entry = forgotten;
-    let mut table = TableRoot::new(512, 0);
+    let mut table = TableRoot::clone(&next.table);
     table.record(Change::Add { segno, entry }).unwrap();
     let at = Stamp {
         epoch: 2,
@@ -1267,7 +1287,7 @@ fn delete_orphans_spares_readers_and_new_uploads() {
     };
     let merged = table.merge_to(&NoPages, at, 0, usize::MAX).unwrap();
     other.next_block += 512;
-    other.blocks_in_use = forgotten.live.count() as u64;
+    other.blocks_in_use += forgotten.live.count() as u64;
     other.table = Arc::new(merged.root);
     log.commit(&next, &other).unwrap();
     let all = || delete_orphans(&store, &log, &keys, Duration::ZERO, |_| ());

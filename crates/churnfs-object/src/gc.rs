@@ -72,7 +72,10 @@
 //! table, reads the objects, and stores one pack. Only then does it drop its
 //! pin. The next commit points the table at the pack, which retires the old
 //! objects of segments and counts the old packs down. What was needed by
-//! older generations goes by the rules of "Deleting".
+//! older generations goes by the rules of "Deleting". The table does not say
+//! which segments are in an old pack. Its index does, and of those a pass
+//! reads what the table still has there. A pack whose index cannot be read is
+//! left alone.
 //!
 //! **No live block is left out.** The table of `g` has every block that a tree
 //! of `g` reaches, and every block that waits in the two queues of deferred
@@ -129,7 +132,7 @@
 //! What is found is compared with the table of the head. Segments, packs of
 //! commits and pages are deleted at once. A pack of the compaction is named
 //! after the generation that said what to move, and which commit took it its
-//! name does not say. So it is read, and its trailers say which segments to look
+//! name does not say. So it is read, and its index says which segments to look
 //! up. If none is there any more, the pack is retired: it may have been
 //! committed and replaced since, and then a pinned reader can still need it.
 //! Retired twice is harmless. One that cannot be read is left alone.

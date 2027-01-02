@@ -52,18 +52,28 @@
 //!
 //! # Packs
 //!
-//! If one `sync` has several short segments (of at most
-//! [`PACK_SEGMENT_BLOCKS`]), they go into one object, a pack: their segment
-//! objects as above, one after the other. Which segments are in which pack is
-//! decided once, before the first upload, and kept until the table knows
-//! them. So a retry sends the same bytes under the same names, and a reader
-//! finds them between the upload and the commit. The name has the generation
-//! of the commit that will name the pack.
+//! If one `sync` has several segments that are not full, they share objects as
+//! far as their blocks are not more than those of a full segment. Such an
+//! object is a pack: their segment objects as above, one after the other, and
+//! an index. So a commit makes no more objects than if it had only one segment
+//! open at a time ([`churnfs_core::space::BumpSpace`]). Which segments are in
+//! which pack is decided once, before the first upload, and kept until the
+//! table knows them. So a retry sends the same bytes under the same names, and
+//! a reader finds them between the upload and the commit. The name has the
+//! generation of the commit that will name the pack.
 //!
 //! The compaction makes packs too, larger ones with segments of any length,
-//! and under names of their own ([`ObjectName::of_compaction`]). The object
-//! has no index: whoever has to know what is in it reads the trailers from
-//! the end on (`segments_of_pack`). Readers go by the table.
+//! and under names of their own ([`ObjectName::of_compaction`]).
+//!
+//! ```text
+//! segment objects | segno u64, length u32 for each | footer (32 bytes)
+//! footer = magic "cowpidx1" | epoch u64 | bytes of all segment objects u64
+//!          | their number u32 | crc32c(index up to here) u32
+//! ```
+//!
+//! The index is for whoever has to know what is in a pack: the compaction and
+//! the search for orphans. The last 32 KiB of a pack always have all of it.
+//! Readers go by the table, which has the place of each segment.
 //!
 //! # Read path
 //!
@@ -98,6 +108,7 @@ use churnfs_core::health::{missing, missing_object, MissingObject};
 use churnfs_core::{Block, BLOCK_SIZE};
 
 use crate::bucket::{object_name, Bucket, CreateError};
+use crate::gc::SEGMENTS_PER_PACK;
 use crate::keys::VolumeKeys;
 use crate::manifest::Manifest;
 use crate::segcache::{process_cache, CacheKey, Cached, SegmentCache, ENTRY_COST};
@@ -113,13 +124,13 @@ pub const SPARSE_TRAILER_LEN: usize = 40;
 /// Uploads in flight at once during a `sync`.
 pub const UPLOAD_CONCURRENCY: usize = 16;
 
-/// Most blocks of a segment that a commit puts into a pack (256 KiB). A longer
-/// one pays for a request of its own, and is not uploaded after others. The
-/// compaction moves segments of any length.
-pub const PACK_SEGMENT_BLOCKS: u64 = 64;
-
-/// Most bytes of a pack.
-pub const PACK_BYTES: u64 = 1 << 20;
+/// At the end of the index of a pack.
+pub const INDEX_MAGIC: u64 = u64::from_le_bytes(*b"cowpidx1");
+const INDEX_ENTRY: usize = 12;
+const INDEX_FOOTER: usize = 32;
+/// What is read of a pack to learn what is in it. The index is never longer.
+pub(crate) const INDEX_READ: u64 = 32 << 10;
+const _: () = assert!(index_bytes(SEGMENTS_PER_PACK) <= INDEX_READ);
 
 /// Segments that fit in the cache of a device that shares none (512 MiB at
 /// 2 MiB each).
@@ -376,39 +387,60 @@ pub(crate) fn decode_held(raw: &[u8], segno: u64, epoch: u64) -> io::Result<(Vec
     Ok((payload, held))
 }
 
-/// Which segments are where in the pack `raw`, in the order of their offsets.
-/// Found from the trailers, from the end on. The content is not checked.
-pub(crate) fn segments_of_pack(raw: &[u8]) -> io::Result<Vec<PackPart>> {
-    let bad = |at: usize| {
-        let what = format!("a pack has no segment that ends at byte {at}");
-        io::Error::new(io::ErrorKind::InvalidData, what)
-    };
-    let mut parts = Vec::new();
-    let mut end = raw.len();
-    while end > 0 {
-        let rest = &raw[..end];
-        let trailer = match is_sparse(rest) {
-            true => SPARSE_TRAILER_LEN,
-            false => TRAILER_LEN,
-        };
-        let t = rest.len().checked_sub(trailer).map(|at| &rest[at..]);
-        let t = t.ok_or_else(|| bad(end))?;
-        let u64_at = |o: usize| u64::from_le_bytes(t[o..o + 8].try_into().unwrap());
-        let u32_at = |o: usize| u32::from_le_bytes(t[o..o + 4].try_into().unwrap()) as u64;
-        // Blocks, and bytes of the map.
-        let (blocks, map) = match u64_at(0) {
-            SPARSE_MAGIC => (u32_at(28), u32_at(32)),
-            SEGMENT_MAGIC => (u32_at(28), 0),
-            _ => return Err(bad(end)),
-        };
-        let len = blocks * BLOCK_SIZE as u64 + map + trailer as u64;
-        let (segno, offset) = (u64_at(8), (end as u64).checked_sub(len));
-        let offset = offset.ok_or_else(|| bad(end))?;
-        let len = u32::try_from(len).map_err(|_| bad(end))?;
-        parts.push(PackPart { segno, offset, len });
-        end = offset as usize;
+/// The index of a pack with `parts` (segment number, length), which goes behind
+/// them.
+pub fn encode_index(epoch: u64, parts: impl Iterator<Item = (u64, u32)>) -> Vec<u8> {
+    let (mut out, mut bytes, mut count) = (Vec::new(), 0, 0u32);
+    for (segno, len) in parts {
+        out.extend_from_slice(&segno.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        (bytes, count) = (bytes + len as u64, count + 1);
     }
-    parts.reverse();
+    out.extend_from_slice(&INDEX_MAGIC.to_le_bytes());
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.extend_from_slice(&bytes.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&checksum32(&out).to_le_bytes());
+    out
+}
+
+/// Bytes of the index of so many segments.
+pub(crate) const fn index_bytes(segments: usize) -> u64 {
+    (segments * INDEX_ENTRY + INDEX_FOOTER) as u64
+}
+
+/// Which segments are where in a pack of `len` bytes of `epoch`, in the order of
+/// their offsets. `end` is the end of the object, at least its index.
+pub(crate) fn segments_of_pack(end: &[u8], len: u64, epoch: u64) -> io::Result<Vec<PackPart>> {
+    let bad = |what: &str| {
+        let what = format!("the index of a pack {what}");
+        Err(io::Error::new(io::ErrorKind::InvalidData, what))
+    };
+    let u64_at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let Some(at) = end.len().checked_sub(INDEX_FOOTER) else {
+        return bad("is too short");
+    };
+    let f = &end[at..];
+    if u64_at(f, 0) != INDEX_MAGIC {
+        return bad("has a bad magic");
+    }
+    let Some(first) = at.checked_sub(u32_at(f, 24) as usize * INDEX_ENTRY) else {
+        return bad("is too long");
+    };
+    if checksum32(&end[first..end.len() - 4]) != u32_at(f, 28) {
+        return bad("has a wrong checksum");
+    }
+    let (mut parts, mut offset) = (Vec::new(), 0u64);
+    for e in end[first..at].chunks(INDEX_ENTRY) {
+        let (segno, len) = (u64_at(e, 0), u32_at(e, 8));
+        parts.push(PackPart { segno, offset, len });
+        offset += len as u64;
+    }
+    let index = (end.len() - first) as u64;
+    if u64_at(f, 8) != epoch || u64_at(f, 16) != offset || offset + index != len {
+        return bad("is that of another object");
+    }
     Ok(parts)
 }
 
@@ -445,7 +477,7 @@ impl PackPart {
 impl PackPlan {
     /// Bytes of the object.
     pub fn bytes(&self) -> u64 {
-        self.parts.last().map_or(0, PackPart::end)
+        self.parts.last().map_or(0, PackPart::end) + index_bytes(self.parts.len())
     }
 
     /// The place of a segment in this pack, which has number `no`.
@@ -492,7 +524,8 @@ struct WriteState {
 
 impl WriteState {
     /// Decide which of the newly sealed segments share an object, for the
-    /// commit after `generation`.
+    /// commit after `generation`: each that is not full goes into the first pack
+    /// with room, and a pack has room for the blocks of one full segment.
     fn plan_packs(&mut self, segment_blocks: u64, epoch: u32, generation: u64) {
         let to = self.sealed_below / segment_blocks;
         let from = std::mem::replace(&mut self.planned_to, to);
@@ -500,26 +533,28 @@ impl WriteState {
         if generation == 0 {
             return;
         }
-        let mut packs: Vec<Vec<PackPart>> = Vec::new();
+        // With the blocks in each.
+        let mut packs: Vec<(u64, Vec<PackPart>)> = Vec::new();
         for (&segno, b) in self.sealed.range(from..) {
             let blocks = b.high as u64;
-            if blocks == segment_blocks || blocks > PACK_SEGMENT_BLOCKS {
+            if blocks == segment_blocks {
                 continue;
             }
             let len = segment_bytes(blocks) as u32;
-            let last = packs.last_mut().and_then(|p| Some((p.last()?.end(), p)));
-            match last {
-                Some((offset, p)) if offset + len as u64 <= PACK_BYTES => {
-                    p.push(PackPart { segno, offset, len })
+            match packs.iter_mut().find(|p| p.0 + blocks <= segment_blocks) {
+                Some((sum, parts)) => {
+                    let offset = parts.last().map_or(0, PackPart::end);
+                    parts.push(PackPart { segno, offset, len });
+                    *sum += blocks;
                 }
-                _ => packs.push(vec![PackPart {
-                    segno,
-                    offset: 0,
-                    len,
-                }]),
+                None => {
+                    let offset = 0;
+                    packs.push((blocks, vec![PackPart { segno, offset, len }]));
+                }
             }
         }
-        for parts in packs.into_iter().filter(|p| p.len() > 1) {
+        let packs = packs.into_iter().map(|p| p.1);
+        for parts in packs.filter(|p| p.len() > 1) {
             let name = ObjectName {
                 epoch,
                 gen: generation + 1,
@@ -862,7 +897,12 @@ impl SegmentDevice {
         let encode = |p: &UploadPart| encode_segment(p.segno, self.epoch, &p.data);
         let obj = match &u.parts[..] {
             [one] => encode(one),
-            several => several.iter().map(encode).collect::<Vec<_>>().concat(),
+            several => {
+                let objects: Vec<Vec<u8>> = several.iter().map(encode).collect();
+                let parts = several.iter().zip(&objects);
+                let index = encode_index(self.epoch, parts.map(|(p, o)| (p.segno, o.len() as u32)));
+                [objects.concat(), index].concat()
+            }
         };
         self.create(&u.key, &obj)
     }
@@ -1454,6 +1494,31 @@ mod tests {
         }
     }
 
+    /// The end of a pack that is read always has the whole index, and one
+    /// wrong byte is noticed.
+    #[test]
+    fn an_index_is_whole_or_refused() {
+        for count in [1, 2, SEGMENTS_PER_PACK as u64] {
+            let parts = (0..count).map(|i| (i << 33, 4096 + i as u32));
+            let index = encode_index(3, parts.clone());
+            assert_eq!(index.len() as u64, index_bytes(count as usize));
+            let bytes: u64 = parts.clone().map(|p| p.1 as u64).sum();
+            let len = bytes + index.len() as u64;
+            let raw = [vec![9; bytes as usize], index].concat();
+            let end = &raw[raw.len() - len.min(INDEX_READ) as usize..];
+            let found = segments_of_pack(end, len, 3).unwrap();
+            assert!(found.iter().map(|p| (p.segno, p.len)).eq(parts));
+            assert_eq!(found.last().unwrap().end(), bytes);
+            let step = if count > 2 { 97 } else { 1 };
+            for i in (bytes as usize..raw.len()).step_by(step) {
+                let mut bad = raw[raw.len() - end.len()..].to_vec();
+                let at = i - (raw.len() - end.len());
+                bad[at] ^= 1 << (i % 8);
+                assert!(segments_of_pack(&bad, len, 3).is_err(), "byte {i}");
+            }
+        }
+    }
+
     /// What is in a pack can be told from the object alone.
     #[test]
     fn a_pack_says_what_is_in_it() {
@@ -1465,8 +1530,15 @@ mod tests {
             (1 << 40, encode_sparse(1 << 40, 1, &[], &[])),
             (4, encode_segment(4, 1, &blk(2))),
         ];
-        let raw: Vec<u8> = objects.iter().flat_map(|o| o.1.clone()).collect();
-        let parts = segments_of_pack(&raw).unwrap();
+        let mut raw: Vec<u8> = objects.iter().flat_map(|o| o.1.clone()).collect();
+        let segments = raw.len() as u64;
+        raw.extend(encode_index(
+            1,
+            objects.iter().map(|o| (o.0, o.1.len() as u32)),
+        ));
+        let len = raw.len() as u64;
+        let parts = segments_of_pack(&raw[segments as usize..], len, 1).unwrap();
+        assert_eq!(segments_of_pack(&raw, len, 1).unwrap(), parts);
         let mut offset = 0;
         for (p, (segno, object)) in parts.iter().zip(&objects) {
             let len = object.len() as u32;
@@ -1481,10 +1553,14 @@ mod tests {
             );
             offset += len as u64;
         }
-        assert_eq!((parts.len(), offset), (5, raw.len() as u64));
-        assert_eq!(segments_of_pack(&[]).unwrap(), []);
+        assert_eq!((parts.len(), offset), (5, segments));
         for bad in [&raw[1..], &raw[..raw.len() - 1], &[1; 20], &[1; 200]] {
-            segments_of_pack(bad).unwrap_err();
+            segments_of_pack(bad, bad.len() as u64, 1).unwrap_err();
+        }
+        // As it is at the end of another object.
+        segments_of_pack(&raw, len, 2).unwrap_err();
+        for other in [0, len - 1, len + 1] {
+            segments_of_pack(&raw[segments as usize..], other, 1).unwrap_err();
         }
 
         let (data, held) = decode_held(&objects[0].1, 7, 1).unwrap();
@@ -1589,41 +1665,46 @@ mod tests {
             [keys.segment(1, 0), keys.segment(1, 1)]
         );
 
-        // Full segments stay alone, and a pack has at most 1 MiB: 36 of 7
-        // blocks each.
+        // Full segments stay alone, and a pack has at most the blocks of one.
+        // Each of the others goes where there is room first.
+        let blocks = [7, 8, 3, 4, 1, 1, 5];
         let first = view(4, &[at_epoch(1); 2]);
         let dev = device(store.clone(), &keys, 1, first.clone());
-        fill(&dev, 2, 7);
-        fill(&dev, 3, 8);
-        (4..42).for_each(|segno| fill(&dev, segno, 7));
-        dev.seal_below(42 * 8).unwrap();
+        (2..9)
+            .zip(blocks)
+            .for_each(|(segno, n)| fill(&dev, segno, n));
+        dev.seal_below(9 * 8).unwrap();
         dev.sync().unwrap();
         let (one, two) = (pack_name(5, 0), pack_name(5, 1));
         let packs = [keys.pack(&one), keys.pack(&two)];
-        let mut want = [packs.to_vec(), vec![keys.segment(1, 3)]].concat();
-        let old = [keys.segment(1, 0), keys.segment(1, 1)];
-        want.extend(old);
-        want.sort();
-        assert_eq!(store.object_keys(), want);
-        let size = |k| Bucket::get(store.as_ref(), k).unwrap().unwrap().len() as u64;
-        assert_eq!(size(&packs[0]), 36 * segment_bytes(7));
-        assert_eq!(size(&packs[1]), 3 * segment_bytes(7));
-        assert!(size(&packs[0]) + segment_bytes(7) > PACK_BYTES);
+        let alone = [0, 1, 3, 8].map(|segno| keys.segment(1, segno));
+        assert_eq!(store.object_keys(), [&packs[..], &alone[..]].concat());
 
-        let plans = dev.packs_for(2..42);
+        let plans = dev.packs_for(2..9);
+        let parts = |p: &PackPlan| p.parts.iter().map(|s| s.segno).collect::<Vec<_>>();
         assert_eq!(plans.iter().map(|p| p.name).collect::<Vec<_>>(), [one, two]);
-        assert_eq!(dev.packs_for(42..50), []);
-        // Each segment in a pack is a whole object.
-        let raw = Bucket::get(store.as_ref(), &packs[0]).unwrap().unwrap();
-        for p in &plans[0].parts {
-            let part = &raw[p.offset as usize..][..p.len as usize];
-            assert_eq!(decode_segment(part, p.segno, Some(1)).unwrap().len(), 28672);
+        assert_eq!(
+            [parts(&plans[0]), parts(&plans[1])],
+            [vec![2, 6], vec![4, 5, 7]]
+        );
+        assert_eq!(dev.packs_for(9..50), []);
+        for (key, plan) in packs.iter().zip(&plans) {
+            let raw = Bucket::get(store.as_ref(), key).unwrap().unwrap();
+            assert_eq!(raw.len() as u64, plan.bytes());
+            assert_eq!(segments_of_pack(&raw, plan.bytes(), 1).unwrap(), plan.parts);
+            // Each segment in a pack is a whole object.
+            for p in &plan.parts {
+                let part = &raw[p.offset as usize..][..p.len as usize];
+                let data = decode_segment(part, p.segno, Some(1)).unwrap();
+                let want = blocks[p.segno as usize - 2] as usize;
+                assert_eq!(data.len(), want * BLOCK_SIZE);
+            }
         }
         // Before and after the commit, with and without a cache.
         for cap in [100, 0] {
             dev.set_cache_segments(cap);
-            (16..42 * 8).for_each(|n| {
-                let want = if n % 8 < 7 || n / 8 == 3 {
+            (16..9 * 8).for_each(|n| {
+                let want = if n % 8 < blocks[n as usize / 8 - 2] {
                     blk(n as u8)
                 } else {
                     [0; BLOCK_SIZE]
@@ -1631,19 +1712,19 @@ mod tests {
                 assert_eq!(read(&dev, n), want, "block {n}");
             });
         }
-        let next = committed(&first, &plans, 42);
+        let next = committed(&first, &plans, 9);
         dev.set_table(next.clone());
         assert_eq!(dev.packs_for(0..50), []);
         let reader = device(store.clone(), &keys, 2, next);
         for dev in [&dev, &reader] {
             (16..23).for_each(|n| assert_eq!(read(dev, n), blk(n as u8), "block {n}"));
-            assert_eq!(read(dev, 330), blk(330u32 as u8));
+            assert_eq!(read(dev, 7 * 8), blk(7 * 8));
         }
 
         // The numbers of a later commit go on, with the next generation.
-        fill(&dev, 42, 1);
-        fill(&dev, 43, 1);
-        dev.seal_below(44 * 8).unwrap();
+        fill(&dev, 9, 1);
+        fill(&dev, 10, 1);
+        dev.seal_below(11 * 8).unwrap();
         dev.sync().unwrap();
         assert!(store.object_keys().contains(&keys.pack(&pack_name(6, 2))));
     }

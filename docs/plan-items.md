@@ -738,9 +738,11 @@ From 4.20: the memory of large requests and of large replies has two budgets of 
 
 *Local log*: the limit for unsaved bytes also bounds the log, so keep it below `--log-size` with room for frames. The buffers of records count towards the same budget, and a block that is in the cache and in a buffer counts twice. A volume that reaches its share waits for its upload, not for the log. Uploads go first to the volumes with the oldest unsaved change, since that is what a failover loses.
 
-From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, and about 500 once 5.6 is there. [Measured](garbage-collection.md#compaction), two passes manage 600 with 20 ms per request, but only 270 to 430 with 50 ms. So two are too few after 5.6 on a slow store. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
+From 5.5: the compaction of a node runs in two threads (`THREADS` in object/volume/compact.rs), whatever the store and the load are. The budget for background work replaces this number. 250 commits per second make 250 small objects per second, also since 5.6. [Measured](garbage-collection.md#compaction), two passes manage 600 with 20 ms per request, but only 270 to 430 with 50 ms. So two are hardly enough on a slow store. Each pass needs 16 MiB, so the number follows from the delay and the memory: keep `churnfs_compactions_waiting` near 0. Or let a pass read more objects at a time than now.
 
 From 3.28a: a server whose cache turns over keeps far more memory than the budget says. 3.40 repairs it; count what it leaves.
+
+From 5.6: a volume with uncommitted changes can have two open segments, one for tree nodes and one for file data, so two buffers of 2 MiB instead of one. `buffered_bytes` counts each in full. Buffers that grow with their content settle both.
 
 ### 4.16 Placement by request, home nodes, limits, drain (L)
 
@@ -1016,7 +1018,7 @@ object/{segment,volume,gc}.rs. Reads use range GET with the pack offset. All sho
 
 From 3.16: a pack takes segments only until it is merged, so record it and all its segments in one commit. A copy that leaves out dead blocks must hold its own map of the blocks it has; the table has only their number.
 
-As built: only segments of at most 64 blocks (256 KiB) go into a pack, and only if one commit has two of them. A commit closes one segment, so today nearly every small commit still makes one object of its own; the gain comes with 5.6, when a commit has a metadata and a data segment. A commit with a snapshot can have two already, since a snapshot closes the open segment. A commit never adds to the pack of an earlier one, so the number of objects per commit stays. Merging them is 5.5. Until then a pack is never rewritten: up to 256 KiB less one block of each segment in it, and up to 1 MiB for the whole pack, can wait for one live block. So 5.5 has to be merged before 5.6, or with it.
+As built: a commit never adds to the pack of an earlier one, so there is at least one object per commit. Merging them is 5.5. Which segments go into a pack was changed by 5.6.
 
 For tests: a fault, a delay or a count that is meant for segment data, whatever object has it, goes on `BucketOp::SegmentRead` or `SegmentCreate` of `FaultBucket`, not on keys with `/seg/`. `Fs::debug_close_segment` makes a commit with a pack.
 
@@ -1026,8 +1028,6 @@ For tests: a fault, a delay or a count that is meant for segment data, whatever 
 
 Left for others:
 
-- *5.6*: a commit then makes two segments, and 40,000 commits more small objects to put together. `compaction_cost` must still end under 1,000.
-- *5.6*, before the freeze (5.19): random overwrites cost 2.9 GB read and about 2,100 GETs per GB of garbage, three times what was estimated, because a pack that is mostly garbage is read whole to learn which segments it has. An index at the end of a pack should save most of that. It changes the format, so 5.6 decides it.
 - *4.15, 4.17*: how much the compaction of a node gets done is fixed by its two threads.
 - *4.19*: a housekeeping pass only repeats a compaction that failed. Passes start after a commit and run in at most two threads for the process, none at rest.
 - *5.21*: the soak runs `churnfs-fsck`, which compares the live map with the trees. Tests call `common::live_map::assert_live_map` before they compact.
@@ -1037,11 +1037,21 @@ Left for others:
 
 ### 5.6 Separate segments for metadata and data (M)
 
-Check, takeover warm-up and tree walks then read only metadata objects.
+*Merged.* What is stored: [storage-layout.md](storage-layout.md#segments); why: the texts at the top of core/space.rs and object/segment.rs.
+
+Check, takeover warm-up and tree walks then read little but metadata.
 
 core/space.rs, core/engine/{commit,files}.rs, core/store.rs. Two open segments from one counter. Commit and snapshot close both, so the manifest keeps one pointer. After 5.4, or small commits would need two objects.
 
-From 5.5: decide here whether a pack gets an index of its segments at its end, since this item changes packs anyway and 5.19 freezes them. Measure it with `compaction_cost`: now 2.9 GB read and about 2,100 GETs per GB of garbage with random overwrites.
+As built. Notes for what comes next:
+
+- A commit makes no more objects than before: as many as its blocks fill segments, rounded up. object/tests/split_segments.rs counts this, and what a walk over the trees reads.
+- A walk gains most in volumes with large commits. With tiny commits it gains nothing: their few data blocks are beside the tree nodes, and the compaction does not sort them either.
+- A commit with more than 8 data blocks and less than a full segment makes two entries in the segment table instead of one.
+- *5.10*: fewer extent nodes make node segments shorter. The 8 data blocks that go beside them (`FEW` in space.rs) are a number of the writer, not of the format.
+- *5.12*: no stored field says which segments have tree nodes. Take the places of the blocks from the trees. A check could also compare the index of each pack with the table; no check reads it yet.
+- *V4.3, V4.4*: a pack keeps its index when segments in it die or move, so the index never decides what is in use. In a branch it may name numbers of the parent.
+- *Compaction*: the requests per GB of garbage are as many as before, since each segment of an old pack is read on its own. Reading neighbours with one request needs no change of the format.
 
 ### 5.7 Directory records with a name hash (M)
 

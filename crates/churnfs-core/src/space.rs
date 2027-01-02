@@ -4,8 +4,9 @@
 //!   reused; a paged free-space bitmap is persisted on every commit.
 //! - [`SpaceMap::Bump`]: the object-volume allocator of the shared
 //!   design (`docs/shared-object-design.md`, "Segments and block
-//!   addresses"). Block numbers are append-only and never reused, so
-//!   there is no bitmap: a bump pointer, the number of blocks in use, and
+//!   addresses"). Block numbers are never reused, so there is no bitmap: the
+//!   number of the next segment, what is left of the two that are open (one
+//!   for tree nodes, one for file data), the number of blocks in use, and
 //!   what changed since the last commit. Which blocks of each segment are
 //!   live is in the table of the volume, not in memory.
 //!
@@ -19,6 +20,14 @@ use std::ops::Range;
 
 use crate::bitmap::PagedBitmap;
 
+/// What a block is for. An object volume keeps the two apart, so that a walk
+/// over the trees fetches no file data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockUse {
+    Node,
+    Data,
+}
+
 /// The allocator of one filesystem.
 pub enum SpaceMap {
     Bitmap(PagedBitmap),
@@ -27,19 +36,19 @@ pub enum SpaceMap {
 
 impl SpaceMap {
     /// Allocate one block; `None` when the filesystem is full.
-    pub fn alloc(&mut self) -> io::Result<Option<u64>> {
+    pub fn alloc(&mut self, for_: BlockUse) -> io::Result<Option<u64>> {
         match self {
             SpaceMap::Bitmap(b) => b.alloc(),
-            SpaceMap::Bump(b) => Ok(b.alloc()),
+            SpaceMap::Bump(b) => Ok(b.alloc(for_)),
         }
     }
 
-    /// Allocate exactly `block` if that is possible (contiguity hint).
-    /// A bitmap takes any free block; a bump allocator only the next one.
+    /// Allocate exactly `block` if that is possible (contiguity hint). A bump
+    /// allocator takes no hint: its next block is the one after the last.
     pub fn alloc_at(&mut self, block: u64) -> io::Result<bool> {
         match self {
             SpaceMap::Bitmap(b) => b.alloc_at(block),
-            SpaceMap::Bump(b) => Ok(b.alloc_at(block)),
+            SpaceMap::Bump(_) => Ok(false),
         }
     }
 
@@ -81,6 +90,12 @@ impl SpaceMap {
         }
     }
 }
+
+/// The first data blocks after a [`BumpSpace::seal`] go beside the tree nodes,
+/// as many as a segment has blocks divided by this: 8 of 512. So a small commit
+/// has one segment and not two. Nothing else knows the number, or what a
+/// segment is for: both may change.
+const FEW: u64 = 64;
 
 /// A segment that got its first blocks since the last commit: its blocks
 /// `0..held` were allocated, at least one.
@@ -157,9 +172,10 @@ struct Collecting {
 
 impl Collecting {
     fn alloc(&mut self, segno: u64, held: u32) {
-        match self.added.last_mut() {
-            Some(a) if a.segno == segno => a.held = held,
-            _ => self.added.push(AddedSegment { segno, held }),
+        // It may be far back: two segments are open, and one fills slowly.
+        match self.added.binary_search_by_key(&segno, |a| a.segno) {
+            Ok(i) => self.added[i].held = held,
+            Err(i) => self.added.insert(i, AddedSegment { segno, held }),
         }
     }
 
@@ -189,15 +205,21 @@ impl From<Collecting> for SpaceDelta {
     }
 }
 
-/// Append-only allocator. Its size follows the change since the last
-/// commit, not the volume.
+/// Allocator that gives out each number once. Its size follows the change since
+/// the last commit, not the volume.
 ///
 /// "Full" is synthesized: a volume has a configured logical size, and
 /// allocation fails once the blocks in use reach it (the design's
 /// POSIX rule 4). Block numbers themselves are unbounded.
 #[derive(Debug, Clone)]
 pub struct BumpSpace {
+    /// The end of the last segment that was begun, so always a boundary.
     next_block: u64,
+    /// What is left of the open segments, for nodes and for data. Empty: the
+    /// next block begins a segment.
+    open: [Range<u64>; 2],
+    /// Data blocks that may still go beside the nodes, see [`FEW`].
+    few: u64,
     segment_blocks: u64,
     logical_size: u64,
     in_use: u64,
@@ -224,6 +246,8 @@ impl BumpSpace {
         assert!((1..=512).contains(&segment_blocks));
         Self {
             next_block: 0,
+            open: [0..0, 0..0],
+            few: segment_blocks / FEW,
             segment_blocks,
             logical_size,
             in_use: 0,
@@ -247,12 +271,12 @@ impl BumpSpace {
             ));
         }
         let mut s = Self::new(segment_blocks, logical_size);
-        (s.next_block, s.in_use) = (next_block, in_use);
+        (s.next_block, s.in_use) = (next_block.next_multiple_of(segment_blocks), in_use);
         Ok(s)
     }
 
-    pub fn alloc(&mut self) -> Option<u64> {
-        (self.unlimited || self.in_use < self.logical_size).then(|| self.alloc_beyond())
+    pub fn alloc(&mut self, for_: BlockUse) -> Option<u64> {
+        (self.unlimited || self.in_use < self.logical_size).then(|| self.alloc_beyond(for_))
     }
 
     /// Let every allocation be like [`Self::alloc_beyond`], or not any more:
@@ -263,18 +287,26 @@ impl BumpSpace {
 
     /// [`Self::alloc`], also in a full volume: for what must be written down
     /// before anything can become free.
-    pub fn alloc_beyond(&mut self) -> u64 {
-        let b = self.next_block;
-        self.next_block += 1;
+    pub fn alloc_beyond(&mut self, for_: BlockUse) -> u64 {
+        let open = match for_ {
+            BlockUse::Data if self.few == 0 => &mut self.open[1],
+            BlockUse::Data => {
+                self.few -= 1;
+                &mut self.open[0]
+            }
+            BlockUse::Node => &mut self.open[0],
+        };
+        if open.is_empty() {
+            *open = self.next_block..self.next_block + self.segment_blocks;
+            self.next_block = open.end;
+        }
+        let b = open.start;
+        open.start += 1;
         self.in_use += 1;
         let segno = b / self.segment_blocks;
         let held = (b % self.segment_blocks + 1) as u32;
         self.delta.alloc(segno, held);
         b
-    }
-
-    pub fn alloc_at(&mut self, block: u64) -> bool {
-        block == self.next_block && self.alloc().is_some()
     }
 
     /// After an error nothing is changed. A block that was released before
@@ -287,7 +319,7 @@ impl BumpSpace {
                 format!("release of block {block}, {what}"),
             ))
         };
-        if block >= self.next_block {
+        if block >= self.next_block || self.open.iter().any(|o| o.contains(&block)) {
             return bad("which was never allocated");
         }
         if self.delta.is_freed(block) {
@@ -344,9 +376,9 @@ impl BumpSpace {
     /// What changed since this was called last, for the commit of
     /// `generation`. That commit is the only one that gets it: whoever takes
     /// it must keep it until it is stored. Call [`Self::seal`] before, or the
-    /// current segment would be in two deltas.
+    /// open segments would be in two deltas.
     pub fn take_delta(&mut self, generation: u64) -> SpaceDelta {
-        debug_assert_eq!(self.next_block % self.segment_blocks, 0, "not sealed");
+        debug_assert!(self.open.iter().all(|o| o.is_empty()), "not sealed");
         let d = SpaceDelta::from(std::mem::take(&mut self.delta));
         self.in_flight = Some((generation, d.clone()));
         d
@@ -359,19 +391,26 @@ impl BumpSpace {
         (self.in_flight.clone(), self.delta.clone().into())
     }
 
-    /// Close the current segment: the next allocation starts at the
-    /// next segment boundary. Returns that boundary. Called when a
-    /// transaction group closes, so the segments it wrote can be sealed
-    /// and uploaded while the next group allocates in fresh ones, and when a
-    /// snapshot is made. A commit that is staged already does not change.
+    /// Close both open segments: the next allocation begins a new one at the
+    /// boundary that this returns. Called when a transaction group closes, so
+    /// the segments it wrote can be sealed and uploaded while the next group
+    /// allocates in fresh ones, and when a snapshot is made. A commit that is
+    /// staged already does not change. What was left of them is never used.
     pub fn seal(&mut self) -> u64 {
-        self.next_block = self.boundary();
-        self.next_block
+        self.open = [0..0, 0..0];
+        self.few = self.segment_blocks / FEW;
+        self.boundary()
     }
 
-    /// What [`Self::seal`] would return.
+    /// Data blocks until a new segment begins for them.
+    #[cfg(test)]
+    pub fn left_for_data(&self) -> u64 {
+        self.open[1].end - self.open[1].start
+    }
+
+    /// What [`Self::seal`] would return: no block from here on was given out.
     pub fn boundary(&self) -> u64 {
-        self.next_block.next_multiple_of(self.segment_blocks)
+        self.next_block
     }
 
     pub fn next_block(&self) -> u64 {
@@ -402,11 +441,15 @@ mod tests {
     #[test]
     fn bump_allocates_append_only() {
         let mut s = BumpSpace::new(4, 100);
-        let got: Vec<u64> = (0..6).map(|_| s.alloc().unwrap()).collect();
+        let got: Vec<u64> = (0..6).map(|_| s.alloc(BlockUse::Data).unwrap()).collect();
         assert_eq!(got, vec![0, 1, 2, 3, 4, 5]);
         s.release(1).unwrap();
         s.release(2).unwrap();
-        assert_eq!(s.alloc(), Some(6), "freed numbers are never reused");
+        assert_eq!(
+            s.alloc(BlockUse::Data),
+            Some(6),
+            "freed numbers are never reused"
+        );
         assert_eq!(s.in_use(), 5);
         assert_eq!(s.free_count(), 95);
         s.release(0).unwrap();
@@ -417,37 +460,102 @@ mod tests {
     #[test]
     fn bump_seal_skips_to_boundary() {
         let mut s = BumpSpace::new(4, 100);
-        s.alloc();
+        s.alloc(BlockUse::Data);
         assert_eq!(s.seal(), 4);
         assert_eq!(s.seal(), 4, "sealing at a boundary is a no-op");
-        assert_eq!(s.alloc(), Some(4));
-        assert!(!s.alloc_at(9));
-        assert!(s.alloc_at(5));
+        assert_eq!(s.alloc(BlockUse::Data), Some(4));
+        assert_eq!(s.alloc(BlockUse::Data), Some(5));
+    }
+
+    /// Nodes and data come in turn: each has a segment of its own, but for the
+    /// first few blocks of data.
+    #[test]
+    fn nodes_and_data_have_their_own_segments() {
+        use BlockUse::{Data, Node};
+        let mut s = BumpSpace::new(512, 10_000);
+        for round in 0..2 {
+            let first = s.boundary();
+            let (mut nodes, mut data) = (Vec::new(), Vec::new());
+            for _ in 0..600 {
+                nodes.push(s.alloc(Node).unwrap() - first);
+                data.push(s.alloc(Data).unwrap() - first);
+                assert_eq!(s.boundary() % 512, 0);
+                assert_eq!(s.boundary(), s.next_block());
+            }
+            let odd = |i: u64| 2 * i + 1;
+            assert!(data[..8].iter().copied().eq((0..8).map(odd)));
+            // The third segment is begun by the first that needs one.
+            assert!(data[8..].iter().copied().eq((512..1024).chain(1536..1616)));
+            assert!(nodes[..8].iter().copied().eq((0..8).map(|i| 2 * i)));
+            let rest = (16..512).chain(1024..1120);
+            assert!(nodes[8..].iter().copied().eq(rest), "round {round}");
+
+            s.release(first + 3).unwrap();
+            assert_eq!(s.seal(), first + 2048);
+            let added = [512, 512, 96, 80].into_iter().enumerate();
+            let added = added.map(|(i, held)| AddedSegment {
+                segno: first / 512 + i as u64,
+                held,
+            });
+            let d = s.take_delta(round + 1);
+            assert!(d.added.into_iter().eq(added));
+            assert_eq!(d.freed, [first + 3..first + 4]);
+        }
+        // Two open ones that are not full, and the lower one grows last.
+        let first = s.boundary();
+        (0..10).for_each(|_| drop(s.alloc(Data)));
+        (0..3).for_each(|_| drop(s.alloc(Node)));
+        s.seal();
+        let held = |a: &AddedSegment| (a.segno - first / 512, a.held);
+        let added: Vec<_> = s.take_delta(3).added.iter().map(held).collect();
+        assert_eq!(added, [(0, 11), (1, 2)]);
+    }
+
+    /// What is left of an open segment was given to nobody, also below the
+    /// next number.
+    #[test]
+    fn the_rest_of_an_open_segment_cannot_be_released() {
+        let mut s = BumpSpace::new(8, 100);
+        assert_eq!(s.alloc(BlockUse::Node), Some(0));
+        assert_eq!(s.alloc(BlockUse::Data), Some(8));
+        assert_eq!(s.alloc(BlockUse::Data), Some(9));
+        for b in [1, 7, 10, 15, 16] {
+            let e = s.release(b).unwrap_err();
+            assert!(e.to_string().contains("never allocated"), "{b}: {e}");
+        }
+        assert_eq!((s.in_use(), s.next_block()), (3, 16));
+        assert_eq!(s.changes().1.freed, [0..0; 0]);
+        [0, 8, 9].into_iter().for_each(|b| s.release(b).unwrap());
+        assert_eq!(s.in_use(), 0);
     }
 
     #[test]
     fn bump_logical_size_is_enospc() {
         let mut s = BumpSpace::new(4, 3);
         for _ in 0..3 {
-            s.alloc().unwrap();
+            s.alloc(BlockUse::Data).unwrap();
         }
-        assert_eq!(s.alloc(), None);
+        assert_eq!(s.alloc(BlockUse::Data), None);
         assert_eq!(s.free_count(), 0);
         s.release(0).unwrap();
-        assert_eq!(s.alloc(), Some(3), "space comes back after a release");
+        assert_eq!(
+            s.alloc(BlockUse::Data),
+            Some(3),
+            "space comes back after a release"
+        );
     }
 
     #[test]
     fn bump_rejects_bad_releases_and_restores() {
         let mut s = BumpSpace::new(4, 10);
         assert!(s.release(0).is_err());
-        s.alloc();
+        s.alloc(BlockUse::Data);
         s.release(0).unwrap();
         assert!(s.release(0).is_err(), "double release");
 
         let mut a = BumpSpace::new(4, 100);
         for _ in 0..9 {
-            a.alloc();
+            a.alloc(BlockUse::Data);
         }
         a.release(4).unwrap();
         let r = BumpSpace::restore(4, 100, a.next_block(), a.in_use()).unwrap();
@@ -468,10 +576,10 @@ mod tests {
     fn delta_has_what_changed_since_the_last_one() {
         let mut s = BumpSpace::new(4, 1000);
         for _ in 0..6 {
-            s.alloc();
+            s.alloc(BlockUse::Data);
         }
         s.seal();
-        s.alloc();
+        s.alloc(BlockUse::Data);
         s.seal();
         s.seal();
         assert_eq!(s.changes().0, None);
@@ -484,7 +592,7 @@ mod tests {
         // Frees in any order become ranges, also across segments and in a
         // segment that is new.
         for _ in 0..3 {
-            s.alloc();
+            s.alloc(BlockUse::Data);
         }
         for b in [5, 2, 13, 4, 0, 3, 8] {
             s.release(b).unwrap();
@@ -511,7 +619,7 @@ mod tests {
     fn a_double_release_changes_nothing() {
         let mut s = BumpSpace::new(8, 100);
         for _ in 0..8 {
-            s.alloc();
+            s.alloc(BlockUse::Data);
         }
         for b in [3, 4, 5] {
             s.release(b).unwrap();
@@ -548,7 +656,7 @@ mod tests {
     fn a_release_has_a_number_of_pieces() {
         let space = || {
             let mut s = BumpSpace::new(4, 100);
-            (0..24).for_each(|i| assert_eq!(s.alloc(), Some(i)));
+            (0..24).for_each(|i| assert_eq!(s.alloc(BlockUse::Data), Some(i)));
             s
         };
         let queue = vec![20, 22, 1, 2, 3, 4, 5, 9, 10, 11];
@@ -569,8 +677,9 @@ mod tests {
     #[test]
     fn space_map_dispatch() {
         let mut m = SpaceMap::Bump(BumpSpace::new(4, 10));
-        assert_eq!(m.alloc().unwrap(), Some(0));
-        assert!(m.alloc_at(1).unwrap());
+        assert_eq!(m.alloc(BlockUse::Data).unwrap(), Some(0));
+        assert!(!m.alloc_at(1).unwrap());
+        assert_eq!(m.alloc(BlockUse::Data).unwrap(), Some(1));
         m.release(0).unwrap();
         assert_eq!(m.free_count(), 9);
         assert!(m.bitmap_mut().is_none());

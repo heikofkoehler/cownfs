@@ -122,7 +122,7 @@ impl Fs {
         sink.wants_commit(deferred_pending)
     }
 
-    /// Close the current segment and capture what commit `generation`
+    /// Close the open segments and capture what commit `generation`
     /// persists: the flushed roots, the deferred-free queues and the change
     /// of the space map, all as of this instant. Called right after a flush,
     /// with the inflight lock held. After an error the change is still in

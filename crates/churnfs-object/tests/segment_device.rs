@@ -149,8 +149,8 @@ fn a_missing_object_is_told_from_a_hole_and_an_outage() {
         let m = Manifest::genesis(test_id("vol-m"), "n1", LIMIT);
         let dev = SegmentDevice::for_manifest(bucket(), keys.clone(), &m, LIMIT).unwrap();
         dev.set_cache_segments(0);
-        // The first one is too long for a pack.
-        for n in [3, 103, 1024] {
+        // The first one is full, so it is not in a pack.
+        for n in [3, 511, 1024] {
             dev.write_block(n, &pattern(n, 1)).unwrap();
         }
         dev.seal_below(3 * 512).unwrap();

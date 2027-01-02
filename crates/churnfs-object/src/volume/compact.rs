@@ -1,7 +1,7 @@
 //! The compaction of one volume: what [`crate::gc`], "Compaction", says.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::io;
+use std::io::{self, ErrorKind};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Weak};
@@ -13,8 +13,8 @@ use super::{compact_hook, io_err, ObjectVolume, SelfPin};
 use crate::bucket::CreateError;
 use crate::gc::{GcPolicy, Step, MAX_CREDIT, PAGES_PER_PASS, QUEUED_PACKS, SEGMENTS_PER_PACK};
 use crate::manifest::Manifest;
-use crate::segment::{at_once, decode_held, encode_sparse, moved_bytes, segment_bytes};
-use crate::segment::{segments_of_pack, UPLOAD_CONCURRENCY};
+use crate::segment::{at_once, decode_held, encode_sparse, moved_bytes, segment_bytes, PackPart};
+use crate::segment::{encode_index, segments_of_pack, INDEX_READ, UPLOAD_CONCURRENCY};
 use crate::segtable::{
     Change, Entry, Found, Live, Location, Object, ObjectName, PackEntry, TableError, TableRoot,
     Within, ENTRY_WEIGHT, LIST_HARD, LIST_SOFT,
@@ -298,7 +298,7 @@ impl ObjectVolume {
         pass.sparse_packs()?;
         pass.small_objects()?;
         let Pass {
-            out,
+            mut out,
             parts,
             stranded,
             full,
@@ -319,6 +319,8 @@ impl ObjectVolume {
             return Ok(0);
         }
         state.more.store(full, SeqCst);
+        let index = encode_index(m.epoch, parts.iter().map(|p| (p.segno, p.len)));
+        out.extend_from_slice(&index);
         let name = ObjectName {
             epoch: m.epoch as u32,
             gen: m.generation,
@@ -433,7 +435,7 @@ impl ObjectVolume {
         let Some(raw) = self.bucket.get(&key)? else {
             return Ok(true);
         };
-        let parts = match segments_of_pack(&raw) {
+        let parts = match segments_of_pack(&raw, raw.len() as u64, name.epoch as u64) {
             Ok(parts) => parts,
             Err(e) => {
                 let what = format!("{key} is left alone: {e}");
@@ -603,17 +605,20 @@ impl<'a> Pass<'a> {
         let found = self.search(1, SEGMENTS_PER_PACK, |from, within| {
             table.next_sparse_packs(src, from, most, within)
         })?;
+        let (mut chosen, mut bytes, mut slots) = (Vec::new(), 0, 0);
         for (no, p) in found {
             if self.left.contains(&no) {
                 continue;
             }
-            if !self.fits(0, p.live_bytes, p.segments as usize) {
+            let count = p.segments as usize;
+            if !self.fits(bytes, p.live_bytes, slots + count) {
                 self.stop_at(1, no);
                 break;
             }
-            self.move_pack(no, &p)?;
+            (bytes, slots) = (bytes + p.live_bytes, slots + count);
+            chosen.push((no, p));
         }
-        Ok(())
+        self.move_packs(chosen)
     }
 
     /// Put small objects together, the smallest first, if there are enough.
@@ -677,7 +682,7 @@ impl<'a> Pass<'a> {
         }
         self.all_seen &= !self.full;
         self.move_segments(segments)?;
-        packs.iter().try_for_each(|(no, p)| self.move_pack(*no, p))
+        self.move_packs(packs)
     }
 
     /// Read the segments in `chosen` and put them into the new pack.
@@ -771,24 +776,59 @@ impl<'a> Pass<'a> {
         Ok(reads)
     }
 
-    /// Put all segments that pack `no` still has into the new one. Which ones
-    /// they are, the table does not say; the object does.
-    fn move_pack(&mut self, no: u64, p: &PackEntry) -> io::Result<()> {
-        self.left.insert(no);
-        let key = self.v.keys.pack(&p.name);
-        let Some(raw) = self.v.bucket.get(&key)? else {
-            self.missing(&key);
-            return Ok(());
-        };
-        let parts = match segments_of_pack(&raw) {
-            Ok(parts) => parts,
-            Err(e) => {
-                self.bad.push(format!("{key}: {e}"));
-                return Ok(());
+    /// Put all segments that these packs still have into the new one. Which ones
+    /// they are, the table does not say; the index of a pack does.
+    fn move_packs(&mut self, packs: Vec<(u64, PackEntry)>) -> io::Result<()> {
+        let mut chosen = Vec::new();
+        for some in packs.chunks(UPLOAD_CONCURRENCY) {
+            let keys = &self.v.keys;
+            let ends = at_once(some, |(_, p)| {
+                let len = p.len.min(INDEX_READ);
+                (self.v.bucket).get_range(&keys.pack(&p.name), p.len - len, len)
+            });
+            for ((no, p), end) in some.iter().zip(ends) {
+                self.left.insert(*no);
+                let key = self.v.keys.pack(&p.name);
+                let end = match end {
+                    Ok(Some(end)) => end,
+                    Ok(None) => {
+                        self.missing(&key);
+                        continue;
+                    }
+                    // It is shorter than the table says. That is no outage.
+                    Err(e)
+                        if [ErrorKind::InvalidInput, ErrorKind::UnexpectedEof]
+                            .contains(&e.kind()) =>
+                    {
+                        self.bad.push(format!("{key}: {e}"));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                match segments_of_pack(&end, p.len, p.name.epoch as u64) {
+                    Ok(parts) => self.still_there(*no, p, parts, &mut chosen)?,
+                    Err(e) => self.bad.push(format!("{key}: {e}")),
+                }
             }
-        };
+        }
+        // Nothing stays in these packs, so nothing becomes garbage there.
+        let stranded = self.stranded;
+        self.move_segments(chosen)?;
+        self.stranded = stranded;
+        Ok(())
+    }
+
+    /// Add those of `parts` to `chosen` that the table has in pack `no`.
+    fn still_there(
+        &self,
+        no: u64,
+        p: &PackEntry,
+        parts: Vec<PackPart>,
+        chosen: &mut Vec<(u64, Entry)>,
+    ) -> io::Result<()> {
+        let table = &self.m.table;
         for part in parts {
-            let (segno, table) = (part.segno, &self.m.table);
+            let segno = part.segno;
             if self.taken.contains(&segno) || !table.can_move(segno) {
                 continue;
             }
@@ -803,8 +843,7 @@ impl<'a> Pass<'a> {
                 len: part.len,
             };
             if e.at == here && !e.live.is_none() {
-                let end = part.offset + part.len as u64;
-                self.add(segno, &e, raw.get(part.offset as usize..end as usize));
+                chosen.push((segno, e));
             }
         }
         Ok(())

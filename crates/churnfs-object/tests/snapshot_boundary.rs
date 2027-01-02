@@ -265,8 +265,8 @@ fn a_volume_of_an_earlier_version_is_refused() {
         .unwrap()
         .manifest(generation);
     let mut raw = store.get(&key).unwrap().unwrap();
-    assert_eq!(raw[8..12], 3u32.to_le_bytes());
-    for version in [1u32, 2] {
+    assert_eq!(raw[8..12], 4u32.to_le_bytes());
+    for version in [1u32, 2, 3] {
         raw[8..12].copy_from_slice(&version.to_le_bytes());
         store.put(&key, raw.clone()).unwrap();
         let what = format!("version {version} is of an earlier version of ChurnFS");

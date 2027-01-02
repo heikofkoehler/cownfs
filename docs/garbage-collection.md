@@ -400,15 +400,17 @@ Measured in memory with `cargo test --release -p churnfs-object --test compactio
 
 | Load | Result |
 |---|---|
-| 40,000 commits with one small file each | about 735 objects at the end, 645 of them pages of the table |
-| 256 MiB file, 1.9 GB of random overwrites of 4 KiB | at least 63% of the stored bytes in use at rest, 54% while writing |
-| The same, per GB of garbage | 2.9 GB read with about 2,100 requests, 0.9 GB written with 170, 140 requests to delete |
+| 40,000 commits with one small file each | about 730 objects at the end, 645 of them pages of the table |
+| 256 MiB file, 1.9 GB of random overwrites of 4 KiB | at least 63% of the stored bytes in use at rest, 53% while writing |
+| The same, per GB of garbage | 1.6 GB read with about 2,000 requests, 0.6 GB written with 120, 110 requests to delete |
 | A pass with 5 million segments (10 TiB) | 64 segments moved, 69 pages read, 4 MiB of memory |
 | One pass, each request takes 20 ms | 68 small objects in 0.22 s, 1,000 in 2.2 s |
 | The same with 50 ms | 0.5 s and 4.6 s |
 
-It reads more than it writes because a pack that is mostly garbage is read whole: only the
-pack says what is in it.
+It reads more than it writes because it reads a segment with all its garbage. The table does
+not say which segments are in a pack, so a pass first reads the
+[index](storage-layout.md#index-of-a-pack) at the end of the pack, and then only the segments
+that are still used there. A pack whose index is damaged is left alone.
 
 With 20 ms per request the two passes of a process so put together 600 small objects per
 second if each volume has the 64 that start a pass, and 900 if there are more in each. With

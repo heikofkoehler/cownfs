@@ -14,7 +14,7 @@ use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_object::gc::{audit_segments, delete_orphans};
 use churnfs_object::keys::test_id;
 use churnfs_object::pins::{remove_pin, write_pin};
-use churnfs_object::segment::{PACK_SEGMENT_BLOCKS, TRAILER_LEN};
+use churnfs_object::segment::TRAILER_LEN;
 use churnfs_object::segtable::{Location, ObjectName};
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag, Fault,
@@ -143,8 +143,8 @@ fn data(blocks: usize, salt: u8) -> Vec<u8> {
     (0..blocks).flat_map(block).collect()
 }
 
-/// Write file `name`, and end the segment after it. The first change of a
-/// commit also puts the nodes of the trees into its segment.
+/// Write file `name`, and end its segments. The first 8 blocks are in one with
+/// the nodes of the trees that are new, and the others in the next one.
 fn write(fs: &mut Fs, name: &str, blocks: usize, salt: u8) {
     let found = fs.lookup(ROOT_INO, name.as_bytes()).unwrap();
     let ino = match found {
@@ -238,13 +238,13 @@ fn a_small_read_is_small() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let (mut fs, sink) = volume(store.clone(), manual());
     for i in 0..3 {
-        write(&mut fs, &format!("f{i}"), 20 + i as usize, i);
+        write(&mut fs, &format!("f{i}"), 40 + i as usize, i);
     }
     fs.commit().unwrap();
     let m = sink.last_manifest();
     let all = places(store.as_ref(), &sink);
-    // The segment of `f1`: its blocks are the first ones in it.
-    let bytes = 21 * BLOCK + TRAILER_LEN;
+    // The second segment of `f1` begins with its ninth block.
+    let bytes = 33 * BLOCK + TRAILER_LEN;
     let of_f1 = |at: &Location| matches!(at, Location::Pack { len, .. } if *len as usize == bytes);
     let (segno, at) = *all.iter().find(|(_, at)| of_f1(at)).unwrap();
     let log = Log::new(store);
@@ -252,7 +252,7 @@ fn a_small_read_is_small() {
     dev.set_cache_segments(16);
     let mut block = [0; BLOCK];
     dev.read_block(segno * 512 + 5, &mut block).unwrap();
-    assert!(block[..] == data(21, 1)[5 * BLOCK..6 * BLOCK]);
+    assert!(block[..] == data(41, 1)[13 * BLOCK..14 * BLOCK]);
     let mut calls = log.take();
     calls.retain(|(_, key, _)| kind(key) != "page");
     let want = (BucketOp::GetRange, keys().location(segno, &at), bytes);
@@ -264,54 +264,95 @@ fn a_small_read_is_small() {
     assert_eq!(log.take().len(), 1);
 }
 
-/// A commit with one short segment is what it was without packs, and long
-/// segments have objects of their own.
+/// A commit with one short segment is what it was without packs. Of several,
+/// those go together that have no more blocks than a full one.
 #[test]
 fn one_short_segment_stays_alone() {
     let log = Log::new(Arc::new(MemObjectStore::new()));
     let (mut fs, _sink) = volume(log.clone(), no_merges());
     let f = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs.commit().unwrap();
+    // Up to 8 blocks of data are in the segment of the tree nodes.
     for i in 0..3 {
-        fs.write(f, 0, &data(1, i)).unwrap();
+        fs.write(f, 0, &data(1 + 7 * (i % 2), i as u8)).unwrap();
         log.take();
         fs.commit().unwrap();
         assert_eq!(log.created(), ["seg", "manifest"]);
     }
-    let limit = PACK_SEGMENT_BLOCKS as usize;
-    write(&mut fs, "long", limit + 1, 1);
-    write(&mut fs, "longer", 400, 3);
-    log.take();
-    fs.commit().unwrap();
-    assert_eq!(log.created(), ["seg", "seg", "manifest"]);
-    write(&mut fs, "tiny", 1, 5);
-    write(&mut fs, "long", limit + 1, 2);
-    write(&mut fs, "longer", 400, 3);
-    write(&mut fs, "short", limit / 2, 4);
-    log.take();
-    fs.commit().unwrap();
-    let mut created = log.created();
-    created.sort();
-    assert_eq!(created, ["manifest", "pack", "seg", "seg"]);
-    // Four of these fit into a pack, and the last one is left alone.
-    write(&mut fs, "tiny", 1, 6);
-    for i in 0..9 {
-        write(&mut fs, &format!("s{i}"), limit - 4, i);
+    let created = |fs: &mut Fs| {
+        log.take();
+        fs.commit().unwrap();
+        let mut created = log.take();
+        created.retain(|c| c.0 == BucketOp::PutCreate);
+        assert!(created.iter().all(|c| c.2 <= 513 * BLOCK));
+        let mut kinds: Vec<String> = created.iter().map(|c| kind(&c.1)).collect();
+        kinds.sort();
+        kinds
+    };
+    // 504 blocks, and 8 with at least one tree node.
+    write(&mut fs, "long", 512, 1);
+    assert_eq!(created(&mut fs), ["manifest", "seg", "seg"]);
+    // A full segment, and what is left of both.
+    write(&mut fs, "longer", 600, 2);
+    assert_eq!(created(&mut fs), ["manifest", "pack", "seg"]);
+    // Only the 242 blocks of `s2` do not fit with the others.
+    let sizes = [200, 150, 250, 100];
+    for (i, n) in sizes.into_iter().enumerate() {
+        write(&mut fs, &format!("s{i}"), n, i as u8);
     }
-    log.take();
-    fs.commit().unwrap();
-    let mut created = log.take();
-    created.sort_by(|a, b| a.1.cmp(&b.1));
-    created.retain(|c| c.0 == BucketOp::PutCreate);
-    let kinds: Vec<String> = created.iter().map(|c| kind(&c.1)).collect();
-    assert_eq!(kinds, ["manifest", "pack", "pack", "seg"]);
-    assert!(created.iter().all(|c| c.2 <= 1 << 20));
+    assert_eq!(created(&mut fs), ["manifest", "pack", "seg"]);
     let (ro, _) = open_volume_read_only(log.clone(), "r", test_id("v"), None).unwrap();
-    (0..9).for_each(|i| assert_file(&ro, &format!("s{i}"), limit - 4, i));
-    assert_file(&ro, "long", limit + 1, 2);
-    assert_file(&ro, "longer", 400, 3);
-    assert_file(&ro, "short", limit / 2, 4);
+    for (i, n) in sizes.into_iter().enumerate() {
+        assert_file(&ro, &format!("s{i}"), n, i as u8);
+    }
+    assert_file(&ro, "long", 512, 1);
+    assert_file(&ro, "longer", 600, 2);
     assert_clean(&(log as Arc<dyn Bucket>));
+}
+
+/// The compaction reads the index of a pack, and then what is left in it.
+#[test]
+fn a_pack_of_garbage_is_not_read_whole() {
+    let log = Log::new(Arc::new(MemObjectStore::new()));
+    let (mut fs, sink) = volume(log.clone(), manual());
+    (0..40).for_each(|i| write(&mut fs, &format!("f{i}"), 8, i));
+    fs.commit().unwrap();
+    let [pack] = &packs(log.as_ref())[..] else {
+        panic!("not one pack")
+    };
+    (1..40).for_each(|i| write(&mut fs, &format!("f{i}"), 8, 100 + i));
+    for _ in 0..4 {
+        fs.mark_txg_dirty();
+        fs.commit().unwrap();
+        sink.wait_gc();
+    }
+    let store: Arc<dyn Bucket> = log.clone();
+    let size = store.get(pack).unwrap().unwrap().len();
+    assert!(size > 40 * 8 * BLOCK);
+    log.take();
+    sink.set_gc_policy(GcPolicy {
+        compact_live_percent: 50,
+        ..manual()
+    });
+    assert!(sink.compact().unwrap() >= 1);
+    let calls = log.take();
+    let of_pack = || calls.iter().filter(|c| c.1 == *pack);
+    assert_eq!(
+        of_pack().filter(|c| c.2 == 32 << 10).count(),
+        1,
+        "{calls:?}"
+    );
+    let bytes: usize = of_pack().map(|c| c.2).sum();
+    assert!(bytes < size / 4, "{bytes} of {size} bytes");
+    for _ in 0..6 {
+        fs.mark_txg_dirty();
+        fs.commit().unwrap();
+        sink.wait_gc();
+    }
+    assert_eq!(packs(log.as_ref()).iter().filter(|k| *k == pack).count(), 0);
+    assert_file(&fs, "f0", 8, 0);
+    (1..40).for_each(|i| assert_file(&fs, &format!("f{i}"), 8, 100 + i));
+    assert_clean(&store);
 }
 
 /// Whatever becomes of a request, the next try sends the same objects, and
@@ -325,7 +366,8 @@ fn a_retry_sends_the_same_packs() {
                 let log = Log::new(Arc::new(MemObjectStore::new()));
                 let net = Arc::new(FaultBucket::new(log.clone()));
                 let (mut fs, sink) = volume(net.clone(), no_merges());
-                let sizes = 45..55;
+                // Too much for one pack.
+                let sizes = 65..75;
                 for (i, n) in sizes.clone().enumerate() {
                     write(&mut fs, &format!("f{i}"), n, i as u8);
                 }

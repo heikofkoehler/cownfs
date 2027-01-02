@@ -297,6 +297,10 @@ fn overwrite_at_random(size: u64, writes: u64) {
         moved.1 <= freed,
         "an object is rewritten when half is garbage"
     );
+    assert!(
+        read.1 <= freed * 21 / 10,
+        "of an old pack only what is in use is read"
+    );
     assert!(least >= 45 && full >= 45, "{least}%, {full}% live");
     assert_clean(store.clone(), &sink);
     for (i, seed) in last.iter().enumerate().step_by(61) {

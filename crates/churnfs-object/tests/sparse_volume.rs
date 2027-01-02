@@ -26,6 +26,7 @@ use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_core::{Block, BLOCK_SIZE};
 use churnfs_object::keys::test_id;
 use churnfs_object::segment::{decode_segment, encode_segment};
+use churnfs_object::segtable::Location;
 use churnfs_object::sparse_mem::{fill_block, generated, SparseMemStore};
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, CreateError, ETag, Fetched,
@@ -354,30 +355,34 @@ fn a_damaged_block_is_found() {
     let m = b.volume.last_manifest();
     let blk = b.fs.debug_extent_blocks(ino).unwrap()[100];
     drop((b.fs, b.volume));
-    let (segno, at) = (blk / 512, (blk % 512) as usize * BLOCK_SIZE);
+    let segno = blk / 512;
     let keys = VolumeKeys::new("r", test_id("v")).unwrap();
     let dev = SegmentDevice::read_only(store.clone(), keys.clone(), &m).unwrap();
     let place = m.table.locate(&dev, segno).unwrap().unwrap();
     let key = keys.location(segno, &place);
-    assert_eq!(key, keys.segment(1, segno));
+    let good = store.get(&key).unwrap().unwrap();
+    let (from, len) = match place {
+        Location::Pack { offset, len, .. } => (offset as usize, len as usize),
+        Location::Own { .. } => (0, good.len()),
+    };
+    let (part, at) = (from..from + len, (blk % 512) as usize * BLOCK_SIZE);
     let read = || -> Result<Vec<u8>, FsError> {
         let (fs, _) = open_volume_read_only(store.clone(), "r", test_id("v"), None)?;
         fs.read(ino, 100 * BLOCK_SIZE as u64, BLOCK_SIZE)
     };
     assert!(read().unwrap() == generated(seed(0, 100), 1));
 
-    let good = store.get(&key).unwrap().unwrap();
     let mut bad = good.clone();
-    bad[at + 3000] ^= 1;
+    bad[from + at + 3000] ^= 1;
     store.put(&key, bad.clone()).unwrap();
     let e = read().unwrap_err();
     println!("{e:?}");
     assert!(!matches!(e, FsError::Corrupt(_)), "{e:?}");
 
-    let mut blocks = decode_segment(&good, segno, None).unwrap();
+    let mut blocks = decode_segment(&good[part.clone()], segno, None).unwrap();
     blocks[at + 3000] ^= 1;
-    let fitting = encode_segment(segno, 1, &blocks);
-    store.put(&key, fitting).unwrap();
+    bad[part].copy_from_slice(&encode_segment(segno, 1, &blocks));
+    store.put(&key, bad).unwrap();
     let e = read().unwrap_err();
     assert!(matches!(e, FsError::Corrupt(_)), "{e:?}");
 

@@ -33,9 +33,9 @@ fn cold(n: u64) -> (Fs, Arc<FaultBucket>, u64) {
 #[test]
 fn a_write_loads_no_neighbours() {
     let (mut fs, net, ino) = cold(6000);
-    let before = net.calls(BucketOp::Get);
+    let before = net.calls(BucketOp::SegmentRead);
     fs.write(ino, 6000 * BLOCK, &[2; BLOCK as usize]).unwrap();
-    let gets = net.calls(BucketOp::Get) - before;
+    let gets = net.calls(BucketOp::SegmentRead) - before;
     assert!((3..=8).contains(&gets), "{gets} requests");
     fs.check().unwrap();
 }
@@ -46,9 +46,9 @@ fn a_write_of_whole_blocks_reads_no_data() {
     // The tree nodes stay in memory from here on.
     fs.write(ino, 1 << 20, &[3; BLOCK as usize]).unwrap();
     let gets = |fs: &mut Fs, offset: u64, len: usize| {
-        let before = net.calls(BucketOp::Get);
+        let before = net.calls(BucketOp::SegmentRead);
         fs.write(ino, offset, &vec![2; len]).unwrap();
-        net.calls(BucketOp::Get) - before
+        net.calls(BucketOp::SegmentRead) - before
     };
     assert_eq!(gets(&mut fs, 0, 8 * BLOCK as usize), 0);
     // The first and the last block in part, and there is data in both.
