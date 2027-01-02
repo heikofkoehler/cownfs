@@ -103,7 +103,7 @@ flowchart LR
 | `rustfs-init` | `object`, `cluster`, `ns` | `curlimages/curl:8.24.0` | Creates the bucket `churnfs-test`, then exits |
 | `toxiproxy` | `cluster`, `ns` | `ghcr.io/shopify/toxiproxy:2.12.0` | Between the cluster and namespace nodes and RustFS; slows the store down when told to |
 | `churnfs-obj` | `object` | `churnfs-e2e-server` | Server on `s3://churnfs-test/e2e-<run>/vol1`, with its log on the volume `obj-log` |
-| `churnfs-obj2` | `object` | `churnfs-e2e-server` | Second node on the same volume, started with `--force-takeover` for the fencing step |
+| `churnfs-obj2` | `object` | `churnfs-e2e-server` | Second node on the same volume, started with `--force-takeover --accept-log-loss` for the fencing step |
 | `churnfs-ro` | `object` | `churnfs-e2e-server` | `--read-only` replica of the same volume |
 | `obj-tools` | `object` | `churnfs-e2e-server` | Runs `churnfs-fsck` on the object volume; never a server |
 | `object-tests` | `object` | `churnfs-e2e-builder` | Runs the `churnfs-object` store tests against RustFS |
@@ -249,8 +249,9 @@ Additional steps with `--object`:
 5. **Read replica**: start `churnfs-ro`, write a tree on the owner, and verify
    it through the replica (retried for up to 20 s).
 6. **Takeover and fencing**: start `churnfs-obj2` on the same volume with
-   `--force-takeover`. `poke` the old owner so it attempts a commit; it must
-   exit with status 3. Both trees are then verified through the new owner.
+   `--force-takeover`, and with `--accept-log-loss`, because the log of the old owner may
+   have changes that are not in the bucket yet. `poke` the old owner so it attempts a
+   commit; it must exit with status 3. Both trees are then verified through the new owner.
 7. Stop the new owner and run `churnfs-fsck` on the volume.
 
 Steps with `--cluster`:

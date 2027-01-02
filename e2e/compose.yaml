@@ -180,7 +180,11 @@ services:
     <<: *objserver
     hostname: obj-node-2
     # Forced in while obj-node-1 still beats: the race is the point. At the level s3.
-    command: ["--grace-period-secs", "0", "--gc-delay-secs", "2", "--force-takeover"]
+    # The log of obj-node-1 may have changes of the last minute that are not in the
+    # bucket, and without --accept-log-loss that is refused. What the later steps
+    # verify was written long before.
+    command: ["--grace-period-secs", "0", "--gc-delay-secs", "2", "--force-takeover",
+              "--accept-log-loss"]
     volumes: []
 
   # One-off tools (fsck) for the object volume. `compose run` of

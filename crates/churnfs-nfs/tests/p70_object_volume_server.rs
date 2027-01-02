@@ -979,6 +979,43 @@ fn a_takeover_loses_the_log_of_the_other_node() {
     a.uses_log(&mut c, &uuid);
 }
 
+/// What e2e/compose.yaml does with churnfs-obj2: a node is forced in while the owner runs
+/// with its log. That is refused if the loss is not accepted. Else the owner ends with its
+/// next commit, and what the bucket had is there.
+#[test]
+fn a_node_is_forced_in_beside_an_owner_with_a_log() {
+    let t = LogTest::new("p70f");
+    if !store_available(&t.uri) {
+        return;
+    }
+    let mut a = t.start("node-a", &["--log-dir", &t.dir("log")]);
+    let mut c = NfsClient::connect(&a.server.addr);
+    let uuid = root_uuid(&mut c);
+    a.uses_log(&mut c, &uuid);
+    mkdir(&mut c, &uuid, "stored");
+    let id = VolumeId(uuid);
+    let unsaved = format!("churnfs_volume_unsaved_bytes{{volume=\"{id}\"}}");
+    until("a commit", || a.metric(&unsaved) == Some(0.0));
+
+    let force = "--force-takeover";
+    let mut b = t.spawn(&endpoint(), "node-b", &[force]);
+    assert_eq!(b.server.wait_exit(60), Some(1));
+    let printed = b.printed();
+    assert!(
+        printed.contains("give --accept-log-loss too, and lose them"),
+        "{printed}"
+    );
+    mkdir(&mut c, &uuid, "the owner goes on");
+    let b = t.start("node-b", &[force, "--accept-log-loss"]);
+    // The reply may come from the log, or the connection ends.
+    let late = std::thread::spawn(move || mkdir(&mut c, &uuid, "late"));
+    assert_eq!(a.server.wait_exit(60), Some(3), "{}", a.printed());
+    let _ = late.join();
+    assert!(t.newest().loss.is_some_and(|l| l.node == "node-a"));
+    let mut c = NfsClient::connect(&b.server.addr);
+    assert!(is_there(&mut c, &uuid, "stored"));
+}
+
 /// The store is away when a server stops, so its last commit fails. The log has the
 /// changes, and the next start stores them.
 #[test]
@@ -1080,7 +1117,14 @@ fn an_orderly_end_loses_nothing() {
         let uuid = root_uuid(&mut c);
         let held = Held::take(&mut c, &uuid);
         a.uses_log(&mut c, &uuid);
-        a.only_in_log(&mut c, &uuid, "last");
+        // The store answers, and would be first if a sync takes long.
+        let mut last = String::new();
+        until("a change that only the log confirmed", || {
+            let before = a.metric(BY_BUCKET);
+            last.push('x');
+            mkdir(&mut c, &uuid, &last);
+            a.metric(BY_BUCKET) == before
+        });
         match by_move {
             true => {
                 let said = admin_post(&a.admin, "/handoff?to=node-b");
@@ -1097,7 +1141,7 @@ fn an_orderly_end_loses_nothing() {
         assert_eq!(t.newest().loss, None);
         assert_eq!(b.metric("churnfs_volume_losses_total"), Some(0.0));
         let mut c = NfsClient::connect(&b.server.addr);
-        assert!(is_there(&mut c, &uuid, "last"));
+        assert!(is_there(&mut c, &uuid, &last));
         assert_eq!(held.reclaim(&mut c, &uuid).0, 0);
     }
 }
@@ -1273,7 +1317,8 @@ impl Logged {
         });
     }
 
-    /// Makes the directory `name`, and the log confirms it.
+    /// Makes the directory `name`, and the log confirms it. Only while the store is
+    /// away: else the bucket may be first.
     fn only_in_log(&self, c: &mut NfsClient, uuid: &[u8; 16], name: &str) {
         let before = self.metric(BY_BUCKET);
         mkdir(c, uuid, name);
