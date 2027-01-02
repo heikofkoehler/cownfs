@@ -453,7 +453,7 @@ impl StateManager {
         self.drop_open(&mut client.held, key.other, open, step.is_some());
         let last = |_: &Step| Last::Close(key.other);
         self.end_step(&mut client.held, open.owner, step.as_mut(), last);
-        client.lease_expiry = Instant::now() + self.lease();
+        client.lease.renew(self.lease());
         let logged = self.log_append(StateLogRecord::Close {
             stateid: stateid.clone(),
             seqid: client.held.owner(open.owner).seqid,
@@ -675,7 +675,7 @@ impl StateManager {
         };
         let last = |_: &Step| Last::Downgrade(stateid.clone(), share_access, share_deny);
         self.end_step(&mut client.held, o.owner, step.as_mut(), last);
-        client.lease_expiry = Instant::now() + self.lease();
+        client.lease.renew(self.lease());
         let logged = self.log_append(StateLogRecord::OpenDowngrade {
             stateid: stateid.clone(),
             share_access,
@@ -814,7 +814,7 @@ impl<'a> Reserved<'a> {
             answer.request = step.as_ref().map_or(0, |step| step.request);
             let last = |_: &Step| Last::Open(Box::new((opened.clone(), answer.clone())));
             state.end_step(&mut client.held, o.owner, step.as_mut(), last);
-            client.lease_expiry = Instant::now() + state.lease();
+            client.lease.renew(state.lease());
             let owner = client.held.owner(o.owner);
             // Before anybody can see the open: the log has the order in which
             // things happened to the file.

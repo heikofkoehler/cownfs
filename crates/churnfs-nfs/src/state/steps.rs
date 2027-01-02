@@ -282,7 +282,7 @@ impl StateManager {
             Turn::Refused => return Begun::Refused,
             // Not an answer with the ID of an open that was taken back.
             Turn::Again(answer) if !self.is_outdated(held, &answer) => {
-                client.lease_expiry = Instant::now() + self.lease();
+                client.lease.renew(self.lease());
                 drop(b);
                 // The first one may not be stored yet.
                 self.logged_so_far().wait();

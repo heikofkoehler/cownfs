@@ -115,12 +115,6 @@ fn lease_expiry_reaps_state() {
         .is_err());
 }
 
-/// Lets the lease of a client end now.
-fn expire(sm: &StateManager, cid: u64) {
-    let mut b = sm.buckets[StateManager::bucket_idx(cid)].lock().unwrap();
-    b.clients.get_mut(&cid).unwrap().lease_expiry = Instant::now() - Duration::from_secs(1);
-}
-
 /// A late RENEW, OPEN or LOCK keeps the state, until it is reaped.
 #[test]
 fn a_late_renew_counts_until_the_state_is_reaped() {
@@ -131,7 +125,7 @@ fn a_late_renew_counts_until_the_state_is_reaped() {
     let lock = || lock_at(&sm, cid, b"l", key(1), 2, 0, 9);
     lock().unwrap();
     for late in 0..3 {
-        expire(&sm, cid);
+        sm.end_lease(cid);
         match late {
             0 => assert!(sm.renew(cid).is_ok()),
             1 => drop(open(2).unwrap()),
@@ -140,7 +134,7 @@ fn a_late_renew_counts_until_the_state_is_reaped() {
         sm.reap_expired();
         assert!(sm.client_has_state(cid));
     }
-    expire(&sm, cid);
+    sm.end_lease(cid);
     sm.reap_expired();
     assert!(sm.renew(cid).is_err() && open(3).is_err() && lock().is_err());
 }
@@ -157,7 +151,7 @@ fn an_expired_client_takes_no_other_name_along() {
         verifier: [1; 8],
         name: b"c".to_vec(),
     }]);
-    expire(&sm, imported);
+    sm.end_lease(imported);
     sm.reap_expired();
     assert!(sm.renew(imported).is_err());
     assert_eq!(sm.setclientid([2; 8], b"c".to_vec(), 0).unwrap().0, own);
@@ -216,11 +210,11 @@ fn a_conflict_frees_what_expired_clients_hold() {
         lock(c, 1).unwrap();
     }
     let waits = open(1, clients[3], 0).unwrap();
-    expire(&sm, clients[0]);
-    expire(&sm, clients[1]);
+    sm.end_lease(clients[0]);
+    sm.end_lease(clients[1]);
     assert!(lock(clients[3], 2).is_err(), "the third is alive");
     sm.close(&waits.stateid, 2).unwrap();
-    expire(&sm, clients[2]);
+    sm.end_lease(clients[2]);
     assert!(open(3, clients[3], 3).is_ok());
     assert!(lock(clients[3], 2).is_ok());
     for &c in &clients[..3] {
@@ -685,7 +679,7 @@ fn a_registration_does_not_stay_for_ever() {
 
     let (same, confirm) = sm.setclientid([1; 8], b"b".to_vec(), 0).unwrap();
     assert_eq!(same, b);
-    expire(&sm, b);
+    sm.end_lease(b);
     sm.reap_bucket(StateManager::bucket_idx(b));
     assert_eq!(sm.renew(b), Err(NFS4ERR_EXPIRED));
     assert_eq!(sm.confirm(b, confirm, 0), Err(NFS4ERR_STALE_CLIENTID));
@@ -709,14 +703,14 @@ fn stale_and_expired_ids_are_told_apart() {
     assert_eq!(close(&b, &sid), NFS4ERR_STALE_STATEID);
     b.import_records(&a.export_records());
     b.renew(x).unwrap();
-    expire(&b, x);
+    b.end_lease(x);
     b.reap_expired();
     for gone in [x, y + 1] {
         assert_eq!(b.renew(gone), Err(NFS4ERR_EXPIRED), "{gone:x}");
     }
     assert_eq!(close(&b, &sid), NFS4ERR_EXPIRED);
 
-    expire(&a, x);
+    a.end_lease(x);
     a.reap_expired();
     assert_eq!(a.renew(x), Err(NFS4ERR_EXPIRED));
     assert_eq!(close(&a, &sid), NFS4ERR_EXPIRED);
@@ -936,7 +930,7 @@ fn clients_follow_the_rfc() {
                 9 => {
                     // The lease of a client ends.
                     if let Some(i) = confirmed.iter().position(|c| c.id == id) {
-                        expire(&sm, id);
+                        sm.end_lease(id);
                         sm.reap_expired();
                         confirmed.remove(i);
                         pending.retain(|p| p.id != id);
@@ -1565,7 +1559,7 @@ fn race_for_one_file(sm: &Arc<StateManager>, rounds: u32) -> bool {
                     held.lock().unwrap().remove(&t);
                     match rand(8) {
                         0 => {
-                            expire(&sm, cid);
+                            sm.end_lease(cid);
                             if rand(2) == 0 {
                                 sm.reap_expired();
                             }
@@ -1655,7 +1649,7 @@ fn an_expired_client_gives_way() {
             .unwrap();
     }
     assert!(!is_shared(&sm, new, b"o", 1, (2, 0)));
-    expire(&sm, old);
+    sm.end_lease(old);
     assert!(is_shared(&sm, new, b"o", 1, (2, 0)));
     sm.open(1, new, b"o".to_vec(), key(1), 2, 0, false).unwrap();
     assert!(!sm.client_has_state(old));
@@ -1723,7 +1717,7 @@ fn few_idle_owners_are_kept() {
         };
         assert_eq!(close(id), want, "{i}");
     }
-    expire(&sm, cid);
+    sm.end_lease(cid);
     sm.reap_expired();
     assert_eq!(sm.opens.count(), (0, 0));
 }
@@ -2260,7 +2254,7 @@ fn a_client_with_a_step_under_way_does_not_expire() {
         owner: b"o",
     };
     let begun = sm.begin_step(who, 2, Asked::Open(1));
-    expire(&sm, cid);
+    sm.end_lease(cid);
     sm.reap_expired();
     assert!(!is_shared(&sm, other, b"o", 1, (1, 0)));
     assert!(sm.client_has_state(cid));
@@ -2504,7 +2498,7 @@ fn locks_follow_a_table_of_bytes() {
                     // The lease of a client ends, and the next LOCK is that of
                     // another one for the whole file.
                     let gone = rand(3) as usize;
-                    expire(&sm, clients[gone]);
+                    sm.end_lease(clients[gone]);
                     table.retain(|(o, _), _| o / 2 != gone);
                     opens.retain(|(o, _), _| o / 2 != gone);
                     late = Some(gone);
@@ -2888,7 +2882,7 @@ fn a_lock_step_and_the_end_of_its_lock() {
     sm.close(&open, 4).unwrap();
     assert!(sm.locks_of(&key(1).volume).is_empty());
     agrees_with_itself(&sm);
-    expire(&sm, cid);
+    sm.end_lease(cid);
     sm.reap_expired();
     assert_eq!(sm.client_count(), 1);
     let Begun::Run(step) = begun else { panic!() };

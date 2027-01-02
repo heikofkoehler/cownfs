@@ -18,8 +18,31 @@ pub struct ClientRecord {
     /// The user who registered the client. None as for `confirm`: any user
     /// may register it again.
     pub principal: Option<u32>,
-    pub lease_expiry: Instant,
+    pub(super) lease: Arc<Lease>,
     pub(super) held: Held,
+}
+
+/// How long a client counts as alive. Records that share one live and end
+/// together. Nothing else is locked while this is.
+#[derive(Debug)]
+pub(super) struct Lease(Mutex<Instant>);
+
+impl Lease {
+    pub(super) fn new(length: Duration) -> Arc<Lease> {
+        Arc::new(Lease(Mutex::new(Instant::now() + length)))
+    }
+
+    /// A whole lease from now on.
+    pub(super) fn renew(&self, length: Duration) {
+        let mut end = self.0.lock().unwrap();
+        *end = Instant::now() + length;
+    }
+
+    /// When it ended, if it is over.
+    fn over(&self, now: Instant) -> Option<Instant> {
+        let end = *self.0.lock().unwrap();
+        (end < now).then_some(end)
+    }
 }
 
 impl ClientRecord {
@@ -521,9 +544,8 @@ impl StateManager {
     fn expired(&self, b: &Bucket) -> Vec<u64> {
         let now = Instant::now();
         let is_over = |c: &ClientRecord| {
-            c.held.busy == 0
-                && c.lease_expiry < now
-                && self.health.lease_end(c.lease_expiry, now, self.lease()) < now
+            let gone = |end| self.health.lease_end(end, now, self.lease()) < now;
+            c.held.busy == 0 && c.lease.over(now).is_some_and(gone)
         };
         let over = b.clients.iter().filter(|(_, c)| is_over(c));
         over.map(|(id, _)| *id).collect()
@@ -558,12 +580,6 @@ impl StateManager {
     ) -> Result<&mut ClientRecord, NfsError> {
         let client = bucket.clients.get_mut(&clientid);
         client.ok_or(NfsError::Status(NFS4ERR_EXPIRED))
-    }
-
-    pub(super) fn renew_lease_in(&self, bucket: &mut Bucket, clientid: u64) {
-        if let Some(c) = bucket.clients.get_mut(&clientid) {
-            c.lease_expiry = Instant::now() + self.lease();
-        }
     }
 
     /// SETCLIENTID (RFC 7530 §16.33.5) by user `principal`: returns the client
@@ -631,7 +647,6 @@ impl StateManager {
     /// again loses what its earlier start held.
     pub fn confirm(&self, clientid: u64, confirm: [u8; 8], principal: u32) -> Result<(), u32> {
         let mut names = self.names.lock().unwrap();
-        let lease_expiry = Instant::now() + self.lease();
         match names.pending(clientid) {
             Some(p) if p.confirm == confirm => {
                 if p.principal != principal {
@@ -647,7 +662,7 @@ impl StateManager {
                 if c.is_of_another(principal) {
                     return Err(NFS4ERR_CLID_INUSE);
                 }
-                c.lease_expiry = lease_expiry;
+                c.lease.renew(self.lease());
                 drop((b, names));
                 self.logged_so_far().wait();
                 return Ok(());
@@ -680,14 +695,20 @@ impl StateManager {
         }
         let mut b = self.bucket(clientid);
         // The same start of the client keeps what it holds.
-        let known = b.clients.remove(&clientid);
+        let (lease, held) = match b.clients.remove(&clientid) {
+            Some(known) => {
+                known.lease.renew(self.lease());
+                (known.lease, known.held)
+            }
+            None => (Lease::new(self.lease()), Held::default()),
+        };
         let client = ClientRecord {
             verifier,
             name: name.clone(),
             confirm: Some(confirm),
             principal: Some(principal),
-            lease_expiry,
-            held: known.map(|c| c.held).unwrap_or_default(),
+            lease,
+            held,
         };
         b.clients.insert(clientid, client);
         let logged = self.log_append(StateLogRecord::ClientConfirmed {
@@ -711,9 +732,9 @@ impl StateManager {
     pub fn renew(&self, clientid: u64) -> Result<(), u32> {
         let idx = Self::bucket_idx(clientid);
         let known = {
-            let mut b = self.buckets[idx].lock().unwrap();
-            self.renew_lease_in(&mut b, clientid);
-            b.clients.contains_key(&clientid)
+            let b = self.buckets[idx].lock().unwrap();
+            let client = b.clients.get(&clientid);
+            client.map(|c| c.lease.renew(self.lease())).is_some()
         };
         self.reap_bucket(idx); // the others in it
         if known {
@@ -721,6 +742,13 @@ impl StateManager {
         } else {
             Err(self.missing_client(clientid))
         }
+    }
+
+    /// For tests: the lease of this client is over now.
+    #[doc(hidden)]
+    pub fn end_lease(&self, clientid: u64) {
+        let b = self.bucket(clientid);
+        *b.clients[&clientid].lease.0.lock().unwrap() = Instant::now() - Duration::from_secs(1);
     }
 
     /// Check if a client has any state (for testing).

@@ -309,3 +309,37 @@ fn large_clients_and_busy_files() {
     });
     assert!(!sm.has_opens(&volume(3)));
 }
+
+/// SETCLIENTID looks at the lease of every client, and RENEW at those of one
+/// part of the table.
+#[test]
+#[ignore = "prints numbers"]
+fn many_clients() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let sm = StateManager::new();
+    sm.set_lease(Duration::from_secs(3600));
+    let before = NOW.load(Relaxed);
+    let clients = 20_000;
+    let ids: Vec<u64> = (0..clients).map(|n| client(&sm, n)).collect();
+    let each = (NOW.load(Relaxed) - before) / clients as usize;
+    let middle = |mut times: Vec<Duration>| {
+        times.sort();
+        times[times.len() / 2]
+    };
+    let register = |n: u64| {
+        let name = n.to_be_bytes().to_vec();
+        let t = Instant::now();
+        sm.setclientid([1; 8], name, 0).unwrap();
+        t.elapsed()
+    };
+    let renew = |id: &u64| {
+        let t = Instant::now();
+        sm.renew(*id).unwrap();
+        t.elapsed()
+    };
+    println!(
+        "{clients} clients: {each} bytes each, SETCLIENTID {:?}, RENEW {:?}",
+        middle((0..1000).map(register).collect()),
+        middle(ids.iter().map(renew).collect())
+    );
+}

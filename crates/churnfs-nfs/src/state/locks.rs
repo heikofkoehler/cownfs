@@ -458,7 +458,7 @@ impl StateManager {
                 held.begin_again(no, number, first, step.is_none());
             }
             self.end_step(held, owner, step.as_mut(), last);
-            client.lease_expiry = Instant::now() + self.lease();
+            client.lease.renew(self.lease());
             let logged = self.log_append(StateLogRecord::Lock(record));
             drop((files, b));
             logged.wait();
@@ -572,7 +572,7 @@ impl StateManager {
             self.release(held, files, key, range, &id);
             let last = |step: &Step| Last::Lock(step.request, id.clone());
             self.end_step(held, owner, step.as_mut(), last);
-            client.lease_expiry = Instant::now() + self.lease();
+            client.lease.renew(self.lease());
             let held = &client.held;
             let logged = self.log_append(StateLogRecord::Unlock {
                 stateid: id.clone(),

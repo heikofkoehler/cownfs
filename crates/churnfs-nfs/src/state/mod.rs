@@ -24,6 +24,7 @@
 //! 4. the part of either with a state ID
 //! 5. `adopted`
 //! 6. the state log
+//! 7. the lease of a client
 //!
 //! Nobody holds two of the same line.
 //! A change goes to the state log before its locks are released, so the log
@@ -51,7 +52,7 @@ mod opens;
 mod steps;
 mod table;
 
-use clients::{Bucket, Held, Names, NUM_BUCKETS};
+use clients::{Bucket, Held, Lease, Names, NUM_BUCKETS};
 use locks::Locks;
 use log::StateLog;
 use opens::Opens;
@@ -261,11 +262,10 @@ impl StateManager {
             } => {
                 let mut names = self.names.lock().unwrap();
                 let mut b = self.bucket(*clientid);
-                let lease_expiry = Instant::now() + self.lease();
                 // Known already: an ID names one start of a client, so there is
                 // nothing else to change.
-                if let Some(c) = b.clients.get_mut(clientid) {
-                    c.lease_expiry = lease_expiry;
+                if let Some(c) = b.clients.get(clientid) {
+                    c.lease.renew(self.lease());
                     return;
                 }
                 let client = ClientRecord {
@@ -273,7 +273,7 @@ impl StateManager {
                     name: name.clone(),
                     confirm: None,
                     principal: None,
-                    lease_expiry,
+                    lease: Lease::new(self.lease()),
                     held: Held::default(),
                 };
                 b.clients.insert(*clientid, client);
