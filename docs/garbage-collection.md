@@ -356,6 +356,10 @@ and why nothing can need what they delete, are in the module text of
   segment. A commit frees at most about 28,000, or 4,096 more than the commit before it
   added to those that wait, if that is more. So a single deletion makes no commit large,
   and a steady load does not pile up. An idle volume goes on with such commits by itself.
+- A [branch](architecture.md#branches-of-a-snapshot) deletes and compacts only its own
+  segments: those of other volumes are not in its table. Nothing keeps them for it
+  yet but the snapshot that it was made from, and nothing keeps that
+  ([V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m)).
 - **Compaction** puts live blocks together in new [packs](storage-layout.md#segments) of
   up to 8 MiB: those of segments and of packs of which at most 50% is in use, and small
   objects once there are 64 of them. [More below](#compaction).
@@ -440,6 +444,11 @@ Why no reader misses a block, and why a crash leaves neither a hole nor an objec
 ever, is in the module text of `gc.rs`.
 
 ### Checking a volume
+
+For a branch it also prints the lineage. It compares the number of inherited blocks with the trees, but
+not yet each of them with the table of the volume that has it
+([V4.8](plan-items.md#v48-branches-check-with-lineage-and-kill-tests-m)). Of the objects of other volumes it
+reads those that its trees need, and no data of files.
 
 `churnfs-fsck s3://...` compares the live blocks in the table with all trees, block by
 block, and what the table says of each pack with its segments. It counts the objects

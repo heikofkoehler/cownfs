@@ -473,7 +473,8 @@ object is lost, and the request gets [an error](#when-an-object-is-missing):
 - So the newest table names an object that the store does not have.
 
 A hole is something else: a segment without an entry in the table was never written,
-and reads as zeros.
+and reads as zeros. Not so below the first own segment of a [branch](#branches-of-a-snapshot),
+where it is an error.
 
 **Why it ends.** What was fetched belongs to the request, and no cache limit evicts
 it, so each run gets at least one block further. Usually that takes one
@@ -556,6 +557,39 @@ volume has neither counters for its nodes nor a walk to restore them.
 
 The scheduler holds the lock while it makes and deletes snapshots, and waits for the
 commit without it, like a client.
+
+#### Branches of a snapshot
+
+The reading and writing of a branch is built, but no server opens one yet, and nothing but
+tests makes one. What is missing is in the plan, from
+[V4.4](plan-items.md#v44-branches-follow-the-parents-compaction-m) on.
+
+A branch is a volume of its own, with its own manifests, segments and owner. Its first
+manifest has the roots of a snapshot of the parent, so making one writes one object, whatever
+the size. Its own block numbers begin at the boundary of the snapshot, so no number means two
+things.
+
+*Reading.* A segment from the first own one on is in the table of the branch. Below that, the
+[lineage](storage-layout.md#the-lineage-of-a-branch) in its manifest says which volume has
+it. The table of that volume's newest manifest says where: the parent may have moved the segment, but
+never changes its number. If no table has it, it is lost, and the read gets an error.
+
+- Opening a branch asks nothing of the other volumes. The first read of a
+  segment of each costs one listing and one manifest, and then the pages of its table on the
+  way to the segment.
+- All branches in a process share what was read of a volume, as long as one of them is
+  open. If many want it at once, one asks, and if it fails, it failed for all of them.
+- A branch of a later snapshot may need segments that this table does not have yet. Then the
+  newest manifest is read again.
+- Names of objects are only unique within a volume. So the cache has the volume in its
+  keys, and each volume its own list of the last pages.
+
+*Writing.* A branch stores and deletes only below its own prefix. When it lets go of an
+inherited block, and no snapshot of its own has it either, it only lowers the number of inherited
+blocks in its manifest. The parent does not learn of it. The blocks in use are
+those of the own table and the inherited ones, and a commit that does not add up is refused.
+Nothing else in [the rule for snapshots](#snapshots-of-an-object-volume) or the dead lists
+is different.
 
 #### Deleting a snapshot
 
@@ -694,7 +728,7 @@ data, and waiting does not help. Whatever does not need that object goes on work
 | The [deletion of a snapshot](#deleting-a-snapshot) | It stops until the volume is opened again, and commits go on |
 | The [compaction](garbage-collection.md#compaction) | It names the object in the log and leaves alone what was in it |
 | The next owner | It opens the volume, because that reads no tree, and requests get the errors above. Only while the deletion of a snapshot is unfinished does an open read the end of a list of blocks. If that is missing, the volume cannot be opened |
-| `churnfs-fsck` | Exit status 1, and a line `missing: s3://<bucket>/<key>` for each segment or pack. If a page of the segment table is missing, it names only that one and cannot check the rest: run it again once the page is back |
+| `churnfs-fsck` | Exit status 1, and a line `missing: s3://<bucket>/<key>` for each segment or pack. Of the objects that a branch has from other volumes it finds the first one that its trees need. If a page of the segment table is missing, it names only that one and cannot check the rest: run it again once the page is back |
 
 The server writes `volume V: s3://B/K is missing, block N needs it` to the log, each
 object once a minute and at most 20 of them, and [counts](metrics.md#server) these
@@ -1077,7 +1111,7 @@ The accepted design changes this:
 | When fsync returns | When the change is in the bucket | When it is in a log on the server's own disk. The bucket has it about a second later, and a takeover by another node loses what was not there yet. Waiting for the bucket is a setting of the volume |
 | Snapshots | Refused in a cluster. One commit, whatever the size; deleting one and opening a volume with snapshots still walk it | Deletion and opening do not depend on the size either |
 | Access | Every host that `--export` lets in may use every volume of the node, and is believed who its users are | One key per host, over TLS. Rights per volume, which its forks inherit, and a range of user IDs for each host |
-| Branches | None; a split copies the data | A new volume that starts from a snapshot and shares its segments |
+| Branches | [Not served yet](#branches-of-a-snapshot); a split copies the data | A new volume that starts from a snapshot and shares its segments |
 
 The reasons, targets and risks are in
 [volume-scale-design.md](volume-scale-design.md), those for the log in
