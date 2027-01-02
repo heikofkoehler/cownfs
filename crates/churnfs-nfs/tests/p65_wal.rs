@@ -66,7 +66,7 @@ fn wal_replay_restores_state() {
     let uuid = {
         let mut fs = Fs::format(&img, 8192).expect("format");
         fs.commit().expect("commit");
-        fs.uuid()
+        common::close_image(fs, &img)
     };
 
     let port = free_port();
@@ -129,8 +129,14 @@ fn wal_replay_restores_state() {
     let _ = std::fs::remove_file(&wal);
 }
 
+/// The part of a state ID that counts.
+fn number(stateid: &[u8; 16]) -> u32 {
+    u32::from_be_bytes(stateid[..4].try_into().unwrap())
+}
+
 /// After a restart an owner has locked just what it had: of two ranges one and
-/// a half, and nothing of a file that it unlocked as a whole.
+/// a half, and nothing of a file that it unlocked as a whole or closed. It goes
+/// on with the state IDs of its locks.
 #[test]
 fn locked_ranges_survive_a_restart() {
     let dir = std::env::temp_dir();
@@ -138,7 +144,7 @@ fn locked_ranges_survive_a_restart() {
     let img = dir.join(format!("churnfs-wal-locks-{pid}.img"));
     let wal = dir.join(format!("churnfs-wal-locks-{pid}.wal"));
     let _ = std::fs::remove_file(&wal);
-    let uuid = Fs::format(&img, 8192).expect("format").uuid();
+    let uuid = common::close_image(Fs::format(&img, 8192).expect("format"), &img);
     let port = free_port();
     let mut server = start(&img, port, &wal);
     let addr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -169,15 +175,23 @@ fn locked_ranges_survive_a_restart() {
         };
         let mut ops = Ops::new();
         ops.locku(WRITE_LT, n, &stateid, offset, length);
-        c.check_ok(b"locku", ops);
+        match c.check_ok(b"locku", ops)[0] {
+            Reply::Lock { stateid } => stateid,
+            ref r => panic!("{r:?}"),
+        }
     };
     let whole = open(&mut c, 1, a, b"whole");
     let parts = open(&mut c, 2, a, b"parts");
     let locked = lock(&mut c, 3, a, &whole, 0, 10);
-    unlock(&mut c, 1, locked, 0, u64::MAX);
+    let in_whole = unlock(&mut c, 1, locked, 0, u64::MAX);
     lock(&mut c, 4, a, &parts, 0, 10);
     let locked = lock(&mut c, 5, a, &parts, 20, 10);
-    unlock(&mut c, 1, locked, 25, 100);
+    let in_parts = unlock(&mut c, 1, locked, 25, 100);
+    let closed = open(&mut c, 6, a, b"closed");
+    lock(&mut c, 7, a, &closed, 0, 10);
+    let mut ops = Ops::new();
+    ops.close(8, &closed.0);
+    c.check_ok(b"close", ops);
 
     for restarted in [false, true] {
         if restarted {
@@ -188,13 +202,13 @@ fn locked_ranges_survive_a_restart() {
         }
         // Of another client with the same opens. What it gets, it gives back.
         let mut n = if restarted { 100 } else { 0 };
-        let (whole, parts) = (
-            open(&mut c, n + 1, b, b"whole"),
-            open(&mut c, n + 2, b, b"parts"),
-        );
-        n += 2;
+        let [whole, parts, closed] = [&b"whole"[..], b"parts", b"closed"].map(|name| {
+            n += 1;
+            open(&mut c, n, b, name)
+        });
         for (file, offset, length, free) in [
             (&whole, 0, 10, true),
+            (&closed, 0, 10, true),
             (&parts, 0, 1, false),
             (&parts, 9, 1, false),
             (&parts, 10, 10, true),
@@ -209,6 +223,15 @@ fn locked_ranges_survive_a_restart() {
                 unlock(&mut c, 1, got, offset, length);
             }
         }
+    }
+    for ((_, ino), stateid) in [(&whole, &in_whole), (&parts, &in_parts)] {
+        let mut ops = Ops::new();
+        ops.putfh(&uuid, *ino);
+        ops.lock_owned(2, WRITE_LT, 50, 10, stateid, false);
+        let Reply::Lock { stateid: next } = c.check_ok(b"lock", ops)[1] else {
+            panic!("no lock")
+        };
+        assert_eq!(number(&next), number(stateid) + 1);
     }
     drop(c);
     kill9(&mut server);
@@ -225,7 +248,7 @@ fn wal_of_another_version_stops_the_start() {
     let img = dir.join(format!("churnfs-wal-old-{pid}.img"));
     let wal = dir.join(format!("churnfs-wal-old-{pid}.wal"));
     let _ = std::fs::remove_file(&img);
-    Fs::format(&img, 8192).expect("format");
+    common::close_image(Fs::format(&img, 8192).expect("format"), &img);
     let volume = std::fs::read(&img).unwrap();
     let mut old = b"CWAL\x01\0\0\0\x4d\0\0\0\x01".to_vec();
     old.resize(40, 0);
@@ -241,7 +264,7 @@ fn wal_of_another_version_stops_the_start() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     let want = format!(
-        "error: state WAL {}: open state of version 1, this build reads 4: \
+        "error: state WAL {}: open state of version 1, this build reads 7: \
          delete the file or start the build that wrote it",
         wal.display()
     );

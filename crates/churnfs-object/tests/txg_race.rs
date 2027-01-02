@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::sync::{Arc, RwLock};
 
 use churnfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, FaultBucket, GcPolicy,
     MemObjectStore, ObjectVolume,
@@ -20,7 +21,7 @@ use churnfs_object::{
 fn volume() -> (Arc<MemObjectStore>, Fs, Arc<ObjectVolume>) {
     let store = Arc::new(MemObjectStore::new());
     let bucket = Arc::clone(&store) as Arc<dyn Bucket>;
-    let (mut fs, sink) = create_volume(bucket, "r", "v", "n1", 1 << 16).unwrap();
+    let (mut fs, sink) = create_volume(bucket, "r", test_id("v"), "n1", 1 << 16).unwrap();
     create(&mut fs, "a");
     fs.commit().unwrap();
     (store, fs, sink)
@@ -33,7 +34,7 @@ fn create(fs: &mut Fs, name: &str) -> u64 {
 /// The last committed generation, as another node would see it.
 fn stored(store: &Arc<MemObjectStore>) -> Fs {
     let bucket = Arc::clone(store) as Arc<dyn Bucket>;
-    let (fs, _) = open_volume_read_only(bucket, "r", "v", None).unwrap();
+    let (fs, _) = open_volume_read_only(bucket, "r", test_id("v"), None).unwrap();
     fs.check().unwrap();
     fs
 }
@@ -213,7 +214,7 @@ fn fenced_owner_never_acknowledges() {
     let ticket = fs.mark_txg_dirty();
     fs.commit_async().unwrap();
     let p = fs.prepare_sync().unwrap().unwrap();
-    let _other = open_volume(store, "r", "v", "n2").unwrap();
+    let _other = open_volume(store, "r", test_id("v"), "n2").unwrap();
     for _ in 0..2 {
         assert!(matches!(fs.write_sync(&p), Err(FsError::Fenced)));
         assert!(matches!(fs.prepare_sync(), Err(FsError::Fenced)));
@@ -302,7 +303,7 @@ fn bytes_written_during_a_failed_commit_stay_counted() {
 fn handle_of_a_commit_that_was_made_directly_sends_nothing() {
     let store = Arc::new(MemObjectStore::new());
     let net = Arc::new(FaultBucket::new(store.clone()));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 16).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 16).unwrap();
     create(&mut fs, "a");
     let p = fs.prepare_sync().unwrap().unwrap();
     let handle = fs.commit_handle(&p).unwrap();
@@ -362,7 +363,7 @@ fn handle_refuses_what_the_fs_refuses() {
     create(&mut fs, "b");
     let p = fs.prepare_sync().unwrap().unwrap();
     let handle = fs.commit_handle(&p).unwrap();
-    let _other = open_volume(store, "r", "v", "n2").unwrap();
+    let _other = open_volume(store, "r", test_id("v"), "n2").unwrap();
     for _ in 0..2 {
         assert!(matches!(handle.write(), Err(FsError::Fenced)));
         assert!(fs.is_fenced());

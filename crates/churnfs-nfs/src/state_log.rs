@@ -268,7 +268,7 @@ mod tests {
             standby.write_all(&1u64.to_be_bytes()).unwrap();
             let mut answer = [0; 9];
             standby.read_exact(&mut answer).unwrap();
-            assert_eq!(&answer, b"\x02CWTL\x04\0\0\0");
+            assert_eq!(&answer, b"\x02CWTL\x07\0\0\0");
             let wait = Duration::from_secs(2);
             standby.set_read_timeout(Some(wait)).unwrap();
             let e = standby.read(&mut [0; 1]).unwrap_err();
@@ -319,7 +319,7 @@ mod tests {
         state.confirm(cid, confirm, 0).unwrap();
         let open = |n, volume| {
             let volume = [volume; 16];
-            let f = FileKey { volume, ino: 5 };
+            let f = FileKey::live(volume, 5);
             state.open(n, cid, b"o".to_vec(), f, 3, 0, false).unwrap()
         };
         let (a, b) = (open(1, 7), open(2, 8));

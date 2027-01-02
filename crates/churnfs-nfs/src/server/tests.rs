@@ -7,15 +7,18 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::cluster::{placeholder_fs, AgentEvent, ClusterAgent, ClusterConfig};
 use crate::nfs4::{
-    Compound, FileHandle, Op, StateId, FATTR4_SIZE, FATTR4_TYPE, NFS4ERR_BADSESSION,
-    NFS4ERR_DENIED, NFS4ERR_MOVED, NFS4ERR_SHARE_DENIED, NFS4ERR_XDEV, NFS4_OK, OPEN4_CREATE,
-    OP_PUTFH, UNCHECKED4, UNSTABLE4,
+    Compound, FileHandle, Op, SnapFileHandle, StateId, FATTR4_SIZE, FATTR4_TYPE,
+    NFS4ERR_BADSESSION, NFS4ERR_DENIED, NFS4ERR_MOVED, NFS4ERR_SHARE_DENIED, NFS4ERR_XDEV, NFS4_OK,
+    OPEN4_CREATE, OP_PUTFH, UNCHECKED4, UNSTABLE4,
 };
 use crate::xdr::Reader;
+use churnfs_object::keys::test_id;
 use churnfs_object::namespace::{Junction, NamespaceLog};
-use churnfs_object::{create_volume, Bucket, LivenessPolicy, MemObjectStore};
+use churnfs_object::{create_volume, Bucket, LivenessPolicy, MemObjectStore, VolumeId};
 
 mod changes;
+#[path = "../../tests/common/log_disk.rs"]
+mod log_disk;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -145,7 +148,7 @@ fn a_full_volume_holds_back_its_changes() {
         let mut fs = placeholder_fs();
         fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
         fs.set_dirty_backpressure_threshold(0);
-        let slot = Arc::new(VolumeSlot::new(fs, None, Arc::default()));
+        let slot = Arc::new(VolumeSlot::new(fs, None, Arc::default(), Arc::default()));
         shared.slots.insert_another(Arc::clone(&slot));
         slot
     };
@@ -215,6 +218,10 @@ fn ops_use_the_volume_of_the_handle() {
     let mut s = session(&shared);
     ok(&mut s, &[put(y.uuid(), ino)]);
     let write = Op::Write {
+        stateid: StateId {
+            seqid: 0,
+            other: [0; 12],
+        },
         offset: 0,
         stable: UNSTABLE4,
         data: b"NEW!".to_vec(),
@@ -254,6 +261,51 @@ fn ops_use_the_volume_of_the_handle() {
     assert_eq!(open(x.uuid(), 1), NFS4_OK);
     assert_eq!(open(y.uuid(), 2), NFS4_OK);
     assert_eq!(open(x.uuid(), 3), NFS4ERR_SHARE_DENIED);
+}
+
+/// The number of a live file may be one that a file in a snapshot had in the
+/// open state, where the snapshot was once in the high half of it.
+#[test]
+fn a_file_in_a_snapshot_is_no_live_one() {
+    let (shared, x, _, ino) = two_volumes();
+    let (snap, live) = {
+        let mut fs = x.fs.write().unwrap();
+        let snap = fs.snapshot_create(b"s").unwrap();
+        let free = (snap << 32 | ino) - fs.debug_use_numbers(0).unwrap().start;
+        fs.debug_use_numbers(free).unwrap();
+        (snap, fs.create(ROOT_INO, b"g", 0o644, 0, 0).unwrap())
+    };
+    assert_eq!(live, snap << 32 | ino);
+    let mut s = session(&shared);
+    let mut open = |from: Op, n: u8, name: &[u8]| {
+        let clientid = client(&shared, [n; 8], vec![n]);
+        ok(&mut s, &[from]);
+        let r = s.exec(&Op::Open {
+            seqid: 1,
+            clientid,
+            owner: b"o".to_vec(),
+            share_access: 1,
+            share_deny: 3,
+            opentype: 0,
+            createmode: 0,
+            createattrs: Vec::new(),
+            createverf: [0; 8],
+            claim_type: 0,
+            filename: name.to_vec(),
+        });
+        r.status
+    };
+    let in_snapshot = || {
+        Op::PutFh(AnyFileHandle::Snap(SnapFileHandle {
+            fs_uuid: x.uuid(),
+            snap_id: snap as u32,
+            inode: ROOT_INO,
+        }))
+    };
+    assert_eq!(open(in_snapshot(), 1, b"f"), NFS4_OK);
+    assert_eq!(open(put(x.uuid(), ROOT_INO), 2, b"g"), NFS4_OK);
+    assert_eq!(open(in_snapshot(), 3, b"f"), NFS4ERR_SHARE_DENIED);
+    assert_eq!(shared.state.opens_of(&x.uuid()).len(), 2);
 }
 
 /// A client that is registered and confirmed.
@@ -298,8 +350,7 @@ fn open_names_the_attributes_it_set() {
 fn junction(name: &str, uuid: [u8; 16]) -> Junction {
     Junction {
         name: name.into(),
-        volume: format!("v{name}"),
-        uuid,
+        uuid: VolumeId(uuid),
         number: 0,
     }
 }
@@ -387,7 +438,7 @@ fn page(shared: &Shared, cookie: u64, maxcount: u32) -> (Vec<(u64, String)>, boo
 fn a_listing_survives_changes_of_the_namespace() {
     let names = Names::new();
     let all: Vec<Junction> = (0..20u8)
-        .map(|i| junction(&format!("m{i:02}"), [i; 16]))
+        .map(|i| junction(&format!("m{i:02}"), [i + 1; 16]))
         .collect();
     names.add(&all);
     let nodes = [root_of(&names), root_of(&names)];
@@ -632,11 +683,11 @@ fn close_waits_for_a_held_slot() {
 #[test]
 fn a_session_in_a_volume_that_moved_away() {
     let bucket: Arc<dyn Bucket> = Arc::new(churnfs_object::MemObjectStore::new());
-    let (fs, _sink) = create_volume(Arc::clone(&bucket), "c", "va", "mkfs", 4096).unwrap();
+    let (fs, _sink) = create_volume(Arc::clone(&bucket), "c", test_id("va"), "mkfs", 4096).unwrap();
     let uuid = fs.uuid();
     drop(fs);
     let ns = NamespaceLog::new(Arc::clone(&bucket), "c").unwrap();
-    ns.add(&bucket, "c", "a", "va").unwrap();
+    ns.add(&bucket, "c", "a", test_id("va")).unwrap();
     let node = |name: &str| {
         let cfg = ClusterConfig {
             bucket: Arc::clone(&bucket),
@@ -690,7 +741,7 @@ fn a_session_in_a_volume_that_moved_away() {
 
     let (_shared2, n2, _) = node("n2");
     n2.round().unwrap();
-    n1.request_move("va", "n2").unwrap();
+    n1.request_move("a", "n2").unwrap();
     wait(
         &|| released.load(std::sync::atomic::Ordering::SeqCst),
         &[&n1],
@@ -739,11 +790,81 @@ fn locks_are_per_volume() {
     assert_eq!(lock(x.uuid(), 3), NFS4ERR_DENIED);
 }
 
+/// The volume moves away in the middle of a request, and its locks with it. What a
+/// LOCKT then finds free may be locked at the next owner, so nobody is told, even if
+/// all that the request changed is stored.
+#[test]
+fn a_lockt_after_the_volume_has_moved_is_not_answered() {
+    let (shared, x, _, ino) = two_volumes();
+    let [a, b] = [1, 2].map(|n| client(&shared, [n; 8], vec![n]));
+    let (state, file) = (&shared.state, x.key(ino));
+    let open = state.open(1, a, b"o".to_vec(), file, 3, 0, false).unwrap();
+    let locker = crate::state::Locker::New {
+        open: &open.stateid,
+        client: None,
+        owner: b"l",
+        seqid: 0,
+    };
+    let args = crate::state::LockArgs {
+        locker,
+        file,
+        locktype: 2,
+        offset: 0,
+        length: 9,
+        reclaim: false,
+    };
+    state.lock(None, args).unwrap();
+    let write = Op::Write {
+        stateid: StateId {
+            seqid: 0,
+            other: [0; 12],
+        },
+        offset: 0,
+        stable: crate::nfs4::FILE_SYNC4,
+        data: b"data".to_vec(),
+    };
+    let ask = Op::LockT {
+        locktype: 2,
+        offset: 0,
+        length: 9,
+        clientid: b,
+        owner: b"l".to_vec(),
+    };
+    let statuses = |out: &[crate::nfs4::OpResult]| out.iter().map(|r| r.status).collect::<Vec<_>>();
+    // Here: the conflict.
+    let mut s = session(&shared);
+    let mut out = Vec::new();
+    s.run_each(&[put(x.uuid(), ino), write.clone(), ask.clone()], &mut out);
+    assert_eq!(statuses(&out), [NFS4_OK, NFS4_OK, NFS4ERR_DENIED]);
+    assert!(!s.close && !s.refused);
+    // Without a change before it, the client may ask again.
+    let mut s = session(&shared);
+    ok(&mut s, &[put(x.uuid(), ino)]);
+    x.close_gate();
+    state.drop_volume(&x.uuid());
+    let mut out = Vec::new();
+    s.run_each(std::slice::from_ref(&ask), &mut out);
+    assert!(s.refused && !s.close);
+    // After one that is stored there is no reply.
+    for (ops, close) in [(vec![write.clone()], false), (vec![write, ask], true)] {
+        let mut s = session(&shared);
+        ok(&mut s, &[put(x.uuid(), ino)]);
+        let mut out = Vec::new();
+        s.run_each(&ops, &mut out);
+        assert!(
+            out.iter().all(|r| r.status == NFS4_OK),
+            "{:?}",
+            statuses(&out)
+        );
+        assert_eq!((s.close, s.refused), (close, false));
+    }
+}
+
 /// A server of a volume with the file "f" of `len` bytes, of which nothing is
 /// in memory.
 fn cold_volume(len: usize) -> (Shared, Arc<churnfs_object::FaultBucket>, u64) {
     let store = Arc::new(MemObjectStore::new());
-    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", 1 << 18).unwrap();
+    let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     let data: Vec<u8> = (0..len).map(|i| (i / 4096) as u8).collect();
     fs.write(ino, 0, &data).unwrap();
@@ -751,7 +872,7 @@ fn cold_volume(len: usize) -> (Shared, Arc<churnfs_object::FaultBucket>, u64) {
     sink.wait_gc();
     drop((fs, sink));
     let net = Arc::new(churnfs_object::FaultBucket::new(store));
-    let (fs, sink) = churnfs_object::open_volume(net.clone(), "r", "v", "n1").unwrap();
+    let (fs, sink) = churnfs_object::open_volume(net.clone(), "r", test_id("v"), "n1").unwrap();
     sink.wait_gc();
     sink.device().set_cache_segments(0);
     fs.set_node_cache_cap(1);
@@ -808,4 +929,185 @@ fn readahead_grows_over_cold_reads() {
     let slot = shared.slot();
     let fs = slot.fs.read().unwrap();
     assert_eq!(fs.plan_read(ino, 8 * LEN as u64, LEN), 1024 * 1024);
+}
+
+/// Changes of one request share a ticket. The log has to have the last of them, and
+/// one that it did not get only a commit confirms.
+#[test]
+fn a_joined_ticket_waits_for_the_last_change() {
+    use super::waiting::{Fate, Ticket};
+    use crate::local_log::{Durability, Limits, LocalReplies};
+    let hour = Duration::from_secs(3600);
+    let limits = Limits {
+        unsaved: hour,
+        slow: hour,
+        quiet: hour,
+    };
+    let local = LocalReplies::new(Durability::Local, limits);
+    let log = log_disk::LogDisk::new().log(local.clone());
+    local.use_log(churnfs_object::NodeLog::of(log), "");
+    let mut shared = Shared::new(placeholder_fs());
+    shared.slots.remove(&shared.slot().uuid());
+    shared.set_txg_interval_ms(PARKED);
+    shared.set_local_replies(local.clone());
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (fs, sink) = create_volume(store, "r", test_id("v"), "n1", 1 << 18).unwrap();
+    let slot = shared.make_slot(fs, Some(sink));
+    let mkdir = |name: &[u8]| {
+        let mut fs = slot.fs.write().unwrap();
+        fs.mkdir(ROOT_INO, name, 0o755, 0, 0).unwrap();
+        (fs.mark_txg_dirty(), fs.last_seq())
+    };
+    mkdir(b"mark");
+    slot.fs.write().unwrap().commit().unwrap();
+    assert!(slot.log_confirms());
+    let coord = slot.fs.read().unwrap().txg();
+    let ticket = |id, log| Ticket {
+        slot: Arc::clone(&slot),
+        coord: Arc::clone(&coord),
+        id,
+        log,
+        only: true,
+        names: true,
+        opened: Vec::new(),
+        opnum: 0,
+        at: 0,
+        start: Instant::now(),
+    };
+    // Of the same txg, and of the next one.
+    for (round, later) in [0, 1].into_iter().enumerate() {
+        let (id, first) = mkdir(format!("a{round}").as_bytes());
+        let (_, second) = mkdir(format!("b{round}").as_bytes());
+        assert!(first < second);
+        let mut t = ticket(id, first);
+        t.join(ticket(id + later, second));
+        // All of that was on its way before.
+        t.join(ticket(0, None));
+        let mut beside = ticket(id, first);
+        beside.join(ticket(id + later, None));
+        coord.logged(first.unwrap());
+        assert_eq!(ticket(id, first).fate(), Fate::Logged);
+        assert_eq!((t.fate(), beside.fate()), (Fate::Open, Fate::Open));
+        coord.logged(second.unwrap());
+        assert_eq!((t.fate(), beside.fate()), (Fate::Logged, Fate::Open));
+    }
+    slot.fs.write().unwrap().commit().unwrap();
+}
+
+/// A request writes to X, which the log confirms, and then to Y, which waits for
+/// a commit. That says nothing of X: another node may have it by then.
+#[test]
+fn the_owner_is_asked_for_what_the_log_confirmed() {
+    use crate::local_log::{Durability, Limits, LocalReplies};
+    let hour = Duration::from_secs(3600);
+    let limits = Limits {
+        unsaved: hour,
+        slow: hour,
+        quiet: hour,
+    };
+    let local = LocalReplies::new(Durability::Local, limits);
+    let log = log_disk::LogDisk::new().log(local.clone());
+    local.use_log(churnfs_object::NodeLog::of(log), "");
+    let mut shared = Shared::new(placeholder_fs());
+    shared.slots.remove(&shared.slot().uuid());
+    shared.set_txg_interval_ms(PARKED);
+    shared.set_local_replies(local.clone());
+    let volume = |name| {
+        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+        let (mut fs, sink) = create_volume(store, "r", test_id(name), "n1", 1 << 18).unwrap();
+        let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+        fs.commit().unwrap();
+        let slot = shared.make_slot(fs, Some(sink));
+        shared.slots.insert_another(Arc::clone(&slot));
+        (slot, ino)
+    };
+    let ((x, ino), (y, _)) = (volume("x"), volume("y"));
+    {
+        let mut fs = x.fs.write().unwrap();
+        fs.write(ino, 0, b"mark").unwrap();
+        fs.commit().unwrap();
+    }
+    let write = || Op::Write {
+        stateid: StateId {
+            seqid: 0,
+            other: [0; 12],
+        },
+        offset: 0,
+        stable: crate::nfs4::FILE_SYNC4,
+        data: b"data".to_vec(),
+    };
+    let ops = vec![put(x.uuid(), ino), write(), put(y.uuid(), ino), write()];
+    let (tx, rx) = mpsc::channel();
+    let s = shared.clone();
+    let runs = std::thread::spawn(move || {
+        let mut s = session(&s);
+        let out = s.run(&Compound { tag: b"", ops });
+        tx.send((out.len(), s.close)).unwrap();
+    });
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let begin = Instant::now();
+        while !done() {
+            assert!(begin.elapsed() < LIMIT, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    until("X is confirmed", &|| local.confirmed() == [1, 0]);
+    until("Y waits", &|| y.fs.read().unwrap().last_seq() == Some(1));
+    x.volume().unwrap().set_stale_bound(Some(Duration::ZERO));
+    y.fs.write().unwrap().commit().unwrap();
+    until("Y is confirmed", &|| local.confirmed() == [1, 1]);
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    x.volume().unwrap().set_stale_bound(None);
+    assert_eq!(rx.recv_timeout(LIMIT), Ok((4, false)));
+    runs.join().unwrap();
+}
+
+/// A READ or WRITE that waits for the volume keeps its client, and the reply
+/// begins a whole lease.
+#[test]
+fn a_waiting_request_keeps_its_client() {
+    let (shared, x, _, ino) = two_volumes();
+    let state = &shared.state;
+    let (client, confirm) = state.setclientid([1; 8], b"c".to_vec(), 0).unwrap();
+    state.confirm(client, confirm, 0).unwrap();
+    let file = FileKey::live(x.uuid(), ino);
+    let open = state.open(1, client, b"o".to_vec(), file, 3, 0, false);
+    let stateid = open.unwrap().stateid;
+    let read = Op::Read {
+        stateid: stateid.clone(),
+        offset: 0,
+        count: 4,
+    };
+    let write = Op::Write {
+        stateid,
+        offset: 0,
+        stable: UNSTABLE4,
+        data: b"data".to_vec(),
+    };
+    for op in [read, write] {
+        let mut s = session(&shared);
+        ok(&mut s, &[put(x.uuid(), ino)]);
+        let lock = x.fs.write().unwrap();
+        let ops = [op.clone()];
+        let t = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            s.run_each(&ops, &mut out);
+            (out[0].status, s)
+        });
+        let begin = Instant::now();
+        while state.uses_of(client) == 0 {
+            assert!(begin.elapsed() < LIMIT, "{op:?} is no use");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        state.end_lease(client);
+        state.reap_expired();
+        assert!(state.client_has_state(client), "{op:?}");
+        drop(lock);
+        let (status, s) = t.join().unwrap();
+        assert_eq!(status, NFS4_OK, "{op:?}");
+        drop(s);
+        assert_eq!(state.uses_of(client), 0);
+        state.reap_expired();
+        assert!(state.client_has_state(client), "{op:?}");
+    }
 }

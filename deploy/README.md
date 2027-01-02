@@ -26,7 +26,7 @@ docker compose -f deploy/compose.yaml up -d --wait
 
 # A volume of 10 GiB, which appears at /vol1
 docker compose -f deploy/compose.yaml run --rm tools \
-    churnfs-mkfs --size 10G s3://churnfs/ns/vol1 --junction vol1
+    churnfs-mkfs --size 10G --cluster s3://churnfs/ns/vol1
 
 # On the same Linux machine. Either node will do, 10.213.78.12 too
 sudo mkdir -p /mnt/churn
@@ -71,7 +71,7 @@ sudo systemctl daemon-reload
 
 # Once for each volume, with the keys from the same file
 sudo systemd-run --pipe --wait -p User=churnfs -p EnvironmentFile=/etc/churnfs/n1.env \
-    /usr/local/bin/churnfs-mkfs --size 1T s3://my-bucket/ns/vol1 --junction vol1
+    /usr/local/bin/churnfs-mkfs --size 1T --cluster s3://my-bucket/ns/vol1
 
 sudo systemctl enable --now churnfs@n1
 curl http://127.0.0.1:3049/healthz      # answers once the server serves
@@ -82,7 +82,7 @@ curl http://127.0.0.1:3049/healthz      # answers once the server serves
   reach. Without DNS, put a line for each node into `/etc/hosts` on all of them, like
   `10.0.0.11 n1`. `getent hosts n1` must not show a loopback address such as 127.0.1.1.
 - `systemctl start` returns before the server serves. After a crash it waits 15 s for the
-  session of the process before it. If `/healthz` does not answer after that,
+  session of the process before it, unless it has that one's log. If `/healthz` does not answer after that,
   `journalctl -u churnfs@n1` says why.
 - An image file has to be below `/var/lib/churnfs/<node ID>`, the only directory that the
   server may write to, and to belong to `churnfs`. This makes both, before the first start
@@ -127,8 +127,8 @@ docker run -d --name churnfs --network host --restart unless-stopped \
 
 | Signal | What happens |
 |---|---|
-| SIGTERM, SIGINT | A [clean stop](../docs/architecture.md#stopping-a-server). It may take up to 76 s if the store hangs, so give it 90 s, as the unit and the example do. A server that does not serve yet, because it waits for its volume, ends at once. Nothing was confirmed then, but the next process with its node ID may wait 15 s |
-| SIGKILL, SIGHUP, SIGQUIT | A crash. Nothing that was confirmed as stored is lost, but the next owner waits 15 s |
+| SIGTERM, SIGINT | A [clean stop](../docs/architecture.md#stopping-a-server). It may take up to 89 s if the store and the disk hang, so give it 90 s, as the unit and the example do. A server that does not serve yet, because it waits for its volume, ends at once. Nothing was confirmed then, but the next process with its node ID may wait 15 s |
+| SIGKILL, SIGHUP, SIGQUIT | A crash. Nothing that was confirmed is lost if this server is back on its disk before another has the volume. Without a log it waits 15 s. Otherwise it depends on the [level](#what-is-on-the-servers-disk) |
 
 | Status | Meaning | The unit | Docker |
 |---|---|---|---|
@@ -187,8 +187,29 @@ Until the format is frozen ([item 5.19](../docs/plan-items.md#519-format-freeze-
 a new version may refuse volumes of an old one, and two versions must not run side by
 side. Stop all servers, replace the programs or the image, and start all.
 
+With the version that brought `--durability`, a server under the unit changes its level from
+`s3` to `local` by itself, since its directory is there and it is the default. Put
+`--durability s3` into `CHURNFS_ARGS` if a takeover must not lose anything. Before the
+update remove `--metadata-sync` from there, with any value: for a volume in a bucket the
+server refuses it, exits with status 2 and is not started again.
+
 ## What is on the server's disk
 
-Nothing today: `/var/lib/churnfs` is empty, unless you put an image file there. What a
-client has stored with `fsync` in a volume of a bucket
-[is in the bucket](../README.md#object-backend).
+The log of the last changes, at the level `local`: what was confirmed to clients and is not
+in the bucket yet. [What fsync promises](../README.md#what-fsync-promises) says what a
+takeover by another server loses then, and how to choose `s3` instead.
+
+| | Level | Where the log is |
+|---|---|---|
+| The unit | `local` | `/var/lib/churnfs/<node ID>`, up to 8 GB. `--log-size` in `CHURNFS_ARGS` changes that |
+| The image by itself | `s3` | None |
+| The image with a volume that lasts, as in the example | `local` | Add `-v churnfs-n1:/var/lib/churnfs` before the name of the image, and `--log-dir /var/lib/churnfs` after it |
+
+- Each server needs a directory of its own. A second one on the same directory exits with
+  status 1.
+- The directory has to belong to the user of the server: 10049 in the image. A named
+  volume of Docker gets that by itself, a directory of the machine does not.
+- Keep the directory with the node ID. Before you delete it, or give the machine another
+  disk, stop the server cleanly: then the bucket has everything.
+- The last line `durability:` in the log of the server says which level it runs at. At
+  `local` it can come some time after the start, when the log has been read.

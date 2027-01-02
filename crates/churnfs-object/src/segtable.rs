@@ -107,10 +107,14 @@ use std::io;
 use std::sync::Arc;
 
 use churnfs_core::checksum::checksum32;
+use churnfs_core::BLOCK_SIZE;
+
+use crate::segment::index_bytes;
 
 /// Most blocks a segment can have.
 pub const MAX_SEG_BLOCKS: u16 = 512;
-/// A pack with fewer live bytes than this is small ([`Sums::small`]).
+/// A pack of the compaction with fewer live bytes than this is small
+/// ([`Sums::small`]).
 pub const SMALL_PACK: u64 = 4 << 20;
 /// Entries of a page of segments or packs, and children of an index page.
 pub const PAGE_ENTRIES: u64 = 64;
@@ -456,6 +460,7 @@ impl Entry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackEntry {
     pub name: ObjectName,
+    /// Bytes of the object, with its index.
     pub len: u64,
     /// Segments that are not dead and stored here. Counts those of the
     /// waiting list too, so it is never too low.
@@ -467,14 +472,21 @@ pub struct PackEntry {
 }
 
 impl PackEntry {
-    /// The part of its bytes that segments need, as [`Entry::sparse`].
+    /// The part of its bytes that segments need, as [`Entry::sparse`]. Their
+    /// part of the index too, or a pack would never be all in use.
     fn sparse(&self) -> Option<u16> {
-        let some = self.dead.is_none() && self.live_bytes < self.len;
-        some.then(|| thousandths(self.live_bytes, self.len))
+        let needed = self.live_bytes + index_bytes(self.segments as usize);
+        (self.dead.is_none() && needed < self.len).then(|| thousandths(needed, self.len))
     }
 
-    fn is_small(&self) -> bool {
-        self.dead.is_none() && self.live_bytes < SMALL_PACK
+    /// A pack of a commit is small by the rule for a segment
+    /// ([`Entry::is_small`]), since it is never larger than one.
+    pub(crate) fn is_small(&self, seg_blocks: u16) -> bool {
+        let small = match self.name.of_compaction() {
+            true => self.live_bytes < SMALL_PACK,
+            false => self.live_bytes / BLOCK_SIZE as u64 <= seg_blocks as u64 / 2,
+        };
+        self.dead.is_none() && small
     }
 }
 
@@ -544,7 +556,8 @@ pub struct Sums {
     /// thousandths rounded up: blocks of a segment, or bytes of a pack.
     pub sparsest: Option<u16>,
     /// Segments with an object of their own of at most half the blocks, or
-    /// packs with fewer than [`SMALL_PACK`] live bytes. Too many of them are
+    /// small packs: of the compaction with fewer than [`SMALL_PACK`] live
+    /// bytes, of a commit with at most half a segment. Too many of them are
     /// put together.
     pub small: u64,
     /// Of the dead entries.
@@ -1125,9 +1138,14 @@ impl Page {
                 let (live, small) = (e.live.count() as u64, e.is_small(self.seg_blocks));
                 s.add(&Sums::of(live, e.sparse(), small, e.dead))
             }),
-            Body::Packs(c) => c
-                .values()
-                .for_each(|p| s.add(&Sums::of(p.live_bytes, p.sparse(), p.is_small(), p.dead))),
+            Body::Packs(c) => c.values().for_each(|p| {
+                s.add(&Sums::of(
+                    p.live_bytes,
+                    p.sparse(),
+                    p.is_small(self.seg_blocks),
+                    p.dead,
+                ))
+            }),
             Body::Retired(l) => s.entries = l.len() as u64,
         }
         s
@@ -1612,6 +1630,12 @@ impl TableRoot {
         self.first_own
     }
 
+    /// The first segment that the table may have. Below [`Self::first_own`] only
+    /// if segments of other volumes were copied into this one.
+    pub fn lowest(&self) -> u64 {
+        self.lowest
+    }
+
     pub fn next_pack(&self) -> u64 {
         self.next_pack
     }
@@ -1988,6 +2012,66 @@ impl TableRoot {
         Ok(self.merged(src, segno)?.map(|e| e.at))
     }
 
+    /// [`Self::locate`], and the blocks that are live. One that was freed twice
+    /// is free, and no error here either.
+    pub fn locate_live(
+        &self,
+        src: &dyn PageSource,
+        segno: u64,
+    ) -> Result<Option<(Location, Live)>> {
+        let c = &self.changes;
+        if let Some(e) = c.adds.get(&segno) {
+            return Ok(Some((e.at, e.live)));
+        }
+        if segno >= self.max_segno() || c.drops.overlap(segno, segno + 1).is_some() {
+            return Ok(None);
+        }
+        let Some(mut e) = self.merged(src, segno)? else {
+            return Ok(None);
+        };
+        let first = segno * self.seg_blocks as u64;
+        for (from, to) in self.waiting_frees(segno) {
+            e.live.clear((from - first) as u16, (to - first) as u16);
+        }
+        let at = c.moves.get(&segno).map_or(e.at, |(at, _)| *at);
+        Ok(Some((at, e.live)))
+    }
+
+    /// The freed blocks of a segment that wait, as ranges.
+    fn waiting_frees(&self, segno: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let frees = &self.changes.frees;
+        let n = self.seg_blocks as u64;
+        let (mut at, end) = (segno * n, (segno + 1) * n);
+        std::iter::from_fn(move || {
+            let from = frees.overlap(at, end)?;
+            at = (*frees.0.range(..=from).next_back()?.1).min(end);
+            Some((from, at))
+        })
+    }
+
+    /// The segments of each pack, and their bytes, that cannot be moved yet: a
+    /// change that waits moves them out of it, or puts them there. The page of
+    /// the pack may count them.
+    pub(crate) fn waiting_in_packs(
+        &self,
+        src: &dyn PageSource,
+    ) -> Result<BTreeMap<u64, (u32, u64)>> {
+        let c = &self.changes;
+        let mut held: Vec<_> = c.adds.values().filter_map(Entry::holds).collect();
+        for (&segno, (at, _)) in &c.moves {
+            held.extend(self.merged(src, segno)?.and_then(|e| e.holds()));
+            if let Location::Pack { no, len, .. } = *at {
+                held.push((no, len));
+            }
+        }
+        let mut packs = BTreeMap::<u64, (u32, u64)>::new();
+        for (no, len) in held {
+            let n = packs.entry(no).or_default();
+            *n = (n.0 + 1, n.1 + len as u64);
+        }
+        Ok(packs)
+    }
+
     /// The entry of a segment as the pages have it.
     fn merged(&self, src: &dyn PageSource, segno: u64) -> Result<Option<Entry>> {
         let Some(page) = self.leaf(src, Kind::Segments, segno)? else {
@@ -2006,14 +2090,10 @@ impl TableRoot {
         if let Some(&(at, held)) = c.moves.get(&segno) {
             (e.at, e.held) = (at, held);
         }
-        let n = self.seg_blocks as u64;
-        let first = segno * n;
-        let (mut at, mut freed) = (first, 0);
-        while let Some(from) = c.frees.overlap(at, first + n) {
-            let end = *c.frees.0.range(..=from).next_back().unwrap().1;
-            at = end.min(first + n);
-            free(&mut e.live, self.seg_blocks, segno, from, at)?;
-            freed += at - from;
+        let mut freed = 0;
+        for (from, to) in self.waiting_frees(segno) {
+            free(&mut e.live, self.seg_blocks, segno, from, to)?;
+            freed += to - from;
         }
         Ok(freed)
     }
@@ -2312,7 +2392,9 @@ impl TableRoot {
         from: u64,
         within: Within,
     ) -> Result<Found<PackEntry>> {
-        self.find_packs(src, from, within, &|s| s.small > 0, &|_, p| p.is_small())
+        self.find_packs(src, from, within, &|s| s.small > 0, &|_, p| {
+            p.is_small(self.seg_blocks)
+        })
     }
 
     /// Visit the pages of segments and packs, with their level, that
@@ -3797,7 +3879,8 @@ mod tests {
             if !fresh {
                 name.n += ObjectName::COMPACTION;
             }
-            let len = held.iter().map(|&h| h as u64 * 4096).sum();
+            let bytes: u64 = held.iter().map(|&h| h as u64 * 4096).sum();
+            let len = bytes + index_bytes(held.len());
             let no = self.t.next_pack();
             self.t.record(Change::Pack { no, name, len }).unwrap();
             self.packs.insert(no, (name, len));
@@ -4023,6 +4106,8 @@ mod tests {
             assert_eq!(got, want, "segment {no}");
             let at = self.t.locate(&self.s, no).unwrap();
             assert_eq!(at, want.map(|w| w.2), "segment {no}");
+            let both = self.t.locate_live(&self.s, no).unwrap();
+            assert_eq!(both, want.map(|w| (w.2, w.0)), "segment {no}");
         }
 
         /// The walks over everything, also with changes that wait.
@@ -4126,10 +4211,15 @@ mod tests {
             assert_eq!(sums.small, small.len() as u64);
 
             let sums = self.t.pack_sums();
-            let parts = &mut packs.iter().map(|(no, p)| (p.1, self.packs[no].1));
+            // With their part of the index.
+            let needed = |p: &(u32, u64)| p.1 + index_bytes(p.0 as usize);
+            let parts = &mut packs.iter().map(|(no, p)| (needed(p), self.packs[no].1));
             assert_eq!(sums.sparsest, sparsest(parts));
             let small_packs: Vec<u64> = (packs.iter())
-                .filter(|(_, p)| p.1 < SMALL_PACK)
+                .filter(|(no, p)| match self.packs[no].0.of_compaction() {
+                    true => p.1 < SMALL_PACK,
+                    false => p.1 / 4096 <= self.n as u64 / 2,
+                })
                 .map(|p| *p.0)
                 .collect();
             assert_eq!(sums.small, small_packs.len() as u64);
@@ -4184,7 +4274,10 @@ mod tests {
                     let len = self.packs[no].1;
                     bytes < len && (bytes * 1000).div_ceil(len) <= at_most as u64
                 };
-                let want = packs.iter().filter(|(no, p)| share(no, p.1)).map(|p| *p.0);
+                let want = packs
+                    .iter()
+                    .filter(|(no, p)| share(no, needed(p)))
+                    .map(|p| *p.0);
                 let want: Vec<u64> = want.collect();
                 let got = self.t.next_sparse_packs(&self.s, 0, at_most, any).unwrap();
                 assert_eq!(numbers(got), want, "packs up to {at_most}");
@@ -4697,6 +4790,34 @@ mod tests {
         assert_eq!((found.found, found.next), (vec![], None));
         assert_eq!(s.take_reads(), 0);
         assert_eq!(t.small(), 640);
+    }
+
+    /// The index of a pack is no garbage: a limit of 100% would else have the
+    /// same pack rewritten for ever.
+    #[test]
+    fn a_pack_in_full_use_is_not_sparse() {
+        let s = Store::default();
+        let mut t = TableRoot::new(512, 0);
+        let (no, name, len) = (0, name(3, 0), 2 * 4096 + index_bytes(2));
+        t.record(Change::Pack { no, name, len }).unwrap();
+        for (segno, offset) in [(0, 0), (1, 4096)] {
+            let at = Location::Pack {
+                no,
+                name,
+                offset,
+                len: 4096,
+            };
+            t.record(add(segno, Entry { at, ..own(1) })).unwrap();
+        }
+        let sparse = |t: &TableRoot| {
+            let found = t.next_sparse_packs(&s, 0, 1000, Within::entries(9));
+            found.unwrap().found.len()
+        };
+        t = drain(&t, &s, 2);
+        assert_eq!(sparse(&t), 0);
+        t.record(free_range(0, 1)).unwrap();
+        t = drain(&t, &s, 3);
+        assert_eq!(sparse(&t), 1);
     }
 
     /// A search stops after as many pages as it may read, and says where the

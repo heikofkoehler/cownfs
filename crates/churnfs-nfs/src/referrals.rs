@@ -163,6 +163,7 @@ mod tests {
         writeln!(f, "# referral config").unwrap();
         writeln!(f, "100 shard0.example.com /data").unwrap();
         writeln!(f, "101 10.0.0.5:12049 /shard1").unwrap();
+        writeln!(f, "102 fd00::2 /shard2").unwrap();
         drop(f);
 
         let t = ReferralTable::load(&p).unwrap();
@@ -175,6 +176,9 @@ mod tests {
         let r1 = t.lookup(101).unwrap();
         assert_eq!(r1[0].server, "10.0.0.5");
         assert_eq!(r1[0].port, 12049);
+
+        let r2 = t.lookup(102).unwrap();
+        assert_eq!((&*r2[0].server, r2[0].port), ("fd00::2", 2049));
 
         assert!(t.lookup(999).is_none());
 

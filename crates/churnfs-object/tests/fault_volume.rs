@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume_read_only, Bucket, BucketOp, Fault, FaultBucket, MemObjectStore,
     ObjectVolume,
@@ -14,7 +15,7 @@ const SIZE: u64 = 1 << 20;
 /// A volume with one file holding "old", committed.
 fn volume() -> (Arc<FaultBucket>, Fs, Arc<ObjectVolume>, u64) {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
     fs.write(ino, 0, b"old").unwrap();
     fs.commit().unwrap();
@@ -28,7 +29,7 @@ fn volume() -> (Arc<FaultBucket>, Fs, Arc<ObjectVolume>, u64) {
 /// a cold cache sees them.
 fn committed(net: &Arc<FaultBucket>, ino: u64) -> Result<(u64, Vec<u8>), FsError> {
     let bucket: Arc<dyn Bucket> = net.clone();
-    let (fs, m) = open_volume_read_only(bucket, "r", "v", None)?;
+    let (fs, m) = open_volume_read_only(bucket, "r", test_id("v"), None)?;
     Ok((m.generation, fs.read(ino, 0, 3)?))
 }
 

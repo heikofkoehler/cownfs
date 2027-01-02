@@ -17,6 +17,7 @@ use churnfs_nfs::nfs4::{
 };
 use churnfs_nfs::server::Shared;
 use churnfs_nfs::state::StateLogRecord;
+use churnfs_object::keys::test_id;
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, BucketOp, Fault, FaultBucket, GcPolicy,
     MemObjectStore, ObjectVolume,
@@ -42,7 +43,7 @@ impl Rig {
     fn new(n: usize) -> Rig {
         let store = Arc::new(MemObjectStore::new());
         let net = Arc::new(FaultBucket::new(store.clone()));
-        let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", 1 << 18).unwrap();
+        let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", 1 << 18).unwrap();
         // No commits for the housekeeping of the volume.
         sink.set_gc_policy(GcPolicy {
             idle_commit_interval: Duration::from_secs(3600),
@@ -110,7 +111,7 @@ impl Rig {
 
     /// What the store has now.
     fn stored(&self) -> Fs {
-        let (fs, _) = open_volume_read_only(self.store.clone(), "r", "v", None).unwrap();
+        let (fs, _) = open_volume_read_only(self.store.clone(), "r", test_id("v"), None).unwrap();
         fs.check().unwrap();
         fs
     }
@@ -508,7 +509,7 @@ fn a_lost_node_loses_nothing_confirmed() {
         r.net.set_down(true);
         std::thread::sleep(MS * 200);
         // The next owner. It ends the service of the first one.
-        let (fs, _) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
+        let (fs, _) = open_volume(r.store.clone(), "r", test_id("v"), "n2").unwrap();
         fs.check().unwrap();
         r.net.heal();
         let Rig { srv, inos, .. } = r;
@@ -536,8 +537,7 @@ fn a_killed_server_loses_nothing_confirmed() {
         };
         let files: Vec<u64> = (0..4).map(&mut file).collect();
         fs.commit().unwrap();
-        let uuid = fs.uuid();
-        drop(fs);
+        let uuid = common::close_image(fs, &img);
         let addr: SocketAddr = format!("127.0.0.1:{}", common::free_port())
             .parse()
             .unwrap();
@@ -563,6 +563,7 @@ fn a_killed_server_loses_nothing_confirmed() {
             check(&fs, file, &done);
             all += done.len();
         }
+        common::close_image(fs, &img);
     }
     let _ = std::fs::remove_file(&img);
     assert!(all > 200, "only {all} changes");
@@ -599,7 +600,11 @@ fn a_move_with_waiting_replies() {
             }
         };
         send(0, &mut c, &mut opener);
-        until("they wait", || r.waiting() == 25);
+        // An operation counts as run once its commit is there. On a slow machine
+        // the first ones have theirs before the last ones came: then all get it.
+        // No sum of the two: for a moment a reply counts in both.
+        let ran = || r.ran("WRITE") + r.ran("CREATE") + r.ran("OPEN");
+        until("they wait", || r.waiting() == 25 || ran() == 25);
         let slot = r.srv.shared.slot();
         let last;
         {
@@ -612,9 +617,18 @@ fn a_move_with_waiting_replies() {
             if gate {
                 slot.close_gate();
             }
-            r.sink.begin_handoff("n2").unwrap();
-            // Without the commit before, one that is under way may be the last
-            // one, and what it does not contain is lost.
+            // Without the commit before, one may be under way. If its manifest
+            // is, the move is refused until that is stored, which needs no lock.
+            // If only its data is, it may be the last one, and what it does not
+            // contain is lost.
+            until("the move begins", || match r.sink.begin_handoff("n2") {
+                Ok(()) => true,
+                Err(e) => {
+                    let why = e.to_string();
+                    assert!(!early && why.contains("is not settled"), "{why}");
+                    false
+                }
+            });
             last = fs.commit();
             let lost = matches!(last, Err(FsError::Fenced));
             assert!(last.is_ok() || (lost && !early), "{last:?}");
@@ -634,7 +648,7 @@ fn a_move_with_waiting_replies() {
             replies
         };
         let (changed, opened) = (receive(&mut c, 40), receive(&mut opener, 10));
-        let (fs, _) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
+        let (fs, _) = open_volume(r.store.clone(), "r", test_id("v"), "n2").unwrap();
         let has = |name: String| fs.lookup(ROOT_INO, name.as_bytes()).unwrap().is_some();
         for xid in &changed {
             let i = sent[xid];
@@ -678,7 +692,7 @@ fn a_lost_volume_confirms_nothing() {
         c
     });
     until("all wait", || r.waiting() == 4);
-    let (other, _) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
+    let (other, _) = open_volume(r.store.clone(), "r", test_id("v"), "n2").unwrap();
     for c in &mut clients[..3] {
         let (_, status, replies) = c.receive_any().expect("closed");
         assert_eq!((status, replies.len()), (NFS4ERR_DELAY, 1), "{replies:?}");
@@ -755,7 +769,7 @@ fn a_closed_gate_does_not_confirm_a_change() {
         c.send(b"mkdir", 0, ops.finish());
         std::thread::sleep(MS * 200);
         // Before the change runs, so that no commit of it can come first.
-        let (next, _) = open_volume(r.store.clone(), "r", "v", "n2").unwrap();
+        let (next, _) = open_volume(r.store.clone(), "r", test_id("v"), "n2").unwrap();
         r.sink.set_stale_bound(Some(Duration::ZERO));
         // The next commit finds out that the volume is lost, but not soon.
         r.slow(MS * 3000);

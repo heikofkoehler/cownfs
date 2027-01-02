@@ -85,8 +85,9 @@ impl CasLog {
         // Either the key exists, or the outcome is unknown. Our own bytes
         // there mean our create took effect (a client-side retry or a lost
         // reply); anything else means another writer won. Entries carry the
-        // writer's identity (owner and epoch), so two writers never produce
-        // equal bytes.
+        // writer's identity (owner, session and epoch), so two writers never
+        // produce equal bytes. Two processes share a session only if the first
+        // is known to be dead.
         match self.get_tagged(gen) {
             Ok(Some((existing, tag))) if existing == bytes => Ok(tag),
             Ok(Some(_)) => Err(CasError::Exists),

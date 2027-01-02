@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_object::gc::{audit_segments, MAX_CREDIT};
+use churnfs_object::keys::test_id;
 use churnfs_object::sparse_mem::{fill_block, SparseMemStore};
 use churnfs_object::{
     compactions_waiting, create_volume, open_volume, Bucket, BucketOp, CreateError, ETag,
@@ -110,11 +111,11 @@ fn without_delays() -> GcPolicy {
 }
 
 fn keys() -> VolumeKeys {
-    VolumeKeys::new("r", "v").unwrap()
+    VolumeKeys::new("r", test_id("v")).unwrap()
 }
 
 fn volume(bucket: Arc<dyn Bucket>, policy: GcPolicy) -> (Fs, Arc<ObjectVolume>) {
-    let (fs, sink) = create_volume(bucket, "r", "v", "n1", 1 << 24).unwrap();
+    let (fs, sink) = create_volume(bucket, "r", test_id("v"), "n1", 1 << 24).unwrap();
     sink.wait_gc();
     sink.set_gc_policy(policy);
     (fs, sink)
@@ -194,6 +195,69 @@ fn few_objects_after_many_small_commits() {
 fn few_objects_after_forty_thousand_small_commits() {
     let left = one_file_commits(40_000);
     assert!(left < 1000, "{left} objects");
+}
+
+/// As many commits with one new file of `blocks` blocks each. Returns how many
+/// requests the compaction read with, and how many packs it made. Changes of the
+/// table wait until there are many, and not for a time, so that this does not
+/// depend on the speed of the machine.
+fn commits_of(blocks: usize, commits: u64) -> (u64, u64) {
+    let store = Arc::new(Count::default());
+    let by_number = GcPolicy {
+        merge_after: HOUR,
+        ..without_delays()
+    };
+    let (mut fs, sink) = volume(store.clone(), by_number);
+    store.take();
+    for i in 0..commits {
+        let f = fs.create(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0);
+        fs.write(f.unwrap(), 0, &vec![i as u8; blocks * BLOCK])
+            .unwrap();
+        fs.commit().unwrap();
+        sink.wait_gc();
+    }
+    let calls = store.take();
+    let of = |op, kinds: &[&str]| {
+        let calls = (calls.iter()).filter(|(c, _)| c.0 == op && kinds.contains(&c.1.as_str()));
+        calls.fold((0, 0), |n, (_, c)| (n.0 + c.0, n.1 + c.1))
+    };
+    let read = of("get", &["seg", "pack", "cpack"]);
+    let (moved, pages) = (of("put", &["cpack"]), of("put", &["page"]));
+    let (manifests, kb) = (of("put", &["manifest"]), |bytes| bytes >> 10);
+    println!(
+        "{commits} commits of {blocks} blocks: {} GETs with {} KiB, {} packs with {} KiB, \
+         {} pages with {} KiB, {} KiB of manifests",
+        read.0,
+        kb(read.1),
+        moved.0,
+        kb(moved.1),
+        pages.0,
+        kb(pages.1),
+        kb(manifests.1),
+    );
+    sink.set_gc_policy(without_delays());
+    rest(&mut fs, &sink);
+    assert_clean(store, &sink);
+    (read.0, moved.0)
+}
+
+/// The compaction reads the object of a small commit once, whether it has one
+/// segment or two, and now and then a pack of its own.
+#[test]
+fn a_small_commit_is_read_once() {
+    for (blocks, commits) in [(1, 1400), (16, 1000), (100, 700)] {
+        let (gets, packs) = commits_of(blocks, commits);
+        assert!(packs > 0, "nothing was compacted");
+        assert!(gets <= commits * 11 / 10, "{gets} GETs, {blocks} blocks");
+    }
+}
+
+#[test]
+#[ignore = "measures; nightly"]
+fn commits_of_all_sizes() {
+    for blocks in [1, 8, 12, 16, 100, 250, 300] {
+        commits_of(blocks, 2_000);
+    }
 }
 
 /// Bytes of all objects with blocks, and of the live blocks.
@@ -296,6 +360,10 @@ fn overwrite_at_random(size: u64, writes: u64) {
         moved.1 <= freed,
         "an object is rewritten when half is garbage"
     );
+    assert!(
+        read.1 <= freed * 21 / 10,
+        "of an old pack only what is in use is read"
+    );
     assert!(least >= 45 && full >= 45, "{least}%, {full}% live");
     assert_clean(store.clone(), &sink);
     for (i, seed) in last.iter().enumerate().step_by(61) {
@@ -364,7 +432,7 @@ fn pass_with_files(files: u64) -> Calls {
     settle(&mut fs);
     // A new owner has nothing in its caches.
     drop((fs, sink));
-    let (_fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let (_fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
     sink.wait_gc();
     sink.set_gc_policy(compacting);
     store.take();
@@ -425,45 +493,67 @@ fn an_idle_volume_pays_nothing() {
 }
 
 /// How many small objects one pass puts together in a second if each request
-/// takes long. Only prints.
+/// takes long, for the owner that made them, which has the segment table in
+/// memory, and for a new one. Only prints.
 #[test]
 #[ignore = "measures; nightly"]
 fn a_pass_on_a_slow_store() {
-    for (commits, delay) in [(68, 20), (1000, 20), (68, 50), (1000, 50)] {
-        let store = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
-        let by_hand = GcPolicy {
-            compact_live_percent: 0,
-            orphan_scan_interval: HOUR,
-            ..GcPolicy::eager()
-        };
-        let (mut fs, sink) = volume(store.clone(), by_hand.clone());
-        for i in 0..commits {
-            let f = fs.create(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0);
-            fs.write(f.unwrap(), 0, &[1; BLOCK]).unwrap();
-            fs.commit().unwrap();
+    for delay in [20, 50] {
+        for (commits, blocks) in [(68, 1), (1000, 1), (68, 16), (1000, 16), (100, 100)] {
+            for new_owner in [false, true] {
+                pass_on_a_slow_store(delay, commits, blocks, new_owner);
+            }
         }
-        // A pass sees only what is in the pages of the table.
+    }
+}
+
+fn pass_on_a_slow_store(delay: u64, commits: u64, blocks: usize, new_owner: bool) {
+    let store = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
+    let by_hand = GcPolicy {
+        compact_live_percent: 0,
+        orphan_scan_interval: HOUR,
+        ..GcPolicy::eager()
+    };
+    let (mut fs, mut sink) = volume(store.clone(), by_hand.clone());
+    for i in 0..commits {
+        let f = fs.create(ROOT_INO, format!("f{i}").as_bytes(), 0o644, 0, 0);
+        fs.write(f.unwrap(), 0, &vec![1; blocks * BLOCK]).unwrap();
+        fs.commit().unwrap();
+    }
+    // A pass sees only what is in the pages of the table.
+    let settle = |fs: &mut Fs, sink: &ObjectVolume| {
         for _ in 0..8 {
             fs.commit().unwrap();
             sink.wait_gc();
         }
+    };
+    settle(&mut fs, &sink);
+    if new_owner {
         drop((fs, sink));
-        let (_fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+        (fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
         sink.wait_gc();
-        sink.set_gc_policy(GcPolicy {
-            compact_live_percent: 50,
-            ..by_hand
-        });
-        for op in [BucketOp::Get, BucketOp::GetRange, BucketOp::PutCreate] {
-            store.set_delay(op, Duration::from_millis(delay));
-        }
-        let (small, begin) = (sink.last_manifest().table.small(), Instant::now());
-        let moved = sink.compact().unwrap();
-        let took = begin.elapsed();
-        let rate = moved as f64 / took.as_secs_f64();
-        println!("{delay} ms: {moved} of {small} small objects in {took:?}, {rate:.0} per second");
-        assert!(moved > 0);
     }
+    sink.set_gc_policy(GcPolicy {
+        compact_live_percent: 50,
+        merge_objects: 64,
+        ..by_hand.clone()
+    });
+    for op in [BucketOp::Get, BucketOp::GetRange, BucketOp::PutCreate] {
+        store.set_delay(op, Duration::from_millis(delay));
+    }
+    let (small, begin) = (sink.last_manifest().table.small(), Instant::now());
+    let moved = sink.compact().unwrap();
+    let took = begin.elapsed();
+    assert!(moved > 0);
+    sink.set_gc_policy(by_hand);
+    store.heal();
+    settle(&mut fs, &sink);
+    let gone = small.saturating_sub(sink.last_manifest().table.small());
+    let rate = gone as f64 / took.as_secs_f64();
+    println!(
+        "{delay} ms, {blocks} blocks, new owner {new_owner}: {gone} of {small} small objects in {took:?}, \
+         {rate:.0} per second"
+    );
 }
 
 /// Many volumes have work at the same time. Two passes run at once, for
@@ -495,7 +585,8 @@ fn two_passes_run_at_once() {
     let mut volumes = Vec::new();
     for v in 0..30 {
         let name = format!("v{v}");
-        let (mut fs, sink) = create_volume(store.clone(), "r", &name, "n1", 1 << 20).unwrap();
+        let (mut fs, sink) =
+            create_volume(store.clone(), "r", test_id(&name), "n1", 1 << 20).unwrap();
         sink.wait_gc();
         sink.set_gc_policy(GcPolicy::eager());
         let f = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
@@ -524,7 +615,7 @@ fn two_passes_run_at_once() {
         sink.wait_gc();
     }
     for v in 0..volumes.len() {
-        let keys = VolumeKeys::new("r", &format!("v{v}")).unwrap();
+        let keys = VolumeKeys::new("r", test_id(&format!("v{v}"))).unwrap();
         let packs = store.list_after(&keys.cpack_root(), None).unwrap();
         assert!(!packs.is_empty(), "volume {v} had no turn");
     }

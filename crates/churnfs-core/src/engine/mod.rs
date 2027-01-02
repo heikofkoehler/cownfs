@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::block::{BlockDevice, FileDevice};
 use crate::btree::{BTree, NodeId, Step};
 use crate::health::{is_outage, missing_object, MissingObject, PatientDevice, StoreHealth};
+use crate::space::BlockUse;
 use crate::store::{self, BlockArena, BlockCodec, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 pub use crate::txg::TxgCoord;
@@ -35,13 +36,19 @@ mod record;
 #[cfg(test)]
 mod replay_model;
 #[cfg(test)]
+mod runs;
+#[cfg(test)]
 mod snapshot_model;
 mod snapshots;
 
 pub use check::CheckReport;
 pub use commit::CommitHandle;
 use dead_lists::{DeadKey, DeadTree};
+pub use dirs::Listed;
 pub use record::{ChangeLog, LogPosition, Op, Record};
+pub use snapshots::{
+    check_snapshot_name, Made, MadeBy, SnapEntry, SnapInfo, SnapOrigin, SnapStart,
+};
 pub(crate) use snapshots::{wrong, Fate, Newest, Wrong};
 
 pub const ROOT_INO: u64 = 1;
@@ -75,18 +82,18 @@ pub const FTYPE_SYMLINK: u8 = 3;
 /// B-tree minimum degrees, sized so `2T-1` keys fit in a 4 KiB node block
 /// (see `store::max_keys_per_node`; asserted by `BlockArena::new`).
 pub const T_INODE: usize = 13;
-pub const T_DIR: usize = 7;
+pub const T_DIR: usize = 23;
 pub const T_EXTENT: usize = 42;
 pub const T_SNAP: usize = 14;
 
 pub type InodeTree = BTree<u64, Inode, BlockArena<u64, Inode>, T_INODE>;
-pub type DirTree = BTree<DirKey, DirEnt, BlockArena<DirKey, DirEnt>, T_DIR>;
+pub type DirTree = BTree<DirKey, DirRecord, BlockArena<DirKey, DirRecord>, T_DIR>;
 pub type ExtentTree = BTree<ExtentKey, Extent, BlockArena<ExtentKey, Extent>, T_EXTENT>;
 pub type SnapTree = BTree<u64, SnapRecord, BlockArena<u64, SnapRecord>, T_SNAP>;
 
 /// Free blocks from which on space is short. More than one change of the trees
 /// can need, so that their height is looked up only below.
-const SHORT: u64 = 1024;
+pub const SHORT: u64 = 1024;
 
 /// Levels of the trees.
 #[derive(Clone, Copy)]
@@ -106,7 +113,7 @@ struct Heights {
 #[derive(Default)]
 struct Ahead {
     inodes: Vec<Step<u64, Inode>>,
-    dirs: Vec<Step<DirKey, DirEnt>>,
+    dirs: Vec<Step<DirKey, DirRecord>>,
     extents: Vec<Step<ExtentKey, Extent>>,
     snaps: Vec<Step<u64, SnapRecord>>,
     dead: Vec<Step<DeadKey, u64>>,
@@ -123,11 +130,8 @@ impl Ahead {
     }
 
     /// Remove the empty directory `ino`, but not its name.
-    fn drop_dir(&mut self, ino: u64) -> Result<(), FsError> {
-        self.dirs.push(Step::Remove(DirKey::new(ino, b".")?));
-        self.dirs.push(Step::Remove(DirKey::new(ino, b"..")?));
+    fn drop_dir(&mut self, ino: u64) {
         self.inodes.push(Step::Remove(ino));
-        Ok(())
     }
 }
 
@@ -169,15 +173,18 @@ impl Change {
         // half.
         let write = |blocks: u64| blocks + insert(h.extents) + 2 * blocks / T_EXTENT as u64;
         match self {
-            // A mkdir takes most, with three entries, one new inode and one
-            // changed; a rename of a directory comes next.
-            Change::Names => 3 * insert(h.dirs) + insert(h.inodes) + h.inodes,
-            Change::Symlink(blocks) => Change::Names.blocks(h) + write(blocks),
-            // A directory goes with its two entries, a file with its extents.
-            Change::RenameOver => {
-                let more = (2 * remove(h.dirs)).max(remove(h.extents));
-                Change::Names.blocks(h) + more + 2 * h.inodes
+            // A create adds a name and an inode and stores one; a rename
+            // moves a name and stores three. All records of a name go in
+            // between the same two others, so together they take no more than
+            // one: the nodes on the way are copied once, and a node that was
+            // split has room for the rest (see `MAX_PARTS`).
+            Change::Names => {
+                let create = insert(h.dirs) + insert(h.inodes) + h.inodes;
+                create.max(remove(h.dirs) + insert(h.dirs) + 3 * h.inodes)
             }
+            Change::Symlink(blocks) => Change::Names.blocks(h) + write(blocks),
+            // A file goes with its extents.
+            Change::RenameOver => Change::Names.blocks(h) + remove(h.extents) + 2 * h.inodes,
             Change::Xattrs(old, new) => {
                 let create = old.map_or(Change::Names.blocks(h), |_| 0);
                 create + h.inodes + remove(h.extents) + write(new)
@@ -191,9 +198,11 @@ impl Change {
             }
             // The directory's inode is stored, the other one removed.
             Change::Unlink => remove(h.dirs) + remove(h.extents) + h.inodes + remove(h.inodes),
-            Change::Rmdir => 3 * remove(h.dirs) + h.inodes + remove(h.inodes),
-            // With a new last block.
-            Change::Truncate => h.inodes + remove(h.extents) + 1 + h.extents,
+            Change::Rmdir => remove(h.dirs) + h.inodes + remove(h.inodes),
+            // With a new last block, and that may be in the middle of an
+            // extent: the rest of it goes, and it is split from what is before
+            // it.
+            Change::Truncate => h.inodes + remove(h.extents) + 1 + h.extents + 1,
             Change::Setattr => h.inodes,
             // It marks the snapshot and adds a row of work.
             Change::SnapshotDelete if h.companions => h.snaps + insert(h.dead),
@@ -455,129 +464,182 @@ impl BlockCodec for Inode {
     }
 }
 
-/// Directory key: `(parent_inode, name)`, 264 bytes. Names are null-padded;
-/// padding compares correctly for prefix names (`"a" < "ab"`).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Key of a directory record, 17 bytes. A name has one to five records, next
+/// to each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DirKey {
-    pub parent: u64,
-    pub name: [u8; 256],
-}
-
-impl DirKey {
-    pub fn new(parent: u64, name: &[u8]) -> Result<Self, FsError> {
-        if name.is_empty() || name.len() > 255 || name.contains(&b'/') || name.contains(&0) {
-            return Err(FsError::BadName);
-        }
-        let mut arr = [0u8; 256];
-        arr[..name.len()].copy_from_slice(name);
-        Ok(DirKey { parent, name: arr })
-    }
-
-    pub fn name_bytes(&self) -> &[u8] {
-        let n = self.name.iter().position(|&b| b == 0).unwrap_or(256);
-        &self.name[..n]
-    }
-
-    /// Inclusive range covering every name under `parent`.
-    pub fn range_for(parent: u64) -> (DirKey, DirKey) {
-        (
-            DirKey {
-                parent,
-                name: [0u8; 256],
-            },
-            DirKey {
-                parent,
-                name: [0xffu8; 256],
-            },
-        )
-    }
+    /// The inode of the directory.
+    pub dir: u64,
+    /// The place of the name in it: the hash of the name
+    /// ([`crate::siphash::name_hash`]), then 8 bits of a number that tells
+    /// names with one hash apart. It stays as long as the name does, and is
+    /// the cookie of READDIR.
+    pub slot: u64,
+    pub part: u8,
 }
 
 impl BlockCodec for DirKey {
-    const SIZE: usize = 264;
+    const SIZE: usize = 17;
     fn encode(&self, out: &mut [u8]) {
-        out[0..8].copy_from_slice(&self.parent.to_le_bytes());
-        out[8..264].copy_from_slice(&self.name);
+        out[0..8].copy_from_slice(&self.dir.to_le_bytes());
+        out[8..16].copy_from_slice(&self.slot.to_le_bytes());
+        out[16] = self.part;
     }
     fn decode(raw: &[u8]) -> Self {
         DirKey {
-            parent: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
-            name: raw[8..264].try_into().unwrap(),
+            dir: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            slot: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            part: raw[16],
         }
     }
 }
 
-/// Directory entry value, 16 bytes.
+/// Directory record, 55 bytes. That of part 0 has the inode (8), the type
+/// (1), the length of the name (1) and the beginning of the name (45), each
+/// later one the next 55 bytes. What the name does not fill is zero.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirRecord([u8; 55]);
+
+impl BlockCodec for DirRecord {
+    const SIZE: usize = 55;
+    fn encode(&self, out: &mut [u8]) {
+        out[..Self::SIZE].copy_from_slice(&self.0);
+    }
+    fn decode(raw: &[u8]) -> Self {
+        DirRecord(raw[..Self::SIZE].try_into().unwrap())
+    }
+}
+
+/// What a name leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirEnt {
     pub ino: u64,
     pub typ: u8,
 }
 
-impl BlockCodec for DirEnt {
-    const SIZE: usize = 16;
-    fn encode(&self, out: &mut [u8]) {
-        out[0..8].copy_from_slice(&self.ino.to_le_bytes());
-        out[8] = self.typ;
-    }
-    fn decode(raw: &[u8]) -> Self {
-        DirEnt {
-            ino: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
-            typ: raw[8],
-        }
-    }
-}
-
-/// Extent key: `(inode, file_block_index)`, 16 bytes.
+/// Extent key, 13 bytes: the inode and the number of the extent's first block in
+/// the file (5 bytes, which [`MAX_FILE_SIZE`] leaves room in).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExtentKey {
     pub ino: u64,
+    /// Only the end of a range in memory is above 40 bits.
     pub off: u64,
 }
 
 impl BlockCodec for ExtentKey {
-    const SIZE: usize = 16;
+    const SIZE: usize = 13;
     fn encode(&self, out: &mut [u8]) {
+        assert!(self.off < 1 << 40, "file block {}", self.off);
         out[0..8].copy_from_slice(&self.ino.to_le_bytes());
-        out[8..16].copy_from_slice(&self.off.to_le_bytes());
+        out[8..13].copy_from_slice(&self.off.to_le_bytes()[..5]);
     }
     fn decode(raw: &[u8]) -> Self {
+        let mut off = [0; 8];
+        off[..5].copy_from_slice(&raw[8..13]);
         ExtentKey {
             ino: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
-            off: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            off: u64::from_le_bytes(off),
         }
     }
 }
 
-/// Extent value: one file block, 16 bytes. (`len` is reserved for future
-/// multi-block extents; always 1 today.)
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Blocks in one extent, at most. An extent never crosses a multiple of this
+/// in its file, and in an object volume it lies in one segment.
+pub const RUN: u64 = 4;
+/// The bits of a block number in an extent; the two above are its length.
+const PLACE_BITS: u32 = 54;
+
+/// Extent value, 23 bytes: 1 to [`RUN`] blocks that follow each other on the
+/// disk and in the file, each with the CRC32C of its content. 0 is for none:
+/// then it is not checked. All 23 bytes mean something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent {
-    pub blk: u64,
-    pub len: u32,
-    /// CRC32C of the data block (parent-stored checksum).
-    /// 0 = unknown (pre-checksum extents); verification skipped.
-    pub cksum: u32,
+    /// The first block, and above it how many follow it.
+    place: u64,
+    /// Those of blocks that it does not have are 0.
+    sums: [u32; RUN as usize],
+}
+
+impl Extent {
+    pub fn one(blk: u64, sum: u32) -> Self {
+        Self::run(blk, &[sum])
+    }
+
+    /// The blocks from `blk` on, one for each of `sums`.
+    pub fn run(blk: u64, sums: &[u32]) -> Self {
+        let len = sums.len() as u64;
+        assert!((1..=RUN).contains(&len), "an extent of {len} blocks");
+        assert!(blk < 1 << PLACE_BITS, "an extent at block {blk}");
+        let mut all = [0; RUN as usize];
+        all[..sums.len()].copy_from_slice(sums);
+        Extent {
+            place: blk | (len - 1) << PLACE_BITS,
+            sums: all,
+        }
+    }
+
+    #[allow(clippy::len_without_is_empty)] // never empty
+    pub fn len(&self) -> u64 {
+        (self.place >> PLACE_BITS) + 1
+    }
+
+    pub fn blocks(&self) -> std::ops::Range<u64> {
+        let first = self.place & ((1 << PLACE_BITS) - 1);
+        first..first + self.len()
+    }
+
+    /// One for each block.
+    pub fn sums(&self) -> &[u32] {
+        &self.sums[..self.len() as usize]
+    }
+
+    /// The blocks `r` of it, counted from its first one.
+    fn part(&self, r: std::ops::Range<u64>) -> Self {
+        let mut sums = [0; RUN as usize];
+        let old = &self.sums()[r.start as usize..r.end as usize];
+        sums[..old.len()].copy_from_slice(old);
+        // No assertion about what was read: a damaged number stays one.
+        let first = (self.blocks().start + r.start) & ((1 << PLACE_BITS) - 1);
+        Extent {
+            place: first | (r.end - r.start - 1) << PLACE_BITS,
+            sums,
+        }
+    }
+
+    fn with_sum(mut self, i: u64, sum: u32) -> Self {
+        assert!(i < self.len());
+        self.sums[i as usize] = sum;
+        self
+    }
+}
+
+/// The first file block that an extent with the file block `off` may begin at.
+fn window(off: u64) -> u64 {
+    off & !(RUN - 1)
 }
 
 impl BlockCodec for Extent {
-    const SIZE: usize = 16;
+    const SIZE: usize = 23;
     fn encode(&self, out: &mut [u8]) {
-        out[0..8].copy_from_slice(&self.blk.to_le_bytes());
-        out[8..12].copy_from_slice(&self.len.to_le_bytes());
-        out[12..16].copy_from_slice(&self.cksum.to_le_bytes());
+        out[0..7].copy_from_slice(&self.place.to_le_bytes()[..7]);
+        for (out, sum) in out[7..].chunks_exact_mut(4).zip(self.sums) {
+            out.copy_from_slice(&sum.to_le_bytes());
+        }
     }
     fn decode(raw: &[u8]) -> Self {
+        let mut place = [0; 8];
+        place[..7].copy_from_slice(&raw[0..7]);
+        let sum = |i: usize| u32::from_le_bytes(raw[7 + i * 4..11 + i * 4].try_into().unwrap());
         Extent {
-            blk: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
-            len: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
-            cksum: u32::from_le_bytes(raw[12..16].try_into().unwrap()),
+            place: u64::from_le_bytes(place),
+            sums: std::array::from_fn(sum),
         }
     }
 }
 
 /// Snapshot record, 124 bytes: the three tree roots (+ generations, lengths)
-/// captured at snapshot time, plus a name.
+/// captured at snapshot time, plus a name. The length of the extent tree is its
+/// number of data blocks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapRecord {
     pub roots: [u64; 3],
@@ -628,6 +690,13 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// The tree of snapshots of an object volume that has none.
+fn no_snapshots(shared: &Arc<Mutex<Shared>>) -> Result<SnapTree, FsError> {
+    let arena = BlockArena::new(Arc::clone(shared), T_SNAP).apart_from_snapshots();
+    let (arena, root) = arena.with_root()?;
+    Ok(SnapTree::open(arena, root, 0).counted(1))
 }
 
 /// The tree of an object volume with root `r`. `apart`: no snapshot has nodes
@@ -681,6 +750,8 @@ pub struct Fs {
     inodes: InodeTree,
     dirs: DirTree,
     extents: ExtentTree,
+    /// The data blocks in `extents`. Stored as its number of entries.
+    file_blocks: u64,
     snaps: SnapTree,
     /// Object volume: the blocks that only snapshots have (see
     /// [`dead_lists`]). There from the first snapshot on. Locked because a
@@ -768,6 +839,9 @@ pub struct Fs {
     change_landed: u64,
     /// The change attribute of the `.snapshots` directory.
     snaps_change: u64,
+    /// The commit that closes this txg, or a later one, has the last change of
+    /// the snapshots. See [`Fs::ticket_for_snapshots`].
+    snaps_txg: u64,
     /// An operation was about to change an inode with flags this build does
     /// not know. Nothing is changed or committed after that.
     foreign_flags: std::sync::atomic::AtomicBool,
@@ -1034,6 +1108,7 @@ impl Fs {
             inodes,
             dirs,
             extents,
+            file_blocks: 0,
             snaps,
             dead: Mutex::new(None),
             closing: Vec::new(),
@@ -1065,6 +1140,7 @@ impl Fs {
             change_counter: std::sync::atomic::AtomicU64::new(snaps_change + 1),
             change_landed: snaps_change + 1,
             snaps_change,
+            snaps_txg: 0,
             foreign_flags: std::sync::atomic::AtomicBool::new(false),
             changes: 0,
             op_time: 0,
@@ -1275,6 +1351,7 @@ impl Fs {
             next_inode,
             next_snap,
         );
+        fs.file_blocks = fs.sb.extent_len;
         fs.image_path = path.map(|p| p.to_path_buf());
         fs.lease_block = lease_block;
         fs.read_only = read_only;
@@ -1313,7 +1390,7 @@ impl Fs {
         let shared = Arc::clone(shared);
         let ia: Arc<BlockArena<u64, Inode>> =
             Arc::new(BlockArena::new(Arc::clone(&shared), T_INODE));
-        let da: Arc<BlockArena<DirKey, DirEnt>> =
+        let da: Arc<BlockArena<DirKey, DirRecord>> =
             Arc::new(BlockArena::new(Arc::clone(&shared), T_DIR));
         let ea: Arc<BlockArena<ExtentKey, Extent>> =
             Arc::new(BlockArena::new(Arc::clone(&shared), T_EXTENT));
@@ -1474,8 +1551,7 @@ impl Fs {
         let (ia, iroot) = BlockArena::new_tree(Arc::clone(&shared), T_INODE)?;
         let (da, droot) = BlockArena::new_tree(Arc::clone(&shared), T_DIR)?;
         let (ea, eroot) = BlockArena::new_tree(Arc::clone(&shared), T_EXTENT)?;
-        let sa = BlockArena::new(Arc::clone(&shared), T_SNAP).apart_from_snapshots();
-        let (sa, sroot) = sa.with_root()?;
+        let snaps = no_snapshots(&shared)?;
         let mut sb = Superblock::blank(logical_size, 0, 0);
         sb.uuid = uuid;
         let mut fs = Fs::assemble(
@@ -1486,7 +1562,7 @@ impl Fs {
                 InodeTree::open(ia, iroot, 0).counted(1),
                 DirTree::open(da, droot, 0).counted(1),
                 ExtentTree::open(ea, eroot, 0).counted(1),
-                SnapTree::open(sa, sroot, 0).counted(1),
+                snaps,
             ),
             ROOT_INO + 1,
             1,
@@ -1521,9 +1597,16 @@ impl Fs {
                 "snapshots without dead lists, made by an older test build".into(),
             ));
         }
+        // A volume is made with one. Without it no name would be found.
+        if meta.name_key == [0; 16] {
+            return Err(FsError::Invalid(
+                "the volume has no key for its names".into(),
+            ));
+        }
+        let no_root = |id| FsError::Invalid(format!("the volume has no root of tree {id}"));
         let root = |id| {
-            meta.root(id)
-                .ok_or_else(|| FsError::Invalid(format!("the volume has no root of tree {id}")))
+            let root = meta.root(id).filter(|r| !r.is_none());
+            root.ok_or_else(|| no_root(id))
         };
         // The deferred-free queues hold blocks the committed generation
         // no longer references; release them, as an image open does.
@@ -1542,6 +1625,7 @@ impl Fs {
         let shared = Arc::new(Mutex::new(shared));
         let mut sb = Superblock::blank(totals.logical_size, 0, 0);
         sb.uuid = meta.uuid;
+        sb.name_key = meta.name_key;
         sb.generation = meta.generation;
         sb.next_inode = meta.next_inode;
         sb.next_snap = meta.next_snap;
@@ -1550,10 +1634,16 @@ impl Fs {
             volume_tree(&shared, root(tree::INODES)?, false),
             volume_tree(&shared, root(tree::DIRS)?, false),
             volume_tree(&shared, root(tree::EXTENTS)?, false),
-            volume_tree(&shared, root(tree::SNAPS)?, true),
+            match meta.root(tree::SNAPS).ok_or_else(|| no_root(tree::SNAPS))? {
+                // A branch that no commit of its own has changed. The first
+                // one stores this node.
+                none if none.is_none() => no_snapshots(&shared)?,
+                stored => volume_tree(&shared, stored, true),
+            },
         );
         let dead = meta.root(tree::DEAD).map(|r| volume_tree(&shared, r, true));
         let mut fs = Fs::assemble(shared, dev, sb, trees, meta.next_inode, meta.next_snap);
+        fs.file_blocks = root(tree::EXTENTS)?.len;
         fs.dead = Mutex::new(dead);
         if meta.snaps.work {
             fs.closing = fs.open_work(sink.is_some())?;
@@ -1576,6 +1666,11 @@ impl Fs {
             fs.next_change()
         };
         fs.all_is_staged();
+        // The node that `no_snapshots` made is no change that anybody waits
+        // for. Without this nobody would know that there is one to store.
+        if !fs.read_only && meta.root(tree::SNAPS).is_some_and(|r| r.is_none()) {
+            fs.mark_txg_dirty();
+        }
         Ok(fs)
     }
 
@@ -1600,8 +1695,8 @@ impl Fs {
         self.shared.lock().unwrap().space.bump().cloned()
     }
 
-    /// Close the current segment, so that the next commit has one more short
-    /// one. For tests.
+    /// Close the open segments, so that the next commit has more short ones.
+    /// For tests.
     #[doc(hidden)]
     pub fn debug_close_segment(&mut self) {
         let mut sh = self.shared.lock().unwrap();
@@ -1781,7 +1876,7 @@ impl Fs {
             .lock()
             .unwrap()
             .space
-            .alloc()
+            .alloc(BlockUse::Data)
             .map_err(|e| FsError::Store(crate::store::StoreError::Io(e)))?
             .ok_or(FsError::NoSpace)?;
         self.changes += 1;
@@ -1878,8 +1973,10 @@ impl Fs {
     }
 
     /// The tree nodes that one more data block and the clean-up of its write
-    /// may allocate. Per level of the extent tree: 2 to insert the block, 2
-    /// to remove what lies beyond the size, 1 to change the last block. Per
+    /// may allocate. Per level of the extent tree: 2 to insert the block (also
+    /// if it splits an extent: both inserts are at one place, and a node that
+    /// was split has room for the second), 2 to remove what lies beyond the
+    /// size, 1 to change the last block. Per
     /// level of the inode tree: 1 to store the inode. And 2 in case the
     /// extent tree gets a new root. After that there must still be space for
     /// a change of names, without waiting for a commit.
@@ -2141,17 +2238,138 @@ mod tests {
         }
     }
 
+    /// Fails the next write of the block with this number.
+    struct BadWrite(MemDevice, std::sync::atomic::AtomicU64);
+
+    impl BlockDevice for BadWrite {
+        fn block_count(&self) -> u64 {
+            self.0.block_count()
+        }
+        fn read_block(&self, n: u64, buf: &mut crate::Block) -> io::Result<()> {
+            self.0.read_block(n, buf)
+        }
+        fn write_block(&self, n: u64, buf: &crate::Block) -> io::Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.1.compare_exchange(n, u64::MAX, SeqCst, SeqCst).is_ok() {
+                return Err(io::Error::other("a bad write"));
+            }
+            self.0.write_block(n, buf)
+        }
+        fn sync(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A page is read from the area of the last commit while the next one
+    /// writes the other: the waiting blocks of both are in use.
+    #[test]
+    fn a_page_read_during_a_commit_has_the_waiting_blocks_of_the_last_one() {
+        let dev = Arc::new(MemDevice::default()); // all free
+        let (bits, old, new) = (crate::bitmap::BITS_PER_PAGE, 7, 100);
+        let mut b = crate::bitmap::PagedBitmap::new(bits, 1).with_device(dev, 1);
+        b.written_as_free(vec![old]);
+        b.writing_as_free(&[new]);
+        assert_eq!([old, new].map(|i| b.test(i).unwrap()), [true; 2]);
+        b.written_as_free(vec![new]);
+        b.drop_clean_pages();
+        assert_eq!([old, new].map(|i| b.test(i).unwrap()), [false, true]);
+    }
+
+    /// Pages of the bitmap are read again after each step, as with an image
+    /// that has more of them than fit in memory. Blocks that wait to be freed
+    /// stay in use, also those with no room beside the bitmap on disk, and
+    /// when a commit fails.
+    #[test]
+    fn a_waiting_block_is_not_given_out_when_its_page_is_read_again() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const PAGE: u64 = crate::bitmap::BITS_PER_PAGE;
+        // Without room beside the bitmap, and with room for a few blocks.
+        for blocks in [3 * PAGE, 3 * PAGE - 2000] {
+            let dev = Arc::new(BadWrite(MemDevice::default(), u64::MAX.into()));
+            let mut fs = with_key(Fs::format_on(dev.clone(), blocks).unwrap(), 1);
+            // So that the first two pages are used.
+            let taken = fill(&fs, blocks - PAGE + 100);
+            let again = |fs: &Fs| {
+                let mut sh = fs.shared.lock().unwrap();
+                sh.bitmap().drop_clean_pages();
+                let waiting: Vec<u64> = sh.pending_free.iter().flatten().copied().collect();
+                for b in &waiting {
+                    assert!(sh.bitmap().test(*b).unwrap(), "{b} can be given out");
+                }
+                sh.bitmap().drop_clean_pages();
+                waiting.len()
+            };
+            let mut most = 0;
+            for round in 0..12u64 {
+                for i in 0..40 {
+                    let name = |round: u64| format!("{i}-{round}").into_bytes();
+                    let ino = fs.create(ROOT_INO, &name(round), 0o644, 0, 0).unwrap();
+                    fs.write(ino, 0, &[round as u8; 5000]).unwrap();
+                    again(&fs);
+                    if round > 0 {
+                        fs.unlink(ROOT_INO, &name(round - 1)).unwrap();
+                        most = most.max(again(&fs));
+                    }
+                    if round % 3 == 1 && i == 20 {
+                        // The bitmap is written, and the commit fails.
+                        fs.set_fault_point(FaultPoint::AfterBitmap);
+                        assert!(fs.prepare_sync().is_err());
+                        again(&fs);
+                    }
+                }
+                if round % 3 != 0 {
+                    // Two pages are written, the third is not.
+                    let slot = 1 - fs.active_slot as u64;
+                    let area = fs.sb.bitmap_start + slot * fs.sb.bitmap_blocks;
+                    dev.1.store(area + 2, SeqCst);
+                    assert!(fs.prepare_sync().is_err());
+                    again(&fs);
+                    let more = format!("more-{round}");
+                    fs.create(ROOT_INO, more.as_bytes(), 0o644, 0, 0).unwrap();
+                }
+                let staged = fs.prepare_sync().unwrap().unwrap();
+                again(&fs);
+                // While the commit is on its way.
+                let dir = format!("d{round}");
+                fs.mkdir(ROOT_INO, dir.as_bytes(), 0o755, 0, 0).unwrap();
+                fs.write_sync(&staged).unwrap();
+                again(&fs);
+                fs.finish_sync(staged).unwrap();
+                again(&fs);
+            }
+            assert!(most > 100, "only {most} blocks waited");
+            give_back(&fs, taken);
+            fs.commit().unwrap();
+            fs.check().unwrap();
+            drop(fs);
+            let fs = Fs::open_on(dev).unwrap();
+            fs.check().unwrap();
+            assert_eq!(fs.readdir(ROOT_INO).unwrap().len(), 40 + 12 + 8);
+        }
+    }
+
     /// A volume of `blocks` blocks that is nowhere.
     pub(super) fn test_volume(blocks: u64) -> Fs {
         let dev = Arc::new(MemDevice::default());
-        Fs::format_volume(dev, Arc::new(NoSink), [1; 16], 512, blocks).unwrap()
+        let fs = Fs::format_volume(dev, Arc::new(NoSink), [1; 16], 512, blocks).unwrap();
+        with_key(fs, 1)
+    }
+
+    /// A new filesystem with a known key for its names, so that its tree looks
+    /// the same in every run.
+    pub(super) fn with_key(mut fs: Fs, key: u8) -> Fs {
+        assert!(fs.dirs.is_empty());
+        fs.sb.name_key = [key; 16];
+        fs
     }
 
     /// Take free blocks until `free` are left.
     pub(super) fn fill(fs: &Fs, free: u64) -> Vec<u64> {
         let mut sh = fs.shared.lock().unwrap();
         let n = sh.space.free_count() - free;
-        (0..n).map(|_| sh.space.alloc().unwrap().unwrap()).collect()
+        (0..n)
+            .map(|_| sh.space.alloc(BlockUse::Data).unwrap().unwrap())
+            .collect()
     }
 
     pub(super) fn give_back(fs: &Fs, blocks: Vec<u64>) {

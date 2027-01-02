@@ -245,17 +245,13 @@ pub fn reclaim_unreachable(&mut self) -> Result<u64, FsError> {
             reachable.extend(ids.iter().map(|id| id.idx));
         }
         for (_, ext) in extents.to_sorted_vec()? {
-            for b in ext.blk..ext.blk + ext.len as u64 {
-                reachable.insert(b);
-            }
+            reachable.extend(ext.blocks());
         }
     }
 
     // 3. Mark live data extents
     for (_, ext) in self.extents.to_sorted_vec()? {
-        for b in ext.blk..ext.blk + ext.len as u64 {
-            reachable.insert(b);
-        }
+        reachable.extend(ext.blocks());
     }
 
     // 4. Sweep bitmap. In front are superblocks, lease, bitmaps, checksums.
@@ -356,6 +352,10 @@ and why nothing can need what they delete, are in the module text of
   segment. A commit frees at most about 28,000, or 4,096 more than the commit before it
   added to those that wait, if that is more. So a single deletion makes no commit large,
   and a steady load does not pile up. An idle volume goes on with such commits by itself.
+- A [branch](architecture.md#branches-of-a-snapshot) deletes and compacts only its own
+  segments: those of other volumes are not in its table. Nothing keeps them for it
+  yet but the snapshot that it was made from, and nothing keeps that
+  ([V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m)).
 - **Compaction** puts live blocks together in new [packs](storage-layout.md#segments) of
   up to 8 MiB: those of segments and of packs of which at most 50% is in use, and small
   objects once there are 64 of them. [More below](#compaction).
@@ -400,19 +400,32 @@ Measured in memory with `cargo test --release -p churnfs-object --test compactio
 
 | Load | Result |
 |---|---|
-| 40,000 commits with one small file each | about 735 objects at the end, 645 of them pages of the table |
-| 256 MiB file, 1.9 GB of random overwrites of 4 KiB | at least 63% of the stored bytes in use at rest, 54% while writing |
-| The same, per GB of garbage | 2.9 GB read with about 2,100 requests, 0.9 GB written with 170, 140 requests to delete |
+| 40,000 commits with one small file each | about 730 objects at the end, 645 of them pages of the table |
+| 256 MiB file, 1.9 GB of random overwrites of 4 KiB | at least 63% of the stored bytes in use at rest, 53% while writing |
+| The same, per GB of garbage | 1.6 GB read with about 2,000 requests, 0.6 GB written with 120, 110 requests to delete |
 | A pass with 5 million segments (10 TiB) | 64 segments moved, 69 pages read, 4 MiB of memory |
-| One pass, each request takes 20 ms | 68 small objects in 0.22 s, 1,000 in 2.2 s |
-| The same with 50 ms | 0.5 s and 4.6 s |
+| 2,000 commits with one new file of 16 blocks each | 1,900 requests to read 216 MB |
 
-It reads more than it writes because a pack that is mostly garbage is read whole: only the
-pack says what is in it.
+It reads more than it writes because it reads a segment with all its garbage. The table does
+not say which segments are in a pack. So a pass reads a pack whole if it is small or mostly in
+use, and of any other first the [index](storage-layout.md#index-of-a-pack) at its end, and then
+only the segments that are still used there. If a segment of a small pack is sparse, the pass
+takes the others along, so that it reads the object of a small commit once. A pack whose index
+is damaged is left alone.
 
-With 20 ms per request the two passes of a process so put together 600 small objects per
-second if each volume has the 64 that start a pass, and 900 if there are more in each. With
-50 ms it is 270 and 430. If more are made, they pile up, and
+How many small objects the two passes of a process put together per second (twice what one
+pass did, which had the segment table in memory):
+
+| Blocks of data per commit | 20 ms per request | 50 ms per request |
+|---|---|---|
+| 1, in volumes with the 64 objects that start a pass | 770 | 390 |
+| 1, in volumes with 1,000 | 1,050 | 520 |
+| 16, with 64 | 630 | 320 |
+| 16, with 1,000 | 760 | 400 |
+| 100 | 200 to 300 | 150 |
+
+The first pass of a new owner takes up to five times as long, since it reads the table too. If
+more small objects are made than that, they pile up, and
 [`churnfs_compactions_waiting`](metrics.md#server) stays high.
 
 **What finds a wrong segment table.** The compaction relies on the table, and has no other
@@ -427,6 +440,11 @@ Why no reader misses a block, and why a crash leaves neither a hole nor an objec
 ever, is in the module text of `gc.rs`.
 
 ### Checking a volume
+
+For a branch it also prints the lineage. It compares the number of inherited blocks with the trees, but
+not yet each of them with the table of the volume that has it
+([V4.8](plan-items.md#v48-branches-check-with-lineage-and-kill-tests-m)). Of the objects of other volumes it
+reads those that its trees need, and no data of files.
 
 `churnfs-fsck s3://...` compares the live blocks in the table with all trees, block by
 block, and what the table says of each pack with its segments. It counts the objects

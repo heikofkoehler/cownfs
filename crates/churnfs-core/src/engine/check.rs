@@ -2,12 +2,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use super::dirs::{whole_name, Listed};
 use super::snapshots::{snap_records, Pinned};
 use super::{
-    DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree, Newest, SnapTree,
-    FTYPE_DIR, KNOWN_INODE_FLAGS, ROOT_INO,
+    window, DirKey, DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree,
+    Newest, SnapTree, FTYPE_DIR, KNOWN_INODE_FLAGS, ROOT_INO, RUN,
 };
 use crate::btree::NodeId;
+use crate::siphash::name_hash;
 use crate::superblock;
 use crate::BLOCK_SIZE;
 
@@ -90,9 +92,7 @@ impl Fs {
         for id in &eids {
             let node = ev.get_node(*id)?;
             for v in &node.vals {
-                for b in v.blk..v.blk + v.len as u64 {
-                    set.insert(b);
-                }
+                set.extend(v.blocks());
             }
         }
         let sv = SnapTree::open(self.snaps.store_handle(), roots.snap, 0);
@@ -139,9 +139,7 @@ impl Fs {
                         for id in &ids {
                             let node = v.get_node(*id)?;
                             for ex in &node.vals {
-                                for b in ex.blk..ex.blk + ex.len as u64 {
-                                    set.insert(b);
-                                }
+                                set.extend(ex.blocks());
                             }
                         }
                     }
@@ -197,18 +195,30 @@ impl Fs {
         let Some(committed) = committed.map_err(io)? else {
             return Ok(report);
         };
+        // Those of a branch are only counted: which of them its parent has is
+        // not looked at here.
+        let (own_from, mut inherited) = (committed.own_from, committed.inherited);
+        let is_inherited = |recorded: &BTreeMap<u64, [u64; 8]>, segno| {
+            segno * sb < own_from && !recorded.contains_key(&segno)
+        };
         // The changes are those of the commit in flight and of the one after
         // it. Commits may have ended since they were copied.
         let (staged, collected) = changes;
         let last = (staged.iter().map(|s| s.0)).fold(self.sb.generation, u64::max);
         let deltas = staged.into_iter().chain([(last + 1, collected)]);
-        for (_, delta) in deltas.filter(|(generation, _)| *generation > committed) {
+        for (_, delta) in deltas.filter(|(generation, _)| *generation > committed.generation) {
             for a in &delta.added {
                 for b in 0..a.held as u64 {
                     set_bit(&mut recorded, a.segno * sb + b, sb);
                 }
             }
             for b in delta.freed.iter().cloned().flatten() {
+                if is_inherited(&recorded, b / sb) {
+                    inherited = inherited.checked_sub(1).ok_or_else(|| {
+                        FsError::Invalid("more inherited blocks are freed than are in use".into())
+                    })?;
+                    continue;
+                }
                 let live = recorded.entry(b / sb).or_default();
                 let (word, bit) = ((b % sb / 64) as usize, 1 << (b % sb % 64));
                 if live[word] & bit == 0 {
@@ -217,7 +227,20 @@ impl Fs {
                 live[word] &= !bit;
             }
         }
+        let mut foreign = 0;
+        in_use.retain(|&segno, live| {
+            let inherited = is_inherited(&recorded, segno);
+            if inherited {
+                foreign += live.iter().map(|w| w.count_ones() as u64).sum::<u64>();
+            }
+            !inherited
+        });
         recorded.retain(|_, live| *live != [0; 8]);
+        if foreign != inherited {
+            return Err(FsError::Invalid(format!(
+                "{inherited} inherited blocks recorded, {foreign} in use"
+            )));
+        }
         if in_use != recorded {
             let none = [0; 8];
             let of = |m: &BTreeMap<u64, [u64; 8]>, segno| *m.get(segno).unwrap_or(&none);
@@ -243,7 +266,8 @@ impl Fs {
     /// file grows, and no change value may be one that the volume could issue
     /// again. And against the names: an inode without one can never be
     /// deleted, and a file must have as many as its `nlink` says. (That of a
-    /// directory is always 2.) Entries and extents must belong to an inode.
+    /// directory is always 2, and it has one name, in its parent.) Entries and
+    /// extents must belong to an inode.
     /// Adds inodes with unknown flags to `foreign`.
     fn check_inodes(
         &self,
@@ -258,31 +282,79 @@ impl Fs {
             Err(FsError::Invalid(format!("{place}inode {ino}: {what}")))
         };
         let next_change = self.volume_kind().then(|| self.change_counter());
+        let segment = (self.shared.lock().unwrap().space.bump()).map(|s| s.segment_blocks());
         let inodes = inodes.to_sorted_vec()?;
-        let exists = |ino| inodes.binary_search_by_key(&ino, |(i, _)| *i).is_ok();
+        let find = |ino| {
+            let at = inodes.binary_search_by_key(&ino, |(i, _)| *i);
+            at.ok().map(|i| &inodes[i].1)
+        };
+        let exists = |ino| find(ino).is_some();
         let mut names: std::collections::HashMap<u64, u32> = Default::default();
-        for id in dirs.collect_blocks(dirs.root_id())? {
-            let node = dirs.get_node(id)?;
-            for (key, ent) in node.keys.iter().zip(&node.vals) {
-                for ino in [key.parent, ent.ino] {
-                    if !exists(ino) {
-                        let name = String::from_utf8_lossy(key.name_bytes());
-                        let what = format!("missing, but entry {name:?} of {}", key.parent);
-                        return bad(ino, format!("{what} needs it"));
-                    }
-                }
-                if !matches!(key.name_bytes(), b"." | b"..") {
-                    *names.entry(ent.ino).or_default() += 1;
+        self.each_name(dirs, &mut |dir, e, before| {
+            let name = String::from_utf8_lossy(&e.name);
+            for ino in [dir, e.ino] {
+                if !exists(ino) {
+                    let what = format!("missing, but entry {name:?} of {dir} needs it");
+                    return bad(ino, what);
                 }
             }
-        }
+            let wrong = |what: String| bad(dir, format!("entry {name:?} {what}"));
+            if find(dir).is_some_and(|d| d.ftype != FTYPE_DIR) {
+                return wrong("is in something that is no directory".into());
+            }
+            if name_hash(&self.sb.name_key, dir, &e.name) != e.cookie >> 8 {
+                return wrong("is where no lookup finds it".into());
+            }
+            if e.name.contains(&b'/') || e.name.contains(&0) || matches!(&e.name[..], b"." | b"..")
+            {
+                return wrong("is no name".into());
+            }
+            if before.contains(&e.name) {
+                return wrong("is there twice".into());
+            }
+            let inode = find(e.ino).expect("checked above");
+            if e.typ != inode.ftype {
+                let (typ, ino, is) = (e.typ, e.ino, inode.ftype);
+                return wrong(format!("says type {typ}, but inode {ino} has {is}"));
+            }
+            if e.typ == FTYPE_DIR && inode.parent != dir {
+                let what = format!("has the parent {}, but is in {dir}", inode.parent);
+                return bad(e.ino, what);
+            }
+            *names.entry(e.ino).or_default() += 1;
+            Ok(())
+        })
+        .map_err(|e| match (e, snapshot) {
+            (FsError::Corrupt(what), Some(s)) => FsError::Corrupt(format!("snapshot {s}: {what}")),
+            (e, _) => e,
+        })?;
         for file in extents.chunk_by(|(a, _), (b, _)| a.ino == b.ino) {
             let ino = file[0].0.ino;
             if !exists(ino) {
-                return bad(ino, format!("missing, but has {} blocks", file.len()));
+                let blocks: u64 = file.iter().map(|(_, ext)| ext.len()).sum();
+                return bad(ino, format!("missing, but has {blocks} blocks"));
+            }
+            let mut end = 0;
+            for (ExtentKey { off, .. }, ext) in file {
+                let blocks = ext.blocks();
+                if *off < end {
+                    return bad(ino, format!("two extents have block {off}"));
+                }
+                end = off + ext.len();
+                if end > window(*off) + RUN {
+                    let what = format!("crosses a multiple of {RUN}");
+                    return bad(ino, format!("the extent at {off} {what}"));
+                }
+                if segment.is_some_and(|n| blocks.start / n != (blocks.end - 1) / n) {
+                    return bad(ino, format!("the extent at {off} is in two segments"));
+                }
+                if ext.sums[ext.sums().len()..].iter().any(|sum| *sum != 0) {
+                    let what = "has a checksum for no block";
+                    return bad(ino, format!("the extent at {off} {what}"));
+                }
             }
         }
-        for (ino, inode) in inodes {
+        for &(ino, ref inode) in &inodes {
             let named = names.get(&ino).copied().unwrap_or(0);
             if named == 0 && ino != ROOT_INO {
                 return bad(ino, "has no name".into());
@@ -290,6 +362,12 @@ impl Fs {
             if inode.ftype != FTYPE_DIR && named != inode.nlink {
                 let what = format!("has {named} names, but its link count is {}", inode.nlink);
                 return bad(ino, what);
+            }
+            if inode.ftype == FTYPE_DIR && named != u32::from(ino != ROOT_INO) {
+                return bad(ino, format!("a directory with {named} names"));
+            }
+            if ino == ROOT_INO && (inode.ftype, inode.parent) != (FTYPE_DIR, ROOT_INO) {
+                return bad(ino, "the root is no directory, or has a parent".into());
             }
             if inode.flags & !KNOWN_INODE_FLAGS != 0 {
                 foreign.insert(ino);
@@ -299,14 +377,51 @@ impl Fs {
                 return bad(ino, what);
             }
             let end = extents.partition_point(|(k, _)| k.ino <= ino);
-            if let Some((last, _)) = extents[..end].last().filter(|(k, _)| k.ino == ino) {
-                if last.off >= inode.size.div_ceil(BLOCK_SIZE as u64) {
-                    let what = format!("block at {} beyond its size {}", last.off, inode.size);
+            if let Some((at, ext)) = extents[..end].last().filter(|(k, _)| k.ino == ino) {
+                let last = at.off + ext.len() - 1;
+                if last >= inode.size.div_ceil(BLOCK_SIZE as u64) {
+                    let what = format!("block at {last} beyond its size {}", inode.size);
                     return bad(ino, what);
                 }
             }
         }
         Ok(())
+    }
+
+    /// Call `f` for every name in `dirs`, with its directory and the names
+    /// before it that have the same hash.
+    pub(super) fn each_name(
+        &self,
+        dirs: &DirTree,
+        f: &mut dyn FnMut(u64, &Listed, &[Vec<u8>]) -> Result<(), FsError>,
+    ) -> Result<(), FsError> {
+        /// Records in memory at a time; more than a name has.
+        const PAGE: usize = 1024;
+        let at = |dir, slot, part| DirKey { dir, slot, part };
+        let (mut from, end) = (at(0, 0, 0), at(u64::MAX, u64::MAX, u8::MAX));
+        let (mut group, mut before) = ((0, 0), Vec::new());
+        loop {
+            let mut records = dirs.range_limit(&from, &end, PAGE)?;
+            let more = records.len() == PAGE;
+            if more {
+                // The last name may go on behind them.
+                let DirKey { dir, slot, .. } = records[PAGE - 1].0;
+                from = at(dir, slot, 0);
+                records.truncate(records.partition_point(|(k, _)| *k < from));
+            }
+            for name in records.chunk_by(|(a, _), (b, _)| (a.dir, a.slot) == (b.dir, b.slot)) {
+                let (dir, e) = (name[0].0.dir, whole_name(name)?);
+                if group != (dir, e.cookie >> 8) {
+                    group = (dir, e.cookie >> 8);
+                    before.clear();
+                }
+                f(dir, &e, &before)?;
+                before.push(e.name);
+            }
+            if !more {
+                return Ok(());
+            }
+        }
     }
 
     /// Forcibly set a bitmap bit (P7 fault injection).
@@ -368,7 +483,7 @@ impl Fs {
             false => HashSet::new(),
         };
         let (mut has, mut boundaries) = (HashMap::new(), HashMap::new());
-        for (snap_id, _) in snap_records(&self.snaps)? {
+        for (snap_id, rec) in snap_records(&self.snaps)? {
             if volume {
                 let info = self.stored_info(snap_id)?;
                 boundaries.insert(snap_id, info.boundary);
@@ -380,6 +495,12 @@ impl Fs {
                         info.closing
                     )));
                 }
+                if closing && info.forks != 0 {
+                    return Err(FsError::Invalid(format!(
+                        "snapshot {snap_id}: it is being deleted and has {} forks",
+                        info.forks
+                    )));
+                }
                 if closing {
                     records += 2 + info.usage.len().div_ceil(10);
                     continue; // its trees are not whole any more
@@ -389,13 +510,17 @@ impl Fs {
             let nodes = [inodes.verify()?, dirs.verify()?, extents.verify()?];
             reachable.extend(nodes.iter().flatten().map(|id| id.idx));
             let extents = extents.to_sorted_vec()?;
+            let data: u64 = extents.iter().map(|(_, ext)| ext.len()).sum();
+            let bad = |what: String| Err(FsError::Invalid(format!("snapshot {snap_id}: {what}")));
+            if rec.lens[2] != data {
+                let what = format!("{data} data blocks, and its record says {}", rec.lens[2]);
+                return bad(format!("it has {what}"));
+            }
             if volume {
                 let info = self.snapshot_info(snap_id)?;
-                let bad =
-                    |what: String| Err(FsError::Invalid(format!("snapshot {snap_id}: {what}")));
                 let found = [0, 1, 2].map(|i| nodes[i].len() as u64);
-                if info.nodes != found || info.data_blocks != extents.len() as u64 {
-                    let found = format!("{found:?} nodes and {} blocks", extents.len());
+                if info.nodes != found || info.data_blocks != data {
+                    let found = format!("{found:?} nodes and {data} blocks");
                     return bad(format!("it has {found}, and its record says {info:?}"));
                 }
                 if info.boundary < last.boundary {
@@ -405,7 +530,7 @@ impl Fs {
                 let (id, boundary) = (snap_id, info.boundary);
                 last = Newest { id, boundary };
                 let used = nodes.iter().flatten().map(|id| id.idx);
-                let used = used.chain(extents.iter().map(|(_, ext)| ext.blk));
+                let used = used.chain(extents.iter().flat_map(|(_, ext)| ext.blocks()));
                 has.extend(used.clone().map(|b| (b, snap_id)));
                 if let Some(b) = used.max().filter(|b| *b >= boundary) {
                     return bad(format!("block {b} is not below its boundary {boundary}"));
@@ -416,9 +541,7 @@ impl Fs {
             self.check_inodes(&inodes, &dirs, &extents, Some(snap_id), &mut foreign_inodes)?;
             for (_, ext) in extents {
                 // Shared with the live tree or other snapshots is normal.
-                for b in ext.blk..ext.blk + ext.len as u64 {
-                    snap_data.push(b);
-                }
+                snap_data.extend(ext.blocks());
             }
         }
         if volume && self.snaps.len() != records {
@@ -445,13 +568,17 @@ impl Fs {
             &mut foreign_inodes,
         )?;
         for (_, ext) in extents {
-            for b in ext.blk..ext.blk + ext.len as u64 {
+            for b in ext.blocks() {
                 live.extend(volume.then_some(b));
                 if !reachable.insert(b) {
                     return Err(FsError::Invalid(format!("data block {b} referenced twice")));
                 }
                 data_blocks += 1;
             }
+        }
+        if data_blocks != self.file_blocks {
+            let what = format!("{data_blocks} data blocks, not {}", self.file_blocks);
+            return Err(FsError::Invalid(format!("the files have {what}")));
         }
         // The rule that decides what is pinned (see `Pinned::Below`).
         if volume {
@@ -460,7 +587,7 @@ impl Fs {
                 .extents
                 .to_sorted_vec()?
                 .into_iter()
-                .map(|(_, ext)| ext.blk);
+                .flat_map(|(_, ext)| ext.blocks());
             let boundary = last.boundary;
             let wrong = |b: &u64| *b < boundary && !held.contains(b);
             if let Some(b) = live.into_iter().find(wrong) {
@@ -562,15 +689,11 @@ impl Fs {
                 reachable.extend(ids.iter().map(|id| id.idx));
             }
             for (_, ext) in extents.to_sorted_vec()? {
-                for b in ext.blk..ext.blk + ext.len as u64 {
-                    reachable.insert(b);
-                }
+                reachable.extend(ext.blocks());
             }
         }
         for (_, ext) in self.extents.to_sorted_vec()? {
-            for b in ext.blk..ext.blk + ext.len as u64 {
-                reachable.insert(b);
-            }
+            reachable.extend(ext.blocks());
         }
 
         let cb = superblock::bitmap_crc_blocks(self.sb.bitmap_blocks);
@@ -614,7 +737,7 @@ impl Fs {
 mod tests {
     use super::*;
     use crate::engine::tests::{test_fs, test_volume};
-    use crate::engine::{DirEnt, DirKey, FTYPE_FILE};
+    use crate::engine::{DirEnt, Inode, FTYPE_FILE};
     use crate::BLOCK_SIZE;
 
     /// The extent tree is a B-tree: internal nodes hold extents too, and
@@ -666,16 +789,75 @@ mod tests {
     #[test]
     fn check_finds_what_has_no_inode_and_inodes_without_a_name() {
         type Damage = fn(&mut Fs, u64);
-        let cases: [(&str, Damage); 6] = [
-            ("has no name", |fs, _| {
-                fs.dirs
-                    .remove(&DirKey::new(ROOT_INO, b"f").unwrap())
-                    .unwrap();
+        fn dir(fs: &Fs) -> u64 {
+            fs.lookup(ROOT_INO, b"d").unwrap().unwrap().0
+        }
+        fn add(fs: &mut Fs, dir: u64, name: &[u8], ino: u64, typ: u8) {
+            let place = fs.place(dir, name).unwrap();
+            fs.put_name(&place, name, DirEnt { ino, typ }).unwrap();
+        }
+        /// Change the record of "f", and where it is.
+        fn edit(fs: &mut Fs, change: fn(&[u8; 16], &mut DirKey, &mut [u8; 55])) {
+            let mut key = fs.place(ROOT_INO, b"f").unwrap().key(0);
+            let mut record = fs.dirs.remove(&key).unwrap().unwrap();
+            change(&fs.sb.name_key, &mut key, &mut record.0);
+            fs.dirs.insert(key, record).unwrap();
+        }
+        let cases: [(&str, Damage); 16] = [
+            ("the name at ", |fs, _| {
+                let name = [b'n'; 200];
+                fs.create(ROOT_INO, &name, 0o644, 0, 0).unwrap();
+                let key = fs.place(ROOT_INO, &name).unwrap().key(2);
+                fs.dirs.remove(&key).unwrap().unwrap();
+            }),
+            (" is not whole", |fs, _| {
+                edit(fs, |_, _, record| record[9] = 46)
+            }),
+            ("entry \"f\" is where no lookup finds it", |fs, _| {
+                edit(fs, |_, key, _| key.slot ^= 1 << 20)
+            }),
+            ("entry \"f\" is there twice", |fs, _| {
+                let key = fs.place(ROOT_INO, b"f").unwrap().key(0);
+                let record = fs.dirs.get(&key).unwrap().unwrap();
+                let slot = key.slot + 5;
+                fs.dirs.insert(DirKey { slot, ..key }, record).unwrap();
+            }),
+            ("entry \".\" is no name", |fs, _| {
+                edit(fs, |name_key, key, record| {
+                    record[10] = b'.';
+                    key.slot = name_hash(name_key, ROOT_INO, b".") << 8;
+                })
+            }),
+            ("entry \"/\" is no name", |fs, _| {
+                edit(fs, |name_key, key, record| {
+                    record[10] = b'/';
+                    key.slot = name_hash(name_key, ROOT_INO, b"/") << 8;
+                })
+            }),
+            ("says type 2, but inode 2 has 1", |fs, _| {
+                edit(fs, |_, _, record| record[8] = FTYPE_DIR)
+            }),
+            ("is in something that is no directory", |fs, f| {
+                add(fs, f, b"x", f, FTYPE_FILE)
+            }),
+            ("has the parent 7, but is in 1", |fs, _| {
+                let d = dir(fs);
+                let parent = 7;
+                let inode = Inode {
+                    parent,
+                    ..fs.getattr(d).unwrap()
+                };
+                fs.inodes.replace(&d, inode).unwrap();
+            }),
+            ("a directory with 2 names", |fs, _| {
+                let d = dir(fs);
+                add(fs, ROOT_INO, b"d2", d, FTYPE_DIR)
             }),
             ("has no name", |fs, _| {
-                fs.dirs
-                    .remove(&DirKey::new(ROOT_INO, b"d").unwrap())
-                    .unwrap();
+                fs.drop_name(&fs.place(ROOT_INO, b"f").unwrap()).unwrap();
+            }),
+            ("has no name", |fs, _| {
+                fs.drop_name(&fs.place(ROOT_INO, b"d").unwrap()).unwrap();
             }),
             ("has 1 names, but its link count is 2", |fs, f| {
                 let mut inode = fs.getattr(f).unwrap();
@@ -687,13 +869,11 @@ mod tests {
             }),
             ("missing, but entry \"x\" of 99 needs it", |fs, f| {
                 let (ino, typ) = (f, FTYPE_FILE);
-                let key = DirKey::new(99, b"x").unwrap();
-                fs.dirs.insert(key, DirEnt { ino, typ }).unwrap();
+                let place = fs.place(99, b"x").unwrap();
+                fs.put_name(&place, b"x", DirEnt { ino, typ }).unwrap();
             }),
             ("missing, but has 3 blocks", |fs, f| {
-                fs.dirs
-                    .remove(&DirKey::new(ROOT_INO, b"f").unwrap())
-                    .unwrap();
+                fs.drop_name(&fs.place(ROOT_INO, b"f").unwrap()).unwrap();
                 fs.inodes.remove(&f).unwrap();
             }),
         ];

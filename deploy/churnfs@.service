@@ -21,14 +21,16 @@ ExecStart=/usr/local/bin/churnfs-server --node-id %i $CHURNFS_ARGS
 Restart=always
 RestartPreventExitStatus=2 4
 RestartSec=2
-# 30 s for running requests, 30 s for the last commit, and a few requests more.
+# 30 s for running requests, 30 s for the last commit, 5 s for the log, and a few
+# requests more.
 TimeoutStopSec=90
 
 LimitNOFILE=524288
 # Each connection has a thread; --max-connections limits them.
 TasksMax=infinity
 
-# /var/lib/churnfs/<node ID>, the only place the server may write. Empty today.
+# /var/lib/churnfs/<node ID>, the only place the server may write. Its log is here:
+# this is the default of --log-dir.
 StateDirectory=churnfs/%i
 StateDirectoryMode=0700
 UMask=0077

@@ -145,10 +145,9 @@ fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
     let n = IMG_COUNTER.fetch_add(1, Ordering::SeqCst);
     let img = std::env::temp_dir().join(format!("churnfs-it-{}-{n}.img", std::process::id()));
     let _ = std::fs::remove_file(&img);
-    let mut fs = Fs::format(&img, blocks).expect("format test image");
+    let mut fs = format_image(&img, blocks);
     fs.commit().expect("commit fresh image");
-    let uuid = fs.uuid();
-    drop(fs);
+    let uuid = close_image(fs, &img);
     (img, uuid)
 }
 
@@ -156,15 +155,27 @@ fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
 /// closes its image can keep that image locked for a moment: the new process
 /// holds a copy of the open file until it runs the program. So wait a little.
 pub fn open_image(img: &std::path::Path) -> Fs {
+    when_unlocked(|| Fs::open(img)).expect("open test image")
+}
+
+/// Format an image, with the same patience: an image before it at the same path
+/// can have left its lock for a moment.
+pub fn format_image(img: &std::path::Path, blocks: u64) -> Fs {
+    when_unlocked(|| Fs::format(img, blocks)).expect("format test image")
+}
+
+fn when_unlocked(
+    mut open: impl FnMut() -> Result<Fs, churnfs_core::engine::FsError>,
+) -> Result<Fs, churnfs_core::engine::FsError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        match Fs::open(img) {
+        match open() {
             Err(churnfs_core::engine::FsError::Locked(_))
                 if std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            fs => return fs.expect("open test image"),
+            fs => return fs,
         }
     }
 }
@@ -342,7 +353,7 @@ pub enum Reply {
     Lock {
         stateid: [u8; 16],
     },
-    /// LOCK4denied: the conflicting lock (status NFS4ERR_DENIED).
+    /// LOCK4denied of LOCK or LOCKT: the conflicting lock (status NFS4ERR_DENIED).
     LockDenied {
         offset: u64,
         length: u64,
@@ -564,9 +575,13 @@ impl Ops {
     }
 
     pub fn read(&mut self, offset: u64, count: u32) {
+        self.read_as(&[0; 16], offset, count);
+    }
+
+    /// READ with this state ID.
+    pub fn read_as(&mut self, stateid: &[u8; 16], offset: u64, count: u32) {
         self.w.u32(nfs4::OP_READ);
-        self.w.u32(0); // stateid seqid
-        self.w.raw(&[0u8; 12]); // stateid other
+        self.w.raw(stateid);
         self.w.u64(offset);
         self.w.u32(count);
         self.op();
@@ -914,17 +929,25 @@ impl Ops {
     }
 
     pub fn setattr(&mut self, attrs: &[(u32, Vec<u8>)]) {
+        self.setattr_as(&[0; 16], attrs);
+    }
+
+    /// SETATTR with this state ID.
+    pub fn setattr_as(&mut self, stateid: &[u8; 16], attrs: &[(u32, Vec<u8>)]) {
         self.w.u32(nfs4::OP_SETATTR);
-        self.w.u32(0);
-        self.w.raw(&[0u8; 12]); // stateid
+        self.w.raw(stateid);
         self.fattr(attrs);
         self.op();
     }
 
     pub fn write(&mut self, offset: u64, stable: u32, data: &[u8]) {
+        self.write_as(&[0; 16], offset, stable, data);
+    }
+
+    /// WRITE with this state ID.
+    pub fn write_as(&mut self, stateid: &[u8; 16], offset: u64, stable: u32, data: &[u8]) {
         self.w.u32(nfs4::OP_WRITE);
-        self.w.u32(0);
-        self.w.raw(&[0u8; 12]); // stateid
+        self.w.raw(stateid);
         self.w.u64(offset);
         self.w.u32(stable);
         self.w.opaque(data);
@@ -1003,16 +1026,31 @@ impl Ops {
         );
     }
 
-    /// LOCK of an owner that holds the lock `stateid` already.
+    /// The first LOCK or LOCKU with the lock `stateid` of an owner that began with
+    /// [`Self::lock_new`].
     pub fn lock_more(&mut self, locktype: u32, offset: u64, length: u64, stateid: &[u8; 16]) {
+        self.lock_owned(1, locktype, offset, length, stateid, false);
+    }
+
+    /// LOCK of an owner that holds the lock `stateid` already: a step of this
+    /// owner with the number `seqid`.
+    pub fn lock_owned(
+        &mut self,
+        seqid: u32,
+        locktype: u32,
+        offset: u64,
+        length: u64,
+        stateid: &[u8; 16],
+        reclaim: bool,
+    ) {
         self.w.u32(nfs4::OP_LOCK);
         self.w.u32(locktype);
-        self.w.bool(false); // reclaim
+        self.w.bool(reclaim);
         self.w.u64(offset);
         self.w.u64(length);
         self.w.bool(false); // new lock owner
         self.w.raw(stateid);
-        self.w.u32(1); // lock seqid
+        self.w.u32(seqid);
         self.op();
     }
 
@@ -1057,6 +1095,23 @@ impl Ops {
         self.w.raw(stateid);
         self.w.u64(offset);
         self.w.u64(length);
+        self.op();
+    }
+
+    pub fn lockt(&mut self, locktype: u32, offset: u64, length: u64, clientid: u64, owner: &[u8]) {
+        self.w.u32(nfs4::OP_LOCKT);
+        self.w.u32(locktype);
+        self.w.u64(offset);
+        self.w.u64(length);
+        self.w.u64(clientid);
+        self.w.opaque(owner);
+        self.op();
+    }
+
+    pub fn release_lockowner(&mut self, clientid: u64, owner: &[u8]) {
+        self.w.u32(nfs4::OP_RELEASE_LOCKOWNER);
+        self.w.u64(clientid);
+        self.w.opaque(owner);
         self.op();
     }
 
@@ -1367,7 +1422,8 @@ impl NfsClient {
         for _ in 0..n {
             let opnum = r.u32().expect("opnum");
             let status = r.u32().expect("status");
-            if opnum == nfs4::OP_LOCK && status == nfs4::NFS4ERR_DENIED {
+            let locks = [nfs4::OP_LOCK, nfs4::OP_LOCKT].contains(&opnum);
+            if locks && status == nfs4::NFS4ERR_DENIED {
                 out.push(Reply::LockDenied {
                     offset: r.u64().expect("denied offset"),
                     length: r.u64().expect("denied length"),
@@ -1442,7 +1498,7 @@ impl NfsClient {
                     let _ = r.u32().expect("delegation");
                     Reply::Open { stateid }
                 }
-                nfs4::OP_LOCK => {
+                nfs4::OP_LOCK | nfs4::OP_LOCKU => {
                     let sid = r.opaque_fixed(16).expect("stateid");
                     let mut stateid = [0u8; 16];
                     stateid.copy_from_slice(sid);
@@ -1734,5 +1790,8 @@ pub fn make_file(c: &mut NfsClient, uuid: &[u8; 16], clientid: u64, name: &[u8],
 }
 
 pub mod cluster;
+#[path = "../../../churnfs-core/tests/common/image.rs"]
+mod image;
 mod port;
+pub use image::{close_image, forget_lock};
 pub use port::free_port;

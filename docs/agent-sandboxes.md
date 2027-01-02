@@ -5,7 +5,7 @@ idle, each saved and forked in under a second. This page says how ChurnFS is mea
 serve them.
 
 **Status: planned.** Today a node serves one volume, there are no branches, and a
-snapshot in a cluster cannot be made. The items are in the
+snapshot in a cluster needs [a call](architecture.md#snapshots-by-a-call) on the admin port. The items are in the
 [plan](plan.md#agent-sandboxes); checkpoints and forks with `mkdir` are V3.7 and V4.13. No
 time on this page has been measured for this use.
 
@@ -109,7 +109,18 @@ mkdir .branches/before-test/agent-1 .branches/before-test/agent-2
 Each name is a writable volume that starts with the files of the checkpoint. More names can
 follow at any time. `.branches/<checkpoint>` is there for every checkpoint. `mkdir` only
 records the name; the volume is made when a program first opens the directory, on one of the
-home nodes of the host that does. Listing the names makes nothing.
+home nodes of the host that does. Listing the names with `ls` or `ls -l` makes nothing.
+
+What the Linux client does here was tried with version 6.8
+([F3 to F7](plan-items.md#answers-of-411a)):
+
+- **`find`, `du`, `cp -a`, `rsync` or `ls -R` on `.branches` opens every fork**, also with `-xdev`.
+  `mkdir -m` and `install -d` open the one they make.
+- **Names that another host adds can unmount a fork once**, at its next use by path. Open files and
+  relative paths go on, and the next access by path mounts it again. A program that stays in the
+  fork needs a `cd` to the path before `pwd` works. Give a sandbox a bind mount of the fork; that
+  stays.
+- `rsync` from a fork that was never opened fails once. Open it first with `ls`.
 
 - **A name that was never used can be lost** if its server fails in the first seconds, at the
   level `local`. Make it again; there was nothing in it. A fork that was used keeps its name.
@@ -127,7 +138,8 @@ home nodes of the host that does. Listing the names makes nothing.
   own forks, not to the workspace that it was made from.
 - Names have at most 64 bytes, files up to 255.
 - `rmdir` removes a fork that was never used. For one that was used the workspace must allow it,
-  since that deletes a volume, and it must not be mounted. Otherwise let it expire (V4.12).
+  since that deletes a volume. On a host that has it mounted `rmdir` says "Device or resource busy".
+  Otherwise let it expire (V4.12).
 - Files that a process has open still lead to the old volume. Give a forked process the new path
   as its workspace before it runs on.
 

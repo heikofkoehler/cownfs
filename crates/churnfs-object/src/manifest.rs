@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
+use churnfs_core::engine::{SnapStart, SHORT};
 use churnfs_core::space::in_both;
 use churnfs_core::volume::{
     now_nanos, tree, SnapHead, TreeId, CHANGE_STEP, INODE_STEP, SNAP_STEP, TREES,
@@ -39,12 +40,19 @@ use churnfs_core::volume::{
 
 use crate::bucket::ETag;
 use crate::caslog::{CasError, CasLog};
-use crate::keys::{validate_id, VolumeKeys};
+use crate::keys::{validate_id, VolumeId, VolumeKeys};
+use crate::lab::{off, Rule};
+use crate::liveness::Free;
+use crate::local_log::LogId;
+use crate::node_log::{wrong, Holds, Wrong};
 use crate::segtable::{TableRoot, MAX_SEG_BLOCKS};
+use crate::volume::{from_root, NS_PER_SEC};
 use crate::Bucket;
 
 pub const MANIFEST_MAGIC: u64 = u64::from_le_bytes(*b"cowmfst1");
-pub const MANIFEST_VERSION: u32 = 2;
+/// 1 had no segment table, 2 had the name of the volume, 3 packs without an
+/// index, 4 one block in each extent.
+pub const MANIFEST_VERSION: u32 = 5;
 const HEADER_LEN: usize = 32;
 
 /// Unknown section with this bit: the manifest cannot be read.
@@ -62,6 +70,10 @@ const TAG_MORE_ROOTS: u16 = 15 | TAG_WRITE_CRITICAL;
 const TAG_TABLE: u16 = 16 | TAG_READ_CRITICAL;
 const TAG_DEFERRED_FREE: u16 = 17 | TAG_WRITE_CRITICAL;
 const TAG_SNAPSHOTS: u16 = 18 | TAG_WRITE_CRITICAL;
+const TAG_LOG: u16 = 19 | TAG_WRITE_CRITICAL;
+const TAG_LOSS: u16 = 20 | TAG_WRITE_CRITICAL;
+const TAG_NAMES: u16 = 21 | TAG_READ_CRITICAL;
+const TAG_LINEAGE: u16 = 22 | TAG_READ_CRITICAL;
 
 /// Sections of older builds. Never use their numbers again: 4 epoch ranges, 5
 /// overrides, 6 live blocks per segment, 7 deferred frees block by block, 8
@@ -80,12 +92,16 @@ const DROPPED_TAGS: [u16; 8] = [
 const MORE_ROOTS_VERSION: u16 = 1;
 const DEFERRED_FREE_VERSION: u16 = 1;
 const SNAPSHOTS_VERSION: u16 = 1;
+const LOG_VERSION: u16 = 1;
+const LOSS_VERSION: u16 = 1;
+const LINEAGE_VERSION: u16 = 1;
 
 /// Blocks per segment unless a volume is formatted otherwise (2 MiB).
 pub const DEFAULT_SEGMENT_BLOCKS: u32 = 512;
 
 /// A B-tree root as the superblock records it: root block, its
-/// generation, the tree's entry count, and its live node count.
+/// generation, the tree's entry count (of the extent tree: its data blocks),
+/// and its live node count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TreeRoot {
     pub block: u64,
@@ -128,6 +144,201 @@ pub struct OldEpoch {
 /// change all the time does not carry an ever longer list.
 pub const MAX_OLD_EPOCHS: usize = 64;
 
+/// The mark: this log may hold newer changes of the volume than the manifest.
+/// Without one the manifest is the whole truth. Who may replay it is in
+/// `docs/local-log-design.md`, section 4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LogMark {
+    /// Never 0.
+    pub log: LogId,
+    /// Whose records count.
+    pub epoch: u64,
+    /// The last change of that epoch which the manifest has.
+    pub seq: u64,
+    /// The change counter of that commit.
+    pub change: u64,
+    /// When that commit was staged, in seconds by the clock of its node. Only
+    /// for people: the clock may be set back.
+    pub time: u64,
+}
+
+/// A takeover may have lost changes that were confirmed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Loss {
+    /// No grace period has ended since: locks are not given back.
+    pub open: bool,
+    /// When the takeover was.
+    pub at: u64,
+    /// Everything that `node` confirmed before this is there, by its clock.
+    pub kept: u64,
+    /// The log that may hold more, and what the manifest had of it. 0: not
+    /// known.
+    pub log: LogId,
+    pub epoch: u64,
+    pub seq: u64,
+    /// The owner that had confirmed it.
+    pub node: String,
+}
+
+/// How a process takes a volume over. See [`Manifest::take`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TakeOver<'a> {
+    pub owner: &'a str,
+    /// 0 for tools.
+    pub session: u64,
+    pub numbers: Numbers,
+    pub mark: MarkFate,
+}
+
+/// Which numbers of files and snapshots the new owner may give out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Numbers {
+    /// None that the owners before may have given out. Nothing is skipped after
+    /// a manifest with a successor.
+    Skip,
+    /// The newest manifest has every number that was given out. Nobody can know
+    /// that before V2.1.
+    Known,
+}
+
+/// What becomes of the mark of the manifest that is followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MarkFate {
+    /// There is none.
+    NoMark,
+    /// Everything that the log has is in the bucket: the owner that set the mark
+    /// said so at its end.
+    Spent,
+    /// This node has the log and will replay it.
+    Keep,
+    /// Nobody will replay the log: confirmed changes may be lost.
+    Lost,
+    /// This node has the log, but it was damaged or is old: what it has will be
+    /// replayed, and the rest is lost.
+    KeepAndLost,
+}
+
+impl MarkFate {
+    /// What node `me` has to do with the mark of `head`, which it may take over
+    /// because of `why`. `holds` says what its log has, and may wait for that. No
+    /// requests, so that the model test can drive it.
+    ///
+    /// None if a person has to decide: this node has confirmed changes that only
+    /// its log has, and that log cannot be used here. It may be on a disk that is
+    /// not mounted, and a takeover would be the end of it.
+    pub(crate) fn of(
+        head: &Manifest,
+        why: Free,
+        me: &str,
+        holds: impl FnOnce(&LogId) -> Holds,
+    ) -> Option<MarkFate> {
+        let Some(mark) = &head.log else {
+            return Some(MarkFate::NoMark);
+        };
+        // `why` is about the session in `head`: with a mark no tool was there. It
+        // speaks only for what it has confirmed itself. A takeover keeps the mark of
+        // the owner before, and its manifest can arrive after the session has
+        // stopped.
+        let its_own = mark.epoch == head.epoch || wrong(Wrong::SpendKept);
+        if why == Free::Stopped && head.session != 0 && its_own {
+            return Some(MarkFate::Spent);
+        }
+        match holds(&mark.log) {
+            Holds::Sound => Some(MarkFate::Keep),
+            Holds::Damaged if wrong(Wrong::DamagedIsSound) => Some(MarkFate::Keep),
+            Holds::Damaged => Some(MarkFate::KeepAndLost),
+            Holds::No if head.owner != me || wrong(Wrong::LoseOwn) => Some(MarkFate::Lost),
+            Holds::No => None,
+        }
+    }
+
+    /// For a takeover without a session: nobody knows whether its log is here.
+    pub(crate) fn without_log(head: &Manifest, me: &str) -> io::Result<MarkFate> {
+        match MarkFate::of(head, Free::NoSession, me, |_| Holds::No) {
+            Some(fate) => Ok(fate),
+            None => MarkFate::none_of(head),
+        }
+    }
+
+    /// For those who must not lose anything by themselves: an error for any
+    /// mark.
+    pub(crate) fn none_of(head: &Manifest) -> io::Result<MarkFate> {
+        let way = "let the server of another node take the volume and lose them";
+        MarkFate::refuse(head, way)
+    }
+
+    /// The same. `way` is what else an operator can do.
+    pub(crate) fn refuse(head: &Manifest, way: &str) -> io::Result<MarkFate> {
+        let Some(mark) = &head.log else {
+            return Ok(MarkFate::NoMark);
+        };
+        Err(invalid(format!(
+            "volume {}: the log of node {} may hold changes up to now that are not in the bucket \
+             (kept in the bucket: up to {}). Start the server on {1}, or {way}",
+            head.volume(),
+            head.owner,
+            utc(mark.time)
+        )))
+    }
+}
+
+/// An error that no later try makes better.
+pub(crate) fn invalid(what: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what)
+}
+
+/// `secs` since 1970, for people.
+pub fn utc(secs: u64) -> String {
+    let (days, secs) = (secs / 86_400, secs % 86_400);
+    // Days in years that begin in March, so that the leap day is the last one
+    // (Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms").
+    let z = days + 719_468;
+    let (era, day) = (z / 146_097, z % 146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let m = (5 * day + 2) / 153;
+    let day = day - (153 * m + 2) / 5 + 1;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    let year = year + era * 400 + u64::from(month <= 2);
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02} UTC")
+}
+
+/// What a branch reads from other volumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lineage {
+    /// Blocks in use that are in no segment of the own table.
+    pub inherited: u64,
+    /// Oldest first, the last one is the parent. A segment from the `end`
+    /// before up to `end` is in `volume`. Empty once the branch has a copy of
+    /// all that it uses.
+    pub ancestors: Vec<Ancestor>,
+    /// Key of the fork entry in the parent's tree of snapshots:
+    /// `1 << 62 | snapshot << 23 | slot`. 0 without ancestors.
+    pub entry: u64,
+}
+
+/// A volume that a branch reads from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ancestor {
+    pub volume: [u8; 16],
+    /// A segment number.
+    pub end: u64,
+}
+
+/// A branch of a branch of a branch, and so on, at most so often.
+pub const MAX_ANCESTORS: usize = 16;
+
+/// In the key of every fork entry.
+const ENTRY_BIT: u64 = 1 << 62;
+/// Bits of the slot in that key, below the number of the snapshot.
+const SLOT_BITS: u32 = 23;
+
+/// The key of the entry of a fork of snapshot `snap` in `slot`.
+pub(crate) fn entry_key(snap: u64, slot: u64) -> u64 {
+    ENTRY_BIT | snap << SLOT_BITS | slot
+}
+
 /// One volume manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -140,8 +351,13 @@ pub struct Manifest {
     /// The process of `owner` that took the volume over (see
     /// [`crate::liveness`]). 0: written by a tool, which never serves.
     pub session: u64,
-    pub volume_id: String,
+    /// Of the volume. Its keys have it too: see [`ManifestLog`].
     pub uuid: [u8; 16],
+    /// The secret key for the hash of names, by which the directories are
+    /// sorted ([`churnfs_core::siphash`]). The engine makes it, and it never
+    /// changes. All zeros only in the template of a new volume. Not for logs
+    /// or messages.
+    pub name_key: [u8; 16],
     // --- trees and allocators
     pub roots: Roots,
     pub next_inode: u64,
@@ -172,6 +388,11 @@ pub struct Manifest {
     /// The next NFS change value; all that were issued before this manifest
     /// was made are below. Never decreases.
     pub change_counter: u64,
+    // --- of a branch
+    /// There from manifest 1 on, or never. Blocks below
+    /// `table.first_own() * segment_blocks` are of the other volumes, but for
+    /// segments that were copied.
+    pub lineage: Option<Lineage>,
     // --- space
     pub logical_size_blocks: u64,
     pub blocks_in_use: u64,
@@ -179,6 +400,9 @@ pub struct Manifest {
     pub quota_usage: Vec<(u32, u64)>,
     /// Planned move: the node that may take over without waiting.
     pub successor: Option<String>,
+    // --- the local log
+    pub log: Option<LogMark>,
+    pub loss: Option<Loss>,
     /// Decoded from a manifest with unknown write-critical sections.
     /// Never encoded.
     pub writable: bool,
@@ -199,15 +423,15 @@ thread_local! {
 }
 
 impl Manifest {
-    /// Generation 1 of a fresh volume, owned by `owner` with epoch 1.
-    pub fn genesis(volume_id: &str, owner: &str, uuid: [u8; 16], logical_size_blocks: u64) -> Self {
+    /// Generation 1 of the fresh volume `id`, owned by `owner` with epoch 1.
+    pub fn genesis(id: VolumeId, owner: &str, logical_size_blocks: u64) -> Self {
         Self {
             generation: 1,
             epoch: 1,
             owner: owner.to_string(),
             session: 0,
-            volume_id: volume_id.to_string(),
-            uuid,
+            uuid: id.0,
+            name_key: [0; 16],
             roots: Roots::default(),
             next_inode: 0,
             next_snap: 0,
@@ -220,12 +444,99 @@ impl Manifest {
             old_epochs: Vec::new(),
             ts_high_water_ns: 0,
             change_counter: 0,
+            lineage: None,
             logical_size_blocks,
             blocks_in_use: 0,
             quota_usage: Vec::new(),
             successor: None,
+            log: None,
+            loss: None,
             writable: true,
         }
+    }
+
+    /// Manifest 1 of the branch `id`, which starts from snapshot `at` of
+    /// `parent` and belongs to the process `session` of `owner`. `entry` is the
+    /// key of its fork entry. It has the size of `parent` unless `blocks` says
+    /// another, which must leave room to delete something. It names no tree of
+    /// snapshots: the first commit stores one.
+    pub fn branch_of(
+        parent: &Manifest,
+        entry: u64,
+        at: &SnapStart,
+        id: VolumeId,
+        owner: &str,
+        session: u64,
+        blocks: Option<u64>,
+    ) -> Result<Manifest, String> {
+        if !parent.writable {
+            return Err("the parent has sections that this build does not know".into());
+        }
+        let info = &at.info;
+        let sb = parent.segment_blocks as u64;
+        if info.boundary % sb != 0 {
+            return Err(format!("{} is not the start of a segment", info.boundary));
+        }
+        let first_own = info.boundary / sb;
+        let mut ancestors = match &parent.lineage {
+            Some(l) => l.ancestors.clone(),
+            None => Vec::new(),
+        };
+        if ancestors.len() >= MAX_ANCESTORS {
+            return Err(format!(
+                "the parent is a branch of {MAX_ANCESTORS} others already"
+            ));
+        }
+        ancestors.push(Ancestor {
+            volume: parent.uuid,
+            end: first_own,
+        });
+        let inherited = info.nodes.iter().sum::<u64>() + info.data_blocks;
+        // With the size of the parent there is the room that it keeps itself.
+        let size = blocks.unwrap_or(parent.logical_size_blocks);
+        let least = (inherited + SHORT).min(parent.logical_size_blocks);
+        if size < least {
+            return Err(format!(
+                "a branch with {inherited} blocks of its parent needs a size of at least \
+                 {least}, not {size}"
+            ));
+        }
+        let mut m = Self::genesis(id, owner, size);
+        m.session = session;
+        m.name_key = parent.name_key;
+        let [inodes, dirs, extents] = at.roots.each_ref().map(from_root);
+        (m.roots.inodes, m.roots.dirs, m.roots.extents) = (inodes, dirs, extents);
+        m.next_inode = info.next_inode;
+        m.next_snap = 1;
+        m.next_block = info.boundary;
+        m.segment_blocks = parent.segment_blocks;
+        m.table = Arc::new(TableRoot::new(parent.segment_blocks as u16, first_own));
+        m.ts_high_water_ns = info.time_high_water.saturating_mul(NS_PER_SEC);
+        m.change_counter = info.change_counter;
+        m.lineage = Some(Lineage {
+            inherited,
+            ancestors,
+            entry,
+        });
+        m.blocks_in_use = inherited;
+        m.quota_usage = info.usage.clone();
+        m.validate()?;
+        Ok(m)
+    }
+
+    /// Blocks in use that other volumes have.
+    pub fn inherited(&self) -> u64 {
+        self.lineage.as_ref().map_or(0, |l| l.inherited)
+    }
+
+    /// The volumes that this one reads from, oldest first.
+    pub fn ancestors(&self) -> &[Ancestor] {
+        self.lineage.as_ref().map_or(&[], |l| &l.ancestors)
+    }
+
+    /// Which volume it is of.
+    pub fn volume(&self) -> VolumeId {
+        VolumeId(self.uuid)
     }
 
     /// The next manifest of the same owner: generation + 1, same epoch,
@@ -245,18 +556,52 @@ impl Manifest {
         self.takeover_by(owner, 0)
     }
 
-    /// [`Manifest::takeover`] by the process `session` of node `owner`.
+    /// [`Manifest::takeover`] by the process `session` of node `owner`. Panics
+    /// if there is the mark of a log: [`Manifest::take`] is for that.
     pub fn takeover_by(&self, owner: &str, session: u64) -> Self {
+        self.take(&TakeOver {
+            owner,
+            session,
+            numbers: Numbers::Skip,
+            mark: MarkFate::NoMark,
+        })
+        .expect("a manifest without the mark of a log")
+    }
+
+    /// The manifest of a takeover as `t` says. An error if `t` does not fit the
+    /// mark of this manifest: then nobody has thought about it, and the changes
+    /// in the log would be lost without a word.
+    pub fn take(&self, t: &TakeOver) -> io::Result<Self> {
+        let fits = match (&self.log, t.mark) {
+            (None, fate) => fate == MarkFate::NoMark,
+            (Some(_), MarkFate::NoMark) => false,
+            // Kept by a takeover whose replay was not stored. No session can
+            // say that it is in the bucket.
+            (Some(mark), MarkFate::Spent) => mark.epoch == self.epoch,
+            (Some(_), MarkFate::Keep | MarkFate::Lost | MarkFate::KeepAndLost) => true,
+        };
+        if !fits {
+            return Err(invalid(format!(
+                "volume {}: a takeover with {:?} of a manifest with {:?}",
+                self.volume(),
+                t.mark,
+                self.log
+            )));
+        }
         let mut m = self.next();
+        let (owner, session) = (t.owner, t.session);
         m.owner = owner.to_string();
         m.session = session;
         m.epoch = self.epoch + 1;
         // Above every value the owners before may have issued, committed or
         // not. The clock counts for a log cut back to an older generation.
-        m.change_counter = self
-            .change_counter
-            .saturating_add(CHANGE_STEP)
-            .max(now_nanos());
+        let steps = !off(Rule::Numbers);
+        if steps {
+            m.change_counter = self
+                .change_counter
+                .saturating_add(CHANGE_STEP)
+                .max(now_nanos());
+        }
         // The same for the numbers of files and snapshots, which are in file
         // handles. Not after a planned move: a manifest with a successor is
         // the last thing its owner did, so it has them all, whoever comes next.
@@ -268,7 +613,7 @@ impl Manifest {
             WrongSkip::Nothing => (0, true),
             WrongSkip::NotForTheSameNode => (INODE_STEP, self.owner != owner),
         };
-        if skip {
+        if steps && skip && t.numbers == Numbers::Skip {
             m.next_inode = m.next_inode.saturating_add(inodes);
             m.next_snap = m.next_snap.saturating_add(SNAP_STEP);
         }
@@ -288,13 +633,79 @@ impl Manifest {
             m.old_epochs.remove(i.unwrap_or(0));
         }
         m.copy_from = m.generation;
-        m
+        if !matches!(t.mark, MarkFate::Keep | MarkFate::KeepAndLost) {
+            m.log = None;
+        }
+        let lost = matches!(t.mark, MarkFate::Lost | MarkFate::KeepAndLost);
+        if let Some(mark) = self.log.filter(|_| lost && !wrong(Wrong::NoLoss)) {
+            let at = crate::gc::now_secs();
+            let open = self.loss.as_ref().filter(|l| l.open);
+            let kept = open.map_or(mark.time, |l| l.kept.min(mark.time));
+            m.loss = Some(Loss {
+                open: true,
+                at,
+                // The clock of the other node may be ahead.
+                kept: kept.min(at),
+                log: mark.log,
+                epoch: mark.epoch,
+                seq: mark.seq,
+                // Only a node with the log keeps a mark, so this is the one that
+                // has it, also if the mark has an older epoch.
+                node: self.owner.clone(),
+            });
+        }
+        Ok(m)
+    }
+
+    /// What to say about a loss after a takeover from `self` gave `next`.
+    fn lost_by(&self, next: &Manifest) -> Option<String> {
+        // If this is a takeover manifest of the same node, nobody may have heard
+        // of it: its answer was lost, or the process died.
+        let taken_by = |m: &Manifest| m.old_epochs.last().map(|o| o.last_gen + 1);
+        let unsaid = self.owner == next.owner && taken_by(self) == Some(self.generation);
+        let loss = next.loss.as_ref().filter(|l| l.open)?;
+        (self.loss != next.loss || unsaid).then(|| {
+            format!(
+                "volume {}: taken over from {}, which may have confirmed changes after {} that \
+                 are lost",
+                self.volume(),
+                loss.node,
+                utc(loss.kept)
+            )
+        })
+    }
+
+    /// For an operator: what a log may still have of this volume, and what was lost.
+    pub fn about_the_log(&self) -> Vec<String> {
+        let log = self.log.as_ref().map(|mark| {
+            format!(
+                "log: the log {} of node {} may hold changes after seq {} of epoch {} (commit of \
+                 {})",
+                crate::liveness::hex_id(&mark.log),
+                self.owner,
+                mark.seq,
+                mark.epoch,
+                utc(mark.time)
+            )
+        });
+        let loss = self.loss.as_ref().map(|loss| {
+            let grace = match loss.open {
+                true => "no grace period has ended since",
+                false => "a grace period has ended since",
+            };
+            format!(
+                "loss: taken over at {}; changes confirmed by {} after {} may be lost; {grace}",
+                utc(loss.at),
+                loss.node,
+                utc(loss.kept)
+            )
+        });
+        log.into_iter().chain(loss).collect()
     }
 
     /// Check the invariants a single manifest must hold.
     pub fn validate(&self) -> Result<(), String> {
         validate_id("owner", &self.owner).map_err(|e| e.to_string())?;
-        validate_id("volume id", &self.volume_id).map_err(|e| e.to_string())?;
         if let Some(s) = &self.successor {
             validate_id("successor", s).map_err(|e| e.to_string())?;
         }
@@ -314,11 +725,14 @@ impl Manifest {
                 self.table.seg_blocks()
             ));
         }
-        let live = self.table.live_blocks();
-        // A branch frees blocks of its parent, which are not in its table.
-        if self.table.first_own() == 0 && live != self.blocks_in_use {
+        self.check_lineage()?;
+        let (live, inherited) = (self.table.live_blocks(), self.inherited());
+        // A table with copied segments does not give an exact number while freed
+        // inherited blocks wait in it. Nothing copies any yet (V4.9).
+        let apart = self.table.lowest() == self.table.first_own();
+        if apart && live.checked_add(inherited) != Some(self.blocks_in_use) {
             return Err(format!(
-                "{live} live blocks in the segment table, but {} in use",
+                "{live} live blocks in the segment table and {inherited} inherited, but {} in use",
                 self.blocks_in_use
             ));
         }
@@ -352,6 +766,12 @@ impl Manifest {
         if newest != 0 && (newest >= self.next_snap || self.roots.snaps.len == 0) {
             return Err(format!("the newest snapshot {newest} does not exist"));
         }
+        // Only a branch begins without that tree, and one that nothing was
+        // stored of yet has none at all.
+        let begins = self.lineage.is_some() || self.next_block == 0;
+        if self.roots.snaps.live_nodes == 0 && !begins {
+            return Err("the tree of snapshots has no node".into());
+        }
         let lists = self.roots.more.iter().find(|r| r.0 == tree::DEAD);
         if work && lists.is_none_or(|(_, r)| r.len == 0) {
             return Err("unfinished work, but no row that says which".into());
@@ -376,6 +796,87 @@ impl Manifest {
         {
             return Err("an old epoch is not below the manifest's epoch".into());
         }
+        if let Some(mark) = &self.log {
+            let newest = mark.epoch == self.epoch;
+            if mark.log == [0; 16] {
+                return Err("the mark of a log without an ID".into());
+            }
+            if mark.epoch == 0 || mark.epoch > self.epoch {
+                return Err(format!("the mark of a log is of epoch {}", mark.epoch));
+            }
+            if mark.change > self.change_counter || (newest && mark.change != self.change_counter) {
+                return Err(format!(
+                    "the mark of a log is at change {}, the manifest at {}",
+                    mark.change, self.change_counter
+                ));
+            }
+            // A planned move comes after the last change, so there is nothing more.
+            if self.successor.is_some() {
+                return Err("a successor, and the mark of a log".into());
+            }
+        }
+        if let Some(loss) = &self.loss {
+            validate_id("node of a loss", &loss.node).map_err(|e| e.to_string())?;
+            if loss.kept > loss.at {
+                return Err("a loss of changes from after the takeover".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_lineage(&self) -> Result<(), String> {
+        let first_own = self.table.first_own();
+        let Some(l) = &self.lineage else {
+            return match first_own {
+                0 => Ok(()),
+                _ => Err(format!(
+                    "the first own segment is {first_own}, but nothing says whose the others are"
+                )),
+            };
+        };
+        if first_own == 0 {
+            return Err("a branch without segments of other volumes".into());
+        }
+        if l.inherited > self.blocks_in_use {
+            return Err(format!(
+                "{} inherited blocks, but {} in use",
+                l.inherited, self.blocks_in_use
+            ));
+        }
+        let Roots {
+            inodes,
+            dirs,
+            extents,
+            ..
+        } = &self.roots;
+        if [inodes, dirs, extents].iter().any(|r| r.live_nodes == 0) {
+            return Err("a branch with a tree that has no node".into());
+        }
+        let Some(parent) = l.ancestors.last() else {
+            return match (l.inherited, l.entry) {
+                (0, 0) => Ok(()),
+                _ => Err("blocks or an entry of other volumes, but no such volume".into()),
+            };
+        };
+        if l.ancestors.len() > MAX_ANCESTORS {
+            return Err(format!("a branch of {} volumes", l.ancestors.len()));
+        }
+        // One without a segment of its own before the next branch was made has
+        // the same end as the one before.
+        let ordered = l.ancestors.windows(2).all(|w| w[0].end <= w[1].end);
+        if !ordered || l.ancestors[0].end == 0 || parent.end != first_own {
+            return Err("wrong segments of other volumes".into());
+        }
+        for (i, a) in l.ancestors.iter().enumerate() {
+            let twice = l.ancestors[..i].iter().any(|b| b.volume == a.volume);
+            if twice || a.volume == [0; 16] || a.volume == self.uuid {
+                return Err(format!("a branch of volume {}", VolumeId(a.volume)));
+            }
+        }
+        // The highest bits say what kind of record it is.
+        if l.entry >> 62 != 1 || (l.entry ^ ENTRY_BIT) >> SLOT_BITS == 0 {
+            return Err(format!("{:#x} is not the key of a fork entry", l.entry));
+        }
         Ok(())
     }
 
@@ -388,8 +889,12 @@ impl Manifest {
                 self.generation, prev.generation
             ));
         }
-        if self.volume_id != prev.volume_id || self.uuid != prev.uuid {
+        if self.uuid != prev.uuid {
             return Err("volume identity changed".into());
+        }
+        // No name that was there before would be found.
+        if self.name_key != prev.name_key {
+            return Err("the key for the names changed".into());
         }
         if self.segment_blocks != prev.segment_blocks {
             return Err("segment size changed".into());
@@ -421,7 +926,80 @@ impl Manifest {
         if self.epoch == prev.epoch && self.session != prev.session {
             return Err("session changed without a new epoch".into());
         }
-        Ok(())
+        self.lineage_follows(prev)?;
+        self.mark_follows(prev)?;
+        self.loss_follows(prev)
+    }
+
+    fn lineage_follows(&self, prev: &Manifest) -> Result<(), String> {
+        let (before, after) = match (&prev.lineage, &self.lineage) {
+            (None, None) => return Ok(()),
+            (Some(before), Some(after)) => (before, after),
+            _ => return Err("the volumes that a branch reads from appeared or went".into()),
+        };
+        if after.inherited > before.inherited {
+            return Err(format!(
+                "the inherited blocks rose from {} to {}",
+                before.inherited, after.inherited
+            ));
+        }
+        let same = after.ancestors == before.ancestors && after.entry == before.entry;
+        // It needs them no more once the newest generation has none of theirs.
+        let over = before.inherited == 0 && after.ancestors.is_empty() && after.entry == 0;
+        match same || over {
+            true => Ok(()),
+            false => Err("the volumes that a branch reads from changed".into()),
+        }
+    }
+
+    /// Nothing here depends on [`LogMark::time`]: a manifest that breaks a rule
+    /// is sent again and again, and a clock may be set back.
+    fn mark_follows(&self, prev: &Manifest) -> Result<(), String> {
+        let Some(mark) = &self.log else {
+            return Ok(());
+        };
+        if self.epoch != prev.epoch {
+            return match prev.log == self.log {
+                true => Ok(()),
+                false => Err("a takeover changed the mark of the log".into()),
+            };
+        }
+        if mark.epoch != self.epoch {
+            return Err(format!(
+                "a commit of epoch {} kept the mark of epoch {}",
+                self.epoch, mark.epoch
+            ));
+        }
+        match prev.log.filter(|before| before.epoch == self.epoch) {
+            Some(before) if before.log != mark.log => Err("the log changed in an epoch".into()),
+            Some(before) if mark.seq < before.seq || mark.change < before.change => Err(format!(
+                "the mark of the log went back from {} to {}",
+                before.seq, mark.seq
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn loss_follows(&self, prev: &Manifest) -> Result<(), String> {
+        let open = prev.loss.as_ref().filter(|l| l.open);
+        let new = self.loss.as_ref().filter(|l| l.open);
+        // An open one stays, or a worse one takes its place.
+        let covers = |before: &Loss| new.is_some_and(|l| l.kept <= before.kept);
+        let right = match open {
+            None if self.epoch != prev.epoch => true,
+            None => self.loss == prev.loss || self.loss.is_none() || new.is_some(),
+            Some(before) => {
+                let ended = Loss {
+                    open: false,
+                    ..before.clone()
+                };
+                covers(before) || (self.epoch == prev.epoch && self.loss == Some(ended))
+            }
+        };
+        match right {
+            true => Ok(()),
+            false => Err("what a takeover has lost was changed or left out".into()),
+        }
     }
 
     // --- encoding
@@ -451,9 +1029,10 @@ impl Manifest {
 
         let mut s = W::default();
         s.str(&self.owner);
-        s.str(&self.volume_id);
         s.u64(self.session);
         section(&mut body, TAG_OWNER, s)?;
+
+        section(&mut body, TAG_NAMES, W(self.name_key.to_vec()))?;
 
         let mut s = W::default();
         for r in [
@@ -522,6 +1101,43 @@ impl Manifest {
             section(&mut body, TAG_SUCCESSOR, s)?;
         }
 
+        if let Some(mark) = &self.log {
+            let mut s = W::default();
+            s.bytes(&LOG_VERSION.to_le_bytes());
+            s.bytes(&mark.log);
+            s.u64(mark.epoch);
+            s.u64(mark.seq);
+            s.u64(mark.change);
+            s.u64(mark.time);
+            section(&mut body, TAG_LOG, s)?;
+        }
+
+        if let Some(loss) = &self.loss {
+            let mut s = W::default();
+            s.bytes(&LOSS_VERSION.to_le_bytes());
+            s.bytes(&[loss.open as u8]);
+            s.u64(loss.at);
+            s.u64(loss.kept);
+            s.bytes(&loss.log);
+            s.u64(loss.epoch);
+            s.u64(loss.seq);
+            s.str(&loss.node);
+            section(&mut body, TAG_LOSS, s)?;
+        }
+
+        if let Some(l) = &self.lineage {
+            let mut s = W::default();
+            s.bytes(&LINEAGE_VERSION.to_le_bytes());
+            s.u64(l.inherited);
+            s.u64(l.entry);
+            s.u32(l.ancestors.len() as u32);
+            for a in &l.ancestors {
+                s.bytes(&a.volume);
+                s.u64(a.end);
+            }
+            section(&mut body, TAG_LINEAGE, s)?;
+        }
+
         let mut out = Vec::with_capacity(HEADER_LEN + body.len());
         out.extend_from_slice(&MANIFEST_MAGIC.to_le_bytes());
         out.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
@@ -542,7 +1158,13 @@ impl Manifest {
         }
         let version = h.u32()?;
         if version != MANIFEST_VERSION {
-            return Err(bad(&format!("unsupported manifest version {version}")));
+            return Err(bad(&match version {
+                1..=4 => format!(
+                    "manifest version {version} is of an earlier version of ChurnFS, whose \
+                     volumes have to be made anew"
+                ),
+                _ => format!("unsupported manifest version {version}"),
+            }));
         }
         if h.u32()? != 0 {
             return Err(bad("manifest reserved field is not zero"));
@@ -557,7 +1179,7 @@ impl Manifest {
             return Err(bad("manifest checksum mismatch"));
         }
 
-        let mut m = Manifest::genesis("x", "x", [0; 16], 0);
+        let mut m = Manifest::genesis(VolumeId([0; 16]), "x", 0);
         let (mut core, mut owner, mut roots, mut table) = (false, false, false, false);
         let mut seen: Vec<u16> = Vec::new();
         let mut r = R::new(body);
@@ -577,7 +1199,7 @@ impl Manifest {
                 TAG_CORE => {
                     m.generation = s.u64()?;
                     m.epoch = s.u64()?;
-                    m.uuid = s.take(16)?.try_into().unwrap();
+                    m.uuid = s.id()?;
                     m.next_inode = s.u64()?;
                     m.next_snap = s.u64()?;
                     m.next_block = s.u64()?;
@@ -590,14 +1212,10 @@ impl Manifest {
                 }
                 TAG_OWNER => {
                     m.owner = s.str()?;
-                    m.volume_id = s.str()?;
-                    if s.is_empty() {
-                        return Err(bad("manifest of an older build without a session; \
-                             create the volume again"));
-                    }
                     m.session = s.u64()?;
                     owner = true;
                 }
+                TAG_NAMES => m.name_key = s.id()?,
                 TAG_ROOTS => {
                     for root in [
                         &mut m.roots.inodes,
@@ -641,11 +1259,7 @@ impl Manifest {
                     m.snaps = SnapHead {
                         newest: s.u64()?,
                         boundary: s.u64()?,
-                        work: match s.take(1)?[0] {
-                            0 => false,
-                            1 => true,
-                            other => return Err(bad(&format!("unfinished work is {other}"))),
-                        },
+                        work: s.flag("unfinished work")?,
                     };
                 }
                 TAG_QUOTA => {
@@ -656,6 +1270,54 @@ impl Manifest {
                 }
                 TAG_SUCCESSOR => {
                     m.successor = Some(s.str()?);
+                }
+                TAG_LOG => {
+                    if s.u16()? != LOG_VERSION {
+                        m.writable = false;
+                        continue;
+                    }
+                    m.log = Some(LogMark {
+                        log: s.id()?,
+                        epoch: s.u64()?,
+                        seq: s.u64()?,
+                        change: s.u64()?,
+                        time: s.u64()?,
+                    });
+                }
+                TAG_LOSS => {
+                    if s.u16()? != LOSS_VERSION {
+                        m.writable = false;
+                        continue;
+                    }
+                    m.loss = Some(Loss {
+                        open: s.flag("open loss")?,
+                        at: s.u64()?,
+                        kept: s.u64()?,
+                        log: s.id()?,
+                        epoch: s.u64()?,
+                        seq: s.u64()?,
+                        node: s.str()?,
+                    });
+                }
+                TAG_LINEAGE => {
+                    if s.u16()? != LINEAGE_VERSION {
+                        return Err(bad("the manifest is of a branch in a later format"));
+                    }
+                    let (inherited, entry) = (s.u64()?, s.u64()?);
+                    let n = s.count(24)?;
+                    if n > MAX_ANCESTORS {
+                        return Err(bad(&format!("a branch of {n} volumes")));
+                    }
+                    let mut ancestors = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let (volume, end) = (s.id()?, s.u64()?);
+                        ancestors.push(Ancestor { volume, end });
+                    }
+                    m.lineage = Some(Lineage {
+                        inherited,
+                        ancestors,
+                        entry,
+                    });
                 }
                 TAG_HOUSEKEEPING => {
                     m.copy_from = s.u64()?;
@@ -699,7 +1361,15 @@ impl Manifest {
             return Err(bad("manifest of an older test build without a section \
                  about its snapshots; create the volume again"));
         }
+        if !seen.contains(&TAG_NAMES) {
+            return Err(bad("manifest of an older test build, whose \
+                 directories have whole names; create the volume again"));
+        }
         m.validate().map_err(|e| bad(&e))?;
+        // Segments are being copied into it. This build cannot go on with that.
+        if !m.ancestors().is_empty() && m.table.lowest() < m.table.first_own() {
+            m.writable = false;
+        }
         Ok(m)
     }
 }
@@ -809,6 +1479,16 @@ impl<'a> R<'a> {
     fn u64(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
+    fn id(&mut self) -> io::Result<[u8; 16]> {
+        Ok(self.take(16)?.try_into().unwrap())
+    }
+    fn flag(&mut self, what: &str) -> io::Result<bool> {
+        match self.take(1)?[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(bad(&format!("{what} is {other}"))),
+        }
+    }
     /// An element count, rejected if `n * min_elem_len` cannot fit in
     /// what is left (so a corrupt count cannot force a huge allocation).
     fn count(&mut self, min_elem_len: usize) -> io::Result<usize> {
@@ -895,8 +1575,12 @@ impl From<io::Error> for CommitError {
 }
 
 /// The manifest log of one volume: typed access over a [`CasLog`].
+///
+/// A manifest of another volume or generation than its key says is an error,
+/// for whoever reads it, and is not written.
 pub struct ManifestLog {
     log: CasLog,
+    volume: VolumeId,
     /// Size of the last manifest appended here, for the metrics.
     appended: AtomicU64,
 }
@@ -911,6 +1595,7 @@ impl ManifestLog {
     pub fn in_bucket(bucket: Arc<dyn Bucket>, keys: &VolumeKeys) -> Self {
         Self {
             log: CasLog::new(bucket, keys.manifest_dir()),
+            volume: keys.id(),
             appended: AtomicU64::new(0),
         }
     }
@@ -922,23 +1607,32 @@ impl ManifestLog {
 
     /// The newest manifest at or after generation `from`.
     pub fn head(&self, from: u64) -> io::Result<Option<Manifest>> {
-        match self.log.head(from)? {
-            None => Ok(None),
-            Some((gen, bytes)) => {
-                let m = Manifest::decode(&bytes)?;
-                if m.generation != gen {
-                    return Err(bad(&format!(
-                        "manifest object {gen} holds generation {}",
-                        m.generation
-                    )));
-                }
-                Ok(Some(m))
-            }
-        }
+        let head = self.log.head(from)?;
+        head.map(|(gen, b)| self.decode(gen, &b)).transpose()
     }
 
     pub fn get(&self, gen: u64) -> io::Result<Option<Manifest>> {
-        self.log.get(gen)?.map(|b| Manifest::decode(&b)).transpose()
+        let found = self.log.get(gen)?;
+        found.map(|b| self.decode(gen, &b)).transpose()
+    }
+
+    /// The manifest `bytes` from the key of generation `gen`.
+    fn decode(&self, gen: u64, bytes: &[u8]) -> io::Result<Manifest> {
+        let m = Manifest::decode(bytes)?;
+        let id = self.volume;
+        if m.volume() != id {
+            return Err(bad(&format!(
+                "manifest {gen} under vol/{id} is of volume {}",
+                m.volume()
+            )));
+        }
+        if m.generation != gen {
+            return Err(bad(&format!(
+                "manifest object {gen} holds generation {}",
+                m.generation
+            )));
+        }
+        Ok(m)
     }
 
     /// The ETag of generation `gen`, without reading it. None: it is missing.
@@ -950,7 +1644,7 @@ impl ManifestLog {
     pub(crate) fn get_tagged(&self, gen: u64) -> io::Result<Option<(Manifest, ETag)>> {
         self.log
             .get_tagged(gen)?
-            .map(|(b, tag)| Ok((Manifest::decode(&b)?, tag)))
+            .map(|(b, tag)| Ok((self.decode(gen, &b)?, tag)))
             .transpose()
     }
 
@@ -995,45 +1689,55 @@ impl ManifestLog {
     /// is the same operation. `Fenced` means another taker (or the old
     /// owner) won the generation; the caller backs off.
     pub fn take_over(&self, owner: &str) -> Result<Manifest, CommitError> {
-        self.take_over_tagged(owner, 0).map(|(m, _)| m)
+        let (numbers, session) = (Numbers::Skip, 0);
+        self.take_over_tagged(|head| {
+            let mark = MarkFate::none_of(head)?;
+            Ok(TakeOver {
+                owner,
+                session,
+                numbers,
+                mark,
+            })
+        })
+        .map(|(m, _)| m)
     }
 
-    /// [`ManifestLog::take_over`] by the process `session` of `owner`. Also
-    /// returns the ETag of the new manifest.
-    pub(crate) fn take_over_tagged(
+    /// [`ManifestLog::take_over`] as `how` says, which gets exactly the manifest
+    /// that is followed. Also returns the ETag of the new manifest.
+    pub(crate) fn take_over_tagged<'a>(
         &self,
-        owner: &str,
-        session: u64,
+        how: impl FnOnce(&Manifest) -> io::Result<TakeOver<'a>>,
     ) -> Result<(Manifest, ETag), CommitError> {
         let head = self.head(0)?.ok_or_else(|| {
             CommitError::Io(io::Error::new(io::ErrorKind::NotFound, "no such volume"))
         })?;
-        self.follow(&head, owner, session)
+        self.follow(&head, how)
     }
 
-    /// Take ownership from generation `gen` exactly: commit `gen + 1`
-    /// naming the process `session` of `owner`. Fails with
+    /// Take ownership from generation `gen` exactly: commit `gen + 1` as `how`
+    /// says, which gets generation `gen`. Fails with
     /// [`CommitError::Fenced`] if `gen` is no
     /// longer the head (someone else moved on since the caller looked).
     /// Returns the new manifest and its ETag.
-    pub(crate) fn take_over_at(
+    pub(crate) fn take_over_at<'a>(
         &self,
-        owner: &str,
-        session: u64,
         gen: u64,
+        how: impl FnOnce(&Manifest) -> io::Result<TakeOver<'a>>,
     ) -> Result<(Manifest, ETag), CommitError> {
         let head = self.get(gen)?.ok_or(CommitError::Fenced)?;
-        self.follow(&head, owner, session)
+        self.follow(&head, how)
     }
 
-    fn follow(
+    fn follow<'a>(
         &self,
         head: &Manifest,
-        owner: &str,
-        session: u64,
+        how: impl FnOnce(&Manifest) -> io::Result<TakeOver<'a>>,
     ) -> Result<(Manifest, ETag), CommitError> {
-        let next = head.takeover_by(owner, session);
+        let next = head.take(&how(head)?)?;
         let etag = self.commit_tagged(head, &next)?;
+        if let Some(line) = head.lost_by(&next) {
+            eprintln!("{line}");
+        }
         Ok((next, etag))
     }
 
@@ -1043,6 +1747,11 @@ impl ManifestLog {
     }
 
     fn append(&self, m: &Manifest) -> Result<ETag, CommitError> {
+        if m.volume() != self.volume {
+            let (id, other) = (self.volume, m.volume());
+            let text = format!("a manifest of volume {other} is not stored under vol/{id}");
+            return Err(CommitError::Io(bad(&text)));
+        }
         m.validate().map_err(|e| CommitError::Io(bad(&e)))?;
         let bytes = m.try_encode()?;
         match self.log.append(m.generation, &bytes) {
@@ -1060,7 +1769,7 @@ impl ManifestLog {
 mod tests {
     use super::*;
     use crate::segtable::testing::{at_epoch, in_cpack, merge, new_pack, table, NoPages};
-    use crate::segtable::{Change, Object, ObjectName};
+    use crate::segtable::{Change, Entry, Live, Object, ObjectName};
     use crate::MemObjectStore;
 
     thread_local! {
@@ -1087,13 +1796,14 @@ mod tests {
     #[test]
     fn an_oversized_manifest_is_not_committed() {
         let store = Arc::new(MemObjectStore::new());
-        let keys = VolumeKeys::new("r", "vol-7").unwrap();
+        let keys = VolumeKeys::new("r", VolumeId([9; 16])).unwrap();
         let log = ManifestLog::in_bucket(store.clone(), &keys);
-        let first = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);
+        let first = Manifest::genesis(VolumeId([9; 16]), "node-a", 1 << 30);
         log.create(&first).unwrap();
         let before = store.object_keys();
         let mut next = first.next();
         next.next_block = 1000;
+        next.roots.snaps.live_nodes = 1;
         next.deferred_free[0] = (0..400).map(|i| 2 * i..2 * i + 1).collect();
         MAX_SECTION.set(500);
         let r = log.commit(&first, &next);
@@ -1130,8 +1840,9 @@ mod tests {
     }
 
     fn full() -> Manifest {
-        let mut m = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);
+        let mut m = Manifest::genesis(VolumeId([9; 16]), "node-a", 1 << 30);
         m.generation = 42;
+        m.name_key = *b"the key of names";
         m.epoch = 3;
         m.session = 0x0123_4567_89ab_cdef;
         m.roots.inodes = TreeRoot {
@@ -1193,21 +1904,482 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        for m in [Manifest::genesis("v", "n", [1; 16], 10), full()] {
+        for m in [Manifest::genesis(VolumeId([1; 16]), "n", 10), full()] {
             assert_eq!(Manifest::decode(&m.encode()).unwrap(), m);
         }
     }
 
+    /// [`full`] as commit 338921b wrote it, the last one before the sections about
+    /// the local log.
+    const BEFORE_THE_LOG: &str = "\
+        636f776d6673743102000000000000001b02000000000000f6a113cd0000000001805c0000002a0000000000\
+        00000300000000000000090909090909090909090909090909094d0000000000000002000000000000008813\
+        0000000000000002000000002a36fe9c9717393000000000000000000040000000000b020000000000000280\
+        1b000000060000006e6f64652d6105000000766f6c2d37efcdab896745230103807000000064000000000000\
+        0002000000320000000000000004000000000000006500000000000000010000001400000000000000020000\
+        000000000066000000000000000700000084030000000000001e000000000000006700000000000000010000\
+        00010000000000000001000000000000001080590000000200400000010002000001000328003f434585bc8d\
+        0403011901280001000000010101012984c49fd50c010100010001f403000327808080800800d08603010000\
+        03278080808008d0860301d08603019118020000bda664821140080000000100010103010901124013000000\
+        010001000000000000000006000000000000000e406400000027000000000000000200000001000000000000\
+        0004000000000000000000000000000000100000000000000000f15365000000000100000002000000000000\
+        00080000000000000011000000000000001e0000000000000064f15365000000000000000009401c00000002\
+        000000000000000a00000000000000e803000001020000000000000a400a000000060000006e6f64652d62";
+
+    /// The section about the owner as it was before version 3: with the name of
+    /// the volume after the node.
+    fn with_name(p: &[u8], name: &str) -> Vec<u8> {
+        let (owner, session) = p.split_at(p.len() - 8);
+        let mut w = W(owner.to_vec());
+        w.str(name);
+        w.bytes(session);
+        w.0
+    }
+
+    fn from_hex(hex: &str) -> Vec<u8> {
+        let digits = hex.as_bytes().chunks(2);
+        let digits = digits.map(|h| std::str::from_utf8(h).unwrap());
+        digits.map(|h| u8::from_str_radix(h, 16).unwrap()).collect()
+    }
+
+    const MARK: LogMark = LogMark {
+        log: [0xab; 16],
+        epoch: 3,
+        seq: 812,
+        change: 12345,
+        time: 1_700_000_200,
+    };
+
+    fn a_loss() -> Loss {
+        Loss {
+            open: true,
+            at: 1_700_000_300,
+            kept: 1_700_000_200,
+            log: MARK.log,
+            epoch: 2,
+            seq: 7,
+            node: "node-a".into(),
+        }
+    }
+
+    /// [`full`] in epoch 3 with a mark of this epoch and an open loss.
+    fn marked() -> Manifest {
+        Manifest {
+            successor: None,
+            log: Some(MARK),
+            loss: Some(a_loss()),
+            ..full()
+        }
+    }
+
+    #[test]
+    fn without_a_log_nothing_changes() {
+        // That one had the name of the volume, and version 2, and no key.
+        let named = |tag, p: &[u8]| match tag {
+            TAG_OWNER => Some(with_name(p, "vol-7")),
+            TAG_NAMES => None,
+            _ => Some(p.to_vec()),
+        };
+        let mut raw = map_sections(&full().encode(), named);
+        raw[8] = 2;
+        assert_eq!(raw, from_hex(BEFORE_THE_LOG));
+        let before = Manifest {
+            log: None,
+            loss: None,
+            ..marked()
+        };
+        let plain = before.encode();
+        for (m, more) in [
+            (
+                Manifest {
+                    loss: None,
+                    ..marked()
+                },
+                6 + 50,
+            ),
+            (
+                Manifest {
+                    log: None,
+                    ..marked()
+                },
+                6 + 55 + "node-a".len(),
+            ),
+        ] {
+            let raw = m.encode();
+            assert_eq!(raw.len(), plain.len() + more);
+            let old = |tag, p: &[u8]| (![TAG_LOG, TAG_LOSS].contains(&tag)).then(|| p.to_vec());
+            assert_eq!(map_sections(&raw, old), plain);
+        }
+    }
+
+    /// An old build must not write the next manifest: it would drop the mark,
+    /// and nobody would hear of what is in the log only.
+    #[test]
+    fn who_does_not_know_the_log_cannot_write() {
+        let raw = marked().encode();
+        assert_eq!(Manifest::decode(&raw).unwrap(), marked());
+        for tag in [TAG_LOG, TAG_LOSS] {
+            assert!(tag & TAG_WRITE_CRITICAL != 0 && tag & TAG_READ_CRITICAL == 0);
+            // For a build that has never heard of it, its number is one of these.
+            let unknown = with_extra_section(&full().encode(), tag + 0x100, b"");
+            assert!(!Manifest::decode(&unknown).unwrap().writable);
+            // A later form of it: the content is not looked at.
+            let newer = |t, p: &[u8]| match t == tag {
+                true => Some(b"\x02\0?".to_vec()),
+                false => Some(p.to_vec()),
+            };
+            let got = Manifest::decode(&map_sections(&raw, newer)).unwrap();
+            assert!(!got.writable);
+            assert_eq!(
+                (got.log.is_some(), got.loss.is_some()),
+                (tag != TAG_LOG, tag != TAG_LOSS)
+            );
+            for by in 0..120 {
+                let resize = |t, p: &[u8]| {
+                    let mut p = p.to_vec();
+                    if t == tag && by != p.len() {
+                        p.resize(by, 0);
+                    }
+                    Some(p)
+                };
+                let same = map_sections(&raw, resize);
+                let fits = same.len() == raw.len();
+                assert_eq!(
+                    Manifest::decode(&same).is_ok(),
+                    fits,
+                    "{tag:#x}: {by} bytes"
+                );
+            }
+        }
+        let open = |t, p: &[u8]| {
+            let mut p = p.to_vec();
+            if t == TAG_LOSS {
+                p[2] = 2;
+            }
+            Some(p)
+        };
+        assert!(Manifest::decode(&map_sections(&raw, open)).is_err());
+    }
+
+    #[test]
+    fn a_mark_and_a_loss_are_checked() {
+        let wrong = |what: &str, spoil: fn(&mut Manifest)| {
+            let mut m = marked();
+            m.validate().unwrap();
+            spoil(&mut m);
+            m.validate().expect_err(what);
+        };
+        wrong("no ID", |m| m.log.as_mut().unwrap().log = [0; 16]);
+        wrong("epoch 0", |m| m.log.as_mut().unwrap().epoch = 0);
+        wrong("a later epoch", |m| m.log.as_mut().unwrap().epoch = 4);
+        wrong("not of this commit", |m| {
+            m.log.as_mut().unwrap().change -= 1
+        });
+        wrong("a later change", |m| {
+            let mark = m.log.as_mut().unwrap();
+            (mark.epoch, mark.change) = (2, mark.change + 1);
+        });
+        wrong("a successor", |m| m.successor = Some("node-b".into()));
+        wrong("kept after it", |m| {
+            m.loss.as_mut().unwrap().kept = u64::MAX
+        });
+        wrong("no node", |m| m.loss.as_mut().unwrap().node = "a/b".into());
+        // That of an older epoch is from an older commit.
+        let mut m = marked();
+        let mark = m.log.as_mut().unwrap();
+        (mark.epoch, mark.change) = (2, mark.change - 1);
+        m.validate().unwrap();
+        m.loss.as_mut().unwrap().log = [0; 16];
+        m.validate().unwrap();
+    }
+
+    #[test]
+    fn a_mark_follows_the_one_before() {
+        let prev = marked();
+        let commit = |change: fn(&mut LogMark)| {
+            let mut next = prev.next();
+            change(next.log.as_mut().unwrap());
+            next.check_follows(&prev)
+        };
+        commit(|_| {}).unwrap();
+        commit(|m| (m.seq, m.change) = (m.seq + 1, m.change + 1)).unwrap();
+        commit(|m| m.time = 0).expect("a clock that was set back stops nothing");
+        commit(|m| m.seq -= 1).unwrap_err();
+        commit(|m| m.change -= 1).unwrap_err();
+        commit(|m| m.log = [1; 16]).unwrap_err();
+        commit(|m| m.epoch = 2).unwrap_err();
+        let mut next = prev.next();
+        next.log = None;
+        next.check_follows(&prev).unwrap();
+        // The first one of an epoch, also after that of another log.
+        let unmarked = next;
+        let mut next = unmarked.next();
+        next.log = Some(MARK);
+        next.check_follows(&unmarked).unwrap();
+
+        let taken = |from: &Manifest, log| {
+            let mut next = from.next();
+            (next.epoch, next.log) = (from.epoch + 1, log);
+            next.check_follows(from).map(|()| next)
+        };
+        let kept = taken(&prev, prev.log).unwrap();
+        taken(&prev, None).unwrap();
+        taken(&prev, Some(LogMark { epoch: 4, ..MARK })).unwrap_err();
+        taken(&prev, Some(LogMark { seq: 813, ..MARK })).unwrap_err();
+        taken(&unmarked, Some(MARK)).unwrap_err();
+        // Its first commit has a mark of its own or none.
+        let first = |log| {
+            let mut next = kept.next();
+            next.log = log;
+            next.check_follows(&kept)
+        };
+        first(None).unwrap();
+        first(kept.log).unwrap_err();
+        let (log, epoch, seq) = ([1; 16], 4, 1);
+        first(Some(LogMark {
+            log,
+            epoch,
+            seq,
+            ..MARK
+        }))
+        .unwrap();
+    }
+
+    fn take_as(mark: MarkFate) -> TakeOver<'static> {
+        TakeOver {
+            owner: "node-c",
+            session: 9,
+            numbers: Numbers::Skip,
+            mark,
+        }
+    }
+
+    #[test]
+    fn a_takeover_says_what_becomes_of_the_mark() {
+        use MarkFate::*;
+        let plain = Manifest {
+            log: None,
+            ..marked()
+        };
+        // Kept by a takeover, whose replay was not stored.
+        let mut kept = marked();
+        let mark = kept.log.as_mut().unwrap();
+        (mark.epoch, mark.change) = (2, mark.change - 1);
+        let before = crate::gc::now_secs();
+        for (fate, without, of_old_epoch) in [
+            (NoMark, true, false),
+            (Spent, false, false),
+            (Keep, false, true),
+            (Lost, false, true),
+            (KeepAndLost, false, true),
+        ] {
+            for numbers in [Numbers::Skip, Numbers::Known] {
+                let t = TakeOver {
+                    numbers,
+                    ..take_as(fate)
+                };
+                assert_eq!(plain.take(&t).is_ok(), without, "{fate:?}");
+                assert_eq!(kept.take(&t).is_ok(), of_old_epoch, "{fate:?}");
+                let got = marked().take(&t);
+                assert_eq!(got.is_ok(), fate != NoMark, "{fate:?}");
+                let Ok(next) = got else {
+                    continue;
+                };
+                next.validate().unwrap();
+                next.check_follows(&marked()).unwrap();
+                let keeps = matches!(fate, Keep | KeepAndLost);
+                assert_eq!(next.log, keeps.then_some(MARK));
+                let skipped = numbers == Numbers::Skip;
+                assert_eq!(next.next_inode > marked().next_inode, skipped);
+                assert_eq!(next.next_snap > marked().next_snap, skipped);
+                assert!(next.change_counter > marked().change_counter);
+                if matches!(fate, Spent | Keep) {
+                    assert_eq!(next.loss, marked().loss);
+                    continue;
+                }
+                let loss = next.loss.unwrap();
+                assert!(loss.open && loss.at >= before);
+                assert_eq!((loss.log, loss.epoch, loss.seq), (MARK.log, 3, MARK.seq));
+                assert_eq!((loss.node, loss.kept), (marked().owner, MARK.time));
+            }
+        }
+        assert!(plain.takeover("node-c").log.is_none());
+        assert!(std::panic::catch_unwind(|| marked().takeover("node-c")).is_err());
+
+        // The earlier time counts as long as no grace period has ended.
+        let mut m = marked();
+        m.loss.as_mut().unwrap().kept = 5;
+        assert_eq!(m.take(&take_as(Lost)).unwrap().loss.unwrap().kept, 5);
+        m.loss.as_mut().unwrap().open = false;
+        let loss = m.take(&take_as(Lost)).unwrap().loss.unwrap();
+        assert_eq!(loss.kept, MARK.time);
+        // A clock that is ahead.
+        m.log.as_mut().unwrap().time = u64::MAX;
+        let loss = m.take(&take_as(Lost)).unwrap().loss.unwrap();
+        assert_eq!(loss.kept, loss.at);
+    }
+
+    #[test]
+    fn what_becomes_of_a_mark() {
+        let m = marked();
+        let of = |m: &Manifest, why, me: &str, holds| MarkFate::of(m, why, me, |_| holds);
+        let me = m.owner.as_str();
+        assert_eq!(m.log.unwrap().epoch, m.epoch);
+        for why in [Free::Ours, Free::Broken, Free::Missing, Free::Unclean] {
+            assert_eq!(of(&m, why, me, Holds::Sound), Some(MarkFate::Keep));
+            let damaged = of(&m, why, "n", Holds::Damaged);
+            assert_eq!(damaged, Some(MarkFate::KeepAndLost));
+            assert_eq!(of(&m, why, "n", Holds::No), Some(MarkFate::Lost));
+            assert_eq!(of(&m, why, me, Holds::No), None);
+        }
+        // A session that has stopped speaks for its own mark, and for no other.
+        for holds in [Holds::Sound, Holds::Damaged, Holds::No] {
+            assert_eq!(of(&m, Free::Stopped, me, holds), Some(MarkFate::Spent));
+        }
+        let kept = Manifest {
+            epoch: 9,
+            ..marked()
+        };
+        assert_eq!(of(&kept, Free::Stopped, me, Holds::No), None);
+        assert_eq!(
+            of(&kept, Free::Stopped, "n", Holds::No),
+            Some(MarkFate::Lost)
+        );
+        assert_eq!(
+            of(&kept, Free::Stopped, me, Holds::Sound),
+            Some(MarkFate::Keep)
+        );
+
+        // It is asked only if there is a question.
+        let plain = Manifest {
+            log: None,
+            ..marked()
+        };
+        let never = |_: &LogId| unreachable!();
+        assert_eq!(
+            MarkFate::of(&plain, Free::Ours, me, never),
+            Some(MarkFate::NoMark)
+        );
+        assert_eq!(
+            MarkFate::of(&m, Free::Stopped, me, never),
+            Some(MarkFate::Spent)
+        );
+
+        assert_eq!(MarkFate::without_log(&plain, me).unwrap(), MarkFate::NoMark);
+        assert_eq!(MarkFate::without_log(&m, "n").unwrap(), MarkFate::Lost);
+        let e = MarkFate::without_log(&m, me).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            e.to_string().contains("up to 2023-11-14 22:16:40 UTC"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_loss_is_said_once() {
+        let mut m = marked();
+        m.loss = None;
+        let lost = m.take(&take_as(MarkFate::Lost)).unwrap();
+        let line = m.lost_by(&lost).unwrap();
+        let after = "which may have confirmed changes after 2023-11-14 22:16:40 UTC that are lost";
+        let want = format!(
+            "volume {}: taken over from {}, {after}",
+            m.volume(),
+            m.owner
+        );
+        assert_eq!(line, want);
+        // The answer was lost, and the node takes the volume again.
+        let again = lost.take(&take_as(MarkFate::NoMark)).unwrap();
+        assert_eq!(lost.lost_by(&again), Some(line));
+        // After a commit, or by another node, it is old.
+        let other = lost.takeover("node-d");
+        assert_eq!(lost.lost_by(&other), None);
+        let commit = lost.next();
+        assert_eq!(commit.lost_by(&commit.takeover("node-c")), None);
+    }
+
+    #[test]
+    fn times_for_people() {
+        for (secs, text) in [
+            (0, "1970-01-01 00:00:00 UTC"),
+            (951_782_399, "2000-02-28 23:59:59 UTC"),
+            (951_782_400, "2000-02-29 00:00:00 UTC"),
+            (951_868_800, "2000-03-01 00:00:00 UTC"),
+            (1_798_761_599, "2026-12-31 23:59:59 UTC"),
+            (1_798_761_603, "2027-01-01 00:00:03 UTC"),
+            (4_107_542_400, "2100-03-01 00:00:00 UTC"),
+        ] {
+            assert_eq!(utc(secs), text);
+        }
+        utc(u64::MAX);
+    }
+
+    #[test]
+    fn an_open_loss_is_not_forgotten() {
+        let open = a_loss();
+        let closed = || Loss {
+            open: false,
+            ..a_loss()
+        };
+        let worse = Loss {
+            kept: open.kept - 5,
+            at: open.at + 9,
+            node: "node-b".into(),
+            ..a_loss()
+        };
+        let later = Loss {
+            kept: open.kept + 5,
+            ..worse.clone()
+        };
+        let (none, open, worse, later) = (None, Some(open), Some(worse), Some(later));
+        let changed = Some(Loss { seq: 8, ..closed() });
+        let closed = Some(closed());
+        let follows = |before: &Option<Loss>, after: &Option<Loss>, taken: bool| {
+            let mut prev = marked();
+            (prev.log, prev.loss) = (None, before.clone());
+            let mut next = prev.next();
+            next.loss = after.clone();
+            next.epoch += u64::from(taken);
+            next.check_follows(&prev).is_ok()
+        };
+        // Before, after, in a commit, and in a takeover.
+        for (before, after, commit, takeover) in [
+            (&none, &none, true, true),
+            (&none, &open, true, true),
+            (&none, &closed, false, true),
+            (&open, &open, true, true),
+            (&open, &closed, true, false),
+            (&open, &changed, false, false),
+            (&open, &none, false, false),
+            (&open, &worse, true, true),
+            (&open, &later, false, false),
+            (&closed, &closed, true, true),
+            (&closed, &none, true, true),
+            (&closed, &changed, false, true),
+            (&closed, &later, true, true),
+        ] {
+            let got = [false, true].map(|taken| follows(before, after, taken));
+            assert_eq!(got, [commit, takeover], "{before:?} and then {after:?}");
+        }
+    }
+
     /// Volumes with the first four trees only are stored as they were before
-    /// a manifest could have more, but for the version and the section about
-    /// the snapshots.
+    /// a manifest could have more, but for the version, the section about the
+    /// snapshots, and the name of the volume after the owner.
     #[test]
     fn more_roots_change_nothing_for_others() {
-        let genesis = Manifest::genesis("v", "n", [1; 16], 10);
-        for (m, len, sum) in [(genesis, 335, 0xfa72_0873), (full(), 546, 0xefb9_6a77)] {
+        let genesis = Manifest::genesis(VolumeId([1; 16]), "n", 10);
+        for (m, name, len, sum) in [
+            (genesis, "v", 335, 0xfa72_0873),
+            (full(), "vol-7", 546, 0xefb9_6a77),
+        ] {
             let raw = m.encode();
-            assert_eq!(raw.len(), len + 25);
-            let before = |tag, p: &[u8]| (tag != TAG_SNAPSHOTS).then(|| p.to_vec());
+            assert_eq!(raw.len() + 4 + name.len(), len + 25 + 22);
+            let before = |tag, p: &[u8]| match tag {
+                TAG_SNAPSHOTS | TAG_NAMES => None,
+                TAG_OWNER => Some(with_name(p, name)),
+                _ => Some(p.to_vec()),
+            };
             let mut raw = map_sections(&raw, before);
             assert_eq!(raw[8], MANIFEST_VERSION as u8);
             raw[8] = 1;
@@ -1325,12 +2497,17 @@ mod tests {
 
     #[test]
     fn every_corruption_is_rejected() {
-        let raw = full().encode();
+        every_corruption_of(&full().encode());
+        every_corruption_of(&marked().encode());
+        every_corruption_of(&branch().encode());
+    }
+
+    fn every_corruption_of(raw: &[u8]) {
         // Flipping any single bit, or truncating anywhere, never
         // decodes to a manifest (header, checksum or body all covered).
         for i in 0..raw.len() {
             for bit in [0, 7] {
-                let mut bad = raw.clone();
+                let mut bad = raw.to_vec();
                 bad[i] ^= 1 << bit;
                 assert!(Manifest::decode(&bad).is_err(), "bit {bit} of byte {i}");
             }
@@ -1374,7 +2551,7 @@ mod tests {
         m.blocks_in_use += 1;
         assert!(m.validate().is_err(), "the table has fewer live blocks");
         for (blocks, table_for) in [(0, 512), (513, 512), (256, 512), (512, 256)] {
-            let mut m = Manifest::genesis("v", "n", [1; 16], 10);
+            let mut m = Manifest::genesis(VolumeId([1; 16]), "n", 10);
             m.validate().unwrap();
             m.segment_blocks = blocks;
             m.table = Arc::new(TableRoot::new(table_for, 0));
@@ -1489,6 +2666,23 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_without_the_key_for_names_is_refused() {
+        let raw = full().encode();
+        assert_eq!(Manifest::decode(&raw).unwrap().name_key, full().name_key);
+        let with = |new: Option<&[u8]>| {
+            let raw = map_sections(&raw, |tag, p| match tag {
+                TAG_NAMES => new.map(<[u8]>::to_vec),
+                _ => Some(p.to_vec()),
+            });
+            Manifest::decode(&raw).unwrap_err().to_string()
+        };
+        assert!(with(None).contains("older test build, whose directories have whole names"));
+        assert!(with(Some(&[1; 15])).contains("truncated"));
+        with(Some(&[1; 17]));
+        with(Some(&[]));
+    }
+
+    #[test]
     fn a_manifest_without_a_session_is_refused() {
         let raw = full().encode();
         assert_eq!(map_sections(&raw, |_, p| Some(p.to_vec())), raw);
@@ -1499,7 +2693,7 @@ mod tests {
             };
             Manifest::decode(&map_sections(&raw, cut)).unwrap_err()
         };
-        assert!(cut(8).to_string().contains("older build without a session"));
+        assert!(cut(8).to_string().contains("truncated"));
         assert!(cut(3).to_string().contains("truncated"));
     }
 
@@ -1592,8 +2786,11 @@ mod tests {
     #[test]
     fn epochs_end_at_32_bits() {
         let store = Arc::new(MemObjectStore::new());
-        let log = ManifestLog::in_bucket(store.clone(), &VolumeKeys::new("r", "vol-7").unwrap());
-        let mut m = Manifest::genesis("vol-7", "node-a", [9; 16], 1 << 30);
+        let log = ManifestLog::in_bucket(
+            store.clone(),
+            &VolumeKeys::new("r", VolumeId([9; 16])).unwrap(),
+        );
+        let mut m = Manifest::genesis(VolumeId([9; 16]), "node-a", 1 << 30);
         m.epoch = u32::MAX as u64;
         log.create(&m).unwrap();
         let e = log.take_over("node-b").unwrap_err();
@@ -1619,13 +2816,23 @@ mod tests {
 
     #[test]
     fn an_old_manifest_is_refused() {
-        let hex = NO_TABLE_YET.as_bytes().chunks(2);
-        let digits = hex.map(|h| std::str::from_utf8(h).unwrap());
-        let mut raw: Vec<u8> = (digits.map(|h| u8::from_str_radix(h, 16).unwrap())).collect();
+        let mut raw = from_hex(NO_TABLE_YET);
         let said = |raw: &[u8]| Manifest::decode(raw).unwrap_err().to_string();
-        assert!(said(&raw).contains("version 1"));
+        for version in [1, 2, 3, 4] {
+            raw[8] = version;
+            let what = format!("manifest version {version} is of an earlier version of ChurnFS");
+            assert!(said(&raw).contains(&what), "{}", said(&raw));
+        }
+        raw[8] = MANIFEST_VERSION as u8 + 1;
+        assert!(said(&raw).contains("unsupported manifest version 6"));
         // Nor one of this version that looks like it.
         raw[8..12].copy_from_slice(&MANIFEST_VERSION.to_le_bytes());
+        let raw = map_sections(&raw, |tag, p| {
+            // The name of the volume came before the owner.
+            let name = 4 + u32::from_le_bytes(p[..4].try_into().unwrap()) as usize;
+            let from = if tag == TAG_OWNER { name } else { 0 };
+            Some(p[from..].to_vec())
+        });
         assert!(said(&raw).contains(NO_TABLE));
         // Neither with a table beside it, nor without the old sections.
         let table = TableRoot::new(512, 0).encode();
@@ -1670,11 +2877,14 @@ mod tests {
         let mut n = m.next();
         n.generation += 1;
         assert!(n.check_follows(&m).is_err());
+        let mut n = m.next();
+        n.name_key[15] ^= 1;
+        assert!(n.check_follows(&m).is_err());
     }
 
     #[test]
     fn a_table_does_not_go_back() {
-        let mut m = Manifest::genesis("v", "n", [1; 16], 10);
+        let mut m = Manifest::genesis(VolumeId([1; 16]), "n", 10);
         let table = Arc::make_mut(&mut m.table);
         let name = ObjectName {
             epoch: 1,
@@ -1684,28 +2894,338 @@ mod tests {
         let (no, len) = (0, 100);
         table.record(Change::Pack { no, name, len }).unwrap();
         m.next().check_follows(&m).unwrap();
-        for first_own in [0, 1] {
-            let mut n = m.next();
-            n.table = Arc::new(TableRoot::new(512, first_own));
-            assert!(n.check_follows(&m).is_err(), "{first_own}");
+        let mut n = m.next();
+        n.table = Arc::new(TableRoot::new(512, 0));
+        let e = n.check_follows(&m).unwrap_err();
+        assert!(e.contains("next_pack decreased"), "{e}");
+
+        let m = branch();
+        let mut n = m.next();
+        n.table = Arc::new(TableRoot::new(512, 5));
+        let e = n.check_follows(&m).unwrap_err();
+        assert!(e.contains("first own segment changed"), "{e}");
+    }
+
+    /// A branch of volume 2, which is one of volume 1. It has 300 blocks of
+    /// them, and 20 in a segment of its own.
+    fn branch() -> Manifest {
+        let mut m = Manifest {
+            generation: 4,
+            next_snap: 1,
+            snaps: SnapHead::default(),
+            deferred_free: [vec![], vec![700..702]],
+            copy_from: 0,
+            old_epochs: vec![],
+            successor: None,
+            next_block: 8 * 512,
+            blocks_in_use: 320,
+            table: Arc::new(TableRoot::new(512, 6)),
+            ..full()
+        };
+        m.lineage = Some(Lineage {
+            inherited: 300,
+            ancestors: [(1, 2), (2, 6)]
+                .map(|(n, end)| Ancestor {
+                    volume: [n; 16],
+                    end,
+                })
+                .to_vec(),
+            entry: entry_key(5, 3),
+        });
+        add_segment(&mut m, 7, 20);
+        m
+    }
+
+    fn add_segment(m: &mut Manifest, segno: u64, held: u16) {
+        let entry = Entry {
+            held,
+            live: Live::first(held),
+            at: at_epoch(3),
+            dead: None,
+        };
+        let table = Arc::make_mut(&mut m.table);
+        table.record(Change::Add { segno, entry }).unwrap();
+    }
+
+    /// `m` with a copy of all that it used of other volumes, in segment 3.
+    fn detached(m: &Manifest) -> Manifest {
+        let mut m = m.clone();
+        add_segment(&mut m, 3, 300);
+        m.lineage = Some(Lineage {
+            inherited: 0,
+            ancestors: vec![],
+            entry: 0,
+        });
+        m
+    }
+
+    #[test]
+    fn a_lineage_is_stored_and_read_back() {
+        let plain = Manifest {
+            lineage: None,
+            ..branch()
+        };
+        let plain = plain.encode().len();
+        let mut many = branch();
+        let l = many.lineage.as_mut().unwrap();
+        let volume = |n| [n as u8 + 1; 16];
+        l.ancestors = (0..MAX_ANCESTORS)
+            .map(|n| Ancestor {
+                volume: volume(n + 20),
+                end: 1 + n as u64 / 3,
+            })
+            .collect();
+        let mut one = branch();
+        one.lineage.as_mut().unwrap().ancestors.remove(0);
+        for (m, ancestors) in [(&one, 1), (&branch(), 2), (&many, 16)] {
+            assert_eq!(m.ancestors().len(), ancestors);
+            let raw = m.encode();
+            assert_eq!(raw.len(), plain + 6 + 46 + 24 * (ancestors - 1));
+            let got = Manifest::decode(&raw).unwrap();
+            assert_eq!(&got, m);
+            assert_eq!((got.inherited(), got.writable), (300, true));
         }
+        let m = detached(&branch());
+        let got = Manifest::decode(&m.encode()).unwrap();
+        assert_eq!(got, m);
+        assert!(got.writable && got.ancestors().is_empty());
+
+        // The first one of a branch, with one user.
+        let first = Manifest {
+            generation: 1,
+            epoch: 1,
+            deferred_free: Default::default(),
+            next_block: 6 * 512,
+            table: Arc::new(TableRoot::new(512, 6)),
+            blocks_in_use: 300,
+            quota_usage: vec![(1000, 290)],
+            roots: Roots {
+                snaps: TreeRoot::default(),
+                ..full().roots
+            },
+            ..one
+        };
+        let raw = first.encode();
+        assert!(raw.len() < 600, "{} bytes", raw.len());
+        assert_eq!(Manifest::decode(&raw).unwrap(), first);
+    }
+
+    #[test]
+    fn validate_rejects_a_wrong_lineage() {
+        fn of(m: &mut Manifest) -> &mut Lineage {
+            m.lineage.as_mut().unwrap()
+        }
+        let good = branch();
+        good.validate().unwrap();
+        detached(&good).validate().unwrap();
+        let wrong = |what: &str, spoil: fn(&mut Manifest)| {
+            let mut m = good.clone();
+            spoil(&mut m);
+            m.validate().expect_err(what);
+        };
+        wrong("none", |m| m.lineage = None);
+        let mut m = full();
+        m.lineage = good.lineage.clone();
+        m.validate().expect_err("no segments of others");
+        wrong("17 ancestors", |m| {
+            let other = |n: u8| Ancestor {
+                volume: [n + 20; 16],
+                end: 6,
+            };
+            of(m).ancestors = (0..17).map(other).collect()
+        });
+        wrong("not in order", |m| of(m).ancestors[0].end = 7);
+        wrong("an end of 0", |m| of(m).ancestors[0].end = 0);
+        wrong("a gap before the own ones", |m| of(m).ancestors[1].end = 5);
+        wrong("beyond the own ones", |m| of(m).ancestors[1].end = 7);
+        wrong("no uuid", |m| of(m).ancestors[0].volume = [0; 16]);
+        wrong("twice", |m| of(m).ancestors[0].volume = [2; 16]);
+        wrong("of itself", |m| of(m).ancestors[1].volume = m.uuid);
+        wrong("no entry", |m| of(m).entry = 0);
+        wrong("no bit 62", |m| of(m).entry ^= 1 << 62);
+        wrong("bit 63", |m| of(m).entry |= 1 << 63);
+        wrong("snapshot 0", |m| of(m).entry = entry_key(0, 7));
+        wrong("blocks of nobody", |m| of(m).ancestors.clear());
+        wrong("an entry of nobody", |m| {
+            *m = detached(m);
+            of(m).entry = entry_key(5, 3);
+        });
+        wrong("inherited, but of nobody", |m| {
+            *m = detached(m);
+            of(m).inherited = 1;
+        });
+        wrong("more inherited than in use", |m| of(m).inherited = 321);
+        wrong("one inherited too many", |m| of(m).inherited += 1);
+        wrong("one in use too many", |m| m.blocks_in_use += 1);
+        wrong("no inodes", |m| m.roots.inodes = TreeRoot::default());
+        wrong("no names", |m| m.roots.dirs = TreeRoot::default());
+        wrong("no extents", |m| m.roots.extents = TreeRoot::default());
+        let mut m = good.clone();
+        m.roots.snaps = TreeRoot::default();
+        m.validate().expect("no tree of snapshots yet");
+        // Two branches, and nothing written between them.
+        of(&mut m).ancestors[0].end = 6;
+        m.validate().expect("an empty range");
+        // No other volume is without that tree, but for one without anything.
+        let mut m = full();
+        m.validate().unwrap();
+        m.snaps = SnapHead::default();
+        m.validate().unwrap();
+        m.roots.snaps = TreeRoot::default();
+        let e = m.validate().unwrap_err();
+        assert_eq!(e, "the tree of snapshots has no node");
+        let none = Manifest::genesis(VolumeId([1; 16]), "n", 10);
+        none.validate().expect("the template");
+    }
+
+    #[test]
+    fn a_lineage_changes_only_by_falling() {
+        fn of(m: &mut Manifest) -> &mut Lineage {
+            m.lineage.as_mut().unwrap()
+        }
+        let prev = branch();
+        let next = |change: fn(&mut Manifest)| {
+            let mut n = prev.next();
+            change(&mut n);
+            n.check_follows(&prev)
+        };
+        next(|_| {}).unwrap();
+        next(|m| of(m).inherited -= 300).unwrap();
+        next(|m| of(m).inherited += 1).unwrap_err();
+        next(|m| m.lineage = None).unwrap_err();
+        next(|m| of(m).entry += 1).unwrap_err();
+        next(|m| of(m).ancestors[0].end = 1).unwrap_err();
+        next(|m| of(m).ancestors[0].volume = [3; 16]).unwrap_err();
+        next(|m| *m = detached(m)).expect_err("the last generation used them");
+        let m = full();
+        let mut n = m.next();
+        n.lineage = prev.lineage.clone();
+        n.check_follows(&m).expect_err("no volume becomes a branch");
+
+        // With nothing left of them they go, both at once.
+        let mut prev = branch();
+        of(&mut prev).inherited = 0;
+        detached(&prev).next().check_follows(&prev).unwrap();
+        let mut n = detached(&prev).next();
+        of(&mut n).entry = of(&mut prev).entry;
+        n.check_follows(&prev).unwrap_err();
+        let gone = detached(&prev).next();
+        prev.next().next().check_follows(&gone).unwrap_err();
+        gone.next().check_follows(&gone).unwrap();
+        for m in [gone.takeover("node-b"), gone.next()] {
+            assert_eq!(m.lineage, gone.lineage);
+        }
+    }
+
+    /// It would read zeros where the blocks of the parent are.
+    #[test]
+    fn a_build_without_the_section_refuses_it() {
+        let raw = branch().encode();
+        let p = &raw[raw.len() - (46 + 24)..];
+        let rest = map_sections(&raw, |tag, p| (tag != TAG_LINEAGE).then(|| p.to_vec()));
+        let with = |tag, p: &[u8]| {
+            let raw = with_extra_section(&rest, tag, p);
+            Manifest::decode(&raw).map_err(|e| e.to_string())
+        };
+        assert_eq!(with(TAG_LINEAGE, p).unwrap(), branch());
+        // For a build that has never heard of it, its number is like this one.
+        let e = with(TAG_LINEAGE + 0x100, p).unwrap_err();
+        assert!(e.contains("manifest needs unknown section 0x8116"), "{e}");
+        let e = with(TAG_LINEAGE, &[b"\x02\0", &p[2..]].concat()).unwrap_err();
+        assert!(e.contains("a branch in a later format"), "{e}");
+        let e = with(TAG_LINEAGE, &[p, b"\0"].concat()).unwrap_err();
+        assert!(e.contains("trailing bytes"), "{e}");
+        with(TAG_LINEAGE, &p[..p.len() - 1]).unwrap_err();
+        let mut many = [p, &[7; 15 * 24]].concat();
+        many[18..22].copy_from_slice(&17u32.to_le_bytes());
+        let e = with(TAG_LINEAGE, &many).unwrap_err();
+        assert!(e.contains("a branch of 17 volumes"), "{e}");
+        // Without the section nobody knows whose the blocks are.
+        let e = with(0x100, p).unwrap_err();
+        assert!(e.contains("nothing says whose"), "{e}");
+    }
+
+    /// This build cannot go on with the copies, and can read the volume.
+    #[test]
+    fn a_detach_under_way_is_not_writable() {
+        let mut m = branch();
+        add_segment(&mut m, 3, 30);
+        // The sum is not checked once a segment was copied.
+        m.validate().unwrap();
+        let got = Manifest::decode(&m.encode()).unwrap();
+        assert!(!got.writable);
+        m.writable = false;
+        assert_eq!(got, m);
+    }
+
+    /// Whoever reads a manifest under a key gets that one of that volume, or an
+    /// error, and no other is ever written there.
+    #[test]
+    fn a_manifest_belongs_to_its_key() {
+        let store = Arc::new(MemObjectStore::new());
+        let keys = |n| VolumeKeys::new("r", VolumeId([n; 16])).unwrap();
+        let log = |n| ManifestLog::in_bucket(store.clone(), &keys(n));
+        let (ours, other) = (log(1), log(2));
+        let first = Manifest::genesis(VolumeId([1; 16]), "n1", 1000);
+        ours.create(&first).unwrap();
+        ours.commit(&first, &first.next()).unwrap();
+        let raw = store.get(&keys(1).manifest(1)).unwrap().unwrap();
+        map_sections(&raw, |tag, p| {
+            // No name of the volume is in it.
+            assert!(tag != TAG_OWNER || *p == *b"\x02\0\0\0n1\0\0\0\0\0\0\0\0");
+            None
+        });
+
+        // Not written.
+        let before = store.object_keys();
+        let Err(CommitError::Io(e)) = other.create(&first) else {
+            panic!("stored under another volume");
+        };
+        assert!(
+            e.to_string().contains("is not stored under vol/0202"),
+            "{e}"
+        );
+        assert_eq!(store.object_keys(), before);
+
+        // Nor read, however it came there.
+        let said = |r: io::Result<Option<u64>>| r.unwrap_err().to_string();
+        let reads = |log: &ManifestLog, gen| {
+            [
+                said(log.head(0).map(|m| m.map(|m| m.generation))),
+                said(log.get(gen).map(|m| m.map(|m| m.generation))),
+                said(log.get_tagged(gen).map(|m| m.map(|(m, _)| m.generation))),
+            ]
+        };
+        store.put(&keys(2).manifest(1), raw.clone()).unwrap();
+        let (one, two) = (VolumeId([1; 16]), VolumeId([2; 16]));
+        let want = format!("manifest 1 under vol/{two} is of volume {one}");
+        assert!(reads(&other, 1).iter().all(|e| *e == want), "{want}");
+        assert!(matches!(other.take_over("n2"), Err(CommitError::Io(_))));
+        // One of our own under the next generation.
+        store.put(&keys(1).manifest(3), raw).unwrap();
+        let want = "manifest object 3 holds generation 1";
+        assert!(reads(&ours, 3).iter().all(|e| e == want), "{want}");
+        assert!(ours
+            .take_over_at(3, |_| Ok(take_as(MarkFate::NoMark)))
+            .is_err());
+        assert!(other.get(2).unwrap().is_none() && ours.get(4).unwrap().is_none());
     }
 
     #[test]
     fn log_commit_and_fence() {
         let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let keys = VolumeKeys::new("r", "vol-1").unwrap();
+        let keys = VolumeKeys::new("r", VolumeId([1; 16])).unwrap();
         let log = ManifestLog::in_bucket(bucket.clone(), &keys);
         assert!(log.head(0).unwrap().is_none());
         assert!(matches!(log.take_over("n1"), Err(CommitError::Io(_))));
 
-        let g1 = Manifest::genesis("vol-1", "n1", [1; 16], 1000);
+        let g1 = Manifest::genesis(VolumeId([1; 16]), "n1", 1000);
         log.create(&g1).unwrap();
         assert!(
             matches!(log.create(&g1.clone()), Ok(())),
             "same bytes: own retry"
         );
-        let other = Manifest::genesis("vol-1", "n2", [2; 16], 1000);
+        let other = Manifest::genesis(VolumeId([1; 16]), "n2", 1000);
         assert!(matches!(log.create(&other), Err(CommitError::Fenced)));
 
         let mut g2 = g1.next();

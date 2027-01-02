@@ -11,7 +11,7 @@
 //! Commit sequence for an object volume:
 //!
 //! 1. `prepare_sync` (or `commit_async`) stages: it flushes dirty nodes,
-//!    closes the current segment (`BumpSpace::seal`), calls
+//!    closes the open segments (`BumpSpace::seal`), calls
 //!    [`VolumeSink::seal_below`] so the device stops accepting writes
 //!    below the boundary, and captures the roots, the deferred-free
 //!    queues and what changed in the space map. Nothing else is staged
@@ -80,14 +80,23 @@ pub fn now_nanos() -> u64 {
 }
 
 /// One B-tree root as committed: root block, its generation, the
-/// tree's entry count, and how many nodes it has. Nodes that only snapshots
-/// hold are not in that.
+/// tree's entry count (of the extent tree: its data blocks), and how many nodes
+/// it has. Nodes that only snapshots hold are not in that.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RootState {
     pub block: u64,
     pub gen: u32,
     pub len: u64,
     pub live_nodes: u64,
+}
+
+impl RootState {
+    /// An empty tree that has no node, not even a root. Only the tree of
+    /// snapshots may be one, in the first manifest of a branch: nothing is
+    /// uploaded before that.
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Which tree a root belongs to. Stored in manifests: never use a number
@@ -131,6 +140,8 @@ pub struct SnapHead {
 pub struct VolumeMeta {
     pub generation: u64,
     pub uuid: [u8; 16],
+    /// The secret key for the hash of names ([`crate::siphash`]). Never changes.
+    pub name_key: [u8; 16],
     /// Ascending by tree.
     pub roots: Vec<(TreeId, RootState)>,
     /// The owner may give out [`INODE_STEP`] numbers from here on before its
@@ -177,6 +188,10 @@ pub struct VolumeCommit {
     /// its changes to ([`crate::engine::Fs::set_change_log`]). None: it had none
     /// when this was staged.
     pub seq: Option<u64>,
+    /// When the stage began, in seconds since 1970. Every change that was
+    /// answered before is in this commit; one that was answered during its
+    /// upload may not be.
+    pub staged_secs: u64,
 }
 
 /// Why an object-volume commit failed.

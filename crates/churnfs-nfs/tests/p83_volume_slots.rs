@@ -14,6 +14,7 @@ use churnfs_core::engine::ROOT_INO;
 use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::nfs4;
 use churnfs_nfs::server::Shared;
+use churnfs_object::keys::test_id;
 use churnfs_object::namespace::NamespaceLog;
 use churnfs_object::{create_volume, Bucket, LivenessPolicy, MemObjectStore};
 use common::{NfsClient, Ops};
@@ -152,11 +153,11 @@ fn node(bucket: &Arc<dyn Bucket>, placeholder: churnfs_core::engine::Fs) -> Node
 #[test]
 fn no_filehandle_cluster() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (fs, _sink) = create_volume(Arc::clone(&bucket), "c", "va", "mkfs", 4096).unwrap();
+    let (fs, _sink) = create_volume(Arc::clone(&bucket), "c", test_id("va"), "mkfs", 4096).unwrap();
     let uuid = fs.uuid();
     drop(fs);
     let ns = NamespaceLog::new(Arc::clone(&bucket), "c").unwrap();
-    ns.add(&bucket, "c", "a", "va").unwrap();
+    ns.add(&bucket, "c", "a", test_id("va")).unwrap();
     let fs = placeholder_fs();
     let placeholder = fs.uuid();
     let n = node(&bucket, fs);

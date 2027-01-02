@@ -199,7 +199,7 @@ fn another_format_version_is_named() {
     overwrite(&img, 0, 100, &[0xFF; 8]);
     let named = |img: &PathBuf| {
         let e = Fs::open(img).err().unwrap().to_string();
-        assert!(e.contains("version 5") && e.contains("version 4"), "{e}");
+        assert!(e.contains("version 5") && e.contains("version 6"), "{e}");
     };
     named(&img);
     overwrite(&img, 0, 8, &[5]);

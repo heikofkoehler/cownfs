@@ -1,29 +1,30 @@
 //! P4: truly parallel reads.
 //!
-//! Exit criterion: 16 reader threads scale >= 8x vs 1 thread on cached data.
+//! Before P4, every read ran one after the other behind the global `Shared`
+//! mutex (`read_from` held it across the whole read); after P4, data I/O goes
+//! straight to the device via `&self` (positional pread) with no lock.
 //!
-//! The benchmark writes 16 files (3 MiB each), warms the page cache and the
-//! node cache, then measures aggregate `Fs::read` throughput with 1 and with
-//! 16 threads doing sequential 1 MiB reads. Before P4, every read serialized
-//! on the global `Shared` mutex (`read_from` held it across the whole read);
-//! after P4, data I/O goes straight to the device via `&self` (positional
-//! pread) with no lock.
+//! `p4_parallel_reads_run_at_once` looks for that fault without a clock: the
+//! device holds each read until 16 of them are in it. However slow or busy the
+//! machine is, they get there, unless one read keeps the others out.
+//!
+//! `p4_parallel_reads_scale` measures, by hand: 16 readers are to have >= 8x
+//! the throughput of one on cached data. That compares two times, so it says
+//! nothing on a machine with fewer cores or with other work. It writes 16 files
+//! (3 MiB each), warms the page cache and the node cache, then measures
+//! aggregate `Fs::read` throughput with 1 and with 16 threads doing sequential
+//! 1 MiB reads.
 //!
 //! One file per reader thread: the readahead tracker is per-inode shared
 //! state, so 16 threads on one inode would defeat each other's readahead
 //! and make the comparison unfair. Separate files give every thread the
 //! same sequential pattern.
-//!
-//! Hardware note: the 8x bar assumes a machine with enough cores to run 16
-//! readers in parallel. On a smaller machine the test asserts the ratio is
-//! comfortably above 1.0x (a globally-serialized read path would give ~1.0x),
-//! and still reports the raw ratio. Demanding 8x on 2 cores would test the
-//! hardware, not the code: even pure memcpy tops out ~1.7x here.
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
+use churnfs_core::block::{BlockDevice, FileDevice};
 use churnfs_core::engine::{Fs, ROOT_INO};
 
 /// 1 MiB read chunks; 16 files x 3 MiB; 64 MiB image.
@@ -102,7 +103,101 @@ fn measure(fs: &Arc<Fs>, inos: &[u64], expected: &[u64], nthreads: usize) -> f64
     (files_read * PASSES * FILE_SIZE) as f64 / secs
 }
 
+/// A device whose reads wait for each other once [`Meeting::call`] was called.
+struct Meeting {
+    dev: FileDevice,
+    state: Mutex<Met>,
+    all_here: Condvar,
+}
+
+#[derive(Default)]
+struct Met {
+    called: bool,
+    here: usize,
+    /// The most that were here at a time.
+    most: usize,
+}
+
+impl Meeting {
+    /// The next reads wait in here until there are [`NFILES`] of them.
+    fn call(&self) {
+        self.state.lock().unwrap().called = true;
+    }
+
+    fn attend(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.here += 1;
+        s.most = s.most.max(s.here);
+        if s.here == NFILES {
+            s.called = false;
+            self.all_here.notify_all();
+        }
+        // Long, since it is only waited for if somebody cannot come.
+        let limit = Duration::from_secs(60);
+        let wait = self.all_here.wait_timeout_while(s, limit, |s| s.called);
+        let mut s = wait.unwrap().0;
+        // Or each of them would wait so long.
+        s.called = false;
+        s.here -= 1;
+    }
+}
+
+impl BlockDevice for Meeting {
+    fn block_count(&self) -> u64 {
+        self.dev.block_count()
+    }
+    fn read_block(&self, n: u64, buf: &mut churnfs_core::Block) -> std::io::Result<()> {
+        self.attend();
+        self.dev.read_block(n, buf)
+    }
+    fn read_blocks(&self, start: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.attend();
+        self.dev.read_blocks(start, buf)
+    }
+    fn write_block(&self, n: u64, buf: &churnfs_core::Block) -> std::io::Result<()> {
+        self.dev.write_block(n, buf)
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        self.dev.sync()
+    }
+}
+
 #[test]
+fn p4_parallel_reads_run_at_once() {
+    let path = tmp_path("meeting");
+    let dev = Arc::new(Meeting {
+        dev: FileDevice::create(&path, 4096).expect("create"),
+        state: Mutex::default(),
+        all_here: Condvar::new(),
+    });
+    let mut fs = Fs::format_on(dev.clone(), 4096).expect("format");
+    let inos: Vec<u64> = (0..NFILES)
+        .map(|i| {
+            let name = format!("f{i}");
+            let ino = fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
+            fs.write(ino, 0, &[i as u8; 8192]).unwrap();
+            ino
+        })
+        .collect();
+    fs.commit().expect("commit");
+    // So that only the data comes from the device afterwards.
+    for &ino in &inos {
+        fs.read(ino, 0, 8192).unwrap();
+    }
+    dev.call();
+    std::thread::scope(|s| {
+        for (i, &ino) in inos.iter().enumerate() {
+            let fs = &fs;
+            s.spawn(move || assert_eq!(fs.read(ino, 0, 8192).unwrap(), [i as u8; 8192]));
+        }
+    });
+    let most = dev.state.lock().unwrap().most;
+    assert_eq!(most, NFILES, "so many reads were in the device at a time");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+#[ignore = "a measurement: needs 16 cores and nothing else running"]
 fn p4_parallel_reads_scale() {
     let path = tmp_path("bench");
     let _ = std::fs::remove_file(&path);

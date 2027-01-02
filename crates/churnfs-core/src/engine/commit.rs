@@ -122,13 +122,13 @@ impl Fs {
         sink.wants_commit(deferred_pending)
     }
 
-    /// Close the current segment and capture what commit `generation`
+    /// Close the open segments and capture what commit `generation`
     /// persists: the flushed roots, the deferred-free queues and the change
     /// of the space map, all as of this instant. Called right after a flush,
     /// with the inflight lock held. After an error the change is still in
     /// the allocator, for the next try. After Ok it is only in the result,
     /// which must be put in flight.
-    fn stage_volume(&self, generation: u64) -> Result<VolumeCommit, FsError> {
+    fn stage_volume(&self, generation: u64, staged_secs: u64) -> Result<VolumeCommit, FsError> {
         // First, since it fails if a block was freed twice. Blocks are freed
         // with `&mut Fs`, or before by `file_left`, so the queues do not
         // change until the end.
@@ -166,7 +166,7 @@ impl Fs {
             root(
                 tree::EXTENTS,
                 self.extents.root_id(),
-                self.extents.len(),
+                self.file_blocks as usize,
                 self.extents.nodes(),
             ),
             root(
@@ -210,6 +210,7 @@ impl Fs {
             meta: VolumeMeta {
                 generation,
                 uuid: self.sb.uuid,
+                name_key: self.sb.name_key,
                 roots,
                 next_inode: self.next_inode,
                 next_snap: self.next_snap,
@@ -225,7 +226,8 @@ impl Fs {
             },
             totals,
             delta,
-            seq: self.log_seq(),
+            seq: self.last_seq(),
+            staged_secs,
         })
     }
 
@@ -397,7 +399,8 @@ impl Fs {
         // the previous slot (which may still reference it) is dead after
         // the flip. In-memory bits stay set (E1 two-generation safety:
         // clearing them in memory would make the block reallocatable
-        // while the previous generation still references it).
+        // while the previous generation still references it). The bitmap
+        // knows these blocks, for pages that it has to read again.
         let bitmap_bytes = ((block_count + 63) / 64) as usize * 8;
         let off_in_block = bitmap_bytes % BLOCK_SIZE;
         let pad = if off_in_block == 0 {
@@ -421,6 +424,7 @@ impl Fs {
             (take, dropped)
         };
         let dropped_count = dropped.len() as u64;
+        sh.bitmap().writing_as_free(&dropped);
         // S4: materialize the bitmap to the target slot's area.
         // R1 fix: write to the *target superblock slot's* bitmap area.
         // Slot s owns area s (bitmap_start + s*blocks). The currently-active
@@ -489,6 +493,7 @@ impl Fs {
         }
         // Update the bitmap's area to the target (slot flip).
         sh.bitmap().set_area_start(write_start);
+        sh.bitmap().written_as_free(dropped);
         // P1: sb.bitmap_full_gen/delta_gen no longer updated here (they're
         // legacy from the delta scheme; with per-slot areas and no deltas,
         // they're not needed for correctness).
@@ -528,7 +533,7 @@ impl Fs {
         let r = self.extents.root_id();
         sb.extent_root = r.idx;
         sb.extent_root_gen = r.gen;
-        sb.extent_len = self.extents.len() as u64;
+        sb.extent_len = self.file_blocks;
         let r = self.snaps.root_id();
         sb.snap_root = r.idx;
         sb.snap_root_gen = r.gen;
@@ -789,6 +794,16 @@ impl Fs {
     /// out changes and the end of a commit, and the inflight lock the
     /// beginning of one.
     pub fn ticket_for_state(&self) -> Option<u64> {
+        self.state_ticket(true)
+    }
+
+    /// The same for somebody whom the log of the node will probably answer: it
+    /// does not wake the committer. See [`TxgCoord::ask`].
+    pub fn quiet_ticket_for_state(&self) -> Option<u64> {
+        self.state_ticket(false)
+    }
+
+    fn state_ticket(&self, wake: bool) -> Option<u64> {
         if self.read_only {
             return None;
         }
@@ -799,9 +814,42 @@ impl Fs {
         // commit in flight until a new ticket asks for it.
         let open = self.change_count() != self.staged_changes.load(SeqCst);
         if open || self.txg.is_dirty() || inflight.is_some() && self.txg.has_error() {
-            return Some(self.txg.mark_dirty());
+            return Some(match wake {
+                true => self.txg.mark_dirty(),
+                false => self.txg.mark_quiet(),
+            });
         }
         inflight.as_ref().map(|p| p.txg)
+    }
+
+    /// The same for the snapshots alone: which there are, their names and what
+    /// is stored about them. Changes of files do not count, so who asks again
+    /// and again does not wait for one commit after the other while others write.
+    pub fn ticket_for_snapshots(&self) -> Option<u64> {
+        if self.read_only {
+            return None;
+        }
+        if self.failed.is_some() {
+            return Some(self.txg.mark_dirty()); // it never settles
+        }
+        let inflight = self.commit_parts.inflight.lock().unwrap();
+        let id = self.snaps_txg;
+        if self.txg.synced() >= id {
+            return None;
+        }
+        // Ask for the commit, unless it is being written. After an error
+        // nobody does that, see above.
+        let staged = inflight.as_ref().is_some_and(|p| p.txg >= id);
+        if !staged || self.txg.has_error() {
+            self.txg.mark_dirty();
+        }
+        Some(id)
+    }
+
+    /// The snapshots have changed, and the next stage takes that up. It closes
+    /// the txg that is open now, or a later one if tickets are taken before.
+    pub(super) fn snapshots_changed(&mut self) {
+        self.snaps_txg = self.txg.current();
     }
 
     /// Checks before any commit phase that may stage.
@@ -856,6 +904,7 @@ impl Fs {
     }
 
     fn stage_inner(&self, only_if_flushed: bool) -> Result<Option<PreparedCommit>, FsError> {
+        let staged_secs = now_secs();
         // The blocks written so far belong to this commit: no more in-place
         // overwrites, not even if a later step fails.
         self.txg_allocated.lock().unwrap().clear();
@@ -883,7 +932,7 @@ impl Fs {
         }
         let mut quota_usage = std::collections::HashMap::new();
         let volume_commit = if self.volume.is_some() {
-            Some(self.stage_volume(new_sb.generation)?)
+            Some(self.stage_volume(new_sb.generation, staged_secs)?)
         } else {
             // S3: persist per-arena live counts so open() skips the O(tree)
             // reachability walk.

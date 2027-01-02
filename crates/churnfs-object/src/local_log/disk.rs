@@ -408,7 +408,20 @@ impl DiskFile for RealFile {
     /// std calls `fdatasync` on Linux and `F_FULLFSYNC` on macOS, where a plain
     /// `fsync` leaves the data in the cache of the drive.
     fn sync(&self) -> io::Result<()> {
+        #[cfg(debug_assertions)]
+        hang();
         self.file.sync_data()
+    }
+}
+
+/// For tests of the whole program, which cannot make a real disk hang: no sync ends
+/// as long as the file that CHURNFS_TEST_LOG_HANGS names is there. Not in a release.
+#[cfg(debug_assertions)]
+fn hang() {
+    static WHILE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let file = WHILE.get_or_init(|| std::env::var_os("CHURNFS_TEST_LOG_HANGS").map(Into::into));
+    while file.as_ref().is_some_and(|f| f.exists()) {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

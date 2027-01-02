@@ -17,6 +17,7 @@ use churnfs_nfs::cluster::{placeholder_fs, ClusterAgent, ClusterConfig};
 use churnfs_nfs::rpc;
 use churnfs_nfs::server::Shared;
 use churnfs_nfs::xdr::{Reader, Writer};
+use churnfs_object::keys::test_id;
 use churnfs_object::{create_volume, Bucket, LivenessPolicy, MemObjectStore};
 use common::{
     av_u32, establish_client, spawn_concurrent_server, spawn_read_only_server, spawn_shared,
@@ -30,6 +31,7 @@ const BADHANDLE: u32 = 10001;
 const NOTSUPP: u32 = 10004;
 const RESOURCE: u32 = 10018;
 const MINOR: u32 = 10021;
+const STALE_CLIENTID: u32 = 10022;
 const ATTRNOTSUPP: u32 = 10032;
 const BADXDR: u32 = 10036;
 const ILLEGAL: u32 = 10044;
@@ -40,7 +42,7 @@ const GETFH: u32 = 10;
 const CREATE: u32 = 6;
 
 /// Defined in NFSv4.0, but not implemented.
-const UNSUPPORTED: [u32; 9] = [7, 8, 13, 17, 19, 20, 23, 37, 39];
+const UNSUPPORTED: [u32; 7] = [7, 8, 17, 19, 20, 23, 37];
 
 /// What came back: overall status, tag, and number and status of each result.
 #[derive(Debug, PartialEq)]
@@ -249,7 +251,7 @@ fn a_read_only_server_answers_the_same() {
 #[test]
 fn the_namespace_root_answers_the_same() {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    create_volume(Arc::clone(&bucket), "c", "va", "mkfs", 4096).unwrap();
+    create_volume(Arc::clone(&bucket), "c", test_id("va"), "mkfs", 4096).unwrap();
     let mut shared = Shared::new(placeholder_fs());
     let config = ClusterConfig {
         bucket,
@@ -268,6 +270,20 @@ fn the_namespace_root_answers_the_same() {
     let agent = ClusterAgent::new(config, &mut shared, |_| {}).unwrap();
     let srv = spawn_shared(shared, [0; 16]);
     every_number(&srv.addr);
+    // It is a directory, and what names no file is for the whole server.
+    let mut ops = Ops::new();
+    ops.putrootfh();
+    ops.getfh();
+    let mut c = Wire::connect(&srv.addr);
+    let asked = bytes(|o| o.lockt(2, 0, 9, 1, b"owner"));
+    let got = c.call(&with_raw(3, ops, &asked));
+    assert_eq!(got, failed(GETFH, 13, ISDIR));
+    let mut ops = Ops::new();
+    ops.putrootfh();
+    ops.getfh();
+    let released = bytes(|o| o.release_lockowner(1, b"owner"));
+    let got = c.call(&with_raw(3, ops, &released));
+    assert_eq!(got, failed(GETFH, 39, STALE_CLIENTID));
     let _ = agent.lease().stop();
 }
 
@@ -285,6 +301,7 @@ fn valid_operations() -> Vec<Vec<u8>> {
         bytes(|o| o.link(b"later")),
         bytes(|o| o.lock_new(2, 1, 2, 0, 9, &id, b"owner")),
         words(&[12, 2, 0, 0, 0, 0, 9, 0, 1, 7, 7, 7, 7]), // LOCK of a known owner
+        bytes(|o| o.lockt(2, 0, 9, 1, b"owner")),
         bytes(|o| o.locku(2, 1, &id, 0, 9)),
         bytes(|o| o.lookup(b"name")),
         bytes(|o| o.open(1, b"owner", 3, 1, 0, &attrs, 0, b"later")),
@@ -295,6 +312,7 @@ fn valid_operations() -> Vec<Vec<u8>> {
         bytes(|o| o.putfh(&id, 1)),
         bytes(|o| o.read(0, 9)),
         bytes(|o| o.readdir(0, 4096, &[1, 33])),
+        bytes(|o| o.release_lockowner(1, b"owner")),
         bytes(|o| o.remove(b"later")),
         bytes(|o| o.rename(b"later", b"last")),
         bytes(|o| o.renew(1)),
@@ -466,15 +484,15 @@ fn a_repeated_request_gets_the_first_reply() {
     let mut ops = Ops::new();
     ops.putrootfh();
     ops.create_dir(b"once", 0o755);
-    let request = compound(0, &with_raw(3, ops, &words(&[13])));
+    let request = compound(0, &with_raw(3, ops, &words(&[17])));
     let first = c.raw(5000, 1, &request);
-    assert_eq!(answer(&first), failed(CREATE, 13, NOTSUPP));
+    assert_eq!(answer(&first), failed(CREATE, 17, NOTSUPP));
     assert_eq!(c.raw(5000, 1, &request), first);
 
     // One that changed nothing takes no place among the kept replies, which
     // shows if another request comes with its number.
-    let bad = compound(0, &words(&[1, 13]));
-    assert_eq!(answer(&c.raw(5001, 1, &bad)).ops, [(13, NOTSUPP)]);
+    let bad = compound(0, &words(&[1, 17]));
+    assert_eq!(answer(&c.raw(5001, 1, &bad)).ops, [(17, NOTSUPP)]);
     let good = compound(0, &words(&[1, PUTROOTFH]));
     assert_eq!(answer(&c.raw(5001, 1, &good)).ops, [(PUTROOTFH, OK)]);
 }

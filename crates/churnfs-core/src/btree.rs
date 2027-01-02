@@ -412,6 +412,8 @@ impl<S: NodeStore<K, V>, K: Clone, V: Clone> NodeStore<K, V> for Trial<'_, S, K,
 pub struct BTree<K, V, S: NodeStore<K, V>, const T: usize> {
     store: Arc<S>,
     root: NodeId,
+    /// Entries. Of an opened tree of extents it starts at the number of data
+    /// blocks, which is not less, and only [`Self::to_sorted_vec`] uses it.
     len: usize,
     /// Nodes reachable from `root`, if that is known (see [`Self::counted`]).
     nodes: Option<u64>,
@@ -1175,6 +1177,24 @@ impl<K: Ord + Clone, V: Clone, S: NodeStore<K, V>, const T: usize> BTree<K, V, S
         scan.run(&*self.store, self.root)
     }
 
+    /// The entry with the largest key up to `k`, if any. It reads the nodes
+    /// that [`Self::get`] reads to find that there is no `k`, and no others.
+    pub fn floor(&self, k: &K) -> Result<Option<(K, V)>, StoreError> {
+        let mut best = None;
+        let mut id = self.root;
+        loop {
+            let n = self.store.get(id)?;
+            let pos = n.keys.partition_point(|have| have <= k);
+            if pos > 0 {
+                best = Some((n.keys[pos - 1].clone(), n.vals[pos - 1].clone()));
+            }
+            if n.is_leaf() || best.as_ref().is_some_and(|(found, _)| found == k) {
+                return Ok(best);
+            }
+            id = n.children[pos];
+        }
+    }
+
     /// Largest key below `k`, if any.
     pub fn last_before(&self, k: &K) -> Result<Option<K>, StoreError> {
         let mut best = None;
@@ -1741,6 +1761,20 @@ mod tests {
         for k in 0..110u64 {
             let want = k.min(100).checked_sub(1);
             assert_eq!(t.last_before(&k).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn floor_is_the_last_up_to_a_key() {
+        let mut t = MemBTree::<u64, u64, 4>::new();
+        assert_eq!(t.floor(&5).unwrap(), None);
+        for i in 1..=100u64 {
+            t.insert(i * 3, i).unwrap();
+        }
+        for k in 0..310u64 {
+            let want = (k / 3).min(100);
+            let want = (want > 0).then_some((want * 3, want));
+            assert_eq!(t.floor(&k).unwrap(), want, "{k}");
         }
     }
 

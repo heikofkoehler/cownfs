@@ -2,8 +2,9 @@
 //! more than it asks for. That a full disk can be emptied is tested from
 //! outside, in `tests/full_disk.rs`.
 
-use super::tests::{fill, give_back, test_volume, MemDevice};
+use super::tests::{fill, give_back, test_volume, with_key, MemDevice};
 use super::*;
+use crate::siphash::Hashes;
 
 type Op = fn(&mut Fs) -> Result<(), FsError>;
 
@@ -22,22 +23,27 @@ fn mode(mode: u32, size: Option<u64>) -> SetAttrs {
 /// Files with many extents that the changes below use, one each.
 const LARGE: [&[u8]; 7] = [b"l0", b"l1", b"l2", b"l3", b"l4", b"l5", b"l6"];
 const MIDDLE: u64 = BLOCK_SIZE as u64 / 2;
+const LONG: [[u8; 255]; 3] = [[b'x'; 255], [b'y'; 255], [b'z'; 255]];
+
+/// A place in the middle of a large file, and there in the middle of a run.
+fn middle(fs: &Fs, ino: u64) -> Result<u64, FsError> {
+    let half = fs.getattr(ino)?.size / BLOCK_SIZE as u64 / 2;
+    Ok((half / RUN * RUN + half.min(2)) * BLOCK_SIZE as u64)
+}
 
 /// Changes of the files that [`build`] makes, with what each one asks for.
 #[rustfmt::skip]
-const OPS: [(&str, Change, Op); 27] = [
+const OPS: [(&str, Change, Op); 33] = [
     ("unlink", Change::Unlink, |fs| fs.unlink(ROOT_INO, LARGE[0])),
     ("truncate to 0", Change::Truncate, |fs| fs.truncate(ino(fs, LARGE[1]), 0)),
     ("truncate into the first block", Change::Truncate, |fs| fs.truncate(ino(fs, LARGE[2]), MIDDLE)),
     ("truncate into a block", Change::Truncate, |fs| {
         let ino = ino(fs, LARGE[3]);
-        let blocks = fs.getattr(ino)?.size / BLOCK_SIZE as u64;
-        fs.truncate(ino, blocks / 2 * BLOCK_SIZE as u64 + MIDDLE)
+        fs.truncate(ino, middle(fs, ino)? + MIDDLE)
     }),
     ("truncate to whole blocks", Change::Truncate, |fs| {
         let ino = ino(fs, LARGE[4]);
-        let blocks = fs.getattr(ino)?.size / BLOCK_SIZE as u64;
-        fs.truncate(ino, blocks / 2 * BLOCK_SIZE as u64)
+        fs.truncate(ino, middle(fs, ino)?)
     }),
     ("size and mode", Change::Truncate, |fs| fs.setattr(ino(fs, LARGE[5]), &mode(0o600, Some(MIDDLE)))),
     ("rename over a file", Change::RenameOver, |fs| fs.rename(ROOT_INO, b"small", ROOT_INO, LARGE[6])),
@@ -52,6 +58,11 @@ const OPS: [(&str, Change, Op); 27] = [
     ("link", Change::Names, |fs| fs.link(ino(fs, b"f"), ROOT_INO, b"new3")),
     ("rename", Change::Names, |fs| fs.rename(ROOT_INO, b"f", ROOT_INO, b"new4")),
     ("move a directory", Change::Names, |fs| fs.rename(ROOT_INO, b"d2", ino(fs, b"d3"), b"new5")),
+    ("create with a long name", Change::Names, |fs| fs.create(ROOT_INO, &LONG[0], 0o644, 0, 0).map(drop)),
+    ("rename to a long name", Change::Names, |fs| fs.rename(ROOT_INO, b"new1", ROOT_INO, &LONG[1])),
+    ("rename a long name", Change::Names, |fs| fs.rename(ROOT_INO, &LONG[0], ROOT_INO, &LONG[2])),
+    ("rename over a long name", Change::RenameOver, |fs| fs.rename(ROOT_INO, &LONG[1], ROOT_INO, &LONG[2])),
+    ("unlink a long name", Change::Unlink, |fs| fs.unlink(ROOT_INO, &LONG[2])),
     ("symlink", Change::Symlink(1), |fs| fs.symlink(ROOT_INO, b"new6", b"t", 0, 0).map(drop)),
     ("long symlink", Change::Symlink(1), |fs| fs.symlink(ROOT_INO, b"new7", &[b't'; 1000], 0, 0).map(drop)),
     ("symlink of two blocks", Change::Symlink(2), |fs| fs.symlink(ROOT_INO, b"new8", &[b't'; 5000], 0, 0).map(drop)),
@@ -60,6 +71,10 @@ const OPS: [(&str, Change, Op); 27] = [
     ("smaller attribute", Change::Xattrs(Some(20), 16), |fs| fs.setxattr(ino(fs, b"g"), b"a", b"1")),
     ("remove an attribute", Change::Xattrs(Some(16), 1), |fs| fs.removexattr(ino(fs, b"g"), b"b").map(drop)),
     ("new snapshot", Change::SnapshotCreate(0), |fs| fs.snapshot_create(b"new").map(drop)),
+    ("new snapshot with an ID", Change::SnapshotCreate(0), |fs| {
+        let origin = SnapOrigin { by: MadeBy::Admin, call: [1; 16], ..Default::default() };
+        fs.snapshot_make(b"named", &origin).map(drop)
+    }),
     ("delete a snapshot", Change::SnapshotDelete, |fs| {
         let (id, _) = fs.snapshot_list()?[0];
         fs.snapshot_delete(id)
@@ -78,13 +93,14 @@ fn all(fs: &Fs) -> impl PartialEq {
         fs.snaps.to_sorted_vec().unwrap(),
         fs.closing.clone(),
     );
-    let next = (fs.next_inode, fs.next_snap, fs.snaps_change);
+    let next = (fs.next_inode, fs.next_snap, fs.change_counter());
     let other = (fs.quota_usage.clone(), fs.xattrs.clone());
     (space, trees, next, other, fs.change_count())
 }
 
-/// The files that [`OPS`] use, the large ones with `extents` extents.
-fn build(fs: &mut Fs, extents: u64, snapshots: u32) {
+/// The files that [`OPS`] use, the large ones with `extents` blocks, each an
+/// extent or `joined`.
+fn build(fs: &mut Fs, extents: u64, snapshots: u32, joined: bool) {
     const B: u64 = BLOCK_SIZE as u64;
     let create = |fs: &mut Fs, name: &[u8]| fs.create(ROOT_INO, name, 0o644, 7, 0).unwrap();
     for name in LARGE {
@@ -96,6 +112,9 @@ fn build(fs: &mut Fs, extents: u64, snapshots: u32) {
             let data = vec![0; (blocks * B) as usize];
             fs.write(ino, i * (step + 3) * B, &data).unwrap();
         }
+    }
+    if joined {
+        fs.debug_join_extents(RUN).unwrap();
     }
     for i in 0..300 {
         create(fs, format!("file{i}").as_bytes());
@@ -140,15 +159,15 @@ fn companions(fs: &Fs) -> u64 {
 }
 
 /// Do each of [`OPS`] with 0, 1, 2, ... free blocks until it works.
-fn sweep(volume: bool, extents: u64, snapshots: u32, committed: bool) {
+fn sweep(volume: bool, extents: u64, snapshots: u32, committed: bool, joined: bool) {
     // Room for the trees too.
     let blocks = (LARGE.len() as u64 + 1) * extents + 6_000;
     let dev = Arc::new(MemDevice::default());
     let mut fs = match volume {
         true => test_volume(blocks),
-        false => Fs::format_on(dev.clone(), blocks).unwrap(),
+        false => with_key(Fs::format_on(dev.clone(), blocks).unwrap(), 1),
     };
-    build(&mut fs, extents, snapshots);
+    build(&mut fs, extents, snapshots, joined);
     let mut most = (0, "");
     for (name, change, op) in OPS {
         let change = match change {
@@ -160,7 +179,7 @@ fn sweep(volume: bool, extents: u64, snapshots: u32, committed: bool) {
         }
         let ctx = format!(
             "{name}, volume {volume}, {extents} extents, {snapshots} snapshots, \
-             committed {committed}"
+             committed {committed}, joined {joined}"
         );
         if committed {
             fs.commit().unwrap();
@@ -220,9 +239,11 @@ fn sweep(volume: bool, extents: u64, snapshots: u32, committed: bool) {
 /// below does the rest.
 fn small_sweep(volume: bool) {
     for (extents, snapshots) in [(1, 0), (1, 40), (5_000, 0), (5_000, 3)] {
-        sweep(volume, extents, snapshots, true);
+        sweep(volume, extents, snapshots, true, false);
     }
-    sweep(volume, 100, 3, false);
+    sweep(volume, 100, 3, false, false);
+    sweep(volume, 100, 3, false, true);
+    sweep(volume, 5_000, 1, true, true);
 }
 
 #[test]
@@ -243,15 +264,19 @@ fn without_space_nothing_changes_nightly() {
             for snapshots in [0, 1, 3, 40] {
                 s.spawn(move || {
                     for extents in [1, 100, 5_000] {
-                        sweep(volume, extents, snapshots, true);
+                        sweep(volume, extents, snapshots, true, false);
+                        sweep(volume, extents, snapshots, true, true);
                     }
                 });
             }
             s.spawn(move || {
-                sweep(volume, 100, 0, false);
-                sweep(volume, 100, 3, false);
+                for joined in [false, true] {
+                    sweep(volume, 100, 0, false, joined);
+                    sweep(volume, 100, 3, false, joined);
+                }
             });
-            s.spawn(move || sweep(volume, 100_000, volume as u32, true));
+            s.spawn(move || sweep(volume, 100_000, volume as u32, true, false));
+            s.spawn(move || sweep(volume, 100_000, volume as u32, true, true));
         }
     });
 }
@@ -261,7 +286,9 @@ fn without_space_nothing_changes_nightly() {
 /// or shared with snapshots.
 #[test]
 fn no_change_takes_more_than_it_asks_for() {
-    for seed in 1..=4u64 {
+    for seed in 1..=6u64 {
+        // Names that collide, too.
+        let _few = Hashes::only((seed > 4).then_some(8));
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut rnd = move |n: u64| {
             x ^= x << 13;
@@ -269,10 +296,17 @@ fn no_change_takes_more_than_it_asks_for() {
             x ^= x << 17;
             (x >> 8) % n
         };
-        let mut fs = test_volume(1 << 30);
-        let name = |n: u64| format!("{:03}-{n}", n * 7919 % 997).into_bytes();
+        let mut fs = with_key(test_volume(1 << 30), seed as u8);
+        // Of one record up to five.
+        let name = |n: u64| {
+            let len = [3, 46, 255, 200, 255][n as usize % 5];
+            format!("{n:0>len$}").into_bytes()
+        };
         let mut tight = std::collections::BTreeMap::new();
         for step in 0..6_000 {
+            if seed % 2 == 0 && step % 50 == 49 {
+                fs.debug_join_extents(step / 50 % RUN + 1).unwrap();
+            }
             let (a, b) = (rnd(900), rnd(900));
             let (old, new) = (name(a), name(b));
             let find = |fs: &Fs, name: &[u8]| fs.lookup(ROOT_INO, name).unwrap();
@@ -360,8 +394,62 @@ fn no_change_takes_more_than_it_asks_for() {
         );
         println!("asked for and not used, at least: {tight:?}");
         assert_eq!(tight.len(), 10, "{tight:?}");
-        assert!(h.dirs >= 3 && h.inodes >= 2 && h.extents >= 3);
+        // Joined, they fill fewer levels.
+        assert!(h.dirs >= 3 && h.inodes >= 2 && h.extents >= 2 + seed % 2);
         fs.check().unwrap();
+    }
+}
+
+/// The truncate that needs all that it asks for: it ends inside the last
+/// extent, whose block there goes into the only leaf, and that is full.
+#[test]
+fn a_truncate_that_splits_a_full_leaf() {
+    const B: u64 = BLOCK_SIZE as u64;
+    let full = 2 * T_EXTENT as u64 - 1;
+    for volume in [false, true] {
+        let build = || {
+            let mut fs = match volume {
+                true => test_volume(4096),
+                false => with_key(
+                    Fs::format_on(Arc::new(MemDevice::default()), 4096).unwrap(),
+                    1,
+                ),
+            };
+            let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+            let last = (full - 1) * RUN * B;
+            // The first node of the tree, or it gets between these blocks.
+            fs.write(ino, 0, &[1]).unwrap();
+            fs.write(ino, last, &[1; RUN as usize * BLOCK_SIZE])
+                .unwrap();
+            assert_eq!(fs.debug_join_extents(RUN).unwrap(), 1);
+            for i in 1..full - 1 {
+                fs.write(ino, i * RUN * B, &[1]).unwrap();
+            }
+            fs.commit().unwrap();
+            fs.ensure_pinned().unwrap();
+            assert_eq!(fs.extents.to_sorted_vec().unwrap().len() as u64, full);
+            (fs, ino, last + B + MIDDLE)
+        };
+        let (fs, ..) = build();
+        let h = fs.heights().unwrap();
+        assert_eq!(h.extents, 1);
+        let (needs, asks) = (
+            Change::Truncate.blocks(h),
+            Change::Truncate.blocks(h) + Change::Truncate.leaves(h),
+        );
+        for free in [asks - 1, asks] {
+            let (mut fs, ino, size) = build();
+            let taken = fill(&fs, free);
+            let r = fs.truncate(ino, size);
+            if free < asks {
+                assert!(matches!(r, Err(FsError::NoSpace)));
+            } else {
+                r.unwrap();
+                assert_eq!(free - fs.free_block_count(), needs);
+            }
+            give_back(&fs, taken);
+            fs.check().unwrap();
+        }
     }
 }
 

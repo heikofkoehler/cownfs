@@ -21,7 +21,9 @@ use crate::{Block, BLOCK_SIZE};
 /// The first 8 bytes of each superblock slot. The test
 /// `churnfs-nfs/tests/p81_format_tags.rs` lists the tags of all stored formats.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"churnfs1");
-pub const VERSION: u32 = 4;
+/// 4 had whole names in the keys of the directory tree, 5 one block in each
+/// extent.
+pub const VERSION: u32 = 6;
 
 /// Magic identifying a bitmap CRC sidecar area. Without it the slot's bitmap
 /// counts as damaged.
@@ -95,6 +97,7 @@ pub struct Superblock {
     pub dir_len: u64,
     pub extent_root: u64,
     pub extent_root_gen: u32,
+    /// Data blocks, not entries.
     pub extent_len: u64,
     pub snap_root: u64,
     pub snap_root_gen: u32,
@@ -102,8 +105,9 @@ pub struct Superblock {
     // Allocators.
     pub next_inode: u64,
     pub next_snap: u64,
-    /// No longer used, all zeros: the lease has its own block ([`crate::lease`]).
-    pub lease_holder: [u8; 32],
+    /// The secret key for the hash of names ([`crate::siphash`]). Never
+    /// changes: the directories are sorted by it. Not for logs or messages.
+    pub name_key: [u8; 16],
     /// No longer used, always 0.
     pub lease_expiry: u64,
     /// No longer used, like the next two: they belonged to a scheme that
@@ -164,7 +168,8 @@ impl Superblock {
         hdr[160..168].copy_from_slice(&self.snap_len.to_le_bytes());
         hdr[168..176].copy_from_slice(&self.next_inode.to_le_bytes());
         hdr[176..184].copy_from_slice(&self.next_snap.to_le_bytes());
-        hdr[192..224].copy_from_slice(&self.lease_holder);
+        // 208 to 223 are free, zero.
+        hdr[192..208].copy_from_slice(&self.name_key);
         hdr[224..232].copy_from_slice(&self.lease_expiry.to_le_bytes());
         hdr[232..240].copy_from_slice(&self.bitmap_full_gen.to_le_bytes());
         hdr[240..248].copy_from_slice(&self.bitmap_delta_gen.to_le_bytes());
@@ -250,7 +255,7 @@ impl Superblock {
             snap_len: u64_at(160)?,
             next_inode: u64_at(168)?,
             next_snap: u64_at(176)?,
-            lease_holder: hdr[192..224].try_into().ok()?,
+            name_key: hdr[192..208].try_into().ok()?,
             lease_expiry: u64_at(224)?,
             bitmap_full_gen: u64_at(232)?,
             bitmap_delta_gen: u64_at(240)?,
@@ -274,11 +279,15 @@ impl Superblock {
         })
     }
 
-    /// Blank superblock; the engine fills in roots before writing.
+    /// Blank superblock with a new uuid and key; the engine fills in roots
+    /// before writing.
     pub fn blank(block_count: u64, bitmap_start: u64, bitmap_blocks: u64) -> Self {
-        let mut uuid = [0u8; 16];
+        let (mut uuid, mut name_key) = ([0u8; 16], [0u8; 16]);
         std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut uuid))
+            .and_then(|mut f| {
+                f.read_exact(&mut uuid)?;
+                f.read_exact(&mut name_key)
+            })
             .expect("/dev/urandom readable");
         Superblock {
             generation: 0,
@@ -301,7 +310,7 @@ impl Superblock {
             snap_len: 0,
             next_inode: 0,
             next_snap: 0,
-            lease_holder: [0u8; 32],
+            name_key,
             lease_expiry: 0,
             bitmap_full_gen: 0,
             bitmap_delta_gen: 0,

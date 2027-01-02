@@ -251,6 +251,21 @@ if [[ $OBJECT -eq 1 ]]; then
   step "obj: tree written across the crash is intact" oclient client-a verify ok-$RUN
   step "obj: no garbage left after the delay" reclaimed 100000
 
+  # At the level local a write is confirmed by the log on the disk of the server, maybe
+  # before the bucket has it. So the same server has to come back with all of them.
+  step "obj: it runs with a log" bash -c "
+    ${DC[*]} --profile object logs --no-log-prefix churnfs-obj | grep -x 'durability: local, log in /var/lib/churnfs'"
+  SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  step "obj: kill -9 the owner under a ledger" bash -c '
+    '"${DC[*]}"' --profile client run --rm --no-deps -e CHURNFS_SERVER=churnfs-obj client-a ledger local-'"$RUN"' 30 & pw=$!
+    sleep 10
+    '"${DC[*]}"' --profile object kill -s KILL churnfs-obj
+    '"${DC[*]}"' --profile object up -d --wait churnfs-obj
+    wait $pw'
+  step "obj: it read its log" bash -c "
+    ${DC[*]} --profile object logs --no-log-prefix --since $SINCE churnfs-obj | grep 'replayed [0-9]* changes from the log of this node'"
+  step "obj: every acknowledged write survived" oclient client-b ledger-verify local-$RUN
+
   # --- read replica (plan 2b) -------------------------------------------
   step "obj: read replica up" "${DC[@]}" --profile object up -d --wait --no-deps churnfs-ro
   step "obj: write a tree on the owner"      oclient client-a write rp-$RUN
@@ -285,6 +300,7 @@ fi
 
 if [[ $CLUSTER -eq 1 ]]; then
   # --- three nodes on one volume (plan 3c) --------------------------------
+  # At the level s3, so that every acknowledged write is at the node that takes over.
   # Timings from compose.yaml: T = 4 s, margin 2 s, heartbeat 0.5 s.
   CDC=("${DC[@]}" --profile cluster)
   NODES=(node-1 node-2 node-3)
@@ -411,7 +427,9 @@ if [[ $CLUSTER -eq 1 ]]; then
   step "move: hand off $OLD -> $TO" "${CDC[@]}" exec "$OLD" curl -fsS -X POST "http://127.0.0.1:3049/handoff?to=$TO"
   step "move: $TO serves"                    wait_owner 30 "$TO"
   echo "planned move took $((SECONDS - MOVED)) s"
-  step "move: faster than T + margin"        test $((SECONDS - MOVED)) -lt 6
+  # Not by the clock, see the same step with --namespace.
+  step "move: $TO was named as the next owner, and did not wait" bash -c \
+    "${CDC[*]} logs --no-log-prefix $TO | grep '^took over .* (planned move)'"
   step "move: old owner exits 0"             wait_exit "$OLD" 0 30
   step "move: trees moved along"             cclient "$TO" client-a verify c1-$RUN
   step "move: ledger moved along"            cclient "$TO" client-a ledger-verify crash-$RUN
@@ -444,16 +462,16 @@ if [[ $NS -eq 1 ]]; then
   # node resolving ns-1 for a referral could then name the tool's
   # short-lived container (the client got "Connection refused").
   nsclient() { local srv=$1; shift; "${DC[@]}" --profile client run --rm --no-deps -e CHURNFS_SERVER="$srv" "$@"; }
-  nsfsck() { "${NDC[@]}" run --rm --no-deps --entrypoint churnfs-fsck ns-init "s3://churnfs-test/ns-$RUN/$1" 2>/dev/null; }
+  nsfsck() { "${NDC[@]}" run --rm --no-deps --entrypoint churnfs-fsck ns-init --cluster "s3://churnfs-test/ns-$RUN/$1" 2>/dev/null; }
   # Who serves a volume: its manifest owner, once that node says so.
-  ns_owner() {  # ns_owner <vol>: prints the node serving <vol>
+  ns_owner() {  # ns_owner <name>: prints the node serving /<name>
     local o; o=$(nsfsck "$1" | sed -n 's/^manifest: .* owner=\([^ ]*\) .*/\1/p')
     [[ " ${NSNODES[*]} " == *" $o "* ]] || return 1
     "${NDC[@]}" logs --no-log-prefix ${NSSINCE:+--since "$NSSINCE"} "$o" 2>/dev/null \
-      | grep -q "serving volume $1 " || return 1
+      | grep -q "serving volume [0-9a-f]* at /$1 " || return 1
     echo "$o"
   }
-  wait_ns_owner() {  # wait_ns_owner <vol> <secs> [not-this-node]: sets NSOWNER
+  wait_ns_owner() {  # wait_ns_owner <name> <secs> [not-this-node]: sets NSOWNER
     local i o
     for i in $(seq 1 "$2"); do
       o=$(ns_owner "$1") && [[ "$o" != "${3:-}" ]] && { NSOWNER=$o; echo "$1 served by $o"; return 0; }
@@ -465,8 +483,8 @@ if [[ $NS -eq 1 ]]; then
   }
 
   step "ns: make /a and /b, start three nodes" "${NDC[@]}" up -d --wait ns-1 ns-2 ns-3
-  step "ns: vol1 placed" wait_ns_owner vol1 60; A_OWNER=$NSOWNER
-  step "ns: vol2 placed" wait_ns_owner vol2 60; B_OWNER=$NSOWNER
+  step "ns: /a placed" wait_ns_owner a 60; A_OWNER=$NSOWNER
+  step "ns: /b placed" wait_ns_owner b 60; B_OWNER=$NSOWNER
   FREE=$(ns_free "$A_OWNER" "$B_OWNER")
   echo "a on $A_OWNER, b on $B_OWNER, $FREE free"
 
@@ -490,11 +508,15 @@ if [[ $NS -eq 1 ]]; then
   nsclient "$B_OWNER" -e CHURNFS_SUBDIR=b client-a ledger mv-$RUN 25 & LEDGER=$!
   sleep 5
   MOVED=$SECONDS
-  step "ns: move vol2 $B_OWNER -> $FREE" \
-    "${NDC[@]}" exec "$FREE" curl -fsS -X POST "http://127.0.0.1:3049/move?volume=vol2&to=$FREE"
-  step "ns: $FREE serves vol2" wait_ns_owner vol2 30 "$B_OWNER"
+  step "ns: move /b $B_OWNER -> $FREE" \
+    "${NDC[@]}" exec "$FREE" curl -fsS -X POST -H "Authorization: Bearer e2e-tests" \
+    "http://127.0.0.1:3049/move?volume=b&to=$FREE"
+  step "ns: $FREE serves /b" wait_ns_owner b 30 "$B_OWNER"
   echo "planned move took $((SECONDS - MOVED)) s"
-  step "ns: move faster than T + margin" test $((SECONDS - MOVED)) -lt 6
+  # Not by the clock: the old owner commits first, which takes longer on a slow
+  # machine. The new one says whether it was named, or waited T + margin.
+  step "ns: $FREE was named as the next owner, and did not wait" bash -c \
+    "${NDC[*]} logs --no-log-prefix $FREE | grep ' at /b (planned move)'"
   step "ns: NFS state handed over, no grace (plan 5b)" bash -c \
     "${NDC[*]} logs --no-log-prefix $FREE | grep 'state records, no grace period'"
   wait $LEDGER; echo "ledger writer exit: $? (Linux 4.0 client on a moved volume, recorded)"
@@ -504,31 +526,54 @@ if [[ $NS -eq 1 ]]; then
     nsclient "$A_OWNER" -e CHURNFS_SUBDIR=b client-b verify rb-$RUN
   B_OWNER=$FREE
 
+  # Snapshots of /b by calls to the node that serves /a, which passes them on.
+  nssnap() {  # nssnap <node> <create|list|delete> <args...>
+    local node=$1 what=$2; shift 2
+    "${NDC[@]}" exec -T "$node" churnfs-snapshot "$what" --admin 127.0.0.1:3049 --token-file /admin.token "$@"
+  }
+  step "ns: snapshot of /b through $A_OWNER, which does not serve it" nssnap "$A_OWNER" create b before
+  step "ns: write /b after the snapshot" nsclient "$B_OWNER" -e CHURNFS_SUBDIR=b client-a write after-$RUN
+  step "ns: the snapshot has the tree from before" \
+    nsclient "$A_OWNER" -e CHURNFS_SUBDIR=b/.snapshots/before client-b verify rb-$RUN
+  step "ns: and not the one from after" \
+    nsclient "$A_OWNER" --entrypoint bash client-b -c '
+      mkdir -p /m && mount -t nfs4 -o vers=4.0,proto=tcp,port=2049 "$CHURNFS_SERVER:/" /m &&
+      ls /m/b/xclient > /tmp/now && ls /m/b/.snapshots/before/xclient > /tmp/then &&
+      cat /tmp/now && grep -q "^after-" /tmp/now && ! grep -q "^after-" /tmp/then'
+
   # Whole-cluster restart: stop every node, start them in another order;
   # both volumes come back with their data.
   step "ns: stop all nodes" "${NDC[@]}" stop ns-1 ns-2 ns-3
   NSSINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   step "ns: start in reverse order" bash -c "
     ${NDC[*]} start ns-3 && sleep 2 && ${NDC[*]} start ns-2 && sleep 2 && ${NDC[*]} start ns-1"
-  step "ns: vol1 back" wait_ns_owner vol1 60
-  step "ns: vol2 back" wait_ns_owner vol2 60
+  step "ns: /a back" wait_ns_owner a 60
+  step "ns: /b back" wait_ns_owner b 60
   step "ns: /a intact after restart" nsclient ns-1 -e CHURNFS_SUBDIR=a client-a verify ra-$RUN
   step "ns: /b intact after restart" nsclient ns-1 -e CHURNFS_SUBDIR=b client-b verify rb-$RUN
+  nssees() { nssnap "$1" list b | awk -F'\t' '$2 == "before" { f = 1 } END { exit !f }'; }
+  nslacks() { local all; all=$(nssnap "$1" list b) && ! grep before <<<"$all"; }
+  for n in "${NSNODES[@]}"; do
+    step "ns: $n lists the snapshot of /b" nssees "$n"
+  done
+  SNAP=$(nssnap ns-1 list b | awk -F'\t' '$2 == "before" { print $1 }')
+  step "ns: ns-2 deletes it" nssnap ns-2 delete b "$SNAP"
+  step "ns: ns-3 does not list it any more" nslacks ns-3
 
   # Split (plan 5c): /a/proj becomes a volume of its own at /c, placed on
   # the node that is free, and reached through a referral.
   step "ns: write /a/proj" nsclient ns-1 -e CHURNFS_SUBDIR=a/proj client-a write sp-$RUN
   sleep 3   # the owner's txg commits it; the split copies the newest commit
-  step "ns: split /a/proj into vol3 at /c" "${NDC[@]}" run --rm --no-deps --entrypoint churnfs-mkfs \
-    ns-init "s3://churnfs-test/ns-$RUN/vol3" --split-from vol1 --path /proj --junction c
-  step "ns: vol3 placed" wait_ns_owner vol3 60
+  step "ns: split /a/proj into a volume at /c" "${NDC[@]}" run --rm --no-deps --entrypoint churnfs-mkfs \
+    ns-init --cluster "s3://churnfs-test/ns-$RUN/c" --split-from a --path /proj
+  step "ns: /c placed" wait_ns_owner c 60
   step "ns: /c holds the split tree (through ns-1)" \
     nsclient ns-1 -e CHURNFS_SUBDIR=c client-b verify sp-$RUN
   step "ns: /a/proj still there" nsclient ns-1 -e CHURNFS_SUBDIR=a/proj client-b verify sp-$RUN
 
-  for v in vol1 vol2 vol3; do
-    step "ns: fsck $v clean" bash -c "
-      out=\$(${NDC[*]} run --rm --no-deps --entrypoint churnfs-fsck ns-init s3://churnfs-test/ns-$RUN/$v)
+  for v in a b c; do
+    step "ns: fsck /$v clean" bash -c "
+      out=\$(${NDC[*]} run --rm --no-deps --entrypoint churnfs-fsck ns-init --cluster s3://churnfs-test/ns-$RUN/$v)
       rc=\$?; echo \"\$out\"; [[ \$rc -eq 0 ]] && grep -q '^log: .* OK' <<<\"\$out\""
   done
   step "ns: memory: nothing was killed" no_oom

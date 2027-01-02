@@ -19,6 +19,7 @@ use churnfs_nfs::nfs4::{
     self, NFS4ERR_DELAY, NFS4ERR_LEASE_MOVED, NFS4ERR_MOVED, NFS4ERR_NOENT, NFS4ERR_STALE_CLIENTID,
     NFS4_OK,
 };
+use churnfs_object::keys::test_id;
 use churnfs_object::namespace::{ControlLog, NamespaceLog};
 use churnfs_object::{
     create_volume, Bucket, BucketOp, ClusterKeys, Fault, FaultBucket, MemObjectStore,
@@ -29,14 +30,15 @@ use nodes::{locations, rounds, Node, ROOT};
 /// A bucket with one volume, `va` at the junction `a`, and its uuid.
 fn one_volume() -> (Arc<dyn Bucket>, [u8; 16]) {
     let bucket: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (fs, _sink) = create_volume(Arc::clone(&bucket), ROOT, "va", "mkfs", 4096).unwrap();
+    let (fs, _sink) =
+        create_volume(Arc::clone(&bucket), ROOT, test_id("va"), "mkfs", 4096).unwrap();
     let ns = NamespaceLog::new(Arc::clone(&bucket), ROOT).unwrap();
-    ns.add(&bucket, ROOT, "a", "va").unwrap();
+    ns.add(&bucket, ROOT, "a", test_id("va")).unwrap();
     (bucket, fs.uuid())
 }
 
 fn owns(n: &Node) -> bool {
-    n.agent.owned_volume().as_deref() == Some("va")
+    n.agent.owned_volume() == Some(test_id("va"))
 }
 
 /// n1 serves va, n2 is a spare.
@@ -114,7 +116,7 @@ fn the_question_for_a_new_place_is_answered_at_once() {
     let mut c = NfsClient::connect(&n1.addr);
     let id = establish_client(&mut c, b"c");
     drop(c);
-    n1.agent.request_move("va", "n2").unwrap();
+    n1.agent.request_move("a", "n2").unwrap();
     rounds(&[&n1, &n2], "va moved", || owns(&n2));
     n1.stop();
     let n1 = Node::start(&bucket, "n1");
@@ -151,7 +153,7 @@ fn the_question_for_a_new_place_is_answered_at_once() {
 fn a_client_that_has_come_gets_a_second_address() {
     let (bucket, va) = one_volume();
     let (n1, n2) = two_nodes(&bucket);
-    n1.agent.request_move("va", "n2").unwrap();
+    n1.agent.request_move("a", "n2").unwrap();
     rounds(&[&n1, &n2], "va moved", || owns(&n2));
     let mut c = NfsClient::connect(&n2.addr);
     let here = |ip: &str| (ip.to_string(), "/a".to_string());
@@ -191,7 +193,7 @@ fn a_lookup_in_a_volume_that_moved_is_no_referral() {
     // By its name it is a referral.
     assert_eq!(by_name(&mut c), NFS4_OK);
     // It waits as others do while there is nobody to name.
-    n1.agent.request_move("va", "n2").unwrap();
+    n1.agent.request_move("a", "n2").unwrap();
     rounds(&[&n1], "va released", || n1.released());
     assert_eq!(lookup(&mut c), NFS4ERR_DELAY);
     rounds(&[&n2], "va taken", || owns(&n2));
@@ -213,7 +215,7 @@ fn a_node_that_takes_a_volume_does_not_send_clients_away() {
     assert_eq!(by_name(&mut c), NFS4_OK);
     assert_eq!(by_handle(&mut c, &va), NFS4ERR_MOVED);
     assert_eq!(place(&mut c, &va, None), at("n1"));
-    n1.agent.request_move("va", "n2").unwrap();
+    n1.agent.request_move("a", "n2").unwrap();
     rounds(&[&n1], "va released", || n1.released());
 
     let mut old = NfsClient::connect(&n1.addr);
@@ -284,8 +286,13 @@ fn an_idle_client_is_told_to_look_for_its_volumes() {
     let (n1, n2) = two_nodes(&bucket);
     let mut c = NfsClient::connect(&n1.addr);
     let id = establish_client(&mut c, b"c");
+    // A client without any does not move along.
+    let mut open = Ops::new();
+    open.putfh(&va, ROOT_INO);
+    open.open_create(id, b"o", 1, b"f", 0o644);
+    c.check_ok(b"open", open);
     drop(c);
-    n1.agent.request_move("va", "n2").unwrap();
+    n1.agent.request_move("a", "n2").unwrap();
     rounds(&[&n1, &n2], "va moved", || owns(&n2));
     n1.stop();
     let n1 = Node::start(&bucket, "n1");
@@ -314,7 +321,7 @@ fn an_idle_client_is_told_to_look_for_its_volumes() {
     assert_eq!(renew(&mut c, known), NFS4_OK);
 
     // A node that serves a volume may have something of the client.
-    n2.agent.request_move("va", "n1").unwrap();
+    n2.agent.request_move("a", "n1").unwrap();
     rounds(&[&n1, &n2], "va back", || owns(&n1));
     let other_start = id ^ (1 << 40);
     assert_eq!(renew(&mut c, other_start), NFS4ERR_STALE_CLIENTID);
@@ -340,7 +347,7 @@ fn a_volume_stays_with_an_owner_that_came_back() {
     let ctl = ControlLog::new(Arc::clone(&bucket), ROOT).unwrap();
     let mut late = ctl.head().unwrap().unwrap();
     late.generation += 1;
-    late.assignments = [("va".to_string(), "n2".to_string())].into();
+    late.assignments = [(test_id("va"), "n2".to_string())].into();
     late.controller = "n2".into();
     assert!(ctl.append(&late).unwrap());
     // n1 reads it before anybody corrects it.
@@ -348,16 +355,16 @@ fn a_volume_stays_with_an_owner_that_came_back() {
     assert!(!n1.released() && owns(&n1));
     // n2 waits for n1, until the controller, which is n2 itself, has corrected
     // it.
-    let given_up = "volume va: no longer waiting for it";
+    let given_up = format!("volume {}: no longer waiting for it", test_id("va"));
     let node = || {
         let c = ctl.head().unwrap().unwrap();
-        c.assignments.get("va").cloned()
+        c.assignments.get(&test_id("va")).cloned()
     };
     rounds(&[&n2, &n1], "va assigned to n1", || {
         node().as_deref() == Some("n1")
     });
     rounds(&[&n2, &n1], "n2 has given up", || {
-        n2.noted(given_up) || !n2.noted("waiting for its session to end")
+        n2.noted(&given_up) || !n2.noted("waiting for its session to end")
     });
     assert!(!n1.released() && owns(&n1) && !owns(&n2));
     let mut c = NfsClient::connect(&n1.addr);
@@ -367,7 +374,7 @@ fn a_volume_stays_with_an_owner_that_came_back() {
 
     // An operator can still move it. The mark of the move goes with the session
     // of the old owner.
-    n1.agent.request_move("va", "n2").unwrap();
+    n1.agent.request_move("a", "n2").unwrap();
     rounds(&[&n1, &n2], "va moved", || n1.released() && owns(&n2));
     n1.stop();
     rounds(&[&n2], "the move has ended", || {

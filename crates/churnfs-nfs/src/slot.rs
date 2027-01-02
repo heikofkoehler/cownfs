@@ -8,21 +8,40 @@
 //!
 //! Lock order: the table of [`Slots`] is a leaf, never held while a slot is
 //! used; then [`VolumeSlot::large_change`], then one `VolumeSlot::fs`, then
-//! what is inside the `Fs`. Nobody locks the `fs` of two slots.
+//! what is inside the `Fs`. Nobody locks the `fs` of two slots. A planned move
+//! waits for [`VolumeSlot::settling`] with `fs` locked, and takes that for a
+//! moment only.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::Fs;
 use churnfs_object::ObjectVolume;
 
-/// A file in any volume: inode numbers repeat between volumes.
+use crate::local_log::LocalReplies;
+use crate::server::PARKED;
+
+/// A file in any volume: inode numbers repeat between volumes, and between the
+/// live files of one and its snapshots. Sorted by volume first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileKey {
     pub volume: [u8; 16],
+    /// 0: a live file.
+    pub snap: u32,
     pub ino: u64,
+}
+
+impl FileKey {
+    /// A file that is in no snapshot.
+    pub fn live(volume: [u8; 16], ino: u64) -> FileKey {
+        FileKey {
+            volume,
+            snap: 0,
+            ino,
+        }
+    }
 }
 
 /// One served volume. It lives as long as anyone holds the `Arc`; new
@@ -48,6 +67,27 @@ pub struct VolumeSlot {
     commit: Mutex<CommitTry>,
     /// See [`Self::large_change`].
     pub(crate) large: Mutex<()>,
+    /// The log of this node. It may confirm changes of this volume.
+    pub(crate) local: Arc<LocalReplies>,
+    /// It did not take them, and is not asked again.
+    no_log: AtomicBool,
+    /// See [`Self::settling`].
+    settling: RwLock<()>,
+}
+
+/// The last change that the thread of a volume has seen, and when.
+pub(crate) struct Rest {
+    last: u64,
+    since: Instant,
+}
+
+impl Default for Rest {
+    fn default() -> Rest {
+        Rest {
+            last: 0,
+            since: Instant::now(),
+        }
+    }
 }
 
 /// A commit that takes longer than this is taken for an outage, although no
@@ -71,6 +111,7 @@ impl VolumeSlot {
         fs: Fs,
         volume: Option<Arc<ObjectVolume>>,
         txg_interval_ms: Arc<AtomicU64>,
+        local: Arc<LocalReplies>,
     ) -> Self {
         let mut verifier = [0u8; 8];
         std::fs::File::open("/dev/urandom")
@@ -86,13 +127,120 @@ impl VolumeSlot {
             txg_interval_ms,
             commit: Mutex::default(),
             large: Mutex::default(),
+            local,
+            no_log: AtomicBool::new(false),
+            settling: RwLock::default(),
         }
+    }
+
+    /// Give the changes to the log of this node, if it is ready only now.
+    pub(crate) fn attach_log(&self) {
+        let Some(v) = self.volume.as_ref().filter(|v| v.log().is_none()) else {
+            return;
+        };
+        if self.no_log.load(Ordering::SeqCst) || !self.local.in_use() || self.stopping() {
+            return;
+        }
+        if let Ok(mut fs) = self.fs.write() {
+            if !self.local.attach(&mut fs, v) {
+                self.no_log.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The change that the log must have to confirm what `fs` shows now. None:
+    /// only a commit can do that. `fs` is the one of this slot, and locked.
+    pub(crate) fn may_log(&self, fs: &Fs) -> Option<u64> {
+        let v = self.volume.as_ref()?;
+        let log = v.log()?;
+        if self.stopping() || !self.local.in_use() {
+            return None;
+        }
+        let seq = fs.logged_state()?;
+        // The volume was at rest. Under the lock, so that the last commit, which
+        // takes the mark away for good, is not before this.
+        if v.mark_clears() && seq > log.stored_to() {
+            v.mark_again();
+        }
+        Some(seq)
+    }
+
+    /// May a reply go out for a change that the log has? Not that the volume is
+    /// still ours: that is asked last ([`Self::unconfirmed`]).
+    pub(crate) fn log_confirms(&self) -> bool {
+        let young = |v: &Arc<ObjectVolume>| {
+            let log = v.log();
+            log.is_some_and(|log| log.younger_than(self.local.limits.unsaved))
+        };
+        !self.stopping() && (self.volume.as_ref()).is_some_and(|v| v.mark_holds() && young(v))
+    }
+
+    /// Commits begin so many ms apart. A client that was answered by the log asks for
+    /// none and may be quiet afterwards. So nothing may wait longer for the bucket
+    /// than the log confirms changes, whatever the interval of the server is.
+    pub(crate) fn interval(&self) -> u64 {
+        let interval = self.txg_interval_ms.load(Ordering::Relaxed);
+        let log = self.volume.as_ref().and_then(|v| v.log());
+        // Above are the values that tests give the thread.
+        if log.is_none() || interval >= PARKED {
+            return interval;
+        }
+        interval.min(self.local.limits.unsaved.as_millis() as u64)
+    }
+
+    /// Is a mark to be cleared, because nothing was changed for a while or the
+    /// log confirms nothing more? `rest`: of the thread that asks this again and
+    /// again.
+    pub(crate) fn mark_is_idle(&self, fs: &Fs, rest: &mut Rest) -> bool {
+        let Some(v) = self.volume.as_ref().filter(|v| v.log().is_some()) else {
+            return false;
+        };
+        let last = fs.last_seq().unwrap_or(0);
+        if last != rest.last {
+            *rest = Rest {
+                last,
+                since: Instant::now(),
+            };
+        }
+        let quiet = || v.is_marked() && rest.since.elapsed() >= self.local.limits.quiet;
+        !v.mark_clears() && (self.local.has_given_up() || quiet())
+    }
+
+    /// Clear the mark with the next commit, if it is still idle. True: there is
+    /// one to clear.
+    pub(crate) fn clear_mark(&self, rest: &mut Rest) -> bool {
+        let (Some(v), Ok(fs)) = (self.volume.as_ref(), self.fs.write()) else {
+            return false;
+        };
+        if !self.mark_is_idle(&fs, rest) || self.stopping() {
+            return false;
+        }
+        v.unmark(&fs);
+        v.is_marked()
     }
 
     /// For a change that fetches very many blocks: only one at a time in each
     /// volume has them in memory. Never ask for this with the lock of `fs`.
     pub(crate) fn large_change(&self) -> MutexGuard<'_, ()> {
         self.large.lock().unwrap()
+    }
+
+    /// Hold this from the moment when it is known whether the commit of an OPEN
+    /// has failed until its open is taken back. Whoever holds it waits neither
+    /// for `fs` nor for a commit.
+    pub(crate) fn settling(&self) -> RwLockReadGuard<'_, ()> {
+        self.settling.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_settling(&self) -> bool {
+        self.settling.try_write().is_err()
+    }
+
+    /// Returns once no open is about to be taken back. From then on none will
+    /// be, if all commits are made and the lock on `fs` keeps others out.
+    pub(crate) fn wait_settled(&self) {
+        drop(self.settling.write());
     }
 
     pub fn uuid(&self) -> [u8; 16] {
@@ -107,12 +255,9 @@ impl VolumeSlot {
         self.volume.as_ref()
     }
 
-    /// The key of this volume's file `ino`.
+    /// The key of this volume's live file `ino`.
     pub fn key(&self, ino: u64) -> FileKey {
-        FileKey {
-            volume: self.uuid,
-            ino,
-        }
+        FileKey::live(self.uuid, ino)
     }
 
     /// May requests for this volume be answered now? False while an object
@@ -272,9 +417,15 @@ impl Slots {
 mod tests {
     use super::*;
     use crate::cluster::placeholder_fs;
+    use churnfs_object::keys::test_id;
 
     fn slot() -> Arc<VolumeSlot> {
-        Arc::new(VolumeSlot::new(placeholder_fs(), None, Arc::default()))
+        Arc::new(VolumeSlot::new(
+            placeholder_fs(),
+            None,
+            Arc::default(),
+            Arc::default(),
+        ))
     }
 
     #[test]
@@ -389,8 +540,9 @@ mod tests {
     fn the_object_volume_has_its_say() {
         let bucket: Arc<dyn churnfs_object::Bucket> =
             Arc::new(churnfs_object::MemObjectStore::new());
-        let (fs, sink) = churnfs_object::create_volume(bucket, "r", "v", "n1", 1024).unwrap();
-        let s = VolumeSlot::new(fs, Some(Arc::clone(&sink)), Arc::default());
+        let (fs, sink) =
+            churnfs_object::create_volume(bucket, "r", test_id("v"), "n1", 1024).unwrap();
+        let s = VolumeSlot::new(fs, Some(Arc::clone(&sink)), Arc::default(), Arc::default());
         assert!(s.serving());
         sink.begin_handoff("n2").unwrap();
         assert!(!s.serving());
@@ -418,7 +570,7 @@ mod tests {
         // The newer generation of a volume goes in.
         let dev = Arc::new(churnfs_object::MemObjectDevice::new(1024));
         let old = Fs::format_on(Arc::clone(&dev) as _, 1024).unwrap();
-        let s = VolumeSlot::new(old, None, Arc::default());
+        let s = VolumeSlot::new(old, None, Arc::default(), Arc::default());
         let before = gen(&s);
         let mut new = Fs::open_on(dev).unwrap();
         new.create(1, b"f", 0o644, 0, 0).unwrap();

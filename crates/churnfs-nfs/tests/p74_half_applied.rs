@@ -29,8 +29,9 @@ impl Drop for Server {
 }
 
 /// The files whose blocks `block` lists if it is a leaf of the extent tree:
-/// a 32-byte header, then per entry the inode, the place in the file, the
-/// block (8 bytes each), a length and a checksum (4 bytes each).
+/// a 32-byte header, then per entry the inode (8 bytes), the place in the file
+/// (5), the first block with the length less one in the highest two bits (7),
+/// and four checksums (4 each).
 fn extent_leaf(block: &[u8]) -> Option<BTreeSet<u64>> {
     if block[0..2] != 0xB72Eu16.to_le_bytes() || block[2] != 1 {
         return None;
@@ -39,9 +40,9 @@ fn extent_leaf(block: &[u8]) -> Option<BTreeSet<u64>> {
     let u64_at = |at: usize| u64::from_le_bytes(block[at..at + 8].try_into().unwrap());
     let mut inos = BTreeSet::new();
     for i in 0..count {
-        let at = 32 + i * 32;
-        // Every file has one block, its first, and the length is 1.
-        if at + 32 > BLOCK || u64_at(at + 8) != 0 || block[at + 24..at + 28] != [1, 0, 0, 0] {
+        let at = 32 + i * 36;
+        // Every file has one block, its first.
+        if at + 36 > BLOCK || block[at + 8..at + 13] != [0; 5] || block[at + 19] >> 6 != 0 {
             return None;
         }
         inos.insert(u64_at(at));
@@ -99,8 +100,7 @@ fn server_exits_when_a_rename_fails_halfway() {
         inos.push(ino);
     }
     fs.commit().unwrap();
-    let uuid = fs.uuid();
-    drop(fs);
+    let uuid = common::close_image(fs, &img);
     let source = inos[10];
 
     // Damage a leaf of the extent tree and rename a file over one in it. The
@@ -184,8 +184,7 @@ fn a_truncate_on_a_full_disk_gets_through() {
         }
         fs.commit().unwrap();
     }
-    let uuid = fs.uuid();
-    drop(fs);
+    let uuid = common::close_image(fs, &img);
 
     let (mut server, addr) = start(&img, &[]);
     let mut c = NfsClient::connect(&addr);

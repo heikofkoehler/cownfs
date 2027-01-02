@@ -19,9 +19,11 @@
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
-use super::{Fs, FsError, SetAttrs, FTYPE_DIR, FTYPE_FILE, ROOT_INO};
+use super::{ExtentKey, Fs, FsError, SetAttrs, FTYPE_DIR, FTYPE_FILE, ROOT_INO};
 use crate::health::patiently;
 use crate::store::StoreError;
+use crate::wanted::Wanted;
+use crate::BLOCK_SIZE;
 
 /// A change that can be repeated. A new one needs a case in [`Fs::apply`], in
 /// [`Record::encode_head`] and in [`Record::decode`]; the limits that it checks
@@ -548,9 +550,18 @@ impl Fs {
         Ok(())
     }
 
-    /// The last change that a commit staged now has. None: there is no log.
-    pub(super) fn log_seq(&self) -> Option<u64> {
+    /// The number of the last change that went to the log, which a commit staged
+    /// now has. None: there is no log.
+    pub fn last_seq(&self) -> Option<u64> {
         self.log.as_ref().map(|l| l.seq)
+    }
+
+    /// The change that the log must have for all that this `Fs` shows. None: only
+    /// a commit can say that it is durable, because there is no log, no change
+    /// went there yet, or something was changed beside it.
+    pub fn logged_state(&self) -> Option<u64> {
+        let l = self.log.as_ref()?;
+        (l.seq > 0 && l.mark == self.log_mark()).then_some(l.seq)
     }
 
     /// Not with the tree of the dead lists: a stage adds to that, and no client
@@ -561,6 +572,13 @@ impl Fs {
             change_counter: self.change_counter(),
             next_inode: self.next_inode,
         }
+    }
+
+    /// What changed since the last change is in no log (tests).
+    #[cfg(test)]
+    pub(super) fn keep_from_log(&mut self) {
+        let mark = self.log_mark();
+        self.log.as_mut().expect("a log").mark = mark;
     }
 
     /// Before a change: whatever changed since the last one did so without
@@ -657,6 +675,75 @@ impl Fs {
             self.fail(format!("replay of change {seq}: {e}"));
         }
         done
+    }
+
+    /// Read into the caches what these records, each with its number, are going to need,
+    /// several blocks at a time. [`Self::replay`] reads one after the other. What is
+    /// missing after this, or cannot be read now, is left to that.
+    pub fn read_for_replay(&self, records: &[(u64, Vec<u8>)]) {
+        let mut wanted = Wanted::default();
+        while !wanted.is_large() {
+            wanted.without_store(|| {
+                for rec in records
+                    .iter()
+                    .filter_map(|(_, raw)| Record::decode(raw).ok())
+                {
+                    self.read_what_it_needs(&rec.op);
+                }
+            });
+            if wanted.is_empty() || wanted.fetch().is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Read most of what `op` needs. What misses a block goes on with the next one.
+    fn read_what_it_needs(&self, op: &Op) {
+        let entry = |dir: u64, name: &[u8]| {
+            let _ = self.getattr(dir);
+            let _ = self.place(dir, name);
+            if let Ok(Some((ino, _))) = self.lookup(dir, name) {
+                let _ = self.getattr(ino);
+            }
+        };
+        match *op {
+            Op::Create { parent, name, .. }
+            | Op::Mkdir { parent, name, .. }
+            | Op::Symlink { parent, name, .. }
+            | Op::Unlink { parent, name }
+            | Op::Rmdir { parent, name } => entry(parent, name),
+            Op::Link {
+                target,
+                parent,
+                name,
+            } => {
+                let _ = self.getattr(target);
+                entry(parent, name);
+            }
+            Op::Rename { from, old, to, new } => {
+                entry(from, old);
+                entry(to, new);
+            }
+            Op::Truncate { ino, .. } | Op::Setattr { ino, .. } => {
+                let _ = self.getattr(ino);
+            }
+            Op::Write {
+                ino, offset, data, ..
+            } => {
+                let _ = self.getattr(ino);
+                let size = BLOCK_SIZE as u64;
+                let end = offset.saturating_add(data.len() as u64);
+                let key = |at: u64| ExtentKey {
+                    ino,
+                    off: at / size,
+                };
+                let _ = self.extents.range(&key(offset), &key(end));
+                // The rest of a block that is written in part.
+                for at in [offset, end].into_iter().filter(|at| at % size != 0) {
+                    let _ = self.read_ahead(ino, at, 1, 0);
+                }
+            }
+        }
     }
 
     fn repeat(&mut self, seq: u64, raw: &[u8]) -> Result<(), FsError> {

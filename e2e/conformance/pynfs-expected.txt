@@ -1,36 +1,6 @@
 # pynfs: the tests that fail, and why. Form: see compare.py. The names are the
 # codes of its tests; run "testserver.py --showcodes" for the full list.
-# at least 410
-
-# Locks
-LKU7 both 4.7 LOCKU takes the state ID away, so it is EXPIRED afterwards
-LOCK4 both 4.7 a write lock is given on a file that is open for reading only
-LOCK8a both 4.7 a second LOCK with the state ID of the first is EXPIRED
-LOCK9a both 4.7 a second LOCK with the state ID of the first is EXPIRED
-LOCK16 both 4.7 a second LOCK with the state ID of the first is EXPIRED
-LOCK17 both 4.7 a second LOCK with the state ID of the first is EXPIRED
-LKU6b both 4.7 a second LOCK with the state ID of the first is EXPIRED
-RPLY5 both 4.7 a second LOCK with the state ID of the first is EXPIRED
-RPLY6 both 4.7 a second LOCK with the state ID of the first is EXPIRED
-LOCK9b both 4.7 an old state ID gets another error
-LOCK9c both 4.7 an old state ID gets another error
-LOCK10 both 4.7 the client ID in LOCK is not checked
-LKU3 both 4.7 LOCKU accepts a range of length 0 or past the end
-LKU4 both 4.7 LOCKU accepts a range of length 0 or past the end
-LOCK1 both 4.8 no LOCKT
-LKT1 both 4.8 no LOCKT
-LKT2a both 4.8 no LOCKT
-LKT2d both 4.8 no LOCKT
-LKT3 both 4.8 no LOCKT
-LKT4 both 4.8 no LOCKT
-LKT6 both 4.8 no LOCKT
-LKT7 both 4.8 no LOCKT
-LKT8 both 4.8 no LOCKT
-LKT9 both 4.8 no LOCKT
-LKTOVER both 4.8 no LOCKT
-RLOWN1 both 4.8 no RELEASE_LOCKOWNER
-RLOWN2 both 4.8 no RELEASE_LOCKOWNER
-RLOWN3 both 4.8 no RELEASE_LOCKOWNER
+# at least 417
 
 # State IDs
 RD10 both 6.4 READ, WRITE and SETATTR ignore the state ID and the open mode

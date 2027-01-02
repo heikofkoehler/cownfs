@@ -1,7 +1,7 @@
 //! What the log keeps in memory: which volumes have records that are not in the
 //! bucket, where those are, and who waits for them. No call of a disk is here.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use super::frame::{self, Note, GROUP, HEAD, LEN, NOTE};
@@ -141,6 +141,16 @@ pub(super) struct State {
     pub out: Option<String>,
     pub full: Option<Full>,
     pub synced: Place,
+    /// The checksum of the frame that ends at `synced`.
+    pub crc: u32,
+    /// The next frame has a note for this volume, which is none: a random number.
+    /// So it is unlike any frame of another copy of this directory.
+    pub start: Option<VolumeId>,
+    /// Such a frame is synced, so a beat may name this log.
+    pub started: bool,
+    /// Segments with a frame that a beat names, which may be the last one. They
+    /// stay as they are, also if nobody needs them.
+    pub named: BTreeSet<u64>,
     /// What the newest synced frame says: no segment below is needed.
     pub oldest: u64,
     /// Where the next frame goes.
@@ -149,8 +159,14 @@ pub(super) struct State {
     pub earlier: u64,
     /// Since when the disk works on what somebody waits for.
     pub busy: Option<Duration>,
-    /// Log IDs that recovery knew.
+    /// Log IDs that recovery knew: the one before this start, then the earlier
+    /// ones, also if they came from the segments.
     pub found_ids: Vec<LogId>,
+    /// Every ID that this directory had before this start, but for one with which
+    /// nothing was written. It does not change.
+    pub had: Vec<LogId>,
+    /// Volumes and epochs whose records were found and then dropped, in part or all.
+    pub released: HashSet<(VolumeId, u64)>,
     pub status: LogStatus,
 }
 
@@ -199,15 +215,16 @@ impl State {
         epoch: u64,
         seq: u64,
         stored: u64,
-        record: &[u8],
+        record: [&[u8]; 2],
     ) -> Result<(), Why> {
+        let len = record[0].len() + record[1].len();
         if self.out.is_some() {
             return Err(Why::GivenUp);
         }
-        if record.len() > self.sizes.record {
+        if len > self.sizes.record {
             return Err(Why::TooLarge);
         }
-        if self.waiting + LEN + record.len() > self.sizes.waiting {
+        if self.waiting + LEN + len > self.sizes.waiting {
             return Err(Why::Full);
         }
         // Nothing is missing before this change, whatever the log has.
@@ -248,11 +265,11 @@ impl State {
             }
         }
         let v = self.volumes.get_mut(volume).unwrap();
-        v.buf
-            .extend_from_slice(&(record.len() as u32).to_le_bytes());
-        v.buf.extend_from_slice(record);
+        v.buf.extend_from_slice(&(len as u32).to_le_bytes());
+        record.iter().for_each(|part| v.buf.extend_from_slice(part));
         v.next += 1;
-        self.waiting += LEN + record.len();
+        self.status.records += 1;
+        self.waiting += LEN + len;
         if v.waiting() >= self.sizes.idle {
             self.enqueue(volume);
         }
@@ -337,7 +354,14 @@ impl State {
             }
             keep
         });
-        v.spans.retain(|s| s.last() > covered);
+        let released = &mut self.released;
+        v.spans.retain(|s| {
+            let keep = s.last() > covered;
+            if !keep {
+                released.insert((*volume, s.epoch));
+            }
+            keep
+        });
         if epoch > v.epoch {
             self.begin(volume, epoch, up_to.saturating_add(1));
         } else if epoch == v.epoch {
@@ -362,9 +386,16 @@ impl State {
         }
         self.forget_if_done(volume);
         if self.lowest() > self.oldest {
-            self.full = None;
+            self.try_again();
         }
         self.work |= self.earlier_done();
+    }
+
+    /// There may be space now. Whoever waits for the first frame sees no more that it
+    /// was refused, so the writer has to try it again.
+    pub fn try_again(&mut self) {
+        self.full = None;
+        self.work |= self.start.is_some();
     }
 
     /// No volume needs a record from before the present log ID.
@@ -389,7 +420,7 @@ impl State {
     /// gets its share, or everything if no other waits.
     pub fn plan(&self) -> Plan {
         let notes = self.notes.len().min(self.sizes.notes);
-        let mut len = HEAD + notes * NOTE;
+        let mut len = HEAD + (notes + usize::from(self.start.is_some())) * NOTE;
         let mut parts = Vec::new();
         for id in &self.queue {
             let v = &self.volumes[id];

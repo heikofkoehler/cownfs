@@ -151,6 +151,6 @@ pub fn live_blocks(bucket: Arc<dyn Bucket>, keys: &VolumeKeys, m: &Manifest) -> 
             assert!(blocks.insert(segno * m.segment_blocks as u64 + i as u64));
         }
     });
-    assert_eq!(gen.unwrap(), Some(m.generation));
+    assert_eq!(gen.unwrap().map(|c| c.generation), Some(m.generation));
     blocks
 }

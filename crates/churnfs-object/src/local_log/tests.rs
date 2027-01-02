@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::frame::{self, Head, IdFile, Ids, HEAD};
-use super::fuzz::{sample, sample_record, ROUNDS, SAMPLE_ID, SMALL};
+use super::fuzz::{sample, sample_record, PAST_ID, ROUNDS, SAMPLE_ID, SMALL};
 use super::sim::{Rng, SimDisk, Trouble};
 use super::state::Stop;
 use super::writer::Writer;
@@ -39,7 +39,10 @@ struct Stepped {
 
 impl Stepped {
     fn start(disk: &SimDisk, sizes: Sizes, last: Option<LastBeat>) -> Result<Stepped, OpenError> {
-        let dir = LogDir::with_sizes(Arc::new(disk.clone()), sizes)?;
+        Stepped::of(LogDir::with_sizes(Arc::new(disk.clone()), sizes)?, last)
+    }
+
+    fn of(dir: LogDir, last: Option<LastBeat>) -> Result<Stepped, OpenError> {
         let heard = Arc::new(Heard::default());
         let (mut writer, found) = recover::recover(dir, last, heard.clone())?;
         writer.prepare();
@@ -56,10 +59,18 @@ impl Stepped {
     }
 
     fn beat(&self) -> Option<LastBeat> {
-        Some(LastBeat {
-            log: self.log.id(),
-            synced: self.log.synced(),
-        })
+        Some(self.log.end_for_test())
+    }
+
+    /// The first frame, and what the beat says then. None: there is no space, or
+    /// the disk failed.
+    fn first_beat(&mut self) -> Option<LastBeat> {
+        {
+            let mut st = self.log.core.state();
+            (st.start, st.full) = (Some(disk::random_id().unwrap()), None);
+        }
+        self.writer.work();
+        self.log.place_for_beat()
     }
 
     fn close(mut self) -> io::Result<()> {
@@ -70,7 +81,7 @@ impl Stepped {
 
     /// Appends change `seq`, waits for it, and returns what became of it.
     fn write(&mut self, v: u8, epoch: u64, seq: u64, stored: u64, record: &[u8]) -> Outcome {
-        if let Err(why) = self.log.append(volume(v), epoch, seq, stored, record) {
+        if let Err(why) = self.log.append(volume(v), epoch, seq, stored, record, b"") {
             assert!(
                 self.log.want(volume(v), epoch, seq).is_some(),
                 "nothing would ever answer"
@@ -110,10 +121,6 @@ fn volume(n: u8) -> VolumeId {
     v
 }
 
-fn beat_of(log: &Stepped) -> Option<LastBeat> {
-    log.beat()
-}
-
 // ---- Random runs with crashes ----
 
 #[derive(Default, Clone)]
@@ -136,6 +143,8 @@ struct Model {
     /// Everything that the log took.
     taken: BTreeMap<(u8, u64, u64), Vec<u8>>,
     beat: Option<LastBeat>,
+    /// No log got a new ID since then that no beat has named.
+    named: bool,
     /// Who waits, for which epoch and change.
     waits: BTreeMap<u8, (u64, u64)>,
     /// The last start has found damage.
@@ -181,16 +190,19 @@ impl Model {
 
     /// Starts on what a crash or a clean end has left, and compares.
     fn start(&mut self) -> Option<Stepped> {
-        let log = match Stepped::start(&self.disk, SMALL, self.beat) {
+        let mut log = match Stepped::start(&self.disk, SMALL, self.beat) {
             Ok(log) => log,
             Err(OpenError::Io(_)) => return None,
             Err(e) => panic!("{e}"),
         };
         let verdict = log.found.verdict.clone();
         let sound = matches!(verdict, Verdict::Whole | Verdict::New);
-        if !self.disk.a_sync_has_failed() && !self.spoiled {
+        if !self.disk.a_sync_has_failed() && !self.spoiled && self.named {
             assert!(sound, "nothing was wrong with the disk: {verdict:?}");
         }
+        // A false alarm, and like a true one it lasts until all volumes are done.
+        self.spoiled |= !sound && !self.named;
+        self.named &= verdict == Verdict::Whole;
         if self.damaged && self.volumes.iter().any(|v| v.not_done) {
             assert!(!sound, "damage is forgotten before all volumes are done");
         }
@@ -237,7 +249,19 @@ impl Model {
         }
         self.damaged = !sound;
         self.spoiled &= !sound;
-        self.beat = beat_of(&log);
+        // Nothing is confirmed before a beat has named a frame of this start.
+        let first = log.first_beat().or_else(|| {
+            // The log is full. What is in it is replayed, and stored.
+            for (n, v) in self.volumes.iter_mut().enumerate() {
+                v.owed.clear();
+                v.not_done = false;
+                log.log.release(volume(n as u8));
+            }
+            log.first_beat()
+        });
+        self.beat = Some(first?);
+        self.named = true;
+        log.log.beat_stored(&self.beat.unwrap());
         Some(log)
     }
 
@@ -259,7 +283,7 @@ impl Model {
                 let record: Vec<u8> = (0..len).map(|_| self.rng.next() as u8).collect();
                 if log
                     .log
-                    .append(volume(n), v.epoch, seq, v.stored, &record)
+                    .append(volume(n), v.epoch, seq, v.stored, &record, b"")
                     .is_ok()
                 {
                     self.taken.insert((n, v.epoch, seq), record);
@@ -285,7 +309,16 @@ impl Model {
                 m.not_done = false;
                 log.log.committed(volume(n), v.epoch, up_to);
             }
-            16 => self.beat = beat_of(log),
+            16 => {
+                // It may not arrive, or the answer may not.
+                let beat = log.log.place_for_beat();
+                if !self.rng.one_in(4) {
+                    self.beat = beat;
+                    if !self.rng.one_in(3) {
+                        log.log.beat_stored(&beat.unwrap());
+                    }
+                }
+            }
             17 if v.not_done && self.rng.one_in(4) => {
                 let m = &mut self.volumes[usize::from(n)];
                 m.owed.clear();
@@ -331,6 +364,7 @@ impl Model {
             rng,
             taken: BTreeMap::new(),
             beat: None,
+            named: true,
             waits: BTreeMap::new(),
             damaged: false,
             spoiled: false,
@@ -360,7 +394,7 @@ impl Model {
                 // The session knows of everything: what is lost now must be noticed.
                 spoil = m.rng.one_in(10);
                 if spoil {
-                    m.beat = beat_of(&log);
+                    m.beat = log.log.place_for_beat();
                 }
                 if !spoil && !m.disk.stopped() && m.rng.one_in(4) {
                     let heard = log.heard.clone();
@@ -454,6 +488,7 @@ fn each_rule_is_needed() {
         Wrong::ReuseEarly,
         Wrong::SameSegment,
         Wrong::IdFirst,
+        Wrong::ReuseNamed,
     ] {
         WRONG.set(Some(rule));
         let failed = first_failure(0..20_000, |seed| {
@@ -469,15 +504,15 @@ fn each_rule_is_needed() {
 
 /// Recovers from the sample after `change`, with the last beat at `beat`, and
 /// says what is wrong with the result.
-fn after(change: impl Fn(&SimDisk), beat: Place) -> Result<Verdict, String> {
-    let (copy, before, end) = sample();
+fn after(change: impl Fn(&SimDisk), last: LastBeat) -> Result<Verdict, String> {
+    let (copy, beats) = sample();
+    let [.., before, end] = &beats[..] else {
+        panic!()
+    };
+    let (before, end, beat) = (before.synced, end.synced, last.synced);
     let disk = SimDisk::new(1);
     disk.put_back(copy);
     change(&disk);
-    let last = LastBeat {
-        log: SAMPLE_ID,
-        synced: beat,
-    };
     let log = Stepped::start(&disk, SMALL, Some(last)).map_err(|e| e.to_string())?;
     let mut got: Vec<(u8, u64, u64)> = Vec::new();
     let mut wrong = None;
@@ -504,8 +539,8 @@ fn after(change: impl Fn(&SimDisk), beat: Place) -> Result<Verdict, String> {
             .collect::<Vec<_>>()
     };
     got.retain(|(v, _, _)| *v != 3);
-    let all = got == needed(ROUNDS) && log.writer.end == *end;
-    let last_torn = got == needed(ROUNDS - 1) && log.writer.end == *before && beat <= *before;
+    let all = got == needed(ROUNDS) && log.writer.end == end;
+    let last_torn = got == needed(ROUNDS - 1) && log.writer.end == before && beat <= before;
     if all || last_torn {
         Ok(verdict)
     } else {
@@ -514,7 +549,7 @@ fn after(change: impl Fn(&SimDisk), beat: Place) -> Result<Verdict, String> {
 }
 
 /// Every byte of every file changed, one at a time.
-fn change_each_byte(beat: Place) -> Option<(u64, String)> {
+fn change_each_byte(beat: LastBeat) -> Option<(u64, String)> {
     let files = [
         "id",
         "log-0000000000000001",
@@ -546,20 +581,24 @@ fn change_each_byte(beat: Place) -> Option<(u64, String)> {
 
 #[test]
 fn a_changed_byte_is_never_a_clean_end() {
-    let (_, before, end) = *sample();
+    let [.., second, _, before, end] = sample().1[..] else {
+        panic!()
+    };
+    assert_eq!(second.synced.segno, 2);
     assert_eq!(after(|_| {}, end), Ok(Verdict::Whole));
     assert_eq!(change_each_byte(end), None);
     assert_eq!(change_each_byte(before), None);
     // Without a look behind the invalid frame its loss looks like the end.
     WRONG.set(Some(Wrong::NoSearch));
-    let failed = change_each_byte(Place { segno: 3, pos: 0 });
+    let failed = change_each_byte(second);
     WRONG.set(None);
     assert!(failed.is_some());
 }
 
 #[test]
 fn a_log_that_was_cut_or_mixed_up_is_noticed() {
-    let (copy, before, end) = sample();
+    let (copy, beats) = sample();
+    let (before, end) = (&beats[beats.len() - 2], beats.last().unwrap());
     let name = segment_name;
     for segno in 1..=3 {
         for len in (0..SMALL.segment as usize).step_by(sim::SECTOR) {
@@ -588,7 +627,7 @@ fn a_log_that_was_cut_or_mixed_up_is_noticed() {
             disk.set_content(&name(other), a);
         };
         // Also if the last beat was long ago.
-        for beat in [Place::default(), *end] {
+        for beat in [beats[0], *end] {
             assert!(
                 !sound(&after(swap, beat).unwrap()),
                 "{segno} and {other} swapped"
@@ -596,7 +635,7 @@ fn a_log_that_was_cut_or_mixed_up_is_noticed() {
         }
     }
     let gone = |disk: &SimDisk| (1..=3).for_each(|n| disk.set_content(&name(n), None));
-    let expected = Some(*end);
+    let expected = Some(end.synced);
     assert_eq!(
         after(gone, *end),
         Ok(Verdict::OldCopy {
@@ -655,6 +694,7 @@ fn an_old_copy_is_noticed() {
         let other = Some(LastBeat {
             log: [1; 16],
             synced: Place::default(),
+            crc: 0,
         });
         assert!(matches!(
             verdict(&disk, other),
@@ -675,6 +715,7 @@ fn an_old_copy_is_noticed() {
     let newer = LastBeat {
         log: [1; 16],
         synced: Place { segno: 3, pos: 0 },
+        crc: 0,
     };
     let log = Stepped::start(&disk, SMALL, Some(newer)).unwrap();
     assert_eq!(log.found.verdict, Verdict::New);
@@ -707,6 +748,165 @@ fn an_old_copy_is_noticed() {
     assert_eq!(log.found.volumes[0].last_seq, 10);
 }
 
+/// Two copies of a directory, both used, with frames of the same length. Only the
+/// checksum in the beat tells which one confirmed something. The first frame is
+/// enough for that.
+#[test]
+fn of_two_copies_only_the_one_of_the_last_beat_is_whole() {
+    let disks = [SimDisk::new(3), SimDisk::new(4)];
+    let mut log = Stepped::start(&disks[0], SMALL, None).unwrap();
+    log.first_beat().unwrap();
+    assert_eq!(log.write(1, 1, 1, 0, b"x"), Outcome::SafeTo(1));
+    let beat = log.log.place_for_beat();
+    drop(log);
+    disks[1].put_back(&disks[0].copy());
+    let beats = [0, 1].map(|n| {
+        let mut log = Stepped::start(&disks[n], SMALL, beat).unwrap();
+        assert_eq!(log.found.verdict, Verdict::Whole, "nobody can know yet");
+        assert_eq!(log.log.place_for_beat(), None);
+        log.first_beat()
+    });
+    assert_eq!(beats[0].unwrap().synced, beats[1].unwrap().synced);
+    let whole = |n: usize, beat| {
+        let disk = SimDisk::new(5);
+        disk.put_back(&disks[n].copy());
+        Stepped::start(&disk, SMALL, beat).unwrap().found.verdict == Verdict::Whole
+    };
+    for n in [0, 1] {
+        assert!(whole(n, beats[n]) && !whole(1 - n, beats[n]));
+        WRONG.set(Some(Wrong::NoChecksum));
+        assert!(whole(1 - n, beats[n]), "the place is the same");
+        WRONG.set(None);
+    }
+}
+
+/// Within one beat the log can use every segment again, but not the one that the
+/// last beat names.
+#[test]
+fn the_frame_of_the_last_beat_stays() {
+    for rule in [None, Some(Wrong::ReuseNamed)] {
+        let disk = SimDisk::new(3);
+        let mut log = Stepped::start(&disk, SMALL, None).unwrap();
+        let mut beat = log.first_beat();
+        WRONG.set(rule);
+        for seq in 1..=100 {
+            assert_eq!(
+                log.write(1, 1, seq, seq - 1, &[1; 3000]),
+                Outcome::SafeTo(seq)
+            );
+            log.log.committed(volume(1), 1, seq);
+            if seq == 20 {
+                // Two beats without an answer, then one that is known.
+                log.log.place_for_beat();
+                assert_eq!(log.write(1, 1, 21, 20, &[1; 3000]), Outcome::SafeTo(21));
+                log.log.committed(volume(1), 1, 21);
+                beat = log.log.place_for_beat();
+                log.log.beat_stored(&beat.unwrap());
+                assert!(log.log.core.state().named.len() == 1);
+            }
+        }
+        assert!(log.log.status().segments <= SMALL.keep + 1);
+        drop(log);
+        let log = Stepped::start(&disk, SMALL, beat).unwrap();
+        WRONG.set(None);
+        assert_eq!(log.found.verdict == Verdict::Whole, rule.is_none());
+    }
+}
+
+/// Each start takes a new segment. A full log must still be able to say that the
+/// others are free.
+#[test]
+fn a_full_log_can_be_started_again_and_again() {
+    let disk = SimDisk::new(3);
+    let mut log = Stepped::start(&disk, SMALL, None).unwrap();
+    let mut beat = log.first_beat();
+    let mut seq = 1;
+    while log.write(1, 1, seq, 0, &[1; 3000]) == Outcome::SafeTo(seq) {
+        seq += 1;
+        beat = log.log.place_for_beat();
+    }
+    drop(log);
+    for _ in 0..3 {
+        // The power goes while the next segment is made.
+        disk.pass(Duration::from_secs(1));
+        let mut log = Stepped::start(&disk, SMALL, beat).unwrap();
+        assert_eq!(log.found.verdict, Verdict::Whole);
+        assert_eq!(log.first_beat(), None);
+        assert!(log.log.status().not_used.unwrap().contains("full size"));
+        log.log.release(volume(1));
+        disk.trouble(3, Trouble::Stops);
+        assert_eq!(log.first_beat(), None);
+        drop(log);
+        disk.power_cut();
+    }
+    let mut log = Stepped::start(&disk, SMALL, beat).unwrap();
+    assert_eq!(log.found.volumes.len(), 1);
+    log.log.release(volume(1));
+    assert!(log.first_beat().is_some());
+}
+
+/// The first frame was refused, and a commit makes space before
+/// [`LocalLog::start_frame`] has looked. Nothing else wakes the writer then.
+#[test]
+fn the_first_frame_is_tried_again_once_there_is_space() {
+    let disk = SimDisk::new(3);
+    let mut log = Stepped::start(&disk, SMALL, None).unwrap();
+    let mut beat = log.first_beat();
+    let mut seq = 1;
+    while log.write(1, 1, seq, 0, &[1; 3000]) == Outcome::SafeTo(seq) {
+        seq += 1;
+        beat = log.log.place_for_beat();
+    }
+    drop(log);
+    disk.pass(Duration::from_secs(1));
+    let mut log = Stepped::start(&disk, SMALL, beat).unwrap();
+    assert_eq!(log.first_beat(), None);
+    log.log.committed(volume(1), 2, 0);
+    assert!(log.log.core.state().work, "the writer sleeps");
+    log.writer.work();
+    assert!(log.log.place_for_beat().is_some());
+}
+
+/// What the caller asks before and after it reads the log.
+#[test]
+fn a_directory_knows_its_ids() {
+    let disk = SimDisk::new(3);
+    disk.put_back(&sample().0);
+    let has = |id: &LogId| {
+        let dir = LogDir::with_sizes(Arc::new(disk.clone()), SMALL).unwrap();
+        dir.has(id).unwrap()
+    };
+    assert!(has(&SAMPLE_ID) && has(&PAST_ID) && !has(&[1; 16]));
+    assert!(!has(&frame::UNKNOWN));
+    // With a damaged file the segments tell, as long as one has the ID.
+    disk.flip("id", 40, 1);
+    disk.flip("log-0000000000000001", 40, 1);
+    assert!(has(&SAMPLE_ID) && !has(&PAST_ID) && !has(&[1; 16]));
+    let mut log = Stepped::start(&disk, SMALL, sample_beat()).unwrap();
+    assert!(matches!(log.found.verdict, Verdict::Damaged { .. }));
+    assert!(log.log.had(&SAMPLE_ID) && !log.log.had(&log.log.id()));
+    assert_eq!(log.log.old_records(), log.found.volumes);
+    let held = log.log.held();
+    assert_eq!(
+        held.iter().map(|(v, _)| v[0]).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    log.log.release([1; 16]);
+    assert!(log.log.old_records().iter().all(|f| f.volume != [1; 16]));
+    log.log.release([2; 16]);
+    log.log.release([3; 16]);
+    assert_eq!((log.log.held(), log.log.old_records()), (vec![], vec![]));
+    // The same answer once the earlier IDs are past.
+    assert!(log.first_beat().is_some());
+    assert_eq!(ids_on(&disk).ids.len(), 1);
+    assert!(log.log.had(&SAMPLE_ID));
+    drop(log);
+    for name in disk.names().iter().filter(|n| n.starts_with("log-")) {
+        disk.set_content(name, None);
+    }
+    assert!(has(&SAMPLE_ID) && !has(&PAST_ID));
+}
+
 #[test]
 fn a_damaged_log_has_a_new_id_until_all_volumes_are_done() {
     let disk = SimDisk::new(3);
@@ -719,10 +919,7 @@ fn a_damaged_log_has_a_new_id_until_all_volumes_are_done() {
     assert_ne!(first, SAMPLE_ID);
     assert!(log.found.volumes.iter().all(|f| f.log == SAMPLE_ID));
     assert!(disk.writes() > calls);
-    let on_disk = || match Ids::decode(&disk.content("id").unwrap()) {
-        IdFile::Ids(ids) => ids,
-        other => panic!("{other:?}"),
-    };
+    let on_disk = || ids_on(&disk);
     assert_eq!(on_disk().ids, [first, SAMPLE_ID]);
     assert_eq!(on_disk().closed, None);
 
@@ -750,6 +947,7 @@ fn a_damaged_log_has_a_new_id_until_all_volumes_are_done() {
     disk.pass(Duration::from_secs(1));
     assert_eq!(log.write(4, 1, 2, 0, b"more"), Outcome::SafeTo(2));
     assert_eq!(on_disk().ids, [second]);
+    assert_eq!(on_disk().past, [first, SAMPLE_ID, PAST_ID]);
     let beat = log.beat();
     drop(log);
     disk.power_cut();
@@ -759,6 +957,170 @@ fn a_damaged_log_has_a_new_id_until_all_volumes_are_done() {
     assert_eq!(log.found.volumes.len(), 1, "{:?}", log.found);
     let both = [(1, b"new".to_vec()), (2, b"more".to_vec())];
     assert_eq!(log.records(4, second, 1, 1), both);
+}
+
+fn ids_on(disk: &SimDisk) -> Ids {
+    match Ids::decode(&disk.content("id").unwrap()) {
+        IdFile::Ids(ids) => ids,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Both lists, each with up to 4096 IDs, and every flipped bit of a short one.
+#[test]
+fn the_file_id_has_two_lists() {
+    let more = |n: usize, mark: u8| -> Vec<LogId> {
+        let id = |i: usize| {
+            let mut id = [mark; 16];
+            id[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            id
+        };
+        (0..n).map(id).collect()
+    };
+    let read = |raw: &[u8]| match Ids::decode(raw) {
+        IdFile::Ids(ids) => Some(ids),
+        _ => None,
+    };
+    for (n, past) in [(1, 0), (1, 1), (3, 2), (4096, 0), (1, 4096), (4096, 4096)] {
+        let ids = Ids {
+            closed: (n == 1).then_some(Place {
+                segno: 7,
+                pos: 8192,
+            }),
+            ids: more(n, 1),
+            past: more(past, 2),
+        };
+        let raw = ids.encode();
+        assert_eq!(raw.len(), 32 + 16 * (n + past) + 4);
+        assert!(raw.len() <= frame::MAX_ID_FILE);
+        assert_eq!(read(&raw), Some(ids));
+    }
+    let good = Ids {
+        closed: None,
+        ids: more(2, 1),
+        past: more(2, 2),
+    };
+    let raw = good.encode();
+    for bit in 0..8 * raw.len() {
+        let mut bad = raw.clone();
+        bad[bit / 8] ^= 1 << (bit % 8);
+        assert_eq!(read(&bad), None, "bit {bit}");
+    }
+    assert!((0..raw.len()).all(|n| read(&raw[..n]).is_none()));
+    let with = |at: usize, new: &[u8]| {
+        let mut file = raw.clone();
+        file[at..at + new.len()].copy_from_slice(new);
+        let end = file.len() - 4;
+        let crc = frame::crc32c(&file[..end]);
+        file[end..].copy_from_slice(&crc.to_le_bytes());
+        read(&file)
+    };
+    assert_eq!(with(28, &[2]), Some(good));
+    for n in [0, 1, 3, 4, 5, 255] {
+        assert_eq!(with(28, &[n]), None, "{n} past IDs");
+    }
+    assert_eq!(with(32 + 16 * 3, &[0; 16]), None, "no ID");
+    // The oldest ones go.
+    let mut full = Ids {
+        closed: None,
+        ids: more(1, 1),
+        past: more(4096, 2),
+    };
+    let old = [[9; 16], full.ids[0], frame::UNKNOWN, full.past[5], [9; 16]];
+    full.retire(&old);
+    assert_eq!(full.past.len(), 4096);
+    assert_eq!(full.past[..3], [[9; 16], more(6, 2)[5], more(1, 2)[0]]);
+    assert_eq!(full.past.last(), more(4095, 2).last());
+}
+
+fn sample_beat() -> Option<LastBeat> {
+    sample().1.last().copied()
+}
+
+/// The damage leaves no record at all, so that the first frame ends the list
+/// of the earlier IDs. A volume can still have the mark of the old one.
+#[test]
+fn an_id_without_records_is_not_forgotten() {
+    for (id_too, known) in [(false, vec![SAMPLE_ID, PAST_ID]), (true, vec![SAMPLE_ID])] {
+        let disk = SimDisk::new(3);
+        disk.put_back(&sample().0);
+        if id_too {
+            // The ID can only come from the segments then.
+            disk.flip("id", 40, 1);
+        } else {
+            for name in disk.names().iter().filter(|n| n.starts_with("log-")) {
+                let len = disk.content(name).unwrap().len();
+                disk.set_content(name, Some(vec![0; len]));
+            }
+        }
+        let mut log = Stepped::start(&disk, SMALL, sample_beat()).unwrap();
+        assert!(matches!(
+            log.found.verdict,
+            Verdict::Damaged { .. } | Verdict::OldCopy { .. }
+        ));
+        assert_eq!(log.found.volumes.is_empty(), !id_too);
+        for f in &log.found.volumes {
+            log.log.release(f.volume);
+        }
+        assert_eq!(log.write(9, 1, 1, 0, b"x"), Outcome::SafeTo(1));
+        let id = log.log.id();
+        assert_eq!(ids_on(&disk).ids, [id]);
+        let past = ids_on(&disk).past;
+        assert!(!past.contains(&frame::UNKNOWN));
+        assert!(known.iter().all(|old| past.contains(old)), "{past:?}");
+
+        // A clean end and the next start keep it, and it is no damage.
+        log.log.committed(volume(9), 1, 1);
+        let beat = log.beat();
+        log.close().unwrap();
+        assert_eq!(ids_on(&disk).past, past);
+        let mut log = Stepped::start(&disk, SMALL, beat).unwrap();
+        assert_eq!(log.found.verdict, Verdict::Whole);
+        assert_eq!(log.write(9, 1, 2, 1, b"x"), Outcome::SafeTo(2));
+        assert_eq!((ids_on(&disk).closed, ids_on(&disk).past), (None, past));
+    }
+}
+
+#[test]
+fn a_new_id_keeps_the_one_it_replaces_if_that_was_used() {
+    let disk = SimDisk::new(3);
+    let log = Stepped::start(&disk, SMALL, None).unwrap();
+    let unused = log.log.id();
+    drop(log);
+    let mut log = Stepped::start(&disk, SMALL, None).unwrap();
+    let used = log.log.id();
+    assert_ne!(used, unused);
+    assert_eq!(
+        ids_on(&disk).past,
+        Vec::<LogId>::new(),
+        "no mark can have it"
+    );
+    assert_eq!(log.write(1, 1, 1, 0, b"x"), Outcome::SafeTo(1));
+    log.log.committed(volume(1), 1, 1);
+    log.close().unwrap();
+    let log = Stepped::start(&disk, SMALL, None).unwrap();
+    assert_eq!(log.found.verdict, Verdict::New);
+    assert_eq!(ids_on(&disk).past, [used]);
+}
+
+/// Its segments are free, and a part of them may be overwritten already.
+#[test]
+fn a_past_id_makes_no_frame_valid() {
+    let disk = SimDisk::new(3);
+    disk.put_back(&sample().0);
+    let of_past = Ids {
+        closed: None,
+        ids: vec![[1; 16]],
+        past: vec![SAMPLE_ID],
+    };
+    disk.set_content("id", Some(of_past.encode()));
+    let log = Stepped::start(&disk, SMALL, None).unwrap();
+    let nothing = Verdict::OldCopy {
+        ends: Place::default(),
+        expected: None,
+    };
+    assert_eq!((log.found.verdict, log.found.volumes), (nothing, vec![]));
+    assert!(log.log.had(&SAMPLE_ID) && log.log.had(&[1; 16]));
 }
 
 /// The space of old records is written again and again. Nothing of them is
@@ -810,15 +1172,14 @@ fn a_client_cannot_make_a_frame() {
                 Ids {
                     closed: Some(Place::default()),
                     ids: vec![SAMPLE_ID],
+                    past: Vec::new(),
                 }
                 .encode(),
             ),
         );
-        let last = LastBeat {
-            log: SAMPLE_ID,
-            synced: Place::default(),
-        };
-        let mut log = Stepped::start(&disk, SMALL, Some(last)).unwrap();
+        let mut dir = LogDir::with_sizes(Arc::new(disk.clone()), SMALL).unwrap();
+        dir.fresh = true;
+        let mut log = Stepped::of(dir, None).unwrap();
         // A complete frame for the place at which it will be.
         let at = Place {
             segno: 1,
@@ -847,9 +1208,9 @@ fn a_client_cannot_make_a_frame() {
         drop(log);
         // The frame around it was torn.
         disk.flip("log-0000000000000001", 200, 1);
-        let log = Stepped::start(&disk, SMALL, Some(last)).unwrap();
+        let log = Stepped::start(&disk, SMALL, None).unwrap();
         assert_eq!(
-            log.found.verdict != Verdict::Whole,
+            matches!(log.found.verdict, Verdict::Damaged { .. }),
             noticed,
             "{:?}",
             log.found
@@ -864,6 +1225,7 @@ fn another_version_is_refused_while_it_has_records() {
         let mut file = Ids {
             closed,
             ids: vec![SAMPLE_ID],
+            past: Vec::new(),
         }
         .encode();
         file[8..10].copy_from_slice(&version.to_le_bytes());
@@ -972,11 +1334,14 @@ fn a_new_epoch_ends_the_old_one() {
     let mut log = Stepped::start(&disk, SMALL, None).unwrap();
     assert_eq!(log.write(1, 3, 1, 0, b"old"), Outcome::SafeTo(1));
     log.log
-        .append(volume(1), 3, 2, 0, b"never written")
+        .append(volume(1), 3, 2, 0, b"never written", b"")
         .unwrap();
     assert_eq!(log.log.want(volume(1), 3, 2), None);
-    log.log.append(volume(1), 5, 1, 0, b"new").unwrap();
-    assert_eq!(log.log.append(volume(1), 3, 3, 0, b""), Err(Why::OldEpoch));
+    log.log.append(volume(1), 5, 1, 0, b"new", b"").unwrap();
+    assert_eq!(
+        log.log.append(volume(1), 3, 3, 0, b"", b""),
+        Err(Why::OldEpoch)
+    );
     assert_eq!(
         log.log.want(volume(1), 3, 2),
         Some(Outcome::Refused(Why::OldEpoch))
@@ -999,13 +1364,14 @@ fn a_new_epoch_ends_the_old_one() {
     assert_eq!(log.records(1, id, 3, 1), [(1, b"old".to_vec())]);
     assert_eq!(log.records(1, id, 5, 1), [(1, b"new".to_vec())]);
     assert_eq!(
-        log.log.append(volume(1), 5, 2, 0, b""),
+        log.log.append(volume(1), 5, 2, 0, b"", b""),
         Err(Why::OldEpoch),
         "another process"
     );
     assert_eq!(log.write(1, 6, 1, 0, b"newest"), Outcome::SafeTo(1));
     log.log.committed(volume(1), 5, 1);
-    assert_eq!(log.records(1, id, 5, 1), []);
+    let covered = log.log.read(volume(1), id, 5, 1, &mut |_, _| true);
+    assert!(matches!(covered, Err(ReadError::Released)), "{covered:?}");
     assert_eq!(
         log.write(2, 1, 1, 0, b"takes the note along"),
         Outcome::SafeTo(1)
@@ -1028,7 +1394,7 @@ fn after_a_failure_nothing_is_written() {
         let mut log = Stepped::start(&disk, SMALL, None).unwrap();
         assert_eq!(log.write(9, 1, 1, 0, b"before"), Outcome::SafeTo(1));
         for v in 1..=3 {
-            log.log.append(volume(v), 1, 1, 0, b"x").unwrap();
+            log.log.append(volume(v), 1, 1, 0, b"x", b"").unwrap();
             assert_eq!(log.log.want(volume(v), 1, 1), None);
         }
         disk.trouble(at, Trouble::Fails);
@@ -1038,8 +1404,14 @@ fn after_a_failure_nothing_is_written() {
         let refused = Outcome::Refused(Why::GivenUp);
         assert_eq!(heard, [1, 2, 3].map(|v| (volume(v), 1, refused)), "{what}");
         let writes = disk.writes();
-        assert_eq!(log.log.append(volume(1), 1, 2, 0, b"x"), Err(Why::GivenUp));
-        assert_eq!(log.log.append(volume(5), 1, 1, 0, b"x"), Err(Why::GivenUp));
+        assert_eq!(
+            log.log.append(volume(1), 1, 2, 0, b"x", b""),
+            Err(Why::GivenUp)
+        );
+        assert_eq!(
+            log.log.append(volume(5), 1, 1, 0, b"x", b""),
+            Err(Why::GivenUp)
+        );
         assert_eq!(log.log.want(volume(1), 1, 1), Some(refused));
         log.writer.work();
         assert_eq!(disk.writes(), writes, "{what}");
@@ -1079,14 +1451,17 @@ fn a_full_log_goes_on_when_the_bucket_has_caught_up() {
     let mut waiting = 0;
     let why = loop {
         waiting += 1;
-        if let Err(why) = log.log.append(volume(100 + waiting), 1, 1, 0, &[1; 2900]) {
+        if let Err(why) = log
+            .log
+            .append(volume(100 + waiting), 1, 1, 0, &[1; 2900], b"")
+        {
             break why;
         }
     };
     assert_eq!(why, Why::Full);
     assert!(log.log.status().bytes_waiting <= SMALL.waiting);
     assert_eq!(
-        log.log.append(volume(3), 1, 1, 0, &[1; 5000]),
+        log.log.append(volume(3), 1, 1, 0, &[1; 5000], b""),
         Err(Why::TooLarge)
     );
     log.log.committed(volume(1), 1, seq);
@@ -1118,6 +1493,7 @@ fn a_full_disk_is_tried_again() {
         }
         let why = log.log.status().not_used.unwrap();
         assert!(why.contains("no space"), "{why}");
+        assert_eq!(log.log.sync_running(), None, "the disk has answered");
         let calls = disk.calls();
         assert_eq!(
             log.log.want(volume(1), 1, seq),
@@ -1202,7 +1578,9 @@ fn closed_loop(small: u32, large: u32, frames: u64) -> (u64, u64, u64) {
     };
     let change = |log: &Stepped, n: u32, seq: u64| {
         let record = vec![1; if n < small { 200 } else { 1 << 20 }];
-        log.log.append(id(n), 1, seq, seq - 1, &record).unwrap();
+        log.log
+            .append(id(n), 1, seq, seq - 1, &record, b"")
+            .unwrap();
         assert_eq!(log.log.want(id(n), 1, seq), None);
     };
     let mut since = vec![0; (small + large) as usize];
@@ -1266,7 +1644,7 @@ fn volumes_at_rest_cost_nothing() {
     };
     const VOLUMES: u32 = 250_000;
     for n in 0..VOLUMES {
-        log.log.append(id(n), 1, 1, 0, &[1; 100]).unwrap();
+        log.log.append(id(n), 1, 1, 0, &[1; 100], b"").unwrap();
         assert_eq!(log.log.want(id(n), 1, 1), None);
     }
     log.writer.work();
@@ -1290,7 +1668,7 @@ fn volumes_at_rest_cost_nothing() {
     log.writer.work();
     assert_eq!(disk.syncs(), syncs);
     for seq in 1..=8 {
-        log.log.append(id(0), 2, seq, 0, b"x").unwrap();
+        log.log.append(id(0), 2, seq, 0, b"x", b"").unwrap();
         assert_eq!(log.log.want(id(0), 2, seq), None);
         log.writer.work();
     }
@@ -1330,7 +1708,8 @@ fn with_threads(dir: LogDir, threads: u8, changes: u64, commits: bool) -> LocalL
             s.spawn(move || {
                 let mut stored = 0;
                 for seq in 1..=changes {
-                    log.append(volume(v), 1, seq, stored, &[v; 300]).unwrap();
+                    log.append(volume(v), 1, seq, stored, &[v; 300], b"")
+                        .unwrap();
                     match log.want(volume(v), 1, seq) {
                         Some(known) => assert_eq!(known, Outcome::SafeTo(seq)),
                         None => {
@@ -1371,10 +1750,7 @@ fn many_threads_share_the_log() {
     };
     let dir = LogDir::with_sizes(Arc::new(disk.clone()), sizes).unwrap();
     let log = with_threads(dir, 16, 600, true);
-    let last = Some(LastBeat {
-        log: log.id(),
-        synced: log.synced(),
-    });
+    let last = Some(log.end_for_test());
     assert!(log.synced().segno > 20, "{:?}", log.status());
     drop(log);
     disk.power_cut();
@@ -1408,9 +1784,18 @@ fn options() -> LogOptions {
     }
 }
 
+/// For a test that starts a process, until that runs its own program, and for one
+/// that needs a lock to be free as soon as the log is gone: before its own program
+/// the process has a copy of every open file, and keeps a lock.
+fn no_other_starts() -> std::sync::MutexGuard<'static, ()> {
+    static STARTS: Mutex<()> = Mutex::new(());
+    STARTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn the_log_on_a_real_disk() {
     use std::os::unix::fs::PermissionsExt;
+    let _alone = no_other_starts();
     let dir = TempDir::new("real");
     let log = with_threads(LogDir::lock(&dir.0, &options()).unwrap(), 8, 20, false);
     let status = log.status();
@@ -1420,10 +1805,7 @@ fn the_log_on_a_real_disk() {
     for entry in std::fs::read_dir(&dir.0).unwrap() {
         assert_eq!(mode(&entry.unwrap().path()), 0o600);
     }
-    let last = Some(LastBeat {
-        log: log.id(),
-        synced: log.synced(),
-    });
+    let last = Some(log.end_for_test());
     drop(log);
 
     let dir_locked = LogDir::lock(&dir.0, &options()).unwrap();
@@ -1441,10 +1823,17 @@ fn the_log_on_a_real_disk() {
         assert_eq!((f.first_seq, f.last_seq), (1, 20));
         let right = &mut |_, r: &[u8]| r == vec![f.volume[0]; 300];
         assert_eq!(log.read(f.volume, f.log, 1, 1, right).unwrap(), Some(20));
-        log.release(f.volume);
+        // Nobody needs them any more, or a commit of the next epoch has them.
+        match f.volume[0] % 2 {
+            0 => log.release(f.volume),
+            _ => log.committed(f.volume, 2, 0),
+        }
+        // Whoever comes too late is told so, and does not take it for an empty log.
+        let late = log.read(f.volume, f.log, 1, 1, &mut |_, _| panic!("a record"));
+        assert!(matches!(late, Err(ReadError::Released)), "{late:?}");
     }
     log.close().unwrap();
-    assert_eq!(log.append(volume(1), 9, 1, 0, b""), Err(Why::GivenUp));
+    assert_eq!(log.append(volume(1), 9, 1, 0, b"", b""), Err(Why::GivenUp));
 }
 
 /// Started again as another process by the tests below.
@@ -1466,6 +1855,7 @@ fn another_process() {
 /// Starts it, and returns it with its first answer.
 fn start_process(dir: &Path) -> (std::process::Child, String) {
     use std::io::BufRead;
+    let _alone = no_other_starts();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -1503,6 +1893,7 @@ fn only_one_process_has_the_log() {
     assert!(locked());
 
     // A program that is started meanwhile does not keep the lock.
+    let alone = no_other_starts();
     let mut program = std::process::Command::new("sleep")
         .arg("60")
         .spawn()
@@ -1516,6 +1907,7 @@ fn only_one_process_has_the_log() {
     let runs = program.try_wait().unwrap().is_none();
     program.kill().unwrap();
     program.wait().unwrap();
+    drop(alone);
     assert!(runs && again.is_some());
     drop(again);
 
@@ -1531,11 +1923,12 @@ fn only_one_process_has_the_log() {
 /// The lock is held until the last thread that could write is gone.
 #[test]
 fn the_lock_outlives_the_writer() {
+    let _alone = no_other_starts();
     let dir = TempDir::new("drop");
     for _ in 0..5 {
         let log = LogDir::lock(&dir.0, &options()).unwrap();
         let (log, _) = log.recover(None, Arc::new(Heard::default())).unwrap();
-        log.append(volume(1), 1, 1, 0, b"x").unwrap();
+        log.append(volume(1), 1, 1, 0, b"x", b"").unwrap();
         let _ = log.want(volume(1), 1, 1);
         drop(log);
     }
@@ -1600,7 +1993,7 @@ fn time_of_a_start() {
             for _ in 0..records {
                 seq += 1;
                 for n in 0..volumes {
-                    log.log.append(id(n), 1, seq, 0, &record).unwrap();
+                    log.log.append(id(n), 1, seq, 0, &record, b"").unwrap();
                 }
             }
             for n in 0..volumes {

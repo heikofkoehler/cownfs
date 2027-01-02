@@ -166,7 +166,8 @@ jobs:
         shell: bash
         run: |
           # The tests themselves fail if they checked too few.
-          for run in "ack.log volume" "ack.log image" "ack-server.log server"; do
+          for run in "ack.log volume" "ack.log image" "ack-server.log server" \
+            "ack-server.log server at local"; do
             read -r log kind <<< "$run"
             if ! grep -qE '^running [1-9][0-9]* tests?' "$log"; then
               echo "::error::$log: ran 0 tests"
@@ -276,6 +277,44 @@ jobs:
             echo "::error::the replay model checked nothing"
             exit 1
           fi
+
+  log-models:
+    name: Sessions and the local log (larger models, more seeds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      # Needs about 5 GB of memory.
+      - name: Every order of the steps
+        shell: bash   # sets pipefail: tee must not hide a test failure
+        run: |
+          for t in more_of_every_replay more_of_everything; do
+            cargo test --release -p churnfs-object --lib $t \
+              -- --ignored --nocapture 2>&1 | tee $t.log
+          done
+      # The same seeds every night: a failure names its seed.
+      - name: The log on a disk that fails, and nodes that are killed
+        if: success() || failure()
+        shell: bash
+        env:
+          CHURNFS_LOG_SEEDS: 100000
+          CHURNFS_REPLAY_SEEDS: 3000
+        run: |
+          cargo test --release -p churnfs-object --lib local_log 2>&1 | tee log-seeds.log
+          cargo test --release -p churnfs-object --test replay \
+            -- nothing_confirmed_is_lost an_opening_and_a_hand_off 2>&1 | tee replay-seeds.log
+      - name: The tests were not empty
+        shell: bash
+        run: |
+          for log in more_of_every_replay more_of_everything log-seeds replay-seeds; do
+            if ! grep -qE '^running [1-9][0-9]* tests?' $log.log; then
+              echo "::error::$log: ran 0 tests"
+              exit 1
+            fi
+          done
 
   chaos:
     name: T7 chaos (1h SIGKILL loop)

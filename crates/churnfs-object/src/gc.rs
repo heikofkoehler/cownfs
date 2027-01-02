@@ -72,7 +72,12 @@
 //! table, reads the objects, and stores one pack. Only then does it drop its
 //! pin. The next commit points the table at the pack, which retires the old
 //! objects of segments and counts the old packs down. What was needed by
-//! older generations goes by the rules of "Deleting".
+//! older generations goes by the rules of "Deleting". The table does not say
+//! which segments are in an old pack. Its index does, and of those a pass
+//! reads what the table still has there. A pack that is small or mostly in use
+//! is read whole with one request. If a segment of a small pack of a commit is
+//! sparse, all others in it move too. A pack whose index cannot be read is left
+//! alone.
 //!
 //! **No live block is left out.** The table of `g` has every block that a tree
 //! of `g` reaches, and every block that waits in the two queues of deferred
@@ -101,8 +106,8 @@
 //! together (at most [`MAX_CREDIT`] are saved up). A pass starts after a commit,
 //! once [`GcPolicy::compact_after`] bytes changed or there are many small
 //! objects, and only if the pages of the table changed since the last one. It
-//! reads at most [`PAGES_PER_PASS`] of them per kind of search. Without commits
-//! nothing runs. Two passes run at a time in the whole process; volumes that
+//! reads at most [`PAGES_PER_PASS`] of them per kind of search, and those of
+//! the segments that wait to be moved. Without commits nothing runs. Two passes run at a time in the whole process; volumes that
 //! wait have an entry in a list, and no thread.
 //!
 //! **A wrong table.** Nothing here finds a block that the table has as live and
@@ -129,7 +134,7 @@
 //! What is found is compared with the table of the head. Segments, packs of
 //! commits and pages are deleted at once. A pack of the compaction is named
 //! after the generation that said what to move, and which commit took it its
-//! name does not say. So it is read, and its trailers say which segments to look
+//! name does not say. So it is read, and its index says which segments to look
 //! up. If none is there any more, the pack is retired: it may have been
 //! committed and replaced since, and then a pinned reader can still need it.
 //! Retired twice is harmless. One that cannot be read is left alone.
@@ -162,13 +167,13 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::keys::VolumeKeys;
 use crate::manifest::{Manifest, ManifestLog};
 use crate::segment::{at_once, SegmentDevice};
 use crate::segtable::{
-    Location, Named, ObjectName, PackEntry, PageSource, TableError, PAGE_ENTRIES,
+    Entry, Location, Named, ObjectName, PackEntry, PageSource, TableError, PAGE_ENTRIES,
 };
 use crate::Bucket;
 use churnfs_core::health::{is_outage, missing_object};
@@ -270,8 +275,8 @@ pub(crate) enum Step {
 pub const STEPS: [&str; 5] = ["orphans", "trim", "pins", "compact", "delete"];
 
 pub(crate) fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    let (_, wall) = crate::lab::clocks();
+    wall.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
@@ -597,6 +602,23 @@ fn named_key(keys: &VolumeKeys, named: &Named) -> String {
     }
 }
 
+/// Does `block` wait in one of the two queues of deferred frees of `m`?
+pub(crate) fn is_deferred(m: &Manifest, block: u64) -> bool {
+    m.deferred_free.iter().any(|q| {
+        let next = q.partition_point(|r| r.end <= block);
+        q.get(next).is_some_and(|r| r.contains(&block))
+    })
+}
+
+/// A segment whose blocks were all freed in the commit that gave them out has no
+/// object: nobody wrote them. The table has them until they are released. Is
+/// `e`, without an object, such a segment?
+pub(crate) fn never_stored(m: &Manifest, segno: u64, e: &Entry) -> bool {
+    let first = segno * m.segment_blocks as u64;
+    let own = matches!(e.at, Location::Own { .. });
+    own && (e.live.blocks()).all(|i| is_deferred(m, first + i as u64))
+}
+
 /// Compare the bucket with `m`. Reads its whole table; a page that is
 /// missing or damaged is an error.
 pub fn audit_segments(
@@ -617,7 +639,7 @@ pub fn audit_segments(
     let mut waiting = HashSet::new();
     // Several segments have the same pack.
     let mut live_packs = HashSet::new();
-    let mut missing_objects = BTreeSet::new();
+    let mut absent = Vec::new();
     let (mut packs, mut packed) = (BTreeMap::new(), BTreeMap::<u64, Vec<Packed>>::new());
     m.table.objects(&dev, &mut |named| {
         let key = named_key(keys, &named);
@@ -646,8 +668,7 @@ pub fn audit_segments(
                         live_packs.insert(key);
                     }
                 } else if !live_packs.contains(&key) {
-                    audit.missing.push(segno);
-                    missing_objects.insert(dev.object_name(&key));
+                    absent.push((segno, key));
                 }
             }
             Named::Page(_) => {
@@ -664,6 +685,14 @@ pub fn audit_segments(
         true
     })?;
     audit.wrong_packs = check_packs(&packs, packed);
+    let mut missing_objects = BTreeSet::new();
+    for (segno, key) in absent {
+        let e = m.table.get(&dev, segno)?;
+        if !e.is_some_and(|e| never_stored(m, segno, &e)) {
+            audit.missing.push(segno);
+            missing_objects.insert(dev.object_name(&key));
+        }
+    }
     audit.missing.sort_unstable();
     audit.missing_objects = missing_objects.into_iter().collect();
     audit.pending = waiting.iter().filter(|k| left.remove(*k)).count();
@@ -675,12 +704,13 @@ pub fn audit_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::test_id;
     use crate::segtable::testing::{at_epoch, in_cpack, merge, new_pack, table, NoPages};
     use crate::segtable::{Change, Object, ObjectName};
     use crate::{BucketOp, Fault, FaultBucket, MemObjectStore};
 
     fn keys() -> VolumeKeys {
-        VolumeKeys::new("r", "v").unwrap()
+        VolumeKeys::new("r", test_id("v")).unwrap()
     }
 
     fn name(epoch: u32, gen: u64, n: u32) -> ObjectName {
@@ -841,7 +871,7 @@ mod tests {
         let k = keys();
         let mem = Arc::new(MemObjectStore::new());
         let store: Arc<dyn Bucket> = mem.clone();
-        let mut m = Manifest::genesis("v", "n", [1; 16], 1 << 20);
+        let mut m = Manifest::genesis(test_id("v"), "n", 1 << 20);
         let old = in_cpack(0, 1, 1, 1);
         let segments = [
             (0, at_epoch(1), 512, 4),
@@ -871,6 +901,7 @@ mod tests {
         }
         (m.table, m.blocks_in_use, m.next_block) = (Arc::new(t), 8, 4 * 512);
         m.epoch = 2;
+        m.roots.snaps.live_nodes = 1;
         let log = ManifestLog::in_bucket(store.clone(), &k);
         log.create(&m).unwrap();
 

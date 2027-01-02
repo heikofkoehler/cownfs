@@ -8,9 +8,11 @@
 # COMPOSE_PROJECT_NAME and CHURNFS_NET give a second run names and a subnet of its
 # own. All it creates has names that begin with the project, and is removed.
 #
-# MOVES=<n> moves the volume n times, not twice, with two busy clients. Run that
-# in a virtual machine of its own: it can crash the kernel of the client
-# (docs/architecture.md, "What a move can do to a Linux client").
+# It moves a mounted volume, which can crash the kernel of the client
+# (docs/architecture.md, "What a move can do to a Linux client"). With Docker that is
+# the kernel of the machine or VM in which all its containers run. So run it on a CI
+# runner or in a virtual machine of its own. MOVES=<n> moves the volume n times, not
+# twice, with two busy clients, which makes a crash much more likely.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -96,6 +98,7 @@ mount_at() {
 exit_code() { docker inspect -f '{{.State.ExitCode}}' "$1"; }
 # Not grep -q, which ends early: that would fail the pipe.
 logged() { docker logs "$1" 2>&1 | grep -F "$2" >/dev/null; }
+logged_line() { docker logs "$1" 2>&1 | grep -Fx "$2" >/dev/null; }
 # has_no_secret <name>: reads from stdin. The secret does not go to a command line.
 has_no_secret() {
   cat >"$tmp/seen"
@@ -146,7 +149,10 @@ begin "start the example"
   printf 'AWS_REGION=us-east-1\nAWS_ENDPOINT_URL=http://rustfs:9000\n' >>"$tmp/store.env"
 )
 compose up -d --no-build --wait --wait-timeout 600
-compose run --rm tools churnfs-mkfs --size 1G s3://churnfs/ns/vol1 --junction vol1
+made=$(compose run --rm tools churnfs-mkfs --size 1G --cluster s3://churnfs/ns/vol1)
+echo "$made"
+uuid=$(sed -n 's/^created volume .* uuid=\([0-9a-f]*\),.*/\1/p' <<<"$made")
+[ -n "$uuid" ] || fail "churnfs-mkfs printed no uuid"
 compose run --rm tools churnfs-mkfs --size 1G s3://churnfs/solo/vol
 
 # server <name> <arguments...>: one more, as README.md says without compose.
@@ -160,6 +166,12 @@ server() {
 docker run -d --name "$p-client" --init --privileged --network host "$tester" sleep infinity
 server solo --grace-period-secs 5 s3://churnfs/solo/vol
 solo=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$p-solo")
+
+begin "where the log of a server is"
+until_ok 300 logged "$p-solo" "durability: s3, because of --log-dir none"
+for n in n1 n2; do
+  until_ok 300 logged_line "$p-$n-1" "durability: local, log in /var/lib/churnfs"
+done
 
 begin "mount: through both nodes, so once by a referral, and a server alone"
 mount_at client "$net.11" /mnt/n1
@@ -179,7 +191,7 @@ alone=$(written client)
 same "the file of the server alone" "$(sum client /mnt/solo/file)" "$alone"
 
 begin "a signal to a server that still waits for its volume"
-server waiting s3://churnfs/ns/vol1
+server waiting "s3://churnfs/ns/$uuid"
 until_ok 300 logged "$p-waiting" "waiting for its session to end"
 docker stop -t 90 "$p-waiting"
 same "exit code of a standby" "$(exit_code "$p-waiting")" 143
@@ -301,7 +313,7 @@ client umount -R /mnt/n2
 if [ -n "${MOVES:-}" ]; then client2 umount -R /mnt/n1 /mnt/n2; fi
 compose stop n1 n2
 docker stop -t 90 "$p-solo"
-compose run --rm tools churnfs-fsck s3://churnfs/ns/vol1
+compose run --rm tools churnfs-fsck --cluster s3://churnfs/ns/vol1
 compose run --rm tools churnfs-fsck s3://churnfs/solo/vol
 
 begin "the unit: start"
@@ -338,7 +350,9 @@ if machine setpriv --reuid churnfs --regid churnfs --clear-groups \
 fi
 
 begin "the unit: crash, stop, start"
-machine systemctl kill -s KILL churnfs@u1
+# Only the server. By default systemctl then also looks for other processes of the
+# unit, and fails if their group is gone by then.
+machine systemctl kill --kill-whom=main -s KILL churnfs@u1
 until_ok 100 property_is u1 NRestarts 1
 same "the file after a crash" "$(sum machine /mnt/u1/file)" "$unit"
 machine systemctl stop churnfs@u1

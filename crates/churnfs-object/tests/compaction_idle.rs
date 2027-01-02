@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
+use churnfs_object::keys::test_id;
 use churnfs_object::BucketOp::{Delete, DeleteMany, Get, GetRange, List, Put, PutCreate};
 use churnfs_object::{compactions_waiting, create_volume, FaultBucket, GcPolicy, MemObjectStore};
 
@@ -27,7 +28,8 @@ fn a_thousand_idle_volumes() {
     let mut volumes = Vec::new();
     for v in 0..VOLUMES {
         let name = format!("v{v}");
-        let (mut fs, sink) = create_volume(store.clone(), "r", &name, "n", 1 << 20).unwrap();
+        let (mut fs, sink) =
+            create_volume(store.clone(), "r", test_id(&name), "n", 1 << 20).unwrap();
         sink.wait_gc();
         sink.set_gc_policy(GcPolicy {
             compact_live_percent: 50,

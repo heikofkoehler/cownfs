@@ -142,7 +142,7 @@ fn a_deletion_without_its_lists_stops_nobody() {
         let id = id_of(&slot.fs.read().unwrap(), b"big").unwrap();
         let mut before = Vec::new();
         delete(&slot, id, || {
-            for key in r.net.list_after("r/vol/v", None).unwrap() {
+            for key in r.net.list_after("r/vol", None).unwrap() {
                 let segno = key.split("/seg/00000001/").nth(1);
                 let segno = segno.and_then(|s| u64::from_str_radix(s, 16).ok());
                 if segno.is_none() && !(lost && key.contains("/pack/")) {

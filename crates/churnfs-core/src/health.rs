@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use crate::block::{BlockDevice, FaultInjector, RecordedOp};
+use crate::block::{BlockDevice, Committed, FaultInjector, RecordedOp};
 use crate::volume::VolumeSink;
 use crate::{wanted, Block};
 
@@ -175,6 +175,19 @@ struct Waits {
     now: usize,
     /// When a client was last kept waiting.
     last: Option<Instant>,
+    /// When a client was last kept out of a volume.
+    kept_out: Option<Instant>,
+}
+
+impl Waits {
+    /// The end of what lasts `length` after `last`, or longer.
+    fn end(&self, last: Option<Instant>, end: Instant, now: Instant, length: Duration) -> Instant {
+        match last {
+            _ if self.now > 0 => end.max(now + length),
+            Some(last) => end.max(last + length),
+            None => end,
+        }
+    }
 }
 
 /// One wait for the store, until it is dropped.
@@ -200,6 +213,12 @@ impl StoreHealth {
         self.waits.lock().unwrap().last = Some(Instant::now());
     }
 
+    /// A request was refused because its volume is not served now. The client
+    /// may not be able to renew its lease, but the other volumes go on.
+    pub fn keep_out(&self) {
+        self.waits.lock().unwrap().kept_out = Some(Instant::now());
+    }
+
     /// Number of waits that go on now.
     pub fn waits(&self) -> usize {
         self.waits.lock().unwrap().now
@@ -210,11 +229,14 @@ impl StoreHealth {
     /// client may not have been able to renew it.
     pub fn lease_end(&self, expiry: Instant, now: Instant, lease: Duration) -> Instant {
         let w = self.waits.lock().unwrap();
-        match w.last {
-            _ if w.now > 0 => expiry.max(now + lease),
-            Some(last) => expiry.max(last + lease),
-            None => expiry,
-        }
+        w.end(w.last.max(w.kept_out), expiry, now, lease)
+    }
+
+    /// The same for the grace period of a volume, for which it does not matter
+    /// who is kept out of the others.
+    pub fn grace_end(&self, expiry: Instant, now: Instant, length: Duration) -> Instant {
+        let w = self.waits.lock().unwrap();
+        w.end(w.last, expiry, now, length)
     }
 
     /// Write missing objects to the log. A server does; a tool has a report
@@ -393,13 +415,16 @@ impl BlockDevice for PatientDevice {
     fn sync(&self) -> io::Result<()> {
         self.dev.sync()
     }
-    fn committed_live(&self, visit: &mut dyn FnMut(u64, &[u64; 8])) -> io::Result<Option<u64>> {
-        let mut generation = None;
+    fn committed_live(
+        &self,
+        visit: &mut dyn FnMut(u64, &[u64; 8]),
+    ) -> io::Result<Option<Committed>> {
+        let mut committed = None;
         self.wait_for(|| {
-            generation = self.dev.committed_live(visit)?;
+            committed = self.dev.committed_live(visit)?;
             Ok(())
         })?;
-        Ok(generation)
+        Ok(committed)
     }
     fn lock_exclusive(&self) -> io::Result<()> {
         self.dev.lock_exclusive()
@@ -534,6 +559,14 @@ mod tests {
         assert_eq!(health.lease_end(late, soon, lease), late);
         health.touch();
         assert!(health.lease_end(soon, soon, lease) >= soon + lease);
+        // Who is kept out of a volume keeps its lease. Grace periods end.
+        let health = Arc::new(StoreHealth::default());
+        let soon = Instant::now();
+        health.keep_out();
+        assert!(health.lease_end(soon, soon, lease) >= soon + lease);
+        assert_eq!(health.grace_end(soon, soon, lease), soon);
+        health.touch();
+        assert!(health.grace_end(soon, soon, lease) >= soon + lease);
     }
 
     /// Fails its first reads.

@@ -6,14 +6,13 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{free_port, open_image};
+use churnfs_core::engine::Fs;
+use common::{close_image, forget_lock, format_image, free_port, open_image};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
-
-use churnfs_core::engine::Fs;
 
 fn test_dir(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("churnfs-repl-test-{}-{}", name, std::process::id()));
@@ -26,6 +25,7 @@ fn bin() -> PathBuf {
 }
 
 fn start_receiver(image: &PathBuf, port: u16) -> Child {
+    forget_lock(image); // this process has closed it
     let child = Command::new(bin())
         .args([
             "receive",
@@ -41,21 +41,8 @@ fn start_receiver(image: &PathBuf, port: u16) -> Child {
 }
 
 fn run_sender(primary: &PathBuf, port: u16, state: &PathBuf) {
-    let out = Command::new(bin())
-        .args([
-            "send",
-            primary.to_str().unwrap(),
-            &format!("127.0.0.1:{port}"),
-            "--state",
-            state.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run send");
-    assert!(
-        out.status.success(),
-        "send failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let sent = send(primary, &format!("127.0.0.1:{port}"), state);
+    assert!(sent.0, "send failed: {}", sent.1);
 }
 
 fn wait_for_exit(mut child: Child) {
@@ -85,9 +72,13 @@ fn replicate_incremental() {
     let state = dir.join("repl.state");
 
     // Build primary with some data.
-    let mut fs = Fs::format(&primary, 512).unwrap();
+    let mut fs = format_image(&primary, 512);
     let ino1 = fs.create(1, b"a.txt", 0o644, 1000, 1000).unwrap();
     fs.write(ino1, 0, b"hello replica").unwrap();
+    // One with extents of several blocks.
+    let runs = fs.create(1, b"runs", 0o644, 1000, 1000).unwrap();
+    fs.write(runs, 0, &[1; 60_000]).unwrap();
+    assert!(fs.debug_join_extents(4).unwrap() > 0);
     fs.commit().unwrap();
     drop(fs);
 
@@ -112,6 +103,9 @@ fn replicate_incremental() {
     let ino2 = fs.create(1, b"b.txt", 0o644, 1000, 1000).unwrap();
     fs.write(ino2, 0, b"second file with more content").unwrap();
     fs.write(ino1, 0, b"modified content").unwrap();
+    fs.write(runs, 9 * 4096, &[2; 100]).unwrap();
+    fs.write(runs, 60_000, &[3; 60_000]).unwrap();
+    assert!(fs.debug_join_extents(4).unwrap() > 0);
     fs.commit().unwrap();
     drop(fs);
 
@@ -133,6 +127,9 @@ fn replicate_incremental() {
     );
     // Generations must match.
     let fsp = open_image(&primary);
+    let all = |fs: &Fs| fs.read(runs, 0, 200_000).unwrap();
+    assert!(all(&fs2) == all(&fsp) && all(&fs2).len() == 120_000);
+    fs2.check().unwrap();
     assert_eq!(fs2.generation(), fsp.generation());
     drop(fs2);
     drop(fsp);
@@ -147,7 +144,7 @@ fn replicate_empty_diff_is_noop() {
     let replica = dir.join("replica.img");
     let state = dir.join("repl.state");
 
-    let mut fs = Fs::format(&primary, 256).unwrap();
+    let mut fs = format_image(&primary, 256);
     fs.commit().unwrap();
     drop(fs);
     std::fs::copy(&primary, &replica).unwrap();
@@ -181,9 +178,9 @@ fn replicate_drive_writes_status() {
     let replica = dir.join("replica.img");
     let state = dir.join("repl.state");
 
-    let mut fs = Fs::format(&primary, 256).unwrap();
+    let mut fs = format_image(&primary, 256);
     fs.commit().unwrap();
-    drop(fs);
+    close_image(fs, &primary);
     std::fs::copy(&primary, &replica).unwrap();
 
     // Receiver only accepts one connection; drive with interval 1 and let
@@ -254,6 +251,7 @@ fn result(out: Output) -> (bool, String) {
 }
 
 fn receiver(image: &Path, addr: &str) -> Child {
+    forget_lock(image); // this process has closed it
     Command::new(bin())
         .args(["receive", image.to_str().unwrap(), addr])
         .stderr(std::process::Stdio::piped())
@@ -265,21 +263,27 @@ fn receiver(image: &Path, addr: &str) -> Child {
 fn transfer(primary: &Path, state: &Path, replica: &Path) -> ((bool, String), (bool, String)) {
     let addr = format!("127.0.0.1:{}", free_port());
     let rx = receiver(replica, &addr);
+    let tx = send(primary, &addr, state);
+    (tx, result(rx.wait_with_output().unwrap()))
+}
+
+/// Sends, as soon as that can begin.
+fn send(primary: &Path, addr: &str, state: &Path) -> (bool, String) {
+    forget_lock(primary); // this process has closed it
     let end = Instant::now() + Duration::from_secs(20);
-    let tx = loop {
+    loop {
         let tx = Command::new(bin())
-            .args(["send", primary.to_str().unwrap(), &addr])
+            .args(["send", primary.to_str().unwrap(), addr])
             .args(["--state", state.to_str().unwrap()])
             .output()
             .unwrap();
         let tx = result(tx);
         // The receiver may not listen yet.
         if !tx.1.contains("connect:") || Instant::now() > end {
-            break tx;
+            return tx;
         }
         std::thread::sleep(Duration::from_millis(50));
-    };
-    (tx, result(rx.wait_with_output().unwrap()))
+    }
 }
 
 /// Sends `bytes` after the greeting; the receiver's result.
@@ -323,6 +327,7 @@ fn write_file(image: &Path, name: &[u8]) {
     let ino = fs.create(1, name, 0o644, 0, 0).unwrap();
     fs.write(ino, 0, name).unwrap();
     fs.commit().unwrap();
+    close_image(fs, image);
 }
 
 fn assert_equal(primary: &Path, replica: &Path, names: &[&[u8]]) {
@@ -339,7 +344,7 @@ fn assert_equal(primary: &Path, replica: &Path, names: &[&[u8]]) {
 fn receive_overwrites_no_other_file() {
     let dir = test_dir("other-file");
     let (primary, photos) = (dir.join("primary.img"), dir.join("photos.tar"));
-    drop(Fs::format(&primary, 512).unwrap());
+    drop(format_image(&primary, 512));
     write_file(&primary, b"a");
     let content = vec![0x5A; 512 * 4096];
     std::fs::write(&photos, &content).unwrap();
@@ -374,7 +379,7 @@ fn receive_overwrites_no_other_file() {
 fn receive_refuses_what_does_not_fit() {
     let dir = test_dir("misfit");
     let replica = dir.join("replica.img");
-    let uuid = Fs::format(&replica, 512).unwrap().uuid();
+    let uuid = format_image(&replica, 512).uuid();
     let before = std::fs::read(&replica).unwrap();
     let (full, changes) = (begin(6, &[9; 16], 512), begin(1, &uuid, 512));
     let cases = [
@@ -407,8 +412,8 @@ fn a_replaced_replica_needs_a_full_transfer() {
     let dir = test_dir("replaced");
     let (primary, replica) = (dir.join("primary.img"), dir.join("replica.img"));
     let state = dir.join("primary.img.repl");
-    drop(Fs::format(&primary, 1024).unwrap());
-    drop(Fs::format(&replica, 1024).unwrap());
+    drop(format_image(&primary, 1024));
+    drop(format_image(&replica, 1024));
     write_file(&primary, b"a");
     let (tx, rx) = transfer(&primary, &state, &replica);
     assert!(tx.0 && rx.0, "{tx:?} {rx:?}");
@@ -421,7 +426,7 @@ fn a_replaced_replica_needs_a_full_transfer() {
     assert_equal(&primary, &replica, &[b"a", b"b"]);
 
     std::fs::remove_file(&replica).unwrap();
-    drop(Fs::format(&replica, 1024).unwrap());
+    drop(format_image(&replica, 1024));
     let before = std::fs::read(&replica).unwrap();
     write_file(&primary, b"c");
     let (tx, rx) = transfer(&primary, &state, &replica);
@@ -443,8 +448,8 @@ fn a_replaced_replica_needs_a_full_transfer() {
 fn a_broken_off_full_transfer_can_be_repeated() {
     let dir = test_dir("repeat");
     let (primary, replica) = (dir.join("primary.img"), dir.join("replica.img"));
-    let uuid = Fs::format(&primary, 1024).unwrap().uuid();
-    drop(Fs::format(&replica, 1024).unwrap());
+    let uuid = format_image(&primary, 1024).uuid();
+    drop(format_image(&replica, 1024));
     write_file(&primary, b"a");
     // Garbage over the trees and the bitmap, and then the line breaks.
     let mut message = begin(6, &uuid, 1024);

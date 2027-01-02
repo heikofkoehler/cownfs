@@ -281,6 +281,40 @@ pub const MANY_EXTENTS: &[(&str, Op)] = &[
     }),
 ];
 
+/// A file whose extents have up to four blocks each, in several tree nodes.
+pub fn populate_runs(fs: &mut Fs) {
+    let f = fs.create(ROOT_INO, b"runs", 0o644, 1000, 5).unwrap();
+    for i in 0..150 {
+        // With a hole after every seven blocks.
+        fs.write(f, i * 8 * 4096, &vec![i as u8; 7 * 4096]).unwrap();
+        if i % 15 == 14 {
+            fs.commit().unwrap();
+        }
+    }
+    assert!(fs.debug_join_extents(4).unwrap() > 200);
+    fs.commit().unwrap();
+}
+
+/// What takes an extent of [`populate_runs`] apart.
+pub const RUN_OPS: &[(&str, Op)] = &[
+    ("truncate into a run", |fs| {
+        let f = dir(fs, b"runs")?;
+        fs.truncate(f, 601 * 4096 + 5)
+    }),
+    ("truncate to a border in a run", |fs| {
+        let f = dir(fs, b"runs")?;
+        fs.truncate(f, 602 * 4096)
+    }),
+    ("overwrite in a run", |fs| {
+        let f = dir(fs, b"runs")?;
+        fs.write(f, 601 * 4096 + 5, &[1; 100])
+    }),
+    ("overwrite over the end of two runs", |fs| {
+        let f = dir(fs, b"runs")?;
+        fs.write(f, 603 * 4096 + 5, &[1; 2 * 4096])
+    }),
+];
+
 pub fn rename_over_file(fs: &mut Fs) -> Result<(), FsError> {
     let (a, b) = (dir(fs, b"a")?, dir(fs, b"b")?);
     fs.rename(a, b"f010", b, VICTIM.1)

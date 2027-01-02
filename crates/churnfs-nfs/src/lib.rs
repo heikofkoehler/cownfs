@@ -4,12 +4,14 @@
 //! No external crates: the wire format is implemented from scratch so the
 //! protocol surface stays minimal and auditable.
 
+pub mod admin_client;
 pub mod backup_parse;
 pub mod cli;
 pub mod cluster;
 pub mod drc;
 pub mod exports;
 pub mod layouts;
+pub mod local_log;
 pub mod log;
 pub mod metrics;
 pub mod nfs4;

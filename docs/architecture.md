@@ -54,23 +54,49 @@ These rules hold on both backends, and every change to the engine has to keep th
 6. Lengths and counts from the network and from storage are checked against a limit
    before memory is taken for them.
 
+#### Names in a directory
+
+The entries of a directory are sorted by a hash of the name, not by the name
+([record](storage-layout.md#the-directory-record)).
+
+- **A lookup** reads all records with the hash of the name, and compares the whole
+  names. Two names with the same hash are rare: one pair is expected in every 70,000
+  directories with a million names. At worst, 256 names of 255 bytes are compared.
+- **The hash has a secret key.** Without it, a user could make thousands of names with
+  one hash. Clients see part of the hash, since it is in the cookie of a listing.
+- **A listing** has the place of an entry as its NFS cookie. The place never changes
+  while the entry is there. So a client that goes on with a cookie gets each entry that
+  was there all the time, once, whatever was added, removed or renamed in between, also
+  after a restart and on another node. The order looks random to users; `ls` sorts.
+  Cookies are at least 3, because 0, 1 and 2 have a meaning in NFS, and below 2⁶³,
+  because Linux keeps them in a signed number. In `.snapshots` the cookie is the number
+  of the snapshot plus 2.
+- **A replay** of the local log gives each name the same place, because that follows
+  from the entries that are there and the order of the changes.
+- **The price**, all of it in directories that are larger than the cache
+  ([measured](benchmark.md#directories)): names that are made in ascending order do not end
+  up beside each other. A commit with many new names in one huge directory writes up to
+  two tree nodes for each, and reads those that are not in memory. And whoever goes
+  through the files in the order of a listing (`ls -l`, `rm -r`, a copy) finds their
+  inodes and data in random places. In a bucket that can be more than one request for
+  each file, each for a segment of up to 2 MiB.
+
 ### Server (`churnfs-nfs`)
 
 Hand-written ONC RPC/XDR and NFSv4.0, including client ids, open owners,
 byte-range locks and leases. The server checks the owner, group and mode bits
 of each file for the calling user, and `--export` rules decide which clients
 may connect. A file can be up to 1 PiB; requests for more get `NFS4ERR_FBIG`.
-Metrics, `/healthz` and the admin calls that move volumes are on a
+Metrics, `/healthz` and the admin calls that move volumes and make snapshots are on a
 separate port, 127.0.0.1 by default. [metrics.md](metrics.md) lists the metrics
 and what to watch.
 
 An operation that the server cannot run fails alone: those before it in the
 COMPOUND have run, those behind it have not. The error is `NFS4ERR_OP_ILLEGAL`
 for a number that is not defined, `NFS4ERR_NOTSUPP` for DELEGPURGE, DELEGRETURN,
-LOCKT, NVERIFY, OPENATTR, OPEN_CONFIRM, PUTPUBFH, VERIFY and RELEASE_LOCKOWNER,
-and `NFS4ERR_BADXDR` for arguments that cannot be read. Another minor version
-than 0, more than 64 operations or bytes behind the last one fail the COMPOUND
-as a whole, and nothing of it runs.
+NVERIFY, OPENATTR, OPEN_CONFIRM, PUTPUBFH and VERIFY, and `NFS4ERR_BADXDR` for
+arguments that cannot be read. Another minor version than 0, more than 64 operations
+or bytes behind the last one fail the COMPOUND as a whole, and nothing of it runs.
 
 Limits protect the server from its clients. Those per address or file are off
 unless a flag sets them, and all work with `--cluster`:
@@ -118,7 +144,8 @@ does not run twice: a repeated RENAME would fail although the first one worked.
 
 An `UNSTABLE` write that no COMMIT followed can be lost in a crash, as in any NFS
 server. Replies to WRITE and COMMIT carry a **write verifier**, a random number that
-is new for each start of the server and each time it takes a volume over. A client
+is new for each start of the server and each time it takes a volume over, for each volume
+its own. A client
 that sees another number sends its uncommitted writes again.
 
 **Clients after a restart.** The server hands out client IDs and state IDs for
@@ -130,9 +157,11 @@ client does:
 |---|---|---|
 | comes from another start or another node | `STALE_CLIENTID`, `STALE_STATEID`. In a cluster first [`LEASE_MOVED`](#clients-of-a-volume-that-has-moved), if this node serves no volume | registers again and reclaims its opens and locks in the grace period |
 | was valid here, and its state is gone: the lease ran out, the file was closed, the client started again | `EXPIRED` | must not reclaim, since somebody else may have its locks by now |
+| is a state ID that this node does not know, from a client that it does know: on this connection it registered, or named its client ID or a state ID that is known here (only in a cluster) | `EXPIRED` | gives up this file. After `STALE_STATEID` Linux would repeat the request without an end |
 
 After a planned move, and with `--state-wal`, the new process knows the IDs of the
-earlier one and they stay valid.
+earlier one and they stay valid. After a move that holds for the volume that
+moved: IDs of the same server in another volume are unknown.
 
 A client registers in two steps, SETCLIENTID and SETCLIENTID_CONFIRM. The first
 changes nothing for a client that is already registered: its opens and locks go only
@@ -152,7 +181,8 @@ before it wait, and many writes of one connection share a commit.
 
 A reply waits
 
-- for a commit, if it stands for something [durable](#what-a-reply-stands-for);
+- for a commit or for the [log of the node](#replies-from-the-log), if it stands for
+  something [durable](#what-a-reply-stands-for);
 - until the node knows that it still has the volume, if the request changed
   something (see [ownership](#when-the-store-does-not-answer)).
 
@@ -168,7 +198,7 @@ one commit; if it fails, the first of them has the error. Any other change begin
 the one before it is durable.
 
 Up to 4 threads for the whole process, the *settler*, keep these replies, each thread
-those of its share of the connections. A commit wakes them, and they never wait for a
+those of its share of the connections. A commit or the log wakes them, and they never wait for a
 client: what one does not take is sent when it reads on
 ([outbox.rs](../crates/churnfs-nfs/src/server/outbox.rs)). Before a reply is sent, it is
 remembered for a repeated request. A waiting reply takes about 4 KiB and its results.
@@ -237,13 +267,15 @@ Large requests and replies take memory from two budgets for the whole process
 
 So the process needs at most: for each connection its 65 to 100 KB, up to 32 KB of a
 request that is small or has just begun, and a small reply; 256 MiB each for large
-requests and replies; 64 MiB each for replies that wait and for the cache; and the heaps
-of the allocator. Reading a request and encoding a reply make a few more copies for a
-moment, while the thread runs, which are not counted.
+requests and replies; 64 MiB each for replies that wait and for the cache; the heaps
+of the allocator; and on object volumes what [segments](#memory-of-segments) take.
+Reading a request and encoding a reply make a few more copies for a moment, while the
+thread runs, which are not counted.
 
 glibc would keep hundreds of MB of freed memory on a machine with 18 CPUs, and more with
-more of them. `limit_heaps` sets its numbers at the start of churnfs-server, so that it is
-about 10 MB for each CPU, and at most about 320 MB.
+more of them. `limit_heaps` sets its numbers at the start of churnfs-server, so that there
+is one heap for each CPU, at least 4 and at most 32. Each keeps about 10 MB with image
+files. With many uploads and downloads of segments, up to about 20 MB were seen.
 
 #### What a reply stands for
 
@@ -254,7 +286,16 @@ about 10 MB for each CPU, and at most about 320 MB.
 | WRITE with `UNSTABLE` | The data is in memory, until a COMMIT |
 | Anything else | Nothing about durability |
 
-With `--metadata-sync off` the first row waits for nothing, and a crash takes back what
+*Durable* depends on the **level** of the server, for a volume in a bucket:
+
+| `--durability` | The change is | The server crashes and is back on its disk before another node has the volume | Another node takes the volume over |
+|---|---|---|---|
+| `local`, the default | in the [log](#replies-from-the-log) on the disk of the server, or in the bucket | Nothing is lost | What is not in the bucket yet is lost: normally the last second or less, never more than the last 10 or so. The volume goes back to one earlier state, in which nothing is missing in between |
+| `s3` | in the bucket | Nothing is lost | Nothing is lost |
+
+The level is one for the whole process. To change it, stop the server cleanly and start
+it with the other value. For an image file, durable means in the image. There
+`--metadata-sync off` makes the first row wait for nothing, and a crash takes back what
 was answered since the last commit.
 
 What the first row means for clients:
@@ -264,7 +305,7 @@ What the first row means for clients:
   and a crash can take back what they showed. Waiting there would cost every reader a
   commit next to a busy writer.
 - **What a client builds on that is safe.** A commit has everything that came before
-  it in its volume. So once a client has the reply to a change of its own, or to a
+  it in its volume, and so has the log. So once a client has the reply to a change of its own, or to a
   COMMIT, all that it saw in that volume before is durable too. Between two volumes
   there is no such order.
 - **Nobody is held up**: no lock of the volume, a file or an open is held while a
@@ -285,10 +326,57 @@ a commit, and waits for it, whenever the volume has changes that are not durable
 those of other clients to other files. That commit has all unsynced data of the volume,
 up to 256 MiB by default. So `echo >> log` can be slow next to a client that writes a lot.
 
-The price is time. A client that makes one change after the other waits for a commit
-each time, but all clients share the commits
+The price is time. A client that makes one change after the other waits for a sync of the
+log each time, or at `s3` for a commit, but all clients share them
 ([numbers](benchmark.md#files-made-with-durable-replies)). NFSv4.0 has each user of a
 client send OPENs one after the other, so one user's parallel programs do not share.
+
+#### Replies from the log
+
+At the level `local` the server keeps one log for all its volumes, in `--log-dir`
+([how it is written](local-log-design.md#3-one-log-per-node)). Every change goes into it.
+A reply that waits for a commit waits for the log too, and whichever has the change first
+confirms it. One thread writes the log, and one sync serves all clients of all volumes
+that wait. A volume that nobody waits for costs nothing here.
+
+The log confirms a change only if all of this holds
+([slot.rs](../crates/churnfs-nfs/src/slot.rs), [waiting.rs](../crates/churnfs-nfs/src/server/waiting.rs)):
+
+- The log has every change of the volume up to this one, or the bucket has what is missing.
+- Every manifest that may be the newest has the [mark](local-log-design.md#4-who-may-replay)
+  of this log. Without it the next start would not look into the log.
+- The oldest change of the volume that is not in the bucket is younger than 10 s. That
+  limits what a takeover can lose.
+- The server has not begun the last commit of its stop.
+- The node still has the volume. This is asked after the sync, right before the reply is
+  sent, also for what the log confirmed in the middle of a compound.
+
+Otherwise the reply waits for a commit, as at `s3`. So these wait for the bucket at
+`local` too:
+
+- the first change after a rest, because its commit has to set the mark;
+- setxattr and removexattr, a snapshot, the start of its deletion, a write that ran out of
+  space halfway, and everything after them until the next commit;
+- a planned move and a clean stop.
+
+**A waiting client does not start a commit if the log will answer it.** Commits then
+follow the interval (`--txg-interval-ms`), many changes at a time. They also begin at most
+10 s apart while there are changes, however long the interval is: a client that has its
+reply may be quiet from then on, and a takeover must not lose more for that. A commit
+with what a start has replayed from the log begins at once. If the log
+needs longer than 1 s, or refuses, the client asks for a commit as well.
+
+| What happens | Replies |
+|---|---|
+| The bucket does not answer | The log goes on until the oldest change is 10 s old, or the node cannot confirm any more that it has the volume. Then they wait, as [at `s3`](#when-the-store-does-not-answer) |
+| The log is full, because the bucket does not take what is in it | They wait for commits. Each commit makes room, and then the log confirms again |
+| A sync is slow, or the disk hangs | After 1 s they ask for a commit, and take what comes first. Changes that come later ask at once, until that sync ends. [`/healthz`](metrics.md#replies-and-the-local-log) says so |
+| A write or sync of the log fails | The log confirms nothing more until the next start of the server: what a disk has after a failed sync is not known. The server goes on at `s3`, and says so in a line `durability:` and on [`/healthz`](metrics.md#replies-and-the-local-log) |
+| There is no usable directory at the start | The same, and the line `durability:` says why |
+
+**A volume at rest has no mark.** After a minute without a change the thread of the volume
+makes one commit without it. The same happens before a planned move, at a clean stop, and
+when the log fails. So the next owner knows that nothing is lost.
 
 ### Storage backends
 
@@ -301,7 +389,8 @@ space is allocated, and what makes a commit durable.
   into write-once segments of up to 2 MiB. The commit point is the next entry
   of the volume's manifest log, created only if it does not exist yet.
 
-A commit begins as soon as a client [waits for one](#what-a-reply-stands-for). It lets
+A commit begins as soon as a client [waits for one](#what-a-reply-stands-for), but not if
+the [log](#replies-from-the-log) will answer that client. It lets
 others join for an eighth of the time that the last commit took, at least 1 ms and at
 most 10 ms, and two commits begin at least 10 ms apart. If nobody has joined after 1 ms,
 it begins at once: one client alone would only wait longer. After a commit that failed
@@ -331,8 +420,13 @@ deleted by what these changes add up to. They go into the
 of the table that it changes, and an open reads the manifest alone. Pages are read
 when a segment is looked up. So neither gets slower as the volume grows.
 
-Which short segments share a [pack](storage-layout.md#segments) is decided once for
-each commit, before its first upload, and the plan stays with the volume until
+Tree nodes and file data have separate [segments](storage-layout.md#segments). So a walk
+over the trees, as a check makes it, downloads hardly any file data: 32 MB instead of
+1,090 MB in a volume of 1 GiB written with a commit every 8 MiB. Volumes that were written
+with very small commits have both mixed.
+
+Which segments that are not full share a [pack](storage-layout.md#segments) is decided
+once for each commit, before its first upload, and the plan stays with the volume until
 the table of the committed manifest names the pack. So a repeated upload sends the same
 bytes under the same key, and a reader finds a segment that is uploaded and not committed
 yet.
@@ -358,6 +452,35 @@ The README compares the two under
 [Storage backends](../README.md#storage-backends). How a file, its tree nodes and
 a commit are stored in each is described in
 [storage-layout.md](storage-layout.md).
+
+#### Memory of segments
+
+The content of segments, cached or not uploaded yet, lies in blocks of 4 KiB from one pool
+for the process ([blocks.rs](../crates/churnfs-object/src/blocks.rs)), not in the heaps of
+the allocator. glibc reuses freed memory only in the heap that it came from. One thread
+fills the cache after a commit and others after a read, so each heap could keep as much
+free memory as the whole cache has. A block that is free fits into any segment, for any
+thread and any volume.
+
+- **Free blocks.** Up to 16 MiB of them stay in memory. Above that, half of these stay and
+  the others go back to the kernel at once. Address space is mapped 32 MiB at a time and
+  kept. There is no thread or timer, and a volume at rest has no block.
+- **What was not written** reads as zeros and takes no memory, except 8 bytes for its place
+  in the list of its segment. So the first 4 KiB of a volume take one block.
+- **An upload** shares the blocks with the write buffer, and then with the cache. Nobody
+  writes to a sealed segment, so a repeated upload sends the same bytes.
+- **Pages of the segment tables** are many small pieces, and stay in the heaps. After every
+  16 MiB of them that left the cache, the free memory of all heaps goes back to the kernel
+  (`malloc_trim`). The read or commit that reaches this waits for it, longer the larger the
+  heaps are.
+- **Locks.** Whoever has the lock of the cache or of a write buffer may take that of the
+  pool, which takes no other. Memory goes back to the kernel without any of them.
+
+So besides the budget of the cache and the unsaved data this takes at most 16 MiB of free
+blocks, 16 MiB of pages, what the heaps keep, and what runs at the moment: each download
+has its object in the heap, and each upload two copies of it. Running downloads and uploads
+have no common limit until 4.15. `segment_memory.rs` checks the limits plus 30% without
+them, for a cache of 256 MiB. With a small cache, the other parts are more than 30% of it.
 
 #### Reads and the lock
 
@@ -409,7 +532,8 @@ object is lost, and the request gets [an error](#when-an-object-is-missing):
 - So the newest table names an object that the store does not have.
 
 A hole is something else: a segment without an entry in the table was never written,
-and reads as zeros.
+and reads as zeros. Not so below the first own segment of a [branch](#branches-of-a-snapshot),
+where it is an error.
 
 **Why it ends.** What was fetched belongs to the request, and no cache limit evicts
 it, so each run gets at least one block further. Usually that takes one
@@ -436,7 +560,7 @@ steps, and more:
 - *It ends*: after 128 rounds the change waits under the lock.
 - *A WRITE reads old data* only for the blocks that it covers in part, at most two.
 - *Large deletes and truncations* read all tree nodes of what they drop: one for
-  every 41 to 83 pieces (extents) of a file. A round notes at most 1,024 blocks
+  every 41 to 83 pieces (extents) of a file, each of one to four blocks. A round notes at most 1,024 blocks
   (4 MiB). Of the changes of a volume that need more than that in all, only one at a
   time goes on. Beyond 32,768 blocks (128 MiB) the rest is read under the lock, until
   item 5.11 of the [plan](plan.md) deletes in batches.
@@ -492,6 +616,42 @@ volume has neither counters for its nodes nor a walk to restore them.
 
 The scheduler holds the lock while it makes and deletes snapshots, and waits for the
 commit without it, like a client.
+
+#### Branches of a snapshot
+
+The reading and writing of a branch is built, but no server opens one yet, and nothing but
+tests makes one. What is missing is in the plan, from
+[V4.4](plan-items.md#v44-branches-follow-the-parents-compaction-m) on.
+
+A branch is a volume of its own, with its own manifests, segments and owner. Its first
+manifest has the roots of a snapshot of the parent, so making one writes one object, whatever
+the size. Its own block numbers begin at the boundary of the snapshot, so no number means two
+things.
+
+*Reading.* A segment from the first own one on is in the table of the branch. Below that, the
+[lineage](storage-layout.md#the-lineage-of-a-branch) in its manifest says which volume has
+it. The table of that volume's newest manifest says where: the parent may have moved the segment, but
+never changes its number. If no table has it, it is lost, and the read gets an error. So
+does the read of a block that is not live in that table any more: the compaction would leave it
+out, and it would read as zeros. A snapshot that is kept has all its blocks live there.
+
+- Opening a branch asks nothing of the other volumes. Its first owner has one commit to
+  make, which stores the empty tree of snapshots. The first read of a
+  segment of each costs one listing and one manifest, and then the pages of its table on the
+  way to the segment.
+- All branches in a process share what was read of a volume, as long as one of them is
+  open. If many want it at once, one asks, and if it fails, it failed for all of them.
+- A branch of a later snapshot may need segments that this table does not have yet. Then the
+  newest manifest is read again.
+- Names of objects are only unique within a volume. So the cache has the volume in its
+  keys, and each volume its own list of the last pages.
+
+*Writing.* A branch stores and deletes only below its own prefix. When it lets go of an
+inherited block, and no snapshot of its own has it either, it only lowers the number of inherited
+blocks in its manifest. The parent does not learn of it. The blocks in use are
+those of the own table and the inherited ones, and a commit that does not add up is refused.
+Nothing else in [the rule for snapshots](#snapshots-of-an-object-volume) or the dead lists
+is different.
 
 #### Deleting a snapshot
 
@@ -571,7 +731,7 @@ deleted blocks come back only with the commits after the outage.
 | Request | During an outage |
 |---|---|
 | Changes nothing (READ, GETATTR, LOOKUP, READDIR, ...) | Answered if what it needs is in memory. Else `NFS4ERR_DELAY` for its first operation, and the client sends it again. After a change in the same compound it waits instead, without [the lock](#reads-and-the-lock) |
-| WRITE with `FILE_SYNC` or `DATA_SYNC`, COMMIT | Waits until a commit has its data. The commit is repeated until it succeeds, with pauses of 0.1 to 5 s |
+| WRITE with `FILE_SYNC` or `DATA_SYNC`, COMMIT | Waits until a commit has its data. The commit is repeated until it succeeds, with pauses of 0.1 to 5 s. The [log](#replies-from-the-log) can confirm it before that, for 10 s at most |
 | Another change (CREATE, RENAME, OPEN, ...) | Its reads wait, without [the lock](#reads-and-the-lock), so others go on. It is never left half done while the node owns the volume. The reply waits like that of a COMMIT |
 
 This holds for requests that begin in the first 10 s or so. After that the server cannot
@@ -600,7 +760,9 @@ another client asks for them, but not before one lease after the end of the
 outage. A commit that is only slow does not count, but
 one that takes longer than 10 s does, before any request has failed. While
 commits take longer than that one after another, the locks of dead clients are
-not freed.
+not freed. A client whose own request waits keeps its lease in any case, also in a
+slow commit, and for one lease after the reply
+([which requests count](v40-state-partitioning.md#46-lease-renewals)).
 
 **Ownership** goes first. An owner that cannot confirm that it still has the
 volume stops answering in time, outage or not (see
@@ -628,7 +790,7 @@ data, and waiting does not help. Whatever does not need that object goes on work
 | The [deletion of a snapshot](#deleting-a-snapshot) | It stops until the volume is opened again, and commits go on |
 | The [compaction](garbage-collection.md#compaction) | It names the object in the log and leaves alone what was in it |
 | The next owner | It opens the volume, because that reads no tree, and requests get the errors above. Only while the deletion of a snapshot is unfinished does an open read the end of a list of blocks. If that is missing, the volume cannot be opened |
-| `churnfs-fsck` | Exit status 1, and a line `missing: s3://<bucket>/<key>` for each segment or pack. If a page of the segment table is missing, it names only that one and cannot check the rest: run it again once the page is back |
+| `churnfs-fsck` | Exit status 1, and a line `missing: s3://<bucket>/<key>` for each segment or pack. Of the objects that a branch has from other volumes it finds the first one that its trees need. If a page of the segment table is missing, it names only that one and cannot check the rest: run it again once the page is back |
 
 The server writes `volume V: s3://B/K is missing, block N needs it` to the log, each
 object once a minute and at most 20 of them, and [counts](metrics.md#server) these
@@ -648,12 +810,16 @@ On SIGTERM or SIGINT, or if it cannot accept connections any more, a server
    needs that long;
 3. stops confirming changes, except those that are durable already: it closes the
    connections of the replies that still wait;
-4. makes the last commit, for which it has another 30 s;
-5. ends its [session](#who-a-node-is) with `stopped`, so that the next owner need
+4. makes the last commit, for which it has another 30 s. Its manifest says that no
+   [log](#replies-from-the-log) has more, also if nothing else has changed;
+5. drops what nobody needs from the log and closes it, which may take 5 s if the disk
+   hangs. Nothing is lost by that: all is in the bucket;
+6. ends its [session](#who-a-node-is) with `stopped`, so that the next owner need
    not wait, and exits with status 0.
 
 So every change that a client was told of is in the last commit. If that commit
-fails, the server logs that what was not committed is lost and exits with status 1,
+fails, the server logs that what was not committed is lost, or at the level `local` that
+it is in the log and comes back with the next start, and exits with status 1,
 without ending its session: a taker then waits as after a crash. A listener that
 broke also gives status 1 and leaves the session, after a last commit. A
 client that got no reply sends its request again to the next server, which may
@@ -676,8 +842,8 @@ flowchart TD
     end
     subgraph Bucket["One bucket"]
         Meta[("cluster/<br/>ns: junction table<br/>ctl: assignments<br/>session: a lease per node<br/>members: table of nodes")]
-        VA[("vol/a<br/>manifests + segments")]
-        VB[("vol/b<br/>manifests + segments")]
+        VA[("vol/uuid of a<br/>manifests + segments")]
+        VB[("vol/uuid of b<br/>manifests + segments")]
     end
 
     Client -->|"(1) look up /b"| N1
@@ -691,8 +857,9 @@ flowchart TD
 ### Shared root and junctions
 
 The root is made up by the server and belongs to no volume. It has one entry,
-a **junction**, per volume: the volume made with `--junction b` appears as
-`/b`. Every node builds the same root from the junction table, a log in the
+a **junction**, per volume: the volume made as
+`churnfs-mkfs --cluster s3://bucket/root/b` appears as `/b`. The junction is the only
+name of the volume, and leads to its uuid. Every node builds the same root from the junction table, a log in the
 bucket. Once per round (2 s) each node looks whether there is a newer
 one, and reads it only then; a round without a change costs the same with any number
 of junctions. A listing goes on where it was when junctions are added or removed
@@ -700,6 +867,29 @@ between its pages, also on another node.
 
 The root holds only junctions, and there is one level of them. Rename and hard
 links work within a volume, not between two.
+
+### Names and uuids
+
+The keys of a volume in the bucket have its random uuid
+([layout](storage-layout.md#the-object-volume)), and every manifest is checked against
+the key it was read from. Two things lead to the uuid: a filehandle has it, and a name.
+In a cluster the name is the junction. A volume of a server alone has a
+[small object](storage-layout.md#names) for it, which a program reads once, when it
+starts. Programs take the uuid instead of a name everywhere, and never look for a name
+in the other of the two places: `--cluster` says which one is meant.
+
+Both can be under one root, but the servers should not be: a server without `--cluster`
+writes a session like every node, and the controller cannot tell the two apart. It counts
+that server as a free node and may assign a volume to it, which then nobody serves. So a
+volume of a server alone belongs under another root, until
+[item 4.16](plan-items.md#416-placement-by-request-home-nodes-limits-drain-l).
+
+`churnfs-mkfs` makes the volume first, a whole copy when it splits one, and then
+gives it the name. If it dies in between, a volume without a name is left, which
+nobody uses and nobody deletes yet
+([item 7.2](plan-items.md#72-retiring-a-node-removing-broken-volumes-slow-audit-m)). Of
+two that want the same name at once, one gets it, and the other says so and prints
+the uuid of the volume that it made in vain.
 
 ### Finding the owner
 
@@ -828,10 +1018,15 @@ goes on at once. If that session stays the same for 15 s, the new process breaks
 it. If it keeps beating, the ID is in use, and the new process exits with status 1.
 It has changed nothing until then, so it does not disturb the first one.
 
-The object of a session that has ended is deleted later, so a missing one counts as
-ended too. Do not delete the object of a running process by hand: its volumes are
-then free at once, and it may answer reads from memory for up to 10 s beside the
-next owner.
+A server with a [log directory](local-log-design.md#4-who-may-replay) that starts again on the
+same machine goes on with the session of the process before it, without waiting. The lock on
+the directory proves that this process is gone. So nobody can take its volumes meanwhile.
+
+The object of a session that has ended is deleted after an hour, so a missing one counts as
+ended too. That of a node with a log that crashed is kept for 30 days. A node that is back
+later than that reports a loss that may be none. Do not delete the object of a
+running process by hand: its volumes are then free at once, and it may answer reads
+from memory for up to 10 s beside the next owner.
 
 ### Who owns a volume
 
@@ -851,8 +1046,8 @@ never serve at once is written down in
 ([model.rs](../crates/churnfs-object/src/liveness/model.rs)) goes through every
 order of the steps.
 
-Before a node takes a volume, it checks that the volume has the uuid of the
-junction, that this version of the program can write it, and that its root can be
+Before a node takes a volume, it checks that the manifest is that of this volume,
+that this version of the program can write it, and that its root can be
 read. If not, it writes nothing, and the owner goes on.
 
 **Numbers skip ahead.** Clients see a new file before it is stored, and keep its
@@ -880,7 +1075,35 @@ bits fail with such a file number.
 
 With `--force-takeover` a server breaks the session of the owner without watching
 it. Use it only when the owner is surely gone: else that process loses all its
-volumes, and may answer reads for up to 10 s beside the new owner.
+volumes, and may answer reads for up to 10 s beside the new owner. If the log of the
+owner may hold changes that are not in the bucket, it does not take the volume and
+leaves the session alone. With `--accept-log-loss` as well it does, and those changes are
+lost. So are those that the old process, if it still runs at `local`, confirms from its log
+until it notices.
+
+#### A server without its log
+
+The manifest says if the log of a node may hold changes that clients were told of and the
+bucket does not have. If that is this node, and it cannot use that log, it does not open the
+volume: the disk may only be not mounted. It prints why and what can be done. A server
+of one volume then ends with status 1. A node of a cluster goes on with its other volumes, and
+another node may take this one.
+
+`--accept-log-loss` gives those changes up, for this start:
+
+| Form | What it does |
+|---|---|
+| `--accept-log-loss` | For every volume: opens it without what is only in the log that is gone. If there is another log directory, the node uses that from now on |
+| `--accept-log-loss=<volume>` or `=<uuid>`, also several times | The same for this volume. Its name is the one in the address of the server, or in a cluster that of its junction. The directory is not changed, since other volumes may still need the old one |
+| either | Opens a volume with a record in the log that cannot be repeated, with everything before that record. Without it such a volume stays closed. If the record is of a newer build, start that one instead: nothing is lost then |
+| `--accept-log-loss=<uuid>` | Also drops the records of a volume that is not in the bucket any more |
+
+Remove the option again after that start. A unit file or a container keeps it, and a server
+that starts again with it gives its changes up without asking, for example when the disk is
+not mounted once.
+
+It never makes a server ignore a log that it can use, and does nothing to other volumes. What
+was lost, and since when, is in the manifest: `/status` and `churnfs-fsck` print it.
 
 Beats have their own connection to the store, on which a request may take a fifth
 of the 10 s and is not repeated. A slow upload does not hold them up, and an owner
@@ -914,20 +1137,92 @@ the new owner, and nobody else, lists the volume in its session.
 At rest a node makes 5 small requests per round, however many nodes there are and
 however many volumes it owns. The controller also lists the sessions and reads
 each that has changed, one per live node. It deletes the objects of sessions that
-ended an hour ago. It reads a volume's manifest only to place the volume, and only
+ended an hour ago, or [30 days](#who-a-node-is) ago. It reads a volume's manifest only to place the volume, and only
 while a node is free. If that fails, the volume waits for 30 rounds, at most a
 minute, and the others go on.
 
-A node that cannot take its volume over, for example because the junction names
-another uuid, tries again after 2 s, then after 4 s, and so on up to a minute. It
+A node that cannot take its volume over, for example because its
+newest manifest is damaged, tries again after 2 s, then after 4 s, and so on up to a minute. It
 logs an error again only if it is another one.
 
 | Event | What happens | NFS opens and locks |
 |---|---|---|
-| Owner crashes | If it restarts, it waits 15 s before it joins, and then takes its volume back at once if that is still assigned to it. The controller breaks its session after 15 s. If a node is free then, it gets the volume and continues from the last commit: about 20 s in all, calculated, not measured | Lost; clients that reach the new owner reclaim them in a grace period |
+| Owner crashes, at the level [`local`](#what-a-reply-stands-for) | If it restarts within 15 s, or before another node has the volume, it goes on at once with everything that it had confirmed. Otherwise as in the next row, and the changes of the last moments are lost | As in the next row |
+| Owner crashes, at the level `s3` | If it restarts, it waits 15 s before it joins, and then takes its volume back at once if that is still assigned to it. The controller breaks its session after 15 s. If a node is free then, it gets the volume and continues from the last commit: about 20 s in all, calculated, not measured | Lost; clients that reach the new owner reclaim them in a grace period |
 | Planned move (`POST /move`) | The old owner commits, stores its NFS state in the volume and names its successor, which takes over without waiting. Clients [follow](#clients-of-a-volume-that-has-moved) | Kept |
-| Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first row | Not affected, except on a volume it owned |
+| Controller crashes | Volumes of other nodes are still served; another node takes the role after 15 s. A volume the controller owned itself fails over as in the first two rows | Not affected, except on a volume it owned |
+| A node starts without the log that it had | The volumes that changed last stay closed on it ([why](#a-server-without-its-log)). The others are served | As after a crash |
 | Whole cluster restarts | Nodes may start in any order; volumes are assigned as nodes appear, and the first node that takes one keeps it. After a crash every node first waits 15 s | Lost; clients reclaim them |
+
+### When a volume changes its owner
+
+Opens and locks belong to one volume, and so does its **grace period**, the time in
+which clients may reclaim them and nobody gets new ones. Other volumes of the node
+do not notice it. An open volume that is not in its grace period costs nothing for it.
+
+| How the volume came | What the new owner knows | Grace period |
+|---|---|---|
+| Planned move, the grace period was over | Every open and lock, with its IDs | None |
+| Planned move inside the grace period | What was there or reclaimed so far | A full one: others may not have reclaimed yet |
+| Planned move, but the state is missing, damaged or of another version | Nothing | A full one |
+| Crash, or a clean stop of the node | Nothing | A full one |
+
+- **After a takeover that may have lost changes**, opens are given back and locks are
+  refused with `NFS4ERR_RECLAIM_BAD`, until one grace period has passed completely. The
+  next commit then says so in the manifest. A move or a stop before that leaves it to
+  the next owner. [Why](local-log-design.md#5-failover).
+- **The old owner forgets the volume**: its opens, locks and layouts, not its clients,
+  which may use other volumes there.
+- **A client has another ID at each node.** One that the new owner already knows keeps
+  that one and the one that came with the volume. They share one lease, so either of them keeps
+  the state of both alive. The node takes two IDs for one client only if both
+  were registered with the same verifier, which stands for one start of the client, and
+  at least one came with a move.
+- If the store does not answer while it runs, the grace period gets longer, as leases do.
+  So it does if clients are kept out of the volume meanwhile, because its owner is not
+  sure that it still has it. Who is kept out of another volume does not matter.
+
+### Snapshots by a call
+
+`POST /snapshot/create`, `/snapshot/delete` and `/snapshot/list` on the admin port of any node
+work on a volume in the bucket while it is served (server/snapshots.rs, [how to call them](../README.md#snapshots-of-a-served-volume)).
+A server without `--cluster` answers them for its one volume.
+
+- **Who answers.** The node that serves the volume. Another one passes the call on to the admin
+  port of the owner, with its own token, and returns the answer as it is. It finds the owner as
+  it does for a referral. If that node does not serve the volume any more (421), or cannot be
+  reached, it asks the store again each second, for 25 s in all. A call that was passed on once
+  stays where it is, so none goes in circles.
+- **When it answers.** When the last change of the volume's snapshots is in the bucket, whatever
+  the level of durability (`Fs::ticket_for_snapshots`). So a snapshot that was reported survives
+  the loss of the node and its disk, and has everything that was confirmed to a client before the
+  call that made it. This holds for each answer that says something about the snapshots, also "gone
+  already", "there is another one with this name" and a list: each could come from a change that a
+  crash takes back. The commit also proves that the node is still the owner. If the change is stored
+  already, no commit is asked for, and the node checks its lease last. What clients write meanwhile
+  is not waited for: while they go on, the same call or a list would otherwise never get an answer
+  if commits are slow.
+- **Repeating it is safe.** The caller chooses an ID for each snapshot, and the
+  [record](storage-layout.md#companion-records) keeps it. The same name with the same ID is the
+  same call, also at another node after a crash. The same name with another ID is refused. A number is
+  never given out twice, so a second delete never hits another snapshot. 503 means: nothing happened, or
+  nobody knows. The same call tells.
+
+Known limits:
+
+- A call waits 10 s for a commit and then ends with 503, in an outage or if commits take longer. The
+  snapshot may still be made afterwards, without what came later. The same call finds it.
+- The 10 s do not limit reads. If the records of the snapshots are not in memory and the store does
+  not answer, the call ends only when the read does (`CHURNFS_S3_READ_SECS`, 30 s). A node that
+  passed it on gives up after 15 s and tries once more, so one call may take two of the 32 places.
+- A create that was under way for long arrives after its repetition has made the snapshot *and*
+  somebody has deleted it: then it makes the snapshot once more. That needs a delete within the
+  25 s that a call can take.
+- At most 32 calls at a time on a node; the next gets 503.
+- All nodes need the same admin port and the same token, and the port must be open to the other
+  nodes. Otherwise only the owner answers, and the others say why.
+- Making one looks at the records of all snapshots of the volume, to find the name. That is fine
+  for hundreds of them.
 
 ### Timing
 
@@ -1002,15 +1297,20 @@ objects or only after some time: it runs once, at the start.
   their opens and locks.
 - A planned move hands over opens and locks, and a mounted Linux client
   [follows it](#clients-of-a-volume-that-has-moved), also if it comes back at once.
-  But under load [its kernel can crash](#what-a-move-can-do-to-a-linux-client). A
-  CLOSE or LOCK that is already running when the move starts may be missing from what
-  is handed over.
+  But under load [its kernel can crash](#what-a-move-can-do-to-a-linux-client). Two volumes of
+  one host that change places can hang that host ([what is left](plan-items.md#what-411a-changes)).
+  The state that was handed over lives as long as the host uses the volume, or
+  renews its lease at the new owner if it is registered there with the same
+  verifier ([v40-state-partitioning.md](v40-state-partitioning.md#46-lease-renewals)).
+  A CLOSE or LOCK that is already running when the move starts may be missing from what is handed over.
+- A client that the new owner knows, but that had a file open in a volume of a node that
+  crashed, cannot reclaim that file: its state ID is `EXPIRED` ([item 4.13](plan-items.md#413-volume-slots-2-of-2-serve-several-m)).
 - The cluster has not been tested on AWS S3 yet, nor with the macOS client.
 
 ### Planned: millions of volumes
 
 Nothing in this section works yet, except that a commit, and making a
-snapshot outside a cluster, cost the same on a large volume as on a small one.
+snapshot, cost the same on a large volume as on a small one.
 
 The goal is millions, later billions, of volumes in one namespace, each
 snapshotted or branched in under a second. The present cluster cannot reach
@@ -1024,10 +1324,10 @@ The accepted design changes this:
 | Ownership check | Per volume | One lease per node covers all its open volumes; the manifest log still decides who owns a volume |
 | Namespace | One junction table, one level | Made of ChurnFS volumes: a junction is a directory entry, at any depth |
 | Placement | The controller assigns every volume | A volume opens on one of a few home nodes of the host that asks for it, so a host does not need a connection to every node. The controller watches nodes, not volumes |
-| When fsync returns | When the change is in the bucket | When it is in a log on the server's own disk. The bucket has it about a second later, and a takeover by another node loses what was not there yet. Waiting for the bucket is a setting of the volume |
-| Snapshots | Refused in a cluster. One commit, whatever the size; deleting one and opening a volume with snapshots still walk it | Deletion and opening do not depend on the size either |
+| When fsync returns | When the change is in the log on the server's own disk, or for all volumes of the server when it is in the bucket | The same, as a setting of each volume |
+| Snapshots | One commit, whatever the size, by [a call](#snapshots-by-a-call) on any node. Deleting one costs what changed since the one before. A cluster has no schedule yet | A schedule per volume, and `mkdir .snapshots/<name>` for programs without access to the admin port |
 | Access | Every host that `--export` lets in may use every volume of the node, and is believed who its users are | One key per host, over TLS. Rights per volume, which its forks inherit, and a range of user IDs for each host |
-| Branches | None; a split copies the data | A new volume that starts from a snapshot and shares its segments |
+| Branches | [Not served yet](#branches-of-a-snapshot); a split copies the data | A new volume that starts from a snapshot and shares its segments |
 
 The reasons, targets and risks are in
 [volume-scale-design.md](volume-scale-design.md), those for the log in
@@ -1050,7 +1350,7 @@ that maps directories to servers. Nothing moves by itself there. See
   millions of volumes, constant-time snapshots and branches. Creating and deleting
   snapshots is built, most of the rest is not
 - [local-log-design.md](local-log-design.md): the design for replies from
-  a log on the server's disk. The file is built, nothing uses it yet
+  a log on the server's disk, with the reasons
 - [access-design.md](access-design.md): the design for a key per host and rights
   per volume, not built yet
 - [garbage-collection.md](garbage-collection.md): how space is freed

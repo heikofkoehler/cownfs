@@ -15,6 +15,7 @@ use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_core::health::patiently;
 use churnfs_core::space::ranges_of;
 use churnfs_object::gc::audit_segments;
+use churnfs_object::keys::test_id;
 use churnfs_object::pins::{remove_pin, write_pin};
 use churnfs_object::segtable::Kind;
 use churnfs_object::{
@@ -38,7 +39,7 @@ fn policy() -> GcPolicy {
 }
 
 fn keys() -> VolumeKeys {
-    VolumeKeys::new("r", "v").unwrap()
+    VolumeKeys::new("r", test_id("v")).unwrap()
 }
 
 fn data(blocks: usize, salt: u8) -> Vec<u8> {
@@ -194,10 +195,10 @@ impl Bucket for Crash {
 /// that a new owner may find: the last committed one, and the one that was
 /// being committed.
 fn work(bucket: Arc<dyn Bucket>, committed: &mut Vec<Files>) -> Option<()> {
-    let (mut fs, sink) = open_volume(bucket, "r", "v", "n1").ok()?;
+    let (mut fs, sink) = open_volume(bucket, "r", test_id("v"), "n1").ok()?;
     sink.set_gc_policy(policy());
     let mut files = committed[0].clone();
-    for step in 0..14usize {
+    for step in 0..20usize {
         let i = step % 5;
         if step % 4 == 3 {
             let name = format!("f{i}");
@@ -252,7 +253,8 @@ fn crash_everywhere(batches: bool) {
         for k in 0.. {
             let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
             let mut committed = {
-                let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n0", SIZE).unwrap();
+                let (mut fs, sink) =
+                    create_volume(store.clone(), "r", test_id("v"), "n0", SIZE).unwrap();
                 sink.set_gc_policy(policy());
                 for i in 0..4 {
                     write(&mut fs, i, 60, 100 + i as u8);
@@ -275,12 +277,12 @@ fn crash_everywhere(batches: bool) {
                 assert!(finished && k > 60, "{k}");
                 break;
             };
-            let kind = ["manifest", "seg", "page", "cpack"];
+            let kind = ["manifest", "seg", "page", "cpack", "pack"];
             let kind = kind.iter().find(|d| key.contains(&format!("/{d}/")));
             died.insert(format!("{op:?} {}", kind.unwrap()));
 
             let what = format!("died at {op:?} {key} ({after})");
-            let (mut fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+            let (mut fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
             sink.set_gc_policy(policy());
             let found = read_all(&fs);
             assert!(committed.contains(&found), "{what}");
@@ -299,7 +301,7 @@ fn crash_everywhere(batches: bool) {
         // Manifests go one by one, the lowest first.
         false => "Delete",
     };
-    let all: BTreeSet<String> = ["manifest", "seg", "page", "cpack"]
+    let all: BTreeSet<String> = ["manifest", "seg", "page", "cpack", "pack"]
         .iter()
         .flat_map(|kind| ["PutCreate", delete(*kind)].map(|op| format!("{op} {kind}")))
         .collect();
@@ -312,7 +314,7 @@ fn crash_everywhere(batches: bool) {
 fn a_lost_manifest_reply_with_pages() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let net = Arc::new(FaultBucket::new(store.clone()));
-    let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(net.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     sink.set_gc_policy(policy());
     let mut step = 0;
     for part in ["/page/", "/manifest/"] {
@@ -344,7 +346,7 @@ fn a_lost_manifest_reply_with_pages() {
 #[test]
 fn a_pinned_reader_keeps_its_pages() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     sink.set_gc_policy(policy());
     for i in 0..4 {
         write(&mut fs, i, 40, i as u8);
@@ -366,7 +368,7 @@ fn a_pinned_reader_keeps_its_pages() {
         }
     }
     let (reader, _) =
-        open_volume_read_only(store.clone(), "r", "v", Some(pinned.generation)).unwrap();
+        open_volume_read_only(store.clone(), "r", test_id("v"), Some(pinned.generation)).unwrap();
     assert!(read_all(&reader) == files);
     reader.check().unwrap();
     // The newest pages of all: nothing of them is held.
@@ -383,7 +385,7 @@ fn a_pinned_reader_keeps_its_pages() {
 fn a_replaced_pack_of_an_older_epoch_is_kept_for_readers() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let sparse = |salt: usize| {
-        let (mut fs, sink) = open_volume(store.clone(), "r", "v", "n1").unwrap();
+        let (mut fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n1").unwrap();
         sink.set_gc_policy(GcPolicy {
             settle_delay: HOUR,
             ..policy()
@@ -405,7 +407,7 @@ fn a_replaced_pack_of_an_older_epoch_is_kept_for_readers() {
         (fs, sink)
     };
     {
-        let (mut fs, _sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+        let (mut fs, _sink) = create_volume(store.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
         write(&mut fs, 0, 200, 9);
         fs.commit().unwrap();
     }
@@ -429,7 +431,8 @@ fn a_replaced_pack_of_an_older_epoch_is_kept_for_readers() {
             assert!(store.get(k).unwrap().is_some(), "{k} in round {i}");
         }
     }
-    let (reader, _) = open_volume_read_only(store.clone(), "r", "v", Some(pinned)).unwrap();
+    let (reader, _) =
+        open_volume_read_only(store.clone(), "r", test_id("v"), Some(pinned)).unwrap();
     assert!(read_all(&reader) == files);
     remove_pin(store.as_ref(), &keys(), "reader").unwrap();
     for i in 0..12 {
@@ -458,7 +461,7 @@ fn a_double_release_stops_commits() {
     for merge_after in [HOUR, Duration::ZERO] {
         let mem: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
         let store = Arc::new(FaultBucket::new(mem.clone()));
-        let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+        let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
         let policy = GcPolicy {
             merge_after,
             ..policy()
@@ -484,7 +487,7 @@ fn a_double_release_stops_commits() {
         let log = ManifestLog::in_bucket(mem.clone(), &keys());
         log.commit(&last, &wrong).unwrap();
 
-        let (mut fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+        let (mut fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
         sink.set_gc_policy(policy);
         assert!(read_all(&fs) == files);
         fs.check().unwrap_err();
@@ -523,14 +526,14 @@ fn a_double_release_stops_commits() {
 fn an_outage_while_a_page_is_read() {
     let store = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
     let files = {
-        let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+        let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
         sink.set_gc_policy(policy());
         write(&mut fs, 0, 40, 1);
         fs.commit().unwrap();
         sink.wait_gc();
         read_all(&fs)
     };
-    let (fs, sink) = open_volume(store.clone(), "r", "v", "n2").unwrap();
+    let (fs, sink) = open_volume(store.clone(), "r", test_id("v"), "n2").unwrap();
     // Before a page or a segment is in the cache.
     sink.device().set_cache_segments(16);
     let gets = store.calls(BucketOp::Get);
@@ -552,7 +555,7 @@ fn an_outage_while_a_page_is_read() {
 fn an_idle_volume_comes_to_rest() {
     let mem: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let store = Arc::new(FaultBucket::new(mem.clone()));
-    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     sink.set_gc_policy(policy());
     for round in 0..30 {
         write(&mut fs, round % 5, 30, round as u8);
@@ -615,7 +618,7 @@ fn an_idle_volume_comes_to_rest() {
 #[test]
 fn a_wrong_block_with_the_right_count_is_found() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-    let (mut fs, sink) = create_volume(store.clone(), "r", "v", "n1", SIZE).unwrap();
+    let (mut fs, sink) = create_volume(store.clone(), "r", test_id("v"), "n1", SIZE).unwrap();
     sink.set_gc_policy(GcPolicy {
         orphan_scan_interval: HOUR,
         ..GcPolicy::default()
@@ -645,6 +648,6 @@ fn a_wrong_block_with_the_right_count_is_found() {
     add(list, live);
     let log = ManifestLog::in_bucket(store.clone(), &keys());
     log.commit(&last, &wrong).unwrap();
-    let (fs, _) = open_volume_read_only(store, "r", "v", None).unwrap();
+    let (fs, _) = open_volume_read_only(store, "r", test_id("v"), None).unwrap();
     fs.check().unwrap_err();
 }

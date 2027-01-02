@@ -246,6 +246,7 @@ fn kind_of(key: &str) -> Kind {
                 Some("check") => Some(Kind::Other),
                 _ => None,
             },
+            "names" if !below.contains('/') => Some(Kind::Namespace),
             _ => None,
         };
         kind = found.unwrap_or(kind);
@@ -450,14 +451,24 @@ impl Bucket for MeteredBucket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::test_id;
     use crate::{BucketOp, ClusterKeys, Fault, FaultBucket, MemObjectStore, VolumeKeys};
 
     #[test]
     fn every_key_of_the_layout_has_its_kind() {
         // Also with ids and roots that are words of the layout.
-        for root in ["", "r", "vol/manifest", "cluster/nodes", "vol/x/seg"] {
+        for root in [
+            "",
+            "r",
+            "vol/manifest",
+            "cluster/nodes",
+            "vol/x/seg",
+            "names",
+        ] {
             for vol in ["v", "nodes", "cluster", "vol", "seg"] {
-                let k = VolumeKeys::new(root, vol).unwrap();
+                let key = crate::keys::name_key(root, vol).unwrap();
+                assert_eq!(kind_of(&key), Kind::Namespace, "{key}");
+                let k = VolumeKeys::new(root, test_id(vol)).unwrap();
                 for (key, kind) in [
                     (k.manifest_dir(), Kind::Manifest),
                     (k.manifest(7), Kind::Manifest),

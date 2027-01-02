@@ -5,11 +5,12 @@
 //! [`churnfs_object::metered`].
 
 use crate::drc::ReplyCache;
+use crate::local_log::LocalReplies;
 use crate::server::{op_name, ConnStats};
 use crate::slot::VolumeSlot;
 use crate::throttle::Throttle;
 use churnfs_core::health::StoreHealth;
-use churnfs_object::{gc, VolumeStats};
+use churnfs_object::{gc, NodeLease, VolumeId, VolumeStats};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -223,6 +224,40 @@ pub fn render_waits(health: &StoreHealth, out: &mut String) {
     out.push_str(&format!("{name} {}\n", health.missing_reads()));
 }
 
+/// The log of this node, and what it could not save. Sums of all volumes.
+pub fn render_log(lease: &NodeLease, out: &mut String) {
+    let (dropped, unknown) = lease.old_records();
+    for (name, help, n) in [
+        (
+            "churnfs_volume_losses_total",
+            "Volumes taken over although the last changes of the owner before may be lost",
+            lease.losses(),
+        ),
+        (
+            "churnfs_log_replays_refused_total",
+            "Volumes not opened because their last changes are in a log that cannot be used",
+            lease.refused_total(),
+        ),
+        (
+            "churnfs_log_replayed_records_total",
+            "Changes repeated from the log of this node",
+            lease.replayed(),
+        ),
+        (
+            "churnfs_log_records_dropped_total",
+            "Changes dropped from the log of this node because nobody can use them",
+            dropped,
+        ),
+    ] {
+        head(out, name, "counter", help);
+        out.push_str(&format!("{name} {n}\n"));
+    }
+    let name = "churnfs_log_volumes_unknown";
+    let help = "Volumes with changes in the log of this node that are not in the bucket";
+    head(out, name, "gauge", help);
+    out.push_str(&format!("{name} {unknown}\n"));
+}
+
 /// The compaction of all volumes, which share a few threads.
 pub fn render_compactions(out: &mut String) {
     let name = "churnfs_compactions_waiting";
@@ -249,6 +284,74 @@ pub fn render_drc(drc: &ReplyCache, out: &mut String) {
     out.push_str(&format!("{name} {}\n", n.bytes));
 }
 
+/// What confirmed the changes of clients, and the log of this node, if there is
+/// one.
+pub fn render_local(local: &LocalReplies, out: &mut String) {
+    let name = "churnfs_log_in_use";
+    let help = "1 while the local log may confirm changes";
+    head(out, name, "gauge", help);
+    out.push_str(&format!("{name} {}\n", local.in_use() as u8));
+    let name = "churnfs_replies_confirmed_total";
+    let help = "Replies to changes, by what had the change first";
+    head(out, name, "counter", help);
+    for (by, n) in ["log", "bucket"].iter().zip(local.confirmed()) {
+        out.push_str(&format!("{name}{{by=\"{by}\"}} {n}\n"));
+    }
+    let Some((log, running)) = local.status() else {
+        return;
+    };
+    let name = "churnfs_log_refused_total";
+    let help = "Times the local log could not confirm what a client waited for";
+    head(out, name, "counter", help);
+    for (why, n) in local.refused() {
+        out.push_str(&format!("{name}{{why=\"{why}\"}} {n}\n"));
+    }
+    let name = "churnfs_log_bytes";
+    let help = "The files of the local log, and its changes that are in memory only";
+    head(out, name, "gauge", help);
+    for (kind, n) in [
+        ("disk", log.bytes_on_disk),
+        ("waiting", log.bytes_waiting as u64),
+    ] {
+        out.push_str(&format!("{name}{{kind=\"{kind}\"}} {n}\n"));
+    }
+    for (name, kind, help, value) in [
+        (
+            "churnfs_log_syncs_total",
+            "counter",
+            "Syncs of the local log",
+            log.syncs as f64,
+        ),
+        (
+            "churnfs_log_sync_seconds_total",
+            "counter",
+            "Time of these syncs, with the writes before them",
+            log.sync_time.as_secs_f64(),
+        ),
+        (
+            "churnfs_log_changes_total",
+            "counter",
+            "Changes written to the local log",
+            log.records as f64,
+        ),
+        (
+            "churnfs_log_sync_running_seconds",
+            "gauge",
+            "How long the sync that runs now has taken",
+            running.as_secs_f64(),
+        ),
+        (
+            "churnfs_log_segments",
+            "gauge",
+            "Files of the local log with changes that are not in the bucket",
+            log.needed as f64,
+        ),
+    ] {
+        head(out, name, kind, help);
+        out.push_str(&format!("{name} {value}\n"));
+    }
+}
+
 fn head(out: &mut String, name: &str, kind: &str, help: &str) {
     out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
 }
@@ -262,7 +365,7 @@ type PerVolume = (
     fn(&VolumeStats) -> Option<f64>,
 );
 
-const PER_VOLUME: [PerVolume; 17] = [
+const PER_VOLUME: [PerVolume; 19] = [
     (
         "churnfs_volume_generation",
         "gauge",
@@ -354,6 +457,18 @@ const PER_VOLUME: [PerVolume; 17] = [
         |s| Some(s.serving as u8 as f64),
     ),
     (
+        "churnfs_volume_unsaved_seconds",
+        "gauge",
+        "Age of the oldest change that only the local log has",
+        |s| Some(s.unsaved_for.as_secs_f64()),
+    ),
+    (
+        "churnfs_volume_unsaved_bytes",
+        "gauge",
+        "Size of the changes that only the local log has",
+        |s| Some(s.unsaved_bytes as f64),
+    ),
+    (
         "churnfs_gc_runs_total",
         "counter",
         "Housekeeping passes",
@@ -372,7 +487,7 @@ const PER_VOLUME: [PerVolume; 17] = [
 /// lock of a filesystem and sends no request, so it answers during an outage
 /// of the store.
 pub fn render_volumes(slots: &[Arc<VolumeSlot>], out: &mut String) {
-    let mut volumes: Vec<(&str, VolumeStats)> = slots
+    let mut volumes: Vec<(VolumeId, VolumeStats)> = slots
         .iter()
         .filter_map(|slot| {
             let v = slot.volume()?;
@@ -387,7 +502,6 @@ pub fn render_volumes(slots: &[Arc<VolumeSlot>], out: &mut String) {
         return;
     }
     volumes.sort_by_key(|(id, _)| *id);
-    // An id needs no escaping: see `churnfs_object::keys::validate_id`.
     for (name, kind, help, value) in PER_VOLUME {
         head(out, name, kind, help);
         for (id, s) in &volumes {

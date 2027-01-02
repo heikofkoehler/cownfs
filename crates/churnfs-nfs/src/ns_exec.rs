@@ -10,7 +10,9 @@
 //! `NFS4ERR_MOVED`, which sends the client to the owner. A filehandle
 //! of another volume (it carries the volume uuid) is absent the same
 //! way, so a client that still holds handles of a moved volume is
-//! referred too, as soon as there is a node to name.
+//! referred too, as soon as there is a node to name. The volume need not be in the
+//! table of junctions: its uuid leads to its manifests, and only if there are none
+//! the handle is stale.
 //!
 //! The namespace state never reaches the engine: while the current
 //! filehandle is the root or an absent volume, `Session::cfh` is
@@ -26,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::ROOT_INO;
 use churnfs_object::namespace::{Junction, NsTable};
+use churnfs_object::VolumeId;
 
 use super::{OpResult, Session};
 use crate::nfs4::*;
@@ -69,7 +72,7 @@ const MAX_TOLD: usize = 100_000;
 /// `(volume, from)` to the newest manifest's generation and the node it says
 /// serves the volume, looking at generations from `from` on. None: there is no
 /// manifest there.
-type Find = dyn Fn(&str, u64) -> io::Result<Option<(u64, String)>> + Send + Sync;
+type Find = dyn Fn(VolumeId, u64) -> io::Result<Option<(u64, String)>> + Send + Sync;
 
 /// The session of a node, or None if clients must not be sent there: it is not
 /// in the table of nodes, or it is this one.
@@ -116,9 +119,11 @@ pub struct Owners {
 
 #[derive(Default)]
 struct Remembered {
-    volumes: HashMap<[u8; 16], Known>,
+    volumes: HashMap<VolumeId, Known>,
     /// Look-ups in the store under way.
     running: usize,
+    /// Those of them for volumes that are not in the table of junctions.
+    strangers: usize,
     nodes: HashMap<String, Address>,
     /// Look-ups of addresses under way.
     resolving: usize,
@@ -129,7 +134,8 @@ struct Remembered {
 struct Known {
     /// Where the next look-up starts to list. Not a proof of anything: the
     /// log is trimmed from the lowest entry on and never loses the newest,
-    /// so a listing from any older generation finds it.
+    /// so a listing from any older generation finds it. 0: there was no
+    /// manifest.
     generation: u64,
     node: Option<String>,
     /// When the request that found `node` was sent.
@@ -161,12 +167,16 @@ const LOOKUP_WAIT: Duration = Duration::from_secs(1);
 /// Look-ups under way at once: so many in the store, and so many of addresses.
 const MAX_LOOKUPS: usize = 32;
 
+/// The most of them for volumes that are not in the table of junctions. Anybody
+/// can invent a filehandle, so these leave room for the others.
+const MAX_STRANGERS: usize = 8;
+
 /// Volumes, and nodes, remembered at once.
 const MAX_REMEMBERED: usize = 10_000;
 
 impl Owners {
     pub fn new(
-        find: impl Fn(&str, u64) -> io::Result<Option<(u64, String)>> + Send + Sync + 'static,
+        find: impl Fn(VolumeId, u64) -> io::Result<Option<(u64, String)>> + Send + Sync + 'static,
         session: impl Fn(&str) -> Option<u64> + Send + Sync + 'static,
         address_of: impl Fn(&str) -> String + Send + Sync + 'static,
         note: impl Fn(String) + Send + Sync + 'static,
@@ -189,13 +199,8 @@ impl Owners {
     /// Who serves a volume by what is remembered, not older than `max_age`.
     /// None: it has to be looked up. Some(None): nobody to send clients to
     /// for now.
-    fn recall(
-        &self,
-        state: &Remembered,
-        uuid: &[u8; 16],
-        max_age: Duration,
-    ) -> Option<Option<Owner>> {
-        let known = state.volumes.get(uuid)?;
+    fn recall(&self, state: &Remembered, id: VolumeId, max_age: Duration) -> Option<Option<Owner>> {
+        let known = state.volumes.get(&id)?;
         let age = known.asked?.elapsed();
         // Asked every time: the node may have left the table meanwhile, or
         // started again.
@@ -208,33 +213,66 @@ impl Owners {
         (age < keep).then_some(owner)
     }
 
-    /// The address remembered for `j`, without a request.
-    fn remembered(&self, j: &Junction) -> Option<String> {
+    /// The address remembered for `id`, without a request.
+    fn remembered(&self, id: VolumeId) -> Option<String> {
         let state = self.state.lock().unwrap();
-        let owner = self.recall(&state, &j.uuid, self.fresh * 2)??;
+        let owner = self.recall(&state, id, self.fresh * 2)??;
         state.address(&owner)?.address.clone()
     }
 
-    /// The address where `j` is served, by an answer of the store not older
-    /// than `max_age`. None: nobody serves it, or an answer did not come in
-    /// time.
-    fn locate(self: &Arc<Self>, j: &Junction, max_age: Duration) -> Option<String> {
-        let mut until = Instant::now() + self.wait;
-        let mut state = self.state.lock().unwrap();
-        let mut owner = self.recall(&state, &j.uuid, max_age);
-        if owner.is_none() {
-            let since = match state.volumes.get(&j.uuid).and_then(|k| k.running) {
-                Some(since) => since,
-                None => self.start(&mut state, j)?,
-            };
-            // Counted from its start: a store that hangs holds up a connection
-            // once, not at every retry of the client.
-            until = until.min(since + self.wait);
-            state = self.wait(state, until, |s| {
-                s.volumes.get(&j.uuid).is_some_and(|k| k.running.is_some())
-            });
-            owner = self.recall(&state, &j.uuid, max_age);
+    /// Is there a volume `id`, which is not in the table of junctions? None: an
+    /// answer did not come in time, or the store failed.
+    fn exists(self: &Arc<Self>, id: VolumeId) -> Option<bool> {
+        let recall = |state: &Remembered| {
+            let known = state.volumes.get(&id)?;
+            let there = known.generation > 0;
+            let keep = if there { self.fresh } else { self.retry };
+            (known.asked?.elapsed() < keep).then_some(there)
+        };
+        let until = Instant::now() + self.wait;
+        self.ask(self.state.lock().unwrap(), id, false, until, recall)
+            .1
+    }
+
+    /// What `recall` finds about `id`. If that is nothing, ask the store, and
+    /// look again when the answer is there or the time is over. `listed`: it is
+    /// in the table of junctions.
+    fn ask<'a, T>(
+        self: &'a Arc<Self>,
+        mut state: MutexGuard<'a, Remembered>,
+        id: VolumeId,
+        listed: bool,
+        until: Instant,
+        recall: impl Fn(&Remembered) -> Option<T>,
+    ) -> (MutexGuard<'a, Remembered>, Option<T>) {
+        let found = recall(&state);
+        if found.is_some() {
+            return (state, found);
         }
+        let since = match state.volumes.get(&id).and_then(|k| k.running) {
+            Some(since) => since,
+            None => match self.start(&mut state, id, listed) {
+                Some(since) => since,
+                None => return (state, None),
+            },
+        };
+        // Counted from its start: a store that hangs holds up a connection
+        // once, not at every retry of the client.
+        let state = self.wait(state, until.min(since + self.wait), |s| {
+            s.volumes.get(&id).is_some_and(|k| k.running.is_some())
+        });
+        let found = recall(&state);
+        (state, found)
+    }
+
+    /// The address where `id` is served, by an answer of the store not older
+    /// than `max_age`. None: nobody serves it, or an answer did not come in
+    /// time. `listed`: see [`Self::ask`].
+    fn locate(self: &Arc<Self>, id: VolumeId, listed: bool, max_age: Duration) -> Option<String> {
+        let mut until = Instant::now() + self.wait;
+        let state = self.state.lock().unwrap();
+        let recall = |s: &Remembered| self.recall(s, id, max_age);
+        let (mut state, owner) = self.ask(state, id, listed, until, recall);
         let owner = owner??;
         self.start_address(&mut state, &owner);
         let known = state.address(&owner)?;
@@ -259,17 +297,22 @@ impl Owners {
     /// So a client is never sent in a circle. If another node has sent it here
     /// because of some manifest, this look sees that one or a newer one. It can
     /// name the other node again only if the volume has gone back since.
-    fn locate_since(self: &Arc<Self>, j: &Junction, since: Instant) -> Option<String> {
+    fn locate_since(
+        self: &Arc<Self>,
+        id: VolumeId,
+        listed: bool,
+        since: Instant,
+    ) -> Option<String> {
         let begun = Instant::now();
         let mut state = self.state.lock().unwrap();
         let mut last = false;
         loop {
-            let known = state.volumes.get(&j.uuid);
+            let known = state.volumes.get(&id);
             if known.is_some_and(|k| k.asked.is_some_and(|t| t >= since))
-                && self.recall(&state, &j.uuid, self.fresh).is_some()
+                && self.recall(&state, id, self.fresh).is_some()
             {
                 drop(state);
-                return self.locate(j, self.fresh);
+                return self.locate(id, listed, self.fresh);
             }
             if last {
                 return None;
@@ -278,13 +321,13 @@ impl Owners {
             // one more.
             let started = match known.and_then(|k| k.running) {
                 Some(started) => started,
-                None => self.start(&mut state, j)?,
+                None => self.start(&mut state, id, listed)?,
             };
             last = started >= since;
             // As in `locate`: a store that hangs holds up a connection once.
             let until = begun.min(started) + self.wait;
             let runs = |s: &Remembered| {
-                let known = s.volumes.get(&j.uuid);
+                let known = s.volumes.get(&id);
                 known.is_some_and(|k| k.running == Some(started))
             };
             state = self.wait(state, until, runs);
@@ -306,12 +349,20 @@ impl Owners {
     }
 
     /// Start a look-up. None if there are too many.
-    fn start(self: &Arc<Self>, state: &mut Remembered, j: &Junction) -> Option<Instant> {
-        if state.running >= MAX_LOOKUPS {
+    fn start(
+        self: &Arc<Self>,
+        state: &mut Remembered,
+        id: VolumeId,
+        listed: bool,
+    ) -> Option<Instant> {
+        if state.running >= MAX_LOOKUPS || (!listed && state.strangers >= MAX_STRANGERS) {
             return None;
         }
-        if state.volumes.len() >= MAX_REMEMBERED && !state.volumes.contains_key(&j.uuid) {
-            let recent = |k: &Known| k.asked.is_some_and(|t| t.elapsed() < self.fresh * 2);
+        if state.volumes.len() >= MAX_REMEMBERED && !state.volumes.contains_key(&id) {
+            // What does not exist goes first: it may have been invented.
+            let recent = |k: &Known| {
+                k.generation > 0 && k.asked.is_some_and(|t| t.elapsed() < self.fresh * 2)
+            };
             state
                 .volumes
                 .retain(|_, k| k.running.is_some() || recent(k));
@@ -319,31 +370,33 @@ impl Owners {
                 state.volumes.retain(|_, k| k.running.is_some());
             }
         }
-        let known = state.volumes.entry(j.uuid).or_default();
+        let known = state.volumes.entry(id).or_default();
         let (since, from) = (Instant::now(), known.generation);
-        let (me, volume, uuid) = (Arc::clone(self), j.volume.clone(), j.uuid);
+        let me = Arc::clone(self);
         std::thread::Builder::new()
             .name("find-owner".into())
-            .spawn(move || me.look_up(&volume, uuid, from))
+            .spawn(move || me.look_up(id, listed, from))
             .ok()?;
         known.running = Some(since);
         state.running += 1;
+        state.strangers += usize::from(!listed);
         Some(since)
     }
 
     /// A look-up: ask the store who serves the volume, and then for the address
     /// of that node if need be.
-    fn look_up(&self, volume: &str, uuid: [u8; 16], from: u64) {
+    fn look_up(&self, id: VolumeId, listed: bool, from: u64) {
         let asked = Instant::now();
         // A panic is an answer that did not come.
-        let found = catch_unwind(AssertUnwindSafe(|| match (self.find)(volume, from) {
-            // Another volume of that name, or a log that was restored.
-            Ok(None) if from > 0 => (self.find)(volume, 0),
+        let found = catch_unwind(AssertUnwindSafe(|| match (self.find)(id, from) {
+            // A log that was restored.
+            Ok(None) if from > 0 => (self.find)(id, 0),
             r => r,
         }));
         let mut state = self.state.lock().unwrap();
         state.running -= 1;
-        let known = state.volumes.entry(uuid).or_default();
+        state.strangers -= usize::from(!listed);
+        let known = state.volumes.entry(id).or_default();
         known.running = None;
         if let Ok(Ok(found)) = found {
             let (generation, node) = found.map_or((0, None), |(g, n)| (g, Some(n)));
@@ -351,7 +404,7 @@ impl Owners {
             known.node = node;
             known.asked = Some(asked);
         }
-        let owner = self.recall(&state, &uuid, self.fresh).flatten();
+        let owner = self.recall(&state, id, self.fresh).flatten();
         let owner = owner.filter(|o| self.claim_address(&mut state, o));
         self.arrived.notify_all();
         drop(state);
@@ -506,7 +559,7 @@ impl ClusterView {
     }
 
     /// Has this node read the junctions? One that has just started has not.
-    fn is_known(&self) -> bool {
+    pub(super) fn is_known(&self) -> bool {
         self.known.load(Ordering::Acquire)
     }
 
@@ -519,33 +572,82 @@ impl ClusterView {
     }
 
     fn by_uuid(&self, uuid: &[u8; 16]) -> Option<Junction> {
-        self.table.read().unwrap().by_uuid(uuid).cloned()
+        let table = self.table.read().unwrap();
+        table.by_uuid(VolumeId(*uuid)).cloned()
+    }
+
+    /// Is there a volume with this uuid, in the table of junctions or not?
+    /// None: not known now, ask again.
+    pub(super) fn exists(&self, uuid: &[u8; 16]) -> Option<bool> {
+        if self.by_uuid(uuid).is_some() {
+            return Some(true);
+        }
+        match &self.owners {
+            Some(owners) => owners.exists(VolumeId(*uuid)),
+            None => Some(false),
+        }
+    }
+
+    /// The junction of a volume of which a client has a filehandle. Or the error
+    /// that it gets.
+    fn absent(&self, uuid: &[u8; 16]) -> Result<Junction, u32> {
+        match (self.by_uuid(uuid), self.exists(uuid)) {
+            (Some(j), _) => Ok(j),
+            (None, Some(true)) => Ok(unlisted(uuid)),
+            (None, Some(false)) => Err(NFS4ERR_STALE),
+            (None, None) => Err(NFS4ERR_DELAY),
+        }
     }
 
     /// The address of the node that serves an absent volume, looked up if
     /// need be. None while nobody serves it.
     fn locate(&self, j: &Junction) -> Option<String> {
         let owners = self.owners.as_ref()?;
-        owners.locate(j, owners.fresh)
+        owners.locate(j.uuid, is_listed(j), owners.fresh)
     }
 
     /// The same for the request that follows a referral. It also takes an
     /// answer that was fresh a moment ago, for the LOOKUP before it.
     fn locate_again(&self, j: &Junction) -> Option<String> {
         let owners = self.owners.as_ref()?;
-        owners.locate(j, owners.fresh * 2)
+        owners.locate(j.uuid, is_listed(j), owners.fresh * 2)
+    }
+
+    /// The address of the node that serves the volume `uuid`, for a call from node
+    /// to node. By an answer of the store that is not older than `max_age`, if
+    /// that is given.
+    pub(super) fn served_at(&self, uuid: &[u8; 16], max_age: Option<Duration>) -> Option<String> {
+        let owners = self.owners.as_ref()?;
+        let listed = self.by_uuid(uuid).is_some();
+        owners.locate(VolumeId(*uuid), listed, max_age.unwrap_or(owners.fresh))
     }
 
     /// The same for a client that has a filehandle of the volume. See
     /// [`Owners::locate_since`].
     fn locate_since(&self, j: &Junction, since: Instant) -> Option<String> {
-        self.owners.as_ref()?.locate_since(j, since)
+        let owners = self.owners.as_ref()?;
+        owners.locate_since(j.uuid, is_listed(j), since)
     }
 
     /// The same for a listing: only what is remembered.
     fn remembered(&self, j: &Junction) -> Option<String> {
-        self.owners.as_ref()?.remembered(j)
+        self.owners.as_ref()?.remembered(j.uuid)
     }
+}
+
+/// Nothing leads to this volume by name. A client keeps its filehandle, but
+/// fs_locations must have a path.
+fn unlisted(uuid: &[u8; 16]) -> Junction {
+    Junction {
+        name: VolumeId(*uuid).to_string(),
+        uuid: VolumeId(*uuid),
+        number: 0,
+    }
+}
+
+/// Is it from the table of junctions, and not [`unlisted`]?
+fn is_listed(j: &Junction) -> bool {
+    j.number != 0
 }
 
 impl ClusterView {
@@ -702,19 +804,24 @@ impl Session {
                 };
                 if let Some(slot) = self.shared.slots.get(&uuid) {
                     if !self.changed && !slot.serving() {
-                        return Some(self.keep_out_of_volume(OP_PUTFH));
+                        return Some(self.keep_out_of_volume(&uuid, OP_PUTFH));
                     }
                     return None;
                 }
                 if !cl.is_known() {
                     return Some(OpResult::err(OP_PUTFH, NFS4ERR_DELAY));
                 }
-                if cl.by_uuid(&uuid).is_some() {
-                    self.enter_ns(NsFh::Absent(uuid));
-                    self.by_handle = true;
-                    return Some(OpResult::ok(OP_PUTFH, Vec::new()));
-                }
-                return Some(OpResult::err(OP_PUTFH, NFS4ERR_STALE));
+                return Some(match cl.exists(&uuid) {
+                    Some(true) => {
+                        self.enter_ns(NsFh::Absent(uuid));
+                        self.by_handle = true;
+                        OpResult::ok(OP_PUTFH, Vec::new())
+                    }
+                    Some(false) => OpResult::err(OP_PUTFH, NFS4ERR_STALE),
+                    // An application would lose its file to a store that is
+                    // slow.
+                    None => OpResult::err(OP_PUTFH, NFS4ERR_DELAY),
+                });
             }
             Op::SaveFh => {
                 self.ns_saved = self.ns_cfh;
@@ -736,6 +843,7 @@ impl Session {
             Op::SetClientId { .. }
             | Op::SetClientIdConfirm { .. }
             | Op::Renew { .. }
+            | Op::ReleaseLockOwner { .. }
             | Op::Illegal
             | Op::Bad { .. }
             | Op::ExchangeId { .. }
@@ -766,8 +874,12 @@ impl Session {
                     self.enter_ns(NsFh::Root);
                     return Some(OpResult::ok(OP_LOOKUPP, Vec::new()));
                 }
-                if !self.changed && self.slot.as_ref().is_some_and(|s| !s.serving()) {
-                    return Some(self.keep_out_of_volume(opnum));
+                if self.changed {
+                    return None;
+                }
+                if let Some(slot) = self.slot.as_ref().filter(|s| !s.serving()) {
+                    let volume = slot.uuid();
+                    return Some(self.keep_out_of_volume(&volume, opnum));
                 }
                 if matches!(op, Op::GetAttr(mask) if mask.wants(FATTR4_FS_LOCATIONS)) {
                     self.located = self.own_place().is_some();
@@ -779,8 +891,8 @@ impl Session {
 
     /// The gate of the volume is closed. Asked only before the compound
     /// changes anything; after that `check_owner` decides.
-    fn keep_out_of_volume(&mut self, opnum: u32) -> OpResult {
-        self.shared.state.health().touch();
+    fn keep_out_of_volume(&mut self, volume: &[u8; 16], opnum: u32) -> OpResult {
+        self.shared.state.keep_out(volume);
         self.kept_out = true;
         OpResult::err(opnum, NFS4ERR_DELAY)
     }
@@ -791,8 +903,9 @@ impl Session {
     /// name, and else waits.
     fn moved(&mut self, cl: &ClusterView, uuid: &[u8; 16], opnum: u32) -> OpResult {
         if self.by_handle && cl.owners.is_some() {
-            let Some(j) = cl.by_uuid(uuid) else {
-                return OpResult::err(opnum, NFS4ERR_STALE);
+            let j = match cl.absent(uuid) {
+                Ok(j) => j,
+                Err(status) => return OpResult::err(opnum, status),
             };
             if self.place_of(cl, &j).is_none() {
                 self.kept_out = true;
@@ -843,7 +956,8 @@ impl Session {
         if self.session41.is_some() {
             return None;
         }
-        let j = cl.by_uuid(&self.slot.as_ref()?.uuid())?;
+        let uuid = self.slot.as_ref()?.uuid();
+        let j = cl.by_uuid(&uuid).unwrap_or_else(|| unlisted(&uuid));
         let ip = self.server_ip?.to_canonical();
         let path = format!("/{}", j.name);
         let mut servers = vec![(ip.to_string(), path.clone())];
@@ -894,9 +1008,9 @@ impl Session {
                 let Some(j) = cl.by_name(name) else {
                     return OpResult::err(OP_LOOKUP, NFS4ERR_NOENT);
                 };
-                if let Some(slot) = self.shared.slots.get(&j.uuid) {
+                if let Some(slot) = self.shared.slots.get(&j.uuid.0) {
                     if !self.changed && !slot.serving() {
-                        return self.keep_out_of_volume(OP_LOOKUP);
+                        return self.keep_out_of_volume(&j.uuid.0, OP_LOOKUP);
                     }
                     self.set_fh(slot, super::Fh::Live(ROOT_INO));
                 } else {
@@ -907,7 +1021,7 @@ impl Session {
                     if cl.locate(&j).is_none() {
                         return OpResult::err(OP_LOOKUP, NFS4ERR_DELAY);
                     }
-                    self.ns_cfh = Some(NsFh::Absent(j.uuid));
+                    self.ns_cfh = Some(NsFh::Absent(j.uuid.0));
                     self.by_handle = false;
                 }
                 OpResult::ok(OP_LOOKUP, Vec::new())
@@ -923,7 +1037,7 @@ impl Session {
             Op::Read { .. } | Op::Write { .. } | Op::Commit { .. } => {
                 OpResult::err(opnum, NFS4ERR_ISDIR)
             }
-            Op::Open { .. } => OpResult::err(opnum, NFS4ERR_ISDIR),
+            Op::Open { .. } | Op::LockT { .. } => OpResult::err(opnum, NFS4ERR_ISDIR),
             Op::ReadLink => OpResult::err(opnum, NFS4ERR_INVAL),
             // The namespace changes only through the namespace log.
             Op::Create { .. }
@@ -965,18 +1079,18 @@ impl Session {
     /// root of another filesystem (its own fsid), mounted on the
     /// junction's fileid. `server` is where the volume is served.
     fn junction_attrs(&self, cl: &ClusterView, j: &Junction, server: Option<String>) -> FileAttrs {
-        let (fsid_major, fsid_minor) = fsid_of(&j.uuid);
+        let (fsid_major, fsid_minor) = fsid_of(&j.uuid.0);
         let change = cl.change();
         FileAttrs {
             ftype: NF4DIR,
             size: 4096,
-            fileid: junction_fileid(&j.uuid),
+            fileid: junction_fileid(&j.uuid.0),
             mode: 0o755,
             nlink: 2,
             fsid_major,
             fsid_minor,
             fh: FileHandle {
-                fs_uuid: j.uuid,
+                fs_uuid: j.uuid.0,
                 inode: ROOT_INO,
                 gen: 0,
             }
@@ -1013,8 +1127,9 @@ impl Session {
         if extra && !mask.wants(FATTR4_FS_LOCATIONS) && !mask.wants(FATTR4_RDATTR_ERROR) {
             return self.moved(cl, uuid, OP_GETATTR);
         }
-        let Some(j) = cl.by_uuid(uuid) else {
-            return OpResult::err(OP_GETATTR, NFS4ERR_STALE);
+        let j = match cl.absent(uuid) {
+            Ok(j) => j,
+            Err(status) => return OpResult::err(OP_GETATTR, status),
         };
         let server = mask
             .wants(FATTR4_FS_LOCATIONS)
@@ -1030,7 +1145,7 @@ impl Session {
         }
         self.located = mask.wants(FATTR4_FS_LOCATIONS);
         if self.located {
-            self.asking.remove(uuid);
+            self.asking.remove(&VolumeId(*uuid));
         }
         let mut w = Writer::new();
         absent_entry_attrs(mask, &attrs, &mut w);
@@ -1065,7 +1180,7 @@ impl Session {
             ew.u64(j.number);
             ew.opaque(j.name.as_bytes());
             let attrs = self.junction_attrs(cl, j, cl.remembered(j));
-            if self.shared.slots.get(&j.uuid).is_some() {
+            if self.shared.slots.get(&j.uuid.0).is_some() {
                 AttrValues::encode(mask, &attrs).encode_result(&mut ew);
             } else {
                 absent_entry_attrs(mask, &attrs, &mut ew);
@@ -1089,6 +1204,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use churnfs_object::keys::test_id;
     use std::collections::HashSet;
 
     const FRESH: Duration = Duration::from_secs(20);
@@ -1117,7 +1233,10 @@ mod tests {
                 w.start(n, 1);
                 w.name(n, address);
             }
-            let find = |vol: &str, _| Ok(Some((1, vol.split('/').next().unwrap().to_string())));
+            let find = |vol: VolumeId, _| {
+                let label = String::from_utf8_lossy(&vol.0);
+                Ok(Some((1, label.split('/').next().unwrap().to_string())))
+            };
             let (s, r, n) = (Arc::clone(&w), Arc::clone(&w), Arc::clone(&w));
             let session = move |node: &str| s.sessions.lock().unwrap().get(node).copied();
             let resolve = move |node: &str| r.resolve(node);
@@ -1169,19 +1288,8 @@ mod tests {
         }
     }
 
-    fn junction(volume: &str) -> Junction {
-        let mut uuid = [0; 16];
-        uuid[..volume.len()].copy_from_slice(volume.as_bytes());
-        Junction {
-            name: volume.into(),
-            volume: volume.into(),
-            uuid,
-            number: 0,
-        }
-    }
-
     fn ask(owners: &Arc<Owners>, volume: &str) -> Option<String> {
-        owners.locate(&junction(volume), FRESH)
+        owners.locate(test_id(volume), true, FRESH)
     }
 
     /// Ask until the answer is `want`, or for much longer than `RETRY`.
@@ -1213,7 +1321,7 @@ mod tests {
     fn a_failed_look_up_is_not_repeated() {
         let asked = Arc::new(AtomicU64::new(0));
         let a = Arc::clone(&asked);
-        let find = move |_: &str, _| {
+        let find = move |_: VolumeId, _| {
             a.fetch_add(1, Ordering::SeqCst);
             Err(io::Error::other("no store"))
         };
@@ -1227,7 +1335,10 @@ mod tests {
             RETRY,
         ));
         for n in 1..=3 {
-            assert_eq!(owners.locate_since(&junction("n2/a"), Instant::now()), None);
+            assert_eq!(
+                owners.locate_since(test_id("n2/a"), true, Instant::now()),
+                None
+            );
             assert_eq!(asked.load(Ordering::SeqCst), n);
         }
     }
@@ -1239,7 +1350,7 @@ mod tests {
         let held = Arc::new((Mutex::new(true), Condvar::new()));
         let (h, asked) = (Arc::clone(&held), Arc::new(AtomicU64::new(0)));
         let a = Arc::clone(&asked);
-        let find = move |_: &str, _| {
+        let find = move |_: VolumeId, _| {
             a.fetch_add(1, Ordering::SeqCst);
             drop(h.1.wait_while(h.0.lock().unwrap(), |held| *held).unwrap());
             Ok(Some((1, "n2".to_string())))
@@ -1247,14 +1358,14 @@ mod tests {
         let address = |n: &str| format!("addr-{n}");
         let mut owners = Owners::new(find, |_| Some(1), address, |_| {}, FRESH, RETRY);
         owners.wait = Duration::from_millis(20);
-        let (owners, j) = (Arc::new(owners), junction("n2/a"));
+        let (owners, j) = (Arc::new(owners), test_id("n2/a"));
         let since = Instant::now();
         for _ in 0..3 {
-            assert_eq!(owners.locate_since(&j, since), None);
+            assert_eq!(owners.locate_since(j, true, since), None);
         }
         *held.0.lock().unwrap() = false;
         held.1.notify_all();
-        let place = || owners.locate_since(&j, since);
+        let place = || owners.locate_since(j, true, since);
         while place().is_none() {
             assert!(since.elapsed() < Duration::from_secs(20));
             std::thread::sleep(Duration::from_millis(5));
@@ -1263,10 +1374,94 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         // A client that came later needs a later answer.
         let since = Instant::now();
-        while owners.locate_since(&j, since).is_none() {
+        while owners.locate_since(j, true, since).is_none() {
             assert!(since.elapsed() < Duration::from_secs(20));
         }
         assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    /// Owners whose store says what `find` does, and keeps an answer that there
+    /// is no volume for long.
+    fn owners_with(
+        find: impl Fn(VolumeId, u64) -> io::Result<Option<(u64, String)>> + Send + Sync + 'static,
+    ) -> Arc<Owners> {
+        let (session, name) = (|_: &str| Some(1), |n: &str| n.to_string());
+        Arc::new(Owners::new(find, session, name, |_| {}, FRESH, FRESH))
+    }
+
+    #[test]
+    fn the_store_says_which_volumes_exist() {
+        let asked = Arc::new(AtomicU64::new(0));
+        let n = Arc::clone(&asked);
+        let owners = owners_with(move |vol, _| {
+            n.fetch_add(1, Ordering::SeqCst);
+            match vol {
+                v if v == test_id("there") => Ok(Some((7, "n1".into()))),
+                v if v == test_id("error") => Err(io::Error::other("injected")),
+                v if v == test_id("panic") => panic!("injected"),
+                _ => Ok(None),
+            }
+        });
+        for (vol, want, asks) in [
+            ("there", Some(true), 1),
+            ("none", Some(false), 1),
+            // An error is not an answer, and is not remembered.
+            ("error", None, 3),
+            ("panic", None, 3),
+        ] {
+            let before = asked.load(Ordering::SeqCst);
+            for _ in 0..3 {
+                assert_eq!(owners.exists(test_id(vol)), want, "{vol}");
+            }
+            assert_eq!(asked.load(Ordering::SeqCst) - before, asks, "{vol}");
+        }
+        let state = owners.state.lock().unwrap();
+        assert_eq!((state.running, state.strangers), (0, 0));
+    }
+
+    /// Invented filehandles leave room for the volumes that have a junction,
+    /// while the store hangs and in what is remembered.
+    #[test]
+    fn invented_handles_do_not_push_others_out() {
+        let invented = |n: u64| VolumeId(u128::from(n + 1).to_be_bytes());
+        let hangs = Arc::new((Mutex::new(true), Condvar::new()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (h, a) = (Arc::clone(&hangs), Arc::clone(&asked));
+        let owners = owners_with(move |vol, _| {
+            a.lock().unwrap().push(vol);
+            if vol == test_id("real") {
+                return Ok(Some((1, "n1".into())));
+            }
+            drop(h.1.wait_while(h.0.lock().unwrap(), |h| *h).unwrap());
+            Ok(None)
+        });
+        std::thread::scope(|s| {
+            for n in 0..100 {
+                let owners = &owners;
+                s.spawn(move || assert_eq!(owners.exists(invented(n)), None));
+            }
+        });
+        assert_eq!(asked.lock().unwrap().len(), MAX_STRANGERS);
+        let found = owners.locate(test_id("real"), true, FRESH);
+        assert_eq!(found.as_deref(), Some("n1"));
+        *hangs.0.lock().unwrap() = false;
+        hangs.1.notify_all();
+        while owners.state.lock().unwrap().strangers > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut state = owners.state.lock().unwrap();
+        for n in 0..MAX_REMEMBERED as u64 {
+            let none = Known {
+                asked: Some(Instant::now()),
+                ..Known::default()
+            };
+            state.volumes.insert(invented(n), none);
+        }
+        drop(state);
+        assert_eq!(owners.exists(invented(u64::MAX - 1)), Some(false));
+        let state = owners.state.lock().unwrap();
+        assert!(state.volumes.len() < 10 && state.volumes.contains_key(&test_id("real")));
     }
 
     #[test]
@@ -1419,12 +1614,12 @@ mod tests {
 
     #[test]
     fn a_look_up_that_panics_ends() {
-        let find = |_: &str, _| Ok(Some((1, "n2".to_string())));
+        let find = |_: VolumeId, _| Ok(Some((1, "n2".to_string())));
         let resolve = |_: &str| panic!("on purpose");
         let owners = Owners::new(find, |_| Some(1), resolve, |_| {}, FRESH, RETRY);
         let owners = Arc::new(owners);
         assert_eq!(ask(&owners, "n2/a"), None);
-        let find = |_: &str, _| panic!("on purpose");
+        let find = |_: VolumeId, _| panic!("on purpose");
         let none = Owners::new(find, |_| Some(1), |_| String::new(), |_| {}, FRESH, RETRY);
         let none = Arc::new(none);
         assert_eq!(ask(&none, "n2/a"), None);

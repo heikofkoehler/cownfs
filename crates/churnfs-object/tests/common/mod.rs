@@ -7,6 +7,8 @@
 
 #![allow(dead_code)]
 
+pub mod cut;
+pub mod dir_bucket;
 pub mod live_map;
 
 use std::sync::Arc;
@@ -87,4 +89,14 @@ pub fn on_each_store(test: &str, f: impl Fn(&(dyn Fn() -> Arc<dyn Bucket> + Sync
     if s3_bucket(test).is_some() {
         f(&|| s3_bucket(test).unwrap(), &unique_root(test));
     }
+}
+
+/// A store with the same objects.
+pub fn copy_of(store: &MemObjectStore) -> MemObjectStore {
+    let copy = MemObjectStore::new();
+    for key in store.list_after("", None).unwrap() {
+        let data = store.get(&key).unwrap().unwrap();
+        copy.put_create(&key, data).unwrap();
+    }
+    copy
 }

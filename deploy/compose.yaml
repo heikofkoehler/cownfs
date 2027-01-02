@@ -14,8 +14,8 @@ x-server: &server
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  # A clean stop may take 30 s for running requests, 30 s for the last commit
-  # and a few requests more. Docker kills after 10 s otherwise.
+  # A clean stop may take 30 s for running requests, 30 s for the last commit,
+  # 5 s for the log and a few requests more. Docker kills after 10 s otherwise.
   stop_grace_period: 90s
   # A node exits with 0 after a move and with 3 when it is fenced, and has to
   # come back.
@@ -61,18 +61,18 @@ services:
       dockerfile: deploy/Dockerfile
       args: { REVISION: "${CHURNFS_REVISION:-unknown}" }
     hostname: n1
-    command: ["--cluster", "--node-id", "n1",
+    command: ["--cluster", "--node-id", "n1", "--log-dir", "/var/lib/churnfs",
               "--export", "${CHURNFS_NET:-10.213.78}.1/32:rw,no_root_squash",
               "--export", "${CHURNFS_NET:-10.213.78}.0/24:rw,root_squash",
               "s3://churnfs/ns", "0.0.0.0:2049"]
-    # One for each server, and empty today.
+    # The log of the server. One for each: two servers cannot share it.
     volumes: ["n1:/var/lib/churnfs"]
     networks: { net: { ipv4_address: "${CHURNFS_NET:-10.213.78}.11" } }
 
   n2:
     <<: *server
     hostname: n2
-    command: ["--cluster", "--node-id", "n2",
+    command: ["--cluster", "--node-id", "n2", "--log-dir", "/var/lib/churnfs",
               "--export", "${CHURNFS_NET:-10.213.78}.1/32:rw,no_root_squash",
               "--export", "${CHURNFS_NET:-10.213.78}.0/24:rw,root_squash",
               "s3://churnfs/ns", "0.0.0.0:2049"]

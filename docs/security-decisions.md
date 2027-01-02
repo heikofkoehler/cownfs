@@ -97,16 +97,20 @@ clients.
 
 TLS for it, and between nodes, is planned (K6).
 
-Metrics, health and the `/move` and `/handoff` endpoints are plain HTTP on
+Metrics, health and the `/move`, `/handoff` and `/snapshot` endpoints are plain HTTP on
 127.0.0.1, on the NFS port + 1000. `--admin-addr` changes the address.
 
 - **GET** (`/metrics`, `/status`, `/healthz`) never needs a token.
-- **POST** moves volumes. Without `--admin-token-file` it is answered only if
+- **POST** moves volumes, and makes, lists and deletes snapshots. Without `--admin-token-file` it is answered only if
   the port is bound to a loopback address; on any other address, 0.0.0.0
   included, it gets 403, also for a caller on the same machine. With a token
   file every POST needs `Authorization: Bearer <token>`, on loopback too.
 - The token travels in clear text: use a private network or a tunnel.
-- Without a token, every local user can move volumes, and so can a web page
+- A node [passes a call for a snapshot on](architecture.md#snapshots-by-a-call) to the owner of the
+  volume, and sends its token along, in clear text. It looks the name of that node up in DNS
+  or /etc/hosts, so whoever controls those can get the token. All nodes have the same
+  one, and it is good for every volume.
+- Without a token, every local user can move volumes and delete snapshots, and so can a web page
   open in a browser on that machine. Set a token on shared machines.
 - The token file is read once at the start. Its mode is not checked, because
   container secrets are often world-readable; 0600 is recommended.
@@ -155,6 +159,21 @@ churnfs-server --export 10.0.0.5/32:rw,no_root_squash \
   ([access-design.md](access-design.md#4-rights)).
 - A `ro` client can still take locks and open files so that others may not
   write them (share deny).
+
+### The local log
+
+At the level `local` ([README](../README.md#what-fsync-promises)) a server keeps the last
+changes of its volumes in `--log-dir`, also the contents of files. So data of clients is
+on the disk of the server, not only in its memory and in the bucket.
+
+- The directory has mode 0700 and its files 0600: the user of the server and root can
+  read them.
+- **Nothing in it is encrypted**, not even if the bucket is. Use an encrypted disk if the
+  machine may be stolen or the disk is thrown away.
+- What the bucket has is not wiped from the log at once: a file of 64 MiB is used again or
+  deleted later. Delete the directory, after a clean stop, when a machine gets another
+  purpose.
+- `--log-dir none` keeps everything off the disk, at the level `s3`.
 
 ## 3. No ACLs, No Delegations
 
@@ -251,6 +270,10 @@ an owner may do gives `NFS4ERR_PERM`.
   not. The link gives no access to the data.
 - `/.xattrs`, the hidden file with the extended attributes, cannot be created,
   replaced or removed by name, by UID 0 either.
+
+**Names that collide.** Directories are sorted by a hash of the names with a secret key
+per volume, so that users cannot make a directory slow with names of one hash. Who can
+read the bucket or the image can read the key. It protects nothing but speed.
 
 ### Setting up a new volume
 
