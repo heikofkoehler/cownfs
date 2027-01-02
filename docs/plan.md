@@ -522,6 +522,10 @@ Known and open, but in no item and no wave. Most of it was left over by
   client has it open: what that client reads or writes next fails (NOENT, and CLOSE is
   STALE, pynfs RNM21). A client hides this from its own programs by renaming the file
   first. A repair needs the orphan list of 5.11 and the open files of 4.4.
+- Without `--cluster` a server takes its volume over before it binds its port. If the port
+  is taken, it exits with status 1, and each restart by a supervisor is a takeover, which
+  [skips 2²⁰ file numbers](architecture.md#who-owns-a-volume). To bind first is no repair:
+  a standby on the same host and port may wait today while the owner serves.
 
 **Image files**
 
