@@ -10,7 +10,7 @@
 //! `NFS4ERR_MOVED`, which sends the client to the owner. A filehandle
 //! of another volume (it carries the volume uuid) is absent the same
 //! way, so a client that still holds handles of a moved volume is
-//! referred too.
+//! referred too, as soon as there is a node to name.
 //!
 //! The namespace state never reaches the engine: while the current
 //! filehandle is the root or an absent volume, `Session::cfh` is
@@ -69,7 +69,10 @@ type Owner = (String, u64);
 /// Every answer is a hint. The node a client is sent to refers it on if it
 /// does not serve the volume, and whether a node may serve is decided by its
 /// own checks of the manifest log, which never look here. So an old answer
-/// costs a client one more referral or a delay.
+/// costs a client that looks a junction up one more referral or a delay.
+///
+/// A client that has the volume mounted must not get an old one: Linux does
+/// not survive being sent in a circle. See [`Self::locate_now`].
 ///
 /// A thread asks the store and then the name service, and the caller waits for
 /// it only briefly: all requests of a client share a connection and are
@@ -226,6 +229,45 @@ impl Owners {
             });
         }
         state.address(&owner)?.address.clone()
+    }
+
+    /// The same by an answer of the store that was asked for after this call
+    /// began. None also if there are too many look-ups.
+    ///
+    /// So a client is never sent in a circle. If another node has sent it here
+    /// because of some manifest, this look sees that one or a newer one. It can
+    /// name the other node again only if the volume has gone back since.
+    fn locate_now(self: &Arc<Self>, j: &Junction) -> Option<String> {
+        let begun = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let mut last = false;
+        loop {
+            let known = state.volumes.get(&j.uuid);
+            if known.is_some_and(|k| k.asked.is_some_and(|t| t >= begun)) {
+                drop(state);
+                return self.locate(j, self.fresh);
+            }
+            if last {
+                return None;
+            }
+            // One that runs may have asked before this call. Then wait for it,
+            // and for one more.
+            let since = match known.and_then(|k| k.running) {
+                Some(since) => since,
+                None => self.start(&mut state, j)?,
+            };
+            last = since >= begun;
+            // As in `locate`: a store that hangs holds up a connection once.
+            let until = begun.min(since) + LOOKUP_WAIT;
+            let runs = |s: &Remembered| {
+                let known = s.volumes.get(&j.uuid);
+                known.is_some_and(|k| k.running == Some(since))
+            };
+            state = self.wait(state, until, runs);
+            if runs(&state) {
+                return None;
+            }
+        }
     }
 
     fn wait<'a>(
@@ -469,6 +511,12 @@ impl ClusterView {
         owners.locate(j, owners.fresh * 2)
     }
 
+    /// The same for a client that has a filehandle of the volume. See
+    /// [`Owners::locate_now`].
+    fn locate_now(&self, j: &Junction) -> Option<String> {
+        self.owners.as_ref()?.locate_now(j)
+    }
+
     /// The same for a listing: only what is remembered.
     fn remembered(&self, j: &Junction) -> Option<String> {
         self.owners.as_ref()?.remembered(j)
@@ -583,6 +631,7 @@ impl Session {
                 }
                 if cl.by_uuid(&uuid).is_some() {
                     self.enter_ns(NsFh::Absent(uuid));
+                    self.by_handle = true;
                     return Some(OpResult::ok(OP_PUTFH, Vec::new()));
                 }
                 return Some(OpResult::err(OP_PUTFH, NFS4ERR_STALE));
@@ -594,6 +643,8 @@ impl Session {
             Op::RestoreFh => {
                 if let Some(ns) = self.ns_saved {
                     self.enter_ns(ns);
+                    // Perhaps not, but then the answer is only more exact.
+                    self.by_handle = true;
                     self.saved_fh = None;
                     self.saved_slot = None;
                     return Some(OpResult::ok(OP_RESTOREFH, Vec::new()));
@@ -627,7 +678,7 @@ impl Session {
             Some(NsFh::Root) => Some(self.ns_root_op(cl, op)),
             Some(NsFh::Absent(uuid)) => Some(match op {
                 Op::GetAttr(mask) => self.ns_absent_getattr(cl, &uuid, mask),
-                _ => OpResult::err(opnum, NFS4ERR_MOVED),
+                _ => self.moved(cl, &uuid, opnum),
             }),
             None => {
                 // Inside a volume served here.
@@ -649,6 +700,24 @@ impl Session {
         self.shared.state.health().touch();
         self.kept_out = true;
         OpResult::err(opnum, NFS4ERR_DELAY)
+    }
+
+    /// The answer to an operation on a volume that is not served here. MOVED
+    /// makes a client with a mounted volume ask for its new place, and Linux
+    /// gives up if it gets none, for example because it asks here when the
+    /// volume has just arrived. So it hears MOVED only if there is a place to
+    /// name, and else waits.
+    fn moved(&mut self, cl: &ClusterView, uuid: &[u8; 16], opnum: u32) -> OpResult {
+        if self.by_handle && cl.owners.is_some() {
+            let Some(j) = cl.by_uuid(uuid) else {
+                return OpResult::err(opnum, NFS4ERR_STALE);
+            };
+            if cl.locate_now(&j).is_none() {
+                self.kept_out = true;
+                return OpResult::err(opnum, NFS4ERR_DELAY);
+            }
+        }
+        OpResult::err(opnum, NFS4ERR_MOVED)
     }
 
     fn enter_ns(&mut self, ns: NsFh) {
@@ -706,6 +775,7 @@ impl Session {
                         return OpResult::err(OP_LOOKUP, NFS4ERR_DELAY);
                     }
                     self.ns_cfh = Some(NsFh::Absent(j.uuid));
+                    self.by_handle = false;
                 }
                 OpResult::ok(OP_LOOKUP, Vec::new())
             }
@@ -808,14 +878,17 @@ impl Session {
         // referral); any other request is NFS4ERR_MOVED.
         let extra = (0..64u32).any(|a| mask.wants(a) && !ABSENT_ATTRS.contains(&a));
         if extra && !mask.wants(FATTR4_FS_LOCATIONS) && !mask.wants(FATTR4_RDATTR_ERROR) {
-            return OpResult::err(OP_GETATTR, NFS4ERR_MOVED);
+            return self.moved(cl, uuid, OP_GETATTR);
         }
         let Some(j) = cl.by_uuid(uuid) else {
             return OpResult::err(OP_GETATTR, NFS4ERR_STALE);
         };
         let server = mask
             .wants(FATTR4_FS_LOCATIONS)
-            .then(|| cl.locate_again(&j))
+            .then(|| match self.by_handle {
+                true => cl.locate_now(&j),
+                false => cl.locate_again(&j),
+            })
             .flatten();
         let attrs = self.junction_attrs(cl, &j, server);
         if mask.wants(FATTR4_FS_LOCATIONS) && attrs.fs_locations.is_none() {
@@ -960,16 +1033,19 @@ mod tests {
         }
     }
 
-    fn ask(owners: &Arc<Owners>, volume: &str) -> Option<String> {
+    fn junction(volume: &str) -> Junction {
         let mut uuid = [0; 16];
         uuid[..volume.len()].copy_from_slice(volume.as_bytes());
-        let j = Junction {
+        Junction {
             name: volume.into(),
             volume: volume.into(),
             uuid,
             number: 0,
-        };
-        owners.locate(&j, FRESH)
+        }
+    }
+
+    fn ask(owners: &Arc<Owners>, volume: &str) -> Option<String> {
+        owners.locate(&junction(volume), FRESH)
     }
 
     /// Ask until the answer is `want`, or for much longer than `RETRY`.
@@ -992,6 +1068,31 @@ mod tests {
     fn expire(owners: &Owners) {
         for a in owners.state.lock().unwrap().nodes.values_mut() {
             a.due = Instant::now();
+        }
+    }
+
+    /// A store that fails at once is asked once for a client, and not as often
+    /// as fits into the time that the client may wait.
+    #[test]
+    fn a_failed_look_up_is_not_repeated() {
+        let asked = Arc::new(AtomicU64::new(0));
+        let a = Arc::clone(&asked);
+        let find = move |_: &str, _| {
+            a.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::other("no store"))
+        };
+        let address = |n: &str| n.to_string();
+        let owners = Arc::new(Owners::new(
+            find,
+            |_| Some(1),
+            address,
+            |_| {},
+            FRESH,
+            RETRY,
+        ));
+        for n in 1..=3 {
+            assert_eq!(owners.locate_now(&junction("n2/a")), None);
+            assert_eq!(asked.load(Ordering::SeqCst), n);
         }
     }
 

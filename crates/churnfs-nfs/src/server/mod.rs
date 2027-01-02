@@ -546,6 +546,9 @@ struct Session {
     /// volume this node does not serve (then `cfh` is None).
     ns_cfh: Option<ns_exec::NsFh>,
     ns_saved: Option<ns_exec::NsFh>,
+    /// The absent volume in `ns_cfh` comes from a filehandle that the client
+    /// has, and not from the name of a junction.
+    by_handle: bool,
     /// This compound got the place of a volume that is served elsewhere. Its
     /// RENEW says that the client knows now (RFC 7530 §8), and renews nothing
     /// here.
@@ -640,6 +643,7 @@ impl Session {
             saved_slot: None,
             ns_cfh: None,
             ns_saved: None,
+            by_handle: false,
             located: false,
             session41: None,
             client_addr: addr,

@@ -14,9 +14,11 @@ mod nodes;
 use std::sync::Arc;
 
 use churnfs_core::engine::ROOT_INO;
-use churnfs_nfs::nfs4::{self, NFS4ERR_MOVED, NFS4ERR_STALE_CLIENTID, NFS4_OK};
+use churnfs_nfs::nfs4::{self, NFS4ERR_DELAY, NFS4ERR_MOVED, NFS4ERR_STALE_CLIENTID, NFS4_OK};
 use churnfs_object::namespace::NamespaceLog;
-use churnfs_object::{create_volume, Bucket, MemObjectStore};
+use churnfs_object::{
+    create_volume, Bucket, BucketOp, ClusterKeys, Fault, FaultBucket, MemObjectStore,
+};
 use common::{establish_client, NfsClient, Ops, Reply};
 use nodes::{locations, rounds, Node, ROOT};
 
@@ -68,6 +70,23 @@ fn place(c: &mut NfsClient, uuid: &[u8; 16], renew: Option<u64>) -> Result<Strin
     }
 }
 
+/// What a client with a handle of `uuid` gets for any other request.
+fn by_handle(c: &mut NfsClient, uuid: &[u8; 16]) -> u32 {
+    status(c, |o| {
+        o.putfh(uuid, ROOT_INO);
+        o.getattr(&[nfs4::FATTR4_TYPE]);
+    })
+}
+
+/// The same for one that looks the junction up.
+fn by_name(c: &mut NfsClient) -> u32 {
+    status(c, |o| {
+        o.putrootfh();
+        o.lookup(b"a");
+        o.getattr(&[nfs4::FATTR4_FS_LOCATIONS]);
+    })
+}
+
 fn at(node: &str) -> Result<String, u32> {
     Ok(format!("addr-{node}"))
 }
@@ -109,4 +128,67 @@ fn the_question_for_a_new_place_is_answered_at_once() {
     drop(c);
     n1.stop();
     n2.stop();
+}
+
+/// The old owner sends its clients to the new one, which has not taken the
+/// volume yet. If that sends them back, the client hangs: its two state
+/// managers wait for each other.
+#[test]
+fn a_node_that_takes_a_volume_does_not_send_clients_away() {
+    let (bucket, va) = one_volume();
+    let (n1, n2) = two_nodes(&bucket);
+    let mut c = NfsClient::connect(&n2.addr);
+    // From here on n2 remembers n1.
+    assert_eq!(by_name(&mut c), NFS4_OK);
+    assert_eq!(by_handle(&mut c, &va), NFS4ERR_MOVED);
+    assert_eq!(place(&mut c, &va, None), at("n1"));
+    n1.agent.request_move("va", "n2").unwrap();
+    rounds(&[&n1], "va released", || n1.released());
+
+    let mut old = NfsClient::connect(&n1.addr);
+    assert_eq!(place(&mut old, &va, None), at("n2"));
+    assert_eq!(by_handle(&mut c, &va), NFS4ERR_DELAY);
+    assert_eq!(place(&mut c, &va, None), Err(NFS4ERR_DELAY));
+    rounds(&[&n2], "va taken", || owns(&n2));
+    assert_eq!(by_handle(&mut c, &va), NFS4_OK);
+    drop((c, old));
+    n1.stop();
+    n2.stop();
+}
+
+/// A client waits at the node it is sent to, until that one runs again. It
+/// does not notice that the volume came back to the first node meanwhile. So
+/// it is not sent to a node that is known to be down.
+#[test]
+fn no_client_is_sent_to_a_node_that_has_stopped() {
+    let (bucket, va) = one_volume();
+    let n2 = Node::start(&bucket, "n2");
+    rounds(&[&n2], "va placed", || owns(&n2));
+    let faults = Arc::new(FaultBucket::new(Arc::clone(&bucket)));
+    let n1 = Node::start(&(Arc::clone(&faults) as Arc<dyn Bucket>), "n1");
+    n2.agent.round().unwrap();
+    n1.agent.round().unwrap();
+    let mut c = NfsClient::connect(&n1.addr);
+    assert_eq!(by_handle(&mut c, &va), NFS4ERR_MOVED);
+    assert_eq!(place(&mut c, &va, None), at("n2"));
+
+    let session = n2.agent.lease().session();
+    n2.stop();
+    // The table of n1 still has n2: it runs no round.
+    assert_eq!(by_handle(&mut c, &va), NFS4ERR_DELAY);
+    assert_eq!(place(&mut c, &va, None), Err(NFS4ERR_DELAY));
+    assert_eq!(by_name(&mut c), NFS4ERR_DELAY);
+    // Without an answer the table counts, as for an owner that crashed.
+    faults.fail_nth(BucketOp::Get, "session/n2", 1, Fault::Before);
+    assert_eq!(by_handle(&mut c, &va), NFS4ERR_MOVED);
+    assert_eq!(by_handle(&mut c, &va), NFS4ERR_DELAY);
+    // Sessions that ended long ago are deleted.
+    let key = ClusterKeys::new(ROOT).unwrap().session("n2", session);
+    bucket.delete(&key.unwrap()).unwrap();
+    assert_eq!(by_handle(&mut c, &va), NFS4ERR_DELAY);
+    // n1 takes the volume, and the client goes on there.
+    rounds(&[&n1], "va taken", || owns(&n1));
+    assert_eq!(by_handle(&mut c, &va), NFS4_OK);
+    drop(c);
+    n1.stop();
 }

@@ -448,6 +448,96 @@ fn a_hanging_store_does_not_block_a_connection() {
     stop_all([n1, n2, n3]);
 }
 
+/// The question for the new place of a volume, by a client that has it mounted.
+fn ask_by_handle(uuid: &[u8; 16]) -> Ops {
+    let mut ops = Ops::new();
+    ops.putfh(uuid, ROOT_INO);
+    ops.getattr(&[nfs4::FATTR4_FS_LOCATIONS]);
+    ops
+}
+
+fn answer_by_handle((status, res): (u32, Vec<Reply>)) -> Result<String, u32> {
+    if status != nfs4::NFS4_OK {
+        return Err(status);
+    }
+    match &res[1] {
+        Reply::Attrs(a) => {
+            let raw = common::attr_raw(a, nfs4::FATTR4_FS_LOCATIONS);
+            Ok(common::cluster::decode_fs_locations(raw)[0].0.clone())
+        }
+        r => panic!("{r:?}"),
+    }
+}
+
+fn uuid_of(store: &Arc<MemObjectStore>, vol: &str) -> [u8; 16] {
+    let ns = NamespaceLog::new(Arc::clone(store) as Arc<dyn Bucket>, ROOT).unwrap();
+    ns.table().unwrap().by_volume(vol).unwrap().uuid
+}
+
+/// The same for a client that comes with a handle, which needs an answer that
+/// was asked for after its request.
+#[test]
+fn a_hanging_store_holds_up_a_handle_once() {
+    let (store, [n1, n2, n3], _) = three_nodes(Duration::from_secs(20));
+    let vb = uuid_of(&store, "vb");
+    let dir = "vol/vb/manifest";
+    n1.gate.set_hold(Some(dir));
+    let before = n1.gate.count(dir);
+    let mut c = NfsClient::connect(&n1.addr);
+    let mut ask = || answer_by_handle(c.call(b"place", ask_by_handle(&vb)));
+    let t0 = Instant::now();
+    assert_eq!(ask(), DELAY);
+    let first = t0.elapsed();
+    assert!(first >= Duration::from_millis(500), "{first:?}");
+    let t0 = Instant::now();
+    assert_eq!(ask(), DELAY);
+    assert_eq!(ask(), DELAY);
+    assert!(t0.elapsed() < first, "{:?}", t0.elapsed());
+    assert_eq!(n1.gate.count(dir) - before, 1);
+
+    n1.gate.set_hold(None);
+    let healed = Instant::now();
+    while ask() != at("n2") {
+        assert!(healed.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(c);
+    stop_all([n1, n2, n3]);
+}
+
+/// A look-up that began before a client asked is not enough for it. All that
+/// wait then share the next one.
+#[test]
+fn many_clients_with_a_handle_share_look_ups() {
+    let (store, [n1, n2, n3], _) = three_nodes(Duration::from_secs(20));
+    let vb = uuid_of(&store, "vb");
+    let dir = "vol/vb/manifest";
+    let lists = || {
+        let asked = n3.gate.asked.lock().unwrap();
+        asked.iter().filter(|k| k.ends_with(dir)).count()
+    };
+    n3.gate.set_hold(Some(dir));
+    let before = lists();
+    let mut clients: Vec<NfsClient> = (0..50).map(|_| NfsClient::connect(&n3.addr)).collect();
+    for c in &mut clients {
+        c.send(b"place", 0, ask_by_handle(&vb).finish());
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(lists() - before, 1);
+    n3.gate.set_hold(None);
+    for c in &mut clients {
+        let answer = answer_by_handle(c.receive().expect("a reply"));
+        // A slow machine may take longer than a request waits.
+        assert!(answer == at("n2") || answer == DELAY, "{answer:?}");
+    }
+    // One more for all that came while the first was under way, and some for
+    // those whose threads were late.
+    let more = lists() - before - 1;
+    assert!((1..=4).contains(&more), "{more}");
+    drop(clients);
+    stop_all([n1, n2, n3]);
+}
+
 #[test]
 fn many_clients_cause_one_look_up() {
     let (_store, [n1, n2, n3], _) = three_nodes(Duration::from_secs(20));

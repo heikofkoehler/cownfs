@@ -171,7 +171,7 @@ impl Node {
 }
 
 /// Run rounds on every node until `done` holds.
-pub fn rounds(nodes: &[&Node], what: &str, done: impl Fn() -> bool) {
+pub fn rounds(nodes: &[&Node], what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done() {
         assert!(Instant::now() < deadline, "timed out: {what}");
