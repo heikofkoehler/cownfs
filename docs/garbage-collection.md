@@ -356,14 +356,11 @@ and why nothing can need what they delete, are in the module text of
   segment. A commit frees at most about 28,000, or 4,096 more than the commit before it
   added to those that wait, if that is more. So a single deletion makes no commit large,
   and a steady load does not pile up. An idle volume goes on with such commits by itself.
-- **Compaction** copies the live blocks of a segment when at most 25% of the
-  blocks that its object holds are in use and at least 64 blocks are saved, up to 8
-  segments in a round and one round at a time. If the blocks found in the trees are not
-  exactly those that the segment table has as live, the segment is left alone.
-- A [pack](storage-layout.md#segments) is deleted by the same rule as a segment, once all
-  its segments are dead. Until then the whole object stays, and segments in packs are
-  not compacted before [item 5.5](plan-items.md#55-packed-segments-2-of-2-compaction-from-the-live-map-m).
-  So one block in use can keep a pack of up to 1 MiB.
+- **Compaction** puts live blocks together in new [packs](storage-layout.md#segments) of
+  up to 8 MiB: those of segments and of packs of which at most 50% is in use, and small
+  objects once there are 64 of them. [More below](#compaction).
+- A pack is deleted by the same rule as a segment, once all its segments are dead or were
+  moved to another pack.
 - If a commit frees a block that is free already, the table contradicts the volume,
   and it could not say any more what may be deleted. So no commit goes through from then
   on and nothing more is deleted. Reads go on.
@@ -375,15 +372,61 @@ and why nothing can need what they delete, are in the module text of
 - What a crashed owner uploaded without a commit is searched for twice, one
   and 30 minutes after its ownership ended, in the part of each older epoch
   that its commits did not reach. Whoever owns the volume then does it. Segments, packs
-  and pages of the table are deleted then; compacted copies are listed as replaced
-  objects, since a reader may still need one. The
-  manifest lists at most 64 older epochs; the rest is left to `churnfs-fsck`.
-- A volume without work sends no requests for housekeeping, however large it is. It
-  comes to rest about 4 commits after its last change. While a pin holds garbage back,
-  each pass reads the pins.
+  of commits and pages of the table are deleted then. A pack of the compaction is read to
+  learn which segments are in it, and is listed as a replaced object if the table finds
+  none of them there, since a reader may still need it. The manifest lists at most 64 older epochs; the rest is left
+  to `churnfs-fsck`.
+- A volume without work sends no requests for housekeeping or compaction, however large
+  it is. It comes to rest about 4 commits after its last change. While a pin holds
+  garbage back, each pass reads the pins.
 - A step that fails is tried again in the next pass. `/metrics` counts it, and
   shows how many segments and objects wait to be deleted ([metrics.md](metrics.md)).
 - With `CHURNFS_TRACE_DELETES=1` the server logs every object it deletes.
+
+### Compaction
+
+Which blocks are in use is in the [segment table](storage-layout.md#the-segment-table), so
+a pass reads no tree. It reads at most 64 pages of the table for each kind of search, goes
+on from there the next time, and needs about 16 MiB of memory: 8 for the new pack and 8
+for what it reads. That does not grow with the volume. Two passes run at a time in a
+process. The other volumes with work are in a list; they have no thread of their own.
+
+A pass starts after a commit, once 4 MiB were freed or written, or when there are 64 small
+objects. Each byte freed pays for one byte that the compaction writes, and each byte
+written by a commit for two, up to 64 MiB saved up. So it never writes more than that, and
+a volume without changes does nothing.
+
+Measured in memory with `cargo test --release -p churnfs-object --test compaction_cost`:
+
+| Load | Result |
+|---|---|
+| 40,000 commits with one small file each | about 735 objects at the end, 645 of them pages of the table |
+| 256 MiB file, 1.9 GB of random overwrites of 4 KiB | at least 63% of the stored bytes in use at rest, 54% while writing |
+| The same, per GB of garbage | 2.9 GB read with about 2,100 requests, 0.9 GB written with 170, 140 requests to delete |
+| A pass with 5 million segments (10 TiB) | 64 segments moved, 69 pages read, 4 MiB of memory |
+| One pass, each request takes 20 ms | 68 small objects in 0.22 s, 1,000 in 2.2 s |
+| The same with 50 ms | 0.5 s and 4.6 s |
+
+It reads more than it writes because a pack that is mostly garbage is read whole: only the
+pack says what is in it.
+
+With 20 ms per request the two passes of a process so put together 600 small objects per
+second if each volume has the 64 that start a pass, and 900 if there are more in each. With
+50 ms it is 270 and 430. If more are made, they pile up, and
+[`churnfs_compactions_waiting`](metrics.md#server) stays high.
+
+**What finds a wrong segment table.** The compaction relies on the table, and has no other
+source to compare it with. A block that the table has as in use, and no tree reaches, only
+costs space. A block in use that the table does not have would be lost with the old
+object; a read then gets an error from the checksum, never other data. A commit that frees
+a block twice fails (above), but the comparison with all trees is what finds both:
+`churnfs-fsck` does it, and so do the tests before they compact, each night with new random
+orders of changes, snapshots and takeovers.
+
+Why no reader misses a block, and why a crash leaves neither a hole nor an object for
+ever, is in the module text of `gc.rs`.
+
+### Checking a volume
 
 `churnfs-fsck s3://...` compares the live blocks in the table with all trees, block by
 block, and what the table says of each pack with its segments. It counts the objects

@@ -40,7 +40,7 @@ use churnfs_object::{
 
 use crate::server::{ClusterView, Owners, Shared};
 use crate::slot::VolumeSlot;
-use crate::state::StateLogRecord;
+use crate::state::{StateLogRecord, StateManager, STATE_VERSION};
 
 /// How a node is set up.
 pub struct ClusterConfig {
@@ -94,6 +94,7 @@ const STATE_MAGIC: &[u8; 4] = b"CWST";
 /// NFS state as a planned move stores it in the volume (plan 5b).
 pub fn encode_state(records: &[StateLogRecord]) -> Vec<u8> {
     let mut out = STATE_MAGIC.to_vec();
+    out.push(STATE_VERSION);
     out.extend_from_slice(&(records.len() as u32).to_be_bytes());
     for r in records {
         let b = r.encode();
@@ -103,7 +104,16 @@ pub fn encode_state(records: &[StateLogRecord]) -> Vec<u8> {
     out
 }
 
-/// The state of `volume`: the format does not name it.
+/// What moves with `volume`: all clients, but of opens and locks only its own.
+/// The node may have had another volume before, whose opens stay until their
+/// clients close them or are gone.
+fn state_of(state: &StateManager, volume: [u8; 16]) -> Vec<StateLogRecord> {
+    let mut records = state.export_records();
+    records.retain(|r| r.file().is_none_or(|f| f.volume == volume));
+    records
+}
+
+/// The state that moves with `volume`. Files of another one are an error.
 pub fn decode_state(raw: &[u8], volume: [u8; 16]) -> std::io::Result<Vec<StateLogRecord>> {
     let bad = || {
         std::io::Error::new(
@@ -112,14 +122,26 @@ pub fn decode_state(raw: &[u8], volume: [u8; 16]) -> std::io::Result<Vec<StateLo
         )
     };
     let rest = raw.strip_prefix(STATE_MAGIC).ok_or_else(bad)?;
+    let (&version, rest) = rest.split_first().ok_or_else(bad)?;
+    if version != STATE_VERSION {
+        // The first one had no number. A count of records came here, and its
+        // first byte was 0.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "open state of version {}, this build reads {STATE_VERSION}",
+                version.max(1)
+            ),
+        ));
+    }
     let n = u32::from_be_bytes(rest.get(..4).ok_or_else(bad)?.try_into().unwrap());
     let mut rest = &rest[4..];
-    let mut out = Vec::with_capacity(n as usize);
+    let mut out = Vec::new();
     for _ in 0..n {
         let len = u32::from_be_bytes(rest.get(..4).ok_or_else(bad)?.try_into().unwrap()) as usize;
         let body = rest.get(4..4 + len).ok_or_else(bad)?;
-        let (r, used) = StateLogRecord::decode(body, volume).ok_or_else(bad)?;
-        if used != len {
+        let (r, used) = StateLogRecord::decode(body).ok_or_else(bad)?;
+        if used != len || r.file().is_some_and(|f| f.volume != volume) {
             return Err(bad());
         }
         out.push(r);
@@ -671,7 +693,7 @@ impl ClusterAgent {
         // follow it), so the state written below is final.
         slot.close_gate();
         let gen = sink.last_manifest().generation + 1;
-        let state = encode_state(&self.shared.state.export_records());
+        let state = encode_state(&state_of(&self.shared.state, slot.uuid()));
         let stored = VolumeKeys::new(&self.cfg.root, vol)
             .and_then(|k| self.cfg.bucket.put(&k.handoff_state(gen), state));
         if let Err(e) = stored {
@@ -743,6 +765,7 @@ mod tests {
                     seqid: 2,
                     other: [9; 12],
                 },
+                seqid: 3,
             },
         ];
         let raw = encode_state(&recs);
@@ -751,6 +774,56 @@ mod tests {
         assert_eq!(format!("{back:?}"), format!("{recs:?}"));
         assert!(decode_state(&raw[..raw.len() - 1], volume).is_err());
         assert!(decode_state(b"nope", volume).is_err());
+    }
+
+    #[test]
+    fn a_volume_moves_without_the_opens_of_another() {
+        let sm = StateManager::new();
+        let (cid, confirm) = sm.setclientid([1; 8], b"c".to_vec(), 0).unwrap();
+        sm.confirm(cid, confirm, 0).unwrap();
+        let open = |n, volume| {
+            let file = crate::slot::FileKey { volume, ino: 5 };
+            let o = sm.open(n, cid, b"o".to_vec(), file, 3, 0, false);
+            o.unwrap().stateid
+        };
+        let (gone, moves) = (open(1, [8; 16]), open(2, [9; 16]));
+        let gone = sm.open_downgrade(&gone, 3, 1, 0).unwrap();
+        let raw = encode_state(&state_of(&sm, [9; 16]));
+        let next = StateManager::new();
+        next.import_records(&decode_state(&raw, [9; 16]).unwrap());
+        assert!(next.find_open(&moves).is_some());
+        assert!(next.find_open(&gone).is_none() && !next.has_opens(&[8; 16]));
+        next.close(&moves, 4).unwrap();
+    }
+
+    /// The next owner then runs a grace period, as without any state.
+    #[test]
+    fn state_of_another_version_or_volume_is_refused() {
+        let error = |raw: &[u8]| decode_state(raw, [9; 16]).unwrap_err().to_string();
+        let old = b"CWST\0\0\0\x01\0\0\0\x09\x02\0\0\0\0\0\0\0\x07";
+        let text = "open state of version 1, this build reads 2";
+        assert_eq!(error(old), text);
+        assert_eq!(error(b"CWST\0\0\0\0"), text);
+        assert!(error(b"CWST\x03\0\0\0\0").contains("version 3"));
+        assert!(error(b"CWST").contains("malformed"));
+        assert!(error(b"CWST\x02\xff\xff\xff\xff").contains("malformed"));
+
+        let open = |volume| {
+            encode_state(&[StateLogRecord::Open {
+                clientid: 1,
+                owner: vec![1],
+                file: crate::slot::FileKey { volume, ino: 5 },
+                share_access: 1,
+                share_deny: 0,
+                stateid: crate::nfs4::StateId {
+                    seqid: 0,
+                    other: [1; 12],
+                },
+                seqid: 1,
+            }])
+        };
+        assert_eq!(decode_state(&open([9; 16]), [9; 16]).unwrap().len(), 1);
+        assert!(error(&open([8; 16])).contains("malformed"));
     }
 
     /// The table has room for one volume. Another one that finds it full is

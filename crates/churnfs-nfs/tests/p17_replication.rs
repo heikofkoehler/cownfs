@@ -3,10 +3,10 @@
 //! Primary -> replica via churnfs-replicate send/receive. Verifies that
 //! incremental replication advances the replica to the primary's state.
 
-#[path = "common/port.rs"]
-mod port;
+#[path = "common/mod.rs"]
+mod common;
 
-use port::free_port;
+use common::{free_port, open_image};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -102,13 +102,13 @@ fn replicate_incremental() {
     wait_for_exit(rx);
 
     // Verify replica has the data.
-    let fs2 = Fs::open(&replica).unwrap();
+    let fs2 = open_image(&replica);
     let (ino, _) = fs2.lookup(1, b"a.txt").unwrap().unwrap();
     assert_eq!(fs2.read(ino, 0, 99).unwrap(), b"hello replica");
     drop(fs2);
 
     // More changes on primary.
-    let mut fs = Fs::open(&primary).unwrap();
+    let mut fs = open_image(&primary);
     let ino2 = fs.create(1, b"b.txt", 0o644, 1000, 1000).unwrap();
     fs.write(ino2, 0, b"second file with more content").unwrap();
     fs.write(ino1, 0, b"modified content").unwrap();
@@ -123,7 +123,7 @@ fn replicate_incremental() {
     wait_for_exit(rx);
 
     // Verify replica caught up.
-    let fs2 = Fs::open(&replica).unwrap();
+    let fs2 = open_image(&replica);
     let (ino, _) = fs2.lookup(1, b"a.txt").unwrap().unwrap();
     assert_eq!(fs2.read(ino, 0, 99).unwrap(), b"modified content");
     let (ino, _) = fs2.lookup(1, b"b.txt").unwrap().unwrap();
@@ -132,7 +132,7 @@ fn replicate_incremental() {
         b"second file with more content"
     );
     // Generations must match.
-    let fsp = Fs::open(&primary).unwrap();
+    let fsp = open_image(&primary);
     assert_eq!(fs2.generation(), fsp.generation());
     drop(fs2);
     drop(fsp);
@@ -167,8 +167,8 @@ fn replicate_empty_diff_is_noop() {
     wait_for_exit(rx);
 
     // Replica still opens cleanly at the same generation.
-    let fsp = Fs::open(&primary).unwrap();
-    let fsr = Fs::open(&replica).unwrap();
+    let fsp = open_image(&primary);
+    let fsr = open_image(&replica);
     assert_eq!(fsp.generation(), fsr.generation());
 
     std::fs::remove_dir_all(&dir).ok();
@@ -319,14 +319,14 @@ fn block(id: u64, fill: u8) -> Vec<u8> {
 }
 
 fn write_file(image: &Path, name: &[u8]) {
-    let mut fs = Fs::open(image).unwrap();
+    let mut fs = open_image(image);
     let ino = fs.create(1, name, 0o644, 0, 0).unwrap();
     fs.write(ino, 0, name).unwrap();
     fs.commit().unwrap();
 }
 
 fn assert_equal(primary: &Path, replica: &Path, names: &[&[u8]]) {
-    let (p, r) = (Fs::open(primary).unwrap(), Fs::open(replica).unwrap());
+    let (p, r) = (open_image(primary), open_image(replica));
     assert_eq!((r.uuid(), r.generation()), (p.uuid(), p.generation()));
     r.check().unwrap();
     for name in names {

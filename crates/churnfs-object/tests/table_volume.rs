@@ -264,7 +264,7 @@ fn crash_everywhere(batches: bool) {
                 assert!(finished && k > 60, "{k}");
                 break;
             };
-            let kind = ["manifest", "seg", "page", "copy"];
+            let kind = ["manifest", "seg", "page", "cpack"];
             let kind = kind.iter().find(|d| key.contains(&format!("/{d}/")));
             died.insert(format!("{op:?} {}", kind.unwrap()));
 
@@ -288,7 +288,7 @@ fn crash_everywhere(batches: bool) {
         // Manifests go one by one, the lowest first.
         false => "Delete",
     };
-    let all: BTreeSet<String> = ["manifest", "seg", "page", "copy"]
+    let all: BTreeSet<String> = ["manifest", "seg", "page", "cpack"]
         .iter()
         .flat_map(|kind| ["PutCreate", delete(*kind)].map(|op| format!("{op} {kind}")))
         .collect();
@@ -365,12 +365,11 @@ fn a_pinned_reader_keeps_its_pages() {
     assert!(needed.iter().any(|k| store.get(k).unwrap().is_none()));
 }
 
-/// The reader goes on with a generation in which a segment was in a copy of
-/// the owner before. The next owner replaces that copy and then searches for
-/// what the earlier one left. The copy looks like an abandoned one, but must
-/// stay.
+/// The reader goes on with a generation in which a segment was in a pack of
+/// the owner before. The next owner moves it out and then searches for what
+/// the earlier one left. The pack looks like an abandoned one, but must stay.
 #[test]
-fn a_moved_copy_of_an_older_epoch_is_kept_for_readers() {
+fn a_replaced_pack_of_an_older_epoch_is_kept_for_readers() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     let sparse = |salt: usize| {
         let (mut fs, sink) = open_volume(store.clone(), "r", "v", "n1").unwrap();
@@ -403,8 +402,8 @@ fn a_moved_copy_of_an_older_epoch_is_kept_for_readers() {
     let pinned = sink.last_manifest().generation;
     let files = read_all(&fs);
     write_pin(store.as_ref(), &keys(), "reader", pinned, HOUR).unwrap();
-    let copies = || store.list_after(&keys().copy_root(), None).unwrap();
-    let old = copies();
+    let packs = || store.list_after(&keys().cpack_root(), None).unwrap();
+    let old = packs();
     assert!(!old.is_empty());
     drop((fs, sink));
 
@@ -426,8 +425,10 @@ fn a_moved_copy_of_an_older_epoch_is_kept_for_readers() {
         write(&mut fs, 5, 1, 30 + i);
         fs.commit().unwrap();
         sink.wait_gc();
+        // What is left in the old pack moves too.
+        sink.compact().unwrap();
     }
-    let now = copies();
+    let now = packs();
     assert!(old.iter().any(|k| !now.contains(k)), "{old:?} {now:?}");
 }
 

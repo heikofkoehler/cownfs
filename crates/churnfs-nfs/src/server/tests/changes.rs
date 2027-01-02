@@ -292,7 +292,7 @@ fn a_truncating_open_meets_a_share_reservation() {
             open.unwrap();
         },
         |c, status, fs| {
-            assert_eq!(status, NFS4ERR_DENIED);
+            assert_eq!(status, NFS4ERR_SHARE_DENIED);
             assert_eq!(fs.read(c.f, 0, 99_999).unwrap(), [7; 3 * 4096]);
         },
     );

@@ -642,20 +642,23 @@ fn a_denied_open_does_not_cut_the_file() {
     let mut ops = Ops::new();
     ops.putfh(&uuid, f);
     ops.write(0, FILE_SYNC4, b"keep me");
-    // Read and write, and nobody else may write.
+    // Read and write, and nobody else may write. By the owner that made the
+    // file and still has it open.
     ops.putfh(&uuid, ROOT_INO);
-    ops.open_nocreate(holder, b"deny", 3 | 2 << 4, b"f");
+    ops.open_nocreate(holder, b"owner", 3 | 2 << 4, b"f");
     c.check_ok(b"write and deny", ops);
 
-    let mut truncate = |id| {
+    let mut truncate = |id, owner: &[u8]| {
         let mut ops = Ops::new();
         ops.putfh(&uuid, ROOT_INO);
         let attrs = [(FATTR4_SIZE, av_u64(0))];
-        ops.open(id, b"o", 2, OPEN4_CREATE, UNCHECKED4, &attrs, 0, b"f");
+        ops.open(id, owner, 2, OPEN4_CREATE, UNCHECKED4, &attrs, 0, b"f");
         let status = c.call(b"open", ops).0;
         (status, c.read_all(&uuid, f, 100))
     };
-    assert_eq!(truncate(other), (NFS4ERR_DENIED, b"keep me".to_vec()));
+    let denied = (NFS4ERR_SHARE_DENIED, b"keep me".to_vec());
+    assert_eq!(truncate(other, b"o"), denied);
+    assert_eq!(truncate(holder, b"o"), denied, "another owner");
     // Its own opens are no conflict.
-    assert_eq!(truncate(holder), (NFS4_OK, vec![]));
+    assert_eq!(truncate(holder, b"owner"), (NFS4_OK, vec![]));
 }

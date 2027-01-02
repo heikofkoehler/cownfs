@@ -62,7 +62,7 @@ fn build(store: &Arc<SparseMemStore>, extents: u64, per_txg: u64) -> Built {
     // The cache holds real blocks: 32 MiB of them are enough here.
     volume.device().set_cache_segments(16);
     // Many commits in a short time: do not keep each one's manifest. No
-    // compaction: it would walk the whole volume beside the measured work.
+    // compaction: it would read objects beside the measured work.
     volume.set_gc_policy(GcPolicy {
         manifest_min_age: Duration::ZERO,
         orphan_scan_interval: Duration::from_secs(5),
@@ -315,7 +315,7 @@ fn a_volume_is_the_same_on_both_stores() {
     settle(&mut fs, &volume);
     let keys = VolumeKeys::new("r", "v").unwrap();
     let table = Table::read(both.as_ref(), &keys, &volume.last_manifest());
-    assert!(!table.copies().is_empty(), "nothing was compacted");
+    assert!(!table.moved().is_empty(), "nothing was compacted");
     fs.check().unwrap();
     drop((fs, volume));
 

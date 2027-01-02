@@ -1,7 +1,7 @@
 //! Cache of decoded segments and pages of segment tables, limited by bytes
 //! and shared by all volumes of a process.
 //!
-//! An entry never goes stale: segments, their compacted copies and table
+//! An entry never goes stale: segments, packs and table
 //! pages are written once, so one [`CacheKey`] has one content for ever. A
 //! segment that moves gets a new key, and the entry under the old one ages
 //! out. So nothing is removed when a volume closes or its table changes.

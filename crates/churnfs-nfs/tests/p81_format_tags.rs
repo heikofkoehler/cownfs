@@ -108,23 +108,23 @@ fn object_volume_tags() {
     for p in &pages {
         assert_eq!(head(p), b"cowtbl01", "{p}");
     }
-    // Compaction also runs in the background: the copy may exist already or
+    // Compaction also runs in the background: the pack may exist already or
     // be on its way. The original stays until its delete delay is over.
     let deadline = Instant::now() + Duration::from_secs(20);
     let segments = loop {
         sink.compact().unwrap();
         let mut segments = bucket.list_after(&keys.seg_root(), None).unwrap();
-        let copies = bucket.list_after(&keys.copy_root(), None).unwrap();
-        if !copies.is_empty() {
-            segments.extend(copies);
+        let packs = bucket.list_after(&keys.cpack_root(), None).unwrap();
+        if !packs.is_empty() {
+            segments.extend(packs);
             break segments;
         }
-        assert!(Instant::now() < deadline, "no compacted copy: {segments:?}");
+        assert!(Instant::now() < deadline, "no compacted pack: {segments:?}");
         std::thread::sleep(Duration::from_millis(20));
     };
     let mut seen = [false; 2];
     for s in &segments {
-        let compacted = keys.parse_copy(s).is_some();
+        let compacted = keys.parse_pack(s).is_some();
         let tag: &[u8] = if compacted { b"cowsps01" } else { b"cowseg01" };
         // The tag is in the trailer, at the end.
         let raw = bucket.get(s).unwrap().unwrap();
@@ -193,11 +193,11 @@ fn text_record_tags() {
 
 #[test]
 fn nfs_state_tags() {
-    assert_eq!(&churnfs_nfs::cluster::encode_state(&[])[..4], b"CWST");
+    assert_eq!(&churnfs_nfs::cluster::encode_state(&[])[..5], b"CWST\x02");
     let wal = tmp("tags.wal");
     let (mut w, _) = churnfs_nfs::state_wal::StateWal::open(&wal).unwrap();
     w.write_header(1, 1).unwrap();
-    assert_eq!(&std::fs::read(&wal).unwrap()[..5], b"CWAL\x01");
+    assert_eq!(&std::fs::read(&wal).unwrap()[..5], b"CWAL\x02");
     let _ = std::fs::remove_file(&wal);
 }
 

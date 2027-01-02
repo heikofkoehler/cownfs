@@ -15,6 +15,7 @@ an old one wrote. There is no migration: create the volume or image again.
 | Image file | tag `churnfs1`, version 4 | [superblock.rs](../crates/churnfs-core/src/superblock.rs) |
 | Object volume (manifest) | tag `cowmfst1`, version 2 | [manifest.rs](../crates/churnfs-object/src/manifest.rs) |
 | Backup file | tag `CHURNBKP`, version 1 (full) and 3 (incremental) | [churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs) |
+| Local log | tags `CLOGIDS\0` and `CLOGFRM\0`, version 1 | [local_log/frame.rs](../crates/churnfs-object/src/local_log/frame.rs) |
 
 A complete list of source files is [at the end](#where-each-format-is-defined).
 
@@ -52,7 +53,8 @@ CRC32C.
 
 ## The trees
 
-A volume has four B-trees. Their roots are in the superblock or the manifest.
+A volume has four B-trees, and an object volume with snapshots a fifth. Their roots
+are in the superblock or the manifest.
 
 | Tree | Key | Value | Entries |
 |---|---|---|---|
@@ -60,6 +62,7 @@ A volume has four B-trees. Their roots are in the superblock or the manifest.
 | Directory | inode of the directory (8), name (256, filled up with zeros) | inode number (8), type (1), zeros (7) | one per name, also for `.` and `..` |
 | Extent | inode number (8), number of the 4 KiB block in the file (8) | block number (8), length in blocks (4), checksum of the data (4) | one per stored 4 KiB block |
 | Snapshot | snapshot number (8) | [snapshot record](#snapshots) (124 bytes) | one per snapshot; in an object volume also one or more [companions](#companion-records) |
+| [Dead lists](#dead-lists) | snapshot number (8), generation (8), first block (8) | end, the block after the last one (8) | one per run of blocks that a commit let go of; only in an object volume that has or had a snapshot |
 
 ### A tree node
 
@@ -133,7 +136,7 @@ Inode 1 is the root directory. Inode numbers count up and are never used again.
 | Tree node | inside the node | when it is loaded |
 | Superblock, manifest | inside | when it is read |
 | Bitmap (image) | separate checksum blocks | when the image is opened |
-| Segment, also in a pack; compacted copy | trailer of the segment | when the object is read |
+| Segment, also in a pack | trailer of the segment | when the object is read |
 
 ### Snapshots
 
@@ -152,8 +155,8 @@ Blocks a snapshot needs are kept when the live files let go of them. In an
 **image file** it is not stored which blocks those are: it is worked out in memory
 by walking the extent trees of the snapshots, so creating one takes longer the more
 blocks the volume holds. In an **object volume** the companion records have a
-boundary that [decides it](architecture.md#snapshots-of-an-object-volume).
-Schedules and `.snapshots` are described in
+boundary that [decides it](architecture.md#snapshots-of-an-object-volume), and
+[dead lists](#dead-lists) have the blocks that only snapshots keep. Schedules and `.snapshots` are described in
 [snapshot-schedules.md](snapshot-schedules.md).
 
 #### Companion records
@@ -165,7 +168,7 @@ the part (24 bits). Part 0, all little-endian:
 | Bytes | Field |
 |---|---|
 | 0 | version (2), now 1 |
-| 2 | flags (2). Bit 0: the snapshot is being removed. It is not listed any more, but its blocks are still kept |
+| 2 | flags (2). Bit 0: the snapshot is being removed. It is not listed any more, and the dead lists have a row of work for it |
 | 4 | number of parts that follow (4) |
 | 8 | boundary (8): all blocks of the snapshot have lower numbers, and all given out later have not. The first number of a segment |
 | 16, 24, 32 | nodes of its inode, directory and extent tree (8 each) |
@@ -180,6 +183,26 @@ more for every 10 users.
 
 A volume with another version or an unknown flag does not open. Nor does one whose
 newest snapshot has no part 0: that is damage.
+
+#### Dead lists
+
+Only in object volumes: tree 5, made together with the first snapshot and kept after
+the last one. All numbers in a row are little-endian; rows are ordered by snapshot,
+then generation, then block. There are two kinds:
+
+| Snapshot number in the key | Meaning |
+|---|---|
+| below 2⁶² | The blocks from the first one up to the end left the live files and trees in the commit with this generation, and this snapshot is the newest that has them. All of them lie below its boundary, and no block is in two rows |
+| bit 63 set | Work that is not finished. Bits 56 to 62 are its kind, and the other bits are 0. Kind 1: the snapshot whose number is in the place of the generation is being removed; first block and end are 0 |
+
+Kind 2 is reserved for the way back to a snapshot (V3.6): release what was given out
+from the block in the place of the generation on, up to the end. A build refuses to
+write to a volume with a kind it does not know, but reads it. The numbers from 2⁶² to
+2⁶³ are not used. What the lists are for, and why no block is missing in them, is in
+[architecture.md](architecture.md#deleting-a-snapshot).
+
+The generation stands before the block so that a commit adds its rows side by side.
+Blocks are let go of in any order: sorted by block, each would change another node.
 
 ### Quota
 
@@ -223,7 +246,7 @@ None of them holds file data.
 | `<image>.lock` | every program that opens the image for writing | Empty. The lock on it keeps a second process on the same machine from writing the image |
 | `<image>.repl`, or the file given with `--state` | `churnfs-replicate send` and `drive` | What the replica has: block (8) and generation (4) of the four tree roots, generation of the commit (8), uuid (16), all big-endian. The next `send` sends only what changed since. Without it everything is sent |
 | `<image>.repl.status`, or the `--state` file with the ending `.status` | `churnfs-replicate drive`, after each try | JSON: last success, how far the replica is behind, last error. `churnfs-replicate status` prints it |
-| the file given with `--state-wal` | `churnfs-server` | Log of the opens and locks of NFS clients, so that a restarted server still knows them. A header of 24 bytes with the tag `CWAL` and the server ID and boot generation of the process that began the file (not used again), then one record per change, all big-endian. Not written without the option |
+| the file given with `--state-wal` | `churnfs-server` | Log of the opens and locks of NFS clients, so that a restarted server still knows them. A header of 24 bytes with the tag `CWAL`, the version (1 byte, 2 today), and the server ID and boot generation of the process that began the file (not used again). Then for each change: number (8), length (4), record, and CRC32C of these three (4). All big-endian. Records name the volume of a file. Another version is refused and the file left alone. Not written without the option |
 
 ### Superblock slots
 
@@ -251,8 +274,11 @@ reported as an error, and the older slot is not tried.
 | 1024 | quota usage: tag `QUOTA`, number of users, then uid (4) and blocks (8) each, checksum. With more than 200 users it says "count again" instead |
 
 An unknown *incompatible* bit: the image is not opened. An unknown *read-only
-compatible* bit: it is opened read-only. Of the compatible bits four are in use
-(node counts, quota usage, free blocks, bitmap by page).
+compatible* bit: it is opened read-only. Of the compatible bits five are in use:
+node counts, quota usage, free blocks, bitmap by page, and bit 4, "a server gives out
+file handles". The last one is set while a server runs, and after one that did not
+stop cleanly. Then files and snapshots may have had higher numbers than the
+superblock says, and [the next one skips them](architecture.md#who-owns-a-volume).
 
 ### Bitmaps and freed blocks
 
@@ -281,23 +307,22 @@ a listing is in order:
 |---|---|---|
 | `manifest/`, `state/`, `ns/`, `ctl/` | `<gen>`: 20, decimal | `manifest/00000000000000000009` |
 | `seg/` | `<epoch>`: 8, `<segment>`: 16, both hexadecimal | `seg/00000002/0000000000000003` |
-| `copy/` | `<epoch>`: 8, `<gen>`: 16, `<segment>`: 16, `<n>`: 8, all hexadecimal | `copy/00000002/0000000000000009-0000000000000003-00000000` |
-| `page/`, `pack/` | `<epoch>`: 8, `<gen>`: 16, `<n>`: 8, all hexadecimal | `page/00000002/0000000000000009-00000000` |
+| `page/`, `pack/`, `cpack/` | `<epoch>`: 8, `<gen>`: 16, `<n>`: 8, all hexadecimal | `page/00000002/0000000000000009-00000000` |
 
-`<n>` counts the copies, the pages or the packs that were made since the volume was
-opened.
+`<n>` counts the pages or the packs that were made since the volume was opened. In
+`cpack/` it starts at `80000000`.
 
 ### Keys of a volume
 
 | Key below `<root>/vol/<volume>/` | Content | Written by | Written | Deleted |
 |---|---|---|---|---|
 | `manifest/<gen>` | one commit | `churnfs-mkfs` (the first), then the owner; a new owner starts with one of its own | once | by the owner, lowest first, once it is old and no reader pin needs it |
-| `seg/<epoch>/<segment>` | up to 512 blocks | the owner | once | by the owner, some time after its last block in use went or a compacted copy took its place, and when no reader pin needs it |
-| `pack/<epoch>/<gen>-<n>` | short [segments](#segments) of one commit, that of generation `<gen>` | the owner | once | by the owner, by the same rule once all its segments are dead |
-| `copy/<epoch>/<gen>-<segment>-<n>` | the blocks of a segment that are still in use | the owner | once | by the owner, by the same rule |
+| `seg/<epoch>/<segment>` | up to 512 blocks | the owner | once | by the owner, some time after its last block in use went or its blocks were moved to a pack, and when no reader pin needs it |
+| `pack/<epoch>/<gen>-<n>` | short [segments](#segments) of one commit, that of generation `<gen>` | the owner | once | by the owner, by the same rule once none of its segments is found there any more |
+| `cpack/<epoch>/<gen>-<n>` | a pack that the compaction made by the table of generation `<gen>`. A later commit takes it | the owner | once | by the owner, by the same rule |
 | `page/<epoch>/<gen>-<n>` | one page of the [segment table](#the-segment-table), for the manifest of generation `<gen>` | the owner | once | by the owner, by the same rule once a newer page took its place |
 | `pins/<node>` | text: the generation a read-only server uses, and until when | read-only servers | again and again | by the server when it stops. One left by a crash runs out and is then ignored |
-| `state/<gen>` | opens and locks of NFS clients, for a planned move. Binary, big-endian: tag `CWST`, number of records (4), then length (4) and content of each record | the old owner | for each move; one that is tried again may overwrite it | by the new owner after it has read them. One left by a failed move stays |
+| `state/<gen>` | opens and locks of NFS clients, for a planned move. Binary, big-endian: tag `CWST`, version (1 byte, 2 today), number of records (4), then length (4) and content of each record. Another version, or a file of another volume in it: the new owner runs a grace period, and clients reclaim | the old owner | for each move; one that is tried again may overwrite it | by the new owner after it has read them. One left by a failed move stays |
 
 How long the owner waits, and how much it keeps, is in
 [garbage-collection.md](garbage-collection.md#7-object-volumes).
@@ -389,11 +414,11 @@ several. A full segment is never in one. The segment table has the key, the
 position and the length of each segment in it, so a read asks for the bytes of its
 segment only. Most small commits have a single segment, which keeps its own object.
 
-**Compacted copy.** When few of the blocks that a segment object holds are still in
-use ([limits](garbage-collection.md#7-object-volumes)), the owner writes those to a
-`copy/…` object. The blocks keep their numbers. The segment table says that this
-segment is now found under the new key. The copy holds the blocks, a bitmap of
-which positions they have, and a 40-byte trailer: tag `cowsps01`, segment number
+**Pack of the compaction.** The owner puts the blocks that are still in use, from sparse
+and from small objects, into `cpack/…` objects of up to 8 MiB
+([when](garbage-collection.md#compaction)). The blocks keep their numbers, and the segment
+table says where each segment is found now. Each segment in such a pack holds the blocks,
+a bitmap of which positions they have, and a 40-byte trailer: tag `cowsps01`, segment number
 (8), epoch (8), checksum (4), number of blocks (4), length of the bitmap (4),
 number of positions that the bitmap covers (4).
 
@@ -430,10 +455,10 @@ overlap nor touch, a number has its shortest form, and no block is in both lists
 anything else is refused as damage.
 
 Trees 1 to 4 are the inodes, directories, extents and snapshots, and always in
-section 3. Number 5 is reserved for the blocks that only snapshots use
-([item 5.2](plan-items.md)); no build writes section 15 yet. A volume with a tree
-that a build does not know, or with another version of this section, opens
-read-only.
+section 3. Number 5 are the [dead lists](#dead-lists); a volume that never had a
+snapshot has no section 15. A volume with a tree that a build does not know, or with
+another version of this section, opens read-only. So does one that has snapshots and
+no dead lists: a test build from before them made it.
 
 ### The segment table
 
@@ -445,10 +470,11 @@ three trees of pages, and each page is an object that is never changed:
 |---|---|---|
 | segments | segment with a block in use, and dead segment that is not deleted yet | 64 |
 | packs | [object with several segments](#segments): how many of them are not dead, and their bytes; since when it is dead | 64 |
-| retired | object that another one replaced: a page of this table, or what a compacted copy took the place of; since which generation and when | 256 |
+| retired | object that another one replaced: a page of this table, the object of a segment that was moved, or a pack that no commit took; since which generation and when | 256 |
 
 An index page above them names up to 64 pages and says of each how much is in use
-or dead below it, so that a search reads only pages that have what it looks for.
+or dead below it, how many objects are small, and how much the sparsest one uses, so that
+a search reads only pages that have what it looks for.
 Two levels of index pages are enough for 512 GiB, three for 32 TiB.
 
 A page has its tag `cowtbl01`, its place in the tree, its entries and a checksum. The
@@ -526,6 +552,63 @@ Example, in a new volume (sizes measured with the store used in the tests):
 In a larger volume the trees are deeper: a changed entry then costs one block for
 each level of its tree.
 
+## The local log
+
+Files in a directory of the node, not in the bucket. No server writes them yet (3.35 to
+3.37). How the log works is in
+[local-log-design.md](local-log-design.md#3-one-log-per-node). All numbers are
+little-endian.
+
+| File | What it is |
+|---|---|
+| `id` | The log ID and the earlier ones. Replaced through `id.new` |
+| `lock` | Empty. Locked while a server uses the directory, as is the directory |
+| `log-<16 hex digits>` | A segment of 64 MiB, by its number. The number is never used twice |
+| `spare` | A segment of zeros, for later |
+
+**The file `id`**
+
+| Bytes | Field |
+|---|---|
+| 0–7 | `CLOGIDS\0` |
+| 8–9 | Version, 1 |
+| 10 | 1: no record is needed any more. 0: there may be some |
+| 11 | 0 |
+| 12–15 | Number of IDs, 1 to 4,096 |
+| 16–23, 24–27 | With byte 10 = 1: where the log ended, segment and position. Otherwise 0 |
+| 28–31 | 0 |
+| 32… | The IDs, 16 bytes each, the present one first. 16 zero bytes stand for earlier ones that are not known |
+| last 4 | CRC32C of everything before |
+
+Bytes 0 to 10 and the checksum at the end stay where they are in every later version, so that
+any build can tell whether another one has left records.
+
+**A frame.** It starts at a multiple of 4 KiB and is filled up with zeros to the next one. At
+most 8 MiB.
+
+| Bytes | Field |
+|---|---|
+| 0–7 | `CLOGFRM\0` |
+| 8–9 | Version, 1 |
+| 10–11 | 0 |
+| 12–15 | CRC32C of the frame without the zeros at its end, with 0 in this field |
+| 16–31 | Log ID |
+| 32–39, 40–43 | Where the frame is: number of the segment, position in it |
+| 44–47 | Length without the zeros at the end |
+| 48–55, 56–59 | Where the frame before it ended: segment and position |
+| 60–63 | Number of notes |
+| 64–71 | Lowest segment that was still needed |
+| 72–75 | Number of groups |
+| 76–79 | 0 |
+| 80… | The notes, then the groups |
+
+A note has 32 bytes: volume (16), epoch (8), `seq` (8). It says that nothing of this epoch up
+to this `seq`, and nothing of an earlier epoch, is needed any more.
+
+A group has consecutive records of one volume: volume (16 bytes), epoch (8), `seq` of the
+first record (8), number of records (4), length of the rest (4). Then, for each record, its
+length (4) and its bytes. What is in a record comes with item 3.35.
+
 ## Backup files
 
 `churnfs-backup` copies **images** only, not object volumes. There is no backup
@@ -568,12 +651,11 @@ stored. These steps change what this document describes:
 | Item | What changes |
 |---|---|
 | [V2.1](plan-items.md#v21-released-manifest-on-a-clean-close-f-s) | A manifest that says "released" when a volume is closed |
-| [5.2](plan-items.md#52-snapshots-2-of-3-dead-lists-and-deletion-f-m) | What a snapshot alone keeps is stored in lists |
 | [5.6](plan-items.md#56-separate-segments-for-metadata-and-data-m) | Tree nodes and file data go into separate segments |
 | [5.7](plan-items.md#57-directory-records-with-a-name-hash-m) | Directory entries with a hash of the name, 72 bytes instead of 280 |
 | [5.9](plan-items.md#59-extents-of-several-blocks-1-of-2-all-readers-accept-them-m), [5.10](plan-items.md#510-extents-of-several-blocks-2-of-2-writers-create-them-m) | One extent for up to 16 blocks |
 | [5.20](plan-items.md#520-settings-per-volume-snapshot-policy-durability-expiry-f-m) | The snapshot schedule, the level (`local` or `s3`), an expiry, limits for checkpoints and for the [tree](volume-scale-design.md#limits-for-a-whole-tree), and the allowance of the volume are stored in the manifest |
-| [3.36](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) | The manifest says which [log on a node's disk](local-log-design.md#4-who-may-replay) may hold newer changes, and since when a takeover may have lost some. The session object names the log. The log itself is a new format, on the local disk |
+| [3.36](plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) | The manifest says which [log on a node's disk](local-log-design.md#4-who-may-replay) may hold newer changes, and since when a takeover may have lost some. The session object names the log. The [log itself](#the-local-log) gets its records with 3.35 |
 | [V3.4](plan-items.md#v34-create-list-and-delete-snapshots-through-the-cluster-f-m) | A snapshot records who made it, a hash of the call, an expiry and the number of its forks |
 | [V4.3](plan-items.md#v43-branches-lineage-in-the-manifest-f-m) | A branch names the volume it was made from, and reads its segments |
 | [V4.5](plan-items.md#v45-branches-fork-entry-and-first-use-f-l), [V4.6](plan-items.md#v46-branches-removing-forks-snapshots-and-volumes-f-m) | The snapshot tree also has the names of forks, and what each may use of the limits of its tree. An object `forks/…` below the parent says whether a fork was used or dropped. A manifest can say "deleted" |
@@ -596,7 +678,7 @@ The order of these steps is in the
 | Extended attributes, the write path | [core/engine/files.rs](../crates/churnfs-core/src/engine/files.rs) |
 | Commit of an image | [core/engine/commit.rs](../crates/churnfs-core/src/engine/commit.rs) |
 | Keys in the bucket | [object/keys.rs](../crates/churnfs-object/src/keys.rs) |
-| Segment, pack, compacted copy | [object/segment.rs](../crates/churnfs-object/src/segment.rs) |
+| Segment, pack | [object/segment.rs](../crates/churnfs-object/src/segment.rs) |
 | Manifest | [object/manifest.rs](../crates/churnfs-object/src/manifest.rs) |
 | Commit of an object volume | [object/volume.rs](../crates/churnfs-object/src/volume.rs) |
 | When objects are deleted | [object/gc.rs](../crates/churnfs-object/src/gc.rs), [object/caslog.rs](../crates/churnfs-object/src/caslog.rs) |
@@ -608,6 +690,7 @@ The order of these steps is in the
 | Log of `--state-wal` | [nfs/state_wal.rs](../crates/churnfs-nfs/src/state_wal.rs) |
 | State and status of a replication | [nfs/bin/churnfs-replicate.rs](../crates/churnfs-nfs/src/bin/churnfs-replicate.rs) |
 | Segment table | [object/segtable.rs](../crates/churnfs-object/src/segtable.rs) |
+| Local log | [object/local_log/frame.rs](../crates/churnfs-object/src/local_log/frame.rs) |
 | Backup file | [nfs/bin/churnfs-backup.rs](../crates/churnfs-nfs/src/bin/churnfs-backup.rs), [nfs/backup_parse.rs](../crates/churnfs-nfs/src/backup_parse.rs) |
 
 `core`, `object` and `nfs` stand for the crates `churnfs-core`, `churnfs-object`

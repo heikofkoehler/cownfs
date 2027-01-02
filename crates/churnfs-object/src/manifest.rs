@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use churnfs_core::checksum::checksum;
 use churnfs_core::space::in_both;
-use churnfs_core::volume::{now_nanos, tree, TreeId, CHANGE_STEP, TREES};
+use churnfs_core::volume::{now_nanos, tree, TreeId, CHANGE_STEP, INODE_STEP, SNAP_STEP, TREES};
 
 use crate::bucket::ETag;
 use crate::caslog::{CasError, CasLog, EntryTag};
@@ -152,8 +152,8 @@ pub struct Manifest {
     /// generation, `[1]` in earlier ones. Each ascending; its ranges neither
     /// overlap nor touch, and no block is in both.
     pub deferred_free: [Vec<Range<u64>>; 2],
-    /// Every copy that this epoch uploaded from a generation below this one
-    /// is named by the table, as the place of a segment or as retired, or is
+    /// Every pack that the compaction of this epoch made from a generation
+    /// below this one is named by the table, as a pack or as retired, or is
     /// deleted.
     pub copy_from: u64,
     /// Earlier epochs whose abandoned uploads were not searched for the
@@ -176,6 +176,20 @@ pub struct Manifest {
     /// Decoded from a manifest with unknown write-critical sections.
     /// Never encoded.
     pub writable: bool,
+}
+
+/// A rule for the numbers of this thread that must be found wrong.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WrongSkip {
+    No,
+    Nothing,
+    NotForTheSameNode,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WRONG_SKIP: std::cell::Cell<WrongSkip> = const { std::cell::Cell::new(WrongSkip::No) };
 }
 
 impl Manifest {
@@ -236,6 +250,21 @@ impl Manifest {
             .change_counter
             .saturating_add(CHANGE_STEP)
             .max(now_nanos());
+        // The same for the numbers of files and snapshots, which are in file
+        // handles. Not after a planned move: a manifest with a successor is
+        // the last thing its owner did, so it has them all, whoever comes next.
+        #[cfg(not(test))]
+        let (inodes, skip) = (INODE_STEP, self.successor.is_none());
+        #[cfg(test)]
+        let (inodes, skip) = match WRONG_SKIP.get() {
+            WrongSkip::No => (INODE_STEP, self.successor.is_none()),
+            WrongSkip::Nothing => (0, true),
+            WrongSkip::NotForTheSameNode => (INODE_STEP, self.owner != owner),
+        };
+        if skip {
+            m.next_inode = m.next_inode.saturating_add(inodes);
+            m.next_snap = m.next_snap.saturating_add(SNAP_STEP);
+        }
         let first_segno = self.next_block.div_ceil(self.segment_blocks as u64);
         m.next_block = first_segno * self.segment_blocks as u64;
         m.old_epochs.push(OldEpoch {
@@ -985,8 +1014,8 @@ impl ManifestLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::segtable::testing::{at_epoch, merge, table, NoPages};
-    use crate::segtable::{Change, Location, Object, ObjectName};
+    use crate::segtable::testing::{at_epoch, in_cpack, merge, new_pack, table, NoPages};
+    use crate::segtable::{Change, Object, ObjectName};
     use crate::MemObjectStore;
 
     thread_local! {
@@ -1044,12 +1073,8 @@ mod tests {
             (9, at_epoch(3), 1, 1),
         ];
         let mut t = merge(&table(512, &segments), &NoPages, 3, 40).root;
-        let name = ObjectName {
-            epoch: 3,
-            gen: 39,
-            n: 7,
-        };
-        let at = Location::Copy(name);
+        let at = in_cpack(0, 3, 39, 50_000);
+        new_pack(&mut t, &at);
         let (segno, held) = (0, 12);
         t.record(Change::Move { segno, at, held }).unwrap();
         let (block, len) = (3 * 512 + 8, 2);
@@ -1132,7 +1157,7 @@ mod tests {
     #[test]
     fn more_roots_change_nothing_for_others() {
         let genesis = Manifest::genesis("v", "n", [1; 16], 10);
-        for (m, len, sum) in [(genesis, 335, 0xfa72_0873), (full(), 520, 0xd2b5_5838)] {
+        for (m, len, sum) in [(genesis, 335, 0xfa72_0873), (full(), 546, 0xefb9_6a77)] {
             let mut raw = m.encode();
             assert_eq!(raw[8], MANIFEST_VERSION as u8);
             raw[8] = 1;
@@ -1296,6 +1321,10 @@ mod tests {
         assert_eq!(t.roots, m.roots);
         t.validate().unwrap();
         t.check_follows(&m).unwrap();
+        // The owner before handed it off and gave out no more numbers.
+        let numbers = |m: &Manifest| (m.next_inode, m.next_snap);
+        assert_eq!(m.successor.as_deref(), Some("node-b"));
+        assert_eq!(numbers(&t), numbers(&m));
         assert_eq!(t.table, m.table);
         // What epoch 3 may have left is searched from its boundary on.
         assert_eq!(t.old_epochs[..2], m.old_epochs);
@@ -1313,6 +1342,8 @@ mod tests {
         assert_eq!(t.copy_from, 43);
         let tt = t.takeover("node-d");
         assert_eq!(tt.next_block, t.next_block);
+        let skipped = (t.next_inode + INODE_STEP, t.next_snap + SNAP_STEP);
+        assert_eq!(numbers(&tt), skipped);
         tt.validate().unwrap();
         // Epoch 4 may still have uploaded something.
         assert_eq!(

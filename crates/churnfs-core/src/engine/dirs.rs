@@ -84,7 +84,7 @@ impl Fs {
         let blocks = Self::blocks_for_size(size);
         self.check_quota(uid, blocks)?;
         self.check_space(Change::Names)?;
-        let ino = self.next_inode;
+        let ino = self.next_inode_number()?;
         let mut dirs = vec![Step::Put(key.clone())];
         if ftype == FTYPE_DIR {
             dirs.push(Step::Put(DirKey::new(ino, b".")?));
@@ -225,7 +225,7 @@ impl Fs {
         // The same goes for the space.
         let blocks = target.len().div_ceil(BLOCK_SIZE) as u64;
         self.check_space(Change::Symlink(blocks))?;
-        let ino = self.next_inode;
+        let ino = self.next_inode_number()?;
         let block = |off| ExtentKey { ino, off };
         self.ensure_pinned()?;
         self.foresee(Ahead {
@@ -899,6 +899,9 @@ mod tests {
                 clear(&mut fs, a);
                 clear(&mut fs, b);
                 if round % 20 == 0 {
+                    while fs.snapshot_work().unwrap() {
+                        fs.commit().unwrap();
+                    }
                     fs.commit().unwrap();
                     fs.check().unwrap_or_else(|e| panic!("{ctx}: {e}"));
                 }

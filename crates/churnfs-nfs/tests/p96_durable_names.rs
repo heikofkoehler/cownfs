@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{FaultPoint, Fs, FsError, ROOT_INO};
 use churnfs_nfs::nfs4::{
-    FATTR4_MODE, FATTR4_SIZE, FATTR4_TIME_MODIFY_SET, FILE_SYNC4, GUARDED4, NFS4ERR_DENIED,
-    NFS4ERR_EXIST, NFS4ERR_IO, NFS4_OK, OPEN4_CREATE, UNCHECKED4, WRITE_LT,
+    FATTR4_MODE, FATTR4_SIZE, FATTR4_TIME_MODIFY_SET, FILE_SYNC4, GUARDED4, NFS4ERR_EXIST,
+    NFS4ERR_IO, NFS4ERR_SHARE_DENIED, NFS4_OK, OPEN4_CREATE, UNCHECKED4, WRITE_LT,
 };
 use churnfs_nfs::server::Shared;
 use churnfs_object::{
@@ -495,7 +495,7 @@ fn an_error_takes_the_open_back() {
     let (status, _) = one.call(b"open", ops);
     assert_eq!(status, NFS4ERR_IO);
     let (status, _) = two.call(b"open", create(b, ALL, b"old"));
-    assert_eq!(status, NFS4ERR_DENIED);
+    assert_eq!(status, NFS4ERR_SHARE_DENIED);
 }
 
 // -- changes, opens and commits that meet -----------------------------------

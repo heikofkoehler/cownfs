@@ -773,6 +773,7 @@ fn uploads_race_with_direct_commits_and_snapshots() {
     let r = Rig::new(0);
     r.sink.set_gc_policy(GcPolicy {
         compact_live_percent: 50,
+        compact_after: 0,
         ..GcPolicy::eager()
     });
     r.srv.shared.set_txg_interval_ms(1);

@@ -209,6 +209,14 @@ pub fn render_waits(health: &StoreHealth, out: &mut String) {
     out.push_str(&format!("{name} {}\n", health.waits()));
 }
 
+/// The compaction of all volumes, which share a few threads.
+pub fn render_compactions(out: &mut String) {
+    let name = "churnfs_compactions_waiting";
+    head(out, name, "gauge", "Volumes that wait for a compaction");
+    let n = churnfs_object::volume::compactions_waiting();
+    out.push_str(&format!("{name} {n}\n"));
+}
+
 /// The duplicate request cache.
 pub fn render_drc(drc: &ReplyCache, out: &mut String) {
     let n = drc.numbers();

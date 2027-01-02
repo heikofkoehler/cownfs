@@ -5,16 +5,17 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{now_secs, CommitParts, FaultPoint, Fs, FsError, OnFailed, PreparedCommit};
+use super::{now_secs, CommitParts, DeadKey, FaultPoint, Fs, FsError, OnFailed, PreparedCommit};
 use crate::block::BlockDevice;
 use crate::btree::{NodeId, NodeStore};
 use crate::health::patiently;
 use crate::space::{in_both, ranges_of};
-use crate::store::{Shared, StoreError};
+use crate::store::{BlockArena, Shared, StoreError};
 use crate::superblock::{self, Superblock};
 use crate::txg::TxgCoord;
 use crate::volume::{
-    tree, RootState, SinkError, VolumeCommit, VolumeMeta, VolumeSink, CHANGE_STEP,
+    tree, RootState, SinkError, VolumeCommit, VolumeMeta, VolumeSink, CHANGE_STEP, INODE_STEP,
+    SNAP_STEP,
 };
 use crate::wanted::Wanted;
 use crate::BLOCK_SIZE;
@@ -105,6 +106,9 @@ impl Fs {
         let Some(sink) = &self.volume else {
             return false;
         };
+        if self.has_snapshot_work() {
+            return true;
+        }
         // Blocks released after the last manifest was staged are only
         // in memory; the next manifest records them.
         let deferred_pending = self
@@ -125,7 +129,8 @@ impl Fs {
     /// which must be put in flight.
     fn stage_volume(&self, generation: u64) -> Result<VolumeCommit, FsError> {
         // First, since it fails if a block was freed twice. Blocks are freed
-        // with `&mut Fs`, so the queues do not change until the end.
+        // with `&mut Fs`, or before by `file_left`, so the queues do not
+        // change until the end.
         let [newer, older] = self.shared.lock().unwrap().pending_free.clone();
         let twice = |b| FsError::Corrupt(format!("block {b} was freed twice"));
         let deferred = [
@@ -144,7 +149,7 @@ impl Fs {
             };
             (id, root)
         };
-        let roots = vec![
+        let mut roots = vec![
             root(
                 tree::INODES,
                 self.inodes.root_id(),
@@ -170,6 +175,9 @@ impl Fs {
                 self.snaps.nodes(),
             ),
         ];
+        if let Some(dead) = &*self.dead.lock().unwrap() {
+            roots.push(root(tree::DEAD, dead.root_id(), dead.len(), dead.nodes()));
+        }
         let boundary = self
             .shared
             .lock()
@@ -221,7 +229,11 @@ impl Fs {
             let b = self.dirs.flush()?;
             let c = self.extents.flush()?;
             let d = self.snaps.flush()?;
-            Ok(a || b || c || d)
+            let e = match &*self.dead.lock().unwrap() {
+                Some(dead) => dead.flush()?,
+                None => false,
+            };
+            Ok(a || b || c || d || e)
         };
         let flushed = flush();
         // Their blocks wait for the upload now, like written data. Changes
@@ -238,6 +250,13 @@ impl Fs {
             + self.dirs.store_handle().dirty_nodes()
             + self.extents.store_handle().dirty_nodes()
             + self.snaps.store_handle().dirty_nodes()
+            + self.of_dead(|arena| arena.dirty_nodes())
+    }
+
+    /// A count of the arena of the dead lists, 0 if there is none.
+    fn of_dead(&self, count: impl Fn(&BlockArena<DeadKey, u64>) -> u64) -> u64 {
+        let dead = self.dead.lock().unwrap();
+        dead.as_ref().map_or(0, |dead| count(&dead.store_handle()))
     }
 
     /// Load the bitmap for the given superblock slot.
@@ -549,13 +568,15 @@ impl Fs {
     /// were: the previous generation stays fully consistent.
     ///
     /// An object volume uploads its segments and then creates the next
-    /// manifest instead; it has no bitmap and no superblock.
+    /// manifest instead; it has no bitmap and no superblock. Each commit
+    /// does a part of the deletions of snapshots, see [`Fs::snapshot_work`].
     pub fn commit(&mut self) -> Result<(), FsError> {
         // An earlier commit may still be in flight (staged, or its upload
         // failed). Complete it first; this one needs its own generation.
         if self.commit_parts.inflight.lock().unwrap().is_some() {
             self.sync_txg()?;
         }
+        self.snapshot_work()?;
         // The read-only (R7) and fencing (R6) checks are in prepare_sync,
         // before anything is staged.
         self.sync_txg()?;
@@ -610,6 +631,15 @@ impl Fs {
     ) -> Result<R, FsError> {
         self.check_writable()?;
         self.check_change_values()?;
+        self.run_change(op)
+    }
+
+    /// The same for a change that issues no change value. The caller has
+    /// called [`Self::check_writable`].
+    pub(super) fn run_change<R>(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> Result<R, FsError>,
+    ) -> Result<R, FsError> {
         let before = self.change_count();
         let r = patiently(|| op(self));
         let counted = self.counted.take();
@@ -644,11 +674,9 @@ impl Fs {
     /// None if blocks are missing. Then nothing was changed. The caller lets
     /// go of its lock, calls [`Wanted::fetch`], and tries again from the start.
     ///
-    /// Each operation on files and directories reads what it needs before its
-    /// first change, and so does [`Fs::snapshot_create`]. If `f` makes two,
-    /// the second may wait, and so may the deletion of a snapshot, which
-    /// also takes time for the size of the volume. Extended attributes do not
-    /// work in here.
+    /// Each operation on files, directories and snapshots reads what it needs
+    /// before its first change. If `f` makes two, the second may wait.
+    /// Extended attributes do not work in here.
     pub fn try_change<T>(
         &mut self,
         wanted: &mut Wanted,
@@ -667,9 +695,8 @@ impl Fs {
     fn check_change_values(&self) -> Result<(), FsError> {
         let end = self.change_landed.saturating_add(CHANGE_STEP - (1 << 20));
         if self.volume.is_some() && self.change_counter() >= end {
-            return Err(FsError::Store(StoreError::Io(std::io::Error::other(
-                "too many changes without a commit",
-            ))));
+            self.mark_txg_dirty();
+            return Err(FsError::Later("change values"));
         }
         Ok(())
     }
@@ -681,6 +708,7 @@ impl Fs {
             + self.dirs.store_handle().changes()
             + self.extents.store_handle().changes()
             + self.snaps.store_handle().changes()
+            + self.of_dead(|arena| arena.changes())
     }
 
     pub(super) fn fail(&mut self, reason: String) {
@@ -796,6 +824,7 @@ impl Fs {
         // The blocks written so far belong to this commit: no more in-place
         // overwrites, not even if a later step fails.
         self.txg_allocated.lock().unwrap().clear();
+        self.file_left()?;
         let flushed = self.flush_all()?;
         check_fault(&self.shared, FaultPoint::AfterFlush)?;
         if !flushed {
@@ -813,6 +842,10 @@ impl Fs {
         let mut new_sb = self.sb.clone();
         new_sb.generation += 1;
         self.fill_roots(&mut new_sb);
+        new_sb.compat &= !superblock::COMPAT_NUMBERS_OUT;
+        if self.numbers_out {
+            new_sb.compat |= superblock::COMPAT_NUMBERS_OUT;
+        }
         // S3: persist per-arena live counts so open() skips the O(tree)
         // reachability walk.
         new_sb.live_inodes = self.inodes.store_handle().live() as u64;
@@ -983,6 +1016,11 @@ impl Fs {
         if let Some(c) = &prepared.volume_commit {
             // More values may have been issued since it was staged.
             self.change_landed = c.meta.change_counter;
+        }
+        if self.volume.is_some() || self.numbers_out {
+            // Of the numbers too.
+            self.inode_limit = prepared.new_sb.next_inode.saturating_add(INODE_STEP);
+            self.snap_limit = prepared.new_sb.next_snap.saturating_add(SNAP_STEP);
         }
         self.active_slot = prepared.slot;
         self.sb = prepared.new_sb.clone();

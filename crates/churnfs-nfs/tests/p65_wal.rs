@@ -117,7 +117,7 @@ fn wal_replay_restores_state() {
         // Use the old stateid: close the open.
         let mut ops = Ops::new();
         ops.putfh(&uuid, ino);
-        ops.close(1, &stateid);
+        ops.close(2, &stateid);
         let res = c.call(b"close", ops).1;
         match &res[1] {
             Reply::Ok => {}
@@ -127,6 +127,43 @@ fn wal_replay_restores_state() {
 
     let _ = server2.kill();
     let _ = server2.wait();
+    let _ = std::fs::remove_file(&img);
+    let _ = std::fs::remove_file(&wal);
+}
+
+/// A file of another version ends the server before it opens the volume, and
+/// stays as it is: the build that wrote it can still use it.
+#[test]
+fn wal_of_another_version_stops_the_start() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let img = dir.join(format!("churnfs-wal-old-{pid}.img"));
+    let wal = dir.join(format!("churnfs-wal-old-{pid}.wal"));
+    let _ = std::fs::remove_file(&img);
+    Fs::format(&img, 8192).expect("format");
+    let volume = std::fs::read(&img).unwrap();
+    let mut old = b"CWAL\x01\0\0\0\x4d\0\0\0\x01".to_vec();
+    old.resize(40, 0);
+    std::fs::write(&wal, &old).unwrap();
+
+    let out = Command::new(server_bin())
+        .arg(&img)
+        .arg(format!("127.0.0.1:{}", free_port()))
+        .arg("--state-wal")
+        .arg(&wal)
+        .output()
+        .expect("run server");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let want = format!(
+        "error: state WAL {}: open state of version 1, this build reads 2: \
+         delete the file or start the build that wrote it",
+        wal.display()
+    );
+    assert!(err.contains(&want), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+    assert_eq!(std::fs::read(&wal).unwrap(), old);
+    assert!(std::fs::read(&img).unwrap() == volume, "volume was changed");
     let _ = std::fs::remove_file(&img);
     let _ = std::fs::remove_file(&wal);
 }

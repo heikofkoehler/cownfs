@@ -60,7 +60,7 @@ fn open_two_owners_two_stateids() {
 
     for s in [s1, s2] {
         let mut ops = Ops::new();
-        ops.close(1, &s);
+        ops.close(2, &s);
         c.check_ok(b"close", ops);
     }
 
@@ -68,7 +68,7 @@ fn open_two_owners_two_stateids() {
     let s3 = open_stateid(&open_file(&mut c, &srv.uuid, id, b"o1", 3, b"f"));
     assert_ne!(s1, s3);
     let mut ops = Ops::new();
-    ops.close(1, &s3);
+    ops.close(2, &s3);
     c.check_ok(b"close3", ops);
 }
 
@@ -80,30 +80,33 @@ fn close_replay_and_bad_seqid() {
     common::create_file(&mut c, &srv.uuid, id, ROOT_INO, b"f", 0o644);
     let s = open_stateid(&open_file(&mut c, &srv.uuid, id, b"o", 3, b"f"));
 
-    // CLOSE with the current seqid (1) is a replay: success, state kept.
+    // The seqid of the OPEN (1) is no CLOSE that comes again.
     let mut ops = Ops::new();
     ops.close(1, &s);
-    c.check_ok(b"close-replay", ops);
+    let (overall, res) = c.call(b"close-used-seqid", ops);
+    assert_eq!(overall, NFS4ERR_BAD_SEQID);
+    assert!(matches!(res[0], Reply::Err(NFS4ERR_BAD_SEQID)));
 
-    // The real CLOSE (seqid 2).
-    let mut ops = Ops::new();
-    ops.close(2, &s);
-    c.check_ok(b"close", ops);
+    // The real CLOSE (seqid 2), and its repetition.
+    for _ in 0..2 {
+        let mut ops = Ops::new();
+        ops.close(2, &s);
+        c.check_ok(b"close", ops);
+    }
 
-    // The stateid is gone now: closing again is EXPIRED, not a replay.
+    // The stateid is gone: another step with it is EXPIRED.
     let mut ops = Ops::new();
-    ops.close(2, &s);
+    ops.close(3, &s);
     let (overall, res) = c.call(b"close-after", ops);
     assert_eq!(overall, NFS4ERR_EXPIRED);
     assert!(matches!(res[0], Reply::Err(NFS4ERR_EXPIRED)));
 
-    // A skipped seqid is rejected.
+    // A skipped seqid is accepted until the server counts every step of an
+    // owner (item 4.5).
     let s2 = open_stateid(&open_file(&mut c, &srv.uuid, id, b"o", 3, b"f"));
     let mut ops = Ops::new();
     ops.close(7, &s2);
-    let (overall, res) = c.call(b"close-bad-seqid", ops);
-    assert_eq!(overall, NFS4ERR_BAD_SEQID);
-    assert!(matches!(res[0], Reply::Err(NFS4ERR_BAD_SEQID)));
+    c.check_ok(b"close-ahead", ops);
 }
 
 #[test]
@@ -114,26 +117,29 @@ fn share_deny_conflict_between_clients() {
     let idb = establish_client(&mut c, b"cb");
     common::create_file(&mut c, &srv.uuid, ida, ROOT_INO, b"f", 0o644);
 
-    // A opens read/write but denies writers.
+    // A opens read/write but denies writers. By the owner that made the file,
+    // which still has it open for writing.
     let deny_write = 3 | (2 << 4);
-    let sa = open_stateid(&open_file(&mut c, &srv.uuid, ida, b"oa", deny_write, b"f"));
+    let sa = open_stateid(&open_file(
+        &mut c, &srv.uuid, ida, b"owner", deny_write, b"f",
+    ));
 
     // B wants write access -> DENIED.
     let mut ops = Ops::new();
     ops.putfh(&srv.uuid, ROOT_INO);
     ops.open_nocreate(idb, b"ob", 2, b"f");
     let (overall, res) = c.call(b"open-deny-write", ops);
-    assert_eq!(overall, NFS4ERR_DENIED);
-    assert!(matches!(res[1], Reply::Err(NFS4ERR_DENIED)));
+    assert_eq!(overall, NFS4ERR_SHARE_DENIED);
+    assert!(matches!(res[1], Reply::Err(NFS4ERR_SHARE_DENIED)));
 
     // B wants read-only access -> allowed.
     let sb = open_stateid(&open_file(&mut c, &srv.uuid, idb, b"ob", 1, b"f"));
 
     let mut ops = Ops::new();
-    ops.close(1, &sa);
+    ops.close(2, &sa);
     c.check_ok(b"close-a", ops);
     let mut ops = Ops::new();
-    ops.close(1, &sb);
+    ops.close(2, &sb);
     c.check_ok(b"close-b", ops);
 }
 

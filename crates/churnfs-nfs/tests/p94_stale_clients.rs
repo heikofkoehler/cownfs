@@ -240,7 +240,7 @@ fn a_replayed_log_and_new_opens_share_no_id() {
             open_files.retain(|n| *n != name);
             for n in &names {
                 let want = match open_files.contains(&n) {
-                    true => Err(NFS4ERR_DENIED),
+                    true => Err(NFS4ERR_SHARE_DENIED),
                     false => Ok(()),
                 };
                 let got = open(&mut c, other, "probe", 2, n);
@@ -334,9 +334,7 @@ fn a_standby_that_connects_again_goes_on() {
     let addr = primary.local_addr().unwrap().to_string();
     let standby = Arc::new(StateManager::new());
     let tailed = Arc::clone(&standby);
-    std::thread::spawn(move || {
-        churnfs_nfs::state_log::tail_forever(&addr, tailed, 1, [9; 16], || {})
-    });
+    std::thread::spawn(move || churnfs_nfs::state_log::tail_forever(&addr, tailed, 1, || {}));
     primary.set_nonblocking(true).unwrap();
     for seq in 1..=3u64 {
         let start = Instant::now();
@@ -348,16 +346,17 @@ fn a_standby_that_connects_again_goes_on() {
             std::thread::sleep(Duration::from_millis(10));
         };
         conn.set_nonblocking(false).unwrap();
-        let mut from = [0; 8];
-        conn.read_exact(&mut from).unwrap();
-        assert_eq!(u64::from_be_bytes(from), seq);
+        let mut hello = [0; 13];
+        conn.read_exact(&mut hello).unwrap();
+        assert_eq!(&hello[..5], b"CWTL\x02");
+        assert_eq!(hello[5..], seq.to_be_bytes());
         let record = StateLogRecord::ClientConfirmed {
             clientid: seq,
             verifier: [1; 8],
             name: seq.to_be_bytes().to_vec(),
         }
         .encode();
-        let mut out = vec![1, 0, 0, 0, 7, 0, 0, 0, 8];
+        let mut out = b"\x01CWTL\x02\0\0\0".to_vec();
         out.extend(seq.to_be_bytes());
         out.extend((record.len() as u32).to_be_bytes());
         out.extend(record);

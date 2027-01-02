@@ -49,6 +49,7 @@ impl Table {
         t.retired
             .extend(m.table.tail_records().map(|(no, r)| (no, *r)));
         t.retired.retain(|no, _| *no >= m.table.retired_from());
+        t.count_packs(m);
         for (segno, at) in m.table.waiting_places() {
             match t.segments.get_mut(&segno) {
                 Some(e) => e.at = at,
@@ -64,15 +65,17 @@ impl Table {
                 }
             }
         }
-        t.count_packs();
         t
     }
 
-    /// Every pack knows its segments.
-    fn count_packs(&self) {
+    /// Every pack knows its segments: those that the pages have in it, and
+    /// those that waiting changes of `m` put there.
+    fn count_packs(&self, m: &Manifest) {
         let mut counts = BTreeMap::<u64, (u32, u64)>::new();
-        for e in self.segments.values().filter(|e| e.dead.is_none()) {
-            if let Location::Pack { no, name, len, .. } = e.at {
+        let places = self.segments.values().filter(|e| e.dead.is_none());
+        let waiting = m.table.waiting_places().map(|(_, at)| at);
+        for at in places.map(|e| e.at).chain(waiting) {
+            if let Location::Pack { no, name, len, .. } = at {
                 let c = counts.entry(no).or_default();
                 *c = (c.0 + 1, c.1 + len as u64);
                 if let Some(p) = self.packs.get(&no) {
@@ -92,13 +95,17 @@ impl Table {
         dead.map(|(segno, _)| *segno).collect()
     }
 
-    /// The segments that are stored in a compacted copy, with its key.
-    pub fn copies(&self) -> Vec<(u64, String)> {
-        let of = |e: &Entry| e.dead.is_none() && matches!(e.at, Location::Copy(_));
-        let copies = self.segments.iter().filter(|(_, e)| of(e));
-        copies
-            .map(|(segno, e)| (*segno, self.keys.location(*segno, &e.at)))
-            .collect()
+    /// The segments that the compaction moved, with the key of their pack and
+    /// their bytes in it.
+    pub fn moved(&self) -> Vec<(u64, String, u32)> {
+        let live = self.segments.iter().filter(|(_, e)| e.dead.is_none());
+        live.filter_map(|(segno, e)| match e.at {
+            Location::Pack { name, len, .. } if name.of_compaction() => {
+                Some((*segno, self.keys.pack(&name), len))
+            }
+            _ => None,
+        })
+        .collect()
     }
 
     /// Keys of what a reader of this generation may ask for.
@@ -127,7 +134,7 @@ impl Table {
         self.garbage().into_iter().filter(there).collect()
     }
 
-    /// Keys of the retired segments and copies, without the pages.
+    /// Keys of the retired segments and packs, without the pages.
     pub fn old_places(&self) -> Vec<String> {
         let retired = self.retired.values().map(|r| r.what);
         let places = retired.filter(|what| !matches!(what, Object::Page(_)));

@@ -10,8 +10,8 @@ use std::net::TcpStream;
 
 use churnfs_core::engine::{Fs, ROOT_INO};
 use churnfs_nfs::nfs4::{
-    AttrMask, FileHandle, NF4DIR, NFS4ERR_DENIED, NFS4_OK, OPEN4_CREATE, OP_CLOSE, OP_CREATE,
-    OP_GETFH, OP_LOCK, OP_LOCKU, OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_SETCLIENTID,
+    AttrMask, FileHandle, NF4DIR, NFS4ERR_DENIED, NFS4ERR_SHARE_DENIED, NFS4_OK, OPEN4_CREATE,
+    OP_CLOSE, OP_CREATE, OP_GETFH, OP_LOCK, OP_LOCKU, OP_LOOKUP, OP_OPEN, OP_PUTFH, OP_SETCLIENTID,
     OP_SETCLIENTID_CONFIRM, UNCHECKED4, WRITE_LT,
 };
 use churnfs_nfs::rpc::{self, RecordReader};
@@ -371,15 +371,14 @@ fn p6_state_gate() {
     };
     println!("Client1 opened with stateid");
 
-    // Client 2: try to OPEN for WRITE — should be DENIED (client1 denies write).
+    // Client 2: try to OPEN for WRITE — should be refused (client1 denies write).
     let mut ops = Ops::new();
     ops.putfh(&uuid, shared_ino);
     ops.open(cid2, b"owner2", 0x03, b"file1"); // access=BOTH, deny=NONE
     let res = c.call(ops.finish());
-    // The OPEN should fail with NFS4ERR_DENIED (10010).
     assert!(
-        matches!(res[1], R::Err(NFS4ERR_DENIED)),
-        "expected DENIED, got {res:?}"
+        matches!(res[1], R::Err(NFS4ERR_SHARE_DENIED)),
+        "expected SHARE_DENIED, got {res:?}"
     );
     println!("Share deny enforced: client2 denied");
 

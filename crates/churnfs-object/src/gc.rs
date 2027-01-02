@@ -12,9 +12,9 @@
 //!   numbers and names are never reused, so what is dead or retired stays
 //!   that way, and only readers of generations before `d` may still need it.
 //!   See "Deleting" below.
-//! - **Orphans**: segments, packs, compacted copies and table pages uploaded
-//!   but never committed (a crash between upload and manifest, or a replaced
-//!   owner still uploading). See below.
+//! - **Orphans**: segments, packs and table pages uploaded but never committed
+//!   (a crash between upload and manifest, or a replaced owner still
+//!   uploading). See below.
 //! - **Old manifests**: generations more than [`GcPolicy::keep_manifests`]
 //!   behind the head and older than [`GcPolicy::manifest_min_age`] are
 //!   trimmed, lowest first. A stalled owner that resumes after its next
@@ -45,8 +45,8 @@
 //! that refuses batches gets single deletes (`delete_all`).
 //!
 //! A dead segment in a pack has no object of its own: its record goes, and the
-//! pack stays while another segment in it is live. So up to 1 MiB can wait for
-//! one live block, until packs are compacted too (item 5.5 of the plan).
+//! pack stays while another segment in it is live, until the compaction moves
+//! that one too.
 //!
 //! The next commit after that takes what is deleted out of the table. An idle
 //! volume does not commit for that alone unless much came together; if no
@@ -58,6 +58,61 @@
 //!
 //! No manifest at or above the lowest pin is trimmed.
 //!
+//! # Compaction
+//!
+//! Three things are rewritten into packs of up to
+//! [`GcPolicy::compact_pack_bytes`], in this order: segments of which at most
+//! [`GcPolicy::compact_live_percent`] of the blocks are live, packs of which
+//! segments need at most that much, and small objects once there are
+//! [`GcPolicy::merge_objects`] of them. What is live is what the segment table
+//! says: no tree is read. Block and segment numbers do not change, so nothing
+//! else has to know.
+//!
+//! **Steps.** A pass pins the newest committed generation `g`, chooses by its
+//! table, reads the objects, and stores one pack. Only then does it drop its
+//! pin. The next commit points the table at the pack, which retires the old
+//! objects of segments and counts the old packs down. What was needed by
+//! older generations goes by the rules of "Deleting".
+//!
+//! **No live block is left out.** The table of `g` has every block that a tree
+//! of `g` reaches, and every block that waits in the two queues of deferred
+//! frees. Blocks are written once. So until the commit, blocks of an old
+//! segment only die, and the pack has all that are live then. The commit
+//! checks it for every segment, and that the segment is still where it was
+//! read from. Otherwise that segment stays where it is, and its bytes in the
+//! pack are garbage.
+//!
+//! **No reader misses one.** This node finds a segment at the old place or at
+//! the new one, and starts over if its table got old. A reader with a pin, or
+//! one within the delay, goes on with the old objects. A new owner, `fsck` and
+//! a backup go by one manifest, and that names whole packs.
+//!
+//! **Nothing stays for ever.** Before the upload there is nothing. A pack whose
+//! upload has no clear answer is retired by the next commit, and so is one of
+//! which no segment can move any more. If the owner ends before its commit, the
+//! next one finds the pack: `copy_from` in the manifest is not above the
+//! generation of any pack that no manifest names, since the pin is set before
+//! the head is read and dropped after the pack is in the queue, and a pack that
+//! has to wait in the queue counts too.
+//!
+//! **How much.** An object that is at most half live has at least as much
+//! garbage as there is to copy. Every byte that is freed pays for a byte
+//! written, and every byte that a commit writes for two, to put small objects
+//! together (at most [`MAX_CREDIT`] are saved up). A pass starts after a commit,
+//! once [`GcPolicy::compact_after`] bytes changed or there are many small
+//! objects, and only if the pages of the table changed since the last one. It
+//! reads at most [`PAGES_PER_PASS`] of them per kind of search. Without commits
+//! nothing runs. Two passes run at a time in the whole process; volumes that
+//! wait have an entry in a list, and no thread.
+//!
+//! **A wrong table.** Nothing here finds a block that the table has as live and
+//! that no tree reaches: it costs space. The other way round is dangerous. A
+//! live block that the table does not have is left out, and is gone with the
+//! old object. The next commit that releases it fails, and until then a
+//! read gets an error from the checksum, not other data. Comparing the table
+//! with all trees is what finds both, `Fs::check` does it: in `churnfs-fsck`,
+//! in the tests before compactions, and in the nightly runs.
+//!
 //! # Orphans
 //!
 //! An owner looks for the orphans of *earlier* epochs only. Nothing can
@@ -65,16 +120,19 @@
 //! earlier owner would have had to create, so no commit names them, and
 //! readers open committed manifests only. The manifest lists the earlier
 //! epochs that may have left something (`old_epochs`), each with its last
-//! committed segment boundary and the generation from which on its copies
-//! are not accounted for, so that a search lists only that part. For table
-//! pages and packs it is what comes after the last committed generation: both
-//! are named after the generation that they are made for, and no other commit
-//! takes them.
+//! committed segment boundary and the generation from which on packs of its
+//! compaction are not accounted for, so that a search lists only that part.
+//! For table pages and the packs of commits it is what comes after the last
+//! committed generation: both are named after the generation that they are
+//! made for, and no other commit takes them.
 //!
-//! What is found is compared with the table of the head. Segments, packs and
-//! pages are deleted at once. A copy is retired instead: it may have been
+//! What is found is compared with the table of the head. Segments, packs of
+//! commits and pages are deleted at once. A pack of the compaction is named
+//! after the generation that said what to move, and which commit took it its
+//! name does not say. So it is read, and its trailers say which segments to look
+//! up. If none is there any more, the pack is retired: it may have been
 //! committed and replaced since, and then a pinned reader can still need it.
-//! Retired twice is harmless.
+//! Retired twice is harmless. One that cannot be read is left alone.
 //!
 //! Each epoch is searched twice, counted from its end: once after
 //! [`GcPolicy::min_delay`], and once after [`GcPolicy::settle_delay`] for
@@ -88,7 +146,7 @@
 //! slept, only costs space; `churnfs-fsck --delete-orphans` finds it
 //! ([`delete_orphans`]).
 //!
-//! An owner deletes copies of its *own* epoch only after a commit that
+//! An owner deletes packs of its *own* compaction only after a commit that
 //! retired them. Names are never used twice, so no later commit can name
 //! them.
 //!
@@ -110,7 +168,7 @@ use crate::keys::VolumeKeys;
 use crate::manifest::{Manifest, ManifestLog};
 use crate::segment::{at_once, is_missing_page, SegmentDevice};
 use crate::segtable::{
-    Entry, Location, Named, ObjectName, PackEntry, PageSource, TableError, PAGE_ENTRIES,
+    Location, Named, ObjectName, PackEntry, PageSource, TableError, PAGE_ENTRIES,
 };
 use crate::Bucket;
 use churnfs_core::health::is_outage;
@@ -137,14 +195,16 @@ pub struct GcPolicy {
     pub keep_manifests: u64,
     /// Manifests younger than this (as seen by the owner) are kept.
     pub manifest_min_age: Duration,
-    /// Compact segments with at most this percentage of live blocks
-    /// (0 turns compaction off).
+    /// Rewrite segments and packs of which at most this percentage is live
+    /// (0 turns all compaction off).
     pub compact_live_percent: u32,
-    /// Blocks that a compaction must save at least. A copy costs an upload,
-    /// a delete and a commit.
-    pub compact_min_saving: u32,
-    /// Segments compacted per round.
-    pub compact_batch: usize,
+    /// Most bytes of a pack that the compaction makes.
+    pub compact_pack_bytes: u64,
+    /// Bytes freed or written after which the compaction looks for work.
+    pub compact_after: u64,
+    /// Small objects that are put together at once. With fewer the volume is
+    /// left alone.
+    pub merge_objects: u64,
     /// Changes of the segment table wait at most about this long for a page,
     /// also if they are few and the volume is idle. Only then is a segment
     /// dead.
@@ -161,9 +221,10 @@ impl Default for GcPolicy {
             idle_commit_interval: Duration::from_secs(1),
             keep_manifests: 16,
             manifest_min_age: Duration::from_secs(600),
-            compact_live_percent: 25,
-            compact_min_saving: 64,
-            compact_batch: 8,
+            compact_live_percent: 50,
+            compact_pack_bytes: 8 << 20,
+            compact_after: 4 << 20,
+            merge_objects: 64,
             merge_after: Duration::from_secs(30),
         }
     }
@@ -180,10 +241,12 @@ impl GcPolicy {
             idle_commit_interval: Duration::ZERO,
             keep_manifests: 4,
             manifest_min_age: Duration::ZERO,
-            // Off: tests that want compaction turn it on.
+            // Off: tests that want compaction turn it on, and then it runs
+            // when they ask for it.
             compact_live_percent: 0,
-            compact_min_saving: 1,
-            compact_batch: 64,
+            compact_pack_bytes: 8 << 20,
+            compact_after: u64::MAX,
+            merge_objects: u64::MAX,
             merge_after: Duration::ZERO,
         }
     }
@@ -213,8 +276,21 @@ pub(crate) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Entries of the segment table that a pass of the compaction looks at.
+/// Dead entries of the segment table that are looked at for the oldest one.
 pub(crate) const PER_PASS: usize = 1024;
+
+/// Pages of segments or packs that one search of the compaction reads.
+pub const PAGES_PER_PASS: usize = 64;
+
+/// Segments in a pack of the compaction.
+pub const SEGMENTS_PER_PACK: usize = 2048;
+
+/// Packs of the compaction that wait for a commit.
+pub(crate) const QUEUED_PACKS: usize = 4;
+
+/// Bytes that the compaction may write more than the changes since paid for.
+/// An owner starts with as many.
+pub const MAX_CREDIT: u64 = 64 << 20;
 
 /// Keys in one request. S3 takes no more.
 pub(crate) const DELETE_KEYS: usize = 1000;
@@ -304,54 +380,12 @@ pub(crate) fn delete_or_fail(
         .try_for_each(|round| delete_all(bucket, round, single).into_iter().collect())
 }
 
-/// A segment that is worth compacting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Candidate {
-    pub segno: u64,
-    pub entry: Entry,
-}
-
 impl GcPolicy {
-    /// Is it worth compacting an object of `held` blocks, `live` of them
-    /// live?
-    pub fn gains(&self, live: u32, held: u32) -> bool {
-        live as u64 * 100 <= held as u64 * self.compact_live_percent as u64
-            && held.saturating_sub(live) >= self.compact_min_saving
-    }
-
     /// Generations below which something must have become garbage to be
     /// deleted while `head` is the newest one, if nobody pins it.
     pub(crate) fn garbage_before(&self, head: u64) -> u64 {
         (head + 1).saturating_sub(self.min_generations.max(2))
     }
-}
-
-/// Segments of `m` from number `from` on that are worth compacting, sparsest
-/// first, and the number to go on with if there are more to look at. Reads
-/// only pages of the table that have sparse segments.
-///
-/// Segments in packs are left out until packs can be rewritten (item 5.5 of
-/// `docs/plan-items.md`).
-pub fn compaction_candidates(
-    m: &Manifest,
-    src: &dyn PageSource,
-    policy: &GcPolicy,
-    from: u64,
-) -> Result<(Vec<Candidate>, Option<u64>), TableError> {
-    if policy.compact_live_percent == 0 {
-        return Ok((Vec::new(), None));
-    }
-    let most = m.segment_blocks as u64 * policy.compact_live_percent.min(100) as u64 / 100;
-    let found = m.table.next_sparse(src, from, most as u16, PER_PASS)?;
-    let more = (found.len() == PER_PASS).then(|| found[PER_PASS - 1].0 + 1);
-    let live = |e: &Entry| e.live.count() as u32;
-    let mut c: Vec<Candidate> = (found.into_iter())
-        .filter(|(_, e)| !matches!(e.at, Location::Pack { .. }))
-        .filter(|(_, e)| policy.gains(live(e), e.held as u32))
-        .map(|(segno, entry)| Candidate { segno, entry })
-        .collect();
-    c.sort_by_key(|c| (c.entry.live.count(), c.segno));
-    Ok((c, more))
 }
 
 /// A number in 0..1 that differs between volumes and from one `turn` to the
@@ -389,7 +423,7 @@ pub fn trim_bound(
 /// The objects in the bucket against a manifest (fsck, tests).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SegmentAudit {
-    /// Segments, packs and compacted copies in the bucket.
+    /// Segments and packs in the bucket.
     pub objects: usize,
     /// The packs among them.
     pub packs: usize,
@@ -464,12 +498,12 @@ fn check_packs(
     wrong
 }
 
-/// Every segment, pack, compacted copy and table page of the volume.
+/// Every segment, pack and table page of the volume.
 fn list_objects(bucket: &dyn Bucket, keys: &VolumeKeys) -> io::Result<Vec<String>> {
-    let mut all = bucket.list_after(&keys.seg_root(), None)?;
-    all.extend(bucket.list_after(&keys.copy_root(), None)?);
-    all.extend(bucket.list_after(&keys.page_root(), None)?);
-    all.extend(bucket.list_after(&keys.pack_root(), None)?);
+    let mut all = Vec::new();
+    for dir in keys.data_dirs() {
+        all.extend(bucket.list_after(&dir, None)?);
+    }
     Ok(all)
 }
 
@@ -478,7 +512,7 @@ fn list_objects(bucket: &dyn Bucket, keys: &VolumeKeys) -> io::Result<Vec<String
 /// so only on demand (fsck). The volume may be in use.
 ///
 /// Deletes a key only if
-/// - it is a segment, a pack, a copy or a table page of an epoch below the
+/// - it is a segment, a pack or a table page of an epoch below the
 ///   newest manifest's: no commit of that epoch can follow, and later commits
 ///   name an object of an older epoch only if the one before did,
 /// - no retained manifest names it, so no reader can need it,
@@ -521,7 +555,6 @@ pub fn delete_orphans(
             found.retain(|k| {
                 let named = || keys.parse_page(k).or_else(|| keys.parse_pack(k));
                 (keys.parse_segment(k).map(|(e, _)| e))
-                    .or_else(|| keys.parse_copy(k).map(|c| c.epoch))
                     .or_else(|| named().map(|p| p.epoch as u64))
                     .is_some_and(|e| e < newest.1)
             });
@@ -637,8 +670,8 @@ pub fn audit_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::segtable::testing::{at_epoch, merge, table, NoPages};
-    use crate::segtable::{Change, Live, Location, Object, ObjectName, TableRoot};
+    use crate::segtable::testing::{at_epoch, in_cpack, merge, new_pack, table, NoPages};
+    use crate::segtable::{Change, Object, ObjectName};
     use crate::{BucketOp, Fault, FaultBucket, MemObjectStore};
 
     fn keys() -> VolumeKeys {
@@ -804,7 +837,7 @@ mod tests {
         let mem = Arc::new(MemObjectStore::new());
         let store: Arc<dyn Bucket> = mem.clone();
         let mut m = Manifest::genesis("v", "n", [1; 16], 1 << 20);
-        let old = Location::Copy(name(1, 1, 0));
+        let old = in_cpack(0, 1, 1, 1);
         let segments = [
             (0, at_epoch(1), 512, 4),
             (1, old, 512, 1),
@@ -818,12 +851,15 @@ mod tests {
             named.push(k.page(page));
         }
         let mut t = merged.root;
-        let at = Location::Copy(name(1, 1, 7));
+        let at = in_cpack(1, 1, 1, 1);
+        new_pack(&mut t, &at);
         let (segno, held) = (3, 3);
         t.record(Change::Move { segno, at, held }).unwrap();
+        let compacted = |epoch, n| name(epoch, 1, ObjectName::COMPACTION + n);
         for what in [
             Object::Segment { segno: 1, epoch: 1 },
             Object::Page(name(1, 1, 90)),
+            Object::Pack(compacted(1, 90)),
         ] {
             t.retire(what, 1, 0).unwrap();
             named.push(k.object(&what));
@@ -836,13 +872,15 @@ mod tests {
         named.extend([0, 2, 3].map(|segno| k.segment(1, segno)));
         named.extend([k.location(1, &old), k.location(3, &at)]);
         let orphans = [
-            k.copy(1, 1, 1, 1),
+            k.pack(&compacted(1, 91)),
+            k.pack(&name(1, 1, 91)),
             k.page(&name(1, 1, 91)),
             k.segment(0, 0),
             k.segment(1, 4),
         ];
         let not_yet = [
-            k.copy(2, 1, 1, 0),
+            k.pack(&compacted(2, 0)),
+            k.pack(&name(2, 1, 0)),
             k.page(&name(2, 1, 0)),
             k.segment(2, 4),
             k.segment(3, 4),
@@ -856,14 +894,14 @@ mod tests {
         let mut unreferenced = [orphans.clone(), not_yet].concat();
         unreferenced.sort();
         let want = SegmentAudit {
-            objects: named.len() + 8 - pages,
-            packs: 0,
+            objects: named.len() + 10 - pages,
+            packs: 7,
             pages,
             live: 3,
             missing: vec![],
             wrong_packs: vec![],
             // Segment 2, the old place of 3, and what is retired.
-            pending: 4,
+            pending: 5,
             unreferenced,
         };
         assert_eq!(audit_segments(&store, &k, &m).unwrap(), want);
@@ -872,134 +910,18 @@ mod tests {
         let report = |key: &str| deleted.push(key.to_string());
         assert_eq!(
             delete_orphans(&store, &log, &k, Duration::ZERO, report).unwrap(),
-            4
+            5
         );
         assert_eq!(deleted, orphans);
         store.delete(&k.location(3, &at)).unwrap();
         assert_eq!(audit_segments(&store, &k, &m).unwrap().missing, [3]);
         // Without the table nobody knows what is an orphan.
-        store.put_create(&orphans[2], vec![1]).unwrap();
+        store.put_create(&orphans[3], vec![1]).unwrap();
         store.delete(&named[0]).unwrap();
         audit_segments(&store, &k, &m).unwrap_err();
         let before = mem.object_keys();
         delete_orphans(&store, &log, &k, Duration::ZERO, |_| ()).unwrap_err();
         assert_eq!(mem.object_keys(), before);
-    }
-
-    #[test]
-    fn compaction_must_save_enough() {
-        let policy = GcPolicy::default();
-        // (blocks in the object, live ones, worth it)
-        for (held, live, yes) in [
-            (512, 10, true),
-            (512, 128, true),
-            (512, 129, false),
-            (70, 5, true),
-            (69, 5, true),
-            (68, 5, false),
-            (60, 5, false),
-            (1, 1, false),
-        ] {
-            assert_eq!(policy.gains(live, held), yes, "{live} of {held}");
-        }
-        let mut m = Manifest::genesis("v", "n", [1; 16], 1 << 20);
-        let at = at_epoch(1);
-        let segments = [
-            (0, at, 100, 20),
-            (1, at, 30, 10),
-            (2, Location::Copy(name(1, 1, 0)), 12, 10),
-            (3, at, 512, 200),
-            (4, at, 512, 1),
-            (5, at, 512, 0),
-        ];
-        // Decided by what is in pages.
-        m.table = Arc::new(table(512, &segments));
-        let none = (Vec::new(), None);
-        assert_eq!(
-            compaction_candidates(&m, &NoPages, &policy, 0).unwrap(),
-            none
-        );
-        let k = keys();
-        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let merged = merge(&m.table, &NoPages, 1, 1);
-        for (page, raw) in merged.pages {
-            store.put_create(&k.page(&page), raw).unwrap();
-        }
-        m.table = Arc::new(merged.root);
-        let dev = SegmentDevice::read_only(store, k, &m).unwrap();
-        let of = |from| {
-            let (found, more) = compaction_candidates(&m, &dev, &policy, from).unwrap();
-            (found.iter().map(|c| c.segno).collect::<Vec<_>>(), more)
-        };
-        assert_eq!(of(0), (vec![4, 0], None), "the sparsest first");
-        assert_eq!(of(1), (vec![4], None));
-        let off = GcPolicy {
-            compact_live_percent: 0,
-            ..policy
-        };
-        assert_eq!(compaction_candidates(&m, &dev, &off, 0).unwrap(), none);
-    }
-
-    /// More segments in packs than one search looks at do not hide the one
-    /// after them.
-    #[test]
-    fn a_search_goes_on_behind_packs() {
-        let packed = PER_PASS as u64 + 10;
-        let mut table = TableRoot::new(512, 0);
-        let len = crate::segment::segment_bytes(3) as u32;
-        for segno in 0..=packed {
-            let (no, offset) = (segno / 50, segno % 50 * len as u64);
-            let pack = name(1, 1, no as u32);
-            if offset == 0 && segno < packed {
-                let len = 50 * len as u64;
-                let pack = Change::Pack {
-                    no,
-                    name: pack,
-                    len,
-                };
-                table.record(pack).unwrap();
-            }
-            let at = Location::Pack {
-                no,
-                name: pack,
-                offset,
-                len,
-            };
-            let (at, held) = if segno < packed {
-                (at, 3)
-            } else {
-                (at_epoch(1), 400)
-            };
-            let (live, dead) = (Live::first(1), None);
-            let entry = Entry {
-                held,
-                live,
-                at,
-                dead,
-            };
-            table.record(Change::Add { segno, entry }).unwrap();
-        }
-        let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
-        let merged = merge(&table, &NoPages, 1, 1);
-        for (page, raw) in merged.pages {
-            store.put_create(&keys().page(&page), raw).unwrap();
-        }
-        let mut m = Manifest::genesis("v", "n", [1; 16], 1 << 20);
-        m.table = Arc::new(merged.root);
-        let dev = SegmentDevice::read_only(store, keys(), &m).unwrap();
-        // Also those of few blocks are worth it.
-        let eager = GcPolicy {
-            compact_live_percent: 60,
-            ..GcPolicy::eager()
-        };
-        assert!(eager.gains(1, 3));
-        for policy in [GcPolicy::default(), eager] {
-            let search = |from| compaction_candidates(&m, &dev, &policy, from).unwrap();
-            assert_eq!(search(0), (vec![], Some(PER_PASS as u64)));
-            let (found, more) = search(PER_PASS as u64);
-            assert_eq!(found.iter().map(|c| c.segno).collect::<Vec<_>>(), [packed]);
-            assert_eq!(more, None);
-        }
     }
 
     #[test]

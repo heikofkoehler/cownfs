@@ -40,10 +40,13 @@ pub mod fault;
 pub mod gc;
 pub mod keys;
 pub mod liveness;
+pub mod local_log;
 pub mod manifest;
 pub mod mem;
 pub mod metered;
 pub mod namespace;
+#[cfg(test)]
+mod numbers_model;
 pub mod pins;
 pub mod replica;
 #[cfg(feature = "s3")]
@@ -76,8 +79,8 @@ pub use segcache::{process_cache, set_process_cache, SegmentCache, SegmentCacheS
 pub use segment::{SegmentDevice, TableView};
 pub use uri::VolumeUri;
 pub use volume::{
-    create_volume, open_volume, open_volume_as, open_volume_at, open_volume_read_only,
-    ObjectVolume, VolumeStats,
+    compactions_waiting, create_volume, open_volume, open_volume_as, open_volume_at,
+    open_volume_read_only, ObjectVolume, VolumeStats,
 };
 
 /// Object key for block `n` under `prefix`. Zero-padded so

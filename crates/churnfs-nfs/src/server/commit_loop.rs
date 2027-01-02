@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use churnfs_core::engine::{FsError, TxgCoord};
 use churnfs_core::health::{Pauses, StoreHealth};
+use churnfs_core::wanted::Wanted;
 
 use super::waiting::{Fate, Ticket};
-use super::{fs_to_nfs, Session};
+use super::{fs_to_nfs, Session, CHANGES};
 use crate::nfs4::{AnyFileHandle, Compound, Op, OpResult, NFS4ERR_DELAY, OPEN4_CREATE, OP_COMMIT};
 use crate::slot::VolumeSlot;
 use crate::throttle::Limit;
@@ -33,20 +34,24 @@ pub(super) fn start_sync_thread(slot: &Arc<VolumeSlot>, health: &Arc<StoreHealth
         let mut since = Instant::now();
         loop {
             // Waits without the slot, so that it can be dropped.
-            let (interval, coord) = {
+            let (interval, coord, working) = {
                 let Some(slot) = weak.upgrade().filter(|s| !s.stopping()) else {
                     return;
                 };
                 let interval = slot.txg_interval_ms.load(Ordering::Relaxed);
-                let coord = slot.fs.read().ok().map(|f| f.txg());
-                (interval, coord)
+                let fs = slot.fs.read().ok();
+                let working = fs.as_ref().is_some_and(|f| f.has_snapshot_work());
+                (interval, fs.map(|f| f.txg()), working)
             };
             if interval >= PARKED {
                 std::thread::sleep(Duration::from_millis(100));
                 since = Instant::now();
                 continue;
             }
-            let interval = Duration::from_millis(interval);
+            let mut interval = Duration::from_millis(interval);
+            if working {
+                interval = interval.min(pace.took.max(Pace::WORK));
+            }
             let slice = interval.saturating_sub(since.elapsed()).min(SLICE);
             let wanted = match &coord {
                 Some(c) => c.wait_wanted(slice),
@@ -92,6 +97,9 @@ impl Pace {
     /// For one that waits alone, since a client that makes one change after
     /// the other has a commit for each.
     const ALONE: Duration = Duration::from_millis(1);
+    /// While a snapshot is being deleted the next commit begins so long after
+    /// the last one, or as long as that one took: half of the time is left.
+    const WORK: Duration = Duration::from_millis(100);
     /// No busy loop on a broken disk.
     const AFTER_ERROR: Duration = Duration::from_millis(100);
 
@@ -177,6 +185,44 @@ fn sync_cycle(weak: &Weak<VolumeSlot>, health: &Arc<StoreHealth>, pace: &mut Pac
     }
 }
 
+/// What belongs to the next commit and may need the store, without the lock
+/// on the `Fs` while it waits for that: where the blocks go that only
+/// snapshots have, and one batch of the deletion of a snapshot. Writers wait
+/// for one batch at most. If what the batch needs cannot be read, the commit
+/// goes on without it.
+fn before_stage(slot: &VolumeSlot) -> Result<(), FsError> {
+    let poisoned = || FsError::Invalid("lock poisoned".to_string());
+    let mut wanted = Wanted::default();
+    for _ in 0..CHANGES {
+        let fs = slot.fs.read().map_err(|_| poisoned())?;
+        wanted.without_store(|| fs.read_for_stage());
+        drop(fs);
+        if wanted.is_empty() {
+            break;
+        }
+        wanted.fetch()?;
+    }
+    if !slot.fs.read().map_err(|_| poisoned())?.has_snapshot_work() {
+        return Ok(());
+    }
+    let mut wanted = Wanted::default();
+    for _ in 0..CHANGES {
+        let mut fs = slot.fs.write().map_err(|_| poisoned())?;
+        let done = fs.try_change(&mut wanted, |fs| fs.snapshot_work());
+        drop(fs);
+        if let Some(done) = done {
+            return done.map(drop);
+        }
+        if let Err(e) = wanted.fetch() {
+            let mut fs = slot.fs.write().map_err(|_| poisoned())?;
+            return fs.stop_snapshot_work(e.into());
+        }
+    }
+    // Somebody else changes the lists all the time. The next commit tries
+    // again.
+    Ok(())
+}
+
 /// One cycle of the background sync thread. Staging holds the read lock, so
 /// it takes in whole operations only. The upload of an object volume holds
 /// no lock: requests go on, and what they change joins the next commit. An
@@ -184,6 +230,7 @@ fn sync_cycle(weak: &Weak<VolumeSlot>, health: &Arc<StoreHealth>, pace: &mut Pac
 /// left in flight by an error is written again, unchanged, by the next call.
 fn background_commit(slot: &VolumeSlot) -> Result<(), FsError> {
     let poisoned = || FsError::Invalid("lock poisoned".to_string());
+    before_stage(slot)?;
     let (prepared, handle) = {
         let f = slot.fs.read().map_err(|_| poisoned())?;
         let Some(p) = f.prepare_sync()? else {

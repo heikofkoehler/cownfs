@@ -54,7 +54,7 @@ The keys of all objects are listed in
 [storage-layout.md](storage-layout.md#keys-of-a-volume). Two rules matter here:
 
 - Everything that holds filesystem state is **write-once**: manifests, segments,
-  compacted copies, and the logs of the namespace and the controller.
+  packs, and the logs of the namespace and the controller.
 - Only these objects can be overwritten: the sessions and claims of the nodes, the
   pins, the table of nodes, and the NFS state that is handed over in a planned move (`state/<gen>`,
   when a failed move is tried again). They carry no filesystem state; losing one
@@ -166,7 +166,7 @@ The only hazard is GC deleting an object a reader still needs.
   write, so a replaced owner might still be deleting. That is safe:
   block numbers are never reused, so anything dead in a committed
   manifest stays dead in every later one.
-- **Orphans**: segments, packs and copies uploaded but never committed. No commit
+- **Orphans**: segments and packs uploaded but never committed. No commit
   can name them any more once a new owner has taken over, so the new owner may
   delete them. The manifest lists the older epochs that may have left some,
   each with the point up to which its uploads are accounted for, and with the
@@ -184,10 +184,10 @@ mean rewriting every tree that points to it. The numbers that are used today are
 [garbage-collection.md](garbage-collection.md#7-object-volumes).
 
 Instead, block numbers stay stable. The owner rewrites the segment as
-a smaller sparse object (a header listing which block offsets are
-present, then only the live blocks) under a new key, which is never used
+a smaller sparse one (only the live blocks, and a list of their
+offsets), puts it with others into a pack under a new key, which is never used
 again, and records
-the new key of the segment in the segment table. Tree pointers and
+the new place of the segment in the segment table. Tree pointers and
 snapshots are untouched. The old object is deleted through the normal
 GC rule.
 

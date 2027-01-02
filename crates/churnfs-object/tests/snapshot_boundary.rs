@@ -4,6 +4,8 @@
 //! `engine::snapshots::Pinned`; random orders of single steps, with a check of
 //! every block, are in `churnfs-core`, engine/snapshot_model.rs.
 
+mod common;
+
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher};
@@ -12,12 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_object::sparse_mem::{generated, SparseMemStore};
 use churnfs_object::{
     create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, Fault,
     FaultBucket, GcPolicy, MemObjectStore, ObjectVolume, VolumeKeys,
 };
+use common::live_map::assert_live_map;
 
 const B: usize = 4096;
 /// What a commit creates: its blocks, in segments or packs of them, and the
@@ -70,21 +73,24 @@ impl Bucket for Counting {
     }
 }
 
-/// GETs, PUTs and bytes added for one snapshot and its commit, in a volume of
-/// so many extents that was just opened and has nothing in memory.
-fn cost(extents: u64) -> [u64; 3] {
-    const WRITE: u64 = 256;
-    let store = Arc::new(Counting::default());
-    let (mut fs, volume) = create_volume(store.clone(), "r", "v", "n1", 1 << 31).unwrap();
-    // Nothing of the garbage collection may count.
-    let quiet = || GcPolicy {
+/// Nothing of the garbage collection may count.
+fn quiet() -> GcPolicy {
+    GcPolicy {
         min_delay: Duration::from_secs(3600),
         manifest_min_age: Duration::from_secs(3600),
         orphan_scan_interval: Duration::from_secs(3600),
         idle_commit_interval: Duration::from_secs(3600),
         compact_live_percent: 0,
         ..GcPolicy::default()
-    };
+    }
+}
+
+/// GETs, PUTs and bytes added for one snapshot and its commit, in a volume of
+/// so many extents that was just opened and has nothing in memory.
+fn cost(extents: u64) -> [u64; 3] {
+    const WRITE: u64 = 256;
+    let store = Arc::new(Counting::default());
+    let (mut fs, volume) = create_volume(store.clone(), "r", "v", "n1", 1 << 31).unwrap();
     volume.set_gc_policy(quiet());
     volume.device().set_cache_segments(16);
     let mut ino = 0;
@@ -145,6 +151,69 @@ fn creation_cost_is_constant() {
 #[ignore = "takes minutes; run by hand"]
 fn creation_cost_is_constant_for_ten_million() {
     costs_the_same(10_000_000);
+}
+
+/// GETs for the deletion of the middle one of `snapshots`, between which one
+/// block changed, in a volume of so many files that was just opened: until
+/// the call returns, and until all is done.
+fn deletion_cost(files: u64, snapshots: u64) -> [u64; 2] {
+    let store = Arc::new(Counting::default());
+    let (mut fs, volume) = create_volume(store.clone(), "r", "v", "n1", 1 << 31).unwrap();
+    volume.set_gc_policy(quiet());
+    for n in 0..files {
+        let name = format!("f{n}");
+        let ino = fs.create(ROOT_INO, name.as_bytes(), 0o644, 0, 0).unwrap();
+        fs.write(ino, 0, &[1; 100]).unwrap();
+        if n % 10_000 == 0 {
+            fs.commit().unwrap();
+        }
+    }
+    let (ino, _) = fs.lookup(ROOT_INO, b"f7").unwrap().unwrap();
+    for n in 0..snapshots {
+        fs.snapshot_create(b"s").unwrap();
+        fs.write(ino, 0, &[n as u8; 200]).unwrap();
+        fs.commit().unwrap();
+    }
+    volume.wait_gc();
+    drop((fs, volume));
+
+    let (mut fs, volume) = open_volume(store.clone(), "r", "v", "n1").unwrap();
+    volume.set_gc_policy(quiet());
+    volume.wait_gc();
+    volume.device().set_cache_segments(0);
+    fs.set_node_cache_cap(1);
+    let before = store.counts()[0];
+    fs.snapshot_delete(snapshots / 2 + 1).unwrap();
+    let call = store.counts()[0] - before;
+    while fs.snapshot_work().unwrap() {
+        fs.commit().unwrap();
+    }
+    fs.commit().unwrap();
+    volume.wait_gc();
+    let all = store.counts()[0] - before;
+    if files <= 1000 {
+        fs.set_node_cache_cap(100_000);
+        fs.check().unwrap();
+    }
+    [call, all]
+}
+
+/// It costs what changed between two snapshots: neither the size of the
+/// volume counts nor how many snapshots there are. Only the two trees that say
+/// what snapshots have are deeper with more of them: with ten, each is one
+/// node.
+#[test]
+fn deletion_cost_is_that_of_the_change() {
+    let small = deletion_cost(1000, 10);
+    let many_files = deletion_cost(100_000, 10);
+    let many_snapshots = deletion_cost(1000, 1000);
+    println!("GETs: {small:?}, {many_files:?}, {many_snapshots:?}");
+    assert_eq!(small, many_files);
+    assert!(small[1] <= 8, "{small:?}");
+    assert!(
+        many_snapshots[0] <= 12 && many_snapshots[1] <= 24,
+        "{many_snapshots:?}"
+    );
 }
 
 // -- what is stored ----------------------------------------------------------
@@ -238,6 +307,9 @@ impl Rig {
 
     /// Several commits, so that all that is free gets deleted.
     fn settle(&mut self) {
+        while self.fs.snapshot_work().unwrap() {
+            self.fs.commit().unwrap();
+        }
         for _ in 0..6 {
             self.fs.mark_txg_dirty();
             self.fs.commit().unwrap();
@@ -404,6 +476,9 @@ fn deleted_in_any_order() {
     ];
     for order in orders {
         let mut r = Rig::new();
+        // The tree of the dead lists stays once there was a snapshot.
+        let id = r.fs.snapshot_create(b"s").unwrap();
+        r.fs.snapshot_delete(id).unwrap();
         r.settle();
         let alone = r.fs.free_block_count();
         let mut snaps = Vec::new();
@@ -461,33 +536,142 @@ fn two_snapshots_at_one_boundary() {
     }
 }
 
-/// One that is being removed is not listed, and its blocks stay.
+/// A deleted snapshot is gone at once, and the deletion goes on wherever the
+/// volume goes: after a crash, and on another node.
 #[test]
-fn a_closing_snapshot_still_counts() {
+fn a_deletion_goes_on_with_another_owner() {
     let mut r = Rig::new();
     let old = r.live();
     let a = r.fs.snapshot_create(b"a").unwrap();
+    r.fs.write(r.ino, 0, &[2; 5 * B]).unwrap();
     let b = r.fs.snapshot_create(b"b").unwrap();
-    r.fs.debug_set_snapshot_closing(b).unwrap();
-    for _ in 0..2 {
-        let listed = r.fs.snapshot_list().unwrap();
-        assert_eq!(listed, [(a, b"a".to_vec())]);
-        assert!(r.fs.snapshot_info(b).unwrap().closing);
-        assert!(!r.fs.snapshot_info(a).unwrap().closing);
-        r.fs.write(r.ino, 0, &[2; 5 * B]).unwrap();
-        r.settle();
-        r.fs.check().unwrap();
-        r.taken_over("n2");
-        assert!(r.of(b) == old);
-    }
-    r.fs.snapshot_delete(a).unwrap();
-    r.fs.write(r.ino, 0, &[3; 8 * B]).unwrap();
+    r.fs.write(r.ino, 0, &[3; 5 * B]).unwrap();
     r.settle();
-    assert!(r.of(b) == old);
-    r.fs.check().unwrap();
     r.fs.snapshot_delete(b).unwrap();
+    // No part of the deletion is in this commit.
+    r.fs.sync_txg().unwrap();
+    for node in ["n2", "n3"] {
+        assert_eq!(r.fs.snapshot_list().unwrap(), [(a, b"a".to_vec())]);
+        let gone = r.fs.snapshot_lookup(b, ROOT_INO, b"f");
+        assert!(matches!(gone, Err(FsError::NotFound)), "{gone:?}");
+        let again = r.fs.snapshot_delete(b);
+        assert!(matches!(again, Err(FsError::NotFound)), "{again:?}");
+        assert!(r.fs.has_snapshot_work());
+        r.fs.check().unwrap();
+        assert!(r.of(a) == old);
+        // What a reader sees is the same, and it does not work on it.
+        let (stored, _) = open_volume_read_only(r.net.clone(), "r", "v", None).unwrap();
+        assert_eq!(stored.snapshot_list().unwrap(), [(a, b"a".to_vec())]);
+        assert!(!stored.has_snapshot_work());
+        stored.check().unwrap();
+        r.taken_over(node);
+    }
+    r.settle();
+    assert!(!r.fs.has_snapshot_work());
+    assert!(r.of(a) == old);
+    r.fs.check().unwrap();
+    // Nobody gets its number.
+    assert!(r.fs.snapshot_create(b"b").unwrap() > b);
+    r.fs.snapshot_delete(a).unwrap();
     r.settle();
     r.fs.check().unwrap();
+}
+
+/// The store does not answer: a deletion is possible, costs nothing more with
+/// each try to commit, and ends when the store is back.
+#[test]
+fn a_deletion_during_an_outage() {
+    let mut r = Rig::new();
+    let a = r.fs.snapshot_create(b"a").unwrap();
+    r.fs.write(r.ino, 0, &[2; 5 * B]).unwrap();
+    r.settle();
+    r.net.set_down(true);
+    r.fs.snapshot_delete(a).unwrap();
+    assert_eq!(r.fs.snapshot_list().unwrap(), []);
+    for _ in 0..5 {
+        assert!(r.fs.commit().unwrap_err().is_outage());
+    }
+    r.net.set_down(false);
+    r.settle();
+    assert!(!r.fs.has_snapshot_work());
+    r.taken_over("n2");
+    assert!(r.live() == with(vec![1; 8 * B], 0..5, 2));
+    r.fs.check().unwrap();
+}
+
+/// A planned move: nothing is changed any more once it has begun, and the next
+/// owner goes on.
+#[test]
+fn a_deletion_during_a_planned_move() {
+    let mut r = Rig::new();
+    let a = r.fs.snapshot_create(b"a").unwrap();
+    r.fs.write(r.ino, 0, &[2; 5 * B]).unwrap();
+    r.settle();
+    r.fs.snapshot_delete(a).unwrap();
+    r.volume.begin_handoff("n2").unwrap();
+    assert!(!r.fs.snapshot_work().unwrap());
+    r.fs.commit().unwrap();
+    assert!(!r.fs.has_snapshot_work());
+    r.taken_over("n2");
+    assert!(r.fs.has_snapshot_work());
+    r.settle();
+    assert!(!r.fs.has_snapshot_work());
+    r.fs.check().unwrap();
+}
+
+/// How long one batch holds the lock of the volume, for a snapshot that has
+/// `runs` of `len` blocks alone, all over a file, or together with an older
+/// one, which gets them all.
+fn batch_times(runs: u64, len: u64, older: bool) -> Vec<Duration> {
+    let store = Arc::new(SparseMemStore::default());
+    let (mut fs, volume) = create_volume(store, "r", "v", "n1", 1 << 31).unwrap();
+    volume.set_gc_policy(quiet());
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    let all = runs * 2 * len;
+    for at in (0..all).step_by(256) {
+        let data = generated(at << 20, 256);
+        fs.write(ino, at * B as u64, &data).unwrap();
+        if at % (1 << 15) == 0 {
+            fs.commit().unwrap();
+        }
+    }
+    if older {
+        fs.snapshot_create(b"older").unwrap();
+    }
+    let id = fs.snapshot_create(b"s").unwrap();
+    for i in 0..runs {
+        let at = i * 2477 % runs * 2 * len;
+        let data = generated((all + at) << 20, len as usize);
+        fs.write(ino, at * B as u64, &data).unwrap();
+        if i * len % (1 << 15) == 0 {
+            fs.commit().unwrap();
+        }
+    }
+    fs.commit().unwrap();
+    fs.snapshot_delete(id).unwrap();
+    let mut times = Vec::new();
+    while fs.has_snapshot_work() {
+        let begin = Instant::now();
+        fs.snapshot_work().unwrap();
+        times.push(begin.elapsed());
+        fs.sync_txg().unwrap();
+    }
+    times
+}
+
+/// Run it with --release.
+#[test]
+#[ignore = "a measurement; run by hand"]
+fn how_long_a_batch_holds_the_lock() {
+    for (runs, len, older) in [(40_000, 1, false), (40_000, 1, true), (2_000, 512, false)] {
+        let mut times = batch_times(runs, len, older);
+        times.sort();
+        let (half, most) = (times[times.len() / 2], times.last());
+        println!(
+            "{runs} runs of {len}, to an older one {older}: {} batches, median {half:?}, most {most:?}",
+            times.len()
+        );
+    }
 }
 
 // -- against whole copies ----------------------------------------------------
@@ -556,7 +740,11 @@ fn model(seed: u64, steps: usize) -> usize {
     for step in 0..steps {
         let name = format!("f{}", rng.below(5));
         let ids: Vec<u64> = now.snaps.keys().copied().collect();
-        match rng.below(20) {
+        match rng.below(22) {
+            20 | 21 => {
+                // A batch that is not in the commit of its own.
+                fs.snapshot_work().unwrap();
+            }
             0..=7 => {
                 let ino = match fs.lookup(ROOT_INO, name.as_bytes()).unwrap() {
                     Some((ino, _)) => ino,
@@ -626,6 +814,7 @@ fn model(seed: u64, steps: usize) -> usize {
                 net.heal();
                 stored.insert(fs.generation(), now.clone());
                 volume.wait_gc();
+                assert_live_map(inner.clone(), "r", "v");
                 compacted += volume.compact().unwrap();
                 same(&fs, &now);
             }
@@ -635,6 +824,9 @@ fn model(seed: u64, steps: usize) -> usize {
         fs.snapshot_delete(*id).unwrap();
     }
     now.snaps.clear();
+    while fs.snapshot_work().unwrap() {
+        fs.commit().unwrap();
+    }
     for _ in 0..30 {
         compacted += volume.compact().unwrap();
         fs.mark_txg_dirty();
@@ -649,7 +841,7 @@ fn model(seed: u64, steps: usize) -> usize {
         .object_keys()
         .iter()
         .filter(|k| {
-            let blocks = ["/seg/", "/pack/", "/copy/"];
+            let blocks = ["/seg/", "/pack/", "/cpack/"];
             blocks.iter().any(|dir| k.contains(dir))
         })
         .map(|k| inner.get(k).unwrap().unwrap().len())

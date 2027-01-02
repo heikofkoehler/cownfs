@@ -24,7 +24,7 @@ goal, not a measurement:
 |---|---|---|
 | Volumes | Millions, then billions, in one namespace | One volume per node |
 | Namespace | Every volume reachable from any node | Works, with one level of names under the root |
-| Snapshots | Under a second for any volume | On object storage creating one is a single commit, whatever the size; deleting one still takes longer the more data the volume holds. Not available in a cluster yet |
+| Snapshots | Under a second for any volume | On object storage creating one is a single commit, whatever the size, and deleting one costs what changed since the one before. Not available in a cluster yet |
 | Branches | Under a second, sharing unchanged blocks | Not built. You can split a directory into a new volume, which copies its data |
 
 [Website](https://heikofkoehler.github.io/churnfs/) ·
@@ -163,7 +163,7 @@ object. What to know when running it:
   commits about once a second. A replica pins the generation it reads, and
   GC keeps every segment and manifest a live pin needs.
 - **Space** comes back by itself, by default after about 90 s: the owner deletes
-  segments without live blocks and compacts those that are mostly dead. The
+  segments without live blocks and puts the blocks of sparse and small ones together. The
   rules, and what `--gc-delay-secs` sets, are in
   [garbage collection](docs/garbage-collection.md#7-object-volumes).
 
@@ -522,6 +522,7 @@ The tests of a crate are in its `tests/` directory.
 | `liveness`, `namespace` | The lease of a node, and takeover; names of the volumes, placement on nodes |
 | `split` | Copies a directory into a new volume |
 | `segtable` | Table of the segments in pages: where they are, what is live, what may be deleted |
+| `local_log` | A log on the node's own disk, so that many changes share one sync. Nothing uses it yet |
 | `metered` | Counts requests to the store for `/metrics` |
 | `mem`, `sparse_mem`, `fault` | Stores for tests |
 

@@ -1,11 +1,11 @@
 //! Consistency check and the set of reachable blocks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::snapshots::{snap_records, Pinned};
 use super::{
-    DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree, SnapTree, FTYPE_DIR,
-    KNOWN_INODE_FLAGS, ROOT_INO,
+    DirTree, Extent, ExtentKey, ExtentTree, Fs, FsError, FsRoots, InodeTree, Newest, SnapTree,
+    FTYPE_DIR, KNOWN_INODE_FLAGS, ROOT_INO,
 };
 use crate::btree::NodeId;
 use crate::superblock;
@@ -14,7 +14,7 @@ use crate::BLOCK_SIZE;
 /// Summary of a consistency check.
 #[derive(Debug)]
 pub struct CheckReport {
-    /// Metadata blocks reachable from the four tree roots.
+    /// Metadata blocks reachable from the tree roots.
     pub meta_blocks: u64,
     /// Data blocks referenced by extents.
     pub data_blocks: u64,
@@ -54,13 +54,14 @@ impl Fs {
     }
 
     /// Every block the current trees reach (tree nodes, file data,
-    /// snapshot-pinned blocks). Object-volume compaction keeps exactly
-    /// these (plus the deferred-free queues) when it rewrites a segment.
+    /// snapshot-pinned blocks). Only for tests, which compare the
+    /// blocks in use with it. The compaction of an object volume does not: it
+    /// goes by the segment table.
     pub fn reachable_block_set(&self) -> Result<std::collections::HashSet<u64>, FsError> {
         self.reachable_blocks(&self.roots())
     }
 
-    /// All block numbers reachable from `roots`: the four trees' node
+    /// All block numbers reachable from `roots`: the trees' node
     /// blocks, file data blocks referenced by extent-tree leaves (live and
     /// snapshot-pinned), and blocks pinned by snapshot records.
     pub(super) fn reachable_blocks(
@@ -98,8 +99,17 @@ impl Fs {
         for id in sv.collect_blocks(roots.snap)? {
             set.insert(id.idx);
         }
+        if let Some(dead) = &*self.dead.lock().unwrap() {
+            set.extend(dead.collect_blocks(dead.root_id())?.iter().map(|id| id.idx));
+        }
+        set.extend(self.dead_blocks()?);
         // Snapshot-pinned trees and their data blocks.
-        for (_sid, rec) in snap_records(&sv)? {
+        for (sid, rec) in snap_records(&sv)? {
+            if self.closing.contains(&sid) {
+                // Only the rows of its list count, above. Its trees are not read
+                // any more, and parts of them are gone.
+                continue;
+            }
             let pinned = [
                 (rec.roots[0], rec.root_gens[0], 0u8),
                 (rec.roots[1], rec.root_gens[1], 1u8),
@@ -314,7 +324,7 @@ impl Fs {
 
     /// Full consistency check of the committed state.
     ///
-    /// Verifies all four trees (node checksums and generations are checked
+    /// Verifies all trees (node checksums and generations are checked
     /// on load; key order and link resolvability are checked by the walk),
     /// then reconciles every reachable block against the active bitmap
     /// area: each reachable block must be marked allocated, and each
@@ -324,13 +334,20 @@ impl Fs {
         use std::collections::HashSet;
 
         let volume = self.volume_kind();
+        // A stage moves blocks to the dead lists, under the same lock on this
+        // `Fs` as the caller of this may have.
+        let _no_stage = self.commit_parts.inflight.lock().unwrap();
         let mut reachable: HashSet<u64> = HashSet::new();
-        for (name, nodes, ids) in [
+        let mut trees = vec![
             ("inodes", self.inodes.nodes(), self.inodes.verify()?),
             ("names", self.dirs.nodes(), self.dirs.verify()?),
             ("extents", self.extents.nodes(), self.extents.verify()?),
             ("snapshots", self.snaps.nodes(), self.snaps.verify()?),
-        ] {
+        ];
+        if let Some(dead) = &*self.dead.lock().unwrap() {
+            trees.push(("dead blocks", dead.nodes(), dead.verify()?));
+        }
+        for (name, nodes, ids) in trees {
             if volume && nodes != Some(ids.len() as u64) {
                 let what = format!("the tree of {name} has {} nodes, not {nodes:?}", ids.len());
                 return Err(FsError::Invalid(what));
@@ -341,10 +358,33 @@ impl Fs {
         // blocks join the reachable set.
         let mut snap_data: Vec<u64> = Vec::new();
         let mut foreign_inodes = Default::default();
-        // Of an object volume: the boundary of the last snapshot, where its
-        // blocks begin in `snap_data`, and all records.
-        let (mut boundary, mut newest, mut records) = (0, 0, 0);
+        // Of an object volume: the last snapshot, where its blocks begin in
+        // `snap_data`, and all records. And for its dead lists the blocks of
+        // the live trees, which snapshot is the last that has a block, and the
+        // boundaries.
+        let (mut last, mut newest, mut records) = (Newest::default(), 0, 0);
+        let mut live = match volume {
+            true => reachable.clone(),
+            false => HashSet::new(),
+        };
+        let (mut has, mut boundaries) = (HashMap::new(), HashMap::new());
         for (snap_id, _) in snap_records(&self.snaps)? {
+            if volume {
+                let info = self.stored_info(snap_id)?;
+                boundaries.insert(snap_id, info.boundary);
+                let closing = self.closing.contains(&snap_id);
+                if info.closing != closing {
+                    return Err(FsError::Invalid(format!(
+                        "snapshot {snap_id}: marked as being deleted: {}, and work for it: \
+                         {closing}",
+                        info.closing
+                    )));
+                }
+                if closing {
+                    records += 2 + info.usage.len().div_ceil(10);
+                    continue; // its trees are not whole any more
+                }
+            }
             let (inodes, dirs, extents) = self.snap_trees(snap_id)?;
             let nodes = [inodes.verify()?, dirs.verify()?, extents.verify()?];
             reachable.extend(nodes.iter().flatten().map(|id| id.idx));
@@ -358,13 +398,15 @@ impl Fs {
                     let found = format!("{found:?} nodes and {} blocks", extents.len());
                     return bad(format!("it has {found}, and its record says {info:?}"));
                 }
-                if info.boundary < boundary {
-                    let what = format!("its boundary {} is below {boundary}", info.boundary);
-                    return bad(format!("{what} of the one before"));
+                if info.boundary < last.boundary {
+                    let what = format!("its boundary {} is below {last:?}", info.boundary);
+                    return bad(format!("{what}, the one before"));
                 }
-                boundary = info.boundary;
+                let (id, boundary) = (snap_id, info.boundary);
+                last = Newest { id, boundary };
                 let used = nodes.iter().flatten().map(|id| id.idx);
                 let used = used.chain(extents.iter().map(|(_, ext)| ext.blk));
+                has.extend(used.clone().map(|b| (b, snap_id)));
                 if let Some(b) = used.max().filter(|b| *b >= boundary) {
                     return bad(format!("block {b} is not below its boundary {boundary}"));
                 }
@@ -385,9 +427,10 @@ impl Fs {
                 "the tree of snapshots has {what}"
             )));
         }
-        if volume && !matches!(self.pinned, Pinned::Below(b) if b == boundary) {
+        let set = self.shared.lock().unwrap().newest;
+        if volume && !matches!(self.pinned, Pinned::Below(n) if n == last && n == set) {
             return Err(FsError::Invalid(
-                "not the boundary of the newest snapshot".into(),
+                "not the boundary of the newest snapshot, or not its number".into(),
             ));
         }
         let meta_blocks = reachable.len() as u64;
@@ -403,6 +446,7 @@ impl Fs {
         )?;
         for (_, ext) in extents {
             for b in ext.blk..ext.blk + ext.len as u64 {
+                live.extend(volume.then_some(b));
                 if !reachable.insert(b) {
                     return Err(FsError::Invalid(format!("data block {b} referenced twice")));
                 }
@@ -417,6 +461,7 @@ impl Fs {
                 .to_sorted_vec()?
                 .into_iter()
                 .map(|(_, ext)| ext.blk);
+            let boundary = last.boundary;
             let wrong = |b: &u64| *b < boundary && !held.contains(b);
             if let Some(b) = live.into_iter().find(wrong) {
                 return Err(FsError::Invalid(format!(
@@ -424,6 +469,10 @@ impl Fs {
                      and it is not in the snapshot"
                 )));
             }
+        }
+        if volume {
+            self.check_lists(&live, &has, &boundaries)?;
+            reachable.extend(self.dead_blocks()?);
         }
         // Snapshot data blocks join the reachable set after the live
         // duplicate check (sharing with live is expected under CoW).

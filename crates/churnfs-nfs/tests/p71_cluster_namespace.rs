@@ -226,7 +226,7 @@ fn namespace_root_referrals_move_and_restart() {
     holder.check_ok(b"renew both clients", ops);
     let mut ops = Ops::new();
     ops.putfh(&ua, held_ino);
-    ops.close(1, &held_sid);
+    ops.close(2, &held_sid);
     holder.check_ok(b"close moved open", ops);
     drop(holder);
     assert!(
@@ -331,6 +331,59 @@ fn clients_reclaim_after_a_takeover() {
         nfs4::NFS4_OK
     );
     for n in [n1, n2, other] {
+        n.stop();
+    }
+}
+
+/// A move between nodes of two versions, which write the state of clients
+/// differently: the new owner says so, and the clients reclaim.
+#[test]
+fn clients_reclaim_after_a_move_from_another_version() {
+    let (bucket, ua, _) = setup();
+    let start = |name| {
+        let grace = Duration::from_secs(60);
+        let config = ClusterConfig {
+            grace,
+            ..config(&bucket, name)
+        };
+        Node::start_as(config, |_| {})
+    };
+    let (n1, n2) = (start("n1"), start("n2"));
+    rounds(&[&n1, &n2], "both volumes placed", || {
+        n1.agent.owned_volume().is_some() && n2.agent.owned_volume().is_some()
+    });
+    assert_eq!(n1.agent.owned_volume().as_deref(), Some("va"));
+    n1.shared.exit_grace_period();
+    let mut c = NfsClient::connect(&n1.addr);
+    let old = establish_client(&mut c, b"c");
+    let ino = common::create_file(&mut c, &ua, old, ROOT_INO, b"f", 0o644);
+    drop(c);
+    let n3 = start("n3");
+    n3.agent.round().unwrap();
+    n1.agent.request_move("va", "n3").unwrap();
+    rounds(&[&n1], "va released", || n1.released());
+
+    let dir = format!("{ROOT}/vol/va/state");
+    let states = bucket.list_after(&dir, None).unwrap();
+    assert_eq!(states.len(), 1, "{states:?}");
+    let key = format!("{dir}/{}", states[0].rsplit('/').next().unwrap());
+    assert!(bucket.get(&key).unwrap().unwrap().starts_with(b"CWST\x02"));
+    // No records, as version 1 has it.
+    bucket.put(&key, b"CWST\0\0\0\0".to_vec()).unwrap();
+
+    rounds(&[&n3], "va moved to n3", || {
+        n3.agent.owned_volume().as_deref() == Some("va")
+    });
+    assert!(n3.noted("open state of version 1, this build reads 2); clients reclaim"));
+    assert!(!n3.noted("no grace period"));
+    let mut c = NfsClient::connect(&n3.addr);
+    let new = establish_client(&mut c, b"c");
+    assert_ne!(new, old);
+    let mut ops = Ops::new();
+    ops.putfh(&ua, ino);
+    ops.open_reclaim(new, b"owner", 3);
+    c.check_ok(b"reclaim", ops);
+    for n in [n1, n2, n3] {
         n.stop();
     }
 }

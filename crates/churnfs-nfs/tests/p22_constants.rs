@@ -33,6 +33,7 @@ fn error_codes_match_rfc() {
     assert_eq!(NFS4ERR_EXPIRED, 10011);
     assert_eq!(NFS4ERR_LOCKED, 10012);
     assert_eq!(NFS4ERR_GRACE, 10013);
+    assert_eq!(NFS4ERR_SHARE_DENIED, 10015);
     assert_eq!(NFS4ERR_CLID_INUSE, 10017);
     assert_eq!(NFS4ERR_RESOURCE, 10018);
     assert_eq!(NFS4ERR_MOVED, 10019);

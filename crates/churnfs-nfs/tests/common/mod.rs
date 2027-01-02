@@ -154,7 +154,7 @@ fn fresh_image(blocks: u64) -> (PathBuf, [u8; 16]) {
 /// Open an image for writing. A test that starts a program while another one
 /// closes its image can keep that image locked for a moment: the new process
 /// holds a copy of the open file until it runs the program. So wait a little.
-fn open_image(img: &std::path::Path) -> Fs {
+pub fn open_image(img: &std::path::Path) -> Fs {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match Fs::open(img) {
@@ -585,11 +585,38 @@ impl Ops {
         claim: u32,
         filename: &[u8],
     ) {
+        self.open_step(
+            1,
+            clientid,
+            owner,
+            flags,
+            opentype,
+            createmode,
+            createattrs,
+            claim,
+            filename,
+        );
+    }
+
+    /// [`Self::open`] with the sequence number of the owner, which is 1 there.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_step(
+        &mut self,
+        seqid: u32,
+        clientid: u64,
+        owner: &[u8],
+        flags: u32,
+        opentype: u32,
+        createmode: u32,
+        createattrs: &[(u32, Vec<u8>)],
+        claim: u32,
+        filename: &[u8],
+    ) {
         // RFC 7530 §16.16: seqid, share_access, share_deny, then
         // open_owner4 { clientid, owner }. `flags` packs share_access in
         // the low 2 bits and share_deny in bits[5:4].
         self.w.u32(nfs4::OP_OPEN);
-        self.w.u32(1); // seqid
+        self.w.u32(seqid);
         self.w.u32(flags & 0x3); // share_access
         self.w.u32((flags >> 4) & 0x3); // share_deny
         self.w.u64(clientid);

@@ -10,11 +10,16 @@ tokio = { version = "1", features = ["rt-multi-thread", "time"], optional = true
 futures = { version = "0.3", optional = true }
 serde_json = "1"
 base64 = "0.22"
+# Both are in every build through churnfs-core. local_log: flock, statfs and
+# O_DIRECT, and a faster table for the checksum of its frames.
+libc = "0.2"
+crc = "3"
 
 [features]
 default = ["s3"]
 s3 = ["object_store", "tokio", "futures"]
-# The test store for very large volumes (src/sparse_mem.rs). Only
+# The test store for very large volumes (src/sparse_mem.rs) and the simulated
+# disk for the local log (src/local_log/sim.rs). Only
 # dev-dependencies turn it on, so that release programs do not contain it.
 sparse-mem = []
 
