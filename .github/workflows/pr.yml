@@ -31,9 +31,16 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
 
-  test:
-    name: Test
+  # The suites side by side. "core" takes every package without a part of its
+  # own, and "object-rest" every test file of churnfs-object that "object-scale"
+  # does not name, so nothing new is left out.
+  tests:
+    name: Tests (${{ matrix.part }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [core, nfs, object-unit, object-scale, object-rest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -44,7 +51,35 @@ jobs:
       - run: cargo build --workspace --exclude churnfs-bench --bins
       # P4 scaling gate requires 16 cores (GitHub runners have 4).
       # The test is RED by design on smaller machines; do not weaken.
-      - run: cargo test --workspace --exclude churnfs-bench -- --skip p4_parallel_reads_scale
+      - env:
+          PART: ${{ matrix.part }}
+        run: |
+          scale="table_scale snapshot_boundary ownership half_applied"
+          object() { # object <test files>
+            cargo test -p churnfs-object $(printf -- ' --test %s' $1)
+          }
+          case $PART in
+            core) cargo test --workspace --exclude churnfs-bench --exclude churnfs-nfs --exclude churnfs-object ;;
+            nfs) cargo test -p churnfs-nfs -- --skip p4_parallel_reads_scale ;;
+            object-unit)
+              cargo test -p churnfs-object --lib --bins
+              cargo test -p churnfs-object --doc ;;
+            object-scale) object "$scale" ;;
+            object-rest)
+              all=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[]
+                | select(.name == "churnfs-object").targets[]
+                | select(.kind == ["test"]).name')
+              object "$(grep -vxF "$(tr ' ' '\n' <<< "$scale")" <<< "$all")" ;;
+          esac
+
+  # One name for all parts.
+  test:
+    name: Test
+    needs: tests
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.tests.result }}" = success
 
   object:
     name: Object store (RustFS)
