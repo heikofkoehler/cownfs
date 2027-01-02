@@ -682,7 +682,7 @@ Density (decision 17): `vols=` in the session object is 8 MB with 250,000 volume
 
 *Local log*: a drain ends with no volume that has a mark. The load that a node publishes counts unsaved data, not the size of the log. A node that was killed may be back on its disk within seconds, with its session continued (3.36); so nobody is told to open its volumes before the session is broken, as today. The owner named in the manifest may not answer "full" or "draining" for a volume that it does not have open (3.36): nobody else can free it. It then takes the volume over and gives it up in one commit, without opening it to clients, and names the node that asked. That commit skips the numbers like any takeover (3.33), and says that a grace period is due, as for a volume that is moved during one (4.10). So it is not a "released" manifest in the sense of V2.1. Test: a lock, a crash, the session goes on, another node gets the volume: the lock can be reclaimed, and the handle of a lost file is STALE. If the volume has records in the log, it replays them first.
 
-From V5.1: the uuids in `vols=` of a session and in the lines of the control log are text of 32 digits each. Both go here.
+From V5.1: the uuids in `vols=` of a session and in the lines of the control log are text of 32 digits each. Both go here. The controller takes every session under `cluster/session/` for a node of the cluster, also that of a server without `--cluster`, and gives it a volume that it never serves, without a word in the log. Only sessions of cluster nodes may be placed on: say so in the session, for example by a field `key=value`, which earlier builds skip. Then the warnings in README.md and architecture.md go. Test: such a server beside one node, and every volume is served or reported.
 
 ### 4.17 Scale test of a node and of the cluster (M)
 
@@ -786,7 +786,7 @@ A node watches a silent session once, not once per volume: one watcher per sessi
 
 *Local log*: after a restart the volumes with records in the log open first and without being asked, because their clients wait. They count towards the limit of openings but go before the others. One without records opens when it is used.
 
-From V5.1: a filehandle of a volume that is not in the table of junctions is answered with a referral to its owner; nobody opens the volume for it.
+From V5.1: a filehandle of a volume that is not in the table of junctions is answered with a referral to its owner; nobody opens the volume for it. At most 8 of these look-ups run at once (`MAX_STRANGERS` in ns_exec.rs), since anybody can invent a handle. An opening that such a handle starts needs a limit too. Forks are never in the table (V4.7).
 
 ### V2.3 Close when idle, and at the limit (M)
 
@@ -1211,7 +1211,7 @@ Tests with a kernel client: a fork that lives on another node than its home, als
 
 *Local log*: a fork of a live volume contains everything that was confirmed before the call, since its snapshot waits for the bucket (V3.4). A first use needs the entry in the bucket: the owner commits once for all that wait.
 
-From V5.1: until `/.volumes/...` is there, the path in the referral of a volume without a junction is `/<uuid>`, which no LOOKUP finds.
+From V5.1: until `/.volumes/...` is there, the path in the referral of a volume without a junction is `/<uuid>`, which no LOOKUP finds. Forks have no junction, so each handle of one counts as that of an unknown volume and shares 8 look-ups at once with invented handles (`MAX_STRANGERS` in ns_exec.rs). After a restart of a node with many forks in use, clients beyond that get DELAY. Replace the limit here, for example by one on look-ups that found no volume, or by a share per client.
 
 ### V4.8 Branches: check with lineage, and kill tests (M)
 
@@ -1496,7 +1496,7 @@ nfs/ns_exec.rs, e2e. After V5.4. The path in fs_locations comes from the home of
 
 object/namespace.rs, admin tool. After V5.5. This is the one migration the trial cluster needs. It writes names only, no volume data. Keep the last old table until the operator removes it.
 
-From V5.1: the uuids in the table stay, and so do `vol/` and `names/`. The limit of 8 look-ups at once for volumes that are not in the table (`MAX_STRANGERS` in ns_exec.rs) needs another measure once there is no table, if V2.2 has not replaced it.
+From V5.1: the uuids in the table stay, and so do `vol/` and `names/`. The limit of 8 look-ups at once for volumes that are not in the table (`MAX_STRANGERS` in ns_exec.rs) needs another measure once there is no table, if V2.2 or V4.7 has not replaced it.
 
 ### V5.7 A directory of a million junctions (S)
 

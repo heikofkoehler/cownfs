@@ -386,9 +386,10 @@ Optional, for deployments that want more:
 3. **Versioning or Object Lock** on the manifest prefix, so a bad
    commit or a wrongful delete can be rolled back.
 4. **Validation on takeover.** Before a new owner writes its first
-   manifest, it checks the one it inherits: the volume id and the uuid, that
-   it can write the format, and that the root directory can be read. It
-   does not read the other trees.
+   manifest, it checks the one it inherits: that it is of this volume
+   ([its uuid is that of the key](architecture.md#names-and-uuids)), that it
+   can write the format, and that the root directory can be read. It does not
+   read the other trees.
 
 ### Out of scope
 

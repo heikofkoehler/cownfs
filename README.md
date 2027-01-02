@@ -216,6 +216,10 @@ puts it at `/NAME` in the shared root. `churnfs-fsck` needs `--cluster` too for 
 name. Without it a name is that of a volume outside the cluster; a uuid works with and
 without.
 
+Do not leave a server without `--cluster` running on the root of a cluster: the controller
+takes it for a node and may assign a volume to it, which then nobody serves. Keep volumes of
+a server alone under another root.
+
 - **Shared root**: mount any node. It refers the client to the node that owns a
   volume, and the Linux client follows by itself.
 - **Placement**: one node at a time acts as controller and assigns each volume to a

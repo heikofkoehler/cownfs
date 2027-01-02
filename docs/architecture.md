@@ -641,6 +641,12 @@ In a cluster the name is the junction. A volume of a server alone has a
 starts. Programs take the uuid instead of a name everywhere, and never look for a name
 in the other of the two places: `--cluster` says which one is meant.
 
+Both can be under one root, but the servers should not be: a server without `--cluster`
+writes a session like every node, and the controller cannot tell the two apart. It counts
+that server as a free node and may assign a volume to it, which then nobody serves. So a
+volume of a server alone belongs under another root, until
+[item 4.16](plan-items.md#416-placement-by-request-home-nodes-limits-drain-l).
+
 `churnfs-mkfs` makes the volume first, a whole copy when it splits one, and then
 gives it the name. If it dies in between, a volume without a name is left, which
 nobody uses and nobody deletes yet
