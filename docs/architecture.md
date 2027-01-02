@@ -328,16 +328,18 @@ Otherwise the reply waits for a commit, as at `s3`. So these wait for the bucket
 - a planned move and a clean stop.
 
 **A waiting client does not start a commit if the log will answer it.** Commits then
-follow the interval (`--txg-interval-ms`), many changes at a time. If the log needs longer
-than 1 s, or refuses, the client asks for a commit as well.
+follow the interval (`--txg-interval-ms`), many changes at a time. They also begin at most
+10 s apart while there are changes, however long the interval is: a client that has its
+reply may be quiet from then on, and a takeover must not lose more for that. If the log
+needs longer than 1 s, or refuses, the client asks for a commit as well.
 
 | What happens | Replies |
 |---|---|
 | The bucket does not answer | The log goes on until the oldest change is 10 s old, or the node cannot confirm any more that it has the volume. Then they wait, as [at `s3`](#when-the-store-does-not-answer) |
 | The log is full, because the bucket does not take what is in it | They wait for commits. Each commit makes room, and then the log confirms again |
 | A sync is slow, or the disk hangs | After 1 s they ask for a commit, and take what comes first |
-| A write or sync of the log fails | The log confirms nothing more until the next start of the server: what a disk has after a failed sync is not known. The server goes on at `s3`, and says so on [`/healthz`](metrics.md#replies-and-the-local-log) |
-| There is no usable directory at the start | The same, and the line `durability:` at the start says why |
+| A write or sync of the log fails | The log confirms nothing more until the next start of the server: what a disk has after a failed sync is not known. The server goes on at `s3`, and says so in a line `durability:` and on [`/healthz`](metrics.md#replies-and-the-local-log) |
+| There is no usable directory at the start | The same, and the line `durability:` says why |
 
 **A volume at rest has no mark.** After a minute without a change the thread of the volume
 makes one commit without it. The same happens before a planned move, at a clean stop, and

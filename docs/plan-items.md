@@ -479,27 +479,27 @@ As built, for those who go on here:
 
 - A `Ticket` is settled by the txg or by `logged(seq)` of the same `TxgCoord`. `Fate::Logged` is not `Fate::Durable`: `Unsettled::verdict` skips the question for the owner only for what is in the bucket. `Session::ask_owner` keeps that question for a compound that goes on after a reply of the log.
 - `seq` and the ticket are read under the same lock (`Fs::logged_state`, `Fs::quiet_ticket_for_state`). A quiet ticket marks the txg as used and wakes nobody. `TxgCoord::ask` makes it a loud one later. The models are T4.15 to T4.17 in core/tests/t4_loom.rs.
-- `LocalReplies` is the only `LogNotify`. It has an entry for a volume only while somebody waits. `use_log` is called in one place, `open_log` of the binary: whoever calls it promises that the next start replays the log. `LocalReplies::default` is the level `s3`, so a test without more words runs at `s3`.
+- `LocalReplies` is the only `LogNotify`. It has an entry for a volume only while somebody waits. `use_log` may be called in one place only, `begin_replies` of the binary: whoever calls it promises that the next start replays the log. `LocalReplies::default` is the level `s3`, so a test without more words runs at `s3`.
 - The thread of the volume looks at its mark when it looks for work: after a minute without a change, or once the log has given up, it commits without the mark.
 - Tests: nfs/tests/p99_log_replies.rs on a disk in memory that can hang, fail or be full (tests/common/log_disk.rs).
 
-**Until 3.36b is in, `open_log` gives the server no log**, and it says `durability: s3, because this build cannot repeat a log at the next start`. What 3.36b puts there: `LogDir::lock` and its session with this log, `LocalReplies` as `notify`, then `use_log`. A directory that another process has, or a log of another version with records, ends the start with status 1. With any other problem the server runs at `s3`, and `no_log` has the reason.
+**Until 3.36b is in, the server gets no log**, and it says `durability: s3, because this build cannot repeat a log at the next start`. What 3.36b puts into the binary:
 
-Limits, and who takes them over:
+- `open_log` runs before the session. It makes the `LocalReplies`, and there `LogDir::lock` belongs. Its directory, or the reason why there is none, goes to `NodeLease::start_with_log`, with the `LocalReplies` as `notify`: for a single server in `open_object_volume`, in a cluster inside `ClusterAgent`, which has to take both and give the `NodeLog` back. The `no_log` for "this build cannot" goes away.
+- `begin_replies` runs once the session has begun. It gets the `NodeLog` of the session and calls `use_log` before `watch`. A test allows `use_log` only there, and `NodeLog::of` nowhere.
+- A directory that another process has, or a log of another version with records, ends the start with status 1. With any other problem the server runs at `s3`, and the reason comes from `NodeLog::why_not`. That always says None on the branch of 3.37, so take the one of 3.36b.
+- `LocalReplies::{close, status}` see only a log that is `ready()`. With `NodeLog::current` they also see one that was read and waits for its first beat.
+- The level is printed by `LocalReplies::watch`: nothing while the log is being read, then one line, and one more if the log fails. It looks once a second until the log is ready, with one thread for the process.
 
-- V2.7: commits follow the interval of 100 ms, so a busy volume still makes up to ten a second.
-- 4.19: the thread of the volume clears the mark and sees that the log has failed. The queue has to do both, the minute after the last change and at once.
-- 4.21: a stop commits all volumes at the same time. A volume that is not done within 30 s keeps its mark, and its next owner reports a loss that was none. Also the two series per volume in the metrics.
-- 3.38: one volume whose uploads fail holds its records, until the log is full for all.
-- 5.20, V2.9: the level is one for the process.
-- A process that is paused for more than 5 s between the last look at its lease and the write to the socket can confirm a change that the new owner never saw. Accepted.
-- Nobody limits the log to a tenth of the disk, as the design says; only `--log-size` counts.
+Accepted: a process that is paused for more than 5 s between the last look at its lease and the write to the socket can confirm a change that the new owner never saw. The other limits are under V2.7, V2.9, 3.38, 4.19 and 4.21.
 
 ### 3.38 Local log (5 of 5): many volumes (M)
 
 object/local_log.rs, nfs/local_log.rs, new binary churnfs-log. After 3.36b and 3.37; before a node serves several volumes by default (4.17). One volume that cannot upload must not stop the others or fill the disk: move its records to a file of its own when they hold the oldest segment and the log is half full. The same code keeps records that may not be replayed (7 days, 1 GiB). `churnfs-log` lists the volumes, positions and operations of a log that no process holds; it changes nothing. A fair share of each frame for each volume.
 
 Tests: 1,000 volumes of which one never uploads; a restart while records are being moved; a takeover by another node, return of the old one, and its records are listed and not applied; the size of the log stays within its limit for an hour of simulated time.
+
+*From 3.37*: nothing limits the log to a tenth of the disk, as the [design](local-log-design.md#3-one-log-per-node) says; only `--log-size` counts, also with its default of 8 GiB on a small disk. And one volume whose uploads fail holds its records until the log is full, and then the clients of all volumes wait for the bucket.
 
 *From 3.34*: a start keeps 48 bytes for each group that no note covers. A full log of small records (400 bytes for each volume and frame) has about 19 million of them, close to 1 GB (est., from a start with 800 MiB). Measure it with many volumes that cannot upload, and join groups of one volume if it matters.
 
@@ -760,6 +760,8 @@ Brings the density test (nfs/tests/density.rs): 10,000 open volumes in the PR ch
 
 *Local log*: the log has one thread per node, which does not count against this item. At `local` a waiting client is answered by the log and starts no commit, so most commits follow the interval. New reasons to enter the queue: the first change after the mark was cleared (at once), the oldest unsaved change is 1 s old, the mark is to be cleared after a minute, the word `open` of a loss is to be cleared (4.10), the log cannot answer. Keep the volumes in the order of these times instead of a timer for each. Uploads that hang must not hold up the log.
 
+From 3.37, what the thread of a volume does for the log and the queue has to take over: it clears the mark a minute after the last change, and at once when the log has failed. And while the log is in use, a change waits at most `Limits::unsaved` (10 s) for its commit, also with a longer interval and if no client asks for anything more (`VolumeSlot::interval`).
+
 ### 4.20 10,000 connections (S)
 
 *Merged.* How it works: [Memory of a connection](architecture.md#memory-of-a-connection). 65 KB of the process for each of 10,000 connections on Linux after 1 MiB in each direction, and 20,000 are served by default.
@@ -785,10 +787,10 @@ server/{conn,admin}.rs, nfs/metrics.rs, object/liveness.rs, binary, docs/metrics
 
 - `conn.rs` starts a thread for each volume at a stop, and a refused thread is a panic. Commit only volumes with unsaved data, with a limited number at once. The 30 s limit stays; say in the log how many volumes were left.
 - Today one failed last commit keeps the session from saying `stopped`, so that all 250,000 volumes look like after a crash. Say `stopped` also then, once no volume is served and no commit is sent any more: nothing that was confirmed as durable is lost, and the conditional create of a takeover settles a manifest that arrives late. The session then also says `unclean`, and takers search for orphans as after a crash. Exit with an error all the same.
-- 21 series per volume in `/metrics`, two of them from 5.4 (`churnfs_volume_packs` and `churnfs_volume_dead_packs`): over 370 MB. Keep sums and the busiest few volumes; details of one volume come from the admin port on request.
+- 23 series per volume in `/metrics`, two of them from 5.4 (`churnfs_volume_packs` and `churnfs_volume_dead_packs`) and two from 3.37 (`churnfs_volume_unsaved_seconds` and `churnfs_volume_unsaved_bytes`): over 370 MB. Keep sums and the busiest few volumes; details of one volume come from the admin port on request.
 - A line in the log for each volume in an outage or a takeover: one line with a number and some examples.
 
-*Local log*: the second point holds at `s3` only. At `local` a volume with confirmed changes that are only in the log prevents `stopped`: the next owner would lose them, while this node may be back in seconds. Order and number at once are in [section 6](local-log-design.md#6-what-needs-the-bucket-before-it-is-answered) of the log design. If the session says `unclean` (3.36), because volumes were left so or because it was continued after a crash, takers skip numbers (3.33) for every volume of that session, with or without a mark. Metrics of the log are sums and the oldest age; the admin port names the volumes that are behind.
+*Local log*: the second point holds at `s3` only. At `local` a volume with confirmed changes that are only in the log prevents `stopped`: the next owner would lose them, while this node may be back in seconds. Order and number at once are in [section 6](local-log-design.md#6-what-needs-the-bucket-before-it-is-answered) of the log design. If the session says `unclean` (3.36), because volumes were left so or because it was continued after a crash, takers skip numbers (3.33) for every volume of that session, with or without a mark. From 3.37: a volume that is not done within the 30 s of a stop keeps its mark, and its next owner reports a loss that was none. Metrics of the log are sums and the oldest age; the admin port names the volumes that are behind.
 
 ### 4.22 A volume follows its host (M)
 
@@ -867,6 +869,8 @@ server/commit_loop.rs. After 3.24 and 3.37, which gives the interval its meaning
 
 From 3.24: the interval counts only for changes that nobody waits for. But it also limits how long waiting clients gather for a commit, which an interval below 10 ms cuts short. The cost above holds only while no client waits: with synced writes the length of a commit and the gap of 10 ms are the only limits on the rate. Measured with one client in a loop: 86 commits per second on a store without delay, about 18 at 20 ms per request, which is about $470 a month.
 
+From 3.37: at `local` the interval is still 100 ms, so a busy volume makes up to ten commits a second. Once the log is in use, commits begin at most 10 s apart whatever the interval is (`VolumeSlot::interval`).
+
 *Local log*: at level `local` this interval is the usual loss of a failover, so it is a choice between loss and cost, and no longer limits the speed of a client. One second by default, as an option for the node; not below 100 ms. Counted from the oldest unsaved change, not from the end of the last commit, so a slow upload does not add to it. One syncing client then causes about one commit per second instead of 18, about $26 a month instead of $470 (estimate). Measure it: at most 2 PUT per second for one client that syncs all the time.
 
 ### V2.8 Free the memory of a volume at rest (S)
@@ -902,7 +906,7 @@ Density (decision 17): a clean stop closes no volume, so before `stopped` the no
 
 Some volumes need `s3` while the node's default is `local` (decision 20).
 
-server/{commit_loop,waiting}.rs, nfs/local_log.rs. After 3.37 and 5.20, which stores the level and brings the command. The earlier plan had three levels here, `full`, `fsync` and `checkpoint`. They are gone: `full` is `s3`, and `local` is as fast as `checkpoint` was to be, without giving up fsync on the same disk. What remains is that each volume follows its own setting instead of the option of the process.
+server/{commit_loop,waiting}.rs, nfs/local_log.rs. After 3.37, where the level is one for the process, and 5.20, which stores the level and brings the command. The earlier plan had three levels here, `full`, `fsync` and `checkpoint`. They are gone: `full` is `s3`, and `local` is as fast as `checkpoint` was to be, without giving up fsync on the same disk. What remains is that each volume follows its own setting instead of the option of the process.
 
 The change of the level at run time, in the order of [section 6](local-log-design.md#6-what-needs-the-bucket-before-it-is-answered) of the log design: to `s3`, stop confirming from the log, then store the setting with everything before it and without the mark, then answer; to `local`, store the setting and the mark, then confirm from the log. An unknown value counts as `s3`. A volume without a setting follows the option of its node, so all nodes of a cluster should have the same. The admin port shows the level asked for and the one in effect, which differ on a node without a log. The namespace volumes of V5.4 are always `s3`.
 

@@ -187,7 +187,9 @@ side. Stop all servers, replace the programs or the image, and start all.
 
 With the version that brought `--durability`, a server under the unit changes its level from
 `s3` to `local` by itself, since its directory is there and it is the default. Put
-`--durability s3` into `CHURNFS_ARGS` if a takeover must not lose anything.
+`--durability s3` into `CHURNFS_ARGS` if a takeover must not lose anything. Before the
+update remove `--metadata-sync` from there, with any value: for a volume in a bucket the
+server refuses it, exits with status 2 and is not started again.
 
 ## What is on the server's disk
 
@@ -207,4 +209,5 @@ takeover by another server loses then, and how to choose `s3` instead.
   volume of Docker gets that by itself, a directory of the machine does not.
 - Keep the directory with the node ID. Before you delete it, or give the machine another
   disk, stop the server cleanly: then the bucket has everything.
-- The line `durability:` in the log of the server says which level it runs at.
+- The last line `durability:` in the log of the server says which level it runs at. At
+  `local` it can come some time after the start, when the log has been read.

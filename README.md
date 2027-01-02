@@ -129,9 +129,9 @@ object. What to know when running it:
 - **Commits** are made every `--txg-interval-ms` (default 100), and
   [as soon as a client waits](docs/architecture.md#storage-backends) for one. At the level
   `local` a client waits for the log instead, so a longer interval saves requests. But
-  with clients that sync there is a commit at least about every 10 s. At `s3` clients that
-  sync, or change names or attributes, get a commit each time, as often as the store can
-  take one.
+  once the log is in use, a change waits about 10 s at most, whatever the interval is, if
+  the store answers. At `s3` clients that sync, or change names or attributes, get a commit
+  each time, as often as the store can take one.
 - **Changes of names and attributes** are durable before the client gets its reply, as
   after an `fsync`. So a program that makes files one after the other waits for a sync of
   the log each time, or at `s3` for
@@ -191,9 +191,10 @@ also which replies wait for the bucket at `local`.
 | `--log-size <n>` | `8G` | The most that the log takes, at least `256M`. If that or the disk is full, clients wait for the bucket |
 | `--log-dir-may-vanish` | | Use a directory also if it may be gone after a restart (tmpfs, the inside of a container). For tests |
 
-- **The line `durability:` at the start** says which level holds, and why. A server that
-  cannot use the directory runs at `s3`, which is safe and slower. `/healthz` and `/status`
-  say so too.
+- **The last line `durability:` in the log of the server** says which level holds, and why.
+  It is printed once that is known after the start, and again if the log fails later. A
+  server that cannot use the directory runs at `s3`, which is safe and slower. `/healthz`
+  and `/status` say so too.
 - **Give it a disk that lasts.** The server refuses what it knows to vanish. It cannot tell
   an anonymous volume of Docker or an `emptyDir` of Kubernetes from a disk. Therefore the
   [server image](deploy/README.md) starts with `--log-dir none`.

@@ -251,7 +251,7 @@ whose replay was refused does not hold this up: its records are moved as well. I
 
 | Case | What happens |
 |---|---|
-| The log reaches `--log-size` (default 8 GiB, at most a tenth of the disk), or the disk is full | Replies wait for the bucket until segments are free. A frame goes into blocks that the segment has already. On a filesystem that copies at each write (btrfs, APFS with snapshots) it can lack space too, and then the next row applies |
+| The log reaches `--log-size` (default 8 GiB; at most a tenth of the disk is not built yet, see [3.38](plan-items.md#338-local-log-5-of-5-many-volumes-m)), or the disk is full | Replies wait for the bucket until segments are free. A frame goes into blocks that the segment has already. On a filesystem that copies at each write (btrfs, APFS with snapshots) it can lack space too, and then the next row applies |
 | The write or the sync of a frame fails | The log is given up until the next start: after a failed sync nobody knows what is on the disk. All volumes with the mark (section 4) commit without it, and replies wait for the bucket. A metric, `/status` and the text of `/healthz` say so. Its status stays 200: the node serves correctly, only slower, and a restart does not repair a disk |
 | A sync takes longer than 1 s | The volumes that wait commit to the bucket as well |
 
