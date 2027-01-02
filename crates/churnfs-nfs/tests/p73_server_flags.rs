@@ -313,6 +313,7 @@ fn a_wrong_or_missing_value_is_never_ignored() {
     let addresses = [
         "--admin-addr",
         "--ds-addr",
+        "--overflow-addr",
         "--state-log-addr",
         "--tail-state",
     ];
@@ -330,6 +331,19 @@ fn a_wrong_or_missing_value_is_never_ignored() {
         (&["--log-level"][..], "verbose"),
         (&["--quota"][..], "1000"),
         (&["--quota"][..], "1000:10G"),
+        (&["--node-id"][..], ""),
+        // Numbers that would stop the server later, or keep it busy for nothing.
+        (
+            &[
+                "--heartbeat-ms",
+                "--stale-ms",
+                "--txg-interval-ms",
+                "--lease-ttl",
+            ][..],
+            "0",
+        ),
+        (&numbers[..4], "18446744073709551615"),
+        (&numbers[5..], "18446744073709551615"),
     ] {
         for flag in flags {
             refused(
@@ -342,7 +356,6 @@ fn a_wrong_or_missing_value_is_never_ignored() {
         "--admin-token-file",
         "--export",
         "--node-id",
-        "--overflow-addr",
         "--referrals",
         "--snapshot-policy",
         "--state-wal",
@@ -352,6 +365,20 @@ fn a_wrong_or_missing_value_is_never_ignored() {
         refused(&[image, flag], &want);
         refused(&[flag, "--read-only", image], &want);
     }
+    refused(
+        &["--stale-ms", "2000", image],
+        "error: --heartbeat-ms: must be less than --stale-ms\n",
+    );
+    for args in [
+        ["--stale-ms", "x", "--stale-ms", "4000", image],
+        ["--stale-ms", "4000", image, "--stale-ms", "4000"],
+    ] {
+        refused(&args, "error: --stale-ms: given twice\n");
+    }
+    refused(
+        &[image, "127.0.0.1:0", "extra"],
+        "error: 'extra' is one argument too many\n",
+    );
     // A good quota does not hide the bad one after it.
     refused(
         &["--quota", "1:2", "--quota", "x:2", image],
@@ -539,7 +566,7 @@ fn the_connection_limit_is_a_flag() {
     let nfs = format!("127.0.0.1:{port}");
     #[rustfmt::skip]
     let mut child = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
-        .args(["--max-connections", "1", "--max-connections", "2"])
+        .args(["--max-connections", "2"])
         .args(["--file-max-writers", "7", "--client-ops-per-sec", "0"])
         .arg(&img)
         .args(["--file-mib-per-sec", "9", &nfs, "--client-mib-per-sec", "8"])

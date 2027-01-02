@@ -84,6 +84,9 @@ const VALUED: &[&str] = &[
     "--txg-interval-ms",
 ];
 
+/// Of these every value counts.
+const REPEATED: &[&str] = &["--export", "--quota"];
+
 const USAGE: &str = "usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--metadata-sync on|off] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]
 limits: 0 means none, the default except for --max-connections (20000). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address
 --metadata-sync off: answer changes of names and attributes before they are stored; a crash can take back those of the last moments (default on)
@@ -99,11 +102,11 @@ fn main() {
     }
     // Everything wrong is collected and ends the start below, before the volume
     // is opened: nobody gets a default where a value was meant.
-    let mut opts = Options::parse(&args[1..], VALUED, SWITCHES);
+    let mut opts = Options::parse(&args[1..], VALUED, SWITCHES, REPEATED);
     let read_only = opts.has("--read-only");
     let ds_addr = opts.address("--ds-addr");
     let referrals_file = opts.value("--referrals");
-    let node_id = opts.value("--node-id");
+    let node_id = opts.text("--node-id");
     // Server id in the stateids this server issues
     // (docs/v40-state-partitioning.md §4.2). Explicit --server-id wins;
     // otherwise derive one from --node-id (FNV-1a hash, folded to 32 bits);
@@ -129,9 +132,11 @@ fn main() {
     opts.read("--log-level", "error, warn, info or debug", |v| {
         churnfs_nfs::log::set_level(v).then_some(())
     });
-    let lease_ttl: u64 = opts.number("--lease-ttl").unwrap_or(30);
+    let lease_ttl: u64 = opts.number_in("--lease-ttl", 1..=YEAR).unwrap_or(30);
     let snapshot_policy = opts.value("--snapshot-policy");
-    let txg_interval_ms: u64 = opts.number("--txg-interval-ms").unwrap_or(100);
+    let txg_interval_ms: u64 = opts
+        .number_in("--txg-interval-ms", 1..=DAY * 1000)
+        .unwrap_or(100);
     // --metadata-sync on|off: whether changes of names and attributes are
     // durable before the reply. Nobody shall believe they are by a typo.
     let on_or_off = |v: &str| match v {
@@ -146,7 +151,7 @@ fn main() {
     // state establishment gets NFS4ERR_GRACE. Default 90s (the NFS lease
     // duration). 0 disables it (reclaim impossible; clients re-establish
     // fresh) — only for single-writer dev/test setups.
-    let grace_period_secs: u64 = opts.number("--grace-period-secs").unwrap_or(90);
+    let grace_period_secs: u64 = opts.number_in("--grace-period-secs", 0..=DAY).unwrap_or(90);
     // --state-log-addr <addr>: serve the state mutation log for standby
     // tailing (§4.3 step 4). Primary side.
     let state_log_addr = opts.address("--state-log-addr");
@@ -166,7 +171,7 @@ fn main() {
     let max_clients: usize = opts.number("--max-clients").unwrap_or(0);
     // --overflow-addr <addr>: when at the client cap, redirect fresh mounts
     // (LOOKUP on root) to this server via NFS4ERR_MOVED.
-    let overflow_addr = opts.value("--overflow-addr");
+    let overflow_addr = opts.address("--overflow-addr");
     // --state-wal <path>: persistent state WAL (§4.4 step 6). Mutations are
     // fsynced to the WAL; on restart the WAL is replayed instead of
     // forcing clients through reclaim.
@@ -187,21 +192,26 @@ fn main() {
     // --gc-delay-secs <s>: object volumes only; GC delays (default 60s
     // for segments, 600s for manifests) and the time until changes move
     // to the pages of the segment table (default 30s). For tests.
-    let gc_delay_secs: Option<u64> = opts.number("--gc-delay-secs");
+    let gc_delay_secs: Option<u64> = opts.number_in("--gc-delay-secs", 0..=YEAR);
     // Object volumes: heartbeat interval, stale-read bound T and the
     // takeover margin (defaults 2000 / 10000 / 5000 ms), and
     // --force-takeover to end the session of the current owner without
     // waiting (operators, fencing tests).
     let liveness = {
         let mut p = churnfs_object::LivenessPolicy::default();
-        for (flag, time) in [
-            ("--heartbeat-ms", &mut p.interval),
-            ("--stale-ms", &mut p.stale_after),
-            ("--stale-margin-ms", &mut p.margin),
+        for (flag, least, time) in [
+            ("--heartbeat-ms", 10, &mut p.interval),
+            ("--stale-ms", 100, &mut p.stale_after),
+            ("--stale-margin-ms", 0, &mut p.margin),
         ] {
-            if let Some(ms) = opts.number(flag) {
+            if let Some(ms) = opts.number_in(flag, least..=DAY * 1000) {
                 *time = std::time::Duration::from_millis(ms);
             }
+        }
+        // The owner would stop serving before each beat.
+        if p.interval >= p.stale_after {
+            let why = "--heartbeat-ms: must be less than --stale-ms";
+            opts.errors.push(why.into());
         }
         p
     };
@@ -233,6 +243,14 @@ fn main() {
         errors.push("--cluster needs --node-id".into());
     }
     let positional = &opts.rest;
+    if errors.is_empty() {
+        errors.extend(
+            positional
+                .iter()
+                .skip(2)
+                .map(|a| format!("'{a}' is one argument too many")),
+        );
+    }
     if errors.is_empty() && positional.is_empty() {
         errors.push("no image or volume given".into());
     }
@@ -951,6 +969,8 @@ impl std::fmt::Display for Limits {
     }
 }
 
+const DAY: u64 = 24 * 60 * 60;
+const YEAR: u64 = 365 * DAY;
 const MIB: f64 = 1024.0 * 1024.0;
 
 /// The limits on the command line. A bad value is an error in `opts`: the
@@ -1164,11 +1184,11 @@ fn run_cluster(a: &ClusterArgs) -> ! {
 #[cfg(test)]
 mod tests {
     use super::{admin_addr, default_node, is_ipv6, node_name, parse_exports, parse_limits};
-    use super::{Options, SWITCHES, USAGE, VALUED};
+    use super::{Options, REPEATED, SWITCHES, USAGE, VALUED};
 
     fn options(args: &str) -> Options {
         let args: Vec<String> = args.split(' ').map(String::from).collect();
-        Options::parse(&args, VALUED, SWITCHES)
+        Options::parse(&args, VALUED, SWITCHES, REPEATED)
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-static LEVEL: AtomicU8 = AtomicU8::new(1); // 0=error, 1=warn, 2=info, 3=debug
+static LEVEL: AtomicU8 = AtomicU8::new(2); // 0=error, 1=warn, 2=info, 3=debug
 
 /// False, and nothing changes, if there is no such level.
 pub fn set_level(level: &str) -> bool {

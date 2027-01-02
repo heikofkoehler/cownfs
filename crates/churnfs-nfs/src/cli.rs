@@ -1,5 +1,7 @@
 //! What the command line programs have in common.
 
+use std::ops::RangeInclusive;
+
 /// Whether these arguments ask for the usage. A program calls it before it
 /// opens anything.
 pub fn is_help(args: &[String]) -> bool {
@@ -36,10 +38,15 @@ pub struct Options {
 
 impl Options {
     /// `valued` are the flags that take a value, `switches` those that do not.
-    pub fn parse(args: &[String], valued: &[&str], switches: &[&str]) -> Self {
+    /// Only the values of `repeated` are a list: another flag that is given
+    /// twice is an error, since one of its values would be ignored.
+    pub fn parse(args: &[String], valued: &[&str], switches: &[&str], repeated: &[&str]) -> Self {
         let mut o = Self::default();
         let mut args = args.iter().peekable();
         while let Some(a) = args.next() {
+            if valued.contains(&a.as_str()) && !repeated.contains(&a.as_str()) && o.has(a) {
+                o.errors.push(format!("{a}: given twice"));
+            }
             if switches.contains(&a.as_str()) {
                 o.given.push((a.clone(), None));
             } else if valued.contains(&a.as_str()) {
@@ -69,9 +76,8 @@ impl Options {
         of_flag.filter_map(|(_, value)| value.as_deref())
     }
 
-    /// If a flag is given twice, the last one counts.
     pub fn value(&self, flag: &str) -> Option<String> {
-        self.values(flag).last().map(str::to_string)
+        self.values(flag).next().map(str::to_string)
     }
 
     /// The value of `flag` as `read` takes it. If it takes it not, that is an
@@ -94,11 +100,23 @@ impl Options {
         self.read(flag, "a number from 0 up", |v| v.parse().ok())
     }
 
+    pub fn number_in(&mut self, flag: &str, range: RangeInclusive<u64>) -> Option<u64> {
+        let what = format!("a number from {} to {}", range.start(), range.end());
+        self.read(flag, &what, |v| {
+            v.parse().ok().filter(|n| range.contains(n))
+        })
+    }
+
+    pub fn text(&mut self, flag: &str) -> Option<String> {
+        self.read(flag, "a name", |v| (!v.is_empty()).then(|| v.to_string()))
+    }
+
     /// An address with a port. Its name need not resolve yet.
     pub fn address(&mut self, flag: &str) -> Option<String> {
         self.read(flag, "like 127.0.0.1:2049", |v| {
             let (host, port) = v.rsplit_once(':')?;
-            (!host.is_empty() && port.parse::<u16>().is_ok()).then(|| v.to_string())
+            let brackets = host.starts_with('[') == host.ends_with(']');
+            (!host.is_empty() && brackets && port.parse::<u16>().is_ok()).then(|| v.to_string())
         })
     }
 }
@@ -109,18 +127,18 @@ mod tests {
 
     fn parse(line: &str) -> Options {
         let args: Vec<String> = line.split_whitespace().map(String::from).collect();
-        Options::parse(&args, &["--n", "--at", "--rule"], &["--on"])
+        Options::parse(&args, &["--n", "--at", "--rule"], &["--on"], &["--rule"])
     }
 
     #[test]
     fn a_line_is_split_into_flags_and_the_rest() {
-        let o = parse("--n 1 img --on --rule a 1 --rule b --n 2");
+        let o = parse("--n 1 img --on --rule a 1 --rule b --on");
         assert!(o.errors.is_empty(), "{:?}", o.errors);
         // The image may be called like the value of a flag.
         assert_eq!(o.rest, ["img", "1"]);
         assert!(o.has("--on") && o.has("--n") && !o.has("--at"));
         assert_eq!(o.values("--rule").collect::<Vec<_>>(), ["a", "b"]);
-        assert_eq!(o.value("--n").as_deref(), Some("2"));
+        assert_eq!(o.value("--n").as_deref(), Some("1"));
         assert_eq!(parse("--other x").rest, ["--other", "x"]);
     }
 
@@ -129,9 +147,15 @@ mod tests {
         for line in ["img --n", "--n --on img", "--n --rule a img"] {
             assert_eq!(parse(line).errors, ["--n: needs a value"], "{line}");
         }
+        assert_eq!(parse("--n 1 img --n 1").errors, ["--n: given twice"]);
+        for (value, good) in [("0", false), ("1", true), ("9", true), ("10", false)] {
+            let mut o = parse(&format!("--n {value}"));
+            assert_eq!(o.number_in("--n", 1..=9).is_some(), good, "{value}");
+            assert_eq!(o.errors.is_empty(), good, "{value}");
+        }
         for (value, good) in [("7", true), ("-1", false), ("7s", false), ("", false)] {
             let args = ["--n".to_string(), value.to_string()];
-            let mut o = Options::parse(&args, &["--n"], &[]);
+            let mut o = Options::parse(&args, &["--n"], &[], &[]);
             assert_eq!(o.number::<u64>("--n").is_some(), good, "{value}");
             assert_eq!(o.errors.is_empty(), good, "{value}");
         }
@@ -142,6 +166,7 @@ mod tests {
             ("n1", false),
             (":2049", false),
             ("n1:99999", false),
+            ("[::1:2049", false),
         ] {
             let mut o = parse(&format!("--at {value}"));
             assert_eq!(o.address("--at").is_some(), good, "{value}");

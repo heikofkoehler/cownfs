@@ -234,6 +234,8 @@ at `/NAME` in the shared root.
   with status 3.
 - **Flags**: a cluster node refuses flags it does not support, such as
   `--snapshot-policy`, `--quota` and `--max-clients`, and exits with status 2.
+  So does every server if a value is wrong or missing, or if a flag other than
+  `--export` and `--quota` is given twice.
   Give every node the same `--export` rules and limits.
 
 ```sh
