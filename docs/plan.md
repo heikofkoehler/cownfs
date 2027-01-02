@@ -11,7 +11,7 @@ plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2027-01-02:** M0 and M2 are reached. The code of M1 is merged, and its
 gate still needs five green nights. Waves 1 to 11 are merged, and of later waves also 5.16, V4.2, 4.20 and
-3.28a. Being built or reviewed: 3.36a, 3.40, 4.7, 4.11a and V5.1. The work runs in
+3.28a. Being built or reviewed: 3.36a, 3.40, 4.7, 4.11a, 4.23 and V5.1. The work runs in
 [lanes](#lanes).
 
 ## The plan at a glance
@@ -65,7 +65,7 @@ that change a stored format.
 | 10 | merged | M3, M4, M5 | 3.33 Numbers skip ahead at a takeover; 3.34 Local log 1 of 5: the file; 4.4 Open state 1 of 2; 5.2 Snapshots 2 of 3 **F**; 5.5 Compaction from the live map |
 | 11 | merged | M3, M4, M5 | 3.35 Local log 2 of 5: records and replay; 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; 5.23 Remove etcd |
 | 12 | merged: 5.16, V4.2; **running**: 3.36a, 4.7 | M3, M4, M5 | 3.36a Local log 3 of 5: mark and loss **F**; 3.36b Local log 3 of 5: restart and replay; 4.7 Lock operations; 5.7 Directory records; 5.16 Server image and systemd; V4.2 Missing segment is an error |
-| 13 | 3.28a merged; **running**: 3.40, V5.1 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back |
+| 13 | 3.28a merged; **running**: 3.40, 4.23, V5.1 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back; 4.23 No I/O error when all nodes start again |
 | 14 | open | M3, M4, M5; **gate of M3** | 3.39b Fault tests of the two levels; 3.28b M3 measurement; 4.19 No thread, timer or loop per volume; 4.9 Lease renewal; 5.9 Extents 1 of 2 |
 | 15 | open | M3, M4, M5 | 3.38 Local log 5 of 5: many volumes; 4.13 Volume slots 2 of 2; V2.7 Commit interval; 5.10 Extents 2 of 2; V4.3 Lineage **F** |
 | 16 | **running**: 4.11a | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
@@ -170,7 +170,7 @@ passed both reviews. Its own reviews then look at these places again.
 
 #### The items of each lane
 
-All 66 items of waves 11 to 23, each one once, 6 of them in two parts. The first two lanes are the
+All 67 items of waves 11 to 23, each one once, 6 of them in two parts. The first two lanes are the
 NFS side, the next three the storage engine, the last one is packaging and tooling.
 
 - *Needs* says what an item builds on, and so when it can start. Only items that are not merged yet
@@ -225,6 +225,7 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 3.39a Fault tests: tools | – | M3 |
 | 3.39b Fault tests of the two levels | 3.36b, 3.37, 3.39a | M3 |
 | 3.40 Memory when reading back | – | M3 |
+| 4.23 No I/O error when all nodes start again | – | M3 |
 | 4.19 No thread per volume | 3.37; merges after 3.39b and 4.10 | M3 |
 | 3.28a M3 measurement: tools | – | M3 |
 | 3.28b M3 measurement | 3.28a, 3.39b, 3.40, 4.19 | M3 |
@@ -311,7 +312,7 @@ parts, a before b.
 | object/local_log/, nfs/local_log.rs | 3.35, 3.36, 3.37, 3.38, V2.9 |
 | server/{commit_loop,waiting}.rs | 4.5, V4.2, 3.37, 4.19, V2.7, V2.9 |
 | nfs/state/, server/ops_open.rs | 4.5, 4.6, 4.7, 4.9, 4.10, 4.8, 6.2, 6.4 |
-| nfs/{cluster,slot,ns_exec}.rs | 4.5, 3.36, 4.10, 4.13, 4.14, V2.2, V2.6a, 4.16, V2.3, 4.22, V2.6b, 6.3, 6.5 |
+| nfs/{cluster,slot,ns_exec}.rs | 4.5, 3.36, 4.23, 4.10, 4.13, 4.14, V2.2, V2.6a, 4.16, V2.3, 4.22, V2.6b, 6.3, 6.5 |
 | server/admin.rs | V3.4, 4.13, 4.21, 4.16, 4.22, V4.7, 6.1 |
 | server/conn.rs | 4.20, 3.40, 4.21, V4.7 |
 | object/segcache.rs | 3.40, 4.15 |
@@ -347,9 +348,9 @@ can start when the one before it has passed its reviews:
 - **The files make it longer.** With the order in the table of files the chain to the freeze has 14
   steps, because many items change volume.rs, manifest.rs or cluster.rs. The chain to the gate of M3
   stays at 5.
-- **Up to the freeze the machine limits more than the chain.** There are 66 items in waves 11 to
+- **Up to the freeze the machine limits more than the chain.** There are 67 items in waves 11 to
   23. If all were equally large, four at a time would need at least 17 turns, and three at least
-  22. Up to the gate of M3 too: 21 items are 6 turns, and the chain has 5 steps. So the
+  22. Up to the gate of M3 too: 22 items are 6 turns, and the chain has 5 steps. So the
   items of the chain always get a place first.
 
 ## Rules

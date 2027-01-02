@@ -791,6 +791,14 @@ Tests: 1,000 volumes change hosts and the hosts still use only their home nodes;
 
 *Local log*: "nothing is unsaved" means in the bucket and without the mark. A change that only the log has counts as unsaved. So the owner first commits, which takes two requests, and then gives the volume up. A container that stops and starts elsewhere within a second finds everything it had confirmed.
 
+### 4.23 No I/O error when all nodes start again (S)
+
+`deploy/check.sh` stops both nodes of the example and starts them again under a mounted client. On 2027-01-02 the next `open` of a file failed once with "Input/output error" ([run](https://github.com/heikofkoehler/churnfs/actions/runs/53248803177) on 778f371), on a hard mount, which should wait. Nothing was lost. Several other runs of the check passed.
+
+The log shows more than the client needs to see: n1 took the volume back, n2 tried to take it at the same moment, and within four seconds n1 handed it to n2 in a planned move and ended, as a node does today. So two things are to be found out: why the client gave up, and why a volume moves when its owner is back. Repair both, or say which later item (4.13, 4.16) removes one of them, and then keep the client from seeing it until then.
+
+nfs/{cluster,ns_exec}.rs, object/namespace.rs, server/. Test: a test in one process for each cause, and the step of the check repeated 20 times by hand.
+
 ### V2.1 "Released" manifest on a clean close **F** (S)
 
 The next owner need not wait or look at a session.
