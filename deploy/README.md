@@ -75,13 +75,25 @@ sudo systemctl enable --now churnfs@n1
 curl http://127.0.0.1:3049/healthz      # answers once the server serves
 ```
 
-- The name after the `@` is the node ID. In a cluster the other machines must be able to
-  [resolve it](../README.md#cluster-namespace).
+- The name after the `@` is the node ID. In a cluster every machine has to
+  [resolve it](../README.md#cluster-namespace), this one too, to the address that clients
+  reach. Without DNS, put a line for each node into `/etc/hosts` on all of them, like
+  `10.0.0.11 n1`. `getent hosts n1` must not show a loopback address such as 127.0.1.1.
 - `systemctl start` returns before the server serves. After a crash it waits 15 s for the
-  session of the process before it.
+  session of the process before it. If `/healthz` does not answer after that,
+  `journalctl -u churnfs@n1` says why.
 - An image file has to be below `/var/lib/churnfs/<node ID>`, the only directory that the
-  server may write to. For another place, name its directory with `ReadWritePaths=` in a
-  drop-in (`systemctl edit churnfs@n1`).
+  server may write to, and to belong to `churnfs`. This makes both, before the first start
+  too:
+
+  ```sh
+  sudo systemd-run --pipe --wait -p User=churnfs -p StateDirectory=churnfs/n1 \
+      -p StateDirectoryMode=0700 -p UMask=0077 \
+      /usr/local/bin/churnfs-mkfs --size 10G /var/lib/churnfs/n1/vol.img
+  ```
+
+  For another place, name its directory with `ReadWritePaths=` in a drop-in
+  (`systemctl edit churnfs@n1`).
 - The unit never makes a volume. A wrong address is an error, not an empty volume.
 
 **What the unit protects.** The server runs as a user without rights of its own and can
@@ -128,12 +140,27 @@ docker run -d --name churnfs --network host --restart unless-stopped \
 If a unit is `failed` with status 1 after `systemctl stop`, the last commit failed, and
 the log says what that means.
 
-**Status 4** is a fault of the store or of the volume. Do not let it repeat: each start
-takes the volume over, which
-[uses up file numbers](../docs/architecture.md#who-owns-a-volume). Docker cannot tell
-one status from another, so stop such a container by hand. In a cluster the volume goes to
-another node, which may end the same way. Find the volume in the log, stop the nodes,
-and run `churnfs-fsck` on it.
+**Starts that must not repeat.** Each time a server takes a volume over, or opens an image
+file after an exit that was not clean, it
+[uses up file numbers](../docs/architecture.md#who-owns-a-volume) for good. So stop a
+server that starts again and again with one of these:
+
+- Status 1 without `--cluster`, after the lines `serving ...` and `server error`: the port
+  is taken, or the address is not one of this machine.
+- Status 4, a fault of the store or of the volume. Docker cannot tell one status from
+  another, so stop the container by hand.
+
+**Status 4.** Nothing of the change that failed was stored. The log names the error.
+
+1. With an image file it can be a full disk: make room.
+2. Start the server once by hand (`systemctl start churnfs@n1`). After a fault that has
+   passed, that is all.
+3. If it ends with 4 again, stop it, and in a cluster all nodes. Find the volume in the
+   log and run `churnfs-fsck` on it.
+
+In a cluster the volume goes to another node, and the clients send the change again, so
+that node may end the same way. Each node that did stays down under the unit until you
+start it, and the other volumes have fewer spares until then, or none.
 
 ## Credentials
 
@@ -142,7 +169,8 @@ and run `churnfs-fsck` on it.
 - Who may use Docker can read them with `docker inspect`. Such a user is root on the
   machine anyway.
 - A machine or container with a role needs no keys:
-  [which are found](../README.md#object-backend). Keys from a file are read at the
+  [which are found](../README.md#object-backend). The role of an EC2 instance is used
+  only with `CHURNFS_S3_INSTANCE_ROLE=1`. Keys from a file are read at the
   start, so restart the server after a change.
 - The admin port listens on loopback only. If you open it, it needs a
   [token](../README.md#cluster-namespace), in a file that belongs to the user of the

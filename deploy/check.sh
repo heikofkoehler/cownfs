@@ -259,17 +259,22 @@ for code in 0 1 2 3 4; do
     | put "/etc/systemd/system/churnfs@code-$code.service.d/exit.conf"
 done
 put /etc/churnfs/empty.env <"$tmp/store.env"
+{
+  cat "$tmp/store.env"
+  echo 'CHURNFS_ARGS="--snapshot-policy hourly=24 s3://churnfs/unit/vol 127.0.0.1:2050"'
+} | put /etc/churnfs/typo.env
 machine systemctl daemon-reload
 # A start that ends at once may count as failed.
-machine systemctl start --no-block churnfs@empty churnfs@code-{0,1,2,3,4}
+machine systemctl start --no-block churnfs@{empty,typo} churnfs@code-{0,1,2,3,4}
 restarted() { [ "$(property "$1" NRestarts)" -ge 2 ]; }
 for code in 0 1 3; do until_ok 100 restarted "code-$code"; done
 # By now these would have been restarted too.
-for name in code-2 code-4 empty; do
+for name in code-2 code-4 empty typo; do
   until_ok 100 property_is "$name" ActiveState failed
   same "restarts of $name" "$(property "$name" NRestarts)" 0
 done
 same "status without a volume" "$(property empty ExecMainStatus)" 2
+same "status after a wrong option" "$(property typo ExecMainStatus)" 2
 
 begin "the unit: the secret is in no log or command line"
 machine journalctl --no-pager | has_no_secret "the journal"

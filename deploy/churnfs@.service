@@ -17,7 +17,7 @@ ExecStart=/usr/local/bin/churnfs-server --node-id %i $CHURNFS_ARGS
 
 # 0: a clean stop, or the volume was moved away. 3: fenced. 1: no start, or the
 # last commit failed. All come back. Not 2, a wrong option, and not 4, a change
-# that failed halfway: a restart repairs neither.
+# that failed halfway: one start by hand may repair that, but not start after start.
 Restart=always
 RestartPreventExitStatus=2 4
 RestartSec=2
