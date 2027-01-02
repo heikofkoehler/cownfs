@@ -207,8 +207,10 @@ fn a_segment_that_nobody_wrote_is_not_missing() {
     write(&mut fs, "kept", 0, &[1; 20 * B]);
     fs.commit().unwrap();
     let name = |i| format!("f{i}");
-    (0..5000).for_each(|i| write(&mut fs, &name(i), 0, &[2; B]));
-    (0..5000).for_each(|i| fs.unlink(ROOT_INO, name(i).as_bytes()).unwrap());
+    // Enough that segments in the middle have nothing that stays.
+    const FILES: usize = 20_000;
+    (0..FILES).for_each(|i| write(&mut fs, &name(i), 0, &[2; B]));
+    (0..FILES).for_each(|i| fs.unlink(ROOT_INO, name(i).as_bytes()).unwrap());
     fs.commit().unwrap();
     v.wait_gc();
     let unwritten = without_object(store.as_ref(), &v);

@@ -787,7 +787,7 @@ From 3.40: [cached and unsaved segments](architecture.md#memory-of-segments) tak
 - The pool has one lock, taken once for each block that is written and once for each segment that is read from the store or freed. Split it together with that of the cache if it shows.
 - On a system with pages of more than 4 KiB, free blocks go back only in whole pages, so more can stay than the 16 MiB.
 
-From 5.6: a volume with uncommitted changes can have two open segments, one for tree nodes and one for file data, so two buffers of 2 MiB instead of one. `buffered_bytes` counts each in full. Buffers that grow with their content settle both.
+From 5.6: a volume with uncommitted changes can have two open segments, one for tree nodes and one for file data, so two buffers instead of one. Each takes what was written, at most 2 MiB, and `buffered_bytes` counts that.
 
 ### 4.16 Placement by request, home nodes, limits, drain (L)
 

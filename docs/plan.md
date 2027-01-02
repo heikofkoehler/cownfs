@@ -28,7 +28,7 @@ are [below](#milestones-in-detail).
 | **M2** | Users are separated | The permission matrix matches ext4 | before 1 | Reached |
 | **M3** | Correct on S3, with bounded cost | Kills and takeovers lose nothing that the [level of the volume](local-log-design.md#1-the-promise) promises to keep; the cost of a commit and of a node does not grow with the volume or the cluster | 1–15 | Waves 1–11 merged, 12 and 13 running |
 | **M4** | Client state is right, and a volume is open only while it is used | One node holds 250,000 open volumes, 1% of them busy, and serves files from closed ones | 2, 6–21 | Items 4.1 to 4.10, 4.11a, 4.12, 4.18 and 4.20 merged |
-| **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Items 5.1 to 5.5, 5.16, 5.17, 5.23 and V4.2 merged |
+| **M5** | Snapshots and branches, format measured and frozen, then the trial | The scale gate, a restore and 20 crash runs pass on the final format | 9–23 | Items 5.1 to 5.7, 5.16, 5.17, 5.23, V4.2 and V5.1 merged |
 | **M6** | Rely on failover | A mounted client resumes without an error in 20 of 20 crashes at level `s3` and 20 of 20 moves; at `local` a crash loses no more than promised | 22–25 | Open |
 | **M7** | Millions of volumes, production | A 72-hour soak loses nothing that was promised; one million volumes exist on RustFS; a host without a right gets nothing | 24–31 | Open |
 
