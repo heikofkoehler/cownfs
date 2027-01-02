@@ -1351,7 +1351,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         Arc::new(AtomicI32::new(0)),
     );
     // To end with `exit` by a normal stop, if there are other volumes: what they
-    // have not stored yet must not be lost. False: there are none.
+    // have not stored yet must not be lost. False: none is open.
     let stops = {
         let (stop, code, slots) = (stop.clone(), code.clone(), shared.slots.clone());
         move |exit| {
@@ -1379,9 +1379,11 @@ fn run_cluster(a: &ClusterArgs) -> ! {
                 let (cell, log) = (Arc::clone(&cell), Arc::clone(&log));
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(200));
-                    log.close(CLOSE_LIMIT);
+                    // As after a signal: a volume that is not open yet may have its
+                    // last changes in the log alone. Then the session stays.
+                    log.ends();
                     if let Some(agent) = cell.get() {
-                        let _ = agent.lease().stop();
+                        last_beat(agent.lease());
                     }
                     std::process::exit(0);
                 });

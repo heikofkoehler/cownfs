@@ -581,8 +581,17 @@ impl Way {
         Way::until_manifest(u64::MAX)
     }
 
+    /// The store gets no manifest of `volume`: it closes the connection instead.
+    fn without_manifests_of(volume: VolumeId) -> Way {
+        Way::new(u64::MAX, Some(format!("/{volume}/manifest/")))
+    }
+
     /// It is cut before the store gets manifest number `last`, counted from 1.
     fn until_manifest(last: u64) -> Way {
+        Way::new(last, None)
+    }
+
+    fn new(last: u64, refused: Option<String>) -> Way {
         let store = endpoint().trim_start_matches("http://").to_string();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -599,11 +608,17 @@ impl Way {
                     (to, from),
                 ] {
                     let (is_cut, manifests) = (Arc::clone(&is_cut), Arc::clone(&manifests));
+                    let refused = refused.clone();
                     std::thread::spawn(move || {
                         let mut buf = [0; 65536];
                         while let Ok(n @ 1..) = from.read(&mut buf) {
                             let line = buf[..n].split(|b| *b == b'\r').next().unwrap();
                             let line = String::from_utf8_lossy(line);
+                            let is_refused = |part: &String| line.contains(part);
+                            if line.starts_with("PUT ") && refused.as_ref().is_some_and(is_refused)
+                            {
+                                break;
+                            }
                             if line.starts_with("PUT ")
                                 && line.contains("/manifest/")
                                 && manifests.fetch_add(1, SeqCst) + 1 >= last
@@ -1346,6 +1361,29 @@ fn planned_move_to_a_standby() {
     assert_eq!(cb.read_all(&uuid, ino, data.len() as u64), data);
 }
 
+/// Volumes that mkfs has made, as volumes of the cluster at `root`.
+fn in_a_cluster(root: &str, names: [&str; 2]) -> [VolumeId; 2] {
+    let store = store();
+    let ns = NamespaceLog::new(Arc::clone(&store), root).unwrap();
+    names.map(|name| {
+        let uri = format!("s3://{}/{root}/{name}", bucket());
+        let id = VolumeUri::parse(&uri).unwrap().volume;
+        let id = churnfs_object::names::resolve(store.as_ref(), root, &id).unwrap();
+        ns.add(&store, root, name, id).unwrap();
+        id
+    })
+}
+
+/// The session object of `node`, which has had only one.
+fn session_of(root: &str, node: &str) -> String {
+    let (store, dir) = (store(), ClusterKeys::new(root).unwrap().sessions_dir());
+    let keys = store.list_after(&dir, None).unwrap();
+    let text = |key: &String| String::from_utf8(store.get(key).unwrap().unwrap()).unwrap();
+    let texts: Vec<String> = keys.iter().map(text).collect();
+    let of_node = texts.iter().find(|t| t.contains(&format!(" {node} ")));
+    of_node.unwrap_or_else(|| panic!("{texts:?}")).clone()
+}
+
 /// A node with two volumes hands one over and ends. The other one has a write that
 /// nobody has asked to be stored: it is committed first, and the session says that
 /// the node has stopped, so that the next owner takes it at once.
@@ -1357,15 +1395,7 @@ fn a_planned_move_commits_the_other_volumes() {
     if !store_available(&format!("{uri}/a")) || !store_available(&format!("{uri}/b")) {
         return;
     }
-    let store = store();
-    let ids = ["a", "b"].map(|name| {
-        let id = VolumeUri::parse(&format!("{uri}/{name}")).unwrap().volume;
-        churnfs_object::names::resolve(store.as_ref(), &root, &id).unwrap()
-    });
-    let ns = NamespaceLog::new(Arc::clone(&store), &root).unwrap();
-    for (name, id) in ["a", "b"].iter().zip(ids) {
-        ns.add(&store, &root, name, id).unwrap();
-    }
+    let ids = in_a_cluster(&root, ["a", "b"]);
     let admin = format!("127.0.0.1:{}", free_port());
     let flags = [
         "--cluster",
@@ -1400,14 +1430,7 @@ fn a_planned_move_commits_the_other_volumes() {
         admin_post(&admin, &path).starts_with("HTTP/1.1 200")
     });
     assert_eq!(a.wait_exit(120), Some(0));
-    let dir = ClusterKeys::new(&root).unwrap().sessions_dir();
-    let mut texts = Vec::new();
-    for key in store.list_after(&dir, None).unwrap() {
-        let text = store.get(&key).unwrap().unwrap();
-        texts.push(String::from_utf8(text).unwrap());
-    }
-    let of_a = texts.iter().find(|t| t.contains(&format!(" {from} ")));
-    let of_a = of_a.unwrap_or_else(|| panic!("{texts:?}"));
+    let of_a = session_of(&root, from);
     assert!(of_a.contains(" stopped "), "{of_a}");
     assert!(!of_a.contains("unclean"), "{of_a}");
 
@@ -1417,6 +1440,62 @@ fn a_planned_move_commits_the_other_volumes() {
         ids.iter().all(served)
     });
     assert_eq!(c.read_all(&uuid, ino, 4), b"late");
+}
+
+/// A node is back after a crash. It serves one volume, and cannot open the other one
+/// yet, whose last change is only in its log. An operator moves the first one away, and
+/// the node ends. Nobody may take the second one for stored: it waits for this node, which
+/// has the change.
+#[test]
+fn a_planned_move_keeps_the_log_of_a_volume_that_is_not_open() {
+    let mut t = LogTest::new("p70w");
+    let uri = format!("s3://{}/{}", bucket(), t.root);
+    if !store_available(&format!("{uri}/a")) || !store_available(&format!("{uri}/b")) {
+        return;
+    }
+    let ids = in_a_cluster(&t.root, ["a", "b"]);
+    t.uri = uri;
+    // Names that every machine resolves.
+    let (from, to) = ("localhost", "127.0.0.1");
+    // Nobody gets far here who waits for a silent owner.
+    let flags = ["--cluster", "--max-volumes", "2"];
+    let (args, dirs) = ([&flags, PATIENT, RARE].concat(), [t.dir("n1"), t.dir("n2")]);
+    let (with_1, with_2) = (["--log-dir", &dirs[0]], ["--log-dir", &dirs[1]]);
+    let (args_1, args_2) = ([&args[..], &with_1].concat(), [&args[..], &with_2].concat());
+    let serves = |n: &Logged, volumes: &str| {
+        let status = n.get("/status");
+        status.contains(&format!("churnfs_volumes {volumes}\n"))
+    };
+
+    let way = Way::to_the_store();
+    let mut a = t.start_at(&way.url(), from, &args_1);
+    until("both volumes are served", || serves(&a, "2"));
+    let uuid = ids[1].0;
+    let mut c = NfsClient::connect(&a.server.addr);
+    a.uses_log(&mut c, &uuid);
+    way.cut.store(true, SeqCst);
+    a.only_in_log(&mut c, &uuid, "kept");
+    a.kill();
+
+    let way = Way::without_manifests_of(ids[1]);
+    let mut a = t.start_at(&way.url(), from, &args_1);
+    until("one volume is served", || serves(&a, "1"));
+    let b = t.start(to, &args_2);
+    until("the move is accepted", || {
+        let path = format!("/move?volume=a&to={to}");
+        admin_post(&a.admin, &path).starts_with("HTTP/1.1 200")
+    });
+    assert_eq!(a.server.wait_exit(120), Some(0), "{}", a.printed());
+    let printed = a.printed();
+    assert!(printed.contains("handed volume "), "{printed}");
+    let of_a = session_of(&t.root, from);
+    assert!(of_a.contains(" live "), "{of_a}\n{printed}");
+    until("the other node has the first one", || serves(&b, "1"));
+
+    let a = t.start(from, &args_1);
+    until("the second one is served", || serves(&a, "1"));
+    let mut c = NfsClient::connect(&a.server.addr);
+    assert!(is_there(&mut c, &uuid, "kept"));
 }
 
 /// Snapshots through the tool and the admin port. The owner is killed right

@@ -830,7 +830,6 @@ impl ClusterAgent {
                 let ours = control.iter().flat_map(|c| c.volumes_of(&self.cfg.node));
                 let mut ours: BTreeSet<VolumeId> =
                     ours.filter(|vol| table.by_uuid(*vol).is_some()).collect();
-                retry.retain(|vol, _| ours.contains(vol));
                 if ours.len() > max && t.too_many != Some(generation) {
                     t.too_many = Some(generation);
                     too_many = Some(ours.len());
@@ -842,6 +841,13 @@ impl ClusterAgent {
                 t.urgent.retain(|vol| ours.remove(vol));
                 t.rest = ours;
             }
+            // One whose takeover began before the last decision may be another node's
+            // by now.
+            let is_ours = |vol: &VolumeId| {
+                let node = control.and_then(|c| c.assignments.get(vol));
+                node == Some(&self.cfg.node) && table.by_uuid(*vol).is_some()
+            };
+            retry.retain(|vol, _| is_ours(vol));
             for (vol, _) in retry.iter().filter(|(_, r)| r.at <= now) {
                 if !t.running.contains_key(vol) && !t.urgent.contains(vol) {
                     t.rest.insert(*vol);

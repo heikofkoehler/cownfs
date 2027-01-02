@@ -317,6 +317,29 @@ fn a_damaged_volume_is_the_only_one_that_is_not_served() {
     n1.stop();
 }
 
+/// A takeover fails after its volume was given to another node. This node does not try
+/// again, since it would have to hand the volume over at once, and end for that.
+#[test]
+fn a_volume_of_another_node_is_not_tried_again() {
+    let volumes = some(2);
+    let store = store(&volumes);
+    let n1 = Node::plain(&store, &volumes, 2);
+    let c = n1.assign(&volumes[1..]);
+    n1.serve(&c, 1);
+    let failed = Err(std::io::Error::other("no answer"));
+    assert!(n1.agent.acquire_ended(volumes[0], failed).is_err());
+    for r in n1.agent.retry.lock().unwrap().values_mut() {
+        r.at = Instant::now();
+    }
+    for _ in 0..3 {
+        n1.act(&c).unwrap();
+        wait_for("a takeover still runs", || n1.running() == 0);
+    }
+    assert!(n1.agent.retry.lock().unwrap().is_empty());
+    assert_eq!(n1.agent.owned_volumes(), volumes[1..]);
+    n1.stop();
+}
+
 /// The lease names the volumes that are lost, and nobody looks at the others.
 #[test]
 fn volumes_that_are_lost_are_reported_together() {
