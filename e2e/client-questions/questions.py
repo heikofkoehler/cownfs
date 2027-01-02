@@ -20,7 +20,7 @@ import tls
 from fake import (ACCESS, BAD_STATEID, DELAY, EXPIRED, FS_LOCATIONS, MOVED, NO_GRACE, RECLAIM_BAD,
                   RECLAIM_CONFLICT, STALE, STALE_STATEID, NAME_OF_ERROR, OPS, Node, has, mask)
 from harness import (A, B, C, D, EXPIRE, FRESH, App, AtMost, CannotAsk, Ended, OneOf, Place,
-                     Question, Unseen, check, environment, kernel, mount, mounts, must_mount,
+                     Question, check, environment, kernel, mount, mounts, must_mount,
                      report, rows, serve, servers, sh, teardown, umount, verdict, wait_for, wire)
 
 FORKS = "/m/.branches/cp"
@@ -563,7 +563,7 @@ def r6():
 
 def r8():
     at_once("R8", "three volumes move in a circle over three nodes, used at the same moment: "
-            "the programs", 3, Unseen(("HANGS",) * 3), Unseen(True))
+            "the programs", 3, ("HANGS",) * 3, kernel() >= (7,))
 
 
 def at_once(id, what, n, want, after):

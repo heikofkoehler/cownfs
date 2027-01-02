@@ -815,8 +815,9 @@ mount of P ([F9](plan-items.md#answers-of-411a)). So only the **name** is a refe
 P, the key and the uuid of the entry. Nothing has to be remembered for it: whoever owns P finds the
 entry in its tree, after a restart and after a move of P. A node that no longer has P answers MOVED,
 as for every handle in P; there the mount of P does have to move. If the entry is gone, or has another
-uuid, the answer is STALE. What a program sees then was not tried. Nor was `chmod` of a fork that is
-not open, which may send SETATTR with this handle; MOVED would do the same harm there.
+uuid, the answer is STALE, and Linux then looks the name up again. `chmod` of a fork that is not open
+sends SETATTR with this handle to the owner of P, and fails if that refuses it. V4.7 has to answer it;
+MOVED would do the same harm there.
 
 **Looking a fork up** by its name always answers MOVED, also if this node serves it. Linux then asks for the
 location, even for a plain `stat`; so neither makes the fork real. The location is a home node of the

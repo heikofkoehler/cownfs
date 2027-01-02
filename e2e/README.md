@@ -342,20 +342,20 @@ mode, a takeover during a run, and other kernels than the one it runs on.
 design rests on: forks made by mkdir, referrals, moves, lost locks, TLS. It does
 not test churnfs: a small server in Python (`client-questions/fake.py`) gives the
 answers that churnfs is meant to give later, or wrong ones on purpose. What Linux
-6.8 does is in
+6.8 and 7.0 do is in
 [the notes of item 4.11](../docs/plan-items.md#answers-of-411a), with the same
 ids, and each check expects just that.
 
 ```sh
-e2e/client-questions.sh                # all, a few minutes
-e2e/client-questions.sh --only R6,T    # one question and one group
+e2e/client-questions.sh --may-crash    # all, a few minutes; see below for the option
+e2e/client-questions.sh --only R1,T    # one question and one group
 e2e/client-questions.sh --long         # also R4 with an unused fork, 20 minutes
 e2e/client-questions.sh --log /tmp/q   # answers.tsv, and wire.log with every request
 python3 e2e/client-questions/fake_test.py   # the fake itself, without a kernel client
 ```
 
-**Another kernel:** run it there with `--may-crash`, on a machine of its own; it needs only Docker with privileged
-containers. It prints the versions first. `DIFFERENT` (exit status 1) is no fault
+**Another kernel:** run it there with `--may-crash`, on a machine of its own. It needs
+only Docker with privileged containers. It prints the versions first. `DIFFERENT` (exit status 1) is no fault
 of churnfs: look at `wire.log`, then at the items that the heading of the
 question names, and write the kernel and its answer into the notes. Exit status 2
 means that it could not be asked. `NEW` is an answer that nobody had seen when the
@@ -375,6 +375,10 @@ that hangs in a way nobody expects may still get there, so the script begins
 only on a CI runner, or with `--may-crash` on a machine of its own, and not while
 other containers run, unless it gets `--shared` too. Do not change the
 fake server on a machine that others use.
+
+**R6 and R8 can leave a program that hangs in the kernel** until a restart (Linux 7.0). The
+script gives up a minute later and ends with 2, or with `--may-hang` by its answers. They
+come last, and in the workflow each has a runner of its own.
 
 **If a thread stays in the kernel:** the script looks before and after for
 threads called `127.7.11.<n>-manager`. If it reports one, a mount of a container
