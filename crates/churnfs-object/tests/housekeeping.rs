@@ -1398,7 +1398,7 @@ fn random_work(seed: u64) -> [usize; 5] {
             }
             20 => match fs.snapshot_list().unwrap() {
                 snaps if snaps.len() < 3 => {
-                    fs.snapshot_create(&step.to_le_bytes()).unwrap();
+                    fs.snapshot_create(format!("{step}").as_bytes()).unwrap();
                 }
                 snaps => {
                     let i = rng.below(snaps.len() as u64) as usize;
