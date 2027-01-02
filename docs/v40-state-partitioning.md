@@ -87,8 +87,14 @@ looked through one by one: 2 µs for an OPEN with 1,000 others of the same file,
 0.2 ms with 100,000. A LOCK takes 1.1 µs with its step and looks only at the locks of its
 file, a LOCKU 0.8 µs, and the CLOSE of a file with a lock 1.6 µs. An owner with a lock in
 one file takes about 600 bytes. A READ or WRITE takes 0.1 µs to renew the lease, with a
-million opens as with few. A client takes 900 bytes. SETCLIENTID looks at the leases of
-all clients: 0.25 ms with 20,000 of them.
+million opens as with few. A client takes 900 bytes.
+
+Many clients make some requests slower, since these look for expired leases.
+SETCLIENTID looks at all clients: 0.25 ms with 20,000 of them. RENEW, OPEN and LOCK look
+at the 64th part that their client is in, which is locked meanwhile, also for a READ or
+WRITE: with 20,000 clients that makes an OPEN 4 µs and a LOCK or RENEW 3 µs. It grows with
+the number of clients; [item 6.5](plan-items.md#65-address-per-node-that-a-survivor-takes-over-m)
+has the numbers for more and the remedy.
 
 Expired leases are removed as requests come in: an operation cleans the part of
 its client, SETCLIENTID cleans all of them, and an OPEN or LOCK that an expired client is
@@ -331,7 +337,7 @@ promotion of §4.3, and the drain in the third is not built.
 | IDs that name the server process (§4.2) | Built | `p94_stale_clients`, `p63_failover` |
 | Tables (§4.1) | Built. The order of locks is at the top of [state/mod.rs](../crates/churnfs-nfs/src/state/mod.rs) | `p97_open_state`, `open_state_scale` |
 | Grace period and reclaim (§4.4) | Built: `--grace-period-secs` | `p62_grace_reclaim`, and the grace step of the [e2e suite](../e2e/README.md) |
-| Leases (§4.6) | Built | `p33_lease_renewal`, `p88_outage`, `p99_use_renews` |
+| Leases (§4.6) | Built | `p11_state`, `p88_outage`, `p99_use_renews` |
 | Log of state changes and a standby that follows it (§4.3) | Built, but promotion is experimental: `--state-log-addr`, `--tail-state`, `--promote-on-primary-loss` | `p63_failover` |
 | Limit on clients (§4.1) | Built: `--max-clients`, `--overflow-addr`. A client the server knows may always come back | `p64_admission` |
 | WAL (§4.4) | Built: `--state-wal`. Every change is synced to the file, many with one sync; the IDs in it stay valid after a restart | `p65_wal`, `p94_stale_clients` |

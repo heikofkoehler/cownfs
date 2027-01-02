@@ -313,8 +313,8 @@ fn large_clients_and_busy_files() {
     assert!(!sm.has_opens(&volume(3)));
 }
 
-/// SETCLIENTID looks at the lease of every client, and RENEW at those of one
-/// part of the table.
+/// SETCLIENTID looks at the lease of every client, and RENEW, OPEN and LOCK at
+/// those of one part of the table.
 #[test]
 #[ignore = "prints numbers"]
 fn many_clients() {
@@ -340,9 +340,37 @@ fn many_clients() {
         sm.renew(*id).unwrap();
         t.elapsed()
     };
+    let (mut opens, mut locks) = (Vec::new(), Vec::new());
+    for (ino, &cid) in ids.iter().enumerate() {
+        let file = FileKey {
+            volume: volume(0),
+            ino: ino as u64,
+        };
+        let t = Instant::now();
+        let o = sm.open(1, cid, b"o".to_vec(), file, 3, 0, false);
+        opens.push(t.elapsed());
+        let args = LockArgs {
+            locker: Locker::New {
+                open: &o.unwrap().stateid,
+                client: Some(cid),
+                owner: b"l",
+                seqid: 1,
+            },
+            file,
+            locktype: 2,
+            offset: 0,
+            length: 1,
+            reclaim: false,
+        };
+        let t = Instant::now();
+        sm.lock_step(2, args).unwrap();
+        locks.push(t.elapsed());
+    }
     println!(
-        "{clients} clients: {each} bytes each, SETCLIENTID {:?}, RENEW {:?}",
+        "{clients} clients: {each} bytes each, SETCLIENTID {:?}, RENEW {:?}, OPEN {:?}, LOCK {:?}",
         middle((0..1000).map(register).collect()),
-        middle(ids.iter().map(renew).collect())
+        middle(ids.iter().map(renew).collect()),
+        middle(opens),
+        middle(locks)
     );
 }
