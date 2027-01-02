@@ -41,9 +41,11 @@ impl Writer {
             while self.step() {}
             let mut st = self.core.state();
             self.core.tried.notify_all();
+            st.set_rests(true);
             while !st.work && st.stop == Stop::No {
                 st = self.core.wake.wait(st).unwrap();
             }
+            st.set_rests(false);
             if st.stop != Stop::No && !st.work {
                 let how = st.stop;
                 drop(st);
@@ -398,6 +400,7 @@ impl Drop for Ends {
             st.out
                 .get_or_insert_with(|| "the log thread panicked".into());
         }
+        st.set_rests(true);
         drop(st);
         self.0.tried.notify_all();
     }

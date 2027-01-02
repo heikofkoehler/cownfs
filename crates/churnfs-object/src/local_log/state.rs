@@ -136,6 +136,9 @@ pub(super) struct State {
     pub answers: Vec<(VolumeId, u64, Outcome)>,
     /// The writer has something to do.
     pub work: bool,
+    /// See [`super::LocalLog::rests`].
+    #[cfg(any(test, feature = "sparse-mem"))]
+    pub rests: bool,
     pub stop: Stop,
     /// Why the log is given up.
     pub out: Option<String>,
@@ -188,6 +191,12 @@ pub(super) struct Plan {
 }
 
 impl State {
+    /// Nothing in a real server, where nobody asks.
+    pub fn set_rests(&mut self, _rests: bool) {
+        #[cfg(any(test, feature = "sparse-mem"))]
+        (self.rests = _rests);
+    }
+
     /// The lowest segment that is needed, if the next frame were written now.
     pub fn lowest(&self) -> u64 {
         self.need

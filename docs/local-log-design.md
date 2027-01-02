@@ -5,8 +5,9 @@ Date: 2027-01-01. Status: the owner decided the promise on the same day
 failover is accepted. How it is built is a proposal that was reviewed, not decided.
 **Built:** the file (3.34: section 3 without the `tail-…` files), records and replay in the
 engine (3.35: section 2), the mark, the restart and the takeover (3.36: sections 4 and 5), and
-the replies (3.37: [how they work](architecture.md#replies-from-the-log)).
-Items 3.38, 3.39 and V2.9 of the [plan](plan.md) build the rest; notes for each are in
+the replies (3.37: [how they work](architecture.md#replies-from-the-log)), and the
+[tests of section 10](plan-items.md#339-fault-tests-of-the-two-levels-m) (3.39).
+Items 3.38 and V2.9 of the [plan](plan.md) build the rest; notes for each are in
 [plan-items.md](plan-items.md). "Today" is the code on the branch of item 3.27, read on that
 day. Figures marked *est.* are estimates.
 

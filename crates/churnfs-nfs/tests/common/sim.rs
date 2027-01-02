@@ -14,9 +14,14 @@
 //!
 //! # What a seed repeats
 //!
-//! Without a log of a node the same seed gives the same trace. With one the acts
-//! are the same, but the log writes in a thread of its own: which of its calls is
-//! the last one before a crash ([`At::Disk`]) is almost always the same.
+//! Without a log of a node the same seed gives the same trace. With one the log
+//! writes in a thread of its own. Which of its calls is the last one before a crash
+//! ([`At::Disk`]), or the one that fails ([`Act::DiskFails`]), and what of it was
+//! done by then, is almost always the same. If not, the steps after it may be others.
+//! So it is if a manifest is lost while the log hangs: then it depends on speed whether
+//! the next step sees the reply. After an outage of the store only the number of commits
+//! differs.
+//! IDs and times are others in each run: no step may depend on them.
 //!
 //! # What is not in here
 //!
@@ -35,9 +40,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::{Fs, FsError, Inode, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO};
+use churnfs_core::txg::Synced;
 use churnfs_nfs::cluster::placeholder_fs;
 use churnfs_nfs::nfs4::{FATTR4_MODE, FATTR4_SIZE, FILE_SYNC4, NFS4_OK, UNSTABLE4};
-use churnfs_nfs::server::{serve_concurrent_until, Shared};
+use churnfs_nfs::server::{serve_concurrent_until, Shared, ON_DEMAND};
 use churnfs_nfs::slot::VolumeSlot;
 use churnfs_object::keys::test_id;
 use churnfs_object::lab::Lab;
@@ -55,11 +61,13 @@ use crate::nodes::{hash, Creates, Fate, Level, Line, Spoiled, ROOT, UNSAVED};
 const LIMIT: Duration = Duration::from_secs(60);
 const SECOND: Duration = Duration::from_secs(1);
 const HOUR: Duration = Duration::from_secs(3600);
-/// Without a log: commits run if a client asks for one, and never by the clock. With
-/// one the server commits after `Limits.unsaved` of real time all the same (3.37).
-const ON_DEMAND: u64 = 3_600_000;
-/// At [`Level::Local`], for the log to answer while the store does not. Of real time.
-const PATIENCE: Duration = SECOND;
+/// For a request that waits for the store before it has changed anything, or for a
+/// reply that the log may still give. Of real time.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// So many looks, 1 ms apart, find that the log does not answer a request.
+const LOOKS: u32 = 20;
+/// The server does not open a volume without the log that its mark names.
+const NO_LOG: &str = "and that log cannot be used";
 const VOLUME: &str = "v";
 const NAMES: u64 = 8;
 const DIRS: u64 = 3;
@@ -113,6 +121,15 @@ pub enum Act {
     DropSnapshot,
     /// Everything that there is.
     Commit,
+    /// The thread of the server makes a commit by itself. It may be held
+    /// ([`Act::Hold`]), and then requests can come while it is under way.
+    CommitSoon,
+    /// The mark is to be cleared by the next commit, as of a volume at rest.
+    Unmark,
+    /// The syncs of the owner's log do not end any more.
+    Hang,
+    /// All syncs go on.
+    GoOn,
     /// Time passes, and every node that reaches the store beats.
     Pass(Duration),
     /// The process dies, and with `power` the machine too. If `at` is not now, it
@@ -155,6 +172,9 @@ pub enum Act {
     /// If nobody has the volume, it is the first one of the next owner. Does nothing
     /// if one is under way.
     Hold,
+    /// The same for the next upload of data or pages. A commit has chosen its changes
+    /// then, and its manifest is not built yet.
+    HoldData,
     /// That of a dead process first, then that of the owner, then that of a former
     /// one.
     LetGo(Fate),
@@ -168,7 +188,8 @@ pub enum Act {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum At {
     Now,
-    /// At this call of the disk that changes something.
+    /// At this call of the disk that changes something. For [`Act::Start`] counted
+    /// from the start of the process, so that it can be in the recovery of the log.
     Disk(u64),
     /// At this request to the store, which still has this fate.
     Store(u64, Fate),
@@ -202,6 +223,8 @@ pub trait Start {
 
 pub struct Started {
     pub lease: Arc<NodeLease>,
+    /// As long as this is set, no sync of the log ends.
+    pub hangs: Arc<AtomicBool>,
     /// Has the log nothing to do? Also if it has given up.
     pub quiet: Box<dyn Fn() -> bool + Send>,
     /// Does nothing of the process use the disk any more? Asked after everything
@@ -225,6 +248,7 @@ impl Start for Plain {
     ) -> io::Result<Started> {
         Ok(Started {
             lease: NodeLease::start(line, ROOT, node, policy)?,
+            hangs: Arc::default(),
             quiet: Box::new(|| true),
             gone: Box::new(|| true),
             more: Box::new(()),
@@ -563,6 +587,8 @@ struct Machine {
     copy: Option<Copy>,
     /// The disk is not as the process left it.
     damaged: bool,
+    /// How often that happened since it last had the volume.
+    spoiled: u32,
     proc: Option<Proc>,
 }
 
@@ -581,7 +607,7 @@ impl Machine {
                 s.spawn(move || acquire_volume(bucket, ROOT, test_id(VOLUME), lease, |_| {}));
             until("end of the opening", || {
                 if self.has_failed() && !lease.is_stopped() {
-                    p.line.cut();
+                    p.line.give_up();
                     let _ = lease.stop();
                 }
                 opens.is_finished()
@@ -627,7 +653,7 @@ struct Held {
     volume: Option<Weak<ObjectVolume>>,
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub fn until(what: &str, mut done: impl FnMut() -> bool) {
     let end = Instant::now() + LIMIT;
     while !done() {
         assert!(Instant::now() < end, "timed out: {what}");
@@ -652,6 +678,24 @@ impl Proc {
         self.serving.as_ref().expect("it has the volume")
     }
 
+    fn hangs(&self) -> bool {
+        self.started.hangs.load(SeqCst)
+    }
+
+    /// The log has nothing to do, or cannot do it.
+    fn log_rests(&self) -> bool {
+        self.hangs() || (self.started.quiet)()
+    }
+
+    /// By the rules of the server: may the log confirm what the volume shows now? If
+    /// so, a reply is on its way. None: the volume is being changed.
+    fn log_answers(&self) -> Option<bool> {
+        let slot = &self.serving().slot;
+        let fs = slot.fs.try_read().ok()?;
+        let logged = (fs.logged_state()).is_some_and(|seq| fs.txg().logged_to() >= seq);
+        Some(logged && slot.log_confirms() && self.serving().volume.serving())
+    }
+
     /// Ends the process as a crash does, and waits until nothing of it is left but a
     /// request that is held. `clean`: it stops, and ends its session with that.
     fn die(self, clean: Option<&dyn Start>) -> Option<Held> {
@@ -663,12 +707,17 @@ impl Proc {
             started,
             serving,
         } = self;
+        started.hangs.store(false, SeqCst);
         let volume = serving.map(|s| {
             drop(s.client);
             s.stop.store(true, SeqCst);
             until("end of the server", || s.thread.is_finished());
             s.thread.join().expect("the server");
             s.shared.slots.remove(&s.slot.uuid());
+            if clean.is_some() {
+                // The server does not wait for it, see `last_commit_limit`.
+                until("the last commit", || Arc::strong_count(&s.slot) == 1);
+            }
             Arc::downgrade(&s.volume)
         });
         if let Some(start) = clean {
@@ -680,6 +729,7 @@ impl Proc {
             quiet,
             gone,
             more,
+            ..
         } = started;
         drop((quiet, more));
         let lease = {
@@ -717,11 +767,13 @@ pub struct Sim {
     pub history: History,
     pub once: Once,
     armed: Option<(bool, At)>,
+    /// The disk counts already for [`Self::armed`].
+    counts: bool,
     fails: Option<(u64, Trouble)>,
     /// Something did not end, and may still run.
     hung: bool,
-    /// Hold the first manifest after the next opening.
-    hold_next: bool,
+    /// [`Act::Hold`] or [`Act::HoldData`] for the next owner.
+    hold_next: Option<Act>,
     /// The last crash happened in the operation, and not after it.
     fired: bool,
     held: Option<Held>,
@@ -751,6 +803,7 @@ impl Sim {
             beat: Duration::ZERO,
             copy: None,
             damaged: false,
+            spoiled: 0,
             proc: None,
         };
         let mut sim = Sim {
@@ -766,9 +819,10 @@ impl Sim {
             history: History::default(),
             once: Once::default(),
             armed: None,
+            counts: false,
             fails: None,
             hung: false,
-            hold_next: false,
+            hold_next: None,
             fired: false,
             held: None,
             step: 0,
@@ -834,12 +888,37 @@ impl Sim {
 
     // -- steps --
 
+    /// Is this step possible now? For orders that a test makes up.
+    pub fn can(&self, act: Act) -> bool {
+        let held = |p: &Proc| p.line.is_held();
+        let p = self.machines[self.owner].proc.as_ref();
+        let asked = p.is_some_and(|p| p.serving().asked.is_some());
+        match act {
+            Act::Start { proof } => p.is_none() && (!proof || self.can_prove()),
+            Act::TakeOver => p.is_none_or(Proc::is_cut),
+            Act::PutBack => p.is_none() && self.machines[self.owner].copy.is_some(),
+            Act::Flip | Act::OtherBoot => p.is_none(),
+            Act::LetGo(_) => {
+                let mut procs = self.machines.iter().filter_map(|m| m.proc.as_ref());
+                self.held.is_some() || procs.any(held)
+            }
+            Act::Hold | Act::HoldData | Act::Copy | Act::Pass(_) | Act::Heal | Act::GoOn => true,
+            Act::Crash { .. } => p.is_some(),
+            Act::Cut => p.is_some_and(|p| !p.is_cut()),
+            Act::Move | Act::Stop | Act::Commit | Act::Snapshot | Act::DropSnapshot => {
+                !asked && p.is_some_and(|p| !p.is_cut() && !held(p))
+            }
+            _ => p.is_some() && !asked,
+        }
+    }
+
     /// Do one step, and judge what there is then.
     pub fn act(&mut self, act: Act) -> Result<(), String> {
         self.step += 1;
         let detail = self.trace.len();
         self.trace.push(format!("{} {act:?}", self.step));
         let done = self.take_arrived().and_then(|()| self.do_it(act));
+        let done = done.and_then(|()| self.wait_for_commits());
         if let Err(e) = done.and_then(|()| self.judge_store()) {
             self.trace[detail].push_str(" FAILED");
             return Err(format!("{e}\n  {}", self.last_steps()));
@@ -851,6 +930,24 @@ impl Sim {
         let from = self.trace.len().saturating_sub(30);
         let last = self.trace[from..].join("\n  ");
         format!("seed {}, step {}:\n  {last}", self.options.seed, self.step)
+    }
+
+    /// What a step has left to the threads of the servers is part of it, or the next
+    /// one would depend on their speed: a request that is repeated, and a commit that
+    /// a client has asked for although the log could answer it.
+    fn wait_for_commits(&self) -> Done {
+        for p in self.machines.iter().filter_map(|m| m.proc.as_ref()) {
+            let Some(s) = p.serving.as_ref() else {
+                continue;
+            };
+            let fs = s.slot.fs.read();
+            let coord = fs.map_err(|_| "a request crashed in a change")?.txg();
+            until("end of the commits", || {
+                let stays = p.line.is_held() || p.is_cut() || !s.volume.serving();
+                coord.rests() || stays || s.slot.commits_fail()
+            });
+        }
+        Ok(())
     }
 
     /// What may wait for the store, on a thread of its own. An error if it does not
@@ -878,8 +975,35 @@ impl Sim {
     }
 
     fn do_it(&mut self, act: Act) -> Done {
+        // The server also commits if it has no space, and nobody waits for that. So a
+        // manifest may be held since the step was chosen.
+        let held = self.runs
+            && match act {
+                Act::Snapshot => self.proc().line.is_held(),
+                Act::Commit | Act::DropSnapshot | Act::Move | Act::Stop => {
+                    self.proc().line.hold_none().is_err()
+                }
+                _ => false,
+            };
+        if held {
+            self.note("-> a manifest is held");
+            return Ok(());
+        }
         match act {
             Act::Snapshot | Act::DropSnapshot | Act::Commit => self.beside(act),
+            Act::CommitSoon => self.commit_soon(),
+            Act::Unmark => {
+                let s = self.proc().serving();
+                let fs = s.slot.fs.write();
+                let fs = fs.map_err(|_| "a request crashed in a change")?;
+                s.volume.unmark(&fs);
+                Ok(())
+            }
+            Act::Hang => {
+                self.proc().started.hangs.store(true, SeqCst);
+                Ok(())
+            }
+            Act::GoOn => self.go_on(),
             Act::Pass(d) => {
                 self.pass(d);
                 Ok(())
@@ -907,8 +1031,17 @@ impl Sim {
                     self.break_last(self.owner);
                 }
                 let from = self.left_by_owner(false);
+                if let Some((_, At::Disk(n))) = self.armed {
+                    self.disk().trouble(n, Trouble::Stops);
+                    self.counts = true;
+                }
                 self.launch(self.owner)?;
-                self.take(self.owner, &from)
+                match self.armed {
+                    Some((power, _)) if self.disk().stopped() => {
+                        self.dies_while_it_opens(self.owner, power, &from)
+                    }
+                    _ => self.take(self.owner, &from),
+                }
             }
             Act::TakeOver => {
                 let other = self.other();
@@ -942,26 +1075,29 @@ impl Sim {
                 let m = &mut self.machines[self.owner];
                 if let Some(copy) = &m.copy {
                     m.disk.put_back(copy);
-                    m.damaged = true;
+                    // It may have been made before the log got the ID of the mark.
+                    (m.damaged, m.spoiled) = (true, 2);
                 }
                 Ok(())
             }
             Act::Flip => {
                 assert!(self.is_dead(), "it runs");
                 let m = &mut self.machines[self.owner];
-                let files = m.disk.names();
-                let written = |f: &String| {
-                    let content = m.disk.content(f).unwrap_or_default();
-                    let used = content.iter().enumerate().filter(|(_, b)| **b != 0);
-                    used.map(|(i, _)| i).collect::<Vec<_>>()
+                // The place must not depend on what was written: IDs and times are
+                // others in each run.
+                let written = |f: String| {
+                    let content = m.disk.content(&f)?;
+                    let used = content.iter().rposition(|b| *b != 0)? + 1;
+                    Some((f, used.next_multiple_of(4096).min(content.len())))
                 };
-                let mut files: Vec<_> = files.iter().map(|f| (f, written(f))).collect();
-                files.retain(|(_, used)| !used.is_empty());
+                let files: Vec<_> = m.disk.names().into_iter().filter_map(written).collect();
                 if !files.is_empty() {
                     let (file, used) = &files[self.rng.below(files.len() as u64) as usize];
-                    let at = used[self.rng.below(used.len() as u64) as usize];
+                    let at = self.rng.below(*used as u64) as usize;
                     m.disk.flip(file, at, 1 << self.rng.below(8));
                     m.damaged = true;
+                    m.spoiled += 1;
+                    self.note(&format!("{file}: {at}"));
                 }
                 Ok(())
             }
@@ -971,12 +1107,12 @@ impl Sim {
                 (m.boots, m.rebooted) = (m.boots + 1, true);
                 Ok(())
             }
-            Act::Hold if self.is_dead() => {
-                self.hold_next = true;
+            Act::Hold | Act::HoldData if self.is_dead() => {
+                self.hold_next = Some(act);
                 Ok(())
             }
-            Act::Hold => {
-                self.hold(self.owner);
+            Act::Hold | Act::HoldData => {
+                self.hold(self.owner, act);
                 Ok(())
             }
             Act::LetGo(fate) => self.let_go(fate),
@@ -985,11 +1121,14 @@ impl Sim {
         }
     }
 
-    /// The next manifest of the process on machine `i` waits.
-    fn hold(&self, i: usize) {
+    /// The next manifest of the process on machine `i` waits, or its next data.
+    fn hold(&self, i: usize, what: Act) {
         let keys = VolumeKeys::new(ROOT, test_id(VOLUME)).unwrap();
         let p = self.machines[i].proc.as_ref().expect("it runs");
-        p.line.hold(&keys.manifest_dir());
+        match what {
+            Act::HoldData => p.line.hold_in(&keys.data_dirs()),
+            _ => p.line.hold(&keys.manifest_dir()),
+        }
     }
 
     /// Can a process that starts where the last one died prove that it is dead?
@@ -1074,6 +1213,11 @@ impl Sim {
                 }
             }
         }
+        // As its thread does once a minute.
+        let procs = self.machines.iter().filter_map(|m| m.proc.as_ref());
+        for p in procs.filter(|p| !p.is_cut()) {
+            p.started.lease.judge_records_now();
+        }
     }
 
     /// For whoever wants the volume.
@@ -1130,6 +1274,12 @@ impl Sim {
             }
             // It may give up if its disk fails.
             (Err(_), None) if fails => return self.dies_while_it_opens(i, false, from),
+            // The ID of a log is in its file `id` and in its frames. If both are
+            // gone, or this is an older copy, a person has to decide.
+            (Err(e), _) if self.machines[i].spoiled > 1 && e.to_string().contains(NO_LOG) => {
+                self.note("refused");
+                return self.dies_while_it_opens(i, false, from);
+            }
             (Err(e), _) => return Err(format!("the volume cannot be opened: {e}")),
         };
         volume.set_gc_policy(GcPolicy {
@@ -1152,15 +1302,16 @@ impl Sim {
             self.note(&format!("-> {name} has state {found}"));
         }
         (self.owner, self.clean) = (i, false);
+        self.machines[i].spoiled = 0;
 
         let mut shared = Shared::new(placeholder_fs());
         shared.slots.remove(&shared.slot().uuid());
         shared.set_txg_interval_ms(ON_DEMAND);
         // A crash does not wait for anything, and a clean stop commits before.
-        shared.drain_limit = Duration::from_millis(100);
+        shared.drain_limit = Duration::from_millis(10);
         shared.last_commit_limit = Duration::ZERO;
-        if std::mem::take(&mut self.hold_next) {
-            self.hold(i);
+        if let Some(what) = self.hold_next.take() {
+            self.hold(i, what);
         }
         let p = self.machines[i].proc.as_mut().expect("it runs");
         self.start.prepare(&mut shared, &p.started);
@@ -1201,13 +1352,16 @@ impl Sim {
     /// What waits for a place begins to count. Returns whether the disk may fail.
     fn arm(&mut self, i: usize) -> bool {
         let m = &self.machines[i];
-        let fails = self.fails.take();
+        let counts = std::mem::take(&mut self.counts);
+        // The disk has one trouble at a time.
+        let fails = self.fails.take_if(|_| !counts);
         if let Some((n, what)) = fails {
             m.disk.trouble(n, what);
         }
         match self.armed {
             None => {}
             Some((_, At::Now)) => unreachable!("done at once"),
+            Some((_, At::Disk(_))) if counts => {}
             Some((_, At::Disk(n))) => m.disk.trouble(n, Trouble::Stops),
             Some((_, At::Store(n, fate))) => {
                 m.proc.as_ref().expect("it runs").line.cut_after(n, fate);
@@ -1227,7 +1381,8 @@ impl Sim {
 
     /// Nobody has seen the volume, but it may have a new owner.
     fn dies_while_it_opens(&mut self, i: usize, power: bool, from: &From) -> Done {
-        (self.armed, self.fired, self.hold_next) = (None, true, false);
+        (self.armed, self.fired, self.hold_next) = (None, true, None);
+        self.counts = false;
         self.note("(here)");
         self.kill(i, power);
         if self.manifest().owner == self.machines[i].name {
@@ -1253,7 +1408,11 @@ impl Sim {
         if !m.disk.stopped() {
             m.disk.trouble(0, Trouble::Stops);
         }
-        let held = m.proc.take().expect("it runs").die(None);
+        let p = m.proc.take().expect("it runs");
+        p.started.hangs.store(false, SeqCst);
+        // Nothing of it uses the disk when that goes on for the next process.
+        until("end of the last sync", || p.log_rests());
+        let held = p.die(None);
         match power {
             true => {
                 m.disk.power_cut();
@@ -1278,6 +1437,27 @@ impl Sim {
         Ok(())
     }
 
+    /// The replies that come by that are judged, also of a node that had the volume.
+    fn go_on(&mut self) -> Done {
+        for i in 0..self.machines.len() {
+            let Some(p) = &self.machines[i].proc else {
+                continue;
+            };
+            if !p.started.hangs.swap(false, SeqCst) {
+                continue;
+            }
+            until("work of the log", || p.log_rests());
+            let asked = |s: &Serving| s.asked.is_some();
+            if p.serving.as_ref().is_some_and(asked) {
+                // Without the store only the log can answer.
+                if !p.is_cut() || p.log_answers() == Some(true) {
+                    self.late_reply(i)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn let_go(&mut self, fate: Fate) -> Done {
         if let Some(Held { line, volume }) = self.held.take() {
             line.let_go(fate);
@@ -1297,12 +1477,12 @@ impl Sim {
         else {
             return self.proc().line.hold_none();
         };
-        let line = &self.machines[i].proc.as_ref().expect("just seen").line;
-        line.let_go(fate);
-        match line.is_cut() {
-            true => Ok(()),
-            false => self.late_reply(i),
+        let p = self.machines[i].proc.as_ref().expect("just seen");
+        p.line.let_go(fate);
+        if p.is_cut() {
+            return Ok(());
         }
+        self.late_reply(i)
     }
 
     /// A confirmation that came since the last step is judged by the time and the
@@ -1336,20 +1516,33 @@ impl Sim {
     /// The reply that the client of machine `i` still waits for, or the end of its
     /// connection. It goes on waiting if the next manifest is held.
     fn late_reply(&mut self, i: usize) -> Done {
-        let p = self.machines[i].proc.as_mut().expect("it runs");
-        let Some(s) = p.serving.as_mut().filter(|s| s.asked.is_some()) else {
+        let p = self.machines[i].proc.as_ref().expect("it runs");
+        let asked = p.serving.as_ref().and_then(|s| s.asked.as_ref());
+        let Some(asked) = asked.filter(|_| !p.hangs()) else {
             return Ok(());
         };
-        let asked = s.asked.as_ref().expect("just seen");
-        let end = Instant::now() + LIMIT;
+        let fs = p.serving().slot.fs.read();
+        let coord = fs.map_err(|_| "a request crashed in a change")?.txg();
+        let (end, mut looks) = (Instant::now() + LIMIT, 0);
         let (client, reply) = loop {
             match asked.answer.recv_timeout(Duration::from_millis(1)) {
                 Ok(answer) => break answer,
                 Err(_) if p.line.is_held() => return Ok(()),
                 Err(_) if Instant::now() > end => return Err("no reply after the trouble".into()),
+                Err(_) if self.options.level == Level::S3 || p.is_cut() => {}
+                // A commit will answer.
+                Err(_) if !coord.rests() => looks = 0,
+                Err(_) if p.log_rests() && p.log_answers() == Some(false) => looks += 1,
                 Err(_) => {}
             }
+            if looks == LOOKS {
+                // Time has passed, so the log may not answer any more. The server
+                // would have made a commit by the clock.
+                p.serving().slot.fs.read().unwrap().mark_txg_dirty();
+            }
         };
+        let p = self.machines[i].proc.as_mut().expect("it runs");
+        let s = p.serving.as_mut().expect("it was asked");
         let Asked { confirms, made, .. } = s.asked.take().expect("just seen");
         if i == self.owner {
             // It may have waited for the store before it did anything.
@@ -1493,7 +1686,7 @@ impl Sim {
     ) -> Result<Result<Answer, mpsc::Receiver<Answer>>, String> {
         let m = &mut self.machines[i];
         let p = m.proc.as_mut().expect("it runs");
-        until("work of the log", || (p.started.quiet)());
+        until("work of the log", || p.log_rests());
         let s = p.serving.as_mut().expect("it was the owner");
         assert!(s.asked.is_none(), "one request at a time");
         let mut client = match s.client.take() {
@@ -1506,8 +1699,12 @@ impl Sim {
             let reply = client.try_call(b"sim", ops);
             let _ = tx.send((client, reply));
         });
+        // Goes up if somebody waits for a change.
+        let coord = s.slot.fs.read().map_err(|_| "a request crashed")?.txg();
+        let before = coord.current();
+        let p = &*p;
         let end = Instant::now() + LIMIT;
-        let mut patience = None;
+        let (mut patience, mut looks) = (None, 0);
         loop {
             match answer.recv_timeout(Duration::from_millis(1)) {
                 Ok(a) => return Ok(Ok(a)),
@@ -1520,17 +1717,19 @@ impl Sim {
             if m.disk.stopped() && !p.line.is_cut() {
                 p.line.cut();
             }
-            let waits = p.line.is_held() || p.line.is_cut() && s.shared.state.health().waits() > 0;
-            if waits {
+            let away = || p.line.is_cut() && p.serving().shared.state.health().waits() > 0;
+            if p.line.is_held() || p.hangs() || away() {
                 if self.options.level == Level::S3 {
                     return Ok(Err(answer));
                 }
                 // The log may still answer.
-                let patience = patience.get_or_insert_with(|| {
-                    until("work of the log", || (p.started.quiet)());
-                    Instant::now() + PATIENCE
-                });
-                if Instant::now() > *patience {
+                let asked = coord.current() != before && p.log_rests();
+                match asked && p.log_answers() == Some(false) {
+                    true => looks += 1,
+                    false => looks = 0,
+                }
+                let patience = *patience.get_or_insert_with(|| Instant::now() + PATIENCE);
+                if looks >= LOOKS || Instant::now() > patience {
                     return Ok(Err(answer));
                 }
             }
@@ -1739,6 +1938,23 @@ impl Sim {
         })
     }
 
+    fn commit_soon(&mut self) -> Done {
+        let p = self.proc();
+        let (id, coord) = {
+            let fs = p.serving().slot.fs.read();
+            let fs = fs.map_err(|_| "a request crashed in a change")?;
+            (fs.mark_txg_dirty(), fs.txg())
+        };
+        until("a commit of the server", || {
+            let away = p.line.is_cut() && p.serving().shared.state.health().waits() > 0;
+            p.line.is_held() || away || coord.wait_for(id, Duration::ZERO) != Synced::NotYet
+        });
+        if !p.line.is_held() && !p.is_cut() {
+            p.serving().volume.wait_gc();
+        }
+        Ok(())
+    }
+
     /// For a clean end.
     fn commit_all(&mut self) -> Done {
         self.proc().line.hold_none()?;
@@ -1810,19 +2026,29 @@ impl Sim {
             };
         }
         let p = self.proc();
-        if p.serving().asked.is_some() || p.line.is_held() {
-            return match self.rng.below(5) {
+        let hangs = p.hangs();
+        let asked = p.serving().asked.is_some();
+        // The log may answer meanwhile.
+        let (held, cut) = (p.line.is_held(), p.is_cut());
+        if proves && !asked && held && self.rng.one_in(2) {
+            return self.choose_request();
+        }
+        if asked || held {
+            let time = Act::Pass(SECOND * (1 + self.rng.below(9) as u32));
+            return match self.rng.below(7) {
                 0 => Act::Crash {
                     power: self.rng.one_in(2),
                     at: At::Now,
                 },
-                1 if self.proc().is_cut() => Act::TakeOver,
+                1 if cut => Act::TakeOver,
                 1 => Act::Cut,
-                _ if self.proc().line.is_held() => Act::LetGo(fate),
+                2 if held || hangs => time,
+                3 if held && proves && !asked => Act::Unmark,
+                _ if held => Act::LetGo(fate),
+                _ if hangs => Act::GoOn,
                 _ => Act::Heal,
             };
         }
-        let cut = p.is_cut();
         let former = (self.machines.iter().enumerate())
             .any(|(i, m)| i != self.owner && m.proc.as_ref().is_some_and(|p| p.serving.is_some()));
         let held = self.machines.iter().any(|m| {
@@ -1846,7 +2072,8 @@ impl Sim {
             },
             7..=14 => self.choose_crash(fate),
             15..=17 => Act::Cut,
-            18..=20 => Act::Hold,
+            18..=19 => Act::Hold,
+            20 => Act::HoldData,
             21..=22 => Act::Move,
             23 => Act::Stop,
             24..=28 => Act::Commit,
@@ -1857,6 +2084,9 @@ impl Sim {
                 at: self.rng.below(6),
                 full: self.rng.one_in(2),
             },
+            39 if proves => Act::Unmark,
+            40 if proves => Act::Hang,
+            41..=43 if proves => Act::CommitSoon,
             _ => self.choose_request(),
         }
     }
@@ -1865,6 +2095,7 @@ impl Sim {
     fn choose_crash(&mut self, fate: Fate) -> Act {
         let at = match self.rng.below(4) {
             0 if !self.is_dead() => At::Now,
+            1 if self.start.proves() && self.is_dead() => At::Disk(self.rng.below(12)),
             1 if self.start.proves() => At::Disk(self.rng.below(6)),
             _ => At::Store(self.rng.below(6), fate),
         };
@@ -1952,25 +2183,29 @@ impl Drop for Sim {
     }
 }
 
+/// A number in the environment.
+pub fn number(name: &str) -> Option<u64> {
+    let text = std::env::var(name).ok()?;
+    let number = text.parse();
+    Some(number.unwrap_or_else(|_| panic!("{name} is no number: {text}")))
+}
+
 /// Run seeds from 1 on, `short` of them. A failure names its seed.
 /// `CHURNFS_SIM_RUNS`: so many instead. `CHURNFS_SIM_SEED`: begin there, with one
-/// unless the other says more.
+/// unless the others say more. `CHURNFS_SIM_SECS`: go on until so much time is over.
 pub fn seeds(short: u64, run: impl Fn(u64) -> Result<(), String>) {
-    let number = |name| {
-        let text = std::env::var(name).ok()?;
-        Some(
-            text.parse::<u64>()
-                .unwrap_or_else(|_| panic!("{name} is no number: {text}")),
-        )
-    };
     let first = number("CHURNFS_SIM_SEED");
+    let end = number("CHURNFS_SIM_SECS").map(|s| Instant::now() + Duration::from_secs(s));
     let runs = number("CHURNFS_SIM_RUNS").unwrap_or(if first.is_some() { 1 } else { short });
     let first = first.unwrap_or(1);
-    for seed in first..first + runs {
+    let mut seed = first;
+    while end.map_or(seed - first < runs, |end| Instant::now() < end) {
         match catch_unwind(AssertUnwindSafe(|| run(seed))) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => panic!("CHURNFS_SIM_SEED={seed}: {e}"),
             Err(_) => panic!("CHURNFS_SIM_SEED={seed}: a panic, see above"),
         }
+        seed += 1;
     }
+    println!("sim: {} seeds from {first} checked", seed - first);
 }

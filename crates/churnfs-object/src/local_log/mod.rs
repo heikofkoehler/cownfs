@@ -610,6 +610,15 @@ impl LocalLog {
         }
     }
 
+    /// Has the writer done all it can, and told everybody of it? Also if it has given
+    /// up, or has no space.
+    #[cfg(any(test, feature = "sparse-mem"))]
+    pub fn rests(&self) -> bool {
+        let st = self.core.state();
+        // One that confirms nothing more owes nobody an answer.
+        st.rests && (!st.work || st.out.is_some())
+    }
+
     /// For how long the disk has been busy with what somebody waits for.
     pub fn sync_running(&self) -> Option<Duration> {
         let since = self.core.state().busy?;

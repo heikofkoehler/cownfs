@@ -22,6 +22,12 @@ use crate::xdr::Writer;
 /// commit directly.)
 pub const PARKED: u64 = u64::MAX - 1;
 
+/// A sync interval for tests: the background thread commits if a client waits for
+/// that, and never because a change is old or the volume rests, also if the log of
+/// this node confirms changes. Two other reasons stay: a snapshot is being deleted,
+/// and the log has given up, so that its mark has to go.
+pub const ON_DEMAND: u64 = u64::MAX - 2;
+
 /// The background sync thread of `slot`. It commits as soon as a client
 /// waits for that, and else once per interval, or sooner if the log of this node
 /// confirms changes: see [`VolumeSlot::interval`]. It holds a Weak, so it exits
@@ -649,6 +655,15 @@ mod tests {
         assert_eq!(coord.wait_for(id, MS), Synced::Yes);
         // It comes back with another interval.
         slot.txg_interval_ms.store(HOUR, Ordering::Relaxed);
+        assert_eq!(ticket(&slot), Synced::Yes);
+    }
+
+    /// By the clock it would commit what nobody waits for.
+    #[test]
+    fn a_thread_on_demand_commits_for_tickets() {
+        let (slot, _health) = start(placeholder_fs(), ON_DEMAND);
+        assert_eq!(slot.interval(), ON_DEMAND);
+        assert_eq!(ticket(&slot), Synced::Yes);
         assert_eq!(ticket(&slot), Synced::Yes);
     }
 

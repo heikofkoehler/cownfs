@@ -21,7 +21,7 @@ use churnfs_core::engine::Fs;
 use churnfs_object::ObjectVolume;
 
 use crate::local_log::LocalReplies;
-use crate::server::PARKED;
+use crate::server::ON_DEMAND;
 
 /// A file in any volume: inode numbers repeat between volumes, and between the
 /// live files of one and its snapshots. Sorted by volume first.
@@ -167,7 +167,8 @@ impl VolumeSlot {
 
     /// May a reply go out for a change that the log has? Not that the volume is
     /// still ours: that is asked last ([`Self::unconfirmed`]).
-    pub(crate) fn log_confirms(&self) -> bool {
+    #[doc(hidden)]
+    pub fn log_confirms(&self) -> bool {
         let young = |v: &Arc<ObjectVolume>| {
             let log = v.log();
             log.is_some_and(|log| log.younger_than(self.local.limits.unsaved))
@@ -182,7 +183,7 @@ impl VolumeSlot {
         let interval = self.txg_interval_ms.load(Ordering::Relaxed);
         let log = self.volume.as_ref().and_then(|v| v.log());
         // Above are the values that tests give the thread.
-        if log.is_none() || interval >= PARKED {
+        if log.is_none() || interval >= ON_DEMAND {
             return interval;
         }
         interval.min(self.local.limits.unsaved.as_millis() as u64)

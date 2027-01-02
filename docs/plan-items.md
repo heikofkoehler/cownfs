@@ -501,7 +501,7 @@ Shows that the log keeps its promise before it is the default for anything that 
 core, object and nfs tests, nightly.yml, e2e. Merges before 3.28b and 4.19, which is built beside it.
 
 - **3.39a**, the tools *(merged)*: the `Ledger` of 5.17 (nfs/tests/common/nodes.rs) gets a history of states and a parameter for the level; a simulated server (nfs/tests/common/sim.rs) and its clock (object/lab.rs). After 3.35.
-- **3.39b**: the tests. After 3.36b and 3.37.
+- **3.39b**, the tests *(merged)*: nfs/tests/p101_local_faults.rs over the tools, with a log on a simulated disk (nfs/tests/common/logged.rs). After 3.36b and 3.37.
 
 Tests A, B and C of the [log design](local-log-design.md#10-tests-that-would-find-a-wrong-design) over the whole server in one process, with a simulated disk, store and clock. Seeds can be repeated. A short run in the PR checks, a long one each night. Each rule is switched off once, and the test must find it: the mark, the epoch, the barrier, the new ID after damage, the check of the lease, the skip of the numbers, the 10 s. In e2e: `kill -9` and start on the same disk under load, 20 times, nothing lost and no takeover; the same with the disk removed; a pause of 20 s.
 
@@ -509,19 +509,32 @@ As built in 3.39a:
 
 - `Ledger` is for many clients in real time. Each confirmed write begins a state of its block. With `Level::Local { taken: true }` a check accepts an earlier one if everything lost since was confirmed within 10 s before the last confirmation, and if nothing is there that was sent after a lost write was confirmed.
 - `Sim` is one client with one request at a time; the clock stands still unless a step moves it. `act` does one step, `run` random ones from a seed. A state is as old as its first confirmation, and a loss counts as reported only if the manifest says something new. `CHURNFS_SIM_SEED=n` repeats one, `CHURNFS_SIM_RUNS=n` does so many. nfs/tests/p100_fault_tools.rs shows each kind of step at `s3`.
-- `Lab::switch_off` switches one `Rule` off. `Mark` and `Numbers` are in place.
+- `Lab::switch_off` switches one `Rule` off. Each test of a rule is also in p101.
 
-What is left for 3.39b:
+As built in 3.39b:
 
-- A `Start` (sim.rs) that opens the log on the `SimDisk` it gets, and hands the confirmations of the log to the server. Whoever hears them must not keep the log alive, or the simulated process never ends. `Limits.slow` and `Limits.quiet` of 3.37 go by the real clock: set them to an hour. The 10 s are switched off with `Limits.unsaved`. `LocalLog::sync_running` is no sign that the log has nothing to do (`Started::quiet`): it stays set after the log found no space.
-- A commit only on demand. With a log `VolumeSlot::interval` is at most `Limits.unsaved`, and the commit loop measures that by the real clock. So in a `Sim` that runs for more than 10 s a commit comes that no step asked for. It moves the request at which `At::Store` crashes, and it can store what an order expects to lose. `PARKED` is no way out, since then a waiting reply gets no commit either: give the loop a value that means "only on demand" and that `interval` does not cap.
-- A clearing of the mark (test A): through `Sim::slot` and `Sim::volume`, which give a test what the owner serves. A full volume is `Options::blocks`, and a disk that fails or is full is `Act::DiskFails`.
-- One line each for the other rules. `Epoch`: `MarkState::holds` is true after a replay that no commit has stored. `Barrier`: `VolumeLog` forgets a barrier and gives the next record the change before it as stored. `NewId`: a damaged log keeps its ID. `Lease`: `VolumeSlot::serving` and `unconfirmed` do not ask for the lease.
-- Orders that find them are in the description of each `Act`: `Epoch` needs `Hold` before the start, so that no commit follows the replay; `NewId` needs a `Pass` before `Flip`, since without a beat the log cannot know what it lacks; `Lease` needs a commit before the `Cut`, or the 10 s refuse first.
-- The tests A, B and C at `local`, the long run and its job in nightly.yml, and the parts in e2e. Test D needs the disk of 3.37 for a sync that hangs. The log of 64 MB, its smallest, takes a few GB of memory in a debug build, so run one `Sim` at a time.
-- The clock of `Lab` does not move the times in object/liveness/left.rs, the pauses and limits in object/liveness.rs, nor the time in a record and in the mark. In a `Sim` do not call `judge_records`, whose thread sends requests by itself: call `judge_records_now` in a step, or `judge_records_at(now, passed)` for the hour and the 7 days.
+- The rules are switched off where the product decides, each with one call of `lab::off`, which is a constant `false` in a real server. `Sim` never has a copy of a rule. The 10 s are switched off with `Limits.unsaved`. They also refuse a reply after an outage that is longer than the lease, so an order that is to show `Lease` switches them off in both runs.
+- `ON_DEMAND` is a sync interval for tests: the server commits for a client that waits, and never because a change is old or the volume rests. It still commits while a snapshot is being deleted, and to clear the mark of a log that has given up. Whoever changes the reasons for a commit keeps that, or the places at which a crash comes move.
+- `Act::Hold` stops the next manifest, `Act::HoldData` the next upload of a commit, before its manifest is built. Each step ends when the commits that it has caused have ended (`TxgCoord::rests`, for tests only), unless one is held.
+- `a_slow_commit` has the orders that random steps reach too rarely: a process that goes on after a slow commit, with changes at each moment of it.
+- `LocalLog::rests` says that the writer has done all it can and has told everybody, also after a failure. `Logged` waits for it, and `Gate` lets the syncs of a disk hang (`Act::Hang`, `Act::GoOn`).
+- `Sim::ask` gives up on a reply if the server itself says that the log may not answer. What comes later is judged when it comes.
+- An opening is refused if the file `id` of a log and the frames with its ID are both damaged, or if an older copy of the log has another ID. Nothing is lost then, and a person decides. `Sim` accepts that only after two damages or after `PutBack`.
+- An opening that replays a log waits for the store as long as it takes, also when the session of its process has ended (`PatientDevice` knows neither). That does no harm: a commit of it is refused if another node has the volume meanwhile. A simulated process could not end, so `Line::give_up` then gives it an error that is no outage.
+- Test C takes every 31st order of three steps in the PR checks. At night it takes all of them, and a seventh of those of four steps, another one each night. `CHURNFS_SIM_SECS=n` goes on with new seeds for that long.
+- In e2e: 20 kills under one ledger, a lost disk, and a pause after which another node has the volume ([e2e/README.md](../e2e/README.md)).
 
-Limits of `Sim`: with a log, a seed repeats the steps, but not surely the call of the disk at which a crash comes. Not in it: the controller, grace periods and reclaims, the real waiting for a silent owner, housekeeping, times of files, a clock that is set back, and a kernel client. It has one volume; 4.19 needs more.
+Not in these tests:
+
+- An operation that fails halfway, which ends the process like a crash; a change of the level (V2.9), a rollback (V3.6), and two volumes that share a log (4.19).
+- A process that stands still for more than 5 s between the last look at its lease and the sending of a reply can confirm a change that is lost; no test holds a reply there.
+- Two requests at once. A reply that waits is looked at again only when something settles, so a log that confirms too early can stay hidden behind the one request.
+- A log that fills a segment, or has its full size. Whether a segment is used again too early, or although a beat names it, is tested in object/local_log/tests.rs.
+- A process that gets a volume back which it had before: 4.13.
+- A start whose volume is not opened at once while its old records are judged. object/tests/replay.rs tests that they stay.
+- The write verifier, without which clients would not send lost unsynced writes again: `r2_boot_verifier_changes_on_restart`.
+
+Limits of `Sim`: with a log, a seed repeats the steps and the place of a damage, but not surely the call of the disk at which a crash or an error comes, nor what follows a lost manifest while the log hangs (1 of 500 seeds). Not in it: the controller, grace periods and reclaims, the real waiting for a silent owner, housekeeping, times of files, a clock that is set back, and a kernel client. It has one volume; 4.19 needs more.
 
 ### 3.40 Memory of a server that reads back what it stored (S)
 
@@ -769,6 +782,8 @@ The same happens to more clients once the process goes on after a move: node A h
 
 A record of a client that came by a move stays when the volume leaves again, as long as the host renews its own ID: about 900 bytes, and it counts for `--max-clients`. One that holds nothing any more could go with the volume (`drop_volume`).
 
+From 3.39b: in `Sim` (nfs/tests/common/sim.rs) a process never gets a volume back which it had before: `Sim::ready` ends it first. With several volumes that is an ordinary move there and back, with the log of the process still there. Let it live then, and test it.
+
 A wait for the store makes the grace periods of all volumes longer, since it says nothing of the volume. A closed gate does so only for its own (`StateManager::keep_out`).
 
 Not repaired, and older than 4.10: a single server on `s3://` with `--state-wal` replays its file also if another node had the volume meanwhile, and may have given the locks to others. Tie the file to the epoch of the volume, or refuse the option for a volume in a bucket, as `--cluster` does.
@@ -885,6 +900,7 @@ Brings the density test (nfs/tests/density.rs): 10,000 open volumes in the PR ch
 *Local log*: the log has one thread per node, which does not count against this item. At `local` a waiting client is answered by the log and starts no commit, so most commits follow the interval. New reasons to enter the queue: the first change after the mark was cleared (at once), the oldest unsaved change is 1 s old, the mark is to be cleared after a minute, the word `open` of a loss is to be cleared (4.10), the log cannot answer. Keep the volumes in the order of these times instead of a timer for each. Uploads that hang must not hold up the log.
 
 From 3.37, what the thread of a volume does for the log and the queue has to take over: it clears the mark a minute after the last change, and at once when the log has failed. And while the log is in use, a change waits at most `Limits::unsaved` (10 s) for its commit, also with a longer interval and if no client asks for anything more (`VolumeSlot::interval`).
+From 3.39b: with the interval `server::ON_DEMAND` a volume never commits by age or rest, also not for the new reasons above: the change after a cleared mark, the age of 1 s, the minute at rest. Three reasons stay: a client that waits, a snapshot that is being deleted, and a log that has given up, whose mark has to go. nfs/tests/p101_local_faults.rs depends on the first part; it does not test the last two reasons. Its `Sim` takes a commit as ended when `TxgCoord::rests` says so. Give `Sim` a second volume in the same log: one that cannot upload beside one that is replayed, a takeover of one of the two, and a clean stop with records of the other.
 From 4.10: `next_grace_end` says when the next grace period ends, over all volumes, in one step. The hook of a period (`Ended`) is where the reason "the word `open` is to be cleared" enters the queue.
 
 ### 4.20 10,000 connections (S)
@@ -1061,7 +1077,7 @@ server/{commit_loop,waiting}.rs, nfs/local_log.rs. After 3.37, where the level i
 
 The change of the level at run time, in the order of [section 6](local-log-design.md#6-what-needs-the-bucket-before-it-is-answered) of the log design: to `s3`, stop confirming from the log, then store the setting with everything before it and without the mark, then answer; to `local`, store the setting and the mark, then confirm from the log. An unknown value counts as `s3`. A volume without a setting follows the option of its node, so all nodes of a cluster should have the same. The admin port shows the level asked for and the one in effect, which differ on a node without a log. The namespace volumes of V5.4 are always `s3`.
 
-Tests: p75 with two volumes of different levels on one node; a change of the level at every point of a constant writer with a takeover after it: after "now `s3`" nothing confirmed is lost.
+Tests: a step of `Sim` ([3.39](#339-fault-tests-of-the-two-levels-m)) that changes the level, in random orders and with a crash at each request of it; p75 with two volumes of different levels on one node; a change of the level at every point of a constant writer with a takeover after it: after "now `s3`" nothing confirmed is lost.
 
 ## M5. Snapshots and branches, format measured and frozen, then the trial
 
@@ -1759,7 +1775,7 @@ Opens and locks refer to files that may be gone. Close the gate first and let th
 
 Tests: the model of 5.2 with rollbacks against full reachability; a crash at every request; a client with an old handle gets the old content or STALE, never another file.
 
-*Local log*: the rollback is a barrier (it goes through `Fs::change`), and one commit, and the gate opens only when it is stored. Its manifest says that the log is used up to the newest `seq`; otherwise a crash right after it would replay the abandoned changes onto the checkpoint. That is the most dangerous case of this item: test a crash at every step with records on both sides of the rollback. The dead blocks are released as internal work without records.
+*Local log*: the rollback is a barrier (it goes through `Fs::change`), and one commit, and the gate opens only when it is stored. Its manifest says that the log is used up to the newest `seq`; otherwise a crash right after it would replay the abandoned changes onto the checkpoint. That is the most dangerous case of this item: test a crash at every step with records on both sides of the rollback, with a step of `Sim` ([3.39](#339-fault-tests-of-the-two-levels-m)). The dead blocks are released as internal work without records.
 
 ### V4.15 Limits for a whole tree (L)
 

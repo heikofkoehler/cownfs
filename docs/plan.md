@@ -11,8 +11,8 @@ plan, and earlier plans, are in [history.md](history.md).
 
 **State on 2027-01-02:** M0 and M2 are reached. The code of M1 is merged, and its
 gate still needs four green nights. Waves 1 to 12 are merged, and of later waves also 3.28a,
-3.37, 3.39a, 3.40, 4.8 to 4.10, 4.11a, 4.20, 4.23, 5.6, 5.9, 5.10, V3.4, V4.3, V4.5 and V5.1. So `local` is
-the default level. Being built or reviewed: 3.39b, 4.13 and 4.19. The work runs in [lanes](#lanes).
+3.37, 3.39, 3.40, 4.8 to 4.10, 4.11a, 4.20, 4.23, 5.6, 5.9, 5.10, V3.4, V4.3, V4.5 and V5.1. So `local` is
+the default level. Being built or reviewed: 4.13, 4.19 and 5.11. The work runs in [lanes](#lanes).
 
 ## The plan at a glance
 
@@ -66,9 +66,9 @@ that change a stored format.
 | 11 | merged | M3, M4, M5 | 3.35 Local log 2 of 5: records and replay; 4.5 Open state 2 of 2; 4.6 Lock range table; 5.3 Snapshots 3 of 3; 5.23 Remove etcd |
 | 12 | merged | M3, M4, M5 | 3.36a Local log 3 of 5: mark and loss **F**; 3.36b Local log 3 of 5: restart and replay; 4.7 Lock operations; 5.7 Directory records; 5.16 Server image and systemd; V4.2 Missing segment is an error |
 | 13 | merged: 3.28a, 3.37, 3.39a, 3.40, 4.10, 4.23, 5.6, V5.1 | M3, M4, M5 | 3.37 Local log 4 of 5: replies from the log, `local` is the default; 4.10 Grace, verifier and state per volume; V2.1 Released manifest **F**; 5.6 Metadata and data segments; V5.1 Volume ID is the uuid **F**; 3.28a M3 measurement: tools; 3.39a Fault tests: tools; 3.40 Memory when reading back; 4.23 No I/O error when all nodes start again |
-| 14 | merged: 4.9, 5.9; **running**: 3.39b, 4.19 | M3, M4, M5; **gate of M3** | 3.39b Fault tests of the two levels; 3.28b M3 measurement; 4.19 No thread, timer or loop per volume; 4.9 Lease renewal; 5.9 Extents 1 of 2 |
+| 14 | merged: 3.39b, 4.9, 5.9; **running**: 4.19 | M3, M4, M5; **gate of M3** | 3.39b Fault tests of the two levels; 3.28b M3 measurement; 4.19 No thread, timer or loop per volume; 4.9 Lease renewal; 5.9 Extents 1 of 2 |
 | 15 | merged: 5.10, V4.3; **running**: 4.13 | M3, M4, M5 | 3.38 Local log 5 of 5: many volumes; 4.13 Volume slots 2 of 2; V2.7 Commit interval; 5.10 Extents 2 of 2; V4.3 Lineage **F** |
-| 16 | merged: 4.8, 4.11a | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
+| 16 | merged: 4.8, 4.11a; **running**: 5.11 | M4, M5 | 4.14 Lose one volume, keep the process; 4.8 LOCKT, RELEASE_LOCKOWNER; 5.11 Large deletes in batches; V4.4 Follow the parent's compaction; V5.2 Junction inode **F**; 4.11a Questions to the Linux client |
 | 17 | merged: V4.5 | M4, M5 | 4.15 Process-wide budgets; V2.2 Open on demand; 4.11b Kernel tests: locks, referrals, mkdir; 5.12 Streaming check; V4.5 Fork entry and first use **F** |
 | 18 | open | M4, M5 | V2.3 Close when idle; 4.21 Stop, metrics, log without a loop over volumes; 5.8 READDIR by hash; 5.13 Backup and verify; 5.18 Runbook, fsck names objects; V2.6a Due markers: format and handing out |
 | 19 | merged: V3.4 | M4, M5 | V2.8 Free the memory of volumes at rest; V2.6b Due markers: at a close and a stop; V3.4 Snapshots through the cluster **F**; V2.5 Listing opens nothing; 5.14 Restore |
@@ -176,9 +176,9 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 - *Needs* says what an item builds on, and so when it can start. Only items that are not merged yet
   are named; an item that is merged itself says so. What is needed through another item in the
   same row is left out. The reasons are in the [notes](plan-items.md).
-- **"merges after 3.39b"** is less: the item can be built beside 3.39b, but 3.39b merges first. It
-  then takes in `main` and is tested again, as always. Whoever needs the item also waits until
-  3.39b has passed both reviews, and starts from both.
+- **"merges after X"** is less: the item can be built beside X, but X merges first. It then takes in
+  `main` and is tested again, as always. Whoever needs the item also waits until X has passed both
+  reviews, and starts from both.
 - *Gate* is the first one that waits for the item.
 
 **Clients**: opens, locks, leases, connections
@@ -223,12 +223,12 @@ NFS side, the next three the storage engine, the last one is packaging and tooli
 | 3.36b Local log 3 of 5: restart and replay | merged | M3 |
 | 3.37 Local log 4 of 5 | merged | M3 |
 | 3.39a Fault tests: tools | merged | M3 |
-| 3.39b Fault tests of the two levels | – | M3 |
+| 3.39b Fault tests of the two levels | merged | M3 |
 | 3.40 Memory when reading back | merged | M3 |
 | 4.23 No I/O error when all nodes start again | merged; what is left is in 6.5 | M3 |
-| 4.19 No thread per volume | –; merges after 3.39b | M3 |
+| 4.19 No thread per volume | – | M3 |
 | 3.28a M3 measurement: tools | merged | M3 |
-| 3.28b M3 measurement | 3.39b, 4.19 | M3 |
+| 3.28b M3 measurement | 4.19 | M3 |
 | 3.38 Local log 5 of 5 | – | M4 |
 | V2.7 Commit interval | – | M4 |
 | 4.15 Budgets | 4.19 | M4 |

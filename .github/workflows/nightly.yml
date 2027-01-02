@@ -323,6 +323,55 @@ jobs:
             fi
           done
 
+  local-faults:
+    name: The level local under faults (random and all short orders)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      # New random seeds every night. A failure prints its seed; to repeat it, set
+      # CHURNFS_SIM_SEED and leave CHURNFS_SIM_SECS out.
+      - name: Random orders (40 min)
+        shell: bash   # sets pipefail: tee must not hide a test failure
+        env:
+          CHURNFS_SIM_SEED: ${{ github.run_id }}000
+          CHURNFS_SIM_SECS: 2400
+        run: |
+          cargo test --release -p churnfs-nfs --test p101_local_faults random_orders_nightly \
+            -- --ignored --nocapture 2>&1 | tee local-random.log
+      # Each order of four steps comes once in seven nights.
+      - name: Every order of three steps, some of four, and no commit by the clock
+        if: success() || failure()
+        shell: bash
+        env:
+          CHURNFS_SIM_SEED: ${{ github.run_number }}
+        run: |
+          for t in every_order_nightly no_commit_by_the_clock_nightly; do
+            cargo test --release -p churnfs-nfs --test p101_local_faults $t \
+              -- --ignored --nocapture 2>&1 | tee -a local-orders.log
+          done
+      - name: The tests were not empty
+        shell: bash
+        run: |
+          for log in local-random.log local-orders.log; do
+            if grep -q '^running 0 tests' "$log" \
+              || ! grep -qE 'sim: [1-9][0-9]* (seeds|orders)' "$log"; then
+              echo "::error::$log: checked nothing"
+              exit 1
+            fi
+          done
+      - name: Upload the logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-faults-logs
+          path: |
+            local-random.log
+            local-orders.log
+
   chaos:
     name: T7 chaos (1h SIGKILL loop)
     runs-on: ubuntu-latest
