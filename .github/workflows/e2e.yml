@@ -26,8 +26,6 @@ jobs:
             args: --cluster-only
           - name: namespace
             args: --namespace-only
-          - name: namespace-etcd
-            args: --namespace-only --etcd
     steps:
       # Containers mount with the runner's kernel, so check that first. The
       # modprobe status decides: /proc/filesystems lists nfs4 as soon as the

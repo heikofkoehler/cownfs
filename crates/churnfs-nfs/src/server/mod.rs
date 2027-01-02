@@ -338,6 +338,7 @@ impl Shared {
             admin_token: None,
             exports: Arc::default(),
         };
+        shared.state.health().log_missing();
         let slot = shared.make_slot(fs, volume);
         // The table is new, so there is room.
         let _ = shared.slots.insert(slot);

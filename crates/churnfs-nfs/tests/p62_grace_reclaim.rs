@@ -158,7 +158,7 @@ fn reclaim_after_restart() {
     // Reclaim a byte-range lock (pre-restart stateid unknown -> zeros).
     let mut ops = Ops::new();
     ops.putfh(&uuid, ino);
-    ops.lock_new_reclaim(clientid_b, 2, 0, 100, &[0u8; 16], b"lockowner", true);
+    ops.lock_new_reclaim(2, clientid_b, 2, 0, 100, &[0u8; 16], b"lockowner", true);
     let (_, res) = c.call(b"reclaim-lock", ops);
     assert!(
         matches!(res[1], Reply::Lock { .. }),
@@ -169,7 +169,7 @@ fn reclaim_after_restart() {
     // New (non-reclaim) lock during grace -> GRACE.
     let mut ops = Ops::new();
     ops.putfh(&uuid, ino);
-    ops.lock_new_reclaim(clientid_b, 2, 200, 100, &open, b"lockowner2", false);
+    ops.lock_new_reclaim(3, clientid_b, 2, 200, 100, &open, b"lockowner2", false);
     let (_, res) = c.call(b"new-lock-during-grace", ops);
     expect_op_err(&res, 1, NFS4ERR_GRACE, "new lock during grace");
 

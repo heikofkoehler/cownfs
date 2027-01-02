@@ -77,17 +77,6 @@
 //! controller deletes only what has ended. So a missing object means that the
 //! session is over. Deleting the object of a *running* process by hand lets that
 //! one answer reads for up to `T` beside the next owner of its volumes.
-//!
-//! # A store without `If-Match`
-//!
-//! Then a process reads its object before it writes, and so does a breaker. A
-//! beat that was under way can overwrite `broken`. So takers believe `broken`
-//! only after it stood still for another `W`, and wait twice after a crash.
-//!
-//! What remains there: a beat that is under way for longer than that. It makes
-//! the session look alive again. The process gives up once it finds that the
-//! beat took longer than `T`; until then its reads can be stale. No write is
-//! lost.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -282,31 +271,18 @@ impl Claim {
     }
 }
 
-/// One version of an object, to compare and to replace.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Version {
-    Tag(ETag),
-    /// From a store without ETags: the content.
-    Raw(Vec<u8>),
-}
-
 /// An object as it is now, with its version.
-fn read(bucket: &dyn Bucket, key: &str) -> io::Result<Option<(Vec<u8>, Version)>> {
-    match bucket.get_if_changed(key, None) {
-        Ok(Fetched::Missing) => Ok(None),
-        Ok(Fetched::Object { data, etag }) => Ok(Some((data, Version::Tag(etag)))),
-        Ok(Fetched::Unchanged) => Err(io::Error::other("no answer to an unconditional GET")),
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-            let data = bucket.get(key)?;
-            Ok(data.map(|data| (data.clone(), Version::Raw(data))))
-        }
-        Err(e) => Err(e),
+fn read(bucket: &dyn Bucket, key: &str) -> io::Result<Option<(Vec<u8>, ETag)>> {
+    match bucket.get_if_changed(key, None)? {
+        Fetched::Missing => Ok(None),
+        Fetched::Object { data, etag } => Ok(Some((data, etag))),
+        Fetched::Unchanged => Err(io::Error::other("no answer to an unconditional GET")),
     }
 }
 
 /// A session object that was read: its version, and its content unless that
 /// does not decode. Such a session has not ended.
-pub type FoundSession = (Option<SessionObject>, Version);
+pub type FoundSession = (Option<SessionObject>, ETag);
 
 /// The object of `session`, or `None` if there is none.
 pub fn read_session(
@@ -328,7 +304,7 @@ pub fn read_claim(
     bucket: &dyn Bucket,
     root: &str,
     node: &str,
-) -> io::Result<Option<(io::Result<Claim>, Version)>> {
+) -> io::Result<Option<(io::Result<Claim>, ETag)>> {
     let found = read(bucket, &ClusterKeys::new(root)?.node(node)?)?;
     Ok(found.map(|(raw, version)| (Claim::decode(&raw), version)))
 }
@@ -341,7 +317,7 @@ pub fn read_claim(
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Watch {
     /// None: no read has succeeded yet.
-    version: Option<Version>,
+    version: Option<ETag>,
     /// For how long `version` has been seen unchanged, up to `until`. Never
     /// more than what has passed.
     silent: Duration,
@@ -367,13 +343,7 @@ impl Watch {
     /// A read sent at `asked` and answered at `now` found `version`. Processes
     /// beat once per `interval`. Returns whether it is another version than
     /// the one before.
-    pub fn saw(
-        &mut self,
-        version: Version,
-        asked: Instant,
-        now: Instant,
-        interval: Duration,
-    ) -> bool {
+    pub fn saw(&mut self, version: ETag, asked: Instant, now: Instant, interval: Duration) -> bool {
         if self.version.as_ref() != Some(&version) {
             let changed = self.version.is_some();
             *self = Self {
@@ -400,7 +370,7 @@ impl Watch {
         self.silent >= policy.takeover_wait()
     }
 
-    pub fn version(&self) -> Option<&Version> {
+    pub fn version(&self) -> Option<&ETag> {
         self.version.as_ref()
     }
 }
@@ -425,7 +395,7 @@ pub fn break_session(
     root: &str,
     node: &str,
     session: u64,
-    watched: &Version,
+    watched: &ETag,
     by: (&str, u64),
 ) -> io::Result<Break> {
     let key = ClusterKeys::new(root)?.session(node, session)?;
@@ -437,31 +407,16 @@ pub fn break_session(
         volumes: Vec::new(),
         by: Some((by.0.to_string(), by.1)),
     };
-    let sent = match watched {
-        Version::Tag(tag) => bucket.put_if_match(&key, broken.encode(), tag).map(drop),
-        Version::Raw(_) => Err(ReplaceError::Io(io::ErrorKind::Unsupported.into())),
-    };
-    let failed = match sent {
-        Ok(()) => return Ok(Break::Ended(SessionState::Broken)),
+    let failed = match bucket.put_if_match(&key, broken.encode(), watched) {
+        Ok(_) => return Ok(Break::Ended(SessionState::Broken)),
         Err(ReplaceError::Stale) => None,
         Err(ReplaceError::Io(e)) => Some(e),
     };
     // It may have been stored all the same.
-    let now = match read_session(bucket, root, node, session)? {
-        None => return Ok(Break::Missing),
-        Some((Some(o), _)) if o.state.is_final() => return Ok(Break::Ended(o.state)),
-        Some((_, version)) => version,
-    };
-    match failed {
-        None => Ok(Break::Changed),
-        Some(e) if e.kind() == io::ErrorKind::Unsupported => {
-            if now != *watched {
-                return Ok(Break::Changed);
-            }
-            bucket.put(&key, broken.encode())?;
-            Ok(Break::Ended(SessionState::Broken))
-        }
-        Some(e) => Err(e),
+    match read_session(bucket, root, node, session)? {
+        None => Ok(Break::Missing),
+        Some((Some(o), _)) if o.state.is_final() => Ok(Break::Ended(o.state)),
+        Some(_) => failed.map_or(Ok(Break::Changed), Err),
     }
 }
 
@@ -518,7 +473,7 @@ fn holds_at(at: Option<Stamp>, over: bool, now: &Stamp, stale_after: Duration) -
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 struct Beats {
     /// The newest version we know to be ours. The next beat replaces it.
-    last: Option<Version>,
+    last: Option<ETag>,
     /// The sequence number of the newest beat that was sent.
     seq: u64,
     /// The number of the newest beat that is known to be stored.
@@ -556,7 +511,7 @@ impl Beats {
 
     /// The beat that began last was stored as `version`. Returns as of when it
     /// confirms. No earlier one can be stored any more.
-    fn stored(&mut self, version: Version) -> Option<Stamp> {
+    fn stored(&mut self, version: ETag) -> Option<Stamp> {
         self.last = Some(version);
         self.stored = self.seq;
         std::mem::take(&mut self.unresolved).pop().map(|(_, t0)| t0)
@@ -598,8 +553,6 @@ pub struct NodeLease {
     session: u64,
     policy: LivenessPolicy,
     beats: Mutex<Beats>,
-    /// The store has no conditional replace: read, compare, write.
-    plain: AtomicBool,
     confirmed: Arc<Confirmed>,
     /// Somebody else ended the session, for good.
     replaced: AtomicBool,
@@ -643,7 +596,6 @@ impl NodeLease {
                 session,
                 policy: policy.clone(),
                 beats: Mutex::default(),
-                plain: AtomicBool::new(false),
                 confirmed: Confirmed::new(policy.stale_after),
                 replaced: AtomicBool::new(false),
                 volumes: Mutex::new(Vec::new()),
@@ -702,17 +654,17 @@ impl NodeLease {
 
     /// Wait until the session that has the node ID has ended, and break it if
     /// it is silent. Returns the version of the claim that we may replace.
-    fn wait_for_node_id(&self) -> io::Result<Option<Version>> {
+    fn wait_for_node_id(&self) -> io::Result<Option<ETag>> {
         /// Who has the node ID.
         enum Holder {
             /// Nobody: this is the claim we may replace.
-            Gone(Option<Version>),
+            Gone(Option<ETag>),
             /// What we watch is the object of `session`, or the claim itself if
             /// that does not decode.
             Live {
-                claim: Version,
+                claim: ETag,
                 session: Option<u64>,
-                seen: Version,
+                seen: ETag,
             },
         }
         let bucket = self.bucket.as_ref();
@@ -794,7 +746,7 @@ impl NodeLease {
 
     /// Create our session object, and replace the version `old` of the claim
     /// by our own. `Ok(false)`: another process has the node ID by now.
-    fn begin(&self, old: Option<Version>) -> io::Result<bool> {
+    fn begin(&self, old: Option<ETag>) -> io::Result<bool> {
         let mut trouble = Trouble::new(self);
         while let Err(e) = self.create() {
             trouble.suffer(e)?;
@@ -808,24 +760,11 @@ impl NodeLease {
             }
         }
         trouble.over();
-        // Only now can we know whether the store has `If-Match`, if everything
-        // was new.
+        // The claim may have taken long: confirm the session as of now.
         while let Err(e) = self.beat(SessionState::Live) {
             trouble.suffer(e)?;
         }
-        if !self.is_plain() {
-            return Ok(true);
-        }
-        // Another process may have read the claim before we wrote it, and write
-        // after us.
-        std::thread::sleep(self.policy.interval.min(self.policy.stale_after));
-        loop {
-            match read_claim(self.bucket.as_ref(), &self.root, &self.node) {
-                Ok(Some((Ok(c), _))) if c.session == self.session => return Ok(true),
-                Ok(_) => return Err(self.in_use()),
-                Err(e) => trouble.suffer(e)?,
-            }
-        }
+        Ok(true)
     }
 
     /// The first beat.
@@ -833,17 +772,12 @@ impl NodeLease {
         let mut beats = self.beats.lock().unwrap();
         let object = self.object(beats.begin(Stamp::now()), SessionState::Live);
         let version = match self.bucket.put_create_etag(&self.key, object.encode()) {
-            Ok(tag) => Version::Tag(tag),
+            Ok(tag) => tag,
             // An earlier try was stored, and its answer was lost.
             Err(CreateError::Exists) => {
                 let found =
                     read_session(self.bucket.as_ref(), &self.root, &self.node, self.session);
                 return self.accept(beats.found(found?)).map(drop);
-            }
-            Err(CreateError::Io(e)) if e.kind() == io::ErrorKind::Unsupported => {
-                self.plain.store(true, Ordering::SeqCst);
-                self.bucket.put(&self.key, object.encode())?;
-                Version::Raw(object.encode())
             }
             Err(CreateError::Io(e)) => return Err(e),
         };
@@ -854,7 +788,7 @@ impl NodeLease {
 
     /// Replace the version `old` of the claim, or create it. `Ok(false)`: it
     /// is not what we have read any more, nor ours.
-    fn claim(&self, old: Option<&Version>) -> io::Result<bool> {
+    fn claim(&self, old: Option<&ETag>) -> io::Result<bool> {
         let key = ClusterKeys::new(&self.root)?.node(&self.node)?;
         let ours = Claim {
             node: self.node.clone(),
@@ -862,18 +796,16 @@ impl NodeLease {
         }
         .encode();
         let sent = match old {
-            // The one call every store has.
             None => match self.bucket.put_create(&key, ours.clone()) {
                 Ok(()) => return Ok(true),
                 Err(CreateError::Exists) => None,
                 Err(CreateError::Io(e)) => Some(e),
             },
-            Some(Version::Tag(tag)) => match self.bucket.put_if_match(&key, ours.clone(), tag) {
+            Some(tag) => match self.bucket.put_if_match(&key, ours.clone(), tag) {
                 Ok(_) => return Ok(true),
                 Err(ReplaceError::Stale) => None,
                 Err(ReplaceError::Io(e)) => Some(e),
             },
-            Some(Version::Raw(_)) => Some(io::ErrorKind::Unsupported.into()),
         };
         let now = read(self.bucket.as_ref(), &key)?;
         if now.as_ref().is_some_and(|(raw, _)| *raw == ours) {
@@ -882,17 +814,8 @@ impl NodeLease {
         match sent {
             None => Ok(false),
             Some(_) if now.as_ref().map(|(_, v)| v) != old => Ok(false),
-            Some(e) if e.kind() == io::ErrorKind::Unsupported => {
-                self.plain.store(true, Ordering::SeqCst);
-                self.bucket.put(&key, ours).map(|()| true)
-            }
             Some(e) => Err(e),
         }
-    }
-
-    /// Does the store lack `If-Match`?
-    fn is_plain(&self) -> bool {
-        self.plain.load(Ordering::SeqCst)
     }
 
     fn pause(&self) {
@@ -941,14 +864,8 @@ impl NodeLease {
         let mut beats = self.beats.lock().unwrap();
         let stops = |found| found == Found::Stopped && state == SessionState::Stopped;
         for _ in 0..3 {
-            let looked = Stamp::now();
-            let plain = self.is_plain();
-            let last = match beats.last.clone() {
-                Some(Version::Tag(tag)) if !plain => Some(tag),
-                _ => None,
-            };
-            if last.is_none() {
-                // First look whether the object still is ours.
+            if beats.last.is_none() {
+                // The first beat had no answer. Look whether it is there.
                 let found =
                     beats.found(read_session(bucket, &self.root, &self.node, self.session)?);
                 if stops(found) {
@@ -956,31 +873,13 @@ impl NodeLease {
                 }
                 self.accept(found)?;
             }
+            let last = beats.last.clone().expect("found above");
             let object = self.object(beats.begin(Stamp::now()), state).encode();
-            let sent = match &last {
-                Some(tag) => bucket
-                    .put_if_match(&self.key, object, tag)
-                    .map(Version::Tag),
-                None => bucket
-                    .put(&self.key, object.clone())
-                    .map(|()| Version::Raw(object))
-                    .map_err(ReplaceError::Io),
-            };
-            match sent {
+            match bucket.put_if_match(&self.key, object, &last) {
                 Ok(version) => {
-                    if last.is_none() && !looked.is_within(self.policy.stale_after) {
-                        // We may have written over `broken`, long after.
-                        return Err(self.lost());
-                    }
                     let t0 = beats.stored(version);
                     t0.into_iter().for_each(|t0| self.confirmed.confirm(t0));
                     return Ok(());
-                }
-                Err(ReplaceError::Io(e)) if e.kind() == io::ErrorKind::Unsupported => {
-                    if last.is_none() {
-                        return Err(e);
-                    }
-                    self.plain.store(true, Ordering::SeqCst);
                 }
                 // It may have been stored, or may still be. The next beat finds
                 // out.
@@ -1001,14 +900,10 @@ impl NodeLease {
 
     /// Draw the conclusion from what our object says.
     fn accept(&self, found: Found) -> io::Result<()> {
-        // Without `If-Match` a beat that was under way for long may have
-        // written over `broken`.
-        let trusted = |t0: &Stamp| !self.is_plain() || t0.is_within(self.policy.stale_after);
         match found {
-            Found::Beat(t0) if trusted(&t0) => self.confirmed.confirm(t0),
-            Found::Same => {}
-            Found::Forgotten if !self.is_plain() => {}
-            _ => return Err(self.lost()),
+            Found::Beat(t0) => self.confirmed.confirm(t0),
+            Found::Same | Found::Forgotten => {}
+            Found::Stopped | Found::Over => return Err(self.lost()),
         }
         Ok(())
     }
@@ -1167,10 +1062,10 @@ fn io_err(e: io::Error) -> FsError {
 /// Trouble with the store that may pass, unlike an answer that will not
 /// change.
 fn is_temporary(e: &io::Error) -> bool {
-    use io::ErrorKind::{AlreadyExists, InvalidData, InvalidInput, NotFound, Unsupported};
+    use io::ErrorKind::{AlreadyExists, InvalidData, InvalidInput, NotFound};
     !matches!(
         e.kind(),
-        AlreadyExists | InvalidData | InvalidInput | NotFound | Unsupported
+        AlreadyExists | InvalidData | InvalidInput | NotFound
     )
 }
 
@@ -1185,25 +1080,20 @@ enum Verdict {
 
 /// Judge the owner of a volume by its session object, which was asked for at
 /// `asked`, after the manifest that names it was read, and arrived at `now`.
-/// `plain`: the store has no `If-Match`.
 fn judge(
     watch: &mut Watch,
     found: Option<FoundSession>,
     (asked, now): (Instant, Instant),
-    plain: bool,
     policy: &LivenessPolicy,
 ) -> Verdict {
     let Some((object, version)) = found else {
         return Verdict::Free(Free::Missing);
     };
     watch.saw(version, asked, now, policy.interval);
-    let due = watch.is_due(policy);
     match object.map(|o| o.state) {
         Some(SessionState::Stopped) => Verdict::Free(Free::Stopped),
-        // A late beat can overwrite it there.
-        Some(SessionState::Broken) if plain && !due => Verdict::Wait,
         Some(SessionState::Broken) => Verdict::Free(Free::Broken),
-        Some(SessionState::Live) | None if due => Verdict::Due,
+        Some(SessionState::Live) | None if watch.is_due(policy) => Verdict::Due,
         Some(SessionState::Live) | None => Verdict::Wait,
     }
 }
@@ -1394,13 +1284,7 @@ impl<'a> Waiter<'a> {
         let asked = Instant::now();
         let found = read_session(bucket, self.root, node, *session).map_err(io_err)?;
         let times = (asked, Instant::now());
-        match judge(
-            &mut seen.watch,
-            found,
-            times,
-            lease.is_plain(),
-            &lease.policy,
-        ) {
+        match judge(&mut seen.watch, found, times, &lease.policy) {
             Verdict::Free(why) => free(why),
             Verdict::Wait => {
                 if first {
@@ -1528,12 +1412,7 @@ pub fn force_volume(
                 if !ended {
                     let done = break_session(bucket, root, &node, session, &version, by);
                     let changed = done.map_err(io_err)? == Break::Changed;
-                    if lease.is_plain() {
-                        // Look once more, when a beat that was under way is
-                        // there.
-                        std::thread::sleep(lease.policy.stale_after / 2);
-                    }
-                    if changed || lease.is_plain() {
+                    if changed {
                         continue;
                     }
                 }
@@ -1682,6 +1561,10 @@ mod tests {
         }
     }
 
+    fn tag(n: u64) -> ETag {
+        ETag::new(n.to_string())
+    }
+
     /// Where reads are always slow, each has the look of one after an outage.
     /// A silent session is found all the same.
     #[test]
@@ -1690,7 +1573,7 @@ mod tests {
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
         let mut w = Watch::default();
-        let one = || Version::Raw(vec![1]);
+        let one = || tag(1);
         assert!(!w.saw(one(), start, start, policy.interval));
         let mut rounds = 0;
         while !w.is_due(&policy) {
@@ -1701,50 +1584,40 @@ mod tests {
         // One excuse, then two intervals of 2 s for each read.
         assert_eq!(rounds, 5);
         let t = at(1000);
-        assert!(w.saw(Version::Raw(vec![2]), t, t, policy.interval));
+        assert!(w.saw(tag(2), t, t, policy.interval));
         assert!(!w.is_due(&policy));
     }
 
-    /// A store without `If-Match`: `broken` can still be overwritten.
+    /// What ends a session frees its volumes at once. Anything else, also what
+    /// does not decode, has to stand still for `W`.
     #[test]
-    fn broken_is_final_only_with_if_match() {
+    fn only_a_final_state_frees_at_once() {
         let policy = LivenessPolicy::default();
         let start = Instant::now();
-        let look = |w: &mut Watch, state, plain, secs| {
-            let object = SessionObject {
+        let look = |w: &mut Watch, state: Option<SessionState>, secs| {
+            let object = state.map(|state| SessionObject {
                 node: "p".into(),
                 session: 1,
                 seq: 1,
                 state,
                 volumes: Vec::new(),
                 by: None,
-            };
+            });
             let at = start + Duration::from_secs(secs);
-            let found = Some((Some(object), Version::Raw(vec![state as u8])));
-            judge(w, found, (at, at), plain, &policy)
+            judge(w, Some((object, tag(1))), (at, at), &policy)
         };
-        let broken = SessionState::Broken;
-        let free = Verdict::Free(Free::Broken);
-        assert_eq!(look(&mut Watch::default(), broken, false, 0), free);
-        let mut w = Watch::default();
-        for secs in 0..15 {
-            assert_eq!(look(&mut w, broken, true, secs), Verdict::Wait);
+        for (state, why) in [
+            (SessionState::Broken, Free::Broken),
+            (SessionState::Stopped, Free::Stopped),
+        ] {
+            let seen = look(&mut Watch::default(), Some(state), 0);
+            assert_eq!(seen, Verdict::Free(why));
         }
-        assert_eq!(look(&mut w, broken, true, 15), free);
-        // The process beats again.
-        assert_eq!(look(&mut w, SessionState::Live, true, 16), Verdict::Wait);
-        assert_eq!(look(&mut w, broken, true, 17), Verdict::Wait);
-        let stopped = look(&mut w, SessionState::Stopped, true, 18);
-        assert_eq!(stopped, Verdict::Free(Free::Stopped));
-        // What does not decode has not ended.
-        let mut w = Watch::default();
-        let mut odd = |secs| {
-            let at = start + Duration::from_secs(secs);
-            let found = Some((None, Version::Raw(vec![9])));
-            judge(&mut w, found, (at, at), false, &policy)
-        };
-        assert!((0..15).all(|secs| odd(secs) == Verdict::Wait));
-        assert_eq!(odd(15), Verdict::Due);
+        for state in [Some(SessionState::Live), None] {
+            let mut w = Watch::default();
+            assert!((0..15).all(|secs| look(&mut w, state, secs) == Verdict::Wait));
+            assert_eq!(look(&mut w, state, 15), Verdict::Due);
+        }
     }
 
     /// A beat confirms as of its own start, whenever it is found.
@@ -1761,7 +1634,7 @@ mod tests {
                 volumes: Vec::new(),
                 by: None,
             };
-            Some((Some(object), Version::Raw(vec![seq as u8])))
+            Some((Some(object), tag(seq)))
         };
         let mut b = Beats::default();
         for secs in 0..3 {
@@ -1772,7 +1645,7 @@ mod tests {
         assert_eq!(b.found(live(2)), Found::Same);
         assert_eq!(b.found(live(3)), Found::Beat(at(2)));
         b.begin(at(5));
-        assert_eq!(b.stored(Version::Raw(vec![4])), Some(at(5)));
+        assert_eq!(b.stored(tag(4)), Some(at(5)));
         assert!(b.unresolved.is_empty());
         assert_eq!(b.found(None), Found::Over);
         // An outage does not fill the memory.

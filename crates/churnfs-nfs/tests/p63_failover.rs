@@ -93,7 +93,7 @@ fn failover_with_warm_state() {
         // Lock a range.
         let mut ops = Ops::new();
         ops.putfh(&uuid, ino);
-        ops.lock_new(clientid, 1, 0, 100, &stateid, b"lockowner");
+        ops.lock_new(3, clientid, 1, 0, 100, &stateid, b"lockowner");
         let res = c.check_ok(b"lock", ops);
         match &res[1] {
             Reply::Lock { .. } => {}

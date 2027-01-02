@@ -3,13 +3,19 @@
 //! to start again leaves nothing behind, and what it does in the end fits what
 //! others did in between. The loop of the server is in `change`.
 
+use std::collections::HashMap;
 use std::fmt::Debug;
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, Mutex};
 
-use churnfs_core::engine::{Fs, FsError, SetAttrs, FTYPE_DIR, FTYPE_FILE, ROOT_INO};
+use churnfs_core::engine::{
+    ChangeLog, Fs, FsError, Record, SetAttrs, FTYPE_DIR, FTYPE_FILE, ROOT_INO,
+};
+use churnfs_core::health::missing_object;
 use churnfs_core::wanted::Wanted;
 use churnfs_object::{
-    create_volume, open_volume, BucketOp, Fault, FaultBucket, MemObjectStore, ObjectVolume,
+    create_volume, open_volume, BucketOp, Fault, FaultBucket, GcPolicy, MemObjectStore,
+    ObjectVolume,
 };
 
 const BLOCK: u64 = 4096;
@@ -200,6 +206,31 @@ fn all(fs: &Fs) -> Vec<Entry> {
     out
 }
 
+/// The changes in the order of their numbers: the new inode, how many change
+/// values, and a checksum of the operation. None: a barrier.
+#[derive(Default)]
+struct Log(Mutex<Vec<Option<(u64, u64, u32)>>>);
+
+impl Log {
+    fn push(&self, seq: u64, what: Option<(u64, u64, u32)>) {
+        let mut all = self.0.lock().unwrap();
+        all.push(what);
+        assert_eq!(seq, all.len() as u64);
+    }
+}
+
+impl ChangeLog for Log {
+    fn record(&self, seq: u64, head: &[u8], data: &[u8]) {
+        let record = [head, data].concat();
+        let r = Record::decode(&record).unwrap();
+        let op = churnfs_core::checksum::checksum32(format!("{:?}", r.op).as_bytes());
+        self.push(seq, Some((r.ino, r.next - r.first, op)));
+    }
+    fn barrier(&self, seq: u64) {
+        self.push(seq, None);
+    }
+}
+
 fn volume(blocks: u64) -> (Fs, Arc<FaultBucket>, Arc<ObjectVolume>) {
     let net = Arc::new(FaultBucket::new(Arc::new(MemObjectStore::new())));
     let (mut fs, sink) = create_volume(net.clone(), "r", "v", "n1", blocks).unwrap();
@@ -225,12 +256,16 @@ fn volume(blocks: u64) -> (Fs, Arc<FaultBucket>, Arc<ObjectVolume>) {
 
 /// The same requests to a volume of which nothing stays in memory, without
 /// waiting under the lock, and to one as before. Between two tries others may
-/// change things, and some requests are given up. Returns the most fetches of one request, and how many were
-/// refused for lack of space.
+/// change things, and some requests are given up. Each change is in the log
+/// once, however often it began. Returns the most fetches of one request, and
+/// how many were refused for lack of space.
 fn model(seed: u64, blocks: u64, steps: usize) -> (usize, usize) {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let (mut cold, net, sink) = volume(blocks);
     let (mut warm, _net, warm_sink) = volume(blocks);
+    let logs = [(); 2].map(|()| Arc::new(Log::default()));
+    cold.set_change_log(logs[0].clone()).unwrap();
+    warm.set_change_log(logs[1].clone()).unwrap();
     cold.set_node_cache_cap(1);
     sink.device().set_cache_segments(0);
     let (mut most, mut refused, mut failed) = (0, 0, 0);
@@ -272,6 +307,9 @@ fn model(seed: u64, blocks: u64, steps: usize) -> (usize, usize) {
         failed += given_up + got.is_none() as usize;
         let want = got.as_ref().map(|_| apply(&mut warm, &op));
         assert_eq!(format!("{got:?}"), format!("{want:?}"), "{}", ctx(&op));
+        let [log, other] = logs.each_ref().map(|l| l.0.lock().unwrap());
+        assert!(*log == *other, "{}", ctx(&op));
+        drop((log, other));
         most = most.max(fetches);
         refused += matches!(got, Some(Err(FsError::NoSpace))) as usize;
         match rng.below(40) {
@@ -303,6 +341,8 @@ fn model(seed: u64, blocks: u64, steps: usize) -> (usize, usize) {
     warm.check().unwrap();
     let extents = |fs: &Fs| -> usize { all(fs).iter().map(|f| f.4).sum() };
     let packs = sink.stats().packs;
+    let logged = logs[0].0.lock().unwrap().len();
+    assert!(logged > steps / 4, "{logged} changes");
     eprintln!(
         "seed {seed}: {most} fetches, {refused} refused, {failed} given up, {} extents, {packs} packs",
         extents(&cold)
@@ -326,6 +366,60 @@ fn no_change_asks_the_store_under_the_lock() {
     for (most, _) in models(0..4, 1 << 20, 500) {
         assert!((4..=40).contains(&most), "{most} fetches");
     }
+}
+
+/// The store does not have the object of one block that a change needs,
+/// whichever it is. The change fails before its first step, nothing else does,
+/// and the next one works.
+#[test]
+fn a_missing_object_stops_a_change_before_its_first_step() {
+    let (mut fs, net, sink) = volume(1 << 20);
+    sink.set_gc_policy(GcPolicy {
+        compact_live_percent: 0,
+        ..sink.gc_policy()
+    });
+    sink.device().set_cache_segments(0);
+    let mut rng = Rng(5);
+    // How often each kind of change went wrong, and how often not.
+    let mut kinds: HashMap<String, (usize, usize)> = HashMap::new();
+    for step in 0..400 {
+        let op = random_op(&mut rng);
+        let name = format!("{op:?}");
+        let (lost, done) = kinds
+            .entry(name.split('(').next().unwrap().into())
+            .or_default();
+        for nth in 1.. {
+            fs.set_node_cache_cap(1);
+            let (gets, free) = (net.calls(BucketOp::SegmentRead), fs.free_block_count());
+            net.fail_nth(BucketOp::SegmentRead, "", nth, Fault::Missing);
+            let (got, _) = change(&mut fs, &net, |fs| apply(fs, &op), |_| ());
+            let hit = net.calls(BucketOp::SegmentRead) - gets >= nth as u64;
+            net.heal();
+            match got.expect("a fetch fails only if the store does not answer") {
+                Err(e @ FsError::Store(_)) => {
+                    let e = io::Error::other(e);
+                    assert!(hit && missing_object(&e).is_some(), "{op:?}: {e}");
+                    assert_eq!(fs.free_block_count(), free, "{op:?}");
+                    *lost += 1;
+                }
+                Err(FsError::HalfApplied(e)) => panic!("{op:?} was half done: {e}"),
+                // No such name and the like.
+                r => {
+                    assert!(!hit, "{op:?} did without block {nth}");
+                    *done += r.is_ok() as usize;
+                    break;
+                }
+            }
+        }
+        if step % 10 == 0 {
+            fs.commit().unwrap();
+        }
+    }
+    eprintln!("{kinds:?}");
+    assert_eq!(kinds.len(), 9);
+    assert!(kinds.values().all(|(lost, done)| *lost > 0 && *done > 0));
+    fs.commit().unwrap();
+    fs.check().unwrap();
 }
 
 /// A write that runs out of space halfway cleans up after itself.

@@ -46,7 +46,7 @@ replaced finds out at its next commit, from the store itself.
 
 File metadata stays in the copy-on-write B-trees inside the volume.
 Cluster metadata (namespace map, liveness) is tiny and lives in the
-same bucket, using the same primitive. etcd is optional.
+same bucket, using the same primitive.
 
 ## Object layout
 
@@ -510,29 +510,15 @@ Two kinds of metadata scale very differently:
 | Option | Scale limit | Verdict |
 |---|---|---|
 | Object store conditional writes only | No central bottleneck; heartbeat cost grows with nodes, not volumes | Recommended |
-| etcd for cluster metadata, commits in the object store | Fine to roughly 100k volumes; extra dependency; faster failure detection through watches | Optional add-on |
-| etcd for every volume's commit pointer | Every commit in the cluster goes through one Raft group (a few thousand writes per second in total) | Only if the store lacks conditional writes |
+| A consensus service for cluster metadata, commits in the object store | Fine to roughly 100k volumes; extra dependency; faster failure detection through watches | Not used |
+| A consensus service for every volume's commit pointer | Every commit in the cluster goes through one Raft group (a few thousand writes per second in total) | Not used |
 | All file metadata in a database (JuiceFS / CephFS style) | The database is the ceiling; discards the CoW engine | A different product |
 
-The logs of the volumes and of the cluster sit behind one small trait, so the
-backing can change without touching the engine. Its main part (`caslog.rs`;
-the rest reads single entries and trims old ones):
+The logs of the volumes and of the cluster share one type, `CasLog` (`caslog.rs`).
+Creating entry `gen` says whether another writer won.
 
-```rust
-trait CasLog {
-    /// Create entry `gen` if absent. Err(Exists) means another writer won.
-    fn append(&self, gen: u64, bytes: &[u8]) -> Result<(), CasError>;
-    /// Newest entry at or after `from`, or None if there is none.
-    fn head(&self, from: u64) -> io::Result<Option<(u64, Vec<u8>)>>;
-}
-```
-
-There are two implementations: one in the object store, and one in etcd for
-stores without conditional create. With etcd the data objects stay write-once
-with unique names, and only the logs move to etcd.
-
-Requirement: the store must support conditional create (or etcd takes its
-place), and conditional replace for the sessions of the nodes. The tests run on RustFS.
+Requirement: the store must support conditional create, and conditional replace for
+the sessions of the nodes. The tests run on RustFS.
 Other stores, AWS S3 among them, are not tested yet.
 
 ## Limits and risks
@@ -573,6 +559,9 @@ The design depends on four store behaviors:
 4. **Conditional replace**: a PUT with `If-Match` succeeds only if the
    object still has that ETag. Sessions need it.
 
+Every process that writes tests 1 and 4
+[when it starts](architecture.md#the-check-of-the-store).
+
 `crates/churnfs-object/tests/conformance.rs` checks them, through the same client
 that the engine uses, and also that all calls agree on the ETag, that long listings
 are complete, and that a batch delete deletes only what it was given. One thing to
@@ -582,8 +571,7 @@ different content.
 It runs against `rustfs/rustfs:1.0.7`, a single node, on every pull request and
 every night. The version is pinned, so that an upgrade of the store cannot change
 test results unnoticed. The pull request checks also run a server on a bucket
-(`p70_object_volume_server.rs`). If a store fails the test of the conditional
-create, etcd can hold the logs instead.
+(`p70_object_volume_server.rs`).
 
 ### What the tests do not cover
 

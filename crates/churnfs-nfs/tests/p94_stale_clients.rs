@@ -119,10 +119,25 @@ fn open(c: &mut NfsClient, id: u64, owner: &str, flags: u32, name: &str) -> Resu
 fn open_after_grace(c: &mut NfsClient, id: u64, name: &str) -> Sid {
     let start = Instant::now();
     loop {
-        match open(c, id, "after", 3, name) {
-            Ok(sid) => return sid,
-            Err(status) => assert_eq!(status, NFS4ERR_GRACE),
+        // A step that failed may come again with its number.
+        let (status, reply) = call(c, |o| {
+            o.putrootfh();
+            o.open_step(
+                1,
+                id,
+                b"after",
+                3,
+                OPEN4_NOCREATE,
+                0,
+                &[],
+                0,
+                name.as_bytes(),
+            );
+        });
+        if let Reply::Open { stateid } = reply {
+            return stateid;
         }
+        assert_eq!(status, NFS4ERR_GRACE);
         assert!(start.elapsed() < LIMIT, "the grace period does not end");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -147,7 +162,7 @@ fn after_a_crash(args: &[&str]) {
     let old_open = open(&mut x, old, "o", 3, "f").unwrap();
     let (status, reply) = call(&mut x, |o| {
         o.putfh(&image.uuid, ino);
-        o.lock_new(old, WRITE_LT, 0, 100, &old_open, b"l");
+        o.lock_new(2, old, WRITE_LT, 0, 100, &old_open, b"l");
     });
     let Reply::Lock { stateid: old_lock } = reply else {
         panic!("{status} {reply:?}");
@@ -170,7 +185,7 @@ fn after_a_crash(args: &[&str]) {
     assert_eq!(status, STALE_STATEID, "LOCKU");
     let (status, _) = call(&mut x, |o| {
         o.putfh(&image.uuid, ino);
-        o.lock_new(old, WRITE_LT, 0, 100, &old_open, b"l");
+        o.lock_new(2, old, WRITE_LT, 0, 100, &old_open, b"l");
     });
     assert_eq!(status, STALE_STATEID, "LOCK");
     let (status, _) = call(&mut x, |o| {
@@ -185,13 +200,13 @@ fn after_a_crash(args: &[&str]) {
     let (status, reply) = call(&mut x, |o| {
         o.putfh(&image.uuid, ino);
         o.open_reclaim(new, b"o", 3);
-        o.lock_new_reclaim(new, WRITE_LT, 0, 100, &old_open, b"l", true);
+        o.lock_new_reclaim(2, new, WRITE_LT, 0, 100, &old_open, b"l", true);
     });
     assert_eq!(status, NFS4_OK, "{reply:?}");
     let y_open = open_after_grace(&mut y, y_id, "f");
     let (status, reply) = call(&mut y, |o| {
         o.putfh(&image.uuid, ino);
-        o.lock_new(y_id, WRITE_LT, 50, 10, &y_open, b"l");
+        o.lock_new(2, y_id, WRITE_LT, 50, 10, &y_open, b"l");
     });
     assert_eq!(status, NFS4ERR_DENIED);
     let held = matches!(reply, Reply::LockDenied { clientid, .. } if clientid == new);
@@ -268,7 +283,7 @@ fn an_unconfirmed_registration_disturbs_nobody() {
     let lock = |c: &mut NfsClient, id, sid: &Sid| {
         call(c, |o| {
             o.putfh(&srv.uuid, ino);
-            o.lock_new(id, WRITE_LT, 0, 10, sid, b"l");
+            o.lock_new(2, id, WRITE_LT, 0, 10, sid, b"l");
         })
         .0
     };
@@ -279,7 +294,8 @@ fn an_unconfirmed_registration_disturbs_nobody() {
     assert_eq!(lock(&mut c, y, &y_sid), NFS4ERR_DENIED);
     assert_eq!(call(&mut c, |o| o.renew(x)).0, NFS4_OK);
     open(&mut c, x, "o2", 3, "f").unwrap();
-    assert_eq!(close(&mut c, &sid), NFS4_OK);
+    // After the OPEN and the LOCK.
+    assert_eq!(call(&mut c, |o| o.close(3, &sid)).0, NFS4_OK);
 }
 
 /// A second range for a lock owner is not supported yet (item 4.7). The state
@@ -294,7 +310,7 @@ fn the_id_of_a_held_lock_is_not_stale() {
     let sid = open(&mut c, x, "o", 3, "f").unwrap();
     let (_, reply) = call(&mut c, |o| {
         o.putfh(&srv.uuid, ino);
-        o.lock_new(x, WRITE_LT, 0, 10, &sid, b"l");
+        o.lock_new(2, x, WRITE_LT, 0, 10, &sid, b"l");
     });
     let Reply::Lock { stateid } = reply else {
         panic!("{reply:?}");
@@ -348,7 +364,7 @@ fn a_standby_that_connects_again_goes_on() {
         conn.set_nonblocking(false).unwrap();
         let mut hello = [0; 13];
         conn.read_exact(&mut hello).unwrap();
-        assert_eq!(&hello[..5], b"CWTL\x02");
+        assert_eq!(&hello[..5], b"CWTL\x04");
         assert_eq!(hello[5..], seq.to_be_bytes());
         let record = StateLogRecord::ClientConfirmed {
             clientid: seq,
@@ -356,7 +372,7 @@ fn a_standby_that_connects_again_goes_on() {
             name: seq.to_be_bytes().to_vec(),
         }
         .encode();
-        let mut out = b"\x01CWTL\x02\0\0\0".to_vec();
+        let mut out = b"\x01CWTL\x04\0\0\0".to_vec();
         out.extend(seq.to_be_bytes());
         out.extend((record.len() as u32).to_be_bytes());
         out.extend(record);

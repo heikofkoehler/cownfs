@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_object::{
-    create_volume, open_volume, open_volume_read_only, Bucket, CreateError, GcPolicy,
-    MemObjectStore, ObjectVolume, VolumeKeys,
+    create_volume, open_volume, open_volume_read_only, Bucket, GcPolicy, MemObjectStore,
+    ObjectVolume, VolumeKeys,
 };
 use common::on_each_store;
 use table_common::Table;
@@ -144,27 +144,16 @@ struct NoDeletes {
 }
 
 impl Bucket for NoDeletes {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
-        self.inner.put_create(key, data)
-    }
-    fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        self.inner.get(key)
-    }
-    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-        self.inner.get_range(key, start, len)
-    }
-    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-        self.inner.list_after(dir, after)
-    }
     fn delete(&self, key: &str) -> io::Result<()> {
         if self.refuse.load(Ordering::SeqCst) {
             return Err(io::Error::other("deletes refused"));
         }
         self.inner.delete(key)
     }
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-        self.inner.put(key, data)
-    }
+    churnfs_object::pass_on!(
+        inner: get get_range list_after head list_meta get_if_changed put_create_etag put_etag
+        put_if_match
+    );
 }
 
 /// What may be deleted is in the committed table, and a new owner goes on

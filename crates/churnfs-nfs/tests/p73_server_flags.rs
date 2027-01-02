@@ -6,6 +6,8 @@
 //! past the flag check stops at once with exit 1, before any connection. So
 //! does one whose own name does not resolve.
 
+#[path = "common/careless_store.rs"]
+mod careless_store;
 #[path = "common/port.rs"]
 mod port;
 
@@ -123,6 +125,60 @@ fn cluster_needs_a_node_id() {
     assert!(err.contains("error: --cluster needs --node-id\n"), "{err}");
 }
 
+/// Exit 2, as for every wrong call: a supervisor does not repeat it.
+#[test]
+fn a_start_without_a_volume_is_a_wrong_call() {
+    let cases: [&[&str]; 4] = [
+        &[],
+        &["--node-id", "n1"],
+        &["--cluster", "--node-id", "n1"],
+        &["--read-only"],
+    ];
+    for args in cases {
+        let (code, err) = server(args);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+        let named = err.contains("error: no image or volume given\n");
+        assert_eq!(named, !args.is_empty(), "{args:?}: {err}");
+    }
+}
+
+/// Exit 2 before the volume is opened. Later, each start of a supervisor would
+/// take it over first. There is no image, and no key for the bucket: whoever
+/// gets to the volume exits with 1.
+#[test]
+fn a_wrong_value_is_found_before_the_volume_is_opened() {
+    let dir = std::env::temp_dir();
+    let bad = dir.join(format!("p73-{}.referrals", std::process::id()));
+    std::fs::write(&bad, "2 other:2049\n").unwrap();
+    let at = "127.0.0.1:0";
+    #[rustfmt::skip]
+    let cases: [(&[&str], &str, &str); 8] = [
+        (&["--snapshot-policy", "hourly=24"], at, "error: --snapshot-policy: "),
+        (&["--snapshot-policy", ""], at, "error: --snapshot-policy: "),
+        (&["--read-only", "--snapshot-policy", "x"], at, "error: --snapshot-policy: "),
+        (&["--referrals", "/nonexistent/r.conf"], at, "error: --referrals: /nonexistent/r.conf: "),
+        (&["--referrals", bad.to_str().unwrap()], at, "line 1"),
+        (&[], "127.0.0.1", "error: cannot listen on '127.0.0.1'"),
+        (&[], "0.0.0.0:99999", "error: cannot listen on '0.0.0.0:99999'"),
+        (&["--cluster", "--node-id", "n1"], "0.0.0.0:nfs", "error: cannot listen on "),
+    ];
+    for volume in ["/nonexistent/cow.img", URI] {
+        for (flags, addr, want) in cases {
+            let (code, err) = server(&[flags, &[volume, addr]].concat());
+            assert_eq!(code, Some(2), "{volume} {flags:?} {addr}: {err}");
+            assert!(err.contains(want), "{volume} {flags:?} {addr}: {err}");
+            assert!(!err.contains("panicked"), "{volume} {flags:?}: {err}");
+        }
+        // A name may resolve later: not a wrong call, but found as early.
+        let (code, err) = server(&[volume, "n1.invalid:2049"]);
+        assert_eq!(code, Some(1), "{volume}: {err}");
+        let want = "error: cannot listen on 'n1.invalid:2049'";
+        assert!(err.contains(want), "{volume}: {err}");
+    }
+    let _ = std::fs::remove_file(&bad);
+}
+
 #[test]
 fn a_node_id_that_does_not_resolve_is_refused() {
     let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
@@ -133,12 +189,77 @@ fn a_node_id_that_does_not_resolve_is_refused() {
         .env("AWS_SECRET_ACCESS_KEY", "test")
         .env("AWS_REGION", "us-east-1")
         .env_remove("CHURNFS_ETCD")
+        .env_remove("CHURNFS_S3_CONDITIONAL")
         .output()
         .expect("spawn churnfs-server");
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     let want = "error: node id n1.invalid does not resolve to an address\n";
     assert!(err.contains(want), "{err}");
+}
+
+/// A setting of an earlier version ends the start in every mode, before the
+/// store is asked: nobody listens there.
+#[test]
+fn old_settings_are_refused() {
+    let modes = [&[][..], &["--read-only"], &["--cluster", "--node-id", "n1"]];
+    let settings = [
+        ("CHURNFS_ETCD", "http://127.0.0.1:1"),
+        ("CHURNFS_S3_CONDITIONAL", "0"),
+    ];
+    for mode in modes {
+        for (name, value) in settings {
+            let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
+                .args(mode)
+                .args([URI, "127.0.0.1:0"])
+                .env("AWS_ENDPOINT_URL", "http://127.0.0.1:1")
+                .env("AWS_ACCESS_KEY_ID", "test")
+                .env("AWS_SECRET_ACCESS_KEY", "test")
+                .env_remove("CHURNFS_ETCD")
+                .env_remove("CHURNFS_S3_CONDITIONAL")
+                .env(name, value)
+                .output()
+                .expect("spawn churnfs-server");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{mode:?} {name}: {err}");
+            assert!(err.contains(name), "{mode:?}: {err}");
+            assert!(err.contains("Unset it"), "{mode:?} {name}: {err}");
+        }
+    }
+}
+
+/// A server that is going to write tests the store before anything else, even
+/// before its session. One that only reads does not.
+#[test]
+fn a_store_that_ignores_conditional_writes_is_refused() {
+    let modes = [
+        &[][..],
+        &["--force-takeover"],
+        &["--cluster", "--node-id", "localhost"],
+        &["--read-only"],
+    ];
+    for mode in modes {
+        let (url, seen) = careless_store::start();
+        let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
+            .args(mode)
+            .args([URI, "127.0.0.1:0"])
+            .env("AWS_ENDPOINT_URL", url)
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .env_remove("AWS_SESSION_TOKEN")
+            .output()
+            .expect("spawn churnfs-server");
+        let err = String::from_utf8_lossy(&out.stderr);
+        // Without the check the next complaint is about the missing volume.
+        assert_eq!(out.status.code(), Some(1), "{mode:?}: {err}");
+        let writes = mode != ["--read-only"];
+        let refused = err.contains("ignores If-None-Match");
+        assert_eq!(refused, writes, "{mode:?}: {err}");
+        let seen = seen.lock().unwrap();
+        let mut puts = seen.iter().filter(|r| r.starts_with("put "));
+        assert!(puts.all(|r| r.contains("/cluster/check/")), "{seen:?}");
+        assert_eq!(seen.iter().any(|r| r.contains("check")), writes, "{mode:?}");
+    }
 }
 
 /// Nobody shall believe by a typo that changes are stored, or that they are not.

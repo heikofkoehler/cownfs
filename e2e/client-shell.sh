@@ -13,7 +13,7 @@
 #
 # Env: CHURNFS_CLIENT (client-a or client-b), MOUNT_OPTS (extra mount
 # options, e.g. soft), CHURNFS_RUN (volume prefix for a new stack; default
-# dev), CHURNFS_ETCD + CHURNFS_S3_CONDITIONAL=0 (namespace logs in etcd).
+# dev).
 set -euo pipefail
 cd "$(dirname "$0")"
 

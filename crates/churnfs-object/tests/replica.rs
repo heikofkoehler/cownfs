@@ -9,6 +9,7 @@ mod table_common;
 use std::sync::{Arc, Mutex};
 
 use churnfs_core::engine::{Fs, ROOT_INO};
+use churnfs_core::health::missing_object;
 use churnfs_object::pins::Pin;
 use churnfs_object::{
     create_volume, open_replica, Bucket, GcPolicy, MemObjectStore, ObjectVolume, VolumeKeys,
@@ -162,4 +163,33 @@ fn an_expired_pin_does_not_hold_gc() {
     settle(&mut fs, &sink);
     let now = table(store.as_ref(), "r", &sink);
     assert_eq!(now.undeleted(store.as_ref()), [""; 0]);
+}
+
+/// An object is lost below a replica: reads that need it fail, until it has a
+/// generation that does not.
+#[test]
+fn a_replica_and_a_missing_object() {
+    let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
+    let (mut fs, _) = create_volume(store.clone(), "r", "v", "owner", SIZE).unwrap();
+    let ino = fs.create(ROOT_INO, b"f", 0o644, 0, 0).unwrap();
+    fs.write(ino, 0, &pattern(SEG, 1)).unwrap();
+    fs.commit().unwrap();
+    // The first segment has nodes too.
+    let last = *fs.debug_extent_blocks(ino).unwrap().last().unwrap();
+    let key = VolumeKeys::new("r", "v").unwrap().segment(1, last / 512);
+    let (rfs, replica) = open_replica(store.clone(), "r", "v", "replica-1").unwrap();
+    let rfs = served(rfs);
+    store.delete(&key).unwrap();
+    let at = SEG as u64 - 10;
+    let e = rfs.lock().unwrap().read(ino, at, 10).unwrap_err();
+    let e = std::io::Error::other(e);
+    assert_eq!(*missing_object(&e).unwrap().object, *key);
+
+    fs.write(ino, 0, &pattern(SEG, 2)).unwrap();
+    fs.commit().unwrap();
+    let target = Arc::clone(&rfs);
+    let swap = move |new| *target.lock().unwrap() = new;
+    replica.refresh(swap).unwrap().expect("a newer generation");
+    let found = rfs.lock().unwrap().read(ino, 0, SEG).unwrap();
+    assert!(found == pattern(SEG, 2));
 }

@@ -6,34 +6,36 @@ use super::ops_read::Space;
 use super::{fs_to_nfs, Fh, Session};
 use crate::nfs4::{
     AttrMask, AttrValues, OpResult, FATTR4_RDATTR_ERROR, NFS4ERR_ACCESS, NFS4ERR_BAD_COOKIE,
-    NFS4ERR_DELAY, NFS4ERR_TOOSMALL, OP_READDIR,
+    NFS4ERR_DELAY, NFS4ERR_IO, NFS4ERR_TOOSMALL, OP_READDIR,
 };
 use crate::perm;
 use crate::xdr::Writer;
 
 /// What [`Session::read_page`] found.
 struct DirPage {
-    /// Without the inode if it was not asked for, or if it is damaged.
-    entries: Vec<(Vec<u8>, Fh, Option<Inode>)>,
+    entries: Vec<(Vec<u8>, Fh, Attrs)>,
     more: bool,
-    /// The caller may search the directory.
-    search: bool,
     space: Space,
 }
 
+/// The inode of an entry, or why its attributes cannot be given. An error too
+/// if nobody asked for them.
+type Attrs = Result<Inode, u32>;
+
 impl Session {
-    /// Attributes of a READDIR entry whose directory the caller may list but
-    /// not search: an error in their place if the client asked for it, else
-    /// the whole READDIR fails (as knfsd).
-    fn denied_entry_attrs(mask: &AttrMask) -> Result<AttrValues, OpResult> {
+    /// The attributes of a READDIR entry that cannot be given because of
+    /// `status`: the error in their place if the client asked for it, else the
+    /// whole READDIR fails (as knfsd). A name left out without a word would
+    /// look like a file that was deleted.
+    fn entry_error(mask: &AttrMask, status: u32) -> Result<AttrValues, OpResult> {
         if !mask.wants(FATTR4_RDATTR_ERROR) {
-            return Err(OpResult::err(OP_READDIR, NFS4ERR_ACCESS));
+            return Err(OpResult::err(OP_READDIR, status));
         }
         Ok(AttrValues {
             mask: AttrMask {
                 words: vec![1 << FATTR4_RDATTR_ERROR, 0],
             },
-            values: NFS4ERR_ACCESS.to_be_bytes().to_vec(),
+            values: status.to_be_bytes().to_vec(),
         })
     }
 
@@ -82,14 +84,15 @@ impl Session {
         let mut entries = Vec::with_capacity(names.len());
         for (i, (name, child)) in (idx..).zip(names) {
             let inode = match search && i >= start {
-                false => None,
+                // The caller may list the directory but not search it.
+                false => Err(NFS4ERR_ACCESS),
                 true => match Self::inode_of(fs, child) {
-                    Ok(inode) => Some(inode),
-                    // Not an entry less because the store is slow.
+                    // Not an error because the store is slow.
                     Err(NFS4ERR_DELAY) => return Err(NFS4ERR_DELAY),
-                    // Also if it must be fetched first, to name the later
-                    // ones too: the page does not count then.
-                    Err(_) => None,
+                    // Damaged, or its object is missing. Also if it must be
+                    // fetched first, to name the later ones too: the page does
+                    // not count then.
+                    found => found.map_err(|_| NFS4ERR_IO),
                 },
             };
             entries.push((name, child, inode));
@@ -97,7 +100,6 @@ impl Session {
         Ok(DirPage {
             entries,
             more,
-            search,
             space: Space::of(fs),
         })
     }
@@ -153,8 +155,8 @@ impl Session {
                 if idx <= start {
                     continue;
                 }
-                let vals = match (inode, page.search) {
-                    (Some(inode), _) => {
+                let vals = match inode {
+                    Ok(inode) => {
                         let fileid = match child {
                             // Use a synthetic ino for attrs (snap_id in high bits).
                             Fh::Snapshot { snap_id, ino } => (snap_id as u64) << 32 | ino,
@@ -165,8 +167,7 @@ impl Session {
                         let fa = self.make_file_attrs(fileid, &inode, fh_bytes, page.space);
                         AttrValues::encode(mask, &fa)
                     }
-                    (None, true) => continue,
-                    (None, false) => match Self::denied_entry_attrs(mask) {
+                    Err(status) => match Self::entry_error(mask, status) {
                         Ok(v) => v,
                         Err(r) => return r,
                     },

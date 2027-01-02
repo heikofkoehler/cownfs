@@ -638,12 +638,11 @@ fn a_denied_open_does_not_cut_the_file() {
     let mut c = NfsClient::connect(&srv.addr);
     let holder = establish_client(&mut c, b"p8-holder");
     let other = establish_client(&mut c, b"p8-other");
-    let f = create_file(&mut c, &uuid, holder, ROOT_INO, b"f", 0o644);
+    let f = common::make_file(&mut c, &uuid, holder, b"f", 0o644);
     let mut ops = Ops::new();
     ops.putfh(&uuid, f);
     ops.write(0, FILE_SYNC4, b"keep me");
-    // Read and write, and nobody else may write. By the owner that made the
-    // file and still has it open.
+    // Read and write, and nobody may open it for writing any more.
     ops.putfh(&uuid, ROOT_INO);
     ops.open_nocreate(holder, b"owner", 3 | 2 << 4, b"f");
     c.check_ok(b"write and deny", ops);
@@ -659,6 +658,6 @@ fn a_denied_open_does_not_cut_the_file() {
     let denied = (NFS4ERR_SHARE_DENIED, b"keep me".to_vec());
     assert_eq!(truncate(other, b"o"), denied);
     assert_eq!(truncate(holder, b"o"), denied, "another owner");
-    // Its own opens are no conflict.
-    assert_eq!(truncate(holder, b"owner"), (NFS4_OK, vec![]));
+    // Not even the same owner (RFC 7530 §9.9).
+    assert_eq!(truncate(holder, b"owner"), denied, "the same owner");
 }

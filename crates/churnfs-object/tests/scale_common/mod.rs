@@ -15,7 +15,6 @@
 //!   returned by every kind of GET, and for a listing the length of its
 //!   keys. HTTP headers, new connections and requests the S3
 //!   client repeats on its own are not in it.
-//! - Only calls to the store are seen. Logs kept in etcd are not.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;

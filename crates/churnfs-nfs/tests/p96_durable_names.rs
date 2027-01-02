@@ -18,8 +18,8 @@ use churnfs_nfs::nfs4::{
 };
 use churnfs_nfs::server::Shared;
 use churnfs_object::{
-    create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, FaultBucket,
-    GcPolicy, MemObjectStore, ObjectVolume,
+    create_volume, open_volume, open_volume_read_only, Bucket, BucketOp, CreateError, ETag,
+    FaultBucket, GcPolicy, MemObjectStore, ObjectVolume,
 };
 use common::{av_time, av_u32, av_u64, establish_client, NfsClient, Ops, Reply, TestServer};
 
@@ -99,7 +99,7 @@ impl Net {
 }
 
 impl Bucket for Net {
-    fn put_create(&self, key: &str, data: Vec<u8>) -> Result<(), CreateError> {
+    fn put_create_etag(&self, key: &str, data: Vec<u8>) -> Result<ETag, CreateError> {
         let mut g = self.gate.lock().unwrap();
         if g.closed && key.contains(MANIFEST) {
             g.waiting += 1;
@@ -115,23 +115,11 @@ impl Bucket for Net {
         if cut {
             return Err(io::Error::other("the node is gone").into());
         }
-        self.store.put_create(key, data)
+        self.store.put_create_etag(key, data)
     }
-    fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        self.store.get(key)
-    }
-    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<Vec<u8>>> {
-        self.store.get_range(key, start, len)
-    }
-    fn list_after(&self, dir: &str, after: Option<&str>) -> io::Result<Vec<String>> {
-        self.store.list_after(dir, after)
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        self.store.delete(key)
-    }
-    fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-        self.store.put(key, data)
-    }
+    churnfs_object::pass_on!(
+        store: get get_range list_after delete head list_meta get_if_changed put_etag put_if_match
+    );
 }
 
 // -- the server under test --------------------------------------------------
@@ -498,6 +486,73 @@ fn an_error_takes_the_open_back() {
     assert_eq!(status, NFS4ERR_SHARE_DENIED);
 }
 
+/// An OPEN that waits for its commit comes again on another connection. Both
+/// get the same answer, and only after the commit. If that fails, both get an
+/// error, and the client has what it had before: with the old state ID and the
+/// old modes, and the same number is good, as is the next one.
+#[test]
+fn a_repeated_open_waits_with_the_first() {
+    for (fails, next) in [(false, 3), (true, 2), (true, 3)] {
+        let r = Rig::quiet(1);
+        let (mut one, mut two) = (r.client(), r.client());
+        let id = establish_client(&mut one, b"c");
+        let open = |ops: &mut Ops, n, flags| {
+            ops.open_step(n, id, b"o", flags, OPEN4_CREATE, UNCHECKED4, &[], 0, b"f0");
+        };
+        let mut ops = r.root();
+        open(&mut ops, 1, 1);
+        let Reply::Open { stateid: held } = one.check_ok(b"open", ops)[1] else {
+            panic!("no open")
+        };
+        // Joins it. For reading and writing, and nobody else may write.
+        r.net.close();
+        let mut first = r.mkdir("d");
+        first.putfh(&r.srv.uuid, ROOT_INO);
+        open(&mut first, 2, 3 | 2 << 4);
+        one.send(b"open", 0, first.finish());
+        r.net.wait_for_commit();
+        let mut again = r.root();
+        open(&mut again, 2, 3 | 2 << 4);
+        two.send(b"again", 0, again.finish());
+        r.until_waiting(2);
+        match fails {
+            true => r.net.cut(),
+            false => r.net.open(),
+        }
+        let mut ids = Vec::new();
+        for c in [&mut one, &mut two] {
+            match c.receive_any() {
+                Some((_, NFS4_OK, mut replies)) => ids.push(replies.pop()),
+                Some((_, status, _)) => assert!(fails, "{status}"),
+                None => assert!(fails, "no reply"),
+            }
+        }
+        let state = &r.srv.shared.state;
+        let key = r.srv.shared.slot().key(r.ino("f0"));
+        let opens = state.opens_of(&key.volume);
+        let (seqid, access, deny) = match fails {
+            false => (1, 3, 2),
+            true => (0, 1, 0),
+        };
+        assert_eq!(opens.len(), 1);
+        let o = &opens[0];
+        let found = (o.stateid.seqid, o.share_access, o.share_deny);
+        assert_eq!(found, (seqid, access, deny), "fails: {fails}");
+        assert_eq!(o.stateid.other, held[4..]);
+        if !fails {
+            let sid = [&1u32.to_be_bytes(), &held[4..]].concat();
+            let want = Reply::Open {
+                stateid: sid.try_into().unwrap(),
+            };
+            let want = format!("{:?}", Some(want));
+            let got: Vec<_> = ids.iter().map(|r| format!("{r:?}")).collect();
+            assert_eq!(got, [want.clone(), want]);
+        }
+        assert!(!fails || ids.is_empty(), "{ids:?}");
+        state.close(&o.stateid, next).unwrap();
+    }
+}
+
 // -- changes, opens and commits that meet -----------------------------------
 
 /// A change that is made while a commit is uploaded is not in that commit, and
@@ -608,12 +663,12 @@ fn others_are_not_held_up() {
     two.set_reply_timeout(Duration::from_secs(5));
     for name in ["new", "f0"] {
         let mut ops = r.root();
-        ops.open_nocreate(b, b"owner", 3, name.as_bytes());
+        ops.open_nocreate(b, name.as_bytes(), 3, name.as_bytes());
         let Reply::Open { stateid } = two.check_ok(b"open", ops)[1] else {
             panic!("no open")
         };
         let mut ops = r.at(r.ino(name));
-        ops.lock_new(b, WRITE_LT, 0, u64::MAX, &stateid, name.as_bytes());
+        ops.lock_new(2, b, WRITE_LT, 0, u64::MAX, &stateid, name.as_bytes());
         ops.write(0, 0, b"data");
         ops.read(0, 4);
         two.check_ok(b"lock and write", ops);

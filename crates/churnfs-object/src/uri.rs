@@ -204,6 +204,29 @@ pub fn connect_with(uri: &VolumeUri, limits: &crate::Limits) -> io::Result<Arc<d
     connect_from(uri, limits, |k| std::env::var(k).ok())
 }
 
+/// Settings of earlier versions that are not there any more. Without them a
+/// volume would look empty or missing, or be written without protection, so
+/// they are not ignored.
+#[cfg(feature = "s3")]
+fn refuse_old_settings(var: impl Fn(&str) -> Option<String>) -> io::Result<()> {
+    if var("CHURNFS_ETCD").is_some_and(|v| !v.is_empty()) {
+        return Err(invalid(
+            "CHURNFS_ETCD is set, but this version keeps all logs in the bucket. Unset it. \
+             Volumes whose logs are in etcd cannot be opened: create them again"
+                .into(),
+        ));
+    }
+    if var("CHURNFS_S3_CONDITIONAL").as_deref() == Some("0") {
+        return Err(invalid(
+            "CHURNFS_S3_CONDITIONAL=0 is set, but ChurnFS needs a store with conditional \
+             writes (If-None-Match and If-Match). Unset it, and use another store if this \
+             one lacks them"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// [`connect_with`] with settings from `var` instead of the environment.
 #[cfg(feature = "s3")]
 fn connect_from(
@@ -211,6 +234,7 @@ fn connect_from(
     limits: &crate::Limits,
     var: impl Fn(&str) -> Option<String>,
 ) -> io::Result<Arc<dyn crate::Bucket>> {
+    refuse_old_settings(&var)?;
     static LOG_KIND: std::sync::Once = std::sync::Once::new();
     let env = |k: &str| var(k).filter(|v| !v.is_empty());
     let endpoint = env("AWS_ENDPOINT_URL").or_else(|| env("CHURNFS_S3_ENDPOINT"));
@@ -231,22 +255,12 @@ fn connect_from(
         0 => Handle::Liveness,
         _ => Handle::Data,
     };
-    let metered = |bucket| {
-        let stats = Arc::clone(StoreStats::global());
-        Ok(Arc::new(MeteredBucket::new(Arc::new(bucket), stats, handle)) as Arc<dyn crate::Bucket>)
-    };
-    // A store without conditional writes: only with the logs in etcd.
-    if env("CHURNFS_S3_CONDITIONAL").as_deref() == Some("0") {
-        if crate::etcd::log_backend().is_none() {
-            return Err(invalid(
-                "CHURNFS_S3_CONDITIONAL=0 needs CHURNFS_ETCD: without conditional \
-                 writes the logs must be in etcd"
-                    .into(),
-            ));
-        }
-        return metered(bucket.without_conditional_create());
-    }
-    metered(bucket)
+    let stats = Arc::clone(StoreStats::global());
+    Ok(Arc::new(MeteredBucket::new(
+        Arc::new(bucket),
+        stats,
+        handle,
+    )))
 }
 
 #[cfg(test)]
@@ -374,25 +388,54 @@ mod tests {
             call_timeout: Some(Duration::from_millis(300)),
             ..Default::default()
         };
-        let connect = |conditional: &str| {
-            connect_from(&uri, &limits, |k| {
-                let v = match k {
-                    "AWS_ENDPOINT_URL" => &url,
-                    "AWS_ACCESS_KEY_ID" | "AWS_SECRET_ACCESS_KEY" => "test",
-                    "CHURNFS_S3_CONDITIONAL" => conditional,
-                    _ => return None,
-                };
-                Some(v.to_string())
-            })
-        };
-        let b = connect("").unwrap();
+        let b = connect_from(&uri, &limits, |k| {
+            let v = match k {
+                "AWS_ENDPOINT_URL" => &url,
+                "AWS_ACCESS_KEY_ID" | "AWS_SECRET_ACCESS_KEY" => "test",
+                _ => return None,
+            };
+            Some(v.to_string())
+        })
+        .unwrap();
         let start = Instant::now();
         let e = b.put("r/hb", vec![1]).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
         assert!(start.elapsed() < Duration::from_secs(5));
-        // Without conditional writes the logs must be in etcd.
-        let e = connect("0").err().expect("refused").to_string();
-        assert!(e.contains("CHURNFS_ETCD"), "{e}");
+    }
+
+    #[test]
+    #[cfg(feature = "s3")]
+    fn old_settings_are_refused() {
+        const ETCD: &str = "CHURNFS_ETCD";
+        const CONDITIONAL: &str = "CHURNFS_S3_CONDITIONAL";
+        for (etcd, conditional, named) in [
+            (None, None, None),
+            (Some(""), Some(""), None),
+            (None, Some("1"), None),
+            (Some("http://e:2379"), None, Some(ETCD)),
+            (Some("http://e:2379"), Some("1"), Some(ETCD)),
+            (None, Some("0"), Some(CONDITIONAL)),
+            (Some(""), Some("0"), Some(CONDITIONAL)),
+            (Some("http://e:2379"), Some("0"), Some(ETCD)),
+        ] {
+            let var = |k: &str| match k {
+                ETCD => etcd.map(String::from),
+                CONDITIONAL => conditional.map(String::from),
+                _ => None,
+            };
+            let case = format!("{etcd:?} {conditional:?}");
+            let Some(named) = named else {
+                refuse_old_settings(var).expect(&case);
+                continue;
+            };
+            let e = refuse_old_settings(var).expect_err(&case);
+            assert!(e.to_string().starts_with(named), "{case}: {e}");
+            assert!(e.to_string().contains("Unset it"), "{case}: {e}");
+            // Before anything else, also before the credentials.
+            let uri = VolumeUri::parse("s3://b/r/v").unwrap();
+            let same = connect_from(&uri, &crate::Limits::default(), var);
+            assert_eq!(same.err().expect(&case).to_string(), e.to_string());
+        }
     }
 
     #[test]

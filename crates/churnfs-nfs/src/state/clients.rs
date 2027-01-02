@@ -1,7 +1,8 @@
 //! Clients: SETCLIENTID and its CONFIRM, leases and their end, and the owners
-//! of opens with their sequence numbers.
+//! of opens and locks with their sequence numbers.
 
-use super::opens::Other;
+use super::steps::Last;
+use super::table::Other;
 use super::*;
 use std::collections::{BTreeSet, VecDeque};
 
@@ -31,20 +32,35 @@ impl ClientRecord {
 /// then told from a repetition of its last one.
 const IDLE_OWNERS: usize = 128;
 
-/// The open owners of a client, and which opens it has.
+/// The open owners of a client, and which opens and locks it has.
 #[derive(Debug, Default)]
 pub(super) struct Held {
     by_name: HashMap<Arc<[u8]>, u32>,
-    owners: HashMap<u32, Owner>,
+    pub(super) owners: HashMap<u32, Owner>,
     next_owner: u32,
     /// With the number of their owner. The opens themselves are in
     /// [`Opens`](super::opens::Opens).
     pub(super) opens: BTreeSet<(u32, Other)>,
     /// The owners without an open, the one that is so for longest first.
     idle: VecDeque<u32>,
+    /// How many owners have a step under way. The client is not removed
+    /// meanwhile because its lease ended.
+    pub(super) busy: u32,
+    /// The lock owners that have a lock.
+    pub(super) locks: HashMap<Arc<[u8]>, LockOwner>,
 }
 
-/// An open owner. Its numbers count the steps of all its opens.
+#[derive(Debug, Default)]
+pub(super) struct LockOwner {
+    /// Of its last step, whatever file that was for.
+    pub(super) seqid: u32,
+    /// The files where it has a lock. The locks themselves are in
+    /// [`Locks`](super::locks::Locks).
+    pub(super) files: HashMap<FileKey, Other>,
+}
+
+/// An open owner. Its numbers count the steps of all its opens, see
+/// [`super::steps`].
 #[derive(Debug)]
 pub(super) struct Owner {
     pub(super) name: Arc<[u8]>,
@@ -52,15 +68,13 @@ pub(super) struct Owner {
     pub(super) seqid: u32,
     opens: u32,
     pub(super) last: Last,
-}
-
-/// The last step of an owner, so that a repetition is known as one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Last {
-    /// Or none yet. A repeated OPEN counts as a new one.
-    Open,
-    Close(Other),
-    Downgrade(Other),
+    /// It came by a log or a move and has made no step here yet. Steps that
+    /// failed, and some others, are not in a log.
+    pub(super) loose: bool,
+    /// A step is under way.
+    pub(super) busy: bool,
+    /// No step of it has succeeded yet.
+    pub(super) fresh: bool,
 }
 
 impl Held {
@@ -85,7 +99,10 @@ impl Held {
             name: Arc::clone(&name),
             seqid: 0,
             opens: 0,
-            last: Last::Open,
+            last: Last::Failed,
+            loose: false,
+            busy: false,
+            fresh: true,
         };
         self.by_name.insert(name, no);
         self.owners.insert(no, owner);
@@ -96,27 +113,49 @@ impl Held {
         &self.owners[&no]
     }
 
+    pub(super) fn owner_mut(&mut self, no: u32) -> &mut Owner {
+        self.owners.get_mut(&no).expect("a known owner")
+    }
+
     /// Whether this owner has the open, or closed it with its last step.
     pub(super) fn has(&self, no: u32, other: Other) -> bool {
-        let closed = |o: &Owner| o.last == Last::Close(other);
+        let closed = |o: &Owner| o.closed() == Some(other);
         self.opens.contains(&(no, other)) || self.owners.get(&no).is_some_and(closed)
     }
 
-    /// The owner made this step. Returns the closed open whose CLOSE can no
+    /// The last step of this owner. Returns the closed open whose CLOSE can no
     /// longer be repeated.
-    pub(super) fn step(&mut self, no: u32, seqid: u32, last: Last) -> Option<Other> {
-        let owner = self.owners.get_mut(&no).expect("a known owner");
-        owner.seqid = seqid;
-        match std::mem::replace(&mut owner.last, last) {
-            before @ Last::Close(other) if before != last => Some(other),
-            _ => None,
+    pub(super) fn set_last(&mut self, no: u32, seqid: u32, last: Last) -> Option<Other> {
+        let owner = self.owner_mut(no);
+        let before = owner.closed();
+        (owner.seqid, owner.last) = (seqid, last);
+        before.filter(|_| owner.closed() != before)
+    }
+
+    /// What is known of this owner came by a log or a move.
+    pub(super) fn came_from_elsewhere(&mut self, no: u32) {
+        let owner = self.owner_mut(no);
+        (owner.loose, owner.fresh) = (true, false);
+    }
+
+    /// Forgets an owner that no client was told anything about.
+    pub(super) fn forget_unused(&mut self, no: u32) {
+        let unused = |o: &Owner| o.fresh && !o.busy && o.opens == 0;
+        if self.owners.get(&no).is_some_and(unused) {
+            self.forget_owner(no);
         }
+    }
+
+    fn forget_owner(&mut self, no: u32) -> Option<Owner> {
+        let owner = self.owners.remove(&no)?;
+        self.by_name.remove(&owner.name);
+        Some(owner)
     }
 
     /// The owner has a new open.
     pub(super) fn add(&mut self, no: u32, other: Other) {
         self.opens.insert((no, other));
-        let owner = self.owners.get_mut(&no).expect("a known owner");
+        let owner = self.owner_mut(no);
         owner.opens += 1;
         if owner.opens == 1 {
             self.idle.retain(|idle| *idle != no);
@@ -129,19 +168,64 @@ impl Held {
         if !self.opens.remove(&(no, other)) {
             return None;
         }
-        let owner = self.owners.get_mut(&no).expect("a known owner");
+        let owner = self.owner_mut(no);
         owner.opens -= 1;
         if owner.opens > 0 {
+            return None;
+        }
+        if owner.fresh {
+            self.forget_unused(no);
             return None;
         }
         self.idle.push_back(no);
         if self.idle.len() <= IDLE_OWNERS {
             return None;
         }
-        let oldest = self.idle.pop_front()?;
-        let owner = self.owners.remove(&oldest)?;
-        self.by_name.remove(&owner.name);
-        owner.closed()
+        let at_rest = |no: &u32| !self.owners[no].busy;
+        let oldest = self.idle.iter().position(at_rest)?;
+        let oldest = self.idle.remove(oldest)?;
+        self.forget_owner(oldest)?.closed()
+    }
+
+    /// The lock of this lock owner in this file.
+    pub(super) fn lock_id(&self, owner: &[u8], file: &FileKey) -> Option<Other> {
+        self.locks.get(owner)?.files.get(file).copied()
+    }
+
+    /// A step of a lock owner, which may be new, after which it has this lock.
+    /// Returns its name.
+    pub(super) fn add_lock(
+        &mut self,
+        owner: &[u8],
+        seqid: u32,
+        file: FileKey,
+        other: Other,
+    ) -> Arc<[u8]> {
+        let name = match self.locks.get_key_value(owner) {
+            Some((name, _)) => Arc::clone(name),
+            None => owner.into(),
+        };
+        let owner = self.locks.entry(Arc::clone(&name)).or_default();
+        owner.seqid = seqid;
+        owner.files.insert(file, other);
+        name
+    }
+
+    /// A step of a lock owner, after which it has no lock in the file `gone`.
+    pub(super) fn end_lock_step(&mut self, owner: &[u8], seqid: u32, gone: Option<FileKey>) {
+        let at = self.locks.get_mut(owner).expect("it has a lock");
+        at.seqid = seqid;
+        if let Some(file) = gone {
+            at.files.remove(&file);
+        }
+        if at.files.is_empty() {
+            self.locks.remove(owner);
+        }
+    }
+
+    /// All locks, with their files.
+    pub(super) fn all_locks(&self) -> impl Iterator<Item = (&FileKey, &Other)> {
+        self.locks.values().flat_map(|owner| &owner.files)
     }
 }
 
@@ -162,9 +246,18 @@ impl StateManager {
             assert_eq!(held.find(&owner.name), Some(*no));
             assert_eq!(opens.get(no).copied().unwrap_or(0), owner.opens);
             let idle = held.idle.iter().filter(|idle| *idle == no).count();
-            assert_eq!(idle, (owner.opens == 0) as usize);
+            assert_eq!(idle, (owner.opens == 0 && !owner.fresh) as usize);
+            assert!(!owner.fresh || owner.busy || owner.opens > 0);
         }
+        let busy = held.owners.values().filter(|o| o.busy).count();
+        assert_eq!(held.busy as usize, busy);
         let closed = held.owners.values().filter_map(Owner::closed);
+        for (file, other) in held.all_locks() {
+            assert!(self.locks.is_in(held, other), "no such lock");
+            let records = self.lock_records(held, *file, *other);
+            assert!(!records.is_empty() && records[0].clientid == clientid);
+        }
+        assert!(held.locks.values().all(|owner| !owner.files.is_empty()));
         (held.opens.len(), closed.count())
     }
 }
@@ -256,24 +349,19 @@ impl Names {
     }
 }
 
-/// Number of state buckets. Must be a power of two. Every per-client map
-/// is keyed (in part) by clientid, so any operation on a single client's
-/// state touches exactly one bucket and needs only that bucket's lock.
+/// Number of state buckets. Must be a power of two.
 pub(super) const NUM_BUCKETS: usize = 64;
 
-/// Per-bucket state: all clients and locks for the clientids that hash to
-/// this bucket. Whoever has it locked can rely on the opens of these clients:
-/// they change only with this lock held.
+/// The clients whose IDs hash to this bucket. Whoever has it locked can rely
+/// on their opens and locks: they change only with this lock held.
 pub(super) struct Bucket {
     pub(super) clients: HashMap<u64, ClientRecord>,
-    pub(super) locks: HashMap<(u64, Vec<u8>), LockRecord>,
 }
 
 impl Bucket {
     pub(super) fn new() -> Self {
         Bucket {
             clients: HashMap::new(),
-            locks: HashMap::new(),
         }
     }
 }
@@ -289,11 +377,10 @@ impl StateManager {
     }
 
     /// Removes a confirmed client from `names` and from `b`, its bucket. From
-    /// here on nothing that it holds counts. Its opens are still in the tables,
-    /// and the caller takes them out with [`Self::sweep`] when it has released
-    /// both locks: there may be a million.
+    /// here on nothing that it holds counts. Its opens and locks are still in the
+    /// tables, and the caller takes them out with [`Self::sweep`] when it has
+    /// released both mutexes: there may be a million.
     pub(super) fn take_out(names: &mut Names, b: &mut Bucket, clientid: u64) -> Held {
-        b.locks.retain(|(cid, _), _| *cid != clientid);
         let Some(c) = b.clients.remove(&clientid) else {
             return Held::default();
         };
@@ -301,10 +388,15 @@ impl StateManager {
         c.held
     }
 
-    /// Takes what a client held out of the tables of opens. An OPEN that one
-    /// of them is in the way of may take it out first, see `give_way`.
+    /// Takes what a client held out of the tables of opens and locks. An OPEN or
+    /// LOCK that one of them is in the way of may take it out first, see
+    /// `give_way` and `lock_gives_way`.
     pub(super) fn sweep(&self, clientid: u64, held: Held) {
         let opens = held.opens.iter().map(|(_, other)| *other);
+        debug_assert_eq!(
+            held.busy as usize,
+            held.owners.values().filter(|o| o.busy).count()
+        );
         let closed = held.owners.values().filter_map(Owner::closed);
         for other in opens.chain(closed) {
             let b = self.bucket(clientid);
@@ -314,16 +406,28 @@ impl StateManager {
                 self.opens.forget(&other);
             }
         }
+        for (_, other) in held.all_locks() {
+            let b = self.bucket(clientid);
+            let client = b.clients.get(&clientid);
+            if client.is_none_or(|c| !self.locks.is_in(&c.held, other)) {
+                self.locks.forget(other);
+            }
+        }
     }
 
     pub(super) fn has_state(b: &Bucket, clientid: u64) -> bool {
-        let opens = |c: &ClientRecord| !c.held.opens.is_empty();
-        b.clients.get(&clientid).is_some_and(opens)
-            || b.locks.keys().any(|(cid, _)| *cid == clientid)
+        let some = |c: &ClientRecord| !c.held.opens.is_empty() || !c.held.locks.is_empty();
+        b.clients.get(&clientid).is_some_and(some)
     }
 
     pub(super) fn bucket(&self, clientid: u64) -> MutexGuard<'_, Bucket> {
         self.buckets[Self::bucket_idx(clientid)].lock().unwrap()
+    }
+
+    /// A panic while the state was changed: everybody else who needs it gets
+    /// one too. Not in a drop, where it would end the process.
+    pub(super) fn is_broken(&self) -> bool {
+        std::thread::panicking() && self.buckets.iter().any(Mutex::is_poisoned)
     }
 
     /// Bucket index for a clientid. The low 32 bits are counted up, so the
@@ -340,7 +444,7 @@ impl StateManager {
     }
 
     /// Reap expired clients in one bucket (and their opens/locks). Returns
-    /// whether there were any. Called with no lock held but `conflict`.
+    /// whether there were any. Called with no lock held.
     pub(super) fn reap_bucket(&self, idx: usize) -> bool {
         // Nearly always nobody has expired: the lock of all names is not
         // needed to see that.
@@ -368,7 +472,9 @@ impl StateManager {
     fn expired(&self, b: &Bucket) -> Vec<u64> {
         let now = Instant::now();
         let is_over = |c: &ClientRecord| {
-            c.lease_expiry < now && self.health.lease_end(c.lease_expiry, now, self.lease()) < now
+            c.held.busy == 0
+                && c.lease_expiry < now
+                && self.health.lease_end(c.lease_expiry, now, self.lease()) < now
         };
         let over = b.clients.iter().filter(|(_, c)| is_over(c));
         over.map(|(id, _)| *id).collect()

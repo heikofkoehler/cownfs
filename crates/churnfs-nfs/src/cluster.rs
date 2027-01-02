@@ -263,8 +263,6 @@ fn owners(
 /// A placeholder filesystem for a node that owns no volume yet:
 /// [`Shared::new`] needs an `Fs`. [`ClusterAgent::new`] takes it out again,
 /// so nothing reaches it.
-/// A plain in-memory device, not a volume: a volume's manifest log
-/// would go wherever this process keeps logs (etcd, plan 5a).
 pub fn placeholder_fs() -> Fs {
     let dev = Arc::new(churnfs_object::MemObjectDevice::new(1024));
     Fs::format_on(dev, 1024).expect("in-memory filesystem")
@@ -787,7 +785,7 @@ mod tests {
             o.unwrap().stateid
         };
         let (gone, moves) = (open(1, [8; 16]), open(2, [9; 16]));
-        let gone = sm.open_downgrade(&gone, 3, 1, 0).unwrap();
+        let gone = sm.open_downgrade(&gone, 3, 3, 0).unwrap();
         let raw = encode_state(&state_of(&sm, [9; 16]));
         let next = StateManager::new();
         next.import_records(&decode_state(&raw, [9; 16]).unwrap());
@@ -801,25 +799,25 @@ mod tests {
     fn state_of_another_version_or_volume_is_refused() {
         let error = |raw: &[u8]| decode_state(raw, [9; 16]).unwrap_err().to_string();
         let old = b"CWST\0\0\0\x01\0\0\0\x09\x02\0\0\0\0\0\0\0\x07";
-        let text = "open state of version 1, this build reads 2";
+        let text = "open state of version 1, this build reads 4";
         assert_eq!(error(old), text);
         assert_eq!(error(b"CWST\0\0\0\0"), text);
         assert!(error(b"CWST\x03\0\0\0\0").contains("version 3"));
         assert!(error(b"CWST").contains("malformed"));
-        assert!(error(b"CWST\x02\xff\xff\xff\xff").contains("malformed"));
+        assert!(error(b"CWST\x04\xff\xff\xff\xff").contains("malformed"));
 
         let open = |volume| {
             encode_state(&[StateLogRecord::Open {
                 clientid: 1,
                 owner: vec![1],
                 file: crate::slot::FileKey { volume, ino: 5 },
-                share_access: 1,
-                share_deny: 0,
+                modes: crate::state::Modes::of(1, 0),
                 stateid: crate::nfs4::StateId {
                     seqid: 0,
                     other: [1; 12],
                 },
                 seqid: 1,
+                answer: None,
             }])
         };
         assert_eq!(decode_state(&open([9; 16]), [9; 16]).unwrap().len(), 1);

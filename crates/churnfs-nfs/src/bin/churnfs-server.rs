@@ -64,7 +64,7 @@ fn main() {
     cli::help(&args[1..], USAGE);
     if args.len() < 2 {
         eprintln!("{USAGE}");
-        std::process::exit(1);
+        std::process::exit(2);
     }
     let read_only = args.iter().any(|a| a == "--read-only");
     let ds_addr = args
@@ -373,6 +373,9 @@ fn main() {
     if bad_flags.is_empty() && cluster && node_id.is_none() {
         bad_flags.push("--cluster needs --node-id".into());
     }
+    if bad_flags.is_empty() && positional.is_empty() {
+        bad_flags.push("no image or volume given".into());
+    }
     if !bad_flags.is_empty() {
         for e in &bad_flags {
             eprintln!("error: {e}");
@@ -386,6 +389,31 @@ fn main() {
             std::process::exit(2);
         })
     });
+    // Before the volume is opened: a supervisor that starts the server again
+    // and again would take the volume over each time.
+    let snapshot_policy = snapshot_policy.map(|spec| {
+        let policy = churnfs_nfs::snapshot_sched::SnapshotPolicy::parse(&spec);
+        let policy = policy.unwrap_or_else(|e| {
+            eprintln!("error: --snapshot-policy: {e}");
+            std::process::exit(2);
+        });
+        (spec, policy)
+    });
+    let referrals = referrals_file.map(|f| {
+        let table = churnfs_nfs::referrals::ReferralTable::load(std::path::Path::new(&f));
+        let table = table.unwrap_or_else(|e| {
+            eprintln!("error: --referrals: {f}: {e}");
+            std::process::exit(2);
+        });
+        eprintln!("loaded referrals from {f}");
+        table
+    });
+    let addr = positional
+        .get(1)
+        .cloned()
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1:2049".into());
+    check_listen_addr(&addr);
     if let Some(files) = server::raise_open_files() {
         if let Some(warning) = limits.fit(files) {
             eprintln!("{warning}");
@@ -396,11 +424,6 @@ fn main() {
         // Before the first volume is opened.
         churnfs_object::set_process_cache(limits.segment_cache);
     }
-    let addr = positional
-        .get(1)
-        .cloned()
-        .cloned()
-        .unwrap_or_else(|| "127.0.0.1:2049".into());
     if let (true, Some(node_id)) = (cluster, &node_id) {
         // Plan phase 4: a node of the cluster at s3://bucket/root.
         run_cluster(&ClusterArgs {
@@ -685,13 +708,8 @@ fn main() {
         Some(a) => shared.with_ds_addr(a),
         None => shared,
     };
-    let mut shared = match referrals_file {
-        Some(f) => {
-            let table = churnfs_nfs::referrals::ReferralTable::load(std::path::Path::new(&f))
-                .expect("load referrals");
-            eprintln!("loaded referrals from {f}");
-            shared.with_referrals(table)
-        }
+    let mut shared = match referrals {
+        Some(table) => shared.with_referrals(table),
         None => shared,
     };
 
@@ -750,60 +768,46 @@ fn main() {
 
     // Telescoping snapshot scheduler (NetApp-style). Ticks once a minute;
     // creates timestamped snapshots per tier and prunes beyond keep counts.
-    if let Some(spec) = snapshot_policy {
+    if let Some((spec, policy)) = snapshot_policy {
         if read_only {
             eprintln!("warning: --snapshot-policy ignored in read-only mode");
         } else {
-            match churnfs_nfs::snapshot_sched::SnapshotPolicy::parse(&spec) {
-                Ok(policy) => {
-                    eprintln!("snapshot scheduler: {spec}");
-                    let slot = shared.slot();
-                    std::thread::spawn(move || {
-                        let tick = std::time::Duration::from_secs(60);
-                        loop {
-                            std::thread::sleep(tick);
-                            let now = std::time::SystemTime::now();
-                            let events = match policy.run_on(&slot, now) {
-                                Ok(ev) => ev,
-                                Err(e) => {
-                                    eprintln!("snapshot scheduler: error: {e}");
-                                    continue;
-                                }
-                            };
-                            for ev in &events {
-                                match ev {
-                                    churnfs_nfs::snapshot_sched::SchedEvent::Created {
-                                        name,
-                                        id,
-                                        ..
-                                    } => {
-                                        eprintln!("snapshot scheduler: created {name} (id {id})")
-                                    }
-                                    churnfs_nfs::snapshot_sched::SchedEvent::Pruned {
-                                        name,
-                                        id,
-                                        ..
-                                    } => {
-                                        eprintln!("snapshot scheduler: pruned {name} (id {id})")
-                                    }
-                                    churnfs_nfs::snapshot_sched::SchedEvent::SkippedCollision {
-                                        name,
-                                        ..
-                                    } => {
-                                        eprintln!(
-                                            "snapshot scheduler: name collision, skipped {name}"
-                                        )
-                                    }
-                                }
+            eprintln!("snapshot scheduler: {spec}");
+            let slot = shared.slot();
+            std::thread::spawn(move || {
+                let tick = std::time::Duration::from_secs(60);
+                loop {
+                    std::thread::sleep(tick);
+                    let now = std::time::SystemTime::now();
+                    let events = match policy.run_on(&slot, now) {
+                        Ok(ev) => ev,
+                        Err(e) => {
+                            eprintln!("snapshot scheduler: error: {e}");
+                            continue;
+                        }
+                    };
+                    for ev in &events {
+                        match ev {
+                            churnfs_nfs::snapshot_sched::SchedEvent::Created {
+                                name, id, ..
+                            } => {
+                                eprintln!("snapshot scheduler: created {name} (id {id})")
+                            }
+                            churnfs_nfs::snapshot_sched::SchedEvent::Pruned {
+                                name, id, ..
+                            } => {
+                                eprintln!("snapshot scheduler: pruned {name} (id {id})")
+                            }
+                            churnfs_nfs::snapshot_sched::SchedEvent::SkippedCollision {
+                                name,
+                                ..
+                            } => {
+                                eprintln!("snapshot scheduler: name collision, skipped {name}")
                             }
                         }
-                    });
+                    }
                 }
-                Err(e) => {
-                    eprintln!("error: bad --snapshot-policy: {e}");
-                    std::process::exit(1);
-                }
-            }
+            });
         }
     }
 
@@ -824,6 +828,20 @@ fn last_beat(lease: &churnfs_object::NodeLease) {
         Ok(()) => eprintln!("session: stopped"),
         Err(e) => eprintln!("session: the last beat failed: {e}"),
     }
+}
+
+/// End the process if the store does not honour conditional writes, or does
+/// not answer for so long that no owner could go on.
+fn check_store(
+    bucket: &dyn churnfs_object::Bucket,
+    uri: &churnfs_object::VolumeUri,
+    liveness: &churnfs_object::LivenessPolicy,
+) {
+    let patience = liveness.stale_after;
+    churnfs_object::check_conditional_writes(bucket, &uri.root, patience).unwrap_or_else(|e| {
+        eprintln!("error: s3://{}/{}: {e}", uri.bucket, uri.root);
+        std::process::exit(1);
+    });
 }
 
 type Owned = (
@@ -866,7 +884,10 @@ fn open_object_volume(
     // Begin a session, then wait until the volume is free: the session of its
     // owner has ended, or it names us.
     let lease = churnfs_object::uri::connect_with(uri, &liveness.limits())
-        .and_then(|b| churnfs_object::NodeLease::start(b, &uri.root, &node, liveness.clone()))
+        .and_then(|b| {
+            check_store(b.as_ref(), uri, liveness);
+            churnfs_object::NodeLease::start(b, &uri.root, &node, liveness.clone())
+        })
         .unwrap_or_else(|e| {
             eprintln!("error: session of '{node}' in {uri}: {e}");
             std::process::exit(1);
@@ -950,6 +971,17 @@ fn node_name(file: Option<String>, env: Option<String>) -> String {
         .map(|name| name.trim().to_string())
         .find(|name| !name.is_empty())
         .unwrap_or_else(|| "churnfs".to_string())
+}
+
+/// End the process if the server cannot listen on `addr`: with 2 if it is no
+/// address with a port, with 1 if its name does not resolve now.
+fn check_listen_addr(addr: &str) {
+    use std::net::ToSocketAddrs;
+    if let Err(e) = addr.to_socket_addrs() {
+        eprintln!("error: cannot listen on '{addr}', which should be like 0.0.0.0:2049: {e}");
+        let wrong = e.kind() == std::io::ErrorKind::InvalidInput;
+        std::process::exit(if wrong { 2 } else { 1 });
+    }
 }
 
 /// Where the metrics/health/admin endpoint listens: `explicit`
@@ -1150,9 +1182,7 @@ fn run_cluster(a: &ClusterArgs) -> ! {
     };
     let bucket = connected(churnfs_object::uri::connect(&parsed));
     let limits = a.liveness.limits();
-    let liveness_bucket = Some(connected(churnfs_object::uri::connect_with(
-        &parsed, &limits,
-    )));
+    let liveness_bucket = connected(churnfs_object::uri::connect_with(&parsed, &limits));
     let node = a.node.clone();
     let gc = a.gc_delay_secs.map(|secs| {
         let d = std::time::Duration::from_secs(secs);
@@ -1199,9 +1229,10 @@ fn run_cluster(a: &ClusterArgs) -> ! {
              resolve it like that too, clients they refer to this node do not get here"
         );
     }
+    check_store(liveness_bucket.as_ref(), &parsed, &a.liveness);
     let cfg = churnfs_nfs::cluster::ClusterConfig {
         bucket,
-        liveness_bucket,
+        liveness_bucket: Some(liveness_bucket),
         root: parsed.root.clone(),
         node: node.clone(),
         liveness: a.liveness.clone(),

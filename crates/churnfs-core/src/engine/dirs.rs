@@ -1,8 +1,8 @@
 //! Names: lookup, create, link, unlink, rename and readdir.
 
 use super::{
-    check_new_size, Ahead, Change, DirEnt, DirKey, DirTree, ExtentKey, Fs, FsError, Inode,
-    SetAttrs, FTYPE_DIR, FTYPE_FILE, FTYPE_SYMLINK, ROOT_INO, XATTR_FILE,
+    check_new_size, Ahead, Change, DirEnt, DirKey, DirTree, ExtentKey, Fs, FsError, Inode, Op,
+    SetAttrs, FTYPE_DIR, FTYPE_SYMLINK, ROOT_INO, XATTR_FILE,
 };
 use crate::btree::Step;
 use crate::BLOCK_SIZE;
@@ -174,7 +174,14 @@ impl Fs {
         gid: u32,
         attrs: &SetAttrs,
     ) -> Result<u64, FsError> {
-        self.change(|fs| fs.mknode(parent, name, FTYPE_FILE, mode, uid, gid, attrs))
+        self.change_op(Op::Create {
+            parent,
+            name,
+            mode,
+            uid,
+            gid,
+            attrs: attrs.clone(),
+        })
     }
 
     pub fn mkdir(
@@ -185,8 +192,13 @@ impl Fs {
         uid: u32,
         gid: u32,
     ) -> Result<u64, FsError> {
-        let attrs = SetAttrs::default();
-        self.change(|fs| fs.mknode(parent, name, FTYPE_DIR, mode, uid, gid, &attrs))
+        self.change_op(Op::Mkdir {
+            parent,
+            name,
+            mode,
+            uid,
+            gid,
+        })
     }
 
     pub fn symlink(
@@ -197,10 +209,16 @@ impl Fs {
         uid: u32,
         gid: u32,
     ) -> Result<u64, FsError> {
-        self.change(|fs| fs.do_symlink(parent, name, target, uid, gid))
+        self.change_op(Op::Symlink {
+            parent,
+            name,
+            target,
+            uid,
+            gid,
+        })
     }
 
-    fn do_symlink(
+    pub(super) fn do_symlink(
         &mut self,
         parent: u64,
         name: &[u8],
@@ -250,10 +268,10 @@ impl Fs {
 
     /// Remove a name. Frees the inode (and its blocks) at the last link.
     pub fn unlink(&mut self, parent: u64, name: &[u8]) -> Result<(), FsError> {
-        self.change(|fs| fs.do_unlink(parent, name))
+        self.change_op(Op::Unlink { parent, name }).map(drop)
     }
 
-    fn do_unlink(&mut self, parent: u64, name: &[u8]) -> Result<(), FsError> {
+    pub(super) fn do_unlink(&mut self, parent: u64, name: &[u8]) -> Result<(), FsError> {
         let key = DirKey::new(parent, name)?;
         let ent = self.dirs.get(&key)?.ok_or(FsError::NotFound)?;
         if ent.typ == FTYPE_DIR {
@@ -281,10 +299,15 @@ impl Fs {
 
     /// Create a hard link to `target` named `name` in `parent`.
     pub fn link(&mut self, target: u64, parent: u64, name: &[u8]) -> Result<(), FsError> {
-        self.change(|fs| fs.do_link(target, parent, name))
+        self.change_op(Op::Link {
+            target,
+            parent,
+            name,
+        })
+        .map(drop)
     }
 
-    fn do_link(&mut self, target: u64, parent: u64, name: &[u8]) -> Result<(), FsError> {
+    pub(super) fn do_link(&mut self, target: u64, parent: u64, name: &[u8]) -> Result<(), FsError> {
         let mut inode = self.getattr_mut(target)?;
         if inode.ftype == FTYPE_DIR {
             return Err(FsError::Invalid("cannot hard-link a directory".into()));
@@ -316,10 +339,10 @@ impl Fs {
     }
 
     pub fn rmdir(&mut self, parent: u64, name: &[u8]) -> Result<(), FsError> {
-        self.change(|fs| fs.do_rmdir(parent, name))
+        self.change_op(Op::Rmdir { parent, name }).map(drop)
     }
 
-    fn do_rmdir(&mut self, parent: u64, name: &[u8]) -> Result<(), FsError> {
+    pub(super) fn do_rmdir(&mut self, parent: u64, name: &[u8]) -> Result<(), FsError> {
         let key = DirKey::new(parent, name)?;
         let ent = self.dirs.get(&key)?.ok_or(FsError::NotFound)?;
         if ent.typ != FTYPE_DIR {
@@ -378,10 +401,22 @@ impl Fs {
     }
 
     pub fn rename(&mut self, sp: u64, sn: &[u8], dp: u64, dn: &[u8]) -> Result<(), FsError> {
-        self.change(|fs| fs.do_rename(sp, sn, dp, dn))
+        self.change_op(Op::Rename {
+            from: sp,
+            old: sn,
+            to: dp,
+            new: dn,
+        })
+        .map(drop)
     }
 
-    fn do_rename(&mut self, sp: u64, sn: &[u8], dp: u64, dn: &[u8]) -> Result<(), FsError> {
+    pub(super) fn do_rename(
+        &mut self,
+        sp: u64,
+        sn: &[u8],
+        dp: u64,
+        dn: &[u8],
+    ) -> Result<(), FsError> {
         let skey = DirKey::new(sp, sn)?;
         let ent = self.dirs.get(&skey)?.ok_or(FsError::NotFound)?;
         let d = self.getattr(dp)?;

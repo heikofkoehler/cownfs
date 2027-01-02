@@ -240,7 +240,7 @@ core/{wanted,btree,store}.rs, core/engine/{mod,commit,files,dirs}.rs, server/{mo
 
 `Fs::foresee` runs the steps of an operation on a `Trial` of each tree, which reads what the operation will read and allocates nothing. An operation that gets another step on a tree needs it in its list too; the tests then find a read after the first step. Extended attributes and snapshots have no such list, and no NFS request needs one.
 
-Left open: a block costs its whole segment (up to 2 MiB) until 5.4, and the memory of all fetches together has no limit until 4.15. `check_share` of an OPEN that truncates and the entry of its open are two steps until 4.5.
+Left open: a block costs its whole segment (up to 2 MiB) until 5.4, and the memory of all fetches together has no limit until 4.15.
 
 ### 3.23 Remember replies across reconnects (M)
 
@@ -289,7 +289,6 @@ What later items build on:
 - 4.13: the lease covers any number of volumes already; `NodeLease::add_volume` sends no request. A test has 1,000 volumes on one lease. The agent still takes one, but already keeps the pause after a failed takeover per volume.
 - 4.14: a process whose session was broken still exits. It could begin a new session instead.
 - 4.16: the session still lists its volumes, and the controller reads each live session in every round.
-- 5.23: without `If-Match` a taker waits twice, and a beat that is under way for very long can bring a broken session back. Both go with etcd.
 - With role credentials a second store handle fetches its own keys. If the role service fails in the last 5 minutes before they expire, beats stop although the old keys still work.
 
 ### 3.27 Metadata changes are durable before the reply (M)
@@ -371,7 +370,7 @@ nfs/bin/*, mkfs, fsck, bench, core/superblock.rs, core/engine/{mod,commit}.rs. A
 
 Correctness, at every level. Two files could have the same handle: an owner gives out inode number N, another client sees the file, the owner dies before the commit, and the next owner gives N to another file. `gen` is the number itself, so the old handle leads to the new file. A test in nfs/tests/p95_cluster_crashes.rs showed it, also for the number of a snapshot.
 
-object/manifest.rs, core/engine/{mod,dirs}.rs. How it works: [architecture.md](architecture.md#who-owns-a-volume). 5.2, in the same wave, adds the limit for snapshots, because that is in snapshots.rs. Small steps on purpose: programs of 32 bits fail with a file ID above 2^32, and a snapshot number has 32 bits in the handle.
+object/manifest.rs, core/engine/{mod,dirs}.rs. How it works: [architecture.md](architecture.md#who-owns-a-volume). 5.2 adds the limit for snapshots, because that is in snapshots.rs. Small steps on purpose: programs of 32 bits fail with a file ID above 2^32, and a snapshot number has 32 bits in the handle.
 
 What is left: nothing is skipped only if the newest manifest is known to have every number. Three things prove that: it names a successor (built), it is a released one (V2.1), or the session of its owner says `stopped` and not `unclean` (3.36, 4.21). Today `stopped` alone is no proof, since a server says it also after a last commit that failed. The mark of the local log is none either: a volume at `s3` has none. The condition is in `Manifest::takeover_by`.
 
@@ -398,9 +397,26 @@ Tests: E of the log design; 2,500 writers need no more syncs per second than 25;
 
 ### 3.35 Local log (2 of 5): records and replay in the engine (M)
 
-core/engine/{commit,files,dirs}.rs, new core/engine/record.rs. In engine/mod.rs only `now()` and the fields of `Fs`, because 5.3 changes that file in the same wave. After 3.33. [Section 2](local-log-design.md#2-what-is-logged) of the log design. `Fs::change` makes a record under the lock that it holds anyway, and gives it to a hook; without a hook it costs nothing. What happened decides, not the result alone. If the operation succeeded, it makes a record. If it returned an error, but `change_count` or the change counter moved and the `Fs` has not failed, it makes a barrier. Two cases of today: a write that runs out of space keeps the blocks it has overwritten (`end_partial_write`), and a SETATTR of size and owner can truncate and then fail on the quota (`do_setattr`). One change reads the clock once; `do_setattr` and `do_truncate` read it twice today. `Fs::replay(record)` runs the same functions with the time, the change value and the inode number from the record, without checks of quota and space, and returns an error if the next change value differs, or if the first one is not the last one of the record before. `stage_volume` returns `seq` of the state it took. A change without a record is a barrier, and that is the default for a new kind: the match over the kinds must not have a case that catches all and logs nothing.
+*Merged.*
+
+core/engine/{commit,files,dirs}.rs, new core/engine/record.rs. In engine/mod.rs only `now()` and the fields of `Fs`, because 5.3 changed that file at the same time. After 3.33. [Section 2](local-log-design.md#2-what-is-logged) of the log design. `Fs::change` makes a record under the lock that it holds anyway, and gives it to a hook; without a hook it costs nothing. What happened decides, not the result alone. If the operation succeeded, it makes a record. If it returned an error, but `change_count` or the change counter moved and the `Fs` has not failed, it makes a barrier. Two cases of today: a write that runs out of space keeps the blocks it has overwritten (`end_partial_write`), and a SETATTR of size and owner can truncate and then fail on the quota (`do_setattr`). One change reads the clock once; `do_setattr` and `do_truncate` read it twice today. `Fs::replay(record)` runs the same functions with the time, the change value and the inode number from the record, without checks of quota and space, and returns an error if the next change value differs, or if the first one is not the last one of the record before. `stage_volume` returns `seq` of the state it took. A change without a record is a barrier, and that is the default for a new kind: the match over the kinds must not have a case that catches all and logs nothing.
 
 Settings that change the result of a replay must be in the manifest or in the record: later 5.7 (collision numbers follow from the state and the order, so they are safe) and 5.10.
+
+*As built* (core/engine/record.rs; the rules are in section 2 of the design):
+
+| What happens | In the log |
+|---|---|
+| create, mkdir, symlink, link, unlink, rmdir, rename, write, truncate, setattr that succeed | one record for each call of the engine. A request that makes two calls has two, in their order |
+| The same, but nothing changes: an error before the first step, `FsError::Later`, a rename onto itself or another name of the same file, an empty write; a run that `try_change` or `foresee` gives up, because blocks are missing | nothing |
+| A write that runs out of space halfway, a SETATTR that cuts the file and then finds the quota full | barrier |
+| setxattr, removexattr, a snapshot made, a deletion begun | barrier |
+| The work of such a deletion (`snapshot_work`), a stage that writes dead lists, a release of blocks | nothing. It happens again by itself |
+| A storage error halfway | nothing: the `Fs` is dead |
+| A change beside `run_change` | barrier, found by the next change |
+| `set_quota` | nothing: it is in memory only |
+
+A new kind in `Op` does not compile without its run, its bytes and its kind number; the decoder has to be added by hand, and `the_bytes_of_a_record_stay` is the place to begin. Every other change goes through `Fs::change`, which is a barrier.
 
 Tests: random operations with records, then replay onto the state of every earlier commit gives the same tree of files, attributes, inode numbers and change values; the same on a full volume, and with deletes of large files just before; a record with one changed value is refused; both operations that fail halfway, each followed by a change that succeeds.
 
@@ -420,6 +436,15 @@ The design may cut it a little differently. The first two points below belong to
 - Records that may not be replayed: until 3.38 keeps them in a file of their own, they are dropped with a line in the log of the server and a metric. They must not hold a segment. Records of a refused replay (rule 6) are not dropped: until 3.38 they hold their segments.
 - `churnfs-fsck` prints the mark and the loss. `--force-takeover` of a volume with the mark of another log says what it loses and needs a second option.
 
+From 3.35, what the engine offers:
+
+- `Fs::set_change_log(hook)` after the replay and before the first commit. The hook is called under the lock of the volume: `record(seq, head, data)` calls `LocalLog::append` with the newest `seq` that is stored; `barrier(seq)` only remembers the number. `append` takes one slice today. Let it take the two parts, or each write is copied twice.
+- `VolumeCommit::seq` is for the mark. It counts from 1 in each epoch, and is `None` if there was no hook at the stage.
+- The section `log` must also hold the change counter of the last commit, next to its `seq`: a replay starts there (`LogPosition`), and the takeover manifest overwrites the counter with a higher one.
+- A start: read the manifest, take the volume over, open it, `begin_replay`, `replay` for each record up to the first gap, `end_replay`, `set_change_log`, the first commit, serve. `begin_replay` refuses a volume that was changed since it was opened. Call `set_on_failed` after the replay, since a refused record ends this `Fs`, not the process.
+- A replay reads what it needs block by block from the bucket. Measure the time to open with a cold cache and 10 s of records, and read ahead if it is long.
+- `seq` and the change values do not show an altered time or name in a record. The checksum of the frame does.
+
 From 3.34: the verdict `New` does not mean that nothing was lost; the table under [3.34](#334-local-log-1-of-5-the-file-m) says what to compare and how to test it. From 3.33: every start of an object volume skips numbers today, also after a clean stop. Once `unclean` exists, `Manifest::takeover_by` skips nothing if the session says `stopped` and not `unclean`.
 
 The list of volumes in the session stays until 4.16. Tests: C of the log design. The model of sessions must fail if the proof is replaced by "the lock is free" without the boot ID.
@@ -433,6 +458,7 @@ server/{commit_loop,waiting}.rs, new nfs/local_log.rs, binary, README, docs/arch
 - `--durability local|s3` for the process, `local` by default; per volume with 5.20 and V2.9. `--log-dir` (`none` for no log), `--log-size`, `--log-dir-may-vanish`. Without a directory that lasts the server runs at `s3` and says so.
 - A ticket is settled by the log or by a commit, whichever is first. The log answers only if every manifest that may be the newest has the mark with the present epoch, if no barrier is open, and if the oldest unsaved change is younger than 10 s.
 - **`Unsettled::verdict` skips the check of the lease for everything that is durable today. That is right for a commit in the bucket only.** A reply from the log must check that the node still has the volume, or a paused node confirms changes that the new owner never saw.
+- The ticket needs the `seq` of the newest change, read under the same lock as the ticket itself (`Fs::ticket_for_state`). If the last one was a barrier, or something changed beside the log since, only a commit settles it.
 - A waiting client no longer starts a commit when the log answers it. Commits then follow the interval: 100 ms by default until V2.7, one second after it.
 - The commit that clears the mark: after a minute without a change, before a handoff, and at a clean stop, there also for a volume that has the mark but no unsaved data. Until 4.19 the thread of the volume does it, then the queue; 4.21 brings order and number at a stop. Test: a clean stop and a handoff one second after the last change; the next owner reports no loss and gives the locks back.
 - Server image: it starts the server with `--log-dir none`, so at `s3`, unless it is given a directory (decision 24). The example passes `--log-dir` with its named volume. Test both. Two servers must not share a directory: the second finds the lock held and refuses to start.
@@ -500,37 +526,31 @@ nfs/state/{mod,clients,opens,log}.rs, nfs/state_{log,wal}.rs, cluster.rs. How it
 
 ### 4.5 Open state (2 of 2): order of checks and sequence step (M)
 
-A refused OPEN must not have changed the file.
+*Merged.*
 
-server/{ops_open,ops_names,exec,mod}.rs. Checks before truncate or create. The sequence step sits where the result is produced, also for errors raised by the namespace layer or a closed gate.
+A refused OPEN could change the file, and the numbers of an open owner were hardly checked.
 
-From wave 5: an OPEN can also be refused late because its client expired meanwhile. By then it may have created or truncated the file.
-
-From 4.18: an OPEN that the share modes of another client refuse no longer empties the file, but the check (`check_share`) and the entry in the open state are two steps. Another OPEN with DENY_WRITE can come in between: then the file is empty and the answer is SHARE_DENIED.
-
-From 4.4: CLOSE and OPEN_DOWNGRADE accept every sequence number ahead of the owner's (`StateManager::step`), because steps that fail do not count yet, and OPEN accepts any. LOCK with a new lock owner is such a step too: its `open_seqid` belongs to the open owner, and `op_lock` ignores it today. It has to count here and not in 4.7, or every CLOSE after a first LOCK is refused. That repairs LOCK8b of pynfs. Count every step that RFC 7530 §9.1.7 counts, then accept the next number only, and answer a repeated OPEN with the first answer. Two things depend on today's rule: a repeated OPEN raises the state ID, so that `forget_open` of the first one does not take it away, and the test client sends 1 with every OPEN. Keep the 128 owners without an open. Three tests of pynfs fail since then, because a number far ahead is accepted: CLOSE3, OPDG4 and RPLY11.
-
-The other tests of pynfs that this item repairs are listed in `e2e/conformance/pynfs-expected.txt`: an owner that opens a file again against its own deny mode (OPEN21, OPEN25, OPEN30; RFC 7530 §9.9 makes no exception for the same owner, but p8_errors and p97_open_state expect one today), the sequence number of OPEN (OPEN31), and OPEN_DOWNGRADE to a mode that was never opened (OPDG2, OPDG3). Take their lines out.
-
-Also, found on 2027-01-01 by reading: CREATE, OPEN with create, LINK and RENAME accept the name `.snapshots`. The file is made, but LOOKUP of that name always leads to the snapshots, so nobody can open it again. Refuse the name with EXIST in every live directory, and `.branches` in the root of a volume, which decision 21 needs. REMOVE and RENAME away from these names must go on to work, so that what exists can be rescued. Test both.
+nfs/state/{steps,opens,clients,log}.rs, server/{ops_open,ops_names,exec,waiting}.rs. How it works: [v40-state-partitioning.md](v40-state-partitioning.md#41-shard-the-statemanager-itself). The records of the state have version 3. CREATE, OPEN with create, LINK and RENAME refuse the name `.snapshots` in every live directory, and `.branches` in the root of a volume, with EXIST.
 
 ### 4.6 Lock state (1 of 2): range table (M)
 
-An owner needs several ranges.
+*Merged.*
 
-New nfs/state/locks.rs with a per-byte model test. Indexed per file. PS-11.
+An owner could have one range only, and LOCK looked at the locks of all clients.
 
-From wave 5: replaying an `Unlock` record removes a lock only if offset and length are the same as the lock's. The server removes the whole lock of that state ID, so after LOCK 0–10 and LOCKU of the whole file the lock is still there after a replay (`--state-wal`) and on a standby. Replay has to do the same range operation as `unlock()`. Test: that sequence, then replay.
-
-From 4.4: the order of locks is at the top of nfs/state/mod.rs. `conflict`, the lock for the check of byte-range locks, and the scans of all buckets in `lock()` and `find_lock_key()` end here: give locks a table by file like `Opens`, with the same rules (bucket of the client first, a change goes to the log before the shard is released). Another record of a lock needs another version of the records.
+nfs/state/{locks,table,clients,log}.rs. PS-11. How it works: [v40-state-partitioning.md](v40-state-partitioning.md#41-shard-the-statemanager-itself). The records of the state have version 4. A replay does the same with a range as the operation. `locks_of(volume)` is for 4.10, 4.14 and V2.3.
 
 ### 4.7 Lock state (2 of 2): operations and reclaim (M)
 
-The second range of an owner is lost after a crash today.
+An owner that has a lock already cannot name it in a LOCK or in a reclaim.
 
 nfs/state/{mod,locks}.rs, server/ops_open.rs. Reclaim accepts new-owner and existing-owner forms. Move test with two ranges.
 
 From 4.2: LOCK with a state ID that names no open gets the error of `StateManager::missing_state`; the client ID 1 fallback is gone. For an existing lock owner the lock is still not looked up.
+
+From 4.5: LOCK with a new lock owner is a step of its open owner (`op_lock` in server/ops_open.rs), and a repetition gets the first answer. A LOCK whose lock owner names another client than its open gets BAD_STATEID. That first answer is known only in the process that gave it: the record of a LOCK (`LockRecord`) has neither the number of the open owner nor the ID of the request, so after a replay or a move a repeated LOCK runs again and gets the next state ID.
+
+From 4.6: LOCKU has the number of the lock owner, which has rules of its own still (`StateManager::unlock`): a repetition is known by the number and the state ID alone, not by its range, an error does not count, and nothing is known of an owner whose last lock is gone. Give it those of state/steps.rs. Each lock has the state ID of its open (`LockRecord::open`), also after a replay or a move, for the check of the open mode, for CLOSE, which leaves the locks alone today, and for 6.4; after a reclaim it is zero if the client named an open that is not known. Nothing limits the ranges of an owner: each is 24 bytes, and a LOCK or LOCKU in front of many moves them.
 
 The tests of pynfs that this item repairs are in `e2e/conformance/pynfs-expected.txt`; take their lines out.
 
@@ -550,6 +570,8 @@ nfs/nfs4.rs, state/clients.rs, server/{ops_read,ops_write}.rs. PS-13. One index 
 
 From 4.4: `find_open` gives the client of a state ID in under 0.2 µs, with the locks of one client and two small tables.
 
+From 4.5: a client does not expire while a step of an open owner runs (`Held::busy`), also if the step waits for the store. A READ or WRITE that waits has nothing of the kind.
+
 ### 4.10 Grace period, write verifier and moved state per volume (M)
 
 One takeover must not block opens on the node's other volumes. A shared verifier could hide lost writes.
@@ -565,6 +587,8 @@ From 4.4: `opens_of(volume)` gives the opens of one volume without a look at oth
 While a volume is in its grace period its state is incomplete: "no open and no lock" then only means that nobody has reclaimed yet. So it is neither closed nor given up in that time, and if it is moved or its node stops, the state says so and the next owner runs a full grace period. `hand_off` does not look at this today, and the successor skips the grace period; a lock is lost then.
 
 From 3.27: an OPEN whose commit fails for good is taken back (`take_opens_back`) by the thread that settles the reply. If a move exports the state just before that, the next owner has an open that no client knows, until the lease ends. Take it back before the export, or leave out opens whose reply still waits.
+
+From 4.5: the state names a file by volume and inode, and one in a snapshot by `snap_id << 32 | inode`. A live inode above 2^32, which a volume reaches after many takeovers, could have the number of such a file. Opens of two files would then conflict.
 
 *Local log*: a volume whose takeover may have lost changes (the section `loss` still says `open`, whoever wrote it) gives opens back in its grace period, but no locks: LOCK with reclaim gets `NFS4ERR_NO_GRACE`. A holder of a lock would otherwise go on with a file that went back in time. When a grace period is complete, one commit clears `open`, also if nothing else has changed. A release or a move after that moment clears it in its own commit. Test: two takeovers, the second inside the grace period of the first; the third owner still refuses the lock of the first. The verifier is new after each replay too: unsynced writes that are in the log are then sent again, which does no harm.
 
@@ -587,6 +611,8 @@ Also the questions on which checkpoints and forks by mkdir rest ([design](volume
 - After a takeover of an address, is a CREATE sent again with the same number? And with which one after DELAY?
 - Which tools open a fork by accident (`ls -l`, `du`, `find`, `cp -a`), and what do `mkdir -m` and `install -d` do?
 - Does the mount appear when a program in a container opens the fork, and can it be given to another container?
+
+From 4.5: which number do Linux and macOS send after each error of OPEN, CLOSE, OPEN_DOWNGRADE and LOCK, and after a reply that ends before the operation? The server accepts both possible ones, so a test should only find that no owner gets BAD_SEQID, also after DELAY, GRACE and a lost connection. From memory, not tried: Linux counts every error but those in the list of RFC 7530 §9.1.7, and starts a new owner after BAD_SEQID for an OPEN, but gives up on a CLOSE; macOS also does not count OLD_STATEID. And which modes does macOS name in OPEN_DOWNGRADE? Modes that were never opened together get INVAL now (§16.19).
 
 *Local log*: what does a program see that holds a lock when the reclaim is refused, and what does one see that only has the file open when the file is gone or shorter? The log design assumes an error for the first (from memory).
 
@@ -617,6 +643,8 @@ Density (decision 17): `Slots::only` and everything that uses it goes (exec.rs, 
 One bad volume must not take the others down.
 
 nfs/{cluster,slot}.rs, binary. Close the gate, drop Fs, state, threads and cache, update the heartbeat. A half-applied change reopens the volume under a new epoch and verifier. Exit the process if the teardown exceeds its time limit.
+
+From 4.5: an owner can have opens in several volumes, and its last step may be in the one that goes. Whoever drops the opens of a volume has to set `Owner::loose`, so that the owner can go on with any number ahead.
 
 Density (decision 17): an exit now takes away up to 250,000 volumes, so it is the last resort, and the reason goes into the log and a metric. `StoreHealth` is one per process: a single volume that waits for the store keeps the leases of all clients alive. Keep those of clients that have an open or a lock in the volume, or a request that waits for it (their RENEW may wait behind that request).
 
@@ -650,7 +678,7 @@ Home nodes (decision 18): a host that uses thousands of volumes must not end up 
 
 A volume with a live owner stays where it is, and the client is referred there, also if that is not a home node. 4.22 brings such volumes back.
 
-Density (decision 17): `vols=` in the session object is 8 MB with 250,000 volumes. It is sent every 2 s, in a PUT that may take 2 s, and after a clean stop every taker reads it again for each volume. So no node may hold more than about 1,000 volumes before this item. A taker reads the session of a dead node once, and remembers that it has ended, which is final (on a store without `If-Match` only once `judge` says so). The controller reads no list of volumes either (`namespace.rs`). A node remembers where 10,000 volumes of other nodes are (`ns_exec.rs`); with a million volumes in use that is too few: give it a limit in bytes.
+Density (decision 17): `vols=` in the session object is 8 MB with 250,000 volumes. It is sent every 2 s, in a PUT that may take 2 s, and after a clean stop every taker reads it again for each volume. So no node may hold more than about 1,000 volumes before this item. A taker reads the session of a dead node once, and remembers that it has ended, which is final. The controller reads no list of volumes either (`namespace.rs`). A node remembers where 10,000 volumes of other nodes are (`ns_exec.rs`); with a million volumes in use that is too few: give it a limit in bytes.
 
 *Local log*: a drain ends with no volume that has a mark. The load that a node publishes counts unsaved data, not the size of the log. A node that was killed may be back on its disk within seconds, with its session continued (3.36); so nobody is told to open its volumes before the session is broken, as today. The owner named in the manifest may not answer "full" or "draining" for a volume that it does not have open (3.36): nobody else can free it. It then takes the volume over and gives it up in one commit, without opening it to clients, and names the node that asked. That commit skips the numbers like any takeover (3.33), and says that a grace period is due, as for a volume that is moved during one (4.10). So it is not a "released" manifest in the sense of V2.1. Test: a lock, a crash, the session goes on, another node gets the volume: the lock can be reclaimed, and the handle of a lost file is STALE. If the volume has records in the log, it replays them first.
 
@@ -858,11 +886,17 @@ As built: how it works and why it is right is in [architecture.md](architecture.
 
 ### 5.3 Snapshots (3 of 3): same rule for tree nodes; constant-time open (M)
 
+*Merged.*
+
 Failover with a snapshot walks the whole volume today.
 
 core/{store,btree}.rs, core/engine/mod.rs. No reference counts on object volumes. A node is changed in place only if it is new in the open transaction and above the newest boundary. Test: open needs a constant number of GETs. Is V3.3. Opening on demand (V2.2) needs it.
 
-From 5.2: dead lists need the rule for tree nodes too, so an object volume already has no counts and no walk at open. Left for this item: remove what the counts leave behind in `Shared` and `BlockArena` for volumes, and the test that an open needs the same number of GETs with 0 and 100 snapshots, at 1 and 100 GiB.
+As built: dead lists needed the rule for tree nodes too, so 5.2 took the counts and the walk away. What was left were two or three GETs for the newest snapshot and the rows of work; both answers are in the manifest now ([section 18](storage-layout.md#the-manifest)). Notes for what comes next:
+
+- `stage_volume` stores `Shared::newest` and whether `Fs::closing` is empty. Whoever changes the newest snapshot (V3.6) calls `set_newest` in the same change, and whoever adds another kind of work (5.11, V3.6) must count it in `SnapHead::work`, or no open looks for its rows.
+- `BlockArena::counts` is None in a volume. `BlockArena::live` is for images only; `BTree::nodes` is for both.
+- Test: object/tests/open_cost.rs, with 1 and 100 MiB in each pull request and 1 and 100 GiB by hand.
 
 ### 5.4 Packed segments (1 of 2): read path and small commits (M)
 
@@ -925,19 +959,21 @@ core/engine/{files,check,snapshots}.rs, image backup code. Runs of up to 16 bloc
 
 About 3 times fewer entries for sequential files.
 
-core/engine/files.rs. Partial overwrite and truncate split a run without reading data. Random overwrites pass the model test. Measure bytes of extent nodes for sequential, small-file and random-overwrite volumes. Keep 5.9 and 5.10 only if sequential volumes need at least 2.5 times fewer bytes and the other two at most 5% more; otherwise remove both before the freeze.
+core/engine/files.rs. The longest run is a constant or in the manifest, not an option of the process. No client sees where a run ends, so the records of the local log do not change, but the blocks of a volume would then depend on the node that repeats them. Partial overwrite and truncate split a run without reading data. Random overwrites pass the model test. Measure bytes of extent nodes for sequential, small-file and random-overwrite volumes. Keep 5.9 and 5.10 only if sequential volumes need at least 2.5 times fewer bytes and the other two at most 5% more; otherwise remove both before the freeze.
 
 ### 5.11 Large deletes in batches (M)
 
 Deleting a 100 GiB file blocks the volume for minutes today.
 
-core/engine/{files,commit}.rs. Move the inode to an orphan list in one commit, free at most 64,000 blocks per commit, resume after a crash. Agree with the open-file rules of 4.4. Space is reported free only when it is.
+core/engine/{files,commit}.rs. The unlink has its record as today (3.35), and the batches are `Logged::Invisible`: they may change no change value and no inode. Move the inode to an orphan list in one commit, free at most 64,000 blocks per commit, resume after a crash. Agree with the open-file rules of 4.4. Space is reported free only when it is.
 
 From 3.31: `BTree::remove_range` changes only a few tree nodes, but reads every node that it drops, and its caller keeps the numbers of all freed blocks in memory. Clients still get NFS4ERR_NOSPC while freed blocks wait for the second commit. Files that lost their name before 3.31 are reported by check() and not repaired: `churnfs-fsck --reclaim` does not free their blocks, since the extent tree still refers to them.
 
 From 3.18: a commit frees at least as many pieces as the one before queued, so at 64,000 scattered blocks per commit nothing piles up, and no commit frees more than about 68,000 pieces. Until this item limits what a commit queues, a second large deletion right after a first one frees the first in a single commit. The limit counts pieces and not pages of the segment table, although the pages are what a merge costs: a file of 100 GiB whose blocks alternate with live ones has 13 million pieces and takes some 460 commits with about 13 MB of ranges each on average, 6 GB in all (calculated). Better limit the pages that are touched, or keep the ranges out of the manifest.
 
 From 3.22: with batches of limited size a delete never needs more blocks than one request may fetch. Then `MAX_BLOCKS` in wanted.rs, `Wanted::is_full` and the lock for large changes in slot.rs (`large_change`) go away.
+
+From V4.2: a change that finds out only after its first step that a tree node is missing still ends the process with exit status 4, as it does for a damaged one. That can happen to a delete with more blocks than one request may fetch, after 128 rounds, and for a block that was not foreseen. With batches the first case goes away.
 
 *Local log*: the record is the unlink. The batches are internal work without a record and run again after a replay from the orphan list.
 
@@ -977,11 +1013,20 @@ fuzz/, nightly.yml. Manifest, table pages, packs, cluster logs, members and sess
 
 ### 5.16 Server image and systemd unit (M)
 
+*Merged.*
+
 The trial needs a supervised, repeatable install.
 
 deploy/, pr.yml. Storage-ops 13. Publishing an image to a registry waits for the owner.
 
-*Local log*: the options come with 3.37, which also changes `deploy/`. This item only prepares for them: `StateDirectory=` in the unit, one named volume for each server in the example, and **no** `VOLUME` line in the image, unlike e2e/Dockerfile for `/data`: an anonymous volume passes the check of the directory and is gone with the container. The unit and the example give a stop at least 45 s (`TimeoutStopSec=`, `stop_grace_period`), because a clean stop may take 30 s and Docker kills after 10 s by default.
+As built: how to run it, and what signals and exit codes mean, is in [deploy/README.md](../deploy/README.md). `deploy/check.sh` is the test, on GitHub and locally. `nfs/tests/deploy_files.rs` ties the stop time of both files (90 s) to the limits in the code: 30 s for requests, 30 s for the last commit, 16 s for the last beat. tini is process 1 of the image, because the server has no handler for a signal before it serves. The image has every program but `churnfs-ds`, by a pattern. No program has `--version`; the image has a label with the revision, if the build is given one. Notes for what comes next:
+
+- 3.37: the directories are there and empty: `StateDirectory=churnfs/%i` in the unit, which is the default path of `--log-dir`, and one named volume for each server in the example. `--log-dir none` belongs behind `churnfs-server` in the `ENTRYPOINT`. But the server takes the **first** value of an option that is given twice (`position` in churnfs-server.rs), so a directory given later would be ignored: let the last one win, and test it. deploy_files.rs adds up the three limits of today: add every new step of a stop to that sum (the commit that clears the mark, the last sync of the log).
+- 3.36: the unit lets the server read `boot_id`. Do not add `ProcSubset=pid`, which hides it.
+- 3.38: `churnfs-log` gets into the image by itself.
+- 4.14, 4.21: status 4 ends a node with all its volumes, and the unit keeps it down. Docker restarts it, since it cannot tell codes apart. Change the unit and the table in deploy/README.md together with the code. The new order of a stop in 4.21 belongs in the sum of deploy_files.rs as well.
+- 5.19: deploy/README.md says under "Upgrade" that no two versions may run side by side.
+- K1 and K2: the private key of a node goes into `/etc/churnfs`, beside the env file. Only root can read that one; the key has to be readable for the server's user.
 
 ### 5.17 Crash tests with several volumes in the cluster, in process (S)
 
@@ -1052,11 +1097,13 @@ From 5.2: also delete a snapshot whose blocks were overwritten one by one at ran
 
 ### 5.23 Remove etcd (M)
 
-Decided by the owner on 2026-12-31: both S3 and RustFS support logs in the bucket, and a second home for the logs is one more format to freeze and to test. It goes completely, without a transition: no deprecated option, and no tool that moves a volume out of etcd. Only test data exists.
+*Merged.*
 
-Delete object/etcd.rs and tests/etcd.rs. `open_log`, `open_log_within` and `set_log_backend` are there, but manifest.rs and namespace.rs also open the logs in the bucket through them: move what is left to caslog.rs, without a choice of backend. `CHURNFS_S3_CONDITIONAL=0` (s3.rs, uri.rs) goes too, since it only makes sense with etcd. Nothing notices today that a store ignores or rejects `If-None-Match`; without etcd such a store cannot be used at all, so each process that writes to the bucket checks it once when it starts, with a small object of its own, and refuses a store that lets a second create through or replaces an object whose ETag is outdated (`If-Match`, which the heartbeats need). The fallback for stores without ETag or `If-Match` (`plain` in liveness.rs, in namespace.rs and caslog.rs, `EntryTag::Unknown` in volume.rs, the stores `NoIfMatch` and `Plain` in tests/ownership.rs) goes as well, as far as 3.26 has not removed it. Also the etcd branches in object/{lib,volume}.rs, the time limit per step that only etcd needs, the comment in nfs/cluster.rs, p73, scale_common, and the calls of `set_log_backend(None)` in tests. Then the etcd service, its wait step, variables and `--test etcd` in pr.yml, the profile `namespace-etcd` in e2e.yml, `--etcd` in e2e/run.sh and client-shell.sh, the service in compose.yaml with what the test service and `ns` need of it, and every mention in README.md, e2e/README.md and docs/, also those that name only `CHURNFS_S3_CONDITIONAL` (architecture.md, metrics.md), except in history.md, plan.md and plan-items.md.
+Decided by the owner on 2026-12-31: both S3 and RustFS support logs in the bucket, and a second home for the logs is one more format to freeze and to test. It went completely, without a transition: no deprecated option, and no tool that moves a volume out of etcd. Only test data existed.
 
-A server or tool that finds `CHURNFS_ETCD`, or `CHURNFS_S3_CONDITIONAL=0`, must refuse to start and say why. Ignoring it would make an operator's volume look empty or missing. Test: each binary that opens a bucket refuses both settings; `git grep -i etcd` finds only that refusal and those three documents; a store that ignores `If-None-Match` is refused. `base64` and `serde_json` leave crates/churnfs-object/Cargo.toml, if nothing else uses them by then.
+- `CasLog` (caslog.rs) is one type for the three kinds of logs, without a choice of backend. `CHURNFS_S3_CONDITIONAL=0` and the fallbacks for stores without ETag or `If-Match` went too. The calls of the `Bucket` trait that return an ETag are required: a wrapper in a test passes on what it does not change with `pass_on!`.
+- Each program that opens a bucket refuses `CHURNFS_ETCD` and `CHURNFS_S3_CONDITIONAL=0` (uri.rs). tests/no_etcd.rs keeps etcd out of everything but that refusal, its tests and the documents history.md, plan.md and plan-items.md.
+- [The check of the store](architecture.md#the-check-of-the-store) runs once per process (store_check.rs). It is not repeated for a volume that is opened later in the same bucket. A server that serves volumes of several buckets has to call it for each.
 
 ### V3.4 Create, list and delete snapshots through the cluster **F** (M)
 
@@ -1082,6 +1129,8 @@ Tests: a kernel client makes, reads and removes one; `mkdir -p`; a name that was
 
 ### V4.2 A missing segment is an error that names the object (S)
 
+*Merged.* What happens then: [architecture.md](architecture.md#when-an-object-is-missing).
+
 The segment device returns zeros for a missing object today. The checksum then fails and hides the cause. Branches make this case possible in normal operation.
 
 object/segment.rs. A hole still reads as zeros.
@@ -1103,6 +1152,15 @@ object/{segment,volume}.rs. After V4.3 and 5.5. The branch looks up inherited se
 Since 5.5: `TableRoot::locate` on that table gives the object, the offset and the length of a segment (`Location`), also after several moves. No other index is needed, since segment numbers never change. The parent compacts by its own table, so its live map must count what its branches use (V4.3). A branch must not compact inherited segments: its searches start at its first own number.
 
 A process keeps one copy of a parent's manifest and table pages for all its branches, not one per branch. Test: the first read in 100 branches of one snapshot on one node makes the requests to the parent's prefix only once.
+
+From V4.2, for V4.3 to V4.6:
+
+- There is one error for a missing object and one test for it, `missing_object` in core/health.rs. It names the volume that reads (here the fork), the object with its full key, which shows the parent, and the block.
+- `SegmentDevice::with_view` is the only place where "not found" leads to a second look. This item extends it: after a miss of an object of the parent, read the parent's newest manifest, look again if it is newer, and only then return the error.
+- [Why a second miss means loss](architecture.md#reads-and-the-lock) holds for a fork only with that step, because the parent's compaction does not give the fork a new table. So V4.3 must not serve forks without this item, or must keep the parent's objects until it is there.
+- Nothing is logged or counted before the second look and the second run of the request (`PatientDevice::read_blocks`; for a page that a commit misses, `sync_cycle`).
+- A hole still reads as zeros. In a fork, a segment without an entry in its own table must mean "ask the table of the parent". Only without an entry in any table is it a hole.
+- V4.8 can print `SegmentAudit::missing_objects`.
 
 ### V4.5 Branches: fork entry and first use **F** (L)
 
@@ -1155,7 +1213,7 @@ fsck, core/engine/check.rs, object tests, nightly.yml. After V4.6 and 5.12. Befo
 
 server/{mod,ops_names}.rs, core/engine/{snapshots,record}.rs, e2e. After V3.7, V4.7, 5.20 and 3.35. Merges before 5.19, because of the log record. CREATE adds an entry and nothing else; what it answers is in the [design](volume-scale-design.md#checkpoints-and-forks-through-the-mount).
 
-- The entry gets a record in the local log, with its uuid and its slot. So at `local` mkdir waits for the log only. A build that meets a kind of record it does not know refuses the volume and keeps the records.
+- The entry gets a record in the local log, with its uuid and its slot: a new `Op` in core/engine/record.rs, kind 11. So at `local` mkdir waits for the log only. A build that meets a kind of record it does not know refuses the volume and keeps the records.
 - The limits of 5.20 apply, for checkpoints too. An owner counts only its own names. A limit that is lowered removes nothing; new names get DQUOT. Replay counts, but never refuses.
 - The first portion of bytes goes into the entry, its record and manifest 1, so that V4.15 changes no format. Until V4.15 nobody checks the bytes of a tree, and a fork of a fork is refused, with DQUOT for mkdir and an error for the command of V4.7. Tests that need one switch that off.
 - Without a setting a volume may have 100 checkpoints and its tree 10,000 forks (decision 22).
@@ -1205,8 +1263,6 @@ A client that lost its lock can still overwrite the new holder's data.
 nfs/state/*, server/{ops_read,ops_write}.rs. PS-14. Keep a bounded record of removed clients to tell EXPIRED from BAD_STATEID. Ships in count-only mode first and is switched on in 6.7.
 
 From 4.2: CLOSE, LOCKU, OPEN_DOWNGRADE and LOCK already tell a state ID of another start (STALE) from one whose state is gone here (EXPIRED). CLOSE and OPEN_DOWNGRADE refuse an old sequence number with OLD_STATEID since 4.4; READ, WRITE and SETATTR do not look at it.
-
-From 3.27: after an error of a broken disk, an OPEN that joined an open of the same owner leaves the state ID one step further than the client knows. Do not refuse that one as old.
 
 From 4.18, both reproduced: SETATTR with size 0 and a made-up state ID empties the file, and WRITE and SETATTR of the size ignore the DENY_WRITE of another client.
 
@@ -1330,7 +1386,7 @@ Opens and locks refer to files that may be gone. Close the gate first and let th
 
 Tests: the model of 5.2 with rollbacks against full reachability; a crash at every request; a client with an old handle gets the old content or STALE, never another file.
 
-*Local log*: the rollback is one commit, and the gate opens only when it is stored. Its manifest says that the log is used up to the newest `seq`; otherwise a crash right after it would replay the abandoned changes onto the checkpoint. That is the most dangerous case of this item: test a crash at every step with records on both sides of the rollback. The dead blocks are released as internal work without records.
+*Local log*: the rollback is a barrier (it goes through `Fs::change`), and one commit, and the gate opens only when it is stored. Its manifest says that the log is used up to the newest `seq`; otherwise a crash right after it would replay the abandoned changes onto the checkpoint. That is the most dangerous case of this item: test a crash at every step with records on both sides of the rollback. The dead blocks are released as internal work without records.
 
 ### V4.15 Limits for a whole tree (L)
 
@@ -1354,7 +1410,7 @@ Tests: a simulation with random forks of forks, writes, deletions, closings and 
 
 mkdir makes forks one after the other, at level `s3` about 20 per second, and needs a mount. An orchestrator wants a checkpoint and its forks at once.
 
-nfs/server/admin.rs, nfs/slot.rs, binary. After V4.7, V4.13, V4.15, V2.2 and 4.16. The caller names the volume, the checkpoint and up to 1,000 new names. The owner makes the snapshot and the entries in one commit, the same entries as with mkdir (V4.13), and they appear under `.branches/<snapshot>`. For all of them the caller may give a level, an expiry and a size, which are in the entry and go into manifest 1. The size is the limit that a volume has already (`logical_size_blocks`), so a runaway sandbox gets NOSPC instead of filling the bucket. These names count towards the limits of the tree like any others; if the volume holds too few, its owner first asks its parent for all that are missing, and the whole call is refused only if the tree has too few left. The caller may also hand bytes and names to each fork, which saves calls for more later.
+nfs/server/admin.rs, nfs/slot.rs, binary. After V4.7, V4.13, V4.15, V2.2 and 4.16. The caller names the volume, the checkpoint and up to 1,000 new names. The owner makes the snapshot and the entries in one commit (for the local log a barrier, as every snapshot), the same entries as with mkdir (V4.13), and they appear under `.branches/<snapshot>`. For all of them the caller may give a level, an expiry and a size, which are in the entry and go into manifest 1. The size is the limit that a volume has already (`logical_size_blocks`), so a runaway sandbox gets NOSPC instead of filling the bucket. These names count towards the limits of the tree like any others; if the volume holds too few, its owner first asks its parent for all that are missing, and the whole call is refused only if the tree has too few left. The caller may also hand bytes and names to each fork, which saves calls for more later.
 
 With a host for a name, as an address or a group, a home node of it (decision 18) uses the fork at once and keeps it open, so the first access finds it served. These run side by side, within the node's limit for openings. The answer lists each fork with its uuid, address and state; some may not be open yet.
 

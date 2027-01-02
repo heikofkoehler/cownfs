@@ -159,7 +159,7 @@ close the connection. It looks only after the change was made, and again each ti
 said to wait. So a reply whose change was lost in a takeover or came after the last
 commit is never sent. If the commit fails for good, the operation that waited for it
 has the error, and what came after it in the compound is not in the reply. An open
-that this OPEN made is then taken back. Operations that change nothing run behind one
+that this OPEN made is then [taken back](v40-state-partitioning.md#41-shard-the-statemanager-itself). Operations that change nothing run behind one
 that waits. So do changes of names and attributes behind each other, and they share
 one commit; if it fails, the first of them has the error. Any other change begins once
 the one before it is durable.
@@ -270,7 +270,9 @@ What waits for a commit is limited to 256 MiB for each volume: written data, and
 one block of 4 KiB for each changed tree node (which takes up to twice as much
 memory). Above that, a request that changes the volume gets `NFS4ERR_DELAY`
 until a commit is through, so a slow or hanging store stops the writers instead
-of filling the memory.
+of filling the memory. If the last commit failed although the store answers, it gets
+`NFS4ERR_IO`: a client repeats its request after `NFS4ERR_DELAY` without end. The
+server goes on trying to commit, and takes changes again after the first success.
 
 All object volumes of a process share one cache of segments and of pages of the
 segment tables, limited by bytes (`--segment-cache-mib`). What was used longest ago goes first. An entry is keyed
@@ -315,14 +317,28 @@ is safe because the content behind a number a root reaches does not change any m
 - Block numbers of a volume are never used again. A block that was freed
   meanwhile is not reached any more, and a changed file has another number.
 - Compaction moves a block but keeps its number and content. A fetch that finds the
-  old object gone looks at the newer segment table. If nothing refers to the block
-  any more and its segment is deleted, the fetch returns zeros, but no run asks for
-  that number again. Checksums are verified as for every read.
+  old object gone looks at the newer segment table. Checksums are verified as for
+  every read.
 - If a snapshot is deleted meanwhile, the next run does not find it.
 - A replica that changes to a newer generation has another device. What was fetched
   from the old one is then dropped.
 - If another node takes the volume over, the check before the reply decides, as for
   every read (below, *Ownership*).
+
+**When an object is not there.** That a fetch does not find an object says nothing
+yet: the block may have been freed meanwhile, and its object deleted. So the request
+runs again. If it does not ask for the block any more, it goes on. If it does, the
+object is lost, and the request gets [an error](#when-an-object-is-missing):
+
+- A number is never used twice, so a block that the last run reaches was in use
+  during the whole fetch.
+- The compaction deletes the old object of such a block only after the commit that
+  names the new one, and the device knows the new table before that. A fetch that
+  misses the old object therefore finds a newer table, and looks again.
+- So the newest table names an object that the store does not have.
+
+A hole is something else: a segment without an entry in the table was never written,
+and reads as zeros.
 
 **Why it ends.** What was fetched belongs to the request, and no cache limit evicts
 it, so each run gets at least one block further. Usually that takes one
@@ -397,6 +413,12 @@ may change in place only if it is in no commit yet and not below the boundary. T
 of snapshots and of dead lists are in no snapshot, so their nodes are free as soon as
 the live volume lets go of them.
 
+An open reads no tree, so it costs the same requests whatever the size of the volume and
+however many snapshots it has. The [manifest](storage-layout.md#the-manifest) says which
+snapshot is the newest, its boundary, and whether a deletion is unfinished; only then are
+its rows read. `check` compares that with the trees. No references are counted: an object
+volume has neither counters for its nodes nor a walk to restore them.
+
 The scheduler holds the lock while it makes and deletes snapshots, and waits for the
 commit without it, like a client.
 
@@ -469,9 +491,9 @@ under the lock.
 An outage of the bucket is a delay for clients, not an error, and costs nobody a
 lock. An outage is every failed request that says nothing about the data: no
 connection, a time limit, a broken reply, any refusal by the server (5xx, 429,
-400, also 401 and 403) and a missing bucket. Every error of etcd counts too.
-Damaged data is no outage: it gives `NFS4ERR_IO` at once, as does any error of an
-image file. While the store fails, a line about it is logged once a minute.
+400, also 401 and 403) and a missing bucket.
+Damaged data and [a missing object](#when-an-object-is-missing) are no outage: they
+give `NFS4ERR_IO` at once, as does any error of an image file. While the store fails, a line about it is logged once a minute.
 One exception: on a full disk a change can still get `NFS4ERR_NOSPC`, because
 deleted blocks come back only with the commits after the outage.
 
@@ -521,6 +543,28 @@ not part of a commit.
 that was made too late to be handed over is not confirmed: the connection is
 closed.
 
+#### When an object is missing
+
+The store answers, but an object that the volume needs is not there. That is loss of
+data, and waiting does not help. Whatever does not need that object goes on working.
+
+| Who needs it | What happens |
+|---|---|
+| A request | `NFS4ERR_IO`, never zeros and never "no such file". A change fails before its first step, so nothing is half done (the exception: [item 5.11](plan-items.md#511-large-deletes-in-batches-m)), and the connection stays |
+| Reading ahead for a sequential READ | Nothing: the READ gets the blocks it asked for. The one that asks for the missing blocks fails |
+| READDIR, for the attributes of one entry | The name is listed, with `NFS4ERR_IO` in its attribute `rdattr_error`. If the client did not ask for that attribute, the READDIR fails. The same for a damaged inode |
+| A commit | It reads old blocks only for the segment table and for the lists of blocks that only snapshots have. Without them it fails: who waits for it gets `NFS4ERR_IO`, the changes stay in memory, and the next commit tries again. Once [too much](#storage-backends) waits in memory, every change gets `NFS4ERR_IO` |
+| The [deletion of a snapshot](#deleting-a-snapshot) | It stops until the volume is opened again, and commits go on |
+| The [compaction](garbage-collection.md#compaction) | It names the object in the log and leaves alone what was in it |
+| The next owner | It opens the volume, because that reads no tree, and requests get the errors above. Only while the deletion of a snapshot is unfinished does an open read the end of a list of blocks. If that is missing, the volume cannot be opened |
+| `churnfs-fsck` | Exit status 1, and a line `missing: s3://<bucket>/<key>` for each segment or pack. If a page of the segment table is missing, it names only that one and cannot check the rest: run it again once the page is back |
+
+The server writes `volume V: s3://B/K is missing, block N needs it` to the log, each
+object once a minute and at most 20 of them, and [counts](metrics.md#server) these
+reads and the commits that fail for a page of the segment table. Nothing is repaired.
+If the object is put back, for example from a bucket that keeps old versions, reads
+and commits work again without a restart.
+
 ### Stopping a server
 
 On SIGTERM or SIGINT, or if it cannot accept connections any more, a server
@@ -543,7 +587,8 @@ without ending its session: a taker then waits as after a crash. A listener that
 broke also gives status 1 and leaves the session, after a last commit. A
 client that got no reply sends its request again to the next server, which may
 answer a repeated CREATE or REMOVE with an error, because it does not know the
-first one.
+first one. How long a supervisor has to wait, and what each exit status means, is in
+[deploy/README.md](../deploy/README.md#stopping-and-what-follows-an-exit).
 
 ## Global namespace
 
@@ -707,17 +752,11 @@ cut off from the store stops serving after 10 s. If the answer to a beat is lost
 the next one finds out whether it was stored. Time in which the one that watches
 could not read does not count as silence, so an outage for all ends no session.
 
-A store without `If-Match` (`CHURNFS_S3_CONDITIONAL=0`) gives less. A process
-reads its object before each beat, and a beat that was under way can overwrite
-`broken`. A taker therefore believes `broken` only after another 15 s, so it takes
-about 30 s after a crash until a volume is served again. If a beat is under way for
-longer than that, the old owner can answer reads from memory until it notices. No
-committed data is lost.
-
 A node that is fenced or has handed its volume over does not keep running: the
 server process exits, with status 3 when fenced and 0 after a move, so no state
 of the old volume is left in memory. Run nodes under a supervisor that restarts
-them in both cases; the node then rejoins as a spare.
+them in both cases, as [deploy/](../deploy/README.md) does; the node then rejoins as
+a spare.
 
 ### Placement and failover
 
@@ -769,10 +808,7 @@ logs whose entries are written once.
 
 The three logs need a store that can create an object only if it does not
 exist, and sessions one that replaces an object only if it is still the
-expected version. For stores that cannot, the logs can live in etcd; everything
-else (segments, sessions, the table of nodes, pins, handed-over NFS state)
-stays in the bucket. A volume that was made with its logs in etcd can only be opened
-with etcd.
+expected version. A store that cannot is [refused](#the-check-of-the-store).
 
 Nodes poll the `ns` and `ctl` logs. A node remembers the newest entry and asks
 only for the next number; it lists the log at start, and if it could not look
@@ -788,6 +824,28 @@ Once an hour the controller deletes old entries of these two logs. The newest
 100 always stay, and so does every entry until the controller process has known
 it for a day. A controller that restarts more often than once a day therefore
 never trims; the logs then grow until one runs longer.
+
+### The check of the store
+
+Some stores accept a conditional write and ignore the condition. Nothing would show
+that until two nodes write the same volume. So every process that is going to write,
+`churnfs-mkfs` or a server, tries it before its first write, with a
+[small object](storage-layout.md#keys-of-the-cluster) of its own: it creates it, creates
+it again, replaces it, and replaces it once more with the old ETag. The second and the
+fourth must be refused. That is 6 small requests per start, whatever the number of
+volumes: a listing, four writes and a delete.
+
+- A wrong answer counts if a second try gets the same one. The process then exits with
+  status 1 and names the header that the store ignores.
+- If the store does not answer, it tries again for 15 s (`churnfs-mkfs`) or `T` (a
+  server), and then exits with status 1. If the store refuses the request itself (400,
+  401, 403 or 501) or sends no ETag, the process exits at once.
+- A process that ends during the check leaves its object. A later one deletes what is
+  more than a day old.
+- `--read-only` and `churnfs-fsck` do not check, as they make no conditional writes.
+
+It does not find a store that breaks its promise only under load, only for large
+objects or only after some time: it runs once, at the start.
 
 ### Limits today
 
