@@ -69,6 +69,8 @@ fn use_once(srv: &TestServer, ino: u64, conns: &[TcpStream], threads: usize) {
 fn large_requests_leave_nothing_behind() {
     const MORE: usize = 300;
     const EACH: usize = 16 * 1024;
+    // Before any other test here makes heaps that stay.
+    limit_heaps();
     // Both ends are in this process.
     let files = raise_open_files().unwrap_or(1 << 20);
     assert!(files > 1000, "only {files} open files");
