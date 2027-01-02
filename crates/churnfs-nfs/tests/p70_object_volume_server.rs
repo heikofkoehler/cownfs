@@ -3,7 +3,8 @@
 //! mkfs creates the volume, churnfs-server takes it over and serves it,
 //! a second server taking the same volume over fences the first (its
 //! next commit fails and the process exits 3), the new owner serves
-//! everything the old one committed, and fsck checks the volume.
+//! everything the old one committed, and fsck checks the volume. The servers
+//! have no log (`--log-dir none`), so they run at the level `s3`.
 //!
 //! Needs an S3-compatible store: `CHURNFS_MINIO_ENDPOINT` (default
 //! `http://127.0.0.1:9000`, bucket `churnfs-test`, minioadmin creds).
@@ -51,6 +52,11 @@ fn with_env(mut cmd: Command) -> Command {
         .env("AWS_SECRET_ACCESS_KEY", "minioadmin")
         .env("AWS_REGION", "us-east-1");
     cmd
+}
+
+fn store() -> Arc<dyn Bucket> {
+    let (at, bucket, key) = (endpoint(), bucket(), "minioadmin");
+    Arc::new(S3Bucket::connect(&at, &bucket, "us-east-1", key, key).unwrap())
 }
 
 fn run(bin: &str, args: &[&str]) -> Output {
@@ -101,6 +107,7 @@ impl Server {
         let child = cmd
             .env("AWS_ENDPOINT_URL", store)
             .args(["--node-id", node, "--grace-period-secs", "0"])
+            .args(["--log-dir", "none"])
             .args(extra)
             .arg(uri)
             .arg(addr.to_string())
@@ -544,6 +551,56 @@ fn a_failed_last_commit_is_not_a_clean_stop() {
         start.elapsed() >= Duration::from_millis(1500),
         "b did not wait for T"
     );
+}
+
+/// Every server says at which level it runs, and why. Before item 3.36b no
+/// option makes it use a log: the next start would not repeat it.
+#[test]
+fn a_server_says_what_a_reply_stands_for() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let uri = format!("s3://{}/p70l-{}-{nanos}/vol1", bucket(), std::process::id());
+    if !store_available(&uri) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("p70-log-{}", std::process::id()));
+    let dir_arg = dir.to_str().unwrap();
+    let none = "s3, because of --log-dir none: changes wait for the bucket";
+    let cannot = "s3, because this build cannot repeat a log at the next start: changes wait for \
+                  the bucket";
+    for (args, level, trouble) in [
+        (&["--log-dir", "none"][..], none, false),
+        (&["--durability", "s3"], "s3, as asked", false),
+        (&["--log-dir", dir_arg], cannot, true),
+    ] {
+        let admin = format!("127.0.0.1:{}", free_port());
+        let args = [args, &["--admin-addr", &admin]].concat();
+        let mut s = Server::start_with(&uri, "node-a", &args);
+        let mut c = NfsClient::connect(&s.addr);
+        let uuid = root_uuid(&mut c);
+        write_file(&mut c, &uuid, b"f", b"data");
+        let status = admin_request(&admin, "GET", "/status");
+        let line = format!("\nchurnfs_durability {level}\n");
+        assert!(status.contains(&line), "{args:?}: {status}");
+        let health = admin_request(&admin, "GET", "/healthz");
+        assert!(health.contains(" 200 ") && health.contains("\r\n\r\nok\n"));
+        let told = health.contains("the local log is not in use: ");
+        assert_eq!(told, trouble, "{args:?}: {health}");
+        let metrics = admin_request(&admin, "GET", "/metrics");
+        assert!(metrics.contains("\nchurnfs_log_in_use 0\n"), "{metrics}");
+        let by_log = "\nchurnfs_replies_confirmed_total{by=\"log\"} 0\n";
+        assert!(metrics.contains(by_log), "{metrics}");
+        assert!(!metrics.contains("churnfs_log_syncs_total"), "{metrics}");
+        let parsed = churnfs_object::VolumeUri::parse(&uri).unwrap();
+        let (store, root) = (store(), parsed.root);
+        let (_, newest) =
+            churnfs_object::open_volume_read_only(store, &root, "vol1", None).unwrap();
+        assert!(newest.log.is_none() && !dir.exists());
+        s.terminate();
+        assert_eq!(s.wait_exit(60), Some(0), "{args:?}");
+    }
 }
 
 /// POST to the admin endpoint; (status line, body).

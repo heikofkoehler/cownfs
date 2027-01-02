@@ -94,7 +94,11 @@ fn cluster_accepts_its_flags() {
         "--gc-delay-secs", "2",
         "--grace-period-secs", "0",
         "--txg-interval-ms", "50",
-        "--metadata-sync", "off",
+        "--durability", "local",
+        "--log-dir", "none",
+        "--log-dir", "/tmp/never-created",
+        "--log-size", "1G",
+        "--log-dir-may-vanish",
         "--admin-addr", "127.0.0.1:0",
         "--admin-token-file", token.to_str().unwrap(),
         "--export", "10.0.0.5/32:rw,no_root_squash",
@@ -242,7 +246,7 @@ fn a_store_that_ignores_conditional_writes_is_refused() {
         let (url, seen) = careless_store::start();
         let out = Command::new(env!("CARGO_BIN_EXE_churnfs-server"))
             .args(mode)
-            .args([URI, "127.0.0.1:0"])
+            .args(["--log-dir", "none", URI, "127.0.0.1:0"])
             .env("AWS_ENDPOINT_URL", url)
             .env("AWS_ACCESS_KEY_ID", "test")
             .env("AWS_SECRET_ACCESS_KEY", "test")
@@ -276,6 +280,92 @@ fn metadata_sync_is_on_or_off() {
             assert_eq!(code, Some(2), "{args:?}: {err}");
             assert!(err.contains("error: --metadata-sync: "), "{args:?}: {err}");
         }
+    }
+}
+
+/// The level of the promise to clients is never a guess.
+#[test]
+fn the_options_about_durability_are_checked() {
+    let image = "/nonexistent/cow.img";
+    let refused = |args: &[&str], want: &str| {
+        let (code, err) = server(args);
+        assert_eq!(code, Some(2), "{args:?}: {err}");
+        assert!(err.contains(&format!("error: {want}")), "{args:?}: {err}");
+    };
+    for (flag, bad) in [
+        ("--durability", "both"),
+        ("--durability", ""),
+        ("--log-dir", ""),
+        ("--log-size", "8"),
+        ("--log-size", "ten"),
+    ] {
+        refused(&[flag, bad, URI], &format!("{flag}: '{bad}' is not "));
+    }
+    for flag in ["--durability", "--log-dir", "--log-size"] {
+        refused(&[URI, flag], &format!("{flag}: needs a value\n"));
+    }
+    let twice = ["--durability", "s3", "--durability", "local", URI];
+    refused(&twice, "--durability: given twice\n");
+    for flag in [
+        &["--durability", "s3"][..],
+        &["--log-dir", "/tmp/never-created"],
+        &["--log-size", "1G"],
+        &["--log-dir-may-vanish"],
+    ] {
+        let want = format!("{}: only for a volume in a bucket\n", flag[0]);
+        refused(&[flag, &[image]].concat(), &want);
+        let want = format!("{}: not with --read-only", flag[0]);
+        refused(&[flag, &["--read-only", URI]].concat(), &want);
+    }
+    for value in ["on", "off"] {
+        let sync = ["--metadata-sync", value];
+        let want = "--metadata-sync: only for an image file; a volume in a bucket has --durability";
+        refused(&[&sync[..], &[URI]].concat(), want);
+        refused(
+            &[&sync[..], &["--cluster", "--node-id", "n1", URI]].concat(),
+            want,
+        );
+        // For an image it is fine: only that is missing.
+        assert_eq!(server(&[&sync[..], &[image]].concat()).0, Some(1));
+    }
+    // As the server image begins, for everything it may serve.
+    for args in [&[image][..], &["--read-only", image], &["--read-only", URI]] {
+        let (code, err) = server(&[&["--log-dir", "none"], args].concat());
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+    }
+}
+
+/// One place gives the server a log, where the next start would repeat it. So the
+/// order of merging cannot make a server promise too much.
+#[test]
+fn the_log_is_used_in_one_place() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut dirs = vec![src];
+    let mut found = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                if line.contains(".use_log(") {
+                    let before: Vec<&str> = text.lines().take(n).collect();
+                    let f = before.iter().rev().find(|l| l.starts_with("fn "));
+                    found.push((name.clone(), f.map_or("", |f| f).to_string()));
+                }
+            }
+        }
+    }
+    found.retain(|(file, _)| file != "tests.rs");
+    for (file, f) in found {
+        assert!(
+            file == "churnfs-server.rs" && f.starts_with("fn open_log("),
+            "{file}: {f}"
+        );
     }
 }
 

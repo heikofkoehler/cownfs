@@ -154,6 +154,13 @@ docker run -d --name "$p-client" --init --privileged --network host "$tester" sl
 server solo --grace-period-secs 5 s3://churnfs/solo/vol
 solo=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$p-solo")
 
+begin "where the log of a server is"
+until_ok 300 logged "$p-solo" "durability: s3, because of --log-dir none"
+for n in n1 n2; do
+  until_ok 300 logged "$p-$n-1" "durability: "
+  if logged "$p-$n-1" "--log-dir none"; then fail "$n got no directory for its log"; fi
+done
+
 begin "mount: through both nodes, so once by a referral, and a server alone"
 mount_at client "$net.11" /mnt/n1
 mount_at client "$net.12" /mnt/n2

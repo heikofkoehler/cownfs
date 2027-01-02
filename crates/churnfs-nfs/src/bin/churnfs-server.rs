@@ -11,12 +11,16 @@
 //! as for another owner. `--force-takeover` skips the wait for the owner
 //! of the volume, but not that one.
 use std::env;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use churnfs_core::engine::Fs;
 use churnfs_nfs::cli::{self, Options};
 use churnfs_nfs::exports::ExportRule;
+use churnfs_nfs::local_log::{Durability, LocalReplies, CLOSE_LIMIT};
 use churnfs_nfs::server;
 use churnfs_nfs::throttle::{Throttle, ThrottleConfig};
+use churnfs_object::local_log::LogOptions;
 
 /// The flags --cluster mode uses. Every other flag is refused there, so a
 /// flag added later stays refused until it is wired into `run_cluster` and
@@ -32,7 +36,10 @@ const CLUSTER_FLAGS: &[&str] = &[
     "--gc-delay-secs",
     "--grace-period-secs",
     "--txg-interval-ms",
-    "--metadata-sync",
+    "--durability",
+    "--log-dir",
+    "--log-size",
+    "--log-dir-may-vanish",
     "--admin-addr",
     "--admin-token-file",
     "--export",
@@ -47,6 +54,7 @@ const CLUSTER_FLAGS: &[&str] = &[
 const SWITCHES: &[&str] = &[
     "--cluster",
     "--force-takeover",
+    "--log-dir-may-vanish",
     "--promote-on-primary-loss",
     "--read-only",
 ];
@@ -58,6 +66,7 @@ const VALUED: &[&str] = &[
     "--client-mib-per-sec",
     "--client-ops-per-sec",
     "--ds-addr",
+    "--durability",
     "--export",
     "--file-max-writers",
     "--file-mib-per-sec",
@@ -65,7 +74,9 @@ const VALUED: &[&str] = &[
     "--grace-period-secs",
     "--heartbeat-ms",
     "--lease-ttl",
+    "--log-dir",
     "--log-level",
+    "--log-size",
     "--max-clients",
     "--max-connections",
     "--metadata-sync",
@@ -87,9 +98,22 @@ const VALUED: &[&str] = &[
 /// Of these every value counts.
 const REPEATED: &[&str] = &["--export", "--quota"];
 
-const USAGE: &str = "usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--metadata-sync on|off] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]
+/// Of these the last value counts: the server image begins with one.
+const LAST_WINS: &[&str] = &["--log-dir"];
+
+/// What is about the local log, which only the owner of a volume in a bucket has.
+const LOG_FLAGS: &[&str] = &[
+    "--durability",
+    "--log-dir",
+    "--log-size",
+    "--log-dir-may-vanish",
+];
+
+const USAGE: &str = "usage: churnfs-server [--read-only] [--ds-addr <addr>] [--referrals <file>] [--node-id <id>] [--server-id <u32>] [--log-level <level>] [--lease-ttl <secs>] [--snapshot-policy <spec>] [--txg-interval-ms <ms>] [--durability local|s3] [--log-dir <dir>|none] [--log-size <n>] [--log-dir-may-vanish] [--metadata-sync on|off] [--grace-period-secs <s>] [--state-log-addr <addr>] [--tail-state <addr>] [--promote-on-primary-loss] [--max-clients <n>] [--overflow-addr <addr>] [--state-wal <path>] [--quota <uid>:<blocks>]... [--gc-delay-secs <s>] [--heartbeat-ms <ms>] [--stale-ms <ms>] [--stale-margin-ms <ms>] [--force-takeover] [--admin-addr <addr>] [--admin-token-file <path>] [--export <addr>/<len>[:ro|rw][,root_squash|no_root_squash]]... [--client-ops-per-sec <n>] [--client-mib-per-sec <n>] [--file-mib-per-sec <n>] [--file-max-writers <n>] [--max-connections <n>] [--segment-cache-mib <n>] [--cluster] <image|s3://bucket/[root/]volume|s3://bucket/root (--cluster)> [addr]
 limits: 0 means none, the default except for --max-connections (20000). --client-ops-per-sec counts COMPOUNDs, not the operations in them; the MiB limits count written bytes; a client is an IP address
---metadata-sync off: answer changes of names and attributes before they are stored; a crash can take back those of the last moments (default on)
+--durability: what fsync and changes of names and attributes wait for, with a volume in a bucket. local (default): the log on the disk of this server; if another node takes the volume over, the last seconds are lost. s3: the bucket; a takeover loses nothing
+--log-dir: where that log is, on a disk that lasts (default /var/lib/churnfs/<node id>); none: no log, so s3; the last one given counts. --log-size: default 8G, at least 256M
+--metadata-sync off: for image files: answer changes of names and attributes before they are stored; a crash can take back those of the last moments (default on)
 --segment-cache-mib: memory for cached segments of all object volumes together (default 512; 0 keeps none)";
 
 fn main() {
@@ -102,7 +126,7 @@ fn main() {
     }
     // Everything wrong is collected and ends the start below, before the volume
     // is opened: nobody gets a default where a value was meant.
-    let mut opts = Options::parse(&args[1..], VALUED, SWITCHES, REPEATED);
+    let mut opts = Options::parse(&args[1..], VALUED, SWITCHES, REPEATED, LAST_WINS);
     let read_only = opts.has("--read-only");
     let ds_addr = opts.address("--ds-addr");
     let referrals_file = opts.value("--referrals");
@@ -137,8 +161,9 @@ fn main() {
     let txg_interval_ms: u64 = opts
         .number_in("--txg-interval-ms", 1..=DAY * 1000)
         .unwrap_or(100);
-    // --metadata-sync on|off: whether changes of names and attributes are
-    // durable before the reply. Nobody shall believe they are by a typo.
+    let log = parse_log(&mut opts);
+    // --metadata-sync on|off: whether changes of names and attributes in an
+    // image are durable before the reply. Nobody shall believe they are by a typo.
     let on_or_off = |v: &str| match v {
         "on" => Some(true),
         "off" => Some(false),
@@ -245,8 +270,14 @@ fn main() {
     let flags = opts.rest.iter().filter(|a| a.starts_with('-'));
     errors.extend(flags.map(|a| format!("unknown flag {a}")));
     if cluster {
-        let unused = opts.names().filter(|name| !CLUSTER_FLAGS.contains(name));
+        // The next check says more about --metadata-sync.
+        let known = |name: &&str| CLUSTER_FLAGS.contains(name) || *name == "--metadata-sync";
+        let unused = opts.names().filter(|name| !known(name));
         errors.extend(unused.map(|name| format!("{name} is not supported with --cluster")));
+    }
+    if let Some(volume) = opts.rest.first() {
+        let bucket = cluster || churnfs_object::VolumeUri::is_volume_uri(volume);
+        errors.extend(wrong_durability(&opts, bucket, read_only));
     }
     // Other nodes send clients to the address the id resolves to.
     if errors.is_empty() && cluster && node_id.is_none() {
@@ -319,7 +350,7 @@ fn main() {
             gc_delay_secs,
             grace_period_secs,
             txg_interval_ms,
-            metadata_sync,
+            log,
             admin_addr: admin_arg,
             admin_token,
             exports,
@@ -348,6 +379,10 @@ fn main() {
     };
     // A read-only server takes no exclusive lock, so it can serve an image
     // that a primary or replication receiver holds open for writing.
+    let local = match volume_uri.is_some() && !read_only {
+        true => open_log(&log, &node_id.clone().unwrap_or_else(default_node)),
+        false => Default::default(),
+    };
     let mut replica = None;
     let mut owned = None;
     let mut fs = match &volume_uri {
@@ -462,7 +497,7 @@ fn main() {
     } else if let Some((sink, _)) = &owned {
         // The volume says when ownership is unconfirmed; everything gets
         // DELAY then (stale-read bound).
-        server::Shared::new_volume(fs, sink.clone())
+        server::Shared::new_volume_with(fs, sink.clone(), Arc::clone(&local))
     } else {
         server::Shared::new(fs)
     };
@@ -644,7 +679,12 @@ fn main() {
     shared.set_metadata_sync(metadata_sync);
     if !read_only {
         eprintln!("txg sync every {txg_interval_ms}ms");
-        warn_metadata_sync(metadata_sync);
+        if !metadata_sync {
+            eprintln!(
+                "warning: --metadata-sync off: a crash can take back changes of names and \
+                 attributes that clients were told of"
+            );
+        }
     }
 
     // Telescoping snapshot scheduler (NetApp-style). Ticks once a minute;
@@ -692,7 +732,9 @@ fn main() {
         }
     }
 
-    if let Err(e) = server::serve(&addr, shared) {
+    let served = server::serve(&addr, shared);
+    local.close(CLOSE_LIMIT);
+    if let Err(e) = served {
         eprintln!("server error: {e:?}");
         std::process::exit(1);
     }
@@ -1027,7 +1069,7 @@ struct ClusterArgs {
     gc_delay_secs: Option<u64>,
     grace_period_secs: u64,
     txg_interval_ms: u64,
-    metadata_sync: bool,
+    log: LogArgs,
     admin_addr: Option<String>,
     admin_token: Option<String>,
     exports: Vec<ExportRule>,
@@ -1035,13 +1077,81 @@ struct ClusterArgs {
     server_id: u32,
 }
 
-fn warn_metadata_sync(on: bool) {
-    if !on {
-        eprintln!(
-            "warning: --metadata-sync off: a crash can take back changes of names and attributes \
-             that clients were told of"
+/// What the command line says about the local log.
+struct LogArgs {
+    level: Durability,
+    /// `--log-dir`, if it is given.
+    dir: Option<String>,
+    /// For `LogDir::lock`, from item 3.36b on.
+    #[allow(dead_code)]
+    options: LogOptions,
+}
+
+fn parse_log(opts: &mut Options) -> LogArgs {
+    let level = opts.read("--durability", "local or s3", |v| match v {
+        "local" => Some(Durability::Local),
+        "s3" => Some(Durability::S3),
+        _ => None,
+    });
+    let size = opts.size("--log-size", 256 << 20);
+    LogArgs {
+        level: level.unwrap_or(Durability::Local),
+        dir: opts.text("--log-dir"),
+        options: LogOptions {
+            size: size.unwrap_or(LogOptions::default().size),
+            may_vanish: opts.has("--log-dir-may-vanish"),
+        },
+    }
+}
+
+/// The options about durability that this volume cannot have.
+fn wrong_durability(opts: &Options, bucket: bool, read_only: bool) -> Vec<String> {
+    let mut wrong = Vec::new();
+    if bucket && opts.has("--metadata-sync") {
+        wrong.push(
+            "--metadata-sync: only for an image file; a volume in a bucket has --durability".into(),
         );
     }
+    let why = match (bucket, read_only) {
+        (false, _) => "only for a volume in a bucket",
+        (true, true) => "not with --read-only, which confirms no changes",
+        (true, false) => return wrong,
+    };
+    // The server image always begins with --log-dir none.
+    let none = |flag: &str| flag == "--log-dir" && opts.value(flag).as_deref() == Some("none");
+    let given = LOG_FLAGS.iter().filter(|f| opts.has(f) && !none(f));
+    wrong.extend(given.map(|flag| format!("{flag}: {why}")));
+    wrong
+}
+
+/// The directory for the log of `node`. An error says why there is none, and
+/// whether that is what was asked for.
+fn log_dir(given: Option<&str>, node: &str) -> Result<PathBuf, (String, bool)> {
+    match given {
+        Some("none") => Err(("of --log-dir none".into(), true)),
+        Some(dir) => Ok(dir.into()),
+        None => match churnfs_object::keys::validate_id("node id", node) {
+            Ok(()) => Ok(PathBuf::from("/var/lib/churnfs").join(node)),
+            Err(e) => Err((format!("there is no default for --log-dir: {e}"), false)),
+        },
+    }
+}
+
+/// The log of this node, and the line that says what a reply stands for. The only
+/// place that may call `LocalReplies::use_log`: a log that the next start does
+/// not repeat must confirm nothing.
+fn open_log(args: &LogArgs, node: &str) -> Arc<LocalReplies> {
+    let local = LocalReplies::new(args.level, Default::default());
+    if args.level == Durability::Local {
+        // Item 3.36b locks the directory here, begins the session with the log,
+        // and uses it.
+        match log_dir(args.dir.as_deref(), node) {
+            Ok(_) => local.no_log("this build cannot repeat a log at the next start", false),
+            Err((why, asked)) => local.no_log(&why, asked),
+        }
+    }
+    eprintln!("durability: {}", local.describe());
+    local
 }
 
 /// Whether the server gets an IPv6 address if it listens on `addr`.
@@ -1056,7 +1166,7 @@ fn is_ipv6(addr: &str) -> bool {
 /// node. Exits 0 after handing its volume off (planned move) and 3 when
 /// fenced; a supervisor restarts it as a fresh node.
 fn run_cluster(a: &ClusterArgs) -> ! {
-    use std::sync::{Arc, OnceLock};
+    use std::sync::OnceLock;
     let parsed = churnfs_object::VolumeUri::parse(&format!("{}/_", a.uri.trim_end_matches('/')))
         .unwrap_or_else(|e| {
             eprintln!("error: --cluster {}: {e}", a.uri);
@@ -1128,7 +1238,9 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         grace: std::time::Duration::from_secs(a.grace_period_secs),
         address_of,
     };
+    let local = open_log(&a.log, &node);
     let mut shared = server::Shared::new(churnfs_nfs::cluster::placeholder_fs());
+    shared.set_local_replies(Arc::clone(&local));
     exit_on_half_applied(&shared);
     shared.exports = Arc::new(a.exports.clone());
     a.limits.set(&mut shared);
@@ -1176,14 +1288,14 @@ fn run_cluster(a: &ClusterArgs) -> ! {
         a.uri, a.addr
     );
     shared.set_txg_interval_ms(a.txg_interval_ms);
-    shared.set_metadata_sync(a.metadata_sync);
-    warn_metadata_sync(a.metadata_sync);
     shared.admin_token = a.admin_token.clone();
     if let Some(m) = admin_addr(a.admin_addr.as_deref(), &a.addr) {
         spawn_admin(m, shared.clone());
     }
     agent.spawn();
-    if let Err(e) = server::serve(&a.addr, shared) {
+    let served = server::serve(&a.addr, shared);
+    local.close(CLOSE_LIMIT);
+    if let Err(e) = served {
         eprintln!("server error: {e:?}");
         std::process::exit(1);
     }
@@ -1194,11 +1306,12 @@ fn run_cluster(a: &ClusterArgs) -> ! {
 #[cfg(test)]
 mod tests {
     use super::{admin_addr, default_node, is_ipv6, node_name, parse_exports, parse_limits};
-    use super::{Options, REPEATED, SWITCHES, USAGE, VALUED};
+    use super::{log_dir, parse_log, wrong_durability, Durability};
+    use super::{Options, LAST_WINS, REPEATED, SWITCHES, USAGE, VALUED};
 
     fn options(args: &str) -> Options {
         let args: Vec<String> = args.split(' ').map(String::from).collect();
-        Options::parse(&args, VALUED, SWITCHES, REPEATED)
+        Options::parse(&args, VALUED, SWITCHES, REPEATED, LAST_WINS)
     }
 
     #[test]
@@ -1209,11 +1322,66 @@ mod tests {
         for flag in SWITCHES {
             assert!(USAGE.contains(&format!("[{flag}]")), "{flag}");
         }
-        for flag in super::CLUSTER_FLAGS {
+        for flag in super::CLUSTER_FLAGS.iter().chain(super::LOG_FLAGS) {
             assert!(VALUED.contains(flag) || SWITCHES.contains(flag), "{flag}");
         }
         let brackets = USAGE.matches("[--").count();
         assert_eq!(brackets, VALUED.len() + SWITCHES.len());
+    }
+
+    #[test]
+    fn durability_is_local_unless_given() {
+        let log = |args: &str| {
+            let mut opts = options(args);
+            let log = parse_log(&mut opts);
+            assert!(opts.errors.is_empty(), "{args}: {:?}", opts.errors);
+            let (o, dir) = (log.options, log.dir);
+            (log.level, dir, o.size >> 20, o.may_vanish)
+        };
+        assert_eq!(log("s3://b/v"), (Durability::Local, None, 8192, false));
+        let all = "--durability s3 --log-dir none --log-dir /a --log-size 1G --log-dir-may-vanish";
+        let want = (Durability::S3, Some("/a".to_string()), 1024, true);
+        assert_eq!(log(all), want);
+        for args in ["--durability S3", "--log-size 255M", "--log-size 8GB"] {
+            let mut opts = options(args);
+            parse_log(&mut opts);
+            assert_eq!(opts.errors.len(), 1, "{args}");
+        }
+    }
+
+    #[test]
+    fn the_log_has_a_directory_of_its_own() {
+        let dir = |given, node| log_dir(given, node).map(|d| d.display().to_string());
+        assert_eq!(dir(None, "n1").unwrap(), "/var/lib/churnfs/n1");
+        assert_eq!(dir(Some("/a"), "n1").unwrap(), "/a");
+        assert!(dir(Some("none"), "n1").unwrap_err().1);
+        for node in ["../x", "a/b", ""] {
+            assert!(!dir(None, node).unwrap_err().1, "{node}");
+        }
+    }
+
+    #[test]
+    fn only_the_owner_of_a_volume_in_a_bucket_has_a_log() {
+        let wrong = |args: &str, bucket, read_only| {
+            let wrong = wrong_durability(&options(args), bucket, read_only);
+            let flag = |w: &String| w.split(':').next().unwrap().to_string();
+            wrong.iter().map(flag).collect::<Vec<_>>().join(" ")
+        };
+        let all = "--durability s3 --log-dir /a --log-size 1G --log-dir-may-vanish";
+        let flags = "--durability --log-dir --log-size --log-dir-may-vanish";
+        assert_eq!(wrong(all, true, false), "");
+        assert_eq!(wrong(all, true, true), flags);
+        assert_eq!(wrong(all, false, false), flags);
+        // The server image begins with it, whatever it serves.
+        for (bucket, read_only) in [(true, true), (true, false), (false, false), (false, true)] {
+            assert_eq!(wrong("--log-dir none", bucket, read_only), "");
+        }
+        assert_eq!(
+            wrong("--log-dir none --log-dir /a", false, false),
+            "--log-dir"
+        );
+        assert_eq!(wrong("--metadata-sync off", false, false), "");
+        assert_eq!(wrong("--metadata-sync off", true, false), "--metadata-sync");
     }
 
     /// Also on a host without a name.

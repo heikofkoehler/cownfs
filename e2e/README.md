@@ -28,6 +28,11 @@ and on demand in the Compose e2e workflow (`.github/workflows/e2e.yml`); it is
 not a required PR check. On pull requests the "Object store (RustFS)" CI job
 covers the object tests without kernel mounts.
 
+All servers on a bucket run at the level [`s3`](../README.md#what-fsync-promises):
+`server-entrypoint.sh` gives them no directory for a log. So a write that was confirmed has
+to be there after every takeover. Tests at the level `local` come with
+[3.39](../docs/plan-items.md).
+
 Tests that need no kernel client are described
 [at the end](#tests-without-the-compose-suite).
 

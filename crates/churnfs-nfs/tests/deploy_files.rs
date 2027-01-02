@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use churnfs_nfs::local_log::CLOSE_LIMIT;
 use churnfs_nfs::server::Shared;
 use churnfs_object::LivenessPolicy;
 
@@ -28,7 +29,7 @@ fn a_supervisor_waits_longer_than_a_stop_can_take() {
     // The round that runs, and three tries of the last beat: at most two
     // calls each.
     let call = LivenessPolicy::default().limits().call_timeout.unwrap();
-    let stop = shared.drain_limit + shared.last_commit_limit + 8 * call;
+    let stop = shared.drain_limit + shared.last_commit_limit + CLOSE_LIMIT + 8 * call;
     drop(shared);
     let _ = std::fs::remove_file(&img);
 
@@ -42,4 +43,29 @@ fn a_supervisor_waits_longer_than_a_stop_can_take() {
             assert!(g >= stop, "{file}: {key} {g:?}, a stop may take {stop:?}");
         }
     }
+}
+
+/// The image cannot know whether a directory in it lasts. The example gives each
+/// server a volume of its own, and the unit has the default directory.
+#[test]
+fn a_log_is_only_where_it_lasts() {
+    let read = |file: &str| {
+        let path = format!("{}/../../deploy/{file}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(&path).expect(&path)
+    };
+    let image = read("Dockerfile");
+    let start = image.lines().find(|l| l.starts_with("ENTRYPOINT"));
+    let want = r#""churnfs-server", "--log-dir", "none"]"#;
+    assert!(start.unwrap().ends_with(want), "{start:?}");
+    let example = read("compose.yaml");
+    for n in ["n1", "n2"] {
+        let command = format!(r#""--node-id", "{n}", "--log-dir", "/var/lib/churnfs","#);
+        let volume = format!(r#"volumes: ["{n}:/var/lib/churnfs"]"#);
+        assert!(
+            example.contains(&command) && example.contains(&volume),
+            "{n}"
+        );
+    }
+    let unit = read("churnfs@.service");
+    assert!(unit.contains("\nStateDirectory=churnfs/%i\n") && !unit.contains("--log-dir none"));
 }

@@ -43,6 +43,12 @@ of servers presents the volumes of one bucket as a single global namespace. Each
 node owns at most one volume, and every node reads the list of all volumes, so
 this does not reach millions.
 
+**fsync returns from the local disk.** A change is confirmed once it is in a log on the
+disk of its server, and goes to the bucket in the background. A server that crashes and
+is back on its disk within about 15 seconds loses nothing. If another node takes over, for
+example while a machine reboots, [the last moments are lost](#what-fsync-promises). A
+server that must not lose them waits for the bucket instead.
+
 **Next.** The design for that is accepted, but none of it works yet:
 
 - **Volumes open on demand.** A node holds hundreds of thousands of volumes
@@ -54,13 +60,6 @@ this does not reach millions.
 - **A host uses a few nodes.** A free volume opens on one of a few home nodes of the
   host that asks for it, so that a host with many volumes does not need a connection
   to every node.
-- **fsync returns from the local disk.** A change is confirmed once it is in a log on the
-  disk of its server, and is in the bucket about a second later. A server that crashes
-  and is back on its disk within about 15 seconds loses nothing. If another node takes
-  over, for example while a machine reboots, the last moments are lost. A volume that
-  must not lose them waits for the bucket instead
-  ([what each level promises](docs/local-log-design.md#1-the-promise)). Today every volume
-  in a bucket waits.
 - **Snapshots take one commit**, whatever the size of the volume. **A branch** is
   a new volume that starts from a snapshot and shares its segments.
 
@@ -84,7 +83,8 @@ an `s3://bucket/[root/]volume` URI.
 | Blocks | Written in place at block × 4 KiB | Packed into write-once segments of up to 512 blocks (2 MiB) |
 | Allocator | Bitmap; freed blocks are reused | Append-only block numbers; the live blocks of each segment in a paged table |
 | Commit point | Superblock written to the alternate of two slots | Manifest `gen+1` created with a conditional PUT |
-| Durability | `fsync` before the superblock write | Segment uploads acknowledged before the manifest |
+| A commit is durable | `fsync` before the superblock write | Segment uploads acknowledged before the manifest |
+| A client hears of it | After the commit | After the commit, or once the change is in the [log on the server's disk](#what-fsync-promises) |
 | Single writer | `<image>.lock` + leader lease | The manifest log: losing a create fences the writer |
 | Space reclamation | Deferred free back to the bitmap | Dead segments deleted by GC |
 | Capacity | Image size | Logical size set at mkfs |
@@ -126,17 +126,16 @@ object. What to know when running it:
 - **Memory**: written data waits in memory for the next commit, at most 256 MiB per
   volume. Reads fetch whole segments into one cache for all volumes of the server
   process, limited by `--segment-cache-mib` (default 512; 0 keeps nothing).
-- **Commits** begin [as soon as a client waits](docs/architecture.md#storage-backends) for
-  one. Changes that nobody waits for are committed every `--txg-interval-ms`
-  (default 100). A longer interval saves requests only for these: clients that sync,
-  or change names or attributes, get a commit each time, as often as the store can
+- **Commits** are made every `--txg-interval-ms` (default 100), and
+  [as soon as a client waits](docs/architecture.md#storage-backends) for one. At the level
+  `local` a client waits for the log instead, so a longer interval saves requests. But
+  with clients that sync there is a commit at least about every 10 s. At `s3` clients that
+  sync, or change names or attributes, get a commit each time, as often as the store can
   take one.
-- **Changes of names and attributes** are stored before the client gets its reply. So
-  a program that makes files one after the other waits for
-  [one commit each](docs/benchmark.md#files-made-with-durable-replies). With
-  `--metadata-sync off` it does not wait, and a crash can take back such changes of the
-  last `--txg-interval-ms`, longer if the store is slow. Data that was written with
-  `fsync` stays safe. This applies to images too.
+- **Changes of names and attributes** are durable before the client gets its reply, as
+  after an `fsync`. So a program that makes files one after the other waits for a sync of
+  the log each time, or at `s3` for
+  [one commit each](docs/benchmark.md#files-made-with-durable-replies).
 - **Ownership and fencing**: one server at a time may write a volume. If another
   one takes it over, the first is fenced: every later operation fails and
   `churnfs-server` exits with status 3.
@@ -166,6 +165,49 @@ object. What to know when running it:
   segments without live blocks and puts the blocks of sparse and small ones together. The
   rules, and what `--gc-delay-secs` sets, are in
   [garbage collection](docs/garbage-collection.md#7-object-volumes).
+
+#### What fsync promises
+
+`--durability` says what a client may rely on once `fsync` or a change of a name or an
+attribute has returned. It is one level for all volumes of a server:
+
+- **`local`, the default: the change is on the disk of the server.** Nothing is lost if the
+  server crashes, or its machine, and is back on the same disk before another node has the
+  volume. **If another node takes the volume over, what was not in the bucket yet is
+  lost**: normally the last second or less, never more than about the last 10. The disk
+  counts as lost with the machine. What is lost was confirmed to clients, also by
+  `fsync`. The volume then is as it was at one moment shortly before, with nothing missing
+  in between.
+- **`s3`: the change is in the bucket.** A takeover loses nothing. Each `fsync` takes as long
+  as a few requests to the store.
+
+[What a reply stands for](docs/architecture.md#what-a-reply-stands-for) has the details,
+also which replies wait for the bucket at `local`.
+
+| Option | Default | |
+|---|---|---|
+| `--durability local\|s3` | `local` | To change it, stop the server cleanly and start it with the other value |
+| `--log-dir <dir>\|none` | `/var/lib/churnfs/<node id>` | The directory of the log, for one server only. `none`: no log, so `s3`. If it is given more than once, the last one counts |
+| `--log-size <n>` | `8G` | The most that the log takes, at least `256M`. If that or the disk is full, clients wait for the bucket |
+| `--log-dir-may-vanish` | | Use a directory also if it may be gone after a restart (tmpfs, the inside of a container). For tests |
+
+- **The line `durability:` at the start** says which level holds, and why. A server that
+  cannot use the directory runs at `s3`, which is safe and slower. `/healthz` and `/status`
+  say so too.
+- **Give it a disk that lasts.** The server refuses what it knows to vanish. It cannot tell
+  an anonymous volume of Docker or an `emptyDir` of Kubernetes from a disk. Therefore the
+  [server image](deploy/README.md) starts with `--log-dir none`.
+- **The log holds the contents of files**, [not encrypted](docs/security-decisions.md#the-local-log).
+- **A server that lost its disk** has to get a new node ID, or another node has to take the
+  volume over first, if the volume has changes that were only in the lost log. The server
+  refuses such a volume, since it cannot tell a lost disk from one that is not mounted.
+- **Update all servers of a bucket before the first one gets a log.** A build from before
+  [item 3.36a](docs/plan-items.md#336-local-log-3-of-5-mark-restart-and-takeover-f-m) does not
+  know what a log is, and volumes would report losses that were none.
+
+`--metadata-sync off` is for image files only: changes of names and attributes are then
+confirmed before they are stored, and a crash can take back those of the last
+`--txg-interval-ms`. Data that was written with `fsync` stays safe.
 
 ```sh
 export AWS_ENDPOINT_URL=http://127.0.0.1:9000   # unset for AWS
@@ -235,7 +277,7 @@ at `/NAME` in the shared root.
 - **Flags**: a cluster node refuses flags it does not support, such as
   `--snapshot-policy`, `--quota` and `--max-clients`, and exits with status 2.
   So does every server if a value is wrong or missing, or if a flag other than
-  `--export` and `--quota` is given twice.
+  `--export`, `--quota` and `--log-dir` is given twice.
   Give every node the same `--export` rules and limits.
 
 ```sh
