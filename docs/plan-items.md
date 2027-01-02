@@ -1266,6 +1266,8 @@ Decided by the owner on 2026-12-31: both S3 and RustFS support logs in the bucke
 
 ### V3.4 Create, list and delete snapshots through the cluster **F** (M)
 
+*Merged.*
+
 On an object volume a snapshot cannot be made or deleted by hand today: churnfs-snapshot opens a path only.
 
 nfs/server/admin.rs, nfs/slot.rs, core/engine/snapshots.rs, snapshot binary. After 5.1 and 5.2. Any node accepts the call, with the token of /move, and forwards it to the owner. The caller chooses an ID, so a retry makes no second snapshot.
@@ -1273,6 +1275,16 @@ nfs/server/admin.rs, nfs/slot.rs, core/engine/snapshots.rs, snapshot binary. Aft
 The snapshot gets in the free bytes of its first companion record (5.1): who made it (schedule, admin, mkdir), the user ID, a hash of the call or of the caller's ID, an expiry, the number of its forks, and the change value of its directory below `.branches`. All of it now, because V3.7 and V4.5 need it and the format freezes.
 
 *Local log*: the call is answered when the commit with the snapshot is in the bucket, at both levels. Everything confirmed before the call is in it. While that commit is under way, later changes of the volume wait for it (a barrier), so a client sees one reply that is slower. Test: call, answer, kill the owner and its disk; the snapshot is there and complete.
+
+As built: [how a call works and its limits](architecture.md#snapshots-by-a-call), [the record](storage-layout.md#companion-records). Notes for what comes next:
+
+- 3.37: the test with the disk needs its level `local` and is still to be written. `stored` in server/snapshots.rs asks for the commit of everything visible (`Fs::ticket_for_state`), which must go on to mean the bucket.
+- V3.7: `Fs::snapshot_make` inside `Session::change`, with `MadeBy::Mkdir`, the user ID and the hash of the call as the ID. Then the reply waits as others do, for the bucket. `is_scheduled` (snapshot_sched.rs) has the names that only the schedule may use. To look a name up reads the records of all snapshots; the limit of 100 checkpoints keeps that small.
+- V4.5: counts the forks in `SnapInfo::forks` and raises `branches_change` with each; `Fs::set_snapshot_forks` is for tests and goes. A snapshot with forks is refused by `begin_deletion`, and the schedule steps over it.
+- V4.12 and 5.20: the record has an expiry, and the call refuses the parameter `expiry` until something acts on it.
+- 4.16: a closed volume gets 503, since no node serves it. The call has to open it.
+- K6: TLS goes into admin_client.rs.
+- Tests: nfs/tests/p100_cluster_snapshots.rs.
 
 ### V3.7 Checkpoint by mkdir (M)
 

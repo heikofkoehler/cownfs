@@ -1,4 +1,4 @@
-//! The admin port: metrics, health, status and volume moves.
+//! The admin port: metrics, health, status, volume moves and snapshots.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::conn::accept_until;
 use super::{ServerError, Shared};
+use crate::admin_client::{FORWARDED, NOT_HERE};
 
 /// Serve metrics/health HTTP endpoint on the given address.
 /// Runs in the calling thread (spawn it for background).
@@ -76,15 +77,20 @@ fn read_admin_request(s: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&req).into_owned())
 }
 
-/// Whether the first Authorization header of `req` is `Bearer <token>`.
-fn has_token(req: &str, token: &str) -> bool {
-    let given = req
-        .split("\r\n")
+/// The value of the first header of `req` with this name.
+fn header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+    req.split("\r\n")
         .skip(1)
         .take_while(|line| !line.is_empty())
         .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-        .and_then(|(_, value)| value.trim().split_once(' '))
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+}
+
+/// Whether the first Authorization header of `req` is `Bearer <token>`.
+fn has_token(req: &str, token: &str) -> bool {
+    let given = header(req, "authorization")
+        .and_then(|value| value.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .map_or("", |(_, given)| given.trim());
     // Look at every byte, so the time taken does not tell how many match.
@@ -94,6 +100,21 @@ fn has_token(req: &str, token: &str) -> bool {
             .zip(token.bytes())
             .fold(0, |diff, (a, b)| diff | (a ^ b))
             == 0
+}
+
+/// Those of a call for snapshots, its own or another node's.
+fn status_line(status: u16) -> &'static str {
+    match status {
+        200 => "200 OK",
+        400 => "400 Bad Request",
+        404 => "404 Not Found",
+        409 => "409 Conflict",
+        NOT_HERE => "421 Misdirected Request",
+        500 => "500 Internal Server Error",
+        503 => "503 Service Unavailable",
+        507 => "507 Insufficient Storage",
+        _ => "502 Bad Gateway",
+    }
 }
 
 /// Answer one metrics/health/admin HTTP request. A POST needs the admin
@@ -151,6 +172,11 @@ fn handle_metrics_request(mut s: TcpStream, shared: &Shared, loopback: bool) {
             Ok(msg) => ("200 OK", "text/plain", format!("{msg}\n")),
             Err(e) => ("409 Conflict", "text/plain", format!("{e}\n")),
         }
+    } else if let Some(rest) = req.strip_prefix("POST /snapshot/") {
+        let target = rest.split([' ', '\r', '\n']).next().unwrap_or("");
+        let forwarded = header(&req, FORWARDED).is_some();
+        let (status, text) = super::snapshots::handle(target, forwarded, shared);
+        (status_line(status), "text/plain", text)
     } else {
         ("404 Not Found", "text/plain", "not found\n".to_string())
     };

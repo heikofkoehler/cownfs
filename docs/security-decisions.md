@@ -97,16 +97,20 @@ clients.
 
 TLS for it, and between nodes, is planned (K6).
 
-Metrics, health and the `/move` and `/handoff` endpoints are plain HTTP on
+Metrics, health and the `/move`, `/handoff` and `/snapshot` endpoints are plain HTTP on
 127.0.0.1, on the NFS port + 1000. `--admin-addr` changes the address.
 
 - **GET** (`/metrics`, `/status`, `/healthz`) never needs a token.
-- **POST** moves volumes. Without `--admin-token-file` it is answered only if
+- **POST** moves volumes, and makes, lists and deletes snapshots. Without `--admin-token-file` it is answered only if
   the port is bound to a loopback address; on any other address, 0.0.0.0
   included, it gets 403, also for a caller on the same machine. With a token
   file every POST needs `Authorization: Bearer <token>`, on loopback too.
 - The token travels in clear text: use a private network or a tunnel.
-- Without a token, every local user can move volumes, and so can a web page
+- A node [passes a call for a snapshot on](architecture.md#snapshots-by-a-call) to the owner of the
+  volume, and sends its token along, in clear text. It looks the name of that node up in DNS
+  or /etc/hosts, so whoever controls those can get the token. All nodes have the same
+  one, and it is good for every volume.
+- Without a token, every local user can move volumes and delete snapshots, and so can a web page
   open in a browser on that machine. Set a token on shared machines.
 - The token file is read once at the start. Its mode is not checked, because
   container secrets are often world-readable; 0600 is recommended.
