@@ -40,6 +40,7 @@ impl Writer {
         loop {
             while self.step() {}
             let mut st = self.core.state();
+            self.core.tried.notify_all();
             while !st.work && st.stop == Stop::No {
                 st = self.core.wake.wait(st).unwrap();
             }
@@ -70,7 +71,8 @@ impl Writer {
         // segments are not needed.
         let now = self.core.disk.now();
         let nothing = plan.parts.iter().all(|(_, n)| *n == 0);
-        if nothing && (!st.earlier_done() || st.is_full(now)) {
+        let asked = st.start.is_some() || st.earlier_done();
+        if nothing && (!asked || st.is_full(now)) {
             // Only takes volumes out of the queue that have nothing any more.
             st.take(&Plan { notes: 0, ..plan });
             return false;
@@ -101,7 +103,13 @@ impl Writer {
         }
         st.busy.get_or_insert(now);
         let oldest = st.lowest();
-        let (taken, notes) = st.take(&plan);
+        let start = st.start.take();
+        let (taken, mut notes) = st.take(&plan);
+        notes.extend(start.map(|volume| Note {
+            volume,
+            epoch: 0,
+            up_to: 0,
+        }));
         let log = st.id;
         drop(st);
         let head = Head {
@@ -133,7 +141,8 @@ impl Writer {
 
         let mut st = self.core.state();
         let answers = st.written(&taken, self.at.segno);
-        st.synced = self.end;
+        (st.synced, st.crc) = (self.end, frame::crc_of(&self.frame));
+        st.started |= start.is_some();
         st.oldest = oldest;
         st.busy = None;
         st.status.frames += 1;
@@ -198,18 +207,25 @@ impl Writer {
                 Err(e) => return Err(e),
             }
         }
+        // Also if there is a file left: with one more after each start, the log could
+        // not even say any more that others are free. Those that a beat names count.
+        // One more than allowed if that makes others free: what is not needed is known
+        // only once a frame says so.
+        let most = self.core.sizes.files + usize::from(can_free);
+        let named = match can_free {
+            true => 0,
+            false => self.free.iter().filter(|n| self.is_named(**n)).count(),
+        };
+        if self.used.len() + named >= most {
+            return Ok(Some("the log has its full size".into()));
+        }
         loop {
-            let from = if let Some(old) = self.free.pop_front() {
+            let from = if let Some(old) = self.take_free(false) {
                 segment_name(old)
             } else if self.has_spare()? {
                 self.spare = false;
                 SPARE.to_owned()
             } else {
-                // One more than allowed if that makes others free: what is not
-                // needed is known only once a frame says so.
-                if self.used.len() >= self.core.sizes.files + usize::from(can_free) {
-                    return Ok(Some("the log has its full size".into()));
-                }
                 match make_spare(&*disk, size) {
                     Ok(()) => SPARE.to_owned(),
                     Err(e) if no_space(&e) => {
@@ -239,6 +255,20 @@ impl Writer {
         st.status.syncs += 1;
         self.count_files(&mut st);
         Ok(None)
+    }
+
+    fn is_named(&self, segno: u64) -> bool {
+        self.core.state().named.contains(&segno) && !super::wrong(Wrong::ReuseNamed)
+    }
+
+    /// A file that nobody needs, and that no beat names.
+    fn take_free(&mut self, newest: bool) -> Option<u64> {
+        let may = |segno: &u64| !self.is_named(*segno);
+        let at = match newest {
+            true => self.free.iter().rposition(may),
+            false => self.free.iter().position(may),
+        };
+        self.free.remove(at?)
     }
 
     /// Takes over what the helper has made, and waits for it if it is at work.
@@ -289,7 +319,7 @@ impl Writer {
         }
         let keep = self.core.sizes.keep.max(2 * self.used.len());
         while self.used.len() + self.free.len() > keep {
-            let Some(segno) = self.free.pop_back() else {
+            let Some(segno) = self.take_free(true) else {
                 break;
             };
             // If it stays, or comes back after a power cut, the next start finds
@@ -305,8 +335,9 @@ impl Writer {
     pub fn prepare(&mut self) {
         let sizes = &self.core.sizes;
         let soon = self.file.is_none() || self.at.pos > sizes.segment / 2;
-        let have = self.spare || self.making.is_some() || !self.free.is_empty();
-        if !soon || have || self.used.len() >= sizes.files {
+        let free = self.free.iter().any(|n| !self.is_named(*n));
+        let have = self.spare || self.making.is_some() || free;
+        if !soon || have || self.used.len() + self.free.len() >= sizes.files {
             return;
         }
         let (tell, making) = sync_channel(1);
@@ -352,17 +383,19 @@ impl Writer {
     }
 }
 
-/// If the thread panics, the log says that it is given up. Otherwise everybody
-/// would wait for it.
+/// Nobody waits for the thread any more. If it panics, the log says that it is
+/// given up.
 struct Ends(Arc<Core>);
 
 impl Drop for Ends {
     fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         if std::thread::panicking() {
-            let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             st.out
                 .get_or_insert_with(|| "the log thread panicked".into());
         }
+        drop(st);
+        self.0.tried.notify_all();
     }
 }
 

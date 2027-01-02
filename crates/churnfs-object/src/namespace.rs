@@ -820,6 +820,9 @@ struct Session {
     changed: Instant,
     /// Since when we know that it has ended.
     ended: Option<Instant>,
+    /// Is this object what a node that crashed needs when it comes back? None:
+    /// not asked yet. See [`Controller::clean`].
+    keep: Option<bool>,
 }
 
 impl Session {
@@ -830,12 +833,16 @@ impl Session {
             sure,
             changed: Instant::now(),
             ended: None,
+            keep: None,
         }
     }
 
     /// A read sent at `asked` returned `found`.
     fn saw(&mut self, (object, version): FoundSession, asked: Instant, interval: Duration) {
         let now = Instant::now();
+        if self.watch.version() != Some(&version) {
+            self.keep = None;
+        }
         if self.watch.saw(version, asked, now, interval) {
             // It has beaten while we watched.
             self.sure = true;
@@ -852,6 +859,21 @@ impl Session {
 
     fn is_alive(&self) -> bool {
         self.sure && self.ended.is_none()
+    }
+
+    /// Nobody needs its object, if it is not that of a node which may come back.
+    fn is_old(&self) -> bool {
+        let limit = match self.keep {
+            Some(true) => KEEP_LOG,
+            _ => KEEP_ENDED,
+        };
+        self.ended.is_some_and(|t| t.elapsed() >= limit)
+    }
+
+    /// It names a log that may have changes which the bucket has not.
+    fn has_log(&self) -> bool {
+        let object = self.object.as_ref();
+        object.is_some_and(|o| o.synced.is_some() && !o.ended_clean())
     }
 }
 
@@ -877,6 +899,10 @@ const WIDTH: usize = 16;
 
 /// How long the object of a session that has ended is kept.
 const KEEP_ENDED: Duration = Duration::from_secs(3600);
+
+/// The same for the last session of a node that crashed, if it used a log: only
+/// its object tells the next start whether that log is whole.
+const KEEP_LOG: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// A node, and the number of one of its sessions.
 type SessionId = (String, u64);
@@ -1175,14 +1201,41 @@ impl Controller {
     }
 
     /// Delete some of the objects of sessions that ended long ago. Nobody needs
-    /// them: a missing object says the same.
+    /// them: a missing object says the same. One that the next start of its node
+    /// needs is kept for longer, so its claim is read, once.
     fn clean(&self, seen: &mut HashMap<SessionId, Session>, note: &mut dyn FnMut(String)) {
-        let old: Vec<SessionId> = seen
+        // Without the kept ones: they must not fill a round.
+        let mut old: Vec<SessionId> = seen
             .iter()
-            .filter(|(_, s)| s.ended.is_some_and(|t| t.elapsed() >= KEEP_ENDED))
+            .filter(|(_, s)| s.is_old())
             .map(|(id, _)| id.clone())
             .take(WIDTH)
             .collect();
+        let ask: Vec<SessionId> = old
+            .iter()
+            .filter(|id| seen[id].keep.is_none() && seen[id].has_log())
+            .cloned()
+            .collect();
+        let claims = in_parallel(&ask, WIDTH, |(node, _)| {
+            read_claim(self.bucket.as_ref(), &self.root, node)
+        });
+        for (id, claim) in ask.iter().zip(claims) {
+            let keep = match claim {
+                Ok(Some((Ok(claim), _))) => Some(claim.session == id.1),
+                // Nobody can tell whom it names.
+                Ok(Some((Err(_), _))) => Some(true),
+                Ok(None) => Some(false),
+                // Asked again in the next round.
+                Err(e) => {
+                    note(format!("reading the claim of {}: {e}", id.0));
+                    None
+                }
+            };
+            seen.get_mut(id).expect("taken from there").keep = keep;
+            if keep != Some(false) {
+                old.retain(|old| old != id);
+            }
+        }
         let keys = ClusterKeys::new(&self.root);
         for id in old {
             let deleted = keys
@@ -2177,6 +2230,89 @@ mod tests {
         assert_eq!(n1.notes.len(), 1, "{:?}", n1.notes);
         assert_eq!(n1.table(), ["n1", "n2"]);
         assert!(["n1", "n2", "n3"].iter().all(|n| w.state(n, 7).is_some()));
+    }
+
+    /// The last session of a node that used a log and did not end cleanly is kept
+    /// for 30 days. That costs one request for each, and does not hold up others.
+    #[test]
+    fn what_a_crashed_node_needs_is_kept() {
+        let w = World::new();
+        let ns = Namespace::default();
+        let keys = ClusterKeys::new("r").unwrap();
+        let write = |node: &str, session, claimed, clean| {
+            let object = SessionObject {
+                run: Some(1),
+                synced: Some(crate::local_log::LastBeat {
+                    log: [1; 16],
+                    synced: crate::local_log::Place { segno: 1, pos: 0 },
+                    crc: 0,
+                }),
+                ..SessionObject::new(node, session, 1, SessionState::Stopped)
+            };
+            let object = match clean {
+                true => object,
+                false => SessionObject {
+                    state: SessionState::Broken,
+                    ..object
+                },
+            };
+            let claim = Claim {
+                node: node.into(),
+                session: claimed,
+            };
+            let put = |key: io::Result<String>, data| w.bucket.put(&key.unwrap(), data).unwrap();
+            put(keys.session(node, session), object.encode());
+            put(keys.node(node), claim.encode());
+        };
+        let names =
+            |what: &str, n| -> Vec<String> { (0..n).map(|i| format!("{what}{i:02}")).collect() };
+        let (kept, clean, left) = (names("kept", 40), names("clean", 10), names("left", 10));
+        kept.iter().for_each(|n| write(n, 7, 7, false));
+        clean.iter().for_each(|n| write(n, 7, 7, true));
+        left.iter().for_each(|n| write(n, 7, 8, false));
+        let there = |names: &[String]| names.iter().filter(|n| w.state(n, 7).is_some()).count();
+
+        w.beat(&["n1"]);
+        let mut n1 = w.side("n1");
+        n1.settle();
+        let pass = |n1: &mut Side, time: Duration| {
+            for s in n1.c.sessions.as_mut().unwrap().values_mut() {
+                s.ended = s.ended.map(|t| t.checked_sub(time).unwrap());
+            }
+        };
+        pass(&mut n1, KEEP_ENDED);
+        // An error is not an answer.
+        w.faults
+            .fail_nth(crate::BucketOp::Get, "nodes/kept", 1, crate::Fault::Before);
+        let before = w.faults.calls(crate::BucketOp::Get);
+        for _ in 0..8 {
+            n1.round(&ns);
+        }
+        let asked = w.faults.calls(crate::BucketOp::Get) - before;
+        for _ in 0..100 {
+            n1.round(&ns);
+        }
+        let more = w.faults.calls(crate::BucketOp::Get) - before - asked;
+        assert_eq!((there(&clean), there(&left), there(&kept)), (0, 0, 40));
+        // A round at rest reads two objects. Each claim is read once, and the one
+        // that failed twice.
+        assert_eq!((asked, more), (51 + 16, 200));
+        assert_eq!(there(&kept), 40);
+
+        // One comes back: the next session takes the object over, and goes on.
+        write("kept00", 7, 7, true);
+        n1.round(&ns);
+        pass(&mut n1, KEEP_ENDED);
+        for _ in 0..3 {
+            n1.round(&ns);
+        }
+        assert_eq!(there(&kept), 39);
+        pass(&mut n1, KEEP_LOG);
+        for _ in 0..4 {
+            n1.round(&ns);
+        }
+        assert_eq!(there(&kept), 0);
+        assert_eq!(n1.notes.len(), 1, "{:?}", n1.notes);
     }
 
     #[test]

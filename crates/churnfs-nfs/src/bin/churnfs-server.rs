@@ -705,7 +705,7 @@ fn main() {
 /// Tell other nodes that this one has stopped, so that they need not wait.
 /// Only after a last commit that succeeded.
 fn last_beat(lease: &churnfs_object::NodeLease) {
-    match lease.stop() {
+    match lease.stop_clean() {
         Ok(()) => eprintln!("session: stopped"),
         Err(e) => eprintln!("session: the last beat failed: {e}"),
     }

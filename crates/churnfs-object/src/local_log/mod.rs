@@ -65,7 +65,7 @@ pub struct LastBeat {
     /// Where the last synced frame ended.
     pub synced: Place,
     /// The checksum of that frame: two copies of a directory can reach the same
-    /// place with different ones. Recovery does not look at it yet (3.36b).
+    /// place with different ones.
     pub crc: u32,
 }
 
@@ -233,6 +233,11 @@ pub struct LogDir {
     sizes: Sizes,
 }
 
+/// See [`LogDir::held`].
+pub struct LogLock {
+    _disk: Arc<dyn Disk>,
+}
+
 impl LogDir {
     /// Locks the directory, and makes it if there is none. Reads no segment, so
     /// the caller can go on with its session before the log is read.
@@ -270,6 +275,13 @@ impl LogDir {
             fresh,
             sizes,
         })
+    }
+
+    /// As if the machine had been started again, or were another one.
+    #[cfg(any(test, feature = "sparse-mem"))]
+    pub fn on_boot(mut self, boot: &str) -> LogDir {
+        self.identity.boot = boot.into();
+        self
     }
 
     /// Reads the file `id`, and writes one if there is none that can be read.
@@ -319,6 +331,19 @@ impl LogDir {
 
     pub fn identity(&self) -> &LockIdentity {
         &self.identity
+    }
+
+    /// The lock, for as long as this lives, whatever becomes of the log.
+    pub fn held(&self) -> LogLock {
+        LogLock {
+            _disk: Arc::clone(&self.disk),
+        }
+    }
+
+    /// Is or was `id` the ID of this log? If the file `id` was damaged, this reads
+    /// the start of each segment.
+    pub fn has(&self, id: &LogId) -> io::Result<bool> {
+        recover::has(self, id)
     }
 
     /// Reads the log and starts its writer. `last` is the last beat of the
@@ -452,10 +477,101 @@ impl LocalLog {
         });
     }
 
-    /// The place up to which everything is synced, for the beat of the session.
-    /// Right after a start it is the end that was found.
+    /// Writes the first frame since the start. It has a random number, so from
+    /// then on no other copy of this directory has the same frames, and a beat may
+    /// name this log. False: there is no space now, ask again later. This waits
+    /// for the disk.
+    pub fn start_frame(&self) -> io::Result<bool> {
+        let number = disk::random_id()?;
+        let now = self.core.disk.now();
+        let mut st = self.core.state();
+        if !st.started && st.out.is_none() {
+            if st.is_full(now) {
+                return Ok(false);
+            }
+            (st.start, st.full, st.work) = (Some(number), None, true);
+            self.core.wake.notify_one();
+        }
+        while !st.started && st.full.is_none() {
+            if let Some(why) = &st.out {
+                return Err(io::Error::other(why.clone()));
+            }
+            st = self.core.tried.wait(st).unwrap();
+        }
+        Ok(st.started)
+    }
+
+    /// What the next beat says of this log: ask before the beat is sent, since it
+    /// must not say more than is on the disk. None before the
+    /// [first frame](Self::start_frame). The segment of this place stays until
+    /// [`beat_stored`](Self::beat_stored) is called for a later one.
+    pub fn place_for_beat(&self) -> Option<LastBeat> {
+        let mut st = self.core.state();
+        if !st.started {
+            return None;
+        }
+        let beat = LastBeat {
+            log: st.id,
+            synced: st.synced,
+            crc: st.crc,
+        };
+        st.named.insert(beat.synced.segno);
+        Some(beat)
+    }
+
+    /// A beat with `place` is known to be stored, so no earlier one is the last
+    /// one any more.
+    pub fn beat_stored(&self, place: &LastBeat) {
+        self.core.with(|st| {
+            let later = st.named.split_off(&place.synced.segno);
+            if !st.named.is_empty() {
+                st.full = None;
+            }
+            st.named = later;
+        });
+    }
+
+    /// Was `id` the ID of this log before this start? It says so for an ID with
+    /// which something was written. The answer does not change.
+    pub fn had(&self, id: &LogId) -> bool {
+        self.core.state().had.contains(id)
+    }
+
+    /// The volumes with records that are not known to be in the bucket, and the
+    /// oldest segment that each needs. The one that holds the most comes first.
+    pub fn held(&self) -> Vec<(VolumeId, u64)> {
+        let st = self.core.state();
+        let oldest = |v: &state::Volume| v.pins.iter().map(|p| p.segno).min();
+        let needs = |v: &state::Volume| !v.pins.is_empty() || v.waiting() > 0 || v.writing;
+        let volumes = st.volumes.iter().filter(|(_, v)| needs(v));
+        let mut held: Vec<(VolumeId, u64)> = volumes
+            .map(|(id, v)| (*id, oldest(v).unwrap_or(st.segno)))
+            .collect();
+        held.sort_unstable_by_key(|(id, segno)| (*segno, *id));
+        held
+    }
+
+    /// What is left of the records that recovery has found.
+    pub fn old_records(&self) -> Vec<Found> {
+        recover::old_records(&self.core.state())
+    }
+
+    /// The place up to which everything is synced. Right after a start it is the
+    /// end that was found.
     pub fn synced(&self) -> Place {
         self.core.state().synced
+    }
+
+    /// As [`place_for_beat`](Self::place_for_beat), but also without a first
+    /// frame, and nothing is kept for it.
+    #[cfg(any(test, feature = "sparse-mem"))]
+    pub fn end_for_test(&self) -> LastBeat {
+        let st = self.core.state();
+        LastBeat {
+            log: st.id,
+            synced: st.synced,
+            crc: st.crc,
+        }
     }
 
     /// For how long the disk has been busy with what somebody waits for.
@@ -527,6 +643,8 @@ struct Core {
     sizes: Sizes,
     state: Mutex<State>,
     wake: Condvar,
+    /// The writer has done what it can, or has ended.
+    tried: Condvar,
 }
 
 impl Core {
@@ -565,6 +683,10 @@ enum Wrong {
     IdFirst,
     /// Nobody looks for frames behind an invalid one.
     NoSearch,
+    /// The place of the last beat is enough, whatever frame is there.
+    NoChecksum,
+    /// The segment that the last beat names is used again.
+    ReuseNamed,
 }
 
 #[cfg(not(test))]

@@ -134,11 +134,7 @@ fn nodes_die(seed: u64) {
             }
         }
         let want = all(&fs);
-        let beat = LastBeat {
-            log: log.id(),
-            synced: log.synced(),
-            crc: 0,
-        };
+        let beat = log.end_for_test();
         drop((fs, hook, log));
         disk.power_cut();
 

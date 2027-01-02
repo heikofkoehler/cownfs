@@ -114,6 +114,11 @@ pub(super) fn encode<'a>(
     out.resize(padded(len), 0);
 }
 
+/// The checksum of an encoded frame.
+pub(super) fn crc_of(frame: &[u8]) -> u32 {
+    u32_at(frame, CRC_AT)
+}
+
 /// The length of the frame that `block` begins, if it looks like one of this
 /// log. `max` is the largest frame there can be.
 pub(super) fn length(block: &[u8], ids: &[LogId], max: usize) -> Option<usize> {
@@ -138,6 +143,7 @@ pub(super) fn id_of(block: &[u8]) -> Option<LogId> {
 /// was found is for the caller to say.
 pub(super) struct Frame<'a> {
     pub head: Head,
+    pub crc: u32,
     buf: &'a [u8],
     notes: usize,
     groups: u32,
@@ -173,6 +179,7 @@ pub(super) fn decode(buf: &mut [u8], len: usize) -> Option<Frame<'_>> {
             },
             oldest: u64_at(buf, 64),
         },
+        crc,
         buf: &buf[..len],
         notes,
         groups: u32_at(buf, 72),

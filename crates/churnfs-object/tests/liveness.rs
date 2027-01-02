@@ -166,7 +166,7 @@ fn clean_stop_and_restart_need_no_wait() {
 
     // a stops cleanly and starts again: no wait.
     drop(fs_a);
-    lease_a.stop().unwrap();
+    lease_a.stop_clean().unwrap();
     assert_eq!(session_of(&store, &lease_a).state, SessionState::Stopped);
     let start = Instant::now();
     let lease_a2 = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
@@ -182,7 +182,7 @@ fn clean_stop_and_restart_need_no_wait() {
     let start = Instant::now();
     let lease_b = NodeLease::start(store.clone(), "r", "b", policy()).unwrap();
     let (_fs_b, sink_b, why) = acquire_volume(&store, "r", "v", &lease_b, |_| {}).unwrap();
-    assert_eq!(why, Free::Stopped);
+    assert_eq!(why, Free::Unclean, "it promised nothing");
     assert!(start.elapsed() < policy().takeover_wait());
     assert!(sink_b.serving());
 }
@@ -340,6 +340,15 @@ fn a_session_is_not_created_twice() {
 const SYNCED: &str = "synced=0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b:9:4096:0000001f";
 const PROOF: &str = "run=00000000000000ab lock=b-1:16:17";
 
+/// `text` without the two words that differ in each process and each beat.
+fn without_run(text: &str) -> String {
+    let random = |w: &&str| w.starts_with("run=") || w.starts_with("beat=");
+    let words = || text.trim_end().split(' ');
+    assert_eq!(words().filter(random).count(), 2, "{text}");
+    let rest: Vec<&str> = words().filter(|w| !random(w)).collect();
+    rest.join(" ") + "\n"
+}
+
 /// Node `a` had session 7, with these words about its log.
 fn last_session(store: &Arc<dyn Bucket>, state: &str, words: &str) {
     let keys = ClusterKeys::new("r").unwrap();
@@ -367,10 +376,13 @@ fn a_session_repeats_how_far_the_log_was() {
     let store: Arc<dyn Bucket> = Arc::new(MemObjectStore::new());
     last_session(&store, "live", &format!("{PROOF} {SYNCED} load=7"));
     let repeats = |lease: &NodeLease, state| {
-        let text = text_of(&store, lease.session());
+        let text = without_run(&text_of(&store, lease.session()));
         let (start, end) = (format!("cowses1 a {:016x} ", lease.session()), SYNCED);
         assert!(text.starts_with(&start), "{text}");
-        assert!(text.ends_with(&format!(" {state} vols= {end} unclean\n")));
+        assert!(
+            text.ends_with(&format!(" {state} vols= {end} unclean\n")),
+            "{text}"
+        );
     };
     let first = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
     // Whoever breaks a session keeps its words, also those it does not know.
@@ -412,8 +424,9 @@ fn without_a_log_a_session_says_no_more_than_before() {
     ] {
         last_session(&store, state, &words);
         let lease = NodeLease::start(store.clone(), "r", "a", policy()).unwrap();
-        lease.stop().unwrap();
+        lease.stop_clean().unwrap();
         let (text, session) = (text_of(&store, lease.session()), lease.session());
+        let text = without_run(&text);
         let seq = session_of(&store, &lease).seq;
         let want = format!("cowses1 a {session:016x} {seq} stopped vols=\n");
         assert_eq!(text, want, "after {state} {words}");
@@ -949,7 +962,7 @@ fn an_outage_for_all_ends_no_session() {
     assert_eq!(sink.last_manifest().generation, generation + 1);
     a.stop().unwrap();
     let why = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
-    assert_eq!(why, Free::Stopped);
+    assert_eq!(why, Free::Unclean);
 }
 
 /// One beat per round confirms a thousand volumes, as it does one.

@@ -7,6 +7,7 @@
 
 #![allow(dead_code)]
 
+pub mod dir_bucket;
 pub mod live_map;
 
 use std::sync::Arc;

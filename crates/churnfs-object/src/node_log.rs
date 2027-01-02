@@ -1,31 +1,110 @@
 //! The log of this node ([`crate::local_log`]) as its volumes see it: who gives
 //! it their changes, and when a manifest has the mark that it may hold more.
-//! Why, is in `docs/local-log-design.md`, sections 3 and 4. No server opens a
-//! log yet.
+//! Why, is in `docs/local-log-design.md`, sections 3 and 4.
 
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 use churnfs_core::engine::ChangeLog;
 
-use crate::local_log::{LocalLog, LogId, VolumeId};
+use crate::local_log::{LastBeat, LocalLog, LogId, VolumeId};
 use crate::manifest::{LogMark, Manifest};
 
-/// The log of this process, for all of its volumes.
+/// The log of this process, for all of its volumes. It is read in the
+/// background, see [`NodeLease::start_with_log`](crate::NodeLease::start_with_log).
 pub struct NodeLog {
-    log: Arc<LocalLog>,
+    state: Mutex<State>,
+    was_read: Condvar,
+}
+
+struct State {
+    log: Reading,
+    /// A beat that names a frame of this process is stored. Before that nobody
+    /// could tell the next start which log it was that confirmed something.
+    ready: bool,
+}
+
+enum Reading {
+    UnderWay,
+    Read(Arc<LocalLog>),
+    /// It cannot be used, and why.
+    Never(String),
 }
 
 impl NodeLog {
-    /// For tests. A server gets one from its session (3.36b).
+    fn with(log: Reading, ready: bool) -> Arc<NodeLog> {
+        Arc::new(NodeLog {
+            state: Mutex::new(State { log, ready }),
+            was_read: Condvar::new(),
+        })
+    }
+
+    /// For tests. A server gets one from its session.
     pub fn of(log: Arc<LocalLog>) -> Arc<NodeLog> {
-        Arc::new(NodeLog { log })
+        Self::with(Reading::Read(log), true)
+    }
+
+    pub(crate) fn to_be_read() -> Arc<NodeLog> {
+        Self::with(Reading::UnderWay, false)
+    }
+
+    pub(crate) fn without(why: &str) -> Arc<NodeLog> {
+        Self::with(Reading::Never(why.to_string()), false)
+    }
+
+    pub(crate) fn was_read(&self, log: Result<Arc<LocalLog>, String>) {
+        self.state.lock().unwrap().log = log.map_or_else(Reading::Never, Reading::Read);
+        self.was_read.notify_all();
     }
 
     /// The log, once it may confirm changes. None: serve without it, and ask
     /// again later.
     pub fn ready(&self) -> Option<Arc<LocalLog>> {
-        Some(Arc::clone(&self.log))
+        let state = self.state.lock().unwrap();
+        match &state.log {
+            Reading::Read(log) if state.ready => Some(Arc::clone(log)),
+            _ => None,
+        }
+    }
+
+    /// The log, if it was read, also if it may not confirm anything yet.
+    pub fn current(&self) -> Option<Arc<LocalLog>> {
+        match &self.state.lock().unwrap().log {
+            Reading::Read(log) => Some(Arc::clone(log)),
+            _ => None,
+        }
+    }
+
+    /// Why there is no log. None: there is one, or it is not read yet.
+    pub fn why_not(&self) -> Option<String> {
+        match &self.state.lock().unwrap().log {
+            Reading::Never(why) => Some(why.clone()),
+            _ => None,
+        }
+    }
+
+    /// Waits until the log is read. `Err`: it cannot be used, and why.
+    pub fn wait_recovered(&self) -> Result<Arc<LocalLog>, String> {
+        let state = self.state.lock().unwrap();
+        let reads = |s: &mut State| matches!(s.log, Reading::UnderWay);
+        match &self.was_read.wait_while(state, reads).unwrap().log {
+            Reading::Read(log) => Ok(Arc::clone(log)),
+            Reading::Never(why) => Err(why.clone()),
+            Reading::UnderWay => unreachable!("waited for"),
+        }
+    }
+
+    pub(crate) fn place_for_beat(&self) -> Option<LastBeat> {
+        self.current()?.place_for_beat()
+    }
+
+    /// A beat that names this place, of a frame of this process, is stored.
+    pub(crate) fn beat_stored(&self, place: &LastBeat) {
+        let Some(log) = self.current() else {
+            return;
+        };
+        log.beat_stored(place);
+        self.state.lock().unwrap().ready = true;
     }
 }
 

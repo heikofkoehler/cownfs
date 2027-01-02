@@ -7,7 +7,9 @@
 //!
 //! - Every process has a random **session** and an object of its own,
 //!   `cluster/session/<node>/<session>`. The manifests it writes name the
-//!   session, so a volume belongs to a process and not to a node ID.
+//!   session, so a volume belongs to a process and not to a node ID. A process
+//!   goes on with the session of another one only if that one is surely dead:
+//!   see below.
 //! - Once per interval it **beats**: it replaces exactly the version of the
 //!   object that it wrote before (`If-Match`) by one with the next sequence
 //!   number. A beat that was stored confirms all volumes of the process, as of
@@ -60,9 +62,11 @@
 //! refused, the process reads the object. If that is a beat of its own, it
 //! counts as of the time *that* beat began, never as of the read. If it is
 //! anything else, the session is over ([`NodeLease::is_replaced`]), and the
-//! process gives up all its volumes.
+//! process gives up all its volumes. Each beat has a random word, and only by
+//! that a process knows its own: the number of a beat may also be that of the
+//! process before it, or of this one before its machine was set back.
 //!
-//! # One process per node ID
+//! # One living process per node ID and session
 //!
 //! `cluster/nodes/<node>` names the session that has the node ID now: the
 //! **claim**. A process writes it once, when it starts, after the session that
@@ -71,6 +75,16 @@
 //! start at once, `If-Match` on the claim picks one. Nothing about the
 //! ownership of a volume depends on the claim.
 //!
+//! A process with a log of its node holds a lock on the directory of that log as
+//! long as it lives, and its beats name the lock file and the start of the
+//! machine. Whoever holds the same lock on a machine that was not started again
+//! knows that this process is dead, and may **go on with its session** at once:
+//! it replaces the live object (`If-Match`). Only requests that were under way
+//! remain of the dead process, and a late beat of it is refused or found out by
+//! its `run`. Silence for `W` is no such proof. A paused process would wake up
+//! in a session that it shares, and both would take the same manifest for their
+//! own.
+//!
 //! # A missing object
 //!
 //! A process creates its object before anything names its session, and the
@@ -78,18 +92,22 @@
 //! session is over. Deleting the object of a *running* process by hand lets that
 //! one answer reads for up to `T` beside the next owner of its volumes.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use churnfs_core::engine::{Fs, FsError, ROOT_INO};
 use churnfs_core::store::StoreError;
 
 use crate::bucket::{CreateError, ETag, Fetched, ReplaceError};
 use crate::keys::{ClusterKeys, VolumeKeys};
-use crate::local_log::{LastBeat, LogId, Place};
+use crate::local_log::{
+    LastBeat, LockIdentity, LogDir, LogId, LogLock, LogNotify, Place, Verdict as LogVerdict,
+};
 use crate::manifest::{Manifest, ManifestLog, MarkFate};
+use crate::node_log::NodeLog;
 use crate::volume::{
     once_a_minute, open_volume_read_only, open_volume_with, wrong_format, ObjectVolume, Stamp,
 };
@@ -101,8 +119,12 @@ const CLAIM_MAGIC: &str = "conode1";
 /// How often [`NodeLease::stop`] tries to write its last beat.
 const STOP_TRIES: usize = 3;
 
-/// How many beats without an answer a process remembers.
-const MAX_UNRESOLVED: usize = 16;
+/// How many beats without an answer a process remembers: about half an hour of
+/// them. If an older one turns up after all, the session is over.
+const MAX_UNRESOLVED: usize = 1024;
+
+/// How often a process tries to go on with the session of a dead one.
+const CONTINUE_TRIES: usize = 10;
 
 /// Timing of beats and takeovers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,11 +208,11 @@ pub struct SessionObject {
     pub volumes: Vec<String>,
     /// Who broke it: a node and its session.
     pub by: Option<(String, u64)>,
-    // What follows is about the local log of the node. No build writes `run`,
-    // `beat` and `lock` yet (3.36b).
+    // What follows is about the processes of the session, and about the local log
+    // of the node.
     /// Random per process, never 0.
     pub run: Option<u64>,
-    /// Random per beat.
+    /// Random per beat. A process knows its own beats by this word.
     pub beat: Option<u64>,
     /// The lock that the process holds.
     pub lock: Option<LockFile>,
@@ -365,6 +387,14 @@ fn decimal<T: std::str::FromStr>(s: &str) -> Option<T> {
 }
 
 impl LockFile {
+    fn of(identity: &LockIdentity) -> LockFile {
+        LockFile {
+            boot: identity.boot.clone(),
+            dev: identity.dev,
+            ino: identity.ino,
+        }
+    }
+
     fn parse(text: &str) -> Option<LockFile> {
         let [boot, dev, ino] = text.split(':').collect::<Vec<_>>().try_into().ok()?;
         let right = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
@@ -625,10 +655,10 @@ struct Beats {
     last: Option<ETag>,
     /// The sequence number of the newest beat that was sent.
     seq: u64,
-    /// The number of the newest beat that is known to be stored.
-    stored: u64,
-    /// The beats without a good answer: their number, and when they began.
-    unresolved: Vec<(u64, Stamp)>,
+    /// The word of the newest beat that is known to be stored.
+    stored: Option<u64>,
+    /// The beats without a good answer: their words, and when they began.
+    unresolved: VecDeque<(u64, Stamp)>,
 }
 
 /// What a process found in its own object after a beat was refused.
@@ -639,22 +669,22 @@ enum Found {
     Beat(Stamp),
     /// The last one we know of. It confirms nothing new.
     Same,
-    /// An earlier one, too old to know when it began.
-    Forgotten,
     /// Our last beat, which says `stopped`.
     Stopped,
-    /// Broken, deleted, or not ours.
+    /// Broken, deleted, or not by a beat of ours. That also goes for a live
+    /// object of our session: the process before us may have sent it, or this
+    /// one before its machine was set back to an earlier state.
     Over,
 }
 
 impl Beats {
-    /// A beat begins at `t0`. Returns its sequence number.
-    fn begin(&mut self, t0: Stamp) -> u64 {
+    /// A beat with the random `word` begins at `t0`. Returns its sequence number.
+    fn begin(&mut self, t0: Stamp, word: u64) -> u64 {
         self.seq += 1;
         if self.unresolved.len() >= MAX_UNRESOLVED {
-            self.unresolved.remove(0);
+            self.unresolved.pop_front();
         }
-        self.unresolved.push((self.seq, t0));
+        self.unresolved.push_back((word, t0));
         self.seq
     }
 
@@ -662,8 +692,9 @@ impl Beats {
     /// confirms. No earlier one can be stored any more.
     fn stored(&mut self, version: ETag) -> Option<Stamp> {
         self.last = Some(version);
-        self.stored = self.seq;
-        std::mem::take(&mut self.unresolved).pop().map(|(_, t0)| t0)
+        let (word, t0) = std::mem::take(&mut self.unresolved).pop_back()?;
+        self.stored = Some(word);
+        Some(t0)
     }
 
     /// The object as it was read back.
@@ -671,23 +702,65 @@ impl Beats {
         let Some((Some(object), version)) = found else {
             return Found::Over;
         };
+        let word = object.beat;
+        let at = (self.unresolved.iter()).position(|(w, _)| Some(*w) == word);
+        let known = at.is_some() || (word.is_some() && word == self.stored);
         match object.state {
             SessionState::Broken => Found::Over,
+            _ if !known => Found::Over,
             SessionState::Stopped => Found::Stopped,
             SessionState::Live => {
                 self.last = Some(version);
-                let t0 = self.unresolved.iter().find(|(seq, _)| *seq == object.seq);
-                let found = match t0 {
-                    Some((_, t0)) => Found::Beat(*t0),
-                    None if object.seq == self.stored => Found::Same,
-                    None => Found::Forgotten,
+                let Some(at) = at else {
+                    return Found::Same;
                 };
-                self.stored = object.seq;
-                self.unresolved.retain(|(seq, _)| *seq > object.seq);
-                found
+                self.stored = word;
+                let (_, t0) = self.unresolved[at];
+                self.unresolved.drain(..=at);
+                Found::Beat(t0)
             }
         }
     }
+}
+
+/// A random number that is not 0.
+fn random() -> io::Result<u64> {
+    use std::io::Read;
+    let mut raw = [0u8; 8];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
+    Ok(u64::from_le_bytes(raw).max(1))
+}
+
+/// The word of a beat. With the time in it, so that a machine that is set back
+/// with its memory does not draw the same words again.
+fn random_word() -> io::Result<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let nanos = now.map_or(0, |d| d.as_nanos() as u64);
+    Ok(random()? ^ nanos.rotate_left(32))
+}
+
+/// How a process came to its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Begun {
+    /// Nobody had the node ID.
+    New,
+    /// The process before had stopped, or somebody had ended its session.
+    AfterStop,
+    /// It was silent for `T + margin`.
+    AfterWait,
+    /// This process goes on with the session of the one before, which is dead.
+    Continued,
+}
+
+/// What [`NodeLease::start_with_log`] returns.
+pub struct Started {
+    pub lease: Arc<NodeLease>,
+    pub how: Begun,
+    /// The volumes that the process before had, by its last beat, or was about to
+    /// take. Only if its session goes on.
+    pub left: Vec<String>,
+    /// Also there without a log that can be used: it then says why.
+    pub log: Arc<NodeLog>,
 }
 
 /// This process's session and its beats. Dropping the last handle stops the
@@ -701,10 +774,23 @@ pub struct NodeLease {
     node: String,
     session: u64,
     policy: LivenessPolicy,
-    /// What the last session of this node said of its log. Every beat repeats
-    /// it: this build does not use the log, and the next one that does has to
-    /// know how far it was.
+    /// This process, unlike `session`, which an earlier one may have begun.
+    run: u64,
+    /// The lock on the log directory that this process holds.
+    lock: Option<LockFile>,
+    /// Keeps that lock as long as this process lives, whatever becomes of the log:
+    /// whoever gets it may go on with this session.
+    _held: Option<LogLock>,
+    /// What the last beat before this process said of the log. Every beat repeats
+    /// it until the log has a frame of this process. If that never comes, the next
+    /// process still knows how far the log was.
     repeat: Option<LastBeat>,
+    /// An earlier process began the session.
+    continued: bool,
+    /// Words of that one which this build does not know.
+    more: Vec<String>,
+    log: Arc<NodeLog>,
+    list: Mutex<List>,
     beats: Mutex<Beats>,
     confirmed: Arc<Confirmed>,
     /// Somebody else ended the session, for good.
@@ -716,8 +802,22 @@ pub struct NodeLease {
     noted: Mutex<Option<Instant>>,
 }
 
+/// The volumes that a beat names although this process does not have them open.
+#[derive(Default)]
+struct List {
+    /// The process before had them, or was about to take them.
+    left: BTreeSet<String>,
+    /// A takeover manifest may be sent for these. Each with its number.
+    intended: BTreeMap<String, u64>,
+    /// The last number that was given out.
+    changes: u64,
+    /// The newest beat that is stored has all up to this number.
+    stored: u64,
+}
+
 impl NodeLease {
-    /// Begin a session, take the node ID, and start beating.
+    /// Begin a session, take the node ID, and start beating. Without a log of the
+    /// node: see [`Self::start_with_log`].
     ///
     /// Waits for `T + margin` if the node's last process did not stop
     /// cleanly. Fails if another process runs under this node ID.
@@ -732,23 +832,126 @@ impl NodeLease {
         node: &str,
         policy: LivenessPolicy,
     ) -> io::Result<Arc<Self>> {
+        let none = Err("this process was started without a log".to_string());
+        let (lease, ..) = Self::begin_any(bucket, root, node, policy, &none, None)?;
+        Ok(lease.beats_from_now(NodeLog::without("this process was started without a log")))
+    }
+
+    /// As [`Self::start`], with the log of this node: `log` is its locked
+    /// directory, or says why there is none. `notify` hears what becomes of the
+    /// changes.
+    ///
+    /// If the process before is surely dead, this one goes on with its session at
+    /// once. The proof is the lock: the object of the session names the one that we
+    /// hold, on a machine that was not started again since.
+    ///
+    /// The log is read in the background, see [`NodeLog`].
+    pub fn start_with_log(
+        bucket: Arc<dyn Bucket>,
+        root: &str,
+        node: &str,
+        policy: LivenessPolicy,
+        log: Result<LogDir, String>,
+        notify: Arc<dyn LogNotify>,
+    ) -> io::Result<Started> {
+        Self::start_for(bucket, root, node, policy, log, notify, None)
+    }
+
+    /// The same for a server of one volume, `only`. If the process before had
+    /// another one, its session is ended, so that others can take that volume.
+    pub fn start_with_log_for(
+        bucket: Arc<dyn Bucket>,
+        root: &str,
+        node: &str,
+        policy: LivenessPolicy,
+        log: Result<LogDir, String>,
+        notify: Arc<dyn LogNotify>,
+        only: &str,
+    ) -> io::Result<Started> {
+        Self::start_for(bucket, root, node, policy, log, notify, Some(only))
+    }
+
+    fn start_for(
+        bucket: Arc<dyn Bucket>,
+        root: &str,
+        node: &str,
+        policy: LivenessPolicy,
+        log: Result<LogDir, String>,
+        notify: Arc<dyn LogNotify>,
+        only: Option<&str>,
+    ) -> io::Result<Started> {
+        let (lease, how) = Self::begin_any(bucket, root, node, policy, &log, only)?;
+        let last = lease.repeat;
+        // Another log has what this node confirmed. This one is not written, or the
+        // next start could not tell any more which one it was.
+        let right = |dir: LogDir| match last {
+            None => Ok(dir),
+            Some(last) => match dir.has(&last.log) {
+                Ok(true) => Ok(dir),
+                Ok(false) => Err(format!(
+                    "it is not the log that this node used last, which is {}",
+                    hex_id(&last.log)
+                )),
+                Err(e) => Err(e.to_string()),
+            },
+        };
+        let (dir, log) = match log.and_then(right) {
+            Ok(dir) => (Some(dir), NodeLog::to_be_read()),
+            Err(why) => (None, NodeLog::without(&why)),
+        };
+        if let (None, Some(why), Some(_)) = (&dir, log.why_not(), last) {
+            eprintln!(
+                "node {node}: the log is not used: {why}. Changes are stored in the bucket before \
+                 they are confirmed, and volumes whose last changes are only in that log stay \
+                 closed. Mount or repair its disk and start again"
+            );
+        }
+        let lease = lease.beats_from_now(Arc::clone(&log));
+        let left = lease.left();
+        if let Some(dir) = dir {
+            let (weak, log) = (Arc::downgrade(&lease), Arc::clone(&log));
+            let read = move || read_log(dir, last, notify, &log, &weak);
+            let thread = std::thread::Builder::new().name("log-recover".into());
+            thread.spawn(read)?;
+        }
+        Ok(Started {
+            lease,
+            how,
+            left,
+            log,
+        })
+    }
+
+    /// A lease with the session of this process, not beating yet.
+    fn begin_any(
+        bucket: Arc<dyn Bucket>,
+        root: &str,
+        node: &str,
+        policy: LivenessPolicy,
+        log: &Result<LogDir, String>,
+        only: Option<&str>,
+    ) -> io::Result<(Self, Begun)> {
         let keys = ClusterKeys::new(root)?;
-        let lease = loop {
-            let mut session = [0u8; 8];
-            {
-                use std::io::Read;
-                std::fs::File::open("/dev/urandom")?.read_exact(&mut session)?;
-            }
-            // 0 stands for tools.
-            let session = u64::from_le_bytes(session).max(1);
-            let mut lease = Self {
+        let dir = log.as_ref().ok();
+        let new = |session| -> io::Result<Self> {
+            Ok(Self {
                 bucket: Arc::clone(&bucket),
                 root: root.to_string(),
                 key: keys.session(node, session)?,
                 node: node.to_string(),
                 session,
                 policy: policy.clone(),
+                run: random()?,
+                lock: dir.map(|d| LockFile::of(d.identity())),
+                _held: dir.map(LogDir::held),
                 repeat: None,
+                continued: false,
+                more: Vec::new(),
+                log: match dir {
+                    Some(_) => NodeLog::to_be_read(),
+                    None => NodeLog::without("there is no log"),
+                },
+                list: Mutex::default(),
                 beats: Mutex::default(),
                 confirmed: Confirmed::new(policy.stale_after),
                 replaced: AtomicBool::new(false),
@@ -756,13 +959,27 @@ impl NodeLease {
                 stopped: AtomicBool::new(false),
                 round: Mutex::new(()),
                 noted: Mutex::new(None),
-            };
-            let (old, repeat) = lease.wait_for_node_id()?;
+            })
+        };
+        loop {
+            // 0 stands for tools.
+            let mut lease = new(random()?)?;
+            if let Some((object, version)) = lease.find_dead()? {
+                let mut dead = new(object.session)?;
+                let (by, other) = ((node, lease.session), only.map(|v| [v.to_string()]));
+                let more = other.is_some_and(|v| object.volumes.iter().any(|o| !v.contains(o)));
+                match dead.go_on(object, version, more.then_some(by))? {
+                    true => return Ok((dead, Begun::Continued)),
+                    // It has ended.
+                    false => {}
+                }
+            }
+            let (old, repeat, how) = lease.wait_for_node_id(dir)?;
             // Before the first beat, and the claim comes after that. So the
             // session that the claim names always says it.
             lease.repeat = repeat;
             match lease.begin(old) {
-                Ok(true) => break Arc::new(lease),
+                Ok(true) => return Ok((lease, how)),
                 // Somebody else was faster. With a new session, because nobody
                 // beats for this one while we watch the other.
                 Ok(false) => drop(lease.stop()),
@@ -771,7 +988,13 @@ impl NodeLease {
                     return Err(e);
                 }
             }
-        };
+        }
+    }
+
+    /// Starts the thread that beats.
+    fn beats_from_now(mut self, log: Arc<NodeLog>) -> Arc<Self> {
+        self.log = log;
+        let lease = Arc::new(self);
         let weak = Arc::downgrade(&lease);
         let interval = lease.policy.interval;
         std::thread::spawn(move || loop {
@@ -782,7 +1005,126 @@ impl NodeLease {
             }
             me.round();
         });
-        Ok(lease)
+        lease
+    }
+
+    /// The live session of this node, if the process that had it is surely dead:
+    /// it held the lock that we hold now, and the machine was not started again.
+    /// Without the last part the lock proves nothing, since a copy of the directory
+    /// on another machine has a lock of its own.
+    fn find_dead(&self) -> io::Result<Option<(SessionObject, ETag)>> {
+        let Some(lock) = &self.lock else {
+            return Ok(None);
+        };
+        let bucket = self.bucket.as_ref();
+        let mut trouble = Trouble::new(self);
+        let found = loop {
+            let look = || {
+                let Some((Ok(claim), _)) = read_claim(bucket, &self.root, &self.node)? else {
+                    return Ok(None);
+                };
+                read_session(bucket, &self.root, &self.node, claim.session)
+            };
+            match look() {
+                Ok(found) => break found,
+                Err(e) => trouble.suffer(e)?,
+            }
+        };
+        let Some((Some(object), version)) = found else {
+            return Ok(None);
+        };
+        Ok(proves_dead(&object, lock).then_some((object, version)))
+    }
+
+    /// Take over the session of a dead process, whose object was read as `object`
+    /// with `version`. Only ever with `If-Match`: somebody may end the session at
+    /// any time. `Ok(false)`: it has ended. With `ends` it is broken instead, by
+    /// that node and session.
+    fn go_on(
+        &mut self,
+        mut object: SessionObject,
+        mut version: ETag,
+        ends: Option<(&str, u64)>,
+    ) -> io::Result<bool> {
+        let (bucket, dead) = (Arc::clone(&self.bucket), object.run);
+        self.continued = true;
+        let began = Instant::now();
+        let mut trouble = Trouble::new(self);
+        // Of all tries: an earlier one may be stored by now.
+        let mut beats = Beats::default();
+        for _ in 0..CONTINUE_TRIES {
+            if began.elapsed() >= self.policy.takeover_wait() {
+                break;
+            }
+            let failed = if let Some(by) = ends {
+                let (session, watched) = (self.session, (Some(&object), &version));
+                let (root, node) = (&self.root, &self.node);
+                match break_session(bucket.as_ref(), root, node, session, watched, by) {
+                    Ok(Break::Changed) => None,
+                    Ok(_) => return Ok(false),
+                    Err(e) => Some(e),
+                }
+            } else {
+                (beats.last, beats.seq) = (Some(version.clone()), object.seq);
+                let t0 = Stamp::now();
+                let word = random_word()?;
+                // As they were read: the last place that is known of the log, and the
+                // volumes that name this session in their manifests.
+                let next = SessionObject {
+                    seq: beats.begin(t0, word),
+                    run: Some(self.run),
+                    beat: Some(word),
+                    lock: self.lock.clone(),
+                    unclean: true,
+                    ..object.clone()
+                };
+                match bucket.put_if_match(&self.key, next.encode(), &version) {
+                    Ok(stored) => {
+                        let t0 = beats.stored(stored);
+                        self.has_gone_on(&object, beats, t0);
+                        return Ok(true);
+                    }
+                    Err(ReplaceError::Stale) => None,
+                    Err(ReplaceError::Io(e)) => Some(e),
+                }
+            };
+            if let Some(e) = failed {
+                trouble.suffer(e)?;
+            }
+            let found = loop {
+                match read_session(bucket.as_ref(), &self.root, &self.node, self.session) {
+                    Ok(found) => break found,
+                    Err(e) => trouble.suffer(e)?,
+                }
+            };
+            trouble.over();
+            match tried(&mut beats, found, dead) {
+                Tried::Ended => return Ok(false),
+                Tried::InUse => return Err(self.in_use()),
+                Tried::Again(now, seen) => (object, version) = (now, seen),
+                Tried::Ours(t0) => {
+                    self.has_gone_on(&object, beats, Some(t0));
+                    // Once more, for a confirmation as of now.
+                    let mut trouble = Trouble::new(self);
+                    while let Err(e) = self.beat(Say::Live) {
+                        trouble.suffer(e)?;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("the session object of node {} kept changing", self.node),
+        ))
+    }
+
+    fn has_gone_on(&mut self, before: &SessionObject, beats: Beats, t0: Option<Stamp>) {
+        (self.repeat, self.more) = (before.synced, before.more.clone());
+        let left = before.volumes.iter().cloned().collect();
+        self.list.get_mut().unwrap().left = left;
+        *self.beats.get_mut().unwrap() = beats;
+        t0.into_iter().for_each(|t0| self.confirmed.confirm(t0));
     }
 
     pub fn node(&self) -> &str {
@@ -810,9 +1152,13 @@ impl NodeLease {
     }
 
     /// Wait until the session that has the node ID has ended, and break it if
-    /// it is silent. Returns the version of the claim that we may replace, and
-    /// what that session said of the log.
-    fn wait_for_node_id(&self) -> io::Result<(Option<ETag>, Option<LastBeat>)> {
+    /// it is silent. Returns the version of the claim that we may replace, what
+    /// that session said of the log, and how it came to this. `dir` is the
+    /// directory of the log, if it can be used.
+    fn wait_for_node_id(
+        &self,
+        dir: Option<&LogDir>,
+    ) -> io::Result<(Option<ETag>, Option<LastBeat>, Begun)> {
         /// Who has the node ID.
         enum Holder {
             /// Nobody: this is the claim we may replace.
@@ -827,6 +1173,8 @@ impl NodeLease {
             },
         }
         let bucket = self.bucket.as_ref();
+        // One that cannot be read has nothing that is needed after a clean end.
+        let has = |id: &LogId| Ok(dir.is_some_and(|dir| dir.has(id).unwrap_or(false)));
         let look = || {
             let Some((decoded, claim)) = read_claim(bucket, &self.root, &self.node)? else {
                 return Ok(Holder::Gone(None, None));
@@ -844,9 +1192,8 @@ impl NodeLease {
             Ok(
                 match read_session(bucket, &self.root, &self.node, decoded.session)? {
                     None => Holder::Gone(Some(claim), None),
-                    // This build has no directory that could have the log.
                     Some((Some(o), _)) if o.state.is_final() => {
-                        Holder::Gone(Some(claim), o.carried(|_| Ok(false))?)
+                        Holder::Gone(Some(claim), o.carried(has)?)
                     }
                     Some((object, seen)) => Holder::Live {
                         claim,
@@ -863,7 +1210,14 @@ impl NodeLease {
         loop {
             let asked = Instant::now();
             let (claim, session, seen, object) = match look() {
-                Ok(Holder::Gone(claim, last)) => return Ok((claim, last)),
+                Ok(Holder::Gone(claim, last)) => {
+                    let how = match (&claim, &watched) {
+                        (_, Some(_)) => Begun::AfterWait,
+                        (None, None) => Begun::New,
+                        (Some(_), None) => Begun::AfterStop,
+                    };
+                    return Ok((claim, last, how));
+                }
                 Ok(Holder::Live {
                     claim,
                     session,
@@ -896,7 +1250,7 @@ impl NodeLease {
             if watch.is_due(&self.policy) {
                 let Some(session) = session else {
                     // What is no claim has no session to break.
-                    return Ok((Some(claim), None));
+                    return Ok((Some(claim), None, Begun::AfterWait));
                 };
                 let (watched, by) = ((object.as_ref(), &seen), (&*self.node, self.session));
                 match break_session(bucket, &self.root, &self.node, session, watched, by) {
@@ -928,7 +1282,7 @@ impl NodeLease {
         }
         trouble.over();
         // The claim may have taken long: confirm the session as of now.
-        while let Err(e) = self.beat(SessionState::Live) {
+        while let Err(e) = self.beat(Say::Live) {
             trouble.suffer(e)?;
         }
         Ok(true)
@@ -937,14 +1291,16 @@ impl NodeLease {
     /// The first beat.
     fn create(&self) -> io::Result<()> {
         let mut beats = self.beats.lock().unwrap();
-        let object = self.object(beats.begin(Stamp::now()), SessionState::Live);
+        let word = random_word()?;
+        let seq = beats.begin(Stamp::now(), word);
+        let object = self.object((seq, word), Say::Live, self.repeat).0;
         let version = match self.bucket.put_create_etag(&self.key, object.encode()) {
             Ok(tag) => tag,
             // An earlier try was stored, and its answer was lost.
             Err(CreateError::Exists) => {
                 let found =
                     read_session(self.bucket.as_ref(), &self.root, &self.node, self.session);
-                return self.accept(beats.found(found?)).map(drop);
+                return self.accept(beats.found(found?));
             }
             Err(CreateError::Io(e)) => return Err(e),
         };
@@ -1019,57 +1375,76 @@ impl NodeLease {
 
     /// Replace our last beat by the next one, or by the final one, and confirm
     /// what that shows.
-    fn beat(&self, state: SessionState) -> io::Result<()> {
+    fn beat(&self, say: Say) -> io::Result<()> {
         if self.is_replaced() {
             return Err(self.is_over());
         }
-        if state == SessionState::Live && self.is_stopped() {
+        if say == Say::Live && self.is_stopped() {
             // A live beat now would take back the last one.
             return Err(self.has_stopped());
         }
         let bucket = self.bucket.as_ref();
         let mut beats = self.beats.lock().unwrap();
-        let stops = |found| found == Found::Stopped && state == SessionState::Stopped;
+        // What our object says, as it is now. True: our last beat is stored.
+        let look = |beats: &mut Beats| {
+            let found = read_session(bucket, &self.root, &self.node, self.session)?;
+            let synced = found.as_ref().and_then(|(o, _)| o.as_ref()?.synced);
+            let found = beats.found(found);
+            if found == Found::Stopped && say != Say::Live {
+                return Ok(true);
+            }
+            self.accept(found)?;
+            if matches!(found, Found::Beat(_)) {
+                self.has_named(synced);
+            }
+            io::Result::Ok(false)
+        };
         for _ in 0..3 {
-            if beats.last.is_none() {
-                // The first beat had no answer. Look whether it is there.
-                let found =
-                    beats.found(read_session(bucket, &self.root, &self.node, self.session)?);
-                if stops(found) {
-                    return Ok(());
-                }
-                self.accept(found)?;
+            // The first beat had no answer. Look whether it is there.
+            if beats.last.is_none() && look(&mut beats)? {
+                return Ok(());
             }
             let last = beats.last.clone().expect("found above");
-            let object = self.object(beats.begin(Stamp::now()), state).encode();
-            match bucket.put_if_match(&self.key, object, &last) {
+            // Before the beat is sent: it must not say more than is on the disk.
+            let synced = self.log.place_for_beat().or(self.repeat);
+            let word = random_word()?;
+            let seq = beats.begin(Stamp::now(), word);
+            let (object, changes) = self.object((seq, word), say, synced);
+            match bucket.put_if_match(&self.key, object.encode(), &last) {
                 Ok(version) => {
                     let t0 = beats.stored(version);
                     t0.into_iter().for_each(|t0| self.confirmed.confirm(t0));
+                    self.list.lock().unwrap().stored = changes;
+                    self.has_named(synced);
                     return Ok(());
                 }
                 // It may have been stored, or may still be. The next beat finds
                 // out.
                 Err(ReplaceError::Io(e)) => return Err(e),
+                // Once more, for a confirmation as of now.
                 Err(ReplaceError::Stale) => {
-                    let found =
-                        beats.found(read_session(bucket, &self.root, &self.node, self.session)?);
-                    if stops(found) {
+                    if look(&mut beats)? {
                         return Ok(());
                     }
-                    // Once more, for a confirmation as of now.
-                    self.accept(found)?;
                 }
             }
         }
         Err(io::Error::other("the session object kept changing"))
     }
 
+    /// A beat with `synced` is known to be stored.
+    fn has_named(&self, synced: Option<LastBeat>) {
+        match synced {
+            Some(place) if synced != self.repeat => self.log.beat_stored(&place),
+            _ => {}
+        }
+    }
+
     /// Draw the conclusion from what our object says.
     fn accept(&self, found: Found) -> io::Result<()> {
         match found {
             Found::Beat(t0) => self.confirmed.confirm(t0),
-            Found::Same | Found::Forgotten => {}
+            Found::Same => {}
             Found::Stopped | Found::Over => return Err(self.lost()),
         }
         Ok(())
@@ -1097,20 +1472,97 @@ impl NodeLease {
         }
     }
 
-    /// The content of beat `seq`. No two have the same.
-    fn object(&self, seq: u64, state: SessionState) -> SessionObject {
+    /// The content of beat `seq` with the random `word`, and how often the list of
+    /// volumes had changed.
+    fn object(
+        &self,
+        (seq, word): (u64, u64),
+        say: Say,
+        synced: Option<LastBeat>,
+    ) -> (SessionObject, u64) {
         let volumes = self.volumes.lock().unwrap();
         let held = volumes
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|v| !v.is_fenced());
-        SessionObject {
-            volumes: held.map(|v| v.vol_id().to_string()).collect(),
-            synced: self.repeat,
-            // Our end says nothing about that log.
-            unclean: self.repeat.is_some(),
-            ..SessionObject::new(&self.node, self.session, seq, state)
+        let mut volumes: Vec<String> = held.map(|v| v.vol_id().to_string()).collect();
+        let list = self.list.lock().unwrap();
+        let mut more: BTreeSet<&String> = list.left.iter().collect();
+        more.extend(list.intended.keys());
+        if !more.is_empty() {
+            volumes.iter().for_each(|v| _ = more.remove(v));
         }
+        let more: Vec<String> = more.into_iter().cloned().collect();
+        volumes.extend(more);
+        let (state, unclean) = match say {
+            Say::Live => (
+                SessionState::Live,
+                self.continued || self.repeats_for_good(),
+            ),
+            Say::Stopped { unclean } => (SessionState::Stopped, unclean),
+        };
+        let object = SessionObject {
+            volumes,
+            run: Some(self.run),
+            beat: Some(word),
+            lock: self.lock.clone(),
+            synced,
+            unclean,
+            more: self.more.clone(),
+            ..SessionObject::new(&self.node, self.session, seq, state)
+        };
+        (object, list.changes)
+    }
+
+    /// This process does not use the log that the last beat before it has named.
+    fn repeats_for_good(&self) -> bool {
+        self.repeat.is_some() && self.log.why_not().is_some()
+    }
+
+    /// The log of this node, which its volumes ask whether they may use it.
+    pub fn log(&self) -> &Arc<NodeLog> {
+        &self.log
+    }
+
+    /// The volumes that the process before had and that are not settled yet.
+    pub fn left(&self) -> Vec<String> {
+        self.list.lock().unwrap().left.iter().cloned().collect()
+    }
+
+    /// Put `vol` on the list of the session, and return when a beat with it is
+    /// stored: before a takeover manifest for it is sent. Otherwise a crash could
+    /// leave a volume that names a session which the next process goes on with,
+    /// and that one would not know of it.
+    ///
+    /// Sends a beat at once. All who ask while one is under way share the next.
+    fn intend(&self, vol: &str) -> io::Result<()> {
+        let mine = {
+            let mut list = self.list.lock().unwrap();
+            if list.left.contains(vol) {
+                // On every beat, since the first one.
+                return Ok(());
+            }
+            if !list.intended.contains_key(vol) {
+                list.changes += 1;
+                let number = list.changes;
+                list.intended.insert(vol.to_string(), number);
+            }
+            list.intended[vol]
+        };
+        let is_stored = || self.list.lock().unwrap().stored >= mine;
+        if is_stored() {
+            return Ok(());
+        }
+        let _one = self.round.lock().unwrap();
+        if is_stored() {
+            return Ok(());
+        }
+        self.beat(Say::Live)
+    }
+
+    /// No takeover manifest of ours for `vol` can arrive any more.
+    fn intends_no_more(&self, vol: &str) {
+        self.list.lock().unwrap().intended.remove(vol);
     }
 
     /// Bound `v`, whose newest manifest names this session, by this lease. No
@@ -1118,7 +1570,13 @@ impl NodeLease {
     /// over before the session has ended.
     pub fn add_volume(&self, v: &Arc<ObjectVolume>) {
         v.set_lease(Arc::clone(&self.confirmed));
+        // First there, then away here: each beat has it.
         self.volumes.lock().unwrap().push(Arc::downgrade(v));
+        {
+            let mut list = self.list.lock().unwrap();
+            list.left.remove(v.vol_id());
+            list.intended.remove(v.vol_id());
+        }
         if self.is_replaced() {
             v.mark_fenced();
         }
@@ -1134,7 +1592,7 @@ impl NodeLease {
             .lock()
             .unwrap()
             .retain(|w| w.strong_count() > 0);
-        if let Err(e) = self.beat(SessionState::Live) {
+        if let Err(e) = self.beat(Say::Live) {
             if !self.is_replaced() && once_a_minute(&mut self.noted.lock().unwrap()) {
                 eprintln!(
                     "node {}: cannot write its session object, and stops serving if that goes \
@@ -1145,22 +1603,155 @@ impl NodeLease {
         }
     }
 
-    /// Clean stop: no more rounds, then a final `stopped`, so that takers need
-    /// not wait. Call only after the process stopped serving and committed its
-    /// volumes. They are not served any more from here on.
+    /// The end of this process: no more rounds, then a final `stopped`, so that
+    /// takers need not wait. Call only after the process stopped serving. Its
+    /// volumes are not served any more from here on.
+    ///
+    /// This promises nothing about their last changes: the log may have some that
+    /// the bucket has not, and the object says so. See [`Self::stop_clean`].
     pub fn stop(&self) -> io::Result<()> {
-        let _one = self.round.lock().unwrap();
+        let _one = self.ends();
+        self.say_stopped(true)
+    }
+
+    /// [`Self::stop`] for a process whose volumes all have their last change in
+    /// the bucket: each that it had open was committed after it stopped serving.
+    ///
+    /// Not every volume of the log was open. If the log may have changes of one
+    /// that the bucket lacks, this does not say `stopped`, and is no error: others
+    /// wait until the session is silent for long enough, and the next process of
+    /// this node finds its session and its log again.
+    pub fn stop_clean(&self) -> io::Result<()> {
+        let _one = self.ends();
+        let log = self.log.current();
+        let closed = log.as_ref().map_or(Ok(()), |log| log.close());
+        let held = log.map_or(Vec::new(), |log| log.held());
+        if let Err(e) = &closed {
+            eprintln!("node {}: the log was not closed: {e}", self.node);
+        }
+        if !held.is_empty() {
+            let names: Vec<String> = held.iter().take(5).map(|(v, _)| hex_id(v)).collect();
+            eprintln!(
+                "node {}: its log may have the last changes of {} volumes that were not opened, \
+                 such as {}. The session stays as it is, so that the next start finds them",
+                self.node,
+                held.len(),
+                names.join(", ")
+            );
+            return Ok(());
+        }
+        self.say_stopped(self.continued || self.repeats_for_good())
+    }
+
+    fn ends(&self) -> MutexGuard<'_, ()> {
+        let one = self.round.lock().unwrap();
         self.stopped.store(true, Ordering::SeqCst);
         // `stopped` must not be true before this is.
         self.confirmed.end();
+        one
+    }
+
+    fn say_stopped(&self, unclean: bool) -> io::Result<()> {
         let mut failed = Ok(());
         for _ in 0..STOP_TRIES {
-            failed = self.beat(SessionState::Stopped);
+            failed = self.beat(Say::Stopped { unclean });
             if failed.is_ok() || self.is_replaced() {
                 return Ok(());
             }
         }
         failed
+    }
+}
+
+/// What a beat says of the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Say {
+    Live,
+    Stopped { unclean: bool },
+}
+
+/// Is the process dead that wrote `object`, if we hold `lock`? It held the same
+/// one, and the machine was not started again, so the lock is free only because
+/// that process is gone: it never gives the lock up while it lives.
+fn proves_dead(object: &SessionObject, lock: &LockFile) -> bool {
+    let live = object.state == SessionState::Live && object.run.is_some();
+    live && object.lock.as_ref() == Some(lock)
+}
+
+/// What became of the tries to go on with a session.
+enum Tried {
+    /// One was stored. It confirms as of this time, which is when it began.
+    Ours(Stamp),
+    /// None was stored. Nothing has changed, or a late beat of the dead process
+    /// has arrived, which may know a later place of the log: go on from this one.
+    Again(SessionObject, ETag),
+    /// The session has ended, or nobody can tell what it says.
+    Ended,
+    /// Another process has the session.
+    InUse,
+}
+
+/// Judge the object of a session as it is after tries with `beats`. The process
+/// with the run `dead` had it before.
+fn tried(beats: &mut Beats, found: Option<FoundSession>, dead: Option<u64>) -> Tried {
+    let (now, version) = match found.clone() {
+        Some((Some(now), version)) if !now.state.is_final() => (now, version),
+        _ => return Tried::Ended,
+    };
+    match beats.found(found) {
+        Found::Beat(t0) => Tried::Ours(t0),
+        _ if now.run == dead => Tried::Again(now, version),
+        _ => Tried::InUse,
+    }
+}
+
+/// As a log or a volume is named for an operator.
+pub(crate) fn hex_id(id: &[u8; 16]) -> String {
+    format!("{:032x}", u128::from_be_bytes(*id))
+}
+
+/// Reads the log of the node, and ends once a beat names it.
+fn read_log(
+    dir: LogDir,
+    last: Option<LastBeat>,
+    notify: Arc<dyn LogNotify>,
+    log: &NodeLog,
+    lease: &Weak<NodeLease>,
+) {
+    let read = dir.recover(last, notify);
+    let local = match read {
+        Ok((local, found)) => {
+            match found.verdict {
+                LogVerdict::New | LogVerdict::Whole => {}
+                v => eprintln!("the log of this node may lack changes that were confirmed: {v}"),
+            }
+            let local = Arc::new(local);
+            log.was_read(Ok(Arc::clone(&local)));
+            local
+        }
+        Err(e) => {
+            eprintln!("the log of this node cannot be used: {e}");
+            return log.was_read(Err(e.to_string()));
+        }
+    };
+    loop {
+        match local.start_frame() {
+            Ok(true) => break,
+            // A commit may make space.
+            Ok(false) => {}
+            Err(e) => return eprintln!("the log of this node cannot be used: {e}"),
+        }
+        let Some(lease) = lease.upgrade() else { return };
+        let pause = lease.policy.interval;
+        if lease.is_stopped() {
+            return;
+        }
+        drop(lease);
+        std::thread::sleep(pause);
+    }
+    // Its answer makes the log ready. If there is none, a later beat does.
+    if let Some(lease) = lease.upgrade() {
+        lease.round();
     }
 }
 
@@ -1193,7 +1784,8 @@ impl<'a> Trouble<'a> {
 /// Why a volume may be taken over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Free {
-    /// This process has it already.
+    /// The manifest names our session. This process has the volume, or had it a
+    /// moment ago, or the one before had it, whose session this one goes on with.
     Ours,
     /// The manifest names this node as successor (a planned move).
     Successor,
@@ -1201,6 +1793,8 @@ pub enum Free {
     NoSession,
     /// The owner stopped cleanly.
     Stopped,
+    /// It stopped, but did not promise that everything is in the bucket.
+    Unclean,
     /// The owner was silent for `T + margin`, and somebody broke its session.
     Broken,
     /// The owner's session object was deleted, a while after the session ended.
@@ -1215,6 +1809,7 @@ impl Free {
             Free::Successor => "planned move",
             Free::NoSession => "no owner yet",
             Free::Stopped => "owner stopped",
+            Free::Unclean => "owner stopped, but not cleanly",
             Free::Broken => "owner was silent for too long",
             Free::Missing => "owner ended long ago",
         }
@@ -1256,8 +1851,10 @@ fn judge(
         return Verdict::Free(Free::Missing);
     };
     watch.saw(version.clone(), asked, now, policy.interval);
+    let clean = object.as_ref().is_some_and(SessionObject::ended_clean);
     match object.as_ref().map(|o| o.state) {
-        Some(SessionState::Stopped) => Verdict::Free(Free::Stopped),
+        Some(SessionState::Stopped) if clean => Verdict::Free(Free::Stopped),
+        Some(SessionState::Stopped) => Verdict::Free(Free::Unclean),
         Some(SessionState::Broken) => Verdict::Free(Free::Broken),
         Some(SessionState::Live) | None if watch.is_due(policy) => Verdict::Due,
         Some(SessionState::Live) | None => Verdict::Wait,
@@ -1298,6 +1895,9 @@ struct Waiter<'a> {
     seen: Option<Seen>,
     /// The generation that [`Self::can_open`] opened.
     opened: Option<u64>,
+    /// Our takeover manifest was sent for the generation after this one, and
+    /// nobody knows what became of it.
+    sent: Option<u64>,
     /// When trouble with the store was last reported.
     noted: Option<Instant>,
 }
@@ -1320,6 +1920,7 @@ impl<'a> Waiter<'a> {
             lease,
             seen: None,
             opened: None,
+            sent: None,
             noted: None,
         })
     }
@@ -1477,6 +2078,76 @@ impl<'a> Waiter<'a> {
             }
         }
     }
+
+    /// See [`acquire_volume_unless`].
+    fn acquire(
+        &mut self,
+        mut note: impl FnMut(&str),
+        mut cancel: impl FnMut() -> bool,
+    ) -> Result<Option<(Fs, Arc<ObjectVolume>, Free)>, FsError> {
+        let (lease, vol) = (self.lease, self.vol);
+        loop {
+            if lease.is_replaced() {
+                return Err(io_err(lease.is_over()));
+            }
+            if lease.is_stopped() {
+                // Nobody would serve it.
+                return if cancel() {
+                    Ok(None)
+                } else {
+                    Err(io_err(lease.has_stopped()))
+                };
+            }
+            match self.look(&mut note) {
+                Ok(Look::Again) => continue,
+                Ok(Look::Wait) => {}
+                Err(e) => self.trouble(e, &mut note)?,
+                Ok(Look::Free(gen, why)) => match self.can_open(gen) {
+                    // The head has moved on.
+                    Ok(false) => continue,
+                    Err(e) => self.trouble(e, &mut note)?,
+                    Ok(true) => {
+                        let listed = lease.intend(vol);
+                        if lease.is_replaced() || lease.is_stopped() {
+                            continue;
+                        }
+                        match listed {
+                            Err(e) => self.trouble(io_err(e), &mut note)?,
+                            Ok(()) => match self.take(gen, |h| MarkFate::of(h, lease.node())) {
+                                Ok((fs, sink)) if !sink.is_fenced() => {
+                                    return Ok(Some((fs, sink, why)))
+                                }
+                                // Our session has ended meanwhile.
+                                Ok(_) => continue,
+                                Err(FsError::Fenced) => {
+                                    let taken = gen + 1;
+                                    note(&format!(
+                                        "volume {vol}: another node took generation {taken} first"
+                                    ));
+                                    continue;
+                                }
+                                Err(e) => {
+                                    self.sent = Some(gen);
+                                    self.trouble(e, &mut note)?;
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+            if !self.may_still_arrive() && cancel() {
+                return Ok(None);
+            }
+            self.pause();
+        }
+    }
+
+    /// Our takeover manifest is stored, or may still be. Once another one has its
+    /// place, ours cannot arrive any more.
+    fn may_still_arrive(&self) -> bool {
+        let newest = self.seen.as_ref().map(|s| s.generation);
+        self.sent.is_some_and(|gen| newest.is_none_or(|n| n <= gen))
+    }
 }
 
 /// Wait until `vol` is free, take it over and bound it by `lease`.
@@ -1506,57 +2177,15 @@ pub fn acquire_volume_unless(
     vol: &str,
     want: &Want,
     lease: &NodeLease,
-    mut note: impl FnMut(&str),
-    mut cancel: impl FnMut() -> bool,
+    note: impl FnMut(&str),
+    cancel: impl FnMut() -> bool,
 ) -> Result<Option<(Fs, Arc<ObjectVolume>, Free)>, FsError> {
     let mut waiter = Waiter::new(bucket, root, vol, want, lease)?;
-    // The generation after which our manifest may be, or may still arrive.
-    let mut sent: Option<u64> = None;
-    loop {
-        if lease.is_replaced() {
-            return Err(io_err(lease.is_over()));
-        }
-        if lease.is_stopped() {
-            // Nobody would serve it.
-            return if cancel() {
-                Ok(None)
-            } else {
-                Err(io_err(lease.has_stopped()))
-            };
-        }
-        match waiter.look(&mut note) {
-            Ok(Look::Again) => continue,
-            Ok(Look::Wait) => {}
-            Err(e) => waiter.trouble(e, &mut note)?,
-            Ok(Look::Free(gen, why)) => match waiter.can_open(gen) {
-                // The head has moved on.
-                Ok(false) => continue,
-                Err(e) => waiter.trouble(e, &mut note)?,
-                Ok(true) => match waiter.take(gen, |head| MarkFate::of(head, lease.node())) {
-                    Ok((fs, sink)) if !sink.is_fenced() => return Ok(Some((fs, sink, why))),
-                    // Our session has ended meanwhile.
-                    Ok(_) => continue,
-                    Err(FsError::Fenced) => {
-                        let taken = gen + 1;
-                        note(&format!(
-                            "volume {vol}: another node took generation {taken} first"
-                        ));
-                        continue;
-                    }
-                    Err(e) => {
-                        waiter.trouble(e, &mut note)?;
-                        sent = Some(gen);
-                    }
-                },
-            },
-        }
-        // Once another manifest has its place, ours cannot arrive any more.
-        let passed = |g| waiter.seen.as_ref().is_some_and(|s| s.generation > g);
-        if sent.is_none_or(passed) && cancel() {
-            return Ok(None);
-        }
-        waiter.pause();
+    let taken = waiter.acquire(note, cancel);
+    if !waiter.may_still_arrive() {
+        lease.intends_no_more(vol);
     }
+    taken
 }
 
 /// Take `vol` over now, for an operator who knows that its owner is gone: break
@@ -1602,6 +2231,7 @@ pub fn force_volume(
             }
         }
         if waiter.can_open(head.generation)? {
+            lease.intend(vol).map_err(io_err)?;
             match waiter.take(head.generation, fate) {
                 Err(FsError::Fenced) => {}
                 taken => return taken,
@@ -1858,6 +2488,63 @@ mod tests {
 
     /// Where reads are always slow, each has the look of one after an outage.
     /// A silent session is found all the same.
+    /// A beat says what will be taken before the manifest is sent, and all who ask
+    /// at once share a few of them.
+    #[test]
+    fn volumes_are_listed_before_they_are_taken() {
+        let faults = Arc::new(crate::FaultBucket::new(Arc::new(
+            crate::MemObjectStore::new(),
+        )));
+        let store: Arc<dyn Bucket> = faults.clone();
+        let hour = Duration::from_secs(3600);
+        let policy = LivenessPolicy {
+            interval: hour,
+            stale_after: hour,
+            margin: hour,
+        };
+        let lease = NodeLease::start(store.clone(), "r", "n", policy).unwrap();
+        let listed = || {
+            let found = read_session(&*store, "r", "n", lease.session()).unwrap();
+            found.unwrap().0.unwrap().volumes
+        };
+        let beats = || faults.calls(crate::BucketOp::PutIfMatch);
+        // A beat that waits, so that the others all come while it is under way.
+        let before = beats();
+        let one = lease.round.lock().unwrap();
+        std::thread::scope(|s| {
+            for i in 0..100 {
+                let (lease, listed) = (&lease, &listed);
+                s.spawn(move || {
+                    let name = format!("v{i:02}");
+                    lease.intend(&name).unwrap();
+                    assert!(listed().contains(&name));
+                });
+            }
+            while lease.list.lock().unwrap().changes < 100 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(one);
+        });
+        assert_eq!(beats() - before, 1);
+        lease.intend("v07").unwrap();
+        assert_eq!(beats() - before, 1, "it is there");
+
+        // No answer: the next beat has it again, and only then it may be taken.
+        faults.fail_nth(
+            crate::BucketOp::PutIfMatch,
+            "session",
+            1,
+            crate::Fault::Before,
+        );
+        lease.intend("w").unwrap_err();
+        assert!(!listed().contains(&"w".to_string()));
+        lease.intend("w").unwrap();
+        assert!(listed().contains(&"w".to_string()));
+        lease.intends_no_more("w");
+        lease.round();
+        assert!(!listed().contains(&"w".to_string()));
+    }
+
     #[test]
     fn slow_reads_find_a_silent_session() {
         let policy = LivenessPolicy::default();
@@ -1886,7 +2573,10 @@ mod tests {
         let policy = LivenessPolicy::default();
         let start = Instant::now();
         let look = |w: &mut Watch, state: Option<SessionState>, secs| {
-            let object = state.map(|state| SessionObject::new("p", 1, 1, state));
+            let object = state.map(|state| SessionObject {
+                run: Some(1),
+                ..SessionObject::new("p", 1, 1, state)
+            });
             let at = start + Duration::from_secs(secs);
             judge(w, Some(&(object, tag(1))), (at, at), &policy)
         };
@@ -1904,33 +2594,49 @@ mod tests {
         }
     }
 
-    /// A beat confirms as of its own start, whenever it is found.
+    /// A beat confirms as of its own start, whenever it is found, and only if it is
+    /// known by its word.
     #[test]
     fn a_found_beat_confirms_as_of_its_start() {
         let start = Stamp::now();
         let at = |secs| start.plus(Duration::from_secs(secs));
-        let live = |seq| {
-            let object = SessionObject::new("p", 1, seq, SessionState::Live);
-            Some((Some(object), tag(seq)))
+        let with = |word, state| {
+            let object = SessionObject {
+                beat: word,
+                ..SessionObject::new("p", 1, 2, state)
+            };
+            Some((Some(object), tag(word.unwrap_or(0))))
         };
+        let live = |word| with(Some(word), SessionState::Live);
         let mut b = Beats::default();
         for secs in 0..3 {
-            assert_eq!(b.begin(at(secs)), secs + 1);
+            assert_eq!(b.begin(at(secs), 100 + secs), secs + 1);
         }
-        assert_eq!(b.found(live(2)), Found::Beat(at(1)));
+        assert_eq!(b.found(live(101)), Found::Beat(at(1)));
         // Not once more, and the first can never have been stored after it.
-        assert_eq!(b.found(live(2)), Found::Same);
-        assert_eq!(b.found(live(3)), Found::Beat(at(2)));
-        b.begin(at(5));
+        assert_eq!(b.found(live(101)), Found::Same);
+        assert_eq!(b.found(live(100)), Found::Over);
+        assert_eq!(b.found(live(102)), Found::Beat(at(2)));
+        b.begin(at(5), 103);
         assert_eq!(b.stored(tag(4)), Some(at(5)));
         assert!(b.unresolved.is_empty());
         assert_eq!(b.found(None), Found::Over);
+        b.begin(at(6), 104);
+        // Nothing but the word counts, and nobody but us says `stopped`.
+        let last = b.last.clone();
+        assert_eq!(b.found(live(7)), Found::Over);
+        assert_eq!(b.found(with(None, SessionState::Live)), Found::Over);
+        assert_eq!(b.found(with(Some(7), SessionState::Stopped)), Found::Over);
+        assert_eq!(b.found(with(Some(104), SessionState::Broken)), Found::Over);
+        assert_eq!(b.last, last, "the next beat does not replace it");
+        let stopped = with(Some(104), SessionState::Stopped);
+        assert_eq!(b.found(stopped), Found::Stopped);
         // An outage does not fill the memory.
-        for secs in 0..100 {
-            b.begin(at(secs));
+        for secs in 0..2000 {
+            b.begin(at(secs), 1000 + secs);
         }
         assert_eq!(b.unresolved.len(), MAX_UNRESOLVED);
-        assert_eq!(b.found(live(50)), Found::Forgotten);
-        assert_eq!(b.found(live(50)), Found::Same);
+        assert_eq!(b.found(live(1000)), Found::Over);
+        assert_eq!(b.found(live(2500)), Found::Beat(at(1500)));
     }
 }
