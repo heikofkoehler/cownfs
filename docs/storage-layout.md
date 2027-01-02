@@ -664,7 +664,7 @@ stored. These steps change what this document describes:
 | [V5.2](plan-items.md#v52-junction-as-an-inode-type-home-in-the-manifest-f-s) | A junction becomes an inode type: a directory entry that leads to another volume |
 
 The order of these steps is in the
-[plan](plan.md#all-waves).
+[plan](plan.md#lanes).
 
 ## Where each format is defined
 
