@@ -251,7 +251,10 @@ exists). Make it survivable:
   together; a request is answered when its record is stored. After a crash, a torn end
   of the file is cut off. If a write fails, the server says so once, empties the file
   and goes on without it, so that clients reclaim after the next start. A file of
-  another version stops the start with a message. The file is never compacted:
+  another version stops the start with a message. If the volume [may have lost
+  changes](architecture.md#when-a-volume-changes-its-owner), the server empties the file
+  instead of replaying it: a client would go on with its old lock and never ask for it
+  again. The file is never compacted:
   delete it while the server is stopped if it gets too large, and clients reclaim.
 
 ### 4.5 Lock manager
